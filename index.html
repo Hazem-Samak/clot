@@ -28,6 +28,7 @@
           <li><a href="#privacy">Privacy</a></li>
           <li><a href="#download">Download</a></li>
           <li><a href="#license">License</a></li>
+          <li><a href="https://github.com/Hazem-Samak/clot">GitHub</a></li>
         </ul>
       </nav>
     </div>
@@ -401,11 +402,13 @@
           <article class="panel">
             <h3>Reporting a security problem</h3>
             <p>
-              Security guidance lives in <code>SECURITY.md</code> in the source repository.
-              Once the repository is public on GitHub, use <strong>Security → Report a
-              vulnerability</strong> if private reporting is enabled. If that option is
-              missing, ask the maintainers for a private contact before sending sensitive
-              details.
+              Security guidance lives in <a href="https://github.com/Hazem-Samak/clot/blob/main/SECURITY.md"><code>SECURITY.md</code></a>
+              in the public <a href="https://github.com/Hazem-Samak/clot">Hazem-Samak/clot</a>
+              repository. Report vulnerabilities privately through
+              <a href="https://github.com/Hazem-Samak/clot/security/advisories/new">Security → Report a vulnerability</a>
+              (private vulnerability reporting is enabled). If the advisory form is
+              unavailable, open a minimal issue asking the maintainers for a private contact
+              before sending sensitive details.
             </p>
             <p>
               Keep exploit details, serial numbers, battery identifiers, personal paths and
@@ -423,11 +426,14 @@
       <div class="wrap">
         <header class="section-head">
           <p class="eyebrow">Download</p>
-          <h2 id="download-title">Not available for download yet.</h2>
+          <h2 id="download-title">No binary download yet — source is public.</h2>
           <p class="section-lede">
-            There is no public installer today. The first direct download will be a
+            The source code is published at
+            <a href="https://github.com/Hazem-Samak/clot">github.com/Hazem-Samak/clot</a>,
+            but there is no public installer today. The first direct download will be a
             Developer ID signed, notarized and stapled DMG with a published SHA-256
-            checksum. This page will only link to it once it exists.
+            checksum. This page will only link to it once it exists. There is no GitHub
+            release or tag, and no Homebrew tap yet.
           </p>
         </header>
 
@@ -457,8 +463,8 @@
             </p>
             <p class="small">
               The command above is the intended interface, not a working install today.
-              A cask template is prepared; the tap and the signed release it points to do
-              not exist yet.
+              A cask template is in the public source repository; the tap and the signed
+              release it points to do not exist yet.
             </p>
           </article>
 
@@ -474,8 +480,9 @@
               read-only monitor (<code>build/Clot.app</code>), and <code>--popover</code>
               builds the Phase 10 preview (<code>build/Phase-10/Clot.app</code>). The
               build script ad-hoc signs each app for local use and never installs or
-              launches it. The source repository is not public yet; these commands
-              apply once it is.
+              launches it. The source is public at
+              <a href="https://github.com/Hazem-Samak/clot">github.com/Hazem-Samak/clot</a>;
+              clone it and run these commands from the repository root.
             </p>
           </article>
         </div>
@@ -549,11 +556,12 @@
         <img class="brand-mark" src="assets/clot-icon.png" width="32" height="32" alt="">
         <div>
           <p class="footer-name">Clot</p>
-          <p class="footer-note">A native macOS menu-bar battery monitor, in development. No stable public release has been published.</p>
+          <p class="footer-note">A native macOS menu-bar battery monitor, in development. Source is public on GitHub; no signed binary release has been published.</p>
         </div>
       </div>
       <p class="footer-meta">
-        Static draft: no scripts, trackers, external fonts or external requests.
+        Static site: no scripts, trackers or external resources.
+        <a href="https://github.com/Hazem-Samak/clot">Source on GitHub</a>
         <a href="#top">Back to top</a>
       </p>
     </div>
