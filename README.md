@@ -3,8 +3,8 @@
 Static, self-contained website for Clot. It is a plain `index.html` +
 `styles.css` site with no JavaScript, no analytics, no cookies, no external
 fonts and no external resources (fonts and images are local files). Outbound
-links are plain anchors to the public GitHub repository, its issue templates
-and private security advisories. Download, Homebrew and donation items remain
+links are plain anchors to the public GitHub repository, its `SECURITY.md` and
+the private security advisory form. Download, Homebrew and donation items remain
 deliberately marked as not yet available.
 
 **Status (26 December 2026):** **published** with GitHub Pages at the
@@ -13,8 +13,9 @@ served from the orphan `gh-pages` branch (site root built from `site/` via
 `git subtree split`). A read-only `curl` check on 26 December 2026 returned
 HTTP 200. Clot is still in development: the source repository is public at
 [https://github.com/Hazem-Samak/clot](https://github.com/Hazem-Samak/clot)
-(commit `48eebd6`), but there is no GitHub release/tag, signed DMG, Homebrew
-cask or notarized binary yet.
+(frozen 0.12.0 code commit `48eebd6`; docs/verification/publication commit `335103c`;
+subsequent docs/site/packaging commits leave app code and tests unchanged), but there is no
+GitHub release/tag, signed DMG, Homebrew cask or notarized binary yet.
 
 ## Files
 
@@ -27,9 +28,10 @@ cask or notarized binary yet.
 | `assets/fonts/OpenMono-Regular.ttf`, `OpenMono-SemiBold.ttf`, `OFL.txt` | Unmodified OpenMono v1.002 fonts with the SIL Open Font License 1.1. SHA-256 hashes match `menubar/fonts/README.md`. |
 
 No local design-reference images (`docs/design-dropdown-mock-*.png`) and no
-other repository screenshots are used. In particular, `docs/history-light.png`
-and `docs/history-dark.png` are older pre-0.11.8 renders whose caption says
-History clears on quit, so they are not used here.
+other repository screenshots are used. The obsolete `docs/history-*.png`,
+`docs/power-*.png` (footer claimed History clears on quit) and the pre-0.12.0
+Settings screenshots are not used here; the history and power image files
+were removed from `docs/` on 26 December 2026.
 
 ## Preview locally
 
@@ -65,10 +67,14 @@ site source and `gh-pages` in sync.
 
 1. **Repository and security links are live.** `index.html` links the public
    repository `https://github.com/Hazem-Samak/clot` (nav, source card, footer
-   and security panel), the issue templates, and private vulnerability
-   reporting at `https://github.com/Hazem-Samak/clot/security/advisories/new`.
-   License and notices remain in the repository (`LICENSE`,
-   `THIRD_PARTY_NOTICES.md`, `SECURITY.md`, `docs/release.md`).
+   and security panel), its policy at
+   `https://github.com/Hazem-Samak/clot/blob/main/SECURITY.md`, and private
+   vulnerability reporting at
+   `https://github.com/Hazem-Samak/clot/security/advisories/new`. The site
+   does not link the `.github/ISSUE_TEMPLATE/` files directly; GitHub surfaces
+   those on the repository's new-issue page. License and notices remain in the
+   repository (`LICENSE`, `THIRD_PARTY_NOTICES.md`, `SECURITY.md`,
+   `docs/release.md`).
 2. **Remaining placeholders in `index.html`:**
    - Replace the "DMG coming soon" block with the actual signed, notarized and
      stapled `Clot-<version>.dmg` link and its published SHA-256 **only after
