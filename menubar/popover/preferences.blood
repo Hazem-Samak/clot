@@ -1,0 +1,188 @@
+namespace clot
+
+// Numeric choices persist their exact value so the picker can be reordered.
+priv fn stored_choice(name: str) -> Option<Obj> needs { ClotSys, SettingsSys, PopSys, std.mem.Arena } {
+    let .Some(defaults) = settings_defaults() else { return .None }
+    let .Some(key) = pop_nsstr(name) else { return .None }
+    let .Some(value) = SettingsSys.object_for_key(defaults, key) else { return .None }
+    if value.raw == 0 || SettingsSys.value_type(value.raw) != PopSys.string_type() { return .None }
+    .Some(value)
+}
+
+priv fn save_choice(name: str, number: u64) -> bool needs { ClotSys, SettingsSys, PopSys, std.mem.Arena } {
+    let .Some(defaults) = settings_defaults() else { return false }
+    let .Some(key) = pop_nsstr(name) else { return false }
+    let .Some(value) = pop_nsstr("${number}") else { return false }
+    PopSys.set_object(defaults, value, key)
+    let .Some(saved) = stored_choice(name) else { return false }
+    ClotSys.same_text(saved, value)
+}
+
+// Startup reads preferences and reconciles a saved reminder. It never asks
+// for notification permission or changes the login item.
+priv fn start_surface(ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, ClotLauncherSys, OverviewSys, SettingsSys, StoreSys, std.Unsafe, std.mem.Arena } {
+    let p = read_platform(ptr)
+    p.surface.alert_prefs = read_alert_prefs()
+    write_platform(ptr, p)
+    let _ = apply_theme(p.app, read_theme())
+    if p.default_center.raw != 0 {
+        ClotSys.add_observer(p.default_center, p.observer, ClotSys.sel_register_name(c"clotPalette:"), nsstr("NSSystemColorsDidChangeNotification"), 0)
+        ClotSys.add_observer(p.default_center, p.observer, ClotSys.sel_register_name(c"clotPowerStop:"), nsstr("NSPopoverWillCloseNotification"), 0)
+        ClotSys.add_observer(p.default_center, p.observer, ClotSys.sel_register_name(c"clotAlertStatus:"), nsstr("ClotAuthorizationChanged"), 0)
+        ClotSys.add_observer(p.default_center, p.observer, ClotSys.sel_register_name(c"clotReminderStatus:"), nsstr("ClotReminderChanged"), 0)
+    }
+    // Restore saved History before the first reading. This is local file I/O
+    // only: it never prompts, registers anything or touches hardware.
+    restore_history(ptr)
+    let reminder = read_reminder()
+    if !reminder.enabled {
+        // Reconcile a saved off or malformed preference after an interrupted
+        // edit. Leave the notification service alone on a fresh install.
+        if settings_defaults() is .Some(defaults) {
+            if SettingsSys.object_for_key(defaults, nsstr(REMINDER_KEY)).is_some() { PopSys.reminder_set(-1) }
+        }
+    }
+    if reminder.enabled || alerts_enabled(p.surface.alert_prefs) { PopSys.alert_check(false) }
+    // First-launch welcome runs once, after preferences and History are restored.
+    maybe_open_onboarding(ptr)
+}
+
+priv fn motion_enabled() -> bool needs { PopSys, ClotSys } {
+    !PopSys.reduce_motion(ClotSys.shared_workspace(ClotSys.nsworkspace_cls()))
+}
+
+// NSWindow releases its content; Clot owns the window until application teardown.
+// The same window is reused, including after clicking the traffic-light close button.
+priv fn utility_window(title: str, width: f64, height: f64) -> Option<Obj> needs { PopSys, ClotSys, std.mem.Arena } {
+    let .Some(raw) = ClotSys.alloc(PopSys.window_cls()) else { return .None }
+    let rect = overview_rect(0.0f64, 0.0f64, width, height, height)
+    // NSWindowStyleMaskTitled | Closable | Miniaturizable, NSBackingStoreBuffered.
+    let .Some(window) = PopSys.init_window(raw, move rect, 7, 2, false) else { return .None }
+    PopSys.release_on_close(window, false)
+    ClotSys.set_title(window, nsstr(title))
+    PopSys.center_window(window)
+    .Some(window)
+}
+
+priv fn paint_settings(p: Platform) -> bool needs { PopSys, ClotSys, OverviewSys, SettingsSys, std.mem.Arena } {
+    let .Some(view) = preferences_view(p.observer, read_theme(), read_menu_bar_display(), !hide_details(), current_login_status(), read_power_index()) else { return false }
+    defer ClotSys.objc_release(view)
+    PopSys.window_content(p.surface.settings, view)
+    true
+}
+
+priv fn surface_settings(ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, ClotLauncherSys, OverviewSys, SettingsSys, std.Unsafe, std.mem.Arena } {
+    let p = read_platform(ptr)
+    if p.surface.settings.raw == 0 {
+        let .Some(window) = utility_window("Clot Settings", PREFS_WIDTH, PREFS_HEIGHT) else {
+            show_alert("Settings unavailable", "Clot could not create a settings window.")
+            return
+        }
+        p.surface.settings = window
+        write_platform(ptr, p)
+        if p.default_center.raw != 0 {
+            ClotSys.add_observer(p.default_center, p.observer, ClotSys.sel_register_name(c"clotWindowKey:"), nsstr("NSWindowDidBecomeKeyNotification"), window.raw)
+        }
+    }
+    if !paint_settings(p) {
+        show_alert("Settings unavailable", "Clot could not display your preferences.")
+        return
+    }
+    present_window(p, p.surface.settings)
+}
+
+priv fn present_window(p: Platform, window: Obj) needs { ClotSys, PopSys, ClotLauncherSys } {
+    PopSys.animate(p.surface.pop, false)
+    PopSys.dismiss(p.surface.pop)
+    ClotLauncherSys.activate_ignoring_other_apps(p.app, true)
+    // NSWindowAnimationBehaviorUtilityWindow or None.
+    PopSys.window_animation(window, if motion_enabled() { 4i64 } else { 2i64 })
+    PopSys.raise_window(window, p.observer)
+}
+
+// A switch sends its new state. NSMenuItem sends the previous checkmark.
+// Both go through the same fresh login check and verification.
+priv fn preference_action(this: std.ffi.Ptr<u8>, cmd: Sel, sender: Obj) needs { PopSys, ClotSys, ClotLauncherSys, SettingsSys, OverviewSys, DetailSys, PowerSourcesSys, InsightsSys, std.Unsafe, std.mem.Arena } {
+    let .Some(ptr) = platform_from_self(this) else { return }
+    let p = read_platform(ptr)
+    let window = p.surface.settings
+    if !p.alive || window.raw == 0 || !PopSys.window_visible(window) { return }
+    let .Some(owner) = PopSys.owner_window(sender) else { return }
+    if owner.raw != window.raw { return }
+    let observer = ClotSys.objc_retain(p.observer)
+    defer ClotSys.objc_release(observer)
+    let keep = ClotSys.objc_retain(sender)
+    defer ClotSys.objc_release(keep)
+    if cmd.raw == ClotSys.sel_register_name(c"clotDone:").raw {
+        PopSys.close_settings(window, sender)
+        return
+    }
+    if cmd.raw == ClotSys.sel_register_name(c"clotAlerts:").raw {
+        open_alerts(ptr)
+        return
+    }
+    if cmd.raw == ClotSys.sel_register_name(c"clotBatteryInfo:").raw {
+        // Battery Info uses only recorded History; opening it never exports or writes anything.
+        surface_insights(ptr)
+        return
+    }
+    if cmd.raw == ClotSys.sel_register_name(c"clotPowerInterval:").raw {
+        if !save_power_index(PopSys.choice_index(sender)) {
+            let _ = paint_settings(p)
+            show_alert("Could not save power refresh", "Reopen Settings to check the refresh interval.")
+            return
+        }
+        schedule_power(p)
+        return
+    }
+    if cmd.raw == ClotSys.sel_register_name(c"clotTheme:").raw {
+        let next = PopSys.choice_index(sender)
+        if !save_theme(next) || !apply_theme(p.app, next) {
+            let _ = paint_settings(p)
+            show_alert("Could not apply appearance", "Reopen Settings and choose an appearance.")
+            return
+        }
+        let _ = paint_settings(p)
+        repaint_alerts(p)
+        repaint_onboarding(p)
+        repaint_insights(p)
+        update_surface(ptr)
+        return
+    }
+    if cmd.raw == ClotSys.sel_register_name(c"clotMenuBarDisplay:").raw {
+        let .Some(display) = menu_bar_display_from_index(PopSys.choice_index(sender)) else { return }
+        if !write_menu_bar_display(display) {
+            let _ = paint_settings(p)
+            show_alert("Could not save menu bar display", "Reopen Settings to check the menu bar display.")
+            return
+        }
+        let _ = paint_settings(p)
+        render(ptr)
+        update_surface(ptr)
+        return
+    }
+    let state = SettingsSys.item_state(sender)
+    if state != 0 && state != 1 { return }
+    if cmd.raw == ClotSys.sel_register_name(c"clotLoginSwitch:").raw {
+        let .Some(intent) = login_switch_intent(state) else { return }
+        change_login(intent)
+        // The guarded login action can enter a modal event loop. Reacquire
+        // the observer context in case the app terminated in the meantime.
+        if platform_from_self(this) is .Some(live) {
+            let _ = paint_settings(read_platform(live))
+        }
+        return
+    }
+    let key = if cmd.raw == ClotSys.sel_register_name(c"clotPercentageSwitch:").raw {
+        SETTINGS_KEY_SHOW_PERCENTAGE
+    } else if cmd.raw == ClotSys.sel_register_name(c"clotDetailsSwitch:").raw {
+        SETTINGS_KEY_SHOW_DETAILS
+    } else { return }
+    let saved = write_setting(key, state == 1)
+    render(ptr)
+    update_surface(ptr)
+    if !saved {
+        let _ = paint_settings(p)
+        show_alert("Could not save setting", "Reopen Settings to check your display preferences.")
+    }
+}

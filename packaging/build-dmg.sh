@@ -1,0 +1,279 @@
+#!/bin/sh
+# Clot DMG packaging (macOS).
+#
+#   packaging/build-dmg.sh [--app PATH/Clot.app] [--output DIR] [--version VERSION]
+#                          [--sign "Developer ID Application: NAME (TEAMID)"]
+#                          [--notarize [--keychain-profile NAME]]
+#
+# Packages an already-built, already-signed Clot.app into a drag-to-Install
+# disk image named Clot-<version>.dmg, verifies the image, computes SHA-256 and
+# writes Clot-<version>.dmg.sha256 next to it. The app bundle is copied into a
+# temporary staging directory and never modified, rebuilt or launched.
+#
+# Without --sign/--notarize the script makes a local test image only: the
+# ad-hoc preview app is not notarized and Gatekeeper blocks it on other Macs.
+# --notarize requires the app (and its nested ClotLimit, if present) to be
+# signed with a Developer ID Application identity, hardened runtime and a
+# secure timestamp. See docs/release.md for the signing and notarization runbook.
+set -eu
+umask 022
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+REPO=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd -P)
+
+APP= OUT= VERSION= SIGN_ID= NOTARIZE=0 PROFILE=clot-notary
+WORK= NEW= SUM_NEW= STAGE= TMP_DMG= OUT_DMG= SUM_FILE=
+
+die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+warn() { printf 'warning: %s\n' "$*" >&2; }
+usage() {
+    cat >&2 <<EOF
+usage: $0 [options]
+  --app PATH             app bundle to package (default: build/Phase-10/Clot.app)
+  --output DIR           output directory (default: dist)
+  --version VERSION      version label for the file name (default: CFBundleShortVersionString)
+  --sign IDENTITY        sign the DMG with a Developer ID Application identity
+  --notarize             submit, staple and assess the DMG (requires --sign with a
+                         Developer ID Application identity, a hardened-runtime +
+                         timestamped app, and notary credentials)
+  --keychain-profile N   notarytool keychain profile (default: clot-notary)
+  --help                 show this help
+EOF
+    exit "${1:-2}"
+}
+signals() { trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; }
+cleanup() {
+    s=$?; trap - EXIT HUP INT TERM
+    [ -z "$NEW" ] || rm -f "$NEW" 2>/dev/null || true
+    [ -z "$SUM_NEW" ] || rm -f "$SUM_NEW" 2>/dev/null || true
+    [ -z "$WORK" ] || rm -rf "$WORK" 2>/dev/null || true
+    exit "$s"
+}
+trap cleanup EXIT; signals
+
+# A notarizable Mach-O must carry a Developer ID Application authority, the
+# hardened runtime flag and a secure timestamp. Works for bundles and binaries.
+require_developer_id() {
+    label=$1; path=$2
+    info=$(codesign -dv --verbose=4 "$path" 2>&1 || true)
+    case $info in *"Signature=adhoc"*) die "$label is ad-hoc signed: $path" ;; esac
+    case $info in *"Authority=Developer ID Application:"*) ;; *)
+        die "$label is not signed with a Developer ID Application certificate: $path" ;;
+    esac
+    case $info in *"(runtime)"*) ;; *)
+        die "$label is missing hardened runtime (sign with --options runtime): $path" ;;
+    esac
+    case $info in *"Timestamp="*) ;; *)
+        die "$label is missing a secure timestamp (sign with --timestamp): $path" ;;
+    esac
+}
+
+# An existing output may only be replaced if it is a Clot disk image: attach it
+# read-only without browsing and require Clot.app plus the Applications symlink.
+is_clot_image() {
+    img=$1; mnt=
+    mnt=$(mktemp -d "$WORK/existing.XXXXXX") || return 1
+    if hdiutil attach -nobrowse -readonly -noautoopen -mountpoint "$mnt" "$img" >/dev/null 2>&1; then
+        if [ -d "$mnt/Clot.app" ] && [ ! -L "$mnt/Clot.app" ] && [ -L "$mnt/Applications" ]; then
+            hdiutil detach "$mnt" >/dev/null 2>&1 || hdiutil detach -force "$mnt" >/dev/null 2>&1 || true
+            rmdir "$mnt" 2>/dev/null || true
+            return 0
+        fi
+        hdiutil detach "$mnt" >/dev/null 2>&1 || hdiutil detach -force "$mnt" >/dev/null 2>&1 || true
+    fi
+    rmdir "$mnt" 2>/dev/null || true
+    return 1
+}
+
+while [ $# -gt 0 ]; do
+    case $1 in
+        --app) [ $# -ge 2 ] && [ -n "$2" ] || usage; APP=$2; shift 2 ;;
+        --output) [ $# -ge 2 ] && [ -n "$2" ] || usage; OUT=$2; shift 2 ;;
+        --version) [ $# -ge 2 ] && [ -n "$2" ] || usage; VERSION=$2; shift 2 ;;
+        --sign) [ $# -ge 2 ] && [ -n "$2" ] || usage; SIGN_ID=$2; shift 2 ;;
+        --notarize) NOTARIZE=1; shift ;;
+        --keychain-profile) [ $# -ge 2 ] && [ -n "$2" ] || usage; PROFILE=$2; shift 2 ;;
+        -h|--help) usage 0 ;;
+        *) printf 'error: unknown argument: %s\n' "$1" >&2; usage ;;
+    esac
+done
+
+[ -n "$APP" ] || APP="$REPO/build/Phase-10/Clot.app"
+[ -n "$OUT" ] || OUT="$REPO/dist"
+case $OUT in /*) ;; *) OUT="$PWD/$OUT" ;; esac
+
+for tool in hdiutil ditto shasum codesign plutil; do
+    command -v "$tool" >/dev/null 2>&1 || die "$tool not found (run on macOS with Command Line Tools)"
+done
+
+t=${TMPDIR:-/tmp}
+case $t in /*) t=${t%/} ;; *) t=/tmp ;; esac
+[ -d "$t" ] || t=/tmp
+WORK=$(mktemp -d "$t/clot-dmg.XXXXXX") || die "mktemp failed under $t"
+
+# --- app bundle checks ------------------------------------------------------
+case $APP in /*) ;; *) APP="$PWD/$APP" ;; esac
+while [ "${APP%/}" != "$APP" ]; do APP=${APP%/}; done
+case ${APP##*/} in *.app) ;; *) die "app path must name a .app bundle: $APP" ;; esac
+[ -e "$APP" ] || die "app bundle not found: $APP (build it first, e.g. ./menubar/build.sh --popover)"
+[ ! -L "$APP" ] || die "refusing symlink app bundle: $APP"
+[ -d "$APP" ] || die "app bundle is not a directory: $APP"
+[ ! -L "$APP/Contents" ] && [ -d "$APP/Contents" ] || die "not an app bundle: $APP"
+
+PLIST="$APP/Contents/Info.plist"
+[ -f "$PLIST" ] && [ ! -L "$PLIST" ] || die "missing Info.plist: $APP"
+plutil -lint "$PLIST" >/dev/null 2>&1 || die "invalid Info.plist: $PLIST"
+exe=$(plutil -extract CFBundleExecutable raw -o - "$PLIST" 2>/dev/null) || die "Info.plist has no CFBundleExecutable"
+[ "$exe" = Clot ] || die "not a Clot bundle (CFBundleExecutable is '$exe'): $APP"
+bundle_id=$(plutil -extract CFBundleIdentifier raw -o - "$PLIST" 2>/dev/null) || die "Info.plist has no CFBundleIdentifier"
+case $bundle_id in ''|*[!A-Za-z0-9.-]*) die "unexpected CFBundleIdentifier: $bundle_id" ;; esac
+[ -f "$APP/Contents/MacOS/Clot" ] && [ ! -L "$APP/Contents/MacOS/Clot" ] && [ -x "$APP/Contents/MacOS/Clot" ] \
+    || die "missing or non-executable Contents/MacOS/Clot: $APP"
+
+# Distribution papers must travel inside the bundle (GPL-3.0-only + OFL notice).
+for f in LICENSE THIRD_PARTY_NOTICES.md Fonts/OFL.txt; do
+    [ -f "$APP/Contents/Resources/$f" ] && [ ! -L "$APP/Contents/Resources/$f" ] \
+        || die "bundle is missing Contents/Resources/$f; not ready to distribute: $APP"
+done
+
+if [ -z "$VERSION" ]; then
+    VERSION=$(plutil -extract CFBundleShortVersionString raw -o - "$PLIST" 2>/dev/null) \
+        || die "Info.plist has no CFBundleShortVersionString"
+fi
+case $VERSION in ''|*[!0-9A-Za-z._+-]*) die "version is not safe for a file name: $VERSION" ;; esac
+bundle_build=$(plutil -extract CFBundleVersion raw -o - "$PLIST" 2>/dev/null || printf '?')
+
+# --- signature state --------------------------------------------------------
+codesign --verify --deep --strict "$APP" >/dev/null 2>&1 \
+    || die "app signature does not verify: $APP (rebuild or re-sign it first)"
+sig_info=$(codesign -dv --verbose=4 "$APP" 2>&1 || true)
+case $sig_info in
+    *"Signature=adhoc"*)
+        ADHOC=1
+        authority="ad-hoc"
+        ;;
+    *)
+        ADHOC=0
+        authority=$(printf '%s\n' "$sig_info" | sed -n 's/^Authority=//p' | head -n 1)
+        [ -n "$authority" ] || die "cannot determine the app signing authority: $APP"
+        ;;
+esac
+case $bundle_id in
+    local.clot.*) ;;
+    *) warn "bundle identifier '$bundle_id' is not one of the local preview identifiers" ;;
+esac
+
+if [ -n "$SIGN_ID" ] && [ "$ADHOC" = 1 ]; then
+    warn "the app is ad-hoc signed; signing the DMG does not make the app distributable"
+fi
+if [ "$NOTARIZE" = 1 ]; then
+    [ -n "$SIGN_ID" ] || die "--notarize requires --sign <Developer ID Application identity>"
+    case $SIGN_ID in
+        "Developer ID Application:"*) ;;
+        *) die "--notarize requires --sign \"Developer ID Application: <Name> (<TEAMID>)\"" ;;
+    esac
+    [ "$ADHOC" = 0 ] || die "--notarize requires a Developer ID signed app, not an ad-hoc build: $APP"
+    require_developer_id "app bundle" "$APP"
+    if [ -e "$APP/Contents/MacOS/ClotLimit" ] || [ -L "$APP/Contents/MacOS/ClotLimit" ]; then
+        [ -f "$APP/Contents/MacOS/ClotLimit" ] && [ ! -L "$APP/Contents/MacOS/ClotLimit" ] \
+            || die "ClotLimit is not a regular executable file: $APP/Contents/MacOS/ClotLimit"
+        require_developer_id "ClotLimit" "$APP/Contents/MacOS/ClotLimit"
+    fi
+    xcrun --find notarytool >/dev/null 2>&1 || die "xcrun notarytool not found"
+    xcrun --find stapler >/dev/null 2>&1 || die "xcrun stapler not found"
+    command -v spctl >/dev/null 2>&1 || die "spctl not found"
+fi
+
+# --- output checks ----------------------------------------------------------
+while [ "${OUT%/}" != "$OUT" ]; do OUT=${OUT%/}; done
+[ -n "$OUT" ] || die "empty output directory"
+[ ! -L "$OUT" ] || die "refusing symlink output directory: $OUT"
+if [ -e "$OUT" ]; then
+    [ -d "$OUT" ] || die "output path is not a directory: $OUT"
+fi
+out_parent=$(dirname "$OUT")
+[ -d "$out_parent" ] || die "output parent directory does not exist: $out_parent"
+mkdir -p "$OUT" || die "cannot create output directory: $OUT"
+OUT=$(CDPATH= cd -- "$OUT" && pwd -P) || die "cannot resolve output directory"
+[ ! -L "$OUT" ] || die "refusing symlink output directory: $OUT"
+case $OUT in
+    "$REPO"|"$REPO"/*)
+        warn "output directory is inside the repository ($OUT); keep DMG artifacts out of commits (dist/ is not git-ignored)" ;;
+esac
+
+OUT_DMG="$OUT/Clot-$VERSION.dmg"
+SUM_FILE="$OUT_DMG.sha256"
+[ ! -L "$OUT_DMG" ] || die "refusing symlink output: $OUT_DMG"
+[ ! -L "$SUM_FILE" ] || die "refusing symlink checksum: $SUM_FILE"
+if [ -e "$OUT_DMG" ]; then
+    [ -f "$OUT_DMG" ] || die "refusing foreign output path: $OUT_DMG"
+    hdiutil imageinfo "$OUT_DMG" >/dev/null 2>&1 || die "refusing existing file that is not a disk image: $OUT_DMG"
+    is_clot_image "$OUT_DMG" \
+        || die "refusing existing disk image that is not a Clot image (needs Clot.app and Applications): $OUT_DMG"
+fi
+if [ -e "$SUM_FILE" ]; then
+    [ -f "$SUM_FILE" ] || die "refusing foreign checksum path: $SUM_FILE"
+    awk 'NF == 2 && length($1) == 64 && $1 !~ /[^0-9a-f]/ && $2 ~ /^Clot-.*\.dmg$/ { ok = 1 } END { exit !ok }' "$SUM_FILE" \
+        || die "refusing existing file that is not a Clot checksum: $SUM_FILE"
+fi
+
+# --- stage and build the image ---------------------------------------------
+STAGE="$WORK/stage"
+mkdir "$STAGE" || die "cannot create staging directory"
+ditto "$APP" "$STAGE/${APP##*/}" || die "cannot copy app bundle into staging"
+ln -s /Applications "$STAGE/Applications" || die "cannot create Applications symlink"
+TMP_DMG="$WORK/Clot-$VERSION.dmg"
+
+hdiutil create -volname Clot -srcfolder "$STAGE" -ov -format UDZO "$TMP_DMG" >/dev/null \
+    || die "hdiutil create failed"
+[ -f "$TMP_DMG" ] || die "hdiutil did not produce a disk image"
+hdiutil verify "$TMP_DMG" >/dev/null 2>&1 || die "created disk image failed verification"
+
+# --- optional DMG signing / notarization ------------------------------------
+if [ -n "$SIGN_ID" ]; then
+    codesign --force --sign "$SIGN_ID" --timestamp "$TMP_DMG" || die "DMG signing failed"
+    codesign --verify --verbose=2 "$TMP_DMG" >/dev/null 2>&1 || die "DMG signature verification failed"
+fi
+if [ "$NOTARIZE" = 1 ]; then
+    printf 'submitting %s to the Apple notary service (this can take a few minutes)...\n' "Clot-$VERSION.dmg" >&2
+    xcrun notarytool submit "$TMP_DMG" --keychain-profile "$PROFILE" --wait \
+        || die "notarization failed; inspect the log with: xcrun notarytool log <submission-id> --keychain-profile $PROFILE"
+    xcrun stapler staple "$TMP_DMG" || die "stapler staple failed"
+    xcrun stapler validate "$TMP_DMG" || die "stapler validate failed"
+    spctl --assess --type open --context context:primary-signature --verbose=2 "$TMP_DMG" \
+        || die "Gatekeeper assessment of the notarized DMG failed"
+fi
+
+# --- checksum and install into the output directory -------------------------
+hash=$(shasum -a 256 "$TMP_DMG" | awk '{print $1}')
+case $hash in ''|*[!0-9a-f]*) die "unexpected SHA-256 output" ;; esac
+[ "${#hash}" -eq 64 ] || die "unexpected SHA-256 output"
+
+NEW=$(mktemp "$OUT/.clot-dmg.XXXXXX") || die "mktemp failed in $OUT"
+cp "$TMP_DMG" "$NEW" || die "cannot copy disk image into $OUT"
+chmod 644 "$NEW"
+SUM_NEW=$(mktemp "$OUT/.clot-sha.XXXXXX") || die "mktemp failed in $OUT"
+printf '%s  %s\n' "$hash" "Clot-$VERSION.dmg" > "$SUM_NEW" || die "cannot write checksum"
+chmod 644 "$SUM_NEW"
+
+mv -f "$NEW" "$OUT_DMG" || die "cannot install $OUT_DMG"
+NEW=
+mv -f "$SUM_NEW" "$SUM_FILE" || die "cannot install $SUM_FILE"
+SUM_NEW=
+( cd "$OUT" && shasum -a 256 -c "Clot-$VERSION.dmg.sha256" >/dev/null 2>&1 ) \
+    || die "checksum verification failed after copy: $OUT_DMG"
+
+shquote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
+bytes=$(wc -c < "$OUT_DMG" | tr -d ' ')
+human=$(du -h "$OUT_DMG" | awk '{print $1}')
+printf 'built: %s\n' "$OUT_DMG"
+printf 'sha256: %s\n' "$hash"
+printf 'size: %s bytes (%s)\n' "$bytes" "$human"
+printf 'checksum: %s\n' "$SUM_FILE"
+printf 'verify: (cd %s && shasum -a 256 -c %s)\n' "$(shquote "$OUT")" "$(shquote "Clot-$VERSION.dmg.sha256")"
+printf 'app: %s (%s, build %s, %s, %s)\n' "${APP##*/}" "$VERSION" "$bundle_build" "$bundle_id" "$authority"
+
+if [ "$ADHOC" = 1 ] || [ "$NOTARIZE" = 0 ]; then
+    warn "local test image only: not notarized; Gatekeeper blocks ad-hoc or un-notarized apps on other Macs"
+    warn "see docs/release.md for Developer ID signing, notarization and release steps"
+fi

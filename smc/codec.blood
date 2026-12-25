@@ -1,0 +1,398 @@
+namespace clot.smc
+
+/// Four-byte SMC key encoded as a big-endian FourCC integer.
+@derive(Copy, Eq, Show)
+pub struct SmcKey {
+    pub code: u32,
+}
+
+/// SMC data type FourCCs relevant to read-only diagnostics.
+pub const SMC_TYPE_UI8: u32 = 0x75693820u32
+pub const SMC_TYPE_UI16: u32 = 0x75693136u32
+pub const SMC_TYPE_UI32: u32 = 0x75693332u32
+pub const SMC_TYPE_SI8: u32 = 0x73693820u32
+pub const SMC_TYPE_SI16: u32 = 0x73693136u32
+pub const SMC_TYPE_FLT: u32 = 0x666c7420u32
+pub const SMC_TYPE_SP78: u32 = 0x73703738u32
+
+/// Historical and modern battery-related keys under investigation.
+/// These are hypotheses only; no key is assumed to exist on this Mac.
+pub const SMC_KEY_BRSC: SmcKey = SmcKey { code: 0x42525343u32 }
+pub const SMC_KEY_CH0B: SmcKey = SmcKey { code: 0x43483042u32 }
+pub const SMC_KEY_CH0C: SmcKey = SmcKey { code: 0x43483043u32 }
+pub const SMC_KEY_CHTE: SmcKey = SmcKey { code: 0x43485445u32 }
+pub const SMC_KEY_BUIC: SmcKey = SmcKey { code: 0x42554943u32 }
+pub const SMC_KEY_BBIF: SmcKey = SmcKey { code: 0x42424946u32 }
+pub const SMC_KEY_B0AC: SmcKey = SmcKey { code: 0x42304143u32 }
+pub const SMC_KEY_B0AV: SmcKey = SmcKey { code: 0x42304156u32 }
+pub const SMC_KEY_PPBR: SmcKey = SmcKey { code: 0x50504252u32 }
+pub const SMC_KEY_BF_D0: SmcKey = SmcKey { code: 0x62664430u32 }
+pub const SMC_KEY_BF_E0: SmcKey = SmcKey { code: 0x62664530u32 }
+pub const SMC_KEY_BF_F0: SmcKey = SmcKey { code: 0x62664630u32 }
+
+/// Keys worth probing read-only in Phase 3B. Presence, type, and meaning are all unverified
+/// on this machine and macOS version. This catalog is also the closed dispatch allowlist.
+priv fn smc_diagnostic_keys() -> [SmcKey; 12] {
+    [
+        SMC_KEY_BRSC,
+        SMC_KEY_CH0B,
+        SMC_KEY_CH0C,
+        SMC_KEY_CHTE,
+        SMC_KEY_BUIC,
+        SMC_KEY_BBIF,
+        SMC_KEY_B0AC,
+        SMC_KEY_B0AV,
+        SMC_KEY_PPBR,
+        SMC_KEY_BF_D0,
+        SMC_KEY_BF_E0,
+        SMC_KEY_BF_F0,
+    ]
+}
+
+/// Decoded key metadata from READ_KEY_INFO (command 9 through selector 2).
+@derive(Copy, Eq)
+pub struct SmcKeyMeta {
+    pub key: SmcKey,
+    pub data_size: u32,
+    pub data_type: u32,
+    pub data_attributes: u8,
+}
+
+/// Decoded value bytes from READ_BYTES (command 5 through selector 2).
+@derive(Copy, Eq)
+pub struct SmcValue {
+    pub key: SmcKey,
+    pub data_type: u32,
+    pub data_size: u32,
+    pub bytes: [u8; 32],
+}
+
+@derive(Copy, Eq, Show)
+pub enum SmcError {
+    InvalidKey,
+    TransportFailure { code: i32 },
+    ServiceUnavailable,
+    OpenFailed { code: i32 },
+    KeyNotFound,
+    SmcFailure { code: u8 },
+    InvalidDataSize { size: u32 },
+    MissingDataType,
+    InvalidRequestSize { size: u32 },
+    InvalidInputSize { size: u64 },
+    InvalidResponseCapacity { capacity: u64 },
+    InvalidResponseSize { size: u64 },
+    InvalidSelector { selector: u32 },
+    KeyNotAllowed { code: u32 },
+    InvalidCommand { command: u8 },
+    NonCanonicalRequest,
+}
+
+/// Complete request to the closed raw boundary: selector, full 80-byte input record, input
+/// size, and the fixed 80-byte output buffer capacity. Built only by internal builders.
+priv struct SmcRequest {
+    pub selector: u32,
+    pub input: SmcKeyData,
+    pub input_size: u64,
+    pub output_capacity: u64,
+}
+
+/// Request that passed complete validation. Fakes receive only this type, after validation.
+priv struct SmcValidatedRequest {
+    pub selector: u32,
+    pub input: SmcKeyData,
+    pub input_size: u64,
+    pub output_capacity: u64,
+}
+
+/// Raw boundary reply: transport return code, complete 80-byte output record, and the actual
+/// output structure count reported by the transport (not assumed to be 80).
+priv struct SmcCallReply {
+    pub kern_return: i32,
+    pub output: SmcKeyData,
+    pub output_size: u64,
+}
+
+priv fn smc_call_reply(kern_return: i32, output_size: u64, output: SmcKeyData) -> SmcCallReply {
+    SmcCallReply { kern_return, output: output.clone(), output_size }
+}
+
+/// The closed read-only transport boundary. No live implementation exists; tests provide
+/// deterministic fakes, and dispatch validates the entire request before calling this service.
+priv service SmcTransport {
+    fn call(request: SmcValidatedRequest) -> SmcCallReply;
+}
+
+priv fn is_key_byte(byte: u8) -> bool {
+    byte >= 0x20u8 && byte <= 0x7eu8
+}
+
+/// Parses exactly four printable ASCII bytes into an SMC key.
+priv fn smc_key_from_str(text: str) -> Option<SmcKey> {
+    if text.len() != 4u64 { return .None }
+    let b0 = text.byte(0u64)
+    let b1 = text.byte(1u64)
+    let b2 = text.byte(2u64)
+    let b3 = text.byte(3u64)
+    if !(is_key_byte(b0) && is_key_byte(b1) && is_key_byte(b2) && is_key_byte(b3)) {
+        return .None
+    }
+    let code = (b0.to_u32() << 24u32)
+        | (b1.to_u32() << 16u32)
+        | (b2.to_u32() << 8u32)
+        | b3.to_u32()
+    .Some(SmcKey { code })
+}
+
+priv fn fourcc_to_str(code: u32) -> str {
+    let bytes: Vec<u8> = [
+        ((code >> 24u32) & 0xffu32).to_u8(),
+        ((code >> 16u32) & 0xffu32).to_u8(),
+        ((code >> 8u32) & 0xffu32).to_u8(),
+        (code & 0xffu32).to_u8(),
+    ]
+    std.text.from_utf8(bytes) ?? "????"
+}
+
+priv fn smc_key_to_str(key: SmcKey) -> str {
+    fourcc_to_str(key.code)
+}
+
+priv fn smc_data_type_label(data_type: u32) -> str {
+    fourcc_to_str(data_type)
+}
+
+priv fn smc_key_allowed(key: SmcKey) -> bool {
+    let keys = smc_diagnostic_keys()
+    let i: u64 = 0u64
+    while i < 12u64 {
+        if keys[i].code == key.code { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn smc_make_request(key: SmcKey, command: u8, data_size: u32) -> SmcRequest {
+    let input = smc_key_data_zeroed()
+    input.key = key.code
+    input.key_info.data_size = data_size
+    input.data8 = command
+    SmcRequest {
+        selector: SMC_SELECTOR,
+        input,
+        input_size: SMC_KEY_DATA_SIZE,
+        output_capacity: SMC_KEY_DATA_SIZE,
+    }
+}
+
+/// Builds the READ_KEY_INFO request for `key`: selector 2, command 9, and zeroed fields.
+priv fn smc_read_key_info_request(key: SmcKey) -> SmcRequest {
+    smc_make_request(key, SMC_CMD_READ_KEY_INFO, 0u32)
+}
+
+/// Builds the READ_BYTES request for `key` with a validated data size (1..=32).
+priv fn smc_read_bytes_request(key: SmcKey, data_size: u32) -> Option<SmcRequest> {
+    if data_size == 0u32 || data_size > SMC_MAX_DATA_BYTES { return .None }
+    .Some(smc_make_request(key, SMC_CMD_READ_BYTES, data_size))
+}
+
+priv fn smc_bytes80_equal(a: [u8; 80], b: [u8; 80]) -> bool {
+    let i: u64 = 0u64
+    while i < 80u64 {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Validates selector, fixed capacities, allowed key, command, data size, and every byte of
+/// the request before any dispatch. Returns a token the raw transport service accepts.
+priv fn smc_validate_request_fails(request: SmcRequest) -> SmcValidatedRequest fails { SmcError } {
+    if request.selector != SMC_SELECTOR {
+        fail SmcError.InvalidSelector { selector: request.selector }
+    }
+    if request.input_size != SMC_KEY_DATA_SIZE {
+        fail SmcError.InvalidInputSize { size: request.input_size }
+    }
+    if request.output_capacity != SMC_KEY_DATA_SIZE {
+        fail SmcError.InvalidResponseCapacity { capacity: request.output_capacity }
+    }
+    let key = SmcKey { code: request.input.key }
+    if !smc_key_allowed(key) {
+        fail SmcError.KeyNotAllowed { code: key.code }
+    }
+    let command = request.input.data8
+    if command != SMC_CMD_READ_KEY_INFO && command != SMC_CMD_READ_BYTES {
+        fail SmcError.InvalidCommand { command }
+    }
+    let size = request.input.key_info.data_size
+    if command == SMC_CMD_READ_KEY_INFO && size != 0u32 {
+        fail SmcError.InvalidRequestSize { size }
+    }
+    if command == SMC_CMD_READ_BYTES && (size == 0u32 || size > SMC_MAX_DATA_BYTES) {
+        fail SmcError.InvalidRequestSize { size }
+    }
+    let expected = smc_make_request(key, command, size)
+    if !smc_bytes80_equal(smc_key_data_to_bytes(request.input), smc_key_data_to_bytes(expected.input)) {
+        fail SmcError.NonCanonicalRequest
+    }
+    SmcValidatedRequest {
+        selector: request.selector,
+        input: request.input.clone(),
+        input_size: request.input_size,
+        output_capacity: request.output_capacity,
+    }
+}
+
+priv fn smc_validate_request(request: SmcRequest) -> Result<SmcValidatedRequest, SmcError> {
+    try { smc_validate_request_fails(request)? }
+}
+
+/// Validates the complete request, then dispatches once to the closed boundary.
+priv fn smc_dispatch_fails(request: SmcRequest) -> SmcCallReply needs { SmcTransport } fails { SmcError } {
+    let validated = smc_validate_request_fails(request)?
+    SmcTransport.call(validated)
+}
+
+priv fn smc_dispatch(request: SmcRequest) -> Result<SmcCallReply, SmcError> needs { SmcTransport } {
+    try { smc_dispatch_fails(request)? }
+}
+
+priv fn check_transport(code: i32) fails { SmcError } {
+    if code != SMC_IOKIT_SUCCESS { fail SmcError.TransportFailure { code } }
+}
+
+priv fn check_smc_result(code: u8) fails { SmcError } {
+    if code == SMC_RESULT_SUCCESS { return }
+    if code == SMC_RESULT_KEY_NOT_FOUND { fail SmcError.KeyNotFound }
+    fail SmcError.SmcFailure { code }
+}
+
+/// Error order shared by both calls: transport failure, then exact returned struct count 80,
+/// then SMC result. No reply fields other than the count are inspected before these checks.
+priv fn check_reply_header(reply: SmcCallReply) fails { SmcError } {
+    check_transport(reply.kern_return)?
+    if reply.output_size != SMC_KEY_DATA_SIZE {
+        fail SmcError.InvalidResponseSize { size: reply.output_size }
+    }
+    check_smc_result(reply.output.result)?
+}
+
+priv fn smc_decode_key_info_fails(reply: SmcCallReply, key: SmcKey) -> SmcKeyMeta fails { SmcError } {
+    check_reply_header(reply)?
+    let size = reply.output.key_info.data_size
+    if size == 0u32 || size > SMC_MAX_DATA_BYTES {
+        fail SmcError.InvalidDataSize { size }
+    }
+    let data_type = reply.output.key_info.data_type
+    if data_type == 0u32 { fail SmcError.MissingDataType }
+    SmcKeyMeta {
+        key,
+        data_size: size,
+        data_type,
+        data_attributes: reply.output.key_info.data_attributes,
+    }
+}
+
+/// Decodes a READ_KEY_INFO reply and validates the key metadata.
+priv fn smc_decode_key_info(reply: SmcCallReply, key: SmcKey) -> Result<SmcKeyMeta, SmcError> {
+    try { smc_decode_key_info_fails(reply, key)? }
+}
+
+priv fn smc_decode_value_fails(reply: SmcCallReply, meta: SmcKeyMeta) -> SmcValue fails { SmcError } {
+    check_reply_header(reply)?
+    if meta.data_size == 0u32 || meta.data_size > SMC_MAX_DATA_BYTES {
+        fail SmcError.InvalidDataSize { size: meta.data_size }
+    }
+    if meta.data_type == 0u32 { fail SmcError.MissingDataType }
+    let bytes: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < meta.data_size.to_u64() {
+        bytes[i] = reply.output.bytes[i]
+        i += 1u64
+    }
+    SmcValue {
+        key: meta.key,
+        data_type: meta.data_type,
+        data_size: meta.data_size,
+        bytes,
+    }
+}
+
+/// Decodes a READ_BYTES reply against validated metadata.
+priv fn smc_decode_value(reply: SmcCallReply, meta: SmcKeyMeta) -> Result<SmcValue, SmcError> {
+    try { smc_decode_value_fails(reply, meta)? }
+}
+
+priv fn smc_read_key_metadata_fails(key: SmcKey) -> SmcKeyMeta needs { SmcTransport } fails { SmcError } {
+    let request = smc_read_key_info_request(key)
+    let reply = smc_dispatch_fails(request)?
+    smc_decode_key_info_fails(reply, key)?
+}
+
+/// Reads key metadata through the provided read-only transport.
+priv fn smc_read_key_metadata(key: SmcKey) -> Result<SmcKeyMeta, SmcError> needs { SmcTransport } {
+    try { smc_read_key_metadata_fails(key)? }
+}
+
+priv fn smc_read_key_value_fails(key: SmcKey) -> SmcValue needs { SmcTransport } fails { SmcError } {
+    let info_request = smc_read_key_info_request(key)
+    let info_reply = smc_dispatch_fails(info_request)?
+    let meta = smc_decode_key_info_fails(info_reply, key)?
+    let request = match smc_read_bytes_request(key, meta.data_size) {
+        .Some(value) => value,
+        .None => fail SmcError.InvalidRequestSize { size: meta.data_size },
+    }
+    let reply = smc_dispatch_fails(request)?
+    smc_decode_value_fails(reply, meta)?
+}
+
+/// Reads key metadata then value bytes through the provided read-only transport.
+priv fn smc_read_key_value(key: SmcKey) -> Result<SmcValue, SmcError> needs { SmcTransport } {
+    try { smc_read_key_value_fails(key)? }
+}
+
+priv fn smc_valid_data_size(size: u32) -> bool {
+    size >= 1u32 && size <= SMC_MAX_DATA_BYTES
+}
+
+/// Raw byte at `index` when the value has a valid data size and the index lies inside both
+/// the declared data size and the physical 32-byte array.
+priv fn smc_byte_at(value: SmcValue, index: u64) -> Option<u8> {
+    if !smc_valid_data_size(value.data_size) { return .None }
+    if index >= value.data_size.to_u64() || index >= 32u64 { return .None }
+    .Some(value.bytes[index])
+}
+
+/// Decodes a ui8 value only when the declared width is exactly one byte.
+priv fn smc_ui8_value(value: SmcValue) -> Option<u8> {
+    if value.data_type != SMC_TYPE_UI8 || value.data_size != 1u32 { return .None }
+    .Some(value.bytes[0u64])
+}
+
+/// Decodes a big-endian ui16 value only when the declared width is exactly two bytes.
+/// Byte order is a community convention for synthetic tests, not an established unit claim.
+priv fn smc_ui16_value(value: SmcValue) -> Option<u16> {
+    if value.data_type != SMC_TYPE_UI16 || value.data_size != 2u32 { return .None }
+    let high = value.bytes[0u64].to_u16()
+    let low = value.bytes[1u64].to_u16()
+    .Some((high << 8u16) | low)
+}
+
+/// Decodes a big-endian ui32 value only when the declared width is exactly four bytes.
+priv fn smc_ui32_value(value: SmcValue) -> Option<u32> {
+    if value.data_type != SMC_TYPE_UI32 || value.data_size != 4u32 { return .None }
+    let b0 = value.bytes[0u64].to_u32()
+    let b1 = value.bytes[1u64].to_u32()
+    let b2 = value.bytes[2u64].to_u32()
+    let b3 = value.bytes[3u64].to_u32()
+    .Some((b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3)
+}
+
+/// Decodes a ui8 value only when it is an exact one-byte ui8 in 0..=100. This is a synthetic
+/// numeric conversion, not evidence that any real key is a battery percentage.
+priv fn smc_percent_value(value: SmcValue) -> Option<u8> {
+    match smc_ui8_value(value) {
+        .Some(percent) => if percent <= 100u8 { .Some(percent) } else { .None },
+        .None => .None,
+    }
+}

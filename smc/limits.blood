@@ -1,0 +1,482 @@
+namespace clot.smc
+
+/// Phase 3B.3 fixed metadata-only key order: CH0B, CH0C, CHTE, bfD0, bfE0, bfF0.
+/// Each key is attempted at most once through selector 2, command 9 (READ_KEY_INFO).
+pub const SMC_LIMITS_KEY_COUNT: u64 = 6u64
+pub const SMC_LIMITS_SELECTOR: u32 = 2u32
+pub const SMC_LIMITS_COMMAND: u8 = 9u8
+
+/// Signed i32 spellings of the expected per-key IOKit results: two access denials,
+/// kIOReturnNotPrivileged 0xe00002c1 and kIOReturnNotPermitted 0xe00002e2, plus the
+/// kIOReturnNotFound 0xe00002f0 lookup failure.
+pub const SMC_LIMITS_IOKIT_NOT_PRIVILEGED: i32 = -536870207i32
+pub const SMC_LIMITS_IOKIT_NOT_PERMITTED: i32 = -536870174i32
+pub const SMC_LIMITS_IOKIT_NOT_FOUND: i32 = -536870160i32
+
+@derive(Copy, Eq, Show)
+pub enum SmcLimitsKeyStage {
+    NotAttempted,
+    MetadataOk,
+    ZeroSizePlaceholder,
+    AbsentSmcNotFound,
+    DeniedNotPrivileged,
+    DeniedNotPermitted,
+    IokitNotFound,
+    UnexpectedTransportFailure,
+    OutputCountMismatch,
+    UnexpectedSmcResult,
+    MissingMetadataType,
+    MetadataSizeInvalid,
+}
+
+@derive(Copy, Eq, Show)
+pub enum SmcLimitsStage {
+    GateRejected,
+    RootNotAllowed,
+    TaskPortUnavailable,
+    ServiceMatchingFailed,
+    ServiceLookupFailed,
+    ServiceOpenFailed,
+    ServiceOpenNullConnection,
+    TaskDeallocateFailed,
+    ConnectionCloseFailed,
+    ServiceReleaseFailed,
+    CleanupFailed,
+    StoppedUnexpected,
+    Complete,
+}
+
+@derive(Copy, Eq)
+pub struct SmcLimitsKeyReport {
+    pub index: u64,
+    pub key: u32,
+    pub attempted: bool,
+    pub stage: SmcLimitsKeyStage,
+    pub call_rc: Option<i32>,
+    pub output_count: Option<u64>,
+    pub smc_result: Option<u8>,
+    pub data_type: Option<u32>,
+    pub data_size: Option<u32>,
+}
+
+pub struct SmcLimitsReport {
+    pub stage: SmcLimitsStage,
+    pub non_root: Option<bool>,
+    pub open_rc: Option<i32>,
+    pub attempted: u64,
+    pub keys: [SmcLimitsKeyReport; 6],
+    pub task_dealloc_rc: Option<i32>,
+    pub service_release_rc: Option<i32>,
+    pub connection_close_rc: Option<i32>,
+}
+
+/// Fixed key order. No caller-supplied key string or dynamic key lookup exists.
+pub fn smc_limits_key_at(index: u64) -> Option<SmcKey> {
+    match index {
+        0u64 => .Some(SMC_KEY_CH0B),
+        1u64 => .Some(SMC_KEY_CH0C),
+        2u64 => .Some(SMC_KEY_CHTE),
+        3u64 => .Some(SMC_KEY_BF_D0),
+        4u64 => .Some(SMC_KEY_BF_E0),
+        5u64 => .Some(SMC_KEY_BF_F0),
+        _ => .None,
+    }
+}
+
+/// Independent literal 80-byte canonical READ_KEY_INFO fixtures, one per index/key.
+/// Key bytes are the little-endian encoding at 0..3, command 9 is at 42, and every
+/// other byte including all padding is zero.
+priv fn smc_limits_fixture(index: u64) -> Option<[u8; 80]> {
+    match index {
+        0u64 => .Some([
+            0x42u8, 0x30u8, 0x48u8, 0x43u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x09u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        ]),
+        1u64 => .Some([
+            0x43u8, 0x30u8, 0x48u8, 0x43u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x09u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        ]),
+        2u64 => .Some([
+            0x45u8, 0x54u8, 0x48u8, 0x43u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x09u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        ]),
+        3u64 => .Some([
+            0x30u8, 0x44u8, 0x66u8, 0x62u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x09u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        ]),
+        4u64 => .Some([
+            0x30u8, 0x45u8, 0x66u8, 0x62u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x09u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        ]),
+        5u64 => .Some([
+            0x30u8, 0x46u8, 0x66u8, 0x62u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x09u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        ]),
+        _ => .None,
+    }
+}
+
+/// Reuses the existing canonical READ_KEY_INFO request builder; no caller input is accepted.
+priv fn smc_limits_metadata_request(index: u64) -> Option<SmcRequest> {
+    let key = match smc_limits_key_at(index) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    .Some(smc_read_key_info_request(key))
+}
+
+/// Hard gate at the native boundary for one fixed index: admits only the exact canonical
+/// 80-byte metadata request for that index/key (selector 2, command 9, both counts 80,
+/// data size 0, all padding zero) and returns only the validated 80-byte input record.
+pub fn smc_limits_admit_metadata(index: u64, request: SmcRequest) -> Option<SmcKeyData> {
+    let key = match smc_limits_key_at(index) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let expected = match smc_limits_fixture(index) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    if request.selector != SMC_LIMITS_SELECTOR { return .None }
+    if request.input_size != SMC_KEY_DATA_SIZE { return .None }
+    if request.output_capacity != SMC_KEY_DATA_SIZE { return .None }
+    if request.input.key != key.code { return .None }
+    if request.input.data8 != SMC_LIMITS_COMMAND { return .None }
+    if request.input.key_info.data_size != 0u32 { return .None }
+    match smc_validate_request(request) {
+        .Ok(_) => {}
+        .Err(_) => return .None,
+    }
+    let actual = smc_key_data_to_bytes(request.input)
+    if !smc_bytes80_equal(actual, expected) { return .None }
+    .Some(request.input.clone())
+}
+
+/// Preflights every fixed index before any native call. Fixed stack array only; no heap use.
+pub fn smc_limits_admit_all() -> Option<[SmcKeyData; 6]> {
+    let inputs: [SmcKeyData; 6] = [
+        smc_key_data_zeroed(),
+        smc_key_data_zeroed(),
+        smc_key_data_zeroed(),
+        smc_key_data_zeroed(),
+        smc_key_data_zeroed(),
+        smc_key_data_zeroed(),
+    ]
+    let index: u64 = 0u64
+    while index < SMC_LIMITS_KEY_COUNT {
+        let request = match smc_limits_metadata_request(index) {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        let admitted = match smc_limits_admit_metadata(index, request) {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        inputs[index] = admitted
+        index += 1u64
+    }
+    .Some(inputs)
+}
+
+priv fn smc_limits_unattempted_key(index: u64) -> SmcLimitsKeyReport {
+    let key = match smc_limits_key_at(index) {
+        .Some(value) => value.code,
+        .None => 0u32,
+    }
+    SmcLimitsKeyReport {
+        index,
+        key,
+        attempted: false,
+        stage: SmcLimitsKeyStage.NotAttempted,
+        call_rc: .None,
+        output_count: .None,
+        smc_result: .None,
+        data_type: .None,
+        data_size: .None,
+    }
+}
+
+pub fn smc_limits_initial_keys() -> [SmcLimitsKeyReport; 6] {
+    [
+        smc_limits_unattempted_key(0u64),
+        smc_limits_unattempted_key(1u64),
+        smc_limits_unattempted_key(2u64),
+        smc_limits_unattempted_key(3u64),
+        smc_limits_unattempted_key(4u64),
+        smc_limits_unattempted_key(5u64),
+    ]
+}
+
+pub fn smc_limits_empty_report(stage: SmcLimitsStage) -> SmcLimitsReport {
+    SmcLimitsReport {
+        stage,
+        non_root: .None,
+        open_rc: .None,
+        attempted: 0u64,
+        keys: smc_limits_initial_keys(),
+        task_dealloc_rc: .None,
+        service_release_rc: .None,
+        connection_close_rc: .None,
+    }
+}
+
+/// Pure per-key classification after a call returned. Transport errors never inspect the
+/// output record. Output metadata is only inspected after transport success, exact count 80,
+/// and SMC result 0. Payload bytes are never read.
+pub fn smc_limits_classify_key(
+    index: u64,
+    call_rc: i32,
+    output_count: u64,
+    output: SmcKeyData,
+) -> SmcLimitsKeyReport {
+    let entry = smc_limits_unattempted_key(index)
+    if index >= SMC_LIMITS_KEY_COUNT { return entry }
+    entry.attempted = true
+    entry.stage = SmcLimitsKeyStage.UnexpectedTransportFailure
+    entry.call_rc = .Some(call_rc)
+    entry.output_count = .Some(output_count)
+
+    if call_rc != SMC_IOKIT_SUCCESS {
+        if call_rc == SMC_LIMITS_IOKIT_NOT_PRIVILEGED {
+            entry.stage = SmcLimitsKeyStage.DeniedNotPrivileged
+        } else if call_rc == SMC_LIMITS_IOKIT_NOT_PERMITTED {
+            entry.stage = SmcLimitsKeyStage.DeniedNotPermitted
+        } else if call_rc == SMC_LIMITS_IOKIT_NOT_FOUND {
+            entry.stage = SmcLimitsKeyStage.IokitNotFound
+        }
+        return entry
+    }
+    if output_count != SMC_KEY_DATA_SIZE {
+        entry.stage = SmcLimitsKeyStage.OutputCountMismatch
+        return entry
+    }
+    let result = output.result
+    if result == SMC_RESULT_KEY_NOT_FOUND {
+        entry.stage = SmcLimitsKeyStage.AbsentSmcNotFound
+        entry.smc_result = .Some(result)
+        return entry
+    }
+    if result != SMC_RESULT_SUCCESS {
+        entry.stage = SmcLimitsKeyStage.UnexpectedSmcResult
+        entry.smc_result = .Some(result)
+        return entry
+    }
+    entry.smc_result = .Some(SMC_RESULT_SUCCESS)
+
+    let data_size = output.key_info.data_size
+    let data_type = output.key_info.data_type
+    if data_size == 0u32 {
+        // Zero-size placeholder, accepted even when data_type is also zero.
+        entry.stage = SmcLimitsKeyStage.ZeroSizePlaceholder
+        entry.data_type = .Some(data_type)
+        entry.data_size = .Some(0u32)
+        return entry
+    }
+    if data_type == 0u32 {
+        entry.stage = SmcLimitsKeyStage.MissingMetadataType
+        return entry
+    }
+    if data_size > SMC_MAX_DATA_BYTES {
+        entry.stage = SmcLimitsKeyStage.MetadataSizeInvalid
+        entry.data_type = .Some(data_type)
+        return entry
+    }
+    entry.stage = SmcLimitsKeyStage.MetadataOk
+    entry.data_type = .Some(data_type)
+    entry.data_size = .Some(data_size)
+    entry
+}
+
+/// Continue only to the next distinct fixed key for expected per-key outcomes. Any
+/// unexpected transport failure, malformed reply, invalid metadata, or stop stage returns
+/// false so no further key request is made.
+pub fn smc_limits_key_continues(stage: SmcLimitsKeyStage) -> bool {
+    match stage {
+        SmcLimitsKeyStage.MetadataOk
+        | SmcLimitsKeyStage.ZeroSizePlaceholder
+        | SmcLimitsKeyStage.AbsentSmcNotFound
+        | SmcLimitsKeyStage.DeniedNotPrivileged
+        | SmcLimitsKeyStage.DeniedNotPermitted
+        | SmcLimitsKeyStage.IokitNotFound => true,
+        _ => false,
+    }
+}
+
+priv fn smc_limits_cleanup_failure_stage(report: SmcLimitsReport) -> Option<SmcLimitsStage> {
+    let task_failed = match report.task_dealloc_rc {
+        .Some(code) => code != 0i32,
+        .None => false,
+    }
+    let close_failed = match report.connection_close_rc {
+        .Some(code) => code != 0i32,
+        .None => false,
+    }
+    let service_failed = match report.service_release_rc {
+        .Some(code) => code != 0i32,
+        .None => false,
+    }
+    if task_failed { return .Some(SmcLimitsStage.TaskDeallocateFailed) }
+    if close_failed && service_failed { return .Some(SmcLimitsStage.CleanupFailed) }
+    if close_failed { return .Some(SmcLimitsStage.ConnectionCloseFailed) }
+    if service_failed { return .Some(SmcLimitsStage.ServiceReleaseFailed) }
+    .None
+}
+
+/// On an otherwise completed six-key run, any cleanup failure replaces Complete. Earlier
+/// stops and early failures keep their stage while reporting raw cleanup codes.
+pub fn smc_limits_finalize_stage(mut report: SmcLimitsReport) {
+    if report.stage != SmcLimitsStage.Complete { return }
+    match smc_limits_cleanup_failure_stage(report) {
+        .Some(stage) => {
+            report.stage = stage
+        }
+        .None => {}
+    }
+}
+
+priv fn smc_limits_stage_label(stage: SmcLimitsStage) -> str {
+    match stage {
+        .GateRejected => "gate_rejected",
+        .RootNotAllowed => "root_not_allowed",
+        .TaskPortUnavailable => "task_port_unavailable",
+        .ServiceMatchingFailed => "service_matching_failed",
+        .ServiceLookupFailed => "service_lookup_failed",
+        .ServiceOpenFailed => "service_open_failed",
+        .ServiceOpenNullConnection => "service_open_null_connection",
+        .TaskDeallocateFailed => "task_deallocate_failed",
+        .ConnectionCloseFailed => "connection_close_failed",
+        .ServiceReleaseFailed => "service_release_failed",
+        .CleanupFailed => "cleanup_failed",
+        .StoppedUnexpected => "stopped_unexpected",
+        .Complete => "complete",
+    }
+}
+
+priv fn smc_limits_key_stage_label(stage: SmcLimitsKeyStage) -> str {
+    match stage {
+        .NotAttempted => "not_attempted",
+        .MetadataOk => "metadata_ok",
+        .ZeroSizePlaceholder => "zero_size_placeholder",
+        .AbsentSmcNotFound => "absent_smc_not_found",
+        .DeniedNotPrivileged => "denied_not_privileged",
+        .DeniedNotPermitted => "denied_not_permitted",
+        .IokitNotFound => "iokit_not_found",
+        .UnexpectedTransportFailure => "unexpected_transport_failure",
+        .OutputCountMismatch => "output_count_mismatch",
+        .UnexpectedSmcResult => "unexpected_smc_result",
+        .MissingMetadataType => "missing_metadata_type",
+        .MetadataSizeInvalid => "metadata_size_invalid",
+    }
+}
+
+priv fn smc_limits_format_key(entry: SmcLimitsKeyReport) -> str {
+    let text = "key="
+    text.push(fourcc_to_str(entry.key))
+    if !entry.attempted {
+        text.push(" attempted=no stage=not_attempted\n")
+        return text
+    }
+    text.push(" attempted=yes stage=")
+    text.push(smc_limits_key_stage_label(entry.stage))
+    smc_probe_append_opt_i32(mut text, "call_rc", entry.call_rc)
+    smc_probe_append_opt_u64(mut text, "output_count", entry.output_count)
+    match entry.smc_result {
+        .Some(code) => {
+            text.push(" smc_result=")
+            std.text.push_u64(mut text, code.to_u64())
+        }
+        .None => {}
+    }
+    match entry.data_type {
+        .Some(code) => {
+            text.push(" data_type=")
+            std.text.push_u64(mut text, code.to_u64())
+        }
+        .None => {}
+    }
+    match entry.data_size {
+        .Some(size) => {
+            text.push(" data_size=")
+            std.text.push_u64(mut text, size.to_u64())
+        }
+        .None => {}
+    }
+    text.push("\n")
+    text
+}
+
+/// Formats the final report after close/release and all cleanup calls completed. Numeric
+/// type/size appear only when appropriate: accepted metadata and zero-size placeholders
+/// report both, missing-type replies report neither, and oversized-size replies report only
+/// the valid nonzero type.
+priv fn smc_limits_format_report(report: SmcLimitsReport) -> str {
+    let text = "stage="
+    text.push(smc_limits_stage_label(report.stage))
+    text.push(" non_root=")
+    text.push(smc_probe_bool_label(report.non_root))
+    smc_probe_append_opt_i32(mut text, "open_rc", report.open_rc)
+    text.push(" attempted=")
+    std.text.push_u64(mut text, report.attempted)
+    text.push("\n")
+    let index: u64 = 0u64
+    while index < SMC_LIMITS_KEY_COUNT {
+        text.push(smc_limits_format_key(report.keys[index]))
+        index += 1u64
+    }
+    text.push("cleanup=task_dealloc:")
+    text.push(smc_probe_opt_i32_label(report.task_dealloc_rc))
+    text.push(",service_release:")
+    text.push(smc_probe_opt_i32_label(report.service_release_rc))
+    text.push(",connection_close:")
+    text.push(smc_probe_opt_i32_label(report.connection_close_rc))
+    text.push("\n")
+    text
+}

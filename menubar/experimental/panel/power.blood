@@ -1,0 +1,31 @@
+namespace limitpanel
+
+/// Only the supervised, unplugged configuration is supported in this build.
+priv extern service PowerCheckSys {
+    fn copy_info() -> Option<std.ffi.Ptr<u8>> = "IOPSCopyPowerSourcesInfo";
+    fn providing(info: std.ffi.Ptr<u8>) -> Option<std.ffi.Ptr<u8>> = "IOPSGetProvidingPowerSourceType";
+    fn type_id(value: std.ffi.Ptr<u8>) -> u64 = "CFGetTypeID";
+    fn string_id() -> u64 = "CFStringGetTypeID";
+    fn create(allocator: Option<std.ffi.Ptr<u8>>, text: std.ffi.CStr, encoding: u32) -> Option<std.ffi.Ptr<u8>> = "CFStringCreateWithCString";
+    fn compare(a: std.ffi.Ptr<u8>, b: std.ffi.Ptr<u8>, flags: u64) -> i64 = "CFStringCompare";
+    fn release(value: std.ffi.Ptr<u8>) = "CFRelease";
+}
+
+priv fn on_battery() -> bool needs { PowerCheckSys } {
+    let info = match PowerCheckSys.copy_info() {
+        .Some(p) => p,
+        .None => return false,
+    }
+    defer { PowerCheckSys.release(info) }
+    let source = match PowerCheckSys.providing(info) {
+        .Some(p) => p,
+        .None => return false,
+    }
+    if PowerCheckSys.type_id(source) != PowerCheckSys.string_id() { return false }
+    let battery = match PowerCheckSys.create(.None, c"Battery Power", 0x0800_0100u32) {
+        .Some(p) => p,
+        .None => return false,
+    }
+    defer { PowerCheckSys.release(battery) }
+    PowerCheckSys.compare(source, battery, 0u64) == 0i64
+}

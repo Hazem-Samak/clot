@@ -1,0 +1,93 @@
+namespace clot
+
+// Pure local reminder model for Clot (Blood 0.0.22).
+//
+// A reminder is a daily local wall-clock time on a five-minute grid from 00:00
+// through 23:55, plus an enabled flag. It stores no clock, sends no notification
+// and performs no I/O. Persistence uses one integer code:
+//   disabled  0..=1435      minutes after midnight
+//   enabled   1440..=2875   1440 + minutes after midnight
+// Malformed values fail closed to None instead of guessing a time.
+
+/// Inclusive largest minutes-after-midnight value: 23:55.
+priv const REMINDER_LAST_MINUTE: u64 = 1435u64
+
+/// Offset added to minutes for the persisted code of an enabled reminder.
+priv const REMINDER_ENABLED_OFFSET: u64 = 1440u64
+
+/// Inclusive largest valid persisted code: 1440 + 1435 = 2875 (enabled 23:55).
+priv const REMINDER_LAST_CODE: i64 = 2875i64
+
+/// Daily reminder time. minutes counts from 00:00 and must be 0..=1435 on a
+/// five-minute step; callers should obtain validated values from
+/// default_reminder, reminder_decode or reminder_edit.
+@derive(Copy, Eq)
+priv struct Reminder {
+    enabled: bool,
+    minutes: u64,
+}
+
+/// Default reminder: disabled at 09:00 (540 minutes after midnight).
+priv fn default_reminder() -> Reminder {
+    Reminder {
+        enabled: false,
+        minutes: 540u64,
+    }
+}
+
+/// Decodes the single persisted code: 0..=1435 is a disabled reminder and
+/// 1440..=2875 is an enabled one, both on five-minute steps from 00:00.
+/// Negative, out-of-range and off-grid codes return None.
+priv fn reminder_decode(code: i64) -> Option<Reminder> {
+    if code < 0i64 || code > REMINDER_LAST_CODE { return .None }
+    let raw = code.to_u64()
+    if raw % 5u64 != 0u64 { return .None }
+    if raw >= REMINDER_ENABLED_OFFSET {
+        return .Some(Reminder {
+            enabled: true,
+            minutes: raw - REMINDER_ENABLED_OFFSET,
+        })
+    }
+    .Some(Reminder {
+        enabled: false,
+        minutes: raw,
+    })
+}
+
+/// Encodes a reminder as its persisted code, or None when the value is not on
+/// the five-minute grid between 00:00 and 23:55. Inverse of reminder_decode.
+priv fn reminder_encode(value: Reminder) -> Option<u64> {
+    if value.minutes > REMINDER_LAST_MINUTE || value.minutes % 5u64 != 0u64 { return .None }
+    if value.enabled { return .Some(REMINDER_ENABLED_OFFSET + value.minutes) }
+    .Some(value.minutes)
+}
+
+/// Returns a copy with only one field replaced: the hour when hour is true
+/// (index 0..=23), or the minute when hour is false (index 0..=11 meaning
+/// 00, 05, ..., 55). The other field and enabled are preserved; editing never
+/// enables a reminder. The value and index are validated before any
+/// arithmetic, and an invalid value or out-of-range index returns None.
+priv fn reminder_edit(value: Reminder, hour: bool, index: i64) -> Option<Reminder> {
+    if reminder_encode(value).is_none() { return .None }
+    if hour {
+        if index < 0i64 || index > 23i64 { return .None }
+        let minutes = index.to_u64() * 60u64 + value.minutes % 60u64
+        return .Some(Reminder {
+            enabled: value.enabled,
+            minutes: minutes,
+        })
+    }
+    if index < 0i64 || index > 11i64 { return .None }
+    let minutes = (value.minutes / 60u64) * 60u64 + index.to_u64() * 5u64
+    .Some(Reminder {
+        enabled: value.enabled,
+        minutes: minutes,
+    })
+}
+
+/// Formats a number for two-digit clock display: 0..=9 are zero-padded
+/// ("00".."09"); larger values keep their ordinary decimal form.
+priv fn reminder_digits(value: u64) -> str {
+    if value < 10u64 { return "0${value}" }
+    "${value}"
+}

@@ -1,0 +1,243 @@
+namespace clot
+
+// Phase 16 first-launch onboarding window controller (Blood 0.0.22, AppKit).
+//
+// The pure page model lives in preview/onboarding_model.blood and the content view in
+// onboarding_view.blood. This file owns the nonmodal "Welcome to Clot" utility window, the
+// current page index, the three button actions and the single NSUserDefaults write.
+//
+// ================================ INTEGRATION CONTRACT =====================================
+// The integration agent must make these changes in surface.blood, preferences.blood and the
+// popover package.blood/build.sh staging list. This file adds no @objc bindings and no C
+// symbols; it uses only existing ClotSys, PopSys, SettingsSys, ClotLauncherSys and OverviewSys
+// members (plus utility_window, present_window, show_alert, read_setting and write_setting from
+// the staged popover files).
+//
+// 1. surface.blood — two new Surface fields (both copied with the Platform value):
+//        onboarding: Obj,        // "Welcome to Clot" NSWindow handle, owned (+1); null until created,
+//                                // then retained in Surface until release_surface at teardown. Finish,
+//                                // Skip and the close button only close the window; the handle stays
+//                                // non-null and the closed window is inert.
+//        onboarding_step: u64,   // zero-based index of the page on screen; 0 at creation and after finish
+//    and in empty_surface():
+//        onboarding: null_obj(), onboarding_step: 0u64,
+//
+// 2. surface.blood — install the three observer selectors in install_surface(cls):
+//        c"clotOnboardingNext:", c"clotOnboardingBack:", c"clotOnboardingSkip:"
+//
+// 3. surface.blood — route them in surface_action_imp (after platform_from_self/read_platform
+//    and the alive check, before the popover-only fallback branch):
+//        } else if cmd.raw == ClotSys.sel_register_name(c"clotOnboardingNext:").raw ||
+//                cmd.raw == ClotSys.sel_register_name(c"clotOnboardingBack:").raw ||
+//                cmd.raw == ClotSys.sel_register_name(c"clotOnboardingSkip:").raw {
+//            onboarding_action(this, ptr, cmd, sender)
+//
+// 4. preferences.blood — call once at startup from start_surface(ptr), after observers are
+//    installed and restore_history(ptr) has run (so the first paint sees restored state):
+//        maybe_open_onboarding(ptr)
+//    start_surface then needs ClotLauncherSys and OverviewSys in addition to its current needs:
+//        needs { PopSys, ClotSys, ClotLauncherSys, OverviewSys, SettingsSys, StoreSys, std.Unsafe, std.mem.Arena }
+//    (maybe_open_onboarding calls present_window, which activates the app and raises the window
+//    once on first launch, and onboarding_view/paint_onboarding, which need OverviewSys).
+//
+// 5. surface.blood — release the window in release_surface(s, observer). This covers both an
+//    onboarding window still open at quit and one already closed by Get Started, Skip or the
+//    close button (the handle stays non-null until here):
+//        if s.onboarding.raw != 0 {
+//            PopSys.dismiss(s.onboarding)
+//            ClotSys.objc_release(s.onboarding)
+//        }
+//    PopSys.dismiss is -[NSWindow close] (a no-op if the window is already closed);
+//    releasedWhenClosed is false, so this +1 release is what deallocates the window, exactly
+//    like the settings/alerts/chart handles.
+//
+// 6. MANDATORY — repaint an open onboarding window when Clot's appearance changes. Add
+//        repaint_onboarding(p)
+//    in BOTH places, next to the existing repaint_alerts(p) calls:
+//      * surface.blood, surface_action_imp, clotPalette: branch (System appearance changed):
+//            if read_theme() == 0 {
+//                if p.surface.settings.raw != 0 && PopSys.window_visible(p.surface.settings) { let _ = paint_settings(p) }
+//                repaint_alerts(p)
+//                repaint_onboarding(p)
+//                update_surface(ptr)
+//            }
+//      * preferences.blood, preference_action, successful clotTheme: branch (after apply_theme):
+//            let _ = paint_settings(p)
+//            repaint_alerts(p)
+//            repaint_onboarding(p)
+//            update_surface(ptr)
+//    apply_theme sets NSApp.appearance (nil for System, Aqua for Light, DarkAqua for Dark), so
+//    overview_is_dark() inside onboarding_view resolves the new palette on repaint. Both
+//    functions already hold the needs repaint_onboarding requires (PopSys, ClotSys,
+//    OverviewSys, std.mem.Arena). repaint_onboarding only acts while the window is visible.
+//
+// 7. package.blood — append to the popover package.blood symbols list:
+//        "clotOnboardingNext:", "clotOnboardingBack:", "clotOnboardingSkip:"
+//    No other symbols are needed.
+//
+// 8. build.sh — stage preview/onboarding_model.blood, popover/onboarding_view.blood and
+//    popover/onboarding.blood in the --popover variant; preview/onboarding_model_tests.blood
+//    can join the preview-tests stage.
+//
+// Behaviour and window lifetime:
+//   * maybe_open_onboarding shows onboarding only when onboarding_should_show(read_setting(
+//     ONBOARDING_KEY)) is true (missing, wrong-typed or false stored values show it; only an
+//     explicit stored true hides it) and no onboarding window handle exists yet. It runs once at
+//     startup, so it cannot steal focus again during the same launch. After finish/Skip the
+//     handle is still non-null and the stored value is true, so it can never reopen.
+//   * Next (clotOnboardingNext:) advances through the model's page order and paints the next
+//     page. On the final Ready page it finishes: persists onboarding_seen_after(true) under
+//     ONBOARDING_KEY, resets onboarding_step to 0, writes Surface and closes the window.
+//   * Back (clotOnboardingBack:) paints the model's previous page and never persists anything.
+//     On Welcome it is a no-op (the view hides the button there).
+//   * Skip (clotOnboardingSkip:) persists onboarding_seen_after(true), resets the step and
+//     closes the window.
+//   * Finish and Skip NEVER release the window inside its own button action or key-equivalent
+//     dispatch. They only call -performClose: (releasedWhenClosed is false, so the window is
+//     ordered out and stays alive). The +1 handle remains in Surface and release_surface closes
+//     (no-op) and releases it at teardown, the same lifetime the Settings, Notifications and
+//     History windows use. This guarantees the window, its content view and the sending button
+//     cannot be deallocated while AppKit is still dispatching the action. onboarding_action and
+//     repaint_onboarding check -isVisible, so the closed window is inert.
+//   * Closing the window with the traffic-light button or Cmd+W only closes it; the handle stays
+//     in Surface until teardown. Nothing is persisted, so the key stays missing or false, which
+//     onboarding_should_show treats as unseen, and onboarding appears again next launch.
+//   * If the preference cannot be saved, the window stays open and an explanatory alert is
+//     shown; the user can retry. If a repaint fails, the old page stays on screen and the
+//     stored step is not advanced.
+//   * No timers, no network, no files and no hardware access. Main thread only. The only
+//     persisted data is the boolean NSUserDefaults key ClotOnboardingSeen.
+
+/// Persists ClotOnboardingSeen = true, resets onboarding_step to 0, writes Surface and closes
+/// the window. The +1 window handle stays in Surface (non-null) and is closed/released only by
+/// release_surface at teardown: releasing the window here would run inside its own button
+/// action or key-equivalent dispatch, where deallocating the window, content view and sending
+/// button can race AppKit's event dispatch. On a failed save the window stays open so the user
+/// can retry, and nothing is touched after the modal alert. The caller (onboarding_action)
+/// holds retains on the observer and sending button for the duration of the handler.
+priv fn finish_onboarding(ptr: std.ffi.Ptr<u8>, p: Platform, sender: Obj) needs { PopSys, ClotSys, SettingsSys, std.Unsafe, std.mem.Arena } {
+    if !write_setting(ONBOARDING_KEY, onboarding_seen_after(true)) {
+        show_alert("Could not save onboarding", "Clot could not remember that you finished onboarding. Try again. If you close this window, onboarding will appear again next launch.")
+        return
+    }
+    // Platform is a Copy value: take an owned copy so the borrowed parameter is never written.
+    // The window handle stays in Surface; only the step is reset. Close only, never release.
+    let done = p
+    let window = done.surface.onboarding
+    done.surface.onboarding_step = 0u64
+    write_platform(ptr, done)
+    PopSys.close_settings(window, sender)
+}
+
+/// Builds the content for p.surface.onboarding_step and installs it as the window's content
+/// view. Returns false when the window handle is null, the step is outside the model's page
+/// array, or the view cannot be built. On failure the window keeps its previous content.
+priv fn paint_onboarding(p: Platform) -> bool needs { PopSys, ClotSys, OverviewSys, std.mem.Arena } {
+    if p.surface.onboarding.raw == 0u64 { return false }
+    let .Some(page) = onboarding_page_at(p.surface.onboarding_step) else { return false }
+    let .Some(view) = onboarding_view(p.observer, page) else { return false }
+    defer ClotSys.objc_release(view)
+    PopSys.window_content(p.surface.onboarding, view)
+    true
+}
+
+/// Repaints the onboarding window only while it is open and visible. Called when the system
+/// appearance changes (clotPalette:) and when Clot's own appearance preference changes
+/// (successful clotTheme:); the closed window is skipped because -isVisible is false.
+priv fn repaint_onboarding(p: Platform) needs { PopSys, ClotSys, OverviewSys, std.mem.Arena } {
+    if p.surface.onboarding.raw != 0u64 && PopSys.window_visible(p.surface.onboarding) {
+        let _ = paint_onboarding(p)
+    }
+}
+
+/// Shows first-launch onboarding once when the stored preference does not hide it. Called once
+/// at startup after preferences and History are restored.
+priv fn maybe_open_onboarding(ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, ClotLauncherSys, OverviewSys, SettingsSys, std.Unsafe, std.mem.Arena } {
+    let p = read_platform(ptr)
+    if !p.alive || p.surface.onboarding.raw != 0u64 { return }
+    if !onboarding_should_show(read_setting(ONBOARDING_KEY)) { return }
+    let .Some(window) = utility_window("Welcome to Clot", ONBOARDING_WIDTH, ONBOARDING_HEIGHT) else {
+        show_alert("Welcome unavailable", "Clot could not create the welcome window.")
+        return
+    }
+    let title = nsstr("Welcome to Clot")
+    let help = nsstr("Clot first-launch introduction. Choose Continue or Get Started to move on, or Skip to close.")
+    if title.raw != 0u64 { ClotSys.set_accessibility_label(window, title) }
+    if help.raw != 0u64 { PopSys.popui_set_accessibility_help(window, help) }
+    p.surface.onboarding = window
+    p.surface.onboarding_step = 0u64
+    write_platform(ptr, p)
+    if !paint_onboarding(p) {
+        // The window was never shown or handed to AppKit's event dispatch, so releasing our +1
+        // here is safe. Clear the handle so no later path can reach a dead window.
+        p.surface.onboarding = null_obj()
+        p.surface.onboarding_step = 0u64
+        write_platform(ptr, p)
+        ClotSys.objc_release(window)
+        show_alert("Welcome unavailable", "Clot could not display the welcome window.")
+        return
+    }
+    // Nonmodal: closes any transient popover, activates Clot and raises the window once.
+    present_window(p, window)
+}
+
+/// Handles clotOnboardingNext:, clotOnboardingBack: and clotOnboardingSkip: sent by buttons in
+/// the onboarding window. `this` is the observer context (kept for parity with the other window
+/// controllers and the shared callback signature).
+priv fn onboarding_action(this: std.ffi.Ptr<u8>, ptr: std.ffi.Ptr<u8>, cmd: Sel, sender: Obj) needs { PopSys, ClotSys, SettingsSys, OverviewSys, std.Unsafe, std.mem.Arena } {
+    let p = read_platform(ptr)
+    let window = p.surface.onboarding
+    if !p.alive || window.raw == 0u64 || !PopSys.window_visible(window) { return }
+    let .Some(owner) = PopSys.owner_window(sender) else { return }
+    if owner.raw != window.raw { return }
+    // Keep the observer and the sending button alive for the duration of the handler: a
+    // repaint replaces the window's content view, and finish/Skip close the window.
+    let observer = ClotSys.objc_retain(p.observer)
+    defer ClotSys.objc_release(observer)
+    let keep = ClotSys.objc_retain(sender)
+    defer ClotSys.objc_release(keep)
+
+    if cmd.raw == ClotSys.sel_register_name(c"clotOnboardingSkip:").raw {
+        finish_onboarding(ptr, p, sender)
+        return
+    }
+    if cmd.raw == ClotSys.sel_register_name(c"clotOnboardingNext:").raw {
+        let .Some(page) = onboarding_page_at(p.surface.onboarding_step) else {
+            // Defensive: an out-of-range step never advances or finishes; return to Welcome.
+            let reset = p
+            reset.surface.onboarding_step = 0u64
+            if paint_onboarding(reset) {
+                write_platform(ptr, reset)
+            } else {
+                show_alert("Onboarding unavailable", "Clot could not display the welcome page.")
+            }
+            return
+        }
+        if onboarding_next_page(page) is .Some(next_page) {
+            // Commit the new step only after the new page painted; on failure the old page and
+            // the old step stay in place.
+            let next = p
+            next.surface.onboarding_step = onboarding_page_index(next_page)
+            if paint_onboarding(next) {
+                write_platform(ptr, next)
+            } else {
+                show_alert("Onboarding unavailable", "Clot could not display the next page.")
+            }
+            return
+        }
+        // Final Ready page: Get Started persists that onboarding was seen, then closes.
+        finish_onboarding(ptr, p, sender)
+        return
+    }
+    if cmd.raw == ClotSys.sel_register_name(c"clotOnboardingBack:").raw {
+        let .Some(page) = onboarding_page_at(p.surface.onboarding_step) else { return }
+        let .Some(previous_page) = onboarding_previous_page(page) else { return }
+        let previous = p
+        previous.surface.onboarding_step = onboarding_page_index(previous_page)
+        if paint_onboarding(previous) {
+            write_platform(ptr, previous)
+        } else {
+            show_alert("Onboarding unavailable", "Clot could not display the previous page.")
+        }
+    }
+}

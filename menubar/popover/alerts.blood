@@ -1,0 +1,172 @@
+namespace clot
+
+priv const ALERT_LOW_KEY: str = "ClotAlertLow"
+priv const ALERT_LIMIT_KEY: str = "ClotAlertLimit"
+priv const ALERT_START_KEY: str = "ClotAlertStart"
+priv const ALERT_STOP_KEY: str = "ClotAlertStop"
+priv const ALERT_THRESHOLD_KEY: str = "ClotAlertThreshold"
+
+priv fn stored_threshold() -> Option<u64> needs { ClotSys, PopSys, SettingsSys, std.mem.Arena } {
+    let .Some(value) = stored_choice(ALERT_THRESHOLD_KEY) else { return .None }
+    for i in 0..5 {
+        if alert_threshold(i.to_i64()) is .Some(level) {
+            if ClotSys.same_text(value, nsstr("${level}")) { return .Some(level) }
+        }
+    }
+    .None
+}
+
+priv fn save_threshold(index: i64) -> bool needs { ClotSys, PopSys, SettingsSys, std.mem.Arena } {
+    let .Some(level) = alert_threshold(index) else { return false }
+    save_choice(ALERT_THRESHOLD_KEY, level)
+}
+
+priv fn read_alert_prefs() -> AlertPrefs needs { ClotSys, PopSys, SettingsSys, std.mem.Arena } {
+    let prefs = default_alerts()
+    prefs.low = read_setting(ALERT_LOW_KEY) == .Some(true)
+    prefs.limit = read_setting(ALERT_LIMIT_KEY) == .Some(true)
+    prefs.start = read_setting(ALERT_START_KEY) == .Some(true)
+    prefs.stop = read_setting(ALERT_STOP_KEY) == .Some(true)
+    if stored_threshold() is .Some(level) { prefs.threshold = level }
+    prefs
+}
+
+priv fn alerts_enabled(prefs: AlertPrefs) -> bool {
+    prefs.low || prefs.limit || prefs.start || prefs.stop
+}
+
+// Only the last successful read in this process can supply a target.
+// The provisional picker choice never enters notification policy.
+priv fn alert_target(s: Surface) -> Option<u64> {
+    if s.blocked || !offered(s.current) { return .None }
+    .Some(s.current)
+}
+
+priv fn prime_alerts(mut s: Surface, state: MenuState) {
+    if state.stale || !alerts_enabled(s.alert_prefs) {
+        s.alert_session = empty_alert_session()
+        return
+    }
+    let target = alert_target(s)
+    let _ = observe_alerts(mut s.alert_session, state.reading, s.alert_prefs, target)
+}
+
+priv fn record_alerts(mut s: Surface, reading: BatteryReading, stale: bool) needs { ClotSys, PopSys, std.mem.Arena } {
+    if stale || !alerts_enabled(s.alert_prefs) {
+        s.alert_session = empty_alert_session()
+        return
+    }
+    let target = alert_target(s)
+    let events = observe_alerts(mut s.alert_session, reading, s.alert_prefs, target)
+    if events == 0 { return }
+    let .Some(level) = reading.percentage else { return }
+    // One banner per observation, including a simultaneous stop at a target.
+    if (events & 1) != 0 {
+        let detail = if (events & 8) != 0 { "Charging stopped." } else { "Connect your Mac to power." }
+        PopSys.alert_send(nsstr("clot.low"), nsstr("Low battery"), nsstr("${level}% remaining. ${detail}"))
+    } else if (events & 2) != 0 {
+        let .Some(limit) = target else { return }
+        let detail = if (events & 8) != 0 { "Charging stopped." } else { "Battery is at ${level}%." }
+        PopSys.alert_send(nsstr("clot.limit"), nsstr("Charge limit reached"), nsstr("Last checked limit: ${limit}%. ${detail}"))
+    } else if (events & 4) != 0 {
+        PopSys.alert_send(nsstr("clot.charging"), nsstr("Charging started"), nsstr("Battery is at ${level}%."))
+    } else if (events & 8) != 0 {
+        PopSys.alert_send(nsstr("clot.charging"), nsstr("Charging stopped"), nsstr("Battery is at ${level}%."))
+    }
+}
+
+priv fn alert_status_text() -> str needs { PopSys } {
+    match PopSys.alert_status() {
+        -3 => "Waiting for macOS permission…",
+        -2 => "Check notifications in System Settings.",
+        -1 => "Checking macOS permission…",
+        0 => "Turn on an alert to request permission.",
+        1 => "Blocked in System Settings.",
+        2 => "Notifications allowed by macOS.",
+        3 => "Banners are off in System Settings.",
+        _ => "Notification status unavailable.",
+    }
+}
+
+priv fn paint_alerts(p: Platform) -> bool needs { PopSys, ClotSys, SettingsSys, OverviewSys, std.mem.Arena } {
+    let daily = read_reminder()
+    let .Some(root) = alerts_view(p.observer, p.surface.alert_prefs, alert_status_text(), daily, reminder_detail(daily)) else { return false }
+    defer ClotSys.objc_release(root)
+    PopSys.window_content(p.surface.alerts, root)
+    true
+}
+
+priv fn repaint_alerts(p: Platform) needs { PopSys, ClotSys, SettingsSys, OverviewSys, std.mem.Arena } {
+    if p.surface.alerts.raw != 0 && PopSys.window_visible(p.surface.alerts) { let _ = paint_alerts(p) }
+}
+
+priv fn open_alerts(ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, SettingsSys, OverviewSys, std.Unsafe, std.mem.Arena } {
+    let p = read_platform(ptr)
+    if p.surface.alerts.raw == 0 {
+        let .Some(win) = utility_window("Clot", ALERTS_WIDTH, ALERTS_HEIGHT) else {
+            show_alert("Notifications unavailable", "Clot could not create the window.")
+            return
+        }
+        p.surface.alerts = win
+        write_platform(ptr, p)
+        if p.default_center.raw != 0 {
+            ClotSys.add_observer(p.default_center, p.observer, ClotSys.sel_register_name(c"clotAlertKey:"), nsstr("NSWindowDidBecomeKeyNotification"), win.raw)
+        }
+    }
+    if !paint_alerts(p) {
+        show_alert("Notifications unavailable", "Clot could not display your preferences.")
+        return
+    }
+    // Raising an existing or inactive utility window need not change the key window.
+    PopSys.alert_check(false)
+    PopSys.window_animation(p.surface.alerts, if motion_enabled() { 4i64 } else { 2i64 })
+    PopSys.raise_window(p.surface.alerts, p.observer)
+}
+
+priv fn alert_action(ptr: std.ffi.Ptr<u8>, cmd: Sel, sender: Obj) needs { PopSys, ClotSys, SettingsSys, OverviewSys, std.Unsafe, std.mem.Arena } {
+    let p = read_platform(ptr)
+    let window = p.surface.alerts
+    if window.raw == 0 || !PopSys.window_visible(window) { return }
+    let .Some(owner) = PopSys.owner_window(sender) else { return }
+    if owner.raw != window.raw { return }
+    let keep = ClotSys.objc_retain(sender)
+    defer ClotSys.objc_release(keep)
+    if cmd.raw == ClotSys.sel_register_name(c"clotAlertsDone:").raw {
+        PopSys.close_settings(window, sender)
+        return
+    }
+    if cmd.raw == ClotSys.sel_register_name(c"clotAlertSystem:").raw {
+        if !PopSys.alert_settings() { show_alert("Open System Settings", "Choose Notifications, then Clot.") }
+        return
+    }
+    if cmd.raw == ClotSys.sel_register_name(c"clotReminder:").raw ||
+            cmd.raw == ClotSys.sel_register_name(c"clotReminderHour:").raw ||
+            cmd.raw == ClotSys.sel_register_name(c"clotReminderMinute:").raw {
+        reminder_action(cmd, sender)
+        repaint_alerts(p)
+        return
+    }
+    let enable = false
+    let saved = if cmd.raw == ClotSys.sel_register_name(c"clotThreshold:").raw {
+        save_threshold(PopSys.choice_index(sender))
+    } else {
+        let key = if cmd.raw == ClotSys.sel_register_name(c"clotLowAlert:").raw { ALERT_LOW_KEY }
+            else if cmd.raw == ClotSys.sel_register_name(c"clotLimitAlert:").raw { ALERT_LIMIT_KEY }
+            else if cmd.raw == ClotSys.sel_register_name(c"clotStartAlert:").raw { ALERT_START_KEY }
+            else if cmd.raw == ClotSys.sel_register_name(c"clotStopAlert:").raw { ALERT_STOP_KEY }
+            else { return }
+        let state = SettingsSys.item_state(sender)
+        if state != 0 && state != 1 { return }
+        enable = state == 1
+        write_setting(key, enable)
+    }
+    p.surface.alert_prefs = read_alert_prefs()
+    prime_alerts(mut p.surface, p.state)
+    write_platform(ptr, p)
+    if saved && enable {
+        let status = PopSys.alert_status()
+        if status <= 0 && status != -3 { PopSys.alert_check(true) }
+    }
+    repaint_alerts(p)
+    if !saved { show_alert("Could not save notification", "Check your notification preferences and try again.") }
+}

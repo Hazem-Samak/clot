@@ -1,0 +1,12 @@
+namespace clot
+
+/// Formats a battery reading as the three-line monitor report.
+pub fn render_report(reading: BatteryReading) -> str {
+    let battery = match reading.percentage {
+        .Some(percent) => "${percent}%",
+        .None => "unavailable",
+    }
+    let charging = reading.charging.label()
+    let external = reading.external_power.label()
+    "Battery: $battery\nCharging: $charging\nExternal power: $external\n"
+}

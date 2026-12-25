@@ -1,0 +1,11 @@
+namespace clot
+
+priv fn menu_sample() -> BatteryReading needs { PowerSourcesSys } {
+    BatteryReading.from_sample(read_sample())
+}
+
+pub fn main() -> u8 {
+    provide { PopSys, OverviewSys, DetailSys, SettingsSys, PowerSourcesSys, ClotSys, ClotLauncherSys, StoreSys, std.Unsafe } {
+        run_menu_bar()
+    }
+}

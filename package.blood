@@ -1,0 +1,31 @@
+Package {
+    name: "clot"
+    version: "0.1.0"
+    entry: "clot.main"
+    ffi: Ffi {
+        symbols: [
+            "IOPSCopyPowerSourcesInfo",
+            "IOPSCopyPowerSourcesList",
+            "IOPSGetPowerSourceDescription",
+            "IOPSGetProvidingPowerSourceType",
+            "CFRelease",
+            "CFGetTypeID",
+            "CFArrayGetTypeID",
+            "CFDictionaryGetTypeID",
+            "CFNumberGetTypeID",
+            "CFBooleanGetTypeID",
+            "CFStringGetTypeID",
+            "CFArrayGetCount",
+            "CFArrayGetValueAtIndex",
+            "CFDictionaryGetValue",
+            "CFStringCreateWithCString",
+            "CFStringCompare",
+            "CFNumberGetValue",
+            "CFBooleanGetValue"
+        ]
+        macos: Link {
+            frameworks: ["IOKit", "CoreFoundation"]
+        }
+    }
+    toolchain: "0.0.22"
+}

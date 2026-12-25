@@ -1,0 +1,782 @@
+namespace clot.smc
+
+priv fn limits_test_key_code(index: u64) -> u32 {
+    match smc_limits_key_at(index) {
+        .Some(key) => key.code,
+        .None => 0u32,
+    }
+}
+
+priv fn limits_test_fixture(index: u64) -> [u8; 80] {
+    match smc_limits_fixture(index) {
+        .Some(value) => value,
+        .None => [0u8; 80],
+    }
+}
+
+priv fn limits_test_request(index: u64) -> SmcRequest {
+    match smc_limits_metadata_request(index) {
+        .Some(value) => value,
+        .None => smc_read_key_info_request(SMC_KEY_CH0B),
+    }
+}
+
+priv fn limits_test_rejects(index: u64, request: SmcRequest) -> bool {
+    match smc_limits_admit_metadata(index, request) {
+        .None => true,
+        .Some(_) => false,
+    }
+}
+
+/// Test-side canonical fixture derived only from the key code and documented offsets.
+priv fn limits_test_expected_fixture(key_code: u32) -> [u8; 80] {
+    let bytes: [u8; 80] = [0u8; 80]
+    bytes[0u64] = (key_code & 0xffu32).to_u8()
+    bytes[1u64] = ((key_code >> 8u32) & 0xffu32).to_u8()
+    bytes[2u64] = ((key_code >> 16u32) & 0xffu32).to_u8()
+    bytes[3u64] = ((key_code >> 24u32) & 0xffu32).to_u8()
+    bytes[42u64] = 9u8
+    bytes
+}
+
+priv fn limits_test_output(data_type: u32, data_size: u32, result: u8) -> SmcKeyData {
+    let output = smc_key_data_zeroed()
+    output.key = 0x12345678u32
+    output.key_info.data_type = data_type
+    output.key_info.data_size = data_size
+    output.result = result
+    output.bytes[0u64] = 0xAAu8
+    output.bytes[31u64] = 0x55u8
+    output
+}
+
+priv fn limits_test_report(stage: SmcLimitsStage) -> SmcLimitsReport {
+    let report = smc_limits_empty_report(stage)
+    report.non_root = .Some(true)
+    report.open_rc = .Some(0i32)
+    report.task_dealloc_rc = .Some(0i32)
+    report.service_release_rc = .Some(0i32)
+    report.connection_close_rc = .Some(0i32)
+    report
+}
+
+priv fn limits_test_key_continues_only_expected(stage: SmcLimitsKeyStage, expected: bool) {
+    assert smc_limits_key_continues(stage) == expected
+}
+
+test "Phase 3B.3 fixed key list is exactly six case-sensitive keys in order" {
+    assert SMC_LIMITS_KEY_COUNT == 6u64
+    assert limits_test_key_code(0u64) == 0x43483042u32
+    assert limits_test_key_code(1u64) == 0x43483043u32
+    assert limits_test_key_code(2u64) == 0x43485445u32
+    assert limits_test_key_code(3u64) == 0x62664430u32
+    assert limits_test_key_code(4u64) == 0x62664530u32
+    assert limits_test_key_code(5u64) == 0x62664630u32
+    assert fourcc_to_str(limits_test_key_code(0u64)) == "CH0B"
+    assert fourcc_to_str(limits_test_key_code(1u64)) == "CH0C"
+    assert fourcc_to_str(limits_test_key_code(2u64)) == "CHTE"
+    assert fourcc_to_str(limits_test_key_code(3u64)) == "bfD0"
+    assert fourcc_to_str(limits_test_key_code(4u64)) == "bfE0"
+    assert fourcc_to_str(limits_test_key_code(5u64)) == "bfF0"
+    assert limits_test_key_code(3u64) != 0x42464430u32
+    assert limits_test_key_code(3u64) != 0x62666430u32
+
+    assert smc_limits_key_at(6u64) is .None
+    assert smc_limits_key_at(7u64) is .None
+    assert smc_limits_key_at(0xffffffffffffffffu64) is .None
+    assert smc_limits_metadata_request(6u64) is .None
+    assert smc_limits_fixture(6u64) is .None
+}
+
+test "Phase 3B.3 gates admit exact canonical 80-byte request for every index/key" {
+    let index: u64 = 0u64
+    while index < 6u64 {
+        let request = limits_test_request(index)
+        let key_code = limits_test_key_code(index)
+        assert request.selector == 2u32
+        assert request.input_size == 80u64
+        assert request.output_capacity == 80u64
+        assert request.input.key == key_code
+        assert request.input.data8 == 9u8
+        assert request.input.key_info.data_size == 0u32
+        assert request.input.key_info.data_type == 0u32
+
+        let bytes = smc_key_data_to_bytes(request.input)
+        let expected = limits_test_expected_fixture(key_code)
+        let fixture = limits_test_fixture(index)
+        let offset: u64 = 0u64
+        while offset < 80u64 {
+            assert bytes[offset] == expected[offset]
+            assert fixture[offset] == expected[offset]
+            offset += 1u64
+        }
+        assert bytes[42u64] == 0x09u8
+        assert bytes[10u64] == 0u8 && bytes[11u64] == 0u8
+        assert bytes[37u64] == 0u8 && bytes[38u64] == 0u8 && bytes[39u64] == 0u8
+        assert bytes[43u64] == 0u8
+
+        match smc_limits_admit_metadata(index, request) {
+            .Some(input) => {
+                assert input.key == key_code
+                assert input.data8 == 9u8
+                assert input.key_info.data_size == 0u32
+                let admitted = smc_key_data_to_bytes(input)
+                let j: u64 = 0u64
+                while j < 80u64 {
+                    assert admitted[j] == expected[j]
+                    j += 1u64
+                }
+            }
+            .None => assert false,
+        }
+        index += 1u64
+    }
+
+    match smc_limits_admit_all() {
+        .Some(inputs) => {
+            let i: u64 = 0u64
+            while i < 6u64 {
+                let expected = limits_test_expected_fixture(limits_test_key_code(i))
+                let actual = smc_key_data_to_bytes(inputs[i])
+                let j: u64 = 0u64
+                while j < 80u64 {
+                    assert actual[j] == expected[j]
+                    j += 1u64
+                }
+                i += 1u64
+            }
+        }
+        .None => assert false,
+    }
+}
+
+test "Phase 3B.3 gate rejects every single-byte mutation for all six keys" {
+    let index: u64 = 0u64
+    while index < 6u64 {
+        let fixture = limits_test_fixture(index)
+        let offset: u64 = 0u64
+        while offset < 80u64 {
+            let mutated = fixture
+            mutated[offset] = mutated[offset] ^ 0x01u8
+            let request = limits_test_request(index)
+            request.input = smc_key_data_from_bytes(mutated)
+            assert limits_test_rejects(index, request)
+            offset += 1u64
+        }
+        let zero_request = limits_test_request(index)
+        zero_request.input = smc_key_data_zeroed()
+        assert limits_test_rejects(index, zero_request)
+        index += 1u64
+    }
+}
+
+test "Phase 3B.3 gate rejects cross-key, wrong shape, non-allowlisted, and out-of-range requests" {
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let j: u64 = 0u64
+        while j < 6u64 {
+            if i != j {
+                let cross = limits_test_request(j)
+                assert limits_test_rejects(i, cross)
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+
+    let valid = limits_test_request(0u64)
+    assert limits_test_rejects(6u64, valid)
+    assert limits_test_rejects(0xffffffffffffffffu64, valid)
+
+    let bad_selector_zero = limits_test_request(0u64)
+    bad_selector_zero.selector = 0u32
+    assert smc_limits_admit_metadata(0u64, bad_selector_zero) is .None
+    let bad_selector_one = limits_test_request(0u64)
+    bad_selector_one.selector = 1u32
+    assert smc_limits_admit_metadata(0u64, bad_selector_one) is .None
+    let bad_selector_three = limits_test_request(0u64)
+    bad_selector_three.selector = 3u32
+    assert smc_limits_admit_metadata(0u64, bad_selector_three) is .None
+
+    let small_input = limits_test_request(0u64)
+    small_input.input_size = 79u64
+    assert smc_limits_admit_metadata(0u64, small_input) is .None
+    let big_input = limits_test_request(0u64)
+    big_input.input_size = 81u64
+    assert smc_limits_admit_metadata(0u64, big_input) is .None
+
+    let small_output = limits_test_request(0u64)
+    small_output.output_capacity = 79u64
+    assert smc_limits_admit_metadata(0u64, small_output) is .None
+    let big_output = limits_test_request(0u64)
+    big_output.output_capacity = 81u64
+    assert smc_limits_admit_metadata(0u64, big_output) is .None
+    let huge_output = limits_test_request(0u64)
+    huge_output.output_capacity = 160u64
+    assert smc_limits_admit_metadata(0u64, huge_output) is .None
+
+    let command_five = limits_test_request(0u64)
+    command_five.input.data8 = 5u8
+    assert smc_limits_admit_metadata(0u64, command_five) is .None
+    let command_zero = limits_test_request(0u64)
+    command_zero.input.data8 = 0u8
+    assert smc_limits_admit_metadata(0u64, command_zero) is .None
+    let command_ten = limits_test_request(0u64)
+    command_ten.input.data8 = 10u8
+    assert smc_limits_admit_metadata(0u64, command_ten) is .None
+    let command_ff = limits_test_request(0u64)
+    command_ff.input.data8 = 0xffu8
+    assert smc_limits_admit_metadata(0u64, command_ff) is .None
+
+    let size_one = limits_test_request(0u64)
+    size_one.input.key_info.data_size = 1u32
+    assert smc_limits_admit_metadata(0u64, size_one) is .None
+    let size_32 = limits_test_request(0u64)
+    size_32.input.key_info.data_size = 32u32
+    assert smc_limits_admit_metadata(0u64, size_32) is .None
+    let size_33 = limits_test_request(0u64)
+    size_33.input.key_info.data_size = 33u32
+    assert smc_limits_admit_metadata(0u64, size_33) is .None
+
+    let foreign_key = limits_test_request(0u64)
+    foreign_key.input.key = SMC_KEY_BUIC.code
+    assert smc_limits_admit_metadata(0u64, foreign_key) is .None
+    let zero_key = limits_test_request(0u64)
+    zero_key.input.key = 0u32
+    assert smc_limits_admit_metadata(0u64, zero_key) is .None
+    assert smc_limits_admit_metadata(0u64, smc_probe_buic_metadata_request()) is .None
+    assert smc_limits_admit_metadata(3u64, smc_read_key_info_request(SMC_KEY_BUIC)) is .None
+}
+
+test "Phase 3B.3 classification accepts valid metadata, zero placeholder, and absent" {
+    let index: u64 = 0u64
+    while index < 6u64 {
+        let out = limits_test_output(0x75693820u32, 4u32, 0u8)
+        let entry = smc_limits_classify_key(index, 0i32, 80u64, out)
+        assert entry.index == index
+        assert entry.key == limits_test_key_code(index)
+        assert entry.attempted
+        assert entry.stage == SmcLimitsKeyStage.MetadataOk
+        assert entry.call_rc == .Some(0i32)
+        assert entry.output_count == .Some(80u64)
+        assert entry.smc_result == .Some(0u8)
+        assert entry.data_type == .Some(0x75693820u32)
+        assert entry.data_size == .Some(4u32)
+        assert smc_limits_key_continues(entry.stage)
+        index += 1u64
+    }
+
+    let size: u64 = 1u64
+    while size <= 32u64 {
+        let out = limits_test_output(0x12345678u32, size.to_u32(), 0u8)
+        let entry = smc_limits_classify_key(0u64, 0i32, 80u64, out)
+        assert entry.stage == SmcLimitsKeyStage.MetadataOk
+        assert entry.data_type == .Some(0x12345678u32)
+        assert entry.data_size == .Some(size.to_u32())
+        size += 1u64
+    }
+
+    let zero_zero = limits_test_output(0u32, 0u32, 0u8)
+    let zero_zero_entry = smc_limits_classify_key(1u64, 0i32, 80u64, zero_zero)
+    assert zero_zero_entry.stage == SmcLimitsKeyStage.ZeroSizePlaceholder
+    assert zero_zero_entry.smc_result == .Some(0u8)
+    assert zero_zero_entry.data_type == .Some(0u32)
+    assert zero_zero_entry.data_size == .Some(0u32)
+    assert smc_limits_key_continues(zero_zero_entry.stage)
+
+    let zero_typed = limits_test_output(0x75693820u32, 0u32, 0u8)
+    let zero_typed_entry = smc_limits_classify_key(2u64, 0i32, 80u64, zero_typed)
+    assert zero_typed_entry.stage == SmcLimitsKeyStage.ZeroSizePlaceholder
+    assert zero_typed_entry.data_type == .Some(0x75693820u32)
+    assert zero_typed_entry.data_size == .Some(0u32)
+    assert smc_limits_key_continues(zero_typed_entry.stage)
+
+    let absent_out = limits_test_output(0x75693820u32, 4u32, 0x84u8)
+    let absent = smc_limits_classify_key(3u64, 0i32, 80u64, absent_out)
+    assert absent.stage == SmcLimitsKeyStage.AbsentSmcNotFound
+    assert absent.call_rc == .Some(0i32)
+    assert absent.output_count == .Some(80u64)
+    assert absent.smc_result == .Some(0x84u8)
+    assert absent.data_type is .None
+    assert absent.data_size is .None
+    assert smc_limits_key_continues(absent.stage)
+}
+
+test "Phase 3B.3 classification stops on unexpected transport, count, SMC, type, and size" {
+    let valid = limits_test_output(0x75693820u32, 4u32, 0u8)
+
+    // Unexpected transport failures never inspect output and stop.
+    let busy_code = 0xe00002d8u32.to_i32()
+    let busy = smc_limits_classify_key(0u64, busy_code, 80u64, valid)
+    assert busy.stage == SmcLimitsKeyStage.UnexpectedTransportFailure
+    assert busy.call_rc == .Some(busy_code)
+    assert busy.output_count == .Some(80u64)
+    assert busy.smc_result is .None
+    assert busy.data_type is .None
+    assert busy.data_size is .None
+    assert !smc_limits_key_continues(busy.stage)
+
+    let generic = smc_limits_classify_key(1u64, -7i32, 0u64, valid)
+    assert generic.stage == SmcLimitsKeyStage.UnexpectedTransportFailure
+    assert generic.call_rc == .Some(-7i32)
+    assert generic.smc_result is .None
+    assert generic.data_type is .None
+    assert generic.data_size is .None
+    let near = smc_limits_classify_key(1u64, 0xe00002c2u32.to_i32(), 80u64, valid)
+    assert near.stage == SmcLimitsKeyStage.UnexpectedTransportFailure
+    assert !smc_limits_key_continues(near.stage)
+
+    // Malformed returned count stops before SMC result or metadata inspection.
+    let counts: [u64; 4] = [0u64, 79u64, 81u64, 1024u64]
+    let ci: u64 = 0u64
+    while ci < 4u64 {
+        let out = limits_test_output(0x75693820u32, 4u32, 0x84u8)
+        let malformed = smc_limits_classify_key(2u64, 0i32, counts[ci], out)
+        assert malformed.stage == SmcLimitsKeyStage.OutputCountMismatch
+        assert malformed.call_rc == .Some(0i32)
+        assert malformed.output_count == .Some(counts[ci])
+        assert malformed.smc_result is .None
+        assert malformed.data_type is .None
+        assert malformed.data_size is .None
+        assert !smc_limits_key_continues(malformed.stage)
+        ci += 1u64
+    }
+
+    // Unexpected SMC result stops and reports only the raw result.
+    let smc_busy_out = limits_test_output(0x75693820u32, 4u32, 0x85u8)
+    let smc_busy = smc_limits_classify_key(3u64, 0i32, 80u64, smc_busy_out)
+    assert smc_busy.stage == SmcLimitsKeyStage.UnexpectedSmcResult
+    assert smc_busy.smc_result == .Some(0x85u8)
+    assert smc_busy.data_type is .None
+    assert smc_busy.data_size is .None
+    assert !smc_limits_key_continues(smc_busy.stage)
+    let smc_other_out = limits_test_output(0u32, 0u32, 0x12u8)
+    let smc_other = smc_limits_classify_key(3u64, 0i32, 80u64, smc_other_out)
+    assert smc_other.stage == SmcLimitsKeyStage.UnexpectedSmcResult
+    assert smc_other.smc_result == .Some(0x12u8)
+    assert smc_other.data_type is .None
+    assert smc_other.data_size is .None
+
+    // Missing type on nonempty data stops without reporting invalid metadata.
+    let sizes: [u32; 3] = [1u32, 4u32, 32u32]
+    let si: u64 = 0u64
+    while si < 3u64 {
+        let no_type_out = limits_test_output(0u32, sizes[si], 0u8)
+        let no_type = smc_limits_classify_key(4u64, 0i32, 80u64, no_type_out)
+        assert no_type.stage == SmcLimitsKeyStage.MissingMetadataType
+        assert no_type.smc_result == .Some(0u8)
+        assert no_type.data_type is .None
+        assert no_type.data_size is .None
+        assert !smc_limits_key_continues(no_type.stage)
+        si += 1u64
+    }
+
+    // Oversized nonempty metadata stops; only the valid nonzero type is retained.
+    let oversized_sizes: [u32; 3] = [33u32, 1024u32, 0xffffffffu32]
+    let oi: u64 = 0u64
+    while oi < 3u64 {
+        let big_out = limits_test_output(123456u32, oversized_sizes[oi], 0u8)
+        let big = smc_limits_classify_key(5u64, 0i32, 80u64, big_out)
+        assert big.stage == SmcLimitsKeyStage.MetadataSizeInvalid
+        assert big.smc_result == .Some(0u8)
+        assert big.data_type == .Some(123456u32)
+        assert big.data_size is .None
+        assert !smc_limits_key_continues(big.stage)
+        oi += 1u64
+    }
+    let zero_type_big_out = limits_test_output(0u32, 33u32, 0u8)
+    let zero_type_big = smc_limits_classify_key(5u64, 0i32, 80u64, zero_type_big_out)
+    assert zero_type_big.stage == SmcLimitsKeyStage.MissingMetadataType
+    assert !smc_limits_key_continues(zero_type_big.stage)
+
+    // Invalid index never classifies as attempted.
+    let invalid = smc_limits_classify_key(6u64, 0i32, 80u64, valid)
+    assert !invalid.attempted
+    assert invalid.stage == SmcLimitsKeyStage.NotAttempted
+    assert invalid.call_rc is .None
+    assert invalid.output_count is .None
+    assert invalid.smc_result is .None
+    assert invalid.data_type is .None
+    assert invalid.data_size is .None
+}
+
+test "Phase 3B.3 expected IOKit denials and not-found continue once without inspecting output" {
+    assert SMC_LIMITS_IOKIT_NOT_PRIVILEGED == -536870207i32
+    assert SMC_LIMITS_IOKIT_NOT_PERMITTED == -536870174i32
+    assert SMC_LIMITS_IOKIT_NOT_FOUND == -536870160i32
+    assert SMC_LIMITS_IOKIT_NOT_PRIVILEGED == 0xe00002c1u32.to_i32()
+    assert SMC_LIMITS_IOKIT_NOT_PERMITTED == 0xe00002e2u32.to_i32()
+    assert SMC_LIMITS_IOKIT_NOT_FOUND == 0xe00002f0u32.to_i32()
+
+    let populated = limits_test_output(0x75693820u32, 4u32, 0u8)
+
+    let denied_priv = smc_limits_classify_key(
+        3u64,
+        SMC_LIMITS_IOKIT_NOT_PRIVILEGED,
+        0u64,
+        populated,
+    )
+    assert denied_priv.stage == SmcLimitsKeyStage.DeniedNotPrivileged
+    assert denied_priv.call_rc == .Some(SMC_LIMITS_IOKIT_NOT_PRIVILEGED)
+    assert denied_priv.output_count == .Some(0u64)
+    assert denied_priv.smc_result is .None
+    assert denied_priv.data_type is .None
+    assert denied_priv.data_size is .None
+    assert smc_limits_key_continues(denied_priv.stage)
+
+    let denied_perm = smc_limits_classify_key(
+        4u64,
+        SMC_LIMITS_IOKIT_NOT_PERMITTED,
+        80u64,
+        populated,
+    )
+    assert denied_perm.stage == SmcLimitsKeyStage.DeniedNotPermitted
+    assert denied_perm.call_rc == .Some(SMC_LIMITS_IOKIT_NOT_PERMITTED)
+    assert denied_perm.output_count == .Some(80u64)
+    assert denied_perm.smc_result is .None
+    assert denied_perm.data_type is .None
+    assert denied_perm.data_size is .None
+    assert smc_limits_key_continues(denied_perm.stage)
+
+    let iokit_missing = smc_limits_classify_key(
+        5u64,
+        SMC_LIMITS_IOKIT_NOT_FOUND,
+        80u64,
+        populated,
+    )
+    assert iokit_missing.stage == SmcLimitsKeyStage.IokitNotFound
+    assert iokit_missing.call_rc == .Some(SMC_LIMITS_IOKIT_NOT_FOUND)
+    assert iokit_missing.output_count == .Some(80u64)
+    assert iokit_missing.smc_result is .None
+    assert iokit_missing.data_type is .None
+    assert iokit_missing.data_size is .None
+    assert smc_limits_key_continues(iokit_missing.stage)
+}
+
+test "Phase 3B.3 continue predicate permits only expected per-key negatives and metadata" {
+    limits_test_key_continues_only_expected(SmcLimitsKeyStage.MetadataOk, true)
+    limits_test_key_continues_only_expected(SmcLimitsKeyStage.ZeroSizePlaceholder, true)
+    limits_test_key_continues_only_expected(SmcLimitsKeyStage.AbsentSmcNotFound, true)
+    limits_test_key_continues_only_expected(SmcLimitsKeyStage.DeniedNotPrivileged, true)
+    limits_test_key_continues_only_expected(SmcLimitsKeyStage.DeniedNotPermitted, true)
+    limits_test_key_continues_only_expected(SmcLimitsKeyStage.IokitNotFound, true)
+
+    limits_test_key_continues_only_expected(SmcLimitsKeyStage.NotAttempted, false)
+    limits_test_key_continues_only_expected(SmcLimitsKeyStage.UnexpectedTransportFailure, false)
+    limits_test_key_continues_only_expected(SmcLimitsKeyStage.OutputCountMismatch, false)
+    limits_test_key_continues_only_expected(SmcLimitsKeyStage.UnexpectedSmcResult, false)
+    limits_test_key_continues_only_expected(SmcLimitsKeyStage.MissingMetadataType, false)
+    limits_test_key_continues_only_expected(SmcLimitsKeyStage.MetadataSizeInvalid, false)
+
+    // Pure walk of the template rule: expected outcomes advance exactly once per index.
+    let expected_stages: [SmcLimitsKeyStage; 6] = [
+        SmcLimitsKeyStage.DeniedNotPrivileged,
+        SmcLimitsKeyStage.AbsentSmcNotFound,
+        SmcLimitsKeyStage.ZeroSizePlaceholder,
+        SmcLimitsKeyStage.MetadataOk,
+        SmcLimitsKeyStage.DeniedNotPermitted,
+        SmcLimitsKeyStage.IokitNotFound,
+    ]
+    let index: u64 = 0u64
+    let attempted: u64 = 0u64
+    let stopped: bool = false
+    while index < 6u64 && !stopped {
+        attempted = index + 1u64
+        if smc_limits_key_continues(expected_stages[index]) {
+            index += 1u64
+        } else {
+            stopped = true
+        }
+    }
+    assert attempted == 6u64
+    assert index == 6u64
+    assert !stopped
+
+    // Any stop stage terminates at that distinct key with no retry or later key.
+    let stop_stages: [SmcLimitsKeyStage; 5] = [
+        SmcLimitsKeyStage.UnexpectedTransportFailure,
+        SmcLimitsKeyStage.OutputCountMismatch,
+        SmcLimitsKeyStage.UnexpectedSmcResult,
+        SmcLimitsKeyStage.MissingMetadataType,
+        SmcLimitsKeyStage.MetadataSizeInvalid,
+    ]
+    let si: u64 = 0u64
+    while si < 5u64 {
+        let stop_at: u64 = 0u64
+        while stop_at < 6u64 {
+            let index2: u64 = 0u64
+            let attempted2: u64 = 0u64
+            let stopped2: bool = false
+            while index2 < 6u64 && !stopped2 {
+                attempted2 = index2 + 1u64
+                let stage = if index2 == stop_at {
+                    stop_stages[si]
+                } else {
+                    SmcLimitsKeyStage.MetadataOk
+                }
+                if smc_limits_key_continues(stage) {
+                    index2 += 1u64
+                } else {
+                    stopped2 = true
+                }
+            }
+            assert attempted2 == stop_at + 1u64
+            assert stopped2
+            stop_at += 1u64
+        }
+        si += 1u64
+    }
+}
+
+test "Phase 3B.3 report formats fixed key rows, per-key outcomes, and cleanup" {
+    let report = limits_test_report(SmcLimitsStage.Complete)
+    report.attempted = 6u64
+    report.keys[0u64] = smc_limits_classify_key(
+        0u64,
+        0i32,
+        80u64,
+        limits_test_output(1969829920u32, 4u32, 0u8),
+    )
+    report.keys[1u64] = smc_limits_classify_key(
+        1u64,
+        0i32,
+        80u64,
+        limits_test_output(0u32, 0u32, 0u8),
+    )
+    report.keys[2u64] = smc_limits_classify_key(
+        2u64,
+        0i32,
+        80u64,
+        limits_test_output(0x75693820u32, 4u32, 0x84u8),
+    )
+    report.keys[3u64] = smc_limits_classify_key(
+        3u64,
+        SMC_LIMITS_IOKIT_NOT_PRIVILEGED,
+        0u64,
+        limits_test_output(0x75693820u32, 4u32, 0u8),
+    )
+    report.keys[4u64] = smc_limits_classify_key(
+        4u64,
+        SMC_LIMITS_IOKIT_NOT_FOUND,
+        80u64,
+        limits_test_output(0x75693820u32, 4u32, 0u8),
+    )
+    report.keys[5u64] = smc_limits_classify_key(
+        5u64,
+        0i32,
+        80u64,
+        limits_test_output(305419896u32, 32u32, 0u8),
+    )
+    smc_limits_finalize_stage(mut report)
+    assert report.stage == SmcLimitsStage.Complete
+    let expected = "stage=complete non_root=yes open_rc=0 attempted=6\n"
+    expected.push("key=CH0B attempted=yes stage=metadata_ok call_rc=0 output_count=80 smc_result=0 data_type=1969829920 data_size=4\n")
+    expected.push("key=CH0C attempted=yes stage=zero_size_placeholder call_rc=0 output_count=80 smc_result=0 data_type=0 data_size=0\n")
+    expected.push("key=CHTE attempted=yes stage=absent_smc_not_found call_rc=0 output_count=80 smc_result=132\n")
+    expected.push("key=bfD0 attempted=yes stage=denied_not_privileged call_rc=-536870207 output_count=0\n")
+    expected.push("key=bfE0 attempted=yes stage=iokit_not_found call_rc=-536870160 output_count=80\n")
+    expected.push("key=bfF0 attempted=yes stage=metadata_ok call_rc=0 output_count=80 smc_result=0 data_type=305419896 data_size=32\n")
+    expected.push("cleanup=task_dealloc:0,service_release:0,connection_close:0\n")
+    assert smc_limits_format_report(report) == expected
+}
+
+test "Phase 3B.3 report formats early failures and stopped runs without invented fields" {
+    let gate = smc_limits_empty_report(SmcLimitsStage.GateRejected)
+    let gate_expected = "stage=gate_rejected non_root=n/a open_rc=n/a attempted=0\n"
+    gate_expected.push("key=CH0B attempted=no stage=not_attempted\n")
+    gate_expected.push("key=CH0C attempted=no stage=not_attempted\n")
+    gate_expected.push("key=CHTE attempted=no stage=not_attempted\n")
+    gate_expected.push("key=bfD0 attempted=no stage=not_attempted\n")
+    gate_expected.push("key=bfE0 attempted=no stage=not_attempted\n")
+    gate_expected.push("key=bfF0 attempted=no stage=not_attempted\n")
+    gate_expected.push("cleanup=task_dealloc:n/a,service_release:n/a,connection_close:n/a\n")
+    assert smc_limits_format_report(gate) == gate_expected
+
+    let root = smc_limits_empty_report(SmcLimitsStage.RootNotAllowed)
+    root.non_root = .Some(false)
+    let root_text = smc_limits_format_report(root)
+    assert root_text.contains("stage=root_not_allowed non_root=no open_rc=n/a attempted=0\n")
+    assert root_text.contains("cleanup=task_dealloc:n/a,service_release:n/a,connection_close:n/a\n")
+
+    let open_fail = smc_limits_empty_report(SmcLimitsStage.ServiceOpenFailed)
+    open_fail.non_root = .Some(true)
+    open_fail.open_rc = .Some(-7i32)
+    open_fail.task_dealloc_rc = .Some(0i32)
+    open_fail.service_release_rc = .Some(-1i32)
+    let open_text = smc_limits_format_report(open_fail)
+    assert open_text.contains("stage=service_open_failed non_root=yes open_rc=-7 attempted=0\n")
+    assert open_text.contains("cleanup=task_dealloc:0,service_release:-1,connection_close:n/a\n")
+    assert !open_text.contains("smc_result=")
+    assert !open_text.contains("data_type=")
+    assert !open_text.contains("data_size=")
+
+    let task_fail = smc_limits_empty_report(SmcLimitsStage.TaskDeallocateFailed)
+    task_fail.non_root = .Some(true)
+    task_fail.open_rc = .Some(0i32)
+    task_fail.task_dealloc_rc = .Some(-1i32)
+    task_fail.service_release_rc = .Some(0i32)
+    task_fail.connection_close_rc = .Some(0i32)
+    let task_text = smc_limits_format_report(task_fail)
+    assert task_text.contains("stage=task_deallocate_failed non_root=yes open_rc=0 attempted=0\n")
+    assert task_text.contains("cleanup=task_dealloc:-1,service_release:0,connection_close:0\n")
+    assert !task_text.contains("smc_result=")
+
+    let stopped = limits_test_report(SmcLimitsStage.StoppedUnexpected)
+    stopped.attempted = 3u64
+    stopped.keys[0u64] = smc_limits_classify_key(
+        0u64,
+        0i32,
+        80u64,
+        limits_test_output(1969829920u32, 4u32, 0u8),
+    )
+    stopped.keys[1u64] = smc_limits_classify_key(
+        1u64,
+        0i32,
+        80u64,
+        limits_test_output(0u32, 0u32, 0u8),
+    )
+    stopped.keys[2u64] = smc_limits_classify_key(
+        2u64,
+        0i32,
+        79u64,
+        limits_test_output(0x75693820u32, 4u32, 0u8),
+    )
+    smc_limits_finalize_stage(mut stopped)
+    assert stopped.stage == SmcLimitsStage.StoppedUnexpected
+    let stopped_expected = "stage=stopped_unexpected non_root=yes open_rc=0 attempted=3\n"
+    stopped_expected.push("key=CH0B attempted=yes stage=metadata_ok call_rc=0 output_count=80 smc_result=0 data_type=1969829920 data_size=4\n")
+    stopped_expected.push("key=CH0C attempted=yes stage=zero_size_placeholder call_rc=0 output_count=80 smc_result=0 data_type=0 data_size=0\n")
+    stopped_expected.push("key=CHTE attempted=yes stage=output_count_mismatch call_rc=0 output_count=79\n")
+    stopped_expected.push("key=bfD0 attempted=no stage=not_attempted\n")
+    stopped_expected.push("key=bfE0 attempted=no stage=not_attempted\n")
+    stopped_expected.push("key=bfF0 attempted=no stage=not_attempted\n")
+    stopped_expected.push("cleanup=task_dealloc:0,service_release:0,connection_close:0\n")
+    assert smc_limits_format_report(stopped) == stopped_expected
+
+    let stopped_smc = limits_test_report(SmcLimitsStage.StoppedUnexpected)
+    stopped_smc.attempted = 1u64
+    stopped_smc.keys[0u64] = smc_limits_classify_key(
+        0u64,
+        0i32,
+        80u64,
+        limits_test_output(0x75693820u32, 4u32, 0x85u8),
+    )
+    let stopped_smc_text = smc_limits_format_report(stopped_smc)
+    assert stopped_smc_text.contains("key=CH0B attempted=yes stage=unexpected_smc_result call_rc=0 output_count=80 smc_result=133\n")
+    assert !stopped_smc_text.contains("data_type=")
+    assert !stopped_smc_text.contains("data_size=")
+    assert stopped_smc_text.contains("key=CH0C attempted=no stage=not_attempted\n")
+
+    let stopped_missing = limits_test_report(SmcLimitsStage.StoppedUnexpected)
+    stopped_missing.attempted = 2u64
+    stopped_missing.keys[0u64] = smc_limits_classify_key(
+        0u64,
+        0i32,
+        80u64,
+        limits_test_output(0u32, 4u32, 0u8),
+    )
+    let missing_text = smc_limits_format_report(stopped_missing)
+    assert missing_text.contains("key=CH0B attempted=yes stage=missing_metadata_type call_rc=0 output_count=80 smc_result=0\n")
+    assert !missing_text.contains("data_type=")
+    assert !missing_text.contains("data_size=")
+    assert missing_text.contains("key=CH0C attempted=no stage=not_attempted\n")
+
+    let stopped_big = limits_test_report(SmcLimitsStage.StoppedUnexpected)
+    stopped_big.attempted = 1u64
+    stopped_big.keys[0u64] = smc_limits_classify_key(
+        0u64,
+        0i32,
+        80u64,
+        limits_test_output(123u32, 33u32, 0u8),
+    )
+    let big_text = smc_limits_format_report(stopped_big)
+    assert big_text.contains("key=CH0B attempted=yes stage=metadata_size_invalid call_rc=0 output_count=80 smc_result=0 data_type=123\n")
+    assert !big_text.contains("data_size=")
+}
+
+test "Phase 3B.3 cleanup failures override complete but preserve earlier stages and raw codes" {
+    let base = limits_test_report(SmcLimitsStage.Complete)
+    base.attempted = 1u64
+    base.keys[0u64] = smc_limits_classify_key(
+        0u64,
+        0i32,
+        80u64,
+        limits_test_output(1969829920u32, 4u32, 0u8),
+    )
+
+    let close_fail = limits_test_report(SmcLimitsStage.Complete)
+    close_fail.attempted = 1u64
+    close_fail.keys[0u64] = base.keys[0u64]
+    close_fail.connection_close_rc = .Some(-1i32)
+    smc_limits_finalize_stage(mut close_fail)
+    assert close_fail.stage == SmcLimitsStage.ConnectionCloseFailed
+    let close_text = smc_limits_format_report(close_fail)
+    assert close_text.contains("stage=connection_close_failed non_root=yes open_rc=0 attempted=1\n")
+    assert close_text.contains("key=CH0B attempted=yes stage=metadata_ok call_rc=0 output_count=80 smc_result=0 data_type=1969829920 data_size=4\n")
+    assert close_text.contains("cleanup=task_dealloc:0,service_release:0,connection_close:-1\n")
+
+    let service_fail = limits_test_report(SmcLimitsStage.Complete)
+    service_fail.service_release_rc = .Some(-2i32)
+    smc_limits_finalize_stage(mut service_fail)
+    assert service_fail.stage == SmcLimitsStage.ServiceReleaseFailed
+    let service_text = smc_limits_format_report(service_fail)
+    assert service_text.contains("stage=service_release_failed non_root=yes open_rc=0 attempted=0\n")
+    assert service_text.contains("cleanup=task_dealloc:0,service_release:-2,connection_close:0\n")
+
+    let both_fail = limits_test_report(SmcLimitsStage.Complete)
+    both_fail.connection_close_rc = .Some(-1i32)
+    both_fail.service_release_rc = .Some(-2i32)
+    smc_limits_finalize_stage(mut both_fail)
+    assert both_fail.stage == SmcLimitsStage.CleanupFailed
+    let both_text = smc_limits_format_report(both_fail)
+    assert both_text.contains("stage=cleanup_failed non_root=yes open_rc=0 attempted=0\n")
+    assert both_text.contains("cleanup=task_dealloc:0,service_release:-2,connection_close:-1\n")
+
+    let task_fail = limits_test_report(SmcLimitsStage.Complete)
+    task_fail.task_dealloc_rc = .Some(-3i32)
+    smc_limits_finalize_stage(mut task_fail)
+    assert task_fail.stage == SmcLimitsStage.TaskDeallocateFailed
+
+    let stopped_cleanup = limits_test_report(SmcLimitsStage.StoppedUnexpected)
+    stopped_cleanup.connection_close_rc = .Some(-1i32)
+    stopped_cleanup.service_release_rc = .Some(-2i32)
+    smc_limits_finalize_stage(mut stopped_cleanup)
+    assert stopped_cleanup.stage == SmcLimitsStage.StoppedUnexpected
+    let stopped_cleanup_text = smc_limits_format_report(stopped_cleanup)
+    assert stopped_cleanup_text.contains("stage=stopped_unexpected non_root=yes open_rc=0 attempted=0\n")
+    assert stopped_cleanup_text.contains("cleanup=task_dealloc:0,service_release:-2,connection_close:-1\n")
+
+    let early = limits_test_report(SmcLimitsStage.RootNotAllowed)
+    early.connection_close_rc = .Some(-1i32)
+    smc_limits_finalize_stage(mut early)
+    assert early.stage == SmcLimitsStage.RootNotAllowed
+}
+
+test "Phase 3B.3 stage labels cover every closed outcome" {
+    assert smc_limits_stage_label(SmcLimitsStage.GateRejected) == "gate_rejected"
+    assert smc_limits_stage_label(SmcLimitsStage.RootNotAllowed) == "root_not_allowed"
+    assert smc_limits_stage_label(SmcLimitsStage.TaskPortUnavailable) == "task_port_unavailable"
+    assert smc_limits_stage_label(SmcLimitsStage.ServiceMatchingFailed) == "service_matching_failed"
+    assert smc_limits_stage_label(SmcLimitsStage.ServiceLookupFailed) == "service_lookup_failed"
+    assert smc_limits_stage_label(SmcLimitsStage.ServiceOpenFailed) == "service_open_failed"
+    assert smc_limits_stage_label(SmcLimitsStage.ServiceOpenNullConnection) == "service_open_null_connection"
+    assert smc_limits_stage_label(SmcLimitsStage.TaskDeallocateFailed) == "task_deallocate_failed"
+    assert smc_limits_stage_label(SmcLimitsStage.ConnectionCloseFailed) == "connection_close_failed"
+    assert smc_limits_stage_label(SmcLimitsStage.ServiceReleaseFailed) == "service_release_failed"
+    assert smc_limits_stage_label(SmcLimitsStage.CleanupFailed) == "cleanup_failed"
+    assert smc_limits_stage_label(SmcLimitsStage.StoppedUnexpected) == "stopped_unexpected"
+    assert smc_limits_stage_label(SmcLimitsStage.Complete) == "complete"
+
+    assert smc_limits_key_stage_label(SmcLimitsKeyStage.NotAttempted) == "not_attempted"
+    assert smc_limits_key_stage_label(SmcLimitsKeyStage.MetadataOk) == "metadata_ok"
+    assert smc_limits_key_stage_label(SmcLimitsKeyStage.ZeroSizePlaceholder) == "zero_size_placeholder"
+    assert smc_limits_key_stage_label(SmcLimitsKeyStage.AbsentSmcNotFound) == "absent_smc_not_found"
+    assert smc_limits_key_stage_label(SmcLimitsKeyStage.DeniedNotPrivileged) == "denied_not_privileged"
+    assert smc_limits_key_stage_label(SmcLimitsKeyStage.DeniedNotPermitted) == "denied_not_permitted"
+    assert smc_limits_key_stage_label(SmcLimitsKeyStage.IokitNotFound) == "iokit_not_found"
+    assert smc_limits_key_stage_label(SmcLimitsKeyStage.UnexpectedTransportFailure) == "unexpected_transport_failure"
+    assert smc_limits_key_stage_label(SmcLimitsKeyStage.OutputCountMismatch) == "output_count_mismatch"
+    assert smc_limits_key_stage_label(SmcLimitsKeyStage.UnexpectedSmcResult) == "unexpected_smc_result"
+    assert smc_limits_key_stage_label(SmcLimitsKeyStage.MissingMetadataType) == "missing_metadata_type"
+    assert smc_limits_key_stage_label(SmcLimitsKeyStage.MetadataSizeInvalid) == "metadata_size_invalid"
+}

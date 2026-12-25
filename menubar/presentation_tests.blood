@@ -1,0 +1,404 @@
+namespace clot
+
+priv fn presentation_reading(percentage: Option<u64>, charging: ChargeState, external_power: ExternalPower) -> BatteryReading {
+    BatteryReading { percentage, charging, external_power }
+}
+
+test "discharging on battery shows percentage and filled drop" {
+    let r = presentation_reading(.Some(45u64), ChargeState.Discharging, ExternalPower.Disconnected)
+    assert menu_text(r, false, true, false) == MenuText {
+        title: "45%",
+        battery: "Battery: 45%",
+        charging: "Discharging",
+        power: "On battery power",
+        hint: "",
+        tooltip: "Clot. Battery: 45%. Discharging. On battery power.",
+        symbol: "drop.fill",
+    }
+}
+
+test "charging on AC reports charging and connected external power" {
+    let r = presentation_reading(.Some(30u64), ChargeState.Charging, ExternalPower.Connected)
+    let text = menu_text(r, false, true, false)
+    assert text.title == "30%"
+    assert text.battery == "Battery: 30%"
+    assert text.charging == "Charging"
+    assert text.power == "External power connected"
+    assert text.hint == ""
+    assert text.symbol == "drop.fill"
+    assert text.tooltip == "Clot. Battery: 30%. Charging. External power connected."
+}
+
+test "fully charged on AC reports Fully charged" {
+    let r = presentation_reading(.Some(100u64), ChargeState.Charged, ExternalPower.Connected)
+    let text = menu_text(r, false, true, false)
+    assert text.title == "100%"
+    assert text.battery == "Battery: 100%"
+    assert text.charging == "Fully charged"
+    assert text.power == "External power connected"
+    assert text.hint == ""
+    assert text.symbol == "drop.fill"
+}
+
+test "AC connected while not charging reports observed state without a limit claim" {
+    let r = presentation_reading(.Some(80u64), ChargeState.NotCharging, ExternalPower.Connected)
+    let text = menu_text(r, false, true, false)
+    assert text.title == "80%"
+    assert text.battery == "Battery: 80%"
+    assert text.charging == "Not charging"
+    assert text.power == "External power connected"
+    assert text.hint == ""
+    assert text.symbol == "drop.fill"
+    assert text.tooltip == "Clot. Battery: 80%. Not charging. External power connected."
+}
+
+test "fresh unknown charging keeps battery and external power rows" {
+    let r = presentation_reading(.Some(55u64), ChargeState.Unknown, ExternalPower.Connected)
+    let text = menu_text(r, false, true, false)
+    assert text.title == "55%"
+    assert text.battery == "Battery: 55%"
+    assert text.charging == "Charging status unknown"
+    assert text.power == "External power connected"
+    assert text.hint == ""
+    assert text.symbol == "drop.fill"
+}
+
+test "manual-only mode keeps every row and adds the manual refresh hint" {
+    let r = presentation_reading(.Some(80u64), ChargeState.NotCharging, ExternalPower.Connected)
+    let text = menu_text(r, false, false, false)
+    assert text == MenuText {
+        title: "80%",
+        battery: "Battery: 80%",
+        charging: "Not charging",
+        power: "External power connected",
+        hint: "Manual refresh only",
+        tooltip: "Clot. Battery: 80%. Not charging. External power connected. Manual refresh only.",
+        symbol: "drop.fill",
+    }
+}
+
+test "manual-only mode with no percentage shows unavailable battery and manual hint" {
+    let r = presentation_reading(.None, ChargeState.Unknown, ExternalPower.Connected)
+    let text = menu_text(r, false, false, false)
+    assert text.title == "—"
+    assert text.battery == "Battery: unavailable"
+    assert text.charging == "Charging status unknown"
+    assert text.power == "External power connected"
+    assert text.hint == "Manual refresh only"
+    assert text.symbol == "drop"
+    assert text.tooltip == "Clot. Battery: unavailable. Charging status unknown. External power connected. Manual refresh only."
+}
+
+test "stale reading never shows the old percentage, filled drop, or old charging as current" {
+    let r = presentation_reading(.Some(80u64), ChargeState.NotCharging, ExternalPower.Connected)
+    let text = menu_text(r, true, true, false)
+    assert text == MenuText {
+        title: "—",
+        battery: "Battery: unavailable",
+        charging: "Charging status unknown",
+        power: "External power connected",
+        hint: "Reading unavailable — refresh to retry",
+        tooltip: "Clot. Battery: unavailable. Charging status unknown. External power connected. Reading unavailable — refresh to retry.",
+        symbol: "drop",
+    }
+}
+
+test "stale reading does not present previously charging state as current" {
+    let r = presentation_reading(.Some(42u64), ChargeState.Charging, ExternalPower.Connected)
+    let text = menu_text(r, true, true, false)
+    assert text.title == "—"
+    assert text.battery == "Battery: unavailable"
+    assert text.charging == "Charging status unknown"
+    assert text.power == "External power connected"
+    assert text.hint == "Reading unavailable — refresh to retry"
+    assert text.symbol == "drop"
+
+    let charged = presentation_reading(.Some(100u64), ChargeState.Charged, ExternalPower.Connected)
+    assert menu_text(charged, true, true, false).charging == "Charging status unknown"
+    assert menu_text(charged, true, true, false).title == "—"
+}
+
+test "stale reading in manual mode keeps both manual-only and unavailable hints" {
+    let r = presentation_reading(.Some(64u64), ChargeState.Discharging, ExternalPower.Disconnected)
+    let text = menu_text(r, true, false, false)
+    assert text.title == "—"
+    assert text.battery == "Battery: unavailable"
+    assert text.charging == "Charging status unknown"
+    assert text.power == "On battery power"
+    assert text.hint == "Manual refresh only — reading unavailable"
+    assert text.symbol == "drop"
+    assert text.tooltip == "Clot. Battery: unavailable. Charging status unknown. On battery power. Manual refresh only — reading unavailable."
+}
+
+test "fresh missing percentage preserves independently valid charging and external power" {
+    let charging = presentation_reading(.None, ChargeState.Charging, ExternalPower.Connected)
+    let ac_text = menu_text(charging, false, true, false)
+    assert ac_text.title == "—"
+    assert ac_text.battery == "Battery: unavailable"
+    assert ac_text.charging == "Charging"
+    assert ac_text.power == "External power connected"
+    assert ac_text.hint == ""
+    assert ac_text.symbol == "drop"
+    assert ac_text.tooltip == "Clot. Battery: unavailable. Charging. External power connected."
+
+    let discharging = presentation_reading(.None, ChargeState.Discharging, ExternalPower.Disconnected)
+    let battery_text = menu_text(discharging, false, true, false)
+    assert battery_text.title == "—"
+    assert battery_text.battery == "Battery: unavailable"
+    assert battery_text.charging == "Discharging"
+    assert battery_text.power == "On battery power"
+    assert battery_text.hint == ""
+    assert battery_text.symbol == "drop"
+
+    let charged = presentation_reading(.None, ChargeState.Charged, ExternalPower.Connected)
+    let charged_text = menu_text(charged, false, true, false)
+    assert charged_text.charging == "Fully charged"
+    assert charged_text.power == "External power connected"
+    assert charged_text.symbol == "drop"
+
+    let not_charging = presentation_reading(.None, ChargeState.NotCharging, ExternalPower.Connected)
+    let not_charging_text = menu_text(not_charging, false, true, false)
+    assert not_charging_text.charging == "Not charging"
+    assert not_charging_text.power == "External power connected"
+    assert not_charging_text.title == "—"
+}
+
+test "missing percentage with unknown external power maps to unknown power row" {
+    let r = presentation_reading(.None, ChargeState.Unknown, ExternalPower.Unknown)
+    let text = menu_text(r, false, true, false)
+    assert text == MenuText {
+        title: "—",
+        battery: "Battery: unavailable",
+        charging: "Charging status unknown",
+        power: "Power source unknown",
+        hint: "",
+        tooltip: "Clot. Battery: unavailable. Charging status unknown. Power source unknown.",
+        symbol: "drop",
+    }
+}
+
+test "extreme valid percentages 0 and 100 render and keep the filled drop" {
+    let empty = presentation_reading(.Some(0u64), ChargeState.Discharging, ExternalPower.Disconnected)
+    let empty_text = menu_text(empty, false, true, false)
+    assert empty_text.title == "0%"
+    assert empty_text.battery == "Battery: 0%"
+    assert empty_text.symbol == "drop.fill"
+    assert empty_text.charging == "Discharging"
+    assert empty_text.power == "On battery power"
+
+    let full = presentation_reading(.Some(100u64), ChargeState.Charged, ExternalPower.Connected)
+    let full_text = menu_text(full, false, true, false)
+    assert full_text.title == "100%"
+    assert full_text.battery == "Battery: 100%"
+    assert full_text.symbol == "drop.fill"
+    assert full_text.charging == "Fully charged"
+    assert full_text.power == "External power connected"
+}
+
+test "percentages above 100 are never shown" {
+    let over = presentation_reading(.Some(101u64), ChargeState.Charging, ExternalPower.Connected)
+    let over_text = menu_text(over, false, true, false)
+    assert over_text.title == "—"
+    assert over_text.battery == "Battery: unavailable"
+    assert over_text.charging == "Charging"
+    assert over_text.power == "External power connected"
+    assert over_text.hint == ""
+    assert over_text.symbol == "drop"
+    assert over_text.tooltip == "Clot. Battery: unavailable. Charging. External power connected."
+
+    let absurd = presentation_reading(.Some(std.u64.MAX), ChargeState.Unknown, ExternalPower.Unknown)
+    let absurd_text = menu_text(absurd, false, false, false)
+    assert absurd_text.title == "—"
+    assert absurd_text.battery == "Battery: unavailable"
+    assert absurd_text.charging == "Charging status unknown"
+    assert absurd_text.power == "Power source unknown"
+    assert absurd_text.hint == "Manual refresh only"
+    assert absurd_text.symbol == "drop"
+}
+
+test "stale extreme valid percentages are hidden like any stale percentage" {
+    let empty = presentation_reading(.Some(0u64), ChargeState.Discharging, ExternalPower.Disconnected)
+    let empty_text = menu_text(empty, true, true, false)
+    assert empty_text.title == "—"
+    assert empty_text.battery == "Battery: unavailable"
+    assert empty_text.charging == "Charging status unknown"
+    assert empty_text.symbol == "drop"
+    assert empty_text.hint == "Reading unavailable — refresh to retry"
+
+    let full = presentation_reading(.Some(100u64), ChargeState.Charged, ExternalPower.Connected)
+    let full_text = menu_text(full, true, true, false)
+    assert full_text.title == "—"
+    assert full_text.battery == "Battery: unavailable"
+    assert full_text.charging == "Charging status unknown"
+    assert full_text.symbol == "drop"
+}
+
+test "completely unavailable sample renders unknown rows with a drop outline" {
+    let r = BatteryReading.from_sample(BatterySample.unavailable())
+    let text = menu_text(r, false, true, false)
+    assert text == MenuText {
+        title: "—",
+        battery: "Battery: unavailable",
+        charging: "Charging status unknown",
+        power: "Power source unknown",
+        hint: "",
+        tooltip: "Clot. Battery: unavailable. Charging status unknown. Power source unknown.",
+        symbol: "drop",
+    }
+}
+
+test "absent battery sample keeps valid external power but has no percentage" {
+    let sample = BatterySample {
+        present: .Some(false),
+        current_capacity: .Some(90i64),
+        max_capacity: .Some(100i64),
+        is_charging: .Some(true),
+        is_charged: .Some(false),
+        power_source: PowerSourceKind.AcPower,
+    }
+    let text = menu_text(BatteryReading.from_sample(sample), false, true, false)
+    assert text.title == "—"
+    assert text.battery == "Battery: unavailable"
+    assert text.charging == "Charging status unknown"
+    assert text.power == "External power connected"
+    assert text.hint == ""
+    assert text.symbol == "drop"
+}
+
+test "every charging state has one concise human-readable row" {
+    let connected = ExternalPower.Connected
+    assert menu_text(presentation_reading(.Some(50u64), ChargeState.Charging, connected), false, true, false).charging == "Charging"
+    assert menu_text(presentation_reading(.Some(50u64), ChargeState.Charged, connected), false, true, false).charging == "Fully charged"
+    assert menu_text(presentation_reading(.Some(50u64), ChargeState.NotCharging, connected), false, true, false).charging == "Not charging"
+    assert menu_text(presentation_reading(.Some(50u64), ChargeState.Discharging, connected), false, true, false).charging == "Discharging"
+    assert menu_text(presentation_reading(.Some(50u64), ChargeState.Unknown, connected), false, true, false).charging == "Charging status unknown"
+}
+
+test "missing capacities with valid charging fields keep charging and external power" {
+    let sample = BatterySample {
+        present: .Some(true),
+        current_capacity: .None,
+        max_capacity: .Some(100i64),
+        is_charging: .Some(true),
+        is_charged: .Some(false),
+        power_source: PowerSourceKind.AcPower,
+    }
+    let r = BatteryReading.from_sample(sample)
+    assert r.percentage is .None
+    let text = menu_text(r, false, true, false)
+    assert text.title == "—"
+    assert text.battery == "Battery: unavailable"
+    assert text.charging == "Charging"
+    assert text.power == "External power connected"
+    assert text.hint == ""
+    assert text.symbol == "drop"
+    assert text.tooltip == "Clot. Battery: unavailable. Charging. External power connected."
+}
+
+test "actual battery-power omitted-charged sample transitions to fresh discharging menu" {
+    let sample = BatterySample {
+        present: .Some(true),
+        current_capacity: .Some(64i64),
+        max_capacity: .Some(100i64),
+        is_charging: .Some(false),
+        is_charged: .None,
+        charged_key: ChargedKeyState.Omitted,
+        power_source: PowerSourceKind.BatteryPower,
+        power_source_provenance: PowerSourceProvenance.DirectAgrees,
+    }
+    let reading = BatteryReading.from_sample(sample)
+    assert reading.percentage == .Some(64u64)
+    assert reading.charging == ChargeState.Discharging
+    assert reading.external_power == ExternalPower.Disconnected
+
+    // Start fresh on AC, then run the real automatic source -> dispatch -> completion path.
+    let ac_reading = BatteryReading {
+        percentage: .Some(64u64),
+        charging: ChargeState.NotCharging,
+        external_power: ExternalPower.Connected,
+    }
+    let state = menu_initial()
+    assert menu_transition(mut state, 1u32, ac_reading) == (2u32 | 4u32)
+    assert menu_transition(mut state, 9u32, ac_reading) == 4u32
+    assert !state.stale
+    assert menu_text(state.reading, state.stale, state.automatic, state.retrying).charging == "Not charging"
+
+    assert menu_transition(mut state, 3u32, reading) == 1u32
+    assert menu_transition(mut state, 7u32, reading) == 2u32
+    assert menu_transition(mut state, 9u32, reading) == 4u32
+    assert !state.stale
+    assert state.reading == reading
+    assert menu_text(state.reading, state.stale, state.automatic, state.retrying) == MenuText {
+        title: "64%",
+        battery: "Battery: 64%",
+        charging: "Discharging",
+        power: "On battery power",
+        hint: "",
+        tooltip: "Clot. Battery: 64%. Discharging. On battery power.",
+        symbol: "drop.fill",
+    }
+}
+
+test "stale automatic retrying shows honest retry hint and tooltip" {
+    let r = presentation_reading(.Some(80u64), ChargeState.NotCharging, ExternalPower.Connected)
+    let text = menu_text(r, true, true, true)
+    assert text == MenuText {
+        title: "—",
+        battery: "Battery: unavailable",
+        charging: "Charging status unknown",
+        power: "External power connected",
+        hint: "Reading unavailable — retrying automatically",
+        tooltip: "Clot. Battery: unavailable. Charging status unknown. External power connected. Reading unavailable — retrying automatically.",
+        symbol: "drop",
+    }
+    // Manual mode never claims automatic retries.
+    let manual = menu_text(r, true, false, true)
+    assert manual.hint == "Manual refresh only — reading unavailable"
+    assert manual.tooltip == "Clot. Battery: unavailable. Charging status unknown. External power connected. Manual refresh only — reading unavailable."
+    // Fresh states keep their existing hints.
+    assert menu_text(r, false, true, true).hint == ""
+    assert menu_text(r, false, false, true).hint == "Manual refresh only"
+}
+
+test "retry hint tracks armed retry and stale clears only on a good completion" {
+    let reading = presentation_reading(.Some(80u64), ChargeState.NotCharging, ExternalPower.Connected)
+    let state = menu_initial()
+    assert menu_transition(mut state, 1u32, reading) == (2u32 | 4u32)
+    assert menu_transition(mut state, 9u32, reading) == 4u32
+    assert !state.stale
+    assert !state.retrying
+    assert menu_text(state.reading, state.stale, state.automatic, state.retrying).hint == ""
+
+    // Failed manual read arms the first retry: stale with the retrying hint.
+    assert menu_transition(mut state, 4u32, reading) == 2u32
+    let failed = presentation_reading(.None, ChargeState.Unknown, ExternalPower.Connected)
+    assert menu_transition(mut state, 9u32, failed) == (4u32 | 8u32)
+    assert state.stale
+    assert state.retrying
+    let retrying_text = menu_text(state.reading, state.stale, state.automatic, state.retrying)
+    assert retrying_text.title == "—"
+    assert retrying_text.hint == "Reading unavailable — retrying automatically"
+    assert retrying_text.tooltip == "Clot. Battery: unavailable. Charging status unknown. External power connected. Reading unavailable — retrying automatically."
+
+    // The timer fired and a read is in flight: no timer is armed, so the hint is honest.
+    assert menu_transition(mut state, 8u32, reading) == 2u32
+    assert state.stale
+    assert !state.retrying
+    assert menu_text(state.reading, state.stale, state.automatic, state.retrying).hint == "Reading unavailable — refresh to retry"
+
+    // A failed retry arms the 30 s retry and repaints the retrying hint.
+    assert menu_transition(mut state, 9u32, failed) == (4u32 | 16u32)
+    assert state.stale
+    assert state.retrying
+    assert menu_text(state.reading, state.stale, state.automatic, state.retrying).hint == "Reading unavailable — retrying automatically"
+
+    // Only a good completion clears stale and the hint.
+    assert menu_transition(mut state, 8u32, reading) == 2u32
+    assert menu_transition(mut state, 9u32, reading) == 4u32
+    assert !state.stale
+    assert !state.retrying
+    let fresh_text = menu_text(state.reading, state.stale, state.automatic, state.retrying)
+    assert fresh_text.title == "80%"
+    assert fresh_text.hint == ""
+    assert fresh_text.tooltip == "Clot. Battery: 80%. Not charging. External power connected."
+}

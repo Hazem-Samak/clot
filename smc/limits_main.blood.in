@@ -1,0 +1,145 @@
+namespace clot.smc
+
+// Non-default, one-shot Phase 3B.3 metadata-only diagnostic entry.
+// Staging only: keep this file as limits_main.blood.in outside Blood discovery. In a fresh
+// disposable copy, copy this file to main.blood and add
+//   entry: "clot.smc.main"
+// to the staged copy's package.blood. This entry has no inputs and no options. On one
+// unprivileged type-0 connection it attempts READ_KEY_INFO (selector 2, command 9) at most
+// once each for CH0B, CH0C, CHTE, bfD0, bfE0, bfF0 in that fixed order. It never requests a
+// value, writes, retries, scans, or prints while connected. Expected per-key negatives
+// (two IOKit denial codes, IOKit not found, SMC 0x84, zero-size placeholder) advance once
+// to the next key; any other unexpected outcome stops immediately and only cleanup remains.
+
+priv fn smc_limits_run_once() -> SmcLimitsReport needs { AppleSmcReadOnlySys } {
+    // Pure hard gates for all six fixed index/key canonical 80-byte requests before any
+    // native call, including geteuid/task/matching.
+    let inputs = match smc_limits_admit_all() {
+        .Some(value) => value,
+        .None => return smc_limits_empty_report(SmcLimitsStage.GateRejected),
+    }
+
+    // Preflight: only unprivileged non-root execution is permitted.
+    if AppleSmcReadOnlySys.geteuid() == 0u32 {
+        let report = smc_limits_empty_report(SmcLimitsStage.RootNotAllowed)
+        report.non_root = .Some(false)
+        return report
+    }
+
+    // Acquire one task send right from task_self_trap; null means unavailable.
+    let task = AppleSmcReadOnlySys.task_self_trap()
+    if task == 0u32 {
+        let report = smc_limits_empty_report(SmcLimitsStage.TaskPortUnavailable)
+        report.non_root = .Some(true)
+        return report
+    }
+
+    // Acquire the exact AppleSMC matching dictionary, then consume it immediately.
+    let matching = match AppleSmcReadOnlySys.io_service_matching(c"AppleSMC") {
+        .Some(pointer) => pointer,
+        .None => {
+            let report = smc_limits_empty_report(SmcLimitsStage.ServiceMatchingFailed)
+            report.non_root = .Some(true)
+            report.task_dealloc_rc = .Some(AppleSmcReadOnlySys.mach_port_deallocate(task, task))
+            return report
+        }
+    }
+    // kIOMainPortDefault is 0: use the documented default main port without acquiring one.
+    let service = AppleSmcReadOnlySys.io_service_get_matching_service(0u32, matching)
+    if service == 0u32 {
+        let report = smc_limits_empty_report(SmcLimitsStage.ServiceLookupFailed)
+        report.non_root = .Some(true)
+        report.task_dealloc_rc = .Some(AppleSmcReadOnlySys.mach_port_deallocate(task, task))
+        return report
+    }
+
+    // Open type 0 connection using the default main port and acquired task send right.
+    let connection: u32 = 0u32
+    let open_rc = AppleSmcReadOnlySys.io_service_open(service, task, 0u32, mut connection)
+    let task_cleanup_rc = AppleSmcReadOnlySys.mach_port_deallocate(task, task)
+    if open_rc != SMC_IOKIT_SUCCESS || connection == 0u32 {
+        let service_cleanup_rc = AppleSmcReadOnlySys.io_object_release(service)
+        let stage = if open_rc == SMC_IOKIT_SUCCESS {
+            SmcLimitsStage.ServiceOpenNullConnection
+        } else {
+            SmcLimitsStage.ServiceOpenFailed
+        }
+        let report = smc_limits_empty_report(stage)
+        report.non_root = .Some(true)
+        report.open_rc = .Some(open_rc)
+        report.task_dealloc_rc = .Some(task_cleanup_rc)
+        report.service_release_rc = .Some(service_cleanup_rc)
+        return report
+    }
+
+    // Fail closed: a failed task-right deallocation after a successful open forbids every
+    // method call. Close the connection and release the service once, then report failure.
+    if task_cleanup_rc != 0i32 {
+        let close_rc = AppleSmcReadOnlySys.io_service_close(connection)
+        let service_cleanup_rc = AppleSmcReadOnlySys.io_object_release(service)
+        let report = smc_limits_empty_report(SmcLimitsStage.TaskDeallocateFailed)
+        report.non_root = .Some(true)
+        report.open_rc = .Some(open_rc)
+        report.task_dealloc_rc = .Some(task_cleanup_rc)
+        report.service_release_rc = .Some(service_cleanup_rc)
+        report.connection_close_rc = .Some(close_rc)
+        return report
+    }
+
+    // At most six fixed keys in order, once each. Each call has a fresh zeroed output
+    // record and a fresh 80-byte capacity. Fixed stack storage only while connected.
+    let keys: [SmcLimitsKeyReport; 6] = smc_limits_initial_keys()
+    let attempted: u64 = 0u64
+    let index: u64 = 0u64
+    let stopped: bool = false
+    let input_size: std.ffi.CSize = std.ffi.CSize.from_u64(SMC_KEY_DATA_SIZE)
+    while index < SMC_LIMITS_KEY_COUNT && !stopped {
+        let output = smc_key_data_zeroed()
+        let output_size: std.ffi.CSize = std.ffi.CSize.from_u64(SMC_KEY_DATA_SIZE)
+        let input = inputs[index].clone()
+        let call_rc = AppleSmcReadOnlySys.io_connect_call_struct_method(
+            connection,
+            SMC_LIMITS_SELECTOR,
+            input,
+            input_size,
+            mut output,
+            mut output_size,
+        )
+        let output_count = output_size.to_u64()
+        attempted = index + 1u64
+        let entry = smc_limits_classify_key(index, call_rc, output_count, output)
+        keys[index] = entry
+        if smc_limits_key_continues(entry.stage) {
+            index = index + 1u64
+        } else {
+            stopped = true
+        }
+    }
+
+    // Clean up before finalizing, formatting, or reporting. Close once, then release service.
+    let close_rc = AppleSmcReadOnlySys.io_service_close(connection)
+    let service_cleanup_rc = AppleSmcReadOnlySys.io_object_release(service)
+
+    let stage = if stopped {
+        SmcLimitsStage.StoppedUnexpected
+    } else {
+        SmcLimitsStage.Complete
+    }
+    let report = smc_limits_empty_report(stage)
+    report.non_root = .Some(true)
+    report.open_rc = .Some(open_rc)
+    report.attempted = attempted
+    report.keys = keys
+    report.task_dealloc_rc = .Some(task_cleanup_rc)
+    report.service_release_rc = .Some(service_cleanup_rc)
+    report.connection_close_rc = .Some(close_rc)
+    smc_limits_finalize_stage(mut report)
+    report
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { AppleSmcReadOnlySys } {
+        let report = smc_limits_run_once()
+        std.sys.Stdio.write_out(smc_limits_format_report(report))?
+    }
+}

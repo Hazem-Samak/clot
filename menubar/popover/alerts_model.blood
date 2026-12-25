@@ -1,0 +1,224 @@
+namespace clot
+
+// Pure, session-only notification policy for Clot (Blood 0.0.22).
+//
+// observe_alerts returns a bitmask for notifications raised by the newest reading:
+//   1  low      battery fell to or below the low threshold while discharging
+//   2  reached  battery crossed up to the configured, verified charge limit
+//   4  started  charging began
+//   8  stopped  charging ended
+//
+// Bit 2 reports only that the configured limit was reached. It does not claim that
+// macOS enforced the limit, stopped charging, or persisted the setting.
+// This model performs no I/O and does not send notifications.
+
+/// Notification preferences. All four alerts are opt-in; threshold is a percentage.
+@derive(Copy)
+priv struct AlertPrefs {
+    low: bool,
+    limit: bool,
+    start: bool,
+    stop: bool,
+    threshold: u64,
+}
+
+/// Session state for threshold crossings, limit tracking, and charging transitions.
+/// Callers should obtain it from empty_alert_session and treat it as opaque.
+@derive(Copy)
+priv struct AlertSession {
+    initialized: bool,
+    last_percent: u64,
+    last_charging: bool,
+    low_armed: bool,
+    limit_armed: bool,
+    previous_limit: u64,
+    latched_limit: u64,
+    prefs: AlertPrefs,
+}
+
+/// Default preferences: every notification off, low threshold 20%.
+priv fn default_alerts() -> AlertPrefs {
+    AlertPrefs {
+        low: false,
+        limit: false,
+        start: false,
+        stop: false,
+        threshold: 20u64,
+    }
+}
+
+/// Low-battery threshold for picker index 0..=4 (10, 15, 20, 25, 30), else None.
+priv fn alert_threshold(index: i64) -> Option<u64> {
+    if index < 0 || index > 4 { return .None }
+    .Some(10 + 5 * index.to_u64())
+}
+
+/// Picker index for a stored threshold, with unknown values falling back to index 2 (20%).
+priv fn threshold_index(value: u64) -> i64 {
+    if value < 10 || value > 30 || value % 5 != 0 { return 2 }
+    ((value - 10) / 5).to_i64()
+}
+
+/// A fresh session with no previous reading. The first valid reading only initializes it.
+priv fn empty_alert_session() -> AlertSession {
+    AlertSession {
+        initialized: false,
+        last_percent: 0u64,
+        last_charging: false,
+        low_armed: false,
+        limit_armed: false,
+        previous_limit: 0,
+        latched_limit: 0,
+        prefs: default_alerts(),
+    }
+}
+
+/// Returns the percentage only for a known, coherent reading; otherwise None.
+/// Coherent means Charging/Charged/NotCharging with Connected, or Discharging with
+/// Disconnected. Missing/out-of-range percentages and unknown states are unavailable.
+priv fn alerts_valid_percent(reading: BatteryReading) -> Option<u64> {
+    let .Some(percent) = reading.percentage else { return .None }
+    if percent > 100u64 { return .None }
+    if reading.charging == ChargeState.Unknown { return .None }
+    if reading.external_power == ExternalPower.Unknown { return .None }
+    if reading.charging == ChargeState.Discharging {
+        if reading.external_power != ExternalPower.Disconnected { return .None }
+        return .Some(percent)
+    }
+    if reading.external_power != ExternalPower.Connected { return .None }
+    .Some(percent)
+}
+
+/// Only 80, 85, 90, 95 and 100 are supported, verified charge limits.
+priv fn alerts_supported_limit(limit: Option<u64>) -> u64 {
+    let .Some(value) = limit else { return 0 }
+    if offered(value) { value } else { 0 }
+}
+
+/// Low rearm via percentage requires at least threshold + 2, without overflowing
+/// for an arbitrary caller-supplied threshold.
+priv fn alerts_low_level_rearmed(percent: u64, threshold: u64) -> bool {
+    if threshold > 100u64 { return false }
+    percent >= threshold + 2u64
+}
+
+/// Limit rearm via percentage requires falling at least 2 below the limit.
+priv fn alerts_limit_below_rearmed(percent: u64, limit: u64) -> bool {
+    percent + 2u64 <= limit
+}
+
+/// Observes one battery reading and returns the notification bitmask for it.
+///
+/// The first valid reading after an empty session or an invalid/unavailable reading
+/// never alerts; it only establishes the baseline. Invalid or incoherent readings clear
+/// all session state. Low alerts require a downward threshold crossing on battery power
+/// and rearm at threshold + 2 or any connected reading. Limit alerts require an upward
+/// crossing to the same verified supported limit on both samples, with observed charging
+/// on the earlier sample and a connected current reading; they rearm on disconnect or at
+/// least 2 below the limit. Charging started/stopped follow coherent state changes,
+/// including charging -> discharging for an unplug. Crossings are consumed even while
+/// their notification is off, and a call that changes preferences never synthesizes an
+/// alert for the changed preference.
+priv fn observe_alerts(
+    mut session: AlertSession,
+    reading: BatteryReading,
+    prefs: AlertPrefs,
+    limit: Option<u64>,
+) -> u64 {
+    let .Some(percent) = alerts_valid_percent(reading) else {
+        session = empty_alert_session()
+        return 0u64
+    }
+    let connected = reading.external_power == ExternalPower.Connected
+    let discharging = reading.charging == ChargeState.Discharging
+    let charging = reading.charging == ChargeState.Charging
+    let current_limit = alerts_supported_limit(limit)
+
+    if !session.initialized {
+        session.initialized = true
+        session.last_percent = percent
+        session.last_charging = charging
+        session.low_armed = connected || percent > prefs.threshold
+        session.limit_armed = true
+        session.previous_limit = current_limit
+        session.latched_limit = current_limit
+        session.prefs = prefs
+        return 0u64
+    }
+
+    let low_pref_changed = prefs.low != session.prefs.low || prefs.threshold != session.prefs.threshold
+    let limit_pref_changed = prefs.limit != session.prefs.limit
+    let start_pref_changed = prefs.start != session.prefs.start
+    let stop_pref_changed = prefs.stop != session.prefs.stop
+    let threshold = prefs.threshold
+    let bits: u64 = 0u64
+
+    // Low battery: only a downward crossing while discharging on battery, once per
+    // descent. The crossing consumes the armed state even if the preference is off so
+    // enabling it later cannot replay the crossing.
+    let low_crossing = session.last_percent > threshold
+        && percent <= threshold
+        && alert_threshold(threshold_index(threshold)) == .Some(threshold)
+        && discharging
+        && !connected
+    if session.prefs.threshold != threshold {
+        session.low_armed = connected || percent > threshold
+    } else if low_crossing {
+        if session.low_armed && prefs.low && !low_pref_changed {
+            bits += 1u64
+        }
+        session.low_armed = false
+    } else if connected || alerts_low_level_rearmed(percent, threshold) {
+        session.low_armed = true
+    }
+
+    // Reached limit: upward crossing to the same verified supported limit on both
+    // samples, charging observed on the earlier sample, connected on the current one.
+    // Reaching while charging still counts as reached; enforcement is never inferred.
+    if current_limit != 0 {
+        if session.latched_limit != current_limit {
+            // A different configured limit starts with its own fresh latch.
+            session.latched_limit = current_limit
+            session.limit_armed = true
+        }
+        let same_limit = session.previous_limit == current_limit
+        let limit_crossing = same_limit
+            && session.last_percent < current_limit
+            && percent >= current_limit
+            && connected
+            && session.last_charging
+        if limit_crossing {
+            if session.limit_armed && prefs.limit && !limit_pref_changed {
+                bits += 2u64
+            }
+            session.limit_armed = false
+        } else if !connected || alerts_limit_below_rearmed(percent, current_limit) {
+            session.limit_armed = true
+        }
+        session.previous_limit = current_limit
+    } else {
+        // Without a verified supported limit the latch is preserved, but disconnect
+        // (or falling 2 below the last latched limit) still rearms it.
+        session.previous_limit = 0
+        if !connected || alerts_limit_below_rearmed(percent, session.latched_limit) {
+            session.limit_armed = true
+        }
+    }
+
+    // Charging transitions require two known coherent readings. Unplugging a charging
+    // battery produces a coherent Discharging/Disconnected reading, so it counts as stopped.
+    if charging && !session.last_charging {
+        if prefs.start && !start_pref_changed {
+            bits += 4u64
+        }
+    } else if !charging && session.last_charging {
+        if prefs.stop && !stop_pref_changed {
+            bits += 8u64
+        }
+    }
+
+    session.prefs = prefs
+    session.last_percent = percent
+    session.last_charging = charging
+    bits
+}

@@ -1,0 +1,109 @@
+namespace clot
+
+/// Inclusive bounds for a plausible battery voltage in millivolts.
+priv const FLOW_MIN_VOLTAGE_MV: i64 = 5_000i64
+priv const FLOW_MAX_VOLTAGE_MV: i64 = 25_000i64
+
+/// Inclusive bounds for a plausible signed battery current in milliamps.
+priv const FLOW_MIN_CURRENT_MA: i64 = -15_000i64
+priv const FLOW_MAX_CURRENT_MA: i64 = 15_000i64
+
+/// 1 mV * 1 mA = 1 µW, and one tenth of a watt is 100,000 µW.
+priv const FLOW_UW_PER_TENTH_WATT: i64 = 100_000i64
+priv const FLOW_HALF_TENTH_UW: i64 = 50_000i64
+
+/// 200 W expressed in µW. Products above this magnitude are rejected before rounding.
+priv const FLOW_MAX_PRODUCT_UW: i64 = 200_000_000i64
+
+/// True only for a zero-power flow from a connected, not-charging battery.
+priv fn flow_idle_zero(
+    external_power: ExternalPower,
+    connected: bool,
+    product_uw: i64,
+) -> Option<i64> {
+    if external_power != ExternalPower.Connected || !connected { return .None }
+    if product_uw != 0i64 { return .None }
+    .Some(0i64)
+}
+
+/// Converts a validated reading and raw power fields into signed tenths of a watt.
+///
+/// Voltage is positive millivolts and current is signed milliamps, so a positive product is
+/// charging flow and a negative product is battery draw. Charging requires Charging/Connected
+/// with both raw flags true; discharge requires Discharging/Disconnected with both raw flags
+/// false; zero is accepted only for NotCharging or Charged, Connected, connected true and
+/// charging false. Missing or invalid levels, missing flags, unsupported or mismatched states,
+/// out-of-range inputs, products above 200 W and nonzero flows that round to zero are rejected.
+priv fn flow_watts(
+    reading: BatteryReading,
+    voltage_mv: Option<i64>,
+    current_ma: Option<i64>,
+    connected: Option<bool>,
+    charging: Option<bool>,
+) -> Option<i64> {
+    let .Some(level) = reading.percentage else { return .None }
+    if level > 100u64 { return .None }
+    let .Some(voltage) = voltage_mv else { return .None }
+    let .Some(current) = current_ma else { return .None }
+    let .Some(is_connected) = connected else { return .None }
+    let .Some(is_charging) = charging else { return .None }
+    if voltage < FLOW_MIN_VOLTAGE_MV || voltage > FLOW_MAX_VOLTAGE_MV { return .None }
+    if current < FLOW_MIN_CURRENT_MA || current > FLOW_MAX_CURRENT_MA { return .None }
+
+    let product_uw = voltage * current
+    if product_uw > FLOW_MAX_PRODUCT_UW || product_uw < -FLOW_MAX_PRODUCT_UW { return .None }
+
+    if is_charging {
+        if reading.charging != ChargeState.Charging { return .None }
+        if reading.external_power != ExternalPower.Connected || !is_connected { return .None }
+        if product_uw <= 0i64 { return .None }
+        let tenths = (product_uw + FLOW_HALF_TENTH_UW) / FLOW_UW_PER_TENTH_WATT
+        if tenths <= 0i64 { return .None }
+        return .Some(tenths)
+    }
+
+    match reading.charging {
+        ChargeState.Discharging => {
+            if reading.external_power != ExternalPower.Disconnected || is_connected { return .None }
+            if product_uw >= 0i64 { return .None }
+            let tenths = (-product_uw + FLOW_HALF_TENTH_UW) / FLOW_UW_PER_TENTH_WATT
+            if tenths <= 0i64 { return .None }
+            .Some(-tenths)
+        }
+        ChargeState.NotCharging => flow_idle_zero(reading.external_power, is_connected, product_uw),
+        ChargeState.Charged => flow_idle_zero(reading.external_power, is_connected, product_uw),
+        _ => .None,
+    }
+}
+
+/// Formats signed tenths of a watt as an unsigned magnitude with one decimal and no unit
+/// ("4.8", "200.0"), or an em dash when unknown. This is the single definition of the numeric
+/// format: flow_text appends " W" and the History inspect caption joins an average/peak pair
+/// around "/" without repeating the unit.
+priv fn flow_magnitude_text(watts: Option<i64>) -> str needs { std.mem.Arena } {
+    let .Some(value) = watts else { return "—" }
+    // Compute the magnitude without overflowing on the most negative i64.
+    let magnitude: u64 = if value < 0i64 {
+        (0i64 - (value + 1i64)).to_u64() + 1u64
+    } else {
+        value.to_u64()
+    }
+    let whole = magnitude / 10u64
+    let fraction = magnitude % 10u64
+    "${whole}.${fraction}"
+}
+
+/// Formats signed tenths of a watt as an unsigned magnitude with one decimal and a watt unit,
+/// or an em dash when unknown. Output is exactly "<flow_magnitude_text> W" for known values.
+priv fn flow_text(watts: Option<i64>) -> str needs { std.mem.Arena } {
+    if watts is .None { return "—" }
+    "${flow_magnitude_text(watts)} W"
+}
+
+/// Uppercase power-flow label: charging, battery draw, or unknown/idle battery power.
+priv fn flow_label(watts: Option<i64>) -> str {
+    let .Some(value) = watts else { return "BATTERY POWER" }
+    if value > 0i64 { return "CHARGING" }
+    if value < 0i64 { return "BATTERY DRAW" }
+    "BATTERY POWER"
+}

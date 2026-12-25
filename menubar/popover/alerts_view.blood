@@ -1,0 +1,297 @@
+namespace clot
+
+// Builds the Notifications preferences content from a snapshot. The controller in
+// alerts.blood owns actions and the utility window; this file only builds the view.
+// The layout, typography and palette follow the Clot Settings window.
+
+// --- Geometry -------------------------------------------------------------------------------
+
+priv const ALERTS_WIDTH: f64 = 440.0f64
+priv const ALERTS_HEIGHT: f64 = 586.0f64
+priv const ALERTS_CARD_X: f64 = 24.0f64
+priv const ALERTS_CARD_W: f64 = 392.0f64
+priv const ALERTS_CARD_RADIUS: f64 = 12.0f64
+priv const ALERTS_TEXT_X: f64 = 42.0f64
+priv const ALERTS_TEXT_RIGHT: f64 = 398.0f64
+priv const ALERTS_TEXT_W: f64 = 356.0f64
+priv const ALERTS_ROW_TEXT_W: f64 = 302.0f64
+
+/// Header: a 52 pt bell tile beside the Notifications heading and muted status line.
+priv const ALERTS_BADGE_X: f64 = 24.0f64
+priv const ALERTS_HEADER_TOP: f64 = 20.0f64
+priv const ALERTS_BADGE_SIZE: f64 = 52.0f64
+priv const ALERTS_BADGE_RADIUS: f64 = 14.0f64
+priv const ALERTS_BADGE_PT: f64 = 25.0f64
+priv const ALERTS_HEADER_TEXT_X: f64 = 90.0f64
+priv const ALERTS_TITLE_TOP: f64 = 21.0f64
+priv const ALERTS_TITLE_H: f64 = 30.0f64
+priv const ALERTS_TITLE_W: f64 = 300.0f64
+priv const ALERTS_STATUS_TOP: f64 = 52.0f64
+priv const ALERTS_STATUS_H: f64 = 16.0f64
+priv const ALERTS_STATUS_W: f64 = 326.0f64
+
+/// Alert switches card: four 60 pt rows separated by three hairlines.
+priv const ALERTS_CLUSTER_TOP: f64 = 82.0f64
+priv const ALERTS_ROW_H: f64 = 60.0f64
+priv const ALERTS_ROW_TITLE_OFFSET: f64 = 13.0f64
+priv const ALERTS_ROW_TITLE_H: f64 = 18.0f64
+priv const ALERTS_ROW_DESC_OFFSET: f64 = 31.0f64
+priv const ALERTS_ROW_DESC_H: f64 = 15.0f64
+priv const ALERTS_SEPARATOR_H: f64 = 1.0f64
+
+/// Low battery threshold card: title and description above a full-width segmented picker.
+priv const ALERTS_CARD_GAP: f64 = 10.0f64
+priv const ALERTS_THRESHOLD_TITLE_OFFSET: f64 = 12.0f64
+priv const ALERTS_THRESHOLD_DESC_OFFSET: f64 = 30.0f64
+priv const ALERTS_THRESHOLD_PICKER_OFFSET: f64 = 50.0f64
+priv const ALERTS_THRESHOLD_BOTTOM_PAD: f64 = 12.0f64
+priv const ALERTS_THRESHOLD_SEGMENT_W: f64 = 70.0f64
+priv const ALERTS_THRESHOLD_FALLBACK_W: f64 = 350.0f64
+priv const ALERTS_THRESHOLD_FALLBACK_H: f64 = 24.0f64
+
+/// Footer: quiet System Settings button on the left, crimson Done on the right.
+priv const ALERTS_FOOTER_BOTTOM: f64 = 18.0f64
+priv const ALERTS_SYSTEM_MIN_W: f64 = 150.0f64
+priv const ALERTS_SYSTEM_MIN_H: f64 = 24.0f64
+priv const ALERTS_DONE_MIN_W: f64 = 88.0f64
+priv const ALERTS_DONE_MIN_H: f64 = 30.0f64
+
+/// AppKit constants used by these controls.
+priv const ALERTS_IMAGE_FIT: u64 = 3u64
+priv const ALERTS_ALIGN_LEFT: i64 = 0i64
+
+// --- Copy -----------------------------------------------------------------------------------
+
+priv const ALERTS_TITLE: str = "Notifications"
+
+priv const ALERTS_LOW_TITLE: str = "Low Battery"
+priv const ALERTS_LOW_DESC: str = "When the level falls to your threshold."
+priv const ALERTS_LOW_HELP: str = "Alert when battery power drops to or below your selected percentage while unplugged."
+
+priv const ALERTS_LIMIT_TITLE: str = "Charge Limit Reached"
+priv const ALERTS_LIMIT_DESC: str = "Uses the last limit Clot checked."
+priv const ALERTS_LIMIT_HELP: str = "Alert when the battery reaches the last enabled charge limit Clot verified this session. It cannot confirm that macOS stopped charging."
+
+priv const ALERTS_START_TITLE: str = "Charging Started"
+priv const ALERTS_START_DESC: str = "When macOS reports active charging."
+priv const ALERTS_START_HELP: str = "Alert when this Mac begins charging."
+
+priv const ALERTS_STOP_TITLE: str = "Charging Stopped"
+priv const ALERTS_STOP_DESC: str = "Includes stops while plugged in."
+priv const ALERTS_STOP_HELP: str = "Alert when charging ends, even while your Mac is still plugged in."
+
+priv const ALERTS_THRESHOLD_TITLE: str = "Low Battery Threshold"
+priv const ALERTS_THRESHOLD_DESC: str = "Choose when to get a low battery alert."
+priv const ALERTS_THRESHOLD_HELP: str = "Choose the battery level that triggers the Low Battery alert."
+priv const DAILY_TITLE: str = "Daily Limit Reminder"
+priv const DAILY_HELP: str = "Ask macOS for a daily reminder to review your charge limit. Clot never changes it automatically."
+
+priv const ALERTS_SYSTEM_TITLE: str = "System Settings…"
+priv const ALERTS_SYSTEM_A11Y: str = "Open System Settings Notifications"
+priv const ALERTS_SYSTEM_HELP: str = "Open Notifications in System Settings to manage Clot."
+
+priv const ALERTS_DONE_HELP: str = "Close notifications (Return)."
+
+// --- Layout and control helpers -------------------------------------------------------------
+
+/// Adds one single-line label with its visible text as accessibility label and an optional
+/// tooltip, converting top-based layout into the notifications view's coordinate space.
+priv fn alert_add_label(parent: Obj, x: f64, top: f64, width: f64, height: f64, text: str, font: Obj, color: Obj, alignment: i64, tip_text: str) -> bool needs { ClotSys, OverviewSys, std.mem.Arena } {
+    let text_obj = nsstr(text)
+    if text_obj.raw == 0u64 { return false }
+    let tip_obj = if tip_text.is_empty() { null_obj() } else { nsstr(tip_text) }
+    let tip: Option<Obj> = if tip_obj.raw == 0u64 { .None } else { .Some(tip_obj) }
+    let frame = overview_rect(x, top, width, height, ALERTS_HEIGHT)
+    overview_add_label(parent, move frame, text_obj, font, color, alignment, text_obj, tip)
+}
+
+/// Adds the 52 pt rounded bell tile. If the SF Symbol is unavailable the palette tile still
+/// stands in so the header stays balanced. Returns false only when the tile cannot be created.
+priv fn alert_add_badge(root: Obj, pal: PrefPalette) -> bool needs { ClotSys, OverviewSys, std.mem.Arena } {
+    let tile_frame = overview_rect(ALERTS_BADGE_X, ALERTS_HEADER_TOP, ALERTS_BADGE_SIZE, ALERTS_BADGE_SIZE, ALERTS_HEIGHT)
+    if !overview_add_box(root, move tile_frame, pal.card_fill, pal.card_border, ALERTS_BADGE_RADIUS, true, null_obj()) { return false }
+    let image_cls = OverviewSys.nsimage_view_cls()
+    if image_cls.raw == 0u64 { return true }
+    let .Some(allocated) = ClotSys.alloc(image_cls) else { return true }
+    if allocated.raw == 0u64 { return true }
+    let icon_frame = overview_rect(ALERTS_BADGE_X + 10.0f64, ALERTS_HEADER_TOP + 10.0f64, 32.0f64, 32.0f64, ALERTS_HEIGHT)
+    let .Some(view) = OverviewSys.init_with_frame(allocated, move icon_frame) else { return true }
+    if view.raw == 0u64 { return true }
+
+    let raw = match ClotSys.system_symbol_image(ClotSys.nsimage_cls(), nsstr("bell.fill"), nsstr(ALERTS_TITLE)) {
+        .Some(found) => found,
+        .None => null_obj(),
+    }
+    if raw.raw != 0u64 {
+        let configured = match ClotSys.symbol_configuration(ClotSys.symbol_config_cls(), ALERTS_BADGE_PT, 0.23f64) {
+            .Some(config) => match ClotSys.image_with_configuration(raw, config) {
+                .Some(image) => image,
+                .None => raw,
+            },
+            .None => raw,
+        }
+        ClotSys.set_template(configured, true)
+        let tint = if pal.accent.raw != 0u64 { pal.accent } else { pal.text_primary }
+        OverviewSys.set_image(view, configured)
+        OverviewSys.set_content_tint_color(view, tint)
+    }
+    OverviewSys.set_image_scaling(view, ALERTS_IMAGE_FIT)
+    let a11y = nsstr("Notifications icon")
+    if a11y.raw != 0u64 { ClotSys.set_accessibility_label(view, a11y) }
+    OverviewSys.add_subview(root, view)
+    ClotSys.objc_release(view)
+    true
+}
+
+/// Adds one alert row: title, muted description and right-aligned switch.
+priv fn alert_row(root: Obj, top: f64, title: str, subtitle: str, help: str, font_label: Obj, font_body: Obj, pal: PrefPalette, on: bool, target: Obj, action: Sel) -> bool needs { ClotSys, PopSys, OverviewSys, SettingsSys, std.mem.Arena } {
+    alert_add_label(root, ALERTS_TEXT_X, top + ALERTS_ROW_TITLE_OFFSET, ALERTS_ROW_TEXT_W, ALERTS_ROW_TITLE_H, title, font_label, pal.text_primary, ALERTS_ALIGN_LEFT, help) &&
+        alert_add_label(root, ALERTS_TEXT_X, top + ALERTS_ROW_DESC_OFFSET, ALERTS_ROW_TEXT_W, ALERTS_ROW_DESC_H, subtitle, font_body, pal.text_secondary, ALERTS_ALIGN_LEFT, "") &&
+        pref_add_switch(root, ALERTS_TEXT_RIGHT, top, ALERTS_ROW_H, on, true, target, action, title, help)
+}
+
+/// Releases a partially built owned root before reporting failure.
+priv fn alert_discard(root: Obj) -> Option<Obj> needs { ClotSys } {
+    ClotSys.objc_release(root)
+    .None
+}
+
+// --- Notifications content view -------------------------------------------------------------
+
+/// Builds the owned (+1) notifications content NSView, or None when any step fails.
+///
+/// prefs supplies the four independent alert switches and the low battery threshold.
+/// status is the short permission/availability line supplied by the controller.
+///
+/// Caller holds an autorelease pool. This function never reads or writes preferences.
+priv fn alerts_view(target: Obj, prefs: AlertPrefs, status: str, daily: Reminder, detail: str) -> Option<Obj> needs { ClotSys, PopSys, OverviewSys, SettingsSys, std.mem.Arena } {
+    if target.raw == 0u64 { return .None }
+    let tok = ClotSys.pool_push()
+    defer pop_pool_opt(tok)
+
+    let dark = overview_is_dark()
+    let .Some(pal) = pref_palette(dark) else { return .None }
+
+    // OpenMono faces (SF fallback) resolved before any control is sized.
+    let .Some(font_title) = overview_font(false, 24.0f64, 0.3f64) else { return .None }
+    let .Some(font_status) = overview_font(false, 12.0f64, 0.0f64) else { return .None }
+    let .Some(font_label) = overview_font(false, 13.0f64, 0.3f64) else { return .None }
+    let .Some(font_body) = overview_font(false, 11.5f64, 0.0f64) else { return .None }
+    let .Some(font_button) = overview_font(false, 12.0f64, 0.0f64) else { return .None }
+
+    // Convenience-constructed controls are autoreleased; build and measure them before the root
+    // so a failed control leaves no partial view behind.
+    let threshold_selected = threshold_index(prefs.threshold)
+    let .Some(threshold_picker) = pref_segmented_picker(target, ClotSys.sel_register_name(c"clotThreshold:"), threshold_selected, ALERTS_THRESHOLD_TITLE, ALERTS_THRESHOLD_HELP, ["10%", "15%", "20%", "25%", "30%"], ALERTS_THRESHOLD_SEGMENT_W, font_label, pal.accent) else { return .None }
+    let picker_w = pref_at_least(pref_measure_width(threshold_picker, ALERTS_THRESHOLD_FALLBACK_W), ALERTS_THRESHOLD_FALLBACK_W)
+    let picker_h = pref_at_least(pref_measure_height(threshold_picker, ALERTS_THRESHOLD_FALLBACK_H), ALERTS_THRESHOLD_FALLBACK_H)
+
+    let .Some(system_button) = pop_footer_button(ALERTS_SYSTEM_TITLE, "gearshape", target, ClotSys.sel_register_name(c"clotAlertSystem:"), font_button, pal.text_primary, "", ALERTS_SYSTEM_A11Y, ALERTS_SYSTEM_HELP) else { return .None }
+    let system_w = pref_at_least(pref_measure_width(system_button, ALERTS_SYSTEM_MIN_W), ALERTS_SYSTEM_MIN_W)
+    let system_h = pref_at_least(pref_measure_height(system_button, ALERTS_SYSTEM_MIN_H), ALERTS_SYSTEM_MIN_H)
+
+    // Reuse Settings' crimson Done push button, then route it to the notifications window.
+    let .Some(done_button) = pref_done_button(target, font_label, pal.accent) else { return .None }
+    PopSys.surface_action(done_button, ClotSys.sel_register_name(c"clotAlertsDone:").raw)
+    let done_help = nsstr(ALERTS_DONE_HELP)
+    if done_help.raw != 0u64 {
+        PopSys.popui_set_accessibility_help(done_button, done_help)
+        ClotSys.set_tooltip(done_button, done_help)
+    }
+    let done_w = pref_at_least(pref_measure_width(done_button, ALERTS_DONE_MIN_W), ALERTS_DONE_MIN_W)
+    let done_h = pref_at_least(pref_measure_height(done_button, ALERTS_DONE_MIN_H), ALERTS_DONE_MIN_H)
+
+    // Vertical layout: header, event alerts, threshold, daily reminder and footer.
+    let row1_top = ALERTS_CLUSTER_TOP
+    let row2_top = ALERTS_CLUSTER_TOP + ALERTS_ROW_H
+    let row3_top = ALERTS_CLUSTER_TOP + 2.0f64 * ALERTS_ROW_H
+    let row4_top = ALERTS_CLUSTER_TOP + 3.0f64 * ALERTS_ROW_H
+    let rows_bottom = ALERTS_CLUSTER_TOP + 4.0f64 * ALERTS_ROW_H
+    let cluster_h = rows_bottom - ALERTS_CLUSTER_TOP
+    let threshold_top = rows_bottom + ALERTS_CARD_GAP
+    let threshold_h = ALERTS_THRESHOLD_PICKER_OFFSET + picker_h + ALERTS_THRESHOLD_BOTTOM_PAD
+    let daily_top = threshold_top + threshold_h + ALERTS_CARD_GAP
+    let centered_x = ALERTS_TEXT_X + (ALERTS_TEXT_W - picker_w) / 2.0f64
+    let picker_x = if centered_x > ALERTS_TEXT_X { centered_x } else { ALERTS_TEXT_X }
+    let footer_h = if done_h > system_h { done_h } else { system_h }
+    let footer_top = ALERTS_HEIGHT - ALERTS_FOOTER_BOTTOM - footer_h
+    let done_top = footer_top + (footer_h - done_h) / 2.0f64
+    let done_x = ALERTS_CARD_X + ALERTS_CARD_W - done_w
+    let system_top = footer_top + (footer_h - system_h) / 2.0f64
+
+    // --- Owned (+1) root view ----------------------------------------------------------------
+    let view_cls = OverviewSys.nsview_cls()
+    if view_cls.raw == 0u64 { return .None }
+    let .Some(allocated) = ClotSys.alloc(view_cls) else { return .None }
+    if allocated.raw == 0u64 { return .None }
+    let root_frame = overview_rect(0.0f64, 0.0f64, ALERTS_WIDTH, ALERTS_HEIGHT, ALERTS_HEIGHT)
+    let .Some(root) = OverviewSys.init_with_frame(allocated, move root_frame) else { return .None }
+    if root.raw == 0u64 { return .None }
+
+    let root_a11y = nsstr("Clot notifications")
+    if root_a11y.raw == 0u64 { return alert_discard(root) }
+    ClotSys.set_accessibility_label(root, root_a11y)
+
+    // Pin AppKit controls to the appearance the palette was resolved for.
+    style_surface(root, dark)
+
+    // Opaque palette canvas behind every card.
+    let background_frame = overview_rect(0.0f64, 0.0f64, ALERTS_WIDTH, ALERTS_HEIGHT, ALERTS_HEIGHT)
+    if !overview_add_box(root, move background_frame, pal.root_bg, pal.root_bg, 0.0f64, false, null_obj()) { return alert_discard(root) }
+
+    // --- Header: bell tile, Notifications heading and muted status line ----------------------
+    if !alert_add_badge(root, pal) { return alert_discard(root) }
+    if !alert_add_label(root, ALERTS_HEADER_TEXT_X, ALERTS_TITLE_TOP, ALERTS_TITLE_W, ALERTS_TITLE_H, ALERTS_TITLE, font_title, pal.text_primary, ALERTS_ALIGN_LEFT, "") { return alert_discard(root) }
+    if !alert_add_label(root, ALERTS_HEADER_TEXT_X, ALERTS_STATUS_TOP, ALERTS_STATUS_W, ALERTS_STATUS_H, status, font_status, pal.text_secondary, ALERTS_ALIGN_LEFT, "") { return alert_discard(root) }
+
+    // --- Alert switches card -----------------------------------------------------------------
+    let cluster_a11y = nsstr("Alert settings")
+    if cluster_a11y.raw == 0u64 { return alert_discard(root) }
+    let cluster_frame = overview_rect(ALERTS_CARD_X, ALERTS_CLUSTER_TOP, ALERTS_CARD_W, cluster_h, ALERTS_HEIGHT)
+    if !overview_add_box(root, move cluster_frame, pal.card_fill, pal.card_border, ALERTS_CARD_RADIUS, true, cluster_a11y) { return alert_discard(root) }
+
+    let sep1_frame = overview_rect(ALERTS_TEXT_X, row2_top, ALERTS_TEXT_W, ALERTS_SEPARATOR_H, ALERTS_HEIGHT)
+    if !overview_add_box(root, move sep1_frame, pal.separator, pal.separator, 0.0f64, false, null_obj()) { return alert_discard(root) }
+    let sep2_frame = overview_rect(ALERTS_TEXT_X, row3_top, ALERTS_TEXT_W, ALERTS_SEPARATOR_H, ALERTS_HEIGHT)
+    if !overview_add_box(root, move sep2_frame, pal.separator, pal.separator, 0.0f64, false, null_obj()) { return alert_discard(root) }
+    let sep3_frame = overview_rect(ALERTS_TEXT_X, row4_top, ALERTS_TEXT_W, ALERTS_SEPARATOR_H, ALERTS_HEIGHT)
+    if !overview_add_box(root, move sep3_frame, pal.separator, pal.separator, 0.0f64, false, null_obj()) { return alert_discard(root) }
+
+    if !alert_row(root, row1_top, ALERTS_LOW_TITLE, ALERTS_LOW_DESC, ALERTS_LOW_HELP, font_label, font_body, pal, prefs.low, target, ClotSys.sel_register_name(c"clotLowAlert:")) ||
+        !alert_row(root, row2_top, ALERTS_LIMIT_TITLE, ALERTS_LIMIT_DESC, ALERTS_LIMIT_HELP, font_label, font_body, pal, prefs.limit, target, ClotSys.sel_register_name(c"clotLimitAlert:")) ||
+        !alert_row(root, row3_top, ALERTS_START_TITLE, ALERTS_START_DESC, ALERTS_START_HELP, font_label, font_body, pal, prefs.start, target, ClotSys.sel_register_name(c"clotStartAlert:")) ||
+        !alert_row(root, row4_top, ALERTS_STOP_TITLE, ALERTS_STOP_DESC, ALERTS_STOP_HELP, font_label, font_body, pal, prefs.stop, target, ClotSys.sel_register_name(c"clotStopAlert:")) {
+        return alert_discard(root)
+    }
+
+    // --- Low battery threshold card ----------------------------------------------------------
+    let threshold_a11y = nsstr("Low battery threshold")
+    if threshold_a11y.raw == 0u64 { return alert_discard(root) }
+    let threshold_frame = overview_rect(ALERTS_CARD_X, threshold_top, ALERTS_CARD_W, threshold_h, ALERTS_HEIGHT)
+    if !overview_add_box(root, move threshold_frame, pal.card_fill, pal.card_border, ALERTS_CARD_RADIUS, true, threshold_a11y) { return alert_discard(root) }
+    if !alert_add_label(root, ALERTS_TEXT_X, threshold_top + ALERTS_THRESHOLD_TITLE_OFFSET, ALERTS_TEXT_W, ALERTS_ROW_TITLE_H, ALERTS_THRESHOLD_TITLE, font_label, pal.text_primary, ALERTS_ALIGN_LEFT, ALERTS_THRESHOLD_HELP) { return alert_discard(root) }
+    if !alert_add_label(root, ALERTS_TEXT_X, threshold_top + ALERTS_THRESHOLD_DESC_OFFSET, ALERTS_TEXT_W, ALERTS_ROW_DESC_H, ALERTS_THRESHOLD_DESC, font_body, pal.text_secondary, ALERTS_ALIGN_LEFT, "") { return alert_discard(root) }
+    let picker_frame = overview_rect(picker_x, threshold_top + ALERTS_THRESHOLD_PICKER_OFFSET, picker_w, picker_h, ALERTS_HEIGHT)
+    OverviewSys.set_frame(threshold_picker, move picker_frame)
+    OverviewSys.add_subview(root, threshold_picker)
+
+    // Keep both time menus available so choosing a time never requires permission.
+    let daily_frame = overview_rect(ALERTS_CARD_X, daily_top, ALERTS_CARD_W, 96.0f64, ALERTS_HEIGHT)
+    if !overview_add_box(root, move daily_frame, pal.card_fill, pal.card_border, ALERTS_CARD_RADIUS, true, null_obj()) { return alert_discard(root) }
+    if !alert_row(root, daily_top, DAILY_TITLE, detail, DAILY_HELP, font_label, font_body, pal, daily.enabled, target, ClotSys.sel_register_name(c"clotReminder:")) { return alert_discard(root) }
+    let time_top = daily_top + 57.0f64
+    if !alert_add_label(root, ALERTS_TEXT_X, time_top + 4.0f64, 196.0f64, 18.0f64, "Local time (24h)", font_label, pal.text_primary, ALERTS_ALIGN_LEFT, DAILY_HELP) ||
+        !reminder_picker(root, target, time_top, true, daily, font_label) ||
+        !alert_add_label(root, 320.0f64, time_top + 4.0f64, 14.0f64, 18.0f64, ":", font_label, pal.text_secondary, ALERTS_ALIGN_LEFT, "") ||
+        !reminder_picker(root, target, time_top, false, daily, font_label) { return alert_discard(root) }
+
+    // --- Footer: System Settings… and crimson Done -------------------------------------------
+    let system_frame = overview_rect(ALERTS_CARD_X, system_top, system_w, system_h, ALERTS_HEIGHT)
+    OverviewSys.set_frame(system_button, move system_frame)
+    OverviewSys.add_subview(root, system_button)
+    let done_frame = overview_rect(done_x, done_top, done_w, done_h, ALERTS_HEIGHT)
+    OverviewSys.set_frame(done_button, move done_frame)
+    OverviewSys.add_subview(root, done_button)
+
+    .Some(root)
+}

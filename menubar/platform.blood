@@ -1,0 +1,1138 @@
+namespace clot
+
+/// Native macOS menu-bar shell for Clot.
+///
+/// This module owns the AppKit status item and menu, the public IOKit power-source run-loop
+/// source, public NSWorkspace sleep/wake notifications, and the main-thread event pump around the
+/// pure `menu_transition` reducer and `menu_text` presentation. Every callback only forwards one
+/// event into the reducer; the status text comes from `menu_text`.
+@derive(Copy)
+@repr(transparent)
+priv struct Obj { priv raw: u64 }
+
+@derive(Copy)
+@repr(transparent)
+priv struct Sel { priv raw: u64 }
+
+/// CFRunLoopTimerContext (version 0, info = Platform pointer, no retain/release callbacks).
+@derive(Copy)
+@repr(C)
+priv struct TimerContext {
+    version: i64,
+    info: std.ffi.Ptr<u8>,
+    retain: std.ffi.Ptr<u8>,
+    release: std.ffi.Ptr<u8>,
+    copy_description: std.ffi.Ptr<u8>,
+}
+
+/// All Objective-C, CoreFoundation, IOKit and callback-address bindings used by the shell.
+priv extern service ClotSys {
+    // Objective-C classes.
+    @objc_class("NSObject") fn nsobject_cls() -> Obj
+    @objc_class("NSString") fn nsstring_cls() -> Obj
+    @objc_class("NSDate") fn nsdate_cls() -> Obj
+    @objc_class("NSCalendar") fn nscalendar_cls() -> Obj
+    @objc_class("NSApplication") fn nsapplication_cls() -> Obj
+    @objc_class("NSStatusBar") fn nsstatusbar_cls() -> Obj
+    @objc_class("NSImage") fn nsimage_cls() -> Obj
+    @objc_class("NSImageSymbolConfiguration") fn symbol_config_cls() -> Obj
+    @objc_class("NSMenu") fn nsmenu_cls() -> Obj
+    @objc_class("NSMenuItem") fn nsmenuitem_cls() -> Obj
+    @objc_class("NSWorkspace") fn nsworkspace_cls() -> Obj
+    @objc_class("NSNotificationCenter") fn nsnotificationcenter_cls() -> Obj
+    @objc_class("NSFont") fn nsfont_cls() -> Obj
+
+    // Foundation.
+    @objc("stringWithUTF8String:") fn string_with_utf8(cls: Obj, s: std.ffi.CStr) -> Obj
+    @objc("date") fn date(cls: Obj) -> Obj
+    @objc("currentCalendar") fn current_calendar(cls: Obj) -> Obj
+    @objc("components:fromDate:") fn date_components(cal: Obj, units: u64, date: Obj) -> Option<Obj>
+    @objc("hour") fn components_hour(comps: Obj) -> i64
+    @objc("minute") fn components_minute(comps: Obj) -> i64
+
+    // NSApplication.
+    @objc("sharedApplication") fn shared_application(cls: Obj) -> Obj
+    @objc("setActivationPolicy:") fn set_activation_policy(app: Obj, policy: i64) -> bool
+    @objc("run") fn run(app: Obj)
+    @objc("terminate:") fn terminate(app: Obj, sender: Obj)
+
+    // Status item, button and images.
+    @objc("systemStatusBar") fn system_status_bar(cls: Obj) -> Obj
+    @objc("statusItemWithLength:") fn status_item_with_length(bar: Obj, length: f64) -> Option<Obj>
+    @objc("removeStatusItem:") fn remove_status_item(bar: Obj, item: Obj)
+    @objc("button") fn button(item: Obj) -> Option<Obj>
+    @objc("imageNamed:") fn status_asset(cls: Obj, name: Obj) -> Option<Obj>
+    @objc("setMenu:") fn set_menu(item: Obj, menu: u64)
+    @objc("setImage:") fn set_image(obj: Obj, image: u64)
+    @objc("setImagePosition:") fn set_image_position(obj: Obj, position: i64)
+    @objc("setTitle:") fn set_title(obj: Obj, title: Obj)
+    @objc("setToolTip:") fn set_tooltip(obj: Obj, tip: Obj)
+    @objc("setAccessibilityLabel:") fn set_accessibility_label(obj: Obj, label: Obj)
+    @objc("setFont:") fn set_font(obj: Obj, font: Obj)
+    @objc("imageWithSystemSymbolName:accessibilityDescription:") fn system_symbol_image(cls: Obj, name: Obj, description: Obj) -> Option<Obj>
+    @objc("configurationWithPointSize:weight:") fn symbol_configuration(cls: Obj, point_size: f64, weight: f64) -> Option<Obj>
+    @objc("imageWithSymbolConfiguration:") fn image_with_configuration(image: Obj, configuration: Obj) -> Option<Obj>
+    @objc("setTemplate:") fn set_template(image: Obj, flag: bool)
+
+    // NSMenu / NSMenuItem.
+    @objc("alloc") fn alloc(cls: Obj) -> Option<Obj>
+    @objc("init") fn init(obj: Obj) -> Option<Obj>
+    @objc("setDelegate:") fn set_delegate(menu: Obj, delegate: u64)
+    @objc("removeAllItems") fn menu_remove_all_items(menu: Obj)
+    @objc("addItem:") fn menu_add_item(menu: Obj, item: Obj)
+    @objc("addItemWithTitle:action:keyEquivalent:") fn menu_add_item_with_title(menu: Obj, title: Obj, action: u64, key: Obj) -> Option<Obj>
+    @objc("setEnabled:") fn set_enabled(item: Obj, flag: bool)
+    @objc("setTarget:") fn set_target(item: Obj, target: Obj)
+    @objc("setKeyEquivalentModifierMask:") fn set_key_modifiers(item: Obj, mask: u64)
+    @objc("separatorItem") fn separator_item(cls: Obj) -> Option<Obj>
+    @objc("sectionHeaderWithTitle:") fn section_header(cls: Obj, title: Obj) -> Option<Obj>
+    @objc("respondsToSelector:") fn responds_to_selector(obj: Obj, selector: Sel) -> bool
+    @objc("fontWithName:size:") fn font_with_name(cls: Obj, name: Obj, size: f64) -> Option<Obj>
+
+    // Text fields in AppKit alerts.
+    @objc("window") fn window(alert: Obj) -> Obj
+    @objc("layout") fn layout(alert: Obj)
+    @objc_class("NSTextField") fn text_field_class() -> Obj
+    @objc("contentView") fn alert_content(window: Obj) -> Option<Obj>
+    @objc("subviews") fn child_views(view: Obj) -> Obj
+    @objc("count") fn child_count(array: Obj) -> u64
+    @objc("objectAtIndex:") fn child_at(array: Obj, index: u64) -> Obj
+    @objc("isKindOfClass:") fn is_text_class(view: Obj, cls: Obj) -> bool
+    @objc("messageText") fn alert_heading(alert: Obj) -> Obj
+    @objc("informativeText") fn alert_detail(alert: Obj) -> Obj
+    @objc("stringValue") fn label_text(label: Obj) -> Obj
+    @objc("isEqualToString:") fn same_text(value: Obj, expected: Obj) -> bool
+    @objc("setStringValue:") fn set_label_text(label: Obj, value: Obj)
+    @objc("invalidateIntrinsicContentSize") fn invalidate_size(view: Obj)
+
+    // Workspace notifications.
+    @objc("sharedWorkspace") fn shared_workspace(cls: Obj) -> Obj
+    @objc("notificationCenter") fn notification_center(workspace: Obj) -> Obj
+    @objc("defaultCenter") fn default_center(cls: Obj) -> Obj
+    @objc("addObserver:selector:name:object:") fn add_observer(center: Obj, observer: Obj, selector: Sel, name: Obj, object: u64)
+    @objc("removeObserver:") fn remove_observer(center: Obj, observer: Obj)
+
+    // Objective-C runtime.
+    fn sel_register_name(name: std.ffi.CStr) -> Sel = "sel_registerName";
+    fn objc_get_class(name: std.ffi.CStr) -> Option<Obj> = "objc_getClass";
+    fn objc_allocate_class_pair(superclass: Obj, name: std.ffi.CStr, extra: u64) -> Option<Obj> = "objc_allocateClassPair";
+    fn objc_register_class_pair(cls: Obj) = "objc_registerClassPair";
+    fn objc_dispose_class_pair(cls: Obj) = "objc_disposeClassPair";
+    fn class_add_ivar(cls: Obj, name: std.ffi.CStr, size: u64, log2_align: u8, types: std.ffi.CStr) -> u8 = "class_addIvar";
+    fn class_add_method(cls: Obj, selector: Sel, imp: u64, types: std.ffi.CStr) -> u8 = "class_addMethod";
+    fn class_get_instance_variable(cls: Obj, name: std.ffi.CStr) -> Option<std.ffi.Ptr<u8>> = "class_getInstanceVariable";
+    fn ivar_get_offset(ivar: std.ffi.Ptr<u8>) -> i64 = "ivar_getOffset";
+    fn objc_get_protocol(name: std.ffi.CStr) -> Option<std.ffi.Ptr<u8>> = "objc_getProtocol";
+    fn class_add_protocol(cls: Obj, protocol: std.ffi.Ptr<u8>) -> u8 = "class_addProtocol";
+    fn is_main_thread() -> i32 = "pthread_main_np";
+    fn objc_retain(obj: Obj) -> Obj = "objc_retain";
+    fn objc_release(obj: Obj) = "objc_release";
+    fn pool_push() -> Option<std.ffi.Ptr<u8>> = "objc_autoreleasePoolPush";
+    fn pool_pop(token: std.ffi.Ptr<u8>) = "objc_autoreleasePoolPop";
+
+    // CoreFoundation, IOKit and libc.
+    fn iops_create_source(callback: std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>, context: Option<std.ffi.Ptr<u8>>) -> Option<std.ffi.Ptr<u8>> = "IOPSNotificationCreateRunLoopSource";
+    fn cf_run_loop_get_main() -> std.ffi.Ptr<u8> = "CFRunLoopGetMain";
+    fn cf_run_loop_add_source(rl: std.ffi.Ptr<u8>, source: std.ffi.Ptr<u8>, mode: std.ffi.Ptr<u8>) = "CFRunLoopAddSource";
+    fn cf_run_loop_contains_source(rl: std.ffi.Ptr<u8>, source: std.ffi.Ptr<u8>, mode: std.ffi.Ptr<u8>) -> bool = "CFRunLoopContainsSource";
+    fn cf_run_loop_remove_source(rl: std.ffi.Ptr<u8>, source: std.ffi.Ptr<u8>, mode: std.ffi.Ptr<u8>) = "CFRunLoopRemoveSource";
+    fn cf_run_loop_add_timer(rl: std.ffi.Ptr<u8>, timer: std.ffi.Ptr<u8>, mode: std.ffi.Ptr<u8>) = "CFRunLoopAddTimer";
+    fn cf_timer_create(allocator: Option<std.ffi.Ptr<u8>>, fire_date: f64, interval: f64, flags: u64, order: i64, callout: std.ffi.CFn<fn(std.ffi.Ptr<u8>, Option<std.ffi.Ptr<u8>>) -> ()>, context: TimerContext) -> Option<std.ffi.Ptr<u8>> = "CFRunLoopTimerCreate";
+    fn cf_timer_invalidate(timer: std.ffi.Ptr<u8>) = "CFRunLoopTimerInvalidate";
+    fn cf_absolute_time() -> f64 = "CFAbsoluteTimeGetCurrent";
+    fn cf_string_create(allocator: Option<std.ffi.Ptr<u8>>, text: std.ffi.CStr, encoding: u32) -> Option<std.ffi.Ptr<u8>> = "CFStringCreateWithCString";
+    fn cf_release(value: std.ffi.Ptr<u8>) = "CFRelease";
+    fn clock_monotonic_ns(clock_id: i32) -> u64 = "clock_gettime_nsec_np";
+    fn calloc_mem(count: u64, size: u64) -> Option<std.ffi.Ptr<u8>> = "calloc";
+    fn free_mem(ptr: std.ffi.Ptr<u8>) = "free";
+
+    // Addresses of the Blood callbacks below (IMP and CFRunLoop callbacks).
+    @c_symbol("clot_menu_iops_cb") fn iops_cb() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("clot_menu_dispatch_cb") fn dispatch_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("clot_menu_retry_cb") fn retry_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("clot_menu_refresh_imp") fn refresh_imp_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, Sel, Obj) -> ()>;
+    @c_symbol("clot_menu_quit_imp") fn quit_imp_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, Sel, Obj) -> ()>;
+    @c_symbol("clot_menu_sleep_imp") fn sleep_imp_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, Sel, Obj) -> ()>;
+    @c_symbol("clot_menu_wake_imp") fn wake_imp_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, Sel, Obj) -> ()>;
+    @c_symbol("clot_menu_terminate_imp") fn terminate_imp_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, Sel, Obj) -> ()>;
+    @c_symbol("clot_menu_menu_update_imp") fn menu_update_imp_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, Sel, Obj) -> ()>;
+}
+
+// Reducer event codes.
+priv const EV_START_AUTO: u32 = 1u32
+priv const EV_START_MANUAL: u32 = 2u32
+priv const EV_SOURCE_CHANGE: u32 = 3u32
+priv const EV_MANUAL_REFRESH: u32 = 4u32
+priv const EV_SLEEP: u32 = 5u32
+priv const EV_WAKE: u32 = 6u32
+priv const EV_ASYNC_DISPATCH: u32 = 7u32
+priv const EV_RETRY_EXPIRED: u32 = 8u32
+priv const EV_SYNC_READ: u32 = 9u32
+priv const EV_QUIT: u32 = 10u32
+
+// Reducer action bits.
+priv const ACT_ENQUEUE_DISPATCH: u32 = 1u32
+priv const ACT_READ_NOW: u32 = 2u32
+priv const ACT_RENDER: u32 = 4u32
+priv const ACT_RETRY_5S: u32 = 8u32
+priv const ACT_RETRY_30S: u32 = 16u32
+priv const ACT_CANCEL_RETRY: u32 = 32u32
+priv const ACT_TEARDOWN: u32 = 64u32
+
+priv const OBSERVER_CLASS_NAME: std.ffi.CStr = c"ClotMenuObserver"
+priv const OBSERVER_IVAR_NAME: std.ffi.CStr = c"_ctx"
+priv const METHOD_TYPES_VOID_ID: std.ffi.CStr = c"v@:@"
+
+/// NSApplicationActivationPolicyAccessory: no Dock icon, no app menu bar, status item only.
+priv const ACTIVATION_POLICY_ACCESSORY: i64 = 1i64
+/// NSVariableStatusItemLength.
+priv const VARIABLE_STATUS_ITEM_LENGTH: f64 = -1.0f64
+/// NSImageLeading: template icon to the left of the percentage title.
+priv const IMAGE_POSITION_LEADING: i64 = 7i64
+/// NSEventModifierFlagCommand.
+priv const MODIFIER_COMMAND: u64 = 0x0010_0000u64
+/// kCFStringEncodingUTF8.
+priv const CF_ENCODING_UTF8: u32 = 0x0800_0100u32
+/// NSCalendarUnitHour | NSCalendarUnitMinute.
+priv const CALENDAR_UNITS_HOUR_MINUTE: u64 = 96u64
+/// CLOCK_REALTIME.
+priv const CLOCK_REALTIME_ID: i32 = 0i32
+/// CLOCK_MONOTONIC.
+priv const CLOCK_MONOTONIC_ID: i32 = 6i32
+/// 24 hours in nanoseconds.
+priv const OVER_DAY_NS: u64 = 86_400_000_000_000u64
+
+/// Process-lifetime state and owned native resources. Allocated once with calloc and reached by
+/// every static callback through an explicit opaque pointer (never a stack address).
+@derive(Copy)
+priv struct Platform {
+    state: MenuState,
+    alive: bool,
+    app: Obj,
+    status_bar: Obj,
+    status_item: Obj,
+    menu: Obj,
+    observer: Obj,
+    workspace_center: Obj,
+    default_center: Obj,
+    sleep_name: Obj,
+    wake_name: Obj,
+    terminate_name: Obj,
+    source: std.ffi.Ptr<u8>,
+    mode: std.ffi.Ptr<u8>,
+    dispatch_timer: std.ffi.Ptr<u8>,
+    retry_timer: std.ffi.Ptr<u8>,
+    observed_ns: u64,
+    observed_wall_ns: u64,
+    has_updated: bool,
+    updated_hour: i64,
+    updated_minute: i64,
+    // Opaque slots owned by the staged variant hooks (standard.blood or experimental/launcher.blood).
+    extension_task: Obj,
+    extension_busy: bool,
+    surface: Surface,
+}
+
+priv fn null_obj() -> Obj { Obj { raw: 0u64 } }
+
+priv fn read_platform(p_ptr: std.ffi.Ptr<u8>) -> Platform needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<Platform>(p_ptr.raw()).read()
+}
+
+priv fn write_platform(p_ptr: std.ffi.Ptr<u8>, move value: Platform) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<Platform>(p_ptr.raw()).write(move value)
+}
+
+priv fn pop_pool_opt(token: Option<std.ffi.Ptr<u8>>) needs { ClotSys } {
+    if token is .Some(tok) { ClotSys.pool_pop(tok) }
+}
+
+/// Creates an NSString from Blood text. The returned object is autoreleased (+0); callers must
+/// hold an autorelease pool across its use.
+priv fn nsstr(text: str) -> Obj needs { ClotSys, std.mem.Arena } {
+    let cs: std.ffi.CStr = try { std.ffi.CStr.from_str(text)? } catch { std.Malformed { .. } => c"" }
+    ClotSys.string_with_utf8(ClotSys.nsstring_cls(), cs)
+}
+
+/// App-local OpenMono font at `size` (SemiBold when `strong`, else Regular), or None when the
+/// family is not registered so callers can keep the system font. Autoreleased; callers must
+/// hold an autorelease pool across its use.
+priv fn clot_font(size: f64, strong: bool) -> Option<Obj> needs { ClotSys, std.mem.Arena } {
+    let cls = ClotSys.nsfont_cls()
+    if cls.raw == 0u64 { return .None }
+    let name = if strong { "OpenMono-SemiBold" } else { "OpenMono-Regular" }
+    match ClotSys.font_with_name(cls, nsstr(name), size) {
+        .Some(font) => if font.raw == 0u64 { .None } else { .Some(font) },
+        .None => .None,
+    }
+}
+
+/// Current local wall-clock hour and minute, read through the user's current calendar.
+priv fn current_hhmm() -> Option<(i64, i64)> needs { ClotSys } {
+    let tok = ClotSys.pool_push()
+    defer pop_pool_opt(tok)
+    let now_date = ClotSys.date(ClotSys.nsdate_cls())
+    if now_date.raw == 0u64 { return .None }
+    let calendar = ClotSys.current_calendar(ClotSys.nscalendar_cls())
+    if calendar.raw == 0u64 { return .None }
+    let comps = match ClotSys.date_components(calendar, CALENDAR_UNITS_HOUR_MINUTE, now_date) {
+        .Some(found) => found,
+        .None => return .None,
+    }
+    .Some((ClotSys.components_hour(comps), ClotSys.components_minute(comps)))
+}
+
+/// Formats the stored read time as "Updated HH:mm". Clamping guards against unusual calendars.
+priv fn updated_line(hour: i64, minute: i64) -> str {
+    let h = if hour < 0i64 { 0i64 } else if hour > 23i64 { 23i64 } else { hour }
+    let m = if minute < 0i64 { 0i64 } else if minute > 59i64 { 59i64 } else { minute }
+    let b = std.text.Builder.from_str("Updated ")
+    b.push_byte(48u8 + (h / 10i64).to_u8())
+    b.push_byte(48u8 + (h % 10i64).to_u8())
+    b.push_byte(58u8)
+    b.push_byte(48u8 + (m / 10i64).to_u8())
+    b.push_byte(48u8 + (m % 10i64).to_u8())
+    b.finish()
+}
+
+/// Builds a small monochrome SF Symbol template image, or returns a null Obj if the symbol is
+/// unavailable on this macOS. Caller holds an autorelease pool.
+priv fn symbol_image(name: str, description: str) -> Obj needs { ClotSys, std.mem.Arena } {
+    let raw_image = match ClotSys.system_symbol_image(ClotSys.nsimage_cls(), nsstr(name), nsstr(description)) {
+        .Some(found) => found,
+        .None => return null_obj(),
+    }
+    let image = match ClotSys.symbol_configuration(ClotSys.symbol_config_cls(), 14.0f64, 0.0f64) {
+        .Some(config) => match ClotSys.image_with_configuration(raw_image, config) {
+            .Some(configured) => configured,
+            .None => raw_image,
+        },
+        .None => raw_image,
+    }
+    ClotSys.set_template(image, true)
+    image
+}
+
+priv fn add_info_row(menu: Obj, row_text: str, icon_name: str, empty_key: Obj) needs { ClotSys, std.mem.Arena } {
+    let item = match ClotSys.menu_add_item_with_title(menu, nsstr(row_text), 0u64, empty_key) {
+        .Some(found) => found,
+        .None => return,
+    }
+    ClotSys.set_enabled(item, false)
+    let icon = symbol_image(icon_name, "")
+    if icon.raw != 0u64 { ClotSys.set_image(item, icon.raw) }
+}
+
+/// Updates the status item button from MenuText. Safe while the status menu is open.
+priv fn render(p_ptr: std.ffi.Ptr<u8>) needs { SettingsSys, ClotSys, std.Unsafe } {
+    let tok = ClotSys.pool_push()
+    defer pop_pool_opt(tok)
+    provide { std.mem.Arena } {
+        render_button(p_ptr)
+    }
+}
+
+priv fn render_button(p_ptr: std.ffi.Ptr<u8>) needs { SettingsSys, ClotSys, std.Unsafe, std.mem.Arena } {
+    let p = read_platform(p_ptr)
+    if !p.alive || p.status_item.raw == 0u64 { return }
+    let state = p.state
+    let text = menu_text(state.reading, state.stale, state.automatic, state.retrying)
+    match ClotSys.button(p.status_item) {
+        .Some(button) => {
+            let tip = nsstr(text.tooltip)
+            // Icon-only and percentage-only modes come from the Settings picker. Only look up
+            // the status icon when it should be shown. If an icon-only item cannot get any icon
+            // (missing asset and missing SF Symbol), keep the percentage title so the menu-bar
+            // item never renders blank.
+            let shows_icon = menu_bar_shows_icon()
+            let shows_pct = menu_bar_shows_percentage()
+            let icon = if shows_icon { surface_icon(status_symbol(text.symbol, state.reading.charging, state.stale), text.tooltip) } else { null_obj() }
+            let title = if shows_pct || icon.raw == 0u64 { text.title } else { "" }
+            match clot_font(13.0f64, false) {
+                .Some(font) => ClotSys.set_font(button, font),
+                .None => {}
+            }
+            ClotSys.set_title(button, nsstr(title))
+            ClotSys.set_tooltip(button, tip)
+            ClotSys.set_accessibility_label(button, tip)
+            if icon.raw != 0u64 {
+                ClotSys.set_image(button, icon.raw)
+                ClotSys.set_image_position(button, IMAGE_POSITION_LEADING)
+            } else {
+                ClotSys.set_image(button, 0u64)
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn add_plain_summary(menu: Obj, text: MenuText, empty_key: Obj) needs { ClotSys, std.mem.Arena } {
+    let item_cls = ClotSys.nsmenuitem_cls()
+    // Native section header on macOS 14+, plain no-action heading before that.
+    let header_sel = ClotSys.sel_register_name(c"sectionHeaderWithTitle:")
+    let header_added = false
+    if ClotSys.responds_to_selector(item_cls, header_sel) {
+        match ClotSys.section_header(item_cls, nsstr("Clot")) {
+            .Some(heading) => {
+                ClotSys.menu_add_item(menu, heading)
+                header_added = true
+            }
+            .None => {}
+        }
+    }
+    if !header_added {
+        let _ = ClotSys.menu_add_item_with_title(menu, nsstr("Clot"), 0u64, empty_key)
+    }
+
+    add_info_row(menu, text.battery, "battery.100", empty_key)
+    add_info_row(menu, text.charging, "bolt.fill", empty_key)
+    add_info_row(menu, text.power, "powerplug.fill", empty_key)
+}
+
+/// Rebuilds the status menu from MenuText just before AppKit displays it (menuNeedsUpdate:),
+/// plus once at startup, so an open menu is never mutated underneath AppKit's tracking loop.
+priv fn render_menu(p_ptr: std.ffi.Ptr<u8>) needs { OverviewSys, DetailSys, SettingsSys, PowerSourcesSys, ClotSys, std.Unsafe, ClotLauncherSys } {
+    let tok = ClotSys.pool_push()
+    defer pop_pool_opt(tok)
+    provide { std.mem.Arena } {
+        render_menu_inner(p_ptr)
+    }
+}
+
+priv fn render_menu_inner(p_ptr: std.ffi.Ptr<u8>) needs { OverviewSys, DetailSys, SettingsSys, PowerSourcesSys, ClotSys, std.Unsafe, std.mem.Arena, ClotLauncherSys } {
+    let p = read_platform(p_ptr)
+    if !p.alive || p.menu.raw == 0u64 { return }
+    let state = p.state
+    let text = menu_text(state.reading, state.stale, state.automatic, state.retrying)
+
+    let menu = p.menu
+    ClotSys.menu_remove_all_items(menu)
+    let item_cls = ClotSys.nsmenuitem_cls()
+    let empty_key = nsstr("")
+
+    let percent = menu_shown_percentage(state.reading.percentage, state.stale)
+    let updated = if percent.is_some() && p.observed_ns != 0u64 {
+        let now = ClotSys.clock_monotonic_ns(CLOCK_MONOTONIC_ID)
+        if now >= p.observed_ns && now - p.observed_ns >= OVER_DAY_NS {
+            "Updated over a day ago"
+        } else if p.has_updated {
+            updated_line(p.updated_hour, p.updated_minute)
+        } else { "" }
+    } else { "" }
+
+    // Always keep the native text presentation as a fallback.
+    let overview = add_menu_overview(menu, text, percent, updated)
+    if !overview {
+        add_plain_summary(menu, text, empty_key)
+    }
+    if text.hint.len() != 0u64 {
+        add_info_row(menu, text.hint, "exclamationmark.triangle.fill", empty_key)
+    }
+    if !overview && !updated.is_empty() {
+        add_info_row(menu, updated, "clock", empty_key)
+    }
+
+    match ClotSys.separator_item(item_cls) {
+        .Some(separator) => ClotSys.menu_add_item(menu, separator),
+        .None => {}
+    }
+
+    // Variant hook: extension rows are inserted immediately above Refresh. Standard builds add none.
+    menu_extension_add_items(p_ptr, menu, p.observer)
+
+    let refresh_sel = ClotSys.sel_register_name(c"clotRefresh:")
+    match ClotSys.menu_add_item_with_title(menu, nsstr("Refresh"), refresh_sel.raw, nsstr("r")) {
+        .Some(refresh_item) => {
+            menu_action_icon(refresh_item, "arrow.clockwise")
+            ClotSys.set_target(refresh_item, p.observer)
+            ClotSys.set_key_modifiers(refresh_item, MODIFIER_COMMAND)
+        }
+        .None => {}
+    }
+    add_settings(menu, p.observer)
+    let quit_sel = ClotSys.sel_register_name(c"clotQuit:")
+    match ClotSys.menu_add_item_with_title(menu, nsstr("Quit Clot"), quit_sel.raw, nsstr("q")) {
+        .Some(quit_item) => {
+            menu_action_icon(quit_item, "power")
+            ClotSys.set_target(quit_item, p.observer)
+            ClotSys.set_key_modifiers(quit_item, MODIFIER_COMMAND)
+        }
+        .None => {}
+    }
+}
+
+/// Invokes the reducer and carries out its returned action bits on the main thread. Returns true
+/// when the platform was torn down (the pointer is then invalid and callers must not touch it).
+priv fn handle_event(p_ptr: std.ffi.Ptr<u8>, start_event: u32, start_reading: BatteryReading) -> bool needs { PopSys, OverviewSys, DetailSys, SettingsSys, ClotSys, StoreSys, std.Unsafe, PowerSourcesSys } {
+    let initial = read_platform(p_ptr)
+    if !initial.alive { return false }
+    let event = start_event
+    let reading = start_reading
+    let render_pending = false
+    let steps: u64 = 0u64
+    while steps < 8u64 {
+        steps += 1u64
+        let p = read_platform(p_ptr)
+        if !p.alive { return true }
+        let action = menu_transition(mut p.state, event, reading)
+        // Record only completions accepted by the reducer. Sleep invalidates
+        // an in-flight reading; late callbacks must leave a gap in history.
+        if (event == EV_SYNC_READ || event == EV_SLEEP) && (action & ACT_RENDER) != 0 {
+            // A zero timestamp breaks the discharge trend without adding a sample.
+            // Sleep (stale) passes both zeros so no sample is saved.
+            record_surface(mut p.surface, if p.state.stale { 0u64 } else { p.observed_ns }, if p.state.stale { 0u64 } else { p.observed_wall_ns }, p.state.reading)
+            provide { std.mem.Arena } {
+                record_alerts(mut p.surface, p.state.reading, p.state.stale)
+            }
+        }
+        write_platform(p_ptr, p)
+
+        if (action & ACT_TEARDOWN) != 0u32 {
+            teardown(p_ptr)
+            return true
+        }
+        if (action & ACT_CANCEL_RETRY) != 0u32 {
+            cancel_retry_timer(p_ptr)
+        }
+        if (action & ACT_RETRY_5S) != 0u32 {
+            schedule_retry_timer(p_ptr, 5.0f64)
+        } else if (action & ACT_RETRY_30S) != 0u32 {
+            schedule_retry_timer(p_ptr, 30.0f64)
+        }
+        if (action & ACT_ENQUEUE_DISPATCH) != 0u32 {
+            if !enqueue_dispatch_timer(p_ptr) {
+                render_pending = true
+            }
+        }
+        if (action & ACT_RENDER) != 0u32 {
+            render_pending = true
+        }
+        if (action & ACT_READ_NOW) != 0u32 {
+            let current = read_platform(p_ptr)
+            if !current.alive { return true }
+            let fresh = menu_sample()
+            let read_valid = match fresh.percentage {
+                .Some(_) => true
+                .None => false
+            }
+            let observed: u64 = if read_valid { ClotSys.clock_monotonic_ns(CLOCK_MONOTONIC_ID) } else { 0u64 }
+            let observed_wall: u64 = if read_valid { ClotSys.clock_monotonic_ns(CLOCK_REALTIME_ID) } else { 0u64 }
+            let stamped = read_platform(p_ptr)
+            stamped.observed_ns = observed
+            stamped.observed_wall_ns = observed_wall
+            if observed != 0u64 {
+                match current_hhmm() {
+                    .Some(pair) => {
+                        let (hour, minute) = pair
+                        stamped.updated_hour = hour
+                        stamped.updated_minute = minute
+                        stamped.has_updated = true
+                    }
+                    .None => { stamped.has_updated = false }
+                }
+            } else {
+                stamped.has_updated = false
+            }
+            write_platform(p_ptr, stamped)
+            event = EV_SYNC_READ
+            reading = fresh
+            continue
+        }
+        break
+    }
+    let final_state = read_platform(p_ptr)
+    if !final_state.alive { return true }
+    if render_pending {
+        render(p_ptr)
+        update_surface(p_ptr)
+    }
+    false
+}
+
+priv fn dispatch_event(p_ptr: std.ffi.Ptr<u8>, event: u32) needs { PopSys, OverviewSys, DetailSys, SettingsSys, ClotSys, StoreSys, std.Unsafe, PowerSourcesSys } {
+    let p = read_platform(p_ptr)
+    if !p.alive { return }
+    let _ = handle_event(p_ptr, event, p.state.reading)
+}
+
+// --- One-shot timers -------------------------------------------------------------------------
+
+priv fn cancel_retry_timer(p_ptr: std.ffi.Ptr<u8>) needs { ClotSys, std.Unsafe } {
+    let p = read_platform(p_ptr)
+    let timer = p.retry_timer
+    if timer.is_null() { return }
+    p.retry_timer = std.ffi.Ptr.null<u8>()
+    write_platform(p_ptr, p)
+    ClotSys.cf_timer_invalidate(timer)
+    ClotSys.cf_release(timer)
+}
+
+priv fn schedule_one_shot_timer(p_ptr: std.ffi.Ptr<u8>, delay: f64, callback: std.ffi.CFn<fn(std.ffi.Ptr<u8>, Option<std.ffi.Ptr<u8>>) -> ()>, mode: std.ffi.Ptr<u8>) -> Option<std.ffi.Ptr<u8>> needs { ClotSys } {
+    if mode.is_null() { return .None }
+    let fire_date = ClotSys.cf_absolute_time() + delay
+    let context = TimerContext {
+        version: 0i64,
+        info: p_ptr,
+        retain: std.ffi.Ptr.null<u8>(),
+        release: std.ffi.Ptr.null<u8>(),
+        copy_description: std.ffi.Ptr.null<u8>(),
+    }
+    let timer = match ClotSys.cf_timer_create(.None, fire_date, 0.0f64, 0u64, 0i64, callback, context) {
+        .Some(created) => created,
+        .None => return .None,
+    }
+    let rl = ClotSys.cf_run_loop_get_main()
+    if rl.is_null() {
+        ClotSys.cf_timer_invalidate(timer)
+        ClotSys.cf_release(timer)
+        return .None
+    }
+    ClotSys.cf_run_loop_add_timer(rl, timer, mode)
+    .Some(timer)
+}
+
+/// Schedules one delayed retry; any earlier retry timer is cancelled first.
+priv fn schedule_retry_timer(p_ptr: std.ffi.Ptr<u8>, delay: f64) needs { ClotSys, std.Unsafe } {
+    cancel_retry_timer(p_ptr)
+    let p = read_platform(p_ptr)
+    if !p.alive { return }
+    match schedule_one_shot_timer(p_ptr, delay, ClotSys.retry_cb(), p.mode) {
+        .Some(timer) => {
+            let updated = read_platform(p_ptr)
+            if !updated.alive || !updated.retry_timer.is_null() {
+                ClotSys.cf_timer_invalidate(timer)
+                ClotSys.cf_release(timer)
+                return
+            }
+            updated.retry_timer = timer
+            write_platform(p_ptr, updated)
+        }
+        .None => {}
+    }
+}
+
+/// Enqueues at most one asynchronous event 7 as a zero-delay run-loop timer. Returns false when
+/// the timer cannot be scheduled; that failure marks automatic updates unavailable, clears any
+/// pending dispatch in the reducer state, and leaves manual refresh as the only path.
+priv fn enqueue_dispatch_timer(p_ptr: std.ffi.Ptr<u8>) -> bool needs { ClotSys, std.Unsafe } {
+    let p = read_platform(p_ptr)
+    if !p.alive { return true }
+    if !p.dispatch_timer.is_null() { return true }
+    match schedule_one_shot_timer(p_ptr, 0.0f64, ClotSys.dispatch_cb(), p.mode) {
+        .Some(timer) => {
+            let updated = read_platform(p_ptr)
+            if !updated.alive || !updated.dispatch_timer.is_null() {
+                ClotSys.cf_timer_invalidate(timer)
+                ClotSys.cf_release(timer)
+                return true
+            }
+            updated.dispatch_timer = timer
+            write_platform(p_ptr, updated)
+            true
+        }
+        .None => {
+            let fallback = read_platform(p_ptr)
+            if fallback.alive {
+                fallback.state.automatic = false
+                fallback.state.pending = false
+                fallback.state.dispatch_queued = false
+                write_platform(p_ptr, fallback)
+            }
+            false
+        }
+    }
+}
+
+// --- Observer target object ------------------------------------------------------------------
+
+/// Builds the tiny NSObject subclass whose methods forward menu actions and workspace
+/// notifications into Blood. Its single `_ctx` ivar stores the Platform pointer. Any already
+/// registered class with this name is rejected rather than reused as an unknown class.
+priv fn acquire_observer_class() -> Option<Obj> needs { PopSys, SettingsSys, ClotSys, ClotLauncherSys } {
+    if ClotSys.objc_get_class(OBSERVER_CLASS_NAME) is .Some(_) { return .None }
+    let cls = match ClotSys.objc_allocate_class_pair(ClotSys.nsobject_cls(), OBSERVER_CLASS_NAME, 0u64) {
+        .Some(created) => created,
+        .None => return .None,
+    }
+    let ok = ClotSys.class_add_ivar(cls, OBSERVER_IVAR_NAME, 8u64, 3u8, c"Q") != 0u8
+    if ok {
+        ok = ClotSys.class_add_method(cls, ClotSys.sel_register_name(c"clotRefresh:"), ClotSys.refresh_imp_cb().raw(), METHOD_TYPES_VOID_ID) != 0u8
+    }
+    if ok {
+        ok = ClotSys.class_add_method(cls, ClotSys.sel_register_name(c"clotQuit:"), ClotSys.quit_imp_cb().raw(), METHOD_TYPES_VOID_ID) != 0u8
+    }
+    if ok {
+        ok = ClotSys.class_add_method(cls, ClotSys.sel_register_name(c"clotSleep:"), ClotSys.sleep_imp_cb().raw(), METHOD_TYPES_VOID_ID) != 0u8
+    }
+    if ok {
+        ok = ClotSys.class_add_method(cls, ClotSys.sel_register_name(c"clotWake:"), ClotSys.wake_imp_cb().raw(), METHOD_TYPES_VOID_ID) != 0u8
+    }
+    if ok {
+        ok = ClotSys.class_add_method(cls, ClotSys.sel_register_name(c"clotTerminate:"), ClotSys.terminate_imp_cb().raw(), METHOD_TYPES_VOID_ID) != 0u8
+    }
+    if ok {
+        ok = ClotSys.class_add_method(cls, ClotSys.sel_register_name(c"menuNeedsUpdate:"), ClotSys.menu_update_imp_cb().raw(), METHOD_TYPES_VOID_ID) != 0u8
+    }
+    if ok {
+        match ClotSys.objc_get_protocol(c"NSMenuDelegate") {
+            .Some(protocol) => { let _ = ClotSys.class_add_protocol(cls, protocol) }
+            .None => {}
+        }
+    }
+    // Variant hook: lets the staged extension add its own action methods before registration.
+    if ok {
+        ok = menu_extension_install(cls) && install_settings(cls) && install_surface(cls)
+    }
+    if !ok {
+        ClotSys.objc_dispose_class_pair(cls)
+        return .None
+    }
+    ClotSys.objc_register_class_pair(cls)
+    .Some(cls)
+}
+
+priv fn allocate_observer(cls: Obj, p_ptr: std.ffi.Ptr<u8>) -> Option<Obj> needs { ClotSys, std.Unsafe } {
+    let allocated = match ClotSys.alloc(cls) {
+        .Some(found) => found,
+        .None => return .None,
+    }
+    let observer = match ClotSys.init(allocated) {
+        .Some(found) => found,
+        .None => return .None,
+    }
+    let ivar = match ClotSys.class_get_instance_variable(cls, OBSERVER_IVAR_NAME) {
+        .Some(found) => found,
+        .None => {
+            ClotSys.objc_release(observer)
+            return .None
+        }
+    }
+    let offset = ClotSys.ivar_get_offset(ivar)
+    if offset < 0i64 {
+        ClotSys.objc_release(observer)
+        return .None
+    }
+    let addr = observer.raw + offset.to_u64()
+    std.ffi.MutPtr.from_raw<u64>(addr).write(p_ptr.raw())
+    .Some(observer)
+}
+
+/// Reads the Platform pointer stored in the observer's `_ctx` ivar. Refuses off-main calls and
+/// returns None once teardown has cleared the ivar to zero.
+priv fn platform_from_self(this: std.ffi.Ptr<u8>) -> Option<std.ffi.Ptr<u8>> needs { ClotSys, std.Unsafe } {
+    if ClotSys.is_main_thread() == 0i32 { return .None }
+    if this.is_null() { return .None }
+    let cls = match ClotSys.objc_get_class(OBSERVER_CLASS_NAME) {
+        .Some(found) => found,
+        .None => return .None
+    }
+    let ivar = match ClotSys.class_get_instance_variable(cls, OBSERVER_IVAR_NAME) {
+        .Some(found) => found,
+        .None => return .None
+    }
+    let offset = ClotSys.ivar_get_offset(ivar)
+    if offset < 0i64 { return .None }
+    let addr = this.raw() + offset.to_u64()
+    let value = std.ffi.Ptr.from_raw<u64>(addr).read()
+    if value == 0u64 { .None } else { .Some(std.ffi.Ptr.from_raw<u8>(value)) }
+}
+
+// --- Teardown --------------------------------------------------------------------------------
+
+/// Clears the observer's `_ctx` ivar so even a retained observer can no longer reach Platform.
+priv fn clear_observer_ctx(observer: Obj) needs { ClotSys, std.Unsafe } {
+    if observer.raw == 0u64 { return }
+    let cls = match ClotSys.objc_get_class(OBSERVER_CLASS_NAME) {
+        .Some(found) => found,
+        .None => return
+    }
+    let ivar = match ClotSys.class_get_instance_variable(cls, OBSERVER_IVAR_NAME) {
+        .Some(found) => found,
+        .None => return
+    }
+    let offset = ClotSys.ivar_get_offset(ivar)
+    if offset < 0i64 { return }
+    let addr = observer.raw + offset.to_u64()
+    std.ffi.MutPtr.from_raw<u64>(addr).write(0u64)
+}
+
+/// Idempotent, main-thread teardown: stop accepting work, cancel timers, remove and release the
+/// run-loop source, detach notification observers, remove the status item, release every owned
+/// native object, and free the Platform allocation.
+priv fn teardown(p_ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, std.Unsafe } {
+    let p = read_platform(p_ptr)
+    if !p.alive { return }
+
+    let dead = p
+    dead.alive = false
+    dead.status_item = null_obj()
+    dead.menu = null_obj()
+    dead.observer = null_obj()
+    dead.workspace_center = null_obj()
+    dead.default_center = null_obj()
+    dead.sleep_name = null_obj()
+    dead.wake_name = null_obj()
+    dead.terminate_name = null_obj()
+    dead.source = std.ffi.Ptr.null<u8>()
+    dead.mode = std.ffi.Ptr.null<u8>()
+    dead.dispatch_timer = std.ffi.Ptr.null<u8>()
+    dead.retry_timer = std.ffi.Ptr.null<u8>()
+    write_platform(p_ptr, dead)
+    clear_observer_ctx(p.observer)
+    release_surface(p.surface, p.observer)
+    // Variant hook: releases extension-owned handles only. It never terminates or waits on a child.
+    if p.extension_task.raw != 0u64 { ClotSys.objc_release(p.extension_task) }
+
+    if !p.dispatch_timer.is_null() {
+        ClotSys.cf_timer_invalidate(p.dispatch_timer)
+        ClotSys.cf_release(p.dispatch_timer)
+    }
+    if !p.retry_timer.is_null() {
+        ClotSys.cf_timer_invalidate(p.retry_timer)
+        ClotSys.cf_release(p.retry_timer)
+    }
+    let rl = ClotSys.cf_run_loop_get_main()
+    if !p.source.is_null() {
+        if !rl.is_null() && !p.mode.is_null() {
+            ClotSys.cf_run_loop_remove_source(rl, p.source, p.mode)
+        }
+        ClotSys.cf_release(p.source)
+    }
+    if p.observer.raw != 0u64 {
+        if p.workspace_center.raw != 0u64 {
+            ClotSys.remove_observer(p.workspace_center, p.observer)
+        }
+        if p.default_center.raw != 0u64 {
+            ClotSys.remove_observer(p.default_center, p.observer)
+        }
+    }
+    if p.menu.raw != 0u64 {
+        ClotSys.set_delegate(p.menu, 0u64)
+    }
+    if p.status_item.raw != 0u64 {
+        ClotSys.set_menu(p.status_item, 0u64)
+        if p.status_bar.raw != 0u64 {
+            ClotSys.remove_status_item(p.status_bar, p.status_item)
+        }
+    }
+    if p.menu.raw != 0u64 { ClotSys.objc_release(p.menu) }
+    if p.observer.raw != 0u64 { ClotSys.objc_release(p.observer) }
+    if p.sleep_name.raw != 0u64 { ClotSys.objc_release(p.sleep_name) }
+    if p.wake_name.raw != 0u64 { ClotSys.objc_release(p.wake_name) }
+    if p.terminate_name.raw != 0u64 { ClotSys.objc_release(p.terminate_name) }
+    if !p.mode.is_null() { ClotSys.cf_release(p.mode) }
+    ClotSys.free_mem(p_ptr)
+}
+
+// --- Static callbacks ------------------------------------------------------------------------
+
+@c_fn("clot_menu_iops_cb")
+fn iops_source_cb(context: Option<std.ffi.Ptr<u8>>) {
+    provide { PopSys, OverviewSys, DetailSys, ClotSys, SettingsSys, StoreSys, std.Unsafe, PowerSourcesSys } {
+        let tok = ClotSys.pool_push()
+        defer pop_pool_opt(tok)
+        let .Some(p_ptr) = context else { return }
+        let p = read_platform(p_ptr)
+        if !p.alive { return }
+        // The source callback only reports a source change; the reducer decides whether to
+        // enqueue one asynchronous event 7 and never reads inline here.
+        let _ = handle_event(p_ptr, EV_SOURCE_CHANGE, p.state.reading)
+    }
+}
+
+@c_fn("clot_menu_dispatch_cb")
+fn dispatch_timer_cb(timer: std.ffi.Ptr<u8>, info: Option<std.ffi.Ptr<u8>>) {
+    provide { PopSys, OverviewSys, DetailSys, ClotSys, SettingsSys, StoreSys, std.Unsafe, PowerSourcesSys } {
+        let tok = ClotSys.pool_push()
+        defer pop_pool_opt(tok)
+        let .Some(p_ptr) = info else { return }
+        let p = read_platform(p_ptr)
+        if !p.alive { return }
+        if p.dispatch_timer.raw() != timer.raw() { return }
+        let next = p
+        next.dispatch_timer = std.ffi.Ptr.null<u8>()
+        write_platform(p_ptr, next)
+        ClotSys.cf_timer_invalidate(timer)
+        ClotSys.cf_release(timer)
+        let _ = handle_event(p_ptr, EV_ASYNC_DISPATCH, p.state.reading)
+    }
+}
+
+@c_fn("clot_menu_retry_cb")
+fn retry_timer_cb(timer: std.ffi.Ptr<u8>, info: Option<std.ffi.Ptr<u8>>) {
+    provide { PopSys, OverviewSys, DetailSys, ClotSys, SettingsSys, StoreSys, std.Unsafe, PowerSourcesSys } {
+        let tok = ClotSys.pool_push()
+        defer pop_pool_opt(tok)
+        let .Some(p_ptr) = info else { return }
+        let p = read_platform(p_ptr)
+        if !p.alive { return }
+        if p.retry_timer.raw() != timer.raw() { return }
+        let next = p
+        next.retry_timer = std.ffi.Ptr.null<u8>()
+        write_platform(p_ptr, next)
+        ClotSys.cf_timer_invalidate(timer)
+        ClotSys.cf_release(timer)
+        let _ = handle_event(p_ptr, EV_RETRY_EXPIRED, p.state.reading)
+    }
+}
+
+@c_fn("clot_menu_refresh_imp")
+fn refresh_imp(this: std.ffi.Ptr<u8>, _cmd: Sel, _sender: Obj) {
+    provide { PopSys, OverviewSys, DetailSys, ClotSys, SettingsSys, StoreSys, std.Unsafe, PowerSourcesSys } {
+        let tok = ClotSys.pool_push()
+        defer pop_pool_opt(tok)
+        let .Some(p_ptr) = platform_from_self(this) else { return }
+        dispatch_event(p_ptr, EV_MANUAL_REFRESH)
+    }
+}
+
+@c_fn("clot_menu_quit_imp")
+fn quit_imp(this: std.ffi.Ptr<u8>, _cmd: Sel, _sender: Obj) {
+    provide { PopSys, OverviewSys, DetailSys, ClotSys, SettingsSys, StoreSys, std.Unsafe, PowerSourcesSys } {
+        let tok = ClotSys.pool_push()
+        defer pop_pool_opt(tok)
+        let .Some(p_ptr) = platform_from_self(this) else { return }
+        let p = read_platform(p_ptr)
+        if !p.alive { return }
+        let app = p.app
+        let torn = handle_event(p_ptr, EV_QUIT, p.state.reading)
+        if !torn { teardown(p_ptr) }
+        ClotSys.terminate(app, app)
+    }
+}
+
+@c_fn("clot_menu_sleep_imp")
+fn sleep_imp(this: std.ffi.Ptr<u8>, _cmd: Sel, _note: Obj) {
+    provide { PopSys, OverviewSys, DetailSys, ClotSys, SettingsSys, StoreSys, std.Unsafe, PowerSourcesSys } {
+        let tok = ClotSys.pool_push()
+        defer pop_pool_opt(tok)
+        let .Some(p_ptr) = platform_from_self(this) else { return }
+        dispatch_event(p_ptr, EV_SLEEP)
+    }
+}
+
+@c_fn("clot_menu_wake_imp")
+fn wake_imp(this: std.ffi.Ptr<u8>, _cmd: Sel, _note: Obj) {
+    provide { PopSys, OverviewSys, DetailSys, ClotSys, SettingsSys, StoreSys, std.Unsafe, PowerSourcesSys } {
+        let tok = ClotSys.pool_push()
+        defer pop_pool_opt(tok)
+        let .Some(p_ptr) = platform_from_self(this) else { return }
+        dispatch_event(p_ptr, EV_WAKE)
+    }
+}
+
+@c_fn("clot_menu_terminate_imp")
+fn terminate_imp(this: std.ffi.Ptr<u8>, _cmd: Sel, _note: Obj) {
+    provide { PopSys, OverviewSys, DetailSys, ClotSys, SettingsSys, StoreSys, std.Unsafe, PowerSourcesSys } {
+        let tok = ClotSys.pool_push()
+        defer pop_pool_opt(tok)
+        let .Some(p_ptr) = platform_from_self(this) else { return }
+        let p = read_platform(p_ptr)
+        if !p.alive { return }
+        let torn = handle_event(p_ptr, EV_QUIT, p.state.reading)
+        if !torn { teardown(p_ptr) }
+    }
+}
+
+@c_fn("clot_menu_menu_update_imp")
+fn menu_update_imp(this: std.ffi.Ptr<u8>, _cmd: Sel, _menu: Obj) {
+    provide { ClotSys, ClotLauncherSys, OverviewSys, DetailSys, SettingsSys, PowerSourcesSys, std.Unsafe } {
+        let tok = ClotSys.pool_push()
+        defer pop_pool_opt(tok)
+        let .Some(p_ptr) = platform_from_self(this) else { return }
+        let p = read_platform(p_ptr)
+        if !p.alive { return }
+        render_menu(p_ptr)
+    }
+}
+
+// --- Startup ---------------------------------------------------------------------------------
+
+priv fn empty_platform(app: Obj) -> Platform {
+    Platform {
+        state: menu_initial(),
+        alive: true,
+        app: app,
+        status_bar: null_obj(),
+        status_item: null_obj(),
+        menu: null_obj(),
+        observer: null_obj(),
+        workspace_center: null_obj(),
+        default_center: null_obj(),
+        sleep_name: null_obj(),
+        wake_name: null_obj(),
+        terminate_name: null_obj(),
+        source: std.ffi.Ptr.null<u8>(),
+        mode: std.ffi.Ptr.null<u8>(),
+        dispatch_timer: std.ffi.Ptr.null<u8>(),
+        retry_timer: std.ffi.Ptr.null<u8>(),
+        observed_ns: 0u64,
+        observed_wall_ns: 0u64,
+        has_updated: false,
+        updated_hour: 0i64,
+        updated_minute: 0i64,
+        extension_task: null_obj(),
+        extension_busy: false,
+        surface: empty_surface(),
+    }
+}
+
+/// Registers sleep, wake and application-termination observers on the observer object.
+priv fn register_notifications(p_ptr: std.ffi.Ptr<u8>) needs { ClotSys, std.Unsafe, std.mem.Arena } {
+    let p = read_platform(p_ptr)
+    let workspace = ClotSys.shared_workspace(ClotSys.nsworkspace_cls())
+    if workspace.raw == 0u64 { return }
+    let ws_center = ClotSys.notification_center(workspace)
+    let def_center = ClotSys.default_center(ClotSys.nsnotificationcenter_cls())
+    if ws_center.raw == 0u64 || def_center.raw == 0u64 { return }
+    let sleep_name = ClotSys.objc_retain(nsstr("NSWorkspaceWillSleepNotification"))
+    let wake_name = ClotSys.objc_retain(nsstr("NSWorkspaceDidWakeNotification"))
+    let terminate_name = ClotSys.objc_retain(nsstr("NSApplicationWillTerminateNotification"))
+    p.workspace_center = ws_center
+    p.default_center = def_center
+    p.sleep_name = sleep_name
+    p.wake_name = wake_name
+    p.terminate_name = terminate_name
+    write_platform(p_ptr, p)
+    let observer = p.observer
+    ClotSys.add_observer(ws_center, observer, ClotSys.sel_register_name(c"clotSleep:"), sleep_name, 0u64)
+    ClotSys.add_observer(ws_center, observer, ClotSys.sel_register_name(c"clotWake:"), wake_name, 0u64)
+    ClotSys.add_observer(def_center, observer, ClotSys.sel_register_name(c"clotTerminate:"), terminate_name, 0u64)
+}
+
+/// Creates, schedules and owns the IOPS run-loop source. Returns true when the source is live;
+/// false leaves the shell in explicit manual-only mode (start event 2, automatic = false).
+priv fn register_source(p_ptr: std.ffi.Ptr<u8>) -> bool needs { ClotSys, std.Unsafe } {
+    let p = read_platform(p_ptr)
+    if p.mode.is_null() { return false }
+    let source = match ClotSys.iops_create_source(ClotSys.iops_cb(), .Some(p_ptr)) {
+        .Some(created) => created,
+        .None => return false,
+    }
+    let rl = ClotSys.cf_run_loop_get_main()
+    if rl.is_null() {
+        ClotSys.cf_release(source)
+        return false
+    }
+    ClotSys.cf_run_loop_add_source(rl, source, p.mode)
+    let registered = ClotSys.cf_run_loop_contains_source(rl, source, p.mode)
+    if !registered {
+        ClotSys.cf_run_loop_remove_source(rl, source, p.mode)
+        ClotSys.cf_release(source)
+        return false
+    }
+    p.source = source
+    write_platform(p_ptr, p)
+    true
+}
+
+priv fn run_menu_bar_inner() -> u8 needs { PopSys, OverviewSys, DetailSys, SettingsSys, ClotSys, StoreSys, std.Unsafe, PowerSourcesSys, ClotLauncherSys } {
+    if ClotSys.is_main_thread() == 0i32 { return 3u8 }
+    let tok = ClotSys.pool_push()
+    defer pop_pool_opt(tok)
+
+    let p_ptr = match ClotSys.calloc_mem(1u64, std.mem.size_of<Platform>()) {
+        .Some(allocated) => allocated,
+        .None => return 3u8,
+    }
+
+    let app = ClotSys.shared_application(ClotSys.nsapplication_cls())
+    if app.raw == 0u64 {
+        ClotSys.free_mem(p_ptr)
+        return 3u8
+    }
+    // Accessory app: status item only, no Dock icon and no app menu bar. Never activates on launch.
+    let _ = ClotSys.set_activation_policy(app, ACTIVATION_POLICY_ACCESSORY)
+
+    let p = empty_platform(app)
+    write_platform(p_ptr, p)
+
+    let cls = match acquire_observer_class() {
+        .Some(found) => found,
+        .None => {
+            teardown(p_ptr)
+            return 3u8
+        }
+    }
+    let observer = match allocate_observer(cls, p_ptr) {
+        .Some(created) => created,
+        .None => {
+            teardown(p_ptr)
+            return 3u8
+        }
+    }
+    p.observer = observer
+    write_platform(p_ptr, p)
+
+    let bar = ClotSys.system_status_bar(ClotSys.nsstatusbar_cls())
+    if bar.raw == 0u64 {
+        teardown(p_ptr)
+        return 3u8
+    }
+    p.status_bar = bar
+    write_platform(p_ptr, p)
+    let item = match ClotSys.status_item_with_length(bar, VARIABLE_STATUS_ITEM_LENGTH) {
+        .Some(found) => found,
+        .None => {
+            teardown(p_ptr)
+            return 3u8
+        }
+    }
+    p.status_item = item
+    write_platform(p_ptr, p)
+    let menu = match ClotSys.alloc(ClotSys.nsmenu_cls()) {
+        .Some(allocated) => match ClotSys.init(allocated) {
+            .Some(initialized) => initialized,
+            .None => {
+                teardown(p_ptr)
+                return 3u8
+            }
+        }
+        .None => {
+            teardown(p_ptr)
+            return 3u8
+        }
+    }
+    provide { std.mem.Arena } {
+        if clot_font(13.0f64, false) is .Some(font) { ClotSys.set_font(menu, font) }
+    }
+    p.menu = menu
+    write_platform(p_ptr, p)
+    ClotSys.set_delegate(menu, p.observer.raw)
+    if !connect_surface(item, observer) { ClotSys.set_menu(item, menu.raw) }
+
+    // A created CFString equal to kCFRunLoopDefaultMode, which run-loop registration matches by
+    // value. Source and timer events deliberately fire in the default mode and defer while a menu
+    // is tracking.
+    let mode = match ClotSys.cf_string_create(.None, c"kCFRunLoopDefaultMode", CF_ENCODING_UTF8) {
+        .Some(created) => created,
+        .None => std.ffi.Ptr.null<u8>(),
+    }
+    p.mode = mode
+    write_platform(p_ptr, p)
+
+    provide { std.mem.Arena } {
+        register_notifications(p_ptr)
+        start_surface(p_ptr)
+    }
+
+    let source_ready = register_source(p_ptr)
+
+    let start_event = if source_ready { EV_START_AUTO } else { EV_START_MANUAL }
+    let start_reading = read_platform(p_ptr).state.reading
+    let torn = handle_event(p_ptr, start_event, start_reading)
+    if torn { return 0u8 }
+    // Guarantee an initial paint even if the reducer's first start action omitted the render bit.
+    render(p_ptr)
+    render_menu(p_ptr)
+
+    // Runs until the Quit item or application termination tears the shell down and exits.
+    ClotSys.run(app)
+    0u8
+}
+
+/// Runs the Clot menu-bar application on the calling (main) thread until Quit. The shell calls
+/// the package's `menu_sample()` only on the main thread, when the reducer returns read-now.
+pub fn run_menu_bar() -> u8 needs { PopSys, OverviewSys, DetailSys, SettingsSys, ClotSys, StoreSys, std.Unsafe, PowerSourcesSys, ClotLauncherSys } {
+    run_menu_bar_inner()
+}

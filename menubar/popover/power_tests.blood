@@ -1,0 +1,35 @@
+namespace clot
+
+test "popover refresh offers exactly one, two, five and ten seconds" {
+    assert interval_seconds(0) == .Some(1)
+    assert interval_seconds(1) == .Some(2)
+    assert interval_seconds(2) == .Some(5)
+    assert interval_seconds(3) == .Some(10)
+    assert power_delay(DEFAULT_POWER_INDEX) == 5.0f64
+    assert power_delay(0) == 1.0f64
+    assert power_delay(1) == 2.0f64
+    assert power_delay(3) == 10.0f64
+}
+
+test "invalid selections never produce an unbounded or zero refresh interval" {
+    for index in [std.i64.MIN, -1i64, 4i64, std.i64.MAX] {
+        assert interval_seconds(index).is_none()
+        assert power_delay(index) == 5.0f64
+    }
+}
+
+test "system power converts milliwatts independently of battery flow" {
+    assert system_tenths(.Some(7614), .Some(0)) == .Some(76)
+    assert system_tenths(.Some(12250), .Some(0)) == .Some(123)
+    assert system_tenths(.Some(50), .Some(0)) == .Some(1)
+    assert system_tenths(.Some(200_000), .Some(0)) == .Some(2000)
+}
+
+test "missing or suspect telemetry does not imply zero consumption" {
+    assert system_tenths(.None, .Some(0)).is_none()
+    assert system_tenths(.Some(12205), .None).is_none()
+    assert system_tenths(.Some(12205), .Some(1)).is_none()
+    for n in [std.i64.MIN, -1i64, 0i64, 49i64, 200_001i64, std.i64.MAX] {
+        assert system_tenths(.Some(n), .Some(0)).is_none()
+    }
+}

@@ -1,0 +1,227 @@
+namespace clot.smc
+
+/// AppleSMC user-client method selector shared by all SMC commands. It does not identify
+/// a command by itself; the command is carried in SmcKeyData.data8.
+pub const SMC_SELECTOR: u32 = 2u32
+/// Read-only command value in SmcKeyData.data8: look up a key's data size and type.
+pub const SMC_CMD_READ_KEY_INFO: u8 = 9u8
+/// Read-only command value in SmcKeyData.data8: read a key's value bytes.
+pub const SMC_CMD_READ_BYTES: u8 = 5u8
+/// Complete AppleSMC key-data record size used for input and output buffers.
+pub const SMC_KEY_DATA_SIZE: u64 = 80u64
+pub const SMC_MAX_DATA_BYTES: u32 = 32u32
+pub const SMC_RESULT_SUCCESS: u8 = 0u8
+/// SMC-level result code meaning the key is unavailable.
+pub const SMC_RESULT_KEY_NOT_FOUND: u8 = 0x84u8
+/// kIOReturnSuccess / KERN_SUCCESS.
+pub const SMC_IOKIT_SUCCESS: i32 = 0i32
+
+/// C layout reference from public AppleSMC implementations (smcFanControl, gosmc):
+/// SMCKeyData_vers_t, 6 bytes, alignment 2.
+@repr(C)
+@derive(Copy, Eq)
+pub struct SmcVers {
+    pub major: u8,
+    pub minor: u8,
+    pub build: u8,
+    pub reserved: u8,
+    pub release: u16,
+}
+
+/// SMCKeyData_pLimitData_t, 16 bytes, alignment 4.
+@repr(C)
+@derive(Copy, Eq)
+pub struct SmcPLimitData {
+    pub version: u16,
+    pub length: u16,
+    pub cpu_p_limit: u32,
+    pub gpu_p_limit: u32,
+    pub mem_p_limit: u32,
+}
+
+/// SMCKeyData_keyInfo_t: 9 declared bytes plus 3 trailing padding bytes, size 12,
+/// alignment 4. The trailing padding is explicit so a struct literal initializes all 12 bytes.
+@repr(C)
+@derive(Copy, Eq)
+pub struct SmcKeyInfo {
+    pub data_size: u32,
+    pub data_type: u32,
+    pub data_attributes: u8,
+    pub trailing_pad: [u8; 3],
+}
+
+/// SMCKeyData_t: 80 bytes, alignment 4. Field offsets:
+/// key 0, vers 4, vers_pad 10 (2 bytes), p_limit_data 12, key_info 28,
+/// result 40, status 41, data8 42, data8_pad 43, data32 44, bytes 48 (32 bytes).
+/// Padding bytes are explicit fields, so every byte of the 80-byte record is initialized.
+@repr(C)
+@derive(Eq)
+pub struct SmcKeyData {
+    pub key: u32,
+    pub vers: SmcVers,
+    pub vers_pad: [u8; 2],
+    pub p_limit_data: SmcPLimitData,
+    pub key_info: SmcKeyInfo,
+    pub result: u8,
+    pub status: u8,
+    pub data8: u8,
+    pub data8_pad: u8,
+    pub data32: u32,
+    pub bytes: [u8; 32],
+}
+
+pub fn smc_vers_zeroed() -> SmcVers {
+    SmcVers {
+        major: 0u8,
+        minor: 0u8,
+        build: 0u8,
+        reserved: 0u8,
+        release: 0u16,
+    }
+}
+
+pub fn smc_p_limit_data_zeroed() -> SmcPLimitData {
+    SmcPLimitData {
+        version: 0u16,
+        length: 0u16,
+        cpu_p_limit: 0u32,
+        gpu_p_limit: 0u32,
+        mem_p_limit: 0u32,
+    }
+}
+
+pub fn smc_key_info_zeroed() -> SmcKeyInfo {
+    SmcKeyInfo {
+        data_size: 0u32,
+        data_type: 0u32,
+        data_attributes: 0u8,
+        trailing_pad: [0u8; 3],
+    }
+}
+
+pub fn smc_key_data_zeroed() -> SmcKeyData {
+    SmcKeyData {
+        key: 0u32,
+        vers: smc_vers_zeroed(),
+        vers_pad: [0u8; 2],
+        p_limit_data: smc_p_limit_data_zeroed(),
+        key_info: smc_key_info_zeroed(),
+        result: 0u8,
+        status: 0u8,
+        data8: 0u8,
+        data8_pad: 0u8,
+        data32: 0u32,
+        bytes: [0u8; 32],
+    }
+}
+
+/// Serializes the complete 80-byte record, including explicit padding bytes, in ABI order.
+/// Apple Silicon and Intel macOS are little-endian, matching the C layout used by the ABI.
+pub fn smc_key_data_to_bytes(data: SmcKeyData) -> [u8; 80] {
+    let out: [u8; 80] = [0u8; 80]
+    out[0u64] = (data.key & 0xffu32).to_u8()
+    out[1u64] = ((data.key >> 8u32) & 0xffu32).to_u8()
+    out[2u64] = ((data.key >> 16u32) & 0xffu32).to_u8()
+    out[3u64] = ((data.key >> 24u32) & 0xffu32).to_u8()
+    out[4u64] = data.vers.major
+    out[5u64] = data.vers.minor
+    out[6u64] = data.vers.build
+    out[7u64] = data.vers.reserved
+    out[8u64] = (data.vers.release & 0xffu16).to_u8()
+    out[9u64] = ((data.vers.release >> 8u16) & 0xffu16).to_u8()
+    out[10u64] = data.vers_pad[0u64]
+    out[11u64] = data.vers_pad[1u64]
+    out[12u64] = (data.p_limit_data.version & 0xffu16).to_u8()
+    out[13u64] = ((data.p_limit_data.version >> 8u16) & 0xffu16).to_u8()
+    out[14u64] = (data.p_limit_data.length & 0xffu16).to_u8()
+    out[15u64] = ((data.p_limit_data.length >> 8u16) & 0xffu16).to_u8()
+    out[16u64] = (data.p_limit_data.cpu_p_limit & 0xffu32).to_u8()
+    out[17u64] = ((data.p_limit_data.cpu_p_limit >> 8u32) & 0xffu32).to_u8()
+    out[18u64] = ((data.p_limit_data.cpu_p_limit >> 16u32) & 0xffu32).to_u8()
+    out[19u64] = ((data.p_limit_data.cpu_p_limit >> 24u32) & 0xffu32).to_u8()
+    out[20u64] = (data.p_limit_data.gpu_p_limit & 0xffu32).to_u8()
+    out[21u64] = ((data.p_limit_data.gpu_p_limit >> 8u32) & 0xffu32).to_u8()
+    out[22u64] = ((data.p_limit_data.gpu_p_limit >> 16u32) & 0xffu32).to_u8()
+    out[23u64] = ((data.p_limit_data.gpu_p_limit >> 24u32) & 0xffu32).to_u8()
+    out[24u64] = (data.p_limit_data.mem_p_limit & 0xffu32).to_u8()
+    out[25u64] = ((data.p_limit_data.mem_p_limit >> 8u32) & 0xffu32).to_u8()
+    out[26u64] = ((data.p_limit_data.mem_p_limit >> 16u32) & 0xffu32).to_u8()
+    out[27u64] = ((data.p_limit_data.mem_p_limit >> 24u32) & 0xffu32).to_u8()
+    out[28u64] = (data.key_info.data_size & 0xffu32).to_u8()
+    out[29u64] = ((data.key_info.data_size >> 8u32) & 0xffu32).to_u8()
+    out[30u64] = ((data.key_info.data_size >> 16u32) & 0xffu32).to_u8()
+    out[31u64] = ((data.key_info.data_size >> 24u32) & 0xffu32).to_u8()
+    out[32u64] = (data.key_info.data_type & 0xffu32).to_u8()
+    out[33u64] = ((data.key_info.data_type >> 8u32) & 0xffu32).to_u8()
+    out[34u64] = ((data.key_info.data_type >> 16u32) & 0xffu32).to_u8()
+    out[35u64] = ((data.key_info.data_type >> 24u32) & 0xffu32).to_u8()
+    out[36u64] = data.key_info.data_attributes
+    out[37u64] = data.key_info.trailing_pad[0u64]
+    out[38u64] = data.key_info.trailing_pad[1u64]
+    out[39u64] = data.key_info.trailing_pad[2u64]
+    out[40u64] = data.result
+    out[41u64] = data.status
+    out[42u64] = data.data8
+    out[43u64] = data.data8_pad
+    out[44u64] = (data.data32 & 0xffu32).to_u8()
+    out[45u64] = ((data.data32 >> 8u32) & 0xffu32).to_u8()
+    out[46u64] = ((data.data32 >> 16u32) & 0xffu32).to_u8()
+    out[47u64] = ((data.data32 >> 24u32) & 0xffu32).to_u8()
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out[48u64 + i] = data.bytes[i]
+        i += 1u64
+    }
+    out
+}
+
+fn smc_u16_le_at(bytes: [u8; 80], at: u64) -> u16 {
+    bytes[at].to_u16() | (bytes[at + 1u64].to_u16() << 8u16)
+}
+
+fn smc_u32_le_at(bytes: [u8; 80], at: u64) -> u32 {
+    bytes[at].to_u32()
+        | (bytes[at + 1u64].to_u32() << 8u32)
+        | (bytes[at + 2u64].to_u32() << 16u32)
+        | (bytes[at + 3u64].to_u32() << 24u32)
+}
+
+/// Parses a complete 80-byte record, including explicit padding bytes, in ABI order.
+pub fn smc_key_data_from_bytes(bytes: [u8; 80]) -> SmcKeyData {
+    let payload: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        payload[i] = bytes[48u64 + i]
+        i += 1u64
+    }
+    SmcKeyData {
+        key: smc_u32_le_at(bytes, 0u64),
+        vers: SmcVers {
+            major: bytes[4u64],
+            minor: bytes[5u64],
+            build: bytes[6u64],
+            reserved: bytes[7u64],
+            release: smc_u16_le_at(bytes, 8u64),
+        },
+        vers_pad: [bytes[10u64], bytes[11u64]],
+        p_limit_data: SmcPLimitData {
+            version: smc_u16_le_at(bytes, 12u64),
+            length: smc_u16_le_at(bytes, 14u64),
+            cpu_p_limit: smc_u32_le_at(bytes, 16u64),
+            gpu_p_limit: smc_u32_le_at(bytes, 20u64),
+            mem_p_limit: smc_u32_le_at(bytes, 24u64),
+        },
+        key_info: SmcKeyInfo {
+            data_size: smc_u32_le_at(bytes, 28u64),
+            data_type: smc_u32_le_at(bytes, 32u64),
+            data_attributes: bytes[36u64],
+            trailing_pad: [bytes[37u64], bytes[38u64], bytes[39u64]],
+        },
+        result: bytes[40u64],
+        status: bytes[41u64],
+        data8: bytes[42u64],
+        data8_pad: bytes[43u64],
+        data32: smc_u32_le_at(bytes, 44u64),
+        bytes: payload,
+    }
+}

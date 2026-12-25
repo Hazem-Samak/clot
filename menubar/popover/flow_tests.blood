@@ -1,0 +1,224 @@
+namespace clot
+
+priv fn flow_test_reading(
+    percentage: Option<u64>,
+    charging: ChargeState,
+    external_power: ExternalPower,
+) -> BatteryReading {
+    BatteryReading { percentage, charging, external_power }
+}
+
+priv fn flow_charging_reading(level: u64) -> BatteryReading {
+    flow_test_reading(.Some(level), ChargeState.Charging, ExternalPower.Connected)
+}
+
+priv fn flow_discharging_reading(level: u64) -> BatteryReading {
+    flow_test_reading(.Some(level), ChargeState.Discharging, ExternalPower.Disconnected)
+}
+
+priv fn flow_idle_reading(level: u64, charged: bool) -> BatteryReading {
+    if charged { return flow_test_reading(.Some(level), ChargeState.Charged, ExternalPower.Connected) }
+    flow_test_reading(.Some(level), ChargeState.NotCharging, ExternalPower.Connected)
+}
+
+priv fn flow_test_watts(
+    reading: BatteryReading,
+    voltage_mv: i64,
+    current_ma: i64,
+    connected: bool,
+    charging: bool,
+) -> Option<i64> {
+    flow_watts(reading, .Some(voltage_mv), .Some(current_ma), .Some(connected), .Some(charging))
+}
+
+test "flow watts computes signed tenths for coherent charging flow" {
+    let charging = flow_charging_reading(50u64)
+    assert flow_test_watts(charging, 12000i64, 700i64, true, true) == .Some(84i64)
+    assert flow_test_watts(charging, 20000i64, 5000i64, true, true) == .Some(1000i64)
+    assert flow_test_watts(charging, 12000i64, 100i64, true, true) == .Some(12i64)
+    assert flow_test_watts(flow_charging_reading(100u64), 12000i64, 700i64, true, true) == .Some(84i64)
+}
+
+test "flow watts computes signed tenths for coherent discharge flow" {
+    let discharging = flow_discharging_reading(40u64)
+    assert flow_test_watts(discharging, 12000i64, -700i64, false, false) == .Some(-84i64)
+    assert flow_test_watts(discharging, 20000i64, -5000i64, false, false) == .Some(-1000i64)
+    assert flow_test_watts(discharging, 12000i64, -100i64, false, false) == .Some(-12i64)
+    assert flow_test_watts(flow_discharging_reading(0u64), 12000i64, -700i64, false, false) == .Some(-84i64)
+}
+
+test "flow watts allows zero only for connected not-charging or charged states" {
+    let not_charging = flow_idle_reading(80u64, false)
+    let charged = flow_idle_reading(100u64, true)
+    assert flow_test_watts(not_charging, 12000i64, 0i64, true, false) == .Some(0i64)
+    assert flow_test_watts(charged, 12000i64, 0i64, true, false) == .Some(0i64)
+    assert flow_test_watts(flow_charging_reading(50u64), 12000i64, 0i64, true, false) == .None
+    assert flow_test_watts(flow_charging_reading(50u64), 12000i64, 0i64, true, true) == .None
+    assert flow_test_watts(not_charging, 0i64, 0i64, true, false) == .None
+    assert flow_test_watts(flow_discharging_reading(50u64), 12000i64, 0i64, false, false) == .None
+    assert flow_test_watts(not_charging, 12000i64, 0i64, true, true) == .None
+    assert flow_test_watts(charged, 12000i64, 0i64, true, true) == .None
+    assert flow_test_watts(not_charging, 12000i64, 0i64, false, false) == .None
+    assert flow_test_watts(charged, 12000i64, 0i64, false, false) == .None
+    assert flow_test_watts(not_charging, 12000i64, 1i64, true, false) == .None
+    assert flow_test_watts(charged, 12000i64, -1i64, true, false) == .None
+    assert flow_test_watts(not_charging, 5000i64, 10i64, true, false) == .None
+}
+
+test "flow watts rejects missing or invalid level, inputs and flags" {
+    let charging = flow_charging_reading(50u64)
+    let unknown = flow_test_reading(.Some(50u64), ChargeState.Unknown, ExternalPower.Unknown)
+    let absent = flow_test_reading(.None, ChargeState.Charging, ExternalPower.Connected)
+    let high = flow_test_reading(.Some(101u64), ChargeState.Charging, ExternalPower.Connected)
+    let absurd = flow_test_reading(.Some(std.u64.MAX), ChargeState.Charging, ExternalPower.Connected)
+    assert flow_test_watts(absent, 12000i64, 700i64, true, true) == .None
+    assert flow_test_watts(high, 12000i64, 700i64, true, true) == .None
+    assert flow_test_watts(absurd, 12000i64, 700i64, true, true) == .None
+    assert flow_watts(charging, .None, .Some(700i64), .Some(true), .Some(true)) == .None
+    assert flow_watts(charging, .Some(12000i64), .None, .Some(true), .Some(true)) == .None
+    assert flow_watts(charging, .Some(12000i64), .Some(700i64), .None, .Some(true)) == .None
+    assert flow_watts(charging, .Some(12000i64), .Some(700i64), .Some(true), .None) == .None
+    assert flow_watts(charging, .Some(12000i64), .Some(700i64), .None, .None) == .None
+    assert flow_test_watts(unknown, 12000i64, 700i64, true, true) == .None
+    assert flow_test_watts(unknown, 12000i64, -700i64, false, false) == .None
+    assert flow_test_watts(unknown, 12000i64, 0i64, true, false) == .None
+    let idle = flow_idle_reading(80u64, false)
+    assert flow_watts(idle, .Some(12000i64), .Some(0i64), .None, .Some(false)) == .None
+    assert flow_watts(idle, .Some(12000i64), .Some(0i64), .Some(true), .None) == .None
+    assert flow_test_watts(flow_test_reading(.None, ChargeState.Unknown, ExternalPower.Unknown), 12000i64, 0i64, true, false) == .None
+}
+
+test "flow watts rejects mismatched states, directions and flags" {
+    let charging = flow_charging_reading(50u64)
+    let discharging = flow_discharging_reading(50u64)
+    for external in [ExternalPower.Disconnected, ExternalPower.Unknown] {
+        let bad = flow_test_reading(.Some(50u64), ChargeState.Charging, external)
+        assert flow_test_watts(bad, 12000i64, 700i64, true, true) == .None
+    }
+    for external in [ExternalPower.Connected, ExternalPower.Unknown] {
+        let bad = flow_test_reading(.Some(50u64), ChargeState.Discharging, external)
+        assert flow_test_watts(bad, 12000i64, -700i64, false, false) == .None
+    }
+    assert flow_test_watts(charging, 12000i64, 700i64, false, true) == .None
+    assert flow_test_watts(charging, 12000i64, 700i64, true, false) == .None
+    assert flow_test_watts(charging, 12000i64, 700i64, false, false) == .None
+    assert flow_test_watts(charging, 12000i64, -700i64, true, true) == .None
+    assert flow_test_watts(discharging, 12000i64, -700i64, true, false) == .None
+    assert flow_test_watts(discharging, 12000i64, -700i64, false, true) == .None
+    assert flow_test_watts(discharging, 12000i64, -700i64, true, true) == .None
+    assert flow_test_watts(discharging, 12000i64, 700i64, false, false) == .None
+    assert flow_test_watts(discharging, 12000i64, 700i64, true, true) == .None
+    assert flow_test_watts(flow_idle_reading(80u64, false), 12000i64, 0i64, true, true) == .None
+    assert flow_test_watts(flow_test_reading(.Some(80u64), ChargeState.NotCharging, ExternalPower.Disconnected), 12000i64, 0i64, false, false) == .None
+    assert flow_test_watts(flow_test_reading(.Some(100u64), ChargeState.Charged, ExternalPower.Unknown), 12000i64, 0i64, true, false) == .None
+    assert flow_test_watts(flow_idle_reading(80u64, false), 12000i64, -700i64, false, false) == .None
+    assert flow_test_watts(flow_idle_reading(100u64, true), 12000i64, 700i64, true, true) == .None
+}
+
+test "flow watts enforces voltage, current and 200 W product bounds" {
+    let charging = flow_charging_reading(50u64)
+    let discharging = flow_discharging_reading(50u64)
+    assert flow_test_watts(charging, 5000i64, 10000i64, true, true) == .Some(500i64)
+    assert flow_test_watts(charging, 25000i64, 1000i64, true, true) == .Some(250i64)
+    assert flow_test_watts(discharging, 5000i64, -15000i64, false, false) == .Some(-750i64)
+    assert flow_test_watts(discharging, 25000i64, -1000i64, false, false) == .Some(-250i64)
+
+    assert flow_test_watts(charging, 4999i64, 1000i64, true, true) == .None
+    assert flow_test_watts(charging, 25001i64, 1000i64, true, true) == .None
+    assert flow_test_watts(charging, 12000i64, 15001i64, true, true) == .None
+    assert flow_test_watts(discharging, 12000i64, -15001i64, false, false) == .None
+    assert flow_test_watts(charging, 0i64, 1000i64, true, true) == .None
+    assert flow_test_watts(charging, -5000i64, 1000i64, true, true) == .None
+
+    assert flow_test_watts(charging, 20000i64, 10000i64, true, true) == .Some(2000i64)
+    assert flow_test_watts(discharging, 20000i64, -10000i64, false, false) == .Some(-2000i64)
+    assert flow_test_watts(charging, 20001i64, 10000i64, true, true) == .None
+    assert flow_test_watts(charging, 20000i64, 10001i64, true, true) == .None
+    assert flow_test_watts(charging, 25000i64, 15000i64, true, true) == .None
+    assert flow_test_watts(discharging, 25000i64, -15000i64, false, false) == .None
+
+    assert flow_watts(charging, .Some(std.i64.MAX), .Some(1i64), .Some(true), .Some(true)) == .None
+    assert flow_watts(charging, .Some(1i64), .Some(std.i64.MAX), .Some(true), .Some(true)) == .None
+    assert flow_watts(charging, .Some(0i64 - std.i64.MAX), .Some(1i64), .Some(true), .Some(true)) == .None
+    assert flow_watts(charging, .Some(12000i64), .Some(0i64 - std.i64.MAX), .Some(true), .Some(true)) == .None
+    assert flow_watts(discharging, .Some(std.i64.MAX), .Some(0i64 - std.i64.MAX), .Some(false), .Some(false)) == .None
+    assert flow_watts(discharging, .Some(12000i64), .Some(std.i64.MAX), .Some(false), .Some(false)) == .None
+}
+
+test "flow watts rounds to nearest tenth and rejects nonzero flows that round to zero" {
+    let charging = flow_charging_reading(50u64)
+    let discharging = flow_discharging_reading(50u64)
+    // 5000 mV * 9 mA = 45 mW: rounds to zero tenths, so reject rather than show 0.0 W.
+    assert flow_test_watts(charging, 5000i64, 9i64, true, true) == .None
+    assert flow_test_watts(discharging, 5000i64, -9i64, false, false) == .None
+    // 5000 mV * 10 mA = 50 mW: exactly half a tenth, rounded away from zero.
+    assert flow_test_watts(charging, 5000i64, 10i64, true, true) == .Some(1i64)
+    assert flow_test_watts(discharging, 5000i64, -10i64, false, false) == .Some(-1i64)
+    // 5000 mV * 29 mA = 145 mW -> 1.45 tenths rounds to 1; 30 mA = 150 mW -> 2.
+    assert flow_test_watts(charging, 5000i64, 29i64, true, true) == .Some(1i64)
+    assert flow_test_watts(charging, 5000i64, 30i64, true, true) == .Some(2i64)
+    assert flow_test_watts(discharging, 5000i64, -29i64, false, false) == .Some(-1i64)
+    assert flow_test_watts(discharging, 5000i64, -30i64, false, false) == .Some(-2i64)
+    // 5000 mV * 1 mA = 5 mW: tiny active flow, rejected.
+    assert flow_test_watts(charging, 5000i64, 1i64, true, true) == .None
+    assert flow_test_watts(discharging, 5000i64, -1i64, false, false) == .None
+    // 12000 mV * 700 mA = 8.4 W.
+    assert flow_test_watts(charging, 12000i64, 700i64, true, true) == .Some(84i64)
+    assert flow_test_watts(discharging, 12000i64, -700i64, false, false) == .Some(-84i64)
+}
+
+test "flow text formats unsigned magnitudes with one decimal and em dash when unknown" {
+    provide { std.mem.Arena } {
+        assert flow_text(.Some(84i64)) == "8.4 W"
+        assert flow_text(.Some(-84i64)) == "8.4 W"
+        assert flow_text(.Some(1i64)) == "0.1 W"
+        assert flow_text(.Some(-1i64)) == "0.1 W"
+        assert flow_text(.Some(5i64)) == "0.5 W"
+        assert flow_text(.Some(10i64)) == "1.0 W"
+        assert flow_text(.Some(105i64)) == "10.5 W"
+        assert flow_text(.Some(2000i64)) == "200.0 W"
+        assert flow_text(.Some(-2000i64)) == "200.0 W"
+        assert flow_text(.Some(0i64)) == "0.0 W"
+        assert flow_text(.None) == "—"
+        let most_negative = 0i64 - std.i64.MAX - 1i64
+        assert flow_text(.Some(most_negative)) == "922337203685477580.8 W"
+        assert flow_text(.Some(std.i64.MAX)) == "922337203685477580.7 W"
+    }
+}
+
+test "flow magnitude text formats unsigned tenths without a unit and matches flow_text" {
+    provide { std.mem.Arena } {
+        assert flow_magnitude_text(.None) == "—"
+        assert flow_magnitude_text(.Some(0i64)) == "0.0"
+        assert flow_magnitude_text(.Some(1i64)) == "0.1"
+        assert flow_magnitude_text(.Some(-1i64)) == "0.1"
+        assert flow_magnitude_text(.Some(5i64)) == "0.5"
+        assert flow_magnitude_text(.Some(48i64)) == "4.8"
+        assert flow_magnitude_text(.Some(-84i64)) == "8.4"
+        assert flow_magnitude_text(.Some(105i64)) == "10.5"
+        assert flow_magnitude_text(.Some(2000i64)) == "200.0"
+        assert flow_magnitude_text(.Some(-2000i64)) == "200.0"
+        let most_negative = 0i64 - std.i64.MAX - 1i64
+        assert flow_magnitude_text(.Some(most_negative)) == "922337203685477580.8"
+        assert flow_magnitude_text(.Some(std.i64.MAX)) == "922337203685477580.7"
+        // flow_text is the magnitude plus " W" for every known value and "—" for None.
+        assert "${flow_magnitude_text(.Some(84i64))} W" == flow_text(.Some(84i64))
+        assert "${flow_magnitude_text(.Some(2000i64))} W" == flow_text(.Some(2000i64))
+        assert "${flow_magnitude_text(.Some(most_negative))} W" == flow_text(.Some(most_negative))
+        assert flow_text(.None) == "—"
+    }
+}
+
+test "flow label distinguishes charging, draw and idle or unknown power" {
+    assert flow_label(.Some(1i64)) == "CHARGING"
+    assert flow_label(.Some(84i64)) == "CHARGING"
+    assert flow_label(.Some(2000i64)) == "CHARGING"
+    assert flow_label(.Some(-1i64)) == "BATTERY DRAW"
+    assert flow_label(.Some(-84i64)) == "BATTERY DRAW"
+    assert flow_label(.Some(-2000i64)) == "BATTERY DRAW"
+    assert flow_label(.Some(0i64)) == "BATTERY POWER"
+    assert flow_label(.None) == "BATTERY POWER"
+    let charging = flow_charging_reading(50u64)
+    let watts = flow_test_watts(charging, 12000i64, 700i64, true, true)
+    assert flow_label(watts) == "CHARGING"
+}

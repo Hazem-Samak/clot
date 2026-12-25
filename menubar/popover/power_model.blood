@@ -1,0 +1,36 @@
+namespace clot
+
+// Persist the exact duration so a future reordering of the control is safe.
+priv const POWER_INTERVALS: [u64; 4] = [1, 2, 5, 10]
+priv const DEFAULT_POWER_INDEX: i64 = 2
+
+priv fn interval_seconds(index: i64) -> Option<u64> {
+    if index < 0 || index.to_u64() >= POWER_INTERVALS.len() { return .None }
+    .Some(POWER_INTERVALS[index.to_u64()])
+}
+
+priv fn power_delay(index: i64) -> f64 {
+    let .Some(seconds) = interval_seconds(index) else { return 5.0f64 }
+    seconds.to_f64()
+}
+
+// Both power values use tenths of a watt. Only battery flow is signed.
+@derive(Copy)
+priv struct PowerSnapshot {
+    battery: Option<i64>,
+    system: Option<i64>,
+    cycles: Option<i64>,
+}
+
+priv fn no_power_snapshot() -> PowerSnapshot {
+    PowerSnapshot { battery: .None, system: .None, cycles: .None }
+}
+
+// The registry's SystemLoad field is an estimate in milliwatts. Reject
+// incomplete telemetry, errors, zero sentinels and implausible laptop loads.
+priv fn system_tenths(load_mw: Option<i64>, errors: Option<i64>) -> Option<i64> {
+    if errors != .Some(0) { return .None }
+    let .Some(load) = load_mw else { return .None }
+    if load < 50 || load > 200_000 { return .None }
+    .Some((load + 50) / 100)
+}

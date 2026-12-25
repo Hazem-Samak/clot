@@ -1,0 +1,538 @@
+namespace clot.smc
+
+priv fn value_rejects(request: SmcRequest) -> bool {
+    match smc_value_admit_buic_read(request) {
+        .None => true,
+        .Some(_) => false,
+    }
+}
+
+priv fn value_meta_output(data_type: u32, data_size: u32, result: u8) -> SmcKeyData {
+    let output = smc_key_data_zeroed()
+    output.key_info.data_type = data_type
+    output.key_info.data_size = data_size
+    output.result = result
+    output
+}
+
+priv fn value_byte_output(byte: u8, result: u8) -> SmcKeyData {
+    let output = smc_key_data_zeroed()
+    output.result = result
+    output.bytes[0u64] = byte
+    output
+}
+
+priv fn value_completed_report() -> SmcValueReport {
+    let report = smc_value_empty_report(SmcValueStage.Complete)
+    report.non_root = .Some(true)
+    report.open_rc = .Some(0i32)
+    report.task_dealloc_rc = .Some(0i32)
+    report.service_release_rc = .Some(0i32)
+    report.connection_close_rc = .Some(0i32)
+    report
+}
+
+priv fn value_classify_both(
+    meta_rc: i32,
+    meta_count: u64,
+    meta_out: SmcKeyData,
+    value_rc: i32,
+    value_count: u64,
+    value_out: SmcKeyData,
+) -> SmcValueReport {
+    let report = value_completed_report()
+    smc_value_classify_metadata(mut report, meta_rc, meta_count, meta_out)
+    smc_value_classify_value(mut report, value_rc, value_count, value_out)
+    report
+}
+
+test "Phase 3B.2 gate admits only exact canonical BUIC one-byte READ_BYTES request" {
+    let request = smc_value_buic_read_request()
+    assert request.selector == 2u32
+    assert request.input_size == 80u64
+    assert request.output_capacity == 80u64
+    assert request.input.key == 0x42554943u32
+    assert request.input.data8 == 5u8
+    assert request.input.key_info.data_size == 1u32
+    assert request.input.key_info.data_type == 0u32
+
+    let bytes = smc_key_data_to_bytes(request.input)
+    let fixture = smc_value_buic_read_fixture()
+    assert bytes[0u64] == 0x43u8 && bytes[1u64] == 0x49u8
+    assert bytes[2u64] == 0x55u8 && bytes[3u64] == 0x42u8
+    assert bytes[28u64] == 0x01u8
+    assert bytes[42u64] == 0x05u8
+    let i: u64 = 0u64
+    while i < 80u64 {
+        assert bytes[i] == fixture[i]
+        i += 1u64
+    }
+
+    // The metadata and value fixtures are distinct canonical requests.
+    let metadata_fixture = smc_probe_buic_fixture()
+    assert fixture[28u64] == 1u8 && metadata_fixture[28u64] == 0u8
+    assert fixture[42u64] == 5u8 && metadata_fixture[42u64] == 9u8
+
+    match smc_value_admit_buic_read(request) {
+        .Some(input) => {
+            assert input.key == 0x42554943u32
+            assert input.data8 == 5u8
+            assert input.key_info.data_size == 1u32
+            assert input.key_info.data_type == 0u32
+            let admitted = smc_key_data_to_bytes(input)
+            let j: u64 = 0u64
+            while j < 80u64 {
+                assert admitted[j] == fixture[j]
+                j += 1u64
+            }
+        }
+        .None => assert false,
+    }
+
+    // Cross-gates stay distinct: value request fails metadata gate and vice versa.
+    match smc_probe_admit_buic_metadata(request) {
+        .None => {}
+        .Some(_) => assert false,
+    }
+    let metadata_request = smc_probe_buic_metadata_request()
+    assert value_rejects(metadata_request)
+}
+
+test "Phase 3B.2 gate rejects every non-BUIC selector, size, key, command, and shape" {
+    let bad_selector = smc_value_buic_read_request()
+    bad_selector.selector = 0u32
+    assert value_rejects(bad_selector)
+    let bad_selector_one = smc_value_buic_read_request()
+    bad_selector_one.selector = 1u32
+    assert value_rejects(bad_selector_one)
+    let bad_selector_three = smc_value_buic_read_request()
+    bad_selector_three.selector = 3u32
+    assert value_rejects(bad_selector_three)
+
+    let small_input = smc_value_buic_read_request()
+    small_input.input_size = 79u64
+    assert value_rejects(small_input)
+    let big_input = smc_value_buic_read_request()
+    big_input.input_size = 81u64
+    assert value_rejects(big_input)
+
+    let small_output = smc_value_buic_read_request()
+    small_output.output_capacity = 79u64
+    assert value_rejects(small_output)
+    let big_output = smc_value_buic_read_request()
+    big_output.output_capacity = 81u64
+    assert value_rejects(big_output)
+    let huge_output = smc_value_buic_read_request()
+    huge_output.output_capacity = 160u64
+    assert value_rejects(huge_output)
+
+    let brsc_key = smc_value_buic_read_request()
+    brsc_key.input.key = 0x42525343u32
+    assert value_rejects(brsc_key)
+    let ch0b_key = smc_value_buic_read_request()
+    ch0b_key.input.key = 0x43483042u32
+    assert value_rejects(ch0b_key)
+    let zero_key = smc_value_buic_read_request()
+    zero_key.input.key = 0u32
+    assert value_rejects(zero_key)
+    let junk_key = smc_value_buic_read_request()
+    junk_key.input.key = 0xffffffffu32
+    assert value_rejects(junk_key)
+    assert value_rejects(smc_read_bytes_request(SMC_KEY_BRSC, 1u32) ?? smc_value_buic_read_request())
+    assert value_rejects(smc_read_bytes_request(SMC_KEY_CH0B, 1u32) ?? smc_value_buic_read_request())
+    assert value_rejects(smc_read_key_info_request(SMC_KEY_BUIC))
+
+    let command_nine = smc_value_buic_read_request()
+    command_nine.input.data8 = 9u8
+    assert value_rejects(command_nine)
+    let command_zero = smc_value_buic_read_request()
+    command_zero.input.data8 = 0u8
+    assert value_rejects(command_zero)
+    let command_six = smc_value_buic_read_request()
+    command_six.input.data8 = 6u8
+    assert value_rejects(command_six)
+    let command_ten = smc_value_buic_read_request()
+    command_ten.input.data8 = 10u8
+    assert value_rejects(command_ten)
+    let command_ff = smc_value_buic_read_request()
+    command_ff.input.data8 = 0xffu8
+    assert value_rejects(command_ff)
+
+    let size_zero = smc_value_buic_read_request()
+    size_zero.input.key_info.data_size = 0u32
+    assert value_rejects(size_zero)
+    let size_two = smc_value_buic_read_request()
+    size_two.input.key_info.data_size = 2u32
+    assert value_rejects(size_two)
+    let size_four = smc_value_buic_read_request()
+    size_four.input.key_info.data_size = 4u32
+    assert value_rejects(size_four)
+    let size_32 = smc_value_buic_read_request()
+    size_32.input.key_info.data_size = 32u32
+    assert value_rejects(size_32)
+    let size_33 = smc_value_buic_read_request()
+    size_33.input.key_info.data_size = 33u32
+    assert value_rejects(size_33)
+    assert value_rejects(smc_read_bytes_request(SMC_KEY_BUIC, 2u32) ?? smc_value_buic_read_request())
+    assert value_rejects(smc_read_bytes_request(SMC_KEY_BUIC, 32u32) ?? smc_value_buic_read_request())
+}
+
+test "Phase 3B.2 gate rejects every single-byte mutation of the value fixture" {
+    let fixture = smc_value_buic_read_fixture()
+    let offset: u64 = 0u64
+    while offset < 80u64 {
+        let mutated_bytes = fixture
+        mutated_bytes[offset] = mutated_bytes[offset] ^ 0x01u8
+        let request = smc_value_buic_read_request()
+        request.input = smc_key_data_from_bytes(mutated_bytes)
+        assert value_rejects(request)
+        offset += 1u64
+    }
+    let request = smc_value_buic_read_request()
+    request.input = smc_key_data_zeroed()
+    assert value_rejects(request)
+}
+
+test "Phase 3B.2 metadata admission enforces strict order, type, size, and errors" {
+    let valid = value_meta_output(0x75693820u32, 1u32, 0u8)
+    valid.bytes[0u64] = 0xAAu8
+    valid.bytes[31u64] = 0xBBu8
+    assert smc_value_metadata_accepted(0i32, 80u64, valid)
+    let report = value_completed_report()
+    smc_value_classify_metadata(mut report, 0i32, 80u64, valid)
+    assert report.stage == SmcValueStage.Complete
+    assert report.metadata_call_rc == .Some(0i32)
+    assert report.metadata_output_count == .Some(80u64)
+    assert report.metadata_smc_result == .Some(0u8)
+    assert report.data_type == .Some(1969829920u32)
+    assert report.data_size == .Some(1u32)
+    assert report.value_call_rc is .None
+    assert report.value_output_count is .None
+    assert report.value_smc_result is .None
+    assert report.value_byte is .None
+
+    // Transport failure outranks bad count, SMC result, type, and size.
+    let transport = value_meta_output(0x75693136u32, 4u32, 0x84u8)
+    assert !smc_value_metadata_accepted(-7i32, 0u64, transport)
+    let transport_report = value_completed_report()
+    smc_value_classify_metadata(mut transport_report, -7i32, 0u64, transport)
+    assert transport_report.stage == SmcValueStage.MetadataConnectCallFailed
+    assert transport_report.metadata_call_rc == .Some(-7i32)
+    assert transport_report.metadata_output_count == .Some(0u64)
+    assert transport_report.metadata_smc_result is .None
+    assert transport_report.data_type is .None
+    assert transport_report.data_size is .None
+    assert smc_value_format_report(transport_report) == "stage=metadata_connect_call_failed non_root=yes open_rc=0 meta_call_rc=-7 meta_output_count=0 value_call_rc=n/a value_output_count=n/a value_byte=n/a cleanup=task_dealloc:0,service_release:0,connection_close:0\n"
+
+    // Returned count must be exactly 80 before any result or metadata field is trusted.
+    let count: u64 = 0u64
+    while count < 3u64 {
+        let bad_count: u64 = if count == 0u64 {
+            0u64
+        } else if count == 1u64 {
+            79u64
+        } else {
+            81u64
+        }
+        assert !smc_value_metadata_accepted(0i32, bad_count, transport)
+        let count_report = value_completed_report()
+        smc_value_classify_metadata(mut count_report, 0i32, bad_count, transport)
+        assert count_report.stage == SmcValueStage.MetadataOutputCountMismatch
+        assert count_report.metadata_call_rc == .Some(0i32)
+        assert count_report.metadata_output_count == .Some(bad_count)
+        assert count_report.metadata_smc_result is .None
+        assert count_report.data_type is .None
+        assert count_report.data_size is .None
+        count += 1u64
+    }
+    assert !smc_value_metadata_accepted(0i32, 1024u64, transport)
+
+    // SMC result must be success before metadata fields are inspected.
+    let smc_bad = value_meta_output(0x75693136u32, 4u32, 0x84u8)
+    assert !smc_value_metadata_accepted(0i32, 80u64, smc_bad)
+    let smc_report = value_completed_report()
+    smc_value_classify_metadata(mut smc_report, 0i32, 80u64, smc_bad)
+    assert smc_report.stage == SmcValueStage.MetadataSmcResultFailed
+    assert smc_report.metadata_smc_result == .Some(0x84u8)
+    assert smc_report.data_type is .None
+    assert smc_report.data_size is .None
+
+    // Missing and mismatched types are rejected before size.
+    let no_type = value_meta_output(0u32, 1u32, 0u8)
+    assert !smc_value_metadata_accepted(0i32, 80u64, no_type)
+    let no_type_report = value_completed_report()
+    smc_value_classify_metadata(mut no_type_report, 0i32, 80u64, no_type)
+    assert no_type_report.stage == SmcValueStage.MetadataTypeMissing
+    assert no_type_report.metadata_smc_result == .Some(0u8)
+    assert no_type_report.data_type is .None
+    assert no_type_report.data_size is .None
+
+    let ui16 = value_meta_output(0x75693136u32, 1u32, 0u8)
+    assert !smc_value_metadata_accepted(0i32, 80u64, ui16)
+    let ui16_report = value_completed_report()
+    smc_value_classify_metadata(mut ui16_report, 0i32, 80u64, ui16)
+    assert ui16_report.stage == SmcValueStage.MetadataTypeMismatch
+    assert ui16_report.data_type is .None
+    assert ui16_report.data_size is .None
+    let ui32 = value_meta_output(0x75693332u32, 1u32, 0u8)
+    assert !smc_value_metadata_accepted(0i32, 80u64, ui32)
+    let flt = value_meta_output(0x666c7420u32, 1u32, 0u8)
+    assert !smc_value_metadata_accepted(0i32, 80u64, flt)
+    let junk_type = value_meta_output(0xffffffffu32, 1u32, 0u8)
+    assert !smc_value_metadata_accepted(0i32, 80u64, junk_type)
+
+    // Exact ui8 type with malformed or non-one sizes never admits the value call.
+    let size_zero = value_meta_output(0x75693820u32, 0u32, 0u8)
+    assert !smc_value_metadata_accepted(0i32, 80u64, size_zero)
+    let size_zero_report = value_completed_report()
+    smc_value_classify_metadata(mut size_zero_report, 0i32, 80u64, size_zero)
+    assert size_zero_report.stage == SmcValueStage.MetadataSizeInvalid
+    assert size_zero_report.data_type == .Some(1969829920u32)
+    assert size_zero_report.data_size is .None
+
+    let size_33 = value_meta_output(0x75693820u32, 33u32, 0u8)
+    assert !smc_value_metadata_accepted(0i32, 80u64, size_33)
+    let size_33_report = value_completed_report()
+    smc_value_classify_metadata(mut size_33_report, 0i32, 80u64, size_33)
+    assert size_33_report.stage == SmcValueStage.MetadataSizeInvalid
+    assert size_33_report.data_type == .Some(1969829920u32)
+    assert size_33_report.data_size is .None
+
+    let size_two = value_meta_output(0x75693820u32, 2u32, 0u8)
+    assert !smc_value_metadata_accepted(0i32, 80u64, size_two)
+    let size_two_report = value_completed_report()
+    smc_value_classify_metadata(mut size_two_report, 0i32, 80u64, size_two)
+    assert size_two_report.stage == SmcValueStage.MetadataSizeMismatch
+    assert size_two_report.data_type == .Some(1969829920u32)
+    assert size_two_report.data_size is .None
+    assert smc_value_format_report(size_two_report) == "stage=metadata_size_mismatch non_root=yes open_rc=0 meta_call_rc=0 meta_output_count=80 meta_smc_result=0 meta_data_type=1969829920 value_call_rc=n/a value_output_count=n/a value_byte=n/a cleanup=task_dealloc:0,service_release:0,connection_close:0\n"
+
+    let size_four = value_meta_output(0x75693820u32, 4u32, 0u8)
+    assert !smc_value_metadata_accepted(0i32, 80u64, size_four)
+    let size_32 = value_meta_output(0x75693820u32, 32u32, 0u8)
+    assert !smc_value_metadata_accepted(0i32, 80u64, size_32)
+}
+
+test "Phase 3B.2 value admission accepts only transport success, count 80, and SMC result success" {
+    let meta = value_meta_output(0x75693820u32, 1u32, 0u8)
+    let valid_value = value_byte_output(77u8, 0u8)
+    valid_value.bytes[1u64] = 0xFFu8
+    valid_value.bytes[31u64] = 0xEEu8
+    valid_value.key_info.data_type = 0x12345678u32
+    valid_value.key_info.data_size = 9u32
+    let report = value_classify_both(0i32, 80u64, meta, 0i32, 80u64, valid_value)
+    assert report.stage == SmcValueStage.Complete
+    assert report.metadata_call_rc == .Some(0i32)
+    assert report.metadata_output_count == .Some(80u64)
+    assert report.metadata_smc_result == .Some(0u8)
+    assert report.data_type == .Some(1969829920u32)
+    assert report.data_size == .Some(1u32)
+    assert report.value_call_rc == .Some(0i32)
+    assert report.value_output_count == .Some(80u64)
+    assert report.value_smc_result == .Some(0u8)
+    assert report.value_byte == .Some(77u8)
+    assert smc_value_format_report(report) == "stage=complete non_root=yes open_rc=0 meta_call_rc=0 meta_output_count=80 meta_smc_result=0 meta_data_type=1969829920 meta_data_size=1 value_call_rc=0 value_output_count=80 value_smc_result=0 value_byte=77 cleanup=task_dealloc:0,service_release:0,connection_close:0\n"
+
+    // Transport failure outranks bad count, result, and byte.
+    let transport_out = value_byte_output(99u8, 0x84u8)
+    let transport_report = value_classify_both(0i32, 80u64, meta, -7i32, 0u64, transport_out)
+    assert transport_report.stage == SmcValueStage.ValueConnectCallFailed
+    assert transport_report.value_call_rc == .Some(-7i32)
+    assert transport_report.value_output_count == .Some(0u64)
+    assert transport_report.value_smc_result is .None
+    assert transport_report.value_byte is .None
+    assert transport_report.data_type == .Some(1969829920u32)
+    assert transport_report.data_size == .Some(1u32)
+    assert smc_value_format_report(transport_report) == "stage=value_connect_call_failed non_root=yes open_rc=0 meta_call_rc=0 meta_output_count=80 meta_smc_result=0 meta_data_type=1969829920 meta_data_size=1 value_call_rc=-7 value_output_count=0 value_byte=n/a cleanup=task_dealloc:0,service_release:0,connection_close:0\n"
+
+    // Exact returned count 80 before SMC result or value byte.
+    let bad_count_out = value_byte_output(88u8, 0x12u8)
+    let zero_report = value_classify_both(0i32, 80u64, meta, 0i32, 0u64, bad_count_out)
+    assert zero_report.stage == SmcValueStage.ValueOutputCountMismatch
+    assert zero_report.value_call_rc == .Some(0i32)
+    assert zero_report.value_output_count == .Some(0u64)
+    assert zero_report.value_smc_result is .None
+    assert zero_report.value_byte is .None
+
+    let short_report = value_classify_both(0i32, 80u64, meta, 0i32, 79u64, bad_count_out)
+    assert short_report.stage == SmcValueStage.ValueOutputCountMismatch
+    assert short_report.value_byte is .None
+
+    let over_report = value_classify_both(0i32, 80u64, meta, 0i32, 81u64, bad_count_out)
+    assert over_report.stage == SmcValueStage.ValueOutputCountMismatch
+    assert over_report.value_byte is .None
+
+    let huge_report = value_classify_both(0i32, 80u64, meta, 0i32, 1024u64, bad_count_out)
+    assert huge_report.stage == SmcValueStage.ValueOutputCountMismatch
+    assert huge_report.value_byte is .None
+
+    // SMC result failure never exposes the value byte.
+    let smc_bad_out = value_byte_output(88u8, 0x84u8)
+    let smc_report = value_classify_both(0i32, 80u64, meta, 0i32, 80u64, smc_bad_out)
+    assert smc_report.stage == SmcValueStage.ValueSmcResultFailed
+    assert smc_report.value_smc_result == .Some(0x84u8)
+    assert smc_report.value_byte is .None
+    let smc_other_out = value_byte_output(88u8, 0x12u8)
+    let smc_other = value_classify_both(0i32, 80u64, meta, 0i32, 80u64, smc_other_out)
+    assert smc_other.stage == SmcValueStage.ValueSmcResultFailed
+    assert smc_other.value_smc_result == .Some(0x12u8)
+    assert smc_other.value_byte is .None
+
+    // A real zero byte is accepted only with exact count 80 and success.
+    let zero_byte = value_byte_output(0u8, 0u8)
+    let zero_byte_report = value_classify_both(0i32, 80u64, meta, 0i32, 80u64, zero_byte)
+    assert zero_byte_report.stage == SmcValueStage.Complete
+    assert zero_byte_report.value_byte == .Some(0u8)
+    let zero_count = value_classify_both(0i32, 80u64, meta, 0i32, 0u64, zero_byte)
+    assert zero_count.stage == SmcValueStage.ValueOutputCountMismatch
+    assert zero_count.value_byte is .None
+}
+
+test "Phase 3B.2 full unsigned byte range is reported raw without percentage claims" {
+    let meta = value_meta_output(0x75693820u32, 1u32, 0u8)
+    let b: u64 = 0u64
+    while b < 256u64 {
+        let byte = b.to_u8()
+        let value_out = value_byte_output(byte, 0u8)
+        value_out.bytes[1u64] = 0xFFu8
+        value_out.bytes[31u64] = 0xAAu8
+        let report = value_classify_both(0i32, 80u64, meta, 0i32, 80u64, value_out)
+        assert report.stage == SmcValueStage.Complete
+        assert report.value_byte == .Some(byte)
+        assert report.data_type == .Some(1969829920u32)
+        assert report.data_size == .Some(1u32)
+        let text = smc_value_format_report(report)
+        assert !text.contains("%")
+        assert text.contains("value_byte=")
+        b += 1u64
+    }
+    let max_out = value_byte_output(255u8, 0u8)
+    let max_report = value_classify_both(0i32, 80u64, meta, 0i32, 80u64, max_out)
+    assert smc_value_format_report(max_report) == "stage=complete non_root=yes open_rc=0 meta_call_rc=0 meta_output_count=80 meta_smc_result=0 meta_data_type=1969829920 meta_data_size=1 value_call_rc=0 value_output_count=80 value_smc_result=0 value_byte=255 cleanup=task_dealloc:0,service_release:0,connection_close:0\n"
+    let zero_out = value_byte_output(0u8, 0u8)
+    let zero_report = value_classify_both(0i32, 80u64, meta, 0i32, 80u64, zero_out)
+    assert smc_value_format_report(zero_report) == "stage=complete non_root=yes open_rc=0 meta_call_rc=0 meta_output_count=80 meta_smc_result=0 meta_data_type=1969829920 meta_data_size=1 value_call_rc=0 value_output_count=80 value_smc_result=0 value_byte=0 cleanup=task_dealloc:0,service_release:0,connection_close:0\n"
+}
+
+test "Phase 3B.2 report formats early failures and cleanup outcomes" {
+    let gate = smc_value_empty_report(SmcValueStage.GateRejected)
+    assert smc_value_format_report(gate) == "stage=gate_rejected non_root=n/a open_rc=n/a meta_call_rc=n/a meta_output_count=n/a value_call_rc=n/a value_output_count=n/a value_byte=n/a cleanup=task_dealloc:n/a,service_release:n/a,connection_close:n/a\n"
+
+    let value_gate = smc_value_empty_report(SmcValueStage.ValueGateRejected)
+    assert smc_value_format_report(value_gate) == "stage=value_gate_rejected non_root=n/a open_rc=n/a meta_call_rc=n/a meta_output_count=n/a value_call_rc=n/a value_output_count=n/a value_byte=n/a cleanup=task_dealloc:n/a,service_release:n/a,connection_close:n/a\n"
+
+    let root = smc_value_empty_report(SmcValueStage.RootNotAllowed)
+    root.non_root = .Some(false)
+    assert smc_value_format_report(root) == "stage=root_not_allowed non_root=no open_rc=n/a meta_call_rc=n/a meta_output_count=n/a value_call_rc=n/a value_output_count=n/a value_byte=n/a cleanup=task_dealloc:n/a,service_release:n/a,connection_close:n/a\n"
+
+    let task_fail = smc_value_empty_report(SmcValueStage.TaskDeallocateFailed)
+    task_fail.non_root = .Some(true)
+    task_fail.open_rc = .Some(0i32)
+    task_fail.task_dealloc_rc = .Some(-1i32)
+    task_fail.service_release_rc = .Some(0i32)
+    task_fail.connection_close_rc = .Some(0i32)
+    assert task_fail.metadata_call_rc is .None
+    assert task_fail.value_call_rc is .None
+    assert task_fail.value_byte is .None
+    assert smc_value_format_report(task_fail) == "stage=task_deallocate_failed non_root=yes open_rc=0 meta_call_rc=n/a meta_output_count=n/a value_call_rc=n/a value_output_count=n/a value_byte=n/a cleanup=task_dealloc:-1,service_release:0,connection_close:0\n"
+
+    let open_fail = smc_value_empty_report(SmcValueStage.ServiceOpenFailed)
+    open_fail.non_root = .Some(true)
+    open_fail.open_rc = .Some(-7i32)
+    open_fail.task_dealloc_rc = .Some(0i32)
+    open_fail.service_release_rc = .Some(-1i32)
+    assert smc_value_format_report(open_fail) == "stage=service_open_failed non_root=yes open_rc=-7 meta_call_rc=n/a meta_output_count=n/a value_call_rc=n/a value_output_count=n/a value_byte=n/a cleanup=task_dealloc:0,service_release:-1,connection_close:n/a\n"
+}
+
+test "Phase 3B.2 cleanup failures on otherwise successful calls never report complete" {
+    let meta = value_meta_output(0x75693820u32, 1u32, 0u8)
+    let value_out = value_byte_output(77u8, 0u8)
+
+    let close_fail = value_completed_report()
+    close_fail.connection_close_rc = .Some(-1i32)
+    smc_value_classify_metadata(mut close_fail, 0i32, 80u64, meta)
+    smc_value_classify_value(mut close_fail, 0i32, 80u64, value_out)
+    assert close_fail.stage == SmcValueStage.ConnectionCloseFailed
+    assert close_fail.data_type == .Some(1969829920u32)
+    assert close_fail.data_size == .Some(1u32)
+    assert close_fail.value_byte == .Some(77u8)
+    assert smc_value_format_report(close_fail) == "stage=connection_close_failed non_root=yes open_rc=0 meta_call_rc=0 meta_output_count=80 meta_smc_result=0 meta_data_type=1969829920 meta_data_size=1 value_call_rc=0 value_output_count=80 value_smc_result=0 value_byte=77 cleanup=task_dealloc:0,service_release:0,connection_close:-1\n"
+
+    let service_fail = value_completed_report()
+    service_fail.service_release_rc = .Some(-2i32)
+    smc_value_classify_metadata(mut service_fail, 0i32, 80u64, meta)
+    smc_value_classify_value(mut service_fail, 0i32, 80u64, value_out)
+    assert service_fail.stage == SmcValueStage.ServiceReleaseFailed
+    assert smc_value_format_report(service_fail) == "stage=service_release_failed non_root=yes open_rc=0 meta_call_rc=0 meta_output_count=80 meta_smc_result=0 meta_data_type=1969829920 meta_data_size=1 value_call_rc=0 value_output_count=80 value_smc_result=0 value_byte=77 cleanup=task_dealloc:0,service_release:-2,connection_close:0\n"
+
+    let both_fail = value_completed_report()
+    both_fail.connection_close_rc = .Some(-1i32)
+    both_fail.service_release_rc = .Some(-2i32)
+    smc_value_classify_metadata(mut both_fail, 0i32, 80u64, meta)
+    smc_value_classify_value(mut both_fail, 0i32, 80u64, value_out)
+    assert both_fail.stage == SmcValueStage.CleanupFailed
+    assert smc_value_format_report(both_fail) == "stage=cleanup_failed non_root=yes open_rc=0 meta_call_rc=0 meta_output_count=80 meta_smc_result=0 meta_data_type=1969829920 meta_data_size=1 value_call_rc=0 value_output_count=80 value_smc_result=0 value_byte=77 cleanup=task_dealloc:0,service_release:-2,connection_close:-1\n"
+
+    let task_fail = value_completed_report()
+    task_fail.task_dealloc_rc = .Some(-3i32)
+    smc_value_classify_metadata(mut task_fail, 0i32, 80u64, meta)
+    smc_value_classify_value(mut task_fail, 0i32, 80u64, value_out)
+    assert task_fail.stage == SmcValueStage.TaskDeallocateFailed
+    assert task_fail.stage != SmcValueStage.Complete
+}
+
+test "Phase 3B.2 original failures retain stages and raw cleanup failure codes" {
+    let meta = value_meta_output(0x75693820u32, 1u32, 0u8)
+
+    let meta_fail = value_completed_report()
+    meta_fail.task_dealloc_rc = .Some(-3i32)
+    meta_fail.service_release_rc = .Some(-2i32)
+    meta_fail.connection_close_rc = .Some(-1i32)
+    let bad_meta = value_meta_output(0x75693820u32, 2u32, 0u8)
+    smc_value_classify_metadata(mut meta_fail, 0i32, 80u64, bad_meta)
+    assert meta_fail.stage == SmcValueStage.MetadataSizeMismatch
+    assert meta_fail.task_dealloc_rc == .Some(-3i32)
+    assert meta_fail.service_release_rc == .Some(-2i32)
+    assert meta_fail.connection_close_rc == .Some(-1i32)
+    assert meta_fail.value_call_rc is .None
+    assert meta_fail.value_byte is .None
+    assert smc_value_format_report(meta_fail) == "stage=metadata_size_mismatch non_root=yes open_rc=0 meta_call_rc=0 meta_output_count=80 meta_smc_result=0 meta_data_type=1969829920 value_call_rc=n/a value_output_count=n/a value_byte=n/a cleanup=task_dealloc:-3,service_release:-2,connection_close:-1\n"
+
+    let value_fail = value_completed_report()
+    value_fail.service_release_rc = .Some(-2i32)
+    value_fail.connection_close_rc = .Some(-1i32)
+    let bad_value = value_byte_output(88u8, 0x84u8)
+    smc_value_classify_metadata(mut value_fail, 0i32, 80u64, meta)
+    smc_value_classify_value(mut value_fail, 0i32, 80u64, bad_value)
+    assert value_fail.stage == SmcValueStage.ValueSmcResultFailed
+    assert value_fail.service_release_rc == .Some(-2i32)
+    assert value_fail.connection_close_rc == .Some(-1i32)
+    assert value_fail.value_byte is .None
+    assert smc_value_format_report(value_fail) == "stage=value_smc_result_failed non_root=yes open_rc=0 meta_call_rc=0 meta_output_count=80 meta_smc_result=0 meta_data_type=1969829920 meta_data_size=1 value_call_rc=0 value_output_count=80 value_smc_result=132 value_byte=n/a cleanup=task_dealloc:0,service_release:-2,connection_close:-1\n"
+}
+
+test "Phase 3B.2 stage labels cover every closed outcome" {
+    assert smc_value_stage_label(SmcValueStage.GateRejected) == "gate_rejected"
+    assert smc_value_stage_label(SmcValueStage.ValueGateRejected) == "value_gate_rejected"
+    assert smc_value_stage_label(SmcValueStage.RootNotAllowed) == "root_not_allowed"
+    assert smc_value_stage_label(SmcValueStage.TaskPortUnavailable) == "task_port_unavailable"
+    assert smc_value_stage_label(SmcValueStage.ServiceMatchingFailed) == "service_matching_failed"
+    assert smc_value_stage_label(SmcValueStage.ServiceLookupFailed) == "service_lookup_failed"
+    assert smc_value_stage_label(SmcValueStage.ServiceOpenFailed) == "service_open_failed"
+    assert smc_value_stage_label(SmcValueStage.ServiceOpenNullConnection) == "service_open_null_connection"
+    assert smc_value_stage_label(SmcValueStage.TaskDeallocateFailed) == "task_deallocate_failed"
+    assert smc_value_stage_label(SmcValueStage.ConnectionCloseFailed) == "connection_close_failed"
+    assert smc_value_stage_label(SmcValueStage.ServiceReleaseFailed) == "service_release_failed"
+    assert smc_value_stage_label(SmcValueStage.CleanupFailed) == "cleanup_failed"
+    assert smc_value_stage_label(SmcValueStage.MetadataConnectCallFailed) == "metadata_connect_call_failed"
+    assert smc_value_stage_label(SmcValueStage.MetadataOutputCountMismatch) == "metadata_output_count_mismatch"
+    assert smc_value_stage_label(SmcValueStage.MetadataSmcResultFailed) == "metadata_smc_result_failed"
+    assert smc_value_stage_label(SmcValueStage.MetadataTypeMissing) == "metadata_type_missing"
+    assert smc_value_stage_label(SmcValueStage.MetadataTypeMismatch) == "metadata_type_mismatch"
+    assert smc_value_stage_label(SmcValueStage.MetadataSizeInvalid) == "metadata_size_invalid"
+    assert smc_value_stage_label(SmcValueStage.MetadataSizeMismatch) == "metadata_size_mismatch"
+    assert smc_value_stage_label(SmcValueStage.ValueConnectCallFailed) == "value_connect_call_failed"
+    assert smc_value_stage_label(SmcValueStage.ValueOutputCountMismatch) == "value_output_count_mismatch"
+    assert smc_value_stage_label(SmcValueStage.ValueSmcResultFailed) == "value_smc_result_failed"
+    assert smc_value_stage_label(SmcValueStage.Complete) == "complete"
+}

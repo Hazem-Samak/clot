@@ -1,0 +1,566 @@
+namespace clot
+
+// Native Settings submenu for Clot (Blood 0.0.22).
+//
+// The submenu contains two persisted display toggles and a Launch at Login control:
+//   Show Percentage       default on; toggles effective percentage visibility. Checked from the
+//                         effective menu-bar display (ClotMenuBarDisplay wins, legacy
+//                         ClotShowPercentage is the fallback). Toggling persists both keys.
+//   Show Battery Details  default on; off makes hide_details() true
+//   Launch at Login       SMAppService.mainAppService, queried on every menu build
+//
+// The Settings window (popover build) stores the menu-bar display mode under
+// ClotMenuBarDisplay as one of icon_percentage / icon_only / percentage_only and mirrors the
+// legacy Show Percentage boolean. menu_bar_shows_icon() and menu_bar_shows_percentage() expose
+// the effective mode to platform.blood; classic.blood supplies always-on stubs for the
+// standard and Phase 8.6 builds, which do not stage this file.
+//
+// Nothing here writes Launch at Login state while rendering or starting. A ServiceManagement
+// write happens only from the explicit menu callback, at most once per selection, and is
+// followed by a status reread. All ServiceManagement bindings and extra AppKit helpers live in
+// SettingsSys; ClotSys is left unchanged.
+//
+// Service wiring: install_settings, add_settings, hide_percentage and hide_details declare
+// SettingsSys in needs; the platform supplies it (main provides it, render/render_menu propagate
+// it, and the action callbacks below provide it themselves).
+
+priv extern service SettingsSys {
+    // NSUserDefaults, always the standard defaults of the current app bundle.
+    @objc_class("NSUserDefaults") fn user_defaults_cls() -> Obj
+    @objc("standardUserDefaults") fn standard_defaults(cls: Obj) -> Obj
+    @objc("objectForKey:") fn object_for_key(defaults: Obj, key: Obj) -> Option<Obj>
+    @objc("setObject:forKey:") fn set_object(defaults: Obj, value: Obj, key: Obj)
+    @objc("setBool:forKey:") fn set_bool(defaults: Obj, value: bool, key: Obj)
+
+    // Stored-value typing and menu item state/submenu.
+    @objc_class("NSNumber") fn nsnumber_cls() -> Obj
+    @objc("isKindOfClass:") fn is_kind_of_class(obj: Obj, cls: Obj) -> bool
+    fn value_type(value: u64) -> u64 = "CFGetTypeID";
+    fn string_type() -> u64 = "CFStringGetTypeID";
+    fn boolean_type() -> u64 = "CFBooleanGetTypeID";
+    @objc("boolValue") fn bool_value(obj: Obj) -> bool
+    @objc("setState:") fn set_state(item: Obj, state: i64)
+    @objc("state") fn item_state(item: Obj) -> i64
+    @objc("setAutoenablesItems:") fn automatic(menu: Obj, flag: bool)
+    @objc("setSubmenu:") fn set_submenu(item: Obj, submenu: Obj)
+
+    // ServiceManagement: SMAppService.mainAppService (macOS 13+).
+    @objc_class("SMAppService") fn smappservice_cls() -> Obj
+    @objc("mainAppService") fn main_app_service(cls: Obj) -> Option<Obj>
+    @objc("status") fn service_status(service: Obj) -> i64
+    @objc("registerAndReturnError:") fn register(service: Obj, error_out: std.ffi.Ptr<u8>) -> bool
+    @objc("unregisterAndReturnError:") fn unregister(service: Obj, error_out: std.ffi.Ptr<u8>) -> bool
+    @objc("openSystemSettingsLoginItems") fn open_login_items(cls: Obj)
+
+    // Error text and native alert used only to report an explicit selection's result.
+    @objc("localizedDescription") fn localized_description(error: Obj) -> Option<Obj>
+    @objc("UTF8String") fn utf8_string(text: Obj) -> std.ffi.CStr
+    @objc_class("NSAlert") fn alert_cls() -> Obj
+    @objc("setMessageText:") fn set_message_text(alert: Obj, text: Obj)
+    @objc("setInformativeText:") fn set_informative_text(alert: Obj, text: Obj)
+    @objc("addButtonWithTitle:") fn add_button(alert: Obj, title: Obj) -> Option<Obj>
+    @objc("runModal") fn run_modal(alert: Obj) -> i64
+
+    // Addresses of the observer callbacks below.
+    @c_symbol("clot_settings_percentage_imp") fn percentage_imp_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, Sel, Obj) -> ()>;
+    @c_symbol("clot_settings_details_imp") fn details_imp_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, Sel, Obj) -> ()>;
+    @c_symbol("clot_settings_login_imp") fn login_imp_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, Sel, Obj) -> ()>;
+    @c_symbol("clot_settings_open_login_imp") fn open_login_imp_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, Sel, Obj) -> ()>;
+}
+
+priv const SETTINGS_METHOD_TYPES: std.ffi.CStr = c"v@:@"
+/// NSControlStateValueOff / NSControlStateValueOn.
+priv const SETTINGS_STATE_OFF: i64 = 0i64
+priv const SETTINGS_STATE_ON: i64 = 1i64
+
+// --- NSUserDefaults-backed display settings -------------------------------------------------
+
+priv fn settings_defaults() -> Option<Obj> needs { SettingsSys } {
+    let defaults = SettingsSys.standard_defaults(SettingsSys.user_defaults_cls())
+    if defaults.raw == 0u64 { .None } else { .Some(defaults) }
+}
+
+/// Reads one stored boolean. Missing, wrong-typed, or unreadable values return None so the pure
+/// model applies its default-on rule instead of guessing.
+priv fn stored_bool_from(defaults: Obj, key_obj: Obj) -> Option<bool> needs { SettingsSys } {
+    let value = match SettingsSys.object_for_key(defaults, key_obj) {
+        .Some(found) => found,
+        .None => return .None,
+    }
+    if value.raw == 0u64 { return .None }
+    // NSNumber also represents ordinary integers. Accept only a CFBoolean.
+    if SettingsSys.is_kind_of_class(value, SettingsSys.nsnumber_cls()) && SettingsSys.value_type(value.raw) == SettingsSys.boolean_type() {
+        .Some(SettingsSys.bool_value(value))
+    } else {
+        .None
+    }
+}
+
+priv fn read_setting(key: str) -> Option<bool> needs { ClotSys, SettingsSys } {
+    let tok = ClotSys.pool_push()
+    defer pop_pool_opt(tok)
+    let defaults = match settings_defaults() {
+        .Some(found) => found,
+        .None => return .None,
+    }
+    let key_obj = provide { std.mem.Arena } { nsstr(key) }
+    if key_obj.raw == 0u64 { return .None }
+    stored_bool_from(defaults, key_obj)
+}
+
+/// Writes one boolean and verifies it by rereading through the same path the renderers use.
+priv fn write_setting(key: str, value: bool) -> bool needs { ClotSys, SettingsSys } {
+    let tok = ClotSys.pool_push()
+    defer pop_pool_opt(tok)
+    let defaults = match settings_defaults() {
+        .Some(found) => found,
+        .None => return false,
+    }
+    let key_obj = provide { std.mem.Arena } { nsstr(key) }
+    if key_obj.raw == 0u64 { return false }
+    SettingsSys.set_bool(defaults, value, key_obj)
+    match stored_bool_from(defaults, key_obj) {
+        .Some(reread) => reread == value,
+        .None => false,
+    }
+}
+
+// --- Menu-bar display mode (ClotMenuBarDisplay) ---------------------------------------------
+
+/// Reads the stored display string only when it is a genuine CFString. Missing, null,
+/// non-string, malformed and empty values return None so the model falls back to the legacy
+/// Show Percentage boolean and then to the default.
+priv fn stored_menu_bar_text(defaults: Obj, key_obj: Obj) -> Option<str> needs { ClotSys, SettingsSys, std.mem.Arena } {
+    let value = match SettingsSys.object_for_key(defaults, key_obj) {
+        .Some(found) => found,
+        .None => return .None,
+    }
+    if value.raw == 0u64 { return .None }
+    if SettingsSys.value_type(value.raw) != SettingsSys.string_type() { return .None }
+    let c_text = SettingsSys.utf8_string(value)
+    if c_text.len() == 0u64 { return .None }
+    let text = try { c_text.to_str()? } catch { std.Malformed { .. } => return .None }
+    if text.len() == 0u64 { return .None }
+    .Some(text)
+}
+
+priv fn read_stored_display(defaults: Obj) -> Option<str> needs { ClotSys, SettingsSys, std.mem.Arena } {
+    let key_obj = nsstr(SETTINGS_KEY_MENU_BAR_DISPLAY)
+    if key_obj.raw == 0u64 { return .None }
+    stored_menu_bar_text(defaults, key_obj)
+}
+
+/// Effective menu-bar display mode. A valid stored display string wins; otherwise the legacy
+/// Show Percentage boolean is migrated (off -> IconOnly, on/missing/wrong-typed -> both).
+priv fn read_menu_bar_display() -> MenuBarDisplay needs { ClotSys, SettingsSys, std.mem.Arena } {
+    let tok = ClotSys.pool_push()
+    defer pop_pool_opt(tok)
+    let legacy = read_setting(SETTINGS_KEY_SHOW_PERCENTAGE)
+    let stored: Option<str> = match settings_defaults() {
+        .Some(defaults) => read_stored_display(defaults),
+        .None => .None,
+    }
+    menu_bar_display_effective(stored, legacy)
+}
+
+/// Persists one display mode as its exact stored string and mirrors the legacy Show Percentage
+/// boolean so older builds and the native Settings submenu keep agreeing. Verifies both the
+/// exact stored string and the effective mode by rereading; returns false on any mismatch.
+priv fn write_menu_bar_display(display: MenuBarDisplay) -> bool needs { ClotSys, SettingsSys, std.mem.Arena } {
+    let tok = ClotSys.pool_push()
+    defer pop_pool_opt(tok)
+    let .Some(defaults) = settings_defaults() else { return false }
+    let key_obj = nsstr(SETTINGS_KEY_MENU_BAR_DISPLAY)
+    if key_obj.raw == 0u64 { return false }
+    let value_obj = nsstr(menu_bar_display_stored_name(display))
+    if value_obj.raw == 0u64 { return false }
+    let legacy_key = nsstr(SETTINGS_KEY_SHOW_PERCENTAGE)
+    if legacy_key.raw == 0u64 { return false }
+    SettingsSys.set_object(defaults, value_obj, key_obj)
+    SettingsSys.set_bool(defaults, menu_bar_display_shows_percentage(display), legacy_key)
+    let stored = stored_menu_bar_text(defaults, key_obj)
+    let legacy = stored_bool_from(defaults, legacy_key)
+    if !(menu_bar_display_effective(stored, legacy) == display) { return false }
+    match stored {
+        .Some(name) => name == menu_bar_display_stored_name(display),
+        .None => false,
+    }
+}
+
+/// True when the status item should show the Clot status icon.
+priv fn menu_bar_shows_icon() -> bool needs { ClotSys, SettingsSys, std.mem.Arena } {
+    menu_bar_display_shows_icon(read_menu_bar_display())
+}
+
+/// True when the status item should show the percentage title.
+priv fn menu_bar_shows_percentage() -> bool needs { ClotSys, SettingsSys, std.mem.Arena } {
+    menu_bar_display_shows_percentage(read_menu_bar_display())
+}
+
+/// True when the status item must hide its percentage text. Missing values keep it visible.
+priv fn hide_percentage() -> bool needs { ClotSys, SettingsSys } {
+    hide_percentage_from(read_setting(SETTINGS_KEY_SHOW_PERCENTAGE))
+}
+
+/// True when the menu must hide the battery detail rows. Missing values keep them visible.
+priv fn hide_details() -> bool needs { ClotSys, SettingsSys } {
+    hide_details_from(read_setting(SETTINGS_KEY_SHOW_DETAILS))
+}
+
+// --- ServiceManagement query and explicit writes --------------------------------------------
+
+/// Borrowed SMAppService.mainAppService, or None when the class or service is unavailable.
+priv fn main_login_service() -> Option<Obj> needs { SettingsSys } {
+    let cls = SettingsSys.smappservice_cls()
+    if cls.raw == 0u64 { return .None }
+    match SettingsSys.main_app_service(cls) {
+        .Some(service) => {
+            if service.raw == 0u64 { .None } else { .Some(service) }
+        }
+        .None => .None,
+    }
+}
+
+/// Pure status query. Safe on every render/startup; never writes.
+priv fn current_login_status() -> LoginStatus needs { SettingsSys } {
+    match main_login_service() {
+        .Some(service) => LoginStatus.from_raw(SettingsSys.service_status(service)),
+        .None => LoginStatus.NotFound,
+    }
+}
+
+/// Reads the autoreleased NSError written into the 8-byte out slot, if any. Must run inside an
+/// autorelease pool before the slot is freed.
+priv fn read_error_text(slot: std.ffi.Ptr<u8>) -> str needs { ClotSys, SettingsSys, std.Unsafe } {
+    let err = std.ffi.Ptr.from_raw<Obj>(slot.raw()).read()
+    if err.raw == 0u64 { return "" }
+    let desc = match SettingsSys.localized_description(err) {
+        .Some(found) => found,
+        .None => return "",
+    }
+    if desc.raw == 0u64 { return "" }
+    let c_text = SettingsSys.utf8_string(desc)
+    if c_text.len() == 0u64 { return "" }
+    try { c_text.to_str()? } catch { std.Malformed { .. } => "Unknown system error." }
+}
+
+/// Calls registerAndReturnError: exactly once. The out slot lives on the heap so no stack
+/// address escapes and it is freed on every path.
+priv fn perform_register() -> (bool, str) needs { ClotSys, SettingsSys, std.Unsafe } {
+    let service = match main_login_service() {
+        .Some(found) => found,
+        .None => return (false, ""),
+    }
+    let slot = match ClotSys.calloc_mem(1u64, 8u64) {
+        .Some(found) => found,
+        .None => return (false, ""),
+    }
+    defer ClotSys.free_mem(slot)
+    let ok = SettingsSys.register(service, slot)
+    if ok { (true, "") } else { (false, read_error_text(slot)) }
+}
+
+/// Calls unregisterAndReturnError: exactly once, with the same heap out slot.
+priv fn perform_unregister() -> (bool, str) needs { ClotSys, SettingsSys, std.Unsafe } {
+    let service = match main_login_service() {
+        .Some(found) => found,
+        .None => return (false, ""),
+    }
+    let slot = match ClotSys.calloc_mem(1u64, 8u64) {
+        .Some(found) => found,
+        .None => return (false, ""),
+    }
+    defer ClotSys.free_mem(slot)
+    let ok = SettingsSys.unregister(service, slot)
+    if ok { (true, "") } else { (false, read_error_text(slot)) }
+}
+
+// --- Explicit-result alerts -----------------------------------------------------------------
+
+/// Shows a native alert for an explicit selection that failed or needs user action. Caller holds
+/// an autorelease pool and the Arena.
+priv fn show_alert(title: str, body: str) needs { ClotSys, SettingsSys, std.mem.Arena } {
+    let allocated = match ClotSys.alloc(SettingsSys.alert_cls()) {
+        .Some(found) => found,
+        .None => return,
+    }
+    let alert = match ClotSys.init(allocated) {
+        .Some(found) => found,
+        .None => return,
+    }
+    SettingsSys.set_message_text(alert, nsstr(title))
+    SettingsSys.set_informative_text(alert, nsstr(body))
+    style_notice(alert, SettingsSys.add_button(alert, nsstr("OK")))
+    let _ = SettingsSys.run_modal(alert)
+    ClotSys.objc_release(alert)
+}
+
+/// Reports the reread outcome. Confirmed changes close silently; everything else is explained
+/// without retrying any ServiceManagement call.
+priv fn report_login_outcome(outcome: LoginOutcome, reread: LoginStatus, err_text: str) needs { ClotSys, SettingsSys, std.mem.Arena } {
+    let status_line = login_status_line(reread)
+    match outcome {
+        LoginOutcome.Confirmed => {}
+        LoginOutcome.ApprovalRequired => {
+            let body = "Clot registered as a login item, but macOS requires your approval before it can start at login.\n\n$status_line\n\nOpen Login Items in System Settings to approve Clot. Launch at Login stays off until it is approved."
+            show_alert("Launch at Login needs approval", body)
+        }
+        LoginOutcome.Unconfirmed => {
+            let body = "macOS accepted the request, but reading the status again showed a different result.\n\n$status_line\n\nClot will not retry automatically. Check Login Items in System Settings."
+            show_alert("Launch at Login could not be confirmed", body)
+        }
+        LoginOutcome.Failed => {
+            let body = if err_text.len() != 0u64 {
+                "The system reported: $err_text\n\n$status_line\n\nClot will not retry automatically. Check Login Items in System Settings."
+            } else {
+                "Clot could not verify the change.\n\n$status_line\n\nClot will not retry automatically. Check Login Items in System Settings."
+            }
+            show_alert("Could not change Launch at Login", body)
+        }
+        LoginOutcome.NotAttempted => {}
+    }
+}
+
+// --- Explicit toggle handlers ---------------------------------------------------------------
+
+/// Display mode produced by toggling the native Show Percentage submenu item from `current`.
+/// Hiding the percentage keeps the icon (IconOnly); showing it keeps PercentageOnly when that is
+/// already the effective mode, otherwise selects the default IconAndPercentage.
+priv fn percentage_toggled_display(current: MenuBarDisplay) -> MenuBarDisplay {
+    if menu_bar_display_shows_percentage(current) {
+        MenuBarDisplay.IconOnly
+    } else if current == MenuBarDisplay.PercentageOnly {
+        MenuBarDisplay.PercentageOnly
+    } else {
+        MenuBarDisplay.IconAndPercentage
+    }
+}
+
+priv fn toggle_percentage(p_ptr: std.ffi.Ptr<u8>) needs { ClotSys, SettingsSys, std.Unsafe, std.mem.Arena } {
+    // Toggle the effective percentage visibility, not only the legacy boolean: once a
+    // ClotMenuBarDisplay string exists it is authoritative. write_menu_bar_display persists the
+    // exact display string and mirrors ClotShowPercentage, then verifies the stored string and
+    // effective mode by rereading.
+    let desired = percentage_toggled_display(read_menu_bar_display())
+    let saved = write_menu_bar_display(desired)
+    // A modal alert can process termination. Never use p_ptr after opening one.
+    render(p_ptr)
+    if !saved {
+        show_alert("Could not verify the setting", "Check Show Percentage in the Settings menu.")
+    }
+}
+
+priv fn toggle_details(p_ptr: std.ffi.Ptr<u8>) needs { ClotSys, SettingsSys, std.Unsafe, std.mem.Arena } {
+    let desired = toggled_setting(read_setting(SETTINGS_KEY_SHOW_DETAILS))
+    let saved = write_setting(SETTINGS_KEY_SHOW_DETAILS, desired)
+    // A modal alert can process termination. Never use p_ptr after opening one.
+    render(p_ptr)
+    if !saved {
+        show_alert("Could not verify the setting", "Check Show Battery Details in the Settings menu.")
+    }
+}
+
+/// Handles one explicit click on Launch at Login. The intent comes from the checkmark the user
+/// clicked, the status is queried fresh, the pure model chooses the only allowed action, and at
+/// most one register/unregister call is made.
+priv fn toggle_login(sender: Obj) needs { ClotSys, SettingsSys, std.Unsafe, std.mem.Arena } {
+    if sender.raw == 0u64 { return }
+    let checked = SettingsSys.item_state(sender)
+    if checked != SETTINGS_STATE_ON && checked != SETTINGS_STATE_OFF { return }
+    let intent = login_intent_for_checked(checked == SETTINGS_STATE_ON)
+    change_login(intent)
+}
+
+priv fn change_login(intent: LoginIntent) needs { ClotSys, SettingsSys, std.Unsafe, std.mem.Arena } {
+    let status = current_login_status()
+    let action = login_action_for(status, intent)
+    match action {
+        LoginAction.Register => {
+            let (ok, err_text) = perform_register()
+            let reread = current_login_status()
+            report_login_outcome(verify_login_change(action, ok, reread), reread, err_text)
+        }
+        LoginAction.Unregister => {
+            let (ok, err_text) = perform_unregister()
+            let reread = current_login_status()
+            report_login_outcome(verify_login_change(action, ok, reread), reread, err_text)
+        }
+        LoginAction.NoChange => {
+            // The status changed since the menu was built; the row already shows the requested
+            // state, so no ServiceManagement write is made.
+        }
+        LoginAction.ApprovalRequired => {
+            // Defensive only: the menu row is disabled for this status, so no write occurs.
+            show_alert("Launch at Login needs approval", "Approve Clot in System Settings → General → Login Items. Launch at Login stays off until it is approved.")
+        }
+        LoginAction.Unavailable => {
+            show_alert("Launch at Login is unavailable", "The system did not find a login item for Clot. You can check Login Items in System Settings.")
+        }
+        LoginAction.Unexpected(raw) => {
+            let line = login_status_line(LoginStatus.Unknown(raw))
+            show_alert("Launch at Login status is unknown", "$line\n\nClot did not change Launch at Login. Check Login Items in System Settings.")
+        }
+    }
+}
+
+// --- Observer action callbacks --------------------------------------------------------------
+
+@c_fn("clot_settings_percentage_imp")
+fn percentage_imp(this: std.ffi.Ptr<u8>, _cmd: Sel, _sender: Obj) {
+    provide { ClotSys, SettingsSys, std.Unsafe, std.mem.Arena } {
+        let tok = ClotSys.pool_push()
+        defer pop_pool_opt(tok)
+        let .Some(p_ptr) = platform_from_self(this) else { return }
+        toggle_percentage(p_ptr)
+    }
+}
+
+@c_fn("clot_settings_details_imp")
+fn details_imp(this: std.ffi.Ptr<u8>, _cmd: Sel, _sender: Obj) {
+    provide { ClotSys, SettingsSys, std.Unsafe, std.mem.Arena } {
+        let tok = ClotSys.pool_push()
+        defer pop_pool_opt(tok)
+        let .Some(p_ptr) = platform_from_self(this) else { return }
+        toggle_details(p_ptr)
+    }
+}
+
+@c_fn("clot_settings_login_imp")
+fn login_imp(this: std.ffi.Ptr<u8>, _cmd: Sel, sender: Obj) {
+    provide { ClotSys, SettingsSys, std.Unsafe, std.mem.Arena } {
+        let tok = ClotSys.pool_push()
+        defer pop_pool_opt(tok)
+        let .Some(p_ptr) = platform_from_self(this) else { return }
+        if read_platform(p_ptr).alive { toggle_login(sender) }
+    }
+}
+
+/// Only the explicit "Open Login Items in System Settings..." row reaches this callback.
+@c_fn("clot_settings_open_login_imp")
+fn open_login_imp(this: std.ffi.Ptr<u8>, _cmd: Sel, _sender: Obj) {
+    provide { ClotSys, SettingsSys, std.Unsafe } {
+        let tok = ClotSys.pool_push()
+        defer pop_pool_opt(tok)
+        let .Some(_p_ptr) = platform_from_self(this) else { return }
+        SettingsSys.open_login_items(SettingsSys.smappservice_cls())
+    }
+}
+
+// --- Submenu construction -------------------------------------------------------------------
+
+priv fn state_for(enabled: bool) -> i64 {
+    if enabled { SETTINGS_STATE_ON } else { SETTINGS_STATE_OFF }
+}
+
+priv fn new_submenu() -> Option<Obj> needs { ClotSys } {
+    let allocated = match ClotSys.alloc(ClotSys.nsmenu_cls()) {
+        .Some(found) => found,
+        .None => return .None,
+    }
+    ClotSys.init(allocated)
+}
+
+/// Adds the native Settings submenu to the end of the status menu. Rebuilt with the menu.
+priv fn add_settings(menu: Obj, target: Obj) needs { ClotSys, SettingsSys, std.mem.Arena } {
+    let tok = ClotSys.pool_push()
+    defer pop_pool_opt(tok)
+
+    let submenu = match new_submenu() {
+        .Some(found) => found,
+        .None => return,
+    }
+    match clot_font(13.0f64, false) {
+        .Some(submenu_font) => ClotSys.set_font(submenu, submenu_font),
+        .None => {}
+    }
+    // Preserve explicit disabled states for pending and unavailable services.
+    SettingsSys.automatic(submenu, false)
+    let item_cls = ClotSys.nsmenuitem_cls()
+    let empty_key = nsstr("")
+
+    // Display toggles: checked when the effective setting is on (missing means on). Show
+    // Percentage reflects the effective menu-bar display: a valid ClotMenuBarDisplay string
+    // wins, otherwise the legacy ClotShowPercentage boolean decides.
+    let percentage_item = match ClotSys.menu_add_item_with_title(submenu, nsstr("Show Percentage"), ClotSys.sel_register_name(c"clotTogglePercentage:").raw, empty_key) {
+        .Some(item) => item,
+        .None => {
+            ClotSys.objc_release(submenu)
+            return
+        }
+    }
+    ClotSys.set_target(percentage_item, target)
+    SettingsSys.set_state(percentage_item, state_for(menu_bar_display_shows_percentage(read_menu_bar_display())))
+
+    let details_item = match ClotSys.menu_add_item_with_title(submenu, nsstr("Show Battery Details"), ClotSys.sel_register_name(c"clotToggleDetails:").raw, empty_key) {
+        .Some(item) => item,
+        .None => {
+            ClotSys.objc_release(submenu)
+            return
+        }
+    }
+    ClotSys.set_target(details_item, target)
+    SettingsSys.set_state(details_item, state_for(setting_enabled(read_setting(SETTINGS_KEY_SHOW_DETAILS))))
+
+    match ClotSys.separator_item(item_cls) {
+        .Some(separator) => ClotSys.menu_add_item(submenu, separator),
+        .None => {}
+    }
+
+    // Launch at Login: query only while building the menu; never write here.
+    let status = current_login_status()
+    let login_item = match ClotSys.menu_add_item_with_title(submenu, nsstr("Launch at Login"), ClotSys.sel_register_name(c"clotToggleLogin:").raw, empty_key) {
+        .Some(item) => item,
+        .None => {
+            ClotSys.objc_release(submenu)
+            return
+        }
+    }
+    ClotSys.set_target(login_item, target)
+    SettingsSys.set_state(login_item, state_for(login_item_checked(status)))
+    ClotSys.set_enabled(login_item, login_item_enabled(status))
+
+    // Approval, unavailable and unknown states get a clear disabled status row plus an explicit
+    // guidance row. The guidance row is the only path to openSystemSettingsLoginItems.
+    match login_action(status) {
+        LoginAction.Register => {}
+        LoginAction.Unregister => {}
+        LoginAction.NoChange => {}
+        _ => {
+            add_info_row(submenu, login_status_line(status), "exclamationmark.triangle.fill", empty_key)
+            if login_guidance_needed(status) {
+                let open_item = match ClotSys.menu_add_item_with_title(submenu, nsstr("Open Login Items in System Settings…"), ClotSys.sel_register_name(c"clotOpenLoginItems:").raw, empty_key) {
+                    .Some(item) => item,
+                    .None => {
+                        ClotSys.objc_release(submenu)
+                        return
+                    }
+                }
+                ClotSys.set_target(open_item, target)
+            }
+        }
+    }
+
+    // Attach the finished submenu to a parent item. setSubmenu: retains it, so drop our +1.
+    let settings_item = match ClotSys.menu_add_item_with_title(menu, nsstr("Settings"), 0u64, empty_key) {
+        .Some(item) => item,
+        .None => {
+            ClotSys.objc_release(submenu)
+            return
+        }
+    }
+    menu_action_icon(settings_item, "gearshape")
+    SettingsSys.set_submenu(settings_item, submenu)
+    ClotSys.objc_release(submenu)
+}
+
+// --- Observer class installation ------------------------------------------------------------
+
+/// Adds the four Settings action methods to the observer class before it is registered. Any
+/// selector collision fails installation instead of registering a duplicate.
+priv fn install_settings(cls: Obj) -> bool needs { ClotSys, SettingsSys } {
+    let ok = ClotSys.class_add_method(cls, ClotSys.sel_register_name(c"clotTogglePercentage:"), SettingsSys.percentage_imp_cb().raw(), SETTINGS_METHOD_TYPES) != 0u8
+    if ok { ok = ClotSys.class_add_method(cls, ClotSys.sel_register_name(c"clotToggleDetails:"), SettingsSys.details_imp_cb().raw(), SETTINGS_METHOD_TYPES) != 0u8 }
+    if ok { ok = ClotSys.class_add_method(cls, ClotSys.sel_register_name(c"clotToggleLogin:"), SettingsSys.login_imp_cb().raw(), SETTINGS_METHOD_TYPES) != 0u8 }
+    if ok { ok = ClotSys.class_add_method(cls, ClotSys.sel_register_name(c"clotOpenLoginItems:"), SettingsSys.open_login_imp_cb().raw(), SETTINGS_METHOD_TYPES) != 0u8 }
+    ok
+}

@@ -1,0 +1,211 @@
+namespace clot
+
+// Shared AppKit drawing primitives for the overview, popover and Settings.
+// Build with the preview's OverviewSys service. Colors are resolved for
+// the app's effective appearance on each rebuild.
+
+/// AppKit NSRect ABI: nested pair of f64 pairs, passed by value as in limitpanel.
+@repr(C)
+@derive(Copy)
+priv struct OverviewPoint {
+    x: f64,
+    y: f64,
+}
+
+@repr(C)
+@derive(Copy)
+priv struct OverviewSize {
+    width: f64,
+    height: f64,
+}
+
+@repr(C)
+@derive(Copy)
+priv struct OverviewRect {
+    origin: OverviewPoint,
+    size: OverviewSize,
+}
+
+/// Resolved light/dark palette colors for one menu rebuild (all sRGB NSColor objects).
+@derive(Copy)
+priv struct OverviewPalette {
+    card_fill: Obj,
+    card_border: Obj,
+    track: Obj,
+    text_primary: Obj,
+    text_secondary: Obj,
+    glow_red: Obj,
+    deep_blood: Obj,
+    clot_crimson: Obj,
+}
+
+/// NSTextAlignmentLeft.
+priv const OVERVIEW_ALIGN_LEFT: i64 = 0i64
+/// NSTextAlignmentRight on the Apple silicon ABI (TARGET_ABI_USES_IOS_VALUES).
+priv const OVERVIEW_ALIGN_RIGHT: i64 = 2i64
+/// NSLineBreakByTruncatingTail: never hard-clip an unexpectedly long detail value.
+priv const OVERVIEW_TRUNCATE_TAIL: u64 = 4u64
+
+/// NSBoxCustom, NSNoTitle, NSNoBorder, NSLineBorder.
+priv const OVERVIEW_BOX_CUSTOM: u64 = 4u64
+priv const OVERVIEW_BOX_TITLE_NONE: u64 = 0u64
+priv const OVERVIEW_BORDER_NONE: u64 = 0u64
+priv const OVERVIEW_BORDER_LINE: u64 = 1u64
+
+/// Converts top-based layout numbers into an AppKit bottom-left NSRect.
+priv fn overview_rect(x: f64, top: f64, width: f64, height: f64, total: f64) -> OverviewRect {
+    OverviewRect {
+        origin: OverviewPoint { x: x, y: total - top - height }
+        size: OverviewSize { width: width, height: height }
+    }
+}
+
+/// App-local OpenMono first (SemiBold for medium-and-heavier weights, Regular otherwise), with
+/// the original SF system font as fallback. digits selects the monospaced-digit variant only
+/// for the fallback so numeric widths stay stable without OpenMono.
+priv fn overview_font(digits: bool, size: f64, weight: f64) -> Option<Obj> needs { ClotSys, OverviewSys, std.mem.Arena } {
+    let strong = weight >= 0.23f64
+    match clot_font(size, strong) {
+        .Some(mono) => return .Some(mono),
+        .None => {}
+    }
+    let cls = OverviewSys.nsfont_cls()
+    if cls.raw == 0u64 { return .None }
+    if digits {
+        OverviewSys.monospaced_font(cls, size, weight)
+    } else {
+        OverviewSys.system_font(cls, size, weight)
+    }
+}
+
+/// Exact 8-bit sRGB NSColor from the palette table (#RRGGBB components).
+priv fn overview_rgb(red: u64, green: u64, blue: u64) -> Option<Obj> needs { OverviewSys } {
+    let cls = OverviewSys.nscolor_cls()
+    if cls.raw == 0u64 { return .None }
+    OverviewSys.srgb_color(cls, red.to_f64() / 255.0f64, green.to_f64() / 255.0f64, blue.to_f64() / 255.0f64, 1.0f64)
+}
+
+/// True only when NSApplication.effectiveAppearance best-matches NSAppearanceNameDarkAqua
+/// from the ordered candidate list [NSAppearanceNameAqua, NSAppearanceNameDarkAqua].
+priv fn overview_is_dark() -> bool needs { ClotSys, OverviewSys, std.mem.Arena } {
+    let app = ClotSys.shared_application(ClotSys.nsapplication_cls())
+    if app.raw == 0u64 { return false }
+    let appearance = match OverviewSys.effective_appearance(app) {
+        .Some(found) => found,
+        .None => return false,
+    }
+    if appearance.raw == 0u64 { return false }
+    let array_cls = OverviewSys.ns_mutable_array_cls()
+    if array_cls.raw == 0u64 { return false }
+    let .Some(array_alloc) = ClotSys.alloc(array_cls) else { return false }
+    if array_alloc.raw == 0u64 { return false }
+    let names = match ClotSys.init(array_alloc) {
+        .Some(found) => found,
+        .None => return false,
+    }
+    if names.raw == 0u64 { return false }
+    defer ClotSys.objc_release(names)
+    let aqua = nsstr("NSAppearanceNameAqua")
+    let dark = nsstr("NSAppearanceNameDarkAqua")
+    if aqua.raw == 0u64 || dark.raw == 0u64 { return false }
+    OverviewSys.add_object(names, aqua)
+    OverviewSys.add_object(names, dark)
+    let best = match OverviewSys.best_match(appearance, names) {
+        .Some(found) => found,
+        .None => return false,
+    }
+    if best.raw == 0u64 { return false }
+    OverviewSys.string_equals(best, dark)
+}
+
+/// Docs palette (docs/design-palette.md) resolved for the chosen appearance.
+priv fn overview_palette(dark: bool) -> Option<OverviewPalette> needs { OverviewSys } {
+    let .Some(deep_blood) = overview_rgb(110u64, 8u64, 20u64) else { return .None }
+    if dark {
+        let .Some(card_fill) = overview_rgb(26u64, 13u64, 18u64) else { return .None }
+        let .Some(gunmetal) = overview_rgb(42u64, 45u64, 49u64) else { return .None }
+        let .Some(text_primary) = overview_rgb(245u64, 242u64, 240u64) else { return .None }
+        let .Some(text_secondary) = overview_rgb(154u64, 143u64, 148u64) else { return .None }
+        let .Some(glow_red) = overview_rgb(255u64, 46u64, 63u64) else { return .None }
+        let .Some(clot_crimson) = overview_rgb(200u64, 16u64, 46u64) else { return .None }
+        .Some(OverviewPalette {
+            card_fill: card_fill
+            card_border: gunmetal
+            track: gunmetal
+            text_primary: text_primary
+            text_secondary: text_secondary
+            glow_red: glow_red
+            deep_blood: deep_blood
+            clot_crimson: clot_crimson
+        })
+    } else {
+        let .Some(card_fill) = overview_rgb(255u64, 255u64, 255u64) else { return .None }
+        let .Some(card_border) = overview_rgb(216u64, 220u64, 224u64) else { return .None }
+        let .Some(track) = overview_rgb(243u64, 228u64, 230u64) else { return .None }
+        let .Some(text_primary) = overview_rgb(36u64, 19u64, 24u64) else { return .None }
+        let .Some(text_secondary) = overview_rgb(122u64, 106u64, 112u64) else { return .None }
+        let .Some(glow_red) = overview_rgb(232u64, 31u64, 51u64) else { return .None }
+        let .Some(clot_crimson) = overview_rgb(184u64, 13u64, 40u64) else { return .None }
+        .Some(OverviewPalette {
+            card_fill: card_fill
+            card_border: card_border
+            track: track
+            text_primary: text_primary
+            text_secondary: text_secondary
+            glow_red: glow_red
+            deep_blood: deep_blood
+            clot_crimson: clot_crimson
+        })
+    }
+}
+
+/// Creates one non-editable, non-selectable label, configures it, and adds it to parent.
+/// The label is autoreleased; the parent view retains it. Returns false on any failure.
+priv fn overview_add_label(parent: Obj, move frame: OverviewRect, text: Obj, font: Obj, color: Obj, alignment: i64, a11y: Obj, tip: Option<Obj>) -> bool needs { ClotSys, OverviewSys } {
+    if text.raw == 0u64 || font.raw == 0u64 || color.raw == 0u64 { return false }
+    let cls = OverviewSys.nstextfield_cls()
+    if cls.raw == 0u64 { return false }
+    let label = match OverviewSys.label_with_string(cls, text) {
+        .Some(found) => found,
+        .None => return false,
+    }
+    if label.raw == 0u64 { return false }
+    OverviewSys.set_font(label, font)
+    OverviewSys.set_text_color(label, color)
+    OverviewSys.set_alignment(label, alignment)
+    OverviewSys.set_line_break_mode(label, OVERVIEW_TRUNCATE_TAIL)
+    if a11y.raw != 0u64 { ClotSys.set_accessibility_label(label, a11y) }
+    if tip is .Some(tip_text) {
+        if tip_text.raw != 0u64 { OverviewSys.set_tool_tip(label, tip_text) }
+    }
+    OverviewSys.set_frame(label, move frame)
+    OverviewSys.add_subview(parent, label)
+    true
+}
+
+/// Adds a configured custom NSBox (rounded card, track, or fill backing) behind later siblings.
+priv fn overview_add_box(parent: Obj, move frame: OverviewRect, fill_color: Obj, border_color: Obj, radius: f64, bordered: bool, a11y: Obj) -> bool needs { ClotSys, OverviewSys } {
+    if fill_color.raw == 0u64 || border_color.raw == 0u64 { return false }
+    let cls = OverviewSys.nsbox_cls()
+    if cls.raw == 0u64 { return false }
+    let .Some(allocated) = ClotSys.alloc(cls) else { return false }
+    if allocated.raw == 0u64 { return false }
+    let .Some(box) = OverviewSys.init_with_frame(allocated, move frame) else { return false }
+    if box.raw == 0u64 { return false }
+    OverviewSys.set_box_type(box, OVERVIEW_BOX_CUSTOM)
+    OverviewSys.set_title_position(box, OVERVIEW_BOX_TITLE_NONE)
+    OverviewSys.set_fill_color(box, fill_color)
+    OverviewSys.set_corner_radius(box, radius)
+    if bordered {
+        OverviewSys.set_border_type(box, OVERVIEW_BORDER_LINE)
+        OverviewSys.set_border_width(box, OVERVIEW_CARD_BORDER)
+        OverviewSys.set_border_color(box, border_color)
+    } else {
+        OverviewSys.set_border_type(box, OVERVIEW_BORDER_NONE)
+        OverviewSys.set_border_width(box, 0.0f64)
+    }
+    if a11y.raw != 0u64 { ClotSys.set_accessibility_label(box, a11y) }
+    OverviewSys.add_subview(parent, box)
+    ClotSys.objc_release(box)
+    true
+}

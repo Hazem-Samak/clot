@@ -1,0 +1,54 @@
+namespace limitpanel
+
+// Appearance preference for the separate ClotLimit applet (Blood 0.0.22).
+//
+// ClotLimit is a sibling executable inside the same Clot.app bundle, so its
+// NSUserDefaults.standardUserDefaults shares the main bundle domain and reads the same
+// ClotAppearance key written by Clot. Only an exact string-typed "light" or "dark" selects an
+// explicit NSAppearance; System, missing, wrong-typed and unknown values set nil so AppKit
+// inherits the macOS default.
+//
+// This process never writes appearance preferences.
+
+/// Resolves the stored preference to an NSAppearance, or nil when the applet
+/// must inherit the system default. Only a genuine CFString equal to "light" or "dark" selects
+/// an explicit appearance; missing, non-string, "system" and unknown strings return nil.
+priv fn dialog_stored_appearance(defaults: DialogObj, key: DialogObj) -> Option<DialogObj> needs { DialogSys, std.mem.Arena } {
+    let value = match DialogSys.dialog_object_for_key(defaults, key) {
+        .Some(found) => found,
+        .None => return .None,
+    }
+    if value.raw == 0u64 { return .None }
+    if DialogSys.dialog_value_type(value.raw) != DialogSys.dialog_string_type() { return .None }
+
+    let light = dialog_nsstr("light")
+    let dark = dialog_nsstr("dark")
+    let appearance_name = if light.raw != 0u64 && DialogSys.same_text(value, light) {
+        "NSAppearanceNameAqua"
+    } else if dark.raw != 0u64 && DialogSys.same_text(value, dark) {
+        "NSAppearanceNameDarkAqua"
+    } else {
+        return .None
+    }
+
+    let appearance_cls = DialogSys.dialog_appearance_cls()
+    if appearance_cls.raw == 0u64 { return .None }
+    let name = dialog_nsstr(appearance_name)
+    if name.raw == 0u64 { return .None }
+    DialogSys.dialog_appearance_named(appearance_cls, name)
+}
+
+/// Applies the stored ClotAppearance preference to the ClotLimit applet. Light and Dark set the
+/// matching NSAppearance on app; every other state (System, missing, non-string, unknown) sets
+/// nil so the applet inherits the macOS default. Caller holds an autorelease pool and the Arena.
+priv fn dialog_theme(app: DialogObj) needs { DialogSys, std.mem.Arena } {
+    if app.raw == 0u64 { return }
+    let defaults_cls = DialogSys.dialog_defaults_cls()
+    if defaults_cls.raw == 0u64 { return }
+    let defaults = DialogSys.dialog_standard_defaults(defaults_cls)
+    if defaults.raw == 0u64 { return }
+    let key = dialog_nsstr("ClotAppearance")
+    if key.raw == 0u64 { return }
+    let appearance = dialog_stored_appearance(defaults, key)
+    DialogSys.dialog_set_appearance(app, appearance)
+}

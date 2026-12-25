@@ -1,0 +1,33 @@
+namespace clot
+
+// A falling percentage on AC does not establish a controlled discharge or
+// identify the cause of the drop. Exercise the same samples across the models.
+test "decline across the saved limit on AC cannot produce battery runtime, draw or a limit alert" {
+    let runtime = empty_runtime()
+    let alerts = empty_alert_session()
+    let prefs = AlertPrefs { low: true, limit: true, start: true, stop: true, threshold: 20 }
+    let minute = 60_000_000_000u64
+    let now = 0u64
+    for level in [84u64, 82u64, 80u64, 78u64, 74u64] {
+        let reading = BatteryReading {
+            percentage: .Some(level), charging: ChargeState.NotCharging,
+            external_power: ExternalPower.Connected,
+        }
+        observe_runtime(mut runtime, now, reading)
+        assert runtime_minutes(runtime, now) == .None
+        assert flow_watts(reading, .Some(12000), .Some(-700), .Some(true), .Some(false)) == .None
+        assert observe_alerts(mut alerts, reading, prefs, .Some(80)) == 0
+        now += 5 * minute
+    }
+
+    // The first unplugged reading starts a new baseline. An immediate draw is
+    // measurable, but none of the earlier loss on AC counts towards runtime.
+    let unplugged = BatteryReading {
+        percentage: .Some(73), charging: ChargeState.Discharging,
+        external_power: ExternalPower.Disconnected,
+    }
+    observe_runtime(mut runtime, now, unplugged)
+    assert runtime_minutes(runtime, now) == .None
+    assert flow_watts(unplugged, .Some(12000), .Some(-700), .Some(false), .Some(false)) == .Some(-84)
+    assert observe_alerts(mut alerts, unplugged, prefs, .Some(80)) == 0
+}

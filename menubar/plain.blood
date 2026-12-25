@@ -1,0 +1,21 @@
+namespace clot
+
+// Classic menus need no custom surface or state.
+priv extern service PopSys { fn unused(o: Obj) = "objc_release"; }
+// Classic builds never persist History; this placeholder reuses objc_release.
+priv extern service StoreSys { fn unused(o: Obj) = "objc_release"; }
+@derive(Copy)
+priv struct Surface { unused: bool }
+priv fn empty_surface() -> Surface { Surface { unused: false } }
+priv fn install_surface(_cls: Obj) -> bool { true }
+priv fn connect_surface(_item: Obj, _target: Obj) -> bool { false }
+priv fn release_surface(_s: Surface, _observer: Obj) {}
+priv fn update_surface(_p: std.ffi.Ptr<u8>) {}
+priv fn surface_icon(name: str, description: str) -> Obj needs { ClotSys, std.mem.Arena } {
+    symbol_image(name, description)
+}
+
+priv fn start_surface(_ptr: std.ffi.Ptr<u8>) {}
+priv fn record_alerts(mut _s: Surface, _reading: BatteryReading, _stale: bool) {}
+
+priv fn record_surface(mut _s: Surface, _observed: u64, _wall: u64, _reading: BatteryReading) {}

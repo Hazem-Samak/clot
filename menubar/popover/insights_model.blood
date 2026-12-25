@@ -1,0 +1,640 @@
+namespace clot
+
+// Pure Phase 14 insight computations and local CSV export for History.
+//
+// Everything here is derived from recorded five-minute aggregates (battery
+// levels, System Load and Capacity/Health). Nothing is read from hardware,
+// clocks, files or any other host capability: callers pass the stored
+// History snapshots and the wall-clock `now` (UTC nanoseconds).
+//
+// Honesty rules for every number produced below:
+// - Observations are what was actually recorded. Missing buckets stay
+//   missing; gaps are counted or reported as reduced coverage, never
+//   interpolated or filled with fabricated readings.
+// - Charging sessions are approximate: they are inferred from per-bucket
+//   "latest reading was charging" flags, can merge up to two missing
+//   five-minute buckets (ten minutes) inside one session and stop at any
+//   occupied non-charging bucket. Their timestamps are the earliest/latest
+//   observed sample bounds of the first/last charging bucket, not a claim
+//   about unobserved minutes.
+// - High-charge time and daily energy are estimates from occupied
+//   five-minute buckets (each contributing at most five minutes or one
+//   bucket's average power), not continuous measurements. Energy "days"
+//   use the caller-supplied local UTC offset and are not a substitute for
+//   interval meter data. Today is partial while a full day expects 288
+//   buckets, so coverage is conservative.
+// - The History runtime estimate is independent of the live session-only
+//   runtime trend, requires an unbroken Discharging+Disconnected record, and
+//   fails closed to None whenever the observations are insufficient,
+//   interrupted by any occupied non-discharging bucket, gapped beyond thirty
+//   minutes, non-monotonic or outside the shared estimate bounds. It reports
+//   the rate from recorded observations; callers own any freshness policy.
+//   history_runtime_minutes_recent adds a caller-supplied freshness gate: the
+//   newest recorded battery sample in the same window must be at most
+//   max_age_ns old relative to now (inclusive boundary), so a restored or
+//   long-stale trend is never presented as current. Battery Info uses the
+//   suggested 30-minute bound (INSIGHTS_RUNTIME_MAX_AGE_NS), matching the
+//   estimator's thirty-minute maximum gap between usable buckets.
+// - CSV export contains only aggregate numbers and UTC timestamps. It
+//   carries no serial numbers, hardware identifiers, usernames, hostnames,
+//   paths, app usage or screen content, and it is read-only.
+
+/// One approximate charging session inferred from History buckets.
+@derive(Copy, Eq, Show)
+priv struct ChargingSession {
+    /// Earliest observed sample timestamp in the first charging bucket.
+    pub start_ns: u64,
+    /// Latest observed sample timestamp in the last charging bucket.
+    pub end_ns: u64,
+    /// Latest recorded level in the first charging bucket.
+    pub start_level: u64,
+    /// Latest recorded level in the last charging bucket.
+    pub end_level: u64,
+    /// Number of occupied charging buckets in the session.
+    pub bucket_count: u64,
+    /// Empty five-minute buckets skipped between charging buckets (0 = contiguous).
+    pub gap_buckets: u64,
+}
+
+/// Up to two missing five-minute buckets (ten minutes) may sit inside one
+/// session. A third missing bucket, or any occupied non-charging bucket, ends it.
+priv const SESSION_MAX_GAP_BUCKETS: u64 = 2u64
+
+/// Observed-time summary of battery level at or above a threshold.
+@derive(Copy, Eq, Show)
+priv struct HighChargeSummary {
+    pub threshold: u64,
+    pub buckets_total: u64,
+    pub buckets_high: u64,
+    pub minutes_total: u64,
+    pub minutes_high: u64,
+}
+
+/// One local calendar day of estimated energy from stored System Load samples.
+/// `day_index` counts local days since 1970-01-01 (can be negative before it
+/// with a negative offset). `wh_hundredths` is watt-hours times 100.
+@derive(Copy, Eq, Show)
+priv struct EnergyDay {
+    pub day_index: i64,
+    pub wh_hundredths: u64,
+    pub occupied_buckets: u64,
+    pub expected_buckets: u64,
+    pub sample_count: u64,
+}
+
+/// A full local day is 288 five-minute buckets. Today is partial in practice,
+/// so occupied_buckets / expected_buckets is a conservative coverage ratio.
+priv const ENERGY_EXPECTED_BUCKETS_PER_DAY: u64 = 288u64
+priv const ENERGY_DAYS_MIN: u64 = 1u64
+priv const ENERGY_DAYS_MAX: u64 = 30u64
+priv const ENERGY_OFFSET_MIN_SECONDS: i64 = -50_400i64
+priv const ENERGY_OFFSET_MAX_SECONDS: i64 = 50_400i64
+priv const ENERGY_OFFSET_MAX_ABS_SECONDS: u64 = 50_400u64
+priv const ENERGY_SECONDS_PER_DAY: i64 = 86_400i64
+priv const ENERGY_BUCKET_SECONDS: u64 = 300u64
+
+/// Sized constants used for fail-closed overflow checks before converting to i64.
+priv const INSIGHTS_I64_MAX_U64: u64 = 9_223_372_036_854_775_807u64
+priv const INSIGHTS_NS_PER_SECOND: u64 = 1_000_000_000u64
+priv const INSIGHTS_SECONDS_PER_MINUTE: u64 = 60u64
+priv const INSIGHTS_SECONDS_PER_HOUR: u64 = 3_600u64
+priv const INSIGHTS_SECONDS_PER_DAY_U64: u64 = 86_400u64
+
+// History runtime estimate limits, mirroring the session-only estimate where
+// they overlap: ten minutes minimum, thirty minutes maximum gap between
+// consecutive observed buckets, and at least three percentage points of loss.
+priv const INSIGHTS_RUNTIME_NS_PER_MINUTE: u64 = 60_000_000_000u64
+priv const INSIGHTS_RUNTIME_MIN_ELAPSED_NS: u64 = 600_000_000_000u64
+priv const INSIGHTS_RUNTIME_MAX_GAP_NS: u64 = 1_800_000_000_000u64
+priv const INSIGHTS_RUNTIME_MIN_LOSS: u64 = 3u64
+
+/// Suggested freshness bound for history_runtime_minutes_recent: the newest
+/// recorded battery sample in the requested window may be at most 30 minutes
+/// old relative to now. Matches the thirty-minute maximum gap between usable
+/// buckets in history_runtime_minutes.
+priv const INSIGHTS_RUNTIME_MAX_AGE_NS: u64 = 1_800_000_000_000u64
+
+/// Fixed CSV header for the trailing 30-day History export.
+priv const INSIGHTS_CSV_HEADER: str =
+    "bucket_start_utc,bucket_start_epoch_s,level,low,high,charging,discharging,load_average_w,load_peak_w,load_samples,design_capacity_mah,full_charge_capacity_mah,health_percent\n"
+
+/// Approximate charging sessions in the trailing window, oldest first.
+///
+/// Window width is the same as `history_summary` (6h/24h/7d/30d = 72 columns x
+/// 1/4/28/120 buckets), scanned chronologically. A bucket counts as charging
+/// only when its latest reading was reported as charging. Empty buckets are
+/// skipped but counted as `gap_buckets` when a later charging bucket remains
+/// within `SESSION_MAX_GAP_BUCKETS` missing buckets; any occupied non-charging
+/// bucket closes the active session. Zero time, unsupported hours or no
+/// charging buckets yield an empty Vec. No readings are fabricated.
+priv fn charging_sessions(levels: History, now: u64, hours: u64) -> Vec<ChargingSession> {
+    let sessions = Vec.new<ChargingSession>()
+    if now == 0u64 { return sessions }
+    let .Some(span) = history_buckets_per_column(hours) else { return sessions }
+    let current = now / HISTORY_BUCKET_NS
+    let width = HISTORY_COLUMN_COUNT * span
+    let active: bool = false
+    let start_ns: u64 = 0u64
+    let end_ns: u64 = 0u64
+    let start_level: u64 = 0u64
+    let end_level: u64 = 0u64
+    let bucket_count: u64 = 0u64
+    let gap_buckets: u64 = 0u64
+    let last_bucket: u64 = 0u64
+    let offset = width
+    while offset > 0u64 {
+        offset -= 1u64
+        if current < offset { continue }
+        let bucket = current - offset
+        let .Some(slot) = history_lookup(levels, now, bucket) else { continue }
+        if slot.charging {
+            let continues = active && bucket <= last_bucket + SESSION_MAX_GAP_BUCKETS + 1u64
+            if continues {
+                gap_buckets += bucket - last_bucket - 1u64
+                end_ns = slot.last_ns
+                end_level = slot.level.to_u64()
+                bucket_count += 1u64
+                last_bucket = bucket
+            } else {
+                if active {
+                    sessions.push(ChargingSession {
+                        start_ns: start_ns,
+                        end_ns: end_ns,
+                        start_level: start_level,
+                        end_level: end_level,
+                        bucket_count: bucket_count,
+                        gap_buckets: gap_buckets,
+                    })
+                }
+                active = true
+                start_ns = slot.first_ns
+                end_ns = slot.last_ns
+                start_level = slot.level.to_u64()
+                end_level = slot.level.to_u64()
+                bucket_count = 1u64
+                gap_buckets = 0u64
+                last_bucket = bucket
+            }
+        } else if active {
+            sessions.push(ChargingSession {
+                start_ns: start_ns,
+                end_ns: end_ns,
+                start_level: start_level,
+                end_level: end_level,
+                bucket_count: bucket_count,
+                gap_buckets: gap_buckets,
+            })
+            active = false
+        }
+    }
+    if active {
+        sessions.push(ChargingSession {
+            start_ns: start_ns,
+            end_ns: end_ns,
+            start_level: start_level,
+            end_level: end_level,
+            bucket_count: bucket_count,
+            gap_buckets: gap_buckets,
+        })
+    }
+    sessions
+}
+
+/// Whole minutes between the earliest and latest observed charging samples,
+/// rounded down. A reversed or empty interval yields zero.
+priv fn charging_session_duration_minutes(s: ChargingSession) -> u64 {
+    if s.end_ns <= s.start_ns { return 0u64 }
+    (s.end_ns - s.start_ns) / INSIGHTS_RUNTIME_NS_PER_MINUTE
+}
+
+/// Net level change across a session in percentage points; may be negative
+/// when the last recorded level in the session is below the first.
+priv fn charging_session_level_change(s: ChargingSession) -> i64 {
+    s.end_level.to_i64() - s.start_level.to_i64()
+}
+
+/// Estimated observed time at or above `threshold` in the trailing window.
+///
+/// Each occupied battery bucket (charging or not) contributes five estimated
+/// minutes, and its latest recorded level decides whether it counts as high
+/// (`level >= threshold`). Missing buckets contribute nothing. Returns None
+/// for zero time, unsupported hours or a threshold above 100; threshold 0 is
+/// valid and counts every occupied bucket. The result is an estimate from
+/// observed buckets, not a continuous measurement.
+priv fn high_charge_summary(
+    levels: History,
+    now: u64,
+    hours: u64,
+    threshold: u64,
+) -> Option<HighChargeSummary> {
+    if now == 0u64 || threshold > 100u64 { return .None }
+    let .Some(span) = history_buckets_per_column(hours) else { return .None }
+    let current = now / HISTORY_BUCKET_NS
+    let total: u64 = 0u64
+    let high: u64 = 0u64
+    for offset in 0..(HISTORY_COLUMN_COUNT * span) {
+        if current < offset { break }
+        let .Some(slot) = history_lookup(levels, now, current - offset) else { continue }
+        total += 1u64
+        if slot.level.to_u64() >= threshold { high += 1u64 }
+    }
+    .Some(HighChargeSummary {
+        threshold: threshold,
+        buckets_total: total,
+        buckets_high: high,
+        minutes_total: total * 5u64,
+        minutes_high: high * 5u64,
+    })
+}
+
+/// Mathematical floor division for a divisor greater than zero. Blood's `/`
+/// truncates toward zero, so negative local times (for example the epoch with
+/// a negative UTC offset) need the remainder adjustment to stay on the day
+/// that actually contains the instant.
+priv fn insights_floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r != 0i64 && a < 0i64 { q - 1i64 } else { q }
+}
+
+/// Estimated energy per local calendar day from stored System Load samples.
+///
+/// Scans the trailing 30-day load window and assigns each occupied bucket to
+/// the local day of the bucket's UTC start time, using `offset_seconds` as the
+/// local UTC offset (accepted in -50_400..=50_400, i.e. -14h..=+14h). Returns
+/// exactly `days` entries (1..=30), oldest first, so empty days are present
+/// with zero values and the last entry is the current local day (partial in
+/// practice). Returns None for zero time, invalid days or offset, or extreme
+/// timestamps that cannot be converted safely.
+///
+/// One bucket's energy in hundredths of a watt-hour is the exact rational
+/// (sum_tenths * 5) / (count * 6) rounded half up, where sum_tenths/count is
+/// the bucket's mean load in tenths of a watt over five minutes. Missing
+/// buckets are absent, never interpolated. `expected_buckets` is always 288
+/// per day, including today.
+priv fn daily_energy(
+    loads: LoadHistory,
+    now: u64,
+    days: u64,
+    offset_seconds: i64,
+) -> Option<Vec<EnergyDay>> {
+    if now == 0u64 { return .None }
+    if days < ENERGY_DAYS_MIN || days > ENERGY_DAYS_MAX { return .None }
+    if offset_seconds < ENERGY_OFFSET_MIN_SECONDS || offset_seconds > ENERGY_OFFSET_MAX_SECONDS {
+        return .None
+    }
+    let now_seconds = now / INSIGHTS_NS_PER_SECOND
+    if now_seconds > INSIGHTS_I64_MAX_U64 - ENERGY_OFFSET_MAX_ABS_SECONDS { return .None }
+    let local_now_seconds = now_seconds.to_i64() + offset_seconds
+    let current_day = insights_floor_div(local_now_seconds, ENERGY_SECONDS_PER_DAY)
+    let span_days = (days - 1u64).to_i64()
+    let first_day = current_day - span_days
+    let current = now / HISTORY_BUCKET_NS
+
+    let wh: [u64; 30] = [0u64; 30]
+    let occupied: [u64; 30] = [0u64; 30]
+    let samples: [u64; 30] = [0u64; 30]
+
+    for offset in 0..HISTORY_BUCKET_COUNT {
+        if current < offset { break }
+        let bucket = current - offset
+        let .Some(slot) = load_lookup(loads, now, bucket) else { continue }
+        let count = slot.count.to_u64()
+        if count == 0u64 { continue }
+        // bucket <= current <= u64::MAX / HISTORY_BUCKET_NS, so bucket * 300 is
+        // at most 18,446,743,800 seconds. The guard keeps the i64 conversion
+        // fail-closed if that invariant ever changes.
+        let bucket_seconds = bucket * ENERGY_BUCKET_SECONDS
+        if bucket_seconds > INSIGHTS_I64_MAX_U64 - ENERGY_OFFSET_MAX_ABS_SECONDS { return .None }
+        let local_bucket_seconds = bucket_seconds.to_i64() + offset_seconds
+        let day_index = insights_floor_div(local_bucket_seconds, ENERGY_SECONDS_PER_DAY)
+        if day_index < first_day || day_index > current_day { continue }
+        let slot_index = (day_index - first_day).to_u64()
+        let sum = slot.sum.to_u64()
+        // Round half up: floor((5*sum + 3*count) / (6*count)). Bounded by
+        // u32 sum * 5 + u16 count * 3, far below u64 overflow.
+        let bucket_wh_hundredths = (sum * 5u64 + count * 3u64) / (count * 6u64)
+        wh[slot_index] += bucket_wh_hundredths
+        occupied[slot_index] += 1u64
+        samples[slot_index] += count
+    }
+
+    let result = Vec.with_capacity<EnergyDay>(days)
+    let i: u64 = 0u64
+    while i < days {
+        result.push(EnergyDay {
+            day_index: first_day + i.to_i64(),
+            wh_hundredths: wh[i],
+            occupied_buckets: occupied[i],
+            expected_buckets: ENERGY_EXPECTED_BUCKETS_PER_DAY,
+            sample_count: samples[i],
+        })
+        i += 1u64
+    }
+    .Some(result)
+}
+
+/// Totals across daily energy entries: (watt-hours x 100, occupied buckets,
+/// expected buckets). Pass a `Vec<EnergyDay>` directly; it borrows as a slice.
+priv fn energy_total(day_list: [EnergyDay]) -> (u64, u64, u64) {
+    let wh_hundredths: u64 = 0u64
+    let occupied: u64 = 0u64
+    let expected: u64 = 0u64
+    let i: u64 = 0u64
+    while i < day_list.len() {
+        let day = day_list[i]
+        wh_hundredths += day.wh_hundredths
+        occupied += day.occupied_buckets
+        expected += day.expected_buckets
+        i += 1u64
+    }
+    (wh_hundredths, occupied, expected)
+}
+
+/// History-based runtime estimate in minutes, rounded to the nearest five and
+/// validated by the shared 24-hour bound.
+///
+/// Scans occupied buckets newest to oldest inside the trailing window for the
+/// requested range. Only buckets whose latest reading was explicitly
+/// Discharging+Disconnected (`discharging && !charging`) are usable. The scan
+/// stops at any occupied non-discharging bucket, when the time between
+/// consecutive collected buckets exceeds thirty minutes, or when an older
+/// bucket shows a level below the newer bucket (a rise, not discharge).
+/// `now` anchors the window and hides future buckets; no separate staleness
+/// check against `now` is applied. The baseline is the oldest collected usable
+/// bucket; at least ten minutes elapsed, three percentage points of loss and
+/// a newest level above zero are required. Returns None otherwise, including
+/// zero time, unsupported hours, empty/non-discharging history and estimates
+/// outside the shared bounds.
+priv fn history_runtime_minutes(levels: History, now: u64, hours: u64) -> Option<i64> {
+    if now == 0u64 { return .None }
+    let .Some(span) = history_buckets_per_column(hours) else { return .None }
+    let current = now / HISTORY_BUCKET_NS
+    let width = HISTORY_COLUMN_COUNT * span
+    let collected: u64 = 0u64
+    let newest_ns: u64 = 0u64
+    let newest_level: u64 = 0u64
+    let oldest_ns: u64 = 0u64
+    let oldest_level: u64 = 0u64
+    let newer_ns: u64 = 0u64
+    let newer_level: u64 = 0u64
+
+    let offset: u64 = 0u64
+    while offset < width {
+        if current < offset { break }
+        let bucket = current - offset
+        offset += 1u64
+        let .Some(slot) = history_lookup(levels, now, bucket) else { continue }
+        if !slot.discharging || slot.charging { break }
+        let level = slot.level.to_u64()
+        if level > 100u64 { break }
+        if collected == 0u64 {
+            if level == 0u64 { break }
+            collected = 1u64
+            newest_ns = slot.last_ns
+            newest_level = level
+            oldest_ns = slot.last_ns
+            oldest_level = level
+            newer_ns = slot.last_ns
+            newer_level = level
+            continue
+        }
+        // Strictly older absolute buckets must carry strictly older latest
+        // samples; anything else is malformed or non-monotonic and fails closed.
+        if slot.last_ns >= newer_ns { break }
+        if newer_ns - slot.last_ns > INSIGHTS_RUNTIME_MAX_GAP_NS { break }
+        // Older levels must be at least the newer level; a lower older level
+        // means the level rose going forward, so this is not a discharge trend.
+        if level < newer_level { break }
+        oldest_ns = slot.last_ns
+        oldest_level = level
+        newer_ns = slot.last_ns
+        newer_level = level
+    }
+
+    if collected == 0u64 { return .None }
+    if newest_level == 0u64 || newest_level > 100u64 { return .None }
+    if newest_ns <= oldest_ns { return .None }
+    let elapsed = newest_ns - oldest_ns
+    if elapsed < INSIGHTS_RUNTIME_MIN_ELAPSED_NS { return .None }
+    if oldest_level <= newest_level { return .None }
+    let loss = oldest_level - newest_level
+    if loss < INSIGHTS_RUNTIME_MIN_LOSS { return .None }
+
+    // Mirrors runtime_model.blood exactly: newest * elapsed / loss is the
+    // estimated minutes remaining at the recent observed rate, rounded to the
+    // nearest five minutes. Bounded: newest <= 100, elapsed <= 30 days
+    // (2.592e15 ns), loss <= 100, so the numerator stays below 2.6e17.
+    let numerator = newest_level * elapsed
+    let denominator = loss * INSIGHTS_RUNTIME_NS_PER_MINUTE * 5u64
+    let nearest_five = ((numerator + denominator / 2u64) / denominator) * 5u64
+    validated_estimate_minutes(.Some(nearest_five.to_i64()))
+}
+
+/// Freshness-gated History runtime estimate in whole minutes (1..=1440).
+///
+/// Returns Some(minutes) only when history_runtime_minutes(levels, now_ns,
+/// hours) succeeds AND the newest recorded battery sample in the same window
+/// is recent. Freshness is measured with history_summary(levels, now_ns, hours):
+/// the summary must exist, its `last_ns` (the newest occupied bucket's latest
+/// sample, regardless of charging state) must not be in the future, and
+/// `now_ns - last_ns <= max_age_ns`. The boundary is inclusive: an age equal
+/// to max_age_ns is accepted and one nanosecond beyond it is rejected.
+///
+/// Zero time, unsupported hours, empty history, future-only samples, a newest
+/// occupied bucket that is not an on-battery discharge (charging, connected or
+/// not charging), and any stale or insufficient trend yield None. Because the
+/// newest recorded sample decides freshness, an old discharge trend followed by
+/// newer charging is rejected. `max_age_ns` is supplied by the caller;
+/// INSIGHTS_RUNTIME_MAX_AGE_NS (30 minutes) is the suggested bound.
+priv fn history_runtime_minutes_recent(
+    levels: History,
+    now_ns: u64,
+    hours: u64,
+    max_age_ns: u64,
+) -> Option<u64> {
+    if now_ns == 0u64 { return .None }
+    let .Some(summary) = history_summary(levels, now_ns, hours) else { return .None }
+    if summary.last_ns == 0u64 || summary.last_ns > now_ns { return .None }
+    if now_ns - summary.last_ns > max_age_ns { return .None }
+    let .Some(minutes) = history_runtime_minutes(levels, now_ns, hours) else { return .None }
+    if minutes <= 0i64 { return .None }
+    .Some(minutes.to_u64())
+}
+
+/// Convert days since 1970-01-01 to a proleptic Gregorian (year, month, day).
+/// Howard Hinnant's civil-from-days algorithm, with floor division so it also
+/// holds for dates before the epoch. Callers keep `days` within safe bounds.
+priv fn insights_civil_from_days(days: i64) -> (i64, u64, u64) {
+    let z = days + 719_468i64
+    let era = insights_floor_div(z, 146_097i64)
+    let doe = z - era * 146_097i64
+    let yoe = (doe - doe / 1_460i64 + doe / 36_524i64 - doe / 146_096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let year = if m <= 2i64 { y + 1i64 } else { y }
+    (year, m.to_u64(), d.to_u64())
+}
+
+priv fn insights_push_2(mut b: std.text.Builder, value: u64) {
+    if value < 10u64 { b.push_byte(48u8) }
+    b.push_u64(value)
+}
+
+priv fn insights_push_year(mut b: std.text.Builder, year: u64) {
+    if year < 1000u64 { b.push_byte(48u8) }
+    if year < 100u64 { b.push_byte(48u8) }
+    if year < 10u64 { b.push_byte(48u8) }
+    b.push_u64(year)
+}
+
+/// UTC timestamp `YYYY-MM-DD HH:MM:SSZ` for the start of absolute five-minute
+/// bucket `bucket` (`bucket * 300` seconds after the Unix epoch).
+///
+/// Buckets whose start would overflow or fall outside years 0000..=9999 yield
+/// an empty string so callers can skip the row rather than print a bad date.
+/// Every bucket reachable from the trailing 30-day window relative to any u64
+/// `now` starts in 1970..=2554 and formats normally.
+priv fn insights_utc_datetime(bucket: u64) -> str {
+    if bucket > std.u64.MAX / ENERGY_BUCKET_SECONDS { return "" }
+    let total_seconds = bucket * ENERGY_BUCKET_SECONDS
+    let days = total_seconds / INSIGHTS_SECONDS_PER_DAY_U64
+    let rem = total_seconds % INSIGHTS_SECONDS_PER_DAY_U64
+    let (year, month, day) = insights_civil_from_days(days.to_i64())
+    if year < 0i64 || year > 9999i64 { return "" }
+    let hour = rem / INSIGHTS_SECONDS_PER_HOUR
+    let minute = (rem % INSIGHTS_SECONDS_PER_HOUR) / INSIGHTS_SECONDS_PER_MINUTE
+    let second = rem % INSIGHTS_SECONDS_PER_MINUTE
+    let b = std.text.Builder.with_capacity(24u64)
+    insights_push_year(mut b, year.to_u64())
+    b.push_byte(45u8)
+    insights_push_2(mut b, month)
+    b.push_byte(45u8)
+    insights_push_2(mut b, day)
+    b.push_byte(32u8)
+    insights_push_2(mut b, hour)
+    b.push_byte(58u8)
+    insights_push_2(mut b, minute)
+    b.push_byte(58u8)
+    insights_push_2(mut b, second)
+    b.push_byte(90u8)
+    b.finish()
+}
+
+priv fn insights_push_bool(mut b: std.text.Builder, value: bool) {
+    if value { b.push_str("true") } else { b.push_str("false") }
+}
+
+/// One-decimal watts from tenths of a watt, e.g. 125 -> "12.5".
+priv fn insights_push_tenths_watts(mut b: std.text.Builder, tenths: u64) {
+    b.push_u64(tenths / 10u64)
+    b.push_byte(46u8)
+    b.push_u64(tenths % 10u64)
+}
+
+/// Occupied capacity bucket with plausible mAh values, else None. Recorded
+/// data is already validated; this guards against malformed stored literals so
+/// they fail closed like a missing capacity section.
+priv fn insights_capacity_slot(
+    capacity: CapacityHistory,
+    now: u64,
+    bucket: u64,
+) -> Option<CapacityBucket> {
+    let .Some(slot) = capacity_lookup(capacity, now, bucket) else { return .None }
+    let reading = CapacityReading { design_mah: slot.design_mah, full_mah: slot.full_mah }
+    if !capacity_reading_valid(reading) { return .None }
+    .Some(slot)
+}
+
+/// Deterministic CSV export of the trailing 30-day History window, oldest row
+/// first with a trailing newline. Returns an empty string for zero time.
+///
+/// The union of occupied battery, load and capacity buckets forms the rows;
+/// sections missing for a row keep their cells empty. Battery buckets supply
+/// level/low/high/charging/discharging; load buckets supply the one-decimal
+/// average and peak watts (average rounded half up to tenths as in
+/// `load_summary`) and sample count; capacity buckets supply design/full mAh
+/// and the capped, rounded health percentage. An occupied capacity slot with
+/// implausible values fails closed like a missing section. Cells contain only
+/// numbers, UTC timestamps and true/false, so no quoting is needed and no
+/// identifier or user-visible text can enter the export.
+priv fn history_csv(
+    levels: History,
+    loads: LoadHistory,
+    capacity: CapacityHistory,
+    now: u64,
+) -> str {
+    if now == 0u64 { return "" }
+    let current = now / HISTORY_BUCKET_NS
+    let b = std.text.Builder.with_capacity(4096u64)
+    b.push_str(INSIGHTS_CSV_HEADER)
+    for step in 0..HISTORY_BUCKET_COUNT {
+        let back = HISTORY_BUCKET_COUNT - 1u64 - step
+        if current < back { continue }
+        let bucket = current - back
+        let level_slot = history_lookup(levels, now, bucket)
+        let load_slot = load_lookup(loads, now, bucket)
+        // An occupied capacity slot with impossible values (only possible from
+        // malformed stored data) fails closed like a missing capacity section,
+        // and on its own does not create an otherwise empty row.
+        let capacity_slot = insights_capacity_slot(capacity, now, bucket)
+        if level_slot is .None && load_slot is .None && capacity_slot is .None { continue }
+        let date = insights_utc_datetime(bucket)
+        if date.is_empty() { continue }
+        b.push_str(date)
+        b.push_byte(44u8)
+        b.push_u64(bucket * ENERGY_BUCKET_SECONDS)
+        b.push_byte(44u8)
+
+        match level_slot {
+            .Some(slot) => {
+                b.push_u64(slot.level.to_u64())
+                b.push_byte(44u8)
+                b.push_u64(slot.low.to_u64())
+                b.push_byte(44u8)
+                b.push_u64(slot.high.to_u64())
+                b.push_byte(44u8)
+                insights_push_bool(mut b, slot.charging)
+                b.push_byte(44u8)
+                insights_push_bool(mut b, slot.discharging)
+            }
+            .None => b.push_str(",,,,"),
+        }
+        b.push_byte(44u8)
+
+        match load_slot {
+            .Some(slot) => {
+                let count = slot.count.to_u64()
+                if count == 0u64 {
+                    b.push_str(",,")
+                } else {
+                    let sum = slot.sum.to_u64()
+                    let average_tenths = (sum + count / 2u64) / count
+                    insights_push_tenths_watts(mut b, average_tenths)
+                    b.push_byte(44u8)
+                    insights_push_tenths_watts(mut b, slot.peak.to_u64())
+                    b.push_byte(44u8)
+                    b.push_u64(count)
+                }
+            }
+            .None => b.push_str(",,"),
+        }
+        b.push_byte(44u8)
+
+        match capacity_slot {
+            .Some(slot) => {
+                b.push_u64(slot.design_mah.to_u64())
+                b.push_byte(44u8)
+                b.push_u64(slot.full_mah.to_u64())
+                b.push_byte(44u8)
+                b.push_u64(capacity_health_percent(slot.full_mah, slot.design_mah))
+            }
+            .None => b.push_str(",,"),
+        }
+        b.push_byte(10u8)
+    }
+    b.finish()
+}

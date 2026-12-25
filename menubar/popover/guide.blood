@@ -1,0 +1,19 @@
+namespace clot
+
+/// Copy for the two sections of the charging guide card.
+priv const GUIDE_CHARGE_TITLE: str = "Charge to full once"
+priv const GUIDE_CHARGE_BODY: str = "Plug in and wait for your charge limit.\nOpen the macOS battery menu and choose\n“Charge to Full Now” if available."
+priv const GUIDE_LIMITS_TITLE: str = "How limits work"
+priv const GUIDE_LIMITS_BODY: str = "When plugged in, charging can resume after\na drop of more than 5 percentage points.\nmacOS may charge to 100% for calibration."
+
+/// One line of picker guidance: caller hints win, then loading, availability,
+/// valid change, 100% target, lowering, and other raises.
+priv fn limit_guidance(current: u64, selection: u64, hint: str) -> str {
+    if !hint.is_empty() { return hint.clone() }
+    if current == 1u64 { return "Checking the configured limit…" }
+    if !offered(current) { return "Charge limit unavailable." }
+    if !offered(selection) || selection == current { return "Choose a new limit to review." }
+    if selection == 100u64 { return "Confirming 100% can change your saved limit." }
+    if selection < current { return "macOS may use battery power when plugged in." }
+    "You’ll confirm before anything changes."
+}

@@ -1,0 +1,279 @@
+namespace clot.smc
+
+/// Exact one-shot Phase 3B.1 target: BUIC metadata only.
+pub const SMC_PROBE_KEY_BUIC: u32 = 0x42554943u32
+pub const SMC_PROBE_SELECTOR: u32 = 2u32
+pub const SMC_PROBE_COMMAND: u8 = 9u8
+
+@derive(Copy, Eq, Show)
+pub enum SmcProbeStage {
+    GateRejected,
+    RootNotAllowed,
+    TaskPortUnavailable,
+    ServiceMatchingFailed,
+    ServiceLookupFailed,
+    ServiceOpenFailed,
+    ServiceOpenNullConnection,
+    TaskDeallocateFailed,
+    ConnectionCloseFailed,
+    ServiceReleaseFailed,
+    CleanupFailed,
+    ConnectCallFailed,
+    OutputCountMismatch,
+    SmcResultFailed,
+    MetadataTypeMissing,
+    MetadataSizeInvalid,
+    Complete,
+}
+
+pub struct SmcProbeReport {
+    pub stage: SmcProbeStage,
+    pub non_root: Option<bool>,
+    pub open_rc: Option<i32>,
+    pub call_rc: Option<i32>,
+    pub output_count: Option<u64>,
+    pub smc_result: Option<u8>,
+    pub data_type: Option<u32>,
+    pub data_size: Option<u32>,
+    pub task_dealloc_rc: Option<i32>,
+    pub service_release_rc: Option<i32>,
+    pub connection_close_rc: Option<i32>,
+}
+
+/// Independent literal fixture for the complete 80-byte BUIC READ_KEY_INFO request:
+/// key bytes (LE encoding of 0x42554943) at 0..3, command 9 at 42, every other byte zero.
+priv fn smc_probe_buic_fixture() -> [u8; 80] {
+    [
+        0x43u8, 0x49u8, 0x55u8, 0x42u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0x09u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+}
+
+/// Reuses the validated request builder; no caller input is accepted.
+priv fn smc_probe_buic_metadata_request() -> SmcRequest {
+    smc_read_key_info_request(SMC_KEY_BUIC)
+}
+
+/// Hard gate at the native boundary: admits only the exact canonical BUIC metadata request
+/// (selector 2, command 9, key 0x42554943, all other bytes zero, sizes/capacity 80) and
+/// returns only the validated 80-byte input record. Every other request is rejected before
+/// any native call.
+priv fn smc_probe_admit_buic_metadata(request: SmcRequest) -> Option<SmcKeyData> {
+    if request.selector != SMC_PROBE_SELECTOR { return .None }
+    if request.input_size != SMC_KEY_DATA_SIZE { return .None }
+    if request.output_capacity != SMC_KEY_DATA_SIZE { return .None }
+    if request.input.key != SMC_PROBE_KEY_BUIC { return .None }
+    if request.input.data8 != SMC_PROBE_COMMAND { return .None }
+    if request.input.key_info.data_size != 0u32 { return .None }
+    match smc_validate_request(request) {
+        .Ok(_) => {}
+        .Err(_) => return .None,
+    }
+    let expected = smc_probe_buic_fixture()
+    let actual = smc_key_data_to_bytes(request.input)
+    let i: u64 = 0u64
+    while i < 80u64 {
+        if actual[i] != expected[i] { return .None }
+        i += 1u64
+    }
+    .Some(request.input.clone())
+}
+
+priv fn smc_probe_empty_report(stage: SmcProbeStage) -> SmcProbeReport {
+    SmcProbeReport {
+        stage,
+        non_root: .None,
+        open_rc: .None,
+        call_rc: .None,
+        output_count: .None,
+        smc_result: .None,
+        data_type: .None,
+        data_size: .None,
+        task_dealloc_rc: .None,
+        service_release_rc: .None,
+        connection_close_rc: .None,
+    }
+}
+
+/// Reports a distinct cleanup failure when metadata would otherwise be successful but a
+/// cleanup result is nonzero. Original response failures are handled before this check.
+priv fn smc_probe_cleanup_failure_stage(report: SmcProbeReport) -> Option<SmcProbeStage> {
+    let task_failed = match report.task_dealloc_rc {
+        .Some(code) => code != 0i32,
+        .None => false,
+    }
+    let close_failed = match report.connection_close_rc {
+        .Some(code) => code != 0i32,
+        .None => false,
+    }
+    let service_failed = match report.service_release_rc {
+        .Some(code) => code != 0i32,
+        .None => false,
+    }
+    if task_failed { return .Some(SmcProbeStage.TaskDeallocateFailed) }
+    if close_failed && service_failed { return .Some(SmcProbeStage.CleanupFailed) }
+    if close_failed { return .Some(SmcProbeStage.ConnectionCloseFailed) }
+    if service_failed { return .Some(SmcProbeStage.ServiceReleaseFailed) }
+    .None
+}
+
+/// Pure classification after cleanup. Only inspects reply metadata fields after the
+/// transport code and exact returned count 80 are accepted; never reads value payload bytes.
+priv fn smc_probe_classify_reply(
+    mut report: SmcProbeReport,
+    call_rc: i32,
+    output_count: u64,
+    output: SmcKeyData,
+) {
+    report.call_rc = .Some(call_rc)
+    report.output_count = .Some(output_count)
+    if call_rc != SMC_IOKIT_SUCCESS {
+        report.stage = SmcProbeStage.ConnectCallFailed
+        return
+    }
+    if output_count != SMC_KEY_DATA_SIZE {
+        report.stage = SmcProbeStage.OutputCountMismatch
+        return
+    }
+    let result = output.result
+    report.smc_result = .Some(result)
+    if result != SMC_RESULT_SUCCESS {
+        report.stage = SmcProbeStage.SmcResultFailed
+        return
+    }
+    let data_type = output.key_info.data_type
+    if data_type == 0u32 {
+        report.stage = SmcProbeStage.MetadataTypeMissing
+        return
+    }
+    report.data_type = .Some(data_type)
+    let data_size = output.key_info.data_size
+    if data_size == 0u32 || data_size > SMC_MAX_DATA_BYTES {
+        report.stage = SmcProbeStage.MetadataSizeInvalid
+        return
+    }
+    report.data_size = .Some(data_size)
+    match smc_probe_cleanup_failure_stage(report) {
+        .Some(stage) => {
+            report.stage = stage
+        }
+        .None => {
+            report.stage = SmcProbeStage.Complete
+        }
+    }
+}
+
+priv fn smc_probe_stage_label(stage: SmcProbeStage) -> str {
+    match stage {
+        .GateRejected => "gate_rejected",
+        .RootNotAllowed => "root_not_allowed",
+        .TaskPortUnavailable => "task_port_unavailable",
+        .ServiceMatchingFailed => "service_matching_failed",
+        .ServiceLookupFailed => "service_lookup_failed",
+        .ServiceOpenFailed => "service_open_failed",
+        .ServiceOpenNullConnection => "service_open_null_connection",
+        .TaskDeallocateFailed => "task_deallocate_failed",
+        .ConnectionCloseFailed => "connection_close_failed",
+        .ServiceReleaseFailed => "service_release_failed",
+        .CleanupFailed => "cleanup_failed",
+        .ConnectCallFailed => "connect_call_failed",
+        .OutputCountMismatch => "output_count_mismatch",
+        .SmcResultFailed => "smc_result_failed",
+        .MetadataTypeMissing => "metadata_type_missing",
+        .MetadataSizeInvalid => "metadata_size_invalid",
+        .Complete => "complete",
+    }
+}
+
+priv fn smc_probe_bool_label(value: Option<bool>) -> str {
+    match value {
+        .Some(true) => "yes",
+        .Some(false) => "no",
+        .None => "n/a",
+    }
+}
+
+priv fn smc_probe_opt_i32_label(value: Option<i32>) -> str {
+    match value {
+        .Some(v) => {
+            let text = ""
+            std.text.push_i64(mut text, v.to_i64())
+            text
+        }
+        .None => "n/a",
+    }
+}
+
+priv fn smc_probe_opt_u64_label(value: Option<u64>) -> str {
+    match value {
+        .Some(v) => {
+            let text = ""
+            std.text.push_u64(mut text, v)
+            text
+        }
+        .None => "n/a",
+    }
+}
+
+priv fn smc_probe_append_opt_i32(mut text: str, name: str, value: Option<i32>) {
+    text.push(" ")
+    text.push(name)
+    text.push("=")
+    text.push(smc_probe_opt_i32_label(value))
+}
+
+priv fn smc_probe_append_opt_u64(mut text: str, name: str, value: Option<u64>) {
+    text.push(" ")
+    text.push(name)
+    text.push("=")
+    text.push(smc_probe_opt_u64_label(value))
+}
+
+/// Formats the final one-line report after all cleanup calls completed. data_type is numeric;
+/// data_size is included only when metadata type and size were valid.
+priv fn smc_probe_format_report(report: SmcProbeReport) -> str {
+    let text = "stage="
+    text.push(smc_probe_stage_label(report.stage))
+    text.push(" non_root=")
+    text.push(smc_probe_bool_label(report.non_root))
+    smc_probe_append_opt_i32(mut text, "open_rc", report.open_rc)
+    smc_probe_append_opt_i32(mut text, "call_rc", report.call_rc)
+    smc_probe_append_opt_u64(mut text, "output_count", report.output_count)
+    match report.smc_result {
+        .Some(code) => {
+            text.push(" smc_result=")
+            std.text.push_u64(mut text, code.to_u64())
+        }
+        .None => {}
+    }
+    match report.data_type {
+        .Some(code) => {
+            text.push(" data_type=")
+            std.text.push_u64(mut text, code.to_u64())
+        }
+        .None => {}
+    }
+    match report.data_size {
+        .Some(size) => {
+            text.push(" data_size=")
+            std.text.push_u64(mut text, size.to_u64())
+        }
+        .None => {}
+    }
+    text.push(" cleanup=task_dealloc:")
+    text.push(smc_probe_opt_i32_label(report.task_dealloc_rc))
+    text.push(",service_release:")
+    text.push(smc_probe_opt_i32_label(report.service_release_rc))
+    text.push(",connection_close:")
+    text.push(smc_probe_opt_i32_label(report.connection_close_rc))
+    text.push("\n")
+    text
+}

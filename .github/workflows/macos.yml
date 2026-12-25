@@ -1,0 +1,31 @@
+name: macOS
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  offline:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install Blood 0.0.22 for this job
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          archive=blood-0.0.22-macos-arm64.tar.gz
+          curl -fsSL --retry 2 "https://github.com/anomalyco/blood/releases/download/v0.0.22/$archive" -o "$archive"
+          echo "c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4  $archive" | shasum -a 256 -c -
+          mkdir toolchain
+          tar -xzf "$archive" -C toolchain
+          exe=$(find "$PWD/toolchain" -type f -name blood -print -quit)
+          test -x "$exe"
+          dirname "$exe" >> "$GITHUB_PATH"
+      - name: Run isolated tests and build local bundles
+        run: |
+          set -euo pipefail
+          ./menubar/build.sh --test
+          ./menubar/build.sh
+          ./menubar/build.sh --popover

@@ -1,0 +1,78 @@
+namespace clot
+
+test "every offered pair gets exact contextual guidance" {
+    for i in 0..5 {
+        for j in 0..5 {
+            let current = 80u64 + i * 5u64
+            let selection = 80u64 + j * 5u64
+            let expected = if current == selection {
+                "Choose a new limit to review."
+            } else if selection == 100u64 {
+                "Confirming 100% can change your saved limit."
+            } else if selection < current {
+                "macOS may use battery power when plugged in."
+            } else {
+                "You’ll confirm before anything changes."
+            }
+            assert limit_guidance(current, selection, "") == expected
+        }
+    }
+}
+
+test "loading, unavailable and invalid values give neutral guidance" {
+    assert limit_guidance(1u64, 90u64, "") == "Checking the configured limit…"
+    assert limit_guidance(1u64, 100u64, "") == "Checking the configured limit…"
+    assert limit_guidance(1u64, 1u64, "") == "Checking the configured limit…"
+    for current in [0u64, 2u64, 79u64, 81u64, 99u64, 101u64, 105u64, std.u64.MAX] {
+        assert limit_guidance(current, 90u64, "") == "Charge limit unavailable."
+        assert limit_guidance(current, 100u64, "") == "Charge limit unavailable."
+    }
+    for selection in [0u64, 1u64, 2u64, 79u64, 81u64, 99u64, 105u64, std.u64.MAX] {
+        assert limit_guidance(90u64, selection, "") == "Choose a new limit to review."
+    }
+    for same in [80u64, 85u64, 90u64, 95u64, 100u64] {
+        assert limit_guidance(same, same, "") == "Choose a new limit to review."
+    }
+}
+
+test "100 percent target has its own copy" {
+    for current in [80u64, 85u64, 90u64, 95u64] {
+        assert limit_guidance(current, 100u64, "") == "Confirming 100% can change your saved limit."
+    }
+    assert limit_guidance(100u64, 100u64, "") == "Choose a new limit to review."
+    assert limit_guidance(100u64, 95u64, "") == "macOS may use battery power when plugged in."
+    assert limit_guidance(80u64, 85u64, "") == "You’ll confirm before anything changes."
+}
+
+test "guide keeps the one-time full charge instructions and explains limits" {
+    assert GUIDE_CHARGE_TITLE == "Charge to full once"
+    assert GUIDE_CHARGE_BODY == "Plug in and wait for your charge limit.\nOpen the macOS battery menu and choose\n“Charge to Full Now” if available."
+    assert GUIDE_LIMITS_TITLE == "How limits work"
+    assert GUIDE_LIMITS_BODY == "When plugged in, charging can resume after\na drop of more than 5 percentage points.\nmacOS may charge to 100% for calibration."
+}
+
+test "lowering hint is no wider than the 100 percent hint" {
+    let lowering = limit_guidance(100u64, 95u64, "")
+    let hundred = limit_guidance(80u64, 100u64, "")
+    assert lowering.len() <= hundred.len()
+}
+
+test "nonempty caller hints win verbatim in every state" {
+    let hints = [
+        "Unplug to change your limit",
+        "Refresh to check battery status",
+        "Refresh to review a new limit",
+        "Couldn’t read charge limit · Try Refresh",
+        "Check charge limit in System Settings",
+        "Power source unavailable",
+    ]
+    let currents = [0u64, 1u64, 2u64, 79u64, 80u64, 85u64, 90u64, 95u64, 100u64, 105u64]
+    let selections = [0u64, 1u64, 80u64, 85u64, 90u64, 95u64, 100u64, 105u64]
+    for hint in hints {
+        for current in currents {
+            for selection in selections {
+                assert limit_guidance(current, selection, hint) == hint
+            }
+        }
+    }
+}

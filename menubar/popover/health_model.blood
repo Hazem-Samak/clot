@@ -1,0 +1,235 @@
+namespace clot
+
+// Pure persisted battery capacity/health aggregate model (Phase 14).
+//
+// Capacity readings are aggregate battery statistics in mAh: the design
+// capacity and the current full-charge capacity. They contain no identifiers
+// and are persisted locally alongside battery level and System Load History.
+// This module performs no I/O, reads no clock and touches no host capability:
+// callers supply the wall-clock `wall_ns`/`now` timestamps.
+//
+// Samples are placed by UTC wall-clock nanoseconds into the same 8640
+// five-minute buckets as History: 30 days x 288 buckets. Bucket number =
+// wall_ns / HISTORY_BUCKET_NS; ring index = bucket % HISTORY_BUCKET_COUNT. A
+// ring slot answers only for the absolute bucket stored in it (identified by
+// last_ns), so gaps and ring wrap never expose stale data. Unobserved buckets
+// stay empty.
+//
+// Validation fails closed: a raw capacity reading is accepted only when
+// design_mah and full_mah are both positive and at most 1_000_000 mAh.
+// full_mah above design_mah is allowed; reported health is capped at 100%.
+// Invalid samples and zero wall time never touch stored data.
+//
+// newest_ns is the maximum timestamp ever accepted (0 means empty). It is used
+// only to reject samples already outside the 30-day retention window and to
+// avoid overwriting newer slots; a wall-clock regression never clears stored
+// capacity data.
+//
+// Restored capacity data is stored observation history only. Loading or
+// querying it never presents those values as a fresh live battery reading.
+
+@derive(Copy)
+priv struct CapacityReading {
+    design_mah: u32,
+    full_mah: u32,
+}
+
+@derive(Copy)
+priv struct CapacityBucket {
+    design_mah: u32,
+    full_mah: u32,
+    last_ns: u64,
+}
+
+// Array lengths require integer literals, so the 8640 below always equals
+// HISTORY_BUCKET_COUNT (declared in history_model.blood).
+// Copy is required by Blood 0.0.22's raw-pointer FFI transport: HistoryData is
+// a copied value stored with MutPtr.write (T: Copy). CapacityHistory holds
+// only a fixed inline array and a u64, with no owned heap data, so a bitwise
+// copy is safe.
+@derive(Copy)
+priv struct CapacityHistory {
+    priv buckets: [CapacityBucket; 8640],
+    priv newest_ns: u64,
+}
+
+/// Aggregate capacity/health summary over the trailing window.
+@derive(Copy, Eq, Show)
+priv struct CapacitySummary {
+    pub design_mah: u32,
+    pub full_mah: u32,
+    pub health_percent: u64,
+    pub peak_full_mah: u32,
+    pub loss_from_peak_percent: u64,
+    pub count: u64,
+    pub first_ns: u64,
+    pub last_ns: u64,
+}
+
+/// One capacity/health chart point for a column.
+@derive(Copy, Eq, Show)
+priv struct CapacityPoint {
+    pub full_mah: u32,
+    pub design_mah: u32,
+    pub health_percent: u64,
+    pub last_ns: u64,
+}
+
+priv fn capacity_zero_bucket() -> CapacityBucket {
+    CapacityBucket { design_mah: 0u32, full_mah: 0u32, last_ns: 0u64 }
+}
+
+/// A fresh capacity history; its all-zero representation is also valid.
+priv fn empty_capacity_history() -> CapacityHistory {
+    CapacityHistory { buckets: [capacity_zero_bucket(); 8640], newest_ns: 0u64 }
+}
+
+// Raw capacities are plausible only when both values are positive and at most
+// 1_000_000 mAh. full_mah may legitimately exceed design_mah on a new battery.
+priv fn capacity_reading_valid(sample: CapacityReading) -> bool {
+    let design = sample.design_mah
+    let full = sample.full_mah
+    if design == 0u32 || full == 0u32 { return false }
+    if design > 1_000_000u32 || full > 1_000_000u32 { return false }
+    true
+}
+
+// Health percentage rounded half up and capped at 100. Callers guarantee a
+// validated design_mah > 0; a zero design fails closed to 0 instead of
+// dividing by zero.
+priv fn capacity_health_percent(full_mah: u32, design_mah: u32) -> u64 {
+    if design_mah == 0u32 { return 0u64 }
+    let full = full_mah.to_u64()
+    let design = design_mah.to_u64()
+    let rounded = (full * 100u64 + design / 2u64) / design
+    if rounded > 100u64 { 100u64 } else { rounded }
+}
+
+// Percentage lost from the peak full-charge capacity, rounded half up.
+// Zero when the latest full capacity is still the peak (or no peak exists).
+priv fn capacity_loss_percent(peak_full_mah: u32, full_mah: u32) -> u64 {
+    if peak_full_mah == 0u32 || peak_full_mah <= full_mah { return 0u64 }
+    let peak = peak_full_mah.to_u64()
+    let loss = (peak_full_mah - full_mah).to_u64()
+    (loss * 100u64 + peak / 2u64) / peak
+}
+
+/// Records one capacity reading at UTC wall-clock `wall_ns`.
+///
+/// Zero time, invalid capacities (zero or above 1_000_000 mAh) and samples
+/// older than the 30-day retention window relative to `newest_ns` (bucket
+/// difference of at least HISTORY_BUCKET_COUNT) are ignored without touching
+/// stored capacity history. A valid sample in an earlier bucket inside the
+/// window fills that bucket instead of clearing newer data.
+///
+/// Within one bucket the latest timestamp is the representative: an equal
+/// timestamp replaces it (last recorded wins), a strictly newer timestamp
+/// replaces design/full/last_ns, and a strictly earlier timestamp keeps the
+/// existing representative unchanged.
+priv fn record_capacity(mut h: CapacityHistory, wall_ns: u64, sample: CapacityReading) {
+    if wall_ns == 0u64 || !capacity_reading_valid(sample) { return }
+
+    let bucket = wall_ns / HISTORY_BUCKET_NS
+    if h.newest_ns != 0u64 && bucket + HISTORY_BUCKET_COUNT <= h.newest_ns / HISTORY_BUCKET_NS { return }
+
+    let index = bucket % HISTORY_BUCKET_COUNT
+    let slot = h.buckets[index]
+    let same = slot.last_ns != 0u64 && slot.last_ns / HISTORY_BUCKET_NS == bucket
+    if same {
+        if wall_ns < slot.last_ns { return }
+        h.buckets[index] = CapacityBucket {
+            design_mah: sample.design_mah,
+            full_mah: sample.full_mah,
+            last_ns: wall_ns,
+        }
+    } else {
+        h.buckets[index] = CapacityBucket {
+            design_mah: sample.design_mah,
+            full_mah: sample.full_mah,
+            last_ns: wall_ns,
+        }
+    }
+    if wall_ns > h.newest_ns { h.newest_ns = wall_ns }
+}
+
+// Occupied only when the slot belongs to this absolute bucket and its newest
+// sample is not in the future relative to the query.
+priv fn capacity_lookup(h: CapacityHistory, now: u64, bucket: u64) -> Option<CapacityBucket> {
+    let slot = h.buckets[bucket % HISTORY_BUCKET_COUNT]
+    if slot.last_ns == 0u64 || slot.last_ns > now { return .None }
+    if slot.last_ns / HISTORY_BUCKET_NS != bucket { return .None }
+    .Some(slot)
+}
+
+/// Five-minute buckets per column: same 6h/24h/7d/30d layout as History.
+priv fn capacity_buckets_per_column(hours: u64) -> Option<u64> {
+    history_buckets_per_column(hours)
+}
+
+// Scan newest first over the trailing 72-column window. The newest occupied
+// bucket supplies design_mah/full_mah/last_ns; the oldest occupied bucket
+// supplies first_ns (its newest sample timestamp). peak_full_mah is the
+// maximum full_mah across occupied buckets in the window. Unsupported hours,
+// zero time or an empty window yield None.
+priv fn capacity_summary(h: CapacityHistory, now: u64, hours: u64) -> Option<CapacitySummary> {
+    if now == 0u64 { return .None }
+    let .Some(span) = capacity_buckets_per_column(hours) else { return .None }
+    let current = now / HISTORY_BUCKET_NS
+    let count: u64 = 0u64
+    let design_mah: u32 = 0u32
+    let full_mah: u32 = 0u32
+    let peak_full_mah: u32 = 0u32
+    let first_ns: u64 = 0u64
+    let last_ns: u64 = 0u64
+    for offset in 0..(HISTORY_COLUMN_COUNT * span) {
+        if current < offset { break }
+        let .Some(slot) = capacity_lookup(h, now, current - offset) else { continue }
+        if count == 0u64 {
+            design_mah = slot.design_mah
+            full_mah = slot.full_mah
+            last_ns = slot.last_ns
+        }
+        first_ns = slot.last_ns
+        if slot.full_mah > peak_full_mah { peak_full_mah = slot.full_mah }
+        count += 1u64
+    }
+    if count == 0u64 { return .None }
+    .Some(CapacitySummary {
+        design_mah: design_mah,
+        full_mah: full_mah,
+        health_percent: capacity_health_percent(full_mah, design_mah),
+        peak_full_mah: peak_full_mah,
+        loss_from_peak_percent: capacity_loss_percent(peak_full_mah, full_mah),
+        count: count,
+        first_ns: first_ns,
+        last_ns: last_ns,
+    })
+}
+
+// One column, oldest (0) to newest (71), anchored on now's bucket, returning
+// the newest occupied bucket inside that column. Same layout and underflow
+// safety as history_column_sample. Unsupported hours, zero time and
+// out-of-range columns yield None.
+priv fn capacity_column(
+    h: CapacityHistory,
+    now: u64,
+    hours: u64,
+    column: u64,
+) -> Option<CapacityPoint> {
+    if now == 0u64 || column >= HISTORY_COLUMN_COUNT { return .None }
+    let .Some(span) = capacity_buckets_per_column(hours) else { return .None }
+    let current = now / HISTORY_BUCKET_NS
+    let back = (HISTORY_COLUMN_COUNT - 1u64 - column) * span
+    for step in 0..span {
+        if current < back + step { break }
+        if capacity_lookup(h, now, current - back - step) is .Some(slot) {
+            return .Some(CapacityPoint {
+                full_mah: slot.full_mah,
+                design_mah: slot.design_mah,
+                health_percent: capacity_health_percent(slot.full_mah, slot.design_mah),
+                last_ns: slot.last_ns,
+            })
+        }
+    }
+    .None
+}

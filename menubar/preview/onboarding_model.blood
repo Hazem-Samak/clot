@@ -1,0 +1,120 @@
+namespace clot
+
+// Pure first-launch onboarding model for Clot (Blood 0.0.22).
+//
+// Onboarding is five concise pages shown once. This file has no UI, no timers and no native
+// calls: the window layer shows onboarding when onboarding_should_show(read_setting(ONBOARDING_KEY))
+// is true and persists onboarding_seen_after(...) under ONBOARDING_KEY. Missing, wrong-typed or
+// false stored values show onboarding; only an explicit stored true hides it. Finishing with
+// Get Started and choosing Skip both persist true.
+
+/// NSUserDefaults key in the standard defaults domain of the current app bundle.
+pub const ONBOARDING_KEY: str = "ClotOnboardingSeen"
+
+/// Ordered onboarding pages, from Welcome through Ready.
+@derive(Copy, Eq, Show)
+pub enum OnboardingPage {
+    Welcome,
+    PrivacyLocal,
+    HistorySaved,
+    LimitsCare,
+    Ready,
+}
+
+// Authoritative page order. The page count, lookup and next/previous helpers all derive from
+// this array.
+priv const ONBOARDING_PAGES: [OnboardingPage; 5] = [
+    OnboardingPage.Welcome,
+    OnboardingPage.PrivacyLocal,
+    OnboardingPage.HistorySaved,
+    OnboardingPage.LimitsCare,
+    OnboardingPage.Ready,
+]
+
+/// Number of onboarding pages.
+pub fn onboarding_page_count() -> u64 {
+    ONBOARDING_PAGES.len()
+}
+
+/// Page at a zero-based index, or None when the index is outside the page array.
+pub fn onboarding_page_at(index: u64) -> Option<OnboardingPage> {
+    if index >= ONBOARDING_PAGES.len() { return .None }
+    .Some(ONBOARDING_PAGES[index])
+}
+
+/// Zero-based index of a page. Every enum value appears once in ONBOARDING_PAGES.
+pub fn onboarding_page_index(page: OnboardingPage) -> u64 {
+    match page {
+        OnboardingPage.Welcome => 0u64,
+        OnboardingPage.PrivacyLocal => 1u64,
+        OnboardingPage.HistorySaved => 2u64,
+        OnboardingPage.LimitsCare => 3u64,
+        OnboardingPage.Ready => 4u64,
+    }
+}
+
+/// Next page in order, or None on the final Ready page.
+pub fn onboarding_next_page(page: OnboardingPage) -> Option<OnboardingPage> {
+    onboarding_page_at(onboarding_page_index(page) + 1u64)
+}
+
+/// Previous page in order, or None on the first Welcome page.
+pub fn onboarding_previous_page(page: OnboardingPage) -> Option<OnboardingPage> {
+    let index = onboarding_page_index(page)
+    if index == 0u64 { return .None }
+    onboarding_page_at(index - 1u64)
+}
+
+/// Short page heading.
+pub fn onboarding_title(page: OnboardingPage) -> str {
+    match page {
+        OnboardingPage.Welcome => "Welcome to Clot",
+        OnboardingPage.PrivacyLocal => "Private by Design",
+        OnboardingPage.HistorySaved => "History Stays Local",
+        OnboardingPage.LimitsCare => "Charge Limit Preview",
+        OnboardingPage.Ready => "You’re Ready",
+    }
+}
+
+/// Concise body copy. Claims stay within the current preview: read-only monitoring, no
+/// accounts, telemetry or network access, local History kept for up to 30 days and clearable,
+/// an experimental charge-limit preview for supported Macs while unplugged, and optional
+/// notifications and Launch at Login.
+pub fn onboarding_body(page: OnboardingPage) -> str {
+    match page {
+        OnboardingPage.Welcome => "Clot lives in your menu bar and shows battery level, charging state and power source. Battery monitoring is read-only.",
+        OnboardingPage.PrivacyLocal => "Clot has no accounts, telemetry or network access. Your preferences stay on this Mac.",
+        OnboardingPage.HistorySaved => "Battery and power history is saved on this Mac for up to 30 days. Use Clear History in the History window to remove it.",
+        OnboardingPage.LimitsCare => "The charge-limit preview is experimental, works only on a supported Mac, and requires an unplugged Mac. You confirm every change; macOS decides when charging resumes.",
+        OnboardingPage.Ready => "Notifications and Launch at Login are optional. Clot asks for notification permission only when you turn on a notification feature. You can change both in Settings.",
+    }
+}
+
+/// Primary action title for the page. Continue advances; Get Started finishes onboarding.
+pub fn onboarding_primary_button(page: OnboardingPage) -> str {
+    match page {
+        OnboardingPage.Ready => "Get Started",
+        _ => "Continue",
+    }
+}
+
+/// Secondary action that dismisses onboarding and persists that it has been seen.
+pub fn onboarding_skip_label() -> str {
+    "Skip"
+}
+
+/// Whether first-launch onboarding should appear. Missing, wrong-typed (None) and false stored
+/// values show it; only an explicit stored true hides it.
+pub fn onboarding_should_show(stored_seen: Option<bool>) -> bool {
+    match stored_seen {
+        .Some(true) => false,
+        .Some(false) => true,
+        .None => true,
+    }
+}
+
+/// Value to persist when onboarding closes. Finishing or Skip passes true; leaving it early
+/// passes false so onboarding appears again next launch.
+pub fn onboarding_seen_after(completed: bool) -> bool {
+    completed
+}

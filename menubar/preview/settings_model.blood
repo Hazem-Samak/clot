@@ -1,0 +1,313 @@
+namespace clot
+
+// Pure settings, menu-bar display mode and Launch at Login policy for Clot (Blood 0.0.22).
+//
+// This file has no services and no native calls, so every decision can be tested offline with
+// synthetic values. settings.blood supplies the AppKit / NSUserDefaults / ServiceManagement
+// bindings and calls these functions. The new MenuBarDisplay helpers migrate the legacy Show
+// Percentage boolean (hide_percentage_from stays unchanged for existing callers).
+
+/// NSUserDefaults keys. They live in the standard defaults domain, which macOS scopes to the
+/// current app bundle identifier.
+pub const SETTINGS_KEY_SHOW_PERCENTAGE: str = "ClotShowPercentage"
+pub const SETTINGS_KEY_SHOW_DETAILS: str = "ClotShowBatteryDetails"
+pub const SETTINGS_KEY_MENU_BAR_DISPLAY: str = "ClotMenuBarDisplay"
+
+/// Exact stored strings for MenuBarDisplay. Only these values are accepted.
+pub const MENU_BAR_DISPLAY_NAME_ICON_PERCENTAGE: str = "icon_percentage"
+pub const MENU_BAR_DISPLAY_NAME_ICON_ONLY: str = "icon_only"
+pub const MENU_BAR_DISPLAY_NAME_PERCENTAGE_ONLY: str = "percentage_only"
+
+/// Raw SMAppService.Status values from ServiceManagement.
+pub const LOGIN_STATUS_NOT_REGISTERED: i64 = 0i64
+pub const LOGIN_STATUS_ENABLED: i64 = 1i64
+pub const LOGIN_STATUS_REQUIRES_APPROVAL: i64 = 2i64
+pub const LOGIN_STATUS_NOT_FOUND: i64 = 3i64
+
+/// Effective value of a display toggle. A missing or wrong-typed stored value uses the
+/// documented default: on.
+pub fn setting_enabled(stored: Option<bool>) -> bool {
+    match stored {
+        .Some(value) => value,
+        .None => true,
+    }
+}
+
+/// Value to persist for the next explicit toggle of a display setting.
+pub fn toggled_setting(stored: Option<bool>) -> bool {
+    !setting_enabled(stored)
+}
+
+/// True when the status item must hide its percentage text.
+pub fn hide_percentage_from(stored: Option<bool>) -> bool {
+    !setting_enabled(stored)
+}
+
+/// True when the menu must hide the battery detail rows.
+pub fn hide_details_from(stored: Option<bool>) -> bool {
+    !setting_enabled(stored)
+}
+
+/// Menu-bar display mode. The persisted string under SETTINGS_KEY_MENU_BAR_DISPLAY is
+/// authoritative; the older Show Percentage boolean is consulted only for migration.
+@derive(Copy, Eq, Show)
+pub enum MenuBarDisplay {
+    IconAndPercentage,
+    IconOnly,
+    PercentageOnly,
+}
+
+/// Parses the exact stored display-mode string. Missing, wrong-typed (None), unknown and
+/// differently-cased values return None.
+pub fn menu_bar_display_from_stored(stored: Option<str>) -> Option<MenuBarDisplay> {
+    match stored {
+        .Some(name) => {
+            if name == MENU_BAR_DISPLAY_NAME_ICON_PERCENTAGE {
+                .Some(MenuBarDisplay.IconAndPercentage)
+            } else if name == MENU_BAR_DISPLAY_NAME_ICON_ONLY {
+                .Some(MenuBarDisplay.IconOnly)
+            } else if name == MENU_BAR_DISPLAY_NAME_PERCENTAGE_ONLY {
+                .Some(MenuBarDisplay.PercentageOnly)
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+/// Exact string to persist for a display mode. Inverse of menu_bar_display_from_stored.
+pub fn menu_bar_display_stored_name(display: MenuBarDisplay) -> str {
+    match display {
+        MenuBarDisplay.IconAndPercentage => MENU_BAR_DISPLAY_NAME_ICON_PERCENTAGE,
+        MenuBarDisplay.IconOnly => MENU_BAR_DISPLAY_NAME_ICON_ONLY,
+        MenuBarDisplay.PercentageOnly => MENU_BAR_DISPLAY_NAME_PERCENTAGE_ONLY,
+    }
+}
+
+/// Effective display mode with backward-compatible legacy fallback. A valid stored display mode
+/// always wins. Otherwise an explicit legacy Show Percentage off becomes IconOnly; on, missing
+/// or wrong-typed legacy values keep the earlier default of IconAndPercentage.
+pub fn menu_bar_display_effective(stored: Option<str>, legacy_show_percentage: Option<bool>) -> MenuBarDisplay {
+    match menu_bar_display_from_stored(stored) {
+        .Some(display) => display,
+        .None => match legacy_show_percentage {
+            .Some(false) => MenuBarDisplay.IconOnly,
+            _ => MenuBarDisplay.IconAndPercentage,
+        },
+    }
+}
+
+/// Stable picker order: 0 IconAndPercentage, 1 IconOnly, 2 PercentageOnly.
+pub fn menu_bar_display_index(display: MenuBarDisplay) -> i64 {
+    match display {
+        MenuBarDisplay.IconAndPercentage => 0i64,
+        MenuBarDisplay.IconOnly => 1i64,
+        MenuBarDisplay.PercentageOnly => 2i64,
+    }
+}
+
+/// Maps a picker index back to a display mode. Indices outside 0..=2 return None.
+pub fn menu_bar_display_from_index(index: i64) -> Option<MenuBarDisplay> {
+    if index == 0i64 {
+        .Some(MenuBarDisplay.IconAndPercentage)
+    } else if index == 1i64 {
+        .Some(MenuBarDisplay.IconOnly)
+    } else if index == 2i64 {
+        .Some(MenuBarDisplay.PercentageOnly)
+    } else {
+        .None
+    }
+}
+
+/// True when the menu-bar item shows an icon: IconAndPercentage and IconOnly.
+pub fn menu_bar_display_shows_icon(display: MenuBarDisplay) -> bool {
+    match display {
+        MenuBarDisplay.IconAndPercentage => true,
+        MenuBarDisplay.IconOnly => true,
+        MenuBarDisplay.PercentageOnly => false,
+    }
+}
+
+/// True when the menu-bar item shows percentage text: IconAndPercentage and PercentageOnly.
+pub fn menu_bar_display_shows_percentage(display: MenuBarDisplay) -> bool {
+    match display {
+        MenuBarDisplay.IconAndPercentage => true,
+        MenuBarDisplay.IconOnly => false,
+        MenuBarDisplay.PercentageOnly => true,
+    }
+}
+
+/// Launch at Login state as reported by SMAppService.mainAppService.status. Unknown preserves
+/// any unrecognized raw value instead of guessing a state.
+@derive(Copy, Eq, Show)
+pub enum LoginStatus {
+    NotRegistered,
+    Enabled,
+    RequiresApproval,
+    NotFound,
+    Unknown(i64),
+}
+
+pub fn LoginStatus.from_raw(raw: i64) -> LoginStatus {
+    if raw == LOGIN_STATUS_NOT_REGISTERED { return LoginStatus.NotRegistered }
+    if raw == LOGIN_STATUS_ENABLED { return LoginStatus.Enabled }
+    if raw == LOGIN_STATUS_REQUIRES_APPROVAL { return LoginStatus.RequiresApproval }
+    if raw == LOGIN_STATUS_NOT_FOUND { return LoginStatus.NotFound }
+    LoginStatus.Unknown(raw)
+}
+
+/// What the user asked for when they selected the Launch at Login row. The menu row is a
+/// checkbox: an unchecked row asks to enable, a checked row asks to disable.
+@derive(Copy, Eq, Show)
+pub enum LoginIntent {
+    Enable,
+    Disable,
+}
+
+pub fn login_intent_for_checked(checked: bool) -> LoginIntent {
+    if checked { LoginIntent.Disable } else { LoginIntent.Enable }
+}
+
+/// What an explicit click on the Launch at Login row may do for a freshly queried status and
+/// the intent shown by the row when it was clicked. Only Register and Unregister permit one
+/// ServiceManagement write.
+@derive(Copy, Eq, Show)
+pub enum LoginAction {
+    Register,
+    Unregister,
+    NoChange,
+    ApprovalRequired,
+    Unavailable,
+    Unexpected(i64),
+}
+
+/// Combines the freshly queried status with the intent the user saw. A stale row can only
+/// become NoChange or guidance; it never writes in the opposite direction.
+pub fn login_action_for(status: LoginStatus, intent: LoginIntent) -> LoginAction {
+    match status {
+        LoginStatus.NotRegistered => match intent {
+            LoginIntent.Enable => LoginAction.Register,
+            LoginIntent.Disable => LoginAction.NoChange,
+        },
+        LoginStatus.Enabled => match intent {
+            LoginIntent.Enable => LoginAction.NoChange,
+            LoginIntent.Disable => LoginAction.Unregister,
+        },
+        LoginStatus.RequiresApproval => LoginAction.ApprovalRequired,
+        LoginStatus.NotFound => LoginAction.Unavailable,
+        LoginStatus.Unknown(raw) => LoginAction.Unexpected(raw),
+    }
+}
+
+/// The action planned for a row built from this status (checked only when Enabled). Every
+/// non-definite status is guidance-only: no register or unregister call is planned.
+pub fn login_action(status: LoginStatus) -> LoginAction {
+    login_action_for(status, login_intent_for_checked(login_item_checked(status)))
+}
+
+/// Checkmark for the Launch at Login row. Only an enabled login item is shown as on.
+pub fn login_item_checked(status: LoginStatus) -> bool {
+    status == LoginStatus.Enabled
+}
+
+/// Whether the Launch at Login row accepts an explicit click. Guidance-only states are
+/// disabled so AppKit cannot invoke a write action for them.
+pub fn login_item_enabled(status: LoginStatus) -> bool {
+    match login_action(status) {
+        LoginAction.Register => true,
+        LoginAction.Unregister => true,
+        LoginAction.NoChange => false,
+        LoginAction.ApprovalRequired => false,
+        LoginAction.Unavailable => false,
+        LoginAction.Unexpected(_) => false,
+    }
+}
+
+/// Whether the Settings submenu should offer the explicit "Open Login Items in System
+/// Settings..." row. It is shown for every guidance-only state and never opens Settings by
+/// itself.
+pub fn login_guidance_needed(status: LoginStatus) -> bool {
+    match login_action(status) {
+        LoginAction.Register => false,
+        LoginAction.Unregister => false,
+        LoginAction.NoChange => false,
+        LoginAction.ApprovalRequired => true,
+        LoginAction.Unavailable => true,
+        LoginAction.Unexpected(_) => true,
+    }
+}
+
+/// Short status line shown under the Launch at Login row for non-routine states.
+pub fn login_status_line(status: LoginStatus) -> str {
+    match status {
+        LoginStatus.NotRegistered => "Launch at Login: Off",
+        LoginStatus.Enabled => "Launch at Login: On",
+        LoginStatus.RequiresApproval => "Launch at Login: Approval Required",
+        LoginStatus.NotFound => "Launch at Login: Unavailable",
+        LoginStatus.Unknown(raw) => {
+            let b = std.text.Builder.from_str("Launch at Login: Unknown Status (")
+            b.push_i64(raw)
+            b.push_byte(')')
+            b.finish()
+        }
+    }
+}
+
+/// Result of one explicit write attempt after rereading SMAppService status.
+@derive(Copy, Eq, Show)
+pub enum LoginOutcome {
+    /// Reread showed the requested state: Enabled after register, NotRegistered after unregister.
+    Confirmed,
+    /// Register succeeded, but macOS reports the login item still needs user approval.
+    ApprovalRequired,
+    /// The call reported success, but rereading status did not show the requested state.
+    Unconfirmed,
+    /// The call reported an error. No automatic retry is planned.
+    Failed,
+    /// No write was planned for this action.
+    NotAttempted,
+}
+
+pub fn verify_registration(success: bool, reread: LoginStatus) -> LoginOutcome {
+    if !success { return LoginOutcome.Failed }
+    match reread {
+        LoginStatus.Enabled => LoginOutcome.Confirmed,
+        LoginStatus.RequiresApproval => LoginOutcome.ApprovalRequired,
+        LoginStatus.NotRegistered => LoginOutcome.Unconfirmed,
+        LoginStatus.NotFound => LoginOutcome.Unconfirmed,
+        LoginStatus.Unknown(_) => LoginOutcome.Unconfirmed,
+    }
+}
+
+pub fn verify_unregistration(success: bool, reread: LoginStatus) -> LoginOutcome {
+    if !success { return LoginOutcome.Failed }
+    match reread {
+        LoginStatus.NotRegistered => LoginOutcome.Confirmed,
+        LoginStatus.Enabled => LoginOutcome.Unconfirmed,
+        LoginStatus.RequiresApproval => LoginOutcome.Unconfirmed,
+        LoginStatus.NotFound => LoginOutcome.Unconfirmed,
+        LoginStatus.Unknown(_) => LoginOutcome.Unconfirmed,
+    }
+}
+
+/// Classifies the result of an explicit action. Non-write actions always report NotAttempted,
+/// so a caller can never mistake guidance for a confirmed change.
+pub fn verify_login_change(action: LoginAction, success: bool, reread: LoginStatus) -> LoginOutcome {
+    match action {
+        LoginAction.Register => verify_registration(success, reread),
+        LoginAction.Unregister => verify_unregistration(success, reread),
+        LoginAction.NoChange => LoginOutcome.NotAttempted,
+        LoginAction.ApprovalRequired => LoginOutcome.NotAttempted,
+        LoginAction.Unavailable => LoginOutcome.NotAttempted,
+        LoginAction.Unexpected(_) => LoginOutcome.NotAttempted,
+    }
+}
+
+// A macOS switch sends its post-click state. Reject mixed and malformed
+// values; stale actions must never invert a newly changed system setting.
+priv fn login_switch_intent(state: i64) -> Option<LoginIntent> {
+    if state == 1 { return .Some(.Enable) }
+    if state == 0 { return .Some(.Disable) }
+    .None
+}

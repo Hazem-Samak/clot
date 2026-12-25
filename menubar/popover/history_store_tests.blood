@@ -1,0 +1,3030 @@
+namespace clot
+
+// Pure offline tests for the History persistence codec (history_store.blood).
+// No clocks, power APIs, FFI, files, or other host capabilities are touched.
+// Timestamps are synthetic UTC epoch nanoseconds and every fixture is built in
+// memory. Records are verified through the public codec, direct ring access and
+// explicit byte-level checks of the version 2 layout (battery, load and capacity
+// sections). Version 1 fixtures are hand-built here to prove read compatibility
+// with files written before format 2: version 1 has no capacity records, a zero
+// reserved field at header bytes 10..12, charging-only flags (0/1), and
+// payload_len = battery_count*28 + load_count*24. Encoding always emits v2.
+
+priv const HS_T_SEC: u64 = 1_000_000_000u64
+priv const HS_T_MIN: u64 = 60_000_000_000u64
+priv const HS_T_BUCKET: u64 = 300_000_000_000u64
+priv const HS_T_HOUR: u64 = 3_600_000_000_000u64
+priv const HS_T_DAY: u64 = 86_400_000_000_000u64
+// Independent FNV-1a 64 reference over the version 2 wrap-ordering snapshot.
+priv const HS_WRAP_V2_FNV: u64 = 9565972185409924676u64
+
+priv fn hs_magic() -> [u8; 8] {
+    [0x43u8, 0x4Cu8, 0x4Fu8, 0x54u8, 0x48u8, 0x49u8, 0x53u8, 0x54u8]
+}
+
+priv fn hs_reading(level: u64, state: ChargeState) -> BatteryReading {
+    BatteryReading {
+        percentage: .Some(level),
+        charging: state,
+        external_power: ExternalPower.Unknown,
+    }
+}
+
+// On battery with no external power: Discharging readings set both the
+// discharging flag and (only) the discharging flag in record_history.
+priv fn hs_reading_disconnected(level: u64, state: ChargeState) -> BatteryReading {
+    BatteryReading {
+        percentage: .Some(level),
+        charging: state,
+        external_power: ExternalPower.Disconnected,
+    }
+}
+
+priv fn hs_capacity_reading(design_mah: u32, full_mah: u32) -> CapacityReading {
+    CapacityReading { design_mah, full_mah }
+}
+
+priv fn hs_bucket_start(bucket: u64) -> u64 {
+    bucket * HS_T_BUCKET
+}
+
+priv fn hs_bucket_at(bucket: u64, offset_ns: u64) -> u64 {
+    bucket * HS_T_BUCKET + offset_ns
+}
+
+// --- test-side little-endian readers (callers assert the buffer length) ---
+
+priv fn hs_u16(bytes: [u8], at: u64) -> u16 {
+    bytes[at].to_u16() | (bytes[at + 1u64].to_u16() << 8u16)
+}
+
+priv fn hs_u32(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32()
+        | (bytes[at + 1u64].to_u32() << 8u32)
+        | (bytes[at + 2u64].to_u32() << 16u32)
+        | (bytes[at + 3u64].to_u32() << 24u32)
+}
+
+priv fn hs_u64(bytes: [u8], at: u64) -> u64 {
+    bytes[at].to_u64()
+        | (bytes[at + 1u64].to_u64() << 8u64)
+        | (bytes[at + 2u64].to_u64() << 16u64)
+        | (bytes[at + 3u64].to_u64() << 24u64)
+        | (bytes[at + 4u64].to_u64() << 32u64)
+        | (bytes[at + 5u64].to_u64() << 40u64)
+        | (bytes[at + 6u64].to_u64() << 48u64)
+        | (bytes[at + 7u64].to_u64() << 56u64)
+}
+
+priv fn hs_bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+// CRC over header bytes [0..28] followed by the payload [32..len], exactly as
+// specified for the header's CRC field at bytes 28..32.
+priv fn hs_file_crc(bytes: [u8]) -> u32 {
+    let state = history_store_crc32_update(0xFFFFFFFFu32, bytes[0u64..28u64])
+    let state = if bytes.len() > 32u64 {
+        history_store_crc32_update(state, bytes[32u64..bytes.len()])
+    } else {
+        state
+    }
+    state ^ 0xFFFFFFFFu32
+}
+
+priv fn hs_runtime_empty(s: RuntimeSession) -> bool {
+    if s.latest_ns != 0u64 || s.latest_percentage != 0u8 { return false }
+    let i: u64 = 0u64
+    while i < RUNTIME_BUCKET_COUNT {
+        let b = s.buckets[i]
+        if b.time_ns != 0u64 || b.percentage != 0u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+// --- fixture builders ---
+
+priv fn hs_set_battery(
+    mut h: History,
+    bucket: u64,
+    level: u8,
+    low: u8,
+    high: u8,
+    charging: bool,
+    discharging: bool,
+    first_ns: u64,
+    last_ns: u64,
+) {
+    h.buckets[bucket % HISTORY_BUCKET_COUNT] = HistoryBucket {
+        level,
+        low,
+        high,
+        charging,
+        discharging,
+        first_ns,
+        last_ns,
+    }
+    if last_ns > h.newest_ns { h.newest_ns = last_ns }
+}
+
+priv fn hs_set_capacity(
+    mut c: CapacityHistory,
+    bucket: u64,
+    design_mah: u32,
+    full_mah: u32,
+    last_ns: u64,
+) {
+    c.buckets[bucket % HISTORY_BUCKET_COUNT] = CapacityBucket { design_mah, full_mah, last_ns }
+    if last_ns > c.newest_ns { c.newest_ns = last_ns }
+}
+
+priv fn hs_set_load(
+    mut l: LoadHistory,
+    bucket: u64,
+    sum: u32,
+    count: u16,
+    peak: u16,
+    last_ns: u64,
+) {
+    l.buckets[bucket % HISTORY_BUCKET_COUNT] = LoadBucket { sum, count, peak, last_ns }
+    if last_ns > l.newest_ns { l.newest_ns = last_ns }
+}
+
+priv fn hs_battery_slot_equal(a: HistoryBucket, b: HistoryBucket) -> bool {
+    a.level == b.level
+        && a.low == b.low
+        && a.high == b.high
+        && a.charging == b.charging
+        && a.discharging == b.discharging
+        && a.first_ns == b.first_ns
+        && a.last_ns == b.last_ns
+}
+
+priv fn hs_load_slot_equal(a: LoadBucket, b: LoadBucket) -> bool {
+    a.sum == b.sum && a.count == b.count && a.peak == b.peak && a.last_ns == b.last_ns
+}
+
+priv fn hs_capacity_slot_equal(a: CapacityBucket, b: CapacityBucket) -> bool {
+    a.design_mah == b.design_mah && a.full_mah == b.full_mah && a.last_ns == b.last_ns
+}
+
+priv fn hs_expect_same_rings(
+    data: HistoryData,
+    levels: History,
+    loads: LoadHistory,
+    capacity: CapacityHistory,
+) -> bool {
+    let i: u64 = 0u64
+    while i < HISTORY_BUCKET_COUNT {
+        let actual_battery = data.levels.buckets[i]
+        let expected_battery = levels.buckets[i]
+        if !hs_battery_slot_equal(actual_battery, expected_battery) { return false }
+        let actual_load = data.loads.buckets[i]
+        let expected_load = loads.buckets[i]
+        if !hs_load_slot_equal(actual_load, expected_load) { return false }
+        let actual_capacity = data.capacity.buckets[i]
+        let expected_capacity = capacity.buckets[i]
+        if !hs_capacity_slot_equal(actual_capacity, expected_capacity) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn hs_load_stats_equal(a: Option<LoadStats>, b: Option<LoadStats>) -> bool {
+    let .Some(x) = a else { return b is .None }
+    let .Some(y) = b else { return false }
+    x.average == y.average && x.peak == y.peak && x.count == y.count && x.last_ns == y.last_ns
+}
+
+// Crafts a header + payload + CRC store. `version` goes to bytes 8..10 and
+// `field10` to bytes 10..12, which is the capacity count in version 2 and the
+// reserved field in version 1. The CRC is always computed over [0..28] + payload.
+priv fn hs_craft_store(
+    magic: [u8; 8],
+    version: u16,
+    field10: u16,
+    battery_count: u32,
+    load_count: u32,
+    payload_len: u64,
+    payload: [u8],
+) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(32u64 + payload.len())
+    let i: u64 = 0u64
+    while i < 8u64 {
+        out.push_byte(magic[i])
+        i += 1u64
+    }
+    out.push_u16_le(version)
+    out.push_u16_le(field10)
+    out.push_u32_le(battery_count)
+    out.push_u32_le(load_count)
+    out.push_u64_le(payload_len)
+    let crc_state = history_store_crc32_update(0xFFFFFFFFu32, out.view_of())
+    let crc_state = history_store_crc32_update(crc_state, payload)
+    out.push_u32_le(crc_state ^ 0xFFFFFFFFu32)
+    out.push_bytes(payload)
+    out
+}
+
+priv fn hs_battery_record(
+    bucket: u64,
+    level: u8,
+    low: u8,
+    high: u8,
+    flags: u8,
+    first_ns: u64,
+    last_ns: u64,
+) -> Vec<u8> {
+    let rec: Vec<u8> = Vec.with_capacity(28u64)
+    rec.push_u64_le(bucket)
+    rec.push_byte(level)
+    rec.push_byte(low)
+    rec.push_byte(high)
+    rec.push_byte(flags)
+    rec.push_u64_le(first_ns)
+    rec.push_u64_le(last_ns)
+    rec
+}
+
+priv fn hs_load_record(bucket: u64, sum: u32, count: u16, peak: u16, last_ns: u64) -> Vec<u8> {
+    let rec: Vec<u8> = Vec.with_capacity(24u64)
+    rec.push_u64_le(bucket)
+    rec.push_u32_le(sum)
+    rec.push_u16_le(count)
+    rec.push_u16_le(peak)
+    rec.push_u64_le(last_ns)
+    rec
+}
+
+priv fn hs_capacity_record(bucket: u64, design_mah: u32, full_mah: u32, last_ns: u64) -> Vec<u8> {
+    let rec: Vec<u8> = Vec.with_capacity(24u64)
+    rec.push_u64_le(bucket)
+    rec.push_u32_le(design_mah)
+    rec.push_u32_le(full_mah)
+    rec.push_u64_le(last_ns)
+    rec
+}
+
+priv fn hs_craft_records_v2(
+    battery_payload: [u8],
+    battery_count: u32,
+    load_payload: [u8],
+    load_count: u32,
+    capacity_payload: [u8],
+    capacity_count: u32,
+) -> Vec<u8> {
+    let payload: Vec<u8> = Vec.with_capacity(
+        battery_payload.len() + load_payload.len() + capacity_payload.len(),
+    )
+    payload.push_bytes(battery_payload)
+    payload.push_bytes(load_payload)
+    payload.push_bytes(capacity_payload)
+    hs_craft_store(
+        hs_magic(),
+        2u16,
+        capacity_count.to_u16(),
+        battery_count,
+        load_count,
+        payload.len(),
+        payload,
+    )
+}
+
+// Version 2 store with battery and load sections only (capacity_count == 0).
+priv fn hs_craft_records(
+    battery_payload: [u8],
+    battery_count: u32,
+    load_payload: [u8],
+    load_count: u32,
+) -> Vec<u8> {
+    hs_craft_records_v2(battery_payload, battery_count, load_payload, load_count, [], 0u32)
+}
+
+// Legacy version 1 store: reserved field 0, no capacity section.
+priv fn hs_craft_records_v1(
+    battery_payload: [u8],
+    battery_count: u32,
+    load_payload: [u8],
+    load_count: u32,
+) -> Vec<u8> {
+    let payload: Vec<u8> = Vec.with_capacity(battery_payload.len() + load_payload.len())
+    payload.push_bytes(battery_payload)
+    payload.push_bytes(load_payload)
+    hs_craft_store(
+        hs_magic(),
+        1u16,
+        0u16,
+        battery_count,
+        load_count,
+        payload.len(),
+        payload,
+    )
+}
+
+priv fn hs_craft_battery(
+    bucket: u64,
+    level: u8,
+    low: u8,
+    high: u8,
+    flags: u8,
+    first_ns: u64,
+    last_ns: u64,
+) -> Vec<u8> {
+    let rec = hs_battery_record(bucket, level, low, high, flags, first_ns, last_ns)
+    hs_craft_records(rec.view_of(), 1u32, [], 0u32)
+}
+
+priv fn hs_craft_battery_v1(
+    bucket: u64,
+    level: u8,
+    low: u8,
+    high: u8,
+    charging: u8,
+    first_ns: u64,
+    last_ns: u64,
+) -> Vec<u8> {
+    let rec = hs_battery_record(bucket, level, low, high, charging, first_ns, last_ns)
+    hs_craft_records_v1(rec.view_of(), 1u32, [], 0u32)
+}
+
+priv fn hs_craft_load(
+    bucket: u64,
+    sum: u32,
+    count: u16,
+    peak: u16,
+    last_ns: u64,
+) -> Vec<u8> {
+    let rec = hs_load_record(bucket, sum, count, peak, last_ns)
+    hs_craft_records([], 0u32, rec.view_of(), 1u32)
+}
+
+priv fn hs_craft_load_v1(
+    bucket: u64,
+    sum: u32,
+    count: u16,
+    peak: u16,
+    last_ns: u64,
+) -> Vec<u8> {
+    let rec = hs_load_record(bucket, sum, count, peak, last_ns)
+    hs_craft_records_v1([], 0u32, rec.view_of(), 1u32)
+}
+
+priv fn hs_craft_capacity(
+    bucket: u64,
+    design_mah: u32,
+    full_mah: u32,
+    last_ns: u64,
+) -> Vec<u8> {
+    let rec = hs_capacity_record(bucket, design_mah, full_mah, last_ns)
+    hs_craft_records_v2([], 0u32, [], 0u32, rec.view_of(), 1u32)
+}
+
+priv fn hs_battery_record_matches(
+    bytes: [u8],
+    at: u64,
+    bucket: u64,
+    slot: HistoryBucket,
+) -> bool {
+    let flags = (if slot.charging { 1u8 } else { 0u8 })
+        | (if slot.discharging { 2u8 } else { 0u8 })
+    hs_u64(bytes, at) == bucket
+        && bytes[at + 8u64] == slot.level
+        && bytes[at + 9u64] == slot.low
+        && bytes[at + 10u64] == slot.high
+        && bytes[at + 11u64] == flags
+        && hs_u64(bytes, at + 12u64) == slot.first_ns
+        && hs_u64(bytes, at + 20u64) == slot.last_ns
+}
+
+priv fn hs_load_record_matches(bytes: [u8], at: u64, bucket: u64, slot: LoadBucket) -> bool {
+    hs_u64(bytes, at) == bucket
+        && hs_u32(bytes, at + 8u64) == slot.sum
+        && hs_u16(bytes, at + 12u64) == slot.count
+        && hs_u16(bytes, at + 14u64) == slot.peak
+        && hs_u64(bytes, at + 16u64) == slot.last_ns
+}
+
+priv fn hs_capacity_record_matches(
+    bytes: [u8],
+    at: u64,
+    bucket: u64,
+    slot: CapacityBucket,
+) -> bool {
+    hs_u64(bytes, at) == bucket
+        && hs_u32(bytes, at + 8u64) == slot.design_mah
+        && hs_u32(bytes, at + 12u64) == slot.full_mah
+        && hs_u64(bytes, at + 16u64) == slot.last_ns
+}
+
+priv fn hs_has_battery(h: History, bucket: u64) -> bool {
+    let slot = h.buckets[bucket % HISTORY_BUCKET_COUNT]
+    slot.last_ns != 0u64 && slot.last_ns / HISTORY_BUCKET_NS == bucket
+}
+
+priv fn hs_has_load(l: LoadHistory, bucket: u64) -> bool {
+    let slot = l.buckets[bucket % HISTORY_BUCKET_COUNT]
+    slot.last_ns != 0u64 && slot.last_ns / HISTORY_BUCKET_NS == bucket
+}
+
+priv fn hs_has_capacity(c: CapacityHistory, bucket: u64) -> bool {
+    let slot = c.buckets[bucket % HISTORY_BUCKET_COUNT]
+    slot.last_ns != 0u64 && slot.last_ns / HISTORY_BUCKET_NS == bucket
+}
+
+priv fn hs_concat(a: [u8], b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(a.len() + b.len())
+    out.push_bytes(a)
+    out.push_bytes(b)
+    out
+}
+
+priv fn hs_rejects_all(stores: Vec<Vec<u8>>, now: u64) -> bool {
+    let i: u64 = 0u64
+    while i < stores.len() {
+        if !(decode_history_store(stores[i], now) is .None) { return false }
+        i += 1u64
+    }
+    true
+}
+
+// --- 1. CRC-32/ISO-HDLC ---
+
+test "history store crc32 matches CRC-32/ISO-HDLC vectors" {
+    assert history_store_crc32(std.bytes.of_str("123456789")) == 0xCBF43926u32
+    assert history_store_crc32(std.bytes.of_str("a")) == 0xE8B7BE43u32
+    assert history_store_crc32(std.bytes.of_str("abc")) == 0x352441C2u32
+    assert history_store_crc32(std.bytes.of_str("The quick brown fox jumps over the lazy dog")) == 0x414FA339u32
+    assert history_store_crc32(std.bytes.of_str("hello world")) == 0xD4A1185u32
+    let empty: Vec<u8> = []
+    assert history_store_crc32(empty) == 0u32
+    let binary: Vec<u8> = [0x00u8, 0xFFu8, 0x80u8, 0x7Fu8]
+    assert history_store_crc32(binary) == 0x64E51F17u32
+    // Incremental update over a split input matches the one-shot CRC.
+    let first = history_store_crc32_update(0xFFFFFFFFu32, std.bytes.of_str("1234"))
+    let second = history_store_crc32_update(first, std.bytes.of_str("56789"))
+    assert (second ^ 0xFFFFFFFFu32) == 0xCBF43926u32
+}
+
+// --- 2. Empty store and deterministic framing ---
+
+test "history store empty snapshot is version 2, exactly 32 bytes and decodes empty" {
+    let levels = empty_history()
+    let loads = empty_load_history()
+    let capacity = empty_capacity_history()
+    let now = 1_000u64 * HS_T_BUCKET + HS_T_MIN
+    let bytes = encode_history_store(levels, loads, capacity, now)
+    assert bytes.len() == 32u64
+
+    let magic = hs_magic()
+    let i: u64 = 0u64
+    while i < 8u64 {
+        assert bytes[i] == magic[i]
+        i += 1u64
+    }
+    assert hs_u16(bytes, 8u64) == 2u16
+    assert hs_u16(bytes, 10u64) == 0u16
+    assert hs_u32(bytes, 12u64) == 0u32
+    assert hs_u32(bytes, 16u64) == 0u32
+    assert hs_u64(bytes, 20u64) == 0u64
+    assert hs_u32(bytes, 28u64) == hs_file_crc(bytes)
+    assert hs_u32(bytes, 28u64) == history_store_crc32(bytes[0u64..28u64])
+    // Exact 32-byte empty version 2 store (CRC-32 over the first 28 bytes).
+    let expected_empty: [u8; 32] = [
+        0x43u8, 0x4Cu8, 0x4Fu8, 0x54u8, 0x48u8, 0x49u8, 0x53u8, 0x54u8,
+        0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xA4u8, 0x79u8, 0x24u8, 0xE8u8,
+    ]
+    assert hs_bytes_equal(bytes, expected_empty)
+
+    // Deterministic across calls and for now_ns == 0.
+    let again = encode_history_store(levels, loads, capacity, now)
+    assert hs_bytes_equal(bytes, again)
+    let at_zero = encode_history_store(levels, loads, capacity, 0u64)
+    assert hs_bytes_equal(bytes, at_zero)
+    let later = encode_history_store(levels, loads, capacity, now + 12u64 * HS_T_HOUR)
+    assert hs_bytes_equal(bytes, later)
+
+    let .Some(data) = decode_history_store(bytes, now) else { assert false; return }
+    assert data.levels.newest_ns == 0u64
+    assert data.loads.newest_ns == 0u64
+    assert data.capacity.newest_ns == 0u64
+    assert hs_runtime_empty(data.runtime)
+    let j: u64 = 0u64
+    while j < HISTORY_BUCKET_COUNT {
+        let b = data.levels.buckets[j]
+        assert b.level == 0u8 && b.low == 0u8 && b.high == 0u8 && !b.charging && !b.discharging
+        assert b.first_ns == 0u64 && b.last_ns == 0u64
+        let l = data.loads.buckets[j]
+        assert l.sum == 0u32 && l.count == 0u16 && l.peak == 0u16 && l.last_ns == 0u64
+        let c = data.capacity.buckets[j]
+        assert c.design_mah == 0u32 && c.full_mah == 0u32 && c.last_ns == 0u64
+        j += 1u64
+    }
+
+    // A valid empty store is still rejected for now_ns == 0.
+    assert decode_history_store(bytes, 0u64) is .None
+
+    // Non-empty snapshots encoded with now_ns == 0 produce the same valid empty store.
+    let h = empty_history()
+    let l = empty_load_history()
+    let c = empty_capacity_history()
+    record_history(mut h, now, hs_reading_disconnected(50u64, ChargeState.Discharging))
+    record_load(mut l, now, .Some(250i64))
+    record_capacity(mut c, now, hs_capacity_reading(5000u32, 4500u32))
+    let empty_at_zero = encode_history_store(h, l, c, 0u64)
+    assert empty_at_zero.len() == 32u64
+    assert hs_bytes_equal(empty_at_zero, bytes)
+    let .Some(empty_data) = decode_history_store(empty_at_zero, now) else { assert false; return }
+    assert empty_data.levels.newest_ns == 0u64
+    assert empty_data.loads.newest_ns == 0u64
+    assert empty_data.capacity.newest_ns == 0u64
+    assert hs_runtime_empty(empty_data.runtime)
+}
+
+// --- 3. Roundtrips across battery, load, mixed, boundaries and merges ---
+
+test "history store roundtrips mixed battery, load and capacity across 6h, 24h, 7d and 30d" {
+    let now_bucket = 20_000u64
+    let now = hs_bucket_at(now_bucket, 2u64 * HS_T_MIN)
+    let h = empty_history()
+    let l = empty_load_history()
+    let c = empty_capacity_history()
+    // Bucket offsets from now: newest, 6h, 24h, 7d, 30d boundaries and interior points.
+    let offsets: [u64; 9] = [
+        0u64, 1u64, 71u64, 72u64, 287u64, 288u64, 2015u64, 2016u64, 8639u64,
+    ]
+    let i: u64 = 0u64
+    while i < 9u64 {
+        let bucket = now_bucket - offsets[i]
+        let t = hs_bucket_at(bucket, 2u64 * HS_T_MIN - i * HS_T_SEC)
+        let level = 10u64 + i * 9u64
+        // Charging, discharging (disconnected), and neither, cycling per record.
+        if i % 3u64 == 0u64 {
+            record_history(mut h, t, hs_reading_disconnected(level, ChargeState.Charging))
+        } else if i % 3u64 == 1u64 {
+            record_history(mut h, t, hs_reading_disconnected(level, ChargeState.Discharging))
+        } else {
+            record_history(mut h, t, hs_reading(level, ChargeState.NotCharging))
+        }
+        record_load(mut l, t, .Some((i.to_i64() + 1i64) * 100i64))
+        // full_mah exceeds design_mah for the newest bucket (5300 > 5080).
+        record_capacity(mut c, t, hs_capacity_reading(5000u32 + i.to_u32() * 10u32, 4500u32 + i.to_u32() * 100u32))
+        i += 1u64
+    }
+    assert h.newest_ns == now
+    assert l.newest_ns == now
+    assert c.newest_ns == now
+
+    let bytes = encode_history_store(h, l, c, now)
+    assert bytes.len() == 32u64 + 9u64 * 28u64 + 9u64 * 24u64 + 9u64 * 24u64
+    assert bytes.len() == 716u64
+    assert hs_u16(bytes, 8u64) == 2u16
+    assert hs_u16(bytes, 10u64) == 9u16
+    assert hs_u32(bytes, 12u64) == 9u32
+    assert hs_u32(bytes, 16u64) == 9u32
+    assert hs_u64(bytes, 20u64) == 9u64 * 28u64 + 9u64 * 24u64 + 9u64 * 24u64
+    assert hs_u64(bytes, 20u64) == 684u64
+    assert hs_u32(bytes, 28u64) == hs_file_crc(bytes)
+
+    // Payload order is battery, load, capacity; each section is chronological
+    // (oldest to newest) and duplicate free.
+    let expected_buckets: [u64; 9] = [
+        now_bucket - 8639u64,
+        now_bucket - 2016u64,
+        now_bucket - 2015u64,
+        now_bucket - 288u64,
+        now_bucket - 287u64,
+        now_bucket - 72u64,
+        now_bucket - 71u64,
+        now_bucket - 1u64,
+        now_bucket,
+    ]
+    let load_base = 32u64 + 9u64 * 28u64
+    let capacity_base = load_base + 9u64 * 24u64
+    let r: u64 = 0u64
+    while r < 9u64 {
+        let expected = expected_buckets[r]
+        assert hs_u64(bytes, 32u64 + r * 28u64) == expected
+        assert hs_u64(bytes, load_base + r * 24u64) == expected
+        assert hs_u64(bytes, capacity_base + r * 24u64) == expected
+        if r > 0u64 {
+            assert expected_buckets[r - 1u64] < expected
+        }
+        let battery_slot = h.buckets[expected % HISTORY_BUCKET_COUNT]
+        assert hs_battery_record_matches(bytes, 32u64 + r * 28u64, expected, battery_slot)
+        let load_slot = l.buckets[expected % HISTORY_BUCKET_COUNT]
+        assert hs_load_record_matches(bytes, load_base + r * 24u64, expected, load_slot)
+        let capacity_slot = c.buckets[expected % HISTORY_BUCKET_COUNT]
+        assert hs_capacity_record_matches(
+            bytes,
+            capacity_base + r * 24u64,
+            expected,
+            capacity_slot,
+        )
+        r += 1u64
+    }
+    // Battery flags byte carries charging (bit 0) and discharging (bit 1).
+    assert bytes[32u64 + 8u64 * 28u64 + 11u64] == 1u8
+    assert bytes[32u64 + 7u64 * 28u64 + 11u64] == 2u8
+    assert bytes[32u64 + 6u64 * 28u64 + 11u64] == 0u8
+
+    let .Some(data) = decode_history_store(bytes, now) else { assert false; return }
+    assert hs_expect_same_rings(data, h, l, c)
+    assert data.levels.newest_ns == now
+    assert data.loads.newest_ns == now
+    assert data.capacity.newest_ns == now
+    assert hs_runtime_empty(data.runtime)
+
+    // Decoded history answers every range exactly like the source model.
+    let ranges: [u64; 4] = [6u64, 24u64, 168u64, 720u64]
+    let q: u64 = 0u64
+    while q < 4u64 {
+        assert history_summary(data.levels, now, ranges[q]) == history_summary(h, now, ranges[q])
+        assert hs_load_stats_equal(
+            load_summary(data.loads, now, ranges[q]),
+            load_summary(l, now, ranges[q]),
+        )
+        assert capacity_summary(data.capacity, now, ranges[q])
+            == capacity_summary(c, now, ranges[q])
+        q += 1u64
+    }
+    let .Some(six_hour) = history_summary(data.levels, now, 6u64) else { assert false; return }
+    assert six_hour.low == 10u64 && six_hour.high == 28u64 && six_hour.count == 3u64
+    assert six_hour.latest == 10u64 && six_hour.last_ns == now
+    assert six_hour.first_ns == hs_bucket_at(now_bucket - 71u64, 2u64 * HS_T_MIN - 2u64 * HS_T_SEC)
+    let .Some(six_hour_capacity) = capacity_summary(data.capacity, now, 6u64) else {
+        assert false
+        return
+    }
+    assert six_hour_capacity.design_mah == 5000u32 && six_hour_capacity.full_mah == 4500u32
+    assert six_hour_capacity.health_percent == 90u64
+    assert six_hour_capacity.peak_full_mah == 4700u32 && six_hour_capacity.count == 3u64
+    assert six_hour_capacity.last_ns == now
+}
+
+test "history store roundtrips battery-only, load-only and capacity-only snapshots" {
+    let now_bucket = 5_000u64
+    let now = hs_bucket_at(now_bucket, 2u64 * HS_T_MIN)
+    let h = empty_history()
+    let l = empty_load_history()
+    let c0 = empty_capacity_history()
+    record_history(mut h, hs_bucket_at(now_bucket - 100u64, HS_T_MIN), hs_reading(100u64, ChargeState.Charging))
+    record_history(mut h, hs_bucket_at(now_bucket - 1u64, HS_T_MIN), hs_reading(0u64, ChargeState.Discharging))
+    record_history(mut h, hs_bucket_at(now_bucket, HS_T_MIN), hs_reading(50u64, ChargeState.NotCharging))
+
+    let battery_bytes = encode_history_store(h, l, c0, now)
+    assert battery_bytes.len() == 32u64 + 3u64 * 28u64
+    assert battery_bytes.len() == 116u64
+    assert hs_u16(battery_bytes, 8u64) == 2u16
+    assert hs_u16(battery_bytes, 10u64) == 0u16
+    assert hs_u32(battery_bytes, 12u64) == 3u32
+    assert hs_u32(battery_bytes, 16u64) == 0u32
+    assert hs_u64(battery_bytes, 20u64) == 84u64
+    assert hs_u32(battery_bytes, 28u64) == hs_file_crc(battery_bytes)
+
+    let expected_buckets: [u64; 3] = [now_bucket - 100u64, now_bucket - 1u64, now_bucket]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let slot = h.buckets[expected_buckets[i] % HISTORY_BUCKET_COUNT]
+        assert hs_battery_record_matches(battery_bytes, 32u64 + i * 28u64, expected_buckets[i], slot)
+        i += 1u64
+    }
+    let .Some(battery_data) = decode_history_store(battery_bytes, now) else { assert false; return }
+    assert hs_expect_same_rings(battery_data, h, l, c0)
+    assert battery_data.levels.newest_ns == now - HS_T_MIN
+    assert battery_data.loads.newest_ns == 0u64
+    assert battery_data.capacity.newest_ns == 0u64
+    assert hs_runtime_empty(battery_data.runtime)
+    // Boundary values and charging flags survive exactly. Discharging here is on
+    // unknown external power, so the model keeps both flags false.
+    let newest_slot = battery_data.levels.buckets[now_bucket % HISTORY_BUCKET_COUNT]
+    assert newest_slot.level == 50u8 && newest_slot.low == 50u8 && newest_slot.high == 50u8
+    assert !newest_slot.charging && !newest_slot.discharging
+    assert newest_slot.first_ns == now - HS_T_MIN && newest_slot.last_ns == now - HS_T_MIN
+    let full_slot = battery_data.levels.buckets[(now_bucket - 100u64) % HISTORY_BUCKET_COUNT]
+    assert full_slot.level == 100u8 && full_slot.low == 100u8 && full_slot.high == 100u8 && full_slot.charging
+    assert !full_slot.discharging
+    let empty_slot = battery_data.levels.buckets[(now_bucket - 1u64) % HISTORY_BUCKET_COUNT]
+    assert empty_slot.level == 0u8 && empty_slot.low == 0u8 && empty_slot.high == 0u8 && !empty_slot.charging
+    assert !empty_slot.discharging
+
+    // Load-only snapshot.
+    let h0 = empty_history()
+    let l0 = empty_load_history()
+    record_load(mut l0, hs_bucket_at(now_bucket - 100u64, HS_T_MIN), .Some(1i64))
+    record_load(mut l0, hs_bucket_at(now_bucket - 1u64, HS_T_MIN), .Some(2000i64))
+    record_load(mut l0, hs_bucket_at(now_bucket, HS_T_MIN), .Some(333i64))
+    let load_bytes = encode_history_store(h0, l0, c0, now)
+    assert load_bytes.len() == 32u64 + 3u64 * 24u64
+    assert load_bytes.len() == 104u64
+    assert hs_u16(load_bytes, 8u64) == 2u16
+    assert hs_u16(load_bytes, 10u64) == 0u16
+    assert hs_u32(load_bytes, 12u64) == 0u32
+    assert hs_u32(load_bytes, 16u64) == 3u32
+    assert hs_u64(load_bytes, 20u64) == 72u64
+    assert hs_u32(load_bytes, 28u64) == hs_file_crc(load_bytes)
+    let j: u64 = 0u64
+    while j < 3u64 {
+        let slot = l0.buckets[expected_buckets[j] % HISTORY_BUCKET_COUNT]
+        assert hs_load_record_matches(load_bytes, 32u64 + j * 24u64, expected_buckets[j], slot)
+        j += 1u64
+    }
+    let .Some(load_data) = decode_history_store(load_bytes, now) else { assert false; return }
+    assert hs_expect_same_rings(load_data, h0, l0, c0)
+    assert load_data.levels.newest_ns == 0u64
+    assert load_data.loads.newest_ns == now - HS_T_MIN
+    assert load_data.capacity.newest_ns == 0u64
+    assert hs_runtime_empty(load_data.runtime)
+    let low_slot = load_data.loads.buckets[(now_bucket - 100u64) % HISTORY_BUCKET_COUNT]
+    assert low_slot.sum == 1u32 && low_slot.count == 1u16 && low_slot.peak == 1u16
+    let high_slot = load_data.loads.buckets[(now_bucket - 1u64) % HISTORY_BUCKET_COUNT]
+    assert high_slot.sum == 2000u32 && high_slot.count == 1u16 && high_slot.peak == 2000u16
+
+    // Capacity-only snapshot: 3 capacity records after an empty battery/load prefix.
+    let le = empty_load_history()
+    let c1 = empty_capacity_history()
+    record_capacity(mut c1, hs_bucket_at(now_bucket - 100u64, HS_T_MIN), hs_capacity_reading(1u32, 1u32))
+    record_capacity(
+        mut c1,
+        hs_bucket_at(now_bucket - 1u64, HS_T_MIN),
+        hs_capacity_reading(1_000_000u32, 1_000_000u32),
+    )
+    record_capacity(mut c1, hs_bucket_at(now_bucket, HS_T_MIN), hs_capacity_reading(4000u32, 4500u32))
+    let capacity_bytes = encode_history_store(h0, le, c1, now)
+    assert capacity_bytes.len() == 32u64 + 3u64 * 24u64
+    assert capacity_bytes.len() == 104u64
+    assert hs_u16(capacity_bytes, 8u64) == 2u16
+    assert hs_u16(capacity_bytes, 10u64) == 3u16
+    assert hs_u32(capacity_bytes, 12u64) == 0u32
+    assert hs_u32(capacity_bytes, 16u64) == 0u32
+    assert hs_u64(capacity_bytes, 20u64) == 72u64
+    assert hs_u32(capacity_bytes, 28u64) == hs_file_crc(capacity_bytes)
+    let m: u64 = 0u64
+    while m < 3u64 {
+        let slot = c1.buckets[expected_buckets[m] % HISTORY_BUCKET_COUNT]
+        assert hs_capacity_record_matches(
+            capacity_bytes,
+            32u64 + m * 24u64,
+            expected_buckets[m],
+            slot,
+        )
+        m += 1u64
+    }
+    let .Some(capacity_data) = decode_history_store(capacity_bytes, now) else { assert false; return }
+    assert hs_expect_same_rings(capacity_data, h0, le, c1)
+    assert capacity_data.levels.newest_ns == 0u64
+    assert capacity_data.loads.newest_ns == 0u64
+    assert capacity_data.capacity.newest_ns == now - HS_T_MIN
+    assert hs_runtime_empty(capacity_data.runtime)
+    let min_slot = capacity_data.capacity.buckets[(now_bucket - 100u64) % HISTORY_BUCKET_COUNT]
+    assert min_slot.design_mah == 1u32 && min_slot.full_mah == 1u32
+    let max_slot = capacity_data.capacity.buckets[(now_bucket - 1u64) % HISTORY_BUCKET_COUNT]
+    assert max_slot.design_mah == 1_000_000u32 && max_slot.full_mah == 1_000_000u32
+    let over_slot = capacity_data.capacity.buckets[now_bucket % HISTORY_BUCKET_COUNT]
+    assert over_slot.design_mah == 4000u32 && over_slot.full_mah == 4500u32
+}
+
+test "history store preserves merged buckets and all charging flags" {
+    let now_bucket = 30_000u64
+    let base = hs_bucket_at(now_bucket, 0u64)
+    let now = base + 4u64 * HS_T_MIN
+    let h = empty_history()
+    let l = empty_load_history()
+    let c0 = empty_capacity_history()
+    // Multiple samples in one bucket: low 55, high 90, latest representative 65 (not charging).
+    record_history(mut h, base + HS_T_MIN, hs_reading(80u64, ChargeState.Charging))
+    record_history(mut h, base + 3u64 * HS_T_MIN, hs_reading(65u64, ChargeState.Discharging))
+    record_history(mut h, base + 2u64 * HS_T_MIN, hs_reading(90u64, ChargeState.Charged))
+    record_history(mut h, base + 2u64 * HS_T_MIN + 30u64 * HS_T_SEC, hs_reading(55u64, ChargeState.NotCharging))
+    record_load(mut l, base + HS_T_MIN, .Some(100i64))
+    record_load(mut l, base + 2u64 * HS_T_MIN, .Some(250i64))
+    record_load(mut l, base + 3u64 * HS_T_MIN, .Some(50i64))
+    record_load(mut l, base + 3u64 * HS_T_MIN, .Some(900i64))
+
+    // Other states map to charging == false, Charging maps to true. Discharging
+    // on battery (Disconnected external power) also sets the discharging flag.
+    let flags: [ChargeState; 5] = [
+        ChargeState.Charging,
+        ChargeState.Charged,
+        ChargeState.NotCharging,
+        ChargeState.Discharging,
+        ChargeState.Unknown,
+    ]
+    let f: u64 = 0u64
+    while f < 5u64 {
+        let t = hs_bucket_at(now_bucket - 1u64 - f, HS_T_MIN)
+        if f == 3u64 {
+            record_history(mut h, t, hs_reading_disconnected(40u64 + f, flags[f]))
+        } else {
+            record_history(mut h, t, hs_reading(40u64 + f, flags[f]))
+        }
+        f += 1u64
+    }
+
+    let bytes = encode_history_store(h, l, c0, now)
+    let .Some(data) = decode_history_store(bytes, now) else { assert false; return }
+    assert hs_expect_same_rings(data, h, l, c0)
+    assert data.levels.newest_ns == now - HS_T_MIN
+    assert data.loads.newest_ns == base + 3u64 * HS_T_MIN
+    assert data.capacity.newest_ns == 0u64
+
+    let merged = data.levels.buckets[now_bucket % HISTORY_BUCKET_COUNT]
+    assert merged.level == 65u8 && merged.low == 55u8 && merged.high == 90u8 && !merged.charging
+    assert !merged.discharging
+    assert merged.first_ns == base + HS_T_MIN && merged.last_ns == base + 3u64 * HS_T_MIN
+    let merged_load = data.loads.buckets[now_bucket % HISTORY_BUCKET_COUNT]
+    assert merged_load.sum == 400u32 && merged_load.count == 3u16 && merged_load.peak == 250u16
+    assert merged_load.last_ns == base + 3u64 * HS_T_MIN
+
+    let charging_slot = data.levels.buckets[(now_bucket - 1u64) % HISTORY_BUCKET_COUNT]
+    assert charging_slot.charging && !charging_slot.discharging && charging_slot.level == 40u8
+    let charged_slot = data.levels.buckets[(now_bucket - 2u64) % HISTORY_BUCKET_COUNT]
+    assert !charged_slot.charging && !charged_slot.discharging && charged_slot.level == 41u8
+    let not_charging_slot = data.levels.buckets[(now_bucket - 3u64) % HISTORY_BUCKET_COUNT]
+    assert !not_charging_slot.charging && !not_charging_slot.discharging && not_charging_slot.level == 42u8
+    let discharging_slot = data.levels.buckets[(now_bucket - 4u64) % HISTORY_BUCKET_COUNT]
+    assert !discharging_slot.charging && discharging_slot.discharging && discharging_slot.level == 43u8
+    let unknown_slot = data.levels.buckets[(now_bucket - 5u64) % HISTORY_BUCKET_COUNT]
+    assert !unknown_slot.charging && !unknown_slot.discharging && unknown_slot.level == 44u8
+
+    // On-wire flags for those five buckets: charging=1, others 0, discharging=2.
+    // Buckets are emitted oldest to newest: (now_bucket-5) .. (now_bucket-1).
+    assert bytes[32u64 + 0u64 * 28u64 + 11u64] == 0u8
+    assert bytes[32u64 + 1u64 * 28u64 + 11u64] == 2u8
+    assert bytes[32u64 + 2u64 * 28u64 + 11u64] == 0u8
+    assert bytes[32u64 + 3u64 * 28u64 + 11u64] == 0u8
+    assert bytes[32u64 + 4u64 * 28u64 + 11u64] == 1u8
+    // The merged bucket is the newest emitted record (offset 5).
+    assert bytes[32u64 + 5u64 * 28u64 + 11u64] == 0u8
+}
+
+test "history store version 2 encoder output matches hand-built header, payload and crc" {
+    let now_bucket = 20_000u64
+    let now = hs_bucket_at(now_bucket, 2u64 * HS_T_MIN)
+    let t_old = hs_bucket_at(now_bucket - 1u64, HS_T_MIN)
+    let t_new = hs_bucket_at(now_bucket, HS_T_MIN)
+    let h = empty_history()
+    let l = empty_load_history()
+    let c = empty_capacity_history()
+    record_history(mut h, t_old, hs_reading_disconnected(80u64, ChargeState.Discharging))
+    record_history(mut h, t_new, hs_reading(90u64, ChargeState.Charging))
+    record_load(mut l, t_old, .Some(120i64))
+    record_load(mut l, t_new, .Some(240i64))
+    record_capacity(mut c, t_old, hs_capacity_reading(5000u32, 5200u32))
+    record_capacity(mut c, t_new, hs_capacity_reading(5000u32, 4800u32))
+    let actual = encode_history_store(h, l, c, now)
+
+    // Independently assembled version 2 bytes: oldest-to-newest records, battery
+    // (flags 2 then 1), load, then capacity (first with full_mah above design_mah).
+    let bp = hs_concat(
+        hs_battery_record(now_bucket - 1u64, 80u8, 80u8, 80u8, 2u8, t_old, t_old).view_of(),
+        hs_battery_record(now_bucket, 90u8, 90u8, 90u8, 1u8, t_new, t_new).view_of(),
+    )
+    let lp = hs_concat(
+        hs_load_record(now_bucket - 1u64, 120u32, 1u16, 120u16, t_old).view_of(),
+        hs_load_record(now_bucket, 240u32, 1u16, 240u16, t_new).view_of(),
+    )
+    let cp = hs_concat(
+        hs_capacity_record(now_bucket - 1u64, 5000u32, 5200u32, t_old).view_of(),
+        hs_capacity_record(now_bucket, 5000u32, 4800u32, t_new).view_of(),
+    )
+    let expected = hs_craft_records_v2(bp.view_of(), 2u32, lp.view_of(), 2u32, cp.view_of(), 2u32)
+    assert hs_bytes_equal(actual, expected)
+    assert actual.len() == 32u64 + 2u64 * 28u64 + 2u64 * 24u64 + 2u64 * 24u64
+    assert actual.len() == 184u64
+    assert hs_u16(actual, 8u64) == 2u16
+    assert hs_u16(actual, 10u64) == 2u16
+    assert hs_u32(actual, 12u64) == 2u32 && hs_u32(actual, 16u64) == 2u32
+    assert hs_u64(actual, 20u64) == 152u64
+    assert hs_u32(actual, 28u64) == hs_file_crc(actual)
+    // Battery flags byte offsets: first record flags 2, second record flags 1.
+    assert actual[32u64 + 11u64] == 2u8
+    assert actual[32u64 + 28u64 + 11u64] == 1u8
+    let .Some(data) = decode_history_store(actual, now) else { assert false; return }
+    assert hs_expect_same_rings(data, h, l, c)
+    assert data.levels.newest_ns == t_new && data.loads.newest_ns == t_new
+    assert data.capacity.newest_ns == t_new
+    assert hs_runtime_empty(data.runtime)
+}
+
+test "history store roundtrips deterministic pseudo-random samples across all sections" {
+    let now_bucket = 40_000u64
+    let now = hs_bucket_at(now_bucket, 2u64 * HS_T_MIN)
+    let h = empty_history()
+    let l = empty_load_history()
+    let c = empty_capacity_history()
+    let state: u64 = 0x243F6A8885A308D3u64
+    let i: u64 = 0u64
+    while i < 300u64 {
+        state = state.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        let offset = state % HISTORY_BUCKET_COUNT
+        let bucket = now_bucket - offset
+        let off_ns = ((state >> 20u64) % 300_000_000_000u64)
+        let t = hs_bucket_at(bucket, off_ns)
+        if t != 0u64 {
+            let level = (state >> 32u64) % 101u64
+            let selector = (state >> 40u64) % 4u64
+            let state_charge = if selector == 0u64 {
+                ChargeState.Charging
+            } else if selector == 1u64 {
+                ChargeState.Discharging
+            } else if selector == 2u64 {
+                ChargeState.NotCharging
+            } else {
+                ChargeState.Charged
+            }
+            let power = if (state >> 48u64) % 2u64 == 0u64 {
+                ExternalPower.Disconnected
+            } else {
+                ExternalPower.Connected
+            }
+            record_history(mut h, t, BatteryReading {
+                percentage: .Some(level),
+                charging: state_charge,
+                external_power: power,
+            })
+            record_load(mut l, t, .Some(1i64 + ((state >> 52u64) % 2000u64).to_i64()))
+            let design = 1u32 + ((state >> 16u64) % 1_000_000u64).to_u32()
+            let full = 1u32 + ((state >> 44u64) % 1_000_000u64).to_u32()
+            record_capacity(mut c, t, hs_capacity_reading(design, full))
+        }
+        i += 1u64
+    }
+    let bytes = encode_history_store(h, l, c, now)
+    assert hs_u32(bytes, 28u64) == hs_file_crc(bytes)
+    let .Some(data) = decode_history_store(bytes, now) else { assert false; return }
+    assert hs_expect_same_rings(data, h, l, c)
+    assert data.levels.newest_ns == h.newest_ns
+    assert data.loads.newest_ns == l.newest_ns
+    assert data.capacity.newest_ns == c.newest_ns
+    assert hs_runtime_empty(data.runtime)
+    // A second encoding of the decoded snapshot is byte-identical.
+    assert hs_bytes_equal(bytes, encode_history_store(data.levels, data.loads, data.capacity, now))
+}
+
+// --- 4. Full 30-day window ---
+
+test "history store roundtrips a full 30-day window of 8640 buckets in all three sections" {
+    let now_bucket = 100_000u64
+    let now = hs_bucket_at(now_bucket, 4u64 * HS_T_MIN)
+    let h = empty_history()
+    let l = empty_load_history()
+    let c = empty_capacity_history()
+    let offset: u64 = 0u64
+    while offset < HISTORY_BUCKET_COUNT {
+        let bucket = now_bucket - offset
+        let first = hs_bucket_at(bucket, HS_T_MIN)
+        let last = hs_bucket_at(bucket, 3u64 * HS_T_MIN)
+        let level = (offset % 101u64).to_u8()
+        let low = if level > 10u8 { level - 10u8 } else { 0u8 }
+        let high = if level < 90u8 { level + 10u8 } else { 100u8 }
+        // Cycle charging (bit 0), discharging (bit 1), and neither.
+        let charging = offset % 3u64 == 0u64
+        let discharging = offset % 3u64 == 1u64
+        hs_set_battery(mut h, bucket, level, low, high, charging, discharging, first, last)
+        let count = 1u16 + (offset % 5u64).to_u16()
+        let peak = 1u16 + (offset % 2000u64).to_u16()
+        let sum = count.to_u32() * peak.to_u32()
+        hs_set_load(mut l, bucket, sum, count, peak, last)
+        // full_mah may exceed design_mah (design 5000..5099, full 4500..5098).
+        let design = 5000u32 + (offset % 100u64).to_u32()
+        let full = 4500u32 + (offset % 300u64).to_u32() * 2u32
+        hs_set_capacity(mut c, bucket, design, full, last)
+        offset += 1u64
+    }
+
+    let bytes = encode_history_store(h, l, c, now)
+    assert bytes.len() == 32u64 + 8640u64 * 28u64 + 8640u64 * 24u64 + 8640u64 * 24u64
+    assert bytes.len() == 656_672u64
+    assert hs_u16(bytes, 8u64) == 2u16
+    assert hs_u16(bytes, 10u64) == 8640u16
+    assert hs_u32(bytes, 12u64) == 8640u32
+    assert hs_u32(bytes, 16u64) == 8640u32
+    assert hs_u64(bytes, 20u64) == 656_640u64
+    assert hs_u32(bytes, 28u64) == hs_file_crc(bytes)
+    // The full valid store is below the 1 MiB read limit.
+    assert bytes.len() <= HISTORY_STORE_MAX_BYTES
+
+    // First and last payload records of each section are the oldest and newest buckets.
+    let oldest = now_bucket - (HISTORY_BUCKET_COUNT - 1u64)
+    let first_slot = h.buckets[oldest % HISTORY_BUCKET_COUNT]
+    assert hs_battery_record_matches(bytes, 32u64, oldest, first_slot)
+    let last_battery_at = 32u64 + 8639u64 * 28u64
+    let newest_slot = h.buckets[now_bucket % HISTORY_BUCKET_COUNT]
+    assert hs_battery_record_matches(bytes, last_battery_at, now_bucket, newest_slot)
+    let load_base = 32u64 + 8640u64 * 28u64
+    let oldest_load = l.buckets[oldest % HISTORY_BUCKET_COUNT]
+    assert hs_load_record_matches(bytes, load_base, oldest, oldest_load)
+    let newest_load = l.buckets[now_bucket % HISTORY_BUCKET_COUNT]
+    assert hs_load_record_matches(bytes, load_base + 8639u64 * 24u64, now_bucket, newest_load)
+    let capacity_base = load_base + 8640u64 * 24u64
+    assert capacity_base == 449_312u64
+    let oldest_capacity = c.buckets[oldest % HISTORY_BUCKET_COUNT]
+    assert hs_capacity_record_matches(bytes, capacity_base, oldest, oldest_capacity)
+    let newest_capacity = c.buckets[now_bucket % HISTORY_BUCKET_COUNT]
+    assert hs_capacity_record_matches(
+        bytes, capacity_base + 8639u64 * 24u64, now_bucket, newest_capacity,
+    )
+    // Oldest bucket (offset 8639): design 5039, full 4978.
+    assert oldest_capacity.design_mah == 5039u32 && oldest_capacity.full_mah == 4978u32
+    // Newest bucket (offset 0): design 5000, full 4500.
+    assert newest_capacity.design_mah == 5000u32 && newest_capacity.full_mah == 4500u32
+    // Battery flags cycle 1 (charging), 2 (discharging), 0 across offsets; the
+    // oldest record (offset 8639) is 8639 % 3 == 2, so flags == 0.
+    assert bytes[32u64 + 11u64] == 0u8
+    assert bytes[32u64 + 28u64 + 11u64] == 2u8
+    assert bytes[32u64 + 2u64 * 28u64 + 11u64] == 1u8
+
+    let .Some(data) = decode_history_store(bytes, now) else { assert false; return }
+    assert hs_expect_same_rings(data, h, l, c)
+    assert data.levels.newest_ns == hs_bucket_at(now_bucket, 3u64 * HS_T_MIN)
+    assert data.loads.newest_ns == hs_bucket_at(now_bucket, 3u64 * HS_T_MIN)
+    assert data.capacity.newest_ns == hs_bucket_at(now_bucket, 3u64 * HS_T_MIN)
+    assert hs_runtime_empty(data.runtime)
+    // Re-encoding the decoded snapshot reproduces the exact bytes.
+    let again = encode_history_store(data.levels, data.loads, data.capacity, now)
+    assert hs_bytes_equal(bytes, again)
+}
+
+// --- 5. Retention ---
+
+test "history store encode retains offset 8639 and drops offset 8640 and future buckets" {
+    let now_bucket = 20_000u64
+    let now = hs_bucket_at(now_bucket, 2u64 * HS_T_MIN)
+
+    // Offset 8639 is the oldest retained bucket for all three sections.
+    let h = empty_history()
+    let l = empty_load_history()
+    let c = empty_capacity_history()
+    let oldest = now_bucket - (HISTORY_BUCKET_COUNT - 1u64)
+    let t_old = hs_bucket_at(oldest, HS_T_MIN)
+    record_history(mut h, t_old, hs_reading(40u64, ChargeState.Charging))
+    record_load(mut l, t_old, .Some(123i64))
+    record_capacity(mut c, t_old, hs_capacity_reading(5000u32, 4600u32))
+    let bytes = encode_history_store(h, l, c, now)
+    assert hs_u16(bytes, 10u64) == 1u16
+    assert hs_u32(bytes, 12u64) == 1u32
+    assert hs_u32(bytes, 16u64) == 1u32
+    assert hs_u64(bytes, 20u64) == 28u64 + 24u64 + 24u64
+    assert bytes.len() == 32u64 + 28u64 + 24u64 + 24u64
+    let .Some(data) = decode_history_store(bytes, now) else { assert false; return }
+    assert hs_expect_same_rings(data, h, l, c)
+    assert data.levels.newest_ns == t_old
+    assert data.loads.newest_ns == t_old
+    assert data.capacity.newest_ns == t_old
+
+    // Offset 8640 (exactly 30 days of buckets) is dropped at encode.
+    let h2 = empty_history()
+    let l2 = empty_load_history()
+    let c2 = empty_capacity_history()
+    let expired = now_bucket - HISTORY_BUCKET_COUNT
+    let t_expired = hs_bucket_at(expired, 4u64 * HS_T_MIN)
+    record_history(mut h2, t_expired, hs_reading_disconnected(30u64, ChargeState.Discharging))
+    record_load(mut l2, t_expired, .Some(456i64))
+    record_capacity(mut c2, t_expired, hs_capacity_reading(5000u32, 4600u32))
+    assert h2.buckets[expired % HISTORY_BUCKET_COUNT].last_ns == t_expired
+    assert l2.buckets[expired % HISTORY_BUCKET_COUNT].last_ns == t_expired
+    assert c2.buckets[expired % HISTORY_BUCKET_COUNT].last_ns == t_expired
+    let dropped = encode_history_store(h2, l2, c2, now)
+    assert dropped.len() == 32u64
+    assert hs_u16(dropped, 10u64) == 0u16
+    assert hs_u32(dropped, 12u64) == 0u32
+    assert hs_u32(dropped, 16u64) == 0u32
+    assert hs_u64(dropped, 20u64) == 0u64
+    let .Some(empty) = decode_history_store(dropped, now) else { assert false; return }
+    assert empty.levels.newest_ns == 0u64 && empty.loads.newest_ns == 0u64
+    assert empty.capacity.newest_ns == 0u64
+
+    // Future bucket (now_bucket + 1) is dropped at encode.
+    let h3 = empty_history()
+    let l3 = empty_load_history()
+    let c3 = empty_capacity_history()
+    let future_bucket = now_bucket + 1u64
+    let t_future = hs_bucket_at(future_bucket, HS_T_MIN)
+    record_history(mut h3, t_future, hs_reading(77u64, ChargeState.Charging))
+    record_load(mut l3, t_future, .Some(777i64))
+    record_capacity(mut c3, t_future, hs_capacity_reading(5000u32, 4600u32))
+    assert h3.buckets[future_bucket % HISTORY_BUCKET_COUNT].last_ns == t_future
+    let future_dropped = encode_history_store(h3, l3, c3, now)
+    assert future_dropped.len() == 32u64
+    assert hs_u16(future_dropped, 10u64) == 0u16
+    assert hs_u32(future_dropped, 12u64) == 0u32
+    assert hs_u32(future_dropped, 16u64) == 0u32
+    assert hs_u64(future_dropped, 20u64) == 0u64
+
+    // A retained record in now's own bucket whose timestamp is later in that same
+    // bucket (but after now) is still inside the bucket window.
+    let h4 = empty_history()
+    let l4 = empty_load_history()
+    let c4 = empty_capacity_history()
+    let same_bucket_future = hs_bucket_at(now_bucket, 4u64 * HS_T_MIN)
+    record_history(mut h4, same_bucket_future, hs_reading_disconnected(66u64, ChargeState.Discharging))
+    record_load(mut l4, same_bucket_future, .Some(321i64))
+    record_capacity(mut c4, same_bucket_future, hs_capacity_reading(5000u32, 4600u32))
+    let in_bucket = encode_history_store(h4, l4, c4, now)
+    assert hs_u16(in_bucket, 10u64) == 1u16
+    assert hs_u32(in_bucket, 12u64) == 1u32
+    assert hs_u32(in_bucket, 16u64) == 1u32
+    let .Some(same_data) = decode_history_store(in_bucket, now) else { assert false; return }
+    assert same_data.levels.newest_ns == same_bucket_future
+    assert same_data.loads.newest_ns == same_bucket_future
+    assert same_data.capacity.newest_ns == same_bucket_future
+    // The model keeps hiding that future timestamp from live views.
+    assert history_lookup(same_data.levels, now, now_bucket) is .None
+    assert load_lookup(same_data.loads, now, now_bucket) is .None
+    assert capacity_lookup(same_data.capacity, now, now_bucket) is .None
+}
+
+test "history store retention is underflow-safe near bucket zero and at u64::MAX" {
+    // Tiny now: only bucket 0 exists; underflow would otherwise occur.
+    let h = empty_history()
+    let l = empty_load_history()
+    let c = empty_capacity_history()
+    record_history(mut h, 1u64, hs_reading(42u64, ChargeState.Charging))
+    record_load(mut l, 1u64, .Some(55i64))
+    record_capacity(mut c, 1u64, hs_capacity_reading(5000u32, 4500u32))
+    let bytes = encode_history_store(h, l, c, 1u64)
+    assert bytes.len() == 32u64 + 28u64 + 24u64 + 24u64
+    assert hs_u16(bytes, 10u64) == 1u16
+    assert hs_u32(bytes, 12u64) == 1u32
+    assert hs_u32(bytes, 16u64) == 1u32
+    assert hs_u64(bytes, 20u64) == 28u64 + 24u64 + 24u64
+    let .Some(data) = decode_history_store(bytes, 1u64) else { assert false; return }
+    assert hs_expect_same_rings(data, h, l, c)
+    assert data.levels.newest_ns == 1u64 && data.loads.newest_ns == 1u64
+    assert data.capacity.newest_ns == 1u64
+    assert hs_u64(bytes, 32u64) == 0u64
+    assert hs_u64(bytes, 32u64 + 28u64) == 0u64
+    assert hs_u64(bytes, 32u64 + 28u64 + 24u64) == 0u64
+
+    // now in bucket 10: bucket 0 (offset 10) is retained, bucket 11 is future.
+    let h2 = empty_history()
+    let l2 = empty_load_history()
+    let c2 = empty_capacity_history()
+    record_history(mut h2, 1u64, hs_reading_disconnected(11u64, ChargeState.Discharging))
+    record_load(mut l2, 1u64, .Some(11i64))
+    record_capacity(mut c2, 1u64, hs_capacity_reading(5000u32, 4500u32))
+    record_history(mut h2, 11u64 * HS_T_BUCKET + 5u64, hs_reading(99u64, ChargeState.Charging))
+    record_load(mut l2, 11u64 * HS_T_BUCKET + 5u64, .Some(999i64))
+    record_capacity(mut c2, 11u64 * HS_T_BUCKET + 5u64, hs_capacity_reading(5000u32, 4600u32))
+    let now2 = 10u64 * HS_T_BUCKET + 7u64
+    let bytes2 = encode_history_store(h2, l2, c2, now2)
+    assert hs_u16(bytes2, 10u64) == 1u16
+    assert hs_u32(bytes2, 12u64) == 1u32 && hs_u32(bytes2, 16u64) == 1u32
+    let .Some(data2) = decode_history_store(bytes2, now2) else { assert false; return }
+    assert data2.levels.newest_ns == 1u64 && data2.loads.newest_ns == 1u64
+    assert data2.capacity.newest_ns == 1u64
+    assert data2.levels.buckets[0u64].level == 11u8
+    assert data2.levels.buckets[0u64].discharging
+    assert data2.loads.buckets[0u64].sum == 11u32
+    assert data2.capacity.buckets[0u64].design_mah == 5000u32
+    assert data2.capacity.buckets[0u64].full_mah == 4500u32
+
+    // Maximum timestamp must not overflow bucket math in encode or decode.
+    let top = std.u64.MAX
+    let top_bucket = top / HS_T_BUCKET
+    let h3 = empty_history()
+    let l3 = empty_load_history()
+    let c3 = empty_capacity_history()
+    record_history(mut h3, top, hs_reading_disconnected(88u64, ChargeState.Discharging))
+    record_load(mut l3, top, .Some(888i64))
+    record_capacity(mut c3, top, hs_capacity_reading(5000u32, 4500u32))
+    let bytes3 = encode_history_store(h3, l3, c3, top)
+    assert hs_u16(bytes3, 10u64) == 1u16
+    assert hs_u32(bytes3, 12u64) == 1u32 && hs_u32(bytes3, 16u64) == 1u32
+    assert hs_u64(bytes3, 32u64) == top_bucket
+    assert hs_u64(bytes3, 32u64 + 28u64 + 24u64) == top_bucket
+    let .Some(data3) = decode_history_store(bytes3, top) else { assert false; return }
+    assert hs_expect_same_rings(data3, h3, l3, c3)
+    assert data3.levels.newest_ns == top && data3.loads.newest_ns == top
+    assert data3.capacity.newest_ns == top
+    assert data3.levels.buckets[top_bucket % HISTORY_BUCKET_COUNT].discharging
+    // One bucket earlier the top record is in a future bucket and is dropped.
+    let earlier = top - HS_T_BUCKET
+    let .Some(data4) = decode_history_store(bytes3, earlier) else { assert false; return }
+    assert data4.levels.newest_ns == 0u64 && data4.loads.newest_ns == 0u64
+    assert data4.capacity.newest_ns == 0u64
+    // Encoding at top retains the record; decoding at top + ... is impossible, so
+    // check a bucket 8639 older than top is retained at top.
+    let h5 = empty_history()
+    let l5 = empty_load_history()
+    let c5 = empty_capacity_history()
+    let oldest_bucket = top_bucket - (HISTORY_BUCKET_COUNT - 1u64)
+    let oldest_at = oldest_bucket * HS_T_BUCKET + HS_T_MIN
+    record_history(mut h5, oldest_at, hs_reading(33u64, ChargeState.Charging))
+    record_load(mut l5, oldest_at, .Some(333i64))
+    record_capacity(mut c5, oldest_at, hs_capacity_reading(5000u32, 4500u32))
+    let bytes5 = encode_history_store(h5, l5, c5, top)
+    assert hs_u16(bytes5, 10u64) == 1u16
+    assert hs_u32(bytes5, 12u64) == 1u32 && hs_u32(bytes5, 16u64) == 1u32
+    let .Some(data5) = decode_history_store(bytes5, top) else { assert false; return }
+    assert hs_expect_same_rings(data5, h5, l5, c5)
+    assert data5.levels.newest_ns == oldest_at && data5.loads.newest_ns == oldest_at
+    assert data5.capacity.newest_ns == oldest_at
+}
+
+test "history store decode drops records outside the window and recomputes newest_ns" {
+    let now_bucket = 20_000u64
+    let now1 = hs_bucket_at(now_bucket, 2u64 * HS_T_MIN)
+    let h = empty_history()
+    let l = empty_load_history()
+    let c = empty_capacity_history()
+    let b_new = now_bucket
+    let b_mid = now_bucket - 1u64
+    let b_old = now_bucket - (HISTORY_BUCKET_COUNT - 1u64)
+    let t_new = hs_bucket_at(b_new, HS_T_MIN)
+    let t_mid = hs_bucket_at(b_mid, HS_T_MIN)
+    let t_old = hs_bucket_at(b_old, HS_T_MIN)
+    record_history(mut h, t_new, hs_reading_disconnected(80u64, ChargeState.Discharging))
+    record_history(mut h, t_mid, hs_reading(70u64, ChargeState.Charging))
+    record_history(mut h, t_old, hs_reading_disconnected(60u64, ChargeState.Discharging))
+    record_load(mut l, t_new, .Some(300i64))
+    record_load(mut l, t_mid, .Some(200i64))
+    record_load(mut l, t_old, .Some(100i64))
+    record_capacity(mut c, t_new, hs_capacity_reading(5000u32, 4400u32))
+    record_capacity(mut c, t_mid, hs_capacity_reading(5000u32, 4500u32))
+    record_capacity(mut c, t_old, hs_capacity_reading(5000u32, 4600u32))
+    let bytes = encode_history_store(h, l, c, now1)
+    assert hs_u16(bytes, 10u64) == 3u16
+    assert hs_u32(bytes, 12u64) == 3u32 && hs_u32(bytes, 16u64) == 3u32
+    assert hs_u64(bytes, 20u64) == 3u64 * (28u64 + 24u64 + 24u64)
+
+    // Decoding at the encoding time keeps all three records in every section.
+    let .Some(d0) = decode_history_store(bytes, now1) else { assert false; return }
+    assert hs_expect_same_rings(d0, h, l, c)
+    assert d0.levels.newest_ns == t_new && d0.loads.newest_ns == t_new
+    assert d0.capacity.newest_ns == t_new
+
+    // One bucket later the oldest record is exactly 8640 buckets old and drops.
+    let now2 = hs_bucket_at(now_bucket + 1u64, 2u64 * HS_T_MIN)
+    let .Some(d1) = decode_history_store(bytes, now2) else { assert false; return }
+    assert d1.levels.newest_ns == t_new && d1.loads.newest_ns == t_new
+    assert d1.capacity.newest_ns == t_new
+    assert hs_has_battery(d1.levels, b_new) && hs_has_battery(d1.levels, b_mid)
+    assert !hs_has_battery(d1.levels, b_old)
+    assert hs_has_load(d1.loads, b_new) && hs_has_load(d1.loads, b_mid)
+    assert !hs_has_load(d1.loads, b_old)
+    assert hs_has_capacity(d1.capacity, b_new) && hs_has_capacity(d1.capacity, b_mid)
+    assert !hs_has_capacity(d1.capacity, b_old)
+    let old_index = b_old % HISTORY_BUCKET_COUNT
+    assert d1.levels.buckets[old_index].last_ns == 0u64
+    assert d1.loads.buckets[old_index].last_ns == 0u64
+    assert d1.capacity.buckets[old_index].last_ns == 0u64
+    assert hs_battery_slot_equal(
+        d1.levels.buckets[b_new % HISTORY_BUCKET_COUNT],
+        h.buckets[b_new % HISTORY_BUCKET_COUNT],
+    )
+    assert hs_battery_slot_equal(
+        d1.levels.buckets[b_mid % HISTORY_BUCKET_COUNT],
+        h.buckets[b_mid % HISTORY_BUCKET_COUNT],
+    )
+    assert hs_load_slot_equal(
+        d1.loads.buckets[b_new % HISTORY_BUCKET_COUNT],
+        l.buckets[b_new % HISTORY_BUCKET_COUNT],
+    )
+    assert hs_load_slot_equal(
+        d1.loads.buckets[b_mid % HISTORY_BUCKET_COUNT],
+        l.buckets[b_mid % HISTORY_BUCKET_COUNT],
+    )
+    assert hs_capacity_slot_equal(
+        d1.capacity.buckets[b_new % HISTORY_BUCKET_COUNT],
+        c.buckets[b_new % HISTORY_BUCKET_COUNT],
+    )
+    assert hs_capacity_slot_equal(
+        d1.capacity.buckets[b_mid % HISTORY_BUCKET_COUNT],
+        c.buckets[b_mid % HISTORY_BUCKET_COUNT],
+    )
+
+    // Decoding before the newest records drops future buckets and recomputes newest_ns.
+    let early = hs_bucket_at(now_bucket - 1u64, 2u64 * HS_T_MIN)
+    let .Some(d2) = decode_history_store(bytes, early) else { assert false; return }
+    assert d2.levels.newest_ns == t_mid && d2.loads.newest_ns == t_mid
+    assert d2.capacity.newest_ns == t_mid
+    assert !hs_has_battery(d2.levels, b_new) && hs_has_battery(d2.levels, b_mid)
+    assert hs_has_battery(d2.levels, b_old)
+    assert !hs_has_load(d2.loads, b_new) && hs_has_load(d2.loads, b_mid)
+    assert hs_has_load(d2.loads, b_old)
+    assert !hs_has_capacity(d2.capacity, b_new) && hs_has_capacity(d2.capacity, b_mid)
+    assert hs_has_capacity(d2.capacity, b_old)
+    assert d2.levels.buckets[b_new % HISTORY_BUCKET_COUNT].last_ns == 0u64
+    assert d2.loads.buckets[b_new % HISTORY_BUCKET_COUNT].last_ns == 0u64
+    assert d2.capacity.buckets[b_new % HISTORY_BUCKET_COUNT].last_ns == 0u64
+    assert d2.capacity.buckets[b_new % HISTORY_BUCKET_COUNT].design_mah == 0u32
+    assert d2.capacity.buckets[b_new % HISTORY_BUCKET_COUNT].full_mah == 0u32
+
+    let earlier = hs_bucket_at(now_bucket - 2u64, 2u64 * HS_T_MIN)
+    let .Some(d3) = decode_history_store(bytes, earlier) else { assert false; return }
+    assert d3.levels.newest_ns == t_old && d3.loads.newest_ns == t_old
+    assert d3.capacity.newest_ns == t_old
+    assert hs_has_battery(d3.levels, b_old) && !hs_has_battery(d3.levels, b_mid)
+    assert !hs_has_battery(d3.levels, b_new)
+    assert hs_has_load(d3.loads, b_old) && !hs_has_load(d3.loads, b_mid)
+    assert !hs_has_load(d3.loads, b_new)
+    assert hs_has_capacity(d3.capacity, b_old) && !hs_has_capacity(d3.capacity, b_mid)
+    assert !hs_has_capacity(d3.capacity, b_new)
+
+    // Once every record has expired, everything is dropped and newest_ns is 0.
+    let expired = hs_bucket_at(now_bucket + HISTORY_BUCKET_COUNT, 2u64 * HS_T_MIN)
+    let .Some(d4) = decode_history_store(bytes, expired) else { assert false; return }
+    assert d4.levels.newest_ns == 0u64 && d4.loads.newest_ns == 0u64
+    assert d4.capacity.newest_ns == 0u64
+    assert hs_runtime_empty(d4.runtime)
+    let k: u64 = 0u64
+    while k < HISTORY_BUCKET_COUNT {
+        assert d4.levels.buckets[k].last_ns == 0u64
+        assert d4.loads.buckets[k].last_ns == 0u64
+        assert d4.capacity.buckets[k].last_ns == 0u64
+        k += 1u64
+    }
+    assert decode_history_store(bytes, 0u64) is .None
+}
+
+// --- 6. Runtime isolation ---
+
+test "history store decode never restores runtime estimate state" {
+    let now_bucket = 40_000u64
+    let h = empty_history()
+    let l = empty_load_history()
+    let c = empty_capacity_history()
+    let base = hs_bucket_at(now_bucket, HS_T_MIN)
+    // Declining levels over 20 minutes on battery: a live session would estimate runtime.
+    let i: u64 = 0u64
+    while i < 5u64 {
+        let t = base + i * 5u64 * HS_T_MIN
+        record_history(mut h, t, hs_reading_disconnected(90u64 - i * 5u64, ChargeState.Discharging))
+        record_load(mut l, t, .Some(200i64))
+        record_capacity(mut c, t, hs_capacity_reading(5000u32, 4300u32 - i.to_u32() * 10u32))
+        i += 1u64
+    }
+    let now = base + 20u64 * HS_T_MIN
+    let bytes = encode_history_store(h, l, c, now)
+    let .Some(data) = decode_history_store(bytes, now) else { assert false; return }
+    let .Some(summary) = history_summary(data.levels, now, 6u64) else { assert false; return }
+    assert summary.low == 70u64 && summary.high == 90u64 && summary.count == 5u64
+    assert summary.latest == 70u64 && summary.last_ns == now
+    // The runtime session is empty and yields no estimate at any query time.
+    assert hs_runtime_empty(data.runtime)
+    assert runtime_minutes(data.runtime, 0u64) is .None
+    assert runtime_minutes(data.runtime, now - HS_T_MIN) is .None
+    assert runtime_minutes(data.runtime, now) is .None
+    assert runtime_minutes(data.runtime, now + HS_T_MIN) is .None
+    assert runtime_minutes(data.runtime, now + HS_T_HOUR) is .None
+    assert runtime_minutes(data.runtime, std.u64.MAX) is .None
+    // Observation history is restored with its recomputed newest timestamp.
+    assert data.levels.newest_ns == now
+    assert data.loads.newest_ns == now
+    assert data.capacity.newest_ns == now
+    assert hs_expect_same_rings(data, h, l, c)
+    assert data.levels.buckets[now_bucket % HISTORY_BUCKET_COUNT].discharging
+    assert data.capacity.buckets[now_bucket % HISTORY_BUCKET_COUNT].full_mah == 4300u32
+    assert data.capacity.buckets[(now_bucket + 4u64) % HISTORY_BUCKET_COUNT].full_mah == 4260u32
+}
+
+// --- 7. Corruption, truncation, framing and bounds ---
+
+test "history store rejects every single-byte flip of a small store" {
+    let now_bucket = 20_000u64
+    let now = hs_bucket_at(now_bucket, 3u64 * HS_T_MIN)
+    let h = empty_history()
+    let l = empty_load_history()
+    let c = empty_capacity_history()
+    record_history(mut h, hs_bucket_at(now_bucket - 1u64, HS_T_MIN), hs_reading(40u64, ChargeState.Charging))
+    record_history(mut h, hs_bucket_at(now_bucket, HS_T_MIN), hs_reading_disconnected(50u64, ChargeState.Discharging))
+    record_load(mut l, hs_bucket_at(now_bucket - 1u64, HS_T_MIN), .Some(120i64))
+    record_load(mut l, hs_bucket_at(now_bucket, HS_T_MIN), .Some(340i64))
+    record_capacity(mut c, hs_bucket_at(now_bucket - 1u64, HS_T_MIN), hs_capacity_reading(5000u32, 4500u32))
+    record_capacity(mut c, hs_bucket_at(now_bucket, HS_T_MIN), hs_capacity_reading(5000u32, 4400u32))
+    let bytes = encode_history_store(h, l, c, now)
+    assert bytes.len() == 32u64 + 2u64 * 28u64 + 2u64 * 24u64 + 2u64 * 24u64
+    assert bytes.len() == 184u64
+    assert hs_u16(bytes, 10u64) == 2u16
+    assert hs_u32(bytes, 12u64) == 2u32 && hs_u32(bytes, 16u64) == 2u32
+    assert hs_u64(bytes, 20u64) == 2u64 * (28u64 + 24u64 + 24u64)
+    assert hs_u32(bytes, 28u64) == hs_file_crc(bytes)
+    let .Some(baseline) = decode_history_store(bytes, now) else { assert false; return }
+    assert hs_expect_same_rings(baseline, h, l, c)
+    assert baseline.levels.buckets[now_bucket % HISTORY_BUCKET_COUNT].discharging
+
+    // Flipping any header, CRC or payload byte is rejected.
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let flipped = bytes.clone()
+        flipped[i] = flipped[i] ^ 0xFFu8
+        assert decode_history_store(flipped, now) is .None
+        let bit_flipped = bytes.clone()
+        bit_flipped[i] = bit_flipped[i] ^ 0x01u8
+        assert decode_history_store(bit_flipped, now) is .None
+        i += 1u64
+    }
+
+    // Explicit CRC-field corruption.
+    let bad_crc_low = bytes.clone()
+    bad_crc_low[28u64] = bad_crc_low[28u64] ^ 0x01u8
+    assert decode_history_store(bad_crc_low, now) is .None
+    let bad_crc_high = bytes.clone()
+    bad_crc_high[31u64] = bad_crc_high[31u64] ^ 0x80u8
+    assert decode_history_store(bad_crc_high, now) is .None
+
+    // Truncation at every length below the full store fails without trapping.
+    let empty: Vec<u8> = []
+    assert decode_history_store(empty, now) is .None
+    let cut: u64 = 1u64
+    while cut < bytes.len() {
+        let part = bytes.view_range(0u64, cut)
+        assert decode_history_store(part, now) is .None
+        cut += 1u64
+    }
+
+    // Appending any trailing bytes fails the exact-length check.
+    let extras: [u64; 7] = [1u64, 2u64, 3u64, 4u64, 8u64, 32u64, 64u64]
+    let e: u64 = 0u64
+    while e < 7u64 {
+        let grown = bytes.clone()
+        let k: u64 = 0u64
+        while k < extras[e] {
+            grown.push_byte(0u8)
+            k += 1u64
+        }
+        assert decode_history_store(grown, now) is .None
+        e += 1u64
+    }
+    let trailing_copy = bytes.clone()
+    trailing_copy.push_bytes(bytes.view_of())
+    assert decode_history_store(trailing_copy, now) is .None
+
+    // Oversized inputs are rejected before parsing; a padded valid store is rejected too.
+    let at_cap_zero: Vec<u8> = Vec.zeroed_u8(HISTORY_STORE_MAX_BYTES)
+    assert decode_history_store(at_cap_zero, now) is .None
+    let over_cap_zero: Vec<u8> = Vec.zeroed_u8(HISTORY_STORE_MAX_BYTES + 1u64)
+    assert decode_history_store(over_cap_zero, now) is .None
+    let padded = bytes.clone()
+    padded.resize_u8(HISTORY_STORE_MAX_BYTES, 0u8)
+    assert padded.len() == HISTORY_STORE_MAX_BYTES
+    assert decode_history_store(padded, now) is .None
+    padded.push_byte(0u8)
+    assert padded.len() == HISTORY_STORE_MAX_BYTES + 1u64
+    assert decode_history_store(padded, now) is .None
+}
+
+test "history store rejects malformed v2 and v1 headers even with a valid crc" {
+    let now = hs_bucket_at(20_000u64, 2u64 * HS_T_MIN)
+    let empty_payload: Vec<u8> = []
+    let zeros_23 = Vec.zeroed_u8(23u64)
+    let zeros_24 = Vec.zeroed_u8(24u64)
+    let zeros_27 = Vec.zeroed_u8(27u64)
+    let zeros_28 = Vec.zeroed_u8(28u64)
+    let zeros_52 = Vec.zeroed_u8(52u64)
+
+    // Sanity: crafted version 2 and legacy version 1 empty baselines are accepted.
+    let good_v2 = hs_craft_store(hs_magic(), 2u16, 0u16, 0u32, 0u32, 0u64, empty_payload)
+    let .Some(good2) = decode_history_store(good_v2, now) else { assert false; return }
+    assert good2.levels.newest_ns == 0u64 && good2.loads.newest_ns == 0u64
+    assert good2.capacity.newest_ns == 0u64
+    assert hs_runtime_empty(good2.runtime)
+    let good_v1 = hs_craft_store(hs_magic(), 1u16, 0u16, 0u32, 0u32, 0u64, empty_payload)
+    let .Some(good1) = decode_history_store(good_v1, now) else { assert false; return }
+    assert good1.levels.newest_ns == 0u64 && good1.loads.newest_ns == 0u64
+    assert good1.capacity.newest_ns == 0u64
+    assert hs_runtime_empty(good1.runtime)
+    // The encoder never emits the legacy empty header; it writes version 2.
+    let encoded_empty = encode_history_store(
+        empty_history(), empty_load_history(), empty_capacity_history(), now,
+    )
+    assert hs_u16(encoded_empty, 8u64) == 2u16
+    assert !hs_bytes_equal(encoded_empty, good_v1)
+    assert hs_bytes_equal(encoded_empty, good_v2)
+
+    // Each malformed header below carries a CRC computed over its own bytes.
+    let rejected: Vec<Vec<u8>> = Vec.new()
+    // Wrong magic in version 2 and version 1 headers.
+    rejected.push(hs_craft_store(
+        [0x58u8, 0x4Cu8, 0x4Fu8, 0x54u8, 0x48u8, 0x49u8, 0x53u8, 0x54u8],
+        2u16, 0u16, 0u32, 0u32, 0u64, empty_payload,
+    ))
+    rejected.push(hs_craft_store(
+        [0x43u8, 0x4Cu8, 0x4Fu8, 0x54u8, 0x48u8, 0x49u8, 0x53u8, 0x55u8],
+        2u16, 0u16, 0u32, 0u32, 0u64, empty_payload,
+    ))
+    rejected.push(hs_craft_store([0u8; 8], 2u16, 0u16, 0u32, 0u32, 0u64, empty_payload))
+    rejected.push(hs_craft_store(
+        [0x58u8, 0x4Cu8, 0x4Fu8, 0x54u8, 0x48u8, 0x49u8, 0x53u8, 0x54u8],
+        1u16, 0u16, 0u32, 0u32, 0u64, empty_payload,
+    ))
+    // Unsupported versions: 0, 3, 0xFFFF and the high-bit variant of 2.
+    rejected.push(hs_craft_store(hs_magic(), 0u16, 0u16, 0u32, 0u32, 0u64, empty_payload))
+    rejected.push(hs_craft_store(hs_magic(), 3u16, 0u16, 0u32, 0u32, 0u64, empty_payload))
+    rejected.push(hs_craft_store(hs_magic(), 0xFFFFu16, 0u16, 0u32, 0u32, 0u64, empty_payload))
+    rejected.push(hs_craft_store(hs_magic(), 0x8002u16, 0u16, 0u32, 0u32, 0u64, empty_payload))
+    // Version 1 reserved field must be zero.
+    rejected.push(hs_craft_store(hs_magic(), 1u16, 1u16, 0u32, 0u32, 0u64, empty_payload))
+    rejected.push(hs_craft_store(hs_magic(), 1u16, 0xFFFFu16, 0u32, 0u32, 0u64, empty_payload))
+    rejected.push(hs_craft_store(hs_magic(), 1u16, 8640u16, 0u32, 0u32, 0u64, empty_payload))
+    // A v1 header with a nonzero reserved field is rejected even when its
+    // payload length matches the reserved value interpreted as a capacity count.
+    rejected.push(hs_craft_store(hs_magic(), 1u16, 1u16, 0u32, 0u32, 24u64, zeros_24))
+    // Version 2 capacity_count above 8640 (u16 can hold up to 65535).
+    let zero_capacities = Vec.zeroed_u8(8641u64 * 24u64)
+    rejected.push(hs_craft_store(
+        hs_magic(), 2u16, 8641u16, 0u32, 0u32, 8641u64 * 24u64, zero_capacities,
+    ))
+    rejected.push(hs_craft_store(hs_magic(), 2u16, 8641u16, 0u32, 0u32, 0u64, empty_payload))
+    rejected.push(hs_craft_store(hs_magic(), 2u16, 0xFFFFu16, 0u32, 0u32, 0u64, empty_payload))
+    // Counts above HISTORY_BUCKET_COUNT, including a zero payload that fits the cap.
+    let zero_batteries = Vec.zeroed_u8(8641u64 * 28u64)
+    let zero_loads = Vec.zeroed_u8(8641u64 * 24u64)
+    rejected.push(hs_craft_store(
+        hs_magic(), 2u16, 0u16, 8641u32, 0u32, 8641u64 * 28u64, zero_batteries,
+    ))
+    rejected.push(hs_craft_store(
+        hs_magic(), 2u16, 0u16, 0u32, 8641u32, 8641u64 * 24u64, zero_loads,
+    ))
+    rejected.push(hs_craft_store(
+        hs_magic(), 2u16, 0u16, 0xFFFFFFFFu32, 0u32, 0u64, empty_payload,
+    ))
+    rejected.push(hs_craft_store(
+        hs_magic(), 2u16, 0u16, 0u32, 0xFFFFFFFFu32, 0u64, empty_payload,
+    ))
+    rejected.push(hs_craft_store(
+        hs_magic(), 1u16, 0u16, 8641u32, 0u32, 8641u64 * 28u64, zero_batteries,
+    ))
+    rejected.push(hs_craft_store(
+        hs_magic(), 1u16, 0u16, 0u32, 8641u32, 8641u64 * 24u64, zero_loads,
+    ))
+    rejected.push(hs_craft_store(
+        hs_magic(), 1u16, 0u16, 0xFFFFFFFFu32, 0u32, 0u64, empty_payload,
+    ))
+    rejected.push(hs_craft_store(
+        hs_magic(), 1u16, 0u16, 0u32, 0xFFFFFFFFu32, 0u64, empty_payload,
+    ))
+    // Version 2 payload length mismatches and inconsistent counts.
+    rejected.push(hs_craft_store(hs_magic(), 2u16, 0u16, 1u32, 0u32, 24u64, zeros_24))
+    rejected.push(hs_craft_store(hs_magic(), 2u16, 0u16, 1u32, 0u32, 29u64, zeros_28))
+    rejected.push(hs_craft_store(hs_magic(), 2u16, 0u16, 1u32, 0u32, 0u64, zeros_28))
+    rejected.push(hs_craft_store(hs_magic(), 2u16, 0u16, 0u32, 0u32, std.u64.MAX, empty_payload))
+    rejected.push(hs_craft_store(
+        hs_magic(), 2u16, 0u16, 1u32, 0u32, std.u64.MAX - 31u64, zeros_28,
+    ))
+    rejected.push(hs_craft_store(hs_magic(), 2u16, 0u16, 1u32, 1u32, 28u64, zeros_28))
+    rejected.push(hs_craft_store(hs_magic(), 2u16, 0u16, 1u32, 0u32, 28u64, zeros_27))
+    rejected.push(hs_craft_store(hs_magic(), 2u16, 0u16, 1u32, 1u32, 52u64, zeros_28))
+    rejected.push(hs_craft_store(hs_magic(), 2u16, 0u16, 1u32, 0u32, 0u64, empty_payload))
+    // Version 2 capacity section length mismatches.
+    rejected.push(hs_craft_store(hs_magic(), 2u16, 1u16, 0u32, 0u32, 0u64, zeros_24))
+    rejected.push(hs_craft_store(hs_magic(), 2u16, 1u16, 0u32, 0u32, 23u64, zeros_23))
+    rejected.push(hs_craft_store(hs_magic(), 2u16, 1u16, 0u32, 0u32, 24u64, zeros_23))
+    rejected.push(hs_craft_store(hs_magic(), 2u16, 1u16, 1u32, 0u32, 28u64, zeros_28))
+    rejected.push(hs_craft_store(hs_magic(), 2u16, 1u16, 1u32, 0u32, 52u64, zeros_28))
+    rejected.push(hs_craft_store(hs_magic(), 2u16, 1u16, 1u32, 1u32, 76u64, zeros_52))
+    rejected.push(hs_craft_store(hs_magic(), 2u16, 2u16, 0u32, 0u32, 24u64, zeros_24))
+    rejected.push(hs_craft_store(hs_magic(), 2u16, 8640u16, 0u32, 0u32, 0u64, empty_payload))
+    rejected.push(hs_craft_store(hs_magic(), 2u16, 0u16, 0u32, 0u32, 1u64, zeros_24))
+    rejected.push(hs_craft_store(hs_magic(), 2u16, 0u16, 0u32, 0u32, 656_641u64, empty_payload))
+    // Version 1 payload length mismatches: capacity-sized payloads must not be
+    // accepted as legacy stores, and counts must match payload_len exactly.
+    rejected.push(hs_craft_store(hs_magic(), 1u16, 0u16, 1u32, 0u32, 52u64, zeros_52))
+    rejected.push(hs_craft_store(hs_magic(), 1u16, 0u16, 1u32, 0u32, 24u64, zeros_24))
+    rejected.push(hs_craft_store(hs_magic(), 1u16, 0u16, 1u32, 0u32, 29u64, zeros_28))
+    rejected.push(hs_craft_store(hs_magic(), 1u16, 0u16, 1u32, 0u32, 0u64, zeros_28))
+    rejected.push(hs_craft_store(hs_magic(), 1u16, 0u16, 1u32, 1u32, 28u64, zeros_28))
+    rejected.push(hs_craft_store(hs_magic(), 1u16, 0u16, 1u32, 0u32, 28u64, zeros_27))
+    rejected.push(hs_craft_store(hs_magic(), 1u16, 0u16, 1u32, 1u32, 52u64, zeros_28))
+    rejected.push(hs_craft_store(hs_magic(), 1u16, 0u16, 0u32, 0u32, std.u64.MAX, empty_payload))
+    rejected.push(hs_craft_store(
+        hs_magic(), 1u16, 0u16, 1u32, 0u32, std.u64.MAX - 31u64, zeros_28,
+    ))
+    // Exact total length: trailing bytes after an otherwise valid empty store.
+    rejected.push(hs_concat(good_v2.view_of(), [0u8]))
+    rejected.push(hs_concat(good_v1.view_of(), [0u8]))
+    rejected.push(hs_concat(good_v2.view_of(), good_v2.view_of()))
+    assert hs_rejects_all(rejected, now)
+    // None of the malformed headers is rescued by a different decode time.
+    assert hs_rejects_all(rejected, hs_bucket_at(60_000u64, HS_T_MIN))
+    assert hs_rejects_all(rejected, 0u64)
+}
+
+test "history store decodes v2 battery flags and level boundaries" {
+    let b = 50_000u64
+    let s = hs_bucket_start(b)
+    let first = s + HS_T_MIN
+    let last = s + 2u64 * HS_T_MIN
+    let now = s + 3u64 * HS_T_MIN
+
+    // Valid baseline, all three v2 flag values (0, 1, 2) and boundary levels.
+    let .Some(base_data) = decode_history_store(
+        hs_craft_battery(b, 50u8, 40u8, 60u8, 1u8, first, last), now,
+    ) else { assert false; return }
+    assert base_data.levels.newest_ns == last
+    assert base_data.loads.newest_ns == 0u64 && base_data.capacity.newest_ns == 0u64
+    assert hs_runtime_empty(base_data.runtime)
+    let base_slot = base_data.levels.buckets[b % HISTORY_BUCKET_COUNT]
+    assert base_slot.level == 50u8 && base_slot.low == 40u8 && base_slot.high == 60u8
+    assert base_slot.charging && !base_slot.discharging
+    assert base_slot.first_ns == first && base_slot.last_ns == last
+    let .Some(flag_off) = decode_history_store(
+        hs_craft_battery(b, 50u8, 40u8, 60u8, 0u8, first, last), now,
+    ) else { assert false; return }
+    assert !flag_off.levels.buckets[b % HISTORY_BUCKET_COUNT].charging
+    assert !flag_off.levels.buckets[b % HISTORY_BUCKET_COUNT].discharging
+    // Bit 1 alone means discharging, not charging.
+    let .Some(flag_discharging) = decode_history_store(
+        hs_craft_battery(b, 50u8, 40u8, 60u8, 2u8, first, last), now,
+    ) else { assert false; return }
+    let discharging_slot = flag_discharging.levels.buckets[b % HISTORY_BUCKET_COUNT]
+    assert !discharging_slot.charging && discharging_slot.discharging
+    assert discharging_slot.level == 50u8 && discharging_slot.first_ns == first
+    assert discharging_slot.last_ns == last
+    let .Some(zero_level) = decode_history_store(
+        hs_craft_battery(b, 0u8, 0u8, 0u8, 0u8, first, first), now,
+    ) else { assert false; return }
+    let zero_slot = zero_level.levels.buckets[b % HISTORY_BUCKET_COUNT]
+    assert zero_slot.level == 0u8 && zero_slot.low == 0u8 && zero_slot.high == 0u8
+    assert zero_slot.first_ns == first && zero_slot.last_ns == first
+    let .Some(full_level) = decode_history_store(
+        hs_craft_battery(b, 100u8, 0u8, 100u8, 1u8, first, last), now,
+    ) else { assert false; return }
+    let full_slot = full_level.levels.buckets[b % HISTORY_BUCKET_COUNT]
+    assert full_slot.level == 100u8 && full_slot.low == 0u8 && full_slot.high == 100u8
+    assert full_slot.charging && !full_slot.discharging
+}
+
+test "history store decodes battery bucket boundaries and drops expired records" {
+    let b = 50_000u64
+    let s = hs_bucket_start(b)
+    let first = s + HS_T_MIN
+    let last = s + 2u64 * HS_T_MIN
+    let .Some(bucket_zero) = decode_history_store(
+        hs_craft_battery(0u64, 42u8, 42u8, 42u8, 1u8, 1u64, 1u64), 100u64,
+    ) else { assert false; return }
+    assert bucket_zero.levels.newest_ns == 1u64
+    assert bucket_zero.levels.buckets[0u64].level == 42u8
+    let top = std.u64.MAX
+    let top_bucket = top / HS_T_BUCKET
+    let .Some(top_data) = decode_history_store(
+        hs_craft_battery(top_bucket, 88u8, 80u8, 90u8, 0u8, top, top), top,
+    ) else { assert false; return }
+    assert top_data.levels.newest_ns == top
+    assert top_data.levels.buckets[top_bucket % HISTORY_BUCKET_COUNT].level == 88u8
+
+    // A structurally valid expired record is dropped without error.
+    let late_now = hs_bucket_start(b + 10_000u64) + HS_T_MIN
+    let .Some(expired_ok) = decode_history_store(
+        hs_craft_battery(b, 50u8, 40u8, 60u8, 2u8, first, last), late_now,
+    ) else { assert false; return }
+    assert expired_ok.levels.newest_ns == 0u64
+    assert expired_ok.levels.buckets[b % HISTORY_BUCKET_COUNT].last_ns == 0u64
+    assert !expired_ok.levels.buckets[b % HISTORY_BUCKET_COUNT].discharging
+}
+
+test "history store rejects invalid battery records even with a valid crc" {
+    let b = 50_000u64
+    let s = hs_bucket_start(b)
+    let first = s + HS_T_MIN
+    let last = s + 2u64 * HS_T_MIN
+    let now = s + 3u64 * HS_T_MIN
+    let prev_start = hs_bucket_start(b - 1u64)
+    let next_start = hs_bucket_start(b + 1u64)
+    let late_now = hs_bucket_start(b + 10_000u64) + HS_T_MIN
+
+    // Invalid battery records, each behind a valid CRC.
+    let rejected: Vec<Vec<u8>> = Vec.new()
+    // Bucket mismatch on last_ns (record claims b, last is in b + 1).
+    rejected.push(hs_craft_battery(b, 50u8, 40u8, 60u8, 1u8, first, next_start + HS_T_MIN))
+    // Bucket mismatch on first_ns (first is in b - 1).
+    rejected.push(hs_craft_battery(
+        b, 50u8, 40u8, 60u8, 1u8, prev_start + 4u64 * HS_T_MIN, last,
+    ))
+    // first_ns after last_ns (both inside bucket b).
+    rejected.push(hs_craft_battery(b, 50u8, 40u8, 60u8, 1u8, last + HS_T_SEC, last))
+    // Zero first_ns or last_ns.
+    rejected.push(hs_craft_battery(b, 50u8, 40u8, 60u8, 1u8, 0u64, last))
+    rejected.push(hs_craft_battery(b, 50u8, 40u8, 60u8, 1u8, first, 0u64))
+    // Out-of-range levels/bounds and inconsistent ordering.
+    rejected.push(hs_craft_battery(b, 101u8, 0u8, 100u8, 1u8, first, last))
+    rejected.push(hs_craft_battery(b, 100u8, 101u8, 101u8, 1u8, first, last))
+    rejected.push(hs_craft_battery(b, 50u8, 40u8, 101u8, 1u8, first, last))
+    rejected.push(hs_craft_battery(b, 255u8, 0u8, 255u8, 1u8, first, last))
+    rejected.push(hs_craft_battery(b, 50u8, 51u8, 60u8, 1u8, first, last))
+    rejected.push(hs_craft_battery(b, 70u8, 50u8, 60u8, 1u8, first, last))
+    // Version 2 flags byte must be 0, 1 or 2: 3 (charging and discharging at
+    // once) is malformed, as is any value with bits above bit 1 set.
+    rejected.push(hs_craft_battery(b, 50u8, 40u8, 60u8, 3u8, first, last))
+    rejected.push(hs_craft_battery(b, 50u8, 40u8, 60u8, 4u8, first, last))
+    rejected.push(hs_craft_battery(b, 50u8, 40u8, 60u8, 5u8, first, last))
+    rejected.push(hs_craft_battery(b, 50u8, 40u8, 60u8, 0x80u8, first, last))
+    rejected.push(hs_craft_battery(b, 50u8, 40u8, 60u8, 0xFEu8, first, last))
+    rejected.push(hs_craft_battery(b, 50u8, 40u8, 60u8, 255u8, first, last))
+    assert hs_rejects_all(rejected, now)
+
+    // Invalid records are still rejected when retention would drop their bucket.
+    let rejected_late: Vec<Vec<u8>> = Vec.new()
+    rejected_late.push(hs_craft_battery(b, 101u8, 0u8, 100u8, 1u8, first, last))
+    rejected_late.push(hs_craft_battery(b, 50u8, 51u8, 60u8, 1u8, first, last))
+    rejected_late.push(hs_craft_battery(b, 50u8, 40u8, 60u8, 3u8, first, last))
+    rejected_late.push(hs_craft_battery(b, 50u8, 40u8, 60u8, 4u8, first, last))
+    rejected_late.push(hs_craft_battery(b, 50u8, 40u8, 60u8, 0xFFu8, first, last))
+    assert hs_rejects_all(rejected_late, late_now)
+}
+
+test "history store decodes load aggregate boundaries" {
+    let b = 50_000u64
+    let s = hs_bucket_start(b)
+    let last = s + 2u64 * HS_T_MIN
+    let now = s + 3u64 * HS_T_MIN
+
+    // Valid baseline and aggregate boundaries.
+    let .Some(base_data) = decode_history_store(
+        hs_craft_load(b, 100u32, 1u16, 100u16, last), now,
+    ) else { assert false; return }
+    assert base_data.loads.newest_ns == last
+    let base_slot = base_data.loads.buckets[b % HISTORY_BUCKET_COUNT]
+    assert base_slot.sum == 100u32 && base_slot.count == 1u16
+    assert base_slot.peak == 100u16 && base_slot.last_ns == last
+    let .Some(min_load) = decode_history_store(
+        hs_craft_load(b, 1u32, 1u16, 1u16, last), now,
+    ) else { assert false; return }
+    assert min_load.loads.buckets[b % HISTORY_BUCKET_COUNT].sum == 1u32
+    let .Some(max_load) = decode_history_store(
+        hs_craft_load(b, 2000u32, 1u16, 2000u16, last), now,
+    ) else { assert false; return }
+    assert max_load.loads.buckets[b % HISTORY_BUCKET_COUNT].peak == 2000u16
+    let max_sum = 65_535u32 * 2000u32
+    assert max_sum == 131_070_000u32
+    let .Some(max_count) = decode_history_store(
+        hs_craft_load(b, max_sum, 65_535u16, 2000u16, last), now,
+    ) else { assert false; return }
+    let max_slot = max_count.loads.buckets[b % HISTORY_BUCKET_COUNT]
+    assert max_slot.sum == 131_070_000u32 && max_slot.count == 65_535u16 && max_slot.peak == 2000u16
+    let .Some(peak_one) = decode_history_store(
+        hs_craft_load(b, 65_535u32, 65_535u16, 1u16, last), now,
+    ) else { assert false; return }
+    assert peak_one.loads.buckets[b % HISTORY_BUCKET_COUNT].sum == 65_535u32
+}
+
+test "history store decodes load bucket boundaries and drops expired records" {
+    let b = 50_000u64
+    let s = hs_bucket_start(b)
+    let last = s + 2u64 * HS_T_MIN
+    let top = std.u64.MAX
+    let top_bucket = top / HS_T_BUCKET
+    let .Some(bucket_zero) = decode_history_store(
+        hs_craft_load(0u64, 42u32, 1u16, 42u16, 1u64), 100u64,
+    ) else { assert false; return }
+    assert bucket_zero.loads.newest_ns == 1u64 && bucket_zero.loads.buckets[0u64].sum == 42u32
+    let .Some(top_data) = decode_history_store(
+        hs_craft_load(top_bucket, 100u32, 1u16, 100u16, top), top,
+    ) else { assert false; return }
+    assert top_data.loads.newest_ns == top
+
+    // A structurally valid expired record is dropped without error.
+    let late_now = hs_bucket_start(b + 10_000u64) + HS_T_MIN
+    let .Some(expired_ok) = decode_history_store(
+        hs_craft_load(b, 100u32, 1u16, 100u16, last), late_now,
+    ) else { assert false; return }
+    assert expired_ok.loads.newest_ns == 0u64
+}
+
+test "history store rejects invalid load records even with a valid crc" {
+    let b = 50_000u64
+    let s = hs_bucket_start(b)
+    let last = s + 2u64 * HS_T_MIN
+    let now = s + 3u64 * HS_T_MIN
+    let prev_start = hs_bucket_start(b - 1u64)
+    let next_start = hs_bucket_start(b + 1u64)
+    let late_now = hs_bucket_start(b + 10_000u64) + HS_T_MIN
+
+    // Invalid load records, each behind a valid CRC.
+    let rejected: Vec<Vec<u8>> = Vec.new()
+    // count == 0.
+    rejected.push(hs_craft_load(b, 1u32, 0u16, 1u16, last))
+    // peak == 0, peak > 2000.
+    rejected.push(hs_craft_load(b, 1u32, 1u16, 0u16, last))
+    rejected.push(hs_craft_load(b, 2001u32, 1u16, 2001u16, last))
+    rejected.push(hs_craft_load(b, 1u32, 1u16, 2001u16, last))
+    rejected.push(hs_craft_load(b, 65_535u32, 1u16, 65_535u16, last))
+    // sum < count.
+    rejected.push(hs_craft_load(b, 1u32, 2u16, 1u16, last))
+    // sum > count * 2000.
+    rejected.push(hs_craft_load(b, 2001u32, 1u16, 2000u16, last))
+    rejected.push(hs_craft_load(b, 4001u32, 2u16, 2000u16, last))
+    rejected.push(hs_craft_load(b, 131_070_001u32, 65_535u16, 2000u16, last))
+    // sum > count * peak.
+    rejected.push(hs_craft_load(b, 5u32, 2u16, 2u16, last))
+    // last_ns in the wrong bucket or zero.
+    rejected.push(hs_craft_load(b, 100u32, 1u16, 100u16, next_start + HS_T_MIN))
+    rejected.push(hs_craft_load(b, 100u32, 1u16, 100u16, prev_start + 4u64 * HS_T_MIN))
+    rejected.push(hs_craft_load(b, 100u32, 1u16, 100u16, 0u64))
+    assert hs_rejects_all(rejected, now)
+
+    // Invalid records are still rejected when retention would drop their bucket.
+    let rejected_late: Vec<Vec<u8>> = Vec.new()
+    rejected_late.push(hs_craft_load(b, 1u32, 2u16, 1u16, last))
+    rejected_late.push(hs_craft_load(b, 1u32, 1u16, 0u16, last))
+    rejected_late.push(hs_craft_load(b, 2001u32, 1u16, 2000u16, last))
+    assert hs_rejects_all(rejected_late, late_now)
+}
+
+
+test "history store rejects duplicate buckets and validates mixed sections independently" {
+    let b = 50_000u64
+    let s = hs_bucket_start(b)
+    let first = s + HS_T_MIN
+    let last = s + 2u64 * HS_T_MIN
+    let now = s + 3u64 * HS_T_MIN
+
+    // Two distinct valid battery records for the same bucket.
+    let battery_a = hs_battery_record(b, 40u8, 40u8, 40u8, 0u8, first, first)
+    let battery_b = hs_battery_record(b, 50u8, 50u8, 50u8, 1u8, last, last)
+    let dup_battery_payload = hs_concat(battery_a.view_of(), battery_b.view_of())
+    let dup_battery = hs_craft_records(dup_battery_payload.view_of(), 2u32, [], 0u32)
+    assert decode_history_store(dup_battery, now) is .None
+
+    // Two distinct valid load records for the same bucket.
+    let load_a = hs_load_record(b, 100u32, 1u16, 100u16, first)
+    let load_b = hs_load_record(b, 200u32, 2u16, 150u16, last)
+    let dup_load_payload = hs_concat(load_a.view_of(), load_b.view_of())
+    let dup_load = hs_craft_records([], 0u32, dup_load_payload.view_of(), 2u32)
+    assert decode_history_store(dup_load, now) is .None
+
+    // Two distinct valid capacity records for the same bucket.
+    let capacity_a = hs_capacity_record(b, 5000u32, 4500u32, first)
+    let capacity_b = hs_capacity_record(b, 5000u32, 4600u32, last)
+    let dup_capacity_payload = hs_concat(capacity_a.view_of(), capacity_b.view_of())
+    let dup_capacity = hs_craft_records_v2(
+        [], 0u32, [], 0u32, dup_capacity_payload.view_of(), 2u32,
+    )
+    assert decode_history_store(dup_capacity, now) is .None
+
+    // Duplicates are rejected even when the bucket is outside the retention window.
+    let expired_bucket = b - 10_000u64
+    let es = hs_bucket_start(expired_bucket)
+    let expired_battery_a = hs_battery_record(expired_bucket, 40u8, 40u8, 40u8, 0u8, es + HS_T_MIN, es + HS_T_MIN)
+    let expired_battery_b = hs_battery_record(expired_bucket, 50u8, 50u8, 50u8, 1u8, es + 2u64 * HS_T_MIN, es + 2u64 * HS_T_MIN)
+    let expired_dup_battery_payload = hs_concat(expired_battery_a.view_of(), expired_battery_b.view_of())
+    let expired_dup_battery = hs_craft_records(expired_dup_battery_payload.view_of(), 2u32, [], 0u32)
+    assert decode_history_store(expired_dup_battery, now) is .None
+    let expired_load_a = hs_load_record(expired_bucket, 100u32, 1u16, 100u16, es + HS_T_MIN)
+    let expired_load_b = hs_load_record(expired_bucket, 200u32, 2u16, 150u16, es + 2u64 * HS_T_MIN)
+    let expired_dup_load_payload = hs_concat(expired_load_a.view_of(), expired_load_b.view_of())
+    let expired_dup_load = hs_craft_records([], 0u32, expired_dup_load_payload.view_of(), 2u32)
+    assert decode_history_store(expired_dup_load, now) is .None
+    let expired_capacity_a = hs_capacity_record(
+        expired_bucket, 5000u32, 4500u32, es + HS_T_MIN,
+    )
+    let expired_capacity_b = hs_capacity_record(
+        expired_bucket, 5000u32, 4600u32, es + 2u64 * HS_T_MIN,
+    )
+    let expired_dup_capacity_payload = hs_concat(
+        expired_capacity_a.view_of(), expired_capacity_b.view_of(),
+    )
+    let expired_dup_capacity = hs_craft_records_v2(
+        [], 0u32, [], 0u32, expired_dup_capacity_payload.view_of(), 2u32,
+    )
+    assert decode_history_store(expired_dup_capacity, now) is .None
+
+    // The same bucket may appear once in each section; all three are restored.
+    let both = hs_craft_records_v2(
+        battery_a.view_of(), 1u32, load_a.view_of(), 1u32, capacity_a.view_of(), 1u32,
+    )
+    let .Some(both_data) = decode_history_store(both, now) else { assert false; return }
+    assert hs_has_battery(both_data.levels, b) && hs_has_load(both_data.loads, b)
+    assert hs_has_capacity(both_data.capacity, b)
+    assert both_data.levels.newest_ns == first && both_data.loads.newest_ns == first
+    assert both_data.capacity.newest_ns == first
+    assert both_data.levels.buckets[b % HISTORY_BUCKET_COUNT].level == 40u8
+    assert both_data.loads.buckets[b % HISTORY_BUCKET_COUNT].sum == 100u32
+    assert both_data.capacity.buckets[b % HISTORY_BUCKET_COUNT].design_mah == 5000u32
+    assert both_data.capacity.buckets[b % HISTORY_BUCKET_COUNT].full_mah == 4500u32
+
+    // A valid section does not rescue an invalid section.
+    let bad_load = hs_load_record(b, 100u32, 1u16, 0u16, first)
+    let bad_load_store = hs_craft_records_v2(
+        battery_a.view_of(), 1u32, bad_load.view_of(), 1u32, capacity_a.view_of(), 1u32,
+    )
+    assert decode_history_store(bad_load_store, now) is .None
+    let bad_battery = hs_battery_record(b, 101u8, 0u8, 100u8, 0u8, first, first)
+    let bad_battery_store = hs_craft_records_v2(
+        bad_battery.view_of(), 1u32, load_a.view_of(), 1u32, capacity_a.view_of(), 1u32,
+    )
+    assert decode_history_store(bad_battery_store, now) is .None
+    let bad_capacity = hs_capacity_record(b, 0u32, 4500u32, first)
+    let bad_capacity_store = hs_craft_records_v2(
+        battery_a.view_of(), 1u32, load_a.view_of(), 1u32, bad_capacity.view_of(), 1u32,
+    )
+    assert decode_history_store(bad_capacity_store, now) is .None
+    let bad_battery_flag_store = hs_craft_records_v2(
+        hs_battery_record(b, 50u8, 40u8, 60u8, 3u8, first, last).view_of(),
+        1u32,
+        load_a.view_of(),
+        1u32,
+        capacity_a.view_of(),
+        1u32,
+    )
+    assert decode_history_store(bad_battery_flag_store, now) is .None
+
+    // Records need not arrive in chronological order: decoding accepts any
+    // order, rejects duplicate buckets, and computes newest_ns as the maximum.
+    let prev_bucket = b - 1u64
+    let prev_t = hs_bucket_start(prev_bucket) + HS_T_MIN
+    let prev_battery = hs_battery_record(prev_bucket, 35u8, 35u8, 35u8, 0u8, prev_t, prev_t)
+    let prev_load = hs_load_record(prev_bucket, 90u32, 1u16, 90u16, prev_t)
+    let prev_capacity = hs_capacity_record(prev_bucket, 5000u32, 4400u32, prev_t)
+    let newer_battery = hs_battery_record(b, 50u8, 50u8, 50u8, 2u8, last, last)
+    let newer_load = hs_load_record(b, 100u32, 1u16, 100u16, last)
+    let newer_capacity = hs_capacity_record(b, 5000u32, 4500u32, last)
+    let battery_payload = hs_concat(newer_battery.view_of(), prev_battery.view_of())
+    let load_payload = hs_concat(newer_load.view_of(), prev_load.view_of())
+    let capacity_payload = hs_concat(newer_capacity.view_of(), prev_capacity.view_of())
+    let unordered = hs_craft_records_v2(
+        battery_payload.view_of(), 2u32,
+        load_payload.view_of(), 2u32,
+        capacity_payload.view_of(), 2u32,
+    )
+    let .Some(unordered_data) = decode_history_store(unordered, now) else { assert false; return }
+    assert unordered_data.levels.newest_ns == last
+    assert unordered_data.loads.newest_ns == last
+    assert unordered_data.capacity.newest_ns == last
+    assert hs_has_battery(unordered_data.levels, b) && hs_has_battery(unordered_data.levels, prev_bucket)
+    assert hs_has_load(unordered_data.loads, b) && hs_has_load(unordered_data.loads, prev_bucket)
+    assert hs_has_capacity(unordered_data.capacity, b)
+    assert hs_has_capacity(unordered_data.capacity, prev_bucket)
+    assert unordered_data.levels.buckets[b % HISTORY_BUCKET_COUNT].discharging
+    assert unordered_data.capacity.buckets[b % HISTORY_BUCKET_COUNT].full_mah == 4500u32
+    assert unordered_data.capacity.buckets[prev_bucket % HISTORY_BUCKET_COUNT].full_mah == 4400u32
+}
+
+// --- 8b. Legacy version 1 read compatibility ---
+
+test "history store decodes legacy version 1 files and re-encodes them as version 2" {
+    let now_bucket = 30_000u64
+    let now = hs_bucket_at(now_bucket, 2u64 * HS_T_MIN)
+    let h = empty_history()
+    let l = empty_load_history()
+    let c0 = empty_capacity_history()
+    // Expected model state: v1 stored only charging, so every battery bucket has
+    // discharging == false and there is no capacity data.
+    record_history(mut h, hs_bucket_at(now_bucket - 100u64, HS_T_MIN), hs_reading(100u64, ChargeState.Charging))
+    record_history(mut h, hs_bucket_at(now_bucket - 1u64, HS_T_MIN), hs_reading(0u64, ChargeState.NotCharging))
+    record_history(mut h, hs_bucket_at(now_bucket, HS_T_MIN), hs_reading(50u64, ChargeState.Charging))
+    record_load(mut l, hs_bucket_at(now_bucket - 100u64, HS_T_MIN), .Some(1i64))
+    record_load(mut l, hs_bucket_at(now_bucket - 1u64, HS_T_MIN), .Some(2000i64))
+    record_load(mut l, hs_bucket_at(now_bucket, HS_T_MIN), .Some(333i64))
+
+    // Hand-built version 1 payload: battery records (charging byte 0/1), then loads.
+    let bp: Vec<u8> = Vec.with_capacity(3u64 * 28u64)
+    bp.push_bytes(hs_battery_record(
+        now_bucket - 100u64, 100u8, 100u8, 100u8, 1u8,
+        hs_bucket_at(now_bucket - 100u64, HS_T_MIN), hs_bucket_at(now_bucket - 100u64, HS_T_MIN),
+    ).view_of())
+    bp.push_bytes(hs_battery_record(
+        now_bucket - 1u64, 0u8, 0u8, 0u8, 0u8,
+        hs_bucket_at(now_bucket - 1u64, HS_T_MIN), hs_bucket_at(now_bucket - 1u64, HS_T_MIN),
+    ).view_of())
+    bp.push_bytes(hs_battery_record(
+        now_bucket, 50u8, 50u8, 50u8, 1u8,
+        hs_bucket_at(now_bucket, HS_T_MIN), hs_bucket_at(now_bucket, HS_T_MIN),
+    ).view_of())
+    let lp: Vec<u8> = Vec.with_capacity(3u64 * 24u64)
+    lp.push_bytes(hs_load_record(
+        now_bucket - 100u64, 1u32, 1u16, 1u16, hs_bucket_at(now_bucket - 100u64, HS_T_MIN),
+    ).view_of())
+    lp.push_bytes(hs_load_record(
+        now_bucket - 1u64, 2000u32, 1u16, 2000u16, hs_bucket_at(now_bucket - 1u64, HS_T_MIN),
+    ).view_of())
+    lp.push_bytes(hs_load_record(
+        now_bucket, 333u32, 1u16, 333u16, hs_bucket_at(now_bucket, HS_T_MIN),
+    ).view_of())
+    let v1 = hs_craft_records_v1(bp.view_of(), 3u32, lp.view_of(), 3u32)
+    assert v1.len() == 188u64
+    assert hs_u16(v1, 8u64) == 1u16
+    assert hs_u16(v1, 10u64) == 0u16
+    assert hs_u32(v1, 12u64) == 3u32 && hs_u32(v1, 16u64) == 3u32
+    assert hs_u64(v1, 20u64) == 156u64
+    assert hs_u32(v1, 28u64) == hs_file_crc(v1)
+
+    let .Some(data) = decode_history_store(v1, now) else { assert false; return }
+    assert hs_expect_same_rings(data, h, l, c0)
+    assert data.levels.newest_ns == now - HS_T_MIN
+    assert data.loads.newest_ns == now - HS_T_MIN
+    assert data.capacity.newest_ns == 0u64
+    assert hs_runtime_empty(data.runtime)
+    let charging_slot = data.levels.buckets[(now_bucket - 100u64) % HISTORY_BUCKET_COUNT]
+    assert charging_slot.charging && !charging_slot.discharging && charging_slot.level == 100u8
+    let plain_slot = data.levels.buckets[(now_bucket - 1u64) % HISTORY_BUCKET_COUNT]
+    assert !plain_slot.charging && !plain_slot.discharging && plain_slot.level == 0u8
+    let newest_slot = data.levels.buckets[now_bucket % HISTORY_BUCKET_COUNT]
+    assert newest_slot.charging && !newest_slot.discharging && newest_slot.level == 50u8
+    let i: u64 = 0u64
+    while i < HISTORY_BUCKET_COUNT {
+        assert data.capacity.buckets[i].design_mah == 0u32 && data.capacity.buckets[i].full_mah == 0u32
+        assert data.capacity.buckets[i].last_ns == 0u64
+        i += 1u64
+    }
+
+    // Decoding a v1 file and saving again upgrades it to version 2.
+    let upgraded = encode_history_store(data.levels, data.loads, data.capacity, now)
+    assert hs_u16(upgraded, 8u64) == 2u16
+    assert hs_u16(upgraded, 10u64) == 0u16
+    assert hs_u32(upgraded, 12u64) == 3u32 && hs_u32(upgraded, 16u64) == 3u32
+    assert hs_u64(upgraded, 20u64) == 156u64
+    assert upgraded.len() == 188u64
+    assert hs_bytes_equal(upgraded, encode_history_store(h, l, c0, now))
+    let .Some(upgraded_data) = decode_history_store(upgraded, now) else { assert false; return }
+    assert hs_expect_same_rings(upgraded_data, h, l, c0)
+    // Legacy stores follow the same now_ns == 0 rule as version 2.
+    assert decode_history_store(v1, 0u64) is .None
+}
+
+test "history store legacy v1 retention drops out-of-window records and recomputes newest_ns" {
+    let now_bucket = 20_000u64
+    let now1 = hs_bucket_at(now_bucket, 2u64 * HS_T_MIN)
+    let b_new = now_bucket
+    let b_mid = now_bucket - 1u64
+    let b_old = now_bucket - (HISTORY_BUCKET_COUNT - 1u64)
+    let t_new = hs_bucket_at(b_new, HS_T_MIN)
+    let t_mid = hs_bucket_at(b_mid, HS_T_MIN)
+    let t_old = hs_bucket_at(b_old, HS_T_MIN)
+    let bp: Vec<u8> = Vec.with_capacity(3u64 * 28u64)
+    bp.push_bytes(hs_battery_record(b_new, 80u8, 80u8, 80u8, 0u8, t_new, t_new).view_of())
+    bp.push_bytes(hs_battery_record(b_mid, 70u8, 70u8, 70u8, 1u8, t_mid, t_mid).view_of())
+    bp.push_bytes(hs_battery_record(b_old, 60u8, 60u8, 60u8, 1u8, t_old, t_old).view_of())
+    let lp: Vec<u8> = Vec.with_capacity(3u64 * 24u64)
+    lp.push_bytes(hs_load_record(b_new, 300u32, 1u16, 300u16, t_new).view_of())
+    lp.push_bytes(hs_load_record(b_mid, 200u32, 1u16, 200u16, t_mid).view_of())
+    lp.push_bytes(hs_load_record(b_old, 100u32, 1u16, 100u16, t_old).view_of())
+    let v1 = hs_craft_records_v1(bp.view_of(), 3u32, lp.view_of(), 3u32)
+
+    // Encoding time keeps all three records; capacity stays empty.
+    let .Some(d0) = decode_history_store(v1, now1) else { assert false; return }
+    assert d0.levels.newest_ns == t_new && d0.loads.newest_ns == t_new
+    assert d0.capacity.newest_ns == 0u64
+    assert hs_has_battery(d0.levels, b_new) && hs_has_battery(d0.levels, b_mid)
+    assert hs_has_battery(d0.levels, b_old)
+    assert hs_has_load(d0.loads, b_new) && hs_has_load(d0.loads, b_mid)
+    assert hs_has_load(d0.loads, b_old)
+    assert !d0.levels.buckets[b_mid % HISTORY_BUCKET_COUNT].discharging
+
+    // One bucket later the oldest record is exactly 8640 buckets old and drops.
+    let now2 = hs_bucket_at(now_bucket + 1u64, 2u64 * HS_T_MIN)
+    let .Some(d1) = decode_history_store(v1, now2) else { assert false; return }
+    assert d1.levels.newest_ns == t_new && d1.loads.newest_ns == t_new
+    assert !hs_has_battery(d1.levels, b_old) && !hs_has_load(d1.loads, b_old)
+    assert d1.levels.buckets[b_old % HISTORY_BUCKET_COUNT].last_ns == 0u64
+    assert d1.loads.buckets[b_old % HISTORY_BUCKET_COUNT].last_ns == 0u64
+    assert hs_has_battery(d1.levels, b_new) && hs_has_battery(d1.levels, b_mid)
+
+    // Decoding before the newest records drops future buckets.
+    let early = hs_bucket_at(now_bucket - 1u64, 2u64 * HS_T_MIN)
+    let .Some(d2) = decode_history_store(v1, early) else { assert false; return }
+    assert d2.levels.newest_ns == t_mid && d2.loads.newest_ns == t_mid
+    assert !hs_has_battery(d2.levels, b_new) && !hs_has_load(d2.loads, b_new)
+    assert hs_has_battery(d2.levels, b_old) && hs_has_load(d2.loads, b_old)
+
+    // Once every record has expired, newest_ns is 0 for every section.
+    let expired = hs_bucket_at(now_bucket + HISTORY_BUCKET_COUNT, 2u64 * HS_T_MIN)
+    let .Some(d3) = decode_history_store(v1, expired) else { assert false; return }
+    assert d3.levels.newest_ns == 0u64 && d3.loads.newest_ns == 0u64
+    assert d3.capacity.newest_ns == 0u64
+    assert hs_runtime_empty(d3.runtime)
+}
+
+test "history store decodes a full legacy version 1 window of 8640 battery and load buckets" {
+    let now_bucket = 100_000u64
+    let now = hs_bucket_at(now_bucket, 4u64 * HS_T_MIN)
+    let oldest = now_bucket - (HISTORY_BUCKET_COUNT - 1u64)
+    let bp: Vec<u8> = Vec.with_capacity(8640u64 * 28u64)
+    let lp: Vec<u8> = Vec.with_capacity(8640u64 * 24u64)
+    let offset: u64 = 0u64
+    while offset < HISTORY_BUCKET_COUNT {
+        let bucket = now_bucket - offset
+        let t = hs_bucket_at(bucket, 2u64 * HS_T_MIN)
+        let level = (offset % 101u64).to_u8()
+        bp.push_u64_le(bucket)
+        bp.push_byte(level)
+        bp.push_byte(level)
+        bp.push_byte(level)
+        bp.push_byte((offset % 2u64).to_u8())
+        bp.push_u64_le(t)
+        bp.push_u64_le(t)
+        let count = (1u64 + offset % 5u64).to_u16()
+        let peak = (1u64 + offset % 2000u64).to_u16()
+        lp.push_u64_le(bucket)
+        lp.push_u32_le(count.to_u32() * peak.to_u32())
+        lp.push_u16_le(count)
+        lp.push_u16_le(peak)
+        lp.push_u64_le(t)
+        offset += 1u64
+    }
+    let payload: Vec<u8> = Vec.with_capacity(bp.len() + lp.len())
+    payload.push_bytes(bp.view_of())
+    payload.push_bytes(lp.view_of())
+    let v1 = hs_craft_store(hs_magic(), 1u16, 0u16, 8640u32, 8640u32, 449_280u64, payload)
+    assert v1.len() == 449_312u64
+    let .Some(data) = decode_history_store(v1, now) else { assert false; return }
+    assert data.levels.newest_ns == hs_bucket_at(now_bucket, 2u64 * HS_T_MIN)
+    assert data.loads.newest_ns == hs_bucket_at(now_bucket, 2u64 * HS_T_MIN)
+    assert data.capacity.newest_ns == 0u64
+    assert hs_runtime_empty(data.runtime)
+    let battery_kept = 0u64
+    let load_kept = 0u64
+    let capacity_kept = 0u64
+    let i: u64 = 0u64
+    while i < HISTORY_BUCKET_COUNT {
+        if data.levels.buckets[i].last_ns != 0u64 { battery_kept += 1u64 }
+        if data.loads.buckets[i].last_ns != 0u64 { load_kept += 1u64 }
+        if data.capacity.buckets[i].last_ns != 0u64 { capacity_kept += 1u64 }
+        i += 1u64
+    }
+    assert battery_kept == 8640u64 && load_kept == 8640u64 && capacity_kept == 0u64
+    // Oldest bucket is offset 8639: level 54, charging byte 1, no discharging.
+    let oldest_slot = data.levels.buckets[oldest % HISTORY_BUCKET_COUNT]
+    assert oldest_slot.level == 54u8 && oldest_slot.charging && !oldest_slot.discharging
+    // Newest bucket is offset 0: level 0, charging byte 0.
+    let newest_slot = data.levels.buckets[now_bucket % HISTORY_BUCKET_COUNT]
+    assert newest_slot.level == 0u8 && !newest_slot.charging && !newest_slot.discharging
+    let oldest_load = data.loads.buckets[oldest % HISTORY_BUCKET_COUNT]
+    assert oldest_load.count == 5u16 && oldest_load.peak == 640u16 && oldest_load.sum == 3200u32
+    let newest_load = data.loads.buckets[now_bucket % HISTORY_BUCKET_COUNT]
+    assert newest_load.count == 1u16 && newest_load.peak == 1u16 && newest_load.sum == 1u32
+
+    // Upgrading the full legacy store produces a full version 2 store (with an
+    // empty capacity section) that decodes to the same levels and loads.
+    let upgraded = encode_history_store(data.levels, data.loads, data.capacity, now)
+    assert upgraded.len() == 449_312u64
+    assert hs_u16(upgraded, 8u64) == 2u16
+    assert hs_u16(upgraded, 10u64) == 0u16
+    let .Some(again) = decode_history_store(upgraded, now) else { assert false; return }
+    assert hs_expect_same_rings(again, data.levels, data.loads, data.capacity)
+    assert again.levels.newest_ns == data.levels.newest_ns
+    assert again.loads.newest_ns == data.loads.newest_ns
+    assert again.capacity.newest_ns == 0u64
+    assert hs_runtime_empty(again.runtime)
+}
+
+test "history store rejects malformed legacy version 1 records, flags and framing" {
+    let b = 50_000u64
+    let s = hs_bucket_start(b)
+    let first = s + HS_T_MIN
+    let last = s + 2u64 * HS_T_MIN
+    let now = s + 3u64 * HS_T_MIN
+    let prev_start = hs_bucket_start(b - 1u64)
+    let next_start = hs_bucket_start(b + 1u64)
+
+    // Sanity: valid v1 single records decode.
+    let good_battery = hs_craft_battery_v1(b, 50u8, 40u8, 60u8, 1u8, first, last)
+    let good_load = hs_craft_load_v1(b, 100u32, 1u16, 100u16, last)
+    let .Some(gb) = decode_history_store(good_battery, now) else { assert false; return }
+    assert gb.levels.buckets[b % HISTORY_BUCKET_COUNT].charging
+    assert !gb.levels.buckets[b % HISTORY_BUCKET_COUNT].discharging
+    let .Some(gl) = decode_history_store(good_load, now) else { assert false; return }
+    assert gl.loads.buckets[b % HISTORY_BUCKET_COUNT].sum == 100u32
+
+    let rejected: Vec<Vec<u8>> = Vec.new()
+    // v1 charging byte must be 0 or 1: 2 (valid only as v2 discharging) and
+    // other values are malformed in version 1.
+    rejected.push(hs_craft_battery_v1(b, 50u8, 40u8, 60u8, 2u8, first, last))
+    rejected.push(hs_craft_battery_v1(b, 50u8, 40u8, 60u8, 3u8, first, last))
+    rejected.push(hs_craft_battery_v1(b, 50u8, 40u8, 60u8, 4u8, first, last))
+    rejected.push(hs_craft_battery_v1(b, 50u8, 40u8, 60u8, 0x80u8, first, last))
+    rejected.push(hs_craft_battery_v1(b, 50u8, 40u8, 60u8, 255u8, first, last))
+    // v1 battery/load field validation is the same as version 2.
+    rejected.push(hs_craft_battery_v1(b, 101u8, 0u8, 100u8, 1u8, first, last))
+    rejected.push(hs_craft_battery_v1(b, 50u8, 51u8, 60u8, 1u8, first, last))
+    rejected.push(hs_craft_battery_v1(b, 50u8, 40u8, 60u8, 1u8, first, next_start + HS_T_MIN))
+    rejected.push(hs_craft_battery_v1(b, 50u8, 40u8, 60u8, 1u8, prev_start + 4u64 * HS_T_MIN, last))
+    rejected.push(hs_craft_battery_v1(b, 50u8, 40u8, 60u8, 1u8, 0u64, last))
+    rejected.push(hs_craft_load_v1(b, 1u32, 0u16, 1u16, last))
+    rejected.push(hs_craft_load_v1(b, 1u32, 1u16, 0u16, last))
+    rejected.push(hs_craft_load_v1(b, 1u32, 2u16, 1u16, last))
+    rejected.push(hs_craft_load_v1(b, 2001u32, 1u16, 2000u16, last))
+    rejected.push(hs_craft_load_v1(b, 100u32, 1u16, 100u16, next_start + HS_T_MIN))
+    // v1 duplicates in either section, in-window and expired.
+    let battery_a = hs_battery_record(b, 40u8, 40u8, 40u8, 0u8, first, first)
+    let battery_b = hs_battery_record(b, 50u8, 50u8, 50u8, 1u8, last, last)
+    let dup_battery_payload = hs_concat(battery_a.view_of(), battery_b.view_of())
+    rejected.push(hs_craft_records_v1(dup_battery_payload.view_of(), 2u32, [], 0u32))
+    let load_a = hs_load_record(b, 100u32, 1u16, 100u16, first)
+    let load_b = hs_load_record(b, 200u32, 2u16, 150u16, last)
+    let dup_load_payload = hs_concat(load_a.view_of(), load_b.view_of())
+    rejected.push(hs_craft_records_v1([], 0u32, dup_load_payload.view_of(), 2u32))
+    let expired_bucket = b - 10_000u64
+    let es = hs_bucket_start(expired_bucket)
+    let expired_a = hs_battery_record(
+        expired_bucket, 40u8, 40u8, 40u8, 0u8, es + HS_T_MIN, es + HS_T_MIN,
+    )
+    let expired_b = hs_battery_record(
+        expired_bucket, 50u8, 50u8, 50u8, 1u8, es + 2u64 * HS_T_MIN, es + 2u64 * HS_T_MIN,
+    )
+    let expired_dup_payload = hs_concat(expired_a.view_of(), expired_b.view_of())
+    rejected.push(hs_craft_records_v1(expired_dup_payload.view_of(), 2u32, [], 0u32))
+    // v1 headers must keep bytes 10..12 zero and must not carry a capacity section.
+    rejected.push(hs_craft_store(
+        hs_magic(), 1u16, 1u16, 0u32, 0u32, 24u64,
+        hs_capacity_record(b, 5000u32, 4500u32, last),
+    ))
+    let battery_plus_capacity = hs_concat(
+        hs_battery_record(b, 50u8, 40u8, 60u8, 1u8, first, last).view_of(),
+        hs_capacity_record(b, 5000u32, 4500u32, last).view_of(),
+    )
+    rejected.push(hs_craft_store(
+        hs_magic(), 1u16, 0u16, 1u32, 0u32, 52u64, battery_plus_capacity,
+    ))
+    rejected.push(hs_craft_store(
+        hs_magic(), 1u16, 0u16, 1u32, 0u32, 28u64, battery_plus_capacity,
+    ))
+    // CRC corruption, truncation and trailing bytes on an otherwise valid v1 store.
+    let bad_crc = good_battery.clone()
+    bad_crc[28u64] = bad_crc[28u64] ^ 0x01u8
+    rejected.push(bad_crc)
+    let bad_payload = good_battery.clone()
+    bad_payload[32u64 + 8u64] = bad_payload[32u64 + 8u64] ^ 0x01u8
+    rejected.push(bad_payload)
+    let truncated = good_battery.clone()
+    truncated.resize_u8(good_battery.len() - 1u64, 0u8)
+    rejected.push(truncated)
+    let extra = good_battery.clone()
+    extra.push_byte(0u8)
+    rejected.push(extra)
+    assert hs_rejects_all(rejected, now)
+    // Structural v1 errors are rejected even when retention would drop the bucket.
+    let late_now = hs_bucket_start(b + 10_000u64) + HS_T_MIN
+    let rejected_late: Vec<Vec<u8>> = Vec.new()
+    rejected_late.push(hs_craft_battery_v1(b, 50u8, 40u8, 60u8, 2u8, first, last))
+    rejected_late.push(hs_craft_battery_v1(b, 101u8, 0u8, 100u8, 1u8, first, last))
+    rejected_late.push(hs_craft_load_v1(b, 1u32, 1u16, 0u16, last))
+    rejected_late.push(hs_craft_records_v1(dup_battery_payload.view_of(), 2u32, [], 0u32))
+    assert hs_rejects_all(rejected_late, late_now)
+}
+
+// --- 9. Defensive encoding and determinism ---
+
+test "history store encode skips invalid slots instead of emitting malformed records" {
+    let now_bucket = 60_000u64
+    let now = hs_bucket_at(now_bucket, 4u64 * HS_T_MIN)
+    let s = hs_bucket_start(now_bucket)
+    let h = empty_history()
+    let l = empty_load_history()
+    let c = empty_capacity_history()
+
+    // now_bucket: invalid battery (level 101), valid load, valid capacity.
+    hs_set_battery(mut h, now_bucket, 101u8, 0u8, 100u8, false, false, s + HS_T_MIN, s + HS_T_MIN)
+    hs_set_load(mut l, now_bucket, 100u32, 1u16, 100u16, s + HS_T_MIN)
+    hs_set_capacity(mut c, now_bucket, 5000u32, 4500u32, s + HS_T_MIN)
+
+    // now_bucket - 1: valid battery, invalid load (peak 0), invalid capacity (design 0).
+    let b1 = now_bucket - 1u64
+    let s1 = hs_bucket_start(b1)
+    hs_set_battery(mut h, b1, 55u8, 50u8, 60u8, true, false, s1 + HS_T_MIN, s1 + 2u64 * HS_T_MIN)
+    hs_set_load(mut l, b1, 100u32, 1u16, 0u16, s1 + HS_T_MIN)
+    hs_set_capacity(mut c, b1, 0u32, 4500u32, s1 + HS_T_MIN)
+
+    // now_bucket - 2: invalid battery (first > last), invalid load (sum < count),
+    // invalid capacity (full 0).
+    let b2 = now_bucket - 2u64
+    let s2 = hs_bucket_start(b2)
+    hs_set_battery(mut h, b2, 50u8, 50u8, 50u8, false, false, s2 + 2u64 * HS_T_MIN, s2 + HS_T_MIN)
+    hs_set_load(mut l, b2, 1u32, 2u16, 1u16, s2 + HS_T_MIN)
+    hs_set_capacity(mut c, b2, 5000u32, 0u32, s2 + HS_T_MIN)
+
+    // now_bucket - 3: invalid battery (last_ns belongs to bucket b2), invalid load
+    // (peak 2001), invalid capacity (design above 1_000_000).
+    let b3 = now_bucket - 3u64
+    hs_set_battery(mut h, b3, 50u8, 50u8, 50u8, false, false, s2 + HS_T_MIN, s2 + 2u64 * HS_T_MIN)
+    hs_set_load(mut l, b3, 2001u32, 1u16, 2001u16, s2 + HS_T_MIN)
+    hs_set_capacity(mut c, b3, 1_000_001u32, 4500u32, s2 + HS_T_MIN)
+
+    // now_bucket - 4: zero timestamps (empty battery slot, zero load last_ns,
+    // zero capacity last_ns).
+    let b4 = now_bucket - 4u64
+    hs_set_battery(mut h, b4, 50u8, 50u8, 50u8, false, false, 0u64, 0u64)
+    hs_set_load(mut l, b4, 1u32, 1u16, 1u16, 0u64)
+    hs_set_capacity(mut c, b4, 5000u32, 4500u32, 0u64)
+
+    // now_bucket - 5: battery first_ns 0 with a valid last_ns, load and capacity
+    // last_ns in bucket b2.
+    let b5 = now_bucket - 5u64
+    let s5 = hs_bucket_start(b5)
+    hs_set_battery(mut h, b5, 50u8, 50u8, 50u8, false, false, 0u64, s5 + HS_T_MIN)
+    hs_set_load(mut l, b5, 1u32, 1u16, 1u16, s2 + HS_T_MIN)
+    hs_set_capacity(mut c, b5, 5000u32, 4500u32, s2 + HS_T_MIN)
+
+    // now_bucket - 6: battery level > high, load sum > count * peak,
+    // capacity full above 1_000_000.
+    let b6 = now_bucket - 6u64
+    let s6 = hs_bucket_start(b6)
+    hs_set_battery(mut h, b6, 70u8, 50u8, 60u8, false, false, s6 + HS_T_MIN, s6 + HS_T_MIN)
+    hs_set_load(mut l, b6, 5u32, 2u16, 2u16, s6 + HS_T_MIN)
+    hs_set_capacity(mut c, b6, 5000u32, 1_000_001u32, s6 + HS_T_MIN)
+
+    // now_bucket - 7: battery low > level, load count 0, capacity design u32 max.
+    let b7 = now_bucket - 7u64
+    let s7 = hs_bucket_start(b7)
+    hs_set_battery(mut h, b7, 50u8, 51u8, 60u8, false, false, s7 + HS_T_MIN, s7 + HS_T_MIN)
+    hs_set_load(mut l, b7, 0u32, 0u16, 0u16, s7 + HS_T_MIN)
+    hs_set_capacity(mut c, b7, 0xFFFFFFFFu32, 4500u32, s7 + HS_T_MIN)
+
+    // now_bucket - 8: valid boundary battery (100%), valid load and capacity.
+    let b8 = now_bucket - 8u64
+    let s8 = hs_bucket_start(b8)
+    hs_set_battery(mut h, b8, 100u8, 0u8, 100u8, false, false, s8 + HS_T_MIN, s8 + HS_T_MIN)
+    hs_set_load(mut l, b8, 2000u32, 1u16, 2000u16, s8 + HS_T_MIN)
+    hs_set_capacity(mut c, b8, 1_000_000u32, 1_000_000u32, s8 + HS_T_MIN)
+
+    // now_bucket - 9: battery low > 100, load sum > count * 2000,
+    // capacity full u32 max.
+    let b9 = now_bucket - 9u64
+    let s9 = hs_bucket_start(b9)
+    hs_set_battery(mut h, b9, 100u8, 101u8, 101u8, false, false, s9 + HS_T_MIN, s9 + HS_T_MIN)
+    hs_set_load(mut l, b9, 2001u32, 1u16, 2000u16, s9 + HS_T_MIN)
+    hs_set_capacity(mut c, b9, 5000u32, 0xFFFFFFFFu32, s9 + HS_T_MIN)
+
+    // now_bucket - 10: valid boundary battery (0%, charging), valid load and
+    // valid capacity with full_mah above design_mah.
+    let b10 = now_bucket - 10u64
+    let s10 = hs_bucket_start(b10)
+    hs_set_battery(mut h, b10, 0u8, 0u8, 0u8, true, false, s10 + HS_T_MIN, s10 + HS_T_MIN)
+    hs_set_load(mut l, b10, 1u32, 1u16, 1u16, s10 + HS_T_MIN)
+    hs_set_capacity(mut c, b10, 4000u32, 4500u32, s10 + HS_T_MIN)
+
+    // now_bucket - 11: invalid battery (charging and discharging both true),
+    // valid load and capacity.
+    let b11 = now_bucket - 11u64
+    let s11 = hs_bucket_start(b11)
+    hs_set_battery(mut h, b11, 60u8, 60u8, 60u8, true, true, s11 + HS_T_MIN, s11 + HS_T_MIN)
+    hs_set_load(mut l, b11, 100u32, 1u16, 100u16, s11 + HS_T_MIN)
+    hs_set_capacity(mut c, b11, 5000u32, 4800u32, s11 + HS_T_MIN)
+
+    // now_bucket - 12: valid discharging-only battery, valid load and capacity.
+    let b12 = now_bucket - 12u64
+    let s12 = hs_bucket_start(b12)
+    hs_set_battery(mut h, b12, 60u8, 60u8, 60u8, false, true, s12 + HS_T_MIN, s12 + HS_T_MIN)
+    hs_set_load(mut l, b12, 150u32, 1u16, 150u16, s12 + HS_T_MIN)
+    hs_set_capacity(mut c, b12, 5000u32, 5000u32, s12 + HS_T_MIN)
+
+    let bytes = encode_history_store(h, l, c, now)
+    assert hs_u16(bytes, 8u64) == 2u16
+    assert hs_u16(bytes, 10u64) == 5u16
+    assert hs_u32(bytes, 12u64) == 4u32
+    assert hs_u32(bytes, 16u64) == 5u32
+    assert hs_u64(bytes, 20u64) == 4u64 * 28u64 + 5u64 * 24u64 + 5u64 * 24u64
+    assert bytes.len() == 32u64 + 4u64 * 28u64 + 5u64 * 24u64 + 5u64 * 24u64
+    assert bytes.len() == 384u64
+    assert hs_u32(bytes, 28u64) == hs_file_crc(bytes)
+
+    // Emitted battery buckets are b12, b10, b8, b1 (oldest to newest); loads and
+    // capacities are b12, b11, b10, b8, now_bucket.
+    let battery_base = 32u64
+    let load_base = battery_base + 4u64 * 28u64
+    let capacity_base = load_base + 5u64 * 24u64
+    assert hs_u64(bytes, battery_base) == b12
+    assert hs_u64(bytes, battery_base + 28u64) == b10
+    assert hs_u64(bytes, battery_base + 56u64) == b8
+    assert hs_u64(bytes, battery_base + 84u64) == b1
+    assert hs_u64(bytes, load_base) == b12
+    assert hs_u64(bytes, load_base + 24u64) == b11
+    assert hs_u64(bytes, load_base + 48u64) == b10
+    assert hs_u64(bytes, load_base + 72u64) == b8
+    assert hs_u64(bytes, load_base + 96u64) == now_bucket
+    assert hs_u64(bytes, capacity_base) == b12
+    assert hs_u64(bytes, capacity_base + 24u64) == b11
+    assert hs_u64(bytes, capacity_base + 48u64) == b10
+    assert hs_u64(bytes, capacity_base + 72u64) == b8
+    assert hs_u64(bytes, capacity_base + 96u64) == now_bucket
+    // Battery flags byte: b12 discharging (2), b10 charging (1), b8 0, b1 charging (1).
+    assert bytes[battery_base + 11u64] == 2u8
+    assert bytes[battery_base + 28u64 + 11u64] == 1u8
+    assert bytes[battery_base + 56u64 + 11u64] == 0u8
+    assert bytes[battery_base + 84u64 + 11u64] == 1u8
+
+    let .Some(data) = decode_history_store(bytes, now) else { assert false; return }
+    assert data.levels.newest_ns == s1 + 2u64 * HS_T_MIN
+    assert data.loads.newest_ns == s + HS_T_MIN
+    assert data.capacity.newest_ns == s + HS_T_MIN
+    let i: u64 = 0u64
+    let battery_kept: u64 = 0u64
+    let load_kept: u64 = 0u64
+    let capacity_kept: u64 = 0u64
+    while i < HISTORY_BUCKET_COUNT {
+        if data.levels.buckets[i].last_ns != 0u64 { battery_kept += 1u64 }
+        if data.loads.buckets[i].last_ns != 0u64 { load_kept += 1u64 }
+        if data.capacity.buckets[i].last_ns != 0u64 { capacity_kept += 1u64 }
+        i += 1u64
+    }
+    assert battery_kept == 4u64 && load_kept == 5u64 && capacity_kept == 5u64
+    assert hs_has_battery(data.levels, b1) && hs_has_battery(data.levels, b8)
+    assert hs_has_battery(data.levels, b10) && hs_has_battery(data.levels, b12)
+    assert hs_has_load(data.loads, now_bucket) && hs_has_load(data.loads, b8)
+    assert hs_has_load(data.loads, b10) && hs_has_load(data.loads, b11)
+    assert hs_has_load(data.loads, b12)
+    assert hs_has_capacity(data.capacity, now_bucket) && hs_has_capacity(data.capacity, b8)
+    assert hs_has_capacity(data.capacity, b10) && hs_has_capacity(data.capacity, b11)
+    assert hs_has_capacity(data.capacity, b12)
+    // Every skipped bucket stayed empty in the section(s) where its slot was invalid.
+    let skipped_all: [u64; 7] = [b2, b3, b4, b5, b6, b7, b9]
+    let k: u64 = 0u64
+    while k < 7u64 {
+        let slot_index = skipped_all[k] % HISTORY_BUCKET_COUNT
+        assert data.levels.buckets[slot_index].last_ns == 0u64
+        assert data.loads.buckets[slot_index].last_ns == 0u64
+        assert data.capacity.buckets[slot_index].last_ns == 0u64
+        k += 1u64
+    }
+    // now_bucket: battery skipped, load/capacity kept.
+    assert data.levels.buckets[now_bucket % HISTORY_BUCKET_COUNT].last_ns == 0u64
+    assert data.loads.buckets[now_bucket % HISTORY_BUCKET_COUNT].sum == 100u32
+    assert data.capacity.buckets[now_bucket % HISTORY_BUCKET_COUNT].design_mah == 5000u32
+    // b1: battery kept, load/capacity skipped.
+    assert data.loads.buckets[b1 % HISTORY_BUCKET_COUNT].last_ns == 0u64
+    assert data.capacity.buckets[b1 % HISTORY_BUCKET_COUNT].last_ns == 0u64
+    assert data.capacity.buckets[b1 % HISTORY_BUCKET_COUNT].design_mah == 0u32
+    // b11: battery skipped (both flags), load/capacity kept.
+    assert data.levels.buckets[b11 % HISTORY_BUCKET_COUNT].last_ns == 0u64
+    assert data.capacity.buckets[b11 % HISTORY_BUCKET_COUNT].full_mah == 4800u32
+    let kept_b1 = data.levels.buckets[b1 % HISTORY_BUCKET_COUNT]
+    assert kept_b1.level == 55u8 && kept_b1.low == 50u8 && kept_b1.high == 60u8 && kept_b1.charging
+    assert !kept_b1.discharging
+    let kept_b8 = data.levels.buckets[b8 % HISTORY_BUCKET_COUNT]
+    assert kept_b8.level == 100u8 && kept_b8.low == 0u8 && kept_b8.high == 100u8 && !kept_b8.charging
+    assert !kept_b8.discharging
+    let kept_b10 = data.levels.buckets[b10 % HISTORY_BUCKET_COUNT]
+    assert kept_b10.level == 0u8 && kept_b10.low == 0u8 && kept_b10.high == 0u8 && kept_b10.charging
+    let kept_b12 = data.levels.buckets[b12 % HISTORY_BUCKET_COUNT]
+    assert kept_b12.level == 60u8 && !kept_b12.charging && kept_b12.discharging
+    let kept_load_now = data.loads.buckets[now_bucket % HISTORY_BUCKET_COUNT]
+    assert kept_load_now.sum == 100u32 && kept_load_now.count == 1u16 && kept_load_now.peak == 100u16
+    let kept_cap_b8 = data.capacity.buckets[b8 % HISTORY_BUCKET_COUNT]
+    assert kept_cap_b8.design_mah == 1_000_000u32 && kept_cap_b8.full_mah == 1_000_000u32
+    let kept_cap_b10 = data.capacity.buckets[b10 % HISTORY_BUCKET_COUNT]
+    assert kept_cap_b10.design_mah == 4000u32 && kept_cap_b10.full_mah == 4500u32
+    let kept_cap_b12 = data.capacity.buckets[b12 % HISTORY_BUCKET_COUNT]
+    assert kept_cap_b12.design_mah == 5000u32 && kept_cap_b12.full_mah == 5000u32
+}
+
+test "history store encoding is deterministic across insertion order and ring metadata" {
+    let now_bucket = 70_000u64
+    let now = hs_bucket_at(now_bucket, 2u64 * HS_T_MIN)
+
+    // Forward insertion.
+    let hf = empty_history()
+    let lf = empty_load_history()
+    let cf = empty_capacity_history()
+    record_history(mut hf, hs_bucket_at(now_bucket - 5u64, HS_T_MIN), hs_reading(40u64, ChargeState.Charging))
+    record_load(mut lf, hs_bucket_at(now_bucket - 5u64, HS_T_MIN), .Some(120i64))
+    record_capacity(mut cf, hs_bucket_at(now_bucket - 5u64, HS_T_MIN), hs_capacity_reading(5000u32, 4500u32))
+    record_history(mut hf, hs_bucket_at(now_bucket - 3u64, HS_T_MIN), hs_reading_disconnected(70u64, ChargeState.Charging))
+    record_history(mut hf, hs_bucket_at(now_bucket - 3u64, 2u64 * HS_T_MIN), hs_reading_disconnected(60u64, ChargeState.Discharging))
+    record_load(mut lf, hs_bucket_at(now_bucket - 3u64, HS_T_MIN), .Some(150i64))
+    record_load(mut lf, hs_bucket_at(now_bucket - 3u64, 2u64 * HS_T_MIN), .Some(300i64))
+    record_capacity(mut cf, hs_bucket_at(now_bucket - 3u64, HS_T_MIN), hs_capacity_reading(5000u32, 4600u32))
+    record_capacity(mut cf, hs_bucket_at(now_bucket - 3u64, 2u64 * HS_T_MIN), hs_capacity_reading(5000u32, 4700u32))
+    record_history(mut hf, hs_bucket_at(now_bucket, HS_T_MIN), hs_reading_disconnected(50u64, ChargeState.Discharging))
+    record_load(mut lf, hs_bucket_at(now_bucket, HS_T_MIN), .Some(200i64))
+    record_capacity(mut cf, hs_bucket_at(now_bucket, HS_T_MIN), hs_capacity_reading(5000u32, 4800u32))
+
+    // Reverse insertion of the same samples.
+    let hr = empty_history()
+    let lr = empty_load_history()
+    let cr = empty_capacity_history()
+    record_history(mut hr, hs_bucket_at(now_bucket, HS_T_MIN), hs_reading_disconnected(50u64, ChargeState.Discharging))
+    record_load(mut lr, hs_bucket_at(now_bucket, HS_T_MIN), .Some(200i64))
+    record_capacity(mut cr, hs_bucket_at(now_bucket, HS_T_MIN), hs_capacity_reading(5000u32, 4800u32))
+    record_history(mut hr, hs_bucket_at(now_bucket - 3u64, HS_T_MIN), hs_reading_disconnected(70u64, ChargeState.Charging))
+    record_history(mut hr, hs_bucket_at(now_bucket - 3u64, 2u64 * HS_T_MIN), hs_reading_disconnected(60u64, ChargeState.Discharging))
+    record_load(mut lr, hs_bucket_at(now_bucket - 3u64, 2u64 * HS_T_MIN), .Some(300i64))
+    record_load(mut lr, hs_bucket_at(now_bucket - 3u64, HS_T_MIN), .Some(150i64))
+    record_capacity(mut cr, hs_bucket_at(now_bucket - 3u64, 2u64 * HS_T_MIN), hs_capacity_reading(5000u32, 4700u32))
+    record_capacity(mut cr, hs_bucket_at(now_bucket - 3u64, HS_T_MIN), hs_capacity_reading(5000u32, 4600u32))
+    record_history(mut hr, hs_bucket_at(now_bucket - 5u64, HS_T_MIN), hs_reading(40u64, ChargeState.Charging))
+    record_load(mut lr, hs_bucket_at(now_bucket - 5u64, HS_T_MIN), .Some(120i64))
+    record_capacity(mut cr, hs_bucket_at(now_bucket - 5u64, HS_T_MIN), hs_capacity_reading(5000u32, 4500u32))
+
+    let a = encode_history_store(hf, lf, cf, now)
+    let b = encode_history_store(hr, lr, cr, now)
+    let c = encode_history_store(hf, lf, cf, now)
+    assert hs_bytes_equal(a, b)
+    assert hs_bytes_equal(a, c)
+    let .Some(decoded_a) = decode_history_store(a, now) else { assert false; return }
+    assert hs_expect_same_rings(decoded_a, hf, lf, cf)
+    // The merged bucket now-3 keeps its newest representative (60%, discharging)
+    // and the newest capacity representative (full 4700).
+    let merged_battery = decoded_a.levels.buckets[(now_bucket - 3u64) % HISTORY_BUCKET_COUNT]
+    assert merged_battery.level == 60u8 && !merged_battery.charging && merged_battery.discharging
+    assert merged_battery.low == 60u8 && merged_battery.high == 70u8
+    let merged_capacity = decoded_a.capacity.buckets[(now_bucket - 3u64) % HISTORY_BUCKET_COUNT]
+    assert merged_capacity.design_mah == 5000u32 && merged_capacity.full_mah == 4700u32
+
+    // The rings' newest_ns metadata is not encoded and must not affect bytes.
+    hf.newest_ns = std.u64.MAX
+    lf.newest_ns = 123u64
+    cf.newest_ns = 456u64
+    let d = encode_history_store(hf, lf, cf, now)
+    assert hs_bytes_equal(a, d)
+
+    // Same logical data built directly and dirtied with invalid slots encodes identically.
+    let clean_h = empty_history()
+    let clean_l = empty_load_history()
+    let clean_c = empty_capacity_history()
+    record_history(mut clean_h, hs_bucket_at(now_bucket, HS_T_MIN), hs_reading_disconnected(50u64, ChargeState.Discharging))
+    record_load(mut clean_l, hs_bucket_at(now_bucket, HS_T_MIN), .Some(200i64))
+    record_capacity(mut clean_c, hs_bucket_at(now_bucket, HS_T_MIN), hs_capacity_reading(5000u32, 4800u32))
+    let clean_bytes = encode_history_store(clean_h, clean_l, clean_c, now)
+
+    let dirty_h = empty_history()
+    let dirty_l = empty_load_history()
+    let dirty_c = empty_capacity_history()
+    hs_set_battery(
+        mut dirty_h, now_bucket, 50u8, 50u8, 50u8, false, true,
+        hs_bucket_at(now_bucket, HS_T_MIN), hs_bucket_at(now_bucket, HS_T_MIN),
+    )
+    hs_set_load(mut dirty_l, now_bucket, 200u32, 1u16, 200u16, hs_bucket_at(now_bucket, HS_T_MIN))
+    hs_set_capacity(
+        mut dirty_c, now_bucket, 5000u32, 4800u32, hs_bucket_at(now_bucket, HS_T_MIN),
+    )
+    hs_set_battery(
+        mut dirty_h, now_bucket - 1u64, 101u8, 0u8, 100u8, false, false,
+        hs_bucket_at(now_bucket - 1u64, HS_T_MIN), hs_bucket_at(now_bucket - 1u64, HS_T_MIN),
+    )
+    hs_set_load(
+        mut dirty_l, now_bucket - 2u64, 1u32, 2u16, 1u16,
+        hs_bucket_at(now_bucket - 2u64, HS_T_MIN),
+    )
+    hs_set_battery(
+        mut dirty_h, now_bucket - 3u64, 50u8, 50u8, 50u8, false, false,
+        hs_bucket_at(now_bucket - 3u64, HS_T_MIN), hs_bucket_at(now_bucket - 4u64, HS_T_MIN),
+    )
+    // Invalid capacity slots: zero design, zero full, bucket mismatch, zero time,
+    // out-of-range values, and future bucket.
+    hs_set_capacity(
+        mut dirty_c, now_bucket - 4u64, 0u32, 4500u32, hs_bucket_at(now_bucket - 4u64, HS_T_MIN),
+    )
+    hs_set_capacity(
+        mut dirty_c, now_bucket - 5u64, 5000u32, 0u32, hs_bucket_at(now_bucket - 5u64, HS_T_MIN),
+    )
+    hs_set_capacity(
+        mut dirty_c, now_bucket - 6u64, 5000u32, 4500u32, hs_bucket_at(now_bucket - 5u64, HS_T_MIN),
+    )
+    hs_set_capacity(mut dirty_c, now_bucket - 7u64, 5000u32, 4500u32, 0u64)
+    hs_set_capacity(
+        mut dirty_c, now_bucket - 8u64, 1_000_001u32, 4500u32,
+        hs_bucket_at(now_bucket - 8u64, HS_T_MIN),
+    )
+    hs_set_capacity(
+        mut dirty_c, now_bucket - 9u64, 5000u32, 1_000_001u32,
+        hs_bucket_at(now_bucket - 9u64, HS_T_MIN),
+    )
+    hs_set_capacity(
+        mut dirty_c, now_bucket + 1u64, 5000u32, 4500u32,
+        hs_bucket_at(now_bucket + 1u64, HS_T_MIN),
+    )
+    // A battery slot with both flags set is invalid and skipped as well.
+    hs_set_battery(
+        mut dirty_h, now_bucket - 10u64, 50u8, 50u8, 50u8, true, true,
+        hs_bucket_at(now_bucket - 10u64, HS_T_MIN), hs_bucket_at(now_bucket - 10u64, HS_T_MIN),
+    )
+    let dirty_bytes = encode_history_store(dirty_h, dirty_l, dirty_c, now)
+    assert hs_bytes_equal(clean_bytes, dirty_bytes)
+    assert dirty_bytes.len() == 32u64 + 28u64 + 24u64 + 24u64
+    assert hs_u16(dirty_bytes, 10u64) == 1u16
+    assert hs_u32(dirty_bytes, 12u64) == 1u32 && hs_u32(dirty_bytes, 16u64) == 1u32
+
+    // Decoding and re-encoding is a fixed point.
+    let .Some(decoded) = decode_history_store(a, now) else { assert false; return }
+    let reencoded = encode_history_store(decoded.levels, decoded.loads, decoded.capacity, now)
+    assert hs_bytes_equal(a, reencoded)
+}
+
+// --- 10. No traps on zero, short or pseudo-random input ---
+
+test "history store decode rejects zero and short buffers without trapping" {
+    let now = hs_bucket_at(1_000u64, HS_T_MIN)
+    let zero_lens: [u64; 11] = [
+        0u64, 1u64, 2u64, 7u64, 8u64, 15u64, 16u64, 28u64, 31u64, 32u64, 33u64,
+    ]
+    let i: u64 = 0u64
+    while i < 11u64 {
+        let zeros: Vec<u8> = Vec.zeroed_u8(zero_lens[i])
+        assert decode_history_store(zeros, now) is .None
+        assert decode_history_store(zeros, 0u64) is .None
+        i += 1u64
+    }
+    // Magic bytes alone and magic followed by zeros are still too short.
+    let magic_only = hs_magic()
+    assert decode_history_store(magic_only, now) is .None
+    let magic_padded: Vec<u8> = Vec.zeroed_u8(31u64)
+    let m: u64 = 0u64
+    while m < 8u64 {
+        magic_padded[m] = hs_magic()[m]
+        m += 1u64
+    }
+    assert decode_history_store(magic_padded, now) is .None
+    // A zero buffer of exactly one record's total size is still not a valid header.
+    let zeros_60: Vec<u8> = Vec.zeroed_u8(60u64)
+    assert decode_history_store(zeros_60, now) is .None
+}
+
+test "history store decode survives deterministic pseudo-random garbage" {
+    let now = hs_bucket_at(50_000u64, HS_T_MIN)
+    let lengths: [u64; 10] = [0u64, 1u64, 31u64, 32u64, 33u64, 64u64, 127u64, 136u64, 512u64, 4096u64]
+    let li: u64 = 0u64
+    while li < 10u64 {
+        let n = lengths[li]
+        let buf: Vec<u8> = Vec.with_capacity(n)
+        let state: u64 = 0x9E3779B97F4A7C15u64 ^ n
+        let j: u64 = 0u64
+        while j < n {
+            state = state.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+            buf.push_byte((state >> 33u64).to_u8())
+            j += 1u64
+        }
+        // Force a non-magic first byte so rejection is guaranteed, not probabilistic.
+        if n > 0u64 { buf[0u64] = 0x00u8 }
+        assert decode_history_store(buf, now) is .None
+        li += 1u64
+    }
+
+    // Pseudo-random payloads behind a valid header and valid CRC exercise record
+    // parsing and retention without trapping. Any accidental valid decode must
+    // still keep the runtime empty.
+    let battery_counts: [u64; 5] = [1u64, 2u64, 3u64, 5u64, 8u64]
+    let some_seen: u64 = 0u64
+    let ci: u64 = 0u64
+    while ci < 5u64 {
+        let battery_count = battery_counts[ci]
+        let load_count = 10u64 - battery_count
+        let payload_size = battery_count * 28u64 + load_count * 24u64
+        let payload: Vec<u8> = Vec.with_capacity(payload_size)
+        let state: u64 = 0xD1B54A32D192ED03u64 ^ battery_count
+        let j: u64 = 0u64
+        while j < payload_size {
+            state = state.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+            payload.push_byte((state >> 29u64).to_u8())
+            j += 1u64
+        }
+        // Version 2 with the same records followed by a random capacity section.
+        let v2_capacity_size = 3u64 * 24u64
+        let v2_payload: Vec<u8> = Vec.with_capacity(payload_size + v2_capacity_size)
+        v2_payload.push_bytes(payload.view_of())
+        let v2_state: u64 = 0x94D049BB133111EBu64 ^ battery_count
+        let vj: u64 = 0u64
+        while vj < v2_capacity_size {
+            v2_state = v2_state.wrapping_mul(6364136223846793005u64)
+                .wrapping_add(1442695040888963407u64)
+            v2_payload.push_byte((v2_state >> 29u64).to_u8())
+            vj += 1u64
+        }
+        let store_v2 = hs_craft_store(
+            hs_magic(), 2u16, 3u16,
+            battery_count.to_u32(), load_count.to_u32(), v2_payload.len(), v2_payload,
+        )
+        let decoded_v2 = decode_history_store(store_v2, now)
+        if decoded_v2 is .Some(data) {
+            assert hs_runtime_empty(data.runtime)
+            some_seen += 1u64
+        }
+        // The legacy version 1 header with the same battery/load payload.
+        let store_v1 = hs_craft_store(
+            hs_magic(), 1u16, 0u16,
+            battery_count.to_u32(), load_count.to_u32(), payload.len(), payload,
+        )
+        let decoded = decode_history_store(store_v1, now)
+        if decoded is .Some(data) {
+            assert hs_runtime_empty(data.runtime)
+            assert data.capacity.newest_ns == 0u64
+            some_seen += 1u64
+        }
+        // The same crafted stores decoded at a later time must also not trap.
+        let later = hs_bucket_at(60_000u64, HS_T_MIN)
+        let later_decoded = decode_history_store(store_v2, later)
+        if later_decoded is .Some(data) {
+            assert hs_runtime_empty(data.runtime)
+            some_seen += 1u64
+        }
+        let later_v1 = decode_history_store(store_v1, later)
+        if later_v1 is .Some(data) {
+            assert hs_runtime_empty(data.runtime)
+            some_seen += 1u64
+        }
+        ci += 1u64
+    }
+
+    // Deterministic random-but-structurally-valid records: these must decode to
+    // Some, so the runtime-empty and newest_ns checks are live-exercised here too.
+    let now_bucket = 50_000u64
+    let valid_seen: u64 = 0u64
+    let vi: u64 = 0u64
+    let vstate: u64 = 0xA0761D6478BD642Fu64
+    while vi < 4u64 {
+        vstate = vstate.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        let offset = vstate % HISTORY_BUCKET_COUNT
+        let bucket = now_bucket - offset
+        let first_off = 1u64 + (vstate % 150_000_000_000u64)
+        let last_off = first_off + ((vstate >> 20u64) % 150_000_000_000u64)
+        let bucket_start = bucket * HS_T_BUCKET
+        let first_ns = bucket_start + first_off
+        let last_ns = bucket_start + last_off
+        let level_wide = (vstate >> 32u64) % 101u64
+        let low_wide = (vstate >> 40u64) % (level_wide + 1u64)
+        let high_wide = level_wide + ((vstate >> 48u64) % (101u64 - level_wide))
+        // Flags 0, 1 (charging) or 2 (discharging); 3 is never generated.
+        let flags_byte = ((vstate >> 56u64) % 3u64).to_u8()
+        let count_wide = 1u64 + ((vstate >> 12u64) % 20u64)
+        let peak_wide = 1u64 + ((vstate >> 24u64) % 2000u64)
+        let mean_wide = 1u64 + ((vstate >> 36u64) % peak_wide)
+        let sum_wide = count_wide * mean_wide
+        let design_wide = 1u64 + ((vstate >> 16u64) % 1_000_000u64)
+        let full_wide = 1u64 + ((vstate >> 44u64) % 1_000_000u64)
+        let battery_record = hs_battery_record(
+            bucket, level_wide.to_u8(), low_wide.to_u8(), high_wide.to_u8(),
+            flags_byte, first_ns, last_ns,
+        )
+        let load_record = hs_load_record(
+            bucket, sum_wide.to_u32(), count_wide.to_u16(), peak_wide.to_u16(), last_ns,
+        )
+        let capacity_record = hs_capacity_record(
+            bucket, design_wide.to_u32(), full_wide.to_u32(), last_ns,
+        )
+        let store = hs_craft_records_v2(
+            battery_record.view_of(), 1u32,
+            load_record.view_of(), 1u32,
+            capacity_record.view_of(), 1u32,
+        )
+        let .Some(data) = decode_history_store(store, now) else { assert false; return }
+        assert hs_runtime_empty(data.runtime)
+        assert data.levels.newest_ns == last_ns
+        assert data.loads.newest_ns == last_ns
+        assert data.capacity.newest_ns == last_ns
+        let bslot = data.levels.buckets[bucket % HISTORY_BUCKET_COUNT]
+        assert bslot.level == level_wide.to_u8() && bslot.low == low_wide.to_u8()
+        assert bslot.high == high_wide.to_u8() && bslot.charging == (flags_byte == 1u8)
+        assert bslot.discharging == (flags_byte == 2u8)
+        assert bslot.first_ns == first_ns && bslot.last_ns == last_ns
+        let lslot = data.loads.buckets[bucket % HISTORY_BUCKET_COUNT]
+        assert lslot.sum == sum_wide.to_u32() && lslot.count == count_wide.to_u16()
+        assert lslot.peak == peak_wide.to_u16() && lslot.last_ns == last_ns
+        let cslot = data.capacity.buckets[bucket % HISTORY_BUCKET_COUNT]
+        assert cslot.design_mah == design_wide.to_u32() && cslot.full_mah == full_wide.to_u32()
+        assert cslot.last_ns == last_ns
+        valid_seen += 1u64
+        some_seen += 1u64
+        vi += 1u64
+    }
+    assert valid_seen == 4u64
+    // The sweep must have produced live Some outcomes, not only rejections.
+    assert some_seen >= 4u64
+
+    // A valid record-shaped payload with every byte set to 0xFF must fail validation
+    // in both version 2 (battery + load + capacity) and version 1 (battery + load).
+    let all_ones_payload: Vec<u8> = Vec.zeroed_u8(28u64 + 24u64 + 24u64)
+    let oi: u64 = 0u64
+    while oi < all_ones_payload.len() {
+        all_ones_payload[oi] = 0xFFu8
+        oi += 1u64
+    }
+    let all_ones_v2 = hs_craft_store(
+        hs_magic(), 2u16, 1u16, 1u32, 1u32, 76u64, all_ones_payload,
+    )
+    assert decode_history_store(all_ones_v2, now) is .None
+    let all_ones_v1_payload = all_ones_payload.view_range(0u64, 52u64)
+    let all_ones_v1 = hs_craft_store(
+        hs_magic(), 1u16, 0u16, 1u32, 1u32, 52u64, all_ones_v1_payload,
+    )
+    assert decode_history_store(all_ones_v1, now) is .None
+}
+
+// --- 11. Codec optimization regression coverage ---
+
+// Bit-by-bit CRC-32/ISO-HDLC reference (the original codec implementation),
+// used only by tests to verify the table-driven fast path.
+priv fn hs_crc32_bitwise_update(crc: u32, bytes: [u8]) -> u32 {
+    let state = crc
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        state ^= bytes[i].to_u32()
+        let bit: u64 = 0u64
+        while bit < 8u64 {
+            if (state & 1u32) != 0u32 {
+                state = (state >> 1u32) ^ 0xEDB88320u32
+            } else {
+                state = state >> 1u32
+            }
+            bit += 1u64
+        }
+        i += 1u64
+    }
+    state
+}
+
+priv fn hs_crc32_bitwise(bytes: [u8]) -> u32 {
+    hs_crc32_bitwise_update(0xFFFFFFFFu32, bytes) ^ 0xFFFFFFFFu32
+}
+
+priv fn hs_fnv64(bytes: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        h = (h ^ bytes[i].to_u64()).wrapping_mul(1099511628211u64)
+        i += 1u64
+    }
+    h
+}
+
+test "history store crc32 tables match bitwise reference across sizes and splits" {
+    // Lengths 0..=64 exercise the const byte-table path and every split point.
+    let len: u64 = 0u64
+    while len <= 64u64 {
+        let buf: Vec<u8> = Vec.with_capacity(len)
+        let state: u64 = 0x9E3779B97F4A7C15u64 ^ len
+        let i: u64 = 0u64
+        while i < len {
+            state = state.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+            buf.push_byte((state >> 33u64).to_u8())
+            i += 1u64
+        }
+        let expected = hs_crc32_bitwise(buf)
+        assert history_store_crc32(buf) == expected
+        let cut: u64 = 0u64
+        while cut <= len {
+            let s = history_store_crc32_update(0xFFFFFFFFu32, buf[0u64..cut])
+            let s = history_store_crc32_update(s, buf[cut..len])
+            assert (s ^ 0xFFFFFFFFu32) == expected
+            cut += 1u64
+        }
+        len += 1u64
+    }
+
+    // Slicing-by-16 path (>= 1024 bytes): 16-byte chunks, 8-byte tail and odd
+    // tail lengths, plus incremental splits before/inside/after the threshold.
+    let big_lens: [u64; 12] = [
+        1023u64, 1024u64, 1025u64, 1031u64, 1032u64, 1033u64,
+        2047u64, 2048u64, 4097u64, 65_535u64, 65_536u64, 65_543u64,
+    ]
+    let li: u64 = 0u64
+    while li < 12u64 {
+        let n = big_lens[li]
+        let buf: Vec<u8> = Vec.with_capacity(n)
+        let state: u64 = 0xD1B54A32D192ED03u64 ^ n.wrapping_mul(0x9E3779B97F4A7C15u64)
+        let i: u64 = 0u64
+        while i < n {
+            state = state.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+            buf.push_byte((state >> 29u64).to_u8())
+            i += 1u64
+        }
+        let expected = hs_crc32_bitwise(buf)
+        assert history_store_crc32(buf) == expected
+        let splits: [u64; 14] = [
+            0u64, 1u64, 7u64, 8u64, 15u64, 16u64, 17u64,
+            63u64, 64u64, 511u64, 1023u64, 1024u64, n / 2u64, n - 1u64,
+        ]
+        let si: u64 = 0u64
+        while si < 14u64 {
+            let cut = splits[si]
+            if cut <= n {
+                let s = history_store_crc32_update(0xFFFFFFFFu32, buf[0u64..cut])
+                let s = history_store_crc32_update(s, buf[cut..n])
+                assert (s ^ 0xFFFFFFFFu32) == expected
+            }
+            si += 1u64
+        }
+        // A three-way split crossing the table-derivation threshold.
+        if n > 1024u64 {
+            let s = history_store_crc32_update(0xFFFFFFFFu32, buf[0u64..1023u64])
+            let s = history_store_crc32_update(s, buf[1023u64..1025u64])
+            let s = history_store_crc32_update(s, buf[1025u64..n])
+            assert (s ^ 0xFFFFFFFFu32) == expected
+        }
+        li += 1u64
+    }
+}
+
+test "history store full window wrap ordering skips stale wrapped slots" {
+    // now_bucket % 8640 == 8638: the oldest retained bucket sits at ring index
+    // 8639 and the next bucket wraps to index 0.
+    let now_bucket = 103_678u64
+    assert now_bucket % HISTORY_BUCKET_COUNT == 8638u64
+    let now = hs_bucket_at(now_bucket, 2u64 * HS_T_MIN)
+    let oldest = now_bucket - (HISTORY_BUCKET_COUNT - 1u64)
+    assert oldest % HISTORY_BUCKET_COUNT == 8639u64
+
+    let h = empty_history()
+    let l = empty_load_history()
+    let c = empty_capacity_history()
+    let offset: u64 = 0u64
+    while offset < HISTORY_BUCKET_COUNT {
+        let bucket = now_bucket - offset
+        let first = hs_bucket_at(bucket, HS_T_MIN)
+        let last = hs_bucket_at(bucket, 2u64 * HS_T_MIN)
+        let level = (offset % 101u64).to_u8()
+        // Charging (bit 0) on even offsets, discharging (bit 1) on odd offsets.
+        let charging = offset % 2u64 == 0u64
+        let discharging = offset % 2u64 == 1u64
+        hs_set_battery(mut h, bucket, level, 0u8, 100u8, charging, discharging, first, last)
+        let count = (1u64 + offset % 5u64).to_u16()
+        let peak = (1u64 + offset % 2000u64).to_u16()
+        hs_set_load(mut l, bucket, count.to_u32() * peak.to_u32(), count, peak, last)
+        let design = 5000u32 + (offset % 100u64).to_u32()
+        let full = 4500u32 + (offset % 200u64).to_u32()
+        hs_set_capacity(mut c, bucket, design, full, last)
+        offset += 1u64
+    }
+
+    // The oldest battery and capacity slots (index 8639) hold stale occupants
+    // from bucket now_bucket + 1, which shares the same ring index and must be
+    // skipped. The newest load slot is empty/invalid and must be skipped
+    // independently.
+    let future_bucket = now_bucket + 1u64
+    assert future_bucket % HISTORY_BUCKET_COUNT == 8639u64
+    let future_t = hs_bucket_at(future_bucket, HS_T_MIN)
+    hs_set_battery(mut h, future_bucket, 77u8, 77u8, 77u8, true, false, future_t, future_t)
+    hs_set_load(mut l, now_bucket, 0u32, 0u16, 0u16, 0u64)
+    hs_set_capacity(mut c, future_bucket, 5100u32, 5200u32, future_t)
+
+    let bytes = encode_history_store(h, l, c, now)
+    assert bytes.len() == 32u64 + 8639u64 * 28u64 + 8639u64 * 24u64 + 8639u64 * 24u64
+    assert bytes.len() == 656_596u64
+    assert hs_u16(bytes, 10u64) == 8639u16
+    assert hs_u32(bytes, 12u64) == 8639u32
+    assert hs_u32(bytes, 16u64) == 8639u32
+    assert hs_u64(bytes, 20u64) == 8639u64 * 76u64
+    assert hs_u64(bytes, 20u64) == 656_564u64
+    assert hs_u32(bytes, 28u64) == hs_file_crc(bytes)
+    // Fixed reference bytes (FNV-1a 64) computed independently for this snapshot.
+    assert hs_fnv64(bytes) == HS_WRAP_V2_FNV
+
+    // Battery and capacity records run oldest+1..now (index 0 through 8638
+    // after the wrap), and load records run oldest..now-1, all chronological.
+    let battery_index: u64 = 0u64
+    while battery_index < 8639u64 {
+        let expected_bucket = oldest + 1u64 + battery_index
+        let slot = h.buckets[expected_bucket % HISTORY_BUCKET_COUNT]
+        assert hs_battery_record_matches(bytes, 32u64 + battery_index * 28u64, expected_bucket, slot)
+        battery_index += 1u64
+    }
+    let load_base = 32u64 + 8639u64 * 28u64
+    let load_index: u64 = 0u64
+    while load_index < 8639u64 {
+        let expected_bucket = oldest + load_index
+        let slot = l.buckets[expected_bucket % HISTORY_BUCKET_COUNT]
+        assert hs_load_record_matches(bytes, load_base + load_index * 24u64, expected_bucket, slot)
+        load_index += 1u64
+    }
+    let capacity_base = load_base + 8639u64 * 24u64
+    let capacity_index: u64 = 0u64
+    while capacity_index < 8639u64 {
+        let expected_bucket = oldest + 1u64 + capacity_index
+        let slot = c.buckets[expected_bucket % HISTORY_BUCKET_COUNT]
+        assert hs_capacity_record_matches(
+            bytes, capacity_base + capacity_index * 24u64, expected_bucket, slot,
+        )
+        capacity_index += 1u64
+    }
+
+    let .Some(data) = decode_history_store(bytes, now) else { assert false; return }
+    assert data.levels.newest_ns == hs_bucket_at(now_bucket, 2u64 * HS_T_MIN)
+    assert data.loads.newest_ns == hs_bucket_at(now_bucket - 1u64, 2u64 * HS_T_MIN)
+    assert data.capacity.newest_ns == hs_bucket_at(now_bucket, 2u64 * HS_T_MIN)
+    assert hs_runtime_empty(data.runtime)
+    assert data.levels.buckets[8639u64].last_ns == 0u64
+    assert data.loads.buckets[now_bucket % HISTORY_BUCKET_COUNT].last_ns == 0u64
+    assert data.capacity.buckets[8639u64].last_ns == 0u64
+    let kept_battery = 0u64
+    let kept_loads = 0u64
+    let kept_capacity = 0u64
+    let i: u64 = 0u64
+    while i < HISTORY_BUCKET_COUNT {
+        if data.levels.buckets[i].last_ns != 0u64 { kept_battery += 1u64 }
+        if data.loads.buckets[i].last_ns != 0u64 { kept_loads += 1u64 }
+        if data.capacity.buckets[i].last_ns != 0u64 { kept_capacity += 1u64 }
+        i += 1u64
+    }
+    assert kept_battery == 8639u64 && kept_loads == 8639u64 && kept_capacity == 8639u64
+    assert hs_battery_slot_equal(
+        data.levels.buckets[(oldest + 1u64) % HISTORY_BUCKET_COUNT],
+        h.buckets[(oldest + 1u64) % HISTORY_BUCKET_COUNT],
+    )
+    assert hs_battery_slot_equal(
+        data.levels.buckets[now_bucket % HISTORY_BUCKET_COUNT],
+        h.buckets[now_bucket % HISTORY_BUCKET_COUNT],
+    )
+    assert hs_load_slot_equal(
+        data.loads.buckets[oldest % HISTORY_BUCKET_COUNT],
+        l.buckets[oldest % HISTORY_BUCKET_COUNT],
+    )
+    assert hs_capacity_slot_equal(
+        data.capacity.buckets[(oldest + 1u64) % HISTORY_BUCKET_COUNT],
+        c.buckets[(oldest + 1u64) % HISTORY_BUCKET_COUNT],
+    )
+    assert hs_capacity_slot_equal(
+        data.capacity.buckets[now_bucket % HISTORY_BUCKET_COUNT],
+        c.buckets[now_bucket % HISTORY_BUCKET_COUNT],
+    )
+    // Decoding then re-encoding is a fixed point at the wrap boundary too.
+    let again = encode_history_store(data.levels, data.loads, data.capacity, now)
+    assert hs_bytes_equal(bytes, again)
+}

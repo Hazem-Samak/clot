@@ -1,0 +1,1094 @@
+namespace clot.smc
+
+priv fn key_of(text: str) -> SmcKey {
+    smc_key_from_str(text) ?? SmcKey { code: 0u32 }
+}
+
+priv fn expect_meta_error(result: Result<SmcKeyMeta, SmcError>, expected: SmcError) -> bool {
+    match result {
+        .Err(error) => error == expected,
+        .Ok(_) => false,
+    }
+}
+
+priv fn expect_value_error(result: Result<SmcValue, SmcError>, expected: SmcError) -> bool {
+    match result {
+        .Err(error) => error == expected,
+        .Ok(_) => false,
+    }
+}
+
+priv fn expect_dispatch_error(result: Result<SmcCallReply, SmcError>, expected: SmcError) -> bool {
+    match result {
+        .Err(error) => error == expected,
+        .Ok(_) => false,
+    }
+}
+
+priv fn expect_request_error(result: Result<SmcValidatedRequest, SmcError>, expected: SmcError) -> bool {
+    match result {
+        .Err(error) => error == expected,
+        .Ok(_) => false,
+    }
+}
+
+priv fn expect_open_error(move result: Result<SmcOpenSession, SmcError>, expected: SmcError) -> bool needs { SmcResourceOps } {
+    match move result {
+        .Err(error) => error == expected,
+        .Ok(session) => {
+            smc_close_session(move session)
+            false
+        }
+    }
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, value: u32) {
+    out.push((value & 0xffu32).to_u8())
+    out.push(((value >> 8u32) & 0xffu32).to_u8())
+    out.push(((value >> 16u32) & 0xffu32).to_u8())
+    out.push(((value >> 24u32) & 0xffu32).to_u8())
+}
+
+/// Deterministic offline transport that records every validated request in a MemFs file.
+/// The log stores 3 little-endian u32 fields (selector, input_size, output_capacity) followed
+/// by the complete 80-byte input record, 92 bytes per call.
+layer SmcTransport.Recording: SmcTransport needs { std.sys.Fs } {
+    fn call(request: SmcValidatedRequest) -> SmcCallReply {
+        let log: Vec<u8> = std.sys.Fs.read("calls") ?? Vec.new<u8>()
+        push_u32_le(mut log, request.selector)
+        push_u32_le(mut log, request.input_size.to_u32())
+        push_u32_le(mut log, request.output_capacity.to_u32())
+        let input_bytes = smc_key_data_to_bytes(request.input)
+        let n: u64 = 0u64
+        while n < 80u64 {
+            log.push(input_bytes[n])
+            n += 1u64
+        }
+        std.sys.Fs.write("calls", log) ?? ()
+
+        let output = smc_key_data_zeroed()
+        let key = SmcKey { code: request.input.key }
+        let command = request.input.data8
+
+        if key.code == SMC_KEY_BRSC.code {
+            if command == SMC_CMD_READ_KEY_INFO {
+                output.key_info.data_size = 1u32
+                output.key_info.data_type = SMC_TYPE_UI8
+                output.result = SMC_RESULT_SUCCESS
+                return smc_call_reply(SMC_IOKIT_SUCCESS, 80u64, output)
+            }
+            if command == SMC_CMD_READ_BYTES && request.input.key_info.data_size == 1u32 {
+                output.result = SMC_RESULT_SUCCESS
+                output.bytes[0u64] = 77u8
+                return smc_call_reply(SMC_IOKIT_SUCCESS, 80u64, output)
+            }
+        }
+        if key.code == SMC_KEY_CH0B.code {
+            if command == SMC_CMD_READ_KEY_INFO {
+                output.key_info.data_size = 4u32
+                output.key_info.data_type = SMC_TYPE_UI32
+                output.result = SMC_RESULT_SUCCESS
+                return smc_call_reply(SMC_IOKIT_SUCCESS, 80u64, output)
+            }
+            if command == SMC_CMD_READ_BYTES && request.input.key_info.data_size == 4u32 {
+                output.result = SMC_RESULT_SUCCESS
+                output.bytes[0u64] = 0x12u8
+                output.bytes[1u64] = 0x34u8
+                output.bytes[2u64] = 0x56u8
+                output.bytes[3u64] = 0x78u8
+                return smc_call_reply(SMC_IOKIT_SUCCESS, 80u64, output)
+            }
+        }
+        if key.code == SMC_KEY_CH0C.code {
+            if command == SMC_CMD_READ_KEY_INFO {
+                output.key_info.data_size = 1u32
+                output.key_info.data_type = SMC_TYPE_UI8
+                output.result = SMC_RESULT_SUCCESS
+                // Short first-step reply: must fail before any second call.
+                return smc_call_reply(SMC_IOKIT_SUCCESS, 79u64, output)
+            }
+        }
+        if key.code == SMC_KEY_CHTE.code {
+            if command == SMC_CMD_READ_KEY_INFO {
+                output.key_info.data_size = 4u32
+                output.key_info.data_type = SMC_TYPE_UI32
+                output.result = SMC_RESULT_SUCCESS
+                return smc_call_reply(SMC_IOKIT_SUCCESS, 80u64, output)
+            }
+            if command == SMC_CMD_READ_BYTES && request.input.key_info.data_size == 4u32 {
+                output.result = 0x12u8
+                output.bytes[0u64] = 0xAAu8
+                // Transport failure takes precedence even with a zero count and bad result.
+                return smc_call_reply(-7i32, 0u64, output)
+            }
+        }
+        if key.code == SMC_KEY_BUIC.code {
+            if command == SMC_CMD_READ_KEY_INFO {
+                output.key_info.data_size = 2u32
+                output.key_info.data_type = SMC_TYPE_UI16
+                output.result = SMC_RESULT_SUCCESS
+                return smc_call_reply(SMC_IOKIT_SUCCESS, 80u64, output)
+            }
+            if command == SMC_CMD_READ_BYTES && request.input.key_info.data_size == 2u32 {
+                output.result = 0x12u8
+                output.bytes[0u64] = 0xAAu8
+                output.bytes[1u64] = 0xBBu8
+                return smc_call_reply(SMC_IOKIT_SUCCESS, 80u64, output)
+            }
+        }
+        if key.code == SMC_KEY_BBIF.code {
+            if command == SMC_CMD_READ_KEY_INFO {
+                return smc_call_reply(5i32, 0u64, output)
+            }
+        }
+        if key.code == SMC_KEY_B0AC.code {
+            output.result = SMC_RESULT_KEY_NOT_FOUND
+            return smc_call_reply(SMC_IOKIT_SUCCESS, 80u64, output)
+        }
+        if key.code == SMC_KEY_B0AV.code {
+            if command == SMC_CMD_READ_KEY_INFO {
+                output.key_info.data_size = 33u32
+                output.key_info.data_type = SMC_TYPE_UI8
+                output.result = SMC_RESULT_SUCCESS
+                return smc_call_reply(SMC_IOKIT_SUCCESS, 80u64, output)
+            }
+        }
+        if key.code == SMC_KEY_PPBR.code {
+            if command == SMC_CMD_READ_KEY_INFO {
+                output.key_info.data_size = 1u32
+                output.key_info.data_type = 0u32
+                output.result = SMC_RESULT_SUCCESS
+                return smc_call_reply(SMC_IOKIT_SUCCESS, 80u64, output)
+            }
+        }
+        if key.code == SMC_KEY_BF_D0.code {
+            if command == SMC_CMD_READ_KEY_INFO {
+                output.key_info.data_size = 1u32
+                output.key_info.data_type = SMC_TYPE_UI8
+                output.result = SMC_RESULT_SUCCESS
+                return smc_call_reply(SMC_IOKIT_SUCCESS, 80u64, output)
+            }
+            if command == SMC_CMD_READ_BYTES && request.input.key_info.data_size == 1u32 {
+                output.result = SMC_RESULT_SUCCESS
+                output.bytes[0u64] = 88u8
+                return smc_call_reply(SMC_IOKIT_SUCCESS, 79u64, output)
+            }
+        }
+        if key.code == SMC_KEY_BF_E0.code {
+            if command == SMC_CMD_READ_KEY_INFO {
+                output.key_info.data_size = 1u32
+                output.key_info.data_type = SMC_TYPE_UI8
+                output.result = SMC_RESULT_SUCCESS
+                return smc_call_reply(SMC_IOKIT_SUCCESS, 80u64, output)
+            }
+            if command == SMC_CMD_READ_BYTES && request.input.key_info.data_size == 1u32 {
+                output.result = SMC_RESULT_SUCCESS
+                output.bytes[0u64] = 88u8
+                return smc_call_reply(SMC_IOKIT_SUCCESS, 81u64, output)
+            }
+        }
+        if key.code == SMC_KEY_BF_F0.code {
+            if command == SMC_CMD_READ_KEY_INFO {
+                output.key_info.data_size = 1u32
+                output.key_info.data_type = SMC_TYPE_UI8
+                output.result = SMC_RESULT_SUCCESS
+                return smc_call_reply(SMC_IOKIT_SUCCESS, 80u64, output)
+            }
+            if command == SMC_CMD_READ_BYTES && request.input.key_info.data_size == 1u32 {
+                // Zero returned count with an otherwise zero/valid-looking output.
+                return smc_call_reply(SMC_IOKIT_SUCCESS, 0u64, output)
+            }
+        }
+        smc_call_reply(-1i32, 0u64, smc_key_data_zeroed())
+    }
+}
+
+priv fn fixture_info_brsc() -> [u8; 80] {
+    [
+        0x43u8, 0x53u8, 0x52u8, 0x42u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0x09u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+}
+
+priv fn fixture_bytes_brsc_size1() -> [u8; 80] {
+    [
+        0x43u8, 0x53u8, 0x52u8, 0x42u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0x01u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0x05u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+}
+
+priv fn fixture_info_ch0b() -> [u8; 80] {
+    [
+        0x42u8, 0x30u8, 0x48u8, 0x43u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0x09u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+}
+
+priv fn fixture_bytes_ch0b_size4() -> [u8; 80] {
+    [
+        0x42u8, 0x30u8, 0x48u8, 0x43u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0x04u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0x05u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+}
+
+priv fn calls_log() -> Vec<u8> needs { std.sys.Fs } {
+    std.sys.Fs.read("calls") ?? Vec.new<u8>()
+}
+
+priv fn logged_call_count() -> u64 needs { std.sys.Fs } {
+    calls_log().len() / 92u64
+}
+
+priv fn logged_call_matches(index: u64, expected: [u8; 80]) -> bool needs { std.sys.Fs } {
+    let log = calls_log()
+    let base = index * 92u64
+    if log.len() < base + 92u64 { return false }
+    let selector = log[base].to_u32()
+        | (log[base + 1u64].to_u32() << 8u32)
+        | (log[base + 2u64].to_u32() << 16u32)
+        | (log[base + 3u64].to_u32() << 24u32)
+    let input_size = log[base + 4u64].to_u32()
+        | (log[base + 5u64].to_u32() << 8u32)
+        | (log[base + 6u64].to_u32() << 16u32)
+        | (log[base + 7u64].to_u32() << 24u32)
+    let capacity = log[base + 8u64].to_u32()
+        | (log[base + 9u64].to_u32() << 8u32)
+        | (log[base + 10u64].to_u32() << 16u32)
+        | (log[base + 11u64].to_u32() << 24u32)
+    if selector != SMC_SELECTOR || input_size != 80u32 || capacity != 80u32 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 80u64 {
+        if log[base + 12u64 + i] != expected[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Deterministic non-recording transport for the maximum 32-byte metadata/payload round-trip.
+layer SmcTransport.Full32: SmcTransport {
+    fn call(request: SmcValidatedRequest) -> SmcCallReply {
+        let output = smc_key_data_zeroed()
+        if request.input.key != SMC_KEY_BRSC.code {
+            return smc_call_reply(-1i32, 0u64, output)
+        }
+        if request.input.data8 == SMC_CMD_READ_KEY_INFO {
+            output.key_info.data_size = 32u32
+            output.key_info.data_type = SMC_TYPE_SP78
+            output.key_info.data_attributes = 0x5au8
+            output.result = SMC_RESULT_SUCCESS
+            return smc_call_reply(SMC_IOKIT_SUCCESS, 80u64, output)
+        }
+        if request.input.data8 == SMC_CMD_READ_BYTES && request.input.key_info.data_size == 32u32 {
+            if request.input.key_info.data_type != 0u32 { return smc_call_reply(91i32, 0u64, output) }
+            if request.input.key_info.data_attributes != 0u8 { return smc_call_reply(92i32, 0u64, output) }
+            if request.input.data32 != 0u32 { return smc_call_reply(93i32, 0u64, output) }
+            if request.input.result != 0u8 { return smc_call_reply(94i32, 0u64, output) }
+            if request.input.status != 0u8 { return smc_call_reply(95i32, 0u64, output) }
+            if request.input.vers.release != 0u16 { return smc_call_reply(96i32, 0u64, output) }
+            if request.input.bytes[0u64] != 0u8 || request.input.bytes[31u64] != 0u8 {
+                return smc_call_reply(97i32, 0u64, output)
+            }
+            output.result = SMC_RESULT_SUCCESS
+            let i: u64 = 0u64
+            while i < 32u64 {
+                output.bytes[i] = i.to_u8()
+                i += 1u64
+            }
+            return smc_call_reply(SMC_IOKIT_SUCCESS, 80u64, output)
+        }
+        smc_call_reply(90i32, 0u64, output)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ABI, offsets, deterministic request bytes, and strict request validation
+// ---------------------------------------------------------------------------
+
+test "SMC ABI structs match canonical C layout sizes and alignment with explicit padding" {
+    assert std.mem.size_of<SmcVers>() == 6u64
+    assert std.mem.align_of<SmcVers>() == 2u64
+    assert std.mem.size_of<SmcPLimitData>() == 16u64
+    assert std.mem.align_of<SmcPLimitData>() == 4u64
+    assert std.mem.size_of<SmcKeyInfo>() == 12u64
+    assert std.mem.align_of<SmcKeyInfo>() == 4u64
+    assert std.mem.size_of<SmcKeyData>() == 80u64
+    assert std.mem.align_of<SmcKeyData>() == 4u64
+}
+
+test "SMC key parsing accepts only printable four-byte keys" {
+    let brsc = key_of("BRSC")
+    assert brsc.code == SMC_KEY_BRSC.code
+    assert smc_key_to_str(brsc) == "BRSC"
+    assert smc_key_to_str(key_of("CH0B")) == "CH0B"
+    assert smc_key_to_str(key_of("bfD0")) == "bfD0"
+    let fs_key = match smc_key_from_str("FS! ") {
+        .Some(fs) => fs.code == 0x46532120u32,
+        .None => false,
+    }
+    assert fs_key
+
+    assert smc_key_from_str("") is .None
+    assert smc_key_from_str("ABC") is .None
+    assert smc_key_from_str("ABCDE") is .None
+    assert smc_key_from_str("AB\nD") is .None
+    assert smc_key_from_str("AB\tD") is .None
+}
+
+test "diagnostic key catalog contains exact battery-related key names" {
+    let keys = smc_diagnostic_keys()
+    assert keys.len() == 12u64
+    assert smc_key_to_str(keys[0u64]) == "BRSC"
+    assert smc_key_to_str(keys[1u64]) == "CH0B"
+    assert smc_key_to_str(keys[2u64]) == "CH0C"
+    assert smc_key_to_str(keys[3u64]) == "CHTE"
+    assert smc_key_to_str(keys[4u64]) == "BUIC"
+    assert smc_key_to_str(keys[5u64]) == "BBIF"
+    assert smc_key_to_str(keys[6u64]) == "B0AC"
+    assert smc_key_to_str(keys[7u64]) == "B0AV"
+    assert smc_key_to_str(keys[8u64]) == "PPBR"
+    assert smc_key_to_str(keys[9u64]) == "bfD0"
+    assert smc_key_to_str(keys[10u64]) == "bfE0"
+    assert smc_key_to_str(keys[11u64]) == "bfF0"
+}
+
+test "request fixtures compare every byte of READ_KEY_INFO and READ_BYTES requests" {
+    let info_request = smc_read_key_info_request(SMC_KEY_BRSC)
+    assert info_request.selector == 2u32
+    assert info_request.input_size == 80u64
+    assert info_request.output_capacity == 80u64
+    let info_bytes = smc_key_data_to_bytes(info_request.input)
+    let info_fixture = fixture_info_brsc()
+    let i: u64 = 0u64
+    while i < 80u64 {
+        assert info_bytes[i] == info_fixture[i]
+        i += 1u64
+    }
+    // Padding offsets stay zero and round-trip.
+    assert info_bytes[10u64] == 0u8 && info_bytes[11u64] == 0u8
+    assert info_bytes[37u64] == 0u8 && info_bytes[38u64] == 0u8 && info_bytes[39u64] == 0u8
+    assert info_bytes[43u64] == 0u8
+    let info_round = smc_key_data_from_bytes(info_fixture)
+    assert smc_bytes80_equal(smc_key_data_to_bytes(info_round), info_fixture)
+
+    let value_request = smc_read_bytes_request(SMC_KEY_CH0B, 4u32) ?? info_request
+    assert value_request.selector == 2u32
+    assert value_request.input_size == 80u64
+    assert value_request.output_capacity == 80u64
+    let value_bytes = smc_key_data_to_bytes(value_request.input)
+    let value_fixture = fixture_bytes_ch0b_size4()
+    let j: u64 = 0u64
+    while j < 80u64 {
+        assert value_bytes[j] == value_fixture[j]
+        j += 1u64
+    }
+    let value_round = smc_key_data_from_bytes(value_fixture)
+    assert smc_bytes80_equal(smc_key_data_to_bytes(value_round), value_fixture)
+
+    assert smc_read_bytes_request(SMC_KEY_CH0B, 0u32) is .None
+    assert smc_read_bytes_request(SMC_KEY_CH0B, 33u32) is .None
+    match smc_read_bytes_request(SMC_KEY_CH0B, 32u32) {
+        .Some(full) => {
+            assert full.input.key_info.data_size == 32u32
+            assert smc_key_data_to_bytes(full.input)[28u64] == 32u8
+            assert smc_key_data_to_bytes(full.input)[42u64] == 5u8
+        }
+        .None => assert false,
+    }
+}
+
+test "record byte offsets match ABI field positions for marker values" {
+    let data = smc_key_data_zeroed()
+    data.key = 0x11223344u32
+    data.vers.major = 0xA1u8
+    data.vers.minor = 0xA2u8
+    data.vers.build = 0xA3u8
+    data.vers.reserved = 0xA4u8
+    data.vers.release = 0xB1B2u16
+    data.vers_pad = [0xC1u8, 0xC2u8]
+    data.p_limit_data.version = 0xD1D2u16
+    data.p_limit_data.length = 0xD3D4u16
+    data.p_limit_data.cpu_p_limit = 0xE1E2E3E4u32
+    data.p_limit_data.gpu_p_limit = 0xE5E6E7E8u32
+    data.p_limit_data.mem_p_limit = 0xE9EAEBECu32
+    data.key_info.data_size = 0x01020304u32
+    data.key_info.data_type = 0x05060708u32
+    data.key_info.data_attributes = 0x5Au8
+    data.key_info.trailing_pad = [0x61u8, 0x62u8, 0x63u8]
+    data.result = 0x71u8
+    data.status = 0x72u8
+    data.data8 = 0x73u8
+    data.data8_pad = 0x74u8
+    data.data32 = 0x81828384u32
+    data.bytes[0u64] = 0x91u8
+    data.bytes[31u64] = 0x9Fu8
+
+    let bytes = smc_key_data_to_bytes(data)
+    assert bytes[0u64] == 0x44u8 && bytes[3u64] == 0x11u8
+    assert bytes[4u64] == 0xA1u8 && bytes[7u64] == 0xA4u8
+    assert bytes[8u64] == 0xB2u8 && bytes[9u64] == 0xB1u8
+    assert bytes[10u64] == 0xC1u8 && bytes[11u64] == 0xC2u8
+    assert bytes[12u64] == 0xD2u8 && bytes[15u64] == 0xD3u8
+    assert bytes[16u64] == 0xE4u8 && bytes[27u64] == 0xE9u8
+    assert bytes[28u64] == 0x04u8 && bytes[31u64] == 0x01u8
+    assert bytes[32u64] == 0x08u8 && bytes[35u64] == 0x05u8
+    assert bytes[36u64] == 0x5Au8
+    assert bytes[37u64] == 0x61u8 && bytes[39u64] == 0x63u8
+    assert bytes[40u64] == 0x71u8 && bytes[41u64] == 0x72u8
+    assert bytes[42u64] == 0x73u8 && bytes[43u64] == 0x74u8
+    assert bytes[44u64] == 0x84u8 && bytes[47u64] == 0x81u8
+    assert bytes[48u64] == 0x91u8 && bytes[79u64] == 0x9Fu8
+}
+
+test "request validation rejects selector, capacities, command, key, size, and every other byte change" {
+    let good = smc_read_bytes_request(SMC_KEY_CH0B, 4u32) ?? smc_read_key_info_request(SMC_KEY_BRSC)
+    assert smc_validate_request(good) is .Ok(_)
+
+    let bad_selector = smc_read_key_info_request(SMC_KEY_BRSC)
+    bad_selector.selector = 3u32
+    assert expect_request_error(smc_validate_request(bad_selector), SmcError.InvalidSelector { selector: 3u32 })
+
+    let bad_input_size = smc_read_key_info_request(SMC_KEY_BRSC)
+    bad_input_size.input_size = 79u64
+    assert expect_request_error(smc_validate_request(bad_input_size), SmcError.InvalidInputSize { size: 79u64 })
+    let big_input_size = smc_read_key_info_request(SMC_KEY_BRSC)
+    big_input_size.input_size = 96u64
+    assert expect_request_error(smc_validate_request(big_input_size), SmcError.InvalidInputSize { size: 96u64 })
+
+    let small_capacity = smc_read_key_info_request(SMC_KEY_BRSC)
+    small_capacity.output_capacity = 79u64
+    assert expect_request_error(
+        smc_validate_request(small_capacity),
+        SmcError.InvalidResponseCapacity { capacity: 79u64 },
+    )
+    let big_capacity = smc_read_key_info_request(SMC_KEY_BRSC)
+    big_capacity.output_capacity = 81u64
+    assert expect_request_error(
+        smc_validate_request(big_capacity),
+        SmcError.InvalidResponseCapacity { capacity: 81u64 },
+    )
+
+    let disallowed = smc_read_key_info_request(key_of("ABCD"))
+    assert expect_request_error(smc_validate_request(disallowed), SmcError.KeyNotAllowed { code: 0x41424344u32 })
+
+    let bad_command = smc_read_key_info_request(SMC_KEY_BRSC)
+    bad_command.input.data8 = 6u8
+    assert expect_request_error(smc_validate_request(bad_command), SmcError.InvalidCommand { command: 6u8 })
+    bad_command.input.data8 = 0u8
+    assert expect_request_error(smc_validate_request(bad_command), SmcError.InvalidCommand { command: 0u8 })
+    bad_command.input.data8 = 10u8
+    assert expect_request_error(smc_validate_request(bad_command), SmcError.InvalidCommand { command: 10u8 })
+
+    let info_with_size = smc_read_key_info_request(SMC_KEY_BRSC)
+    info_with_size.input.key_info.data_size = 1u32
+    assert expect_request_error(smc_validate_request(info_with_size), SmcError.InvalidRequestSize { size: 1u32 })
+
+    let zero_size = smc_read_bytes_request(SMC_KEY_CH0B, 4u32) ?? good
+    zero_size.input.key_info.data_size = 0u32
+    assert expect_request_error(smc_validate_request(zero_size), SmcError.InvalidRequestSize { size: 0u32 })
+    let huge_size = smc_read_bytes_request(SMC_KEY_CH0B, 4u32) ?? good
+    huge_size.input.key_info.data_size = 33u32
+    assert expect_request_error(smc_validate_request(huge_size), SmcError.InvalidRequestSize { size: 33u32 })
+
+    // Every byte other than key (0..3), data_size (28..31), and command (42) must be zero.
+    let canonical = smc_key_data_to_bytes(good.input)
+    let offset: u64 = 0u64
+    while offset < 80u64 {
+        if offset >= 4u64 && offset <= 27u64
+            || offset >= 32u64 && offset <= 41u64
+            || offset == 43u64
+            || offset >= 44u64 {
+            let mutated_bytes = canonical
+            mutated_bytes[offset] = 0x01u8
+            let mutated = smc_read_bytes_request(SMC_KEY_CH0B, 4u32) ?? good
+            mutated.input = smc_key_data_from_bytes(mutated_bytes)
+            assert expect_request_error(smc_validate_request(mutated), SmcError.NonCanonicalRequest)
+        }
+        offset += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Returned count, error ordering, typed widths, and physical bounds
+// ---------------------------------------------------------------------------
+
+test "decode metadata validates returned count before inspecting reply result or metadata" {
+    let output = smc_key_data_zeroed()
+    output.key_info.data_size = 1u32
+    output.key_info.data_type = SMC_TYPE_UI8
+
+    // Witness inverted: a zero count with zero-initialized output is not a valid reply.
+    let zero = smc_call_reply(SMC_IOKIT_SUCCESS, 0u64, smc_key_data_zeroed())
+    assert expect_meta_error(smc_decode_key_info(zero, SMC_KEY_BRSC), SmcError.InvalidResponseSize { size: 0u64 })
+
+    let short = smc_call_reply(SMC_IOKIT_SUCCESS, 79u64, output)
+    assert expect_meta_error(smc_decode_key_info(short, SMC_KEY_BRSC), SmcError.InvalidResponseSize { size: 79u64 })
+    let oversized = smc_call_reply(SMC_IOKIT_SUCCESS, 81u64, output)
+    assert expect_meta_error(smc_decode_key_info(oversized, SMC_KEY_BRSC), SmcError.InvalidResponseSize { size: 81u64 })
+    let huge = smc_call_reply(SMC_IOKIT_SUCCESS, 1024u64, output)
+    assert expect_meta_error(smc_decode_key_info(huge, SMC_KEY_BRSC), SmcError.InvalidResponseSize { size: 1024u64 })
+
+    // Count is checked before SMC result.
+    let bad_result = smc_key_data_zeroed()
+    bad_result.result = 0x12u8
+    let short_bad = smc_call_reply(SMC_IOKIT_SUCCESS, 79u64, bad_result)
+    assert expect_meta_error(
+        smc_decode_key_info(short_bad, SMC_KEY_BRSC),
+        SmcError.InvalidResponseSize { size: 79u64 },
+    )
+
+    // Transport failure is checked first even with count 0 and bad SMC result.
+    let transport_bad = smc_call_reply(5i32, 0u64, bad_result)
+    assert expect_meta_error(
+        smc_decode_key_info(transport_bad, SMC_KEY_BRSC),
+        SmcError.TransportFailure { code: 5i32 },
+    )
+
+    let good = smc_call_reply(SMC_IOKIT_SUCCESS, 80u64, output)
+    match smc_decode_key_info(good, SMC_KEY_BRSC) {
+        .Ok(meta) => {
+            assert meta.data_size == 1u32
+            assert meta.data_type == SMC_TYPE_UI8
+        }
+        .Err(_) => assert false,
+    }
+
+    // Key not found and generic SMC failures with a valid count.
+    let gone = smc_key_data_zeroed()
+    gone.result = SMC_RESULT_KEY_NOT_FOUND
+    assert expect_meta_error(
+        smc_decode_key_info(smc_call_reply(SMC_IOKIT_SUCCESS, 80u64, gone), SMC_KEY_BRSC),
+        SmcError.KeyNotFound,
+    )
+    assert expect_meta_error(
+        smc_decode_key_info(smc_call_reply(SMC_IOKIT_SUCCESS, 80u64, bad_result), SMC_KEY_BRSC),
+        SmcError.SmcFailure { code: 0x12u8 },
+    )
+
+    // Malformed metadata with a valid count.
+    let zero_size = smc_key_data_zeroed()
+    assert expect_meta_error(
+        smc_decode_key_info(smc_call_reply(SMC_IOKIT_SUCCESS, 80u64, zero_size), SMC_KEY_BRSC),
+        SmcError.InvalidDataSize { size: 0u32 },
+    )
+    let big_size = smc_key_data_zeroed()
+    big_size.key_info.data_size = 33u32
+    assert expect_meta_error(
+        smc_decode_key_info(smc_call_reply(SMC_IOKIT_SUCCESS, 80u64, big_size), SMC_KEY_BRSC),
+        SmcError.InvalidDataSize { size: 33u32 },
+    )
+    let no_type = smc_key_data_zeroed()
+    no_type.key_info.data_size = 1u32
+    assert expect_meta_error(
+        smc_decode_key_info(smc_call_reply(SMC_IOKIT_SUCCESS, 80u64, no_type), SMC_KEY_BRSC),
+        SmcError.MissingDataType,
+    )
+}
+
+test "decode value validates returned count, ordering, and real zero decodes only with count 80" {
+    let meta = SmcKeyMeta { key: SMC_KEY_BRSC, data_size: 1u32, data_type: SMC_TYPE_UI8, data_attributes: 0u8 }
+    let zero_stub = smc_key_data_zeroed()
+    assert expect_value_error(
+        smc_decode_value(smc_call_reply(SMC_IOKIT_SUCCESS, 0u64, zero_stub), meta),
+        SmcError.InvalidResponseSize { size: 0u64 },
+    )
+
+    let short = smc_key_data_zeroed()
+    short.bytes[0u64] = 77u8
+    assert expect_value_error(
+        smc_decode_value(smc_call_reply(SMC_IOKIT_SUCCESS, 79u64, short), meta),
+        SmcError.InvalidResponseSize { size: 79u64 },
+    )
+    assert expect_value_error(
+        smc_decode_value(smc_call_reply(SMC_IOKIT_SUCCESS, 81u64, short), meta),
+        SmcError.InvalidResponseSize { size: 81u64 },
+    )
+
+    let bad_result = smc_key_data_zeroed()
+    bad_result.result = 0x12u8
+    assert expect_value_error(
+        smc_decode_value(smc_call_reply(SMC_IOKIT_SUCCESS, 79u64, bad_result), meta),
+        SmcError.InvalidResponseSize { size: 79u64 },
+    )
+    assert expect_value_error(
+        smc_decode_value(smc_call_reply(5i32, 0u64, bad_result), meta),
+        SmcError.TransportFailure { code: 5i32 },
+    )
+    assert expect_value_error(
+        smc_decode_value(smc_call_reply(SMC_IOKIT_SUCCESS, 80u64, bad_result), meta),
+        SmcError.SmcFailure { code: 0x12u8 },
+    )
+
+    // A real zero byte with an exact 80-byte reply is valid.
+    match smc_decode_value(smc_call_reply(SMC_IOKIT_SUCCESS, 80u64, zero_stub), meta) {
+        .Ok(value) => {
+            assert smc_ui8_value(value) == .Some(0u8)
+            assert smc_percent_value(value) == .Some(0u8)
+        }
+        .Err(_) => assert false,
+    }
+
+    let big_meta = SmcKeyMeta { key: SMC_KEY_BRSC, data_size: 33u32, data_type: SMC_TYPE_UI8, data_attributes: 0u8 }
+    assert expect_value_error(
+        smc_decode_value(smc_call_reply(SMC_IOKIT_SUCCESS, 80u64, zero_stub), big_meta),
+        SmcError.InvalidDataSize { size: 33u32 },
+    )
+    let empty_meta = SmcKeyMeta { key: SMC_KEY_BRSC, data_size: 0u32, data_type: SMC_TYPE_UI8, data_attributes: 0u8 }
+    assert expect_value_error(
+        smc_decode_value(smc_call_reply(SMC_IOKIT_SUCCESS, 80u64, zero_stub), empty_meta),
+        SmcError.InvalidDataSize { size: 0u32 },
+    )
+    let no_type = SmcKeyMeta { key: SMC_KEY_BRSC, data_size: 1u32, data_type: 0u32, data_attributes: 0u8 }
+    assert expect_value_error(
+        smc_decode_value(smc_call_reply(SMC_IOKIT_SUCCESS, 80u64, zero_stub), no_type),
+        SmcError.MissingDataType,
+    )
+}
+
+priv fn make_value(data_type: u32, data_size: u32) -> SmcValue {
+    let bytes: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        bytes[i] = i.to_u8()
+        i += 1u64
+    }
+    SmcValue { key: SMC_KEY_BRSC, data_type, data_size, bytes }
+}
+
+test "typed decoders require exact widths and reject malformed sizes and types" {
+    assert smc_ui8_value(make_value(SMC_TYPE_UI8, 2u32)) is .None
+    assert smc_ui8_value(make_value(SMC_TYPE_UI8, 32u32)) is .None
+    assert smc_ui16_value(make_value(SMC_TYPE_UI16, 3u32)) is .None
+    assert smc_ui16_value(make_value(SMC_TYPE_UI16, 32u32)) is .None
+    assert smc_ui32_value(make_value(SMC_TYPE_UI32, 5u32)) is .None
+    assert smc_ui32_value(make_value(SMC_TYPE_UI32, 32u32)) is .None
+    assert smc_percent_value(make_value(SMC_TYPE_UI8, 2u32)) is .None
+    assert smc_percent_value(make_value(SMC_TYPE_UI8, 32u32)) is .None
+
+    let ui8_ok = make_value(SMC_TYPE_UI8, 1u32)
+    ui8_ok.bytes[0u64] = 100u8
+    assert smc_ui8_value(ui8_ok) == .Some(100u8)
+    assert smc_percent_value(ui8_ok) == .Some(100u8)
+    assert smc_ui8_value(make_value(SMC_TYPE_UI8, 0u32)) is .None
+
+    let pct_101 = make_value(SMC_TYPE_UI8, 1u32)
+    pct_101.bytes[0u64] = 101u8
+    assert smc_percent_value(pct_101) is .None
+    assert smc_ui8_value(make_value(SMC_TYPE_UI16, 1u32)) is .None
+    assert smc_percent_value(make_value(SMC_TYPE_SI8, 1u32)) is .None
+
+    let ui16_ok = make_value(SMC_TYPE_UI16, 2u32)
+    ui16_ok.bytes[0u64] = 0x12u8
+    ui16_ok.bytes[1u64] = 0x34u8
+    assert smc_ui16_value(ui16_ok) == .Some(0x1234u16)
+    assert smc_ui16_value(make_value(SMC_TYPE_UI16, 0u32)) is .None
+    assert smc_ui16_value(make_value(SMC_TYPE_UI16, 1u32)) is .None
+    assert smc_ui16_value(make_value(SMC_TYPE_UI32, 2u32)) is .None
+
+    let ui32_ok = make_value(SMC_TYPE_UI32, 4u32)
+    ui32_ok.bytes[0u64] = 0x12u8
+    ui32_ok.bytes[1u64] = 0x34u8
+    ui32_ok.bytes[2u64] = 0x56u8
+    ui32_ok.bytes[3u64] = 0x78u8
+    assert smc_ui32_value(ui32_ok) == .Some(0x12345678u32)
+    assert smc_ui32_value(make_value(SMC_TYPE_UI32, 0u32)) is .None
+    assert smc_ui32_value(make_value(SMC_TYPE_UI32, 3u32)) is .None
+    assert smc_ui32_value(make_value(SMC_TYPE_UI16, 4u32)) is .None
+    assert smc_ui32_value(make_value(SMC_TYPE_FLT, 4u32)) is .None
+}
+
+test "witness inverted: noncanonical ui8 metadata keeps raw bytes but cannot reach percent" {
+    let info = smc_key_data_zeroed()
+    info.key_info.data_size = 2u32
+    info.key_info.data_type = SMC_TYPE_UI8
+    let out = smc_key_data_zeroed()
+    out.bytes[0u64] = 80u8
+    out.bytes[1u64] = 255u8
+    match smc_decode_key_info(smc_call_reply(SMC_IOKIT_SUCCESS, 80u64, info), SMC_KEY_BRSC) {
+        .Ok(meta) => match smc_decode_value(smc_call_reply(SMC_IOKIT_SUCCESS, 80u64, out), meta) {
+            .Ok(value) => {
+                assert smc_ui8_value(value) is .None
+                assert smc_percent_value(value) is .None
+                assert smc_byte_at(value, 0u64) == .Some(80u8)
+                assert smc_byte_at(value, 1u64) == .Some(255u8)
+                assert smc_byte_at(value, 2u64) is .None
+            }
+            .Err(_) => assert false,
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "unknown-format raw bytes remain available and physical bounds never trap" {
+    let raw = make_value(SMC_TYPE_SP78, 4u32)
+    assert smc_byte_at(raw, 0u64) == .Some(0u8)
+    assert smc_byte_at(raw, 3u64) == .Some(3u8)
+    assert smc_byte_at(raw, 4u64) is .None
+    assert smc_ui8_value(raw) is .None
+    assert smc_ui16_value(raw) is .None
+    assert smc_ui32_value(raw) is .None
+    assert smc_percent_value(raw) is .None
+
+    // Crafted witness inverted: data_size 33 with index 32 returns None instead of trapping.
+    let crafted = SmcValue { key: SMC_KEY_BRSC, data_type: SMC_TYPE_UI8, data_size: 33u32, bytes: [0u8; 32] }
+    assert smc_byte_at(crafted, 32u64) is .None
+    assert smc_byte_at(crafted, 0u64) is .None
+    let zero_size = SmcValue { key: SMC_KEY_BRSC, data_type: SMC_TYPE_UI8, data_size: 0u32, bytes: [0u8; 32] }
+    assert smc_byte_at(zero_size, 0u64) is .None
+    let full = make_value(SMC_TYPE_UI8, 32u32)
+    assert smc_byte_at(full, 31u64) == .Some(31u8)
+    assert smc_byte_at(full, 32u64) is .None
+}
+
+// ---------------------------------------------------------------------------
+// Closed boundary: exact call sequencing, recording fake, no fall-through
+// ---------------------------------------------------------------------------
+
+test "recording transport sees exact READ_KEY_INFO then READ_BYTES order and byte fixtures" {
+    provide { std.sys.MemFs } {
+        provide { SmcTransport.Recording } {
+            match smc_read_key_value(SMC_KEY_BRSC) {
+                .Ok(value) => {
+                    assert smc_ui8_value(value) == .Some(77u8)
+                    assert smc_percent_value(value) == .Some(77u8)
+                }
+                .Err(_) => assert false,
+            }
+            assert logged_call_count() == 2u64
+            assert calls_log().len() == 184u64
+            assert logged_call_matches(0u64, fixture_info_brsc())
+            assert logged_call_matches(1u64, fixture_bytes_brsc_size1())
+
+            match smc_read_key_value(SMC_KEY_CH0B) {
+                .Ok(value) => assert smc_ui32_value(value) == .Some(0x12345678u32),
+                .Err(_) => assert false,
+            }
+            assert logged_call_count() == 4u64
+            assert logged_call_matches(2u64, fixture_info_ch0b())
+            assert logged_call_matches(3u64, fixture_bytes_ch0b_size4())
+
+            match smc_read_key_metadata(SMC_KEY_BRSC) {
+                .Ok(meta) => {
+                    assert meta.data_size == 1u32
+                    assert meta.data_type == SMC_TYPE_UI8
+                }
+                .Err(_) => assert false,
+            }
+            assert logged_call_count() == 5u64
+            assert logged_call_matches(4u64, fixture_info_brsc())
+        }
+    }
+}
+
+test "closed boundary rejects disallowed keys and malformed requests with zero transport calls" {
+    provide { std.sys.MemFs } {
+        provide { SmcTransport.Recording } {
+            assert expect_meta_error(
+                smc_read_key_metadata(key_of("ABCD")),
+                SmcError.KeyNotAllowed { code: 0x41424344u32 },
+            )
+            assert expect_value_error(
+                smc_read_key_value(key_of("FS! ")),
+                SmcError.KeyNotAllowed { code: 0x46532120u32 },
+            )
+            assert calls_log().len() == 0u64
+
+            let bad_selector = smc_read_key_info_request(SMC_KEY_BRSC)
+            bad_selector.selector = 9u32
+            assert expect_dispatch_error(
+                smc_dispatch(bad_selector),
+                SmcError.InvalidSelector { selector: 9u32 },
+            )
+            let bad_command = smc_read_key_info_request(SMC_KEY_BRSC)
+            bad_command.input.data8 = 6u8
+            assert expect_dispatch_error(
+                smc_dispatch(bad_command),
+                SmcError.InvalidCommand { command: 6u8 },
+            )
+            let bad_capacity = smc_read_key_info_request(SMC_KEY_BRSC)
+            bad_capacity.output_capacity = 81u64
+            assert expect_dispatch_error(
+                smc_dispatch(bad_capacity),
+                SmcError.InvalidResponseCapacity { capacity: 81u64 },
+            )
+            let bad_shape = smc_read_key_info_request(SMC_KEY_BRSC)
+            bad_shape.input.result = 1u8
+            assert expect_dispatch_error(smc_dispatch(bad_shape), SmcError.NonCanonicalRequest)
+            assert calls_log().len() == 0u64
+        }
+    }
+}
+
+test "recording transport proves no second call or fall-through after first-step errors" {
+    provide { std.sys.MemFs } {
+        provide { SmcTransport.Recording } {
+            // First-step SMC key not found: exactly one call.
+            assert expect_value_error(smc_read_key_value(SMC_KEY_B0AC), SmcError.KeyNotFound)
+            assert logged_call_count() == 1u64
+
+            // First-step invalid metadata size 33: exactly one call.
+            assert expect_meta_error(
+                smc_read_key_metadata(SMC_KEY_B0AV),
+                SmcError.InvalidDataSize { size: 33u32 },
+            )
+            assert logged_call_count() == 2u64
+            assert expect_value_error(
+                smc_read_key_value(SMC_KEY_B0AV),
+                SmcError.InvalidDataSize { size: 33u32 },
+            )
+            assert logged_call_count() == 3u64
+
+            // First-step missing data type: exactly one call.
+            assert expect_meta_error(smc_read_key_metadata(SMC_KEY_PPBR), SmcError.MissingDataType)
+            assert logged_call_count() == 4u64
+
+            // First-step transport failure: exactly one call.
+            assert expect_meta_error(
+                smc_read_key_metadata(SMC_KEY_BBIF),
+                SmcError.TransportFailure { code: 5i32 },
+            )
+            assert logged_call_count() == 5u64
+
+            // First-step short returned count: exactly one call, no second request.
+            assert expect_value_error(
+                smc_read_key_value(SMC_KEY_CH0C),
+                SmcError.InvalidResponseSize { size: 79u64 },
+            )
+            assert logged_call_count() == 6u64
+        }
+    }
+}
+
+test "recording transport proves two calls exactly on second-step errors and no partial value" {
+    provide { std.sys.MemFs } {
+        provide { SmcTransport.Recording } {
+            // Second-step transport failure outranks count 0 and SMC result 0x12.
+            assert expect_value_error(
+                smc_read_key_value(SMC_KEY_CHTE),
+                SmcError.TransportFailure { code: -7i32 },
+            )
+            assert logged_call_count() == 2u64
+
+            // Second-step SMC failure rejects partial bytes.
+            assert expect_value_error(
+                smc_read_key_value(SMC_KEY_BUIC),
+                SmcError.SmcFailure { code: 0x12u8 },
+            )
+            assert logged_call_count() == 4u64
+
+            // Second-step short, oversized, and zero counts are rejected.
+            assert expect_value_error(
+                smc_read_key_value(SMC_KEY_BF_D0),
+                SmcError.InvalidResponseSize { size: 79u64 },
+            )
+            assert logged_call_count() == 6u64
+            assert expect_value_error(
+                smc_read_key_value(SMC_KEY_BF_E0),
+                SmcError.InvalidResponseSize { size: 81u64 },
+            )
+            assert logged_call_count() == 8u64
+            assert expect_value_error(
+                smc_read_key_value(SMC_KEY_BF_F0),
+                SmcError.InvalidResponseSize { size: 0u64 },
+            )
+            assert logged_call_count() == 10u64
+        }
+    }
+}
+
+test "maximum 32-byte metadata and payload round-trip through boundary" {
+    provide { SmcTransport.Full32 } {
+        match smc_read_key_metadata(SMC_KEY_BRSC) {
+            .Ok(meta) => {
+                assert meta.key == SMC_KEY_BRSC
+                assert meta.data_size == 32u32
+                assert meta.data_type == SMC_TYPE_SP78
+                assert meta.data_attributes == 0x5au8
+                assert smc_data_type_label(meta.data_type) == "sp78"
+            }
+            .Err(_) => assert false,
+        }
+        match smc_read_key_value(SMC_KEY_BRSC) {
+            .Ok(value) => {
+                assert value.key == SMC_KEY_BRSC
+                assert value.data_type == SMC_TYPE_SP78
+                assert value.data_size == 32u32
+                let i: u64 = 0u64
+                while i < 32u64 {
+                    assert value.bytes[i] == i.to_u8()
+                    i += 1u64
+                }
+                assert smc_byte_at(value, 0u64) == .Some(0u8)
+                assert smc_byte_at(value, 31u64) == .Some(31u8)
+                assert smc_byte_at(value, 32u64) is .None
+                assert smc_ui8_value(value) is .None
+                assert smc_percent_value(value) is .None
+            }
+            .Err(_) => assert false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Future resource ownership and cleanup model exercised with recording fakes
+// ---------------------------------------------------------------------------
+
+priv fn resource_mode() -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text("resource_mode") ?? ""
+}
+
+priv fn set_resource_mode(mode: str) needs { std.sys.Fs } {
+    std.sys.Fs.write("resource_mode", std.bytes.of_str(mode)) ?? ()
+}
+
+priv fn resource_log() -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text("resources_log") ?? ""
+}
+
+priv fn resource_record(op: str, a: u32, b: u32, c: u32, count: u64) needs { std.sys.Fs } {
+    let log = resource_log()
+    log.push(op)
+    if count >= 1u64 {
+        log.push(":")
+        std.text.push_u64(mut log, a.to_u64())
+    }
+    if count >= 2u64 {
+        log.push(":")
+        std.text.push_u64(mut log, b.to_u64())
+    }
+    if count >= 3u64 {
+        log.push(":")
+        std.text.push_u64(mut log, c.to_u64())
+    }
+    log.push(";")
+    std.sys.Fs.write("resources_log", std.bytes.of_str(log)) ?? ()
+}
+
+layer SmcResourceOps.Fake: SmcResourceOps needs { std.sys.Fs } {
+    fn acquire_matching() -> u32 {
+        resource_record("1", 0u32, 0u32, 0u32, 0u64)
+        let mode = resource_mode()
+        if mode == "no_matching" { return 0u32 }
+        101u32
+    }
+    fn acquire_task_send_right() -> u32 {
+        resource_record("2", 0u32, 0u32, 0u32, 0u64)
+        let mode = resource_mode()
+        if mode == "no_task" { return 0u32 }
+        202u32
+    }
+    fn matching_service(main_port: u32, matching: u32) -> u32 {
+        resource_record("3", main_port, matching, 0u32, 2u64)
+        let mode = resource_mode()
+        if mode == "no_service" { return 0u32 }
+        303u32
+    }
+    fn open_service(service: u32, owning_task: u32, connection_type: u32) -> SmcOpenAttempt {
+        resource_record("4", service, owning_task, connection_type, 3u64)
+        let mode = resource_mode()
+        if mode == "open_fail" {
+            return SmcOpenAttempt { kern_return: -7i32, connection: 0u32 }
+        }
+        if mode == "open_zero_conn" {
+            return SmcOpenAttempt { kern_return: 0i32, connection: 0u32 }
+        }
+        SmcOpenAttempt { kern_return: 0i32, connection: 404u32 }
+    }
+    fn release_matching(matching: u32) {
+        resource_record("8", matching, 0u32, 0u32, 1u64)
+    }
+    fn release_service(service: u32) {
+        resource_record("7", service, 0u32, 0u32, 1u64)
+    }
+    fn close_connection(connection: u32) {
+        resource_record("6", connection, 0u32, 0u32, 1u64)
+    }
+    fn release_task_send_right(task_port: u32) {
+        resource_record("5", task_port, 0u32, 0u32, 1u64)
+    }
+}
+
+test "future resource model closes a successful connection once and releases service once" {
+    provide { std.sys.MemFs } {
+        provide { SmcResourceOps.Fake } {
+            set_resource_mode("ok")
+            match move smc_open_session() {
+                .Ok(session) => {
+                    assert session.connection == 404u32
+                    assert session.service == 303u32
+                    // Open uses default main port 0, releases task right, leaves connection open.
+                    assert resource_log() == "1;2;3:0:101;4:303:202:0;5:202;"
+                    smc_close_session(move session)
+                    assert resource_log() == "1;2;3:0:101;4:303:202:0;5:202;6:404;7:303;"
+                }
+                .Err(_) => assert false,
+            }
+        }
+    }
+}
+
+test "future resource model releases unconsumed dictionary or service on every failure path" {
+    provide { std.sys.MemFs } {
+        provide { SmcResourceOps.Fake } {
+            set_resource_mode("no_matching")
+            assert expect_open_error(smc_open_session(), SmcError.ServiceUnavailable)
+            assert resource_log() == "1;"
+
+            std.sys.Fs.write("resources_log", []) ?? ()
+            set_resource_mode("no_task")
+            assert expect_open_error(smc_open_session(), SmcError.ServiceUnavailable)
+            // Matching dictionary was acquired but not consumed by the lookup: CFRelease it.
+            assert resource_log() == "1;2;8:101;"
+
+            std.sys.Fs.write("resources_log", []) ?? ()
+            set_resource_mode("no_service")
+            assert expect_open_error(smc_open_session(), SmcError.ServiceUnavailable)
+            // Lookup consumed the dictionary even on failure; only task right is released.
+            assert resource_log() == "1;2;3:0:101;5:202;"
+
+            std.sys.Fs.write("resources_log", []) ?? ()
+            set_resource_mode("open_fail")
+            assert expect_open_error(smc_open_session(), SmcError.OpenFailed { code: -7i32 })
+            // Failed open releases matched service and task right; never closes a connection.
+            assert resource_log() == "1;2;3:0:101;4:303:202:0;5:202;7:303;"
+
+            std.sys.Fs.write("resources_log", []) ?? ()
+            set_resource_mode("open_zero_conn")
+            assert expect_open_error(smc_open_session(), SmcError.OpenFailed { code: 0i32 })
+            assert resource_log() == "1;2;3:0:101;4:303:202:0;5:202;7:303;"
+        }
+    }
+}

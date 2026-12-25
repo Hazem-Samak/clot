@@ -1,0 +1,126 @@
+namespace limitpanel
+
+/// One panel per explicit menu action. Timeout bounds private calls, never the user's dialog.
+priv extern service PanelSys {
+    fn pool_push() -> Option<std.ffi.Ptr<u8>> = "objc_autoreleasePoolPush";
+    fn pool_pop(token: std.ffi.Ptr<u8>) = "objc_autoreleasePoolPop";
+    fn alarm(seconds: u32) -> u32 = "alarm";
+    fn clock_ns(id: i32) -> u64 = "clock_gettime_nsec_np";
+}
+
+priv fn bounded_read() -> Option<u8> needs { PanelSys, ProbeSys, std.Unsafe } {
+    let _ = PanelSys.alarm(8u32)
+    defer { let _ = PanelSys.alarm(0u32) }
+    read_limit()
+}
+
+priv fn consent_still_valid(parent: i32, opened: u64) -> bool needs { PanelSys, SafetySys, PowerCheckSys, std.Unsafe } {
+    session_safe(parent) && on_battery() && fresh_consent(opened, PanelSys.clock_ns(6i32))
+}
+
+priv fn bounded_change(expected: u8, target: u8, parent: i32, opened: u64) -> LimitResult needs { PanelSys, SafetySys, PowerCheckSys, ProbeSys, std.Unsafe } {
+    let _ = PanelSys.alarm(8u32)
+    defer { let _ = PanelSys.alarm(0u32) }
+    change_limit(expected, target, parent, opened)
+}
+
+priv fn report_result(result: LimitResult, target: u8) needs { DialogSys, std.Unsafe } {
+    match result {
+        .Changed => {
+            let title = "Charge limit set to ${target}%"
+            show_notice(title, "Clot verified the new limit. You can change it in System Settings → Battery → Charging.")
+        }
+        .Unchanged => show_notice("Limit unchanged", "The selected limit is already in effect."),
+        .Conflict => show_notice("The limit changed", "Clot left the newer setting alone. Reopen Charge Limit to review it."),
+        .Unavailable => show_notice("Limit unavailable", "Clot could not verify the current setting. No change was requested."),
+        .Unconfirmed => show_notice("Check your charge limit", "The change may have taken effect. Check System Settings → Battery → Charging before trying again."),
+    }
+}
+
+priv fn expired_notice() needs { DialogSys, std.Unsafe } {
+    show_notice("Limit unchanged", "The session expired or conditions changed. Check your power source and reopen Charge Limit.")
+}
+
+priv fn run_panel(inline_request: Option<ReviewRequest>) -> u8 needs { PanelSys, SafetySys, PowerCheckSys, ProbeSys, DialogSys, std.Unsafe } {
+    let parent = match launch_parent() {
+        .Some(pid) => pid,
+        .None => return 2u8,
+    }
+    if !start_dialog() { return 2u8 }
+    if !host_supported() {
+        show_notice("Charge control unavailable", "This preview was tested on an M4 MacBook Air running macOS 27.3 (26C62). Use System Settings → Battery → Charging on this Mac.")
+        return 0u8
+    }
+    if !session_safe(parent) {
+        show_notice("Check for other battery apps", "Quit any other charge managers and extra copies of Clot before changing the limit.")
+        return 0u8
+    }
+    if !on_battery() {
+        show_notice("Unplug to change the limit", "This preview changes limits on battery power only. Disconnect your charger and any powered dock.")
+        return 0u8
+    }
+    if inline_request is .Some(request) {
+        return review_change(parent, request.baseline, request.target, request.opened)
+    }
+    let current = match bounded_read() {
+        .Some(n) => n,
+        .None => {
+            show_notice("Charge limit unavailable", "Clot needs an enabled limit and the five expected choices. Check System Settings → Battery → Charging.")
+            return 0u8
+        }
+    }
+    // The picker and confirmation share a single deadline (CLOCK_MONOTONIC includes sleep).
+    let opened = PanelSys.clock_ns(6i32)
+    let target = match choose_limit(current) {
+        .Some(n) => n,
+        .None => return 0u8,
+    }
+    review_change(parent, current, target, opened)
+}
+
+// Both pickers enter the same path. Never start a fresh clock on review.
+priv fn review_change(parent: i32, current: u8, target: u8, opened: u64) -> u8 needs { PanelSys, SafetySys, PowerCheckSys, ProbeSys, DialogSys, std.Unsafe } {
+    if limit_change_plan(current, target) != .Transition { return 0u8 }
+    if !consent_still_valid(parent, opened) {
+        expired_notice()
+        return 0u8
+    }
+    // The setting may have been edited while the picker was open. Verify the
+    // displayed baseline before confirmation; the writer checks it again.
+    match limit_guard_change(current, target, bounded_read()) {
+        .Proceed => {}
+        .Conflict => {
+            report_result(.Conflict, target)
+            return 0u8
+        }
+        _ => {
+            report_result(.Unavailable, target)
+            return 0u8
+        }
+    }
+    if !consent_still_valid(parent, opened) {
+        expired_notice()
+        return 0u8
+    }
+    if !confirm_limit(current, target) { return 0u8 }
+    if !consent_still_valid(parent, opened) {
+        expired_notice()
+        return 0u8
+    }
+    report_result(bounded_change(current, target, parent, opened), target)
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { PanelSys, SafetySys, PowerCheckSys, ProbeSys, DialogSys, RequestSys, std.Unsafe } {
+        let token = match PanelSys.pool_push() {
+            .Some(t) => t,
+            .None => return 2u8,
+        }
+        defer { PanelSys.pool_pop(token) }
+        match request_mode() {
+            .Some(code) => code,
+            .None => run_panel(.None),
+        }
+    }
+}

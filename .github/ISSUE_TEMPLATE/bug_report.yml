@@ -1,0 +1,72 @@
+name: Bug report
+description: Report a problem with Clot using synthetic values only.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping improve Clot. Do **not** include serial numbers, battery
+        identifiers, usernames, hostnames, personal paths, raw logs, screenshots with
+        identifiers, or credentials. Use synthetic values or redact before posting.
+        Security issues belong in the private reporting process described in
+        `SECURITY.md`, not in a public issue.
+  - type: dropdown
+    id: variant
+    attributes:
+      label: Build variant
+      options:
+        - Standard menu-bar monitor (0.4.0, build 4)
+        - Phase 9 preview (0.9.1, build 91)
+        - Phase 8.6 preview (0.8.6, build 86)
+        - Phase 10 preview (0.12.0, build 120, or later)
+        - CLI
+        - Other / not sure
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version and build
+      description: For example, macOS 27.3 (26C62). Do not include a hostname or username.
+    validations:
+      required: true
+  - type: input
+    id: mac-model
+    attributes:
+      label: Mac model
+      description: For example, Mac16,12. Do not include a serial number.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Use synthetic values and describe what you clicked or ran.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: observed
+    attributes:
+      label: Observed behavior
+    validations:
+      required: true
+  - type: checkboxes
+    id: scope
+    attributes:
+      label: Scope
+      options:
+        - label: This involves History or notifications.
+        - label: This involves charge-limit controls (preview only; never include private diagnostics or credentials).
+        - label: I have removed identifiers, personal paths and raw logs.
+  - type: textarea
+    id: extra
+    attributes:
+      label: Additional context
+      description: Screenshots or redacted notes are welcome if they contain only synthetic data.

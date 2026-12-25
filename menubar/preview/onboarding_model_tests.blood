@@ -1,0 +1,148 @@
+namespace clot
+
+// Offline synthetic tests for the pure first-launch onboarding model.
+// These tests use no native calls and touch no user defaults or windows.
+
+test "onboarding preference key is stable" {
+    assert ONBOARDING_KEY == "ClotOnboardingSeen"
+    assert ONBOARDING_KEY.len() != 0u64
+}
+
+test "onboarding page count matches the ordered page array" {
+    assert ONBOARDING_PAGES.len() == onboarding_page_count()
+    assert onboarding_page_count() == 5u64
+}
+
+test "onboarding pages keep their order and index roundtrip" {
+    let expected: Vec<OnboardingPage> = [
+        OnboardingPage.Welcome,
+        OnboardingPage.PrivacyLocal,
+        OnboardingPage.HistorySaved,
+        OnboardingPage.LimitsCare,
+        OnboardingPage.Ready,
+    ]
+    assert expected.len() == onboarding_page_count()
+    assert onboarding_page_index(OnboardingPage.Welcome) == 0u64
+    assert onboarding_page_index(OnboardingPage.PrivacyLocal) == 1u64
+    assert onboarding_page_index(OnboardingPage.HistorySaved) == 2u64
+    assert onboarding_page_index(OnboardingPage.LimitsCare) == 3u64
+    assert onboarding_page_index(OnboardingPage.Ready) == 4u64
+
+    let index: u64 = 0u64
+    for page in expected {
+        assert onboarding_page_index(page) == index
+        assert onboarding_page_at(index) == .Some(page)
+        assert onboarding_page_at(index) == .Some(ONBOARDING_PAGES[index])
+        index += 1u64
+    }
+    assert index == onboarding_page_count()
+
+    // Every stored page roundtrips through its index.
+    let all: u64 = 0u64
+    while all < onboarding_page_count() {
+        let .Some(page) = onboarding_page_at(all) else {
+            assert false
+            return
+        }
+        assert onboarding_page_index(page) == all
+        all += 1u64
+    }
+}
+
+test "onboarding indices outside the page array return none" {
+    assert onboarding_page_at(5u64).is_none()
+    assert onboarding_page_at(6u64).is_none()
+    assert onboarding_page_at(100u64).is_none()
+    assert onboarding_page_at(std.u64.MAX).is_none()
+}
+
+test "onboarding next and previous pages stop at Ready and Welcome" {
+    assert onboarding_previous_page(OnboardingPage.Welcome).is_none()
+    assert onboarding_next_page(OnboardingPage.Welcome) == .Some(OnboardingPage.PrivacyLocal)
+    assert onboarding_previous_page(OnboardingPage.PrivacyLocal) == .Some(OnboardingPage.Welcome)
+    assert onboarding_next_page(OnboardingPage.PrivacyLocal) == .Some(OnboardingPage.HistorySaved)
+    assert onboarding_previous_page(OnboardingPage.HistorySaved) == .Some(OnboardingPage.PrivacyLocal)
+    assert onboarding_next_page(OnboardingPage.HistorySaved) == .Some(OnboardingPage.LimitsCare)
+    assert onboarding_previous_page(OnboardingPage.LimitsCare) == .Some(OnboardingPage.HistorySaved)
+    assert onboarding_next_page(OnboardingPage.LimitsCare) == .Some(OnboardingPage.Ready)
+    assert onboarding_previous_page(OnboardingPage.Ready) == .Some(OnboardingPage.LimitsCare)
+    assert onboarding_next_page(OnboardingPage.Ready).is_none()
+
+    // Deriving next/previous from the page array agrees at every position, including boundaries.
+    let index: u64 = 0u64
+    while index < ONBOARDING_PAGES.len() {
+        let page = ONBOARDING_PAGES[index]
+        let next_expected: Option<OnboardingPage> = if index + 1u64 < ONBOARDING_PAGES.len() {
+            .Some(ONBOARDING_PAGES[index + 1u64])
+        } else {
+            .None
+        }
+        let previous_expected: Option<OnboardingPage> = if index > 0u64 {
+            .Some(ONBOARDING_PAGES[index - 1u64])
+        } else {
+            .None
+        }
+        assert onboarding_next_page(page) == next_expected
+        assert onboarding_previous_page(page) == previous_expected
+        index += 1u64
+    }
+}
+
+test "onboarding copy is present, concise and has unique titles" {
+    let titles: Vec<str> = []
+    let index: u64 = 0u64
+    while index < onboarding_page_count() {
+        let .Some(page) = onboarding_page_at(index) else {
+            assert false
+            return
+        }
+        let title = onboarding_title(page)
+        let body = onboarding_body(page)
+        let primary = onboarding_primary_button(page)
+        assert title.len() != 0u64
+        assert body.len() != 0u64
+        assert primary.len() != 0u64
+        // Short enough for the 440 x ~360 pt onboarding window.
+        assert title.len() <= 40u64
+        assert body.len() <= 200u64
+        // Primary actions: Continue advances, Get Started finishes on the final page only.
+        if page == OnboardingPage.Ready {
+            assert primary == "Get Started"
+        } else {
+            assert primary == "Continue"
+        }
+        titles.push(title.clone())
+        index += 1u64
+    }
+    assert titles.len() == onboarding_page_count()
+    for i in 0..titles.len() {
+        for j in 0..titles.len() {
+            if i != j { assert titles[i] != titles[j] }
+        }
+    }
+    assert onboarding_skip_label() == "Skip"
+    assert onboarding_skip_label().len() != 0u64
+}
+
+test "onboarding shows only when it has not been seen" {
+    // Missing or wrong-typed (None) shows onboarding; only explicit true hides it.
+    assert onboarding_should_show(.None)
+    assert !onboarding_should_show(.Some(true))
+    assert onboarding_should_show(.Some(false))
+}
+
+test "onboarding completion and skip both persist seen" {
+    // Finishing with Get Started or choosing Skip passes true; leaving early passes false.
+    assert onboarding_seen_after(true)
+    assert !onboarding_seen_after(false)
+
+    // Stored value transitions: unseen -> Skip/Get Started -> hidden; early close stays visible.
+    let unseen: Option<bool> = .None
+    assert onboarding_should_show(unseen)
+    let after_skip: Option<bool> = .Some(onboarding_seen_after(true))
+    assert !onboarding_should_show(after_skip)
+    let after_finish: Option<bool> = .Some(onboarding_seen_after(true))
+    assert !onboarding_should_show(after_finish)
+    let after_early_close: Option<bool> = .Some(onboarding_seen_after(false))
+    assert onboarding_should_show(after_early_close)
+}

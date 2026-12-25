@@ -1,0 +1,137 @@
+namespace clot
+
+// Phase 14/16 Battery Info window controller (Blood 0.0.22, AppKit).
+//
+// The controller owns the nonmodal "Battery Info" utility window (Surface.insights), paints the
+// view built in insights_view.blood from the recorded History snapshot, and handles the two
+// actions that originate inside that window:
+//   clotInsightsDone:   close the window (performClose:; the window stays owned for reuse)
+//   clotInsightsExport: write the trailing 30-day History CSV to the Downloads path supplied by
+//                       history_file.m (clot_history_export_path) through the existing atomic
+//                       save bridge (clot_history_save), then report the result in an alert.
+//
+// Export happens only on an explicit click, never on open, on a timer or in the background.
+// Battery Info reads only persisted History and the wall clock; it does not capture a live
+// power snapshot and touches no hardware, preferences or network. All calls run on the main
+// thread.
+
+// Popover-only Foundation bindings for the local timezone offset used by Daily Energy.
+// NSTimeZone, localTimeZone and secondsFromGMT are listed in popover/package.blood.
+priv extern service InsightsSys {
+    @objc_class("NSTimeZone") fn timezone_cls() -> Obj
+    @objc("localTimeZone") fn local_timezone(cls: Obj) -> Obj
+    @objc("secondsFromGMT") fn seconds_from_gmt(zone: Obj) -> i64
+}
+
+// Popover-only export I/O wrapper around the Objective-C file bridge (history_file.m). The
+// export path is computed fresh per call as <Downloads>/Clot-History-YYYYMMDD-HHMMSS.csv; the
+// save call is the same atomic, symlink-safe bridge that writes the History store. No other
+// module touches the filesystem here and no new C code is needed.
+priv extern service InsightsStoreSys {
+    fn export_path() -> std.ffi.CStr = "clot_history_export_path";
+    fn save(path: std.ffi.CStr, bytes: [u8]) -> i64 = "clot_history_save";
+}
+
+/// Reads the local timezone offset in seconds east of UTC for daily_energy. Returns None when
+/// Foundation cannot supply a timezone, so the view can say it fell back to UTC instead of
+/// silently labelling UTC day boundaries as local days.
+priv fn local_offset_seconds() -> Option<i64> needs { InsightsSys } {
+    let cls = InsightsSys.timezone_cls()
+    if cls.raw == 0u64 { return .None }
+    let zone = InsightsSys.local_timezone(cls)
+    if zone.raw == 0u64 { return .None }
+    .Some(InsightsSys.seconds_from_gmt(zone))
+}
+
+/// Writes `csv` to the bridge's fresh Downloads export path. Returns the saved path on success
+/// and None for an empty CSV, an invalid or oversized path, or any bridge failure. The returned
+/// path borrows the bridge's static buffer and stays valid until the next export path call.
+priv fn export_csv(csv: str) -> Option<str> needs { InsightsStoreSys, std.mem.Arena } {
+    if csv.is_empty() { return .None }
+    let raw = InsightsStoreSys.export_path()
+    let text = try { raw.to_str()? } catch { std.Malformed { .. } => return .None }
+    if text.is_empty() || text.len() >= HISTORY_PATH_MAX { return .None }
+    let path = try { std.ffi.CStr.from_str(text)? } catch { std.Malformed { .. } => return .None }
+    let bytes = std.bytes.of_str(csv)
+    if InsightsStoreSys.save(path, bytes) != 0i64 { return .None }
+    .Some(text)
+}
+
+/// Repaints the Battery Info content from one History snapshot copy, the wall clock and the
+/// local timezone offset (None when Foundation cannot supply local time). Returns false when
+/// the view cannot be built.
+priv fn paint_insights(p: Platform) -> bool needs { PopSys, ClotSys, OverviewSys, InsightsSys, std.Unsafe, std.mem.Arena } {
+    let data = history_data(p.surface)
+    let wall_now = ClotSys.clock_monotonic_ns(CLOCK_REALTIME_ID)
+    let offset = local_offset_seconds()
+    let .Some(view) = insights_view(p.observer, data, wall_now, offset) else { return false }
+    defer ClotSys.objc_release(view)
+    PopSys.window_content(p.surface.insights, view)
+    true
+}
+
+/// Repaints the Battery Info window when it exists and is visible. Called with the live Platform
+/// on system appearance changes while the theme is System and after a successful appearance
+/// change in Settings, so an open Battery Info window follows the active palette. No-op when the
+/// window is closed or was never created; it opens no modal and owns no new resources.
+priv fn repaint_insights(p: Platform) needs { PopSys, ClotSys, OverviewSys, InsightsSys, std.Unsafe, std.mem.Arena } {
+    if p.surface.insights.raw != 0 && PopSys.window_visible(p.surface.insights) {
+        let _ = paint_insights(p)
+    }
+}
+
+/// Opens or reuses the owned Battery Info utility window, paints fresh History and presents it.
+/// Called from the Settings footer's Battery Info… button (preference_action).
+priv fn surface_insights(ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, ClotLauncherSys, SettingsSys, OverviewSys, InsightsSys, std.Unsafe, std.mem.Arena } {
+    let p = read_platform(ptr)
+    if p.surface.insights.raw == 0 {
+        let .Some(window) = utility_window("Battery Info", INSIGHTS_WIDTH, INSIGHTS_HEIGHT) else {
+            show_alert("Battery Info unavailable", "Clot could not create the Battery Info window.")
+            return
+        }
+        p.surface.insights = window
+        write_platform(ptr, p)
+    }
+    if !paint_insights(p) {
+        show_alert("Battery Info unavailable", "Clot could not display battery information.")
+        return
+    }
+    present_window(p, p.surface.insights)
+}
+
+/// Handles clotInsightsDone: and clotInsightsExport: from the Battery Info window. Mirrors
+/// history_action's liveness, visibility and owner-window checks and retains the observer and
+/// sender across the modal result alert.
+priv fn insights_action(this: std.ffi.Ptr<u8>, ptr: std.ffi.Ptr<u8>, cmd: Sel, sender: Obj) needs { PopSys, ClotSys, ClotLauncherSys, SettingsSys, OverviewSys, InsightsSys, InsightsStoreSys, std.Unsafe, std.mem.Arena } {
+    let p = read_platform(ptr)
+    let window = p.surface.insights
+    if !p.alive || window.raw == 0 || !PopSys.window_visible(window) { return }
+    let .Some(owner) = PopSys.owner_window(sender) else { return }
+    if owner.raw != window.raw { return }
+    let observer = ClotSys.objc_retain(p.observer)
+    defer ClotSys.objc_release(observer)
+    let keep = ClotSys.objc_retain(sender)
+    defer ClotSys.objc_release(keep)
+    if cmd.raw == ClotSys.sel_register_name(c"clotInsightsDone:").raw {
+        PopSys.close_settings(window, sender)
+        return
+    }
+    if cmd.raw == ClotSys.sel_register_name(c"clotInsightsExport:").raw {
+        let data = history_data(p.surface)
+        let wall_now = ClotSys.clock_monotonic_ns(CLOCK_REALTIME_ID)
+        let csv = history_csv(data.levels, data.loads, data.capacity, wall_now)
+        // Write the CSV before opening any modal alert. export_csv only borrows `csv` and the
+        // bridge path until the synchronous save returns.
+        let exported = export_csv(csv)
+        // The modal alert can pump events, including teardown. Never touch the pre-alert
+        // Platform pointer; recover the live one from the retained observer's context.
+        let .Some(live_ptr) = platform_from_self(this) else { return }
+        let live = read_platform(live_ptr)
+        if !live.alive { return }
+        match exported {
+            .Some(path) => show_alert("History exported", "Saved to ${path}."),
+            .None => show_alert("Could not export History", "Clot could not save the CSV file to your Downloads folder."),
+        }
+        return
+    }
+}

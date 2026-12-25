@@ -1,0 +1,360 @@
+namespace clot
+
+// Offline synthetic tests for the pure settings and Launch at Login model.
+// These tests use no native calls and touch no user defaults or ServiceManagement state.
+
+test "display settings default on when nothing is stored" {
+    assert setting_enabled(.None)
+    assert setting_enabled(.Some(true))
+    assert !setting_enabled(.Some(false))
+
+    assert !hide_percentage_from(.None)
+    assert !hide_details_from(.None)
+    assert hide_percentage_from(.Some(false))
+    assert hide_details_from(.Some(false))
+    assert !hide_percentage_from(.Some(true))
+    assert !hide_details_from(.Some(true))
+}
+
+test "explicit toggle flips the effective display setting" {
+    assert !toggled_setting(.None)
+    assert !toggled_setting(.Some(true))
+    assert toggled_setting(.Some(false))
+
+    // Off -> on -> off through the same helper used by the native callbacks.
+    let stored: Option<bool> = .None
+    let first = toggled_setting(stored)
+    assert !first
+    let after_first: Option<bool> = .Some(first)
+    assert hide_percentage_from(after_first)
+    assert !setting_enabled(after_first)
+
+    let second = toggled_setting(after_first)
+    assert second
+    let after_second: Option<bool> = .Some(second)
+    assert !hide_percentage_from(after_second)
+    assert setting_enabled(after_second)
+}
+
+test "settings keys are distinct and stable" {
+    assert SETTINGS_KEY_SHOW_PERCENTAGE == "ClotShowPercentage"
+    assert SETTINGS_KEY_SHOW_DETAILS == "ClotShowBatteryDetails"
+    assert SETTINGS_KEY_SHOW_PERCENTAGE != SETTINGS_KEY_SHOW_DETAILS
+    assert SETTINGS_KEY_SHOW_PERCENTAGE.len() != 0
+    assert SETTINGS_KEY_SHOW_DETAILS.len() != 0
+}
+
+test "menu bar display constants are stable and distinct" {
+    assert SETTINGS_KEY_MENU_BAR_DISPLAY == "ClotMenuBarDisplay"
+    assert SETTINGS_KEY_MENU_BAR_DISPLAY.len() != 0
+    assert SETTINGS_KEY_MENU_BAR_DISPLAY != SETTINGS_KEY_SHOW_PERCENTAGE
+    assert SETTINGS_KEY_MENU_BAR_DISPLAY != SETTINGS_KEY_SHOW_DETAILS
+    assert MENU_BAR_DISPLAY_NAME_ICON_PERCENTAGE == "icon_percentage"
+    assert MENU_BAR_DISPLAY_NAME_ICON_ONLY == "icon_only"
+    assert MENU_BAR_DISPLAY_NAME_PERCENTAGE_ONLY == "percentage_only"
+    assert MENU_BAR_DISPLAY_NAME_ICON_PERCENTAGE != MENU_BAR_DISPLAY_NAME_ICON_ONLY
+    assert MENU_BAR_DISPLAY_NAME_ICON_PERCENTAGE != MENU_BAR_DISPLAY_NAME_PERCENTAGE_ONLY
+    assert MENU_BAR_DISPLAY_NAME_ICON_ONLY != MENU_BAR_DISPLAY_NAME_PERCENTAGE_ONLY
+}
+
+test "menu bar display stored strings roundtrip every valid option" {
+    let displays: Vec<MenuBarDisplay> = [
+        MenuBarDisplay.IconAndPercentage,
+        MenuBarDisplay.IconOnly,
+        MenuBarDisplay.PercentageOnly,
+    ]
+    for display in displays {
+        let name = menu_bar_display_stored_name(display)
+        assert name.len() != 0u64
+        assert menu_bar_display_from_stored(.Some(name.clone())) == .Some(display)
+    }
+    assert menu_bar_display_from_stored(.Some("icon_percentage")) == .Some(MenuBarDisplay.IconAndPercentage)
+    assert menu_bar_display_from_stored(.Some("icon_only")) == .Some(MenuBarDisplay.IconOnly)
+    assert menu_bar_display_from_stored(.Some("percentage_only")) == .Some(MenuBarDisplay.PercentageOnly)
+    assert menu_bar_display_stored_name(MenuBarDisplay.IconAndPercentage) == "icon_percentage"
+    assert menu_bar_display_stored_name(MenuBarDisplay.IconOnly) == "icon_only"
+    assert menu_bar_display_stored_name(MenuBarDisplay.PercentageOnly) == "percentage_only"
+}
+
+test "menu bar display rejects missing unknown and wrong-casing stored values" {
+    assert menu_bar_display_from_stored(.None).is_none()
+    let rejected = [
+        "",
+        " ",
+        "icon",
+        "percentage",
+        "icon percentage",
+        "icon-and-percentage",
+        "icon__percentage",
+        "icon_percentage ",
+        " icon_percentage",
+        "ICON_PERCENTAGE",
+        "Icon_Percentage",
+        "icon_only\n",
+        "Icon_Only",
+        "ICON_ONLY",
+        "percentage_Only",
+        "PERCENTAGE_ONLY",
+        "Percentage_Only",
+        "both",
+    ]
+    for name in rejected {
+        assert menu_bar_display_from_stored(.Some(name.clone())).is_none()
+    }
+}
+
+test "menu bar display effective migrates the legacy percentage preference" {
+    let displays: Vec<MenuBarDisplay> = [
+        MenuBarDisplay.IconAndPercentage,
+        MenuBarDisplay.IconOnly,
+        MenuBarDisplay.PercentageOnly,
+    ]
+    for display in displays {
+        let name = menu_bar_display_stored_name(display)
+        assert menu_bar_display_effective(.Some(name.clone()), .None) == display
+        assert menu_bar_display_effective(.Some(name.clone()), .Some(true)) == display
+        assert menu_bar_display_effective(.Some(name.clone()), .Some(false)) == display
+    }
+
+    // No valid display mode stored: the legacy Show Percentage toggle decides.
+    assert menu_bar_display_effective(.None, .None) == MenuBarDisplay.IconAndPercentage
+    assert menu_bar_display_effective(.None, .Some(true)) == MenuBarDisplay.IconAndPercentage
+    assert menu_bar_display_effective(.None, .Some(false)) == MenuBarDisplay.IconOnly
+    for bad in ["", "icon", "Icon_Only", "icon_percentage ", "percentage_only!"] {
+        assert menu_bar_display_effective(.Some(bad.clone()), .None) == MenuBarDisplay.IconAndPercentage
+        assert menu_bar_display_effective(.Some(bad.clone()), .Some(true)) == MenuBarDisplay.IconAndPercentage
+        assert menu_bar_display_effective(.Some(bad.clone()), .Some(false)) == MenuBarDisplay.IconOnly
+    }
+
+    // Migrating without a stored display mode keeps the legacy hide_percentage_from result.
+    assert menu_bar_display_shows_percentage(menu_bar_display_effective(.None, .None)) == !hide_percentage_from(.None)
+    assert menu_bar_display_shows_percentage(menu_bar_display_effective(.None, .Some(true))) == !hide_percentage_from(.Some(true))
+    assert menu_bar_display_shows_percentage(menu_bar_display_effective(.None, .Some(false))) == !hide_percentage_from(.Some(false))
+}
+
+test "menu bar display index mapping covers valid options and rejects invalid indices" {
+    assert menu_bar_display_index(MenuBarDisplay.IconAndPercentage) == 0i64
+    assert menu_bar_display_index(MenuBarDisplay.IconOnly) == 1i64
+    assert menu_bar_display_index(MenuBarDisplay.PercentageOnly) == 2i64
+    assert menu_bar_display_from_index(0i64) == .Some(MenuBarDisplay.IconAndPercentage)
+    assert menu_bar_display_from_index(1i64) == .Some(MenuBarDisplay.IconOnly)
+    assert menu_bar_display_from_index(2i64) == .Some(MenuBarDisplay.PercentageOnly)
+    for index in [-3i64, -2i64, -1i64, 3i64, 4i64, 99i64, std.i64.MIN, std.i64.MAX] {
+        assert menu_bar_display_from_index(index).is_none()
+    }
+    let displays: Vec<MenuBarDisplay> = [
+        MenuBarDisplay.IconAndPercentage,
+        MenuBarDisplay.IconOnly,
+        MenuBarDisplay.PercentageOnly,
+    ]
+    for display in displays {
+        assert menu_bar_display_from_index(menu_bar_display_index(display)) == .Some(display)
+    }
+}
+
+test "menu bar display visibility matches each option" {
+    assert menu_bar_display_shows_icon(MenuBarDisplay.IconAndPercentage)
+    assert menu_bar_display_shows_percentage(MenuBarDisplay.IconAndPercentage)
+    assert menu_bar_display_shows_icon(MenuBarDisplay.IconOnly)
+    assert !menu_bar_display_shows_percentage(MenuBarDisplay.IconOnly)
+    assert !menu_bar_display_shows_icon(MenuBarDisplay.PercentageOnly)
+    assert menu_bar_display_shows_percentage(MenuBarDisplay.PercentageOnly)
+}
+
+test "SMAppService status raw values map to definite states" {
+    assert LoginStatus.from_raw(0) == LoginStatus.NotRegistered
+    assert LoginStatus.from_raw(1) == LoginStatus.Enabled
+    assert LoginStatus.from_raw(2) == LoginStatus.RequiresApproval
+    assert LoginStatus.from_raw(3) == LoginStatus.NotFound
+}
+
+test "unrecognized SMAppService status stays unknown and preserves the raw value" {
+    assert LoginStatus.from_raw(-1) == LoginStatus.Unknown(-1)
+    assert LoginStatus.from_raw(4) == LoginStatus.Unknown(4)
+    assert LoginStatus.from_raw(999) == LoginStatus.Unknown(999)
+    assert LoginStatus.from_raw(4) != LoginStatus.NotFound
+    assert LoginStatus.from_raw(4) != LoginStatus.NotRegistered
+}
+
+test "only definite off and on statuses plan a ServiceManagement write" {
+    assert login_action(LoginStatus.NotRegistered) == LoginAction.Register
+    assert login_action(LoginStatus.Enabled) == LoginAction.Unregister
+    assert login_action(LoginStatus.RequiresApproval) == LoginAction.ApprovalRequired
+    assert login_action(LoginStatus.NotFound) == LoginAction.Unavailable
+    assert login_action(LoginStatus.Unknown(7)) == LoginAction.Unexpected(7)
+}
+
+test "click intent comes from the checkmark the user saw" {
+    assert login_intent_for_checked(false) == LoginIntent.Enable
+    assert login_intent_for_checked(true) == LoginIntent.Disable
+}
+
+test "fresh status and clicked intent choose exactly one write or none" {
+    // Enable intent (row was unchecked).
+    assert login_action_for(LoginStatus.NotRegistered, LoginIntent.Enable) == LoginAction.Register
+    assert login_action_for(LoginStatus.Enabled, LoginIntent.Enable) == LoginAction.NoChange
+    assert login_action_for(LoginStatus.RequiresApproval, LoginIntent.Enable) == LoginAction.ApprovalRequired
+    assert login_action_for(LoginStatus.NotFound, LoginIntent.Enable) == LoginAction.Unavailable
+    assert login_action_for(LoginStatus.Unknown(5), LoginIntent.Enable) == LoginAction.Unexpected(5)
+
+    // Disable intent (row was checked).
+    assert login_action_for(LoginStatus.NotRegistered, LoginIntent.Disable) == LoginAction.NoChange
+    assert login_action_for(LoginStatus.Enabled, LoginIntent.Disable) == LoginAction.Unregister
+    assert login_action_for(LoginStatus.RequiresApproval, LoginIntent.Disable) == LoginAction.ApprovalRequired
+    assert login_action_for(LoginStatus.NotFound, LoginIntent.Disable) == LoginAction.Unavailable
+    assert login_action_for(LoginStatus.Unknown(5), LoginIntent.Disable) == LoginAction.Unexpected(5)
+}
+
+test "a stale row never writes in the opposite direction" {
+    // Row showed unchecked (enable) but the login item became enabled before the click.
+    let enable_stale = login_action_for(LoginStatus.Enabled, LoginIntent.Enable)
+    assert enable_stale == LoginAction.NoChange
+    assert verify_login_change(enable_stale, true, LoginStatus.Enabled) == LoginOutcome.NotAttempted
+    // Row showed checked (disable) but the login item was already off before the click.
+    let disable_stale = login_action_for(LoginStatus.NotRegistered, LoginIntent.Disable)
+    assert disable_stale == LoginAction.NoChange
+    assert verify_login_change(disable_stale, true, LoginStatus.NotRegistered) == LoginOutcome.NotAttempted
+    // A pending-approval row is disabled, and even defensively neither intent writes.
+    assert login_action_for(LoginStatus.RequiresApproval, LoginIntent.Enable) == LoginAction.ApprovalRequired
+    assert login_action_for(LoginStatus.RequiresApproval, LoginIntent.Disable) == LoginAction.ApprovalRequired
+}
+
+test "login row is interactive only for register and unregister" {
+    assert login_item_enabled(LoginStatus.NotRegistered)
+    assert login_item_enabled(LoginStatus.Enabled)
+    assert !login_item_enabled(LoginStatus.RequiresApproval)
+    assert !login_item_enabled(LoginStatus.NotFound)
+    assert !login_item_enabled(LoginStatus.Unknown(7))
+}
+
+test "login checkmark is on only when the login item is enabled" {
+    assert !login_item_checked(LoginStatus.NotRegistered)
+    assert login_item_checked(LoginStatus.Enabled)
+    assert !login_item_checked(LoginStatus.RequiresApproval)
+    assert !login_item_checked(LoginStatus.NotFound)
+    assert !login_item_checked(LoginStatus.Unknown(7))
+}
+
+test "guidance is offered for approval, unavailable and unknown statuses" {
+    assert !login_guidance_needed(LoginStatus.NotRegistered)
+    assert !login_guidance_needed(LoginStatus.Enabled)
+    assert login_guidance_needed(LoginStatus.RequiresApproval)
+    assert login_guidance_needed(LoginStatus.NotFound)
+    assert login_guidance_needed(LoginStatus.Unknown(7))
+}
+
+test "login status lines are clear for every state" {
+    assert login_status_line(LoginStatus.NotRegistered) == "Launch at Login: Off"
+    assert login_status_line(LoginStatus.Enabled) == "Launch at Login: On"
+    assert login_status_line(LoginStatus.RequiresApproval) == "Launch at Login: Approval Required"
+    assert login_status_line(LoginStatus.NotFound) == "Launch at Login: Unavailable"
+    assert login_status_line(LoginStatus.Unknown(7)) == "Launch at Login: Unknown Status (7)"
+    assert login_status_line(LoginStatus.Unknown(-3)) == "Launch at Login: Unknown Status (-3)"
+}
+
+test "register outcome requires a reread of enabled or approval required" {
+    assert verify_registration(true, LoginStatus.Enabled) == LoginOutcome.Confirmed
+    assert verify_registration(true, LoginStatus.RequiresApproval) == LoginOutcome.ApprovalRequired
+    assert verify_registration(true, LoginStatus.NotRegistered) == LoginOutcome.Unconfirmed
+    assert verify_registration(true, LoginStatus.NotFound) == LoginOutcome.Unconfirmed
+    assert verify_registration(true, LoginStatus.Unknown(7)) == LoginOutcome.Unconfirmed
+    assert verify_registration(false, LoginStatus.Enabled) == LoginOutcome.Failed
+    assert verify_registration(false, LoginStatus.NotRegistered) == LoginOutcome.Failed
+    assert verify_registration(false, LoginStatus.RequiresApproval) == LoginOutcome.Failed
+}
+
+test "unregister outcome requires a reread of not registered" {
+    assert verify_unregistration(true, LoginStatus.NotRegistered) == LoginOutcome.Confirmed
+    assert verify_unregistration(true, LoginStatus.Enabled) == LoginOutcome.Unconfirmed
+    assert verify_unregistration(true, LoginStatus.RequiresApproval) == LoginOutcome.Unconfirmed
+    assert verify_unregistration(true, LoginStatus.NotFound) == LoginOutcome.Unconfirmed
+    assert verify_unregistration(true, LoginStatus.Unknown(7)) == LoginOutcome.Unconfirmed
+    assert verify_unregistration(false, LoginStatus.NotRegistered) == LoginOutcome.Failed
+    assert verify_unregistration(false, LoginStatus.Enabled) == LoginOutcome.Failed
+}
+
+test "non-write actions never report a confirmed change" {
+    let cases: Vec<LoginAction> = [
+        LoginAction.NoChange,
+        LoginAction.ApprovalRequired,
+        LoginAction.Unavailable,
+        LoginAction.Unexpected(7),
+    ]
+    for action in cases {
+        assert verify_login_change(action, true, LoginStatus.Enabled) == LoginOutcome.NotAttempted
+        assert verify_login_change(action, true, LoginStatus.NotRegistered) == LoginOutcome.NotAttempted
+        assert verify_login_change(action, false, LoginStatus.NotRegistered) == LoginOutcome.NotAttempted
+    }
+    assert verify_login_change(LoginAction.Register, true, LoginStatus.Enabled) == LoginOutcome.Confirmed
+    assert verify_login_change(LoginAction.Unregister, true, LoginStatus.NotRegistered) == LoginOutcome.Confirmed
+}
+
+test "synthetic launch at login sequence writes once per explicit selection" {
+    // Start off. Explicit selection registers once; reread confirms enabled.
+    let status = LoginStatus.from_raw(LOGIN_STATUS_NOT_REGISTERED)
+    let action = login_action(status)
+    assert action == LoginAction.Register
+    assert login_item_enabled(status)
+    let outcome = verify_login_change(action, true, LoginStatus.Enabled)
+    assert outcome == LoginOutcome.Confirmed
+
+    // Next explicit selection turns it off; reread confirms not registered.
+    let action2 = login_action(LoginStatus.Enabled)
+    assert action2 == LoginAction.Unregister
+    let outcome2 = verify_login_change(action2, true, LoginStatus.NotRegistered)
+    assert outcome2 == LoginOutcome.Confirmed
+
+    // A registration that needs approval is not retried or reported as active.
+    let pending = verify_login_change(LoginAction.Register, true, LoginStatus.RequiresApproval)
+    assert pending == LoginOutcome.ApprovalRequired
+    let pending_status = LoginStatus.RequiresApproval
+    assert login_action(pending_status) == LoginAction.ApprovalRequired
+    assert !login_item_enabled(pending_status)
+    assert !login_item_checked(pending_status)
+    assert login_guidance_needed(pending_status)
+
+    // An error is reported as failed even if a reread happens to show the desired state.
+    let failed = verify_login_change(LoginAction.Unregister, false, LoginStatus.NotRegistered)
+    assert failed == LoginOutcome.Failed
+
+    // A success followed by a mismatched reread is unconfirmed, never confirmed.
+    let mismatched = verify_login_change(LoginAction.Register, true, LoginStatus.NotRegistered)
+    assert mismatched == LoginOutcome.Unconfirmed
+}
+
+test "synthetic unexpected statuses never plan a write" {
+    let statuses: Vec<LoginStatus> = [
+        LoginStatus.RequiresApproval,
+        LoginStatus.NotFound,
+        LoginStatus.Unknown(4),
+        LoginStatus.Unknown(-1),
+    ]
+    for status in statuses {
+        let action = login_action(status)
+        assert action != LoginAction.Register
+        assert action != LoginAction.Unregister
+        assert !login_item_enabled(status)
+        assert !login_item_checked(status)
+        assert login_guidance_needed(status)
+        assert verify_login_change(action, true, LoginStatus.Enabled) == LoginOutcome.NotAttempted
+        assert verify_login_change(action, true, LoginStatus.NotRegistered) == LoginOutcome.NotAttempted
+    }
+}
+
+test "login switch passes explicit intent, even when login status changed" {
+    assert login_switch_intent(-1).is_none()
+    assert login_switch_intent(2).is_none()
+    let enable = login_switch_intent(1)
+    let disable = login_switch_intent(0)
+    assert enable.is_some() && disable.is_some()
+    if enable is .Some(intent) {
+        assert login_action_for(.Enabled, intent) == .NoChange
+        assert login_action_for(.NotRegistered, intent) == .Register
+        assert login_action_for(.RequiresApproval, intent) == .ApprovalRequired
+    }
+    if disable is .Some(intent) {
+        assert login_action_for(.NotRegistered, intent) == .NoChange
+        assert login_action_for(.Enabled, intent) == .Unregister
+        assert login_action_for(.NotFound, intent) == .Unavailable
+    }
+}

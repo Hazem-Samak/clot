@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability privately
+    url: https://github.com/Hazem-Samak/clot/security/advisories/new
+    about: Please report security issues privately using GitHub's private vulnerability reporting, not in a public issue.
+  - name: Contributing and development notes
+    url: https://github.com/Hazem-Samak/clot/blob/main/CONTRIBUTING.md
+    about: Build, test and safety-boundary guidance before opening a pull request.

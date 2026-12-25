@@ -1,0 +1,948 @@
+namespace clot
+
+// Phase 14/16 Battery Info window content (Blood 0.0.22, AppKit).
+//
+// insights_view builds only the owned (+1) 504 x 672 pt content NSView placed under the caller's
+// utility window title "Battery Info". The controller in insights.blood owns the window, the
+// History snapshot, the wall clock and all actions. Nothing here reads hardware, files, clocks,
+// preferences or the network, and nothing is written or exported: every number is derived from
+// the supplied recorded History snapshot and the supplied wall-clock `wall_now` (UTC epoch
+// nanoseconds) plus the local UTC offset used for Daily Energy.
+//
+// Honesty rules:
+// - Battery Health shows estimated capacity health (full-charge / design capacity, capped at
+//   100%) from AppleSmartBattery BatteryData readings recorded in the last 30 days, together
+//   with the age of the latest capacity reading in the card caption and tooltips. Empty
+//   capacity history shows em dashes and a placeholder, never a fabricated value or bar.
+// - Charging Sessions are approximate groups of recorded charging intervals (up to 10 minutes
+//   apart); only the three newest are listed and the rest are counted.
+// - Daily Energy is an estimate from recorded System Load intervals in the local timezone;
+//   coverage is shown against 288 five-minute intervals per day and today is labelled partial.
+//   The current local UTC offset is applied to all seven days, which the card and bar tooltips
+//   state; if Foundation cannot supply local time, the card caption, today line and tooltips
+//   say that UTC is being used.
+// - High Charge counts each recorded five-minute interval at or above 80% as five minutes of
+//   observed time; missing intervals are excluded.
+// - Runtime (24h) uses history_runtime_minutes_recent with a 30-minute freshness bound: it is
+//   shown only when the newest recorded battery sample (in any charging state) is within 30
+//   minutes and the recent record is an on-battery discharge trend; otherwise the label states
+//   that there is not enough recent on-battery data.
+//
+// All layout numbers are top-based and converted to AppKit bottom-left frames through
+// overview_rect(..., INSIGHTS_HEIGHT). Palette colors come from history_palette so Battery Info
+// matches the History window (canvas, cards, hairlines, text). Local contrast adjustments keep
+// small secondary text at or above 4.5:1 and data bars at or above 3:1 on both themes without
+// changing History: see insights_secondary and insights_bar_color.
+
+/// Content size and horizontal rhythm (matches History's 504 pt width, 24 pt margins).
+priv const INSIGHTS_WIDTH: f64 = 504.0f64
+priv const INSIGHTS_HEIGHT: f64 = 672.0f64
+priv const INSIGHTS_MARGIN: f64 = 24.0f64
+priv const INSIGHTS_INNER: f64 = 456.0f64
+priv const INSIGHTS_TEXT_X: f64 = 40.0f64
+priv const INSIGHTS_TEXT_W: f64 = 424.0f64
+priv const INSIGHTS_CARD_RADIUS: f64 = 12.0f64
+
+/// Header: title at x = 24..264 and subtitle below, both above the first card at y = 72.
+priv const INSIGHTS_TITLE_TOP: f64 = 18.0f64
+priv const INSIGHTS_TITLE_W: f64 = 240.0f64
+priv const INSIGHTS_TITLE_H: f64 = 28.0f64
+priv const INSIGHTS_SUBTITLE_TOP: f64 = 48.0f64
+priv const INSIGHTS_SUBTITLE_H: f64 = 14.0f64
+
+/// Battery Health card: title row, four stat columns, 60 pt trend plot and axis captions.
+/// Stat columns span x = 40..464 in four widths with three 12 pt gutters:
+/// 80 + 12 + 112 + 12 + 112 + 12 + 84 = 424 = INSIGHTS_TEXT_W.
+/// Worst-case OpenMono 16 pt values: "≈100%" 48.0 in 80, "1000000 mAh" 105.6 in 112,
+/// "100%" 38.4 in 84; captions: "EST. HEALTH" 59.4 in 80, "DESIGN CAPACITY" 81.0 in 112,
+/// "FULL CAPACITY" 70.2 in 112, "LOSS FROM PEAK" 75.6 in 84. The empty-capacity note is
+/// 372 pt wide (x = 80..452, centered on the plot's 266 pt midpoint) so its 59-character body
+/// (336.3 pt) keeps a 35.7 pt margin.
+priv const INSIGHTS_HEALTH_TOP: f64 = 72.0f64
+priv const INSIGHTS_HEALTH_H: f64 = 164.0f64
+priv const INSIGHTS_CARD_TITLE_TOP: f64 = 12.0f64
+priv const INSIGHTS_CARD_TITLE_H: f64 = 15.0f64
+priv const INSIGHTS_CARD_CAPTION_TOP: f64 = 14.0f64
+priv const INSIGHTS_CARD_CAPTION_H: f64 = 12.0f64
+priv const INSIGHTS_STAT_CAPTION_TOP: f64 = 102.0f64
+priv const INSIGHTS_STAT_CAPTION_H: f64 = 11.0f64
+priv const INSIGHTS_STAT_VALUE_TOP: f64 = 114.0f64
+priv const INSIGHTS_STAT_VALUE_H: f64 = 22.0f64
+priv const INSIGHTS_HEALTH_PLOT_TOP: f64 = 146.0f64
+priv const INSIGHTS_HEALTH_PLOT_MID: f64 = 176.0f64
+priv const INSIGHTS_HEALTH_PLOT_BOTTOM: f64 = 206.0f64
+priv const INSIGHTS_HEALTH_PLOT_H: f64 = 60.0f64
+priv const INSIGHTS_HEALTH_PLOT_LEFT: f64 = 72.0f64
+priv const INSIGHTS_HEALTH_GUIDE_LEFT: f64 = 70.0f64
+priv const INSIGHTS_HEALTH_GUIDE_W: f64 = 392.0f64
+priv const INSIGHTS_HEALTH_BAR_W: f64 = 4.0f64
+priv const INSIGHTS_HEALTH_BAR_STEP: f64 = 5.4f64
+priv const INSIGHTS_BAR_RADIUS: f64 = 2.0f64
+priv const INSIGHTS_HEALTH_AXIS_TOP: f64 = 210.0f64
+priv const INSIGHTS_AXIS_W: f64 = 32.0f64
+priv const INSIGHTS_AXIS_H: f64 = 11.0f64
+
+/// Charging Sessions card: 49 pt header (title + approximate note), 22 pt rows, 15 pt overflow
+/// line and 9 pt bottom padding. The card height follows the number of rows shown (0..3).
+priv const INSIGHTS_SESSIONS_GAP: f64 = 8.0f64
+priv const INSIGHTS_SESSIONS_HEADER_H: f64 = 49.0f64
+priv const INSIGHTS_SESSIONS_ROW_H: f64 = 22.0f64
+priv const INSIGHTS_SESSIONS_ROW_TEXT_TOP: f64 = 3.0f64
+priv const INSIGHTS_SESSIONS_OLDER_H: f64 = 15.0f64
+priv const INSIGHTS_SESSIONS_BOTTOM_PAD: f64 = 9.0f64
+priv const INSIGHTS_SESSIONS_MAX_ROWS: u64 = 3u64
+priv const INSIGHTS_SESSIONS_LEVEL_W: f64 = 150.0f64
+priv const INSIGHTS_SESSIONS_RIGHT_X: f64 = 204.0f64
+priv const INSIGHTS_SESSIONS_RIGHT_W: f64 = 260.0f64
+
+/// Daily Energy card: 276 pt text column (x = 40..316) beside a 134 pt 7-bar chart column
+/// (x = 330..464). Seven 10 pt bars step 18.5 pt from x = 337 to x = 458, centered under a
+/// 134 pt baseline; day-of-month labels are 18 pt wide and centered on each bar.
+/// Title frame x = 40..136 (w 96; "Daily Energy" 90.0 pt) and caption frame x = 140..316
+/// (w 176; "LAST 7 DAYS · ESTIMATE" 118.8 pt, UTC fallback "LAST 7 DAYS · ESTIMATE · UTC"
+/// 151.2 pt), leaving a 4 pt frame gutter.
+priv const INSIGHTS_ENERGY_GAP: f64 = 10.0f64
+priv const INSIGHTS_ENERGY_H: f64 = 90.0f64
+priv const INSIGHTS_ENERGY_TEXT_W: f64 = 276.0f64
+priv const INSIGHTS_ENERGY_TITLE_W: f64 = 96.0f64
+priv const INSIGHTS_ENERGY_CAPTION_X: f64 = 140.0f64
+priv const INSIGHTS_ENERGY_CAPTION_W: f64 = 176.0f64
+priv const INSIGHTS_ENERGY_TOTAL_TOP: f64 = 29.0f64
+priv const INSIGHTS_ENERGY_TOTAL_H: f64 = 20.0f64
+priv const INSIGHTS_ENERGY_COVER_TOP: f64 = 51.0f64
+priv const INSIGHTS_ENERGY_COVER_H: f64 = 12.0f64
+priv const INSIGHTS_ENERGY_TODAY_TOP: f64 = 65.0f64
+priv const INSIGHTS_ENERGY_TODAY_H: f64 = 15.0f64
+priv const INSIGHTS_ENERGY_PLACEHOLDER_TOP: f64 = 42.0f64
+priv const INSIGHTS_ENERGY_CHART_X: f64 = 330.0f64
+priv const INSIGHTS_ENERGY_CHART_W: f64 = 134.0f64
+priv const INSIGHTS_ENERGY_BASELINE_TOP: f64 = 68.0f64
+priv const INSIGHTS_ENERGY_CHART_H: f64 = 40.0f64
+priv const INSIGHTS_ENERGY_BAR_W: f64 = 10.0f64
+priv const INSIGHTS_ENERGY_BAR_STEP: f64 = 18.5f64
+priv const INSIGHTS_ENERGY_BAR_X: f64 = 337.0f64
+priv const INSIGHTS_ENERGY_LABEL_TOP: f64 = 71.0f64
+priv const INSIGHTS_ENERGY_LABEL_W: f64 = 18.0f64
+priv const INSIGHTS_ENERGY_LABEL_H: f64 = 11.0f64
+priv const INSIGHTS_ENERGY_DAYS: u64 = 7u64
+
+/// High Charge card (with the Runtime (24h) row below an internal hairline): title row, value
+/// row, coverage note, hairline at y + 66 and the runtime row at y + 70.
+priv const INSIGHTS_HIGH_GAP: f64 = 8.0f64
+priv const INSIGHTS_HIGH_H: f64 = 94.0f64
+priv const INSIGHTS_HIGH_VALUE_TOP: f64 = 28.0f64
+priv const INSIGHTS_HIGH_VALUE_H: f64 = 19.0f64
+priv const INSIGHTS_HIGH_VALUE_W: f64 = 280.0f64
+priv const INSIGHTS_HIGH_TOTAL_X: f64 = 326.0f64
+priv const INSIGHTS_HIGH_TOTAL_W: f64 = 138.0f64
+priv const INSIGHTS_HIGH_TOTAL_TOP: f64 = 31.0f64
+priv const INSIGHTS_HIGH_TOTAL_H: f64 = 14.0f64
+priv const INSIGHTS_HIGH_NOTE_TOP: f64 = 48.0f64
+priv const INSIGHTS_HIGH_NOTE_H: f64 = 12.0f64
+priv const INSIGHTS_HIGH_RULE_TOP: f64 = 66.0f64
+priv const INSIGHTS_HIGH_RUNTIME_TOP: f64 = 70.0f64
+priv const INSIGHTS_HIGH_RUNTIME_H: f64 = 15.0f64
+priv const INSIGHTS_HIGH_RUNTIME_W: f64 = 300.0f64
+priv const INSIGHTS_HIGH_RUNTIME_SIDE_X: f64 = 308.0f64
+priv const INSIGHTS_HIGH_RUNTIME_SIDE_W: f64 = 156.0f64
+priv const INSIGHTS_HIGH_RUNTIME_SIDE_TOP: f64 = 71.0f64
+priv const INSIGHTS_HIGH_RUNTIME_SIDE_H: f64 = 12.0f64
+priv const INSIGHTS_HIGH_THRESHOLD: u64 = 80u64
+
+/// Footer: hairline at y = 594, one-line note at y = 601..614, then Export CSV… and Done
+/// centered on y = 630. Done ends at the 24 pt right margin (x = 480); Export CSV… sits 12 pt
+/// left of Done. The longest note (72 characters at 9.5 pt OpenMono, 410.4 pt) fits in 456 pt.
+priv const INSIGHTS_FOOTER_RULE_TOP: f64 = 594.0f64
+priv const INSIGHTS_FOOTER_NOTE_TOP: f64 = 601.0f64
+priv const INSIGHTS_FOOTER_NOTE_H: f64 = 13.0f64
+priv const INSIGHTS_BUTTON_CENTER: f64 = 630.0f64
+priv const INSIGHTS_BUTTON_GAP: f64 = 12.0f64
+priv const INSIGHTS_DONE_FALLBACK_W: f64 = 68.0f64
+priv const INSIGHTS_DONE_FALLBACK_H: f64 = 20.0f64
+priv const INSIGHTS_EXPORT_FALLBACK_W: f64 = 114.0f64
+priv const INSIGHTS_EXPORT_FALLBACK_H: f64 = 24.0f64
+
+/// AppKit enum values used by the buttons and centered captions.
+priv const INSIGHTS_ALIGN_CENTER: i64 = 1i64
+priv const INSIGHTS_BEZEL_PUSH: u64 = 1u64
+priv const INSIGHTS_BEZEL_ACCESSORY_ACTION: u64 = 12u64
+priv const INSIGHTS_CONTROL_SMALL: u64 = 1u64
+
+// --- Formatting helpers (pure) ---------------------------------------------------------------
+
+/// Formats whole minutes as "1h 20m", "1d 2h" (one day or more) or "45m".
+priv fn insights_duration_text(minutes: u64) -> str {
+    if minutes >= 1440u64 {
+        let days = minutes / 1440u64
+        let hours = (minutes % 1440u64) / 60u64
+        "${days}d ${hours}h"
+    } else if minutes >= 60u64 {
+        let hours = minutes / 60u64
+        let rest = minutes % 60u64
+        "${hours}h ${rest}m"
+    } else {
+        "${minutes}m"
+    }
+}
+
+/// Formats watt-hours times 100 as "12.3 Wh" (rounded half up to tenths), or "0.42 Wh" with
+/// two decimals below 1 Wh so small estimates do not collapse to zero.
+priv fn insights_wh_text(wh_hundredths: u64) -> str {
+    if wh_hundredths < 100u64 {
+        let tenth = (wh_hundredths / 10u64) % 10u64
+        let hundredth = wh_hundredths % 10u64
+        "0.${tenth}${hundredth} Wh"
+    } else {
+        let tenths = (wh_hundredths + 5u64) / 10u64
+        "${tenths / 10u64}.${tenths % 10u64} Wh"
+    }
+}
+
+/// Rounded percentage of part within whole, capped at 100. A zero whole yields zero.
+priv fn insights_percent(part: u64, whole: u64) -> u64 {
+    if whole == 0u64 { return 0u64 }
+    let rounded = (part * 100u64 + whole / 2u64) / whole
+    if rounded > 100u64 { 100u64 } else { rounded }
+}
+
+priv fn insights_month_name(month: u64) -> str {
+    match month {
+        1u64 => "Jan",
+        2u64 => "Feb",
+        3u64 => "Mar",
+        4u64 => "Apr",
+        5u64 => "May",
+        6u64 => "Jun",
+        7u64 => "Jul",
+        8u64 => "Aug",
+        9u64 => "Sep",
+        10u64 => "Oct",
+        11u64 => "Nov",
+        12u64 => "Dec",
+        _ => "",
+    }
+}
+
+/// Day of month for a local day index; 0 for impossible values.
+priv fn insights_day_number(day_index: i64) -> u64 {
+    let (_, _, day) = insights_civil_from_days(day_index)
+    day
+}
+
+/// Local civil date label such as "Dec 25" from a local day index, or "" for impossible values.
+priv fn insights_day_label(day_index: i64) -> str {
+    let (year, month, day) = insights_civil_from_days(day_index)
+    if year < 1970i64 || year > 9999i64 || month < 1u64 || month > 12u64 { return "" }
+    let name = insights_month_name(month)
+    "${name} ${day}"
+}
+
+/// High-charge headline, e.g. "Time at or above 80%: 2h 15m", or an em dash with no readings.
+priv fn insights_high_value_text(summary: Option<HighChargeSummary>) -> str {
+    match summary {
+        .Some(h) => {
+            if h.buckets_total == 0u64 {
+                "Time at or above 80%: —"
+            } else {
+                let duration = insights_duration_text(h.minutes_high)
+                "Time at or above 80%: ${duration}"
+            }
+        }
+        .None => "Time at or above 80%: —",
+    }
+}
+
+/// Observed-time counterpart for the high-charge headline, e.g. "of 48h 30m observed".
+priv fn insights_high_total_text(summary: Option<HighChargeSummary>) -> str {
+    match summary {
+        .Some(h) => {
+            if h.buckets_total == 0u64 {
+                ""
+            } else {
+                let duration = insights_duration_text(h.minutes_total)
+                "of ${duration} observed"
+            }
+        }
+        .None => "",
+    }
+}
+
+/// Coverage note under the high-charge headline; names counts only, never a percentage of a
+/// range when no intervals were recorded.
+priv fn insights_high_note_text(summary: Option<HighChargeSummary>) -> str {
+    match summary {
+        .Some(h) => {
+            if h.buckets_total == 0u64 {
+                "No battery level readings recorded in the last 30 days."
+            } else if h.buckets_total == 1u64 {
+                let pct = insights_percent(h.minutes_high, h.minutes_total)
+                "${h.buckets_high} of 1 recorded interval · ${pct}% of recorded time"
+            } else {
+                let pct = insights_percent(h.minutes_high, h.minutes_total)
+                "${h.buckets_high} of ${h.buckets_total} recorded intervals · ${pct}% of recorded time"
+            }
+        }
+        .None => "No battery level readings recorded in the last 30 days.",
+    }
+}
+
+// --- Local contrast colors (Battery Info only; History is untouched) -------------------------
+
+/// Secondary text color for Battery Info captions, notes and axis labels. Light keeps the
+/// palette's Ash Mauve #7A6A70 (5.09:1 on the white card, 4.71:1 on the Ivory Blush canvas).
+/// Dark uses a slightly lighter Ash Mauve #B2A7AC (5.94:1 on the Gunmetal card, 8.12:1 on the
+/// Burgundy Black canvas) because the shared #9A8F94 on Gunmetal measures 4.43:1, just under
+/// the 4.5:1 floor for small text. Both choices exceed 4.5:1 on card and canvas.
+priv fn insights_secondary(dark: bool, pal: HistoryPalette) -> Option<Obj> needs { OverviewSys } {
+    if !dark { return .Some(pal.text_secondary) }
+    history_rgba(178u64, 167u64, 172u64, 1.0f64)
+}
+
+/// Fill for the health-chart bars and today's energy bar. Dark uses a lighter crimson
+/// #FF4D5C (4.26:1 on Gunmetal, 5.83:1 on the Burgundy Black canvas) instead of Clot Crimson
+/// #C8102E (2.35:1 on Gunmetal); light keeps Clot Crimson #B80D28 (6.72:1 on the white card,
+/// 6.21:1 on Ivory Blush). Both exceed the 3:1 non-text contrast floor; earlier-day energy
+/// bars use insights_secondary, which is at least 5.09:1 on the card in both themes.
+priv fn insights_bar_color(dark: bool, pal: HistoryPalette) -> Option<Obj> needs { OverviewSys } {
+    if !dark { return .Some(pal.accent) }
+    history_rgba(255u64, 77u64, 92u64, 1.0f64)
+}
+
+// --- AppKit helpers --------------------------------------------------------------------------
+
+/// Adds one single-line OpenMono label with VoiceOver text (visible text when empty) and an
+/// optional tooltip, converting top-based layout into the Battery Info view's coordinates.
+priv fn insights_add_text(parent: Obj, x: f64, top: f64, width: f64, height: f64, text: str, a11y_text: str, font: Obj, color: Obj, alignment: i64, tip_text: str) -> bool needs { ClotSys, OverviewSys, std.mem.Arena } {
+    let text_obj = nsstr(text)
+    if text_obj.raw == 0u64 { return false }
+    let a11y_obj = if a11y_text.is_empty() { text_obj } else { nsstr(a11y_text) }
+    if a11y_obj.raw == 0u64 { return false }
+    let tip_obj = if tip_text.is_empty() { null_obj() } else { nsstr(tip_text) }
+    let tip: Option<Obj> = if tip_obj.raw == 0u64 { .None } else { .Some(tip_obj) }
+    let frame = overview_rect(x, top, width, height, INSIGHTS_HEIGHT)
+    overview_add_label(parent, move frame, text_obj, font, color, alignment, a11y_obj, tip)
+}
+
+/// Adds one rounded bar with both a VoiceOver label and a tooltip. The parent retains the box;
+/// our created reference is released here.
+priv fn insights_add_bar(parent: Obj, move frame: OverviewRect, color: Obj, tip: Obj) -> bool needs { ClotSys, OverviewSys } {
+    if color.raw == 0u64 { return false }
+    let cls = OverviewSys.nsbox_cls()
+    if cls.raw == 0u64 { return false }
+    let .Some(allocated) = ClotSys.alloc(cls) else { return false }
+    if allocated.raw == 0u64 { return false }
+    let .Some(box) = OverviewSys.init_with_frame(allocated, move frame) else { return false }
+    if box.raw == 0u64 { return false }
+    OverviewSys.set_box_type(box, OVERVIEW_BOX_CUSTOM)
+    OverviewSys.set_title_position(box, OVERVIEW_BOX_TITLE_NONE)
+    OverviewSys.set_fill_color(box, color)
+    OverviewSys.set_corner_radius(box, INSIGHTS_BAR_RADIUS)
+    OverviewSys.set_border_type(box, OVERVIEW_BORDER_NONE)
+    OverviewSys.set_border_width(box, 0.0f64)
+    if tip.raw != 0u64 {
+        ClotSys.set_accessibility_label(box, tip)
+        OverviewSys.set_tool_tip(box, tip)
+    }
+    OverviewSys.add_subview(parent, box)
+    ClotSys.objc_release(box)
+    true
+}
+
+/// Adds one stat column: an uppercase caption above a larger value, both sharing the tooltip.
+priv fn insights_add_stat(root: Obj, x: f64, width: f64, caption: str, value: str, caption_font: Obj, value_font: Obj, pal: HistoryPalette, secondary: Obj, tip: str) -> bool needs { ClotSys, OverviewSys, std.mem.Arena } {
+    insights_add_text(root, x, INSIGHTS_STAT_CAPTION_TOP, width, INSIGHTS_STAT_CAPTION_H, caption, "", caption_font, secondary, OVERVIEW_ALIGN_LEFT, tip) &&
+        insights_add_text(root, x, INSIGHTS_STAT_VALUE_TOP, width, INSIGHTS_STAT_VALUE_H, value, "", value_font, pal.text_primary, OVERVIEW_ALIGN_LEFT, tip)
+}
+
+/// Releases a partially built owned root before reporting failure.
+priv fn insights_discard(root: Obj) -> Option<Obj> needs { ClotSys } {
+    ClotSys.objc_release(root)
+    .None
+}
+
+/// Builds the quiet accessory-bar Done button targeting clotInsightsDone: with Return as its
+/// key equivalent. Returns an autoreleased button.
+priv fn insights_done_button(target: Obj, font: Obj, tint: Obj) -> Option<Obj> needs { ClotSys, PopSys, std.mem.Arena } {
+    let cls = PopSys.popui_button_cls()
+    if cls.raw == 0u64 { return .None }
+    let title = nsstr("Done")
+    if title.raw == 0u64 { return .None }
+    let action = ClotSys.sel_register_name(c"clotInsightsDone:").raw
+    let .Some(button) = PopSys.popui_button_with_title(cls, title, target, action) else { return .None }
+    if button.raw == 0u64 { return .None }
+    PopSys.popui_set_bezel_style(button, INSIGHTS_BEZEL_ACCESSORY_ACTION)
+    PopSys.popui_set_control_size(button, INSIGHTS_CONTROL_SMALL)
+    ClotSys.set_font(button, font)
+    PopSys.popui_set_content_tint(button, tint)
+    let return_key = nsstr("\r")
+    if return_key.raw != 0u64 {
+        PopSys.popui_set_key_equivalent(button, return_key)
+        ClotSys.set_key_modifiers(button, 0u64)
+    }
+    let a11y = nsstr("Done")
+    let help = nsstr("Close Battery Info (Return).")
+    if a11y.raw == 0u64 || help.raw == 0u64 { return .None }
+    ClotSys.set_accessibility_label(button, a11y)
+    PopSys.popui_set_accessibility_help(button, help)
+    ClotSys.set_tooltip(button, help)
+    PopSys.popui_size_to_fit(button)
+    .Some(button)
+}
+
+/// Builds the crimson Export CSV… push button targeting clotInsightsExport:. It has no key
+/// equivalent: export happens only on an explicit click. Returns an autoreleased button.
+priv fn insights_export_button(target: Obj, font: Obj, accent: Obj) -> Option<Obj> needs { ClotSys, PopSys, std.mem.Arena } {
+    let cls = PopSys.popui_button_cls()
+    if cls.raw == 0u64 { return .None }
+    let title = nsstr("Export CSV…")
+    if title.raw == 0u64 { return .None }
+    let action = ClotSys.sel_register_name(c"clotInsightsExport:").raw
+    let .Some(button) = PopSys.popui_button_with_title(cls, title, target, action) else { return .None }
+    if button.raw == 0u64 { return .None }
+    PopSys.popui_set_bezel_style(button, INSIGHTS_BEZEL_PUSH)
+    PopSys.popui_set_bezel_color(button, accent)
+    ClotSys.set_font(button, font)
+    let a11y = nsstr("Export History as CSV")
+    let help = nsstr("Save up to 30 days of recorded History to a CSV file in your Downloads folder.")
+    if a11y.raw == 0u64 || help.raw == 0u64 { return .None }
+    ClotSys.set_accessibility_label(button, a11y)
+    PopSys.popui_set_accessibility_help(button, help)
+    ClotSys.set_tooltip(button, help)
+    PopSys.popui_size_to_fit(button)
+    .Some(button)
+}
+
+// --- Battery Info content view ---------------------------------------------------------------
+
+/// Builds the owned (+1) Battery Info content NSView, or None when any step fails.
+///
+/// `data` is the recorded History snapshot (borrowed; the caller calls history_data once per
+/// paint), `wall_now` is wall-clock epoch nanoseconds, and `offset_seconds` is the local UTC
+/// offset passed to daily_energy, or None when Foundation could not supply local time (the
+/// view then uses UTC day boundaries and labels them as UTC). Caller holds an autorelease
+/// pool. This function never reads or writes preferences, files, hardware or the network.
+priv fn insights_view(target: Obj, data: HistoryData, wall_now: u64, offset_seconds: Option<i64>) -> Option<Obj> needs { ClotSys, PopSys, OverviewSys, std.mem.Arena } {
+    if target.raw == 0u64 { return .None }
+    let tok = ClotSys.pool_push()
+    defer pop_pool_opt(tok)
+
+    let dark = overview_is_dark()
+    let .Some(pal) = history_palette(dark) else { return .None }
+    let .Some(secondary) = insights_secondary(dark, pal) else { return .None }
+    let .Some(bar_fill) = insights_bar_color(dark, pal) else { return .None }
+    if secondary.raw == 0u64 || bar_fill.raw == 0u64 { return .None }
+
+    // OpenMono faces (SF fallback) resolved before any control is sized.
+    let .Some(font_title) = overview_font(false, 20.0f64, 0.3f64) else { return .None }
+    let .Some(font_subtitle) = overview_font(false, 10.5f64, 0.0f64) else { return .None }
+    let .Some(font_card) = overview_font(false, 12.5f64, 0.3f64) else { return .None }
+    let .Some(font_caption) = overview_font(false, 9.0f64, 0.0f64) else { return .None }
+    let .Some(font_axis) = overview_font(false, 8.5f64, 0.0f64) else { return .None }
+    let .Some(font_stat) = overview_font(true, 16.0f64, 0.3f64) else { return .None }
+    let .Some(font_stat_mid) = overview_font(true, 15.5f64, 0.3f64) else { return .None }
+    let .Some(font_stat_small) = overview_font(true, 13.5f64, 0.3f64) else { return .None }
+    let .Some(font_row) = overview_font(false, 11.5f64, 0.3f64) else { return .None }
+    let .Some(font_body) = overview_font(false, 10.5f64, 0.0f64) else { return .None }
+    let .Some(font_body_small) = overview_font(false, 10.0f64, 0.0f64) else { return .None }
+    let .Some(font_small) = overview_font(false, 9.5f64, 0.0f64) else { return .None }
+    let .Some(font_button) = overview_font(false, 12.0f64, 0.0f64) else { return .None }
+    let .Some(font_button_strong) = overview_font(false, 12.0f64, 0.3f64) else { return .None }
+
+    // --- Battery Health snapshot (last 30 days) ----------------------------------------------
+    let capacity_opt = capacity_summary(data.capacity, wall_now, 720u64)
+    let has_capacity = capacity_opt.is_some()
+    let health_value = match capacity_opt { .Some(s) => "≈${s.health_percent}%", .None => "—" }
+    let latest_health_text = match capacity_opt { .Some(s) => "${s.health_percent}%", .None => "" }
+    let design_value = match capacity_opt { .Some(s) => "${s.design_mah} mAh", .None => "—" }
+    let full_value = match capacity_opt { .Some(s) => "${s.full_mah} mAh", .None => "—" }
+    let loss_value = match capacity_opt { .Some(s) => "${s.loss_from_peak_percent}%", .None => "—" }
+
+    // Age of the latest capacity reading, shown in the card caption and every stat tooltip so a
+    // days-old reading is never mistaken for a current measurement.
+    let capacity_last_ns = match capacity_opt { .Some(s) => s.last_ns, .None => 0u64 }
+    let capacity_age_minutes = if has_capacity && wall_now >= capacity_last_ns {
+        (wall_now - capacity_last_ns) / 60_000_000_000u64
+    } else {
+        0u64
+    }
+    let health_ago = if has_capacity { history_ago_text(capacity_age_minutes) } else { "" }
+    let health_ago_upper = std.text.ascii_upper_str(health_ago)
+    let health_caption = if has_capacity {
+        "30 DAYS · LATEST ${health_ago_upper} · EST. = FULL ÷ DESIGN"
+    } else {
+        "LAST 30 DAYS · EST. HEALTH = FULL ÷ DESIGN"
+    }
+    let health_tip = if has_capacity {
+        "Estimated health = full-charge capacity ÷ design capacity, capped at 100%. Capacity is read from AppleSmartBattery BatteryData. Latest reading ${health_ago}."
+    } else {
+        "Estimated health = full-charge capacity ÷ design capacity, capped at 100%. Capacity is read from AppleSmartBattery BatteryData. No capacity readings in the last 30 days."
+    }
+    let design_tip = if has_capacity {
+        "Design capacity reported by AppleSmartBattery BatteryData, from the latest recorded capacity reading, ${health_ago}."
+    } else {
+        "Design capacity reported by AppleSmartBattery BatteryData. No capacity readings in the last 30 days."
+    }
+    let full_tip = if has_capacity {
+        "Full-charge capacity reported by AppleSmartBattery BatteryData, from the latest recorded capacity reading, ${health_ago}."
+    } else {
+        "Full-charge capacity reported by AppleSmartBattery BatteryData. No capacity readings in the last 30 days."
+    }
+    let loss_tip = if has_capacity {
+        "Capacity lost from the highest full-charge capacity observed in the last 30 days to the latest reading, ${health_ago}."
+    } else {
+        "Capacity lost from the highest full-charge capacity observed in the last 30 days to the latest reading. No capacity readings in the last 30 days."
+    }
+
+    // Count the occupied health columns once so the empty/single notes match the plotted bars.
+    let health_visible = 0u64
+    let health_single_col = 0u64
+    for col in 0..HISTORY_COLUMN_COUNT {
+        if capacity_column(data.capacity, wall_now, 720u64, col).is_some() {
+            health_single_col = col
+            health_visible += 1u64
+        }
+    }
+    let health_single = health_visible == 1u64
+    let chart_a11y_text = if !has_capacity {
+        "Battery health chart for the last 30 days: no capacity readings yet"
+    } else if health_single {
+        "Battery health chart for the last 30 days: one bar, latest ≈${latest_health_text}, latest reading ${health_ago}"
+    } else {
+        "Battery health chart for the last 30 days: ${health_visible} bars, latest ≈${latest_health_text}, latest reading ${health_ago}"
+    };
+
+    // --- Charging Sessions snapshot (last 30 days, newest first, at most three rows) ---------
+    let sessions = charging_sessions(data.levels, wall_now, 720u64)
+    let session_count = sessions.len()
+    let sessions_shown = if session_count > INSIGHTS_SESSIONS_MAX_ROWS { INSIGHTS_SESSIONS_MAX_ROWS } else { session_count }
+    let sessions_older = session_count - sessions_shown
+    let sessions_top = INSIGHTS_HEALTH_TOP + INSIGHTS_HEALTH_H + INSIGHTS_SESSIONS_GAP
+    let sessions_rows_top = sessions_top + INSIGHTS_SESSIONS_HEADER_H
+    let sessions_body_h = if session_count == 0u64 {
+        INSIGHTS_SESSIONS_ROW_H
+    } else if sessions_older > 0u64 {
+        sessions_shown.to_f64() * INSIGHTS_SESSIONS_ROW_H + INSIGHTS_SESSIONS_OLDER_H
+    } else {
+        sessions_shown.to_f64() * INSIGHTS_SESSIONS_ROW_H
+    }
+    let sessions_card_h = INSIGHTS_SESSIONS_HEADER_H + sessions_body_h + INSIGHTS_SESSIONS_BOTTOM_PAD
+    let sessions_caption = if session_count == 1u64 { "1 SESSION · 30 DAYS" } else { "${session_count} SESSIONS · 30 DAYS" }
+    let sessions_card_a11y_text = if session_count == 0u64 {
+        "Charging sessions in the last 30 days: none recorded"
+    } else if session_count == 1u64 {
+        "Charging sessions in the last 30 days: 1 session"
+    } else {
+        "Charging sessions in the last 30 days: ${session_count} sessions"
+    };
+
+    // --- Daily Energy snapshot (last 7 local days, or UTC when local time is unavailable) ----
+    let energy_top = sessions_top + sessions_card_h + INSIGHTS_ENERGY_GAP
+    let local_available = offset_seconds.is_some()
+    let energy_offset = match offset_seconds { .Some(value) => value, .None => 0i64 }
+    let zone_note = if local_available {
+        "Local days use the current UTC offset; a clock change may shift a day boundary by an hour."
+    } else {
+        "Using UTC because local time is unavailable."
+    }
+    // energy_ok is true only when daily_energy returned seven local (or UTC-fallback) days;
+    // energy_has_data is true only when at least one of those days has an occupied load bucket.
+    // A Some result with zero occupied buckets means there are no System Load readings in the
+    // seven-day window; None means the estimate cannot be computed for the current clock or
+    // timezone. The placeholder, its tooltip and the card a11y text distinguish the two.
+    let energy_ok = false
+    let energy_has_data = false
+    let total_wh = 0u64
+    let occupied = 0u64
+    let expected = 0u64
+    let today_wh = 0u64
+    let max_day_wh = 0u64
+    let day_index: [i64; 7] = [0i64; 7]
+    let day_dom: [u64; 7] = [0u64; 7]
+    let day_wh: [u64; 7] = [0u64; 7]
+    let day_occupied: [u64; 7] = [0u64; 7]
+    let day_expected: [u64; 7] = [0u64; 7]
+    match daily_energy(data.loads, wall_now, INSIGHTS_ENERGY_DAYS, energy_offset) {
+        .Some(days) => {
+            let (total_wh_raw, occupied_raw, expected_raw) = energy_total(days)
+            total_wh = total_wh_raw
+            occupied = occupied_raw
+            expected = expected_raw
+            if days.len() == INSIGHTS_ENERGY_DAYS {
+                energy_ok = true
+                if occupied > 0u64 {
+                    energy_has_data = true
+                    let i: u64 = 0u64
+                    while i < INSIGHTS_ENERGY_DAYS {
+                        let day = days[i]
+                        day_index[i] = day.day_index
+                        day_dom[i] = insights_day_number(day.day_index)
+                        day_wh[i] = day.wh_hundredths
+                        day_occupied[i] = day.occupied_buckets
+                        day_expected[i] = day.expected_buckets
+                        if day.wh_hundredths > max_day_wh { max_day_wh = day.wh_hundredths }
+                        i += 1u64
+                    }
+                    today_wh = days[INSIGHTS_ENERGY_DAYS - 1u64].wh_hundredths
+                }
+            }
+        }
+        .None => {}
+    }
+    let total_wh_text = insights_wh_text(total_wh)
+    let today_wh_text = insights_wh_text(today_wh)
+    let coverage_pct = insights_percent(occupied, expected)
+    let energy_window_label = if local_available { "7 local days" } else { "7 UTC days" }
+    let energy_placeholder_text = if energy_ok {
+        "Energy estimates will appear as System Load readings are recorded."
+    } else {
+        "Daily energy is unavailable for the current clock or timezone."
+    }
+    let energy_placeholder_tip = if !energy_ok {
+        "Daily energy is unavailable for the current clock or timezone, so no estimate can be shown. No readings are invented."
+    } else if local_available {
+        "No System Load readings were recorded in the last 7 local days, so there is no energy estimate yet. Estimates use recorded System Load; wall power can differ; gaps are not interpolated. Local days use the current UTC offset; a clock change may shift a day boundary by an hour."
+    } else {
+        "No System Load readings were recorded in the last 7 UTC days, so there is no energy estimate yet. Estimates use recorded System Load; wall power can differ; gaps are not interpolated. Using UTC because local time is unavailable."
+    }
+    let energy_zone_a11y = if local_available { "" } else { " (UTC days; local time is unavailable)" }
+    let energy_card_a11y_text = if energy_has_data {
+        if occupied == 1u64 {
+            "Daily energy for the last 7 days${energy_zone_a11y}: ${total_wh_text} estimated from 1 occupied interval"
+        } else {
+            "Daily energy for the last 7 days${energy_zone_a11y}: ${total_wh_text} estimated from ${occupied} occupied intervals"
+        }
+    } else if energy_ok {
+        "Daily energy for the last 7 days${energy_zone_a11y}: no System Load readings recorded in the last ${energy_window_label}"
+    } else {
+        "Daily energy for the last 7 days${energy_zone_a11y}: unavailable for the current clock or timezone"
+    };
+
+    // --- High Charge and Runtime (24h) snapshot ----------------------------------------------
+    let high_top = energy_top + INSIGHTS_ENERGY_H + INSIGHTS_HIGH_GAP
+    let high_opt = high_charge_summary(data.levels, wall_now, 720u64, INSIGHTS_HIGH_THRESHOLD)
+    let high_has_data = match high_opt {
+        .Some(h) => h.buckets_total > 0u64,
+        .None => false,
+    }
+    let high_value_text = insights_high_value_text(high_opt)
+    let high_total_text = insights_high_total_text(high_opt)
+    let high_note_text = insights_high_note_text(high_opt)
+    let high_card_a11y_text = if high_has_data {
+        "${high_value_text} · ${high_note_text}"
+    } else {
+        "High charge for the last 30 days: no battery level readings recorded"
+    };
+    // The History-based runtime trend is shown only when the newest recorded battery sample is
+    // within 30 minutes of the wall clock; a restored or long-stale trend is never presented
+    // as current.
+    let runtime_opt = history_runtime_minutes_recent(data.levels, wall_now, 24u64, INSIGHTS_RUNTIME_MAX_AGE_NS)
+    let runtime_has = runtime_opt.is_some()
+    let runtime_text = match runtime_opt {
+        .Some(minutes) => {
+            let runtime_duration = insights_duration_text(minutes)
+            "Runtime (24h): ${runtime_duration}"
+        }
+        .None => "Runtime (24h): Not enough recent on-battery data",
+    };
+
+    // Convenience-constructed controls are autoreleased; build and measure them before the root.
+    let .Some(done_button) = insights_done_button(target, font_button, pal.text_primary) else { return .None }
+    let done_measured = PopSys.popui_frame(done_button)
+    let done_w = if done_measured.size.width > 0.0f64 { done_measured.size.width } else { INSIGHTS_DONE_FALLBACK_W }
+    let done_h = if done_measured.size.height > 0.0f64 { done_measured.size.height } else { INSIGHTS_DONE_FALLBACK_H }
+    let done_x = INSIGHTS_WIDTH - INSIGHTS_MARGIN - done_w
+    let done_top = INSIGHTS_BUTTON_CENTER - done_h / 2.0f64
+
+    let .Some(export_button) = insights_export_button(target, font_button_strong, pal.accent) else { return .None }
+    let export_measured = PopSys.popui_frame(export_button)
+    let export_w = if export_measured.size.width > 0.0f64 { export_measured.size.width } else { INSIGHTS_EXPORT_FALLBACK_W }
+    let export_h = if export_measured.size.height > 0.0f64 { export_measured.size.height } else { INSIGHTS_EXPORT_FALLBACK_H }
+    let export_x = done_x - INSIGHTS_BUTTON_GAP - export_w
+    let export_top = INSIGHTS_BUTTON_CENTER - export_h / 2.0f64
+
+    // --- Owned (+1) root view ----------------------------------------------------------------
+    let view_cls = OverviewSys.nsview_cls()
+    if view_cls.raw == 0u64 { return .None }
+    let .Some(allocated) = ClotSys.alloc(view_cls) else { return .None }
+    if allocated.raw == 0u64 { return .None }
+    let root_frame = overview_rect(0.0f64, 0.0f64, INSIGHTS_WIDTH, INSIGHTS_HEIGHT, INSIGHTS_HEIGHT)
+    let .Some(root) = OverviewSys.init_with_frame(allocated, move root_frame) else { return .None }
+    if root.raw == 0u64 { return .None }
+    let root_a11y = nsstr("Battery Info")
+    if root_a11y.raw == 0u64 { return insights_discard(root) }
+    ClotSys.set_accessibility_label(root, root_a11y)
+    style_surface(root, dark)
+    let background = overview_rect(0.0f64, 0.0f64, INSIGHTS_WIDTH, INSIGHTS_HEIGHT, INSIGHTS_HEIGHT)
+    if !overview_add_box(root, move background, pal.canvas, pal.canvas, 0.0f64, false, null_obj()) {
+        return insights_discard(root)
+    }
+
+    // --- Header: title and honest scope subtitle ---------------------------------------------
+    let header_ok = insights_add_text(root, INSIGHTS_MARGIN, INSIGHTS_TITLE_TOP, INSIGHTS_TITLE_W, INSIGHTS_TITLE_H, "Battery Info", "", font_title, pal.text_primary, OVERVIEW_ALIGN_LEFT, "")
+        && insights_add_text(root, INSIGHTS_MARGIN, INSIGHTS_SUBTITLE_TOP, INSIGHTS_INNER, INSIGHTS_SUBTITLE_H, "Last 30 days · saved on this Mac", "", font_subtitle, secondary, OVERVIEW_ALIGN_LEFT, "Battery Info summarizes recorded History saved on this Mac. Nothing is sent over the network.")
+    if !header_ok { return insights_discard(root) }
+
+    // --- Battery Health card -----------------------------------------------------------------
+    let health_card = overview_rect(INSIGHTS_MARGIN, INSIGHTS_HEALTH_TOP, INSIGHTS_INNER, INSIGHTS_HEALTH_H, INSIGHTS_HEIGHT)
+    let health_card_a11y = nsstr(chart_a11y_text)
+    if health_card_a11y.raw == 0u64 { return insights_discard(root) }
+    if !overview_add_box(root, move health_card, pal.card, pal.card_border, INSIGHTS_CARD_RADIUS, true, health_card_a11y) {
+        return insights_discard(root)
+    }
+    let health_title_ok = insights_add_text(root, INSIGHTS_TEXT_X, INSIGHTS_HEALTH_TOP + INSIGHTS_CARD_TITLE_TOP, 112.0f64, INSIGHTS_CARD_TITLE_H, "Battery Health", "", font_card, pal.text_primary, OVERVIEW_ALIGN_LEFT, health_tip)
+        && insights_add_text(root, 156.0f64, INSIGHTS_HEALTH_TOP + INSIGHTS_CARD_CAPTION_TOP, 308.0f64, INSIGHTS_CARD_CAPTION_H, health_caption, "", font_caption, secondary, OVERVIEW_ALIGN_RIGHT, health_tip)
+        && insights_add_stat(root, 40.0f64, 80.0f64, "EST. HEALTH", health_value, font_caption, font_stat, pal, secondary, health_tip)
+        && insights_add_stat(root, 132.0f64, 112.0f64, "DESIGN CAPACITY", design_value, font_caption, font_stat, pal, secondary, design_tip)
+        && insights_add_stat(root, 256.0f64, 112.0f64, "FULL CAPACITY", full_value, font_caption, font_stat, pal, secondary, full_tip)
+        && insights_add_stat(root, 380.0f64, 84.0f64, "LOSS FROM PEAK", loss_value, font_caption, font_stat, pal, secondary, loss_tip)
+    if !health_title_ok { return insights_discard(root) }
+
+    // Quiet horizontal guides at 100%, 50% and the 0% baseline.
+    let health_line_top = overview_rect(INSIGHTS_HEALTH_GUIDE_LEFT, INSIGHTS_HEALTH_PLOT_TOP, INSIGHTS_HEALTH_GUIDE_W, 1.0f64, INSIGHTS_HEIGHT)
+    let health_line_mid = overview_rect(INSIGHTS_HEALTH_GUIDE_LEFT, INSIGHTS_HEALTH_PLOT_MID, INSIGHTS_HEALTH_GUIDE_W, 1.0f64, INSIGHTS_HEIGHT)
+    let health_line_base = overview_rect(INSIGHTS_HEALTH_GUIDE_LEFT, INSIGHTS_HEALTH_PLOT_BOTTOM, INSIGHTS_HEALTH_GUIDE_W, 1.0f64, INSIGHTS_HEIGHT)
+    if !overview_add_box(root, move health_line_top, pal.hairline, pal.hairline, 0.0f64, false, null_obj()) ||
+        !overview_add_box(root, move health_line_mid, pal.hairline, pal.hairline, 0.0f64, false, null_obj()) ||
+        !overview_add_box(root, move health_line_base, pal.hairline, pal.hairline, 0.0f64, false, null_obj()) {
+        return insights_discard(root)
+    }
+    let health_axis_ok = insights_add_text(root, 34.0f64, 141.0f64, INSIGHTS_AXIS_W, INSIGHTS_AXIS_H, "100%", "", font_axis, secondary, OVERVIEW_ALIGN_RIGHT, "")
+        && insights_add_text(root, 34.0f64, 171.0f64, INSIGHTS_AXIS_W, INSIGHTS_AXIS_H, "50%", "", font_axis, secondary, OVERVIEW_ALIGN_RIGHT, "")
+        && insights_add_text(root, 34.0f64, 201.0f64, INSIGHTS_AXIS_W, INSIGHTS_AXIS_H, "0%", "", font_axis, secondary, OVERVIEW_ALIGN_RIGHT, "")
+        && insights_add_text(root, INSIGHTS_HEALTH_PLOT_LEFT, INSIGHTS_HEALTH_AXIS_TOP, 60.0f64, 12.0f64, "30d ago", "", font_axis, secondary, OVERVIEW_ALIGN_LEFT, "")
+        && insights_add_text(root, 218.0f64, INSIGHTS_HEALTH_AXIS_TOP, 100.0f64, 12.0f64, "15d ago", "", font_axis, secondary, INSIGHTS_ALIGN_CENTER, "")
+        && insights_add_text(root, 404.0f64, INSIGHTS_HEALTH_AXIS_TOP, 58.0f64, 12.0f64, "Now", "", font_axis, secondary, OVERVIEW_ALIGN_RIGHT, "")
+    if !health_axis_ok { return insights_discard(root) }
+
+    // Empty or single-reading explanation: a card-colored note masks the guides without
+    // inventing any bars or values; a lone reading keeps its real bar on the other half.
+    if !has_capacity || health_single {
+        let note_w = if health_single { 190.0f64 } else { 372.0f64 }
+        let single_note_x = if health_single_col < HISTORY_COLUMN_COUNT / 2u64 { 272.0f64 } else { 72.0f64 }
+        let note_x = if health_single { single_note_x } else { 80.0f64 }
+        let note_top = if health_single { 148.0f64 } else { 156.0f64 }
+        let note_h = if health_single { 56.0f64 } else { 44.0f64 }
+        let note_title_top = if health_single { 152.0f64 } else { 161.0f64 }
+        let note_body_top = if health_single { 170.0f64 } else { 179.0f64 }
+        let note_title = if health_single { "Health history has started" } else { "No capacity readings yet" }
+        let note_body = if health_single { "More bars will appear" } else { "Capacity readings will appear as Clot records battery data." }
+        let note_frame = overview_rect(note_x, note_top, note_w, note_h, INSIGHTS_HEIGHT)
+        if !overview_add_box(root, move note_frame, pal.card, pal.card, 8.0f64, false, null_obj()) {
+            return insights_discard(root)
+        }
+        let note_ok = insights_add_text(root, note_x, note_title_top, note_w, 16.0f64, note_title, "", font_row, pal.text_primary, INSIGHTS_ALIGN_CENTER, "")
+            && insights_add_text(root, note_x, note_body_top, note_w, 14.0f64, note_body, "", font_small, secondary, INSIGHTS_ALIGN_CENTER, "")
+            && (!health_single || insights_add_text(root, note_x, 186.0f64, note_w, 13.0f64, "as readings arrive.", "", font_small, secondary, INSIGHTS_ALIGN_CENTER, ""))
+        if !note_ok { return insights_discard(root) }
+    }
+
+    // 72 equal rounded bars, oldest to newest, anchored on the 0% baseline and scaled to
+    // estimated health (0..100%). Missing columns stay blank; a lone reading keeps its bar.
+    for col in 0..HISTORY_COLUMN_COUNT {
+        match capacity_column(data.capacity, wall_now, 720u64, col) {
+            .Some(point) => {
+                let health = point.health_percent
+                let capped = if health > 100u64 { 100u64 } else { health }
+                let raw_h = INSIGHTS_HEALTH_PLOT_H * capped.to_f64() / 100.0f64
+                let bar_h = if raw_h < 2.0f64 { 2.0f64 } else { raw_h }
+                let bar_x = INSIGHTS_HEALTH_PLOT_LEFT + col.to_f64() * INSIGHTS_HEALTH_BAR_STEP
+                let bar_frame = overview_rect(bar_x, INSIGHTS_HEALTH_PLOT_BOTTOM - bar_h, INSIGHTS_HEALTH_BAR_W, bar_h, INSIGHTS_HEIGHT)
+                let minutes = if wall_now >= point.last_ns { (wall_now - point.last_ns) / 60_000_000_000u64 } else { 0u64 }
+                let ago = history_ago_text(minutes)
+                let full_mah = point.full_mah
+                let design_mah = point.design_mah
+                let tip = nsstr("${health}% · ${full_mah} of ${design_mah} mAh · ${ago}")
+                if tip.raw == 0u64 || !insights_add_bar(root, move bar_frame, bar_fill, tip) {
+                    return insights_discard(root)
+                }
+            }
+            .None => {}
+        }
+    }
+
+    // --- Charging Sessions card --------------------------------------------------------------
+    let sessions_card = overview_rect(INSIGHTS_MARGIN, sessions_top, INSIGHTS_INNER, sessions_card_h, INSIGHTS_HEIGHT)
+    let sessions_card_a11y = nsstr(sessions_card_a11y_text)
+    if sessions_card_a11y.raw == 0u64 { return insights_discard(root) }
+    if !overview_add_box(root, move sessions_card, pal.card, pal.card_border, INSIGHTS_CARD_RADIUS, true, sessions_card_a11y) {
+        return insights_discard(root)
+    }
+    let sessions_tip = "Grouped from charging intervals up to 10 minutes apart. Timestamps are observed samples, not a claim about unobserved minutes."
+    let sessions_title_ok = insights_add_text(root, INSIGHTS_TEXT_X, sessions_top + INSIGHTS_CARD_TITLE_TOP, 200.0f64, INSIGHTS_CARD_TITLE_H, "Charging Sessions", "", font_card, pal.text_primary, OVERVIEW_ALIGN_LEFT, "Approximate charging sessions from recorded charging intervals in the last 30 days.")
+        && insights_add_text(root, 240.0f64, sessions_top + INSIGHTS_CARD_CAPTION_TOP, 224.0f64, INSIGHTS_CARD_CAPTION_H, sessions_caption, "", font_caption, secondary, OVERVIEW_ALIGN_RIGHT, "Number of charging sessions recorded in the last 30 days.")
+        && insights_add_text(root, INSIGHTS_TEXT_X, sessions_top + 30.0f64, INSIGHTS_TEXT_W, 13.0f64, "From recorded charging intervals; approximate.", "", font_small, secondary, OVERVIEW_ALIGN_LEFT, sessions_tip)
+    if !sessions_title_ok { return insights_discard(root) }
+
+    if session_count == 0u64 {
+        if !insights_add_text(root, INSIGHTS_TEXT_X, sessions_rows_top + INSIGHTS_SESSIONS_ROW_TEXT_TOP, INSIGHTS_TEXT_W, 15.0f64, "No charging sessions recorded yet.", "", font_body, secondary, OVERVIEW_ALIGN_LEFT, sessions_tip) {
+            return insights_discard(root)
+        }
+    } else {
+        let k: u64 = 0u64
+        while k < sessions_shown {
+            let idx = session_count - 1u64 - k
+            let s = sessions[idx]
+            let row_top = sessions_rows_top + k.to_f64() * INSIGHTS_SESSIONS_ROW_H
+            let level_text = "${s.start_level}% → ${s.end_level}%"
+            let duration = insights_duration_text(charging_session_duration_minutes(s))
+            let start_minutes = if wall_now >= s.start_ns { (wall_now - s.start_ns) / 60_000_000_000u64 } else { 0u64 }
+            let start_ago = history_ago_text(start_minutes)
+            let change = charging_session_level_change(s)
+            let change_text = if change > 0i64 {
+                "+${change}"
+            } else if change < 0i64 {
+                let magnitude = (0i64 - change).to_u64()
+                "-${magnitude}"
+            } else {
+                "0"
+            };
+            let bucket_count = s.bucket_count
+            let gap_buckets = s.gap_buckets
+            let row_tip = "Grouped from charging intervals up to 10 minutes apart. ${bucket_count} charging intervals, ${gap_buckets} missing intervals bridged. Net change ${change_text} points. Started ${start_ago}."
+            let row_a11y_left = "Charging session: ${s.start_level}% to ${s.end_level}%, net change ${change_text} percentage points"
+            let row_a11y_right = "Duration ${duration}, started ${start_ago}"
+            let row_right_text = "${duration} · ${start_ago}"
+            let row_ok = insights_add_text(root, INSIGHTS_TEXT_X, row_top + INSIGHTS_SESSIONS_ROW_TEXT_TOP, INSIGHTS_SESSIONS_LEVEL_W, 15.0f64, level_text, row_a11y_left, font_row, pal.text_primary, OVERVIEW_ALIGN_LEFT, row_tip)
+                && insights_add_text(root, INSIGHTS_SESSIONS_RIGHT_X, row_top + INSIGHTS_SESSIONS_ROW_TEXT_TOP, INSIGHTS_SESSIONS_RIGHT_W, 15.0f64, row_right_text, row_a11y_right, font_body_small, secondary, OVERVIEW_ALIGN_RIGHT, row_tip)
+            if !row_ok { return insights_discard(root) }
+            k += 1u64
+        }
+        if sessions_older > 0u64 {
+            let older_top = sessions_rows_top + sessions_shown.to_f64() * INSIGHTS_SESSIONS_ROW_H + 1.0f64
+            let older_text = if sessions_older == 1u64 { "+1 older session" } else { "+${sessions_older} older sessions" }
+            if !insights_add_text(root, INSIGHTS_TEXT_X, older_top, INSIGHTS_TEXT_W, 13.0f64, older_text, "", font_small, secondary, OVERVIEW_ALIGN_LEFT, "Older charging sessions are not listed here.") {
+                return insights_discard(root)
+            }
+        }
+    }
+
+    // --- Daily Energy card -------------------------------------------------------------------
+    let energy_card = overview_rect(INSIGHTS_MARGIN, energy_top, INSIGHTS_INNER, INSIGHTS_ENERGY_H, INSIGHTS_HEIGHT)
+    let energy_card_a11y = nsstr(energy_card_a11y_text)
+    if energy_card_a11y.raw == 0u64 { return insights_discard(root) }
+    if !overview_add_box(root, move energy_card, pal.card, pal.card_border, INSIGHTS_CARD_RADIUS, true, energy_card_a11y) {
+        return insights_discard(root)
+    }
+    let energy_tip = if !energy_has_data {
+        energy_placeholder_tip
+    } else if local_available {
+        "Estimated from recorded System Load readings in the last 7 local days. Wall power can differ; gaps are not interpolated. Local days use the current UTC offset; a clock change may shift a day boundary by an hour."
+    } else {
+        "Estimated from recorded System Load readings in the last 7 UTC days because local time is unavailable. Wall power can differ; gaps are not interpolated."
+    }
+    let energy_caption = if local_available { "LAST 7 DAYS · ESTIMATE" } else { "LAST 7 DAYS · ESTIMATE · UTC" }
+    let energy_title_ok = insights_add_text(root, INSIGHTS_TEXT_X, energy_top + INSIGHTS_CARD_TITLE_TOP, INSIGHTS_ENERGY_TITLE_W, INSIGHTS_CARD_TITLE_H, "Daily Energy", "", font_card, pal.text_primary, OVERVIEW_ALIGN_LEFT, energy_tip)
+        && insights_add_text(root, INSIGHTS_ENERGY_CAPTION_X, energy_top + INSIGHTS_CARD_CAPTION_TOP, INSIGHTS_ENERGY_CAPTION_W, INSIGHTS_CARD_CAPTION_H, energy_caption, "", font_caption, secondary, OVERVIEW_ALIGN_RIGHT, energy_tip)
+    if !energy_title_ok { return insights_discard(root) }
+
+    if !energy_has_data {
+        if !insights_add_text(root, INSIGHTS_TEXT_X, energy_top + INSIGHTS_ENERGY_PLACEHOLDER_TOP, INSIGHTS_TEXT_W, 15.0f64, energy_placeholder_text, "", font_body, secondary, OVERVIEW_ALIGN_LEFT, energy_placeholder_tip) {
+            return insights_discard(root)
+        }
+    } else {
+        let energy_total_text = "Last 7 days: ${total_wh_text}"
+        let coverage_text = if occupied == 1u64 {
+            "from 1 occupied interval · ${coverage_pct}% coverage"
+        } else {
+            "from ${occupied} occupied intervals · ${coverage_pct}% coverage"
+        }
+        let coverage_days = if local_available { "in the last 7 local days" } else { "in the last 7 UTC days" }
+        let coverage_tip = "Recorded System Load readings cover ${occupied} of ${expected} five-minute intervals ${coverage_days}. Today is partial, so coverage is conservative. Missing intervals are not interpolated. ${zone_note}"
+        let today_text = if local_available {
+            "Today: ${today_wh_text} (partial day)"
+        } else {
+            "Today (UTC): ${today_wh_text} (partial day)"
+        }
+        let today_tip = if local_available {
+            "Energy estimated so far today from recorded System Load readings. Today is not complete. Local days use the current UTC offset; a clock change may shift a day boundary by an hour."
+        } else {
+            "Energy estimated so far today on the UTC day from recorded System Load readings. Today is not complete. Using UTC because local time is unavailable."
+        }
+        let total_tip = if local_available {
+            "Estimated energy from recorded System Load readings over the last 7 local days. Wall power can differ. Local days use the current UTC offset; a clock change may shift a day boundary by an hour."
+        } else {
+            "Estimated energy from recorded System Load readings over the last 7 UTC days because local time is unavailable. Wall power can differ."
+        }
+        let energy_text_ok = insights_add_text(root, INSIGHTS_TEXT_X, energy_top + INSIGHTS_ENERGY_TOTAL_TOP, INSIGHTS_ENERGY_TEXT_W, INSIGHTS_ENERGY_TOTAL_H, energy_total_text, "", font_stat_mid, pal.text_primary, OVERVIEW_ALIGN_LEFT, total_tip)
+            && insights_add_text(root, INSIGHTS_TEXT_X, energy_top + INSIGHTS_ENERGY_COVER_TOP, INSIGHTS_ENERGY_TEXT_W, INSIGHTS_ENERGY_COVER_H, coverage_text, "", font_small, secondary, OVERVIEW_ALIGN_LEFT, coverage_tip)
+            && insights_add_text(root, INSIGHTS_TEXT_X, energy_top + INSIGHTS_ENERGY_TODAY_TOP, INSIGHTS_ENERGY_TEXT_W, INSIGHTS_ENERGY_TODAY_H, today_text, "", font_body, pal.text_primary, OVERVIEW_ALIGN_LEFT, today_tip)
+        if !energy_text_ok { return insights_discard(root) }
+
+        let energy_baseline = overview_rect(INSIGHTS_ENERGY_CHART_X, energy_top + INSIGHTS_ENERGY_BASELINE_TOP, INSIGHTS_ENERGY_CHART_W, 1.0f64, INSIGHTS_HEIGHT)
+        if !overview_add_box(root, move energy_baseline, pal.hairline, pal.hairline, 0.0f64, false, null_obj()) {
+            return insights_discard(root)
+        }
+        let i: u64 = 0u64
+        while i < INSIGHTS_ENERGY_DAYS {
+            let is_today = i == INSIGHTS_ENERGY_DAYS - 1u64
+            let bar_x = INSIGHTS_ENERGY_BAR_X + i.to_f64() * INSIGHTS_ENERGY_BAR_STEP
+            let date_label = insights_day_label(day_index[i])
+            let when = if is_today { "Today, ${date_label}" } else { date_label }
+            let wh_text = insights_wh_text(day_wh[i])
+            let dom_text = "${day_dom[i]}"
+            let day_base = "${when}: ${wh_text} · ${day_occupied[i]} of ${day_expected[i]} intervals"
+            let day_tip = if is_today { "${day_base} (partial day). ${zone_note}" } else { "${day_base}. ${zone_note}" }
+            if day_wh[i] > 0u64 && max_day_wh > 0u64 {
+                let raw_h = INSIGHTS_ENERGY_CHART_H * day_wh[i].to_f64() / max_day_wh.to_f64()
+                let bar_h = if raw_h < 2.0f64 { 2.0f64 } else { raw_h }
+                let bar_frame = overview_rect(bar_x, energy_top + INSIGHTS_ENERGY_BASELINE_TOP - bar_h, INSIGHTS_ENERGY_BAR_W, bar_h, INSIGHTS_HEIGHT)
+                let bar_tip = nsstr(day_tip)
+                let bar_color = if is_today { bar_fill } else { secondary }
+                if bar_tip.raw == 0u64 || !insights_add_bar(root, move bar_frame, bar_color, bar_tip) {
+                    return insights_discard(root)
+                }
+            }
+            let label_color = if is_today { pal.text_primary } else { secondary }
+            if !insights_add_text(root, bar_x - 4.0f64, energy_top + INSIGHTS_ENERGY_LABEL_TOP, INSIGHTS_ENERGY_LABEL_W, INSIGHTS_ENERGY_LABEL_H, dom_text, day_tip, font_axis, label_color, INSIGHTS_ALIGN_CENTER, day_tip) {
+                return insights_discard(root)
+            }
+            i += 1u64
+        }
+    }
+
+    // --- High Charge card with the Runtime (24h) row -----------------------------------------
+    let high_card = overview_rect(INSIGHTS_MARGIN, high_top, INSIGHTS_INNER, INSIGHTS_HIGH_H, INSIGHTS_HEIGHT)
+    let high_card_a11y = nsstr(high_card_a11y_text)
+    if high_card_a11y.raw == 0u64 { return insights_discard(root) }
+    if !overview_add_box(root, move high_card, pal.card, pal.card_border, INSIGHTS_CARD_RADIUS, true, high_card_a11y) {
+        return insights_discard(root)
+    }
+    let high_tip = "Each recorded five-minute interval at or above 80% counts as five minutes of observed time. Missing intervals are not included."
+    let high_title_ok = insights_add_text(root, INSIGHTS_TEXT_X, high_top + INSIGHTS_CARD_TITLE_TOP, 160.0f64, INSIGHTS_CARD_TITLE_H, "High Charge", "", font_card, pal.text_primary, OVERVIEW_ALIGN_LEFT, "Estimated time at or above 80% from recorded battery level intervals in the last 30 days.")
+        && insights_add_text(root, 204.0f64, high_top + INSIGHTS_CARD_CAPTION_TOP, 260.0f64, INSIGHTS_CARD_CAPTION_H, "LAST 30 DAYS · AT OR ABOVE 80%", "", font_caption, secondary, OVERVIEW_ALIGN_RIGHT, high_tip)
+    if !high_title_ok { return insights_discard(root) }
+    let high_value_ok = insights_add_text(root, INSIGHTS_TEXT_X, high_top + INSIGHTS_HIGH_VALUE_TOP, INSIGHTS_HIGH_VALUE_W, INSIGHTS_HIGH_VALUE_H, high_value_text, "", font_stat_small, pal.text_primary, OVERVIEW_ALIGN_LEFT, high_tip)
+        && (high_total_text.is_empty() || insights_add_text(root, INSIGHTS_HIGH_TOTAL_X, high_top + INSIGHTS_HIGH_TOTAL_TOP, INSIGHTS_HIGH_TOTAL_W, INSIGHTS_HIGH_TOTAL_H, high_total_text, "", font_body_small, secondary, OVERVIEW_ALIGN_RIGHT, "Total recorded five-minute intervals in the last 30 days, each counted as five minutes of observed time."))
+        && insights_add_text(root, INSIGHTS_TEXT_X, high_top + INSIGHTS_HIGH_NOTE_TOP, INSIGHTS_TEXT_W, INSIGHTS_HIGH_NOTE_H, high_note_text, "", font_small, secondary, OVERVIEW_ALIGN_LEFT, high_tip)
+    if !high_value_ok { return insights_discard(root) }
+    let high_rule = overview_rect(INSIGHTS_TEXT_X, high_top + INSIGHTS_HIGH_RULE_TOP, INSIGHTS_TEXT_W, 1.0f64, INSIGHTS_HEIGHT)
+    if !overview_add_box(root, move high_rule, pal.hairline, pal.hairline, 0.0f64, false, null_obj()) {
+        return insights_discard(root)
+    }
+    let runtime_tip = if runtime_has {
+        "Estimated from recorded on-battery intervals in the last 24 hours. Shown only when the newest recorded battery sample (in any charging state) is within 30 minutes and the recent record is an on-battery discharge trend of at least 10 minutes and a 3% drop. This History-based estimate is separate from the live session runtime estimate."
+    } else {
+        "Not enough recent on-battery data for a History-based estimate. Requires the newest recorded battery sample (in any charging state) to be within 30 minutes and the recent record to be an on-battery discharge trend of at least 10 minutes and a 3% drop. This is separate from the live session runtime estimate."
+    }
+    let runtime_w = if runtime_has { INSIGHTS_HIGH_RUNTIME_W } else { INSIGHTS_TEXT_W }
+    let runtime_color = if runtime_has { pal.text_primary } else { secondary }
+    let runtime_ok = insights_add_text(root, INSIGHTS_TEXT_X, high_top + INSIGHTS_HIGH_RUNTIME_TOP, runtime_w, INSIGHTS_HIGH_RUNTIME_H, runtime_text, "", font_body, runtime_color, OVERVIEW_ALIGN_LEFT, runtime_tip)
+        && (!runtime_has || insights_add_text(root, INSIGHTS_HIGH_RUNTIME_SIDE_X, high_top + INSIGHTS_HIGH_RUNTIME_SIDE_TOP, INSIGHTS_HIGH_RUNTIME_SIDE_W, INSIGHTS_HIGH_RUNTIME_SIDE_H, "from on-battery intervals", "", font_caption, secondary, OVERVIEW_ALIGN_RIGHT, runtime_tip))
+    if !runtime_ok { return insights_discard(root) }
+
+    // --- Footer: estimates note, Export CSV… and Done ----------------------------------------
+    let footer_rule = overview_rect(INSIGHTS_MARGIN, INSIGHTS_FOOTER_RULE_TOP, INSIGHTS_INNER, 1.0f64, INSIGHTS_HEIGHT)
+    if !overview_add_box(root, move footer_rule, pal.hairline, pal.hairline, 0.0f64, false, null_obj()) {
+        return insights_discard(root)
+    }
+    let footer_ok = insights_add_text(root, INSIGHTS_MARGIN, INSIGHTS_FOOTER_NOTE_TOP, INSIGHTS_INNER, INSIGHTS_FOOTER_NOTE_H, "Estimates use recorded five-minute History; missing intervals stay gaps.", "", font_small, secondary, OVERVIEW_ALIGN_LEFT, "Battery Info uses only recorded History saved on this Mac. Missing intervals stay gaps and are never interpolated.")
+    if !footer_ok { return insights_discard(root) }
+    let done_frame = overview_rect(done_x, done_top, done_w, done_h, INSIGHTS_HEIGHT)
+    OverviewSys.set_frame(done_button, move done_frame)
+    OverviewSys.add_subview(root, done_button)
+    let export_frame = overview_rect(export_x, export_top, export_w, export_h, INSIGHTS_HEIGHT)
+    OverviewSys.set_frame(export_button, move export_frame)
+    OverviewSys.add_subview(root, export_button)
+
+    .Some(root)
+}

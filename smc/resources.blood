@@ -1,0 +1,81 @@
+namespace clot.smc
+
+/// Passing the documented default main port avoids acquiring an explicit Mach send right.
+pub const SMC_DEFAULT_MAIN_PORT: u32 = 0u32
+/// User-client connection type passed to IOServiceOpen.
+pub const SMC_CONNECTION_TYPE: u32 = 0u32
+
+/// Result of one service-open attempt. A successful attempt with a zero connection is
+/// treated as a failed open.
+@derive(Copy)
+pub struct SmcOpenAttempt {
+    pub kern_return: i32,
+    pub connection: u32,
+}
+
+/// Fake-able boundary for the future live provider's resource ownership model. There is no
+/// real implementation and this code never calls IOKit or Mach. Tests provide a recording fake.
+priv service SmcResourceOps {
+    fn acquire_matching() -> u32;
+    fn acquire_task_send_right() -> u32;
+    fn matching_service(main_port: u32, matching: u32) -> u32;
+    fn open_service(service: u32, owning_task: u32, connection_type: u32) -> SmcOpenAttempt;
+    fn release_matching(matching: u32);
+    fn release_service(service: u32);
+    fn close_connection(connection: u32);
+    fn release_task_send_right(task_port: u32);
+}
+
+/// A successfully opened connection plus the service reference that must also be released.
+/// Linear so every successful open must be closed exactly once.
+pub linear struct SmcOpenSession {
+    pub connection: u32,
+    pub service: u32,
+}
+
+/// Models the corrected future open sequence:
+/// - IOServiceMatching creates one owned dictionary reference; if task_self_trap returns
+///   null before matching is consumed, release that unconsumed dictionary via CFRelease.
+/// - IOServiceGetMatchingService consumes that one dictionary reference even on failure, so
+///   the dictionary is never released again after this call.
+/// - A non-null matched service is released on failed open and on session close.
+/// - A successful connection is closed exactly once via IOServiceClose (never IOObjectRelease).
+/// - The task_self_trap send right is validated non-null and released once after open returns,
+///   on success and failure. The default main port is 0, so no main-port right is acquired.
+/// - The cached mach_task_self_ port has different ownership and must never be released.
+priv fn smc_open_session_fails() -> SmcOpenSession needs { SmcResourceOps } fails { SmcError } {
+    let matching = SmcResourceOps.acquire_matching()
+    if matching == 0u32 {
+        fail SmcError.ServiceUnavailable
+    }
+    let task_port = SmcResourceOps.acquire_task_send_right()
+    if task_port == 0u32 {
+        SmcResourceOps.release_matching(matching)
+        fail SmcError.ServiceUnavailable
+    }
+    let service = SmcResourceOps.matching_service(SMC_DEFAULT_MAIN_PORT, matching)
+    if service == 0u32 {
+        // The matching reference was consumed by the lookup call.
+        SmcResourceOps.release_task_send_right(task_port)
+        fail SmcError.ServiceUnavailable
+    }
+    let attempt = SmcResourceOps.open_service(service, task_port, SMC_CONNECTION_TYPE)
+    // The task send right is only needed during IOServiceOpen.
+    SmcResourceOps.release_task_send_right(task_port)
+    if attempt.kern_return != SMC_IOKIT_SUCCESS || attempt.connection == 0u32 {
+        SmcResourceOps.release_service(service)
+        fail SmcError.OpenFailed { code: attempt.kern_return }
+    }
+    SmcOpenSession { connection: attempt.connection, service }
+}
+
+priv fn smc_open_session() -> Result<SmcOpenSession, SmcError> needs { SmcResourceOps } {
+    try { smc_open_session_fails()? }
+}
+
+/// Closes the connection once, then releases the service reference once.
+priv fn smc_close_session(move session: SmcOpenSession) needs { SmcResourceOps } {
+    let SmcOpenSession { connection, service } = move session
+    SmcResourceOps.close_connection(connection)
+    SmcResourceOps.release_service(service)
+}

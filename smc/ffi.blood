@@ -1,0 +1,27 @@
+namespace clot.smc
+
+/// Inert IOKit/Mach/libc declarations used by the separately staged Phase 3B.1 diagnostic.
+///
+/// This package never calls these functions in default builds, has no default entrypoint,
+/// and provides no live transport. The declarations exist only for the opt-in staged
+/// diagnostic and ABI review. No write command or non-read SMC command is declared.
+@target(os: "macos")
+priv extern service AppleSmcReadOnlySys {
+    fn io_main_port(bootstrap_port: u32, mut main_port: u32) -> i32 = "IOMainPort";
+    fn io_service_matching(name: std.ffi.CStr) -> Option<std.ffi.Ptr<u8>> = "IOServiceMatching";
+    fn io_service_get_matching_service(main_port: u32, matching: std.ffi.Ptr<u8>) -> u32 = "IOServiceGetMatchingService";
+    fn io_service_open(service: u32, owning_task: u32, connection_type: u32, mut connection: u32) -> i32 = "IOServiceOpen";
+    fn io_service_close(connection: u32) -> i32 = "IOServiceClose";
+    fn io_object_release(object: u32) -> i32 = "IOObjectRelease";
+    fn io_connect_call_struct_method(
+        connection: u32,
+        selector: u32,
+        input: SmcKeyData,
+        input_size: std.ffi.CSize,
+        mut output: SmcKeyData,
+        mut output_size: std.ffi.CSize,
+    ) -> i32 = "IOConnectCallStructMethod";
+    fn task_self_trap() -> u32 = "task_self_trap";
+    fn mach_port_deallocate(task: u32, name: u32) -> i32 = "mach_port_deallocate";
+    fn geteuid() -> u32 = "geteuid";
+}

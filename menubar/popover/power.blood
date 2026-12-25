@@ -1,0 +1,56 @@
+namespace clot
+
+// Read a small allowlist of properties from one installed battery service.
+// No writes, SMC access, or adapter-rating fallback.
+priv fn power_integer(service: u32, key: std.ffi.CStr) -> Option<i64> needs { PowerSourcesSys, DetailSys } {
+    let .Some(value) = copy_registry_property(service, key) else { return .None }
+    defer PowerSourcesSys.cf_release(value)
+    read_integer_value(value)
+}
+
+priv fn power_flag(service: u32, key: std.ffi.CStr) -> Option<bool> needs { PowerSourcesSys, DetailSys } {
+    let .Some(value) = copy_registry_property(service, key) else { return .None }
+    defer PowerSourcesSys.cf_release(value)
+    if PowerSourcesSys.cf_get_type_id(value) != PowerSourcesSys.cf_boolean_get_type_id() { return .None }
+    .Some(PowerSourcesSys.cf_boolean_get_value(value) != 0)
+}
+
+priv fn system_power(service: u32) -> Option<i64> needs { PowerSourcesSys, DetailSys } {
+    let .Some(data) = copy_registry_property(service, c"PowerTelemetryData") else { return .None }
+    defer PowerSourcesSys.cf_release(data)
+    if PowerSourcesSys.cf_get_type_id(data) != PowerSourcesSys.cf_dictionary_get_type_id() { return .None }
+    system_tenths(read_integer_key(data, c"SystemLoad"), read_integer_key(data, c"PowerTelemetryErrorCount"))
+}
+
+// Caller owns the returned service. Validate the battery before reading any metrics.
+priv fn power_service() -> Option<u32> needs { PowerSourcesSys, DetailSys } {
+    let .Some(matching) = DetailSys.io_service_matching(c"AppleSmartBattery") else { return .None }
+    let service = DetailSys.io_service_get_matching_service(K_IO_MAIN_PORT_DEFAULT, matching)
+    if service == 0 { return .None }
+    if !registry_battery_installed(service) {
+        release_io_object(service)
+        return .None
+    }
+    .Some(service)
+}
+
+priv fn read_system_load() -> Option<i64> needs { PowerSourcesSys, DetailSys } {
+    let .Some(service) = power_service() else { return .None }
+    defer release_io_object(service)
+    system_power(service)
+}
+
+priv fn power_snapshot(reading: BatteryReading, include_power: bool) -> PowerSnapshot needs { PowerSourcesSys, DetailSys } {
+    if reading.percentage.is_none() { return no_power_snapshot() }
+    let .Some(service) = power_service() else { return no_power_snapshot() }
+    defer release_io_object(service)
+    let result = no_power_snapshot()
+    result.cycles = registry_cycle_count(service)
+    result.system = system_power(service)
+    if include_power {
+        result.battery = flow_watts(reading, power_integer(service, c"Voltage"),
+            power_integer(service, c"InstantAmperage"), power_flag(service, c"ExternalConnected"),
+            power_flag(service, c"IsCharging"))
+    }
+    result
+}

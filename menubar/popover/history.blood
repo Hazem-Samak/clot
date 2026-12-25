@@ -1,0 +1,257 @@
+namespace clot
+
+// NSAlert response codes for the first and second buttons.
+priv const NS_ALERT_FIRST_BUTTON_RETURN: i64 = 1000i64
+priv const NS_ALERT_SECOND_BUTTON_RETURN: i64 = 1001i64
+
+// The power reading can be newer than the level shown when the popover opened.
+// Keep its timestamp independent of the chart and the limit review deadline.
+priv fn capture_power(mut s: Surface, reading: BatteryReading, visible: bool) needs { ClotSys, DetailSys, PowerSourcesSys } {
+    s.power = power_snapshot(reading, visible)
+    s.power_time = current_hhmm()
+    observe_cycles(mut s.cycles, s.power.cycles)
+}
+
+// One allocation owned by Surface on the main thread. Keep the rings out
+// of the Platform value copied by each AppKit callback.
+priv fn history_data(s: Surface) -> HistoryData needs { std.Unsafe } {
+    if s.samples.is_null() { return empty_history_data() }
+    std.ffi.Ptr.from_raw<HistoryData>(s.samples.raw()).read()
+}
+
+priv fn record_surface(mut s: Surface, observed: u64, wall_ns: u64, reading: BatteryReading) needs { ClotSys, PopSys, DetailSys, PowerSourcesSys, StoreSys, std.Unsafe } {
+    if observed == 0 || reading.percentage.is_none() {
+        s.live_load = .None
+        if s.samples.is_null() { return }
+    } else {
+        // Share the snapshot on startup and while visible. Otherwise read
+        // only System Load, once per accepted battery event, never on a timer.
+        let visible = s.chart.raw != 0 && PopSys.window_visible(s.chart)
+        if visible || s.samples.is_null() {
+            capture_power(mut s, reading, visible)
+            s.live_load = s.power.system
+        } else {
+            s.live_load = read_system_load()
+        }
+    }
+    let data = history_data(s)
+    if s.samples.is_null() {
+        let .Some(storage) = ClotSys.calloc_mem(1, std.mem.size_of<HistoryData>()) else { return }
+        s.samples = storage
+    }
+    // Capture capacity only for an accepted battery observation. Invalid or
+    // absent readings pass None so capacity never advances the timeline alone.
+    let capacity: Option<CapacityReading> = match reading.percentage {
+        .Some(level) => if observed != 0u64 && level <= 100u64 {
+            read_capacity_reading()
+        } else {
+            .None
+        },
+        .None => .None,
+    }
+    observe_history(mut data, wall_ns, observed, reading, s.live_load, capacity)
+    let recordable = wall_ns != 0u64 && match reading.percentage {
+        .Some(level) => level <= 100u64,
+        .None => false,
+    }
+    if recordable {
+        // Anchor the saved retention window at the newest accepted sample rather
+        // than only wall_ns: if the wall clock steps backward, a sample's own
+        // timestamp could omit newer buckets from the encoded file (or, if the
+        // sample is rejected as older than 30 days, overwrite the good file
+        // with an empty one). In normal forward time this equals wall_ns.
+        let newest_level = data.levels.newest_ns
+        let newest_load = data.loads.newest_ns
+        let newest_capacity = data.capacity.newest_ns
+        let newest = if newest_level > newest_load { newest_level } else { newest_load }
+        let newest = if newest_capacity > newest { newest_capacity } else { newest }
+        let anchor = if wall_ns > newest { wall_ns } else { newest }
+        // Persist the updated snapshot immediately. A failed save keeps the
+        // in-memory data and shows the footer notice on the next paint.
+        let saved = provide { std.mem.Arena } { save_history_data(data, anchor) }
+        s.history_save_failed = !saved
+    }
+    std.ffi.MutPtr.from_raw<HistoryData>(s.samples.raw()).write(move data)
+}
+
+// Restores the saved History snapshot once at startup. Restored samples are
+// observations only: live reading, freshness, alerts, power snapshot and the
+// session-only runtime estimate are left untouched. Missing, corrupt or
+// oversized files leave the in-memory History empty.
+priv fn restore_history(ptr: std.ffi.Ptr<u8>) needs { ClotSys, StoreSys, std.Unsafe, std.mem.Arena } {
+    let p = read_platform(ptr)
+    if !p.alive || !p.surface.samples.is_null() { return }
+    let wall = ClotSys.clock_monotonic_ns(CLOCK_REALTIME_ID)
+    let .Some(data) = load_saved_history(wall) else { return }
+    let .Some(storage) = ClotSys.calloc_mem(1u64, std.mem.size_of<HistoryData>()) else { return }
+    p.surface.samples = storage
+    std.ffi.MutPtr.from_raw<HistoryData>(storage.raw()).write(move data)
+    write_platform(ptr, p)
+}
+
+// history_inspect_text (the pure footer caption for the selected chart column) lives in
+// history_model.blood with the other pure chart text helpers so the offline model tests cover it.
+priv fn paint_history(p: Platform) -> bool needs { PopSys, ClotSys, OverviewSys, std.Unsafe, std.mem.Arena } {
+    let data = history_data(p.surface)
+    let wall_now = ClotSys.clock_monotonic_ns(CLOCK_REALTIME_ID)
+    let mono_now = ClotSys.clock_monotonic_ns(CLOCK_MONOTONIC_ID)
+    let power = if p.state.stale { no_power_snapshot() } else { p.surface.power }
+    let cycles = if p.state.stale { "—" } else { cycle_text(p.surface.cycles) }
+    let stamp = if p.state.stale { "Unavailable" } else {
+        match p.surface.power_time {
+            .Some(pair) => {
+                let (hour, minute) = pair
+                updated_line(hour, minute)
+            }
+            .None => "",
+        }
+    }
+    let runtime = if p.surface.show_load && !p.state.stale && estimate_direction(p.state.reading) == .Some(EstimateDirection.Remaining) {
+        estimate_text(p.state.reading, runtime_minutes(data.runtime, mono_now))
+    } else { "" }
+    let inspect_text = history_inspect_text(data, wall_now, p.surface.hours, p.surface.show_load, p.surface.history_inspect)
+    let .Some(view) = history_view(p.observer, data, wall_now, p.surface.hours, p.surface.show_load, runtime, power, cycles, stamp, p.surface.history_save_failed, p.surface.history_inspect, inspect_text) else { return false }
+    defer ClotSys.objc_release(view)
+    PopSys.window_content(p.surface.chart, view)
+    true
+}
+
+priv fn surface_history(ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, ClotLauncherSys, SettingsSys, OverviewSys, DetailSys, PowerSourcesSys, std.Unsafe, std.mem.Arena } {
+    let p = read_platform(ptr)
+    if p.surface.chart.raw == 0 {
+        let .Some(window) = utility_window("Clot", HISTORY_WIDTH, HISTORY_HEIGHT) else {
+            show_alert("History unavailable", "Clot could not create a history window.")
+            return
+        }
+        p.surface.chart = window
+    }
+    if !p.state.stale { capture_power(mut p.surface, p.state.reading, true) }
+    write_platform(ptr, p)
+    if !paint_history(p) {
+        show_alert("History unavailable", "Clot could not display battery history.")
+        return
+    }
+    present_window(p, p.surface.chart)
+}
+
+// Confirmation alert for Clear History. Cancel is the first/default button;
+// Clear History is the second. Returns true only when the second was chosen.
+priv fn history_confirm_clear() -> bool needs { ClotSys, ClotLauncherSys, std.mem.Arena } {
+    let app = ClotSys.shared_application(ClotSys.nsapplication_cls())
+    if app.raw != 0u64 {
+        ClotLauncherSys.activate_ignoring_other_apps(app, true)
+    }
+    let .Some(allocated) = ClotSys.alloc(ClotLauncherSys.nsalert_cls()) else { return false }
+    let alert = match ClotSys.init(allocated) {
+        .Some(found) => found,
+        .None => {
+            ClotSys.objc_release(allocated)
+            return false
+        }
+    }
+    ClotLauncherSys.alert_set_message_text(alert, nsstr("Clear History?"))
+    ClotLauncherSys.alert_set_informative_text(alert, nsstr("This removes saved battery and power history from this Mac. Your current reading and preferences are not affected."))
+    let cancel = ClotLauncherSys.alert_add_button(alert, nsstr("Cancel"))
+    let clear = ClotLauncherSys.alert_add_button(alert, nsstr("Clear History"))
+    // Set the second button's OpenMono font before style_notice lays out the
+    // alert, so both buttons are measured with the same typography.
+    if clear is .Some(button) {
+        if clot_font(13.0f64, false) is .Some(font) { ClotSys.set_font(button, font) }
+    }
+    style_notice(alert, cancel)
+    let response = ClotLauncherSys.alert_run_modal(alert)
+    ClotSys.objc_release(alert)
+    if response == NS_ALERT_FIRST_BUTTON_RETURN { return false }
+    response == NS_ALERT_SECOND_BUTTON_RETURN
+}
+
+priv fn history_action(this: std.ffi.Ptr<u8>, ptr: std.ffi.Ptr<u8>, cmd: Sel, sender: Obj) needs { PopSys, ClotSys, ClotLauncherSys, StoreSys, OverviewSys, SettingsSys, DetailSys, PowerSourcesSys, std.Unsafe, std.mem.Arena } {
+    let p = read_platform(ptr)
+    let window = p.surface.chart
+    if !p.alive || window.raw == 0 || !PopSys.window_visible(window) { return }
+    let .Some(owner) = PopSys.owner_window(sender) else { return }
+    if owner.raw != window.raw { return }
+    let observer = ClotSys.objc_retain(p.observer)
+    defer ClotSys.objc_release(observer)
+    let keep = ClotSys.objc_retain(sender)
+    defer ClotSys.objc_release(keep)
+    if cmd.raw == ClotSys.sel_register_name(c"clotHistoryRefresh:").raw {
+        dispatch_event(ptr, EV_MANUAL_REFRESH)
+        return
+    }
+    if cmd.raw == ClotSys.sel_register_name(c"clotHistoryDone:").raw {
+        PopSys.close_settings(window, sender)
+        return
+    }
+    if cmd.raw == ClotSys.sel_register_name(c"clotHistoryClear:").raw {
+        if !history_confirm_clear() { return }
+        // The modal alert can pump events, including teardown. Never touch the
+        // pre-alert Platform pointer; recover the live one from the retained
+        // observer's cleared-on-teardown context.
+        let .Some(live_ptr) = platform_from_self(this) else { return }
+        let live = read_platform(live_ptr)
+        if !live.alive { return }
+        let cleared = provide { std.mem.Arena } { clear_saved_history() }
+        if !cleared {
+            show_alert("Could not clear History", "Clot could not remove the saved History file. Close other copies of Clot and try again.")
+            return
+        }
+        if !live.surface.samples.is_null() {
+            std.ffi.MutPtr.from_raw<HistoryData>(live.surface.samples.raw()).write(empty_history_data())
+        }
+        live.surface.history_save_failed = false
+        live.surface.history_inspect = -1i64
+        write_platform(live_ptr, live)
+        if !paint_history(live) {
+            show_alert("History unavailable", "Clot could not display battery history.")
+        }
+        return
+    }
+    if cmd.raw == ClotSys.sel_register_name(c"clotHistoryInspect:").raw {
+        // Transparent column buttons carry their 0..71 index as the NSControl tag. Selecting the
+        // current column again clears the inspection. Build the candidate view first and write
+        // the new selection only on success, so a failed rebuild leaves the previous view intact.
+        let column = PopSys.tag_value(sender)
+        if column < 0i64 || column >= HISTORY_COLUMN_COUNT.to_i64() { return }
+        p.surface.history_inspect = if p.surface.history_inspect == column { -1i64 } else { column }
+        if paint_history(p) {
+            write_platform(ptr, p)
+        }
+        return
+    }
+    let index = PopSys.choice_index(sender)
+    if cmd.raw == ClotSys.sel_register_name(c"clotHistoryMetric:").raw {
+        if index != 0 && index != 1 { return }
+        let previous = if p.surface.show_load { 1i64 } else { 0i64 }
+        // Re-selecting the active metric changes nothing: keep the inspection and skip the
+        // rebuild. Invalid segment indexes return above.
+        if index == previous { return }
+        p.surface.show_load = index == 1
+        // Column indexes refer to the previous metric's bars; clear the inspection.
+        p.surface.history_inspect = -1i64
+        if paint_history(p) {
+            write_platform(ptr, p)
+        } else {
+            PopSys.popui_set_selected_segment(sender, previous)
+        }
+        return
+    }
+    if cmd.raw == ClotSys.sel_register_name(c"clotHistoryRange:").raw {
+        let .Some(hours) = range_hours(index) else { return }
+        let previous = match range_index(p.surface.hours) {
+            .Some(selected) => selected,
+            .None => 0i64,
+        }
+        // Compare the actual stored hours so an unsupported stored value still gets repaired
+        // when 6H is chosen; re-selecting the active range keeps the inspection and skips paint.
+        if p.surface.hours == hours { return }
+        p.surface.hours = hours
+        // Each range covers a different span per column; clear the inspection.
+        p.surface.history_inspect = -1i64
+        if paint_history(p) {
+            write_platform(ptr, p)
+        } else {
+            PopSys.popui_set_selected_segment(sender, previous)
+        }
+    }
+}

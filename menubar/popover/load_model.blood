@@ -1,0 +1,167 @@
+namespace clot
+
+// System-load ring parallel to battery History: 8640 five-minute buckets (30
+// days) keyed by absolute UTC wall-clock bucket number, so stale ring slots
+// never answer for another bucket. Unobserved buckets stay empty and form gaps.
+// All-zero bytes are a valid empty history.
+//
+// Occupied buckets have equal weight. Keep the means in fixed point until
+// the final rounding to tenths. The peak is the largest individual reading.
+
+priv const LOAD_TENTHS_MIN: i64 = 1i64
+priv const LOAD_TENTHS_MAX: i64 = 2000i64
+priv const LOAD_COUNT_MAX: u16 = 65_535u16
+// Divisible by 1..16 for exact means at typical sampling rates. Even the
+// largest bucket sum × scale stays below 10^17, and 8640 buckets of at most
+// 2000 tenths scaled still stay below 2 × 10^16.
+priv const LOAD_MEAN_SCALE: u64 = 720_720_000u64
+
+@derive(Copy)
+priv struct LoadBucket {
+    sum: u32,
+    count: u16,
+    peak: u16,
+    last_ns: u64,
+}
+
+/// Fixed-size 30-day load history keyed by UTC wall-clock nanoseconds.
+/// Buckets are zero when unused. The 8640 bucket length matches
+/// HISTORY_BUCKET_COUNT (array lengths require integer literals).
+// Copy is for raw-pointer FFI transport (Ptr.read / MutPtr.write require
+// Copy); the struct holds only a fixed inline array and a u64, with no owned
+// heap data.
+@derive(Copy)
+priv struct LoadHistory {
+    priv buckets: [LoadBucket; 8640],
+    priv newest_ns: u64,
+}
+
+/// Average and peak in tenths of a watt, count of valid samples, latest sample time.
+@derive(Copy)
+priv struct LoadStats {
+    pub average: i64,
+    pub peak: i64,
+    pub count: u64,
+    pub last_ns: u64,
+}
+
+priv fn load_zero_bucket() -> LoadBucket {
+    LoadBucket { sum: 0u32, count: 0u16, peak: 0u16, last_ns: 0u64 }
+}
+
+/// A fresh history; its all-zero representation is also valid.
+priv fn empty_load_history() -> LoadHistory {
+    LoadHistory { buckets: [load_zero_bucket(); 8640], newest_ns: 0u64 }
+}
+
+/// Records one valid sample in [1, 2000] tenths of a watt at UTC wall-clock
+/// `wall_ns`.
+///
+/// Zero time, missing/out-of-range load, a duplicate timestamp equal to the
+/// bucket's newest sample and samples older than the 30-day retention window
+/// relative to `newest_ns` (bucket difference of at least HISTORY_BUCKET_COUNT)
+/// are ignored without touching history, so invalid readings never reset the
+/// timeline. A sample in an earlier bucket inside the window merges into that
+/// bucket instead of clearing newer data.
+///
+/// Within one bucket, a backward sample (different from the bucket's newest
+/// timestamp) still contributes to sum/count/peak but never moves last_ns
+/// backwards. Once a bucket reaches 65,535 samples its sum and count stay fixed
+/// (the mean remains valid and cannot overflow); peak and last_ns still follow
+/// newer samples.
+priv fn record_load(mut h: LoadHistory, wall_ns: u64, tenths: Option<i64>) {
+    let .Some(value) = tenths else { return }
+    if wall_ns == 0u64 || value < LOAD_TENTHS_MIN || value > LOAD_TENTHS_MAX { return }
+
+    let bucket = wall_ns / HISTORY_BUCKET_NS
+    if h.newest_ns != 0u64 && bucket + HISTORY_BUCKET_COUNT <= h.newest_ns / HISTORY_BUCKET_NS { return }
+
+    let sample = value.to_u64()
+    let index = bucket % HISTORY_BUCKET_COUNT
+    let slot = h.buckets[index]
+    let same = slot.last_ns != 0u64 && slot.last_ns / HISTORY_BUCKET_NS == bucket
+    if same {
+        if wall_ns == slot.last_ns { return }
+        if slot.count < LOAD_COUNT_MAX {
+            slot.count += 1u16
+            slot.sum += sample.to_u32()
+        }
+        if sample.to_u16() > slot.peak { slot.peak = sample.to_u16() }
+        if wall_ns > slot.last_ns { slot.last_ns = wall_ns }
+        h.buckets[index] = slot
+    } else {
+        h.buckets[index] = LoadBucket {
+            sum: sample.to_u32(),
+            count: 1u16,
+            peak: sample.to_u16(),
+            last_ns: wall_ns,
+        }
+    }
+    if wall_ns > h.newest_ns { h.newest_ns = wall_ns }
+}
+
+// Occupied only when the slot belongs to this absolute bucket and its newest
+// sample is not in the future relative to the query.
+priv fn load_lookup(h: LoadHistory, now: u64, bucket: u64) -> Option<LoadBucket> {
+    let slot = h.buckets[bucket % HISTORY_BUCKET_COUNT]
+    if slot.last_ns == 0u64 || slot.last_ns > now || slot.count == 0u16 { return .None }
+    if slot.last_ns / HISTORY_BUCKET_NS != bucket { return .None }
+    .Some(slot)
+}
+
+// Aggregate the absolute bucket offsets [low, high] behind now's bucket.
+// Offsets past the current bucket are skipped so tiny timestamps never
+// underflow. Gaps contribute nothing; occupied buckets share equal weight.
+priv fn load_range(h: LoadHistory, now: u64, low: u64, high: u64) -> Option<LoadStats> {
+    if now == 0u64 || low > high { return .None }
+    let current = now / HISTORY_BUCKET_NS
+    let mean_total: u64 = 0u64
+    let occupied: u64 = 0u64
+    let count: u64 = 0u64
+    let peak: u64 = 0u64
+    let last_ns: u64 = 0u64
+    let offset = low
+    while offset <= high {
+        if current < offset { break }
+        if load_lookup(h, now, current - offset) is .Some(slot) {
+            let bucket_count = slot.count.to_u64()
+            let bucket_sum = slot.sum.to_u64()
+            mean_total += (bucket_sum * LOAD_MEAN_SCALE + bucket_count / 2u64) / bucket_count
+            occupied += 1u64
+            count += bucket_count
+            let bucket_peak = slot.peak.to_u64()
+            if bucket_peak > peak { peak = bucket_peak }
+            if slot.last_ns > last_ns { last_ns = slot.last_ns }
+        }
+        if offset == high { break }
+        offset += 1u64
+    }
+    if occupied == 0u64 { return .None }
+    let divisor = occupied * LOAD_MEAN_SCALE
+    let average = ((mean_total + divisor / 2) / divisor).to_i64()
+    .Some(LoadStats {
+        average: average,
+        peak: peak.to_i64(),
+        count: count,
+        last_ns: last_ns,
+    })
+}
+
+/// Summary over the trailing 6h, 24h, 7d or 30d window, else None when
+/// unsupported or no occupied bucket remains in the window.
+priv fn load_summary(h: LoadHistory, now: u64, hours: u64) -> Option<LoadStats> {
+    if now == 0u64 { return .None }
+    let .Some(span) = history_buckets_per_column(hours) else { return .None }
+    load_range(h, now, 0u64, HISTORY_COLUMN_COUNT * span - 1u64)
+}
+
+/// One column, oldest (0) to newest (71), anchored on now's bucket. A column
+/// spans one bucket (6h), four (24h), 28 (7d) or 120 (30d); gaps inside it are
+/// omitted from the equal-weight bucket mean. Unsupported hours, zero time and
+/// out-of-range columns yield None.
+priv fn load_column(h: LoadHistory, now: u64, hours: u64, column: u64) -> Option<LoadStats> {
+    if now == 0u64 || column >= HISTORY_COLUMN_COUNT { return .None }
+    let .Some(span) = history_buckets_per_column(hours) else { return .None }
+    let back = (HISTORY_COLUMN_COUNT - 1u64 - column) * span
+    load_range(h, now, back, back + span - 1u64)
+}

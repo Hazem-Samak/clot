@@ -1,0 +1,15 @@
+.DS_Store
+.blood/
+build/
+/dist/
+/clot
+/hello/
+*.dSYM/
+*.xcuserstate
+*.p12
+*.p8
+*.mobileprovision
+.env
+.env.*
+# Local design references; distribution rights pending.
+/docs/design-dropdown-mock-*.png

@@ -1,0 +1,1017 @@
+namespace clot
+
+// Pure offline tests for the wall-clock 30-day system-load model. No clocks,
+// power APIs, FFI, files, or other host capabilities are touched.
+
+priv const LOAD_T_SEC: u64 = 1_000_000_000u64
+priv const LOAD_T_MIN: u64 = 60_000_000_000u64
+priv const LOAD_T_BUCKET: u64 = 300_000_000_000u64
+priv const LOAD_T_HOUR: u64 = 3_600_000_000_000u64
+priv const LOAD_T_DAY: u64 = 86_400_000_000_000u64
+priv const LOAD_T_30D: u64 = 2_592_000_000_000_000u64
+
+priv fn load_t_bucket_start(bucket: u64) -> u64 {
+    bucket * LOAD_T_BUCKET
+}
+
+priv fn load_t_bucket_min(bucket: u64) -> u64 {
+    bucket * LOAD_T_BUCKET + LOAD_T_MIN
+}
+
+priv fn load_t_range_hours(index: u64) -> u64 {
+    if index == 0u64 { return 6u64 }
+    if index == 1u64 { return 24u64 }
+    if index == 2u64 { return 168u64 }
+    return 720u64
+}
+
+priv fn load_t_expect(actual: Option<LoadStats>, average: i64, peak: i64, count: u64, last_ns: u64) {
+    let .Some(s) = actual else { assert false; return }
+    assert s.average == average
+    assert s.peak == peak
+    assert s.count == count
+    assert s.last_ns == last_ns
+}
+
+test "load empty and all-zero history behave as empty for every range" {
+    let h = empty_load_history()
+    assert h.newest_ns == 0u64
+    let i: u64 = 0u64
+    while i < HISTORY_BUCKET_COUNT {
+        let b = h.buckets[i]
+        assert b.sum == 0u32 && b.count == 0u16 && b.peak == 0u16 && b.last_ns == 0u64
+        i += 1u64
+    }
+
+    let now = 30u64 * LOAD_T_DAY + 3u64 * LOAD_T_MIN
+    let r: u64 = 0u64
+    while r < HISTORY_RANGE_COUNT {
+        let hours = load_t_range_hours(r)
+        assert load_summary(h, now, hours) is .None
+        assert load_summary(h, 0u64, hours) is .None
+        assert load_column(h, now, hours, 72u64) is .None
+        assert load_column(h, now, hours, std.u64.MAX) is .None
+        assert load_column(h, 0u64, hours, 71u64) is .None
+        let c: u64 = 0u64
+        while c < HISTORY_COLUMN_COUNT {
+            assert load_column(h, now, hours, c) is .None
+            c += 1u64
+        }
+        r += 1u64
+    }
+
+    // Unsupported hours are rejected for both queries.
+    let bad_hours: [u64; 14] = [
+        0u64, 1u64, 5u64, 7u64, 12u64, 23u64, 25u64, 48u64, 100u64, 167u64, 169u64, 719u64,
+        721u64, std.u64.MAX,
+    ]
+    let j: u64 = 0u64
+    while j < 14u64 {
+        assert load_column(h, now, bad_hours[j], 71u64) is .None
+        assert load_summary(h, now, bad_hours[j]) is .None
+        j += 1u64
+    }
+
+    // An all-zero LoadHistory (as from calloc) is empty and also accepts records.
+    let zeroed = LoadHistory { buckets: [load_zero_bucket(); 8640], newest_ns: 0u64 }
+    assert load_summary(zeroed, now, 720u64) is .None
+    let fresh = LoadHistory { buckets: [load_zero_bucket(); 8640], newest_ns: 0u64 }
+    let at = LOAD_T_HOUR + 3u64 * LOAD_T_MIN
+    record_load(mut fresh, at, .Some(44i64))
+    let r2: u64 = 0u64
+    while r2 < HISTORY_RANGE_COUNT {
+        let hours = load_t_range_hours(r2)
+        load_t_expect(load_column(fresh, at, hours, 71u64), 44i64, 44i64, 1u64, at)
+        load_t_expect(load_summary(fresh, at, hours), 44i64, 44i64, 1u64, at)
+        r2 += 1u64
+    }
+}
+
+test "load single reading fills newest column and summary for every range" {
+    let h = empty_load_history()
+    let now = 10u64 * LOAD_T_HOUR + 2u64 * LOAD_T_MIN
+    record_load(mut h, now, .Some(73i64))
+    assert h.newest_ns == now
+
+    let r: u64 = 0u64
+    while r < HISTORY_RANGE_COUNT {
+        let hours = load_t_range_hours(r)
+        let c: u64 = 0u64
+        while c < 71u64 {
+            assert load_column(h, now, hours, c) is .None
+            c += 1u64
+        }
+        load_t_expect(load_column(h, now, hours, 71u64), 73i64, 73i64, 1u64, now)
+        assert load_column(h, now, hours, 72u64) is .None
+        load_t_expect(load_summary(h, now, hours), 73i64, 73i64, 1u64, now)
+        assert load_summary(h, 0u64, hours) is .None
+        assert load_column(h, 0u64, hours, 71u64) is .None
+        assert load_summary(h, now, hours + 1u64) is .None
+        assert load_column(h, now, hours + 1u64, 71u64) is .None
+        r += 1u64
+    }
+    assert load_summary(h, now, 12u64) is .None
+    assert load_column(h, now, 12u64, 71u64) is .None
+}
+
+test "load ignores zero time, missing, invalid, and duplicate bucket timestamps" {
+    let h = empty_load_history()
+    let t0 = 5u64 * LOAD_T_HOUR
+    record_load(mut h, t0, .Some(60i64))
+    record_load(mut h, t0 + LOAD_T_MIN, .None)
+    for bad in [0i64, -1i64, 2001i64, std.i64.MIN, std.i64.MAX] {
+        record_load(mut h, t0 + 2u64 * LOAD_T_MIN, .Some(bad))
+    }
+    record_load(mut h, 0u64, .Some(40i64))
+    record_load(mut h, 0u64, .None)
+    // Invalid or zero-time samples with earlier timestamps must not reset.
+    record_load(mut h, t0 - LOAD_T_BUCKET, .None)
+    record_load(mut h, t0 - LOAD_T_BUCKET, .Some(2001i64))
+    record_load(mut h, t0 - LOAD_T_BUCKET, .Some(-5i64))
+    record_load(mut h, 0u64, .Some(55i64))
+    assert h.newest_ns == t0
+    load_t_expect(load_summary(h, t0 + 3u64 * LOAD_T_MIN, 6u64), 60i64, 60i64, 1u64, t0)
+
+    // 1 and 2000 are valid bounds. Means 60 and 1 average 30.5 -> 31.
+    let at1 = t0 + LOAD_T_BUCKET
+    record_load(mut h, at1, .Some(1i64))
+    assert h.newest_ns == at1
+    load_t_expect(load_summary(h, at1, 6u64), 31i64, 60i64, 2u64, at1)
+    load_t_expect(load_summary(h, at1, 720u64), 31i64, 60i64, 2u64, at1)
+    let at2 = at1 + LOAD_T_BUCKET
+    record_load(mut h, at2, .Some(2000i64))
+    load_t_expect(load_summary(h, at2, 6u64), 687i64, 2000i64, 3u64, at2)
+    load_t_expect(load_column(h, at2, 6u64, 69u64), 60i64, 60i64, 1u64, t0)
+    load_t_expect(load_column(h, at2, 6u64, 70u64), 1i64, 1i64, 1u64, at1)
+    load_t_expect(load_column(h, at2, 6u64, 71u64), 2000i64, 2000i64, 1u64, at2)
+
+    // Exact timestamp duplicates equal to the bucket's newest sample are ignored.
+    record_load(mut h, at2, .Some(500i64))
+    record_load(mut h, at2, .Some(2000i64))
+    record_load(mut h, at2, .None)
+    assert h.newest_ns == at2
+    load_t_expect(load_summary(h, at2, 6u64), 687i64, 2000i64, 3u64, at2)
+    load_t_expect(load_column(h, at2, 6u64, 71u64), 2000i64, 2000i64, 1u64, at2)
+
+    // A later sample in the same bucket joins it; duplicating that newest
+    // timestamp is ignored, while older timestamps in the bucket still count.
+    let later = at2 + 10u64 * LOAD_T_SEC
+    record_load(mut h, later, .Some(100i64))
+    // Bucket means: 60, 1, and (2000 + 100) / 2 = 1050 -> average 370.33 -> 370.
+    load_t_expect(load_summary(h, later, 6u64), 370i64, 2000i64, 4u64, later)
+    load_t_expect(load_column(h, later, 6u64, 71u64), 1050i64, 2000i64, 2u64, later)
+    record_load(mut h, later, .Some(900i64))
+    assert h.newest_ns == later
+    load_t_expect(load_summary(h, later, 6u64), 370i64, 2000i64, 4u64, later)
+    let bucket = later / LOAD_T_BUCKET
+    let .Some(slot) = load_lookup(h, later, bucket) else { assert false; return }
+    assert slot.sum == 2100u32 && slot.count == 2u16 && slot.peak == 2000u16 && slot.last_ns == later
+}
+
+test "load wall-clock regression merges earlier buckets without clearing newer data" {
+    let h = empty_load_history()
+    let b = 20000u64
+    let t0 = load_t_bucket_min(b)
+    let t1 = load_t_bucket_min(b + 1u64)
+    let t2 = load_t_bucket_min(b + 2u64)
+    record_load(mut h, t0, .Some(80i64))
+    record_load(mut h, t1, .Some(70i64))
+    load_t_expect(load_summary(h, t1, 6u64), 75i64, 80i64, 2u64, t1)
+    assert h.newest_ns == t1
+
+    // An earlier bucket inside the window merges into its own bucket.
+    let t_early = load_t_bucket_min(b - 1u64)
+    record_load(mut h, t_early, .Some(55i64))
+    assert h.newest_ns == t1
+    load_t_expect(load_summary(h, t1, 6u64), 68i64, 80i64, 3u64, t1)
+    load_t_expect(load_column(h, t1, 6u64, 69u64), 55i64, 55i64, 1u64, t_early)
+    load_t_expect(load_column(h, t1, 6u64, 70u64), 80i64, 80i64, 1u64, t0)
+    load_t_expect(load_column(h, t1, 6u64, 71u64), 70i64, 70i64, 1u64, t1)
+
+    // Forward recording keeps the earlier merged sample (mean 73.75 -> 74).
+    record_load(mut h, t2, .Some(90i64))
+    assert h.newest_ns == t2
+    load_t_expect(load_summary(h, t2, 6u64), 74i64, 90i64, 4u64, t2)
+    load_t_expect(load_summary(h, t2, 720u64), 74i64, 90i64, 4u64, t2)
+    load_t_expect(load_column(h, t2, 6u64, 68u64), 55i64, 55i64, 1u64, t_early)
+    load_t_expect(load_column(h, t2, 6u64, 69u64), 80i64, 80i64, 1u64, t0)
+    load_t_expect(load_column(h, t2, 6u64, 70u64), 70i64, 70i64, 1u64, t1)
+    load_t_expect(load_column(h, t2, 6u64, 71u64), 90i64, 90i64, 1u64, t2)
+
+    // Invalid, missing and zero-time earlier samples neither record nor reset.
+    record_load(mut h, load_t_bucket_min(b - 2u64), .None)
+    record_load(mut h, load_t_bucket_min(b - 2u64), .Some(0i64))
+    record_load(mut h, load_t_bucket_min(b - 2u64), .Some(2001i64))
+    record_load(mut h, 0u64, .Some(42i64))
+    assert h.newest_ns == t2
+    load_t_expect(load_summary(h, t2, 6u64), 74i64, 90i64, 4u64, t2)
+
+    // Backward beyond 30 days relative to newest is ignored, not merged.
+    record_load(mut h, t2 - LOAD_T_30D, .Some(1i64))
+    record_load(mut h, t2 - LOAD_T_30D - LOAD_T_BUCKET, .Some(2i64))
+    assert h.newest_ns == t2
+    load_t_expect(load_summary(h, t2, 720u64), 74i64, 90i64, 4u64, t2)
+}
+
+test "load backward-within-bucket samples contribute without moving last_ns backwards" {
+    let h = empty_load_history()
+    let b = 20000u64
+    let start = load_t_bucket_start(b)
+    let first = start + 3u64 * LOAD_T_MIN
+    record_load(mut h, first, .Some(68i64))
+    assert h.newest_ns == first
+
+    // Earlier sample in the same bucket: contributes to sum/count/peak,
+    // does not move last_ns backwards, and does not lower newest_ns.
+    let earlier = start + LOAD_T_MIN
+    record_load(mut h, earlier, .Some(33i64))
+    assert h.newest_ns == first
+    load_t_expect(load_summary(h, first, 6u64), 51i64, 68i64, 2u64, first)
+    load_t_expect(load_column(h, first, 6u64, 71u64), 51i64, 68i64, 2u64, first)
+    let index = b % HISTORY_BUCKET_COUNT
+    let slot = h.buckets[index]
+    assert slot.sum == 101u32 && slot.count == 2u16 && slot.peak == 68u16 && slot.last_ns == first
+
+    // Duplicate timestamp equal to the slot's newest sample is ignored even
+    // when it arrives after an older merged sample.
+    record_load(mut h, first, .Some(999i64))
+    assert h.newest_ns == first
+    load_t_expect(load_summary(h, first, 6u64), 51i64, 68i64, 2u64, first)
+
+    // A newer sample in the bucket updates mean, peak and last_ns.
+    let later = start + 4u64 * LOAD_T_MIN
+    record_load(mut h, later, .Some(20i64))
+    assert h.newest_ns == later
+    // (68 + 33 + 20) / 3 = 40.33 -> 40.
+    load_t_expect(load_summary(h, later, 6u64), 40i64, 68i64, 3u64, later)
+    let slot = h.buckets[index]
+    assert slot.sum == 121u32 && slot.count == 3u16 && slot.peak == 68u16 && slot.last_ns == later
+
+    // Another early sample with a new peak raises peak while last_ns stays latest.
+    let earliest = start + 30u64 * LOAD_T_SEC
+    record_load(mut h, earliest, .Some(90i64))
+    assert h.newest_ns == later
+    // (68 + 33 + 20 + 90) / 4 = 52.75 -> 53.
+    load_t_expect(load_summary(h, later, 6u64), 53i64, 90i64, 4u64, later)
+    let slot = h.buckets[index]
+    assert slot.sum == 211u32 && slot.count == 4u16 && slot.peak == 90u16 && slot.last_ns == later
+}
+
+test "load buckets average equally and avoid double rounding" {
+    // Two single-sample buckets at 14 and 15 tenths: 14.5 rounds half up to 15.
+    let h = empty_load_history()
+    let base = LOAD_T_HOUR + 10u64 * LOAD_T_SEC
+    record_load(mut h, base, .Some(14i64))
+    let b1 = base + LOAD_T_BUCKET
+    record_load(mut h, b1, .Some(15i64))
+    load_t_expect(load_summary(h, b1 + LOAD_T_SEC, 6u64), 15i64, 15i64, 2u64, b1)
+
+    // Bucket means 10.4 (sum 52, count 5) and 10.5 (sum 21, count 2) average
+    // 10.45 -> 10. Rounding buckets to tenths first would double-round to 11.
+    let g = empty_load_history()
+    let g0 = 2u64 * LOAD_T_HOUR
+    record_load(mut g, g0, .Some(10i64))
+    record_load(mut g, g0 + LOAD_T_SEC, .Some(10i64))
+    record_load(mut g, g0 + 2u64 * LOAD_T_SEC, .Some(10i64))
+    record_load(mut g, g0 + 3u64 * LOAD_T_SEC, .Some(10i64))
+    record_load(mut g, g0 + 4u64 * LOAD_T_SEC, .Some(12i64))
+    let g1 = g0 + LOAD_T_BUCKET
+    record_load(mut g, g1, .Some(10i64))
+    let g_last = g1 + LOAD_T_SEC
+    record_load(mut g, g_last, .Some(11i64))
+    load_t_expect(load_summary(g, g_last + LOAD_T_SEC, 6u64), 10i64, 12i64, 7u64, g_last)
+
+    // Bucket means 4/3 and 5/3 average exactly 1.5 tenths -> 2.
+    let f = empty_load_history()
+    let f0 = 3u64 * LOAD_T_HOUR
+    record_load(mut f, f0, .Some(1i64))
+    record_load(mut f, f0 + LOAD_T_SEC, .Some(1i64))
+    record_load(mut f, f0 + 2u64 * LOAD_T_SEC, .Some(2i64))
+    let f1 = f0 + LOAD_T_BUCKET
+    record_load(mut f, f1, .Some(1i64))
+    record_load(mut f, f1 + LOAD_T_SEC, .Some(2i64))
+    let f_last = f1 + 2u64 * LOAD_T_SEC
+    record_load(mut f, f_last, .Some(2i64))
+    load_t_expect(load_summary(f, f_last + LOAD_T_SEC, 6u64), 2i64, 2i64, 6u64, f_last)
+
+    // Equal bucket weight: 100 (one sample) and 10 (three samples) average 55,
+    // not the sample-weighted 32.5. A bucket's own stats cover all its samples.
+    let w = empty_load_history()
+    let w0 = 4u64 * LOAD_T_HOUR
+    record_load(mut w, w0, .Some(100i64))
+    let w1 = w0 + LOAD_T_BUCKET
+    record_load(mut w, w1, .Some(10i64))
+    record_load(mut w, w1 + LOAD_T_SEC, .Some(10i64))
+    let w_last = w1 + 2u64 * LOAD_T_SEC
+    record_load(mut w, w_last, .Some(10i64))
+    load_t_expect(load_summary(w, w_last + LOAD_T_SEC, 6u64), 55i64, 100i64, 4u64, w_last)
+    load_t_expect(load_column(w, w_last + LOAD_T_SEC, 6u64, 71u64), 10i64, 10i64, 3u64, w_last)
+    load_t_expect(load_column(w, w_last + LOAD_T_SEC, 6u64, 70u64), 100i64, 100i64, 1u64, w0)
+}
+
+test "load 24-hour columns average occupied buckets and skip gaps" {
+    let h = empty_load_history()
+    let now = 30u64 * LOAD_T_HOUR
+    let b73 = load_t_bucket_min(73u64)
+    let b353 = load_t_bucket_min(353u64)
+    let b356 = load_t_bucket_min(356u64)
+    let b357 = load_t_bucket_min(357u64)
+    let b359 = load_t_bucket_min(359u64)
+    let b359_last = b359 + LOAD_T_MIN
+
+    // 24h column 0 covers buckets 73..76: two samples, mean 50, peak 90.
+    record_load(mut h, b73, .Some(10i64))
+    record_load(mut h, b73 + LOAD_T_MIN, .Some(90i64))
+    // 24h column 70 covers buckets 353..356 with a gap in the middle.
+    record_load(mut h, b353, .Some(60i64))
+    record_load(mut h, b356, .Some(80i64))
+    // 24h column 71 covers buckets 357..360: 100, gap, 10 & 30, 50.
+    record_load(mut h, b357, .Some(100i64))
+    record_load(mut h, b359, .Some(10i64))
+    record_load(mut h, b359_last, .Some(30i64))
+    record_load(mut h, now, .Some(50i64))
+    assert h.newest_ns == now
+
+    load_t_expect(load_column(h, now, 24u64, 0u64), 50i64, 90i64, 2u64, b73 + LOAD_T_MIN)
+    let c: u64 = 1u64
+    while c < 70u64 {
+        assert load_column(h, now, 24u64, c) is .None
+        c += 1u64
+    }
+    load_t_expect(load_column(h, now, 24u64, 70u64), 70i64, 80i64, 2u64, b356)
+    load_t_expect(load_column(h, now, 24u64, 71u64), 57i64, 100i64, 4u64, now)
+
+    // 6h at 30h covers buckets 289..360: 353, 356, 357, 359, 360 remain.
+    let k: u64 = 0u64
+    while k < 64u64 {
+        assert load_column(h, now, 6u64, k) is .None
+        k += 1u64
+    }
+    assert load_column(h, now, 6u64, 65u64) is .None
+    assert load_column(h, now, 6u64, 66u64) is .None
+    load_t_expect(load_column(h, now, 6u64, 64u64), 60i64, 60i64, 1u64, b353)
+    load_t_expect(load_column(h, now, 6u64, 67u64), 80i64, 80i64, 1u64, b356)
+    load_t_expect(load_column(h, now, 6u64, 68u64), 100i64, 100i64, 1u64, b357)
+    assert load_column(h, now, 6u64, 69u64) is .None
+    load_t_expect(load_column(h, now, 6u64, 70u64), 20i64, 30i64, 2u64, b359_last)
+    load_t_expect(load_column(h, now, 6u64, 71u64), 50i64, 50i64, 1u64, now)
+
+    // 6h means: (60 + 80 + 100 + 20 + 50) / 5 = 62, count 6, peak 100.
+    load_t_expect(load_summary(h, now, 6u64), 62i64, 100i64, 6u64, now)
+    // 24h means: (50 + 60 + 80 + 100 + 20 + 50) / 6 = 60, count 8, peak 100.
+    load_t_expect(load_summary(h, now, 24u64), 60i64, 100i64, 8u64, now)
+
+    // 7d at bucket 360 covers buckets 0..360. The newest column (offsets
+    // 0..27, buckets 333..360) holds the same five occupied buckets as the 6h
+    // window; the summary adds bucket 73 and matches the 24h summary.
+    load_t_expect(load_column(h, now, 168u64, 71u64), 62i64, 100i64, 6u64, now)
+    load_t_expect(load_summary(h, now, 168u64), 60i64, 100i64, 8u64, now)
+
+    // 30d at bucket 360: bucket 73 is offset 287 in column 69 (240..359);
+    // column 70 (buckets 121..240) is empty; column 71 (buckets 241..360)
+    // holds the same five occupied buckets as the 6h window.
+    load_t_expect(load_column(h, now, 720u64, 69u64), 50i64, 90i64, 2u64, b73 + LOAD_T_MIN)
+    assert load_column(h, now, 720u64, 70u64) is .None
+    load_t_expect(load_column(h, now, 720u64, 71u64), 62i64, 100i64, 6u64, now)
+    load_t_expect(load_summary(h, now, 720u64), 60i64, 100i64, 8u64, now)
+}
+
+test "load 6-hour window includes the oldest bucket and expires at six hours" {
+    let h = empty_load_history()
+    let now = 20u64 * LOAD_T_HOUR
+    let b168 = load_t_bucket_min(168u64)
+    let b169 = load_t_bucket_min(169u64)
+    record_load(mut h, b168, .Some(99i64))
+    record_load(mut h, b169, .Some(70i64))
+    record_load(mut h, now, .Some(60i64))
+
+    load_t_expect(load_column(h, now, 6u64, 0u64), 70i64, 70i64, 1u64, b169)
+    load_t_expect(load_column(h, now, 6u64, 71u64), 60i64, 60i64, 1u64, now)
+    let c: u64 = 1u64
+    while c < 71u64 {
+        assert load_column(h, now, 6u64, c) is .None
+        c += 1u64
+    }
+    load_t_expect(load_summary(h, now, 6u64), 65i64, 70i64, 2u64, now)
+
+    // 24h keeps bucket 168 in column 53 (buckets 165..168) and includes all three.
+    load_t_expect(load_column(h, now, 24u64, 53u64), 99i64, 99i64, 1u64, b168)
+    load_t_expect(load_column(h, now, 24u64, 71u64), 60i64, 60i64, 1u64, now)
+    load_t_expect(load_summary(h, now, 24u64), 76i64, 99i64, 3u64, now)
+
+    // 7d: column 69 (offsets 56..83) holds buckets 168 and 169 in equal weight,
+    // column 71 (offsets 0..27) holds now, and the summary covers all three.
+    load_t_expect(load_column(h, now, 168u64, 69u64), 85i64, 99i64, 2u64, b169)
+    load_t_expect(load_column(h, now, 168u64, 71u64), 60i64, 60i64, 1u64, now)
+    assert load_column(h, now, 168u64, 70u64) is .None
+    load_t_expect(load_summary(h, now, 168u64), 76i64, 99i64, 3u64, now)
+
+    // 30d: column 71 (offsets 0..119) holds all three; column 70 is empty.
+    load_t_expect(load_column(h, now, 720u64, 71u64), 76i64, 99i64, 3u64, now)
+    assert load_column(h, now, 720u64, 70u64) is .None
+    load_t_expect(load_summary(h, now, 720u64), 76i64, 99i64, 3u64, now)
+}
+
+test "load each range includes its oldest bucket, hides future data and expires one bucket later" {
+    let h = empty_load_history()
+    let sample_bucket = 10000u64
+    let sample = load_t_bucket_min(sample_bucket)
+    record_load(mut h, sample, .Some(42i64))
+    assert h.newest_ns == sample
+
+    let r: u64 = 0u64
+    while r < HISTORY_RANGE_COUNT {
+        let hours = load_t_range_hours(r)
+        let .Some(span) = history_buckets_per_column(hours) else { assert false; return }
+        let width = HISTORY_COLUMN_COUNT * span
+
+        // Future-dated samples stay hidden from queries at earlier times.
+        assert load_summary(h, sample - 1u64, hours) is .None
+        assert load_column(h, sample - 1u64, hours, 71u64) is .None
+
+        // At window width - 1 buckets later the sample is exactly in column 0.
+        let oldest_now = load_t_bucket_start(sample_bucket + width - 1u64) + LOAD_T_SEC
+        load_t_expect(load_column(h, oldest_now, hours, 0u64), 42i64, 42i64, 1u64, sample)
+        let c: u64 = 1u64
+        while c < 72u64 {
+            assert load_column(h, oldest_now, hours, c) is .None
+            c += 1u64
+        }
+        load_t_expect(load_summary(h, oldest_now, hours), 42i64, 42i64, 1u64, sample)
+
+        // One bucket later (offset == width) the sample expires from the window.
+        let expired_now = load_t_bucket_start(sample_bucket + width) + LOAD_T_SEC
+        assert load_summary(h, expired_now, hours) is .None
+        let e: u64 = 0u64
+        while e < 72u64 {
+            assert load_column(h, expired_now, hours, e) is .None
+            e += 1u64
+        }
+        r += 1u64
+    }
+}
+
+test "load 7-day and 30-day columns span 28 and 120 buckets" {
+    let h = empty_load_history()
+    let n = 20000u64
+    let now = load_t_bucket_min(n)
+    record_load(mut h, now, .Some(70i64))
+
+    // 7d column 0: offsets 1988..2015 -> oldest 100, newest 10.
+    record_load(mut h, load_t_bucket_min(n - 2015u64), .Some(100i64))
+    record_load(mut h, load_t_bucket_min(n - 1988u64), .Some(10i64))
+    // 7d column 1: offsets 1960..1987 -> oldest 30, newest 60.
+    record_load(mut h, load_t_bucket_min(n - 1987u64), .Some(30i64))
+    record_load(mut h, load_t_bucket_min(n - 1960u64), .Some(60i64))
+    // Just outside 7d: offsets 2016 and 2039 stay in 30d column 55.
+    record_load(mut h, load_t_bucket_min(n - 2039u64), .Some(40i64))
+    record_load(mut h, load_t_bucket_min(n - 2016u64), .Some(70i64))
+    // 30d column 0: offsets 8520..8639 -> oldest 200, newest 20.
+    record_load(mut h, load_t_bucket_min(n - 8639u64), .Some(200i64))
+    record_load(mut h, load_t_bucket_min(n - 8520u64), .Some(20i64))
+    // 30d column 1: offsets 8400..8519 -> oldest 77, newest 88.
+    record_load(mut h, load_t_bucket_min(n - 8519u64), .Some(77i64))
+    record_load(mut h, load_t_bucket_min(n - 8400u64), .Some(88i64))
+    // Exactly 8640 buckets older is expired relative to newest and shares
+    // newest's ring slot; it must be ignored and must not overwrite newest.
+    record_load(mut h, load_t_bucket_min(n - 8640u64), .Some(999i64))
+    assert h.newest_ns == now
+    load_t_expect(load_column(h, now, 6u64, 71u64), 70i64, 70i64, 1u64, now)
+
+    let c7: u64 = 0u64
+    while c7 < 72u64 {
+        if c7 == 0u64 {
+            load_t_expect(load_column(h, now, 168u64, c7), 55i64, 100i64, 2u64, load_t_bucket_min(n - 1988u64))
+        } else if c7 == 1u64 {
+            load_t_expect(load_column(h, now, 168u64, c7), 45i64, 60i64, 2u64, load_t_bucket_min(n - 1960u64))
+        } else if c7 == 71u64 {
+            load_t_expect(load_column(h, now, 168u64, c7), 70i64, 70i64, 1u64, now)
+        } else {
+            assert load_column(h, now, 168u64, c7) is .None
+        }
+        c7 += 1u64
+    }
+    // 7d buckets: 0 (70), 1960 (60), 1987 (30), 1988 (10), 2015 (100): mean 54.
+    load_t_expect(load_summary(h, now, 168u64), 54i64, 100i64, 5u64, now)
+
+    let c30: u64 = 0u64
+    while c30 < 72u64 {
+        if c30 == 0u64 {
+            load_t_expect(load_column(h, now, 720u64, c30), 110i64, 200i64, 2u64, load_t_bucket_min(n - 8520u64))
+        } else if c30 == 1u64 {
+            load_t_expect(load_column(h, now, 720u64, c30), 83i64, 88i64, 2u64, load_t_bucket_min(n - 8400u64))
+        } else if c30 == 55u64 {
+            // Offsets 2039 (40), 2016 (70), 2015 (100), 1988 (10), 1987 (30), 1960 (60).
+            load_t_expect(load_column(h, now, 720u64, c30), 52i64, 100i64, 6u64, load_t_bucket_min(n - 1960u64))
+        } else if c30 == 71u64 {
+            load_t_expect(load_column(h, now, 720u64, c30), 70i64, 70i64, 1u64, now)
+        } else {
+            assert load_column(h, now, 720u64, c30) is .None
+        }
+        c30 += 1u64
+    }
+    // 30d buckets: 70, 60, 30, 10, 100, 70, 40, 88, 77, 20, 200 -> 765 / 11 = 69.5 -> 70.
+    load_t_expect(load_summary(h, now, 720u64), 70i64, 200i64, 11u64, now)
+}
+
+test "load equal-weight means span 7-day and 30-day windows" {
+    let h = empty_load_history()
+    let n = 20000u64
+    let now = load_t_bucket_min(n)
+    record_load(mut h, now, .Some(100i64))
+
+    // One bucket with two samples at 30 near the start of the 7d window.
+    let b2000 = load_t_bucket_min(n - 2000u64)
+    record_load(mut h, b2000, .Some(30i64))
+    record_load(mut h, b2000 + LOAD_T_SEC, .Some(30i64))
+
+    // One bucket with five samples at 10, only inside the 30d window.
+    let b3000 = load_t_bucket_min(n - 3000u64)
+    let i: u64 = 0u64
+    while i < 5u64 {
+        record_load(mut h, b3000 + i * LOAD_T_SEC, .Some(10i64))
+        i += 1u64
+    }
+
+    // One single-sample bucket at 50, only inside the 30d window.
+    let b8000 = load_t_bucket_min(n - 8000u64)
+    record_load(mut h, b8000, .Some(50i64))
+    assert h.newest_ns == now
+
+    // 7d: buckets 100 (1 sample) and 30 (2 samples) share equal weight -> 65.
+    load_t_expect(load_summary(h, now, 168u64), 65i64, 100i64, 3u64, now)
+    load_t_expect(load_column(h, now, 168u64, 71u64), 100i64, 100i64, 1u64, now)
+    load_t_expect(load_column(h, now, 168u64, 0u64), 30i64, 30i64, 2u64, b2000 + LOAD_T_SEC)
+    let c7: u64 = 1u64
+    while c7 < 71u64 {
+        assert load_column(h, now, 168u64, c7) is .None
+        c7 += 1u64
+    }
+
+    // 30d: bucket means 100, 30, 10, 50 average (100+30+10+50)/4 = 47.5 -> 48;
+    // sample-weighted mean would be much lower (190 / 9 = 21.1).
+    load_t_expect(load_summary(h, now, 720u64), 48i64, 100i64, 9u64, now)
+    // Offset 2000 is in column 55 (1920..2039); 3000 in column 46 (3000..3119);
+    // 8000 in column 5 (7920..8039); now in column 71 (0..119).
+    load_t_expect(load_column(h, now, 720u64, 5u64), 50i64, 50i64, 1u64, b8000)
+    load_t_expect(load_column(h, now, 720u64, 46u64), 10i64, 10i64, 5u64, b3000 + 4u64 * LOAD_T_SEC)
+    load_t_expect(load_column(h, now, 720u64, 55u64), 30i64, 30i64, 2u64, b2000 + LOAD_T_SEC)
+    load_t_expect(load_column(h, now, 720u64, 71u64), 100i64, 100i64, 1u64, now)
+    let c30: u64 = 0u64
+    while c30 < 72u64 {
+        if c30 != 5u64 && c30 != 46u64 && c30 != 55u64 && c30 != 71u64 {
+            assert load_column(h, now, 720u64, c30) is .None
+        }
+        c30 += 1u64
+    }
+}
+
+test "load rejects samples beyond 30 days relative to newest and keeps the boundary bucket" {
+    let h = empty_load_history()
+    let b = 20000u64
+    // Newest sits at the start of its bucket so the rejected sample near the
+    // end of the 8640th older bucket is under 30 days old in wall time.
+    let t_new = load_t_bucket_start(b) + 1u64
+    record_load(mut h, t_new, .Some(50i64))
+    assert h.newest_ns == t_new
+
+    // Bucket difference 8640: wall age 30d - 2ns, still rejected because the
+    // bucket is outside the 30-day ring window. It shares newest's ring slot
+    // and must not overwrite the newer bucket.
+    let expired_bucket = b - HISTORY_BUCKET_COUNT
+    let expired_at = load_t_bucket_start(expired_bucket) + LOAD_T_BUCKET - 1u64
+    assert t_new - expired_at < LOAD_T_30D
+    record_load(mut h, expired_at, .Some(10i64))
+    assert h.newest_ns == t_new
+    assert load_lookup(h, t_new, expired_bucket) is .None
+    load_t_expect(load_summary(h, t_new, 720u64), 50i64, 50i64, 1u64, t_new)
+    let .Some(newest_slot) = load_lookup(h, t_new, b) else { assert false; return }
+    assert newest_slot.sum == 50u32 && newest_slot.count == 1u16 && newest_slot.peak == 50u16
+    assert newest_slot.last_ns == t_new
+
+    // Bucket difference 8639 (29d23h55m older bucket) is accepted.
+    let boundary_bucket = b - (HISTORY_BUCKET_COUNT - 1u64)
+    let boundary_at = load_t_bucket_start(boundary_bucket) + LOAD_T_BUCKET - 1u64
+    record_load(mut h, boundary_at, .Some(10i64))
+    assert h.newest_ns == t_new
+    load_t_expect(load_summary(h, t_new, 720u64), 30i64, 50i64, 2u64, t_new)
+    load_t_expect(load_column(h, t_new, 720u64, 0u64), 10i64, 10i64, 1u64, boundary_at)
+    load_t_expect(load_column(h, t_new, 720u64, 71u64), 50i64, 50i64, 1u64, t_new)
+    load_t_expect(load_summary(h, t_new, 168u64), 50i64, 50i64, 1u64, t_new)
+    let .Some(boundary_slot) = load_lookup(h, t_new, boundary_bucket) else { assert false; return }
+    assert boundary_slot.sum == 10u32 && boundary_slot.count == 1u16
+    assert boundary_slot.peak == 10u16 && boundary_slot.last_ns == boundary_at
+
+    // Bucket difference 8641 is ignored as well.
+    record_load(mut h, load_t_bucket_min(expired_bucket - 1u64), .Some(5i64))
+    load_t_expect(load_summary(h, t_new, 720u64), 30i64, 50i64, 2u64, t_new)
+}
+
+test "load advancing newest expires the oldest bucket and rejects further writes to it" {
+    let h = empty_load_history()
+    let b = 20000u64
+    let t_new = load_t_bucket_min(b)
+    record_load(mut h, t_new, .Some(50i64))
+    let oldest_bucket = b - (HISTORY_BUCKET_COUNT - 1u64)
+    let t_old = load_t_bucket_min(oldest_bucket)
+    record_load(mut h, t_old, .Some(10i64))
+    assert h.newest_ns == t_new
+    load_t_expect(load_summary(h, t_new, 720u64), 30i64, 50i64, 2u64, t_new)
+
+    // Advance newest by ten buckets: the old boundary bucket moves to offset
+    // 8649 and leaves the 30-day window.
+    let t_later = load_t_bucket_min(b + 10u64)
+    record_load(mut h, t_later, .Some(45i64))
+    assert h.newest_ns == t_later
+    assert load_column(h, t_later, 720u64, 0u64) is .None
+    // Bucket means 50 and 45 average 47.5 -> 48, peak 50, count 2.
+    load_t_expect(load_summary(h, t_later, 720u64), 48i64, 50i64, 2u64, t_later)
+    load_t_expect(load_summary(h, t_later, 168u64), 48i64, 50i64, 2u64, t_later)
+
+    // Recording again at the old boundary bucket is now beyond 30 days and is
+    // rejected; the slot still holds its original single sample.
+    record_load(mut h, t_old + 2u64 * LOAD_T_MIN, .Some(5i64))
+    assert h.newest_ns == t_later
+    load_t_expect(load_summary(h, t_later, 720u64), 48i64, 50i64, 2u64, t_later)
+    let .Some(oldest_slot) = load_lookup(h, t_later, oldest_bucket) else { assert false; return }
+    assert oldest_slot.sum == 10u32 && oldest_slot.count == 1u16 && oldest_slot.peak == 10u16
+    assert oldest_slot.last_ns == t_old
+}
+
+test "load handles 30-day ring rollover without ghosts" {
+    let h = empty_load_history()
+    let t0 = load_t_bucket_min(10000u64)
+    let t1 = t0 + LOAD_T_BUCKET
+    record_load(mut h, t0, .Some(11i64))
+    record_load(mut h, t1, .Some(22i64))
+    let now = load_t_bucket_min(10000u64 + HISTORY_BUCKET_COUNT)
+    record_load(mut h, now, .Some(77i64))
+    assert h.newest_ns == now
+
+    // Bucket 10000's slot was overwritten by bucket 18640; it must not answer
+    // for either bucket. Bucket 10001 is intact but hidden from t0 as future.
+    assert load_summary(h, t0, 6u64) is .None
+    assert load_summary(h, t0, 24u64) is .None
+    assert load_column(h, t0, 6u64, 71u64) is .None
+    load_t_expect(load_summary(h, t1, 6u64), 22i64, 22i64, 1u64, t1)
+
+    // 6h sees only the new sample.
+    load_t_expect(load_column(h, now, 6u64, 71u64), 77i64, 77i64, 1u64, now)
+    assert load_column(h, now, 6u64, 70u64) is .None
+    load_t_expect(load_summary(h, now, 6u64), 77i64, 77i64, 1u64, now)
+
+    // 30d still includes bucket 10001 (column 0) and bucket 18640 (column 71).
+    load_t_expect(load_column(h, now, 720u64, 0u64), 22i64, 22i64, 1u64, t1)
+    load_t_expect(load_column(h, now, 720u64, 71u64), 77i64, 77i64, 1u64, now)
+    load_t_expect(load_summary(h, now, 720u64), 50i64, 77i64, 2u64, now)
+    load_t_expect(load_summary(h, now, 24u64), 77i64, 77i64, 1u64, now)
+
+    // Five minutes later bucket 10001 expires; bucket 18640 remains in column 71.
+    let later = now + LOAD_T_BUCKET
+    assert load_column(h, later, 720u64, 0u64) is .None
+    assert load_column(h, later, 720u64, 70u64) is .None
+    load_t_expect(load_column(h, later, 720u64, 71u64), 77i64, 77i64, 1u64, now)
+    load_t_expect(load_summary(h, later, 720u64), 77i64, 77i64, 1u64, now)
+}
+
+test "load overwrites only the collided expired slot and hides old slots from new windows" {
+    let h = empty_load_history()
+    let b0 = 10000u64
+    let t0 = load_t_bucket_min(b0)
+    let t1 = load_t_bucket_min(b0 + 1u64)
+    let t2 = load_t_bucket_min(b0 + 2u64)
+    record_load(mut h, t0, .Some(11i64))
+    record_load(mut h, t1, .Some(22i64))
+    record_load(mut h, t2, .Some(33i64))
+    let far_bucket = b0 + 2u64 + HISTORY_BUCKET_COUNT
+    let far = load_t_bucket_min(far_bucket)
+    record_load(mut h, far, .Some(77i64))
+    assert h.newest_ns == far
+
+    // Only bucket 10002's ring slot (shared with bucket 18642) was replaced.
+    let .Some(old0) = load_lookup(h, far, b0) else { assert false; return }
+    assert old0.sum == 11u32 && old0.count == 1u16 && old0.last_ns == t0
+    let .Some(old1) = load_lookup(h, far, b0 + 1u64) else { assert false; return }
+    assert old1.sum == 22u32 && old1.count == 1u16 && old1.last_ns == t1
+    assert load_lookup(h, far, b0 + 2u64) is .None
+    let .Some(fresh) = load_lookup(h, far, far_bucket) else { assert false; return }
+    assert fresh.sum == 77u32 && fresh.count == 1u16 && fresh.last_ns == far
+
+    // Every window anchored at the new timeline contains only the new sample.
+    let r: u64 = 0u64
+    while r < HISTORY_RANGE_COUNT {
+        let hours = load_t_range_hours(r)
+        load_t_expect(load_summary(h, far, hours), 77i64, 77i64, 1u64, far)
+        load_t_expect(load_column(h, far, hours, 71u64), 77i64, 77i64, 1u64, far)
+        let c: u64 = 0u64
+        while c < 71u64 {
+            assert load_column(h, far, hours, c) is .None
+            c += 1u64
+        }
+        r += 1u64
+    }
+
+    // At the old time, the two non-collided slots still answer; the replaced
+    // bucket 10002 and the future far bucket stay hidden.
+    load_t_expect(load_summary(h, t2, 6u64), 17i64, 22i64, 2u64, t1)
+    load_t_expect(load_column(h, t2, 6u64, 69u64), 11i64, 11i64, 1u64, t0)
+    load_t_expect(load_column(h, t2, 6u64, 70u64), 22i64, 22i64, 1u64, t1)
+    assert load_column(h, t2, 6u64, 71u64) is .None
+}
+
+test "load large forward clock jumps keep recent history and hide buckets beyond 30 days" {
+    let h = empty_load_history()
+    let b0 = 600u64
+    let i: u64 = 0u64
+    while i < 20u64 {
+        record_load(mut h, load_t_bucket_min(b0 + i), .Some(10i64 + i.to_i64()))
+        i += 1u64
+    }
+    let old_last = load_t_bucket_min(b0 + 19u64)
+    let old_last_bucket = b0 + 19u64
+    // Bucket means 10..29 average 19.5 -> 20; peak 29; count 20.
+    load_t_expect(load_summary(h, old_last, 24u64), 20i64, 29i64, 20u64, old_last)
+    load_t_expect(load_summary(h, old_last, 6u64), 20i64, 29i64, 20u64, old_last)
+
+    // A 3-day jump stays inside the 30-day window: 6h and 24h see only the new
+    // sample, while 7d and 30d keep the 20 earlier buckets (equal weight).
+    let jumped = load_t_bucket_start(b0) + 3u64 * LOAD_T_DAY + 7u64 * LOAD_T_MIN
+    let jumped_bucket = jumped / LOAD_T_BUCKET
+    record_load(mut h, jumped, .Some(55i64))
+    assert h.newest_ns == jumped
+    let c: u64 = 0u64
+    while c < 71u64 {
+        assert load_column(h, jumped, 6u64, c) is .None
+        assert load_column(h, jumped, 24u64, c) is .None
+        c += 1u64
+    }
+    load_t_expect(load_column(h, jumped, 6u64, 71u64), 55i64, 55i64, 1u64, jumped)
+    load_t_expect(load_column(h, jumped, 24u64, 71u64), 55i64, 55i64, 1u64, jumped)
+    load_t_expect(load_summary(h, jumped, 6u64), 55i64, 55i64, 1u64, jumped)
+    load_t_expect(load_summary(h, jumped, 24u64), 55i64, 55i64, 1u64, jumped)
+    // 7d/30d: (10 + ... + 29 + 55) / 21 = 445 / 21 = 21.19 -> 21.
+    load_t_expect(load_summary(h, jumped, 168u64), 21i64, 55i64, 21u64, jumped)
+    load_t_expect(load_summary(h, jumped, 720u64), 21i64, 55i64, 21u64, jumped)
+    load_t_expect(load_column(h, jumped, 168u64, 41u64), 20i64, 29i64, 20u64, old_last)
+    load_t_expect(load_column(h, jumped, 168u64, 71u64), 55i64, 55i64, 1u64, jumped)
+    load_t_expect(load_column(h, jumped, 720u64, 64u64), 20i64, 29i64, 20u64, old_last)
+    load_t_expect(load_column(h, jumped, 720u64, 71u64), 55i64, 55i64, 1u64, jumped)
+    assert jumped_bucket > old_last_bucket
+
+    // A jump 31 days after the 3-day jump leaves every earlier slot beyond 30 days.
+    let far = jumped + 31u64 * LOAD_T_DAY
+    record_load(mut h, far, .Some(66i64))
+    assert h.newest_ns == far
+    let r: u64 = 0u64
+    while r < HISTORY_RANGE_COUNT {
+        let hours = load_t_range_hours(r)
+        load_t_expect(load_summary(h, far, hours), 66i64, 66i64, 1u64, far)
+        load_t_expect(load_column(h, far, hours, 71u64), 66i64, 66i64, 1u64, far)
+        let k: u64 = 0u64
+        while k < 71u64 {
+            assert load_column(h, far, hours, k) is .None
+            k += 1u64
+        }
+        r += 1u64
+    }
+}
+
+test "load hides samples recorded after query now" {
+    let h = empty_load_history()
+    let t_a = 10u64 * LOAD_T_HOUR + LOAD_T_MIN
+    let t_b = 10u64 * LOAD_T_HOUR + LOAD_T_BUCKET + LOAD_T_MIN
+    record_load(mut h, t_a, .Some(50i64))
+    record_load(mut h, t_b, .Some(60i64))
+
+    let between = 10u64 * LOAD_T_HOUR + 2u64 * LOAD_T_MIN
+    load_t_expect(load_column(h, between, 6u64, 71u64), 50i64, 50i64, 1u64, t_a)
+    load_t_expect(load_summary(h, between, 6u64), 50i64, 50i64, 1u64, t_a)
+
+    let before = 10u64 * LOAD_T_HOUR
+    let r: u64 = 0u64
+    while r < HISTORY_RANGE_COUNT {
+        let hours = load_t_range_hours(r)
+        assert load_summary(h, before, hours) is .None
+        assert load_column(h, before, hours, 71u64) is .None
+        r += 1u64
+    }
+
+    // A bucket whose latest sample is after now is hidden entirely.
+    let g = empty_load_history()
+    let s_a = 12u64 * LOAD_T_HOUR + LOAD_T_MIN
+    let s_b = 12u64 * LOAD_T_HOUR + 3u64 * LOAD_T_MIN
+    record_load(mut g, s_a, .Some(44i64))
+    record_load(mut g, s_b, .Some(48i64))
+    let mid = 12u64 * LOAD_T_HOUR + 2u64 * LOAD_T_MIN
+    assert load_column(g, mid, 6u64, 71u64) is .None
+    assert load_summary(g, mid, 6u64) is .None
+    load_t_expect(load_column(g, s_b, 6u64, 71u64), 46i64, 48i64, 2u64, s_b)
+    load_t_expect(load_summary(g, s_b, 6u64), 46i64, 48i64, 2u64, s_b)
+
+    // Future bucket relative to an earlier query: old data answers, future stays hidden.
+    let f = empty_load_history()
+    let old = 100u64 * LOAD_T_HOUR + LOAD_T_MIN
+    let future = 110u64 * LOAD_T_HOUR + LOAD_T_MIN
+    record_load(mut f, old, .Some(70i64))
+    record_load(mut f, future, .Some(80i64))
+    load_t_expect(load_summary(f, old, 6u64), 70i64, 70i64, 1u64, old)
+    load_t_expect(load_summary(f, old, 24u64), 70i64, 70i64, 1u64, old)
+    load_t_expect(load_summary(f, old, 720u64), 70i64, 70i64, 1u64, old)
+    load_t_expect(load_summary(f, future, 24u64), 75i64, 80i64, 2u64, future)
+    load_t_expect(load_summary(f, future - 1u64, 24u64), 70i64, 70i64, 1u64, old)
+}
+
+test "load epoch-scale UTC month rollover windows and columns" {
+    // 2027-02-28T00:10:00Z, 2027-02-28T23:50:00Z, 2027-03-01T00:05:00Z, 00:10:00Z.
+    let feb28_0010: u64 = 1_803_773_400_000_000_000u64
+    let feb28_2350: u64 = 1_803_858_600_000_000_000u64
+    let mar1_0005: u64 = 1_803_859_500_000_000_000u64
+    let mar1_0010: u64 = 1_803_859_800_000_000_000u64
+    let h = empty_load_history()
+    record_load(mut h, feb28_0010, .Some(90i64))
+    record_load(mut h, feb28_2350, .Some(40i64))
+    record_load(mut h, mar1_0005, .Some(30i64))
+    assert h.newest_ns == mar1_0005
+
+    // 6h at 00:05 covers 18:10..00:05: 23:50 is offset 3 (column 68).
+    load_t_expect(load_column(h, mar1_0005, 6u64, 68u64), 40i64, 40i64, 1u64, feb28_2350)
+    load_t_expect(load_column(h, mar1_0005, 6u64, 71u64), 30i64, 30i64, 1u64, mar1_0005)
+    load_t_expect(load_summary(h, mar1_0005, 6u64), 35i64, 40i64, 2u64, mar1_0005)
+
+    // 24h at 00:05 includes 28 Feb 00:10 in column 0; equal means 90, 40, 30 -> 53.33 -> 53.
+    load_t_expect(load_column(h, mar1_0005, 24u64, 0u64), 90i64, 90i64, 1u64, feb28_0010)
+    load_t_expect(load_summary(h, mar1_0005, 24u64), 53i64, 90i64, 3u64, mar1_0005)
+
+    // 7d puts 28 Feb 00:10 (offset 287) in column 61 and keeps all three in the summary.
+    load_t_expect(load_column(h, mar1_0005, 168u64, 61u64), 90i64, 90i64, 1u64, feb28_0010)
+    load_t_expect(load_summary(h, mar1_0005, 168u64), 53i64, 90i64, 3u64, mar1_0005)
+
+    // 30d puts 28 Feb 00:10 in column 69; column 71 holds 23:50 and 00:05 (mean 35).
+    load_t_expect(load_column(h, mar1_0005, 720u64, 69u64), 90i64, 90i64, 1u64, feb28_0010)
+    load_t_expect(load_column(h, mar1_0005, 720u64, 71u64), 35i64, 40i64, 2u64, mar1_0005)
+    load_t_expect(load_summary(h, mar1_0005, 720u64), 53i64, 90i64, 3u64, mar1_0005)
+
+    // Five minutes later 28 Feb 00:10 is offset 288: expired from 24h, kept in 7d/30d.
+    load_t_expect(load_summary(h, mar1_0010, 24u64), 35i64, 40i64, 2u64, mar1_0005)
+    assert load_column(h, mar1_0010, 24u64, 0u64) is .None
+    load_t_expect(load_column(h, mar1_0010, 24u64, 70u64), 40i64, 40i64, 1u64, feb28_2350)
+    load_t_expect(load_summary(h, mar1_0010, 168u64), 53i64, 90i64, 3u64, mar1_0005)
+    load_t_expect(load_summary(h, mar1_0010, 720u64), 53i64, 90i64, 3u64, mar1_0005)
+}
+
+test "load window bounds and extreme timestamps" {
+    // Bucket 0 is representable and distinct from empty.
+    let h = empty_load_history()
+    record_load(mut h, 1u64, .Some(42i64))
+    let r: u64 = 0u64
+    while r < HISTORY_RANGE_COUNT {
+        let hours = load_t_range_hours(r)
+        load_t_expect(load_column(h, 1u64, hours, 71u64), 42i64, 42i64, 1u64, 1u64)
+        load_t_expect(load_summary(h, 1u64, hours), 42i64, 42i64, 1u64, 1u64)
+        let c: u64 = 0u64
+        while c < 71u64 {
+            assert load_column(h, 1u64, hours, c) is .None
+            c += 1u64
+        }
+        r += 1u64
+    }
+
+    // Just before 6h the sample is 6h column 0; at 6h it expires from 6h only.
+    let at_6h_minus = 6u64 * LOAD_T_HOUR - 1u64
+    load_t_expect(load_column(h, at_6h_minus, 6u64, 0u64), 42i64, 42i64, 1u64, 1u64)
+    assert load_column(h, at_6h_minus, 6u64, 1u64) is .None
+    load_t_expect(load_summary(h, at_6h_minus, 6u64), 42i64, 42i64, 1u64, 1u64)
+    let at_6h = 6u64 * LOAD_T_HOUR
+    assert load_column(h, at_6h, 6u64, 0u64) is .None
+    assert load_summary(h, at_6h, 6u64) is .None
+
+    // 24h still retains bucket 0 at 6h (column 53, offsets 72..75).
+    load_t_expect(load_column(h, at_6h, 24u64, 53u64), 42i64, 42i64, 1u64, 1u64)
+    assert load_column(h, at_6h, 24u64, 0u64) is .None
+    let before_day = 24u64 * LOAD_T_HOUR - 1u64
+    load_t_expect(load_column(h, before_day, 24u64, 0u64), 42i64, 42i64, 1u64, 1u64)
+    load_t_expect(load_summary(h, before_day, 24u64), 42i64, 42i64, 1u64, 1u64)
+    let at_day = 24u64 * LOAD_T_HOUR
+    assert load_column(h, at_day, 24u64, 0u64) is .None
+    assert load_summary(h, at_day, 24u64) is .None
+
+    // 7d still retains bucket 0 at 24h (column 61, offsets 280..307); expires at 7d.
+    load_t_expect(load_column(h, at_day, 168u64, 61u64), 42i64, 42i64, 1u64, 1u64)
+    load_t_expect(load_summary(h, at_day, 168u64), 42i64, 42i64, 1u64, 1u64)
+    let before_week = 7u64 * LOAD_T_DAY - 1u64
+    load_t_expect(load_column(h, before_week, 168u64, 0u64), 42i64, 42i64, 1u64, 1u64)
+    load_t_expect(load_summary(h, before_week, 168u64), 42i64, 42i64, 1u64, 1u64)
+    let at_week = 7u64 * LOAD_T_DAY
+    assert load_column(h, at_week, 168u64, 0u64) is .None
+    assert load_summary(h, at_week, 168u64) is .None
+
+    // 30d still retains bucket 0 at 7d (column 55, offsets 1920..2039); expires at 30d.
+    load_t_expect(load_column(h, at_week, 720u64, 55u64), 42i64, 42i64, 1u64, 1u64)
+    load_t_expect(load_summary(h, at_week, 720u64), 42i64, 42i64, 1u64, 1u64)
+    let before_month = 30u64 * LOAD_T_DAY - 1u64
+    load_t_expect(load_column(h, before_month, 720u64, 0u64), 42i64, 42i64, 1u64, 1u64)
+    load_t_expect(load_summary(h, before_month, 720u64), 42i64, 42i64, 1u64, 1u64)
+    let at_month = 30u64 * LOAD_T_DAY
+    assert load_column(h, at_month, 720u64, 0u64) is .None
+    assert load_summary(h, at_month, 720u64) is .None
+
+    // Small now in every range must not underflow column windows.
+    let g = empty_load_history()
+    let small = LOAD_T_HOUR + 2u64 * LOAD_T_MIN
+    record_load(mut g, small, .Some(33i64))
+    let r2: u64 = 0u64
+    while r2 < HISTORY_RANGE_COUNT {
+        let hours = load_t_range_hours(r2)
+        load_t_expect(load_column(g, small, hours, 71u64), 33i64, 33i64, 1u64, small)
+        assert load_column(g, small, hours, 0u64) is .None
+        let c: u64 = 0u64
+        while c < 71u64 {
+            assert load_column(g, small, hours, c) is .None
+            c += 1u64
+        }
+        load_t_expect(load_summary(g, small, hours), 33i64, 33i64, 1u64, small)
+        r2 += 1u64
+    }
+
+    // Maximum timestamp must not overflow bucket or column math.
+    let m = empty_load_history()
+    let top = std.u64.MAX
+    record_load(mut m, top, .Some(88i64))
+    assert m.newest_ns == top
+    let r3: u64 = 0u64
+    while r3 < HISTORY_RANGE_COUNT {
+        let hours = load_t_range_hours(r3)
+        load_t_expect(load_column(m, top, hours, 71u64), 88i64, 88i64, 1u64, top)
+        load_t_expect(load_summary(m, top, hours), 88i64, 88i64, 1u64, top)
+        assert load_column(m, top, hours, 0u64) is .None
+        let e: u64 = 0u64
+        while e < 71u64 {
+            assert load_column(m, top, hours, e) is .None
+            e += 1u64
+        }
+        r3 += 1u64
+    }
+
+    // A duplicate at top is ignored; an earlier sample in the same bucket joins
+    // it without lowering last_ns; the previous bucket is column 70 for 6h.
+    record_load(mut m, top, .Some(1i64))
+    load_t_expect(load_summary(m, top, 6u64), 88i64, 88i64, 1u64, top)
+    record_load(mut m, top - 1u64, .Some(7i64))
+    assert m.newest_ns == top
+    load_t_expect(load_summary(m, top, 6u64), 48i64, 88i64, 2u64, top)
+    load_t_expect(load_summary(m, top, 720u64), 48i64, 88i64, 2u64, top)
+    let top_bucket = top / LOAD_T_BUCKET
+    let prev_at = load_t_bucket_start(top_bucket - 1u64) + LOAD_T_MIN
+    record_load(mut m, prev_at, .Some(7i64))
+    load_t_expect(load_column(m, top, 6u64, 70u64), 7i64, 7i64, 1u64, prev_at)
+    // Exact bucket means 47.5 and 7 average 27.25 -> 27 (no intermediate rounding);
+    // count 3, peak 88, last top.
+    load_t_expect(load_summary(m, top, 6u64), 27i64, 88i64, 3u64, top)
+    load_t_expect(load_summary(m, top, 720u64), 27i64, 88i64, 3u64, top)
+
+    // An ancient sample relative to the maximum newest timestamp is expired.
+    record_load(mut m, 1u64, .Some(5i64))
+    assert m.newest_ns == top
+    assert load_lookup(m, top, 0u64) is .None
+    load_t_expect(load_summary(m, top, 6u64), 27i64, 88i64, 3u64, top)
+    load_t_expect(load_summary(m, top, 720u64), 27i64, 88i64, 3u64, top)
+}
+
+test "load count saturation keeps mean, peak, and timestamps safe" {
+    let h = empty_load_history()
+    let base = LOAD_T_HOUR
+    let i: u64 = 0u64
+    while i < 65_535u64 {
+        record_load(mut h, base + i, .Some(10i64))
+        i += 1u64
+    }
+    let full = base + 65_534u64
+    load_t_expect(load_summary(h, full, 6u64), 10i64, 10i64, 65_535u64, full)
+    load_t_expect(load_column(h, full, 6u64, 71u64), 10i64, 10i64, 65_535u64, full)
+
+    // Extra valid samples in the saturated bucket freeze sum and count so the
+    // mean stays valid and u32 cannot overflow; peak and last_ns still update.
+    record_load(mut h, base + 70_000u64, .Some(20i64))
+    let last = base + 80_000u64
+    record_load(mut h, last, .Some(5i64))
+    assert h.newest_ns == last
+    let index = (base / LOAD_T_BUCKET) % HISTORY_BUCKET_COUNT
+    let slot = h.buckets[index]
+    assert slot.count == 65_535u16
+    assert slot.sum == 655_350u32
+    assert slot.peak == 20u16
+    assert slot.last_ns == last
+    load_t_expect(load_column(h, last, 6u64, 71u64), 10i64, 20i64, 65_535u64, last)
+    load_t_expect(load_summary(h, last, 6u64), 10i64, 20i64, 65_535u64, last)
+
+    // A duplicate of the slot's newest timestamp is still ignored after saturation.
+    record_load(mut h, last, .Some(999i64))
+    load_t_expect(load_summary(h, last, 6u64), 10i64, 20i64, 65_535u64, last)
+
+    // A later bucket accumulates normally and the summary adds both counts.
+    let next = load_t_bucket_start(13u64) + LOAD_T_MIN
+    record_load(mut h, next, .Some(100i64))
+    load_t_expect(load_column(h, next, 6u64, 70u64), 10i64, 20i64, 65_535u64, last)
+    load_t_expect(load_column(h, next, 6u64, 71u64), 100i64, 100i64, 1u64, next)
+    load_t_expect(load_summary(h, next, 6u64), 55i64, 100i64, 65_536u64, next)
+}

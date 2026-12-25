@@ -1,0 +1,224 @@
+namespace policy
+
+/// Freshness of the simulated percentage input.
+@derive(Copy, Eq, Show)
+pub enum Freshness {
+    Fresh,
+    Stale,
+    Unknown,
+}
+
+/// Simulated external-power connection state.
+@derive(Copy, Eq, Show)
+pub enum PowerState {
+    Connected,
+    Disconnected,
+    Unknown,
+}
+
+/// Simulated thermal state.
+@derive(Copy, Eq, Show)
+pub enum ThermalState {
+    Normal,
+    Hot,
+    Unknown,
+}
+
+/// Pure advisory output names. None is a command or an actuator request.
+@derive(Copy, Eq, Show)
+pub enum PolicyAdvice {
+    BelowLimit,
+    Holding,
+    ThermalHold,
+    Unavailable,
+    Inactive,
+    Disabled,
+}
+
+/// Fixed policy configuration for one simulated run. Percentages are 0..=100.
+/// Example 75/80 with 30 simulated seconds is illustrative, not a recommendation.
+@derive(Copy, Eq, Show)
+pub struct PolicyConfig {
+    pub lower: u64,
+    pub upper: u64,
+    pub min_dwell_s: u64,
+}
+
+/// Explicit simulated input. Freshness and power/thermal states are always supplied.
+@derive(Copy, Eq, Show)
+pub struct PolicyInput {
+    pub now_s: u64,
+    pub level: Option<u64>,
+    pub freshness: Freshness,
+    pub power: PowerState,
+    pub thermal: ThermalState,
+    pub opted_out: bool = false,
+}
+
+/// Internal advisory state. Fields are private so callers cannot edit hold history.
+@derive(Copy, Eq, Show)
+pub struct PolicyState {
+    mode: PolicyMode,
+    entered_hold_s: Option<u64>,
+    last_hot_s: Option<u64>,
+    last_time_s: Option<u64>,
+}
+
+@derive(Copy, Eq, Show)
+priv enum PolicyMode {
+    Startup,
+    BelowLimit,
+    Holding,
+    ThermalHold,
+}
+
+/// New state plus the advisory name for this input.
+@derive(Copy, Eq, Show)
+pub struct PolicyDecision {
+    pub state: PolicyState,
+    pub advice: PolicyAdvice,
+}
+
+/// Fresh state with no valid history. An in-band startup reading is Unavailable.
+pub fn PolicyState.initial() -> PolicyState {
+    PolicyState {
+        mode: PolicyMode.Startup,
+        entered_hold_s: .None,
+        last_hot_s: .None,
+        last_time_s: .None,
+    }
+}
+
+/// A configuration is valid only when 0 <= lower < upper <= 100 and dwell is any u64.
+pub fn PolicyConfig.is_valid(config: PolicyConfig) -> bool {
+    config.upper <= 100u64 && config.lower < config.upper && config.lower <= 100u64
+}
+
+/// True when now is not before since and at least dwell simulated seconds have elapsed.
+/// Guarding the subtraction prevents unsigned wrap on regressing or extreme times.
+priv fn elapsed_at_least(now_s: u64, since_s: u64, dwell_s: u64) -> bool {
+    if now_s < since_s { return false }
+    now_s - since_s >= dwell_s
+}
+
+/// One pure deterministic simulated step.
+///
+/// Precedence: explicit opt-out -> Disabled; disconnect -> Inactive; then configuration,
+/// time regression, input validity, thermal guard and ordinary hysteresis. Opt-out and
+/// disconnect return the state unchanged and have no effects. Invalid time, thresholds,
+/// freshness, level, power or thermal input returns Unavailable without erasing ordinary
+/// hold history. However, a Hot observation with valid config and non-regressing time
+/// records or renews thermal protection and last-hot time even when the percentage is
+/// missing/stale/invalid or power is unknown; that unusable step still returns Unavailable.
+/// Freshness applies to the level alone, not to the thermal observation.
+pub fn policy_step(
+    state: PolicyState,
+    config: PolicyConfig,
+    input: PolicyInput,
+) -> PolicyDecision {
+    if input.opted_out {
+        return PolicyDecision { state, advice: PolicyAdvice.Disabled }
+    }
+    if input.power == PowerState.Disconnected {
+        return PolicyDecision { state, advice: PolicyAdvice.Inactive }
+    }
+    if !PolicyConfig.is_valid(config) {
+        return PolicyDecision { state, advice: PolicyAdvice.Unavailable }
+    }
+    if state.last_time_s is .Some(previous) && input.now_s < previous {
+        return PolicyDecision { state, advice: PolicyAdvice.Unavailable }
+    }
+
+    // Time is non-regressing. Remember it even when the sample is unusable, preserving
+    // hold/thermal history; this prevents rewinding through invalid input.
+    let next = state
+    next.last_time_s = .Some(input.now_s)
+
+    let valid_level = match input.level {
+        .Some(value) => value <= 100u64,
+        .None => false,
+    }
+    let valid_thermal = input.thermal == ThermalState.Normal || input.thermal == ThermalState.Hot
+    let hot_observed = input.thermal == ThermalState.Hot
+
+    // Freshness is defined on the level alone. A Hot observation whose config and time are
+    // valid records/renews thermal protection even when the level is absent/stale/invalid
+    // or the connection is Unknown. Those unusable inputs still return Unavailable below.
+    // Opt-out, explicit disconnect, invalid config and time regression returned above with
+    // state unchanged and never reach this point.
+    if hot_observed {
+        next.mode = PolicyMode.ThermalHold
+        next.entered_hold_s = .None
+        next.last_hot_s = .Some(input.now_s)
+    }
+
+    if input.freshness != Freshness.Fresh
+        || !valid_level
+        || input.power != PowerState.Connected
+        || !valid_thermal
+    {
+        return PolicyDecision { state: next, advice: PolicyAdvice.Unavailable }
+    }
+    let .Some(level) = input.level else {
+        return PolicyDecision { state: next, advice: PolicyAdvice.Unavailable }
+    }
+
+    // With otherwise valid input, Hot overrides ordinary policy immediately.
+    if hot_observed {
+        return PolicyDecision { state: next, advice: PolicyAdvice.ThermalHold }
+    }
+
+    // Thermal hold while cooling: release only on valid Normal, <= lower and sufficient
+    // time since the last Hot observation, using an inclusive dwell boundary.
+    if next.mode == PolicyMode.ThermalHold {
+        let hot_at = match next.last_hot_s {
+            .Some(value) => value,
+            .None => input.now_s,
+        }
+        if level <= config.lower && elapsed_at_least(input.now_s, hot_at, config.min_dwell_s) {
+            next.mode = PolicyMode.BelowLimit
+            next.entered_hold_s = .None
+            next.last_hot_s = .None
+            return PolicyDecision { state: next, advice: PolicyAdvice.BelowLimit }
+        }
+        return PolicyDecision { state: next, advice: PolicyAdvice.ThermalHold }
+    }
+
+    // At or above upper enters/stays Holding immediately; repeated reports never extend dwell.
+    if level >= config.upper {
+        if next.mode != PolicyMode.Holding {
+            next.mode = PolicyMode.Holding
+            next.entered_hold_s = .Some(input.now_s)
+        }
+        return PolicyDecision { state: next, advice: PolicyAdvice.Holding }
+    }
+
+    // At or below lower: leave Holding only after the dwell measured from entry, inclusive.
+    if level <= config.lower {
+        if next.mode == PolicyMode.Holding {
+            let entered = match next.entered_hold_s {
+                .Some(value) => value,
+                .None => input.now_s,
+            }
+            if elapsed_at_least(input.now_s, entered, config.min_dwell_s) {
+                next.mode = PolicyMode.BelowLimit
+                next.entered_hold_s = .None
+                return PolicyDecision { state: next, advice: PolicyAdvice.BelowLimit }
+            }
+            return PolicyDecision { state: next, advice: PolicyAdvice.Holding }
+        }
+        next.mode = PolicyMode.BelowLimit
+        next.entered_hold_s = .None
+        return PolicyDecision { state: next, advice: PolicyAdvice.BelowLimit }
+    }
+
+    // Strictly inside the band: startup has no valid history; BelowLimit waits for upper;
+    // Holding stays held through the band until <= lower and dwell elapsed.
+    if next.mode == PolicyMode.Holding {
+        return PolicyDecision { state: next, advice: PolicyAdvice.Holding }
+    }
+    if next.mode == PolicyMode.BelowLimit {
+        return PolicyDecision { state: next, advice: PolicyAdvice.BelowLimit }
+    }
+    PolicyDecision { state: next, advice: PolicyAdvice.Unavailable }
+}

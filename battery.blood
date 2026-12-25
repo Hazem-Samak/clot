@@ -1,0 +1,225 @@
+namespace clot
+
+/// Which power source the system reports it is drawing from.
+@derive(Copy, Eq, Show)
+pub enum PowerSourceKind {
+    AcPower,
+    BatteryPower,
+    UpsPower,
+    Unknown,
+}
+
+/// Whether external power is connected.
+@derive(Copy, Eq, Show)
+pub enum ExternalPower {
+    Connected,
+    Disconnected,
+    Unknown,
+}
+
+/// Charging state derived from the native power-source flags.
+@derive(Copy, Eq, Show)
+pub enum ChargeState {
+    Charging,
+    Charged,
+    NotCharging,
+    Discharging,
+    Unknown,
+}
+
+/// One entry in the system's power-source list, reduced to what source selection needs.
+@derive(Copy, Eq, Show)
+pub struct PowerSourceCandidate {
+    /// True only for an internal battery, never for a UPS or other external source.
+    pub internal: bool,
+    pub present: Option<bool>,
+}
+
+/// Chooses the internal battery to read, returning its index in `candidates`.
+///
+/// Only internal batteries are eligible. An explicitly present internal battery wins, then an
+/// internal battery whose presence is unknown. An explicitly absent internal battery and every
+/// non-internal source (such as a UPS) are never selected.
+pub fn select_internal_battery(candidates: [PowerSourceCandidate]) -> Option<u64> {
+    let unknown_presence: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < candidates.len() {
+        let candidate = candidates[i]
+        if candidate.internal {
+            if candidate.present is .Some(true) { return .Some(i) }
+            if !(candidate.present is .Some(false)) && unknown_presence is .None {
+                unknown_presence = .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    unknown_presence
+}
+
+/// How the selected power-source dictionary resolved the "Is Charged" key.
+@derive(Copy, Eq, Show)
+pub enum ChargedKeyState {
+    /// The key was present as a CFBoolean; `is_charged` carries its value.
+    Bool,
+    /// The lookup completed and the key was genuinely omitted; `is_charged` is None.
+    Omitted,
+    /// The key was present but its value was not a CFBoolean; `is_charged` is None.
+    WrongType,
+    /// The lookup could not be performed (for example key-string allocation failed).
+    LookupFailed,
+}
+
+/// Where `BatterySample.power_source` came from and whether the provider agreed.
+@derive(Copy, Eq, Show)
+pub enum PowerSourceProvenance {
+    /// The direct "Power Source State" was recognized and the provider reported the same kind.
+    DirectAgrees,
+    /// The direct "Power Source State" was recognized but the provider differed or was unknown.
+    DirectDisagrees,
+    /// The direct state was missing, malformed, or unrecognized; the provider supplied the kind.
+    ProviderFallback,
+}
+
+/// Raw battery fields as reported by the platform power-source API.
+///
+/// Every value is optional so missing keys, wrong types, and unavailable hardware can be
+/// represented without inventing data. Provenance fields record how the selected dictionary
+/// resolved the ambiguous cases; their defaults are conservative placeholders for synthetic
+/// samples, not evidence. The reader sets them explicitly.
+@derive(Copy, Eq)
+pub struct BatterySample {
+    pub present: Option<bool>,
+    pub current_capacity: Option<i64>,
+    pub max_capacity: Option<i64>,
+    pub is_charging: Option<bool>,
+    pub is_charged: Option<bool>,
+    pub charged_key: ChargedKeyState = ChargedKeyState.Bool,
+    pub power_source: PowerSourceKind,
+    pub power_source_provenance: PowerSourceProvenance = PowerSourceProvenance.ProviderFallback,
+}
+
+/// A sample with no usable fields, used when power-source information is unavailable.
+pub fn BatterySample.unavailable() -> BatterySample {
+    BatterySample {
+        present: .None,
+        current_capacity: .None,
+        max_capacity: .None,
+        is_charging: .None,
+        is_charged: .None,
+        charged_key: ChargedKeyState.LookupFailed,
+        power_source: PowerSourceKind.Unknown,
+        power_source_provenance: PowerSourceProvenance.ProviderFallback,
+    }
+}
+
+/// A validated, display-ready battery reading.
+@derive(Copy, Eq, Show)
+pub struct BatteryReading {
+    /// Battery percentage in 0..=100, or None when unavailable or invalid.
+    pub percentage: Option<u64>,
+    pub charging: ChargeState,
+    pub external_power: ExternalPower,
+}
+
+/// Upper bound on a plausible capacity value (mAh or percent). Anything larger is treated as
+/// invalid data rather than risking arithmetic overflow.
+priv const MAX_PLAUSIBLE_CAPACITY: i64 = 1_000_000_000i64
+
+/// Converts a raw platform sample into a validated reading.
+pub fn BatteryReading.from_sample(sample: BatterySample) -> BatteryReading {
+    let external_power = ExternalPower.from_power_source(sample.power_source)
+    if sample.present is .Some(false) {
+        return BatteryReading {
+            percentage: .None,
+            charging: ChargeState.Unknown,
+            external_power,
+        }
+    }
+    let charging = charging_from(sample)
+    let percentage = percentage_from(sample)
+    BatteryReading { percentage, charging, external_power }
+}
+
+/// Maps the reported power-source kind to the external-power connection state.
+pub fn ExternalPower.from_power_source(kind: PowerSourceKind) -> ExternalPower {
+    match kind {
+        PowerSourceKind.AcPower => ExternalPower.Connected,
+        PowerSourceKind.UpsPower => ExternalPower.Connected,
+        PowerSourceKind.BatteryPower => ExternalPower.Disconnected,
+        PowerSourceKind.Unknown => ExternalPower.Unknown,
+    }
+}
+
+/// Short human-readable label for a charging state.
+pub fn ChargeState.label(state: ChargeState) -> str {
+    match state {
+        ChargeState.Charging => "charging",
+        ChargeState.Charged => "charged",
+        ChargeState.NotCharging => "not charging",
+        ChargeState.Discharging => "discharging",
+        ChargeState.Unknown => "unknown",
+    }
+}
+
+/// Short human-readable label for an external-power state.
+pub fn ExternalPower.label(power: ExternalPower) -> str {
+    match power {
+        ExternalPower.Connected => "connected",
+        ExternalPower.Disconnected => "disconnected",
+        ExternalPower.Unknown => "unknown",
+    }
+}
+
+/// True only for the narrow omitted-charged battery case:
+/// the direct "Power Source State" is Battery Power, the providing source agrees it is
+/// Battery Power, the battery is explicitly present, "Is Charging" is explicitly false, and
+/// "Is Charged" was genuinely omitted. An AC-connected or malformed/unknown charged field is
+/// not evidence of discharge. Apple's IOPSKeys.h describes Battery Power with explicit
+/// Is Charging false as running on the source's own power, while Is Charged requires external
+/// power. The percentage is deliberately not an input.
+priv fn discharging_with_omitted_charged(sample: BatterySample) -> bool {
+    sample.present is .Some(true)
+        && sample.is_charging is .Some(false)
+        && sample.is_charged is .None
+        && sample.power_source == PowerSourceKind.BatteryPower
+        && sample.power_source_provenance == PowerSourceProvenance.DirectAgrees
+        && sample.charged_key == ChargedKeyState.Omitted
+}
+
+priv fn charging_from(sample: BatterySample) -> ChargeState {
+    let is_charging = sample.is_charging
+    let is_charged = sample.is_charged
+    let external = ExternalPower.from_power_source(sample.power_source)
+    // Charging and fully charged cannot both be true; charging and fully charged both require
+    // external power according to Apple's IOPSKeys.h documentation.
+    if is_charging is .Some(true) && is_charged is .Some(true) { return ChargeState.Unknown }
+    if is_charging is .Some(true) && external == ExternalPower.Disconnected { return ChargeState.Unknown }
+    if is_charged is .Some(true) && external == ExternalPower.Disconnected { return ChargeState.Unknown }
+    if is_charged is .Some(true) { return ChargeState.Charged }
+    if is_charging is .Some(true) { return ChargeState.Charging }
+    if is_charging is .Some(false) && is_charged is .Some(false) {
+        return match external {
+            ExternalPower.Connected => ChargeState.NotCharging,
+            ExternalPower.Disconnected => ChargeState.Discharging,
+            ExternalPower.Unknown => ChargeState.Unknown,
+        }
+    }
+    // Existing behavior is preserved for every other shape. This adds only the narrow
+    // omitted-"Is Charged" case documented above.
+    if discharging_with_omitted_charged(sample) { return ChargeState.Discharging }
+    ChargeState.Unknown
+}
+
+priv fn percentage_from(sample: BatterySample) -> Option<u64> {
+    if sample.present is .Some(false) { return .None }
+    let .Some(current) = sample.current_capacity else { return .None }
+    let .Some(max) = sample.max_capacity else { return .None }
+    if max <= 0i64 || max > MAX_PLAUSIBLE_CAPACITY || current < 0i64 || current > max {
+        return .None
+    }
+    let cur = current.to_u64()
+    let cap = max.to_u64()
+    let rounded = (cur * 100u64 + cap / 2u64) / cap
+    if rounded > 100u64 { return .None }
+    .Some(rounded)
+}

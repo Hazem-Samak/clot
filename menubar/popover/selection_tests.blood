@@ -1,0 +1,35 @@
+namespace clot
+
+test "picker and successful read codes agree for precisely the five choices" {
+    for i in 0..5 {
+        let n = picked_limit(i.to_i64())
+        assert n == 80 + i * 5
+        assert read_result(n.to_i32(), 1) == n
+        assert read_result(n.to_i32(), 2) == 0
+    }
+    assert picked_limit(-1) == 0
+    assert picked_limit(5) == 0
+    assert read_result(-1, 1) == 0
+    assert read_result(0, 1) == 0
+    assert read_result(2, 1) == 0
+    assert read_result(81, 1) == 0
+    assert read_result(336, 1) == 0
+}
+
+test "review needs an authorized fresh and distinct pair" {
+    for i in 0..5 {
+        for j in 0..5 {
+            let a = picked_limit(i.to_i64())
+            let b = picked_limit(j.to_i64())
+            assert allow_review(a, b, 1, 2, true) == (i != j)
+            assert !allow_review(a, b, 1, 2, false)
+        }
+    }
+    assert !allow_review(0, 85, 1, 2, true)
+    assert !allow_review(1, 85, 1, 2, true)
+    assert !allow_review(80, 81, 1, 2, true)
+    assert !allow_review(80, 85, 0, 2, true)
+    assert !allow_review(80, 85, 2, 1, true)
+    assert allow_review(80, 85, 1, 60_000_000_000u64, true)
+    assert !allow_review(80, 85, 1, 60_000_000_001u64, true)
+}

@@ -1,0 +1,402 @@
+namespace clot
+
+// Phase 16 first-launch onboarding window content (Blood 0.0.22, AppKit).
+//
+// onboarding_view builds only the owned (+1) 440 x 380 pt content NSView placed under the
+// caller's "Welcome to Clot" window title. The controller in onboarding.blood owns the window,
+// the current page index and the buttons' actions. This file never reads or writes
+// preferences, never starts timers and never touches hardware or the network.
+//
+// Page order, page titles, body copy, the primary button title (Continue / Get Started) and the
+// Skip label come from preview/onboarding_model.blood. The "Step N of 5" indicator and the
+// Back button label/help are local view text defined in this file.
+// The layout, typography and palette follow the Clot Settings and Notifications windows:
+// a 52 pt page tile beside the OpenMono heading and muted step line, one rounded body card,
+// noninteractive page dots, and a footer with quiet Skip/Back on the left and the crimson
+// primary button (Return) on the right. Skip carries Escape; Back is hidden on the first page.
+//
+// Integration contract:
+//   onboarding_view(target, page) -> Option<Obj>
+//     target: the observer object. The three buttons send clotOnboardingNext:,
+//             clotOnboardingBack: and clotOnboardingSkip: to it, so it must be non-null and
+//             its class must implement those selectors (routed to onboarding_action).
+//     page:   the OnboardingPage to show; model copy, button titles and the per-page symbol
+//             are selected from it (the step indicator and Back label/help are local text).
+//     Returns an owned (+1) NSView that the caller must release after handing it to
+//     -[NSWindow setContentView:] (which retains it). Returns None when any AppKit object
+//     cannot be created; no partial view or leaked root escapes on failure.
+//   Caller holds an autorelease pool. The view reads no preferences; only NSApp's effective
+//   appearance (via overview_is_dark) selects the palette.
+//
+// Staging: stage preview/onboarding_model.blood, this file and onboarding.blood in the popover
+// build, and add "clotOnboardingNext:", "clotOnboardingBack:" and "clotOnboardingSkip:" to the
+// popover package.blood symbol list. No new @objc bindings or C symbols are introduced.
+
+// --- Geometry -------------------------------------------------------------------------------
+
+priv const ONBOARDING_WIDTH: f64 = 440.0f64
+priv const ONBOARDING_HEIGHT: f64 = 380.0f64
+priv const ONBOARDING_MARGIN: f64 = 24.0f64
+priv const ONBOARDING_INNER: f64 = 392.0f64
+
+/// Header: a 52 pt page tile beside the page heading and the muted "Step N of 5" line, aligned
+/// to the Settings and Notifications header (tile top 20, title top 21, subtitle top 52).
+priv const ONBOARDING_HEADER_TOP: f64 = 20.0f64
+priv const ONBOARDING_BADGE_SIZE: f64 = 52.0f64
+priv const ONBOARDING_BADGE_RADIUS: f64 = 14.0f64
+priv const ONBOARDING_BADGE_INSET: f64 = 10.0f64
+priv const ONBOARDING_BADGE_ICON: f64 = 32.0f64
+priv const ONBOARDING_BADGE_PT: f64 = 25.0f64
+priv const ONBOARDING_HEADER_TEXT_X: f64 = 90.0f64
+priv const ONBOARDING_TITLE_TOP: f64 = 21.0f64
+priv const ONBOARDING_TITLE_H: f64 = 30.0f64
+priv const ONBOARDING_TITLE_W: f64 = 326.0f64
+priv const ONBOARDING_STEP_TOP: f64 = 52.0f64
+priv const ONBOARDING_STEP_H: f64 = 16.0f64
+priv const ONBOARDING_STEP_W: f64 = 326.0f64
+
+/// Body card: rounded card holding the wrapping page copy. The 100 pt body frame fits six
+/// 13 pt OpenMono lines (6 x 16.25 = 97.5 pt; the longest model body wraps to five at 352 pt).
+priv const ONBOARDING_CARD_TOP: f64 = 92.0f64
+priv const ONBOARDING_CARD_H: f64 = 148.0f64
+priv const ONBOARDING_CARD_RADIUS: f64 = 12.0f64
+priv const ONBOARDING_BODY_X: f64 = 44.0f64
+priv const ONBOARDING_BODY_TOP: f64 = 116.0f64
+priv const ONBOARDING_BODY_W: f64 = 352.0f64
+priv const ONBOARDING_BODY_H: f64 = 100.0f64
+priv const ONBOARDING_BODY_LINES: i64 = 6i64
+
+/// Noninteractive page dots centered between the card and the footer.
+priv const ONBOARDING_DOT_TOP: f64 = 280.0f64
+priv const ONBOARDING_DOT_SIZE: f64 = 7.0f64
+priv const ONBOARDING_DOT_RADIUS: f64 = 3.5f64
+priv const ONBOARDING_DOT_GAP: f64 = 8.0f64
+
+/// Footer: quiet Skip and Back on the left, the crimson primary button on the right.
+priv const ONBOARDING_FOOTER_BOTTOM: f64 = 22.0f64
+priv const ONBOARDING_QUIET_GAP: f64 = 8.0f64
+priv const ONBOARDING_QUIET_MIN_W: f64 = 64.0f64
+priv const ONBOARDING_QUIET_MIN_H: f64 = 24.0f64
+priv const ONBOARDING_PRIMARY_MIN_W: f64 = 112.0f64
+priv const ONBOARDING_PRIMARY_MIN_H: f64 = 30.0f64
+
+/// AppKit enum values used by these controls.
+priv const ONBOARDING_BEZEL_PUSH: u64 = 1u64
+priv const ONBOARDING_BEZEL_ACCESSORY_ACTION: u64 = 12u64
+priv const ONBOARDING_CONTROL_SMALL: u64 = 1u64
+priv const ONBOARDING_IMAGE_FIT: u64 = 3u64
+priv const ONBOARDING_ALIGN_LEFT: i64 = 0i64
+priv const ONBOARDING_LINE_WRAP: u64 = 0u64
+
+// --- Copy and per-page symbols --------------------------------------------------------------
+
+priv const ONBOARDING_BACK_TITLE: str = "Back"
+priv const ONBOARDING_BACK_HELP: str = "Go back to the previous page."
+priv const ONBOARDING_SKIP_HELP: str = "Skip onboarding and close this window (Escape)."
+priv const ONBOARDING_NEXT_HELP: str = "Continue to the next page (Return)."
+priv const ONBOARDING_FINISH_HELP: str = "Finish onboarding and close this window (Return)."
+priv const ONBOARDING_ROOT_A11Y: str = "Clot onboarding"
+
+/// Escape key equivalent (one 0x1B byte) for the quiet Skip button.
+priv const ONBOARDING_ESCAPE_KEY: str = "\u{1b}"
+/// Return key equivalent for the crimson primary button.
+priv const ONBOARDING_RETURN_KEY: str = "\r"
+
+/// SF Symbol shown in the header tile for each page. If a symbol is unavailable on this
+/// macOS the palette tile still stands in, so the header stays balanced.
+priv fn onb_symbol(page: OnboardingPage) -> str {
+    match page {
+        OnboardingPage.Welcome => "drop.fill",
+        OnboardingPage.PrivacyLocal => "lock.shield",
+        OnboardingPage.HistorySaved => "clock",
+        OnboardingPage.LimitsCare => "battery.75",
+        OnboardingPage.Ready => "checkmark.circle",
+    }
+}
+
+/// VoiceOver description for the decorative header tile.
+priv fn onb_symbol_label(page: OnboardingPage) -> str {
+    match page {
+        OnboardingPage.Welcome => "Welcome icon"
+        OnboardingPage.PrivacyLocal => "Privacy icon"
+        OnboardingPage.HistorySaved => "History icon"
+        OnboardingPage.LimitsCare => "Charge limit icon"
+        OnboardingPage.Ready => "Ready icon"
+    }
+}
+
+// --- Layout and control helpers -------------------------------------------------------------
+
+/// Adds one single-line label with its visible text as the accessibility label and an optional
+/// tooltip, converting top-based layout into the onboarding view's coordinate space.
+priv fn onb_add_label(parent: Obj, x: f64, top: f64, width: f64, height: f64, text: str, font: Obj, color: Obj, alignment: i64, tip_text: str) -> bool needs { ClotSys, OverviewSys, std.mem.Arena } {
+    let text_obj = nsstr(text)
+    if text_obj.raw == 0u64 { return false }
+    let tip_obj = if tip_text.is_empty() { null_obj() } else { nsstr(tip_text) }
+    let tip: Option<Obj> = if tip_obj.raw == 0u64 { .None } else { .Some(tip_obj) }
+    let frame = overview_rect(x, top, width, height, ONBOARDING_HEIGHT)
+    overview_add_label(parent, move frame, text_obj, font, color, alignment, text_obj, tip)
+}
+
+/// Adds one word-wrapping body label (up to six lines) with its visible text as both the
+/// accessibility label and the tooltip. Returns false when any AppKit object cannot be created.
+priv fn onb_add_body(parent: Obj, x: f64, top: f64, width: f64, height: f64, text: str, font: Obj, color: Obj) -> bool needs { ClotSys, PopSys, OverviewSys, std.mem.Arena } {
+    let text_obj = nsstr(text)
+    if text_obj.raw == 0u64 { return false }
+    let cls = OverviewSys.nstextfield_cls()
+    if cls.raw == 0u64 { return false }
+    let .Some(label) = PopSys.popui_wrapping_label(cls, text_obj) else { return false }
+    if label.raw == 0u64 { return false }
+    OverviewSys.set_font(label, font)
+    OverviewSys.set_text_color(label, color)
+    OverviewSys.set_alignment(label, ONBOARDING_ALIGN_LEFT)
+    OverviewSys.set_line_break_mode(label, ONBOARDING_LINE_WRAP)
+    PopSys.popui_set_max_lines(label, ONBOARDING_BODY_LINES)
+    ClotSys.set_accessibility_label(label, text_obj)
+    ClotSys.set_tooltip(label, text_obj)
+    let frame = overview_rect(x, top, width, height, ONBOARDING_HEIGHT)
+    OverviewSys.set_frame(label, move frame)
+    OverviewSys.add_subview(parent, label)
+    true
+}
+
+/// Adds the 52 pt rounded page tile with its Clot Crimson SF Symbol. If the symbol is
+/// unavailable the palette tile still stands in. Returns false only when the tile cannot be
+/// created; the icon view is released here because the root retains it.
+priv fn onb_add_badge(root: Obj, page: OnboardingPage, pal: PrefPalette) -> bool needs { ClotSys, OverviewSys, std.mem.Arena } {
+    let tile_frame = overview_rect(ONBOARDING_MARGIN, ONBOARDING_HEADER_TOP, ONBOARDING_BADGE_SIZE, ONBOARDING_BADGE_SIZE, ONBOARDING_HEIGHT)
+    if !overview_add_box(root, move tile_frame, pal.card_fill, pal.card_border, ONBOARDING_BADGE_RADIUS, true, null_obj()) { return false }
+    let image_cls = OverviewSys.nsimage_view_cls()
+    if image_cls.raw == 0u64 { return true }
+    let .Some(allocated) = ClotSys.alloc(image_cls) else { return true }
+    if allocated.raw == 0u64 { return true }
+    let icon_frame = overview_rect(ONBOARDING_MARGIN + ONBOARDING_BADGE_INSET, ONBOARDING_HEADER_TOP + ONBOARDING_BADGE_INSET, ONBOARDING_BADGE_ICON, ONBOARDING_BADGE_ICON, ONBOARDING_HEIGHT)
+    let .Some(view) = OverviewSys.init_with_frame(allocated, move icon_frame) else { return true }
+    if view.raw == 0u64 { return true }
+
+    let symbol_label = onb_symbol_label(page)
+    let raw = match ClotSys.system_symbol_image(ClotSys.nsimage_cls(), nsstr(onb_symbol(page)), nsstr(symbol_label)) {
+        .Some(found) => found,
+        .None => null_obj(),
+    }
+    if raw.raw != 0u64 {
+        let configured = match ClotSys.symbol_configuration(ClotSys.symbol_config_cls(), ONBOARDING_BADGE_PT, 0.23f64) {
+            .Some(config) => match ClotSys.image_with_configuration(raw, config) {
+                .Some(image) => image,
+                .None => raw,
+            },
+            .None => raw,
+        }
+        ClotSys.set_template(configured, true)
+        let tint = if pal.accent.raw != 0u64 { pal.accent } else { pal.text_primary }
+        OverviewSys.set_image(view, configured)
+        OverviewSys.set_content_tint_color(view, tint)
+    }
+    OverviewSys.set_image_scaling(view, ONBOARDING_IMAGE_FIT)
+    let a11y = nsstr(symbol_label)
+    if a11y.raw != 0u64 { ClotSys.set_accessibility_label(view, a11y) }
+    OverviewSys.add_subview(root, view)
+    ClotSys.objc_release(view)
+    true
+}
+
+/// Adds the noninteractive page dots between the card and the footer. The current page is
+/// Clot Crimson and the other pages use the palette secondary text color for readable contrast
+/// in both Light and Dark. VoiceOver skips the dots because the header's step label already
+/// announces "Step N of 5".
+priv fn onb_add_dots(root: Obj, current: u64, pal: PrefPalette) -> bool needs { ClotSys, OverviewSys } {
+    let count = onboarding_page_count()
+    if count == 0u64 { return true }
+    let total_w = count.to_f64() * ONBOARDING_DOT_SIZE + (count - 1u64).to_f64() * ONBOARDING_DOT_GAP
+    let raw_left = ONBOARDING_MARGIN + (ONBOARDING_INNER - total_w) / 2.0f64
+    let start = if raw_left > ONBOARDING_MARGIN { raw_left } else { ONBOARDING_MARGIN }
+    let index: u64 = 0u64
+    while index < count {
+        let x = start + index.to_f64() * (ONBOARDING_DOT_SIZE + ONBOARDING_DOT_GAP)
+        let color = if index == current { pal.accent } else { pal.text_secondary }
+        let frame = overview_rect(x, ONBOARDING_DOT_TOP, ONBOARDING_DOT_SIZE, ONBOARDING_DOT_SIZE, ONBOARDING_HEIGHT)
+        if !overview_add_box(root, move frame, color, color, ONBOARDING_DOT_RADIUS, false, null_obj()) { return false }
+        index += 1u64
+    }
+    true
+}
+
+/// Builds one quiet accessory button (Skip or Back) with OpenMono title, content tint,
+/// accessibility label, help and tooltip. A non-empty key is installed with no modifier flags.
+/// Autoreleased; the caller's target receives `action`.
+priv fn onb_quiet_button(title: str, target: Obj, action: Sel, font: Obj, tint: Obj, key: str, a11y_text: str, help_text: str) -> Option<Obj> needs { ClotSys, PopSys, std.mem.Arena } {
+    let cls = PopSys.popui_button_cls()
+    if cls.raw == 0u64 { return .None }
+    let title_obj = nsstr(title)
+    if title_obj.raw == 0u64 { return .None }
+    let .Some(button) = PopSys.popui_button_with_title(cls, title_obj, target, action.raw) else { return .None }
+    if button.raw == 0u64 { return .None }
+    PopSys.popui_set_bezel_style(button, ONBOARDING_BEZEL_ACCESSORY_ACTION)
+    PopSys.popui_set_control_size(button, ONBOARDING_CONTROL_SMALL)
+    ClotSys.set_font(button, font)
+    PopSys.popui_set_content_tint(button, tint)
+    if !key.is_empty() {
+        let key_obj = nsstr(key)
+        if key_obj.raw != 0u64 {
+            PopSys.popui_set_key_equivalent(button, key_obj)
+            ClotSys.set_key_modifiers(button, 0u64)
+        }
+    }
+    let a11y = nsstr(a11y_text)
+    let help = nsstr(help_text)
+    if a11y.raw == 0u64 || help.raw == 0u64 { return .None }
+    ClotSys.set_accessibility_label(button, a11y)
+    PopSys.popui_set_accessibility_help(button, help)
+    ClotSys.set_tooltip(button, help)
+    PopSys.popui_size_to_fit(button)
+    .Some(button)
+}
+
+/// Builds the Clot Crimson primary push button with the model's title and Return as its key
+/// equivalent. Autoreleased; the caller's target receives clotOnboardingNext:.
+priv fn onb_primary_button(title: str, target: Obj, font: Obj, accent: Obj, help_text: str) -> Option<Obj> needs { ClotSys, PopSys, std.mem.Arena } {
+    let cls = PopSys.popui_button_cls()
+    if cls.raw == 0u64 { return .None }
+    let title_obj = nsstr(title)
+    if title_obj.raw == 0u64 { return .None }
+    let action = ClotSys.sel_register_name(c"clotOnboardingNext:").raw
+    let .Some(button) = PopSys.popui_button_with_title(cls, title_obj, target, action) else { return .None }
+    if button.raw == 0u64 { return .None }
+    PopSys.popui_set_bezel_style(button, ONBOARDING_BEZEL_PUSH)
+    PopSys.popui_set_bezel_color(button, accent)
+    ClotSys.set_font(button, font)
+    let return_key = nsstr(ONBOARDING_RETURN_KEY)
+    if return_key.raw != 0u64 {
+        PopSys.popui_set_key_equivalent(button, return_key)
+        ClotSys.set_key_modifiers(button, 0u64)
+    }
+    let a11y = nsstr(title)
+    let help = nsstr(help_text)
+    if a11y.raw == 0u64 || help.raw == 0u64 { return .None }
+    ClotSys.set_accessibility_label(button, a11y)
+    PopSys.popui_set_accessibility_help(button, help)
+    ClotSys.set_tooltip(button, help)
+    PopSys.popui_size_to_fit(button)
+    .Some(button)
+}
+
+/// Releases a partially built owned root before reporting failure.
+priv fn onb_discard(root: Obj) -> Option<Obj> needs { ClotSys } {
+    ClotSys.objc_release(root)
+    .None
+}
+
+// --- Onboarding content view ----------------------------------------------------------------
+
+/// Builds the owned (+1) 440 x 380 pt onboarding content NSView for `page`, or None when any
+/// step fails. See the file header for the full integration contract.
+///
+/// target receives clotOnboardingNext: (primary), clotOnboardingBack: (Back, pages after
+/// Welcome) and clotOnboardingSkip: (Skip, every page). The caller owns the window and the page
+/// index, releases the returned view after -[NSWindow setContentView:], and persists
+/// ClotOnboardingSeen only when the primary button finishes the last page or Skip is chosen.
+///
+/// Caller holds an autorelease pool. This function never reads or writes preferences.
+priv fn onboarding_view(target: Obj, page: OnboardingPage) -> Option<Obj> needs { ClotSys, PopSys, OverviewSys, std.mem.Arena } {
+    if target.raw == 0u64 { return .None }
+    let tok = ClotSys.pool_push()
+    defer pop_pool_opt(tok)
+
+    let dark = overview_is_dark()
+    let .Some(pal) = pref_palette(dark) else { return .None }
+
+    // OpenMono faces (SF fallback) resolved before any control is sized.
+    let .Some(font_title) = overview_font(false, 24.0f64, 0.3f64) else { return .None }
+    let .Some(font_step) = overview_font(false, 12.0f64, 0.0f64) else { return .None }
+    let .Some(font_body) = overview_font(false, 13.0f64, 0.0f64) else { return .None }
+    let .Some(font_primary) = overview_font(false, 13.0f64, 0.3f64) else { return .None }
+    let .Some(font_quiet) = overview_font(false, 12.0f64, 0.0f64) else { return .None }
+
+    // Everything visible comes from the pure model.
+    let current = onboarding_page_index(page)
+    let total = onboarding_page_count()
+    let step_text = "Step ${current + 1u64} of ${total}"
+    let title = onboarding_title(page)
+    let body = onboarding_body(page)
+    let primary_title = onboarding_primary_button(page)
+    let skip_title = onboarding_skip_label()
+    let primary_help = if onboarding_next_page(page).is_some() { ONBOARDING_NEXT_HELP } else { ONBOARDING_FINISH_HELP }
+    let can_back = onboarding_previous_page(page).is_some()
+
+    // Convenience-constructed controls are autoreleased; build and measure them before the root
+    // so a failed control leaves no partial view behind.
+    let .Some(primary_button) = onb_primary_button(primary_title, target, font_primary, pal.accent, primary_help) else { return .None }
+    let primary_w = pref_at_least(pref_measure_width(primary_button, ONBOARDING_PRIMARY_MIN_W), ONBOARDING_PRIMARY_MIN_W)
+    let primary_h = pref_at_least(pref_measure_height(primary_button, ONBOARDING_PRIMARY_MIN_H), ONBOARDING_PRIMARY_MIN_H)
+
+    let .Some(skip_button) = onb_quiet_button(skip_title, target, ClotSys.sel_register_name(c"clotOnboardingSkip:"), font_quiet, pal.text_primary, ONBOARDING_ESCAPE_KEY, skip_title, ONBOARDING_SKIP_HELP) else { return .None }
+    let skip_w = pref_at_least(pref_measure_width(skip_button, ONBOARDING_QUIET_MIN_W), ONBOARDING_QUIET_MIN_W)
+    let skip_h = pref_at_least(pref_measure_height(skip_button, ONBOARDING_QUIET_MIN_H), ONBOARDING_QUIET_MIN_H)
+
+    let back_result: Option<Obj> = if can_back {
+        onb_quiet_button(ONBOARDING_BACK_TITLE, target, ClotSys.sel_register_name(c"clotOnboardingBack:"), font_quiet, pal.text_primary, "", ONBOARDING_BACK_TITLE, ONBOARDING_BACK_HELP)
+    } else {
+        .Some(null_obj())
+    }
+    let .Some(back_button) = back_result else { return .None }
+    let back_w = if can_back { pref_at_least(pref_measure_width(back_button, ONBOARDING_QUIET_MIN_W), ONBOARDING_QUIET_MIN_W) } else { 0.0f64 }
+    let back_h = if can_back { pref_at_least(pref_measure_height(back_button, ONBOARDING_QUIET_MIN_H), ONBOARDING_QUIET_MIN_H) } else { 0.0f64 }
+
+    // Footer row: the quiet buttons and the primary button are vertically centered on one row.
+    let quiet_h = if skip_h > back_h { skip_h } else { back_h }
+    let footer_h = if primary_h > quiet_h { primary_h } else { quiet_h }
+    let footer_top = ONBOARDING_HEIGHT - ONBOARDING_FOOTER_BOTTOM - footer_h
+    let primary_top = footer_top + (footer_h - primary_h) / 2.0f64
+    let primary_x = ONBOARDING_WIDTH - ONBOARDING_MARGIN - primary_w
+    let skip_top = footer_top + (footer_h - skip_h) / 2.0f64
+    let back_top = footer_top + (footer_h - back_h) / 2.0f64
+    let back_x = ONBOARDING_MARGIN + skip_w + ONBOARDING_QUIET_GAP
+
+    // --- Owned (+1) root view ----------------------------------------------------------------
+    let view_cls = OverviewSys.nsview_cls()
+    if view_cls.raw == 0u64 { return .None }
+    let .Some(allocated) = ClotSys.alloc(view_cls) else { return .None }
+    if allocated.raw == 0u64 { return .None }
+    let root_frame = overview_rect(0.0f64, 0.0f64, ONBOARDING_WIDTH, ONBOARDING_HEIGHT, ONBOARDING_HEIGHT)
+    let .Some(root) = OverviewSys.init_with_frame(allocated, move root_frame) else { return .None }
+    if root.raw == 0u64 { return .None }
+
+    let root_a11y = nsstr(ONBOARDING_ROOT_A11Y)
+    if root_a11y.raw == 0u64 { return onb_discard(root) }
+    ClotSys.set_accessibility_label(root, root_a11y)
+
+    // Pin AppKit controls to the appearance the palette was resolved for.
+    style_surface(root, dark)
+
+    // Opaque palette canvas behind the card and footer.
+    let background_frame = overview_rect(0.0f64, 0.0f64, ONBOARDING_WIDTH, ONBOARDING_HEIGHT, ONBOARDING_HEIGHT)
+    if !overview_add_box(root, move background_frame, pal.root_bg, pal.root_bg, 0.0f64, false, null_obj()) { return onb_discard(root) }
+
+    // --- Header: page tile, page heading and muted step line ---------------------------------
+    if !onb_add_badge(root, page, pal) { return onb_discard(root) }
+    if !onb_add_label(root, ONBOARDING_HEADER_TEXT_X, ONBOARDING_TITLE_TOP, ONBOARDING_TITLE_W, ONBOARDING_TITLE_H, title, font_title, pal.text_primary, ONBOARDING_ALIGN_LEFT, "") { return onb_discard(root) }
+    if !onb_add_label(root, ONBOARDING_HEADER_TEXT_X, ONBOARDING_STEP_TOP, ONBOARDING_STEP_W, ONBOARDING_STEP_H, step_text, font_step, pal.text_secondary, ONBOARDING_ALIGN_LEFT, "") { return onb_discard(root) }
+
+    // --- Body card ---------------------------------------------------------------------------
+    let card_frame = overview_rect(ONBOARDING_MARGIN, ONBOARDING_CARD_TOP, ONBOARDING_INNER, ONBOARDING_CARD_H, ONBOARDING_HEIGHT)
+    if !overview_add_box(root, move card_frame, pal.card_fill, pal.card_border, ONBOARDING_CARD_RADIUS, true, null_obj()) { return onb_discard(root) }
+    if !onb_add_body(root, ONBOARDING_BODY_X, ONBOARDING_BODY_TOP, ONBOARDING_BODY_W, ONBOARDING_BODY_H, body, font_body, pal.text_primary) { return onb_discard(root) }
+
+    // --- Page dots ---------------------------------------------------------------------------
+    if !onb_add_dots(root, current, pal) { return onb_discard(root) }
+
+    // --- Footer: quiet Skip (and Back after Welcome) on the left, crimson primary on the right
+    let skip_frame = overview_rect(ONBOARDING_MARGIN, skip_top, skip_w, skip_h, ONBOARDING_HEIGHT)
+    OverviewSys.set_frame(skip_button, move skip_frame)
+    OverviewSys.add_subview(root, skip_button)
+    if can_back {
+        let back_frame = overview_rect(back_x, back_top, back_w, back_h, ONBOARDING_HEIGHT)
+        OverviewSys.set_frame(back_button, move back_frame)
+        OverviewSys.add_subview(root, back_button)
+    }
+    let primary_frame = overview_rect(primary_x, primary_top, primary_w, primary_h, ONBOARDING_HEIGHT)
+    OverviewSys.set_frame(primary_button, move primary_frame)
+    OverviewSys.add_subview(root, primary_button)
+
+    .Some(root)
+}

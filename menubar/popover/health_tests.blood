@@ -1,0 +1,975 @@
+namespace clot
+
+// Pure offline tests for the persisted capacity/health aggregate model.
+// No clocks, power APIs, FFI, files, or other host capabilities are touched.
+// All timestamps and capacities are synthetic.
+
+priv const H_NS: u64 = 1_000_000_000u64
+priv const H_MIN: u64 = 60_000_000_000u64
+priv const H_BUCKET: u64 = 300_000_000_000u64
+priv const H_HOUR: u64 = 3_600_000_000_000u64
+priv const H_DAY: u64 = 86_400_000_000_000u64
+
+priv fn h_reading(design_mah: u32, full_mah: u32) -> CapacityReading {
+    CapacityReading { design_mah: design_mah, full_mah: full_mah }
+}
+
+priv fn h_bucket_start(bucket: u64) -> u64 {
+    bucket * H_BUCKET
+}
+
+priv fn h_bucket_min(bucket: u64) -> u64 {
+    bucket * H_BUCKET + H_MIN
+}
+
+priv fn h_range_hours(index: u64) -> u64 {
+    if index == 0u64 { return 6u64 }
+    if index == 1u64 { return 24u64 }
+    if index == 2u64 { return 168u64 }
+    return 720u64
+}
+
+priv fn h_point(
+    full_mah: u32,
+    design_mah: u32,
+    health_percent: u64,
+    last_ns: u64,
+) -> Option<CapacityPoint> {
+    .Some(CapacityPoint {
+        full_mah: full_mah,
+        design_mah: design_mah,
+        health_percent: health_percent,
+        last_ns: last_ns,
+    })
+}
+
+priv fn h_summary(
+    design_mah: u32,
+    full_mah: u32,
+    health_percent: u64,
+    peak_full_mah: u32,
+    loss_from_peak_percent: u64,
+    count: u64,
+    first_ns: u64,
+    last_ns: u64,
+) -> Option<CapacitySummary> {
+    .Some(CapacitySummary {
+        design_mah: design_mah,
+        full_mah: full_mah,
+        health_percent: health_percent,
+        peak_full_mah: peak_full_mah,
+        loss_from_peak_percent: loss_from_peak_percent,
+        count: count,
+        first_ns: first_ns,
+        last_ns: last_ns,
+    })
+}
+
+test "capacity empty and all-zero value behave as empty for every range" {
+    let h = empty_capacity_history()
+    assert h.newest_ns == 0u64
+    let z = capacity_zero_bucket()
+    assert z.design_mah == 0u32 && z.full_mah == 0u32 && z.last_ns == 0u64
+    let i: u64 = 0u64
+    while i < HISTORY_BUCKET_COUNT {
+        let b = h.buckets[i]
+        assert b.design_mah == 0u32 && b.full_mah == 0u32 && b.last_ns == 0u64
+        i += 1u64
+    }
+
+    let zeroed = CapacityHistory {
+        buckets: [capacity_zero_bucket(); 8640],
+        newest_ns: 0u64,
+    }
+    let now = 30u64 * H_DAY + 3u64 * H_MIN
+    let r: u64 = 0u64
+    while r < HISTORY_RANGE_COUNT {
+        let hours = h_range_hours(r)
+        assert capacity_summary(h, now, hours) is .None
+        assert capacity_summary(zeroed, now, hours) is .None
+        assert capacity_summary(h, 0u64, hours) is .None
+        assert capacity_column(h, now, hours, 72u64) is .None
+        assert capacity_column(h, now, hours, std.u64.MAX) is .None
+        assert capacity_column(h, 0u64, hours, 71u64) is .None
+        let c: u64 = 0u64
+        while c < HISTORY_COLUMN_COUNT {
+            assert capacity_column(h, now, hours, c) is .None
+            assert capacity_column(zeroed, now, hours, c) is .None
+            c += 1u64
+        }
+        r += 1u64
+    }
+
+    assert capacity_buckets_per_column(6u64) == .Some(1u64)
+    assert capacity_buckets_per_column(24u64) == .Some(4u64)
+    assert capacity_buckets_per_column(168u64) == .Some(28u64)
+    assert capacity_buckets_per_column(720u64) == .Some(120u64)
+    let bad_hours: [u64; 18] = [
+        0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 7u64, 12u64, 23u64, 25u64, 48u64, 100u64,
+        167u64, 169u64, 719u64, 721u64, 1440u64, std.u64.MAX,
+    ]
+    let j: u64 = 0u64
+    while j < 18u64 {
+        assert capacity_buckets_per_column(bad_hours[j]) is .None
+        assert capacity_summary(h, now, bad_hours[j]) is .None
+        assert capacity_column(h, now, bad_hours[j], 71u64) is .None
+        j += 1u64
+    }
+
+    // A zeroed CapacityHistory accepts records and matches empty_capacity_history.
+    let fresh = CapacityHistory {
+        buckets: [capacity_zero_bucket(); 8640],
+        newest_ns: 0u64,
+    }
+    let at = H_HOUR + 3u64 * H_MIN
+    record_capacity(mut fresh, at, h_reading(5000u32, 4500u32))
+    let .Some(slot) = capacity_lookup(fresh, at, at / H_BUCKET) else { assert false; return }
+    assert slot.design_mah == 5000u32 && slot.full_mah == 4500u32 && slot.last_ns == at
+    assert capacity_column(fresh, at, 6u64, 71u64) == h_point(4500u32, 5000u32, 90u64, at)
+    assert capacity_summary(fresh, at, 720u64) == h_summary(5000u32, 4500u32, 90u64, 4500u32, 0u64, 1u64, at, at)
+}
+
+test "capacity validation rejects zero and oversized values and accepts boundaries" {
+    let bad: [CapacityReading; 8] = [
+        CapacityReading { design_mah: 0u32, full_mah: 4000u32 },
+        CapacityReading { design_mah: 4000u32, full_mah: 0u32 },
+        CapacityReading { design_mah: 0u32, full_mah: 0u32 },
+        CapacityReading { design_mah: 1_000_001u32, full_mah: 4000u32 },
+        CapacityReading { design_mah: 4000u32, full_mah: 1_000_001u32 },
+        CapacityReading { design_mah: std.u32.MAX, full_mah: 4000u32 },
+        CapacityReading { design_mah: 4000u32, full_mah: std.u32.MAX },
+        CapacityReading { design_mah: std.u32.MAX, full_mah: std.u32.MAX },
+    ]
+    let h = empty_capacity_history()
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let bucket = 10000u64 + i
+        let at = h_bucket_min(bucket)
+        record_capacity(mut h, at, bad[i])
+        assert h.newest_ns == 0u64
+        assert capacity_lookup(h, at, bucket) is .None
+        assert capacity_summary(h, at, 6u64) is .None
+        i += 1u64
+    }
+
+    // Zero wall time is ignored even with otherwise valid capacities.
+    record_capacity(mut h, 0u64, h_reading(5000u32, 4200u32))
+    assert h.newest_ns == 0u64
+    assert capacity_summary(h, 6u64 * H_HOUR, 6u64) is .None
+
+    // Maximum accepted values and full above design are valid; health caps at 100.
+    let g = empty_capacity_history()
+    let t1 = h_bucket_min(10000u64)
+    record_capacity(mut g, t1, h_reading(1u32, 1_000_000u32))
+    let .Some(first) = capacity_lookup(g, t1, 10000u64) else { assert false; return }
+    assert first.design_mah == 1u32 && first.full_mah == 1_000_000u32 && first.last_ns == t1
+    assert capacity_summary(g, t1, 6u64) == h_summary(
+        1u32, 1_000_000u32, 100u64, 1_000_000u32, 0u64, 1u64, t1, t1,
+    )
+
+    // Rounding at the lower boundary: 1/1_000_000 of 100% is 0.0001 -> 0%.
+    let t2 = h_bucket_min(10001u64)
+    record_capacity(mut g, t2, h_reading(1_000_000u32, 1u32))
+    assert capacity_summary(g, t2, 6u64) == h_summary(
+        1_000_000u32, 1u32, 0u64, 1_000_000u32, 100u64, 2u64, t1, t2,
+    )
+
+    let f = empty_capacity_history()
+    let tf = h_bucket_min(30000u64)
+    record_capacity(mut f, tf, h_reading(1000u32, 1500u32))
+    let .Some(full_over) = capacity_lookup(f, tf, 30000u64) else { assert false; return }
+    assert full_over.design_mah == 1000u32 && full_over.full_mah == 1500u32 && full_over.last_ns == tf
+    assert capacity_summary(f, tf, 6u64) == h_summary(
+        1000u32, 1500u32, 100u64, 1500u32, 0u64, 1u64, tf, tf,
+    )
+
+    let m = empty_capacity_history()
+    let tm = h_bucket_min(40000u64)
+    record_capacity(mut m, tm, h_reading(1_000_000u32, 1_000_000u32))
+    assert capacity_summary(m, tm, 720u64) == h_summary(
+        1_000_000u32, 1_000_000u32, 100u64, 1_000_000u32, 0u64, 1u64, tm, tm,
+    )
+}
+
+test "capacity rejects samples beyond 30 days relative to newest and keeps the boundary bucket" {
+    let h = empty_capacity_history()
+    let newest_bucket = 20000u64
+    let t_new = h_bucket_start(newest_bucket) + 2u64 * H_MIN
+    record_capacity(mut h, t_new, h_reading(5000u32, 4400u32))
+    assert h.newest_ns == t_new
+
+    // 29d23h55m older: bucket difference 8639 is the oldest retained bucket.
+    let oldest_bucket = newest_bucket - (HISTORY_BUCKET_COUNT - 1u64)
+    let t_old = h_bucket_start(oldest_bucket) + H_MIN
+    record_capacity(mut h, t_old, h_reading(5100u32, 4100u32))
+    assert h.newest_ns == t_new
+    assert capacity_summary(h, t_new, 720u64) == h_summary(
+        5000u32, 4400u32, 88u64, 4400u32, 0u64, 2u64, t_old, t_new,
+    )
+    assert capacity_column(h, t_new, 720u64, 0u64) == h_point(4100u32, 5100u32, 80u64, t_old)
+    assert capacity_column(h, t_new, 720u64, 71u64) == h_point(4400u32, 5000u32, 88u64, t_new)
+    assert capacity_summary(h, t_new, 168u64) == h_summary(
+        5000u32, 4400u32, 88u64, 4400u32, 0u64, 1u64, t_new, t_new,
+    )
+
+    // Exactly 30 days older (bucket difference 8640) is ignored even though its
+    // wall age is under 30 days. It shares newest's ring slot and must not overwrite it.
+    let expired_bucket = newest_bucket - HISTORY_BUCKET_COUNT
+    let expired_at = h_bucket_start(expired_bucket) + 4u64 * H_MIN
+    assert t_new - expired_at < 30u64 * H_DAY
+    record_capacity(mut h, expired_at, h_reading(5200u32, 4000u32))
+    assert h.newest_ns == t_new
+    assert capacity_summary(h, t_new, 720u64) == h_summary(
+        5000u32, 4400u32, 88u64, 4400u32, 0u64, 2u64, t_old, t_new,
+    )
+    let .Some(newest_slot) = capacity_lookup(h, t_new, newest_bucket) else { assert false; return }
+    assert newest_slot.design_mah == 5000u32 && newest_slot.full_mah == 4400u32
+    assert newest_slot.last_ns == t_new
+    assert capacity_lookup(h, t_new, expired_bucket) is .None
+
+    // A further sample 8641 buckets older is also ignored.
+    record_capacity(mut h, h_bucket_start(expired_bucket - 1u64) + H_MIN, h_reading(5300u32, 3900u32))
+    assert capacity_summary(h, t_new, 720u64) == h_summary(
+        5000u32, 4400u32, 88u64, 4400u32, 0u64, 2u64, t_old, t_new,
+    )
+
+    // Advancing newest by one bucket expires the boundary bucket and rejects
+    // further writes to it; the newer bucket at the collided slot stays intact.
+    let later_bucket = newest_bucket + 1u64
+    let t_later = h_bucket_start(later_bucket) + 2u64 * H_MIN
+    record_capacity(mut h, t_later, h_reading(5000u32, 4300u32))
+    assert h.newest_ns == t_later
+    assert capacity_summary(h, t_later, 720u64) == h_summary(
+        5000u32, 4300u32, 86u64, 4400u32, 2u64, 2u64, t_new, t_later,
+    )
+    record_capacity(mut h, h_bucket_start(oldest_bucket) + 3u64 * H_MIN, h_reading(5400u32, 3500u32))
+    assert h.newest_ns == t_later
+    assert capacity_summary(h, t_later, 720u64) == h_summary(
+        5000u32, 4300u32, 86u64, 4400u32, 2u64, 2u64, t_new, t_later,
+    )
+    assert capacity_lookup(h, t_later, oldest_bucket) is .None
+    let .Some(collided) = capacity_lookup(h, t_later, later_bucket) else { assert false; return }
+    assert collided.design_mah == 5000u32 && collided.full_mah == 4300u32
+    assert collided.last_ns == t_later
+}
+
+test "capacity 30-day ring rollover hides overwritten slots and expired entries" {
+    let h = empty_capacity_history()
+    let b0 = 10000u64
+    let t0 = h_bucket_min(b0)
+    let t1 = h_bucket_min(b0 + 1u64)
+    record_capacity(mut h, t0, h_reading(5000u32, 4500u32))
+    record_capacity(mut h, t1, h_reading(5000u32, 4400u32))
+
+    let far_bucket = b0 + HISTORY_BUCKET_COUNT
+    let far = h_bucket_min(far_bucket)
+    record_capacity(mut h, far, h_reading(5000u32, 4000u32))
+    assert h.newest_ns == far
+
+    // The overwritten ring slot (bucket b0 shares far_bucket's slot) no
+    // longer answers for its old bucket, and b0+1 is future at t0.
+    assert capacity_summary(h, t0, 6u64) is .None
+    assert capacity_summary(h, t0, 24u64) is .None
+    assert capacity_summary(h, t0, 720u64) is .None
+    assert capacity_column(h, t0, 6u64, 71u64) is .None
+    assert capacity_column(h, t0, 720u64, 0u64) is .None
+    assert capacity_lookup(h, t0, b0) is .None
+
+    // Querying at t1 still sees the non-collided b0+1 slot; far stays hidden.
+    assert capacity_summary(h, t1, 6u64) == h_summary(
+        5000u32, 4400u32, 88u64, 4400u32, 0u64, 1u64, t1, t1,
+    )
+    assert capacity_column(h, t1, 6u64, 71u64) == h_point(4400u32, 5000u32, 88u64, t1)
+    assert capacity_lookup(h, t1, far_bucket) is .None
+
+    // 6h and 24h at far see only the new sample; 30d still includes t1 in column 0.
+    assert capacity_summary(h, far, 6u64) == h_summary(
+        5000u32, 4000u32, 80u64, 4000u32, 0u64, 1u64, far, far,
+    )
+    assert capacity_summary(h, far, 24u64) == h_summary(
+        5000u32, 4000u32, 80u64, 4000u32, 0u64, 1u64, far, far,
+    )
+    assert capacity_summary(h, far, 720u64) == h_summary(
+        5000u32, 4000u32, 80u64, 4400u32, 9u64, 2u64, t1, far,
+    )
+    assert capacity_column(h, far, 6u64, 71u64) == h_point(4000u32, 5000u32, 80u64, far)
+    assert capacity_column(h, far, 24u64, 70u64) is .None
+    assert capacity_column(h, far, 720u64, 0u64) == h_point(4400u32, 5000u32, 88u64, t1)
+    assert capacity_column(h, far, 720u64, 71u64) == h_point(4000u32, 5000u32, 80u64, far)
+
+    // Five minutes later bucket b0+1 expires from 30d; far remains in column 71.
+    let later = h_bucket_start(far_bucket + 1u64) + H_MIN
+    assert capacity_column(h, later, 720u64, 0u64) is .None
+    assert capacity_column(h, later, 720u64, 70u64) is .None
+    assert capacity_column(h, later, 720u64, 71u64) == h_point(4000u32, 5000u32, 80u64, far)
+    assert capacity_column(h, later, 6u64, 70u64) == h_point(4000u32, 5000u32, 80u64, far)
+    assert capacity_column(h, later, 6u64, 71u64) is .None
+    assert capacity_summary(h, later, 720u64) == h_summary(
+        5000u32, 4000u32, 80u64, 4000u32, 0u64, 1u64, far, far,
+    )
+    assert capacity_summary(h, later, 168u64) == h_summary(
+        5000u32, 4000u32, 80u64, 4000u32, 0u64, 1u64, far, far,
+    )
+}
+
+test "capacity hides future samples and leaves gaps uninterpolated" {
+    let h = empty_capacity_history()
+    let t_a = 10u64 * H_HOUR + H_MIN
+    let t_b = t_a + H_BUCKET
+    record_capacity(mut h, t_a, h_reading(5000u32, 4500u32))
+    record_capacity(mut h, t_b, h_reading(5000u32, 4000u32))
+
+    let between = 10u64 * H_HOUR + 2u64 * H_MIN
+    let r: u64 = 0u64
+    while r < HISTORY_RANGE_COUNT {
+        let hours = h_range_hours(r)
+        assert capacity_summary(h, between, hours) == h_summary(
+            5000u32, 4500u32, 90u64, 4500u32, 0u64, 1u64, t_a, t_a,
+        )
+        assert capacity_column(h, between, hours, 71u64) == h_point(4500u32, 5000u32, 90u64, t_a)
+        let c: u64 = 0u64
+        while c < 71u64 {
+            assert capacity_column(h, between, hours, c) is .None
+            c += 1u64
+        }
+        r += 1u64
+    }
+
+    // Before any sample, nothing is visible in any range.
+    let before = 10u64 * H_HOUR
+    let r2: u64 = 0u64
+    while r2 < HISTORY_RANGE_COUNT {
+        let hours = h_range_hours(r2)
+        assert capacity_summary(h, before, hours) is .None
+        assert capacity_column(h, before, hours, 71u64) is .None
+        r2 += 1u64
+    }
+
+    // In one bucket, a slot whose latest sample is after now is hidden entirely.
+    let g = empty_capacity_history()
+    let s_a = 12u64 * H_HOUR + H_MIN
+    let s_b = s_a + 2u64 * H_MIN
+    record_capacity(mut g, s_a, h_reading(5000u32, 4400u32))
+    record_capacity(mut g, s_b, h_reading(5000u32, 4200u32))
+    let mid = s_a + H_MIN
+    assert capacity_lookup(g, mid, s_a / H_BUCKET) is .None
+    assert capacity_summary(g, mid, 6u64) is .None
+    assert capacity_column(g, mid, 6u64, 71u64) is .None
+    assert capacity_lookup(g, s_a, s_a / H_BUCKET) is .None
+    assert capacity_summary(g, s_b, 6u64) == h_summary(
+        5000u32, 4200u32, 84u64, 4200u32, 0u64, 1u64, s_b, s_b,
+    )
+    assert capacity_column(g, s_b, 6u64, 71u64) == h_point(4200u32, 5000u32, 84u64, s_b)
+
+    // Future bucket relative to an earlier query: old data answers, future stays hidden.
+    let f = empty_capacity_history()
+    let old = 100u64 * H_HOUR + H_MIN
+    let future = 110u64 * H_HOUR + H_MIN
+    record_capacity(mut f, old, h_reading(4000u32, 3600u32))
+    record_capacity(mut f, future, h_reading(4000u32, 3200u32))
+    assert capacity_summary(f, old, 6u64) == h_summary(
+        4000u32, 3600u32, 90u64, 3600u32, 0u64, 1u64, old, old,
+    )
+    assert capacity_summary(f, old, 720u64) == h_summary(
+        4000u32, 3600u32, 90u64, 3600u32, 0u64, 1u64, old, old,
+    )
+    assert capacity_summary(f, future, 720u64) == h_summary(
+        4000u32, 3200u32, 80u64, 3600u32, 11u64, 2u64, old, future,
+    )
+    assert capacity_summary(f, future - 1u64, 720u64) == h_summary(
+        4000u32, 3600u32, 90u64, 3600u32, 0u64, 1u64, old, old,
+    )
+    assert capacity_summary(f, future - 1u64, 6u64) is .None
+
+    // Gaps stay empty; columns group occupied buckets without inventing data.
+    let gaps = empty_capacity_history()
+    let t0 = 10u64 * H_HOUR + H_MIN
+    let t1 = t0 + 15u64 * H_MIN
+    let t2 = t0 + 30u64 * H_MIN
+    record_capacity(mut gaps, t0, h_reading(5000u32, 4500u32))
+    record_capacity(mut gaps, t1, h_reading(5000u32, 4300u32))
+    record_capacity(mut gaps, t2, h_reading(5000u32, 4000u32))
+    assert capacity_column(gaps, t2, 6u64, 65u64) == h_point(4500u32, 5000u32, 90u64, t0)
+    assert capacity_column(gaps, t2, 6u64, 68u64) == h_point(4300u32, 5000u32, 86u64, t1)
+    assert capacity_column(gaps, t2, 6u64, 71u64) == h_point(4000u32, 5000u32, 80u64, t2)
+    let c6: u64 = 0u64
+    while c6 < 72u64 {
+        if c6 != 65u64 && c6 != 68u64 && c6 != 71u64 {
+            assert capacity_column(gaps, t2, 6u64, c6) is .None
+        }
+        c6 += 1u64
+    }
+    // 24h column 70 spans offsets 4..7 and holds t0 (offset 6); t1 (offset 3)
+    // shares column 71 with t2 and is hidden by the newer bucket in that column.
+    assert capacity_column(gaps, t2, 24u64, 70u64) == h_point(4500u32, 5000u32, 90u64, t0)
+    assert capacity_column(gaps, t2, 24u64, 71u64) == h_point(4000u32, 5000u32, 80u64, t2)
+    let c24: u64 = 0u64
+    while c24 < 70u64 {
+        assert capacity_column(gaps, t2, 24u64, c24) is .None
+        c24 += 1u64
+    }
+    // All three samples share the newest column for 7d and 30d.
+    assert capacity_column(gaps, t2, 168u64, 71u64) == h_point(4000u32, 5000u32, 80u64, t2)
+    assert capacity_column(gaps, t2, 720u64, 71u64) == h_point(4000u32, 5000u32, 80u64, t2)
+    let c7: u64 = 0u64
+    while c7 < 71u64 {
+        assert capacity_column(gaps, t2, 168u64, c7) is .None
+        assert capacity_column(gaps, t2, 720u64, c7) is .None
+        c7 += 1u64
+    }
+    let r3: u64 = 0u64
+    while r3 < HISTORY_RANGE_COUNT {
+        assert capacity_summary(gaps, t2, h_range_hours(r3)) == h_summary(
+            5000u32, 4000u32, 80u64, 4500u32, 11u64, 3u64, t0, t2,
+        )
+        r3 += 1u64
+    }
+}
+
+test "capacity handles tiny and maximum timestamps without overflow" {
+    let h = empty_capacity_history()
+    record_capacity(mut h, 1u64, h_reading(3000u32, 2400u32))
+    assert h.newest_ns == 1u64
+    let .Some(b0) = capacity_lookup(h, 1u64, 0u64) else { assert false; return }
+    assert b0.design_mah == 3000u32 && b0.full_mah == 2400u32 && b0.last_ns == 1u64
+    assert capacity_lookup(h, 0u64, 0u64) is .None
+
+    let r: u64 = 0u64
+    while r < HISTORY_RANGE_COUNT {
+        let hours = h_range_hours(r)
+        assert capacity_column(h, 1u64, hours, 71u64) == h_point(2400u32, 3000u32, 80u64, 1u64)
+        assert capacity_summary(h, 1u64, hours) == h_summary(
+            3000u32, 2400u32, 80u64, 2400u32, 0u64, 1u64, 1u64, 1u64,
+        )
+        let c: u64 = 0u64
+        while c < 71u64 {
+            assert capacity_column(h, 1u64, hours, c) is .None
+            c += 1u64
+        }
+        let tiny_now = H_HOUR + 2u64 * H_MIN
+        let .Some(span) = capacity_buckets_per_column(hours) else { assert false; return }
+        let tiny_col = HISTORY_COLUMN_COUNT - 1u64 - (tiny_now / H_BUCKET) / span
+        assert capacity_column(h, tiny_now, hours, tiny_col) == h_point(2400u32, 3000u32, 80u64, 1u64)
+        assert capacity_summary(h, tiny_now, hours) == h_summary(
+            3000u32, 2400u32, 80u64, 2400u32, 0u64, 1u64, 1u64, 1u64,
+        )
+        let tc: u64 = 0u64
+        while tc < HISTORY_COLUMN_COUNT {
+            if tc != tiny_col {
+                assert capacity_column(h, tiny_now, hours, tc) is .None
+            }
+            tc += 1u64
+        }
+        r += 1u64
+    }
+    // Bucket 0 stays in 6h column 0 until exactly 6h after the epoch bucket.
+    assert capacity_column(h, 6u64 * H_HOUR - 1u64, 6u64, 0u64) == h_point(2400u32, 3000u32, 80u64, 1u64)
+    assert capacity_summary(h, 6u64 * H_HOUR - 1u64, 6u64) == h_summary(
+        3000u32, 2400u32, 80u64, 2400u32, 0u64, 1u64, 1u64, 1u64,
+    )
+    assert capacity_column(h, 6u64 * H_HOUR, 6u64, 0u64) is .None
+    assert capacity_summary(h, 6u64 * H_HOUR, 6u64) is .None
+
+    let m = empty_capacity_history()
+    let top = std.u64.MAX
+    record_capacity(mut m, top, h_reading(4000u32, 3200u32))
+    assert m.newest_ns == top
+    let r2: u64 = 0u64
+    while r2 < HISTORY_RANGE_COUNT {
+        let hours = h_range_hours(r2)
+        assert capacity_column(m, top, hours, 71u64) == h_point(3200u32, 4000u32, 80u64, top)
+        assert capacity_column(m, top, hours, 0u64) is .None
+        assert capacity_summary(m, top, hours) == h_summary(
+            4000u32, 3200u32, 80u64, 3200u32, 0u64, 1u64, top, top,
+        )
+        let c2: u64 = 0u64
+        while c2 < 71u64 {
+            assert capacity_column(m, top, hours, c2) is .None
+            c2 += 1u64
+        }
+        r2 += 1u64
+    }
+
+    // Earlier timestamp in the same maximum bucket keeps the top representative.
+    record_capacity(mut m, top - 1u64, h_reading(4000u32, 3000u32))
+    let top_bucket = top / H_BUCKET
+    let .Some(slot_top) = capacity_lookup(m, top, top_bucket) else { assert false; return }
+    assert slot_top.design_mah == 4000u32 && slot_top.full_mah == 3200u32 && slot_top.last_ns == top
+    assert capacity_summary(m, top, 6u64) == h_summary(
+        4000u32, 3200u32, 80u64, 3200u32, 0u64, 1u64, top, top,
+    )
+
+    // Equal maximum timestamp: last recorded sample wins.
+    record_capacity(mut m, top, h_reading(4000u32, 2800u32))
+    assert capacity_summary(m, top, 6u64) == h_summary(
+        4000u32, 2800u32, 70u64, 2800u32, 0u64, 1u64, top, top,
+    )
+
+    // Previous bucket is column 70 for 6h and joins the 30d window.
+    let prev_at = h_bucket_start(top_bucket - 1u64) + H_MIN
+    record_capacity(mut m, prev_at, h_reading(4000u32, 3600u32))
+    assert m.newest_ns == top
+    assert capacity_column(m, top, 6u64, 70u64) == h_point(3600u32, 4000u32, 90u64, prev_at)
+    assert capacity_column(m, top, 6u64, 71u64) == h_point(2800u32, 4000u32, 70u64, top)
+    assert capacity_summary(m, top, 6u64) == h_summary(
+        4000u32, 2800u32, 70u64, 3600u32, 22u64, 2u64, prev_at, top,
+    )
+    assert capacity_summary(m, top, 720u64) == h_summary(
+        4000u32, 2800u32, 70u64, 3600u32, 22u64, 2u64, prev_at, top,
+    )
+
+    // An ancient sample relative to the maximum newest timestamp is expired.
+    record_capacity(mut m, 1u64, h_reading(5000u32, 5000u32))
+    assert m.newest_ns == top
+    assert capacity_lookup(m, top, 0u64) is .None
+    assert capacity_summary(m, top, 6u64) == h_summary(
+        4000u32, 2800u32, 70u64, 3600u32, 22u64, 2u64, prev_at, top,
+    )
+}
+
+test "capacity same-bucket timestamp rules keep latest representative and span buckets" {
+    let h = empty_capacity_history()
+    let bucket = 5000u64
+    let base = h_bucket_start(bucket) + H_MIN
+    record_capacity(mut h, base, h_reading(5000u32, 4400u32))
+    assert h.newest_ns == base
+    let .Some(slot0) = capacity_lookup(h, base, bucket) else { assert false; return }
+    assert slot0.design_mah == 5000u32 && slot0.full_mah == 4400u32 && slot0.last_ns == base
+
+    // Strictly earlier sample keeps existing design/full/last unchanged.
+    let earlier = base - 10u64 * H_NS
+    record_capacity(mut h, earlier, h_reading(4800u32, 3000u32))
+    assert h.newest_ns == base
+    let .Some(slot1) = capacity_lookup(h, base, bucket) else { assert false; return }
+    assert slot1.design_mah == 5000u32 && slot1.full_mah == 4400u32 && slot1.last_ns == base
+    assert capacity_summary(h, base, 6u64) == h_summary(
+        5000u32, 4400u32, 88u64, 4400u32, 0u64, 1u64, base, base,
+    )
+
+    // Strictly newer sample replaces the representative.
+    let newer = base + 20u64 * H_NS
+    record_capacity(mut h, newer, h_reading(4900u32, 4500u32))
+    assert h.newest_ns == newer
+    let .Some(slot2) = capacity_lookup(h, newer, bucket) else { assert false; return }
+    assert slot2.design_mah == 4900u32 && slot2.full_mah == 4500u32 && slot2.last_ns == newer
+    assert capacity_summary(h, newer, 6u64) == h_summary(
+        4900u32, 4500u32, 92u64, 4500u32, 0u64, 1u64, newer, newer,
+    )
+
+    // Equal timestamp: last recorded sample wins for design/full.
+    record_capacity(mut h, newer, h_reading(4900u32, 4000u32))
+    let .Some(slot3) = capacity_lookup(h, newer, bucket) else { assert false; return }
+    assert slot3.design_mah == 4900u32 && slot3.full_mah == 4000u32 && slot3.last_ns == newer
+    assert capacity_summary(h, newer, 6u64) == h_summary(
+        4900u32, 4000u32, 82u64, 4000u32, 0u64, 1u64, newer, newer,
+    )
+    record_capacity(mut h, newer, h_reading(4800u32, 4800u32))
+    let .Some(slot4) = capacity_lookup(h, newer, bucket) else { assert false; return }
+    assert slot4.design_mah == 4800u32 && slot4.full_mah == 4800u32 && slot4.last_ns == newer
+    assert capacity_summary(h, newer, 6u64) == h_summary(
+        4800u32, 4800u32, 100u64, 4800u32, 0u64, 1u64, newer, newer,
+    )
+
+    // A sample at an intermediate timestamp is still older than the representative.
+    record_capacity(mut h, base + 10u64 * H_NS, h_reading(4000u32, 1000u32))
+    assert h.newest_ns == newer
+    let .Some(slot5) = capacity_lookup(h, newer, bucket) else { assert false; return }
+    assert slot5.design_mah == 4800u32 && slot5.full_mah == 4800u32 && slot5.last_ns == newer
+    assert capacity_summary(h, newer, 6u64) == h_summary(
+        4800u32, 4800u32, 100u64, 4800u32, 0u64, 1u64, newer, newer,
+    )
+
+    // Next bucket: newest supplies design/full/last, oldest bucket's last_ns is first_ns.
+    let next_at = base + H_BUCKET
+    record_capacity(mut h, next_at, h_reading(5000u32, 4100u32))
+    assert h.newest_ns == next_at
+    assert capacity_summary(h, next_at, 6u64) == h_summary(
+        5000u32, 4100u32, 82u64, 4800u32, 15u64, 2u64, newer, next_at,
+    )
+
+    // Earlier in-window bucket fills its own slot without clearing newer data.
+    let earlier_bucket_at = h_bucket_start(bucket - 1u64) + 2u64 * H_MIN
+    record_capacity(mut h, earlier_bucket_at, h_reading(4600u32, 4600u32))
+    assert h.newest_ns == next_at
+    assert capacity_summary(h, next_at, 6u64) == h_summary(
+        5000u32, 4100u32, 82u64, 4800u32, 15u64, 3u64, earlier_bucket_at, next_at,
+    )
+}
+
+test "capacity columns and summaries use 1, 4, 28 and 120 buckets per column" {
+    let h = empty_capacity_history()
+    let n = 20000u64
+    let now = h_bucket_min(n)
+    record_capacity(mut h, now, h_reading(5000u32, 3000u32))
+    record_capacity(mut h, h_bucket_min(n - 6u64), h_reading(5000u32, 4000u32))
+    record_capacity(mut h, h_bucket_min(n - 71u64), h_reading(5000u32, 3500u32))
+    record_capacity(mut h, h_bucket_min(n - 72u64), h_reading(5000u32, 3800u32))
+    record_capacity(mut h, h_bucket_min(n - 287u64), h_reading(5000u32, 4200u32))
+    record_capacity(mut h, h_bucket_min(n - 288u64), h_reading(5000u32, 4400u32))
+    record_capacity(mut h, h_bucket_min(n - 2015u64), h_reading(5000u32, 4600u32))
+    record_capacity(mut h, h_bucket_min(n - 2016u64), h_reading(5000u32, 4700u32))
+    record_capacity(mut h, h_bucket_min(n - 8639u64), h_reading(5000u32, 4900u32))
+    // Exactly 8640 buckets older is expired and shares newest's ring slot.
+    record_capacity(mut h, h_bucket_min(n - 8640u64), h_reading(5000u32, 5000u32))
+    assert h.newest_ns == now
+    let .Some(newest_slot) = capacity_lookup(h, now, n) else { assert false; return }
+    assert newest_slot.design_mah == 5000u32 && newest_slot.full_mah == 3000u32
+    assert newest_slot.last_ns == now
+    assert capacity_lookup(h, now, n - 8640u64) is .None
+
+    assert capacity_summary(h, now, 6u64) == h_summary(
+        5000u32, 3000u32, 60u64, 4000u32, 25u64, 3u64, h_bucket_min(n - 71u64), now,
+    )
+    assert capacity_summary(h, now, 24u64) == h_summary(
+        5000u32, 3000u32, 60u64, 4200u32, 29u64, 5u64, h_bucket_min(n - 287u64), now,
+    )
+    assert capacity_summary(h, now, 168u64) == h_summary(
+        5000u32, 3000u32, 60u64, 4600u32, 35u64, 7u64, h_bucket_min(n - 2015u64), now,
+    )
+    assert capacity_summary(h, now, 720u64) == h_summary(
+        5000u32, 3000u32, 60u64, 4900u32, 39u64, 9u64, h_bucket_min(n - 8639u64), now,
+    )
+
+    // 6h: one bucket per column.
+    let c6: u64 = 0u64
+    while c6 < 72u64 {
+        if c6 == 0u64 {
+            assert capacity_column(h, now, 6u64, c6) == h_point(
+                3500u32, 5000u32, 70u64, h_bucket_min(n - 71u64),
+            )
+        } else if c6 == 65u64 {
+            assert capacity_column(h, now, 6u64, c6) == h_point(
+                4000u32, 5000u32, 80u64, h_bucket_min(n - 6u64),
+            )
+        } else if c6 == 71u64 {
+            assert capacity_column(h, now, 6u64, c6) == h_point(3000u32, 5000u32, 60u64, now)
+        } else {
+            assert capacity_column(h, now, 6u64, c6) is .None
+        }
+        c6 += 1u64
+    }
+
+    // 24h: four buckets per column; columns 0, 53, 54, 70 and 71 are occupied.
+    let c24: u64 = 0u64
+    while c24 < 72u64 {
+        if c24 == 0u64 {
+            assert capacity_column(h, now, 24u64, c24) == h_point(
+                4200u32, 5000u32, 84u64, h_bucket_min(n - 287u64),
+            )
+        } else if c24 == 53u64 {
+            assert capacity_column(h, now, 24u64, c24) == h_point(
+                3800u32, 5000u32, 76u64, h_bucket_min(n - 72u64),
+            )
+        } else if c24 == 54u64 {
+            assert capacity_column(h, now, 24u64, c24) == h_point(
+                3500u32, 5000u32, 70u64, h_bucket_min(n - 71u64),
+            )
+        } else if c24 == 70u64 {
+            assert capacity_column(h, now, 24u64, c24) == h_point(
+                4000u32, 5000u32, 80u64, h_bucket_min(n - 6u64),
+            )
+        } else if c24 == 71u64 {
+            assert capacity_column(h, now, 24u64, c24) == h_point(3000u32, 5000u32, 60u64, now)
+        } else {
+            assert capacity_column(h, now, 24u64, c24) is .None
+        }
+        c24 += 1u64
+    }
+
+    // 7d: 28 buckets per column; columns 0, 61, 69 and 71 are occupied.
+    let c7: u64 = 0u64
+    while c7 < 72u64 {
+        if c7 == 0u64 {
+            assert capacity_column(h, now, 168u64, c7) == h_point(
+                4600u32, 5000u32, 92u64, h_bucket_min(n - 2015u64),
+            )
+        } else if c7 == 61u64 {
+            assert capacity_column(h, now, 168u64, c7) == h_point(
+                4200u32, 5000u32, 84u64, h_bucket_min(n - 287u64),
+            )
+        } else if c7 == 69u64 {
+            assert capacity_column(h, now, 168u64, c7) == h_point(
+                3500u32, 5000u32, 70u64, h_bucket_min(n - 71u64),
+            )
+        } else if c7 == 71u64 {
+            assert capacity_column(h, now, 168u64, c7) == h_point(3000u32, 5000u32, 60u64, now)
+        } else {
+            assert capacity_column(h, now, 168u64, c7) is .None
+        }
+        c7 += 1u64
+    }
+
+    // 30d: 120 buckets per column; columns 0, 55, 69 and 71 are occupied.
+    let c30: u64 = 0u64
+    while c30 < 72u64 {
+        if c30 == 0u64 {
+            assert capacity_column(h, now, 720u64, c30) == h_point(
+                4900u32, 5000u32, 98u64, h_bucket_min(n - 8639u64),
+            )
+        } else if c30 == 55u64 {
+            assert capacity_column(h, now, 720u64, c30) == h_point(
+                4600u32, 5000u32, 92u64, h_bucket_min(n - 2015u64),
+            )
+        } else if c30 == 69u64 {
+            assert capacity_column(h, now, 720u64, c30) == h_point(
+                4200u32, 5000u32, 84u64, h_bucket_min(n - 287u64),
+            )
+        } else if c30 == 71u64 {
+            assert capacity_column(h, now, 720u64, c30) == h_point(3000u32, 5000u32, 60u64, now)
+        } else {
+            assert capacity_column(h, now, 720u64, c30) is .None
+        }
+        c30 += 1u64
+    }
+}
+
+test "capacity each range includes its oldest bucket and expires one bucket later" {
+    let h = empty_capacity_history()
+    let sample_bucket = 10000u64
+    let sample = h_bucket_start(sample_bucket) + H_MIN
+    record_capacity(mut h, sample, h_reading(4000u32, 3000u32))
+    assert h.newest_ns == sample
+
+    let r: u64 = 0u64
+    while r < HISTORY_RANGE_COUNT {
+        let hours = h_range_hours(r)
+        let .Some(span) = capacity_buckets_per_column(hours) else { assert false; return }
+        let width = HISTORY_COLUMN_COUNT * span
+
+        // A nanosecond before the sample's timestamp hides the future slot.
+        assert capacity_summary(h, sample - 1u64, hours) is .None
+        assert capacity_column(h, sample - 1u64, hours, 71u64) is .None
+
+        // At window width - 1 buckets later the sample is exactly in column 0.
+        let oldest_now = h_bucket_start(sample_bucket + width - 1u64) + H_NS
+        assert capacity_column(h, oldest_now, hours, 0u64) == h_point(3000u32, 4000u32, 75u64, sample)
+        let c: u64 = 1u64
+        while c < 72u64 {
+            assert capacity_column(h, oldest_now, hours, c) is .None
+            c += 1u64
+        }
+        assert capacity_summary(h, oldest_now, hours) == h_summary(
+            4000u32, 3000u32, 75u64, 3000u32, 0u64, 1u64, sample, sample,
+        )
+
+        // One bucket later (offset == width) the sample expires from the window.
+        let expired_now = h_bucket_start(sample_bucket + width) + H_NS
+        assert capacity_summary(h, expired_now, hours) is .None
+        let e: u64 = 0u64
+        while e < 72u64 {
+            assert capacity_column(h, expired_now, hours, e) is .None
+            e += 1u64
+        }
+        r += 1u64
+    }
+}
+
+test "capacity summary rounds health and loss half up and caps health at 100" {
+    let t = h_bucket_min(10000u64)
+
+    let h1 = empty_capacity_history()
+    record_capacity(mut h1, t, h_reading(1000u32, 825u32))
+    assert capacity_summary(h1, t, 6u64) == h_summary(
+        1000u32, 825u32, 83u64, 825u32, 0u64, 1u64, t, t,
+    )
+
+    let h2 = empty_capacity_history()
+    record_capacity(mut h2, t, h_reading(8u32, 1u32))
+    assert capacity_summary(h2, t, 6u64) == h_summary(8u32, 1u32, 13u64, 1u32, 0u64, 1u64, t, t)
+
+    let h3 = empty_capacity_history()
+    record_capacity(mut h3, t, h_reading(200u32, 1u32))
+    assert capacity_summary(h3, t, 6u64) == h_summary(200u32, 1u32, 1u64, 1u32, 0u64, 1u64, t, t)
+
+    let h4 = empty_capacity_history()
+    record_capacity(mut h4, t, h_reading(201u32, 1u32))
+    assert capacity_summary(h4, t, 6u64) == h_summary(201u32, 1u32, 0u64, 1u32, 0u64, 1u64, t, t)
+
+    let h5 = empty_capacity_history()
+    record_capacity(mut h5, t, h_reading(3u32, 1u32))
+    assert capacity_summary(h5, t, 6u64) == h_summary(3u32, 1u32, 33u64, 1u32, 0u64, 1u64, t, t)
+
+    let h6 = empty_capacity_history()
+    record_capacity(mut h6, t, h_reading(3u32, 2u32))
+    assert capacity_summary(h6, t, 6u64) == h_summary(3u32, 2u32, 67u64, 2u32, 0u64, 1u64, t, t)
+
+    let h7 = empty_capacity_history()
+    record_capacity(mut h7, t, h_reading(100u32, 150u32))
+    assert capacity_summary(h7, t, 6u64) == h_summary(
+        100u32, 150u32, 100u64, 150u32, 0u64, 1u64, t, t,
+    )
+
+    let h8 = empty_capacity_history()
+    record_capacity(mut h8, t, h_reading(1u32, 1_000_000u32))
+    assert capacity_summary(h8, t, 6u64) == h_summary(
+        1u32, 1_000_000u32, 100u64, 1_000_000u32, 0u64, 1u64, t, t,
+    )
+
+    // Loss 0.5% rounds up to 1%; latest health 99.5% also rounds to 100%.
+    let l1 = empty_capacity_history()
+    let t0 = h_bucket_min(10000u64)
+    let t1 = h_bucket_min(10001u64)
+    record_capacity(mut l1, t0, h_reading(1000u32, 1000u32))
+    record_capacity(mut l1, t1, h_reading(1000u32, 995u32))
+    assert capacity_summary(l1, t1, 6u64) == h_summary(
+        1000u32, 995u32, 100u64, 1000u32, 1u64, 2u64, t0, t1,
+    )
+
+    // Loss 87.5% rounds up to 88%; health 12.5% rounds up to 13%.
+    let l2 = empty_capacity_history()
+    record_capacity(mut l2, t0, h_reading(8u32, 8u32))
+    record_capacity(mut l2, t1, h_reading(8u32, 1u32))
+    assert capacity_summary(l2, t1, 6u64) == h_summary(
+        8u32, 1u32, 13u64, 8u32, 88u64, 2u64, t0, t1,
+    )
+
+    // Loss 33.33% rounds down to 33%; health 66.67% rounds up to 67%.
+    let l3 = empty_capacity_history()
+    record_capacity(mut l3, t0, h_reading(3u32, 3u32))
+    record_capacity(mut l3, t1, h_reading(3u32, 2u32))
+    assert capacity_summary(l3, t1, 6u64) == h_summary(
+        3u32, 2u32, 67u64, 3u32, 33u64, 2u64, t0, t1,
+    )
+
+    // Loss 25.5% rounds up to 26%.
+    let l4 = empty_capacity_history()
+    record_capacity(mut l4, t0, h_reading(1000u32, 1000u32))
+    record_capacity(mut l4, t1, h_reading(1000u32, 745u32))
+    assert capacity_summary(l4, t1, 6u64) == h_summary(
+        1000u32, 745u32, 75u64, 1000u32, 26u64, 2u64, t0, t1,
+    )
+
+    // Latest full equal to the peak yields zero loss even if older buckets were lower.
+    let l5 = empty_capacity_history()
+    record_capacity(mut l5, t0, h_reading(1000u32, 800u32))
+    record_capacity(mut l5, t1, h_reading(1000u32, 1000u32))
+    assert capacity_summary(l5, t1, 6u64) == h_summary(
+        1000u32, 1000u32, 100u64, 1000u32, 0u64, 2u64, t0, t1,
+    )
+
+    // Newest bucket supplies design/full/health; older bucket still supplies the peak.
+    let l6 = empty_capacity_history()
+    record_capacity(mut l6, t0, h_reading(2000u32, 2000u32))
+    record_capacity(mut l6, t1, h_reading(1000u32, 800u32))
+    assert capacity_summary(l6, t1, 6u64) == h_summary(
+        1000u32, 800u32, 80u64, 2000u32, 60u64, 2u64, t0, t1,
+    )
+
+    // A newer full larger than older values becomes the peak and yields zero loss.
+    let l7 = empty_capacity_history()
+    record_capacity(mut l7, t0, h_reading(1000u32, 500u32))
+    record_capacity(mut l7, t1, h_reading(2000u32, 1500u32))
+    assert capacity_summary(l7, t1, 6u64) == h_summary(
+        2000u32, 1500u32, 75u64, 1500u32, 0u64, 2u64, t0, t1,
+    )
+
+    // Peaks outside the selected window are excluded.
+    let l8 = empty_capacity_history()
+    let n = 20000u64
+    let now = h_bucket_min(n)
+    record_capacity(mut l8, now, h_reading(1000u32, 1000u32))
+    record_capacity(mut l8, h_bucket_min(n - 100u64), h_reading(1000u32, 2000u32))
+    assert capacity_summary(l8, now, 6u64) == h_summary(
+        1000u32, 1000u32, 100u64, 1000u32, 0u64, 1u64, now, now,
+    )
+    assert capacity_summary(l8, now, 24u64) == h_summary(
+        1000u32, 1000u32, 100u64, 2000u32, 50u64, 2u64, h_bucket_min(n - 100u64), now,
+    )
+}
+
+test "capacity queries reject zero time, unsupported ranges and out-of-range inputs" {
+    let h = empty_capacity_history()
+    let bucket = 10000u64
+    let now = h_bucket_min(bucket)
+    record_capacity(mut h, now, h_reading(5000u32, 4200u32))
+
+    assert capacity_summary(h, 0u64, 6u64) is .None
+    assert capacity_column(h, 0u64, 6u64, 71u64) is .None
+
+    let bad_hours: [u64; 16] = [
+        0u64, 1u64, 2u64, 5u64, 7u64, 12u64, 23u64, 25u64, 48u64, 100u64, 167u64, 169u64, 719u64,
+        721u64, 1440u64, std.u64.MAX,
+    ]
+    let j: u64 = 0u64
+    while j < 16u64 {
+        assert capacity_buckets_per_column(bad_hours[j]) is .None
+        assert capacity_summary(h, now, bad_hours[j]) is .None
+        assert capacity_column(h, now, bad_hours[j], 71u64) is .None
+        assert capacity_column(h, now, bad_hours[j], 0u64) is .None
+        j += 1u64
+    }
+
+    let valid_hours: [u64; 4] = [6u64, 24u64, 168u64, 720u64]
+    let v: u64 = 0u64
+    while v < 4u64 {
+        let hours = valid_hours[v]
+        assert capacity_column(h, now, hours, 72u64) is .None
+        assert capacity_column(h, now, hours, std.u64.MAX) is .None
+        assert capacity_column(h, now, hours, 71u64) == h_point(4200u32, 5000u32, 84u64, now)
+        v += 1u64
+    }
+
+    // Lookup requires an occupied slot for this exact bucket with last_ns <= now.
+    assert capacity_lookup(h, now - 1u64, bucket) is .None
+    let .Some(slot) = capacity_lookup(h, now, bucket) else { assert false; return }
+    assert slot.design_mah == 5000u32 && slot.full_mah == 4200u32 && slot.last_ns == now
+    assert capacity_lookup(h, now, bucket + 1u64) is .None
+    assert capacity_lookup(h, now, bucket + HISTORY_BUCKET_COUNT) is .None
+    assert capacity_lookup(h, now, bucket - 1u64) is .None
+}
+
+test "capacity history copy is independent and value-safe" {
+    let h = empty_capacity_history()
+    let b0 = 10000u64
+    let t0 = h_bucket_min(b0)
+    let t1 = h_bucket_min(b0 + 1u64)
+    record_capacity(mut h, t0, h_reading(5000u32, 4400u32))
+
+    let snapshot = h
+    record_capacity(mut snapshot, t1, h_reading(5000u32, 4000u32))
+
+    // Mutating the copy leaves the original unchanged.
+    assert h.newest_ns == t0
+    assert capacity_summary(h, t1, 6u64) == h_summary(
+        5000u32, 4400u32, 88u64, 4400u32, 0u64, 1u64, t0, t0,
+    )
+    let .Some(orig_slot) = capacity_lookup(h, t1, b0) else { assert false; return }
+    assert orig_slot.design_mah == 5000u32 && orig_slot.full_mah == 4400u32 && orig_slot.last_ns == t0
+    assert capacity_lookup(h, t1, b0 + 1u64) is .None
+
+    assert snapshot.newest_ns == t1
+    assert capacity_summary(snapshot, t1, 6u64) == h_summary(
+        5000u32, 4000u32, 80u64, 4400u32, 9u64, 2u64, t0, t1,
+    )
+
+    let copy = snapshot
+    let t2 = h_bucket_min(b0 + 2u64)
+    record_capacity(mut copy, t2, h_reading(5000u32, 4600u32))
+    assert copy.newest_ns == t2
+    assert snapshot.newest_ns == t1
+    assert capacity_summary(snapshot, t1, 6u64) == h_summary(
+        5000u32, 4000u32, 80u64, 4400u32, 9u64, 2u64, t0, t1,
+    )
+    assert capacity_summary(copy, t2, 6u64) == h_summary(
+        5000u32, 4600u32, 92u64, 4600u32, 0u64, 3u64, t0, t2,
+    )
+
+    // Queries and small value types are Copy/Eq/Show value-safe.
+    let before = capacity_summary(h, t1, 720u64)
+    let after = capacity_summary(h, t1, 720u64)
+    assert before == after
+    let point = CapacityPoint {
+        full_mah: 4000u32,
+        design_mah: 5000u32,
+        health_percent: 80u64,
+        last_ns: t0,
+    }
+    let point_copy = point
+    assert point_copy == point
+    let summary = capacity_summary(snapshot, t1, 6u64)
+    let summary_copy = summary
+    assert summary_copy == summary
+    let reading = h_reading(5000u32, 4400u32)
+    let reading_copy = reading
+    assert reading_copy.design_mah == 5000u32 && reading_copy.full_mah == 4400u32
+}

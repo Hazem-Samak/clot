@@ -1,0 +1,187 @@
+namespace limitpanel
+
+/// Public result shared with the panel UI.
+@derive(Copy, Eq)
+pub enum LimitResult {
+    Changed
+    Unchanged
+    Conflict
+    Unavailable
+    Unconfirmed
+}
+
+/// The single canonical ordered set of offered limits. Mapping, selection and
+/// exact option-list validation all derive from this array.
+priv const LIMIT_CHOICES: [i64; 5] = [80i64, 85i64, 90i64, 95i64, 100i64]
+
+/// Every offered limit is selectable. 100 is a real offered value, never disabled.
+pub fn selectable_limit(n: u8) -> bool {
+    limit_index(n).is_some()
+}
+
+// Pure helpers below have no FFI and are shared by the runtime and offline tests.
+priv const LIMIT_MAX_OPTIONS: u64 = 32u64
+priv const LIMIT_NUMBER_TYPE_SINT8: i64 = 1i64
+priv const LIMIT_NUMBER_TYPE_SINT16: i64 = 2i64
+priv const LIMIT_NUMBER_TYPE_SINT32: i64 = 3i64
+priv const LIMIT_NUMBER_TYPE_SINT64: i64 = 4i64
+priv const LIMIT_NUMBER_TYPE_CHAR: i64 = 7i64
+priv const LIMIT_NUMBER_TYPE_SHORT: i64 = 8i64
+priv const LIMIT_NUMBER_TYPE_INT: i64 = 9i64
+priv const LIMIT_NUMBER_TYPE_LONG: i64 = 10i64
+priv const LIMIT_NUMBER_TYPE_LONGLONG: i64 = 11i64
+priv const LIMIT_NUMBER_TYPE_CFINDEX: i64 = 14i64
+priv const LIMIT_NUMBER_TYPE_NSINTEGER: i64 = 15i64
+
+/// Compare a NUL-terminated byte buffer against an expected ASCII type encoding.
+priv fn limit_bytes_match_z(buf: [u8], expected: str) -> bool {
+    let n = expected.len()
+    if n == 0u64 || n >= buf.len() { return false }
+    let i: u64 = 0u64
+    while i < n {
+        if buf[i] != expected.byte(i) { return false }
+        i += 1u64
+    }
+    buf[n] == 0u8
+}
+
+priv fn limit_is_percent(v: i64) -> bool {
+    v >= 1i64 && v <= 100i64
+}
+
+priv fn limit_valid_limit_byte(v: u8) -> bool {
+    v >= 1u8 && v <= 100u8
+}
+
+/// 0 is invalid for a reported limit; never treated as "no limit".
+priv fn limit_limit_is_zero(v: u8) -> bool {
+    v == 0u8
+}
+
+priv fn limit_is_integer_cf_number_type(t: i64) -> bool {
+    t == LIMIT_NUMBER_TYPE_SINT8 || t == LIMIT_NUMBER_TYPE_SINT16 || t == LIMIT_NUMBER_TYPE_SINT32 ||
+        t == LIMIT_NUMBER_TYPE_SINT64 || t == LIMIT_NUMBER_TYPE_CHAR || t == LIMIT_NUMBER_TYPE_SHORT ||
+        t == LIMIT_NUMBER_TYPE_INT || t == LIMIT_NUMBER_TYPE_LONG || t == LIMIT_NUMBER_TYPE_LONGLONG ||
+        t == LIMIT_NUMBER_TYPE_CFINDEX || t == LIMIT_NUMBER_TYPE_NSINTEGER
+}
+
+priv fn limit_valid_option_count(count: i64) -> bool {
+    count > 0i64 && count.to_u64() <= LIMIT_MAX_OPTIONS
+}
+
+/// Each option must be an integer percentage in 1..=100 and not repeat.
+priv fn limit_valid_option_list(values: [i64]) -> bool {
+    if values.len() == 0u64 || values.len() > LIMIT_MAX_OPTIONS { return false }
+    let i: u64 = 0u64
+    while i < values.len() {
+        let v = values[i]
+        if !limit_is_percent(v) { return false }
+        let j: u64 = 0u64
+        while j < i {
+            if values[j] == v { return false }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// The only accepted option list, in exact canonical order.
+priv fn limit_options_exact(values: [i64]) -> bool {
+    if values.len() != LIMIT_CHOICES.len() { return false }
+    let i: u64 = 0u64
+    while i < LIMIT_CHOICES.len() {
+        if values[i] != LIMIT_CHOICES[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// 0 = false, 1 = true, anything else = invalid.
+priv fn limit_supported_class(v: u8) -> u8 {
+    if v == 0u8 { 0u8 } else if v == 1u8 { 1u8 } else { 2u8 }
+}
+
+/// 0 = false, 1 = true, anything else = invalid.
+priv fn limit_enabled_class(v: u64) -> u8 {
+    if v == 0u64 { 0u8 } else if v == 1u64 { 1u8 } else { 2u8 }
+}
+
+/// Fresh read guard: all flags and the exact option set must be valid, and the
+/// reported limit must be one of the offered values. 100 is a normal value.
+priv fn limit_read_value(
+    supported: u8,
+    options: [i64],
+    enabled_err: u64,
+    enabled_raw: u64,
+    limit_err: u64,
+    limit: u8,
+) -> Option<u8> {
+    if limit_supported_class(supported) != 1u8 { return .None }
+    if !limit_options_exact(options) { return .None }
+    if enabled_err != 0u64 || limit_enabled_class(enabled_raw) != 1u8 { return .None }
+    if limit_err != 0u64 { return .None }
+    if limit_limit_is_zero(limit) || !limit_valid_limit_byte(limit) || !selectable_limit(limit) { return .None }
+    .Some(limit)
+}
+
+@derive(Copy, Eq)
+priv enum LimitPlan {
+    Noop
+    Invalid
+    Transition
+}
+
+/// Pure request validation: valid values are the five offered limits; equal
+/// valid values are a no-op; any two distinct offered values are a transition.
+priv fn limit_change_plan(expected: u8, target: u8) -> LimitPlan {
+    if !selectable_limit(expected) || !selectable_limit(target) { return .Invalid }
+    if expected == target { return .Noop }
+    .Transition
+}
+
+@derive(Copy, Eq)
+priv enum LimitAction {
+    Proceed
+    Unchanged
+    Conflict
+    Unavailable
+}
+
+/// Pure pre-write guard. No setter may run unless this returns .Proceed.
+priv fn limit_guard_change(expected: u8, target: u8, current: Option<u8>) -> LimitAction {
+    match limit_change_plan(expected, target) {
+        .Noop => return .Unchanged,
+        .Invalid => return .Unavailable,
+        .Transition => {}
+    }
+    let value = match current {
+        .Some(v) => v,
+        .None => return .Unavailable,
+    }
+    if !selectable_limit(value) { return .Unavailable }
+    if value != expected { return .Conflict }
+    .Proceed
+}
+
+/// Pure post-write verification: valid setter success with nil NSError and a fresh
+/// readback that confirms flags, exact options and target; everything else is Unconfirmed.
+priv fn limit_verify_change(
+    setter_ret: u8,
+    setter_err: u64,
+    supported: u8,
+    options: [i64],
+    enabled_err: u64,
+    enabled_raw: u64,
+    limit_err: u64,
+    limit: u8,
+    target: u8,
+) -> LimitResult {
+    if !selectable_limit(target) { return .Unconfirmed }
+    if setter_err != 0u64 || setter_ret != 1u8 { return .Unconfirmed }
+    match limit_read_value(supported, options, enabled_err, enabled_raw, limit_err, limit) {
+        .Some(value) => if value == target { .Changed } else { .Unconfirmed },
+        .None => .Unconfirmed,
+    }
+}
+

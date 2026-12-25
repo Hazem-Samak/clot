@@ -1,0 +1,464 @@
+namespace limitpanel
+
+// Pure offline tests only. No FFI, framework loading or live calls.
+
+test "selectable_limit accepts exactly the five offered limits across the full byte domain" {
+    let i: u64 = 0u64
+    while i < 256u64 {
+        let offered = i == 80u64 || i == 85u64 || i == 90u64 || i == 95u64 || i == 100u64
+        assert selectable_limit(i.to_u8()) == offered
+        i += 1u64
+    }
+}
+
+test "NUL-terminated type buffer comparison is bounded" {
+    let good: [u8; 8] = [64u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let bad: [u8; 8] = [94u8, 64u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let unterminated: [u8; 4] = [64u8, 64u8, 64u8, 64u8]
+    assert limit_bytes_match_z(good, "@")
+    assert !limit_bytes_match_z(bad, "@")
+    assert limit_bytes_match_z(bad, "^@")
+    assert !limit_bytes_match_z(unterminated, "@")
+    assert !limit_bytes_match_z(good, "")
+    assert !limit_bytes_match_z([94u8, 64u8], "^@")
+    assert !limit_bytes_match_z([94u8, 64u8, 64u8, 0u8], "^@")
+    assert !limit_bytes_match_z([0u8, 64u8, 0u8], "@")
+    assert !limit_bytes_match_z([64u8, 0u8], "^@")
+}
+
+test "percent and limit byte ranges are conservative" {
+    assert limit_is_percent(1i64)
+    assert limit_is_percent(80i64)
+    assert limit_is_percent(85i64)
+    assert limit_is_percent(90i64)
+    assert limit_is_percent(95i64)
+    assert limit_is_percent(100i64)
+    assert !limit_is_percent(0i64)
+    assert !limit_is_percent(-1i64)
+    assert !limit_is_percent(101i64)
+    assert limit_valid_limit_byte(1u8)
+    assert limit_valid_limit_byte(80u8)
+    assert limit_valid_limit_byte(100u8)
+    assert !limit_valid_limit_byte(0u8)
+    assert !limit_valid_limit_byte(101u8)
+    assert limit_limit_is_zero(0u8)
+    assert !limit_limit_is_zero(80u8)
+    assert !limit_limit_is_zero(100u8)
+}
+
+test "CF number types accept integer kinds and reject floats and unknown kinds" {
+    assert limit_is_integer_cf_number_type(1i64)
+    assert limit_is_integer_cf_number_type(4i64)
+    assert limit_is_integer_cf_number_type(9i64)
+    assert limit_is_integer_cf_number_type(15i64)
+    assert !limit_is_integer_cf_number_type(5i64)
+    assert !limit_is_integer_cf_number_type(6i64)
+    assert !limit_is_integer_cf_number_type(12i64)
+    assert !limit_is_integer_cf_number_type(13i64)
+    assert !limit_is_integer_cf_number_type(16i64)
+    assert !limit_is_integer_cf_number_type(0i64)
+    assert !limit_is_integer_cf_number_type(17i64)
+}
+
+test "option helpers reject malformed lists and accept only the exact ordered set" {
+    assert limit_options_exact([80i64, 85i64, 90i64, 95i64, 100i64])
+    assert !limit_options_exact([])
+    assert !limit_options_exact([80i64, 85i64, 90i64, 95i64])
+    assert !limit_options_exact([80i64, 85i64, 90i64, 95i64, 100i64, 100i64])
+    assert !limit_options_exact([85i64, 80i64, 90i64, 95i64, 100i64])
+    assert !limit_options_exact([80i64, 90i64, 85i64, 95i64, 100i64])
+    assert !limit_options_exact([80i64, 85i64, 90i64, 100i64, 95i64])
+    assert !limit_options_exact([80i64, 85i64, 90i64, 95i64, 99i64])
+    assert !limit_options_exact([80i64, 85i64, 90i64, 95i64, 95i64])
+    assert !limit_options_exact([0i64, 85i64, 90i64, 95i64, 100i64])
+    assert !limit_options_exact([80i64, 85i64, 90i64, 95i64, 101i64])
+    assert !limit_options_exact([80i64, 85i64, 90i64, 95i64, -1i64])
+    assert limit_valid_option_list([80i64, 85i64, 90i64, 95i64, 100i64])
+    assert limit_valid_option_list([85i64, 80i64, 90i64, 95i64, 100i64])
+    assert !limit_valid_option_list([])
+    assert !limit_valid_option_list([80i64, 80i64])
+    assert !limit_valid_option_list([0i64, 80i64])
+    assert !limit_valid_option_list([80i64, 101i64])
+    assert !limit_valid_option_list([80i64, -5i64])
+    let many_ok = [1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64, 8i64, 9i64, 10i64, 11i64, 12i64, 13i64, 14i64, 15i64, 16i64, 17i64, 18i64, 19i64, 20i64, 21i64, 22i64, 23i64, 24i64, 25i64, 26i64, 27i64, 28i64, 29i64, 30i64, 31i64, 32i64]
+    let too_many = [1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64, 8i64, 9i64, 10i64, 11i64, 12i64, 13i64, 14i64, 15i64, 16i64, 17i64, 18i64, 19i64, 20i64, 21i64, 22i64, 23i64, 24i64, 25i64, 26i64, 27i64, 28i64, 29i64, 30i64, 31i64, 32i64, 33i64]
+    assert limit_valid_option_list(many_ok)
+    assert !limit_valid_option_list(too_many)
+    assert limit_valid_option_count(1i64)
+    assert limit_valid_option_count(5i64)
+    assert limit_valid_option_count(32i64)
+    assert !limit_valid_option_count(0i64)
+    assert !limit_valid_option_count(-1i64)
+    assert !limit_valid_option_count(33i64)
+}
+
+test "flags separate false, true and invalid values" {
+    assert limit_supported_class(0u8) == 0u8
+    assert limit_supported_class(1u8) == 1u8
+    assert limit_supported_class(2u8) == 2u8
+    assert limit_supported_class(255u8) == 2u8
+    assert limit_enabled_class(0u64) == 0u8
+    assert limit_enabled_class(1u64) == 1u8
+    assert limit_enabled_class(2u64) == 2u8
+    assert limit_enabled_class(256u64) == 2u8
+}
+
+test "read guard returns Some only for verified flags, options and an offered limit" {
+    let opts = [80i64, 85i64, 90i64, 95i64, 100i64]
+    assert limit_read_value(1u8, opts, 0u64, 1u64, 0u64, 80u8) == .Some(80u8)
+    assert limit_read_value(1u8, opts, 0u64, 1u64, 0u64, 85u8) == .Some(85u8)
+    assert limit_read_value(1u8, opts, 0u64, 1u64, 0u64, 90u8) == .Some(90u8)
+    assert limit_read_value(1u8, opts, 0u64, 1u64, 0u64, 95u8) == .Some(95u8)
+    assert limit_read_value(1u8, opts, 0u64, 1u64, 0u64, 100u8) == .Some(100u8)
+
+    assert limit_read_value(0u8, opts, 0u64, 1u64, 0u64, 80u8).is_none()
+    assert limit_read_value(2u8, opts, 0u64, 1u64, 0u64, 80u8).is_none()
+    assert limit_read_value(255u8, opts, 0u64, 1u64, 0u64, 85u8).is_none()
+
+    assert limit_read_value(1u8, [], 0u64, 1u64, 0u64, 80u8).is_none()
+    assert limit_read_value(1u8, [80i64, 85i64, 90i64, 95i64], 0u64, 1u64, 0u64, 80u8).is_none()
+    assert limit_read_value(1u8, [85i64, 80i64, 90i64, 95i64, 100i64], 0u64, 1u64, 0u64, 80u8).is_none()
+    assert limit_read_value(1u8, [80i64, 85i64, 90i64, 95i64, 99i64], 0u64, 1u64, 0u64, 80u8).is_none()
+    assert limit_read_value(1u8, [80i64, 85i64, 90i64, 95i64, 100i64, 100i64], 0u64, 1u64, 0u64, 100u8).is_none()
+
+    assert limit_read_value(1u8, opts, 0u64, 0u64, 0u64, 80u8).is_none()
+    assert limit_read_value(1u8, opts, 0u64, 2u64, 0u64, 80u8).is_none()
+    assert limit_read_value(1u8, opts, 0u64, 255u64, 0u64, 85u8).is_none()
+    assert limit_read_value(1u8, opts, 1u64, 1u64, 0u64, 80u8).is_none()
+    assert limit_read_value(1u8, opts, 9u64, 1u64, 0u64, 85u8).is_none()
+
+    assert limit_read_value(1u8, opts, 0u64, 1u64, 1u64, 80u8).is_none()
+    assert limit_read_value(1u8, opts, 0u64, 1u64, 9u64, 85u8).is_none()
+
+    assert limit_read_value(1u8, opts, 0u64, 1u64, 0u64, 0u8).is_none()
+    assert limit_read_value(1u8, opts, 0u64, 1u64, 0u64, 1u8).is_none()
+    assert limit_read_value(1u8, opts, 0u64, 1u64, 0u64, 79u8).is_none()
+    assert limit_read_value(1u8, opts, 0u64, 1u64, 0u64, 81u8).is_none()
+    assert limit_read_value(1u8, opts, 0u64, 1u64, 0u64, 89u8).is_none()
+    assert limit_read_value(1u8, opts, 0u64, 1u64, 0u64, 91u8).is_none()
+    assert limit_read_value(1u8, opts, 0u64, 1u64, 0u64, 94u8).is_none()
+    assert limit_read_value(1u8, opts, 0u64, 1u64, 0u64, 96u8).is_none()
+    assert limit_read_value(1u8, opts, 0u64, 1u64, 0u64, 99u8).is_none()
+    assert limit_read_value(1u8, opts, 0u64, 1u64, 0u64, 101u8).is_none()
+    assert limit_read_value(1u8, opts, 0u64, 1u64, 0u64, 255u8).is_none()
+
+    let i: u64 = 0u64
+    while i < 256u64 {
+        let v = i.to_u8()
+        let offered = i == 80u64 || i == 85u64 || i == 90u64 || i == 95u64 || i == 100u64
+        let result = limit_read_value(1u8, opts, 0u64, 1u64, 0u64, v)
+        assert result.is_some() == offered
+        if offered { assert result == .Some(v) }
+        i += 1u64
+    }
+}
+
+test "read guard requires strict flags, errors and exact options at every offered value" {
+    assert LIMIT_CHOICES.len() == 5u64
+    let opts = [80i64, 85i64, 90i64, 95i64, 100i64]
+    let k: u64 = 0u64
+    while k < LIMIT_CHOICES.len() {
+        let v = LIMIT_CHOICES[k].to_u8()
+        assert limit_read_value(1u8, opts, 0u64, 1u64, 0u64, v) == .Some(v)
+
+        assert limit_read_value(0u8, opts, 0u64, 1u64, 0u64, v).is_none()
+        assert limit_read_value(2u8, opts, 0u64, 1u64, 0u64, v).is_none()
+        assert limit_read_value(255u8, opts, 0u64, 1u64, 0u64, v).is_none()
+
+        assert limit_read_value(1u8, opts, 0u64, 0u64, 0u64, v).is_none()
+        assert limit_read_value(1u8, opts, 0u64, 2u64, 0u64, v).is_none()
+        assert limit_read_value(1u8, opts, 0u64, 255u64, 0u64, v).is_none()
+        assert limit_read_value(1u8, opts, 1u64, 1u64, 0u64, v).is_none()
+        assert limit_read_value(1u8, opts, 9u64, 1u64, 0u64, v).is_none()
+        assert limit_read_value(1u8, opts, 0u64, 1u64, 1u64, v).is_none()
+        assert limit_read_value(1u8, opts, 0u64, 1u64, 9u64, v).is_none()
+
+        assert limit_read_value(1u8, [], 0u64, 1u64, 0u64, v).is_none()
+        assert limit_read_value(1u8, [80i64, 85i64, 90i64, 95i64], 0u64, 1u64, 0u64, v).is_none()
+        assert limit_read_value(1u8, [85i64, 80i64, 90i64, 95i64, 100i64], 0u64, 1u64, 0u64, v).is_none()
+        assert limit_read_value(1u8, [80i64, 90i64, 85i64, 95i64, 100i64], 0u64, 1u64, 0u64, v).is_none()
+        assert limit_read_value(1u8, [80i64, 85i64, 90i64, 100i64, 95i64], 0u64, 1u64, 0u64, v).is_none()
+        assert limit_read_value(1u8, [80i64, 85i64, 90i64, 95i64, 99i64], 0u64, 1u64, 0u64, v).is_none()
+        assert limit_read_value(1u8, [80i64, 85i64, 90i64, 95i64, 100i64, 100i64], 0u64, 1u64, 0u64, v).is_none()
+        k += 1u64
+    }
+}
+
+test "100 percent readback is confirmed only when enabled and exact, never treated as disabled" {
+    let opts = [80i64, 85i64, 90i64, 95i64, 100i64]
+    assert !limit_limit_is_zero(100u8)
+    assert limit_valid_limit_byte(100u8)
+    assert selectable_limit(100u8)
+    assert limit_read_value(1u8, opts, 0u64, 1u64, 0u64, 100u8) == .Some(100u8)
+    assert limit_read_value(1u8, opts, 0u64, 0u64, 0u64, 100u8).is_none()
+    assert limit_read_value(1u8, opts, 0u64, 2u64, 0u64, 100u8).is_none()
+    assert limit_read_value(1u8, opts, 0u64, 255u64, 0u64, 100u8).is_none()
+    assert limit_read_value(0u8, opts, 0u64, 1u64, 0u64, 100u8).is_none()
+    assert limit_read_value(1u8, opts, 1u64, 1u64, 0u64, 100u8).is_none()
+    assert limit_read_value(1u8, opts, 0u64, 1u64, 1u64, 100u8).is_none()
+
+    assert limit_verify_change(1u8, 0u64, 1u8, opts, 0u64, 1u64, 0u64, 100u8, 100u8) == LimitResult.Changed
+    assert limit_verify_change(1u8, 0u64, 1u8, opts, 0u64, 0u64, 0u64, 100u8, 100u8) == LimitResult.Unconfirmed
+    assert limit_verify_change(1u8, 0u64, 1u8, opts, 0u64, 2u64, 0u64, 100u8, 100u8) == LimitResult.Unconfirmed
+    assert limit_verify_change(1u8, 0u64, 1u8, opts, 0u64, 255u64, 0u64, 100u8, 100u8) == LimitResult.Unconfirmed
+    assert limit_verify_change(1u8, 0u64, 1u8, opts, 0u64, 1u64, 0u64, 95u8, 100u8) == LimitResult.Unconfirmed
+    assert limit_verify_change(1u8, 0u64, 1u8, opts, 0u64, 1u64, 0u64, 100u8, 95u8) == LimitResult.Unconfirmed
+    assert limit_verify_change(1u8, 0u64, 1u8, opts, 1u64, 1u64, 0u64, 100u8, 100u8) == LimitResult.Unconfirmed
+    assert limit_verify_change(1u8, 0u64, 1u8, opts, 0u64, 1u64, 1u64, 100u8, 100u8) == LimitResult.Unconfirmed
+    assert limit_verify_change(1u8, 0u64, 0u8, opts, 0u64, 1u64, 0u64, 100u8, 100u8) == LimitResult.Unconfirmed
+    assert limit_verify_change(1u8, 0u64, 1u8, [], 0u64, 1u64, 0u64, 100u8, 100u8) == LimitResult.Unconfirmed
+    assert limit_verify_change(1u8, 0u64, 1u8, [80i64, 85i64, 90i64, 95i64, 99i64], 0u64, 1u64, 0u64, 100u8, 100u8) == LimitResult.Unconfirmed
+}
+
+test "change plan allows only offered values, equal no-op and any distinct transition" {
+    let a: u64 = 0u64
+    while a < LIMIT_CHOICES.len() {
+        let e = LIMIT_CHOICES[a].to_u8()
+        let b: u64 = 0u64
+        while b < LIMIT_CHOICES.len() {
+            let t = LIMIT_CHOICES[b].to_u8()
+            let plan = limit_change_plan(e, t)
+            if a == b { assert plan == .Noop } else { assert plan == .Transition }
+            b += 1u64
+        }
+        a += 1u64
+    }
+
+    assert limit_change_plan(80u8, 80u8) == .Noop
+    assert limit_change_plan(85u8, 85u8) == .Noop
+    assert limit_change_plan(90u8, 90u8) == .Noop
+    assert limit_change_plan(95u8, 95u8) == .Noop
+    assert limit_change_plan(100u8, 100u8) == .Noop
+
+    assert limit_change_plan(0u8, 0u8) == .Invalid
+    assert limit_change_plan(1u8, 1u8) == .Invalid
+    assert limit_change_plan(79u8, 79u8) == .Invalid
+    assert limit_change_plan(81u8, 81u8) == .Invalid
+    assert limit_change_plan(89u8, 89u8) == .Invalid
+    assert limit_change_plan(91u8, 91u8) == .Invalid
+    assert limit_change_plan(94u8, 94u8) == .Invalid
+    assert limit_change_plan(96u8, 96u8) == .Invalid
+    assert limit_change_plan(99u8, 99u8) == .Invalid
+    assert limit_change_plan(101u8, 101u8) == .Invalid
+    assert limit_change_plan(255u8, 255u8) == .Invalid
+    assert limit_change_plan(80u8, 81u8) == .Invalid
+    assert limit_change_plan(81u8, 80u8) == .Invalid
+    assert limit_change_plan(100u8, 101u8) == .Invalid
+    assert limit_change_plan(99u8, 100u8) == .Invalid
+    assert limit_change_plan(80u8, 90u8) == .Transition
+    assert limit_change_plan(90u8, 80u8) == .Transition
+    assert limit_change_plan(80u8, 100u8) == .Transition
+    assert limit_change_plan(100u8, 80u8) == .Transition
+    assert limit_change_plan(85u8, 0u8) == .Invalid
+    assert limit_change_plan(79u8, 85u8) == .Invalid
+}
+
+test "all 20 directed offered changes plan, guard and verify cleanly" {
+    let opts = [80i64, 85i64, 90i64, 95i64, 100i64]
+    let changed: u64 = 0u64
+    let a: u64 = 0u64
+    while a < LIMIT_CHOICES.len() {
+        let expected = LIMIT_CHOICES[a].to_u8()
+        let b: u64 = 0u64
+        while b < LIMIT_CHOICES.len() {
+            if a != b {
+                let target = LIMIT_CHOICES[b].to_u8()
+                assert limit_change_plan(expected, target) == .Transition
+                assert limit_guard_change(expected, target, .Some(expected)) == .Proceed
+                assert limit_verify_change(1u8, 0u64, 1u8, opts, 0u64, 1u64, 0u64, target, target) == LimitResult.Changed
+                changed += 1u64
+            }
+            b += 1u64
+        }
+        a += 1u64
+    }
+    assert changed == 20u64
+    assert limit_guard_change(80u8, 100u8, .Some(80u8)) == .Proceed
+    assert limit_guard_change(100u8, 80u8, .Some(100u8)) == .Proceed
+    assert limit_guard_change(90u8, 95u8, .Some(90u8)) == .Proceed
+    assert limit_guard_change(95u8, 90u8, .Some(95u8)) == .Proceed
+}
+
+test "every directed change conflicts on every stale offered current and rejects unoffered currents" {
+    assert LIMIT_CHOICES.len() == 5u64
+    let a: u64 = 0u64
+    while a < LIMIT_CHOICES.len() {
+        let expected = LIMIT_CHOICES[a].to_u8()
+        let b: u64 = 0u64
+        while b < LIMIT_CHOICES.len() {
+            if a != b {
+                let target = LIMIT_CHOICES[b].to_u8()
+                let c: u64 = 0u64
+                while c < LIMIT_CHOICES.len() {
+                    let current = LIMIT_CHOICES[c].to_u8()
+                    if c == a {
+                        assert limit_guard_change(expected, target, .Some(current)) == .Proceed
+                    } else {
+                        assert limit_guard_change(expected, target, .Some(current)) == .Conflict
+                    }
+                    c += 1u64
+                }
+                assert limit_guard_change(expected, target, .None) == .Unavailable
+                let byte: u64 = 0u64
+                while byte < 256u64 {
+                    let offered = byte == 80u64 || byte == 85u64 || byte == 90u64 || byte == 95u64 || byte == 100u64
+                    if !offered {
+                        assert limit_guard_change(expected, target, .Some(byte.to_u8())) == .Unavailable
+                    }
+                    byte += 1u64
+                }
+            }
+            b += 1u64
+        }
+        a += 1u64
+    }
+}
+
+test "unchanged is rejected as a change but remains a no-op for every offered value" {
+    let k: u64 = 0u64
+    while k < LIMIT_CHOICES.len() {
+        let v = LIMIT_CHOICES[k].to_u8()
+        assert limit_change_plan(v, v) == .Noop
+        assert limit_guard_change(v, v, .None) == .Unchanged
+        assert limit_guard_change(v, v, .Some(v)) == .Unchanged
+        let c: u64 = 0u64
+        while c < 256u64 {
+            assert limit_guard_change(v, v, .Some(c.to_u8())) == .Unchanged
+            c += 1u64
+        }
+        k += 1u64
+    }
+    assert limit_guard_change(90u8, 90u8, .Some(90u8)) == .Unchanged
+    assert limit_guard_change(100u8, 100u8, .Some(100u8)) == .Unchanged
+    assert limit_guard_change(100u8, 100u8, .None) == .Unchanged
+}
+
+test "all invalid byte pairs are rejected and every offered pair is classified exactly" {
+    let invalid_pairs: u64 = 0u64
+    let noops: u64 = 0u64
+    let proceeds: u64 = 0u64
+    let expected: u64 = 0u64
+    while expected < 256u64 {
+        let e = expected.to_u8()
+        let e_ok = expected == 80u64 || expected == 85u64 || expected == 90u64 || expected == 95u64 || expected == 100u64
+        let target: u64 = 0u64
+        while target < 256u64 {
+            let t = target.to_u8()
+            let t_ok = target == 80u64 || target == 85u64 || target == 90u64 || target == 95u64 || target == 100u64
+            let valid_pair = e_ok && t_ok
+            let same = valid_pair && expected == target
+            let transition = valid_pair && expected != target
+            let plan = limit_change_plan(e, t)
+            let no_current = limit_guard_change(e, t, .None)
+            if same {
+                assert plan == .Noop
+                assert no_current == .Unchanged
+                noops += 1u64
+            } else if transition {
+                assert plan == .Transition
+                assert no_current == .Unavailable
+                assert limit_guard_change(e, t, .Some(e)) == .Proceed
+                assert limit_guard_change(e, t, .Some(t)) == .Conflict
+                proceeds += 1u64
+            } else {
+                assert plan == .Invalid
+                assert no_current == .Unavailable
+                assert limit_guard_change(e, t, .Some(e)) == .Unavailable
+                invalid_pairs += 1u64
+            }
+            target += 1u64
+        }
+        expected += 1u64
+    }
+    assert noops == 5u64
+    assert proceeds == 20u64
+    assert invalid_pairs == 65_511u64
+}
+
+test "verification confirms only exact readback for every offered target including 100" {
+    let opts = [80i64, 85i64, 90i64, 95i64, 100i64]
+    let k: u64 = 0u64
+    while k < LIMIT_CHOICES.len() {
+        let target = LIMIT_CHOICES[k].to_u8()
+        let byte: u64 = 0u64
+        while byte < 256u64 {
+            let readback = byte.to_u8()
+            let got = limit_verify_change(1u8, 0u64, 1u8, opts, 0u64, 1u64, 0u64, readback, target)
+            if readback == target {
+                assert got == LimitResult.Changed
+            } else {
+                assert got == LimitResult.Unconfirmed
+            }
+            byte += 1u64
+        }
+        k += 1u64
+    }
+    assert limit_verify_change(1u8, 0u64, 1u8, opts, 0u64, 1u64, 0u64, 85u8, 85u8) == LimitResult.Changed
+    assert limit_verify_change(1u8, 0u64, 1u8, opts, 0u64, 1u64, 0u64, 100u8, 100u8) == LimitResult.Changed
+    assert limit_verify_change(1u8, 0u64, 1u8, opts, 0u64, 1u64, 0u64, 95u8, 100u8) == LimitResult.Unconfirmed
+    assert limit_verify_change(1u8, 0u64, 1u8, opts, 0u64, 1u64, 0u64, 100u8, 95u8) == LimitResult.Unconfirmed
+    assert limit_verify_change(1u8, 0u64, 1u8, opts, 0u64, 1u64, 0u64, 80u8, 85u8) == LimitResult.Unconfirmed
+    assert limit_verify_change(1u8, 0u64, 1u8, opts, 0u64, 1u64, 0u64, 85u8, 80u8) == LimitResult.Unconfirmed
+}
+
+test "verification rejects every unoffered target even with matching readback" {
+    let opts = [80i64, 85i64, 90i64, 95i64, 100i64]
+    let i: u64 = 0u64
+    while i < 256u64 {
+        let target = i.to_u8()
+        let offered = i == 80u64 || i == 85u64 || i == 90u64 || i == 95u64 || i == 100u64
+        let got = limit_verify_change(1u8, 0u64, 1u8, opts, 0u64, 1u64, 0u64, target, target)
+        if offered {
+            assert got == LimitResult.Changed
+        } else {
+            assert got == LimitResult.Unconfirmed
+        }
+        i += 1u64
+    }
+    assert limit_verify_change(1u8, 0u64, 1u8, opts, 0u64, 1u64, 0u64, 0u8, 0u8) == LimitResult.Unconfirmed
+    assert limit_verify_change(1u8, 0u64, 1u8, opts, 0u64, 1u64, 0u64, 79u8, 79u8) == LimitResult.Unconfirmed
+    assert limit_verify_change(1u8, 0u64, 1u8, opts, 0u64, 1u64, 0u64, 81u8, 81u8) == LimitResult.Unconfirmed
+    assert limit_verify_change(1u8, 0u64, 1u8, opts, 0u64, 1u64, 0u64, 99u8, 99u8) == LimitResult.Unconfirmed
+    assert limit_verify_change(1u8, 0u64, 1u8, opts, 0u64, 1u64, 0u64, 101u8, 101u8) == LimitResult.Unconfirmed
+    assert limit_verify_change(1u8, 0u64, 1u8, opts, 0u64, 1u64, 0u64, 255u8, 255u8) == LimitResult.Unconfirmed
+}
+
+test "setter failure, disabled after setter, errors and flag drift are Unconfirmed at every offered target" {
+    assert LIMIT_CHOICES.len() == 5u64
+    let opts = [80i64, 85i64, 90i64, 95i64, 100i64]
+    let k: u64 = 0u64
+    while k < LIMIT_CHOICES.len() {
+        let target = LIMIT_CHOICES[k].to_u8()
+        assert limit_verify_change(1u8, 0u64, 1u8, opts, 0u64, 1u64, 0u64, target, target) == LimitResult.Changed
+
+        assert limit_verify_change(0u8, 0u64, 1u8, opts, 0u64, 1u64, 0u64, target, target) == LimitResult.Unconfirmed
+        assert limit_verify_change(2u8, 0u64, 1u8, opts, 0u64, 1u64, 0u64, target, target) == LimitResult.Unconfirmed
+        assert limit_verify_change(255u8, 0u64, 1u8, opts, 0u64, 1u64, 0u64, target, target) == LimitResult.Unconfirmed
+        assert limit_verify_change(1u8, 1u64, 1u8, opts, 0u64, 1u64, 0u64, target, target) == LimitResult.Unconfirmed
+        assert limit_verify_change(1u8, 9u64, 1u8, opts, 0u64, 1u64, 0u64, target, target) == LimitResult.Unconfirmed
+        assert limit_verify_change(0u8, 1u64, 1u8, opts, 0u64, 1u64, 0u64, target, target) == LimitResult.Unconfirmed
+
+        assert limit_verify_change(1u8, 0u64, 1u8, opts, 0u64, 0u64, 0u64, target, target) == LimitResult.Unconfirmed
+        assert limit_verify_change(1u8, 0u64, 1u8, opts, 0u64, 2u64, 0u64, target, target) == LimitResult.Unconfirmed
+        assert limit_verify_change(1u8, 0u64, 1u8, opts, 0u64, 255u64, 0u64, target, target) == LimitResult.Unconfirmed
+        assert limit_verify_change(1u8, 0u64, 1u8, opts, 1u64, 1u64, 0u64, target, target) == LimitResult.Unconfirmed
+        assert limit_verify_change(1u8, 0u64, 1u8, opts, 9u64, 1u64, 0u64, target, target) == LimitResult.Unconfirmed
+
+        assert limit_verify_change(1u8, 0u64, 0u8, opts, 0u64, 1u64, 0u64, target, target) == LimitResult.Unconfirmed
+        assert limit_verify_change(1u8, 0u64, 2u8, opts, 0u64, 1u64, 0u64, target, target) == LimitResult.Unconfirmed
+        assert limit_verify_change(1u8, 0u64, 255u8, opts, 0u64, 1u64, 0u64, target, target) == LimitResult.Unconfirmed
+
+        assert limit_verify_change(1u8, 0u64, 1u8, opts, 0u64, 1u64, 1u64, target, target) == LimitResult.Unconfirmed
+        assert limit_verify_change(1u8, 0u64, 1u8, opts, 0u64, 1u64, 9u64, target, target) == LimitResult.Unconfirmed
+
+        assert limit_verify_change(1u8, 0u64, 1u8, [], 0u64, 1u64, 0u64, target, target) == LimitResult.Unconfirmed
+        assert limit_verify_change(1u8, 0u64, 1u8, [80i64, 85i64, 90i64, 95i64], 0u64, 1u64, 0u64, target, target) == LimitResult.Unconfirmed
+        assert limit_verify_change(1u8, 0u64, 1u8, [85i64, 80i64, 90i64, 95i64, 100i64], 0u64, 1u64, 0u64, target, target) == LimitResult.Unconfirmed
+        assert limit_verify_change(1u8, 0u64, 1u8, [80i64, 90i64, 85i64, 95i64, 100i64], 0u64, 1u64, 0u64, target, target) == LimitResult.Unconfirmed
+        assert limit_verify_change(1u8, 0u64, 1u8, [80i64, 85i64, 90i64, 100i64, 95i64], 0u64, 1u64, 0u64, target, target) == LimitResult.Unconfirmed
+        assert limit_verify_change(1u8, 0u64, 1u8, [80i64, 85i64, 90i64, 95i64, 99i64], 0u64, 1u64, 0u64, target, target) == LimitResult.Unconfirmed
+        assert limit_verify_change(1u8, 0u64, 1u8, [80i64, 85i64, 90i64, 95i64, 100i64, 100i64], 0u64, 1u64, 0u64, target, target) == LimitResult.Unconfirmed
+        k += 1u64
+    }
+}
+

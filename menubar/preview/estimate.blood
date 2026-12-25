@@ -1,0 +1,31 @@
+namespace clot
+
+/// Reads Apple's public IOPS time estimate in integer minutes for a verified, already selected
+/// single present internal battery.
+///
+/// No additional I/O or enumeration is performed: only `blob`, `description` and the supplied
+/// reading are inspected. The reconstructed internal snapshot must match `reading` on
+/// percentage, charging state and external power, and both the direct source and provider must
+/// be known, agree, and satisfy the exact condition for the chosen key. Values that are not
+/// positive integers within 24 hours are rejected.
+priv fn time_estimate(
+    blob: std.ffi.Ptr<u8>,
+    description: std.ffi.Ptr<u8>,
+    reading: BatteryReading,
+) -> Option<i64> needs { PowerSourcesSys, DetailSys } {
+    if !is_internal_battery(description) { return .None }
+    let sample = sample_from_description(description, blob)
+    if sample.present != .Some(true) { return .None }
+
+    let snapshot = BatteryReading.from_sample(sample)
+    let checked_direction = estimate_direction_for(
+        snapshot, reading, sample.power_source, sample.power_source_provenance, sample.is_charging,
+    )
+    let .Some(direction) = checked_direction else { return .None }
+
+    let raw: Option<i64> = match direction {
+        EstimateDirection.Remaining => read_integer_key(description, c"Time to Empty"),
+        EstimateDirection.ToFull => read_integer_key(description, c"Time to Full Charge"),
+    }
+    validated_estimate_minutes(raw)
+}

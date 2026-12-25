@@ -1,0 +1,370 @@
+namespace clot.smc
+
+/// Exact Phase 3B.2 target: one BUIC READ_BYTES request for its single declared byte.
+pub const SMC_VALUE_KEY_BUIC: u32 = 0x42554943u32
+pub const SMC_VALUE_SELECTOR: u32 = 2u32
+pub const SMC_VALUE_COMMAND: u8 = 5u8
+pub const SMC_VALUE_EXPECTED_SIZE: u32 = 1u32
+pub const SMC_VALUE_EXPECTED_TYPE: u32 = 0x75693820u32
+
+@derive(Copy, Eq, Show)
+pub enum SmcValueStage {
+    GateRejected,
+    ValueGateRejected,
+    RootNotAllowed,
+    TaskPortUnavailable,
+    ServiceMatchingFailed,
+    ServiceLookupFailed,
+    ServiceOpenFailed,
+    ServiceOpenNullConnection,
+    TaskDeallocateFailed,
+    ConnectionCloseFailed,
+    ServiceReleaseFailed,
+    CleanupFailed,
+    MetadataConnectCallFailed,
+    MetadataOutputCountMismatch,
+    MetadataSmcResultFailed,
+    MetadataTypeMissing,
+    MetadataTypeMismatch,
+    MetadataSizeInvalid,
+    MetadataSizeMismatch,
+    ValueConnectCallFailed,
+    ValueOutputCountMismatch,
+    ValueSmcResultFailed,
+    Complete,
+}
+
+pub struct SmcValueReport {
+    pub stage: SmcValueStage,
+    pub non_root: Option<bool>,
+    pub open_rc: Option<i32>,
+    pub metadata_call_rc: Option<i32>,
+    pub metadata_output_count: Option<u64>,
+    pub metadata_smc_result: Option<u8>,
+    pub data_type: Option<u32>,
+    pub data_size: Option<u32>,
+    pub value_call_rc: Option<i32>,
+    pub value_output_count: Option<u64>,
+    pub value_smc_result: Option<u8>,
+    pub value_byte: Option<u8>,
+    pub task_dealloc_rc: Option<i32>,
+    pub service_release_rc: Option<i32>,
+    pub connection_close_rc: Option<i32>,
+}
+
+/// Independent literal fixture for the complete 80-byte BUIC READ_BYTES request with size 1:
+/// key bytes at 0..3, data_size 1 at 28, command 5 at 42, every other byte zero.
+priv fn smc_value_buic_read_fixture() -> [u8; 80] {
+    [
+        0x43u8, 0x49u8, 0x55u8, 0x42u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0x01u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0x05u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+}
+
+/// Reuses the existing canonical request constructor; no caller input is accepted.
+priv fn smc_value_buic_read_request() -> SmcRequest {
+    smc_make_request(SmcKey { code: SMC_VALUE_KEY_BUIC }, SMC_VALUE_COMMAND, SMC_VALUE_EXPECTED_SIZE)
+}
+
+/// Hard gate at the native boundary: admits only the exact canonical BUIC READ_BYTES request
+/// for one byte (selector 2, command 5, key 0x42554943, data size 1, all other bytes zero,
+/// sizes/capacity 80) and returns only the validated 80-byte input record.
+priv fn smc_value_admit_buic_read(request: SmcRequest) -> Option<SmcKeyData> {
+    if request.selector != SMC_VALUE_SELECTOR { return .None }
+    if request.input_size != SMC_KEY_DATA_SIZE { return .None }
+    if request.output_capacity != SMC_KEY_DATA_SIZE { return .None }
+    if request.input.key != SMC_VALUE_KEY_BUIC { return .None }
+    if request.input.data8 != SMC_VALUE_COMMAND { return .None }
+    if request.input.key_info.data_size != SMC_VALUE_EXPECTED_SIZE { return .None }
+    match smc_validate_request(request) {
+        .Ok(_) => {}
+        .Err(_) => return .None,
+    }
+    let expected = smc_value_buic_read_fixture()
+    let actual = smc_key_data_to_bytes(request.input)
+    let i: u64 = 0u64
+    while i < 80u64 {
+        if actual[i] != expected[i] { return .None }
+        i += 1u64
+    }
+    .Some(request.input.clone())
+}
+
+/// First-reply admission order: transport, exact returned count 80, SMC result, exact
+/// ui8-space type, exact size 1. Only metadata fields are inspected; value bytes are not.
+priv fn smc_value_metadata_stage(call_rc: i32, output_count: u64, output: SmcKeyData) -> SmcValueStage {
+    if call_rc != SMC_IOKIT_SUCCESS { return SmcValueStage.MetadataConnectCallFailed }
+    if output_count != SMC_KEY_DATA_SIZE { return SmcValueStage.MetadataOutputCountMismatch }
+    if output.result != SMC_RESULT_SUCCESS { return SmcValueStage.MetadataSmcResultFailed }
+    let data_type = output.key_info.data_type
+    if data_type == 0u32 { return SmcValueStage.MetadataTypeMissing }
+    if data_type != SMC_VALUE_EXPECTED_TYPE { return SmcValueStage.MetadataTypeMismatch }
+    let data_size = output.key_info.data_size
+    if data_size == 0u32 || data_size > SMC_MAX_DATA_BYTES { return SmcValueStage.MetadataSizeInvalid }
+    if data_size != SMC_VALUE_EXPECTED_SIZE { return SmcValueStage.MetadataSizeMismatch }
+    SmcValueStage.Complete
+}
+
+/// True only when the metadata reply satisfies every admission condition, so the one
+/// value request may be sent on the same connection.
+priv fn smc_value_metadata_accepted(call_rc: i32, output_count: u64, output: SmcKeyData) -> bool {
+    smc_value_metadata_stage(call_rc, output_count, output) == SmcValueStage.Complete
+}
+
+/// Second-reply admission order: transport, exact returned count 80, SMC result. No other
+/// reply field is inspected for admission.
+priv fn smc_value_value_stage(call_rc: i32, output_count: u64, output: SmcKeyData) -> SmcValueStage {
+    if call_rc != SMC_IOKIT_SUCCESS { return SmcValueStage.ValueConnectCallFailed }
+    if output_count != SMC_KEY_DATA_SIZE { return SmcValueStage.ValueOutputCountMismatch }
+    if output.result != SMC_RESULT_SUCCESS { return SmcValueStage.ValueSmcResultFailed }
+    SmcValueStage.Complete
+}
+
+priv fn smc_value_empty_report(stage: SmcValueStage) -> SmcValueReport {
+    SmcValueReport {
+        stage,
+        non_root: .None,
+        open_rc: .None,
+        metadata_call_rc: .None,
+        metadata_output_count: .None,
+        metadata_smc_result: .None,
+        data_type: .None,
+        data_size: .None,
+        value_call_rc: .None,
+        value_output_count: .None,
+        value_smc_result: .None,
+        value_byte: .None,
+        task_dealloc_rc: .None,
+        service_release_rc: .None,
+        connection_close_rc: .None,
+    }
+}
+
+/// Reports a distinct cleanup failure when both replies would otherwise be successful but a
+/// cleanup result is nonzero. Original response failures are handled before this check.
+priv fn smc_value_cleanup_failure_stage(report: SmcValueReport) -> Option<SmcValueStage> {
+    let task_failed = match report.task_dealloc_rc {
+        .Some(code) => code != 0i32,
+        .None => false,
+    }
+    let close_failed = match report.connection_close_rc {
+        .Some(code) => code != 0i32,
+        .None => false,
+    }
+    let service_failed = match report.service_release_rc {
+        .Some(code) => code != 0i32,
+        .None => false,
+    }
+    if task_failed { return .Some(SmcValueStage.TaskDeallocateFailed) }
+    if close_failed && service_failed { return .Some(SmcValueStage.CleanupFailed) }
+    if close_failed { return .Some(SmcValueStage.ConnectionCloseFailed) }
+    if service_failed { return .Some(SmcValueStage.ServiceReleaseFailed) }
+    .None
+}
+
+/// Pure metadata classification after cleanup. Reports call rc and returned count always,
+/// SMC result only after transport/count acceptance, type only when it is the exact valid
+/// ui8-space type, and size only when it is exactly 1.
+priv fn smc_value_classify_metadata(
+    mut report: SmcValueReport,
+    call_rc: i32,
+    output_count: u64,
+    output: SmcKeyData,
+) {
+    let stage = smc_value_metadata_stage(call_rc, output_count, output)
+    report.metadata_call_rc = .Some(call_rc)
+    report.metadata_output_count = .Some(output_count)
+    if call_rc == SMC_IOKIT_SUCCESS && output_count == SMC_KEY_DATA_SIZE {
+        report.metadata_smc_result = .Some(output.result)
+    }
+    report.stage = stage
+    if stage == SmcValueStage.Complete {
+        report.data_type = .Some(output.key_info.data_type)
+        report.data_size = .Some(output.key_info.data_size)
+        return
+    }
+    if stage == SmcValueStage.MetadataSizeInvalid || stage == SmcValueStage.MetadataSizeMismatch {
+        report.data_type = .Some(output.key_info.data_type)
+    }
+}
+
+/// Pure value classification after cleanup. Accepts only transport success, exact returned
+/// count 80, and SMC result success; only then reads the first value byte. Never formats or
+/// interprets the byte as a percentage.
+priv fn smc_value_classify_value(
+    mut report: SmcValueReport,
+    call_rc: i32,
+    output_count: u64,
+    output: SmcKeyData,
+) {
+    let stage = smc_value_value_stage(call_rc, output_count, output)
+    report.value_call_rc = .Some(call_rc)
+    report.value_output_count = .Some(output_count)
+    if call_rc == SMC_IOKIT_SUCCESS && output_count == SMC_KEY_DATA_SIZE {
+        report.value_smc_result = .Some(output.result)
+    }
+    if stage != SmcValueStage.Complete {
+        report.stage = stage
+        return
+    }
+    report.value_byte = .Some(output.bytes[0u64])
+    match smc_value_cleanup_failure_stage(report) {
+        .Some(cleanup_stage) => {
+            report.stage = cleanup_stage
+        }
+        .None => {
+            report.stage = SmcValueStage.Complete
+        }
+    }
+}
+
+priv fn smc_value_stage_label(stage: SmcValueStage) -> str {
+    match stage {
+        .GateRejected => "gate_rejected",
+        .ValueGateRejected => "value_gate_rejected",
+        .RootNotAllowed => "root_not_allowed",
+        .TaskPortUnavailable => "task_port_unavailable",
+        .ServiceMatchingFailed => "service_matching_failed",
+        .ServiceLookupFailed => "service_lookup_failed",
+        .ServiceOpenFailed => "service_open_failed",
+        .ServiceOpenNullConnection => "service_open_null_connection",
+        .TaskDeallocateFailed => "task_deallocate_failed",
+        .ConnectionCloseFailed => "connection_close_failed",
+        .ServiceReleaseFailed => "service_release_failed",
+        .CleanupFailed => "cleanup_failed",
+        .MetadataConnectCallFailed => "metadata_connect_call_failed",
+        .MetadataOutputCountMismatch => "metadata_output_count_mismatch",
+        .MetadataSmcResultFailed => "metadata_smc_result_failed",
+        .MetadataTypeMissing => "metadata_type_missing",
+        .MetadataTypeMismatch => "metadata_type_mismatch",
+        .MetadataSizeInvalid => "metadata_size_invalid",
+        .MetadataSizeMismatch => "metadata_size_mismatch",
+        .ValueConnectCallFailed => "value_connect_call_failed",
+        .ValueOutputCountMismatch => "value_output_count_mismatch",
+        .ValueSmcResultFailed => "value_smc_result_failed",
+        .Complete => "complete",
+    }
+}
+
+priv fn smc_value_bool_label(value: Option<bool>) -> str {
+    match value {
+        .Some(true) => "yes",
+        .Some(false) => "no",
+        .None => "n/a",
+    }
+}
+
+priv fn smc_value_opt_i32_label(value: Option<i32>) -> str {
+    match value {
+        .Some(v) => {
+            let text = ""
+            std.text.push_i64(mut text, v.to_i64())
+            text
+        }
+        .None => "n/a",
+    }
+}
+
+priv fn smc_value_opt_u64_label(value: Option<u64>) -> str {
+    match value {
+        .Some(v) => {
+            let text = ""
+            std.text.push_u64(mut text, v)
+            text
+        }
+        .None => "n/a",
+    }
+}
+
+priv fn smc_value_opt_u8_label(value: Option<u8>) -> str {
+    match value {
+        .Some(v) => {
+            let text = ""
+            std.text.push_u64(mut text, v.to_u64())
+            text
+        }
+        .None => "n/a",
+    }
+}
+
+priv fn smc_value_append_opt_i32(mut text: str, name: str, value: Option<i32>) {
+    text.push(" ")
+    text.push(name)
+    text.push("=")
+    text.push(smc_value_opt_i32_label(value))
+}
+
+priv fn smc_value_append_opt_u64(mut text: str, name: str, value: Option<u64>) {
+    text.push(" ")
+    text.push(name)
+    text.push("=")
+    text.push(smc_value_opt_u64_label(value))
+}
+
+priv fn smc_value_append_opt_u8(mut text: str, name: str, value: Option<u8>) {
+    text.push(" ")
+    text.push(name)
+    text.push("=")
+    text.push(smc_value_opt_u8_label(value))
+}
+
+/// Formats the final one-line report after all cleanup calls completed. Both call raw return
+/// codes and counts are always included when a call was attempted; SMC results only after
+/// transport/count acceptance; metadata type/size only when valid; raw value byte only when
+/// the second reply was accepted.
+priv fn smc_value_format_report(report: SmcValueReport) -> str {
+    let text = "stage="
+    text.push(smc_value_stage_label(report.stage))
+    text.push(" non_root=")
+    text.push(smc_value_bool_label(report.non_root))
+    smc_value_append_opt_i32(mut text, "open_rc", report.open_rc)
+    smc_value_append_opt_i32(mut text, "meta_call_rc", report.metadata_call_rc)
+    smc_value_append_opt_u64(mut text, "meta_output_count", report.metadata_output_count)
+    match report.metadata_smc_result {
+        .Some(code) => {
+            text.push(" meta_smc_result=")
+            std.text.push_u64(mut text, code.to_u64())
+        }
+        .None => {}
+    }
+    match report.data_type {
+        .Some(code) => {
+            text.push(" meta_data_type=")
+            std.text.push_u64(mut text, code.to_u64())
+        }
+        .None => {}
+    }
+    match report.data_size {
+        .Some(size) => {
+            text.push(" meta_data_size=")
+            std.text.push_u64(mut text, size.to_u64())
+        }
+        .None => {}
+    }
+    smc_value_append_opt_i32(mut text, "value_call_rc", report.value_call_rc)
+    smc_value_append_opt_u64(mut text, "value_output_count", report.value_output_count)
+    match report.value_smc_result {
+        .Some(code) => {
+            text.push(" value_smc_result=")
+            std.text.push_u64(mut text, code.to_u64())
+        }
+        .None => {}
+    }
+    smc_value_append_opt_u8(mut text, "value_byte", report.value_byte)
+    text.push(" cleanup=task_dealloc:")
+    text.push(smc_value_opt_i32_label(report.task_dealloc_rc))
+    text.push(",service_release:")
+    text.push(smc_value_opt_i32_label(report.service_release_rc))
+    text.push(",connection_close:")
+    text.push(smc_value_opt_i32_label(report.connection_close_rc))
+    text.push("\n")
+    text
+}

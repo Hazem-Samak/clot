@@ -1,0 +1,96 @@
+namespace clot
+
+// Pure session-only runtime estimate for the popover (Blood 0.0.22).
+// Uses only observed percentage loss while explicitly discharging and disconnected.
+// No clocks, power APIs, FFI or other host capabilities are touched here.
+
+priv const RUNTIME_NS_PER_MINUTE: u64 = 60_000_000_000u64
+priv const RUNTIME_MIN_ELAPSED_NS: u64 = 600_000_000_000u64
+priv const RUNTIME_MAX_WINDOW_NS: u64 = 1_800_000_000_000u64
+priv const RUNTIME_MAX_GAP_NS: u64 = 600_000_000_000u64
+priv const RUNTIME_BUCKET_COUNT: u64 = 32u64
+priv const RUNTIME_MIN_LOSS: u64 = 3u64
+
+/// First observation in a one-minute bucket. Bursts within a bucket update only the
+/// session's latest reading, so they cannot evict older buckets or bias the rate.
+@derive(Copy)
+priv struct RuntimeBucket {
+    time_ns: u64,
+    percentage: u8,
+}
+
+/// Fixed-size rolling observation state. All-zero bytes are a valid empty session.
+@derive(Copy)
+priv struct RuntimeSession {
+    buckets: [RuntimeBucket; 32],
+    latest_ns: u64,
+    latest_percentage: u8,
+}
+
+priv fn empty_runtime() -> RuntimeSession {
+    RuntimeSession {
+        buckets: [RuntimeBucket { time_ns: 0, percentage: 0 }; 32],
+        latest_ns: 0u64,
+        latest_percentage: 0u8,
+    }
+}
+
+/// Records one reading at monotonic time `now` (nanoseconds).
+/// Invalid, non-discharging, AC/unknown or zero readings clear all state. Backwards time,
+/// gaps over ten minutes and percentage increases start a fresh session from this reading.
+priv fn observe_runtime(mut s: RuntimeSession, now: u64, reading: BatteryReading) {
+    if estimate_direction(reading) != .Some(EstimateDirection.Remaining) {
+        s = empty_runtime()
+        return
+    }
+    let .Some(percentage) = reading.percentage else { return }
+    if s.latest_percentage != 0 {
+        if now < s.latest_ns || now - s.latest_ns > RUNTIME_MAX_GAP_NS ||
+            percentage > s.latest_percentage.to_u64() ||
+            (now == s.latest_ns && percentage != s.latest_percentage.to_u64()) {
+            s = empty_runtime()
+        }
+    }
+    s.latest_ns = now
+    s.latest_percentage = percentage.to_u8()
+    let bucket = now / RUNTIME_NS_PER_MINUTE
+    let index = bucket % RUNTIME_BUCKET_COUNT
+    let slot = s.buckets[index]
+    if slot.percentage == 0 || slot.time_ns / RUNTIME_NS_PER_MINUTE != bucket {
+        s.buckets[index] = RuntimeBucket {
+            time_ns: now,
+            percentage: percentage.to_u8(),
+        }
+    }
+}
+
+/// Estimated minutes remaining at `now`, rounded to the nearest five minutes and validated
+/// by the shared 24-hour limit. None before ten minutes and 3% loss are observed, when stale
+/// beyond ten minutes, or when no sample inside the trailing 30-minute window is usable.
+priv fn runtime_minutes(s: RuntimeSession, now: u64) -> Option<i64> {
+    if now < s.latest_ns { return .None }
+    if now - s.latest_ns > RUNTIME_MAX_GAP_NS { return .None }
+    let latest = s.latest_percentage.to_u64()
+    if latest == 0u64 || latest > 100u64 { return .None }
+
+    let oldest_ns = s.latest_ns
+    let oldest_percent = latest
+    for i in 0..RUNTIME_BUCKET_COUNT {
+        let slot = s.buckets[i]
+        if slot.percentage == 0 || slot.time_ns >= oldest_ns { continue }
+        if s.latest_ns - slot.time_ns > RUNTIME_MAX_WINDOW_NS { continue }
+        oldest_ns = slot.time_ns
+        oldest_percent = slot.percentage.to_u64()
+    }
+    let elapsed = s.latest_ns - oldest_ns
+    if elapsed < RUNTIME_MIN_ELAPSED_NS { return .None }
+    if oldest_percent <= latest { return .None }
+    let loss = oldest_percent - latest
+    if loss < RUNTIME_MIN_LOSS { return .None }
+
+    // Bounded: latest <= 100, elapsed <= 30 min, loss <= 100.
+    let numerator = latest * elapsed
+    let denominator = loss * RUNTIME_NS_PER_MINUTE * 5
+    let nearest_five = ((numerator + denominator / 2) / denominator) * 5
+    validated_estimate_minutes(.Some(nearest_five.to_i64()))
+}

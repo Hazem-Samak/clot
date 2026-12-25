@@ -1,0 +1,520 @@
+namespace clot
+
+test "discharging battery reports percentage and disconnected external power" {
+    let sample = BatterySample {
+        present: .Some(true),
+        current_capacity: .Some(45i64),
+        max_capacity: .Some(100i64),
+        is_charging: .Some(false),
+        is_charged: .Some(false),
+        power_source: PowerSourceKind.BatteryPower,
+    }
+    let reading = BatteryReading.from_sample(sample)
+    assert reading.percentage == .Some(45u64)
+    assert reading.charging == ChargeState.Discharging
+    assert reading.external_power == ExternalPower.Disconnected
+}
+
+test "charging battery on AC power reports charging and connected external power" {
+    let sample = BatterySample {
+        present: .Some(true),
+        current_capacity: .Some(30i64),
+        max_capacity: .Some(100i64),
+        is_charging: .Some(true),
+        is_charged: .Some(false),
+        power_source: PowerSourceKind.AcPower,
+    }
+    let reading = BatteryReading.from_sample(sample)
+    assert reading.percentage == .Some(30u64)
+    assert reading.charging == ChargeState.Charging
+    assert reading.external_power == ExternalPower.Connected
+}
+
+test "fully charged battery on AC power reports charged" {
+    let sample = BatterySample {
+        present: .Some(true),
+        current_capacity: .Some(100i64),
+        max_capacity: .Some(100i64),
+        is_charging: .Some(false),
+        is_charged: .Some(true),
+        power_source: PowerSourceKind.AcPower,
+    }
+    let reading = BatteryReading.from_sample(sample)
+    assert reading.percentage == .Some(100u64)
+    assert reading.charging == ChargeState.Charged
+    assert reading.external_power == ExternalPower.Connected
+}
+
+test "battery held at 80 percent on AC power reports not charging" {
+    let sample = BatterySample {
+        present: .Some(true),
+        current_capacity: .Some(80i64),
+        max_capacity: .Some(100i64),
+        is_charging: .Some(false),
+        is_charged: .Some(false),
+        power_source: PowerSourceKind.AcPower,
+    }
+    let reading = BatteryReading.from_sample(sample)
+    assert reading.percentage == .Some(80u64)
+    assert reading.charging == ChargeState.NotCharging
+    assert reading.external_power == ExternalPower.Connected
+}
+
+test "percentage rounds correctly when max capacity is not 100" {
+    let two_thirds = BatterySample {
+        present: .Some(true),
+        current_capacity: .Some(2i64),
+        max_capacity: .Some(3i64),
+        is_charging: .Some(false),
+        is_charged: .Some(false),
+        power_source: PowerSourceKind.BatteryPower,
+    }
+    assert BatteryReading.from_sample(two_thirds).percentage == .Some(67u64)
+
+    let half = BatterySample {
+        present: .Some(true),
+        current_capacity: .Some(1i64),
+        max_capacity: .Some(2i64),
+        is_charging: .Some(false),
+        is_charged: .Some(false),
+        power_source: PowerSourceKind.BatteryPower,
+    }
+    assert BatteryReading.from_sample(half).percentage == .Some(50u64)
+}
+
+test "absent battery or missing capacities reports unavailable percentage" {
+    let absent = BatterySample {
+        present: .Some(false),
+        current_capacity: .Some(80i64),
+        max_capacity: .Some(100i64),
+        is_charging: .Some(false),
+        is_charged: .Some(false),
+        power_source: PowerSourceKind.AcPower,
+    }
+    let absent_reading = BatteryReading.from_sample(absent)
+    assert absent_reading.percentage is .None
+
+    let missing_max = BatterySample {
+        present: .Some(true),
+        current_capacity: .Some(80i64),
+        max_capacity: .None,
+        is_charging: .Some(false),
+        is_charged: .Some(false),
+        power_source: PowerSourceKind.AcPower,
+    }
+    assert BatteryReading.from_sample(missing_max).percentage is .None
+
+    let missing_current = BatterySample {
+        present: .Some(true),
+        current_capacity: .None,
+        max_capacity: .Some(100i64),
+        is_charging: .Some(false),
+        is_charged: .Some(false),
+        power_source: PowerSourceKind.AcPower,
+    }
+    assert BatteryReading.from_sample(missing_current).percentage is .None
+}
+
+test "invalid capacity readings are rejected without trapping" {
+    let zero_max = BatterySample {
+        present: .Some(true),
+        current_capacity: .Some(0i64),
+        max_capacity: .Some(0i64),
+        is_charging: .Some(false),
+        is_charged: .Some(false),
+        power_source: PowerSourceKind.BatteryPower,
+    }
+    assert BatteryReading.from_sample(zero_max).percentage is .None
+
+    let negative_current = BatterySample {
+        present: .Some(true),
+        current_capacity: .Some(-5i64),
+        max_capacity: .Some(100i64),
+        is_charging: .Some(false),
+        is_charged: .Some(false),
+        power_source: PowerSourceKind.BatteryPower,
+    }
+    assert BatteryReading.from_sample(negative_current).percentage is .None
+
+    let over_max = BatterySample {
+        present: .Some(true),
+        current_capacity: .Some(101i64),
+        max_capacity: .Some(100i64),
+        is_charging: .Some(false),
+        is_charged: .Some(false),
+        power_source: PowerSourceKind.BatteryPower,
+    }
+    assert BatteryReading.from_sample(over_max).percentage is .None
+
+    let absurd_max = BatterySample {
+        present: .Some(true),
+        current_capacity: .Some(1i64),
+        max_capacity: .Some(std.i64.MAX),
+        is_charging: .Some(false),
+        is_charged: .Some(false),
+        power_source: PowerSourceKind.BatteryPower,
+    }
+    assert BatteryReading.from_sample(absurd_max).percentage is .None
+}
+
+test "missing charging flags report unknown charging while keeping other fields" {
+    let sample = BatterySample {
+        present: .Some(true),
+        current_capacity: .Some(55i64),
+        max_capacity: .Some(100i64),
+        is_charging: .None,
+        is_charged: .None,
+        power_source: PowerSourceKind.AcPower,
+    }
+    let reading = BatteryReading.from_sample(sample)
+    assert reading.percentage == .Some(55u64)
+    assert reading.charging == ChargeState.Unknown
+    assert reading.external_power == ExternalPower.Connected
+}
+
+test "UPS power counts as connected external power" {
+    let sample = BatterySample {
+        present: .Some(true),
+        current_capacity: .Some(70i64),
+        max_capacity: .Some(100i64),
+        is_charging: .Some(false),
+        is_charged: .Some(false),
+        power_source: PowerSourceKind.UpsPower,
+    }
+    let reading = BatteryReading.from_sample(sample)
+    assert reading.charging == ChargeState.NotCharging
+    assert reading.external_power == ExternalPower.Connected
+}
+
+test "unavailable sample yields an unavailable reading" {
+    let reading = BatteryReading.from_sample(BatterySample.unavailable())
+    assert reading.percentage is .None
+    assert reading.charging == ChargeState.Unknown
+    assert reading.external_power == ExternalPower.Unknown
+    assert render_report(reading) == "Battery: unavailable\nCharging: unknown\nExternal power: unknown\n"
+}
+
+test "report formats the three monitor fields" {
+    let reading = BatteryReading {
+        percentage: .Some(80u64),
+        charging: ChargeState.NotCharging,
+        external_power: ExternalPower.Connected,
+    }
+    assert render_report(reading) == "Battery: 80%\nCharging: not charging\nExternal power: connected\n"
+
+    let charging = BatteryReading {
+        percentage: .Some(42u64),
+        charging: ChargeState.Charging,
+        external_power: ExternalPower.Connected,
+    }
+    assert render_report(charging) == "Battery: 42%\nCharging: charging\nExternal power: connected\n"
+}
+test "selects present internal battery among UPS and other sources" {
+    let candidates: [PowerSourceCandidate; 3] = [
+        PowerSourceCandidate { internal: false, present: .Some(true) },
+        PowerSourceCandidate { internal: true, present: .Some(true) },
+        PowerSourceCandidate { internal: false, present: .Some(true) },
+    ]
+    assert select_internal_battery(candidates) == .Some(1u64)
+}
+
+test "skips explicitly absent internal battery for another valid internal battery" {
+    let candidates: [PowerSourceCandidate; 3] = [
+        PowerSourceCandidate { internal: true, present: .Some(false) },
+        PowerSourceCandidate { internal: true, present: .Some(true) },
+        PowerSourceCandidate { internal: false, present: .Some(true) },
+    ]
+    assert select_internal_battery(candidates) == .Some(1u64)
+}
+
+test "prefers explicitly present internal battery over unknown presence" {
+    let candidates: [PowerSourceCandidate; 2] = [
+        PowerSourceCandidate { internal: true, present: .None },
+        PowerSourceCandidate { internal: true, present: .Some(true) },
+    ]
+    assert select_internal_battery(candidates) == .Some(1u64)
+
+    let unknown_only: [PowerSourceCandidate; 1] = [
+        PowerSourceCandidate { internal: true, present: .None },
+    ]
+    assert select_internal_battery(unknown_only) == .Some(0u64)
+}
+
+test "never substitutes a UPS or other external source for the internal battery" {
+    let ups_only: [PowerSourceCandidate; 1] = [
+        PowerSourceCandidate { internal: false, present: .Some(true) },
+    ]
+    assert select_internal_battery(ups_only) is .None
+
+    let ups_and_external: [PowerSourceCandidate; 2] = [
+        PowerSourceCandidate { internal: false, present: .Some(true) },
+        PowerSourceCandidate { internal: false, present: .None },
+    ]
+    assert select_internal_battery(ups_and_external) is .None
+}
+
+test "absent internal battery is rejected when no valid internal battery exists" {
+    let absent_only: [PowerSourceCandidate; 1] = [
+        PowerSourceCandidate { internal: true, present: .Some(false) },
+    ]
+    assert select_internal_battery(absent_only) is .None
+
+    let absent_internal_with_ups: [PowerSourceCandidate; 2] = [
+        PowerSourceCandidate { internal: true, present: .Some(false) },
+        PowerSourceCandidate { internal: false, present: .Some(true) },
+    ]
+    assert select_internal_battery(absent_internal_with_ups) is .None
+
+    let empty: [PowerSourceCandidate; 0] = []
+    assert select_internal_battery(empty) is .None
+}
+
+test "explicitly absent battery suppresses battery state but keeps external power" {
+    let absent_charging = BatterySample {
+        present: .Some(false),
+        current_capacity: .Some(80i64),
+        max_capacity: .Some(100i64),
+        is_charging: .Some(true),
+        is_charged: .Some(false),
+        power_source: PowerSourceKind.AcPower,
+    }
+    let absent_charging_reading = BatteryReading.from_sample(absent_charging)
+    assert absent_charging_reading.percentage is .None
+    assert absent_charging_reading.charging == ChargeState.Unknown
+    assert absent_charging_reading.external_power == ExternalPower.Connected
+    assert render_report(absent_charging_reading) == "Battery: unavailable\nCharging: unknown\nExternal power: connected\n"
+
+    let absent_charged = BatterySample {
+        present: .Some(false),
+        current_capacity: .Some(100i64),
+        max_capacity: .Some(100i64),
+        is_charging: .Some(false),
+        is_charged: .Some(true),
+        power_source: PowerSourceKind.BatteryPower,
+    }
+    let absent_charged_reading = BatteryReading.from_sample(absent_charged)
+    assert absent_charged_reading.percentage is .None
+    assert absent_charged_reading.charging == ChargeState.Unknown
+    assert absent_charged_reading.external_power == ExternalPower.Disconnected
+
+    let absent_discharging = BatterySample {
+        present: .Some(false),
+        current_capacity: .Some(50i64),
+        max_capacity: .Some(100i64),
+        is_charging: .Some(false),
+        is_charged: .Some(false),
+        power_source: PowerSourceKind.BatteryPower,
+    }
+    let absent_discharging_reading = BatteryReading.from_sample(absent_discharging)
+    assert absent_discharging_reading.percentage is .None
+    assert absent_discharging_reading.charging == ChargeState.Unknown
+    assert absent_discharging_reading.external_power == ExternalPower.Disconnected
+
+    let absent_unknown_power = BatterySample {
+        present: .Some(false),
+        current_capacity: .Some(50i64),
+        max_capacity: .Some(100i64),
+        is_charging: .Some(true),
+        is_charged: .Some(true),
+        power_source: PowerSourceKind.Unknown,
+    }
+    let absent_unknown_reading = BatteryReading.from_sample(absent_unknown_power)
+    assert absent_unknown_reading.percentage is .None
+    assert absent_unknown_reading.charging == ChargeState.Unknown
+    assert absent_unknown_reading.external_power == ExternalPower.Unknown
+}
+
+test "contradictory charging flags report unknown charging" {
+    let both_true = BatterySample {
+        present: .Some(true),
+        current_capacity: .Some(50i64),
+        max_capacity: .Some(100i64),
+        is_charging: .Some(true),
+        is_charged: .Some(true),
+        power_source: PowerSourceKind.AcPower,
+    }
+    let both_true_reading = BatteryReading.from_sample(both_true)
+    assert both_true_reading.percentage == .Some(50u64)
+    assert both_true_reading.charging == ChargeState.Unknown
+    assert both_true_reading.external_power == ExternalPower.Connected
+
+    let charging_without_external = BatterySample {
+        present: .Some(true),
+        current_capacity: .Some(50i64),
+        max_capacity: .Some(100i64),
+        is_charging: .Some(true),
+        is_charged: .Some(false),
+        power_source: PowerSourceKind.BatteryPower,
+    }
+    let charging_without_external_reading = BatteryReading.from_sample(charging_without_external)
+    assert charging_without_external_reading.percentage == .Some(50u64)
+    assert charging_without_external_reading.charging == ChargeState.Unknown
+    assert charging_without_external_reading.external_power == ExternalPower.Disconnected
+
+    let both_true_on_ups = BatterySample {
+        present: .Some(true),
+        current_capacity: .Some(50i64),
+        max_capacity: .Some(100i64),
+        is_charging: .Some(true),
+        is_charged: .Some(true),
+        power_source: PowerSourceKind.UpsPower,
+    }
+    let both_true_on_ups_reading = BatteryReading.from_sample(both_true_on_ups)
+    assert both_true_on_ups_reading.charging == ChargeState.Unknown
+    assert both_true_on_ups_reading.external_power == ExternalPower.Connected
+}
+
+test "charged flag with disconnected external power reports unknown charging" {
+    let charged_without_external = BatterySample {
+        present: .Some(true),
+        current_capacity: .Some(100i64),
+        max_capacity: .Some(100i64),
+        is_charging: .Some(false),
+        is_charged: .Some(true),
+        power_source: PowerSourceKind.BatteryPower,
+    }
+    let reading = BatteryReading.from_sample(charged_without_external)
+    assert reading.percentage == .Some(100u64)
+    assert reading.charging == ChargeState.Unknown
+    assert reading.external_power == ExternalPower.Disconnected
+
+    let charged_with_missing_charging_flag = BatterySample {
+        present: .Some(true),
+        current_capacity: .Some(90i64),
+        max_capacity: .Some(100i64),
+        is_charging: .None,
+        is_charged: .Some(true),
+        power_source: PowerSourceKind.BatteryPower,
+    }
+    let missing_flag_reading = BatteryReading.from_sample(charged_with_missing_charging_flag)
+    assert missing_flag_reading.percentage == .Some(90u64)
+    assert missing_flag_reading.charging == ChargeState.Unknown
+    assert missing_flag_reading.external_power == ExternalPower.Disconnected
+}
+
+priv fn observed_omitted_charged_sample() -> BatterySample {
+    BatterySample {
+        present: .Some(true),
+        current_capacity: .Some(80i64),
+        max_capacity: .Some(100i64),
+        is_charging: .Some(false),
+        is_charged: .None,
+        charged_key: ChargedKeyState.Omitted,
+        power_source: PowerSourceKind.BatteryPower,
+        power_source_provenance: PowerSourceProvenance.DirectAgrees,
+    }
+}
+
+test "observed omitted charged sample reports discharging and report" {
+    let reading = BatteryReading.from_sample(observed_omitted_charged_sample())
+    assert reading.percentage == .Some(80u64)
+    assert reading.charging == ChargeState.Discharging
+    assert reading.external_power == ExternalPower.Disconnected
+    assert render_report(reading) == "Battery: 80%\nCharging: discharging\nExternal power: disconnected\n"
+}
+
+test "omitted charged rule needs present true and charging false" {
+    let sample = observed_omitted_charged_sample()
+    sample.present = .None
+    assert BatteryReading.from_sample(sample).charging == ChargeState.Unknown
+
+    let sample = observed_omitted_charged_sample()
+    sample.present = .Some(false)
+    let absent = BatteryReading.from_sample(sample)
+    assert absent.percentage is .None
+    assert absent.charging == ChargeState.Unknown
+    assert absent.external_power == ExternalPower.Disconnected
+
+    let sample = observed_omitted_charged_sample()
+    sample.is_charging = .None
+    assert BatteryReading.from_sample(sample).charging == ChargeState.Unknown
+
+    let sample = observed_omitted_charged_sample()
+    sample.is_charging = .Some(true)
+    assert BatteryReading.from_sample(sample).charging == ChargeState.Unknown
+
+    // Explicit false/false behavior is unchanged.
+    let sample = observed_omitted_charged_sample()
+    sample.is_charged = .Some(false)
+    sample.charged_key = ChargedKeyState.Bool
+    assert BatteryReading.from_sample(sample).charging == ChargeState.Discharging
+}
+
+test "omitted charged rule rejects malformed, failed and present charged" {
+    let sample = observed_omitted_charged_sample()
+    sample.charged_key = ChargedKeyState.WrongType
+    let wrong_type = BatteryReading.from_sample(sample)
+    assert wrong_type.percentage == .Some(80u64)
+    assert wrong_type.charging == ChargeState.Unknown
+    assert wrong_type.external_power == ExternalPower.Disconnected
+
+    let sample = observed_omitted_charged_sample()
+    sample.charged_key = ChargedKeyState.LookupFailed
+    assert BatteryReading.from_sample(sample).charging == ChargeState.Unknown
+
+    let sample = observed_omitted_charged_sample()
+    sample.charged_key = ChargedKeyState.Bool
+    assert BatteryReading.from_sample(sample).charging == ChargeState.Unknown
+
+    let sample = observed_omitted_charged_sample()
+    sample.is_charged = .Some(true)
+    sample.charged_key = ChargedKeyState.Bool
+    assert BatteryReading.from_sample(sample).charging == ChargeState.Unknown
+}
+
+test "omitted charged rule needs agreeing battery source and no percentage" {
+    let sample = observed_omitted_charged_sample()
+    sample.power_source = PowerSourceKind.AcPower
+    let on_ac = BatteryReading.from_sample(sample)
+    assert on_ac.charging == ChargeState.Unknown
+    assert on_ac.external_power == ExternalPower.Connected
+
+    sample.power_source = PowerSourceKind.UpsPower
+    let on_ups = BatteryReading.from_sample(sample)
+    assert on_ups.charging == ChargeState.Unknown
+    assert on_ups.external_power == ExternalPower.Connected
+
+    sample.power_source = PowerSourceKind.Unknown
+    sample.power_source_provenance = PowerSourceProvenance.ProviderFallback
+    let unknown_source = BatteryReading.from_sample(sample)
+    assert unknown_source.charging == ChargeState.Unknown
+    assert unknown_source.external_power == ExternalPower.Unknown
+
+    sample.power_source = PowerSourceKind.BatteryPower
+    let fallback = BatteryReading.from_sample(sample)
+    assert fallback.charging == ChargeState.Unknown
+    assert fallback.external_power == ExternalPower.Disconnected
+
+    sample.power_source_provenance = PowerSourceProvenance.DirectDisagrees
+    let disagreeing = BatteryReading.from_sample(sample)
+    assert disagreeing.charging == ChargeState.Unknown
+    assert disagreeing.external_power == ExternalPower.Disconnected
+
+    sample.power_source_provenance = PowerSourceProvenance.DirectAgrees
+    assert BatteryReading.from_sample(sample).charging == ChargeState.Discharging
+
+    sample.current_capacity = .None
+    sample.max_capacity = .None
+    let no_percentage = BatteryReading.from_sample(sample)
+    assert no_percentage.percentage is .None
+    assert no_percentage.charging == ChargeState.Discharging
+
+    sample.current_capacity = .Some(37i64)
+    sample.max_capacity = .Some(100i64)
+    let other_percentage = BatteryReading.from_sample(sample)
+    assert other_percentage.percentage == .Some(37u64)
+    assert other_percentage.charging == ChargeState.Discharging
+    assert render_report(other_percentage) == "Battery: 37%\nCharging: discharging\nExternal power: disconnected\n"
+}
+
+test "live power source read returns a coherent reading" {
+    provide { PowerSourcesSys } {
+        let sample = read_sample()
+        let reading = BatteryReading.from_sample(sample)
+        let coherent = match reading.percentage {
+            .Some(percent) => percent <= 100u64,
+            .None => true,
+        }
+        assert coherent
+    }
+}

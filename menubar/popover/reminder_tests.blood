@@ -1,0 +1,177 @@
+namespace clot
+
+// Pure offline tests for the local reminder model. No clocks, preference
+// stores, notifications, files or other host capabilities are touched.
+
+priv fn reminder_t_at(enabled: bool, minutes: u64) -> Reminder {
+    Reminder {
+        enabled: enabled,
+        minutes: minutes,
+    }
+}
+
+test "reminder default is disabled at 09:00" {
+    let r = default_reminder()
+    assert !r.enabled
+    assert r.minutes == 540u64
+    assert r == reminder_t_at(false, 540u64)
+    assert reminder_encode(r) == .Some(540u64)
+    assert reminder_decode(540i64) == .Some(r)
+}
+
+test "reminder encode and decode roundtrip every five-minute time in both states" {
+    let minutes: u64 = 0u64
+    let count: u64 = 0u64
+    while minutes <= 1435u64 {
+        let off = reminder_t_at(false, minutes)
+        let on = reminder_t_at(true, minutes)
+        let off_code = minutes
+        let on_code = 1440u64 + minutes
+        assert reminder_encode(off) == .Some(off_code)
+        assert reminder_encode(on) == .Some(on_code)
+        assert reminder_decode(off_code.to_i64()) == .Some(off)
+        assert reminder_decode(on_code.to_i64()) == .Some(on)
+        minutes += 5u64
+        count += 1u64
+    }
+    assert count == 288u64
+}
+
+test "reminder decode accepts exactly the valid codes and rejects malformed ones" {
+    let accepted: u64 = 0u64
+    let code: i64 = -6000i64
+    while code <= 6000i64 {
+        let valid = code >= 0i64 && code <= 2875i64 && code % 5i64 == 0i64
+        let decoded = reminder_decode(code)
+        assert decoded.is_some() == valid
+        if valid { accepted += 1u64 }
+        code += 1i64
+    }
+    // 288 disabled codes (0..=1435) plus 288 enabled codes (1440..=2875).
+    assert accepted == 576u64
+}
+
+test "reminder decode rejects negative, out-of-range, off-grid and huge codes" {
+    for bad in [std.i64.MIN, -5i64, 1439i64, 1441i64, 2880i64, 1000000000000i64, std.i64.MAX] {
+        assert reminder_decode(bad) is .None
+    }
+}
+
+test "reminder encode rejects malformed values and accepts the boundaries" {
+    for bad in [
+        1u64, 2u64, 3u64, 4u64, 6u64, 7u64, 59u64, 61u64, 539u64,
+        1431u64, 1434u64, 1436u64, 1439u64, 1440u64, 1445u64, 2875u64, std.u64.MAX,
+    ] {
+        assert reminder_encode(reminder_t_at(false, bad)) is .None
+        assert reminder_encode(reminder_t_at(true, bad)) is .None
+    }
+    assert reminder_encode(reminder_t_at(false, 0u64)) == .Some(0u64)
+    assert reminder_encode(reminder_t_at(false, 1435u64)) == .Some(1435u64)
+    assert reminder_encode(reminder_t_at(true, 0u64)) == .Some(1440u64)
+    assert reminder_encode(reminder_t_at(true, 1435u64)) == .Some(2875u64)
+}
+
+test "reminder edit changes only the selected hour or minute and never enables" {
+    let off = reminder_t_at(false, 9u64 * 60u64 + 35u64)
+    let on = reminder_t_at(true, 9u64 * 60u64 + 35u64)
+
+    // 09:35 off: hour edits keep 35 minutes and stay off.
+    assert reminder_edit(off, true, 0i64) == .Some(reminder_t_at(false, 35u64))
+    assert reminder_edit(off, true, 17i64) == .Some(reminder_t_at(false, 17u64 * 60u64 + 35u64))
+    assert reminder_edit(off, true, 23i64) == .Some(reminder_t_at(false, 23u64 * 60u64 + 35u64))
+    // 09:35 off: minute edits keep hour 09 and stay off.
+    assert reminder_edit(off, false, 0i64) == .Some(reminder_t_at(false, 540u64))
+    assert reminder_edit(off, false, 4i64) == .Some(reminder_t_at(false, 560u64))
+    assert reminder_edit(off, false, 11i64) == .Some(reminder_t_at(false, 595u64))
+
+    assert reminder_edit(on, true, 0i64) == .Some(reminder_t_at(true, 35u64))
+    assert reminder_edit(on, false, 11i64) == .Some(reminder_t_at(true, 595u64))
+    assert reminder_edit(on, true, 23i64) == .Some(reminder_t_at(true, 1415u64))
+
+    // A default reminder stays disabled through edits, and the edited time roundtrips.
+    let .Some(hourly) = reminder_edit(default_reminder(), true, 7i64) else {
+        assert false
+        return
+    }
+    assert !hourly.enabled
+    assert hourly.minutes == 420u64
+    let .Some(minuted) = reminder_edit(hourly, false, 11i64) else {
+        assert false
+        return
+    }
+    assert !minuted.enabled
+    assert minuted.minutes == 475u64
+    assert reminder_encode(minuted) == .Some(475u64)
+    assert reminder_decode(475i64) == .Some(minuted)
+}
+
+test "reminder edit preserves the other field and enabled for every valid time and index" {
+    let minutes: u64 = 0u64
+    let checked: u64 = 0u64
+    while minutes <= 1435u64 {
+        let off = reminder_t_at(false, minutes)
+        let on = reminder_t_at(true, minutes)
+        let hour_index: i64 = 0i64
+        while hour_index <= 23i64 {
+            let hour = hour_index.to_u64()
+            let expected = hour * 60u64 + minutes % 60u64
+            assert reminder_edit(off, true, hour_index) == .Some(reminder_t_at(false, expected))
+            assert reminder_edit(on, true, hour_index) == .Some(reminder_t_at(true, expected))
+            hour_index += 1i64
+            checked += 1u64
+        }
+        let minute_index: i64 = 0i64
+        while minute_index <= 11i64 {
+            let expected = (minutes / 60u64) * 60u64 + minute_index.to_u64() * 5u64
+            assert reminder_edit(off, false, minute_index) == .Some(reminder_t_at(false, expected))
+            assert reminder_edit(on, false, minute_index) == .Some(reminder_t_at(true, expected))
+            minute_index += 1i64
+            checked += 1u64
+        }
+        minutes += 5u64
+    }
+    assert checked == 288u64 * 36u64
+}
+
+test "reminder edit rejects invalid values and indexes before arithmetic" {
+    let off = reminder_t_at(false, 540u64)
+    let on = reminder_t_at(true, 540u64)
+    for bad_hour in [-1i64, -60i64, 24i64, 25i64, 48i64, 60i64, 1440i64, std.i64.MIN, std.i64.MAX] {
+        assert reminder_edit(off, true, bad_hour) is .None
+        assert reminder_edit(on, true, bad_hour) is .None
+    }
+    for bad_minute in [-1i64, -5i64, 12i64, 13i64, 24i64, 60i64, 1440i64, std.i64.MIN, std.i64.MAX] {
+        assert reminder_edit(off, false, bad_minute) is .None
+        assert reminder_edit(on, false, bad_minute) is .None
+    }
+    for bad in [
+        1u64, 4u64, 7u64, 59u64, 539u64, 1431u64,
+        1436u64, 1439u64, 1440u64, 1445u64, std.u64.MAX,
+    ] {
+        let bad_off = reminder_t_at(false, bad)
+        let bad_on = reminder_t_at(true, bad)
+        assert reminder_edit(bad_off, true, 0i64) is .None
+        assert reminder_edit(bad_off, false, 0i64) is .None
+        assert reminder_edit(bad_on, true, 23i64) is .None
+        assert reminder_edit(bad_on, false, 11i64) is .None
+        // Invalid indexes alongside invalid values remain rejected.
+        assert reminder_edit(bad_off, true, -1i64) is .None
+        assert reminder_edit(bad_on, false, std.i64.MAX) is .None
+    }
+}
+
+test "reminder digits zero-pads single digits and leaves larger values plain" {
+    let padded = ["00", "01", "02", "03", "04", "05", "06", "07", "08", "09"]
+    let i: u64 = 0u64
+    while i < 10u64 {
+        assert reminder_digits(i) == padded[i]
+        i += 1u64
+    }
+    assert reminder_digits(10u64) == "10"
+    assert reminder_digits(11u64) == "11"
+    assert reminder_digits(23u64) == "23"
+    assert reminder_digits(59u64) == "59"
+    assert reminder_digits(99u64) == "99"
+    assert reminder_digits(100u64) == "100"
+    assert reminder_digits(std.u64.MAX) == "18446744073709551615"
+}

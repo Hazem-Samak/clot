@@ -1,0 +1,72 @@
+namespace clot
+
+priv const POWER_REFRESH_KEY: str = "ClotPowerRefreshSeconds"
+priv const POWER_ROW_HEIGHT: f64 = 36.0f64
+priv const POWER_VALUE_TAG: i64 = 11201
+
+priv fn read_power_index() -> i64 needs { ClotSys, SettingsSys, PopSys, std.mem.Arena } {
+    let .Some(value) = stored_choice(POWER_REFRESH_KEY) else { return DEFAULT_POWER_INDEX }
+    for i in 0..POWER_INTERVALS.len() {
+        let seconds = POWER_INTERVALS[i]
+        if ClotSys.same_text(value, nsstr("${seconds}")) { return i.to_i64() }
+    }
+    DEFAULT_POWER_INDEX
+}
+
+priv fn save_power_index(index: i64) -> bool needs { ClotSys, SettingsSys, PopSys, std.mem.Arena } {
+    let .Some(seconds) = interval_seconds(index) else { return false }
+    save_choice(POWER_REFRESH_KEY, seconds)
+}
+
+priv fn add_power_row(header: Obj, load: Option<i64>) -> bool needs { ClotSys, PopSys, OverviewSys, std.mem.Arena } {
+    let height = PopSys.surface_bounds(header).size.height
+    let top = height - 30.0f64 - POWER_ROW_HEIGHT
+    let .Some(pal) = overview_palette(overview_is_dark()) else { return false }
+    let .Some(caption) = overview_font(false, 12.0f64, 0.3f64) else { return false }
+    let .Some(font) = overview_font(true, 15.0f64, 0.3f64) else { return false }
+    let tip = nsstr("Estimated power used by your Mac. Change the refresh interval in Settings.")
+    let line = overview_rect(OVERVIEW_PAD, top, OVERVIEW_INNER, 1.0f64, height)
+    if !overview_add_box(header, move line, pal.card_border, pal.card_border, 0.0f64, false, null_obj()) { return false }
+    let title = nsstr("System Load")
+    let frame = overview_rect(OVERVIEW_PAD, top + 10.0f64, 175.0f64, 16.0f64, height)
+    if !overview_add_label(header, move frame, title, caption, pal.text_secondary, OVERVIEW_ALIGN_LEFT, title, .Some(tip)) { return false }
+    let .Some(label) = OverviewSys.label_with_string(OverviewSys.nstextfield_cls(), nsstr(flow_text(load))) else { return false }
+    PopSys.tag_control(label, POWER_VALUE_TAG)
+    OverviewSys.set_font(label, font)
+    OverviewSys.set_text_color(label, pal.text_primary)
+    OverviewSys.set_alignment(label, OVERVIEW_ALIGN_RIGHT)
+    OverviewSys.set_tool_tip(label, tip)
+    let value = overview_rect(212.0f64, top + 8.0f64, 100.0f64, 20.0f64, height)
+    OverviewSys.set_frame(label, move value)
+    OverviewSys.add_subview(header, label)
+    true
+}
+
+priv fn stop_power(observer: Obj, pop: Obj) needs { ClotSys, PopSys } {
+    if observer.raw == 0 || pop.raw == 0 { return }
+    PopSys.cancel_timer(PopSys.base_class(), observer, ClotSys.sel_register_name(c"clotPowerTick:").raw, pop)
+}
+
+priv fn schedule_power(p: Platform) needs { ClotSys, PopSys, SettingsSys, std.mem.Arena } {
+    let pop = p.surface.pop
+    stop_power(p.observer, pop)
+    if pop.raw == 0 || !PopSys.shown(pop) { return }
+    PopSys.schedule(p.observer, ClotSys.sel_register_name(c"clotPowerTick:").raw, pop, power_delay(read_power_index()))
+}
+
+// Look up the current field each time: a normal battery update can replace the
+// entire controller. A tick never launches a child or refreshes the review deadline.
+priv fn power_tick(ptr: std.ffi.Ptr<u8>, pop: Obj) needs { ClotSys, PopSys, SettingsSys, DetailSys, PowerSourcesSys, std.Unsafe, std.mem.Arena } {
+    let p = read_platform(ptr)
+    if pop.raw == 0 || pop.raw != p.surface.pop.raw || !PopSys.shown(pop) { return }
+    let .Some(controller) = PopSys.current_controller(pop) else { return }
+    let .Some(root) = PopSys.current_view(controller) else { return }
+    let .Some(label) = PopSys.find_tag(root, POWER_VALUE_TAG) else { return }
+    let next = read_system_load()
+    if next != p.surface.live_load {
+        p.surface.live_load = next
+        write_platform(ptr, p)
+        ClotSys.set_label_text(label, nsstr(flow_text(next)))
+    }
+    schedule_power(p)
+}

@@ -1,0 +1,43 @@
+name: Feature request
+description: Suggest an improvement to Clot.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Clot keeps the standard monitor and CLI read-only, and charge-limit
+        changes are explicit, confirmed and never retried automatically. Please
+        describe the problem before proposing a solution. Do not include personal
+        or hardware identifiers.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What are you trying to do, and what gets in the way today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: What should Clot do instead?
+    validations:
+      required: true
+  - type: dropdown
+    id: boundaries
+    attributes:
+      label: Does this affect a safety or privacy boundary?
+      options:
+        - Read-only monitoring or UI polish
+        - Local History, Battery Info or export
+        - Charge-limit controls (preview)
+        - Privacy, permissions or login items
+        - Not sure
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Optional. Mention workarounds or other approaches.

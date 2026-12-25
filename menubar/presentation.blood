@@ -1,0 +1,104 @@
+namespace clot
+
+/// Display-ready text and SF Symbol name for the menu-bar shell.
+///
+/// Every field is a plain `str` so the AppKit shell can hand it straight to AppKit without
+/// importing any presentation logic. The native NSMenu heading ("Clot") is owned by the shell.
+@derive(Eq, Show)
+pub struct MenuText {
+    /// Menu-bar title: "80%", or an em dash when no valid fresh percentage is available.
+    pub title: str,
+    /// Battery row, e.g. "Battery: 80%" or "Battery: unavailable".
+    pub battery: str,
+    /// Charging row: "Charging", "Fully charged", "Not charging", "Discharging", or
+    /// "Charging status unknown".
+    pub charging: str,
+    /// Power-source row: "External power connected", "On battery power", or
+    /// "Power source unknown".
+    pub power: str,
+    /// Freshness, retry, or manual-refresh hint; empty in the normal fresh automatic state.
+    pub hint: str,
+    /// VoiceOver-friendly summary of the status and any hint.
+    pub tooltip: str,
+    /// Monochrome SF Symbol name: "drop.fill" with a valid fresh percentage, "drop" otherwise.
+    pub symbol: str,
+}
+
+/// Menu-bar title when no valid fresh percentage is available.
+priv const MENU_UNAVAILABLE_TITLE: str = "—"
+priv const MENU_SYMBOL_FULL: str = "drop.fill"
+priv const MENU_SYMBOL_UNAVAILABLE: str = "drop"
+
+/// Builds every menu-bar string from one validated reading plus its freshness, whether
+/// automatic updates are available, and whether a bounded retry timer is armed.
+///
+/// A percentage is shown only when it is fresh and within 0..=100. A stale reading never shows
+/// the old percentage or the old charging state as current; independently valid external power
+/// still survives. For a fresh reading, charging and external power survive a missing or
+/// invalid percentage. The text reports observed state only: it never claims a charge limit,
+/// battery health, or controls.
+priv fn menu_text(reading: BatteryReading, stale: bool, automatic: bool, retrying: bool) -> MenuText {
+    let percentage = menu_shown_percentage(reading.percentage, stale)
+    let title = match percentage {
+        .Some(percent) => "${percent}%",
+        .None => MENU_UNAVAILABLE_TITLE,
+    }
+    let battery = match percentage {
+        .Some(percent) => "Battery: ${percent}%",
+        .None => "Battery: unavailable",
+    }
+    let charging_state = if stale { ChargeState.Unknown } else { reading.charging }
+    let charging = menu_charging_text(charging_state)
+    let power = menu_power_text(reading.external_power)
+    let hint = menu_hint_text(stale, automatic, retrying)
+    let tooltip = if hint.is_empty() {
+        "Clot. ${battery}. ${charging}. ${power}."
+    } else {
+        "Clot. ${battery}. ${charging}. ${power}. ${hint}."
+    }
+    let symbol = match percentage {
+        .Some(_) => MENU_SYMBOL_FULL,
+        .None => MENU_SYMBOL_UNAVAILABLE,
+    }
+    MenuText { title, battery, charging, power, hint, tooltip, symbol }
+}
+
+/// Returns the percentage only when it is fresh and inside 0..=100.
+priv fn menu_shown_percentage(percentage: Option<u64>, stale: bool) -> Option<u64> {
+    if stale { return .None }
+    match percentage {
+        .Some(percent) if percent <= 100u64 => .Some(percent),
+        .Some(_) => .None,
+        .None => .None,
+    }
+}
+
+priv fn menu_charging_text(state: ChargeState) -> str {
+    match state {
+        ChargeState.Charging => "Charging",
+        ChargeState.Charged => "Fully charged",
+        ChargeState.NotCharging => "Not charging",
+        ChargeState.Discharging => "Discharging",
+        ChargeState.Unknown => "Charging status unknown",
+    }
+}
+
+priv fn menu_power_text(power: ExternalPower) -> str {
+    match power {
+        ExternalPower.Connected => "External power connected",
+        ExternalPower.Disconnected => "On battery power",
+        ExternalPower.Unknown => "Power source unknown",
+    }
+}
+
+priv fn menu_hint_text(stale: bool, automatic: bool, retrying: bool) -> str {
+    if !stale {
+        if automatic { return "" }
+        return "Manual refresh only"
+    }
+    if automatic {
+        if retrying { return "Reading unavailable — retrying automatically" }
+        return "Reading unavailable — refresh to retry"
+    }
+    "Manual refresh only — reading unavailable"
+}

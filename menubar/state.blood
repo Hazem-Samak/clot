@@ -1,0 +1,265 @@
+namespace clot
+
+// Pure menu-bar monitor state machine for Blood 0.0.22.
+//
+// Shared interface (namespace clot, staged with `battery.blood`):
+//   menu_initial() -> MenuState
+//   menu_transition(mut state, event: u32, reading: BatteryReading) -> u32 flags
+//   MenuState is Copy with fixed-size fields; public fields are reading, stale, automatic,
+//   retrying.
+//
+// Events:
+//   1 start with automatic notifications   2 start without (manual updates)
+//   3 source event                          4 manual refresh
+//   5 sleep                                 6 wake
+//   7 pending refresh dispatch              8 first/second retry timer expired
+//   9 read completion (only event using reading)  10 quit
+//
+// Flags returned:
+//   1 enqueue one asynchronous event 7      2 request one read now (caller then
+//                                             delivers event 9 synchronously)
+//   4 render                                8 schedule retry in 5 s
+//   16 schedule retry in 30 s               32 cancel pending retry timer
+//   64 teardown
+//
+// `stale` means presentation must not show `reading.percentage` as current.
+// `automatic` is true while automatic source notifications are active.
+// `retrying` is true only while a bounded retry timer is armed.
+// The platform owns the observation clock and initial timestamp display.
+
+@derive(Copy)
+pub struct MenuState {
+    pub reading: BatteryReading,
+    pub stale: bool,
+    pub automatic: bool,
+    pub retrying: bool,
+    priv started: bool,
+    priv sleeping: bool,
+    priv torn_down: bool,
+    priv in_flight: bool,
+    priv pending: bool,
+    priv dispatch_queued: bool,
+    priv retries: u8,
+    priv generation: u64,
+    priv read_generation: u64,
+}
+
+priv const MENU_EVENT_START_AUTO: u32 = 1u32
+priv const MENU_EVENT_START_MANUAL: u32 = 2u32
+priv const MENU_EVENT_SOURCE: u32 = 3u32
+priv const MENU_EVENT_MANUAL_REFRESH: u32 = 4u32
+priv const MENU_EVENT_SLEEP: u32 = 5u32
+priv const MENU_EVENT_WAKE: u32 = 6u32
+priv const MENU_EVENT_DISPATCH: u32 = 7u32
+priv const MENU_EVENT_RETRY_TIMER: u32 = 8u32
+priv const MENU_EVENT_COMPLETION: u32 = 9u32
+priv const MENU_EVENT_QUIT: u32 = 10u32
+
+priv const MENU_FLAG_ENQUEUE_DISPATCH: u32 = 1u32
+priv const MENU_FLAG_READ_NOW: u32 = 2u32
+priv const MENU_FLAG_RENDER: u32 = 4u32
+priv const MENU_FLAG_RETRY_5S: u32 = 8u32
+priv const MENU_FLAG_RETRY_30S: u32 = 16u32
+priv const MENU_FLAG_CANCEL_RETRY: u32 = 32u32
+priv const MENU_FLAG_TEARDOWN: u32 = 64u32
+
+pub fn menu_initial() -> MenuState {
+    MenuState {
+        reading: BatteryReading.from_sample(BatterySample.unavailable()),
+        stale: true,
+        automatic: false,
+        retrying: false,
+        started: false,
+        sleeping: false,
+        torn_down: false,
+        in_flight: false,
+        pending: false,
+        dispatch_queued: false,
+        retries: 0u8,
+        generation: 0u64,
+        read_generation: 0u64,
+    }
+}
+
+/// Starts one non-overlapping read. Cancels any pending retry timer and optionally resets
+/// the transient retry budget for a fresh external trigger.
+priv fn menu_begin_read(mut state: MenuState, reset_retries: bool) -> u32 {
+    let flags: u32 = MENU_FLAG_READ_NOW
+    if state.retrying {
+        state.retrying = false
+        flags = flags | MENU_FLAG_CANCEL_RETRY
+    }
+    if reset_retries { state.retries = 0u8 }
+    state.in_flight = true
+    state.read_generation = state.generation
+    state.pending = false
+    flags
+}
+
+/// Marks a coalesced follow-up refresh. Returns the enqueue flag only for the first request
+/// in a burst; completion of the in-flight read consumes `pending` and starts the follow-up.
+priv fn menu_defer_refresh(mut state: MenuState) -> u32 {
+    if state.pending { return 0u32 }
+    state.pending = true
+    if state.dispatch_queued { return 0u32 }
+    state.dispatch_queued = true
+    MENU_FLAG_ENQUEUE_DISPATCH
+}
+
+pub fn menu_transition(mut state: MenuState, event: u32, reading: BatteryReading) -> u32 {
+    if state.torn_down { return 0u32 }
+
+    if event == MENU_EVENT_QUIT {
+        state.torn_down = true
+        state.generation += 1u64
+        state.in_flight = false
+        state.pending = false
+        state.dispatch_queued = false
+        state.retries = 0u8
+        state.automatic = false
+        let flags: u32 = MENU_FLAG_TEARDOWN
+        if state.retrying {
+            state.retrying = false
+            flags = flags | MENU_FLAG_CANCEL_RETRY
+        }
+        return flags
+    }
+
+    if event == MENU_EVENT_START_AUTO || event == MENU_EVENT_START_MANUAL {
+        if state.started { return 0u32 }
+        state.started = true
+        state.automatic = event == MENU_EVENT_START_AUTO
+        state.sleeping = false
+        state.stale = true
+        state.retries = 0u8
+        return menu_begin_read(mut state, true) | MENU_FLAG_RENDER
+    }
+
+    if !state.started { return 0u32 }
+
+    if event == MENU_EVENT_SLEEP {
+        if state.sleeping { return 0u32 }
+        state.sleeping = true
+        state.generation += 1u64
+        state.stale = true
+        state.reading = BatteryReading.from_sample(BatterySample.unavailable())
+        state.pending = false
+        state.dispatch_queued = false
+        state.retries = 0u8
+        let flags: u32 = MENU_FLAG_RENDER
+        if state.retrying {
+            state.retrying = false
+            flags = flags | MENU_FLAG_CANCEL_RETRY
+        }
+        return flags
+    }
+
+    if event == MENU_EVENT_WAKE {
+        if !state.sleeping {
+            // Wake while already awake recovers a missed sleep notification or an armed retry.
+            // Coalesce only when a read or pending follow-up already owns the next refresh;
+            // a queued dispatch with no pending work can never start a read.
+            if state.in_flight || state.pending { return 0u32 }
+            let flags: u32 = menu_begin_read(mut state, true)
+            // A fresh reading refreshes silently; stale or retrying state repaints immediately.
+            if state.stale || (flags & MENU_FLAG_CANCEL_RETRY) != 0u32 {
+                return flags | MENU_FLAG_RENDER
+            }
+            return flags
+        }
+        state.sleeping = false
+        state.stale = true
+        state.retries = 0u8
+        let flags: u32 = MENU_FLAG_RENDER
+        if state.in_flight {
+            // The old synchronous read still owns the slot; finish it, discard its reading,
+            // then start this single follow-up refresh.
+            if !state.pending {
+                state.pending = true
+                if !state.dispatch_queued {
+                    state.dispatch_queued = true
+                    flags = flags | MENU_FLAG_ENQUEUE_DISPATCH
+                }
+            }
+            return flags
+        }
+        return flags | menu_begin_read(mut state, true)
+    }
+
+    if event == MENU_EVENT_COMPLETION {
+        if !state.in_flight { return 0u32 }
+        state.in_flight = false
+        let current = !state.sleeping && state.read_generation == state.generation
+        if !current {
+            // Late completion from before sleep; discard it even while still asleep.
+            // A wake that arrived while the old read owned the slot leaves one follow-up.
+            if !state.sleeping && state.pending {
+                return menu_begin_read(mut state, true)
+            }
+            return 0u32
+        }
+        state.reading = reading
+        let flags: u32 = MENU_FLAG_RENDER
+        if reading.percentage is .Some(_) {
+            state.stale = false
+            state.retries = 0u8
+            if state.retrying {
+                state.retrying = false
+                flags = flags | MENU_FLAG_CANCEL_RETRY
+            }
+        } else {
+            // Missing/invalid percentage is stale; keep any partial AC fields from reading.
+            state.stale = true
+            if !state.pending && !state.retrying && state.retries < 2u8 {
+                state.retries += 1u8
+                state.retrying = true
+                if state.retries == 1u8 {
+                    flags = flags | MENU_FLAG_RETRY_5S
+                } else {
+                    flags = flags | MENU_FLAG_RETRY_30S
+                }
+            }
+        }
+        if state.pending {
+            return flags | menu_begin_read(mut state, true)
+        }
+        return flags
+    }
+
+    if state.sleeping { return 0u32 }
+
+    if event == MENU_EVENT_SOURCE {
+        if !state.automatic { return 0u32 }
+        if state.in_flight { return menu_defer_refresh(mut state) }
+        if state.pending { return 0u32 }
+        state.pending = true
+        if state.dispatch_queued { return 0u32 }
+        state.dispatch_queued = true
+        let flags: u32 = MENU_FLAG_ENQUEUE_DISPATCH
+        if state.retrying {
+            state.retrying = false
+            flags = flags | MENU_FLAG_CANCEL_RETRY
+        }
+        return flags
+    }
+
+    if event == MENU_EVENT_MANUAL_REFRESH {
+        if state.in_flight { return menu_defer_refresh(mut state) }
+        return menu_begin_read(mut state, true)
+    }
+
+    if event == MENU_EVENT_DISPATCH {
+        state.dispatch_queued = false
+        if state.in_flight || !state.pending { return 0u32 }
+        return menu_begin_read(mut state, true)
+    }
+
+    if event == MENU_EVENT_RETRY_TIMER {
+        if state.in_flight || !state.retrying { return 0u32 }
+        state.retrying = false
+        if state.pending { return 0u32 }
+        return menu_begin_read(mut state, false)
+    }
+
+    0u32
+}

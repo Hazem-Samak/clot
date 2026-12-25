@@ -1,0 +1,272 @@
+namespace clot
+
+/// Additional read-only IOKit registry access, used only for the AppleSmartBattery fallback.
+priv extern service DetailSys {
+    fn cf_number_is_float_type(number: std.ffi.Ptr<u8>) -> u8 = "CFNumberIsFloatType";
+
+    fn io_service_matching(class_name: std.ffi.CStr) -> Option<std.ffi.Ptr<u8>> = "IOServiceMatching";
+    fn io_service_get_matching_service(main_port: u32, matching: std.ffi.Ptr<u8>) -> u32 = "IOServiceGetMatchingService";
+    fn io_registry_entry_create_cf_property(entry: u32, key: std.ffi.Ptr<u8>, allocator: Option<std.ffi.Ptr<u8>>, options: u32) -> Option<std.ffi.Ptr<u8>> = "IORegistryEntryCreateCFProperty";
+    fn io_object_release(object: u32) -> i32 = "IOObjectRelease";
+}
+
+/// kIOMainPortDefault.
+priv const K_IO_MAIN_PORT_DEFAULT: u32 = 0u32
+
+/// Reads health, cycle count and temperature for the single present internal battery.
+///
+/// Any missing, mistyped, out-of-range or ambiguous reading fails closed. When IOPS omits health,
+/// capacity keys from the verified battery's BatteryData dictionary may supply an estimate. When
+/// IOPS omits CycleCount, the verified battery's CycleCount may supply it.
+priv fn battery_details() -> BatteryDetails needs { PowerSourcesSys, DetailSys } {
+    let (details, _) = details_snapshot(.None)
+    details
+}
+
+// Reuse this description for the optional time estimate. Classic menus
+// don't request one. The popover independently verifies the displayed reading.
+priv fn details_snapshot(reading: Option<BatteryReading>) -> (BatteryDetails, Option<i64>) needs { PowerSourcesSys, DetailSys } {
+    let missing: Option<i64> = .None
+    let blob = match PowerSourcesSys.copy_info() {
+        .Some(value) => value,
+        .None => return (no_details(), missing),
+    }
+    defer PowerSourcesSys.cf_release(blob)
+
+    let list = match PowerSourcesSys.copy_list(blob) {
+        .Some(value) => value,
+        .None => return (no_details(), missing),
+    }
+    defer PowerSourcesSys.cf_release(list)
+
+    if PowerSourcesSys.cf_get_type_id(list) != PowerSourcesSys.cf_array_get_type_id() {
+        return (no_details(), missing)
+    }
+    let count = PowerSourcesSys.cf_array_get_count(list)
+    if count <= 0i64 || count > 128i64 { return (no_details(), missing) }
+
+    let selected: Option<u64> = .None
+    for i in 0..count.to_u64() {
+        let candidate = candidate_at(list, blob, i.to_i64())
+        if candidate.internal && candidate.present == .Some(true) {
+            if selected.is_some() { return (no_details(), missing) }
+            selected = .Some(i)
+        }
+    }
+    let .Some(index) = selected else { return (no_details(), missing) }
+    let .Some(description) = description_at(list, blob, index) else { return (no_details(), missing) }
+    let minutes = match reading {
+        .Some(sample) => time_estimate(blob, description, sample),
+        .None => missing,
+    }
+    (details_from_description(description), minutes)
+}
+
+@derive(Copy)
+priv enum HealthRead {
+    Present(BatteryHealth),
+    Missing,
+    Invalid,
+}
+
+@derive(Copy)
+priv enum CycleRead {
+    Valid(i64),
+    Missing,
+    Invalid,
+}
+
+@derive(Copy)
+priv struct RegistryFallback {
+    cycles: Option<i64>,
+    health_estimate_percent: Option<i64>,
+}
+
+priv fn details_from_description(
+    description: std.ffi.Ptr<u8>,
+) -> BatteryDetails needs { PowerSourcesSys, DetailSys } {
+    let health_read = read_iops_health(description)
+    let cycle_read = read_iops_cycles(description)
+    let temperature = read_iops_temperature(description)
+
+    let health_missing = match health_read {
+        HealthRead.Missing => true,
+        _ => false,
+    }
+    let cycles_missing = match cycle_read {
+        CycleRead.Missing => true,
+        _ => false,
+    }
+    let fallback = read_registry_fallback(cycles_missing, health_missing)
+
+    let health = match health_read {
+        HealthRead.Present(value) => value,
+        HealthRead.Missing => match fallback.health_estimate_percent {
+            .Some(percent) => BatteryHealth.Estimated(percent),
+            .None => BatteryHealth.Unknown,
+        },
+        HealthRead.Invalid => BatteryHealth.Unknown,
+    }
+    let cycles = match cycle_read {
+        CycleRead.Valid(value) => Option.Some(value),
+        CycleRead.Missing => fallback.cycles,
+        CycleRead.Invalid => Option<i64>.None,
+    }
+    BatteryDetails { health, cycles, temperature }
+}
+
+priv fn read_iops_health(description: std.ffi.Ptr<u8>) -> HealthRead needs { PowerSourcesSys } {
+    let value = match lookup_dictionary_value(description, c"BatteryHealth") {
+        DictionaryLookup.Found(found) => found,
+        DictionaryLookup.Omitted => return HealthRead.Missing,
+        DictionaryLookup.LookupFailed => return HealthRead.Invalid,
+    }
+    if PowerSourcesSys.cf_get_type_id(value) != PowerSourcesSys.cf_string_get_type_id() {
+        return HealthRead.Invalid
+    }
+    if cf_string_equals(value, c"Good") { return HealthRead.Present(BatteryHealth.Good) }
+    if cf_string_equals(value, c"Fair") { return HealthRead.Present(BatteryHealth.Fair) }
+    if cf_string_equals(value, c"Poor") { return HealthRead.Present(BatteryHealth.Poor) }
+    HealthRead.Invalid
+}
+
+priv fn read_iops_cycles(description: std.ffi.Ptr<u8>) -> CycleRead needs { PowerSourcesSys, DetailSys } {
+    let value = match lookup_dictionary_value(description, c"CycleCount") {
+        DictionaryLookup.Found(found) => found,
+        DictionaryLookup.Omitted => return CycleRead.Missing,
+        DictionaryLookup.LookupFailed => return CycleRead.Invalid,
+    }
+    match read_integer_value(value) {
+        .Some(cycles) => {
+            if cycles_in_range(cycles) { CycleRead.Valid(cycles) } else { CycleRead.Invalid }
+        }
+        .None => CycleRead.Invalid,
+    }
+}
+
+priv fn read_iops_temperature(description: std.ffi.Ptr<u8>) -> Option<i64> needs { PowerSourcesSys, DetailSys } {
+    let value = match lookup_dictionary_value(description, c"Temperature") {
+        DictionaryLookup.Found(found) => found,
+        DictionaryLookup.Omitted => return .None,
+        DictionaryLookup.LookupFailed => return .None,
+    }
+    match read_integer_value(value) {
+        .Some(temperature) => {
+            if temperature_in_range(temperature) { .Some(temperature) } else { .None }
+        }
+        .None => .None,
+    }
+}
+
+/// Validates a CFNumber as a non-floating integer and reads it as SInt64.
+priv fn read_integer_value(value: std.ffi.Ptr<u8>) -> Option<i64> needs { PowerSourcesSys, DetailSys } {
+    if PowerSourcesSys.cf_get_type_id(value) != PowerSourcesSys.cf_number_get_type_id() {
+        return .None
+    }
+    if DetailSys.cf_number_is_float_type(value) != 0u8 { return .None }
+    let out: i64 = 0i64
+    if PowerSourcesSys.cf_number_get_value(value, CF_NUMBER_SINT64, mut out) == 0u8 {
+        return .None
+    }
+    .Some(out)
+}
+
+priv fn read_registry_fallback(
+    need_cycles: bool,
+    need_estimate: bool,
+) -> RegistryFallback needs { PowerSourcesSys, DetailSys } {
+    let empty = RegistryFallback { cycles: .None, health_estimate_percent: .None }
+    if !need_cycles && !need_estimate { return empty }
+
+    let matching = match DetailSys.io_service_matching(c"AppleSmartBattery") {
+        .Some(value) => value,
+        .None => return empty,
+    }
+    // IOServiceGetMatchingService consumes the matching dictionary reference.
+    let service = DetailSys.io_service_get_matching_service(K_IO_MAIN_PORT_DEFAULT, matching)
+    if service == 0u32 { return empty }
+    defer release_io_object(service)
+
+    if !registry_battery_installed(service) { return empty }
+
+    let cycles: Option<i64> = if need_cycles { registry_cycle_count(service) } else { .None }
+    let estimate: Option<i64> = if need_estimate { registry_health_estimate(service) } else { .None }
+    RegistryFallback { cycles, health_estimate_percent: estimate }
+}
+
+priv fn release_io_object(object: u32) needs { DetailSys } {
+    let _ = DetailSys.io_object_release(object)
+}
+
+/// Creates an owned copy of one registry property. The caller must CFRelease a returned value.
+priv fn copy_registry_property(
+    service: u32,
+    key: std.ffi.CStr,
+) -> Option<std.ffi.Ptr<u8>> needs { PowerSourcesSys, DetailSys } {
+    let key_ref = match make_cf_string(key) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    defer PowerSourcesSys.cf_release(key_ref)
+    DetailSys.io_registry_entry_create_cf_property(service, key_ref, Option.None, 0u32)
+}
+
+/// A verified battery must publish BatteryInstalled as the CFBoolean true.
+priv fn registry_battery_installed(service: u32) -> bool needs { PowerSourcesSys, DetailSys } {
+    let value = match copy_registry_property(service, c"BatteryInstalled") {
+        .Some(found) => found,
+        .None => return false,
+    }
+    defer PowerSourcesSys.cf_release(value)
+    if PowerSourcesSys.cf_get_type_id(value) != PowerSourcesSys.cf_boolean_get_type_id() {
+        return false
+    }
+    PowerSourcesSys.cf_boolean_get_value(value) != 0u8
+}
+
+priv fn registry_cycle_count(service: u32) -> Option<i64> needs { PowerSourcesSys, DetailSys } {
+    let value = match copy_registry_property(service, c"CycleCount") {
+        .Some(found) => found,
+        .None => return .None,
+    }
+    defer PowerSourcesSys.cf_release(value)
+    match read_integer_value(value) {
+        .Some(cycles) => {
+            if cycles_in_range(cycles) { .Some(cycles) } else { .None }
+        }
+        .None => .None,
+    }
+}
+
+/// Reads only FullChargeCapacity and DesignCapacity from the BatteryData dictionary.
+priv fn registry_health_estimate(service: u32) -> Option<i64> needs { PowerSourcesSys, DetailSys } {
+    let data = match copy_registry_property(service, c"BatteryData") {
+        .Some(found) => found,
+        .None => return .None,
+    }
+    defer PowerSourcesSys.cf_release(data)
+    if PowerSourcesSys.cf_get_type_id(data) != PowerSourcesSys.cf_dictionary_get_type_id() {
+        return .None
+    }
+    let full = match read_integer_key(data, c"FullChargeCapacity") {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let design = match read_integer_key(data, c"DesignCapacity") {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    health_estimate(full, design)
+}
+
+priv fn read_integer_key(
+    dictionary: std.ffi.Ptr<u8>,
+    key: std.ffi.CStr,
+) -> Option<i64> needs { PowerSourcesSys, DetailSys } {
+    let value = match lookup_dictionary_value(dictionary, key) {
+        DictionaryLookup.Found(found) => found,
+        DictionaryLookup.Omitted => return .None,
+        DictionaryLookup.LookupFailed => return .None,
+    }
+    read_integer_value(value)
+}

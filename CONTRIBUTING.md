@@ -1,0 +1,73 @@
+# Contributing to Clot
+
+Clot is a macOS battery monitor written in Blood. It has a one-shot CLI (the root package) and a menu-bar app (`menubar/`). The standard CLI and menu-bar app are **read-only** and use public IOPowerSources APIs. Charge-limit previews are separate, local experiments.
+
+## Licensing
+
+- Clot is licensed under **GPL-3.0-only**.
+- The bundled OpenMono Regular and SemiBold fonts are separate third-party assets under the **SIL Open Font License 1.1**. Preserve the upstream license and keep the source and file hashes in `menubar/fonts/README.md` current.
+- Do not change the project's license or add assets with conflicting terms as part of an unrelated change.
+
+## Project boundaries
+
+Keep the standard build read-only and narrow:
+
+- It reads battery and power-source state through public IOPowerSources APIs. It has no charging controls, privileged helper, SMC entry point, login item, sleep prevention, or root requirement.
+- The CLI (`main.blood`, `battery.blood`, `power_sources.blood`, `report.blood`) stays independent of the menu bar, preview, policy, and SMC packages. Its contract is one sample rendered as the three-line `Battery` / `Charging` / `External power` report.
+- The menu bar is a separate package. `state.blood` and `presentation.blood` stay testable without AppKit; `platform.blood` owns AppKit and run-loop work.
+- `menubar/popover/`, `menubar/preview/` and `menubar/experimental/` are opt-in, separately bundled experiments. Keep their FFI, preference, login-item, and charge-control code out of the standard build. The import checks in `menubar/build.sh` are part of this boundary. Persisted History exists only in the Phase 10 popover preview, through `menubar/popover/history_io.blood` and `history_file.m`. Classic builds stage `plain.blood`, whose `StoreSys` stub reuses `objc_release`; standard, Phase 9 and Phase 8.6 builds must not gain `clot_history_*` symbols or History filesystem imports. For non-popover builds, `check_imports` in `menubar/build.sh` rejects History-bridge filesystem imports such as `open`, `rename`, `unlink`, `fsync`, `fchmod`, `mkdir`, `stat`, `fstat`, `read`, `pread`, `close` and `chmod`; `write` remains allowed as a pre-existing runtime import.
+- `policy/` is a pure, simulated advisory model with no hardware or command effects. It is not imported by production code.
+- `smc/` diagnostics are isolated and disabled by default. The `.blood.in` templates stay disabled unless a live attempt has separate explicit approval.
+
+### Honest state and privacy
+
+- Display the configured limit only from a successful system read. "Not charging" does not identify a charge limit, optimized charging, or another cause; a percentage does not establish a limit or a "Holding" state.
+- Missing, malformed, or contradictory readings must fail closed to unavailable/unknown. Never reuse an old percentage as a current reading. Keep the documented freshness, sleep/wake, and bounded-retry behavior.
+- The current standard build sends no battery data over the network and contains no telemetry, analytics, accounts, or credential handling. Call out any change that would add network access, telemetry, account/credential handling, or new persisted data so it can be reviewed explicitly.
+- The standard menu bar shows locally read percentage, charging status, external power, and last-update time. The Phase 9 and 10 previews also read health, cycles, and temperature (including an `AppleSmartBattery` registry fallback when needed), store their display preferences in separate `NSUserDefaults` domains, and can register a login item through `SMAppService`.
+- The Phase 10 preview also saves local History in format v2 (`CLOTHIST`, version 2; decoder reads v1 and upgrades on the next save; maximum valid file 656,672 bytes) at `~/Library/Application Support/local.clot.menubar.preview10/history.bin`. Per occupied five-minute bucket, for up to 30 days, it keeps battery level, low/high, charging and discharging flags and bucket bounds; System Load count, sum, peak and last time; and aggregate battery capacity (design capacity, full-charge capacity in mAh and latest reading timestamp). It contains no serial numbers, hardware identifiers, usernames, hostnames, paths, app usage or screen content. Its Battery Info window computes local estimates from that file (the 24 h runtime estimate is shown only when the newest recorded sample is at most 30 minutes old), and **Export CSV…** writes 13 aggregate columns with UTC timestamps to `~/Downloads/Clot-History-YYYYMMDD-HHMMSS.csv` only on an explicit click. The preview also keeps local preferences in its own defaults domain, including `ClotMenuBarDisplay` and `ClotOnboardingSeen`. Previews send no data over the network and add no telemetry, accounts or credentials. Clearing instructions are in the [menu-bar guide](menubar/README.md#saved-history-0118).
+- Use synthetic values in tests, fixtures, and examples. Do not put real serial numbers, battery identifiers, usernames, hostnames, credentials, or unsanitized device logs and screenshots in the repository or a report.
+
+## Development and verification
+
+Prerequisites are macOS with Apple Command Line Tools and **Blood 0.0.22**. That is the only pinned toolchain version; `menubar/build.sh` checks it and runs with offline settings. The deployment target is macOS 13 or later.
+
+From the project root, run the routine offline suite with:
+
+```sh
+./menubar/build.sh --test
+```
+
+This stages temporary packages and runs check, lint, and native-engine tests in development and release modes using synthetic values (39 menu/state and presentation, 36 panel, 273 preview, 12 policy). It does not open a power source or change charging. The menu/state and presentation suites include the wake and retry recovery cases; the preview suite includes the History v2 store codec tests (31, including legacy v1 decode and re-encode, CRC table parity and ring-wrap ordering), 40 battery History, 20 System Load, 12 Health, 37 Insights, 10 flow, 25 settings-model and 8 onboarding-model tests. `--test` also compiles `menubar/popover/history_file_test.m` against `history_file.m` with `-Wall -Wextra -Werror` and runs the file bridge tests in temporary directories. The file bridge test inspects the real Application Support path only as a string and never creates or reads it, and checks the Downloads export path shape without creating files.
+
+Local builds:
+
+```sh
+./menubar/build.sh                 # standard read-only app: build/Clot.app
+./menubar/build.sh --popover       # Phase 10 preview: build/Phase-10/Clot.app
+./menubar/build.sh --preview       # Phase 9 preview: build/Phase-9/Clot.app
+./menubar/build.sh --experimental  # Phase 8.6 charge-limit preview: build/Phase-8.6/Clot.app
+```
+
+Bundles are ad-hoc signed for local use only, with no Developer ID or notarization. Building does not launch or install the app; quit any existing copy before replacing or opening a preview. Preview charge-limit controls are for supervised testing only.
+
+For `policy/` changes, use only its isolated synthetic checks described in `policy/README.md`. For `smc/` changes, use only the isolated offline checks in `smc/README.md` and keep the templates disabled.
+
+### Do not run as routine verification
+
+- **Do not run unfiltered `blood test` at the project root.** The root `battery_tests.blood` suite ends with a live battery hardware test. Run only the offline suite above unless a live test is specifically approved.
+- Do not run live charge-limit or charging tests, live SMC probes, login-item registration tests, or physical plug/sleep/wake experiments as part of an ordinary change. They require separate explicit approval and a supervised, reversible plan with the recovery checks in `docs/standalone-charge-control.md` and `smc/README.md`.
+- Never run SMC diagnostics as root, with `sudo`, or by seeking elevated privileges.
+- Do not treat a simulated result or one machine's trial as proof of cutoff behavior. The 100% choice has only been tested in simulation.
+
+## Review expectations
+
+Clot-specific review looks for:
+
+1. **Read-only boundary and isolation.** No charging writes, helper, root path, SMC access, private framework, login item, sleep prevention or History persistence leaks into the standard CLI or menu bar. Preview and experimental code remain separately built and signed with their own bundle identifiers. CLI modules remain free of UI and preview dependencies.
+2. **Observable, fail-closed behavior.** Tests cover missing, wrong-type, omitted, malformed, and contradictory power-source values; source fallback and disagreement; stale/unavailable transitions; coalesced refresh; bounded retries; and sleep/wake. History files fail closed on corrupt, oversized, symlinked or unreadable input, and a failed save never presents saved data as current. UI and docs must not claim a limit, cutoff, or cause that was not observed.
+3. **Native and FFI safety.** Callbacks stay on the main thread, source and timer ownership is explicit, teardown is idempotent and leaves no callback able to run afterward, and new imports are reflected in the package manifest and build import checks. Prefer synthetic fakes over live hardware.
+4. **CLI compatibility.** Keep the three-line report and the pure core intact when changing shared battery code. Do not import menu-bar, preview, policy, or SMC code into the CLI.
+5. **Evidence and scope.** State which offline tests you ran and what they do not prove. Keep simulated, physical, and preview observations distinct, and avoid broad compatibility or safety claims from a single trial.
+6. **Privacy and assets.** Keep fixtures and screenshots synthetic or redacted. Preserve OFL notices and font integrity. Do not add data collection, network access, or credential handling without making it explicit for review.
+7. **Documentation.** Update `menubar/README.md`, `docs/charging-architecture.md`, or the relevant package README when behavior, build outputs, test counts, or safety boundaries change.

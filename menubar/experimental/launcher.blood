@@ -1,0 +1,239 @@
+namespace clot
+
+// Preview only. Keep the task until the next menu interaction; never wait for or
+// terminate a panel that may be verifying a change.
+
+priv const LIMIT_TITLE: str = "Charge Limit…"
+priv const LIMIT_EXECUTABLE: str = "ClotLimit"
+priv const LIMIT_SYMBOL: str = "battery.75"
+priv const LIMIT_MESSAGE_TITLE: str = "Charge Limit couldn’t be opened"
+priv const LIMIT_MESSAGE_DETAIL: str = "ClotLimit is missing from this copy of Clot or macOS could not launch it. Nothing was changed."
+priv const LIMIT_MESSAGE_BUTTON: str = "OK"
+priv const LIMIT_SELECTOR: std.ffi.CStr = c"clotChargeLimit:"
+
+priv const LIMIT_EMPTY_KEY: str = ""
+
+/// Experimental-only bindings: Foundation bundle/task/alert plus the few AppKit calls used to add
+/// one menu row. Kept separate from platform.blood's ClotSys; all symbols live in
+/// menubar/experimental/package.blood (the base manifest plus these additions).
+priv extern service ClotLauncherSys {
+    @objc_class("NSBundle") fn nsbundle_cls() -> Obj
+    @objc_class("NSTask") fn nstask_cls() -> Obj
+    @objc_class("NSAlert") fn nsalert_cls() -> Obj
+    @objc_class("NSArray") fn nsarray_cls() -> Obj
+    @objc("terminationStatus") fn termination_status(task: Obj) -> i32
+    @objc("mainBundle") fn main_bundle(cls: Obj) -> Option<Obj>
+    @objc("executableURL") fn executable_url(bundle: Obj) -> Option<Obj>
+    @objc("URLByDeletingLastPathComponent") fn url_deleting_last_component(url: Obj) -> Option<Obj>
+    @objc("URLByAppendingPathComponent:isDirectory:") fn url_appending_component(url: Obj, component: Obj, is_directory: bool) -> Option<Obj>
+    @objc("array") fn empty_array(cls: Obj) -> Option<Obj>
+    @objc("setExecutableURL:") fn set_executable_url(task: Obj, url: Obj)
+    @objc("setArguments:") fn set_arguments(task: Obj, arguments: Obj)
+    @objc("launchAndReturnError:") fn launch_and_return_error(task: Obj, error_out: u64) -> bool
+    @objc("isRunning") fn is_running(task: Obj) -> bool
+    @objc("setMessageText:") fn alert_set_message_text(alert: Obj, text: Obj)
+    @objc("setInformativeText:") fn alert_set_informative_text(alert: Obj, text: Obj)
+    @objc("addButtonWithTitle:") fn alert_add_button(alert: Obj, title: Obj) -> Option<Obj>
+    @objc("runModal") fn alert_run_modal(alert: Obj) -> i64
+    @objc("activateIgnoringOtherApps:") fn activate_ignoring_other_apps(app: Obj, flag: bool)
+
+    @c_symbol("clot_menu_charge_limit_imp") fn charge_limit_imp_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, Sel, Obj) -> ()>;
+}
+
+/// Builds the sibling ClotLimit URL from mainBundle.executableURL and launches it with the supplied
+/// arguments (or no arguments for the legacy picker). Returns the retained (+1) task on success, None when any step fails.
+priv fn limit_launch_child(args: Option<Obj>) -> Option<Obj> needs { ClotSys, ClotLauncherSys, std.mem.Arena } {
+    let bundle = match ClotLauncherSys.main_bundle(ClotLauncherSys.nsbundle_cls()) {
+        .Some(found) => found,
+        .None => return .None,
+    }
+    let executable = match ClotLauncherSys.executable_url(bundle) {
+        .Some(found) => found,
+        .None => return .None,
+    }
+    let directory = match ClotLauncherSys.url_deleting_last_component(executable) {
+        .Some(found) => found,
+        .None => return .None,
+    }
+    let sibling = match ClotLauncherSys.url_appending_component(directory, nsstr(LIMIT_EXECUTABLE), false) {
+        .Some(found) => found,
+        .None => return .None,
+    }
+    let allocated = match ClotSys.alloc(ClotLauncherSys.nstask_cls()) {
+        .Some(found) => found,
+        .None => return .None,
+    }
+    let task = match ClotSys.init(allocated) {
+        .Some(found) => found,
+        .None => return .None,
+    }
+    let arguments = match args {
+        .Some(list) => list,
+        .None => match ClotLauncherSys.empty_array(ClotLauncherSys.nsarray_cls()) {
+            .Some(found) => found,
+            .None => {
+                ClotSys.objc_release(task)
+                return .None
+            }
+        }
+    }
+    // Give NSTask a real NSError** out-slot rather than NULL; any NSError written there is
+    // autoreleased like every other Cocoa out-value and needs no release.
+    let error_slot = match ClotSys.calloc_mem(1u64, 8u64) {
+        .Some(found) => found,
+        .None => {
+            ClotSys.objc_release(task)
+            return .None
+        }
+    }
+    ClotLauncherSys.set_executable_url(task, sibling)
+    ClotLauncherSys.set_arguments(task, arguments)
+    let launched = ClotLauncherSys.launch_and_return_error(task, error_slot.raw())
+    ClotSys.free_mem(error_slot)
+    if launched {
+        .Some(task)
+    } else {
+        ClotSys.objc_release(task)
+        .None
+    }
+}
+
+/// Surfaces a launch failure with a native alert. Only called on an explicit click when no child
+/// is running. Brings the accessory app forward so the alert is visible, and blocks only on the
+/// alert itself (never on a child).
+priv fn limit_show_failure(title: str, detail: str) needs { ClotSys, ClotLauncherSys, std.mem.Arena } {
+    let app = ClotSys.shared_application(ClotSys.nsapplication_cls())
+    if app.raw != 0u64 {
+        ClotLauncherSys.activate_ignoring_other_apps(app, true)
+    }
+    let allocated = match ClotSys.alloc(ClotLauncherSys.nsalert_cls()) {
+        .Some(found) => found,
+        .None => return,
+    }
+    let alert = match ClotSys.init(allocated) {
+        .Some(found) => found,
+        .None => return,
+    }
+    ClotLauncherSys.alert_set_message_text(alert, nsstr(title))
+    ClotLauncherSys.alert_set_informative_text(alert, nsstr(detail))
+    style_notice(alert, ClotLauncherSys.alert_add_button(alert, nsstr(LIMIT_MESSAGE_BUTTON)))
+    let _ = ClotLauncherSys.alert_run_modal(alert)
+    ClotSys.objc_release(alert)
+}
+
+/// Only an explicit menu action enters this function. An abnormal exit may follow a
+/// successful system change, so require dismissal before another attempt.
+priv fn limit_request_launch(this: std.ffi.Ptr<u8>) needs { ClotSys, ClotLauncherSys, std.Unsafe, std.mem.Arena } {
+    let .Some(p_ptr) = platform_from_self(this) else { return }
+    let p = read_platform(p_ptr)
+    if !p.alive || p.extension_busy { return }
+    if p.extension_task.raw != 0u64 && ClotLauncherSys.is_running(p.extension_task) { return }
+    let previous = p.extension_task
+    p.extension_busy = true
+    p.extension_task = null_obj()
+    write_platform(p_ptr, p)
+
+    // A modal failure alert can pump events, including teardown. Retain the observer
+    // and recover its context from the cleared-on-teardown ivar after the alert.
+    let owner = ClotSys.objc_retain(p.observer)
+    defer ClotSys.objc_release(owner)
+    let interrupted = previous.raw != 0u64 && ClotLauncherSys.termination_status(previous) != 0i32
+    if previous.raw != 0u64 { ClotSys.objc_release(previous) }
+    let child = if interrupted {
+        limit_show_failure("Check your charge limit", "The previous panel closed unexpectedly. Check System Settings → Battery → Charging before trying again.")
+        null_obj()
+    } else {
+        match limit_launch_child(.None) {
+            .Some(task) => task,
+            .None => {
+                limit_show_failure(LIMIT_MESSAGE_TITLE, LIMIT_MESSAGE_DETAIL)
+                null_obj()
+            }
+        }
+    }
+    let .Some(active) = platform_from_self(this) else {
+        if child.raw != 0u64 { ClotSys.objc_release(child) }
+        return
+    }
+    let saved = read_platform(active)
+    saved.extension_task = child
+    saved.extension_busy = false
+    write_platform(active, saved)
+}
+
+/// Registers the row's action method on the observer class before it is registered.
+priv fn menu_extension_install(cls: Obj) -> bool needs { ClotSys, ClotLauncherSys } {
+    let selector = ClotSys.sel_register_name(LIMIT_SELECTOR)
+    ClotSys.class_add_method(cls, selector, ClotLauncherSys.charge_limit_imp_cb().raw(), METHOD_TYPES_VOID_ID) != 0u8
+}
+
+/// Adds "Charge Limit…" immediately above Refresh. Never launches anything: it only releases a
+/// previously finished child task handle and builds the row.
+priv fn menu_extension_add_items(p_ptr: std.ffi.Ptr<u8>, menu: Obj, target: Obj) needs { ClotSys, ClotLauncherSys, std.Unsafe, std.mem.Arena } {
+    let p = read_platform(p_ptr)
+    if p.extension_task.raw != 0u64 && !ClotLauncherSys.is_running(p.extension_task) {
+        if ClotLauncherSys.termination_status(p.extension_task) != 0i32 {
+            add_info_row(menu, "Check charge limit in System Settings", "exclamationmark.triangle", nsstr(""))
+        } else {
+            let task = p.extension_task
+            p.extension_task = null_obj()
+            write_platform(p_ptr, p)
+            ClotSys.objc_release(task)
+        }
+    }
+    let selector = ClotSys.sel_register_name(LIMIT_SELECTOR)
+    let empty_key = nsstr(LIMIT_EMPTY_KEY)
+    match ClotSys.menu_add_item_with_title(menu, nsstr(LIMIT_TITLE), selector.raw, empty_key) {
+        .Some(item) => {
+            ClotSys.set_target(item, target)
+            let icon = symbol_image(LIMIT_SYMBOL, "")
+            if icon.raw != 0u64 { ClotSys.set_image(item, icon.raw) }
+        }
+        .None => {}
+    }
+}
+
+@c_fn("clot_menu_charge_limit_imp")
+fn charge_limit_imp(this: std.ffi.Ptr<u8>, _cmd: Sel, _sender: Obj) {
+    provide { ClotSys, ClotLauncherSys, std.Unsafe } {
+        let tok = ClotSys.pool_push()
+        defer pop_pool_opt(tok)
+        provide { std.mem.Arena } {
+            limit_request_launch(this)
+        }
+    }
+}
+
+
+/// NSAlert creates its text fields during layout. Match only the two supplied strings;
+/// if AppKit changes its view hierarchy, leave its typography and controls alone.
+priv fn style_alert_text(alert: Obj) needs { ClotSys, std.mem.Arena } {
+    ClotSys.layout(alert)
+    let .Some(root) = ClotSys.alert_content(ClotSys.window(alert)) else { return }
+    let children = ClotSys.child_views(root)
+    let heading = ClotSys.alert_heading(alert)
+    let detail = ClotSys.alert_detail(alert)
+    for i in 0..ClotSys.child_count(children) {
+        let view = ClotSys.child_at(children, i)
+        if ClotSys.is_text_class(view, ClotSys.text_field_class()) {
+            let text = ClotSys.label_text(view)
+            let strong = ClotSys.same_text(text, heading)
+            if strong || ClotSys.same_text(text, detail) {
+                if clot_font(if strong { 13.0f64 } else { 12.0f64 }, strong) is .Some(font) {
+                    // Clear the field's original attributed runs before refitting the text.
+                    ClotSys.set_label_text(view, text)
+                    ClotSys.set_font(view, font)
+                    ClotSys.invalidate_size(view)
+                }
+            }
+        }
+    }
+    ClotSys.layout(alert)
+}
+
+priv fn style_notice(alert: Obj, button: Option<Obj>) needs { ClotSys, std.mem.Arena } {
+    if button is .Some(ok) {
+        if clot_font(13.0f64, false) is .Some(font) { ClotSys.set_font(ok, font) }
+    }
+    style_alert_text(alert)
+}

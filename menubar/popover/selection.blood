@@ -1,0 +1,25 @@
+namespace clot
+
+// The native picker uses the same five choices as the guarded child. 0 and 1
+// represent missing and loading states and are never passed to a review.
+priv fn offered(n: u64) -> bool {
+    n >= 80 && n <= 100 && n % 5 == 0
+}
+
+priv fn picked_limit(index: i64) -> u64 {
+    if index < 0 || index > 4 { return 0 }
+    80 + index.to_u64() * 5
+}
+
+priv fn read_result(code: i32, reason: i64) -> u64 {
+    if reason != 1 || code < 0 || !offered(code.to_u64()) { return 0 }
+    code.to_u64()
+}
+
+priv fn current_session(start: u64, now: u64) -> bool {
+    start != 0 && now >= start && now - start < 60_000_000_000u64
+}
+
+priv fn allow_review(current: u64, choice: u64, opened: u64, now: u64, ready: bool) -> bool {
+    ready && offered(current) && offered(choice) && current != choice && current_session(opened, now)
+}

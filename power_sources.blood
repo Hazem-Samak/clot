@@ -1,0 +1,317 @@
+namespace clot
+
+/// Public macOS power-source APIs from IOKit and CoreFoundation.
+///
+/// CF objects are opaque pointers (`std.ffi.Ptr<u8>`). Functions named `copy_*` return owned
+/// objects that the caller releases with `cf_release`; `get_*` functions return borrowed values.
+pub extern service PowerSourcesSys {
+    fn copy_info() -> Option<std.ffi.Ptr<u8>> = "IOPSCopyPowerSourcesInfo";
+    fn copy_list(blob: std.ffi.Ptr<u8>) -> Option<std.ffi.Ptr<u8>> = "IOPSCopyPowerSourcesList";
+    fn get_description(blob: std.ffi.Ptr<u8>, source: std.ffi.Ptr<u8>) -> Option<std.ffi.Ptr<u8>> = "IOPSGetPowerSourceDescription";
+    fn get_providing_type(blob: std.ffi.Ptr<u8>) -> Option<std.ffi.Ptr<u8>> = "IOPSGetProvidingPowerSourceType";
+
+    fn cf_release(value: std.ffi.Ptr<u8>) = "CFRelease";
+    fn cf_get_type_id(value: std.ffi.Ptr<u8>) -> u64 = "CFGetTypeID";
+    fn cf_array_get_type_id() -> u64 = "CFArrayGetTypeID";
+    fn cf_dictionary_get_type_id() -> u64 = "CFDictionaryGetTypeID";
+    fn cf_number_get_type_id() -> u64 = "CFNumberGetTypeID";
+    fn cf_boolean_get_type_id() -> u64 = "CFBooleanGetTypeID";
+    fn cf_string_get_type_id() -> u64 = "CFStringGetTypeID";
+    fn cf_array_get_count(array: std.ffi.Ptr<u8>) -> i64 = "CFArrayGetCount";
+    fn cf_array_get_value_at_index(array: std.ffi.Ptr<u8>, index: i64) -> Option<std.ffi.Ptr<u8>> = "CFArrayGetValueAtIndex";
+    fn cf_dictionary_get_value(dict: std.ffi.Ptr<u8>, key: std.ffi.Ptr<u8>) -> Option<std.ffi.Ptr<u8>> = "CFDictionaryGetValue";
+    fn cf_string_create_with_c_string(allocator: Option<std.ffi.Ptr<u8>>, text: std.ffi.CStr, encoding: u32) -> Option<std.ffi.Ptr<u8>> = "CFStringCreateWithCString";
+    fn cf_string_compare(a: std.ffi.Ptr<u8>, b: std.ffi.Ptr<u8>, options: u64) -> i64 = "CFStringCompare";
+    fn cf_number_get_value(number: std.ffi.Ptr<u8>, kind: i64, mut out: i64) -> u8 = "CFNumberGetValue";
+    fn cf_boolean_get_value(value: std.ffi.Ptr<u8>) -> u8 = "CFBooleanGetValue";
+}
+
+/// `kCFStringEncodingUTF8`.
+priv const CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100u32
+/// `kCFNumberSInt64Type`.
+priv const CF_NUMBER_SINT64: i64 = 4i64
+
+/// Reads the current internal battery through IOPowerSources.
+///
+/// Selection uses only internal battery entries; a UPS or other external source is never used as
+/// the Mac's battery. When no suitable internal battery exists, battery fields stay unavailable
+/// while independently reliable external-power information is preserved when the API provides it.
+pub fn read_sample() -> BatterySample needs { PowerSourcesSys } {
+    let blob = match PowerSourcesSys.copy_info() {
+        .Some(value) => value,
+        .None => return BatterySample.unavailable(),
+    }
+    defer PowerSourcesSys.cf_release(blob)
+
+    let list = match PowerSourcesSys.copy_list(blob) {
+        .Some(value) => value,
+        .None => return unavailable_with_external_power(blob),
+    }
+    defer PowerSourcesSys.cf_release(list)
+
+    if PowerSourcesSys.cf_get_type_id(list) != PowerSourcesSys.cf_array_get_type_id() {
+        return unavailable_with_external_power(blob)
+    }
+    let count = PowerSourcesSys.cf_array_get_count(list)
+    if count <= 0i64 { return unavailable_with_external_power(blob) }
+
+    let candidates: Vec<PowerSourceCandidate> = Vec.with_capacity(count.to_u64())
+    let i: i64 = 0i64
+    while i < count {
+        candidates.push(candidate_at(list, blob, i))
+        i += 1i64
+    }
+
+    match select_internal_battery(candidates.view_of()) {
+        .Some(index) => match description_at(list, blob, index) {
+            .Some(description) => sample_from_description(description, blob),
+            .None => unavailable_with_external_power(blob),
+        },
+        .None => unavailable_with_external_power(blob),
+    }
+}
+
+priv fn candidate_at(
+    list: std.ffi.Ptr<u8>,
+    blob: std.ffi.Ptr<u8>,
+    index: i64,
+) -> PowerSourceCandidate needs { PowerSourcesSys } {
+    match PowerSourcesSys.cf_array_get_value_at_index(list, index) {
+        .Some(source) => match description_from_source(blob, source) {
+            .Some(description) => PowerSourceCandidate {
+                internal: is_internal_battery(description),
+                present: read_bool(description, c"Is Present"),
+            },
+            .None => PowerSourceCandidate { internal: false, present: .None },
+        },
+        .None => PowerSourceCandidate { internal: false, present: .None },
+    }
+}
+
+priv fn description_at(
+    list: std.ffi.Ptr<u8>,
+    blob: std.ffi.Ptr<u8>,
+    index: u64,
+) -> Option<std.ffi.Ptr<u8>> needs { PowerSourcesSys } {
+    match PowerSourcesSys.cf_array_get_value_at_index(list, index.to_i64()) {
+        .Some(source) => description_from_source(blob, source),
+        .None => .None,
+    }
+}
+
+priv fn description_from_source(
+    blob: std.ffi.Ptr<u8>,
+    source: std.ffi.Ptr<u8>,
+) -> Option<std.ffi.Ptr<u8>> needs { PowerSourcesSys } {
+    match PowerSourcesSys.get_description(blob, source) {
+        .Some(description) => {
+            if PowerSourcesSys.cf_get_type_id(description) == PowerSourcesSys.cf_dictionary_get_type_id() {
+                .Some(description)
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+}
+
+/// An unavailable battery sample that still carries the system's providing-power-source state.
+priv fn unavailable_with_external_power(blob: std.ffi.Ptr<u8>) -> BatterySample needs { PowerSourcesSys } {
+    BatterySample {
+        present: .None,
+        current_capacity: .None,
+        max_capacity: .None,
+        is_charging: .None,
+        is_charged: .None,
+        charged_key: ChargedKeyState.LookupFailed,
+        power_source: providing_power_source(blob),
+        power_source_provenance: PowerSourceProvenance.ProviderFallback,
+    }
+}
+
+priv fn sample_from_description(
+    description: std.ffi.Ptr<u8>,
+    blob: std.ffi.Ptr<u8>,
+) -> BatterySample needs { PowerSourcesSys } {
+    let charged = read_charged(description)
+    let direct_source = direct_power_source(description)
+    let providing_source = providing_power_source(blob)
+    let power_source = if direct_source != PowerSourceKind.Unknown {
+        direct_source
+    } else {
+        providing_source
+    }
+    let provenance = power_source_provenance_for(direct_source, providing_source)
+    BatterySample {
+        present: read_bool(description, c"Is Present"),
+        current_capacity: read_number(description, c"Current Capacity"),
+        max_capacity: read_number(description, c"Max Capacity"),
+        is_charging: read_bool(description, c"Is Charging"),
+        is_charged: charged.value,
+        charged_key: charged.key,
+        power_source,
+        power_source_provenance: provenance,
+    }
+}
+
+priv fn make_cf_string(text: std.ffi.CStr) -> Option<std.ffi.Ptr<u8>> needs { PowerSourcesSys } {
+    PowerSourcesSys.cf_string_create_with_c_string(
+        Option.None,
+        text,
+        CF_STRING_ENCODING_UTF8,
+    )
+}
+
+/// Distinguishes a dictionary value from a genuinely absent key and from a lookup that could
+/// not be performed. Only `Omitted` means the key was actually absent from the dictionary.
+@derive(Copy)
+priv enum DictionaryLookup {
+    Found(std.ffi.Ptr<u8>),
+    Omitted,
+    LookupFailed,
+}
+
+/// Borrowed dictionary lookup for `key`. The caller must keep `description` alive while using
+/// a found value. Failed key-string allocation is reported as `LookupFailed`, never `Omitted`.
+priv fn lookup_dictionary_value(
+    description: std.ffi.Ptr<u8>,
+    key: std.ffi.CStr,
+) -> DictionaryLookup needs { PowerSourcesSys } {
+    let key_ref = match make_cf_string(key) {
+        .Some(value) => value,
+        .None => return DictionaryLookup.LookupFailed,
+    }
+    defer PowerSourcesSys.cf_release(key_ref)
+    match PowerSourcesSys.cf_dictionary_get_value(description, key_ref) {
+        .Some(value) => DictionaryLookup.Found(value),
+        .None => DictionaryLookup.Omitted,
+    }
+}
+
+@derive(Copy)
+priv struct ChargedRead {
+    value: Option<bool>,
+    key: ChargedKeyState,
+}
+
+/// Reads "Is Charged" while keeping whether the key was omitted, present with the wrong type,
+/// or could not be looked up. The raw `value` remains None in all three cases.
+priv fn read_charged(description: std.ffi.Ptr<u8>) -> ChargedRead needs { PowerSourcesSys } {
+    let value = match lookup_dictionary_value(description, c"Is Charged") {
+        DictionaryLookup.Found(found) => found,
+        DictionaryLookup.Omitted => return ChargedRead { value: .None, key: ChargedKeyState.Omitted },
+        DictionaryLookup.LookupFailed => return ChargedRead { value: .None, key: ChargedKeyState.LookupFailed },
+    }
+    if PowerSourcesSys.cf_get_type_id(value) != PowerSourcesSys.cf_boolean_get_type_id() {
+        return ChargedRead { value: .None, key: ChargedKeyState.WrongType }
+    }
+    let flag = PowerSourcesSys.cf_boolean_get_value(value) != 0u8
+    ChargedRead { value: .Some(flag), key: ChargedKeyState.Bool }
+}
+
+priv fn read_number(description: std.ffi.Ptr<u8>, key: std.ffi.CStr) -> Option<i64> needs { PowerSourcesSys } {
+    let value = match lookup_dictionary_value(description, key) {
+        DictionaryLookup.Found(found) => found,
+        DictionaryLookup.Omitted => return .None,
+        DictionaryLookup.LookupFailed => return .None,
+    }
+    if PowerSourcesSys.cf_get_type_id(value) != PowerSourcesSys.cf_number_get_type_id() {
+        return .None
+    }
+    let out: i64 = 0i64
+    if PowerSourcesSys.cf_number_get_value(value, CF_NUMBER_SINT64, mut out) == 0u8 {
+        return .None
+    }
+    .Some(out)
+}
+
+priv fn read_bool(description: std.ffi.Ptr<u8>, key: std.ffi.CStr) -> Option<bool> needs { PowerSourcesSys } {
+    let value = match lookup_dictionary_value(description, key) {
+        DictionaryLookup.Found(found) => found,
+        DictionaryLookup.Omitted => return .None,
+        DictionaryLookup.LookupFailed => return .None,
+    }
+    if PowerSourcesSys.cf_get_type_id(value) != PowerSourcesSys.cf_boolean_get_type_id() {
+        return .None
+    }
+    .Some(PowerSourcesSys.cf_boolean_get_value(value) != 0u8)
+}
+
+priv fn read_string(description: std.ffi.Ptr<u8>, key: std.ffi.CStr) -> Option<std.ffi.Ptr<u8>> needs { PowerSourcesSys } {
+    let value = match lookup_dictionary_value(description, key) {
+        DictionaryLookup.Found(found) => found,
+        DictionaryLookup.Omitted => return .None,
+        DictionaryLookup.LookupFailed => return .None,
+    }
+    if PowerSourcesSys.cf_get_type_id(value) != PowerSourcesSys.cf_string_get_type_id() {
+        return .None
+    }
+    .Some(value)
+}
+
+priv fn cf_string_equals(value: std.ffi.Ptr<u8>, expected: std.ffi.CStr) -> bool needs { PowerSourcesSys } {
+    let expected_ref = match make_cf_string(expected) {
+        .Some(found) => found,
+        .None => return false,
+    }
+    defer PowerSourcesSys.cf_release(expected_ref)
+    PowerSourcesSys.cf_string_compare(value, expected_ref, 0u64) == 0i64
+}
+
+priv fn string_field_equals(
+    description: std.ffi.Ptr<u8>,
+    key: std.ffi.CStr,
+    expected: std.ffi.CStr,
+) -> bool needs { PowerSourcesSys } {
+    match read_string(description, key) {
+        .Some(value) => cf_string_equals(value, expected),
+        .None => false,
+    }
+}
+
+priv fn is_internal_battery(description: std.ffi.Ptr<u8>) -> bool needs { PowerSourcesSys } {
+    if string_field_equals(description, c"Type", c"InternalBattery") { return true }
+    if string_field_equals(description, c"Type", c"UPS") { return false }
+    string_field_equals(description, c"Transport Type", c"Internal")
+}
+
+priv fn classify_power_source_text(value: std.ffi.Ptr<u8>) -> PowerSourceKind needs { PowerSourcesSys } {
+    if cf_string_equals(value, c"AC Power") { return PowerSourceKind.AcPower }
+    if cf_string_equals(value, c"Battery Power") { return PowerSourceKind.BatteryPower }
+    if cf_string_equals(value, c"UPS Power") { return PowerSourceKind.UpsPower }
+    PowerSourceKind.Unknown
+}
+
+priv fn providing_power_source(blob: std.ffi.Ptr<u8>) -> PowerSourceKind needs { PowerSourcesSys } {
+    match PowerSourcesSys.get_providing_type(blob) {
+        .Some(value) => {
+            if PowerSourcesSys.cf_get_type_id(value) == PowerSourcesSys.cf_string_get_type_id() {
+                classify_power_source_text(value)
+            } else {
+                PowerSourceKind.Unknown
+            }
+        },
+        .None => PowerSourceKind.Unknown,
+    }
+}
+
+/// Direct "Power Source State" from the selected description; Unknown when missing, the wrong
+/// type, or an unrecognized string.
+priv fn direct_power_source(description: std.ffi.Ptr<u8>) -> PowerSourceKind needs { PowerSourcesSys } {
+    match read_string(description, c"Power Source State") {
+        .Some(value) => classify_power_source_text(value),
+        .None => PowerSourceKind.Unknown,
+    }
+}
+
+/// Records whether the selected kind came from the direct state, from provider fallback, or
+/// from a direct state that disagrees with the provider. Only DirectAgrees attests that both
+/// sources independently named the same kind.
+priv fn power_source_provenance_for(
+    direct: PowerSourceKind,
+    provider: PowerSourceKind,
+) -> PowerSourceProvenance {
+    if direct == PowerSourceKind.Unknown { return PowerSourceProvenance.ProviderFallback }
+    if direct == provider { return PowerSourceProvenance.DirectAgrees }
+    PowerSourceProvenance.DirectDisagrees
+}

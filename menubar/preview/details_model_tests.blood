@@ -1,0 +1,87 @@
+namespace clot
+
+test "no details is fully unknown" {
+    assert no_details() == BatteryDetails {
+        health: BatteryHealth.Unknown,
+        cycles: .None,
+        temperature: .None,
+    }
+    assert details_text(no_details()) == ("—", "—", "—")
+}
+
+test "known health, cycles and temperature format for display" {
+    let d = BatteryDetails {
+        health: BatteryHealth.Good,
+        cycles: .Some(32i64),
+        temperature: .Some(29i64),
+    }
+    assert details_text(d) == ("Good", "32", "29 °C")
+}
+
+test "fair and poor health labels are preserved" {
+    let fair = BatteryDetails { health: BatteryHealth.Fair, cycles: .None, temperature: .None }
+    let poor = BatteryDetails { health: BatteryHealth.Poor, cycles: .None, temperature: .None }
+    assert details_text(fair) == ("Fair", "—", "—")
+    assert details_text(poor) == ("Poor", "—", "—")
+}
+
+test "zero and negative temperatures format in Celsius" {
+    let zero = BatteryDetails { health: BatteryHealth.Good, cycles: .Some(0i64), temperature: .Some(0i64) }
+    let cold = BatteryDetails { health: BatteryHealth.Good, cycles: .Some(100_000i64), temperature: .Some(-40i64) }
+    assert details_text(zero) == ("Good", "0", "0 °C")
+    assert details_text(cold) == ("Good", "100000", "-40 °C")
+}
+
+test "estimated health formats rounded percent and caps at 100" {
+    let full = BatteryDetails { health: BatteryHealth.Estimated(100i64), cycles: .Some(32i64), temperature: .None }
+    let low = BatteryDetails { health: BatteryHealth.Estimated(72i64), cycles: .None, temperature: .None }
+    assert details_text(full) == ("≈100%", "32", "—")
+    assert details_text(low) == ("≈72%", "—", "—")
+}
+
+test "invalid estimate percent formats as unknown" {
+    let high = BatteryDetails { health: BatteryHealth.Estimated(101i64), cycles: .None, temperature: .None }
+    let negative = BatteryDetails { health: BatteryHealth.Estimated(-1i64), cycles: .None, temperature: .None }
+    assert details_text(high) == ("—", "—", "—")
+    assert details_text(negative) == ("—", "—", "—")
+}
+
+test "out of range cycles and temperature format as unknown" {
+    let bad = BatteryDetails {
+        health: BatteryHealth.Good,
+        cycles: .Some(-1i64),
+        temperature: .Some(101i64),
+    }
+    let too_many = BatteryDetails {
+        health: BatteryHealth.Good,
+        cycles: .Some(100_001i64),
+        temperature: .Some(-41i64),
+    }
+    assert details_text(bad) == ("Good", "—", "—")
+    assert details_text(too_many) == ("Good", "—", "—")
+}
+
+test "capacity estimate rounds to nearest percent and caps at 100" {
+    assert health_estimate(4649i64, 4629i64) == .Some(100i64)
+    assert health_estimate(4629i64, 4629i64) == .Some(100i64)
+    assert health_estimate(3240i64, 4500i64) == .Some(72i64)
+    assert health_estimate(1i64, 3i64) == .Some(33i64)
+    assert health_estimate(2i64, 3i64) == .Some(67i64)
+    assert health_estimate(4500i64, 4500i64) == .Some(100i64)
+}
+
+test "capacity estimate allows up to 125 percent then caps display at 100" {
+    assert health_estimate(125i64, 100i64) == .Some(100i64)
+    assert health_estimate(124i64, 100i64) == .Some(100i64)
+    assert health_estimate(126i64, 100i64) == .None
+    assert health_estimate(4501i64, 1000i64) == .None
+}
+
+test "capacity estimate rejects invalid capacities" {
+    assert health_estimate(0i64, 4500i64) == .None
+    assert health_estimate(4500i64, 0i64) == .None
+    assert health_estimate(-1i64, 4500i64) == .None
+    assert health_estimate(4500i64, -1i64) == .None
+    assert health_estimate(1_000_000_001i64, 1_000_000_000i64) == .None
+    assert health_estimate(1_000_000_000i64, 1_000_000_001i64) == .None
+}

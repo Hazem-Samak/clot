@@ -1,0 +1,22 @@
+Package {
+    name: "clot.smc"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: [
+            "IOMainPort",
+            "IOServiceMatching",
+            "IOServiceGetMatchingService",
+            "IOServiceOpen",
+            "IOServiceClose",
+            "IOObjectRelease",
+            "IOConnectCallStructMethod",
+            "task_self_trap",
+            "mach_port_deallocate",
+            "geteuid",
+        ]
+        macos: Link {
+            frameworks: ["IOKit"]
+        }
+    }
+    toolchain: "0.0.22"
+}

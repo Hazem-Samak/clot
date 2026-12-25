@@ -1,0 +1,13 @@
+namespace limitpanel
+
+/// Earlier panel builds have no request protocol. This stub keeps the same
+/// supervised picker flow and reuses an existing manifest symbol only.
+priv extern service RequestSys {
+    fn unused(o: std.ffi.Ptr<u8>) = "objc_release";
+}
+
+/// Legacy entry: main.blood always falls through to the existing picker flow.
+pub fn request_mode() -> Option<u8> { Option.None }
+
+// Earlier builds inherit the system appearance.
+priv fn dialog_theme(_app: DialogObj) needs { std.mem.Arena } {}

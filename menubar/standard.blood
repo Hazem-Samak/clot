@@ -1,0 +1,19 @@
+namespace clot
+
+// Standard-variant hooks staged in place of menubar/experimental/launcher.blood.
+//
+// This file keeps the original read-only menu bar unchanged: no extra rows, no extra action
+// methods, no child launch, and no extra FFI. ClotLauncherSys is only a placeholder binding for
+// a symbol already present in the base FFI manifest (objc_release); it is never called. It lets
+// platform.blood name its extension authority without changing the base package.blood.
+
+priv extern service ClotLauncherSys {
+    fn release_placeholder(o: Obj) = "objc_release";
+}
+
+/// No extension action methods for the standard build.
+priv fn menu_extension_install(_cls: Obj) -> bool { true }
+
+/// No extension rows for the standard build.
+priv fn menu_extension_add_items(_p_ptr: std.ffi.Ptr<u8>, _menu: Obj, _target: Obj) {}
+

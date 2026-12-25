@@ -1,0 +1,218 @@
+namespace limitpanel
+
+// Launch-safety checks for the ClotLimit panel. Only the listed libc/libproc
+// symbols are imported. Process names are short names from proc_name (the
+// kernel truncates them, roughly 32 bytes); names of processes we cannot
+// inspect come back empty and are skipped. Processes may exit or rename
+// between enumeration and lookup, and a same-named unrelated process is
+// treated as competing (fail closed). Nothing here logs, persists, inspects
+// arguments, or spawns a shell.
+
+@repr(C) @derive(Copy) priv struct SmallBuf { bytes: [u8; 64] }
+@repr(C) priv struct PathBuf { bytes: [u8; 4096] }
+@repr(C) priv struct PidBuf { items: [i32; 4096] }
+@repr(C) @derive(Copy) priv struct SizeSlot { value: u64 }
+
+priv extern service SafetySys {
+    fn getppid() -> i32 = "getppid"
+    fn getpid() -> i32 = "getpid"
+    fn getuid() -> u32 = "getuid"
+    fn geteuid() -> u32 = "geteuid"
+    fn sysctlbyname(name: std.ffi.CStr, mut oldp: SmallBuf, mut oldlenp: SizeSlot, newp: Option<SmallBuf>, newlen: u64) -> i32 = "sysctlbyname"
+    fn proc_pidpath(pid: i32, mut buffer: PathBuf, buffersize: u32) -> i32 = "proc_pidpath"
+    fn proc_listallpids(mut buffer: PidBuf, buffersize: i32) -> i32 = "proc_listallpids"
+    fn proc_name(pid: i32, mut buffer: SmallBuf, buffersize: u32) -> i32 = "proc_name"
+}
+
+priv fn uid_valid(real: u32, effective: u32) -> bool {
+    real == effective && real != 0
+}
+
+priv fn nul_end(bytes: [u8], limit: u64) -> u64 {
+    let n = if limit < bytes.len() { limit } else { bytes.len() }
+    loop (i: u64 = 0) {
+        if i >= n { break n }
+        else if bytes[i] == 0 { break i }
+        else { continue(i + 1) }
+    }
+}
+
+priv fn bytes_eq_str(bytes: [u8], want: str) -> bool {
+    if bytes.len() != want.len() {
+        false
+    } else {
+        loop (i: u64 = 0) {
+            if i >= bytes.len() { break true }
+            else if bytes[i] != want.byte(i) { break false }
+            else { continue(i + 1) }
+        }
+    }
+}
+
+priv fn ends_with_bytes(haystack: [u8], suffix: [u8]) -> bool {
+    if suffix.len() > haystack.len() {
+        false
+    } else {
+        let off = haystack.len() - suffix.len()
+        loop (i: u64 = 0) {
+            if i >= suffix.len() { break true }
+            else if haystack[off + i] != suffix[i] { break false }
+            else { continue(i + 1) }
+        }
+    }
+}
+
+priv fn same_prefix(a: [u8], b: [u8], n: u64) -> bool {
+    loop (i: u64 = 0) {
+        if i >= n { break true }
+        else if a[i] != b[i] { break false }
+        else { continue(i + 1) }
+    }
+}
+
+// Parent must be the Clot executable and self the ClotLimit sibling in the
+// same .app bundle: equal non-empty prefixes before /Contents/MacOS/...
+priv fn sibling_paths(parent: [u8], self_path: [u8]) -> bool {
+    let parent_tail = ".app/Contents/MacOS/Clot"
+    let self_tail = ".app/Contents/MacOS/ClotLimit"
+    if parent.len() <= parent_tail.len() || self_path.len() <= self_tail.len() {
+        false
+    } else if !ends_with_bytes(parent, parent_tail) || !ends_with_bytes(self_path, self_tail) {
+        false
+    } else {
+        let pp = parent.len() - parent_tail.len()
+        let sp = self_path.len() - self_tail.len()
+        pp == sp && pp > 0 && parent[0] == '/' && same_prefix(parent, self_path, pp)
+    }
+}
+
+// Exact compact match, ASCII case-folded with separators ignored. This catches
+// spelling variants such as "Battery Toolkit" and "BatteryToolkit" but not
+// long truncated names or processes whose short name differs.
+priv fn compact_eq(name: [u8], want: str) -> bool {
+    loop (i: u64 = 0, j: u64 = 0) {
+        if i >= name.len() {
+            break j == want.len()
+        } else {
+            let c = name[i]
+            if c == ' ' || c == '-' || c == '_' || c == '.' || c == '\t' || c == 0 {
+                continue(i + 1, j)
+            } else {
+                let lc = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+                if j >= want.len() || lc != want.byte(j) { break false }
+                else { continue(i + 1, j + 1) }
+            }
+        }
+    }
+}
+
+priv fn competing_name(name: [u8]) -> bool {
+    // The helper's reverse-DNS name can be truncated by proc_name.
+    let vendor = "com.apphousekitchen."
+    if name.len() >= vendor.len() && compact_eq(name[0..vendor.len()], "comapphousekitchen") { return true }
+    compact_eq(name, "aldente") || compact_eq(name, "aldentehelper")
+        || compact_eq(name, "batt") || compact_eq(name, "battune")
+        || compact_eq(name, "batteryplus") || compact_eq(name, "ampere")
+        || compact_eq(name, "batfi") || compact_eq(name, "batterytoolkit")
+        || compact_eq(name, "battery") || compact_eq(name, "bclm")
+        || compact_eq(name, "chargelimiter") || compact_eq(name, "clot")
+        || compact_eq(name, "opendente") || compact_eq(name, "chargectl")
+        || compact_eq(name, "chargecap") || compact_eq(name, "batterymanager")
+        || compact_eq(name, "macdischarge") || compact_eq(name, "batterylimiter")
+        || compact_eq(name, "clotlimit") || compact_eq(name, "clothelper")
+}
+
+priv fn value_ok(buf: [u8], reported: u64, want: str) -> bool {
+    if reported == 0 || reported > buf.len() {
+        false
+    } else {
+        let n = nul_end(buf, reported)
+        n > 0 && (n == reported || n + 1 == reported) && bytes_eq_str(buf[0..n], want)
+    }
+}
+
+priv fn sysctl_equals(name: std.ffi.CStr, want: str) -> bool needs { SafetySys, std.Unsafe } {
+    let buf = SmallBuf { bytes: [0; 64] }
+    let size = SizeSlot { value: 64 }
+    let r = SafetySys.sysctlbyname(name, mut buf, mut size, Option.None, 0)
+    r == 0 && value_ok(buf.bytes, size.value, want)
+}
+
+// Only the host tested is accepted.
+priv fn host_supported() -> bool needs { SafetySys, std.Unsafe } {
+    sysctl_equals(c"hw.model", "Mac16,12") && sysctl_equals(c"kern.osversion", "26C62")
+}
+
+priv fn parent_paths_valid(parent: i32) -> bool needs { SafetySys, std.Unsafe } {
+    let self_pid = SafetySys.getpid()
+    if parent <= 0 || self_pid <= 0 {
+        return false
+    }
+    let parent_buf = PathBuf { bytes: [0; 4096] }
+    let self_buf = PathBuf { bytes: [0; 4096] }
+    let pr = SafetySys.proc_pidpath(parent, mut parent_buf, 4096)
+    let sr = SafetySys.proc_pidpath(self_pid, mut self_buf, 4096)
+    if pr <= 0 || sr <= 0 {
+        return false
+    }
+    let pl = pr.to_u64()
+    let sl = sr.to_u64()
+    if pl >= 4096 || sl >= 4096 {
+        return false
+    }
+    sibling_paths(parent_buf.bytes[0..nul_end(parent_buf.bytes, pl)], self_buf.bytes[0..nul_end(self_buf.bytes, sl)])
+}
+
+priv fn parent_valid(parent: i32) -> bool needs { SafetySys, std.Unsafe } {
+    parent > 0 && SafetySys.getppid() == parent
+        && uid_valid(SafetySys.getuid(), SafetySys.geteuid())
+        && parent_paths_valid(parent)
+}
+
+priv fn processes_clear(self_pid: i32, parent: i32) -> bool needs { SafetySys, std.Unsafe } {
+    let pids = PidBuf { items: [0; 4096] }
+    let n = SafetySys.proc_listallpids(mut pids, 16384)
+    if n <= 0 {
+        return false
+    }
+    let count = n.to_u64()
+    if count >= 4096 {
+        return false
+    }
+    for i in 0..count {
+        let pid = pids.items[i]
+        if pid <= 0 || pid == self_pid || pid == parent {
+            continue
+        }
+        let name = SmallBuf { bytes: [0; 64] }
+        let len = SafetySys.proc_name(pid, mut name, 64)
+        if len <= 0 {
+            continue
+        }
+        let l = len.to_u64()
+        if l >= 64 {
+            return false
+        }
+        if competing_name(name.bytes[0..nul_end(name.bytes, l)]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn launch_parent() -> Option<i32> needs { SafetySys, std.Unsafe } {
+    let parent = SafetySys.getppid()
+    if parent_valid(parent) { Option.Some(parent) } else { Option.None }
+}
+
+priv fn session_safe(parent: i32) -> bool needs { SafetySys, std.Unsafe } {
+    if !parent_valid(parent) {
+        return false
+    }
+    let self_pid = SafetySys.getpid()
+    if self_pid <= 0 {
+        return false
+    }
+    processes_clear(self_pid, parent) && SafetySys.getppid() == parent
+}
+

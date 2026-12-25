@@ -1,0 +1,26 @@
+namespace clot
+
+// Read extra fields only when building the menu, never in the power source callback.
+// An absent or stale battery cannot inherit a previous sample's details.
+priv fn add_menu_overview(menu: Obj, text: MenuText, percent: Option<u64>, updated: str) -> bool needs { OverviewSys, DetailSys, SettingsSys, PowerSourcesSys, ClotSys, std.mem.Arena } {
+    let show = !hide_details()
+    let data = if show && percent.is_some() { battery_details() } else { no_details() }
+    let (health, cycles, temperature) = details_text(data)
+    let details = OverviewDetails { health, cycles, temp: temperature, estimate: "" }
+    add_overview(menu, text, percent, updated, details, show)
+}
+
+priv fn menu_action_icon(item: Obj, symbol: str) needs { ClotSys, std.mem.Arena } {
+    let icon = symbol_image(symbol, "")
+    if icon.raw != 0u64 { ClotSys.set_image(item, icon.raw) }
+}
+
+// Keep the status item monochrome. "Not charging" does not establish why charging stopped.
+priv fn status_symbol(move symbol: str, charging: ChargeState, stale: bool) -> str {
+    if stale { return symbol }
+    match charging {
+        ChargeState.Charging => "bolt.fill",
+        ChargeState.Discharging => "drop",
+        _ => symbol,
+    }
+}

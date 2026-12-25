@@ -1,0 +1,54 @@
+namespace clot
+
+// Popover-only persistence I/O wrapper around the Objective-C file bridge
+// (history_file.m). No other module touches the filesystem or imports
+// std.sys.Fs; classic builds stub StoreSys in plain.blood and never stage this
+// file. All calls run on the main thread.
+priv extern service StoreSys {
+    fn path() -> std.ffi.CStr = "clot_history_path";
+    fn read(path: std.ffi.CStr, mut out: [u8]) -> i64 = "clot_history_read";
+    fn save(path: std.ffi.CStr, bytes: [u8]) -> i64 = "clot_history_save";
+    fn clear(path: std.ffi.CStr) -> i64 = "clot_history_clear";
+}
+
+// PATH_MAX on macOS (including the NUL terminator). An empty or too-long
+// bridge path fails closed.
+priv const HISTORY_PATH_MAX: u64 = 1024u64
+
+// Validates the bridge's path and converts it into an Arena-owned CStr for the
+// read/save/clear calls. Returns None for an empty, oversized or malformed path.
+priv fn store_path() -> Option<std.ffi.CStr> needs { StoreSys, std.mem.Arena } {
+    let raw = StoreSys.path()
+    let text = try { raw.to_str()? } catch { std.Malformed { .. } => return .None }
+    if text.is_empty() || text.len() >= HISTORY_PATH_MAX { return .None }
+    let path = try { std.ffi.CStr.from_str(text)? } catch { std.Malformed { .. } => return .None }
+    .Some(path)
+}
+
+// Reads at most HISTORY_STORE_MAX_BYTES from the bridge and decodes it relative
+// to `now_ns`. Missing, unreadable, oversized or corrupt data fails closed to
+// None; structurally valid records outside the retention window relative to
+// `now_ns` are dropped by the decoder (possibly yielding an empty History).
+priv fn load_saved_history(now_ns: u64) -> Option<HistoryData> needs { StoreSys, std.mem.Arena } {
+    let .Some(path) = store_path() else { return .None }
+    let buffer = std.bytes.Bytes.zeroed(HISTORY_STORE_MAX_BYTES)
+    let read = StoreSys.read(path, mut buffer.slice_mut(0u64, HISTORY_STORE_MAX_BYTES))
+    if read <= 0i64 { return .None }
+    let length = read.to_u64()
+    if length > HISTORY_STORE_MAX_BYTES { return .None }
+    decode_history_store(buffer.view_range(0u64, length), now_ns)
+}
+
+// Encodes the current History snapshot and asks the bridge for an atomic save.
+// A non-zero bridge result (bad path, write error, rename error) is failure.
+priv fn save_history_data(data: HistoryData, now_ns: u64) -> bool needs { StoreSys, std.mem.Arena } {
+    let .Some(path) = store_path() else { return false }
+    let encoded = encode_history_store(data.levels, data.loads, data.capacity, now_ns)
+    StoreSys.save(path, encoded) == 0i64
+}
+
+// Removes the saved History file. The bridge treats a missing file as success.
+priv fn clear_saved_history() -> bool needs { StoreSys, std.mem.Arena } {
+    let .Some(path) = store_path() else { return false }
+    StoreSys.clear(path) == 0i64
+}

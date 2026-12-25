@@ -1,0 +1,373 @@
+namespace clot.smc
+
+priv fn probe_rejects(request: SmcRequest) -> bool {
+    match smc_probe_admit_buic_metadata(request) {
+        .None => true,
+        .Some(_) => false,
+    }
+}
+
+priv fn probe_output(data_type: u32, data_size: u32, result: u8) -> SmcKeyData {
+    let output = smc_key_data_zeroed()
+    output.key_info.data_type = data_type
+    output.key_info.data_size = data_size
+    output.result = result
+    output
+}
+
+priv fn probe_completed_report() -> SmcProbeReport {
+    let report = smc_probe_empty_report(SmcProbeStage.Complete)
+    report.non_root = .Some(true)
+    report.open_rc = .Some(0i32)
+    report.task_dealloc_rc = .Some(0i32)
+    report.service_release_rc = .Some(0i32)
+    report.connection_close_rc = .Some(0i32)
+    report
+}
+
+test "Phase 3B.1 gate admits only exact canonical BUIC metadata request" {
+    let request = smc_probe_buic_metadata_request()
+    assert request.selector == 2u32
+    assert request.input_size == 80u64
+    assert request.output_capacity == 80u64
+    assert request.input.key == 0x42554943u32
+    assert request.input.data8 == 9u8
+    assert request.input.key_info.data_size == 0u32
+
+    let bytes = smc_key_data_to_bytes(request.input)
+    let fixture = smc_probe_buic_fixture()
+    assert bytes[0u64] == 0x43u8 && bytes[1u64] == 0x49u8
+    assert bytes[2u64] == 0x55u8 && bytes[3u64] == 0x42u8
+    assert bytes[42u64] == 0x09u8
+    let i: u64 = 0u64
+    while i < 80u64 {
+        assert bytes[i] == fixture[i]
+        i += 1u64
+    }
+
+    match smc_probe_admit_buic_metadata(request) {
+        .Some(input) => {
+            assert input.key == 0x42554943u32
+            assert input.data8 == 9u8
+            assert input.key_info.data_size == 0u32
+            assert input.key_info.data_type == 0u32
+            let admitted = smc_key_data_to_bytes(input)
+            let j: u64 = 0u64
+            while j < 80u64 {
+                assert admitted[j] == fixture[j]
+                j += 1u64
+            }
+        }
+        .None => assert false,
+    }
+}
+
+test "Phase 3B.1 gate rejects every non-BUIC selector, size, key, command, and shape" {
+    let bad_selector = smc_probe_buic_metadata_request()
+    bad_selector.selector = 0u32
+    assert probe_rejects(bad_selector)
+    let bad_selector_two = smc_probe_buic_metadata_request()
+    bad_selector_two.selector = 3u32
+    assert probe_rejects(bad_selector_two)
+
+    let small_input = smc_probe_buic_metadata_request()
+    small_input.input_size = 79u64
+    assert probe_rejects(small_input)
+    let big_input = smc_probe_buic_metadata_request()
+    big_input.input_size = 81u64
+    assert probe_rejects(big_input)
+
+    let small_output = smc_probe_buic_metadata_request()
+    small_output.output_capacity = 79u64
+    assert probe_rejects(small_output)
+    let big_output = smc_probe_buic_metadata_request()
+    big_output.output_capacity = 81u64
+    assert probe_rejects(big_output)
+    let huge_output = smc_probe_buic_metadata_request()
+    huge_output.output_capacity = 160u64
+    assert probe_rejects(huge_output)
+
+    let brsc_key = smc_probe_buic_metadata_request()
+    brsc_key.input.key = 0x42525343u32
+    assert probe_rejects(brsc_key)
+    let ch0b_key = smc_probe_buic_metadata_request()
+    ch0b_key.input.key = 0x43483042u32
+    assert probe_rejects(ch0b_key)
+    let zero_key = smc_probe_buic_metadata_request()
+    zero_key.input.key = 0u32
+    assert probe_rejects(zero_key)
+    let junk_key = smc_probe_buic_metadata_request()
+    junk_key.input.key = 0xffffffffu32
+    assert probe_rejects(junk_key)
+
+    let command_five = smc_probe_buic_metadata_request()
+    command_five.input.data8 = 5u8
+    assert probe_rejects(command_five)
+    let command_zero = smc_probe_buic_metadata_request()
+    command_zero.input.data8 = 0u8
+    assert probe_rejects(command_zero)
+    let command_six = smc_probe_buic_metadata_request()
+    command_six.input.data8 = 6u8
+    assert probe_rejects(command_six)
+    let command_ten = smc_probe_buic_metadata_request()
+    command_ten.input.data8 = 10u8
+    assert probe_rejects(command_ten)
+
+    let size_one = smc_probe_buic_metadata_request()
+    size_one.input.key_info.data_size = 1u32
+    assert probe_rejects(size_one)
+    let size_32 = smc_probe_buic_metadata_request()
+    size_32.input.key_info.data_size = 32u32
+    assert probe_rejects(size_32)
+    let size_33 = smc_probe_buic_metadata_request()
+    size_33.input.key_info.data_size = 33u32
+    assert probe_rejects(size_33)
+
+    assert probe_rejects(smc_read_key_info_request(SMC_KEY_BRSC))
+    assert probe_rejects(smc_read_key_info_request(SMC_KEY_CH0B))
+    assert !probe_rejects(smc_read_key_info_request(SMC_KEY_BUIC))
+}
+
+test "Phase 3B.1 gate rejects every single-byte mutation of the BUIC fixture" {
+    let fixture = smc_probe_buic_fixture()
+    let offset: u64 = 0u64
+    while offset < 80u64 {
+        let mutated_bytes = fixture
+        mutated_bytes[offset] = mutated_bytes[offset] ^ 0x01u8
+        let request = smc_probe_buic_metadata_request()
+        request.input = smc_key_data_from_bytes(mutated_bytes)
+        assert probe_rejects(request)
+        offset += 1u64
+    }
+}
+
+test "Phase 3B.1 gate rejects the never-mutated zeroed 80-byte record" {
+    let request = smc_probe_buic_metadata_request()
+    request.input = smc_key_data_zeroed()
+    assert probe_rejects(request)
+}
+
+test "Phase 3B.1 report classifies valid metadata numeric type and size after cleanup" {
+    let report = probe_completed_report()
+    let output = probe_output(123456u32, 4u32, 0u8)
+    smc_probe_classify_reply(mut report, 0i32, 80u64, output)
+    assert report.stage == SmcProbeStage.Complete
+    assert report.call_rc == .Some(0i32)
+    assert report.output_count == .Some(80u64)
+    assert report.smc_result == .Some(0u8)
+    assert report.data_type == .Some(123456u32)
+    assert report.data_size == .Some(4u32)
+    assert smc_probe_format_report(report) == "stage=complete non_root=yes open_rc=0 call_rc=0 output_count=80 smc_result=0 data_type=123456 data_size=4 cleanup=task_dealloc:0,service_release:0,connection_close:0\n"
+}
+
+test "Phase 3B.1 report stops on transport, count, SMC result, type, and size failures" {
+    let transport = probe_completed_report()
+    let transport_out = probe_output(123u32, 4u32, 0u8)
+    smc_probe_classify_reply(mut transport, -7i32, 0u64, transport_out)
+    assert transport.stage == SmcProbeStage.ConnectCallFailed
+    assert transport.call_rc == .Some(-7i32)
+    assert transport.output_count == .Some(0u64)
+    assert transport.smc_result is .None
+    assert transport.data_type is .None
+    assert transport.data_size is .None
+    let transport_text = smc_probe_format_report(transport)
+    assert transport_text == "stage=connect_call_failed non_root=yes open_rc=0 call_rc=-7 output_count=0 cleanup=task_dealloc:0,service_release:0,connection_close:0\n"
+
+    let short = probe_completed_report()
+    let short_out = probe_output(123u32, 4u32, 0x12u8)
+    smc_probe_classify_reply(mut short, 0i32, 79u64, short_out)
+    assert short.stage == SmcProbeStage.OutputCountMismatch
+    assert short.smc_result is .None
+    assert short.data_type is .None
+    assert short.data_size is .None
+    let short_text = smc_probe_format_report(short)
+    assert short_text == "stage=output_count_mismatch non_root=yes open_rc=0 call_rc=0 output_count=79 cleanup=task_dealloc:0,service_release:0,connection_close:0\n"
+
+    let zero = probe_completed_report()
+    smc_probe_classify_reply(mut zero, 0i32, 0u64, short_out)
+    assert zero.stage == SmcProbeStage.OutputCountMismatch
+    assert zero.output_count == .Some(0u64)
+
+    let over = probe_completed_report()
+    smc_probe_classify_reply(mut over, 0i32, 81u64, short_out)
+    assert over.stage == SmcProbeStage.OutputCountMismatch
+    assert over.output_count == .Some(81u64)
+
+    let smc_bad = probe_completed_report()
+    let smc_bad_out = probe_output(123u32, 4u32, 0x84u8)
+    smc_probe_classify_reply(mut smc_bad, 0i32, 80u64, smc_bad_out)
+    assert smc_bad.stage == SmcProbeStage.SmcResultFailed
+    assert smc_bad.smc_result == .Some(0x84u8)
+    assert smc_bad.data_type is .None
+    assert smc_bad.data_size is .None
+    let smc_bad_text = smc_probe_format_report(smc_bad)
+    assert smc_bad_text == "stage=smc_result_failed non_root=yes open_rc=0 call_rc=0 output_count=80 smc_result=132 cleanup=task_dealloc:0,service_release:0,connection_close:0\n"
+
+    let no_type = probe_completed_report()
+    let no_type_out = probe_output(0u32, 4u32, 0u8)
+    smc_probe_classify_reply(mut no_type, 0i32, 80u64, no_type_out)
+    assert no_type.stage == SmcProbeStage.MetadataTypeMissing
+    assert no_type.smc_result == .Some(0u8)
+    assert no_type.data_type is .None
+    assert no_type.data_size is .None
+    let no_type_text = smc_probe_format_report(no_type)
+    assert no_type_text == "stage=metadata_type_missing non_root=yes open_rc=0 call_rc=0 output_count=80 smc_result=0 cleanup=task_dealloc:0,service_release:0,connection_close:0\n"
+
+    let bad_size_zero = probe_completed_report()
+    let zero_size_out = probe_output(123u32, 0u32, 0u8)
+    smc_probe_classify_reply(mut bad_size_zero, 0i32, 80u64, zero_size_out)
+    assert bad_size_zero.stage == SmcProbeStage.MetadataSizeInvalid
+    assert bad_size_zero.data_type == .Some(123u32)
+    assert bad_size_zero.data_size is .None
+    let bad_size_text = smc_probe_format_report(bad_size_zero)
+    assert bad_size_text == "stage=metadata_size_invalid non_root=yes open_rc=0 call_rc=0 output_count=80 smc_result=0 data_type=123 cleanup=task_dealloc:0,service_release:0,connection_close:0\n"
+
+    let bad_size_big = probe_completed_report()
+    let big_size_out = probe_output(123u32, 33u32, 0u8)
+    smc_probe_classify_reply(mut bad_size_big, 0i32, 80u64, big_size_out)
+    assert bad_size_big.stage == SmcProbeStage.MetadataSizeInvalid
+    assert bad_size_big.data_type == .Some(123u32)
+    assert bad_size_big.data_size is .None
+}
+
+test "Phase 3B.1 report formats early failures and cleanup outcomes without metadata size" {
+    let gate = smc_probe_empty_report(SmcProbeStage.GateRejected)
+    assert smc_probe_format_report(gate) == "stage=gate_rejected non_root=n/a open_rc=n/a call_rc=n/a output_count=n/a cleanup=task_dealloc:n/a,service_release:n/a,connection_close:n/a\n"
+
+    let root = smc_probe_empty_report(SmcProbeStage.RootNotAllowed)
+    root.non_root = .Some(false)
+    assert smc_probe_format_report(root) == "stage=root_not_allowed non_root=no open_rc=n/a call_rc=n/a output_count=n/a cleanup=task_dealloc:n/a,service_release:n/a,connection_close:n/a\n"
+
+    let task_fail = smc_probe_empty_report(SmcProbeStage.TaskPortUnavailable)
+    task_fail.non_root = .Some(true)
+    assert smc_probe_format_report(task_fail) == "stage=task_port_unavailable non_root=yes open_rc=n/a call_rc=n/a output_count=n/a cleanup=task_dealloc:n/a,service_release:n/a,connection_close:n/a\n"
+
+    let open_fail = smc_probe_empty_report(SmcProbeStage.ServiceOpenFailed)
+    open_fail.non_root = .Some(true)
+    open_fail.open_rc = .Some(-7i32)
+    open_fail.task_dealloc_rc = .Some(0i32)
+    open_fail.service_release_rc = .Some(-1i32)
+    let open_text = smc_probe_format_report(open_fail)
+    assert open_text == "stage=service_open_failed non_root=yes open_rc=-7 call_rc=n/a output_count=n/a cleanup=task_dealloc:0,service_release:-1,connection_close:n/a\n"
+    assert !open_text.contains("data_type=")
+    assert !open_text.contains("data_size=")
+}
+
+test "Phase 3B.1 cleanup failures on otherwise successful metadata never report complete" {
+    let out = probe_output(123456u32, 4u32, 0u8)
+
+    let close_fail = probe_completed_report()
+    close_fail.connection_close_rc = .Some(-1i32)
+    smc_probe_classify_reply(mut close_fail, 0i32, 80u64, out)
+    assert close_fail.stage == SmcProbeStage.ConnectionCloseFailed
+    assert close_fail.data_type == .Some(123456u32)
+    assert close_fail.data_size == .Some(4u32)
+    assert smc_probe_format_report(close_fail) == "stage=connection_close_failed non_root=yes open_rc=0 call_rc=0 output_count=80 smc_result=0 data_type=123456 data_size=4 cleanup=task_dealloc:0,service_release:0,connection_close:-1\n"
+
+    let service_fail = probe_completed_report()
+    service_fail.service_release_rc = .Some(-2i32)
+    smc_probe_classify_reply(mut service_fail, 0i32, 80u64, out)
+    assert service_fail.stage == SmcProbeStage.ServiceReleaseFailed
+    assert service_fail.data_type == .Some(123456u32)
+    assert service_fail.data_size == .Some(4u32)
+    assert smc_probe_format_report(service_fail) == "stage=service_release_failed non_root=yes open_rc=0 call_rc=0 output_count=80 smc_result=0 data_type=123456 data_size=4 cleanup=task_dealloc:0,service_release:-2,connection_close:0\n"
+
+    let both_fail = probe_completed_report()
+    both_fail.connection_close_rc = .Some(-1i32)
+    both_fail.service_release_rc = .Some(-2i32)
+    smc_probe_classify_reply(mut both_fail, 0i32, 80u64, out)
+    assert both_fail.stage == SmcProbeStage.CleanupFailed
+    assert smc_probe_format_report(both_fail) == "stage=cleanup_failed non_root=yes open_rc=0 call_rc=0 output_count=80 smc_result=0 data_type=123456 data_size=4 cleanup=task_dealloc:0,service_release:-2,connection_close:-1\n"
+
+    let task_fail = probe_completed_report()
+    task_fail.task_dealloc_rc = .Some(-3i32)
+    smc_probe_classify_reply(mut task_fail, 0i32, 80u64, out)
+    assert task_fail.stage == SmcProbeStage.TaskDeallocateFailed
+    assert task_fail.stage != SmcProbeStage.Complete
+}
+
+test "Phase 3B.1 original failures retain stages and raw cleanup failure codes" {
+    let out = probe_output(123u32, 4u32, 0u8)
+
+    let transport = probe_completed_report()
+    transport.task_dealloc_rc = .Some(-3i32)
+    transport.service_release_rc = .Some(-2i32)
+    transport.connection_close_rc = .Some(-1i32)
+    smc_probe_classify_reply(mut transport, -7i32, 0u64, out)
+    assert transport.stage == SmcProbeStage.ConnectCallFailed
+    assert transport.open_rc == .Some(0i32)
+    assert transport.call_rc == .Some(-7i32)
+    assert transport.output_count == .Some(0u64)
+    assert transport.task_dealloc_rc == .Some(-3i32)
+    assert transport.service_release_rc == .Some(-2i32)
+    assert transport.connection_close_rc == .Some(-1i32)
+    assert smc_probe_format_report(transport) == "stage=connect_call_failed non_root=yes open_rc=0 call_rc=-7 output_count=0 cleanup=task_dealloc:-3,service_release:-2,connection_close:-1\n"
+
+    let count = probe_completed_report()
+    count.task_dealloc_rc = .Some(-3i32)
+    count.service_release_rc = .Some(-2i32)
+    count.connection_close_rc = .Some(-1i32)
+    smc_probe_classify_reply(mut count, 0i32, 79u64, out)
+    assert count.stage == SmcProbeStage.OutputCountMismatch
+    assert count.task_dealloc_rc == .Some(-3i32)
+    assert count.service_release_rc == .Some(-2i32)
+    assert count.connection_close_rc == .Some(-1i32)
+
+    let smc_bad = probe_completed_report()
+    smc_bad.service_release_rc = .Some(-2i32)
+    let smc_bad_out = probe_output(123u32, 4u32, 0x12u8)
+    smc_probe_classify_reply(mut smc_bad, 0i32, 80u64, smc_bad_out)
+    assert smc_bad.stage == SmcProbeStage.SmcResultFailed
+    assert smc_bad.service_release_rc == .Some(-2i32)
+
+    let no_type = probe_completed_report()
+    no_type.connection_close_rc = .Some(-1i32)
+    let no_type_out = probe_output(0u32, 4u32, 0u8)
+    smc_probe_classify_reply(mut no_type, 0i32, 80u64, no_type_out)
+    assert no_type.stage == SmcProbeStage.MetadataTypeMissing
+    assert no_type.connection_close_rc == .Some(-1i32)
+
+    let bad_size = probe_completed_report()
+    bad_size.service_release_rc = .Some(-2i32)
+    let bad_size_out = probe_output(123u32, 33u32, 0u8)
+    smc_probe_classify_reply(mut bad_size, 0i32, 80u64, bad_size_out)
+    assert bad_size.stage == SmcProbeStage.MetadataSizeInvalid
+    assert bad_size.data_type == .Some(123u32)
+    assert bad_size.data_size is .None
+    assert bad_size.service_release_rc == .Some(-2i32)
+}
+
+test "Phase 3B.1 task deallocation failure after successful open reports zero method calls" {
+    let report = smc_probe_empty_report(SmcProbeStage.TaskDeallocateFailed)
+    report.non_root = .Some(true)
+    report.open_rc = .Some(0i32)
+    report.task_dealloc_rc = .Some(-1i32)
+    report.service_release_rc = .Some(0i32)
+    report.connection_close_rc = .Some(0i32)
+    assert report.call_rc is .None
+    assert report.output_count is .None
+    assert report.smc_result is .None
+    assert report.data_type is .None
+    assert report.data_size is .None
+    assert smc_probe_format_report(report) == "stage=task_deallocate_failed non_root=yes open_rc=0 call_rc=n/a output_count=n/a cleanup=task_dealloc:-1,service_release:0,connection_close:0\n"
+}
+
+test "Phase 3B.1 stage labels cover every closed outcome" {
+    assert smc_probe_stage_label(SmcProbeStage.GateRejected) == "gate_rejected"
+    assert smc_probe_stage_label(SmcProbeStage.RootNotAllowed) == "root_not_allowed"
+    assert smc_probe_stage_label(SmcProbeStage.TaskPortUnavailable) == "task_port_unavailable"
+    assert smc_probe_stage_label(SmcProbeStage.ServiceMatchingFailed) == "service_matching_failed"
+    assert smc_probe_stage_label(SmcProbeStage.ServiceLookupFailed) == "service_lookup_failed"
+    assert smc_probe_stage_label(SmcProbeStage.ServiceOpenFailed) == "service_open_failed"
+    assert smc_probe_stage_label(SmcProbeStage.ServiceOpenNullConnection) == "service_open_null_connection"
+    assert smc_probe_stage_label(SmcProbeStage.TaskDeallocateFailed) == "task_deallocate_failed"
+    assert smc_probe_stage_label(SmcProbeStage.ConnectionCloseFailed) == "connection_close_failed"
+    assert smc_probe_stage_label(SmcProbeStage.ServiceReleaseFailed) == "service_release_failed"
+    assert smc_probe_stage_label(SmcProbeStage.CleanupFailed) == "cleanup_failed"
+    assert smc_probe_stage_label(SmcProbeStage.ConnectCallFailed) == "connect_call_failed"
+    assert smc_probe_stage_label(SmcProbeStage.OutputCountMismatch) == "output_count_mismatch"
+    assert smc_probe_stage_label(SmcProbeStage.SmcResultFailed) == "smc_result_failed"
+    assert smc_probe_stage_label(SmcProbeStage.MetadataTypeMissing) == "metadata_type_missing"
+    assert smc_probe_stage_label(SmcProbeStage.MetadataSizeInvalid) == "metadata_size_invalid"
+    assert smc_probe_stage_label(SmcProbeStage.Complete) == "complete"
+}

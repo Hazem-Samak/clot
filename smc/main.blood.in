@@ -1,0 +1,120 @@
+namespace clot.smc
+
+// Non-default, one-shot Phase 3B.1 diagnostic entry.
+// Staging only: keep this file as main.blood.in outside Blood discovery. In a fresh
+// disposable copy, copy this file to main.blood and add
+//   entry: "clot.smc.main"
+// to the staged copy's package.blood. This entry has no inputs, never retries, makes only
+// the single BUIC READ_KEY_INFO request, and is built without running: all FFI calls can
+// be replaced by a renamed fake ABI in a disposable copy before any real action.
+
+priv fn smc_probe_run_once() -> SmcProbeReport needs { AppleSmcReadOnlySys } {
+    // Pure hard gate before any native call, including geteuid/task/matching.
+    let request = smc_probe_buic_metadata_request()
+    let input = match smc_probe_admit_buic_metadata(request) {
+        .Some(value) => value,
+        .None => return smc_probe_empty_report(SmcProbeStage.GateRejected),
+    }
+
+    // Preflight: only unprivileged non-root execution is permitted.
+    if AppleSmcReadOnlySys.geteuid() == 0u32 {
+        let report = smc_probe_empty_report(SmcProbeStage.RootNotAllowed)
+        report.non_root = .Some(false)
+        return report
+    }
+
+    // Acquire one task send right from task_self_trap; null means unavailable.
+    let task = AppleSmcReadOnlySys.task_self_trap()
+    if task == 0u32 {
+        let report = smc_probe_empty_report(SmcProbeStage.TaskPortUnavailable)
+        report.non_root = .Some(true)
+        return report
+    }
+
+    // Acquire the exact AppleSMC matching dictionary, then consume it immediately.
+    let matching = match AppleSmcReadOnlySys.io_service_matching(c"AppleSMC") {
+        .Some(pointer) => pointer,
+        .None => {
+            let report = smc_probe_empty_report(SmcProbeStage.ServiceMatchingFailed)
+            report.non_root = .Some(true)
+            report.task_dealloc_rc = .Some(AppleSmcReadOnlySys.mach_port_deallocate(task, task))
+            return report
+        }
+    }
+    // kIOMainPortDefault is 0: use the documented default main port without acquiring one.
+    let service = AppleSmcReadOnlySys.io_service_get_matching_service(0u32, matching)
+    if service == 0u32 {
+        let report = smc_probe_empty_report(SmcProbeStage.ServiceLookupFailed)
+        report.non_root = .Some(true)
+        report.task_dealloc_rc = .Some(AppleSmcReadOnlySys.mach_port_deallocate(task, task))
+        return report
+    }
+
+    // Open type 0 connection using the default main port and acquired task send right.
+    let connection: u32 = 0u32
+    // Connection type 0 for the AppleSMC user client.
+    let open_rc = AppleSmcReadOnlySys.io_service_open(service, task, 0u32, mut connection)
+    let task_cleanup_rc = AppleSmcReadOnlySys.mach_port_deallocate(task, task)
+    if open_rc != SMC_IOKIT_SUCCESS || connection == 0u32 {
+        let service_cleanup_rc = AppleSmcReadOnlySys.io_object_release(service)
+        let stage = if open_rc == SMC_IOKIT_SUCCESS {
+            SmcProbeStage.ServiceOpenNullConnection
+        } else {
+            SmcProbeStage.ServiceOpenFailed
+        }
+        let report = smc_probe_empty_report(stage)
+        report.non_root = .Some(true)
+        report.open_rc = .Some(open_rc)
+        report.task_dealloc_rc = .Some(task_cleanup_rc)
+        report.service_release_rc = .Some(service_cleanup_rc)
+        return report
+    }
+
+    // Fail closed: a failed task-right deallocation after a successful open forbids the
+    // method call. Close the connection and release the service once, then report failure.
+    if task_cleanup_rc != 0i32 {
+        let close_rc = AppleSmcReadOnlySys.io_service_close(connection)
+        let service_cleanup_rc = AppleSmcReadOnlySys.io_object_release(service)
+        let report = smc_probe_empty_report(SmcProbeStage.TaskDeallocateFailed)
+        report.non_root = .Some(true)
+        report.open_rc = .Some(open_rc)
+        report.task_dealloc_rc = .Some(task_cleanup_rc)
+        report.service_release_rc = .Some(service_cleanup_rc)
+        report.connection_close_rc = .Some(close_rc)
+        return report
+    }
+
+    // One request only: selector 2, canonical BUIC READ_KEY_INFO, fixed 80-byte buffers.
+    let output = smc_key_data_zeroed()
+    let input_size: std.ffi.CSize = std.ffi.CSize.from_u64(SMC_KEY_DATA_SIZE)
+    let output_size: std.ffi.CSize = std.ffi.CSize.from_u64(SMC_KEY_DATA_SIZE)
+    let call_rc = AppleSmcReadOnlySys.io_connect_call_struct_method(
+        connection,
+        SMC_PROBE_SELECTOR,
+        input,
+        input_size,
+        mut output,
+        mut output_size,
+    )
+    let output_count = output_size.to_u64()
+
+    // Clean up before classifying, formatting, or reporting. Close once, then release service.
+    let close_rc = AppleSmcReadOnlySys.io_service_close(connection)
+    let service_cleanup_rc = AppleSmcReadOnlySys.io_object_release(service)
+
+    let report = smc_probe_empty_report(SmcProbeStage.Complete)
+    report.non_root = .Some(true)
+    report.open_rc = .Some(open_rc)
+    report.task_dealloc_rc = .Some(task_cleanup_rc)
+    report.service_release_rc = .Some(service_cleanup_rc)
+    report.connection_close_rc = .Some(close_rc)
+    smc_probe_classify_reply(mut report, call_rc, output_count, output)
+    report
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { AppleSmcReadOnlySys } {
+        let report = smc_probe_run_once()
+        std.sys.Stdio.write_out(smc_probe_format_report(report))?
+    }
+}

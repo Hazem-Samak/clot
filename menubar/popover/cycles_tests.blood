@@ -1,0 +1,123 @@
+namespace clot
+
+test "empty and all-zero cycle sessions display unknown" {
+    provide { std.mem.Arena } {
+        assert cycle_text(empty_cycles()) == "—"
+        let zeroed = CycleSession {
+            baseline: 0i64,
+            last: 0i64,
+            has_baseline: false,
+            current_valid: false,
+        }
+        assert cycle_text(zeroed) == "—"
+        let s = zeroed
+        observe_cycles(mut s, .Some(32i64))
+        assert cycle_text(s) == "32"
+    }
+}
+
+test "first valid cycle sample sets baseline and repeats stay bare" {
+    provide { std.mem.Arena } {
+        let s = empty_cycles()
+        observe_cycles(mut s, .Some(0i64))
+        assert cycle_text(s) == "0"
+        let t = empty_cycles()
+        observe_cycles(mut t, .Some(32i64))
+        assert cycle_text(t) == "32"
+        observe_cycles(mut t, .Some(32i64))
+        assert cycle_text(t) == "32"
+    }
+}
+
+test "multiple cycle increments accumulate from the first valid sample" {
+    provide { std.mem.Arena } {
+        let s = empty_cycles()
+        observe_cycles(mut s, .Some(32i64))
+        observe_cycles(mut s, .Some(33i64))
+        assert cycle_text(s) == "33 (+1)"
+        observe_cycles(mut s, .Some(33i64))
+        assert cycle_text(s) == "33 (+1)"
+        observe_cycles(mut s, .Some(35i64))
+        assert cycle_text(s) == "35 (+3)"
+        observe_cycles(mut s, .Some(100_000i64))
+        assert cycle_text(s) == "100000 (+99968)"
+    }
+}
+
+test "missing and invalid current cycles display unknown but keep baseline" {
+    provide { std.mem.Arena } {
+        let s = empty_cycles()
+        observe_cycles(mut s, .None)
+        observe_cycles(mut s, .Some(-1i64))
+        observe_cycles(mut s, .Some(100_001i64))
+        assert cycle_text(s) == "—"
+        observe_cycles(mut s, .Some(32i64))
+        assert cycle_text(s) == "32"
+        observe_cycles(mut s, .Some(34i64))
+        assert cycle_text(s) == "34 (+2)"
+        observe_cycles(mut s, .None)
+        assert cycle_text(s) == "—"
+        observe_cycles(mut s, .Some(-1i64))
+        assert cycle_text(s) == "—"
+        observe_cycles(mut s, .Some(100_001i64))
+        assert cycle_text(s) == "—"
+        observe_cycles(mut s, .Some(35i64))
+        assert cycle_text(s) == "35 (+3)"
+    }
+}
+
+test "decrease against last known valid cycles resets baseline" {
+    provide { std.mem.Arena } {
+        let s = empty_cycles()
+        observe_cycles(mut s, .Some(40i64))
+        observe_cycles(mut s, .Some(42i64))
+        assert cycle_text(s) == "42 (+2)"
+        observe_cycles(mut s, .None)
+        observe_cycles(mut s, .Some(41i64))
+        assert cycle_text(s) == "41"
+        observe_cycles(mut s, .Some(43i64))
+        assert cycle_text(s) == "43 (+2)"
+        observe_cycles(mut s, .Some(5i64))
+        assert cycle_text(s) == "5"
+        observe_cycles(mut s, .Some(7i64))
+        assert cycle_text(s) == "7 (+2)"
+    }
+}
+
+test "cycle counter rollover resets baseline to the lower count" {
+    provide { std.mem.Arena } {
+        let s = empty_cycles()
+        observe_cycles(mut s, .Some(99_998i64))
+        observe_cycles(mut s, .Some(99_999i64))
+        assert cycle_text(s) == "99999 (+1)"
+        observe_cycles(mut s, .Some(100_000i64))
+        assert cycle_text(s) == "100000 (+2)"
+        observe_cycles(mut s, .Some(0i64))
+        assert cycle_text(s) == "0"
+        observe_cycles(mut s, .Some(1i64))
+        assert cycle_text(s) == "1 (+1)"
+        observe_cycles(mut s, .Some(2i64))
+        assert cycle_text(s) == "2 (+2)"
+    }
+}
+
+test "cycle bounds and session copies stay independent" {
+    provide { std.mem.Arena } {
+        let s = empty_cycles()
+        for bad in [-45i64, -1i64, 100_001i64, 1_000_000i64] {
+            observe_cycles(mut s, .Some(bad))
+            assert cycle_text(s) == "—"
+        }
+        observe_cycles(mut s, .Some(0i64))
+        assert cycle_text(s) == "0"
+        observe_cycles(mut s, .Some(100_000i64))
+        assert cycle_text(s) == "100000 (+100000)"
+
+        let saved = s
+        let other = empty_cycles()
+        observe_cycles(mut other, .Some(10i64))
+        observe_cycles(mut other, .Some(12i64))
+        assert cycle_text(other) == "12 (+2)"
+        assert cycle_text(saved) == "100000 (+100000)"
+    }
+}

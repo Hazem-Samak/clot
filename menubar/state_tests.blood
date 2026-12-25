@@ -1,0 +1,648 @@
+namespace clot
+
+// Event and flag values mirror the shared interface in menubar/state.blood.
+priv const T_EVT_START_AUTO: u32 = 1u32
+priv const T_EVT_START_MANUAL: u32 = 2u32
+priv const T_EVT_SOURCE: u32 = 3u32
+priv const T_EVT_MANUAL: u32 = 4u32
+priv const T_EVT_SLEEP: u32 = 5u32
+priv const T_EVT_WAKE: u32 = 6u32
+priv const T_EVT_DISPATCH: u32 = 7u32
+priv const T_EVT_RETRY: u32 = 8u32
+priv const T_EVT_DONE: u32 = 9u32
+priv const T_EVT_QUIT: u32 = 10u32
+
+priv const T_F_ENQUEUE: u32 = 1u32
+priv const T_F_READ: u32 = 2u32
+priv const T_F_RENDER: u32 = 4u32
+priv const T_F_RETRY5: u32 = 8u32
+priv const T_F_RETRY30: u32 = 16u32
+priv const T_F_CANCEL: u32 = 32u32
+priv const T_F_TEARDOWN: u32 = 64u32
+
+priv fn t_good_80() -> BatteryReading {
+    BatteryReading {
+        percentage: .Some(80u64),
+        charging: ChargeState.NotCharging,
+        external_power: ExternalPower.Connected,
+    }
+}
+
+priv fn t_discharging_45() -> BatteryReading {
+    BatteryReading {
+        percentage: .Some(45u64),
+        charging: ChargeState.Discharging,
+        external_power: ExternalPower.Disconnected,
+    }
+}
+
+priv fn t_unavailable_ac() -> BatteryReading {
+    BatteryReading {
+        percentage: .None,
+        charging: ChargeState.Unknown,
+        external_power: ExternalPower.Connected,
+    }
+}
+
+priv fn t_sample(
+    present: Option<bool>,
+    current: Option<i64>,
+    max: Option<i64>,
+    charging: Option<bool>,
+    charged: Option<bool>,
+    kind: PowerSourceKind,
+) -> BatteryReading {
+    BatteryReading.from_sample(BatterySample {
+        present,
+        current_capacity: current,
+        max_capacity: max,
+        is_charging: charging,
+        is_charged: charged,
+        power_source: kind,
+    })
+}
+
+test "menu initial state and both start modes subscribe once" {
+    let initial = menu_initial()
+    assert initial.reading.percentage is .None
+    assert initial.reading.charging == ChargeState.Unknown
+    assert initial.reading.external_power == ExternalPower.Unknown
+    assert initial.stale
+    assert !initial.automatic
+    assert !initial.retrying
+
+    let auto = menu_initial()
+    assert menu_transition(mut auto, T_EVT_START_AUTO, t_good_80()) == (T_F_READ | T_F_RENDER)
+    assert auto.automatic
+    assert auto.stale
+    assert !auto.retrying
+    assert auto.reading.percentage is .None
+
+    // Duplicate starts do not request another read or a second subscription.
+    assert menu_transition(mut auto, T_EVT_START_AUTO, t_good_80()) == 0u32
+    assert menu_transition(mut auto, T_EVT_START_MANUAL, t_good_80()) == 0u32
+    assert auto.automatic
+
+    assert menu_transition(mut auto, T_EVT_DONE, t_good_80()) == T_F_RENDER
+    assert !auto.stale
+    assert !auto.retrying
+    assert auto.reading == t_good_80()
+
+    let manual = menu_initial()
+    assert menu_transition(mut manual, T_EVT_START_MANUAL, t_good_80()) == (T_F_READ | T_F_RENDER)
+    assert !manual.automatic
+    assert !manual.retrying
+    // Manual mode has no source subscription, so source events do nothing.
+    assert menu_transition(mut manual, T_EVT_SOURCE, t_good_80()) == 0u32
+    assert menu_transition(mut manual, T_EVT_DONE, t_discharging_45()) == T_F_RENDER
+    assert manual.reading == t_discharging_45()
+    assert menu_transition(mut manual, T_EVT_SOURCE, t_good_80()) == 0u32
+    assert menu_transition(mut manual, T_EVT_MANUAL, t_good_80()) == T_F_READ
+    assert menu_transition(mut manual, T_EVT_DONE, t_good_80()) == T_F_RENDER
+    assert !manual.stale
+    assert !manual.retrying
+
+    // Manual-only mode still refreshes on wake, without subscribing to source events.
+    assert menu_transition(mut manual, T_EVT_SLEEP, t_good_80()) == T_F_RENDER
+    assert manual.stale
+    assert !manual.retrying
+    assert menu_transition(mut manual, T_EVT_WAKE, t_good_80()) == (T_F_RENDER | T_F_READ)
+    assert !manual.automatic
+    assert !manual.retrying
+    assert menu_transition(mut manual, T_EVT_DONE, t_discharging_45()) == T_F_RENDER
+    assert !manual.stale
+    assert !manual.retrying
+    assert manual.reading == t_discharging_45()
+}
+
+test "ten source notifications in one turn produce one coalesced follow-up read" {
+    let state = menu_initial()
+    assert menu_transition(mut state, T_EVT_START_AUTO, t_good_80()) == (T_F_READ | T_F_RENDER)
+    assert menu_transition(mut state, T_EVT_DONE, t_good_80()) == T_F_RENDER
+
+    let enqueued: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 10u64 {
+        let flags = menu_transition(mut state, T_EVT_SOURCE, t_good_80())
+        if flags == T_F_ENQUEUE {
+            enqueued += 1u64
+        } else {
+            assert flags == 0u32
+        }
+        i += 1u64
+    }
+    assert enqueued == 1u64
+
+    // One async dispatch starts one read; a duplicate dispatch does nothing.
+    assert menu_transition(mut state, T_EVT_DISPATCH, t_good_80()) == T_F_READ
+    assert menu_transition(mut state, T_EVT_DISPATCH, t_good_80()) == 0u32
+    assert menu_transition(mut state, T_EVT_DONE, t_discharging_45()) == T_F_RENDER
+    assert !state.stale
+    assert state.reading == t_discharging_45()
+}
+
+test "failed read with a queued follow-up refreshes immediately without a retry timer" {
+    let state = menu_initial()
+    assert menu_transition(mut state, T_EVT_START_AUTO, t_good_80()) == (T_F_READ | T_F_RENDER)
+    assert menu_transition(mut state, T_EVT_SOURCE, t_good_80()) == T_F_ENQUEUE
+    // The follow-up is already owed, so render the failure and read now, not a timer.
+    assert menu_transition(mut state, T_EVT_DONE, t_unavailable_ac()) == (T_F_RENDER | T_F_READ)
+    assert state.stale
+    assert state.reading.percentage is .None
+    assert state.reading.external_power == ExternalPower.Connected
+    assert menu_transition(mut state, T_EVT_DONE, t_discharging_45()) == T_F_RENDER
+    assert !state.stale
+    assert state.reading == t_discharging_45()
+    // No retry timer was armed by the failed first read.
+    assert menu_transition(mut state, T_EVT_RETRY, t_good_80()) == 0u32
+}
+
+test "events during an in-flight read queue exactly one follow-up" {
+    let state = menu_initial()
+    assert menu_transition(mut state, T_EVT_START_AUTO, t_good_80()) == (T_F_READ | T_F_RENDER)
+    // The startup read is still in flight.
+    assert menu_transition(mut state, T_EVT_SOURCE, t_good_80()) == T_F_ENQUEUE
+    assert menu_transition(mut state, T_EVT_SOURCE, t_good_80()) == 0u32
+    assert menu_transition(mut state, T_EVT_MANUAL, t_good_80()) == 0u32
+    assert menu_transition(mut state, T_EVT_DISPATCH, t_good_80()) == 0u32
+
+    // Completion applies its reading, renders, and starts the single follow-up.
+    assert menu_transition(mut state, T_EVT_DONE, t_good_80()) == (T_F_RENDER | T_F_READ)
+    assert !state.stale
+    assert state.reading == t_good_80()
+    assert menu_transition(mut state, T_EVT_DONE, t_discharging_45()) == T_F_RENDER
+    assert state.reading == t_discharging_45()
+    assert menu_transition(mut state, T_EVT_DONE, t_good_80()) == 0u32
+}
+
+test "AC connected at 80 percent with both charging flags false reports not charging" {
+    let reading = t_sample(
+        .Some(true),
+        .Some(80i64),
+        .Some(100i64),
+        .Some(false),
+        .Some(false),
+        PowerSourceKind.AcPower,
+    )
+    assert reading.percentage == .Some(80u64)
+    assert reading.charging == ChargeState.NotCharging
+    assert reading.external_power == ExternalPower.Connected
+
+    let state = menu_initial()
+    assert menu_transition(mut state, T_EVT_START_AUTO, reading) == (T_F_READ | T_F_RENDER)
+    assert menu_transition(mut state, T_EVT_DONE, reading) == T_F_RENDER
+    assert !state.stale
+    assert state.reading.charging == ChargeState.NotCharging
+    assert state.reading.external_power == ExternalPower.Connected
+}
+
+test "invalid capacity replaces a good percentage, keeps AC, and retries boundedly" {
+    let state = menu_initial()
+    assert menu_transition(mut state, T_EVT_START_AUTO, t_good_80()) == (T_F_READ | T_F_RENDER)
+    assert menu_transition(mut state, T_EVT_DONE, t_good_80()) == T_F_RENDER
+    assert !state.stale
+    assert state.reading.percentage == .Some(80u64)
+
+    let bad_ac = t_sample(
+        .Some(true),
+        .Some(80i64),
+        .Some(0i64),
+        .Some(false),
+        .Some(false),
+        PowerSourceKind.AcPower,
+    )
+    assert bad_ac.percentage is .None
+    assert bad_ac.external_power == ExternalPower.Connected
+
+    assert menu_transition(mut state, T_EVT_MANUAL, bad_ac) == T_F_READ
+    // First transient failure: stale, no old percentage, partial AC preserved, retry 5 s.
+    assert menu_transition(mut state, T_EVT_DONE, bad_ac) == (T_F_RENDER | T_F_RETRY5)
+    assert state.stale
+    assert state.retrying
+    assert state.reading.percentage is .None
+    assert state.reading.charging == ChargeState.NotCharging
+    assert state.reading.external_power == ExternalPower.Connected
+
+    assert menu_transition(mut state, T_EVT_RETRY, bad_ac) == T_F_READ
+    assert !state.retrying
+    assert menu_transition(mut state, T_EVT_DONE, bad_ac) == (T_F_RENDER | T_F_RETRY30)
+    assert state.stale
+    assert state.retrying
+
+    assert menu_transition(mut state, T_EVT_RETRY, bad_ac) == T_F_READ
+    assert !state.retrying
+    // Retry budget is exhausted: render stale failure, schedule no further retry.
+    assert menu_transition(mut state, T_EVT_DONE, bad_ac) == T_F_RENDER
+    assert state.stale
+    assert !state.retrying
+    assert state.reading.external_power == ExternalPower.Connected
+    assert menu_transition(mut state, T_EVT_RETRY, bad_ac) == 0u32
+
+    // Manual refresh recovers and resets the budget for a later transient failure.
+    assert menu_transition(mut state, T_EVT_MANUAL, t_discharging_45()) == T_F_READ
+    assert !state.retrying
+    assert menu_transition(mut state, T_EVT_DONE, t_discharging_45()) == T_F_RENDER
+    assert !state.stale
+    assert !state.retrying
+    assert state.reading == t_discharging_45()
+
+    assert menu_transition(mut state, T_EVT_MANUAL, t_unavailable_ac()) == T_F_READ
+    assert menu_transition(mut state, T_EVT_DONE, t_unavailable_ac()) == (T_F_RENDER | T_F_RETRY5)
+    assert state.stale
+    assert state.retrying
+    assert state.reading.percentage is .None
+    assert state.reading.external_power == ExternalPower.Connected
+}
+
+test "source event and manual refresh cancel a pending retry and recover" {
+    let state = menu_initial()
+    assert menu_transition(mut state, T_EVT_START_AUTO, t_unavailable_ac()) == (T_F_READ | T_F_RENDER)
+    assert menu_transition(mut state, T_EVT_DONE, t_unavailable_ac()) == (T_F_RENDER | T_F_RETRY5)
+    assert state.stale
+    assert state.retrying
+
+    // A source event cancels the timer and coalesces through event 7.
+    assert menu_transition(mut state, T_EVT_SOURCE, t_good_80()) == (T_F_ENQUEUE | T_F_CANCEL)
+    assert !state.retrying
+    assert menu_transition(mut state, T_EVT_DISPATCH, t_good_80()) == T_F_READ
+    assert menu_transition(mut state, T_EVT_DONE, t_good_80()) == T_F_RENDER
+    assert !state.stale
+    assert !state.retrying
+    assert state.reading == t_good_80()
+
+    // Manual refresh also cancels a pending timer and keeps retries bounded again.
+    assert menu_transition(mut state, T_EVT_MANUAL, t_unavailable_ac()) == T_F_READ
+    assert menu_transition(mut state, T_EVT_DONE, t_unavailable_ac()) == (T_F_RENDER | T_F_RETRY5)
+    assert state.retrying
+    assert menu_transition(mut state, T_EVT_MANUAL, t_good_80()) == (T_F_READ | T_F_CANCEL)
+    assert !state.retrying
+    assert menu_transition(mut state, T_EVT_DONE, t_good_80()) == T_F_RENDER
+    assert !state.stale
+    assert !state.retrying
+}
+
+test "sleep cancels retry timer, marks data stale, and duplicate wake does not duplicate reads" {
+    let state = menu_initial()
+    assert menu_transition(mut state, T_EVT_START_AUTO, t_unavailable_ac()) == (T_F_READ | T_F_RENDER)
+    assert menu_transition(mut state, T_EVT_DONE, t_unavailable_ac()) == (T_F_RENDER | T_F_RETRY5)
+    assert state.retrying
+
+    assert menu_transition(mut state, T_EVT_SLEEP, t_good_80()) == (T_F_RENDER | T_F_CANCEL)
+    assert state.stale
+    assert !state.retrying
+    assert menu_transition(mut state, T_EVT_RETRY, t_good_80()) == 0u32
+    assert menu_transition(mut state, T_EVT_SOURCE, t_good_80()) == 0u32
+    assert menu_transition(mut state, T_EVT_MANUAL, t_good_80()) == 0u32
+
+    assert menu_transition(mut state, T_EVT_WAKE, t_good_80()) == (T_F_RENDER | T_F_READ)
+    assert state.stale
+    assert !state.retrying
+    assert menu_transition(mut state, T_EVT_WAKE, t_good_80()) == 0u32
+    assert menu_transition(mut state, T_EVT_DONE, t_good_80()) == T_F_RENDER
+    assert !state.stale
+    assert !state.retrying
+    assert state.reading == t_good_80()
+}
+
+test "fresh reading is stale across sleep and only live after wake refresh succeeds" {
+    let state = menu_initial()
+    assert menu_transition(mut state, T_EVT_START_AUTO, t_good_80()) == (T_F_READ | T_F_RENDER)
+    assert menu_transition(mut state, T_EVT_DONE, t_good_80()) == T_F_RENDER
+    assert !state.stale
+
+    assert menu_transition(mut state, T_EVT_SLEEP, t_good_80()) == T_F_RENDER
+    // Sleep clears the pre-sleep reading, including its possibly stale AC status.
+    assert state.stale
+    assert !state.retrying
+    assert state.reading.percentage is .None
+    assert state.reading.charging == ChargeState.Unknown
+    assert state.reading.external_power == ExternalPower.Unknown
+    assert menu_transition(mut state, T_EVT_SLEEP, t_good_80()) == 0u32
+
+    assert menu_transition(mut state, T_EVT_WAKE, t_good_80()) == (T_F_RENDER | T_F_READ)
+    assert state.stale
+    assert !state.retrying
+    assert state.reading.percentage is .None
+    assert state.reading.external_power == ExternalPower.Unknown
+    assert menu_transition(mut state, T_EVT_WAKE, t_good_80()) == 0u32
+    assert menu_transition(mut state, T_EVT_DONE, t_discharging_45()) == T_F_RENDER
+    assert !state.stale
+    assert !state.retrying
+    assert state.reading == t_discharging_45()
+
+    // A new partial sample after wake keeps its independently valid AC fields.
+    let partial = menu_initial()
+    assert menu_transition(mut partial, T_EVT_START_AUTO, t_good_80()) == (T_F_READ | T_F_RENDER)
+    assert menu_transition(mut partial, T_EVT_DONE, t_good_80()) == T_F_RENDER
+    assert menu_transition(mut partial, T_EVT_SLEEP, t_good_80()) == T_F_RENDER
+    assert partial.stale
+    assert partial.reading.percentage is .None
+    assert partial.reading.charging == ChargeState.Unknown
+    assert partial.reading.external_power == ExternalPower.Unknown
+    assert menu_transition(mut partial, T_EVT_WAKE, t_good_80()) == (T_F_RENDER | T_F_READ)
+    let partial_ac = t_sample(
+        .Some(true),
+        .Some(80i64),
+        .Some(0i64),
+        .Some(false),
+        .Some(false),
+        PowerSourceKind.AcPower,
+    )
+    assert menu_transition(mut partial, T_EVT_DONE, partial_ac) == (T_F_RENDER | T_F_RETRY5)
+    assert partial.stale
+    assert partial.retrying
+    assert partial.reading.percentage is .None
+    assert partial.reading.charging == ChargeState.NotCharging
+    assert partial.reading.external_power == ExternalPower.Connected
+}
+
+test "sleep during refresh discards late completion and refreshes after wake before live" {
+    let state = menu_initial()
+    assert menu_transition(mut state, T_EVT_START_AUTO, t_good_80()) == (T_F_READ | T_F_RENDER)
+
+    // Sleep while the startup read still owns the in-flight slot.
+    assert menu_transition(mut state, T_EVT_SLEEP, t_good_80()) == T_F_RENDER
+    assert state.stale
+    assert !state.retrying
+    assert menu_transition(mut state, T_EVT_WAKE, t_good_80()) == (T_F_RENDER | T_F_ENQUEUE)
+    assert state.stale
+    assert !state.retrying
+    // Multiple wake signals and a stale dispatch do not create another read.
+    assert menu_transition(mut state, T_EVT_WAKE, t_good_80()) == 0u32
+    assert menu_transition(mut state, T_EVT_DISPATCH, t_good_80()) == 0u32
+
+    // The pre-sleep completion is discarded; its reading is never rendered and the single
+    // wake follow-up starts immediately instead.
+    assert menu_transition(mut state, T_EVT_DONE, t_good_80()) == T_F_READ
+    assert state.stale
+    assert state.reading.percentage is .None
+    assert menu_transition(mut state, T_EVT_DONE, t_discharging_45()) == T_F_RENDER
+    assert !state.stale
+    assert !state.retrying
+    assert state.reading == t_discharging_45()
+
+    // Variant: the late completion arrives while still asleep, then wake reads directly.
+    let other = menu_initial()
+    assert menu_transition(mut other, T_EVT_START_AUTO, t_good_80()) == (T_F_READ | T_F_RENDER)
+    assert menu_transition(mut other, T_EVT_SLEEP, t_good_80()) == T_F_RENDER
+    assert menu_transition(mut other, T_EVT_DONE, t_good_80()) == 0u32
+    assert other.stale
+    assert other.reading.percentage is .None
+    assert menu_transition(mut other, T_EVT_WAKE, t_good_80()) == (T_F_RENDER | T_F_READ)
+    assert !other.retrying
+    assert menu_transition(mut other, T_EVT_DONE, t_good_80()) == T_F_RENDER
+    assert !other.stale
+    assert !other.retrying
+    assert other.reading == t_good_80()
+}
+
+test "teardown is idempotent, cancels timers, and discards all later work" {
+    let state = menu_initial()
+    assert menu_transition(mut state, T_EVT_START_AUTO, t_unavailable_ac()) == (T_F_READ | T_F_RENDER)
+    assert menu_transition(mut state, T_EVT_DONE, t_unavailable_ac()) == (T_F_RENDER | T_F_RETRY5)
+    assert state.retrying
+    assert menu_transition(mut state, T_EVT_QUIT, t_good_80()) == (T_F_TEARDOWN | T_F_CANCEL)
+    assert !state.automatic
+    assert !state.retrying
+
+    assert menu_transition(mut state, T_EVT_QUIT, t_good_80()) == 0u32
+    assert menu_transition(mut state, T_EVT_START_AUTO, t_good_80()) == 0u32
+    assert menu_transition(mut state, T_EVT_SOURCE, t_good_80()) == 0u32
+    assert menu_transition(mut state, T_EVT_MANUAL, t_good_80()) == 0u32
+    assert menu_transition(mut state, T_EVT_WAKE, t_good_80()) == 0u32
+    assert menu_transition(mut state, T_EVT_DISPATCH, t_good_80()) == 0u32
+    assert menu_transition(mut state, T_EVT_RETRY, t_good_80()) == 0u32
+    assert menu_transition(mut state, T_EVT_DONE, t_good_80()) == 0u32
+    assert state.stale
+    assert state.reading.percentage is .None
+
+    // Quit while a read is in flight discards its late completion too.
+    let busy = menu_initial()
+    assert menu_transition(mut busy, T_EVT_START_AUTO, t_good_80()) == (T_F_READ | T_F_RENDER)
+    assert !busy.retrying
+    assert menu_transition(mut busy, T_EVT_QUIT, t_good_80()) == T_F_TEARDOWN
+    assert !busy.retrying
+    assert menu_transition(mut busy, T_EVT_DONE, t_good_80()) == 0u32
+    assert busy.stale
+    assert busy.reading.percentage is .None
+}
+
+test "menu state is a Copy value that crosses callbacks without moving" {
+    let state = menu_initial()
+    let snapshot = state
+    assert menu_transition(mut state, T_EVT_START_AUTO, t_good_80()) == (T_F_READ | T_F_RENDER)
+    assert snapshot.stale
+    assert !snapshot.automatic
+    assert !snapshot.retrying
+    assert snapshot.reading.percentage is .None
+    assert state.automatic
+    assert !state.retrying
+    assert menu_transition(mut state, T_EVT_DONE, t_good_80()) == T_F_RENDER
+    assert snapshot.stale
+    assert snapshot.reading.percentage is .None
+    assert !state.stale
+    assert !state.retrying
+}
+
+test "awake wake refreshes a fresh reading silently and coalesces duplicates" {
+    let state = menu_initial()
+    assert menu_transition(mut state, T_EVT_START_AUTO, t_good_80()) == (T_F_READ | T_F_RENDER)
+    assert menu_transition(mut state, T_EVT_DONE, t_good_80()) == T_F_RENDER
+    assert !state.stale
+    assert !state.retrying
+
+    // Awake wake starts a background read without clearing the fresh reading or repainting.
+    assert menu_transition(mut state, T_EVT_WAKE, t_good_80()) == T_F_READ
+    assert !state.stale
+    assert !state.retrying
+    assert state.reading == t_good_80()
+
+    // Duplicate awake wakes while that read owns the slot are ignored.
+    assert menu_transition(mut state, T_EVT_WAKE, t_good_80()) == 0u32
+    assert menu_transition(mut state, T_EVT_WAKE, t_discharging_45()) == 0u32
+    assert !state.stale
+    assert state.reading == t_good_80()
+
+    // Completion updates the reading normally.
+    assert menu_transition(mut state, T_EVT_DONE, t_discharging_45()) == T_F_RENDER
+    assert !state.stale
+    assert !state.retrying
+    assert state.reading == t_discharging_45()
+
+    // A failed background wake read is honest: stale with bounded retries from 5 s.
+    assert menu_transition(mut state, T_EVT_WAKE, t_good_80()) == T_F_READ
+    assert menu_transition(mut state, T_EVT_DONE, t_unavailable_ac()) == (T_F_RENDER | T_F_RETRY5)
+    assert state.stale
+    assert state.retrying
+    assert state.reading.percentage is .None
+
+    // Manual-only mode also refreshes silently on awake wake.
+    let manual = menu_initial()
+    assert menu_transition(mut manual, T_EVT_START_MANUAL, t_good_80()) == (T_F_READ | T_F_RENDER)
+    assert menu_transition(mut manual, T_EVT_DONE, t_good_80()) == T_F_RENDER
+    assert menu_transition(mut manual, T_EVT_WAKE, t_good_80()) == T_F_READ
+    assert !manual.stale
+    assert !manual.retrying
+    assert manual.reading == t_good_80()
+    assert menu_transition(mut manual, T_EVT_WAKE, t_good_80()) == 0u32
+    assert menu_transition(mut manual, T_EVT_DONE, t_discharging_45()) == T_F_RENDER
+    assert manual.reading == t_discharging_45()
+}
+
+test "awake wake while retrying cancels the timer, resets the budget, and recovers" {
+    let state = menu_initial()
+    assert menu_transition(mut state, T_EVT_START_AUTO, t_good_80()) == (T_F_READ | T_F_RENDER)
+    assert menu_transition(mut state, T_EVT_DONE, t_good_80()) == T_F_RENDER
+    assert !state.retrying
+
+    // Two failures reach the 30 s retry; retrying is true only while a timer is armed.
+    assert menu_transition(mut state, T_EVT_MANUAL, t_unavailable_ac()) == T_F_READ
+    assert menu_transition(mut state, T_EVT_DONE, t_unavailable_ac()) == (T_F_RENDER | T_F_RETRY5)
+    assert state.stale
+    assert state.retrying
+    assert menu_transition(mut state, T_EVT_RETRY, t_unavailable_ac()) == T_F_READ
+    assert !state.retrying
+    assert menu_transition(mut state, T_EVT_DONE, t_unavailable_ac()) == (T_F_RENDER | T_F_RETRY30)
+    assert state.stale
+    assert state.retrying
+
+    // Awake wake cancels the armed retry, resets the budget, and repaints stale state.
+    assert menu_transition(mut state, T_EVT_WAKE, t_good_80()) == (T_F_RENDER | T_F_READ | T_F_CANCEL)
+    assert state.stale
+    assert !state.retrying
+    assert menu_transition(mut state, T_EVT_WAKE, t_good_80()) == 0u32
+    // A good completion clears stale and leaves no retry timer behind.
+    assert menu_transition(mut state, T_EVT_DONE, t_good_80()) == T_F_RENDER
+    assert !state.stale
+    assert !state.retrying
+    assert state.reading == t_good_80()
+    assert menu_transition(mut state, T_EVT_RETRY, t_good_80()) == 0u32
+
+    // A failed completion after wake restarts the bounded budget at 5 s, not 30 s.
+    assert menu_transition(mut state, T_EVT_MANUAL, t_unavailable_ac()) == T_F_READ
+    assert menu_transition(mut state, T_EVT_DONE, t_unavailable_ac()) == (T_F_RENDER | T_F_RETRY5)
+    assert state.retrying
+    assert menu_transition(mut state, T_EVT_WAKE, t_unavailable_ac()) == (T_F_RENDER | T_F_READ | T_F_CANCEL)
+    assert state.stale
+    assert !state.retrying
+    assert menu_transition(mut state, T_EVT_DONE, t_unavailable_ac()) == (T_F_RENDER | T_F_RETRY5)
+    assert state.stale
+    assert state.retrying
+    assert menu_transition(mut state, T_EVT_RETRY, t_unavailable_ac()) == T_F_READ
+    assert !state.retrying
+    assert menu_transition(mut state, T_EVT_DONE, t_unavailable_ac()) == (T_F_RENDER | T_F_RETRY30)
+    assert state.retrying
+    assert menu_transition(mut state, T_EVT_RETRY, t_unavailable_ac()) == T_F_READ
+    assert menu_transition(mut state, T_EVT_DONE, t_unavailable_ac()) == T_F_RENDER
+    assert state.stale
+    assert !state.retrying
+    assert menu_transition(mut state, T_EVT_RETRY, t_unavailable_ac()) == 0u32
+
+    // At retries == 2 with the 30 s timer armed, wake resets the budget: an invalid
+    // completion must arm the 5 s retry again, not the 30 s retry.
+    assert menu_transition(mut state, T_EVT_MANUAL, t_unavailable_ac()) == T_F_READ
+    assert menu_transition(mut state, T_EVT_DONE, t_unavailable_ac()) == (T_F_RENDER | T_F_RETRY5)
+    assert menu_transition(mut state, T_EVT_RETRY, t_unavailable_ac()) == T_F_READ
+    assert menu_transition(mut state, T_EVT_DONE, t_unavailable_ac()) == (T_F_RENDER | T_F_RETRY30)
+    assert state.stale
+    assert state.retrying
+    assert menu_transition(mut state, T_EVT_WAKE, t_unavailable_ac()) == (T_F_RENDER | T_F_READ | T_F_CANCEL)
+    assert state.stale
+    assert !state.retrying
+    assert menu_transition(mut state, T_EVT_DONE, t_unavailable_ac()) == (T_F_RENDER | T_F_RETRY5)
+    assert state.stale
+    assert state.retrying
+}
+
+test "awake wake when stale and retries are exhausted starts a repainting read" {
+    let state = menu_initial()
+    assert menu_transition(mut state, T_EVT_START_AUTO, t_good_80()) == (T_F_READ | T_F_RENDER)
+    assert menu_transition(mut state, T_EVT_DONE, t_unavailable_ac()) == (T_F_RENDER | T_F_RETRY5)
+    assert state.stale
+    assert state.retrying
+    assert menu_transition(mut state, T_EVT_RETRY, t_unavailable_ac()) == T_F_READ
+    assert !state.retrying
+    assert menu_transition(mut state, T_EVT_DONE, t_unavailable_ac()) == (T_F_RENDER | T_F_RETRY30)
+    assert state.retrying
+    assert menu_transition(mut state, T_EVT_RETRY, t_unavailable_ac()) == T_F_READ
+    assert !state.retrying
+    assert menu_transition(mut state, T_EVT_DONE, t_unavailable_ac()) == T_F_RENDER
+    assert state.stale
+    assert !state.retrying
+    assert menu_transition(mut state, T_EVT_RETRY, t_unavailable_ac()) == 0u32
+
+    // Stale with no retry armed: wake reads immediately and repaints without clearing stale.
+    assert menu_transition(mut state, T_EVT_WAKE, t_good_80()) == (T_F_RENDER | T_F_READ)
+    assert state.stale
+    assert !state.retrying
+    assert state.reading.percentage is .None
+    assert menu_transition(mut state, T_EVT_WAKE, t_good_80()) == 0u32
+    // An invalid completion keeps stale and arms a fresh retry.
+    assert menu_transition(mut state, T_EVT_DONE, t_unavailable_ac()) == (T_F_RENDER | T_F_RETRY5)
+    assert state.stale
+    assert state.retrying
+    assert menu_transition(mut state, T_EVT_WAKE, t_unavailable_ac()) == (T_F_RENDER | T_F_READ | T_F_CANCEL)
+    assert state.stale
+    assert !state.retrying
+    // Only a good completion clears stale.
+    assert menu_transition(mut state, T_EVT_DONE, t_good_80()) == T_F_RENDER
+    assert !state.stale
+    assert !state.retrying
+    assert state.reading == t_good_80()
+}
+
+test "awake wake is ignored while a read or queued follow-up is pending" {
+    // In-flight startup read.
+    let starting = menu_initial()
+    assert menu_transition(mut starting, T_EVT_START_AUTO, t_good_80()) == (T_F_READ | T_F_RENDER)
+    assert menu_transition(mut starting, T_EVT_WAKE, t_good_80()) == 0u32
+    assert starting.stale
+    assert menu_transition(mut starting, T_EVT_DONE, t_good_80()) == T_F_RENDER
+    assert !starting.stale
+
+    // In-flight read with a coalesced follow-up already queued.
+    let busy = menu_initial()
+    assert menu_transition(mut busy, T_EVT_START_AUTO, t_good_80()) == (T_F_READ | T_F_RENDER)
+    assert menu_transition(mut busy, T_EVT_SOURCE, t_good_80()) == T_F_ENQUEUE
+    assert menu_transition(mut busy, T_EVT_WAKE, t_good_80()) == 0u32
+    assert menu_transition(mut busy, T_EVT_DONE, t_good_80()) == (T_F_RENDER | T_F_READ)
+    assert menu_transition(mut busy, T_EVT_WAKE, t_good_80()) == 0u32
+    assert menu_transition(mut busy, T_EVT_DONE, t_discharging_45()) == T_F_RENDER
+    assert busy.reading == t_discharging_45()
+
+    // Fresh reading with a pending dispatch queued but not yet dispatched.
+    let queued = menu_initial()
+    assert menu_transition(mut queued, T_EVT_START_AUTO, t_good_80()) == (T_F_READ | T_F_RENDER)
+    assert menu_transition(mut queued, T_EVT_DONE, t_good_80()) == T_F_RENDER
+    assert menu_transition(mut queued, T_EVT_SOURCE, t_good_80()) == T_F_ENQUEUE
+    assert menu_transition(mut queued, T_EVT_WAKE, t_good_80()) == 0u32
+    // The queued dispatch still owns the one follow-up.
+    assert menu_transition(mut queued, T_EVT_DISPATCH, t_good_80()) == T_F_READ
+    assert menu_transition(mut queued, T_EVT_WAKE, t_good_80()) == 0u32
+    assert menu_transition(mut queued, T_EVT_DONE, t_discharging_45()) == T_F_RENDER
+    assert queued.reading == t_discharging_45()
+}
+
+test "awake wake is not swallowed by a queued dispatch with no pending work" {
+    let state = menu_initial()
+    assert menu_transition(mut state, T_EVT_START_AUTO, t_good_80()) == (T_F_READ | T_F_RENDER)
+    assert menu_transition(mut state, T_EVT_DONE, t_good_80()) == T_F_RENDER
+
+    // A source event queues a dispatch, then a manual refresh clears pending while the
+    // queued dispatch flag remains set. The later dispatch cannot start a read.
+    assert menu_transition(mut state, T_EVT_SOURCE, t_good_80()) == T_F_ENQUEUE
+    assert menu_transition(mut state, T_EVT_MANUAL, t_good_80()) == T_F_READ
+    assert menu_transition(mut state, T_EVT_DONE, t_good_80()) == T_F_RENDER
+
+    // In that dispatch_queued-with-no-pending window, awake wake still starts a read.
+    assert menu_transition(mut state, T_EVT_WAKE, t_discharging_45()) == T_F_READ
+    assert !state.stale
+    assert state.reading == t_good_80()
+    // A late dispatch during that wake read is a no-op.
+    assert menu_transition(mut state, T_EVT_DISPATCH, t_discharging_45()) == 0u32
+    // Completion applies normally.
+    assert menu_transition(mut state, T_EVT_DONE, t_discharging_45()) == T_F_RENDER
+    assert !state.stale
+    assert state.reading == t_discharging_45()
+    assert menu_transition(mut state, T_EVT_DISPATCH, t_discharging_45()) == 0u32
+}

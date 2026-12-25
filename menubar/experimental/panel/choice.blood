@@ -1,0 +1,35 @@
+namespace limitpanel
+
+/// Map a canonical choice index (0..4) to its offered limit value.
+priv fn limit_at_index(index: i64) -> Option<u8> {
+    if index < 0i64 { return .None }
+    let i = index.to_u64()
+    if i >= LIMIT_CHOICES.len() { return .None }
+    .Some(LIMIT_CHOICES[i].to_u8())
+}
+
+/// Map an offered limit value back to its canonical ordered index.
+priv fn limit_index(value: u8) -> Option<i64> {
+    let target = value.to_i64()
+    let i: u64 = 0u64
+    while i < LIMIT_CHOICES.len() {
+        if LIMIT_CHOICES[i] == target { return .Some(i.to_i64()) }
+        i += 1u64
+    }
+    .None
+}
+
+/// Select a distinct offered limit by index. Invalid currents, invalid indices
+/// (including negative ones) and same-value choices are rejected.
+priv fn selected_change(current: u8, index: i64) -> Option<u8> {
+    if !selectable_limit(current) { return .None }
+    match limit_at_index(index) {
+        .Some(target) => if target == current { .None } else { .Some(target) },
+        .None => .None,
+    }
+}
+
+priv fn fresh_consent(opened: u64, now: u64) -> bool {
+    opened != 0u64 && now >= opened && now - opened < 60_000_000_000u64
+}
+

@@ -1,0 +1,463 @@
+namespace policy
+
+priv fn test_config() -> PolicyConfig {
+    PolicyConfig { lower: 75u64, upper: 80u64, min_dwell_s: 30u64 }
+}
+
+priv fn normal_input(now_s: u64, level: u64) -> PolicyInput {
+    PolicyInput {
+        now_s,
+        level: .Some(level),
+        freshness: Freshness.Fresh,
+        power: PowerState.Connected,
+        thermal: ThermalState.Normal,
+    }
+}
+
+priv fn step_normal(state: PolicyState, now_s: u64, level: u64) -> PolicyDecision {
+    policy_step(state, test_config(), normal_input(now_s, level))
+}
+
+priv fn step_state(input: PolicyInput) -> PolicyDecision {
+    policy_step(PolicyState.initial(), test_config(), input)
+}
+
+// Simulated bands only. The five ceilings here are examples, not hardware inputs.
+test "same ceiling with different lower thresholds diverges on the fall and subsequent rise" {
+    for upper in [80u64, 85u64, 90u64, 95u64, 100u64] {
+        let wide = PolicyConfig { lower: upper - 10, upper, min_dwell_s: 30 }
+        let narrow = PolicyConfig { lower: upper - 5, upper, min_dwell_s: 30 }
+        let a = policy_step(PolicyState.initial(), wide, normal_input(0, upper))
+        let b = policy_step(PolicyState.initial(), narrow, normal_input(0, upper))
+        assert a.advice == PolicyAdvice.Holding && b.advice == PolicyAdvice.Holding
+        let a = policy_step(a.state, wide, normal_input(40, upper - 5))
+        let b = policy_step(b.state, narrow, normal_input(40, upper - 5))
+        assert a.advice == PolicyAdvice.Holding && b.advice == PolicyAdvice.BelowLimit
+        let a = policy_step(a.state, wide, normal_input(50, upper - 2))
+        let b = policy_step(b.state, narrow, normal_input(50, upper - 2))
+        assert a.advice == PolicyAdvice.Holding && b.advice == PolicyAdvice.BelowLimit
+    }
+}
+
+test "crossing the lower threshold on battery cannot establish or release a connected hold" {
+    let off = normal_input(40, 70)
+    off.power = PowerState.Disconnected
+    let held = step_normal(PolicyState.initial(), 0, 80)
+    let away = policy_step(held.state, test_config(), off)
+    assert away.advice == PolicyAdvice.Inactive && away.state == held.state
+    let back = step_normal(away.state, 42, 78)
+    assert back.advice == PolicyAdvice.Holding
+    assert step_normal(back.state, 43, 75).advice == PolicyAdvice.BelowLimit
+
+    let fresh = step_state(off)
+    assert fresh.advice == PolicyAdvice.Inactive && fresh.state == PolicyState.initial()
+    assert step_normal(fresh.state, 42, 78).advice == PolicyAdvice.Unavailable
+}
+
+test "the same in-band level has three outcomes depending on prior observations" {
+    let start = PolicyState.initial()
+    let from_upper = step_normal(start, 0, 80)
+    let from_lower = step_normal(start, 0, 75)
+    assert step_normal(start, 40, 78).advice == PolicyAdvice.Unavailable
+    assert step_normal(from_upper.state, 40, 78).advice == PolicyAdvice.Holding
+    assert step_normal(from_lower.state, 40, 78).advice == PolicyAdvice.BelowLimit
+}
+
+test "elapsed dwell alone cannot release a hold above the lower threshold" {
+    for upper in [80u64, 85u64, 90u64, 95u64, 100u64] {
+        let config = PolicyConfig { lower: upper - 5, upper, min_dwell_s: 30 }
+        let held = policy_step(PolicyState.initial(), config, normal_input(0, upper))
+        let band = policy_step(held.state, config, normal_input(40, config.lower + 1))
+        assert band.advice == PolicyAdvice.Holding
+        let low = policy_step(band.state, config, normal_input(41, config.lower))
+        assert low.advice == PolicyAdvice.BelowLimit
+    }
+}
+
+test "startup in band is unavailable; thresholds anchor policy" {
+    let state = PolicyState.initial()
+    let d = step_normal(state, 0u64, 79u64)
+    assert d.advice == PolicyAdvice.Unavailable
+    state = d.state
+
+    let d = step_normal(state, 10u64, 76u64)
+    assert d.advice == PolicyAdvice.Unavailable
+    state = d.state
+
+    let d = step_normal(state, 20u64, 75u64)
+    assert d.advice == PolicyAdvice.BelowLimit
+    state = d.state
+
+    let d = step_normal(state, 30u64, 79u64)
+    assert d.advice == PolicyAdvice.BelowLimit
+    state = d.state
+
+    let d = step_normal(state, 40u64, 80u64)
+    assert d.advice == PolicyAdvice.Holding
+}
+
+test "79 to 80 to 79 to 76 to 75 holds then releases at dwell boundary" {
+    let state = PolicyState.initial()
+    let d = step_normal(state, 0u64, 79u64)
+    assert d.advice == PolicyAdvice.Unavailable
+    state = d.state
+    let d = step_normal(state, 10u64, 80u64)
+    assert d.advice == PolicyAdvice.Holding
+    state = d.state
+    let d = step_normal(state, 20u64, 79u64)
+    assert d.advice == PolicyAdvice.Holding
+    state = d.state
+    let d = step_normal(state, 30u64, 76u64)
+    assert d.advice == PolicyAdvice.Holding
+    state = d.state
+    let d = step_normal(state, 40u64, 75u64)
+    assert d.advice == PolicyAdvice.BelowLimit
+    state = d.state
+    let d = step_normal(state, 50u64, 79u64)
+    assert d.advice == PolicyAdvice.BelowLimit
+    state = d.state
+    let d = step_normal(state, 60u64, 80u64)
+    assert d.advice == PolicyAdvice.Holding
+
+    // Entering at upper and checking the exact inclusive dwell boundary.
+    let boundary = PolicyState.initial()
+    let d = step_normal(boundary, 100u64, 80u64)
+    assert d.advice == PolicyAdvice.Holding
+    boundary = d.state
+    let d = step_normal(boundary, 129u64, 75u64)
+    assert d.advice == PolicyAdvice.Holding
+    boundary = d.state
+    let d = step_normal(boundary, 130u64, 75u64)
+    assert d.advice == PolicyAdvice.BelowLimit
+
+    // Hold through the band even after dwell; release only at/below lower.
+    let band = PolicyState.initial()
+    let d = step_normal(band, 0u64, 80u64)
+    assert d.advice == PolicyAdvice.Holding
+    band = d.state
+    let d = step_normal(band, 40u64, 79u64)
+    assert d.advice == PolicyAdvice.Holding
+    band = d.state
+    let d = step_normal(band, 50u64, 75u64)
+    assert d.advice == PolicyAdvice.BelowLimit
+}
+
+test "repeated upper reports do not extend dwell" {
+    let state = PolicyState.initial()
+    let d = step_normal(state, 0u64, 80u64)
+    assert d.advice == PolicyAdvice.Holding
+    state = d.state
+    let d = step_normal(state, 10u64, 80u64)
+    assert d.advice == PolicyAdvice.Holding
+    state = d.state
+    let d = step_normal(state, 20u64, 81u64)
+    assert d.advice == PolicyAdvice.Holding
+    state = d.state
+    let d = step_normal(state, 30u64, 74u64)
+    assert d.advice == PolicyAdvice.BelowLimit
+}
+
+test "thermal hot overrides immediately and cooling hold has guarded release" {
+    // Hot at startup in band immediately overrides ordinary startup uncertainty.
+    let state = PolicyState.initial()
+    let d = step_state(PolicyInput {
+        now_s: 0u64, level: .Some(70u64), freshness: Freshness.Fresh,
+        power: PowerState.Connected, thermal: ThermalState.Hot,
+    })
+    assert d.advice == PolicyAdvice.ThermalHold
+    state = d.state
+
+    d = step_normal(state, 29u64, 70u64)
+    assert d.advice == PolicyAdvice.ThermalHold
+    state = d.state
+    d = step_normal(state, 30u64, 76u64)
+    assert d.advice == PolicyAdvice.ThermalHold // cooldown elapsed, but level above lower
+    state = d.state
+    d = step_normal(state, 31u64, 75u64)
+    assert d.advice == PolicyAdvice.BelowLimit // inclusive cooldown and <= lower
+
+    // Hot above upper is ThermalHold immediately, never ordinary Holding.
+    let high = step_state(PolicyInput {
+        now_s: 0u64, level: .Some(90u64), freshness: Freshness.Fresh,
+        power: PowerState.Connected, thermal: ThermalState.Hot,
+    })
+    assert high.advice == PolicyAdvice.ThermalHold
+
+    // Existing Holding is overridden immediately; repeated Hot restarts the cooldown.
+    let held = PolicyState.initial()
+    d = step_normal(held, 0u64, 80u64)
+    assert d.advice == PolicyAdvice.Holding
+    held = d.state
+    d = policy_step(held, test_config(), PolicyInput {
+        now_s: 10u64, level: .Some(90u64), freshness: Freshness.Fresh,
+        power: PowerState.Connected, thermal: ThermalState.Hot,
+    })
+    assert d.advice == PolicyAdvice.ThermalHold
+    let thermal = d.state
+    d = policy_step(thermal, test_config(), PolicyInput {
+        now_s: 25u64, level: .Some(70u64), freshness: Freshness.Fresh,
+        power: PowerState.Connected, thermal: ThermalState.Hot,
+    })
+    assert d.advice == PolicyAdvice.ThermalHold
+    thermal = d.state
+    d = step_normal(thermal, 54u64, 70u64)
+    assert d.advice == PolicyAdvice.ThermalHold // 29 s since last Hot at t=25
+    thermal = d.state
+    d = step_normal(thermal, 55u64, 70u64)
+    assert d.advice == PolicyAdvice.BelowLimit // 30 s since last Hot, <= lower
+}
+
+test "uncertain inputs are unavailable and preserve hold and thermal history" {
+    let state = PolicyState.initial()
+    let d = step_normal(state, 0u64, 80u64)
+    assert d.advice == PolicyAdvice.Holding
+    state = d.state
+
+    let stale = policy_step(state, test_config(), PolicyInput {
+        now_s: 5u64, level: .Some(70u64), freshness: Freshness.Stale,
+        power: PowerState.Connected, thermal: ThermalState.Normal,
+    })
+    assert stale.advice == PolicyAdvice.Unavailable
+    state = stale.state
+    let absent = policy_step(state, test_config(), PolicyInput {
+        now_s: 6u64, level: .None, freshness: Freshness.Fresh,
+        power: PowerState.Connected, thermal: ThermalState.Normal,
+    })
+    assert absent.advice == PolicyAdvice.Unavailable
+    state = absent.state
+    let invalid = step_normal(state, 7u64, 101u64)
+    assert invalid.advice == PolicyAdvice.Unavailable
+    state = invalid.state
+    let unknown_power = policy_step(state, test_config(), PolicyInput {
+        now_s: 8u64, level: .Some(70u64), freshness: Freshness.Fresh,
+        power: PowerState.Unknown, thermal: ThermalState.Normal,
+    })
+    assert unknown_power.advice == PolicyAdvice.Unavailable
+    state = unknown_power.state
+    let unknown_thermal = policy_step(state, test_config(), PolicyInput {
+        now_s: 9u64, level: .Some(70u64), freshness: Freshness.Fresh,
+        power: PowerState.Connected, thermal: ThermalState.Unknown,
+    })
+    assert unknown_thermal.advice == PolicyAdvice.Unavailable
+    state = unknown_thermal.state
+    let unknown_freshness = policy_step(state, test_config(), PolicyInput {
+        now_s: 9u64, level: .Some(70u64), freshness: Freshness.Unknown,
+        power: PowerState.Connected, thermal: ThermalState.Normal,
+    })
+    assert unknown_freshness.advice == PolicyAdvice.Unavailable
+    state = unknown_freshness.state
+
+    let d = step_normal(state, 10u64, 79u64)
+    assert d.advice == PolicyAdvice.Holding // hold survived all invalid inputs
+    state = d.state
+    let d = step_normal(state, 29u64, 75u64)
+    assert d.advice == PolicyAdvice.Holding // only 29 s since hold entry at t=0
+    state = d.state
+    let late_stale = policy_step(state, test_config(), PolicyInput {
+        now_s: 29u64, level: .None, freshness: Freshness.Stale,
+        power: PowerState.Connected, thermal: ThermalState.Normal,
+    })
+    assert late_stale.advice == PolicyAdvice.Unavailable
+    state = late_stale.state
+    let d = step_normal(state, 30u64, 75u64)
+    assert d.advice == PolicyAdvice.BelowLimit // dwell from t=0 elapsed inclusively
+
+    // Thermal hold survives unknown/stale data and cannot be released early.
+    let hot = policy_step(PolicyState.initial(), test_config(), PolicyInput {
+        now_s: 0u64, level: .Some(70u64), freshness: Freshness.Fresh,
+        power: PowerState.Connected, thermal: ThermalState.Hot,
+    })
+    assert hot.advice == PolicyAdvice.ThermalHold
+    let thermal_state = hot.state
+    let stale_hot = policy_step(thermal_state, test_config(), PolicyInput {
+        now_s: 10u64, level: .None, freshness: Freshness.Stale,
+        power: PowerState.Connected, thermal: ThermalState.Hot,
+    })
+    assert stale_hot.advice == PolicyAdvice.Unavailable // but Hot at t=10 renewed protection
+    let d = step_normal(stale_hot.state, 39u64, 70u64)
+    assert d.advice == PolicyAdvice.ThermalHold // 29 s since renewed Hot at t=10
+    let d = step_normal(d.state, 40u64, 70u64)
+    assert d.advice == PolicyAdvice.BelowLimit // 30 s since renewed Hot at t=10
+}
+
+test "hot on unusable level records protection; valid samples wait for its dwell" {
+    // Independent regression: Hot at t=10 with no fresh level; next valid low at t=11
+    // must be ThermalHold, releasing only at t=40 (30 s since the observed Hot).
+    let state = PolicyState.initial()
+    let d = policy_step(state, test_config(), PolicyInput {
+        now_s: 10u64, level: .None, freshness: Freshness.Stale,
+        power: PowerState.Connected, thermal: ThermalState.Hot,
+    })
+    assert d.advice == PolicyAdvice.Unavailable
+    state = d.state
+    d = step_normal(state, 11u64, 72u64)
+    assert d.advice == PolicyAdvice.ThermalHold
+    state = d.state
+    d = step_normal(state, 39u64, 72u64)
+    assert d.advice == PolicyAdvice.ThermalHold
+    state = d.state
+    d = step_normal(state, 40u64, 72u64)
+    assert d.advice == PolicyAdvice.BelowLimit
+
+    // Invalid level and unknown connection also return Unavailable but record Hot.
+    let invalid = policy_step(PolicyState.initial(), test_config(), PolicyInput {
+        now_s: 5u64, level: .Some(101u64), freshness: Freshness.Fresh,
+        power: PowerState.Connected, thermal: ThermalState.Hot,
+    })
+    assert invalid.advice == PolicyAdvice.Unavailable
+    d = step_normal(invalid.state, 6u64, 70u64)
+    assert d.advice == PolicyAdvice.ThermalHold
+    d = step_normal(d.state, 35u64, 70u64)
+    assert d.advice == PolicyAdvice.BelowLimit
+
+    let unknown_power = policy_step(PolicyState.initial(), test_config(), PolicyInput {
+        now_s: 10u64, level: .Some(70u64), freshness: Freshness.Fresh,
+        power: PowerState.Unknown, thermal: ThermalState.Hot,
+    })
+    assert unknown_power.advice == PolicyAdvice.Unavailable
+    d = step_normal(unknown_power.state, 11u64, 70u64)
+    assert d.advice == PolicyAdvice.ThermalHold
+    d = step_normal(d.state, 40u64, 70u64)
+    assert d.advice == PolicyAdvice.BelowLimit
+
+    // A later partial Hot renews protection from its own time.
+    let hot = policy_step(PolicyState.initial(), test_config(), PolicyInput {
+        now_s: 0u64, level: .Some(70u64), freshness: Freshness.Fresh,
+        power: PowerState.Connected, thermal: ThermalState.Hot,
+    })
+    assert hot.advice == PolicyAdvice.ThermalHold
+    let renewed = policy_step(hot.state, test_config(), PolicyInput {
+        now_s: 10u64, level: .None, freshness: Freshness.Stale,
+        power: PowerState.Unknown, thermal: ThermalState.Hot,
+    })
+    assert renewed.advice == PolicyAdvice.Unavailable
+    d = step_normal(renewed.state, 39u64, 70u64)
+    assert d.advice == PolicyAdvice.ThermalHold
+    d = step_normal(d.state, 40u64, 70u64)
+    assert d.advice == PolicyAdvice.BelowLimit
+
+    // Explicit disconnect, opt-out, invalid config and time regression do not record Hot.
+    let disconnected = policy_step(PolicyState.initial(), test_config(), PolicyInput {
+        now_s: 10u64, level: .None, freshness: Freshness.Stale,
+        power: PowerState.Disconnected, thermal: ThermalState.Hot,
+    })
+    assert disconnected.advice == PolicyAdvice.Inactive
+    assert disconnected.state == PolicyState.initial()
+    let opted = policy_step(PolicyState.initial(), test_config(), PolicyInput {
+        now_s: 10u64, level: .None, freshness: Freshness.Stale,
+        power: PowerState.Unknown, thermal: ThermalState.Hot, opted_out: true,
+    })
+    assert opted.advice == PolicyAdvice.Disabled
+    assert opted.state == PolicyState.initial()
+    let bad_config = policy_step(PolicyState.initial(), PolicyConfig { lower: 80u64, upper: 75u64, min_dwell_s: 30u64 }, PolicyInput {
+        now_s: 10u64, level: .None, freshness: Freshness.Stale,
+        power: PowerState.Unknown, thermal: ThermalState.Hot,
+    })
+    assert bad_config.advice == PolicyAdvice.Unavailable
+    assert bad_config.state == PolicyState.initial()
+    let held = PolicyState.initial()
+    d = step_normal(held, 20u64, 80u64)
+    assert d.advice == PolicyAdvice.Holding
+    held = d.state
+    let regressed = policy_step(held, test_config(), PolicyInput {
+        now_s: 19u64, level: .None, freshness: Freshness.Stale,
+        power: PowerState.Unknown, thermal: ThermalState.Hot,
+    })
+    assert regressed.advice == PolicyAdvice.Unavailable
+    assert regressed.state == held
+}
+
+test "invalid config and time regression fail closed without changing history" {
+    let valid_input = normal_input(60u64, 100u64)
+    let invalid_configs: [PolicyConfig; 4] = [
+        PolicyConfig { lower: 80u64, upper: 80u64, min_dwell_s: 30u64 },
+        PolicyConfig { lower: 81u64, upper: 80u64, min_dwell_s: 30u64 },
+        PolicyConfig { lower: 75u64, upper: 101u64, min_dwell_s: 30u64 },
+        PolicyConfig { lower: 101u64, upper: 102u64, min_dwell_s: 30u64 },
+    ]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        assert !PolicyConfig.is_valid(invalid_configs[i])
+        let rejected = policy_step(PolicyState.initial(), invalid_configs[i], valid_input)
+        assert rejected.advice == PolicyAdvice.Unavailable
+        assert rejected.state == PolicyState.initial()
+        i += 1u64
+    }
+    let edge = PolicyConfig { lower: 0u64, upper: 100u64, min_dwell_s: 0u64 }
+    assert PolicyConfig.is_valid(edge)
+    let d = policy_step(PolicyState.initial(), edge, normal_input(0u64, 0u64))
+    assert d.advice == PolicyAdvice.BelowLimit
+    let d = policy_step(d.state, edge, normal_input(0u64, 100u64))
+    assert d.advice == PolicyAdvice.Holding
+    let d = policy_step(d.state, edge, normal_input(0u64, 0u64))
+    assert d.advice == PolicyAdvice.BelowLimit // zero dwell is inclusive
+
+    let state = PolicyState.initial()
+    let d = step_normal(state, 10u64, 80u64)
+    assert d.advice == PolicyAdvice.Holding
+    let held = d.state
+    let regressed = policy_step(held, test_config(), PolicyInput {
+        now_s: 9u64, level: .Some(100u64), freshness: Freshness.Fresh,
+        power: PowerState.Connected, thermal: ThermalState.Hot,
+    })
+    assert regressed.advice == PolicyAdvice.Unavailable
+    assert regressed.state == held // rejected time cannot rewind or alter history
+
+    let stale = policy_step(held, test_config(), PolicyInput {
+        now_s: 50u64, level: .None, freshness: Freshness.Stale,
+        power: PowerState.Connected, thermal: ThermalState.Normal,
+    })
+    assert stale.advice == PolicyAdvice.Unavailable
+    let after_stale = stale.state
+    let older = step_normal(after_stale, 40u64, 75u64)
+    assert older.advice == PolicyAdvice.Unavailable
+    assert older.state == after_stale
+    let d = step_normal(after_stale, 50u64, 75u64)
+    assert d.advice == PolicyAdvice.BelowLimit // 40 s since hold entry at t=10
+
+    // Time near u64 maximum cannot wrap or release early.
+    let max_data = PolicyConfig { lower: 75u64, upper: 80u64, min_dwell_s: 5u64 }
+    let near_max = PolicyState.initial()
+    let start = std.u64.MAX - 5u64
+    let d = policy_step(near_max, max_data, normal_input(start, 80u64))
+    assert d.advice == PolicyAdvice.Holding
+    near_max = d.state
+    let wrap = policy_step(near_max, max_data, normal_input(0u64, 70u64))
+    assert wrap.advice == PolicyAdvice.Unavailable
+    assert wrap.state == near_max
+    let d = policy_step(near_max, max_data, normal_input(std.u64.MAX, 75u64))
+    assert d.advice == PolicyAdvice.BelowLimit
+}
+
+test "opt out and disconnect return disabled or inactive without effects" {
+    let initial = PolicyState.initial()
+    let disabled = policy_step(initial, test_config(), PolicyInput {
+        now_s: 0u64, level: .None, freshness: Freshness.Stale,
+        power: PowerState.Disconnected, thermal: ThermalState.Unknown, opted_out: true,
+    })
+    assert disabled.advice == PolicyAdvice.Disabled
+    assert disabled.state == initial
+
+    let state = PolicyState.initial()
+    let d = step_normal(state, 0u64, 80u64)
+    assert d.advice == PolicyAdvice.Holding
+    state = d.state
+
+    let off = policy_step(state, test_config(), PolicyInput {
+        now_s: 100u64, level: .Some(70u64), freshness: Freshness.Fresh,
+        power: PowerState.Connected, thermal: ThermalState.Normal, opted_out: true,
+    })
+    assert off.advice == PolicyAdvice.Disabled
+    assert off.state == state
+
+    let inactive = policy_step(state, test_config(), PolicyInput {
+        now_s: 100u64, level: .Some(70u64), freshness: Freshness.Stale,
+        power: PowerState.Disconnected, thermal: ThermalState.Hot,
+    })
+    assert inactive.advice == PolicyAdvice.Inactive
+    assert inactive.state == state
+
+    // Because those states had no effects, the original hold history remains guardable.
+    let d = step_normal(inactive.state, 40u64, 75u64)
+    assert d.advice == PolicyAdvice.BelowLimit
+}

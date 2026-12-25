@@ -1,0 +1,95 @@
+namespace clot
+
+// Pure appearance preference policy for Clot (Blood 0.0.22).
+//
+// The preference is stored as one of three exact NSString values under the ClotAppearance
+// key. Indices are i64: 0 System, 1 Light, 2 Dark. Missing, wrong-typed or unknown stored
+// values always mean System; invalid indices are never written.
+
+/// NSUserDefaults key in the standard defaults domain of the current app bundle.
+pub const APPEARANCE_KEY: str = "ClotAppearance"
+
+/// Theme indices.
+pub const THEME_SYSTEM: i64 = 0i64
+pub const THEME_LIGHT: i64 = 1i64
+pub const THEME_DARK: i64 = 2i64
+
+/// Exact stored strings.
+pub const THEME_NAME_SYSTEM: str = "system"
+pub const THEME_NAME_LIGHT: str = "light"
+pub const THEME_NAME_DARK: str = "dark"
+
+/// AppKit NSAppearance names for the two explicit themes.
+pub const APPEARANCE_NAME_AQUA: str = "NSAppearanceNameAqua"
+pub const APPEARANCE_NAME_DARK_AQUA: str = "NSAppearanceNameDarkAqua"
+
+/// True only for the three defined theme indices. Anything else is rejected.
+pub fn theme_is_valid(theme: i64) -> bool {
+    theme == THEME_SYSTEM || theme == THEME_LIGHT || theme == THEME_DARK
+}
+
+/// String to persist for a valid theme index, or None for an invalid index.
+pub fn theme_stored_name(theme: i64) -> Option<str> {
+    if theme == THEME_SYSTEM {
+        .Some(THEME_NAME_SYSTEM)
+    } else if theme == THEME_LIGHT {
+        .Some(THEME_NAME_LIGHT)
+    } else if theme == THEME_DARK {
+        .Some(THEME_NAME_DARK)
+    } else {
+        .None
+    }
+}
+
+/// Effective theme from a stored string. Missing, wrong-typed (passed as None) and unknown
+/// strings all fall back to System.
+pub fn theme_from_stored(stored: Option<str>) -> i64 {
+    match stored {
+        .Some(name) => {
+            if name == THEME_NAME_LIGHT {
+                THEME_LIGHT
+            } else if name == THEME_NAME_DARK {
+                THEME_DARK
+            } else {
+                THEME_SYSTEM
+            }
+        }
+        .None => THEME_SYSTEM,
+    }
+}
+
+/// True only when the reread stored string exactly matches the requested valid theme. Used to
+/// verify an explicit write; notably, a missing value does not verify a System write.
+pub fn theme_matches_stored(stored: Option<str>, theme: i64) -> bool {
+    let expected = match theme_stored_name(theme) {
+        .Some(name) => name,
+        .None => return false,
+    }
+    match stored {
+        .Some(actual) => actual == expected,
+        .None => false,
+    }
+}
+
+/// NSAppearance name to pass to appearanceNamed: for Light and Dark. System and invalid
+/// indices return None; System is applied as nil so macOS chooses the appearance.
+pub fn theme_appearance_name(theme: i64) -> Option<str> {
+    if theme == THEME_LIGHT {
+        .Some(APPEARANCE_NAME_AQUA)
+    } else if theme == THEME_DARK {
+        .Some(APPEARANCE_NAME_DARK_AQUA)
+    } else {
+        .None
+    }
+}
+
+/// Human-readable menu label. Invalid indices display as System, matching the fallback.
+pub fn theme_menu_label(theme: i64) -> str {
+    if theme == THEME_LIGHT {
+        "Light"
+    } else if theme == THEME_DARK {
+        "Dark"
+    } else {
+        "System"
+    }
+}

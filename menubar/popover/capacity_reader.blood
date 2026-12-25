@@ -1,0 +1,28 @@
+namespace clot
+
+// Read-only battery capacity sample for the popover's persisted Health history.
+// Reads FullChargeCapacity and DesignCapacity from the verified AppleSmartBattery
+// service's BatteryData registry dictionary. Registry keys may vary by hardware
+// or macOS version, so any missing, mistyped or out-of-range value fails closed
+// to None. No writes, SMC access, private frameworks or new FFI symbols.
+priv fn read_capacity_reading() -> Option<CapacityReading> needs { PowerSourcesSys, DetailSys } {
+    let .Some(service) = power_service() else { return .None }
+    defer release_io_object(service)
+
+    let .Some(data) = copy_registry_property(service, c"BatteryData") else { return .None }
+    defer PowerSourcesSys.cf_release(data)
+    if PowerSourcesSys.cf_get_type_id(data) != PowerSourcesSys.cf_dictionary_get_type_id() {
+        return .None
+    }
+
+    let .Some(full) = read_integer_key(data, c"FullChargeCapacity") else { return .None }
+    let .Some(design) = read_integer_key(data, c"DesignCapacity") else { return .None }
+    // Validate as i64 before narrowing to u32: both must be positive and at
+    // most 1_000_000 mAh, matching the Health model's accepted range.
+    if design <= 0i64 || design > 1_000_000i64 { return .None }
+    if full <= 0i64 || full > 1_000_000i64 { return .None }
+    .Some(CapacityReading {
+        design_mah: design.to_u32(),
+        full_mah: full.to_u32(),
+    })
+}

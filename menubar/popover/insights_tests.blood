@@ -1,0 +1,1944 @@
+namespace clot
+
+// Pure offline tests for the Phase 14 insight computations and CSV export.
+// No clocks, power APIs, FFI, files or other host capabilities are touched.
+// Every timestamp, level, load and capacity value is synthetic.
+
+priv const I_SEC: u64 = 1_000_000_000u64
+priv const I_MIN: u64 = 60_000_000_000u64
+priv const I_HOUR: u64 = 3_600_000_000_000u64
+priv const I_BUCKET: u64 = 300_000_000_000u64
+priv const I_DAY: u64 = 86_400_000_000_000u64
+
+// 2026-12-25 00:00:00 UTC = bucket 5_993_856, day 20_812 since the epoch.
+priv const I_SET_DAY_BUCKET: u64 = 5_993_856u64
+priv const I_SET_DAY_INDEX: i64 = 20_812i64
+// 2026-12-25 20:20:00 UTC = bucket 5_994_100.
+priv const I_CSV_BUCKET_2020: u64 = 5_994_100u64
+// 2026-12-25 22:00:00 UTC = bucket 5_994_120.
+priv const I_B_SET_2200: u64 = 5_994_120u64
+
+priv fn i_bucket_start(bucket: u64) -> u64 {
+    bucket * I_BUCKET
+}
+
+priv fn i_bucket_at(bucket: u64, add_ns: u64) -> u64 {
+    bucket * I_BUCKET + add_ns
+}
+
+priv fn i_charging(level: u64) -> BatteryReading {
+    BatteryReading {
+        percentage: .Some(level),
+        charging: ChargeState.Charging,
+        external_power: ExternalPower.Connected,
+    }
+}
+
+priv fn i_discharging(level: u64) -> BatteryReading {
+    BatteryReading {
+        percentage: .Some(level),
+        charging: ChargeState.Discharging,
+        external_power: ExternalPower.Disconnected,
+    }
+}
+
+priv fn i_not_charging(level: u64) -> BatteryReading {
+    BatteryReading {
+        percentage: .Some(level),
+        charging: ChargeState.NotCharging,
+        external_power: ExternalPower.Connected,
+    }
+}
+
+// Discharging while external power is connected: History records neither
+// charging nor discharging for this state, so runtime and sessions reject it.
+priv fn i_ac_discharging(level: u64) -> BatteryReading {
+    BatteryReading {
+        percentage: .Some(level),
+        charging: ChargeState.Discharging,
+        external_power: ExternalPower.Connected,
+    }
+}
+
+priv fn i_expect_session(
+    s: ChargingSession,
+    start_ns: u64,
+    end_ns: u64,
+    start_level: u64,
+    end_level: u64,
+    bucket_count: u64,
+    gap_buckets: u64,
+) {
+    assert s.start_ns == start_ns
+    assert s.end_ns == end_ns
+    assert s.start_level == start_level
+    assert s.end_level == end_level
+    assert s.bucket_count == bucket_count
+    assert s.gap_buckets == gap_buckets
+}
+
+priv fn i_expect_high(
+    actual: Option<HighChargeSummary>,
+    threshold: u64,
+    total: u64,
+    high: u64,
+) {
+    let .Some(s) = actual else { assert false; return }
+    assert s.threshold == threshold
+    assert s.buckets_total == total
+    assert s.buckets_high == high
+    assert s.minutes_total == total * 5u64
+    assert s.minutes_high == high * 5u64
+}
+
+priv fn i_expect_day(d: EnergyDay, day_index: i64, wh: u64, occupied: u64, samples: u64) {
+    assert d.day_index == day_index
+    assert d.wh_hundredths == wh
+    assert d.occupied_buckets == occupied
+    assert d.expected_buckets == 288u64
+    assert d.sample_count == samples
+}
+
+priv fn i_count_newlines(text: str) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < text.len() {
+        if text.byte(i) == 10u8 { count += 1u64 }
+        i += 1u64
+    }
+    count
+}
+
+test "insights sessions: empty, zero time, unsupported ranges and non-charging data yield none" {
+    let empty = empty_history()
+    let now = i_bucket_start(1000u64) + I_MIN
+    assert charging_sessions(empty, now, 6u64).len() == 0u64
+    assert charging_sessions(empty, now, 24u64).len() == 0u64
+    assert charging_sessions(empty, now, 168u64).len() == 0u64
+    assert charging_sessions(empty, now, 720u64).len() == 0u64
+    assert charging_sessions(empty, 0u64, 24u64).len() == 0u64
+
+    // Non-charging observations, including explicit discharging, never open a session.
+    let h = empty_history()
+    let b = 1000u64
+    record_history(mut h, i_bucket_at(b - 5u64, I_MIN), i_discharging(80u64))
+    record_history(mut h, i_bucket_at(b - 4u64, I_MIN), i_not_charging(79u64))
+    record_history(mut h, i_bucket_at(b - 3u64, I_MIN), i_ac_discharging(78u64))
+    record_history(mut h, i_bucket_at(b - 2u64, I_MIN), i_discharging(77u64))
+    record_history(mut h, i_bucket_at(b - 1u64, I_MIN), i_not_charging(76u64))
+    let check_at = i_bucket_start(b) + I_MIN
+    assert charging_sessions(h, check_at, 6u64).len() == 0u64
+    assert charging_sessions(h, check_at, 24u64).len() == 0u64
+    assert charging_sessions(h, check_at, 168u64).len() == 0u64
+    assert charging_sessions(h, check_at, 720u64).len() == 0u64
+    assert charging_sessions(h, 0u64, 24u64).len() == 0u64
+
+    // Unsupported hour counts fail closed even with charging data present.
+    let g = empty_history()
+    record_history(mut g, i_bucket_at(b - 1u64, I_MIN), i_charging(50u64))
+    let at = i_bucket_start(b) + I_MIN
+    let bad_hours: [u64; 9] = [0u64, 1u64, 5u64, 12u64, 23u64, 25u64, 719u64, 721u64, std.u64.MAX]
+    for bad in bad_hours {
+        assert charging_sessions(g, at, bad).len() == 0u64
+    }
+    assert charging_sessions(g, at, 6u64).len() == 1u64
+}
+
+test "insights sessions: single contiguous session uses first and last observed sample bounds" {
+    let h = empty_history()
+    let b = 1000u64
+    // First bucket has two samples: 40 then 41; the latest (41) is the bucket's
+    // level while start_ns stays the earliest observed sample in the bucket.
+    let first_bucket = b - 4u64
+    record_history(mut h, i_bucket_at(first_bucket, 1u64 * I_MIN), i_charging(40u64))
+    record_history(mut h, i_bucket_at(first_bucket, 4u64 * I_MIN), i_charging(41u64))
+    record_history(mut h, i_bucket_at(b - 3u64, 2u64 * I_MIN), i_charging(50u64))
+    record_history(mut h, i_bucket_at(b - 2u64, 3u64 * I_MIN), i_charging(55u64))
+    let last_bucket = b - 1u64
+    record_history(mut h, i_bucket_at(last_bucket, 4u64 * I_MIN + 30u64 * I_SEC), i_charging(60u64))
+    let now = i_bucket_start(b) + 2u64 * I_MIN
+
+    let sessions = charging_sessions(h, now, 6u64)
+    assert sessions.len() == 1u64
+    // Start 19 minutes before bucket boundary b, end 30 seconds before it: 18.5 minutes.
+    i_expect_session(
+        sessions[0],
+        i_bucket_at(first_bucket, 1u64 * I_MIN),
+        i_bucket_at(last_bucket, 4u64 * I_MIN + 30u64 * I_SEC),
+        41u64,
+        60u64,
+        4u64,
+        0u64,
+    )
+    assert charging_session_duration_minutes(sessions[0]) == 18u64
+    assert charging_session_level_change(sessions[0]) == 19i64
+}
+
+test "insights sessions: one and two missing buckets continue, three missing buckets split" {
+    let h = empty_history()
+    let b = 2000u64
+    // 100 -> 101 (0 empty), 101 -> 103 (1 empty, 102), 103 -> 106 (2 empty, 104/105),
+    // 106 -> 110 (3 empty, 107/108/109) starts a new session.
+    record_history(mut h, i_bucket_at(100u64, I_MIN), i_charging(50u64))
+    record_history(mut h, i_bucket_at(101u64, I_MIN), i_charging(51u64))
+    record_history(mut h, i_bucket_at(103u64, I_MIN), i_charging(53u64))
+    record_history(mut h, i_bucket_at(106u64, I_MIN), i_charging(56u64))
+    record_history(mut h, i_bucket_at(110u64, I_MIN), i_charging(60u64))
+    let now = i_bucket_start(b) + I_MIN
+
+    let sessions = charging_sessions(h, now, 720u64)
+    assert sessions.len() == 2u64
+    i_expect_session(
+        sessions[0],
+        i_bucket_at(100u64, I_MIN),
+        i_bucket_at(106u64, I_MIN),
+        50u64,
+        56u64,
+        4u64,
+        3u64,
+    )
+    i_expect_session(
+        sessions[1],
+        i_bucket_at(110u64, I_MIN),
+        i_bucket_at(110u64, I_MIN),
+        60u64,
+        60u64,
+        1u64,
+        0u64,
+    )
+    assert charging_session_duration_minutes(sessions[0]) == 30u64
+    assert charging_session_level_change(sessions[0]) == 6i64
+
+    // Exactly two empty buckets between 200 and 203 is the largest allowed gap.
+    let g = empty_history()
+    record_history(mut g, i_bucket_at(200u64, I_MIN), i_charging(30u64))
+    record_history(mut g, i_bucket_at(203u64, I_MIN), i_charging(33u64))
+    let gs = charging_sessions(g, now, 720u64)
+    assert gs.len() == 1u64
+    i_expect_session(gs[0], i_bucket_at(200u64, I_MIN), i_bucket_at(203u64, I_MIN), 30u64, 33u64, 2u64, 2u64)
+}
+
+test "insights sessions: occupied non-charging buckets split or close sessions" {
+    let h = empty_history()
+    let b = 3000u64
+    record_history(mut h, i_bucket_at(200u64, I_MIN), i_charging(50u64))
+    record_history(mut h, i_bucket_at(201u64, I_MIN), i_charging(52u64))
+    record_history(mut h, i_bucket_at(202u64, I_MIN), i_not_charging(53u64))
+    record_history(mut h, i_bucket_at(203u64, I_MIN), i_charging(54u64))
+    record_history(mut h, i_bucket_at(204u64, I_MIN), i_charging(56u64))
+    // Explicit discharging on AC power is still an occupied non-charging bucket.
+    record_history(mut h, i_bucket_at(205u64, I_MIN), i_ac_discharging(57u64))
+    let now = i_bucket_start(b) + I_MIN
+
+    let sessions = charging_sessions(h, now, 720u64)
+    assert sessions.len() == 2u64
+    i_expect_session(sessions[0], i_bucket_at(200u64, I_MIN), i_bucket_at(201u64, I_MIN), 50u64, 52u64, 2u64, 0u64)
+    i_expect_session(sessions[1], i_bucket_at(203u64, I_MIN), i_bucket_at(204u64, I_MIN), 54u64, 56u64, 2u64, 0u64)
+
+    // A discharging bucket closes an active session without opening a new one;
+    // charging true with discharging true is counted as charging (charging flag wins).
+    let g = empty_history()
+    record_history(mut g, i_bucket_at(300u64, I_MIN), i_charging(40u64))
+    record_history(mut g, i_bucket_at(301u64, I_MIN), i_discharging(41u64))
+    record_history(mut g, i_bucket_at(302u64, I_MIN), i_not_charging(42u64))
+    let dead = charging_sessions(g, now, 720u64)
+    assert dead.len() == 1u64
+    i_expect_session(dead[0], i_bucket_at(300u64, I_MIN), i_bucket_at(300u64, I_MIN), 40u64, 40u64, 1u64, 0u64)
+}
+
+test "insights sessions: window boundaries, ordering and tiny timestamps" {
+    let n = 20000u64
+    let now = i_bucket_at(n, 2u64 * I_MIN)
+    let h = empty_history()
+    // 6h window is offsets 0..71, 24h 0..287, 7d 0..2015, 30d 0..8639.
+    // All sessions are separated by far more than two empty buckets, except
+    // the two adjacent charging buckets at the 6h/24h edge.
+    record_history(mut h, i_bucket_at(n - 8639u64, I_MIN), i_charging(5u64))
+    record_history(mut h, i_bucket_at(n - 2015u64, I_MIN), i_charging(15u64))
+    record_history(mut h, i_bucket_at(n - 288u64, I_MIN), i_charging(25u64))
+    record_history(mut h, i_bucket_at(n - 72u64, I_MIN), i_charging(35u64))
+    record_history(mut h, i_bucket_at(n - 71u64, I_MIN), i_charging(36u64))
+    record_history(mut h, i_bucket_at(n - 1u64, I_MIN), i_charging(45u64))
+
+    let s6 = charging_sessions(h, now, 6u64)
+    assert s6.len() == 2u64
+    i_expect_session(s6[0], i_bucket_at(n - 71u64, I_MIN), i_bucket_at(n - 71u64, I_MIN), 36u64, 36u64, 1u64, 0u64)
+    i_expect_session(s6[1], i_bucket_at(n - 1u64, I_MIN), i_bucket_at(n - 1u64, I_MIN), 45u64, 45u64, 1u64, 0u64)
+
+    // 24h (offsets 0..287) includes n-72 and n-71 (adjacent charging buckets,
+    // one session) plus n-1; bucket n-288 is offset 288 and still outside 24h.
+    let s24 = charging_sessions(h, now, 24u64)
+    assert s24.len() == 2u64
+    i_expect_session(s24[0], i_bucket_at(n - 72u64, I_MIN), i_bucket_at(n - 71u64, I_MIN), 35u64, 36u64, 2u64, 0u64)
+    i_expect_session(s24[1], i_bucket_at(n - 1u64, I_MIN), i_bucket_at(n - 1u64, I_MIN), 45u64, 45u64, 1u64, 0u64)
+
+    // 7d adds n-2015 (level 15, oldest column) and n-288 (level 25).
+    let s7 = charging_sessions(h, now, 168u64)
+    assert s7.len() == 4u64
+    i_expect_session(s7[0], i_bucket_at(n - 2015u64, I_MIN), i_bucket_at(n - 2015u64, I_MIN), 15u64, 15u64, 1u64, 0u64)
+    i_expect_session(s7[1], i_bucket_at(n - 288u64, I_MIN), i_bucket_at(n - 288u64, I_MIN), 25u64, 25u64, 1u64, 0u64)
+    i_expect_session(s7[2], i_bucket_at(n - 72u64, I_MIN), i_bucket_at(n - 71u64, I_MIN), 35u64, 36u64, 2u64, 0u64)
+    i_expect_session(s7[3], i_bucket_at(n - 1u64, I_MIN), i_bucket_at(n - 1u64, I_MIN), 45u64, 45u64, 1u64, 0u64)
+
+    // 30d adds n-8639 at the oldest bucket (offset 8639).
+    let s30 = charging_sessions(h, now, 720u64)
+    assert s30.len() == 5u64
+    i_expect_session(s30[0], i_bucket_at(n - 8639u64, I_MIN), i_bucket_at(n - 8639u64, I_MIN), 5u64, 5u64, 1u64, 0u64)
+    i_expect_session(s30[1], i_bucket_at(n - 2015u64, I_MIN), i_bucket_at(n - 2015u64, I_MIN), 15u64, 15u64, 1u64, 0u64)
+    i_expect_session(s30[2], i_bucket_at(n - 288u64, I_MIN), i_bucket_at(n - 288u64, I_MIN), 25u64, 25u64, 1u64, 0u64)
+    i_expect_session(s30[3], i_bucket_at(n - 72u64, I_MIN), i_bucket_at(n - 71u64, I_MIN), 35u64, 36u64, 2u64, 0u64)
+    i_expect_session(s30[4], i_bucket_at(n - 1u64, I_MIN), i_bucket_at(n - 1u64, I_MIN), 45u64, 45u64, 1u64, 0u64)
+
+    // Tiny now: offset past bucket 0 is skipped without underflow.
+    let tiny = empty_history()
+    record_history(mut tiny, i_bucket_at(0u64, 5u64 * I_SEC), i_charging(20u64))
+    record_history(mut tiny, i_bucket_at(2u64, 5u64 * I_SEC), i_charging(22u64))
+    let tiny_now = i_bucket_at(2u64, 7u64 * I_SEC)
+    let st = charging_sessions(tiny, tiny_now, 24u64)
+    assert st.len() == 1u64
+    i_expect_session(st[0], i_bucket_at(0u64, 5u64 * I_SEC), i_bucket_at(2u64, 5u64 * I_SEC), 20u64, 22u64, 2u64, 1u64)
+    // Future buckets (last_ns after now) are hidden and never counted.
+    let future = i_bucket_at(5u64, 5u64 * I_SEC)
+    record_history(mut tiny, future, i_charging(99u64))
+    let st_again = charging_sessions(tiny, tiny_now, 24u64)
+    assert st_again.len() == 1u64
+    i_expect_session(st_again[0], i_bucket_at(0u64, 5u64 * I_SEC), i_bucket_at(2u64, 5u64 * I_SEC), 20u64, 22u64, 2u64, 1u64)
+}
+
+test "insights sessions: helper metrics handle zero, floor, negative and reversed spans" {
+    let same = ChargingSession {
+        start_ns: 600u64 * I_SEC,
+        end_ns: 600u64 * I_SEC,
+        start_level: 70u64,
+        end_level: 70u64,
+        bucket_count: 1u64,
+        gap_buckets: 0u64,
+    }
+    assert charging_session_duration_minutes(same) == 0u64
+    assert charging_session_level_change(same) == 0i64
+
+    let floor_case = ChargingSession {
+        start_ns: 0u64,
+        end_ns: 180u64 * I_SEC - 1u64,
+        start_level: 90u64,
+        end_level: 20u64,
+        bucket_count: 2u64,
+        gap_buckets: 0u64,
+    }
+    // 2 minutes 59.999999999 seconds floors to 2 minutes.
+    assert charging_session_duration_minutes(floor_case) == 2u64
+    assert charging_session_level_change(floor_case) == -70i64
+
+    let exact = ChargingSession {
+        start_ns: 10u64 * I_SEC,
+        end_ns: 190u64 * I_SEC,
+        start_level: 0u64,
+        end_level: 100u64,
+        bucket_count: 3u64,
+        gap_buckets: 1u64,
+    }
+    assert charging_session_duration_minutes(exact) == 3u64
+    assert charging_session_level_change(exact) == 100i64
+
+    // Reversed or malformed bounds fail closed to zero duration, not underflow.
+    let reversed = ChargingSession {
+        start_ns: 500u64 * I_SEC,
+        end_ns: 400u64 * I_SEC,
+        start_level: 5u64,
+        end_level: 2u64,
+        bucket_count: 2u64,
+        gap_buckets: 0u64,
+    }
+    assert charging_session_duration_minutes(reversed) == 0u64
+    assert charging_session_level_change(reversed) == -3i64
+
+    let long = ChargingSession {
+        start_ns: 1u64,
+        end_ns: 1u64 + 1440u64 * I_MIN,
+        start_level: 10u64,
+        end_level: 100u64,
+        bucket_count: 288u64,
+        gap_buckets: 0u64,
+    }
+    assert charging_session_duration_minutes(long) == 1440u64
+    assert charging_session_level_change(long) == 90i64
+}
+
+test "insights high charge: thresholds, equality, occupied counts and gaps" {
+    let h = empty_history()
+    let b = 1000u64
+    // Levels: 79, 80, 100, 0, 80, 79 in six occupied buckets (b-10, b-9, b-8,
+    // b-6, b-5, b-1) with gaps at b-7, b-4, b-3, b-2; charging and non-charging
+    // states are mixed because both count.
+    record_history(mut h, i_bucket_at(b - 10u64, I_MIN), i_charging(79u64))
+    record_history(mut h, i_bucket_at(b - 9u64, I_MIN), i_discharging(80u64))
+    record_history(mut h, i_bucket_at(b - 8u64, I_MIN), i_not_charging(100u64))
+    record_history(mut h, i_bucket_at(b - 6u64, I_MIN), i_not_charging(0u64))
+    record_history(mut h, i_bucket_at(b - 5u64, I_MIN), i_charging(80u64))
+    record_history(mut h, i_bucket_at(b - 1u64, I_MIN), i_discharging(79u64))
+    let now = i_bucket_start(b) + 2u64 * I_MIN
+
+    // Threshold 0 counts every occupied bucket (levels are always >= 0).
+    i_expect_high(high_charge_summary(h, now, 6u64, 0u64), 0u64, 6u64, 6u64)
+    // 79 is inclusive: 79, 80, 100, 80, 79 (the 0 bucket is below).
+    i_expect_high(high_charge_summary(h, now, 6u64, 79u64), 79u64, 6u64, 5u64)
+    i_expect_high(high_charge_summary(h, now, 6u64, 78u64), 78u64, 6u64, 5u64)
+    // 80 is inclusive: 80, 100, 80.
+    i_expect_high(high_charge_summary(h, now, 6u64, 80u64), 80u64, 6u64, 3u64)
+    i_expect_high(high_charge_summary(h, now, 6u64, 81u64), 81u64, 6u64, 1u64)
+    i_expect_high(high_charge_summary(h, now, 6u64, 100u64), 100u64, 6u64, 1u64)
+    i_expect_high(high_charge_summary(h, now, 6u64, 99u64), 99u64, 6u64, 1u64)
+
+    // Aggregates expose thresholds and minutes directly.
+    let .Some(s) = high_charge_summary(h, now, 6u64, 80u64) else { assert false; return }
+    assert s.threshold == 80u64
+    assert s.buckets_total == 6u64
+    assert s.buckets_high == 3u64
+    assert s.minutes_total == 30u64
+    assert s.minutes_high == 15u64
+
+    // Thresholds above 100 and invalid inputs fail closed.
+    assert high_charge_summary(h, now, 6u64, 101u64) is .None
+    assert high_charge_summary(h, now, 6u64, 1000u64) is .None
+    assert high_charge_summary(h, now, 6u64, std.u64.MAX) is .None
+    assert high_charge_summary(h, 0u64, 6u64, 80u64) is .None
+    let bad_hours: [u64; 8] = [0u64, 1u64, 5u64, 12u64, 23u64, 25u64, 721u64, std.u64.MAX]
+    for bad in bad_hours {
+        assert high_charge_summary(h, now, bad, 80u64) is .None
+    }
+    assert high_charge_summary(empty_history(), now, 24u64, 0u64) == .Some(HighChargeSummary {
+        threshold: 0u64,
+        buckets_total: 0u64,
+        buckets_high: 0u64,
+        minutes_total: 0u64,
+        minutes_high: 0u64,
+    })
+}
+
+test "insights high charge: 6h, 24h, 7d and 30d windows count only their occupied buckets" {
+    let n = 20000u64
+    let now = i_bucket_at(n, 2u64 * I_MIN)
+    let h = empty_history()
+    record_history(mut h, i_bucket_at(n - 8639u64, I_MIN), i_discharging(60u64))
+    record_history(mut h, i_bucket_at(n - 2016u64, I_MIN), i_discharging(90u64))
+    record_history(mut h, i_bucket_at(n - 2015u64, I_MIN), i_charging(60u64))
+    record_history(mut h, i_bucket_at(n - 288u64, I_MIN), i_discharging(90u64))
+    record_history(mut h, i_bucket_at(n - 287u64, I_MIN), i_not_charging(60u64))
+    record_history(mut h, i_bucket_at(n - 72u64, I_MIN), i_discharging(90u64))
+    record_history(mut h, i_bucket_at(n - 71u64, I_MIN), i_charging(60u64))
+    record_history(mut h, i_bucket_at(n - 10u64, I_MIN), i_discharging(90u64))
+    record_history(mut h, i_bucket_at(n, I_MIN), i_not_charging(50u64))
+
+    // 6h offsets 0..71: n (50), n-10 (90), n-71 (60) -> total 3, high 1.
+    i_expect_high(high_charge_summary(h, now, 6u64, 80u64), 80u64, 3u64, 1u64)
+    // 24h adds n-72 (90) and n-287 (60) -> total 5, high 2.
+    i_expect_high(high_charge_summary(h, now, 24u64, 80u64), 80u64, 5u64, 2u64)
+    // 7d adds n-288 (90) and n-2015 (60) -> total 7, high 3.
+    i_expect_high(high_charge_summary(h, now, 168u64, 80u64), 80u64, 7u64, 3u64)
+    // 30d adds n-2016 (90) and n-8639 (60) -> total 9, high 4.
+    i_expect_high(high_charge_summary(h, now, 720u64, 80u64), 80u64, 9u64, 4u64)
+
+    // A threshold above every level still reports occupied totals.
+    i_expect_high(high_charge_summary(h, now, 720u64, 100u64), 100u64, 9u64, 0u64)
+    // Anchoring one bucket later shifts the 6h window by one bucket while the
+    // same recent buckets (n, n-10, n-71 -> offsets 1, 11, 72? n-71 becomes
+    // offset 72 and leaves 6h), so only n and n-10 remain: total 2, high 1.
+    let later = i_bucket_at(n + 1u64, 2u64 * I_MIN)
+    i_expect_high(high_charge_summary(h, later, 6u64, 80u64), 80u64, 2u64, 1u64)
+}
+
+test "insights high charge: full 30-day window counts 8640 buckets without overflow" {
+    let h = empty_history()
+    let first = 1000u64
+    let last = first + 8639u64
+    let i: u64 = 0u64
+    while i < 8640u64 {
+        let level = if i % 2u64 == 0u64 { 100u64 } else { 50u64 }
+        if i % 3u64 == 0u64 {
+            record_history(mut h, i_bucket_at(first + i, I_MIN), i_discharging(level))
+        } else {
+            record_history(mut h, i_bucket_at(first + i, I_MIN), i_charging(level))
+        }
+        i += 1u64
+    }
+    let now = i_bucket_at(last, 2u64 * I_MIN)
+    // Every bucket is occupied; half are level 100 and half level 50.
+    i_expect_high(high_charge_summary(h, now, 720u64, 0u64), 0u64, 8640u64, 8640u64)
+    i_expect_high(high_charge_summary(h, now, 720u64, 50u64), 50u64, 8640u64, 8640u64)
+    i_expect_high(high_charge_summary(h, now, 720u64, 51u64), 51u64, 8640u64, 4320u64)
+    i_expect_high(high_charge_summary(h, now, 720u64, 100u64), 100u64, 8640u64, 4320u64)
+    let .Some(full) = high_charge_summary(h, now, 720u64, 100u64) else { assert false; return }
+    assert full.minutes_total == 43_200u64
+    assert full.minutes_high == 21_600u64
+    // 7d (2016 buckets) holds exactly 1008 even and 1008 odd buckets.
+    i_expect_high(high_charge_summary(h, now, 168u64, 100u64), 100u64, 2016u64, 1008u64)
+    let rolling = i_bucket_at(last + 1u64, 2u64 * I_MIN)
+    i_expect_high(high_charge_summary(h, rolling, 720u64, 0u64), 0u64, 8639u64, 8639u64)
+}
+
+test "insights high charge: tiny timestamps clamp the window at bucket zero" {
+    let h = empty_history()
+    record_history(mut h, i_bucket_at(0u64, 5u64 * I_SEC), i_charging(100u64))
+    record_history(mut h, i_bucket_at(2u64, 5u64 * I_SEC), i_charging(60u64))
+    let now = i_bucket_at(2u64, 7u64 * I_SEC)
+    i_expect_high(high_charge_summary(h, now, 6u64, 60u64), 60u64, 2u64, 2u64)
+    i_expect_high(high_charge_summary(h, now, 6u64, 61u64), 61u64, 2u64, 1u64)
+    i_expect_high(high_charge_summary(h, now, 720u64, 0u64), 0u64, 2u64, 2u64)
+}
+
+test "insights daily energy: exact per-bucket watt-hours, half-up rounding and totals" {
+    let loads = empty_load_history()
+    let b0 = I_SET_DAY_BUCKET
+    // Previous local day (23:55) is outside days=1 but inside days=2 and retention.
+    record_load(mut loads, i_bucket_at(b0 - 1u64, I_MIN), .Some(2000i64))
+    // 60 tenths, 1 sample: 5*60/6 = 50 hundredths (0.50 Wh).
+    record_load(mut loads, i_bucket_at(b0, I_MIN), .Some(60i64))
+    // 10 tenths, 1 sample: 50/6 = 8.33 -> 8 hundredths.
+    record_load(mut loads, i_bucket_at(b0 + 1u64, I_MIN), .Some(10i64))
+    // 3 tenths, 1 sample: 15/6 = 2.5 -> 3 hundredths (round half up).
+    record_load(mut loads, i_bucket_at(b0 + 2u64, I_MIN), .Some(3i64))
+    // Sum 21, count 5: 105/30 = 3.5 -> 4 hundredths (round half up).
+    record_load(mut loads, i_bucket_at(b0 + 3u64, 10u64 * I_SEC), .Some(4i64))
+    record_load(mut loads, i_bucket_at(b0 + 3u64, 20u64 * I_SEC), .Some(4i64))
+    record_load(mut loads, i_bucket_at(b0 + 3u64, 30u64 * I_SEC), .Some(4i64))
+    record_load(mut loads, i_bucket_at(b0 + 3u64, 40u64 * I_SEC), .Some(4i64))
+    record_load(mut loads, i_bucket_at(b0 + 3u64, 50u64 * I_SEC), .Some(5i64))
+    // Sum 60, count 5: 300/30 = 10 hundredths exactly (4 samples 10, 1 sample 20).
+    record_load(mut loads, i_bucket_at(b0 + 4u64, I_SEC), .Some(10i64))
+    record_load(mut loads, i_bucket_at(b0 + 4u64, 2u64 * I_SEC), .Some(10i64))
+    record_load(mut loads, i_bucket_at(b0 + 4u64, 3u64 * I_SEC), .Some(10i64))
+    record_load(mut loads, i_bucket_at(b0 + 4u64, 4u64 * I_SEC), .Some(10i64))
+    record_load(mut loads, i_bucket_at(b0 + 4u64, 5u64 * I_SEC), .Some(20i64))
+    let now = i_bucket_at(b0 + 4u64, 2u64 * I_MIN)
+
+    // Offset 0: current local day is 2026-12-25 (day 20_812).
+    let one = daily_energy(loads, now, 1u64, 0i64)
+    let .Some(days1) = one else { assert false; return }
+    assert days1.len() == 1u64
+    i_expect_day(days1[0], I_SET_DAY_INDEX, 75u64, 5u64, 13u64)
+    let totals1 = energy_total(days1)
+    assert totals1 == (75u64, 5u64, 288u64)
+
+    // Two days include the previous day's single 200.0 W bucket: 1667 hundredths.
+    let two = daily_energy(loads, now, 2u64, 0i64)
+    let .Some(days2) = two else { assert false; return }
+    assert days2.len() == 2u64
+    i_expect_day(days2[0], I_SET_DAY_INDEX - 1i64, 1667u64, 1u64, 1u64)
+    i_expect_day(days2[1], I_SET_DAY_INDEX, 75u64, 5u64, 13u64)
+    let totals2 = energy_total(days2)
+    assert totals2 == (1742u64, 6u64, 576u64)
+}
+
+test "insights daily energy: multiple days, empty day, partial today and out-of-range days" {
+    let d0 = I_SET_DAY_BUCKET
+    let d1 = d0 + 288u64
+    let d2 = d0 + 576u64
+    let loads = empty_load_history()
+
+    // Day 20_812 (D0): 00:00 and 23:55 buckets, 60 tenths each -> 50 + 50.
+    record_load(mut loads, i_bucket_at(d0, I_MIN), .Some(60i64))
+    record_load(mut loads, i_bucket_at(d0 + 287u64, I_MIN), .Some(60i64))
+    // Day 20_813 (D1): 12:00 with samples 30 and 50 (sum 80, count 2):
+    // 400/12 = 33.33 -> 33 hundredths; 23:55 with 10 tenths -> 8 hundredths.
+    record_load(mut loads, i_bucket_at(d1 + 144u64, 10u64 * I_SEC), .Some(30i64))
+    record_load(mut loads, i_bucket_at(d1 + 144u64, 20u64 * I_SEC), .Some(50i64))
+    record_load(mut loads, i_bucket_at(d1 + 287u64, I_MIN), .Some(10i64))
+    // Day 20_814 (D2): 00:00 -> 50, 00:05 -> 3. Day is partial at now = 12:02.
+    record_load(mut loads, i_bucket_at(d2, I_MIN), .Some(60i64))
+    record_load(mut loads, i_bucket_at(d2 + 1u64, I_MIN), .Some(3i64))
+    // Day 20_810, two days before d0 (four days before today 20_814): stored but
+    // outside the 4-day range [20_811, 20_814].
+    record_load(mut loads, i_bucket_at(d0 - 576u64 + 144u64, I_MIN), .Some(100i64))
+    // Future bucket after now: stored but invisible and outside the window.
+    record_load(mut loads, i_bucket_at(d2 + 145u64, I_MIN), .Some(200i64))
+    let now = i_bucket_at(d2 + 144u64, 2u64 * I_MIN) // 2026-12-27 12:02 UTC
+
+    let computed = daily_energy(loads, now, 4u64, 0i64)
+    let .Some(days) = computed else { assert false; return }
+    assert days.len() == 4u64
+    // Range is [20_811, 20_814]; 20_811 is empty and 20_810 is excluded.
+    i_expect_day(days[0], 20_811i64, 0u64, 0u64, 0u64)
+    i_expect_day(days[1], 20_812i64, 100u64, 2u64, 2u64)
+    i_expect_day(days[2], 20_813i64, 41u64, 2u64, 3u64)
+    i_expect_day(days[3], 20_814i64, 53u64, 2u64, 2u64)
+    let totals = energy_total(days)
+    assert totals == (194u64, 6u64, 1152u64)
+
+    // A one-day range covers only today (partial: 2 of 288 expected buckets).
+    let today = daily_energy(loads, now, 1u64, 0i64)
+    let .Some(today_days) = today else { assert false; return }
+    assert today_days.len() == 1u64
+    i_expect_day(today_days[0], 20_814i64, 53u64, 2u64, 2u64)
+
+    // 30 days starting here reach back to 2026-11-28; the whole 4-day range fits.
+    let month = daily_energy(loads, now, 30u64, 0i64)
+    let .Some(month_days) = month else { assert false; return }
+    assert month_days.len() == 30u64
+    i_expect_day(month_days[0], 20_814i64 - 29i64, 0u64, 0u64, 0u64)
+    let month_totals = energy_total(month_days)
+    // The 30-day range [20_785, 20_814] does include day 20_810's single
+    // 100-tenth bucket: 5*100/6 = 83.33 -> 83 hundredths. 194 + 83 = 277 Wh x 100,
+    // 6 + 1 = 7 occupied buckets, 2 + 3 + 2 + 1 = 8 samples.
+    assert month_totals == (277u64, 7u64, 8640u64)
+    i_expect_day(month_days[25], 20_810i64, 83u64, 1u64, 1u64)
+}
+
+test "insights daily energy: future-dated load buckets are hidden by now" {
+    let b = I_SET_DAY_BUCKET + 20u64
+    let loads = empty_load_history()
+    record_load(mut loads, i_bucket_at(b, I_MIN), .Some(60i64))
+    // Current bucket has an already-visible sample and a future-dated sample
+    // after now: its last_ns is in the future, so the whole bucket stays hidden
+    // instead of exposing a partial bucket as complete.
+    record_load(mut loads, i_bucket_at(b + 1u64, I_MIN), .Some(60i64))
+    record_load(mut loads, i_bucket_at(b + 1u64, 4u64 * I_MIN), .Some(2000i64))
+    let now = i_bucket_at(b + 1u64, 2u64 * I_MIN)
+    let computed = daily_energy(loads, now, 1u64, 0i64)
+    let .Some(days) = computed else { assert false; return }
+    assert days.len() == 1u64
+    i_expect_day(days[0], I_SET_DAY_INDEX, 50u64, 1u64, 1u64)
+}
+
+test "insights daily energy: local offsets assign buckets to local calendar days" {
+    let loads = empty_load_history()
+    // 2026-12-25 21:55 UTC = bucket 5_994_119; 22:00 UTC = bucket 5_994_120.
+    // Both carry one 60-tenth sample -> 50 hundredths each.
+    record_load(mut loads, i_bucket_at(I_B_SET_2200 - 1u64, I_MIN), .Some(60i64))
+    record_load(mut loads, i_bucket_at(I_B_SET_2200, I_MIN), .Some(60i64))
+    let now = 1_798_236_120_000_000_000u64 // 2026-12-25 22:02 UTC
+    assert now / I_BUCKET == I_B_SET_2200
+
+    // UTC: both buckets are on 2026-12-25 (day 20_812).
+    let utc = daily_energy(loads, now, 2u64, 0i64)
+    let .Some(utc_days) = utc else { assert false; return }
+    assert utc_days.len() == 2u64
+    i_expect_day(utc_days[0], 20_811i64, 0u64, 0u64, 0u64)
+    i_expect_day(utc_days[1], 20_812i64, 100u64, 2u64, 2u64)
+
+    // +02:00: local now is 2026-12-26 00:02 (day 20_813). The 21:55 bucket is
+    // 23:55 local on 20_812, the 22:00 bucket is 00:00 local on 20_813.
+    let plus2h = daily_energy(loads, now, 2u64, 7_200i64)
+    let .Some(plus_days) = plus2h else { assert false; return }
+    assert plus_days.len() == 2u64
+    i_expect_day(plus_days[0], 20_812i64, 50u64, 1u64, 1u64)
+    i_expect_day(plus_days[1], 20_813i64, 50u64, 1u64, 1u64)
+    let plus_total = energy_total(plus_days)
+    assert plus_total == (100u64, 2u64, 576u64)
+
+    // -05:00: local now is 17:02 on 20_812; both buckets are 16:55/17:00 local.
+    let minus5h = daily_energy(loads, now, 1u64, -18_000i64)
+    let .Some(minus_days) = minus5h else { assert false; return }
+    assert minus_days.len() == 1u64
+    i_expect_day(minus_days[0], 20_812i64, 100u64, 2u64, 2u64)
+    let minus5_two = daily_energy(loads, now, 2u64, -18_000i64)
+    let .Some(minus_two_days) = minus5_two else { assert false; return }
+    i_expect_day(minus_two_days[0], 20_811i64, 0u64, 0u64, 0u64)
+    i_expect_day(minus_two_days[1], 20_812i64, 100u64, 2u64, 2u64)
+
+    // Accepted offset edges: -14h puts local now at 08:02 on 20_812;
+    // +14h puts local now at 12:02 on 20_813 and both buckets on 20_813.
+    let min_offset = daily_energy(loads, now, 1u64, -50_400i64)
+    let .Some(min_days) = min_offset else { assert false; return }
+    assert min_days.len() == 1u64
+    i_expect_day(min_days[0], 20_812i64, 100u64, 2u64, 2u64)
+    let max_offset = daily_energy(loads, now, 1u64, 50_400i64)
+    let .Some(max_days) = max_offset else { assert false; return }
+    assert max_days.len() == 1u64
+    i_expect_day(max_days[0], 20_813i64, 100u64, 2u64, 2u64)
+}
+
+test "insights daily energy: pre-epoch local days use floor division" {
+    let loads = empty_load_history()
+    // 1970-01-01 00:00:10 UTC and 00:55:10 UTC -> buckets 0 and 11.
+    record_load(mut loads, 10u64 * I_SEC, .Some(60i64))
+    record_load(mut loads, 3_310u64 * I_SEC, .Some(60i64))
+    let now = 3_601u64 * I_SEC // 1970-01-01 01:00:01 UTC, bucket 12
+
+    // -05:00 local time is 1969-12-31 20:00:01, day -1 by floor division.
+    let behind = daily_energy(loads, now, 2u64, -18_000i64)
+    let .Some(behind_days) = behind else { assert false; return }
+    assert behind_days.len() == 2u64
+    i_expect_day(behind_days[0], -2i64, 0u64, 0u64, 0u64)
+    i_expect_day(behind_days[1], -1i64, 100u64, 2u64, 2u64)
+    let behind_total = energy_total(behind_days)
+    assert behind_total == (100u64, 2u64, 576u64)
+
+    // The same buckets with days=1 select only day -1.
+    let behind1 = daily_energy(loads, now, 1u64, -18_000i64)
+    let .Some(behind1_days) = behind1 else { assert false; return }
+    assert behind1_days.len() == 1u64
+    i_expect_day(behind1_days[0], -1i64, 100u64, 2u64, 2u64)
+
+    // UTC keeps both buckets on day 0.
+    let utc = daily_energy(loads, now, 1u64, 0i64)
+    let .Some(utc_days) = utc else { assert false; return }
+    i_expect_day(utc_days[0], 0i64, 100u64, 2u64, 2u64)
+
+    // +05:00 local time is 1970-01-01 06:00:01, day 0.
+    let ahead = daily_energy(loads, now, 1u64, 18_000i64)
+    let .Some(ahead_days) = ahead else { assert false; return }
+    i_expect_day(ahead_days[0], 0i64, 100u64, 2u64, 2u64)
+
+    // A bucket whose local time is still before the epoch is negative too:
+    // 1970-01-01 00:00 UTC (bucket 0) with -05:00 is 1969-12-31 19:00, day -1.
+    let zero = empty_load_history()
+    record_load(mut zero, 10u64 * I_SEC, .Some(60i64))
+    let zero_result = daily_energy(zero, 60u64 * I_SEC, 1u64, -18_000i64)
+    let .Some(zero_days) = zero_result else { assert false; return }
+    // now local = 1969-12-31 19:01 -> current day -1, bucket 0 also day -1.
+    i_expect_day(zero_days[0], -1i64, 50u64, 1u64, 1u64)
+}
+
+test "insights daily energy: validation, empty history and offset edges" {
+    let empty = empty_load_history()
+    let now = i_bucket_at(I_SET_DAY_BUCKET + 144u64, I_MIN) // 2026-12-25 12:01 UTC
+    // Empty valid input still yields exactly `days` zero entries.
+    let one = daily_energy(empty, now, 1u64, 0i64)
+    let .Some(days1) = one else { assert false; return }
+    assert days1.len() == 1u64
+    i_expect_day(days1[0], 20_812i64, 0u64, 0u64, 0u64)
+    let thirty = daily_energy(empty, now, 30u64, 0i64)
+    let .Some(days30) = thirty else { assert false; return }
+    assert days30.len() == 30u64
+    assert days30[0].day_index == 20_783i64
+    assert days30[29].day_index == 20_812i64
+    assert energy_total(days30) == (0u64, 0u64, 8640u64)
+
+    // Offset edges change which local day "now" is on.
+    let plus_edge = daily_energy(empty, now, 30u64, 50_400i64)
+    let .Some(plus_days) = plus_edge else { assert false; return }
+    assert plus_days[0].day_index == 20_784i64
+    assert plus_days[29].day_index == 20_813i64
+    let minus_edge = daily_energy(empty, now, 30u64, -50_400i64)
+    let .Some(minus_days) = minus_edge else { assert false; return }
+    assert minus_days[0].day_index == 20_782i64
+    assert minus_days[29].day_index == 20_811i64
+
+    // Invalid inputs fail closed.
+    assert daily_energy(empty, 0u64, 1u64, 0i64) is .None
+    assert daily_energy(empty, now, 0u64, 0i64) is .None
+    assert daily_energy(empty, now, 31u64, 0i64) is .None
+    assert daily_energy(empty, now, std.u64.MAX, 0i64) is .None
+    let bad_offsets: [i64; 6] = [
+        -50_401i64, 50_401i64, -86_400i64, 86_400i64, std.i64.MIN, std.i64.MAX,
+    ]
+    for bad in bad_offsets {
+        assert daily_energy(empty, now, 1u64, bad) is .None
+    }
+
+    // Extreme u64 time converts safely: u64::MAX lands on local day 213_503.
+    let top_empty = daily_energy(empty, std.u64.MAX, 1u64, 0i64)
+    let .Some(top_days) = top_empty else { assert false; return }
+    assert top_days.len() == 1u64
+    i_expect_day(top_days[0], 213_503i64, 0u64, 0u64, 0u64)
+    let top_plus = daily_energy(empty, std.u64.MAX, 1u64, 50_400i64)
+    let .Some(top_plus_days) = top_plus else { assert false; return }
+    i_expect_day(top_plus_days[0], 213_504i64, 0u64, 0u64, 0u64)
+    let top_30 = daily_energy(empty, std.u64.MAX, 30u64, 0i64)
+    let .Some(top_30_days) = top_30 else { assert false; return }
+    assert top_30_days.len() == 30u64
+    assert top_30_days[0].day_index == 213_474i64
+    assert top_30_days[29].day_index == 213_503i64
+
+    // A load bucket recorded at u64::MAX is counted only at now = u64::MAX.
+    let top_loads = empty_load_history()
+    record_load(mut top_loads, std.u64.MAX, .Some(60i64))
+    let top_loaded = daily_energy(top_loads, std.u64.MAX, 1u64, 0i64)
+    let .Some(top_loaded_days) = top_loaded else { assert false; return }
+    i_expect_day(top_loaded_days[0], 213_503i64, 50u64, 1u64, 1u64)
+    let top_future = daily_energy(top_loads, std.u64.MAX - 1u64, 1u64, 0i64)
+    let .Some(top_future_days) = top_future else { assert false; return }
+    i_expect_day(top_future_days[0], 213_503i64, 0u64, 0u64, 0u64)
+}
+
+test "insights daily energy: local day range bounds use the requested days" {
+    // now = 2026-12-27 00:02 UTC, day 20_814, bucket 5_994_432.
+    let now = 1_798_329_720_000_000_000u64
+    assert now / I_BUCKET == 5_994_432u64
+    let loads = empty_load_history()
+    // 2026-11-27 23:55 UTC: local day 20_784, inside the 30-day bucket window
+    // but one day older than the 30-day local-day range [20_785, 20_814].
+    record_load(mut loads, 1_795_823_700_000_000_000u64 + I_MIN, .Some(2000i64))
+    // 2026-11-28 00:00 UTC: local day 20_785, the first included day.
+    record_load(mut loads, 1_795_824_000_000_000_000u64 + I_MIN, .Some(2000i64))
+    // 2026-12-26 23:55 UTC: local day 20_813 (second-to-last included day).
+    record_load(mut loads, 1_798_329_300_000_000_000u64 + I_MIN, .Some(60i64))
+    // 2026-12-27 00:00 UTC: local day 20_814 (today), sample within now's bucket.
+    record_load(mut loads, 1_798_329_600_000_000_000u64 + I_MIN, .Some(60i64))
+
+    let thirty = daily_energy(loads, now, 30u64, 0i64)
+    let .Some(days30) = thirty else { assert false; return }
+    assert days30.len() == 30u64
+    // Day 20_784 is excluded; day 20_785 (full 200 W bucket -> 1667) is included.
+    i_expect_day(days30[0], 20_785i64, 1667u64, 1u64, 1u64)
+    let k: u64 = 1u64
+    while k < 28u64 {
+        i_expect_day(days30[k], 20_785i64 + k.to_i64(), 0u64, 0u64, 0u64)
+        k += 1u64
+    }
+    // 20_785 + 28 = 20_813 (50 hundredths), 20_814 (50 hundredths).
+    i_expect_day(days30[28], 20_813i64, 50u64, 1u64, 1u64)
+    i_expect_day(days30[29], 20_814i64, 50u64, 1u64, 1u64)
+    let totals = energy_total(days30)
+    assert totals == (1767u64, 3u64, 8640u64)
+
+    // A 29-day range starts at 20_786 and drops the oldest included bucket.
+    let twenty_nine = daily_energy(loads, now, 29u64, 0i64)
+    let .Some(days29) = twenty_nine else { assert false; return }
+    assert days29.len() == 29u64
+    i_expect_day(days29[0], 20_786i64, 0u64, 0u64, 0u64)
+    i_expect_day(days29[27], 20_813i64, 50u64, 1u64, 1u64)
+    i_expect_day(days29[28], 20_814i64, 50u64, 1u64, 1u64)
+    let totals29 = energy_total(days29)
+    assert totals29 == (100u64, 2u64, 8352u64)
+}
+
+test "insights daily energy: maximum values stay within u64 arithmetic and full-day bounds" {
+    // Maximum realistic bucket: 65_535 samples at 2000 tenths -> sum 131_070_000.
+    // Also an inconsistent u32::MAX sum/count 1 bucket to prove the formula's
+    // numerator cannot overflow u64 even on adversarial literal data.
+    let loads = empty_load_history()
+    let b0 = I_SET_DAY_BUCKET
+    let idx0 = b0 % HISTORY_BUCKET_COUNT
+    loads.buckets[idx0] = LoadBucket {
+        sum: 131_070_000u32,
+        count: 65_535u16,
+        peak: 2000u16,
+        last_ns: i_bucket_start(b0) + I_SEC,
+    }
+    loads.newest_ns = i_bucket_start(b0) + I_SEC
+    let idx1 = (b0 + 1u64) % HISTORY_BUCKET_COUNT
+    loads.buckets[idx1] = LoadBucket {
+        sum: 4_294_967_295u32,
+        count: 1u16,
+        peak: 2000u16,
+        last_ns: i_bucket_start(b0 + 1u64) + I_SEC,
+    }
+    // count == 0 is not an occupied load bucket even if last_ns names this bucket.
+    let idx2 = (b0 + 2u64) % HISTORY_BUCKET_COUNT
+    loads.buckets[idx2] = LoadBucket {
+        sum: 100u32,
+        count: 0u16,
+        peak: 2000u16,
+        last_ns: i_bucket_start(b0 + 2u64) + I_SEC,
+    }
+    let now = i_bucket_at(b0 + 2u64, 2u64 * I_MIN)
+    let maxed = daily_energy(loads, now, 1u64, 0i64)
+    let .Some(max_days) = maxed else { assert false; return }
+    assert max_days.len() == 1u64
+    // First bucket: (5*131_070_000 + 3*65_535) / (6*65_535) = 1667.
+    // Second bucket: (5*4_294_967_295 + 3) / 6 = 3_579_139_413.
+    let expected_wh: u64 = 1667u64 + 3_579_139_413u64
+    i_expect_day(max_days[0], I_SET_DAY_INDEX, expected_wh, 2u64, 65_536u64)
+    let max_total = energy_total(max_days)
+    assert max_total == (expected_wh, 2u64, 288u64)
+
+    // Full local day: 288 buckets at 2000 tenths (200.0 W) each -> 1667 each,
+    // 480_096 hundredths (4800.96 Wh), 288 occupied of 288 expected.
+    let full = empty_load_history()
+    let day1 = b0 + 288u64 // 2026-12-26, day 20_813
+    let i: u64 = 0u64
+    while i < 288u64 {
+        record_load(mut full, i_bucket_at(day1 + i, I_SEC), .Some(2000i64))
+        i += 1u64
+    }
+    let full_now = i_bucket_at(day1 + 287u64, 2u64 * I_MIN) // 2026-12-26 23:57 UTC
+    let full_result = daily_energy(full, full_now, 2u64, 0i64)
+    let .Some(full_days) = full_result else { assert false; return }
+    assert full_days.len() == 2u64
+    i_expect_day(full_days[0], 20_812i64, 0u64, 0u64, 0u64)
+    i_expect_day(full_days[1], 20_813i64, 480_096u64, 288u64, 288u64)
+    let full_total = energy_total(full_days)
+    assert full_total == (480_096u64, 288u64, 576u64)
+    // Adding a one-day call confirms today's expected count stays 288 even when full.
+    let full_one = daily_energy(full, full_now, 1u64, 0i64)
+    let .Some(full_one_days) = full_one else { assert false; return }
+    assert full_one_days[0].occupied_buckets == 288u64
+    assert full_one_days[0].expected_buckets == 288u64
+}
+
+test "insights history runtime: exact estimates and five-minute rounding" {
+    let n = 1000u64
+    // Oldest 80 -> newest 77 over 10 minutes: 77*10/3 = 256.67 -> 255 minutes.
+    let a = empty_history()
+    record_history(mut a, i_bucket_at(n - 2u64, I_MIN), i_discharging(80u64))
+    record_history(mut a, i_bucket_at(n, I_MIN), i_discharging(77u64))
+    let now_a = i_bucket_at(n, 2u64 * I_MIN)
+    assert history_runtime_minutes(a, now_a, 6u64) == .Some(255i64)
+    assert history_runtime_minutes(a, now_a, 24u64) == .Some(255i64)
+    assert history_runtime_minutes(a, now_a, 168u64) == .Some(255i64)
+    assert history_runtime_minutes(a, now_a, 720u64) == .Some(255i64)
+
+    // Half-up tie: 73 -> 69 over 10 minutes is 172.5 minutes -> 175.
+    let tie = empty_history()
+    record_history(mut tie, i_bucket_at(n - 2u64, 4u64 * I_MIN), i_discharging(73u64))
+    record_history(mut tie, i_bucket_at(n, 4u64 * I_MIN), i_discharging(69u64))
+    let now_tie = i_bucket_at(n, 4u64 * I_MIN + I_SEC)
+    assert history_runtime_minutes(tie, now_tie, 24u64) == .Some(175i64)
+
+    // Three buckets: 80 at (n-3)+1min, 78 at (n-1)+3min, 77 at n+0min.
+    // Elapsed 14 minutes, loss 3: 77*14/3 = 359.33 -> 360.
+    let multi = empty_history()
+    record_history(mut multi, i_bucket_at(n - 3u64, I_MIN), i_discharging(80u64))
+    record_history(mut multi, i_bucket_at(n - 1u64, 3u64 * I_MIN), i_discharging(78u64))
+    record_history(mut multi, i_bucket_start(n), i_discharging(77u64))
+    let now_multi = i_bucket_at(n, I_MIN)
+    assert history_runtime_minutes(multi, now_multi, 24u64) == .Some(360i64)
+
+    // 100 -> 97 over the maximum two-point gap of 30 minutes: 970 minutes.
+    let wide = empty_history()
+    record_history(mut wide, i_bucket_at(n - 6u64, 2u64 * I_MIN), i_discharging(100u64))
+    record_history(mut wide, i_bucket_at(n, 2u64 * I_MIN), i_discharging(97u64))
+    let now_wide = i_bucket_at(n, 3u64 * I_MIN)
+    assert history_runtime_minutes(wide, now_wide, 24u64) == .Some(970i64)
+}
+
+test "insights history runtime: requires ten minutes and three percentage points of loss" {
+    let n = 1000u64
+    // 9 minutes 59 seconds is too short.
+    let a = empty_history()
+    record_history(mut a, i_bucket_at(n - 2u64, 4u64 * I_MIN), i_discharging(80u64))
+    record_history(mut a, i_bucket_at(n, 3u64 * I_MIN + 59u64 * I_SEC), i_discharging(75u64))
+    let now_a = i_bucket_at(n, 4u64 * I_MIN + I_SEC)
+    assert history_runtime_minutes(a, now_a, 24u64) == .None
+    // A later sample in the same bucket reaches exactly 10 minutes: 75*10/5 = 150.
+    record_history(mut a, i_bucket_at(n, 4u64 * I_MIN), i_discharging(75u64))
+    assert history_runtime_minutes(a, now_a, 24u64) == .Some(150i64)
+
+    // Two points of loss over 10 minutes is insufficient.
+    let two = empty_history()
+    record_history(mut two, i_bucket_at(n - 2u64, 4u64 * I_MIN), i_discharging(77u64))
+    record_history(mut two, i_bucket_at(n, 4u64 * I_MIN), i_discharging(75u64))
+    let now_two = i_bucket_at(n, 4u64 * I_MIN + I_SEC)
+    assert history_runtime_minutes(two, now_two, 24u64) == .None
+
+    // Three points of loss over 10 minutes qualifies: 75*10/3 = 250.
+    let three = empty_history()
+    record_history(mut three, i_bucket_at(n - 2u64, 4u64 * I_MIN), i_discharging(78u64))
+    record_history(mut three, i_bucket_at(n, 4u64 * I_MIN), i_discharging(75u64))
+    assert history_runtime_minutes(three, now_two, 24u64) == .Some(250i64)
+
+    // Newest level 0 cannot estimate time remaining.
+    let zero = empty_history()
+    record_history(mut zero, i_bucket_at(n - 2u64, 4u64 * I_MIN), i_discharging(20u64))
+    record_history(mut zero, i_bucket_at(n, 4u64 * I_MIN), i_discharging(0u64))
+    assert history_runtime_minutes(zero, now_two, 24u64) == .None
+
+    // 8 -> 5 over 10 minutes is 5*10/3 = 16.67 minutes, rounded to 15.
+    let low_ok = empty_history()
+    record_history(mut low_ok, i_bucket_at(n - 2u64, 4u64 * I_MIN), i_discharging(8u64))
+    record_history(mut low_ok, i_bucket_at(n, 4u64 * I_MIN), i_discharging(5u64))
+    assert history_runtime_minutes(low_ok, now_two, 24u64) == .Some(15i64)
+
+    // 6 -> 3 over 10 minutes is exactly 10 minutes: accepted (shared bounds
+    // are 1..=1440 and runtime_model also returns 10 for this remainder).
+    let low_ten = empty_history()
+    record_history(mut low_ten, i_bucket_at(n - 2u64, 4u64 * I_MIN), i_discharging(6u64))
+    record_history(mut low_ten, i_bucket_at(n, 4u64 * I_MIN), i_discharging(3u64))
+    assert history_runtime_minutes(low_ten, now_two, 24u64) == .Some(10i64)
+
+    // 4 -> 1 over 10 minutes is 3.33 minutes: rounds to the nearest five -> 5,
+    // accepted as the smallest positive result (matching runtime_model).
+    let low_five = empty_history()
+    record_history(mut low_five, i_bucket_at(n - 2u64, 4u64 * I_MIN), i_discharging(4u64))
+    record_history(mut low_five, i_bucket_at(n, 4u64 * I_MIN), i_discharging(1u64))
+    assert history_runtime_minutes(low_five, now_two, 24u64) == .Some(5i64)
+
+    // 9 -> 1 over 10 minutes is 1.25 minutes: rounds to 0, rejected by the
+    // shared validator rather than returning a zero-minute estimate.
+    let tiny = empty_history()
+    record_history(mut tiny, i_bucket_at(n - 2u64, 4u64 * I_MIN), i_discharging(9u64))
+    record_history(mut tiny, i_bucket_at(n, 4u64 * I_MIN), i_discharging(1u64))
+    assert history_runtime_minutes(tiny, now_two, 24u64) == .None
+}
+
+test "insights history runtime: non-discharging buckets stop the scan and fail closed" {
+    let n = 1000u64
+    let now = i_bucket_at(n, 4u64 * I_MIN + I_SEC)
+    assert history_runtime_minutes(empty_history(), now, 24u64) is .None
+
+    // Only charging data cannot produce a runtime estimate.
+    let only_charge = empty_history()
+    record_history(mut only_charge, i_bucket_at(n - 2u64, I_MIN), i_charging(80u64))
+    record_history(mut only_charge, i_bucket_at(n, I_MIN), i_charging(79u64))
+    assert history_runtime_minutes(only_charge, now, 24u64) is .None
+
+    // Newest occupied bucket charging, non-charging AC, or discharging on AC:
+    // none is an explicit Discharging+Disconnected observation -> None.
+    let newest_charge = empty_history()
+    record_history(mut newest_charge, i_bucket_at(n - 2u64, I_MIN), i_discharging(80u64))
+    record_history(mut newest_charge, i_bucket_at(n, I_MIN), i_charging(79u64))
+    assert history_runtime_minutes(newest_charge, now, 24u64) is .None
+
+    let newest_ac = empty_history()
+    record_history(mut newest_ac, i_bucket_at(n - 2u64, I_MIN), i_discharging(80u64))
+    record_history(mut newest_ac, i_bucket_at(n, I_MIN), i_not_charging(79u64))
+    assert history_runtime_minutes(newest_ac, now, 24u64) is .None
+
+    let newest_ac_discharge = empty_history()
+    record_history(mut newest_ac_discharge, i_bucket_at(n - 2u64, I_MIN), i_discharging(80u64))
+    record_history(mut newest_ac_discharge, i_bucket_at(n, I_MIN), i_ac_discharging(79u64))
+    assert history_runtime_minutes(newest_ac_discharge, now, 24u64) is .None
+
+    // A charging bucket between the newest observation and the baseline stops
+    // the scan: only the newest bucket remains, so elapsed is zero -> None.
+    let middle_charge = empty_history()
+    record_history(mut middle_charge, i_bucket_at(n - 2u64, 4u64 * I_MIN), i_discharging(80u64))
+    record_history(mut middle_charge, i_bucket_at(n - 1u64, 2u64 * I_MIN), i_charging(80u64))
+    record_history(mut middle_charge, i_bucket_at(n, 4u64 * I_MIN), i_discharging(75u64))
+    assert history_runtime_minutes(middle_charge, now, 24u64) is .None
+
+    // The same history without the occupied charging bucket uses n-2 as the
+    // baseline: 75*10/5 = 150.
+    let gap_ok = empty_history()
+    record_history(mut gap_ok, i_bucket_at(n - 2u64, 4u64 * I_MIN), i_discharging(80u64))
+    record_history(mut gap_ok, i_bucket_at(n, 4u64 * I_MIN), i_discharging(75u64))
+    assert history_runtime_minutes(gap_ok, now, 24u64) == .Some(150i64)
+
+    // An occupied AC bucket (not discharging, not charging) in the baseline
+    // position also stops the scan instead of being skipped like an empty gap.
+    let ac_middle = empty_history()
+    record_history(mut ac_middle, i_bucket_at(n - 2u64, 4u64 * I_MIN), i_discharging(80u64))
+    record_history(mut ac_middle, i_bucket_at(n - 1u64, 2u64 * I_MIN), i_ac_discharging(78u64))
+    record_history(mut ac_middle, i_bucket_at(n, 4u64 * I_MIN), i_discharging(75u64))
+    assert history_runtime_minutes(ac_middle, now, 24u64) is .None
+
+    // A charging bucket older than valid observations stops further scanning
+    // but keeps what was already collected: n and n-2 give 75*10/3 = 250,
+    // while the older n-4 (82%) discharge is never reached.
+    let older_charge = empty_history()
+    record_history(mut older_charge, i_bucket_at(n - 4u64, 4u64 * I_MIN), i_discharging(82u64))
+    record_history(mut older_charge, i_bucket_at(n - 3u64, 2u64 * I_MIN), i_charging(80u64))
+    record_history(mut older_charge, i_bucket_at(n - 2u64, 4u64 * I_MIN), i_discharging(78u64))
+    record_history(mut older_charge, i_bucket_at(n, 4u64 * I_MIN), i_discharging(75u64))
+    assert history_runtime_minutes(older_charge, now, 24u64) == .Some(250i64)
+
+    // Without the older charging bucket the n-4 baseline would be used:
+    // 75*20/7 = 214.29 -> 215.
+    let without_charge = empty_history()
+    record_history(mut without_charge, i_bucket_at(n - 4u64, 4u64 * I_MIN), i_discharging(82u64))
+    record_history(mut without_charge, i_bucket_at(n - 2u64, 4u64 * I_MIN), i_discharging(78u64))
+    record_history(mut without_charge, i_bucket_at(n, 4u64 * I_MIN), i_discharging(75u64))
+    assert history_runtime_minutes(without_charge, now, 24u64) == .Some(215i64)
+}
+
+test "insights history runtime: level increases break the trend without discarding earlier samples" {
+    let n = 1000u64
+    let now = i_bucket_at(n, 4u64 * I_MIN + I_SEC)
+
+    // Older bucket is lower than the newer bucket: a rise, so scanning stops
+    // immediately and no estimate is possible.
+    let rise = empty_history()
+    record_history(mut rise, i_bucket_at(n - 2u64, 4u64 * I_MIN), i_discharging(80u64))
+    record_history(mut rise, i_bucket_at(n - 1u64, 4u64 * I_MIN), i_discharging(74u64))
+    record_history(mut rise, i_bucket_at(n, 4u64 * I_MIN), i_discharging(75u64))
+    assert history_runtime_minutes(rise, now, 24u64) is .None
+
+    // Valid 10-minute trend through n-2 (80 -> 75, loss 5: 150); the older
+    // n-3 bucket (79) is below n-2, so n-4 (95) is never used.
+    let partial = empty_history()
+    record_history(mut partial, i_bucket_at(n - 4u64, 4u64 * I_MIN), i_discharging(95u64))
+    record_history(mut partial, i_bucket_at(n - 3u64, 4u64 * I_MIN), i_discharging(79u64))
+    record_history(mut partial, i_bucket_at(n - 2u64, 4u64 * I_MIN), i_discharging(80u64))
+    record_history(mut partial, i_bucket_at(n - 1u64, 4u64 * I_MIN), i_discharging(78u64))
+    record_history(mut partial, i_bucket_at(n, 4u64 * I_MIN), i_discharging(75u64))
+    assert history_runtime_minutes(partial, now, 24u64) == .Some(150i64)
+
+    // Equal older levels are valid discharge observations and extend the
+    // baseline: 75 at n, 75 at n-1, 78 at n-2 -> 75*10/3 = 250.
+    let flat_then_drop = empty_history()
+    record_history(mut flat_then_drop, i_bucket_at(n - 2u64, 4u64 * I_MIN), i_discharging(78u64))
+    record_history(mut flat_then_drop, i_bucket_at(n - 1u64, 4u64 * I_MIN), i_discharging(75u64))
+    record_history(mut flat_then_drop, i_bucket_at(n, 4u64 * I_MIN), i_discharging(75u64))
+    assert history_runtime_minutes(flat_then_drop, now, 24u64) == .Some(250i64)
+
+    // Equal levels at the oldest end extend the baseline from 5 to 10 minutes:
+    // 78 at n-2, 78 at n-1, 75 at n -> 75*10/3 = 250 (a 5-minute-only baseline
+    // would be rejected).
+    let flat_baseline = empty_history()
+    record_history(mut flat_baseline, i_bucket_at(n - 2u64, 4u64 * I_MIN), i_discharging(78u64))
+    record_history(mut flat_baseline, i_bucket_at(n - 1u64, 4u64 * I_MIN), i_discharging(78u64))
+    record_history(mut flat_baseline, i_bucket_at(n, 4u64 * I_MIN), i_discharging(75u64))
+    assert history_runtime_minutes(flat_baseline, now, 24u64) == .Some(250i64)
+}
+
+test "insights history runtime: gaps over thirty minutes stop the scan" {
+    let n = 1000u64
+
+    // Newest at n+2min, baseline at (n-6)+2min: exactly 30 minutes apart, allowed.
+    let ok = empty_history()
+    record_history(mut ok, i_bucket_at(n - 6u64, 2u64 * I_MIN), i_discharging(80u64))
+    record_history(mut ok, i_bucket_at(n, 2u64 * I_MIN), i_discharging(75u64))
+    let now_ok = i_bucket_at(n, 3u64 * I_MIN)
+    assert history_runtime_minutes(ok, now_ok, 24u64) == .Some(450i64)
+
+    // One more empty bucket: (n-7)+2min is 35 minutes older -> scanning stops
+    // at the newest sample, elapsed zero -> None.
+    let too_far = empty_history()
+    record_history(mut too_far, i_bucket_at(n - 7u64, 2u64 * I_MIN), i_discharging(80u64))
+    record_history(mut too_far, i_bucket_at(n, 2u64 * I_MIN), i_discharging(75u64))
+    assert history_runtime_minutes(too_far, now_ok, 24u64) is .None
+
+    // Consecutive gap: n (75), n-2 (77) collected, then n-8 at +4min is exactly
+    // 30 minutes older than n-2 at +4min -> 90 becomes the baseline:
+    // elapsed 40 min, loss 15 -> 75*40/15 = 200.
+    let exactly = empty_history()
+    record_history(mut exactly, i_bucket_at(n - 8u64, 4u64 * I_MIN), i_discharging(90u64))
+    record_history(mut exactly, i_bucket_at(n - 2u64, 4u64 * I_MIN), i_discharging(77u64))
+    record_history(mut exactly, i_bucket_at(n, 4u64 * I_MIN), i_discharging(75u64))
+    let now_exact = i_bucket_at(n, 4u64 * I_MIN + I_SEC)
+    assert history_runtime_minutes(exactly, now_exact, 24u64) == .Some(200i64)
+
+    // Moving that baseline one bucket older makes the consecutive gap 35
+    // minutes, so it is ignored; n and n-2 alone have only 2 points of loss
+    // over 10 minutes -> None (the n-10 95% bucket is never reached).
+    let broken = empty_history()
+    record_history(mut broken, i_bucket_at(n - 10u64, 4u64 * I_MIN), i_discharging(95u64))
+    record_history(mut broken, i_bucket_at(n - 9u64, 4u64 * I_MIN), i_discharging(90u64))
+    record_history(mut broken, i_bucket_at(n - 2u64, 4u64 * I_MIN), i_discharging(77u64))
+    record_history(mut broken, i_bucket_at(n, 4u64 * I_MIN), i_discharging(75u64))
+    assert history_runtime_minutes(broken, now_exact, 24u64) is .None
+
+    // Four empty buckets between consecutive samples (25 minutes) is fine.
+    let five_gap = empty_history()
+    record_history(mut five_gap, i_bucket_at(n - 5u64, 4u64 * I_MIN), i_discharging(80u64))
+    record_history(mut five_gap, i_bucket_at(n, 4u64 * I_MIN), i_discharging(75u64))
+    // Elapsed = 25 minutes, loss 5 -> 75*25/5 = 375.
+    assert history_runtime_minutes(five_gap, now_exact, 24u64) == .Some(375i64)
+}
+
+test "insights history runtime: window edges, all ranges, tiny time and extreme timestamps" {
+    let n = 20000u64
+    let now = i_bucket_at(n, 2u64 * I_MIN)
+    // Newest at offset 71 (oldest 6h bucket), baseline at offset 77.
+    // 6h stops at offset 71, so only one sample is collected -> None.
+    // Wider ranges include the baseline: elapsed 30 min, loss 5 -> 450.
+    let edge = empty_history()
+    record_history(mut edge, i_bucket_at(n - 77u64, 2u64 * I_MIN), i_discharging(80u64))
+    record_history(mut edge, i_bucket_at(n - 71u64, 2u64 * I_MIN), i_discharging(75u64))
+    assert history_runtime_minutes(edge, now, 6u64) is .None
+    assert history_runtime_minutes(edge, now, 24u64) == .Some(450i64)
+    assert history_runtime_minutes(edge, now, 168u64) == .Some(450i64)
+    assert history_runtime_minutes(edge, now, 720u64) == .Some(450i64)
+
+    // Zero time and unsupported ranges fail closed even for a valid trend.
+    let valid = empty_history()
+    record_history(mut valid, i_bucket_at(n - 2u64, I_MIN), i_discharging(80u64))
+    record_history(mut valid, i_bucket_at(n, I_MIN), i_discharging(77u64))
+    assert history_runtime_minutes(valid, 0u64, 24u64) is .None
+    let bad_hours: [u64; 9] = [0u64, 1u64, 5u64, 12u64, 23u64, 25u64, 719u64, 721u64, std.u64.MAX]
+    for bad in bad_hours {
+        assert history_runtime_minutes(valid, now, bad) is .None
+    }
+    assert history_runtime_minutes(valid, now, 6u64) == .Some(255i64)
+    assert history_runtime_minutes(valid, now, 720u64) == .Some(255i64)
+
+    // Future sample in the newest bucket stays hidden, so the historic trend
+    // is evaluated at the caller's now.
+    let future = empty_history()
+    record_history(mut future, i_bucket_at(n - 2u64, I_MIN), i_discharging(80u64))
+    record_history(mut future, i_bucket_at(n, I_MIN), i_discharging(77u64))
+    record_history(mut future, i_bucket_at(n, 4u64 * I_MIN), i_discharging(60u64))
+    assert history_runtime_minutes(future, now, 24u64) is .None
+
+    // Tiny timestamps clamp at bucket zero without underflow: bucket 0 +1min
+    // (80%) and bucket 2 +1min (77%) are 10 minutes apart.
+    let tiny = empty_history()
+    record_history(mut tiny, i_bucket_at(0u64, I_MIN), i_discharging(80u64))
+    record_history(mut tiny, i_bucket_at(2u64, I_MIN), i_discharging(77u64))
+    let tiny_now = i_bucket_at(2u64, 2u64 * I_MIN)
+    assert history_runtime_minutes(tiny, tiny_now, 6u64) == .Some(255i64)
+    assert history_runtime_minutes(tiny, tiny_now, 720u64) == .Some(255i64)
+
+    // Pure function uses the newest recorded discharging level, not a fresh
+    // live reading: samples 50-60 minutes before now still yield an estimate
+    // when they are inside the requested window.
+    let historic = empty_history()
+    record_history(mut historic, i_bucket_at(1000u64 - 12u64, I_MIN), i_discharging(80u64))
+    record_history(mut historic, i_bucket_at(1000u64 - 10u64, I_MIN), i_discharging(75u64))
+    let later = i_bucket_at(1000u64, 2u64 * I_MIN)
+    assert history_runtime_minutes(historic, later, 24u64) == .Some(150i64)
+
+    // Buckets that left the trailing window are never considered: more than
+    // 30 days later the same samples are outside even the 30-day range.
+    let much_later = i_bucket_at(1000u64 + 9000u64, 2u64 * I_MIN)
+    assert history_runtime_minutes(historic, much_later, 6u64) is .None
+    assert history_runtime_minutes(historic, much_later, 24u64) is .None
+    assert history_runtime_minutes(historic, much_later, 168u64) is .None
+    assert history_runtime_minutes(historic, much_later, 720u64) is .None
+    // Seventeen days later is still inside 30 days, so the trend remains
+    // available at 30d while 24h has already dropped it.
+    let seventeen_days = i_bucket_at(1000u64 + 5000u64, 2u64 * I_MIN)
+    assert history_runtime_minutes(historic, seventeen_days, 24u64) is .None
+    assert history_runtime_minutes(historic, seventeen_days, 720u64) == .Some(150i64)
+
+    // Extreme u64::MAX: newest bucket 61_489_146 at +1min (77%) and the
+    // baseline two buckets earlier at +1min (80%) -> 10 minutes, 3% -> 255.
+    let top = empty_history()
+    let top_bucket = std.u64.MAX / I_BUCKET
+    assert top_bucket == 61_489_146u64
+    record_history(mut top, i_bucket_at(top_bucket - 2u64, I_MIN), i_discharging(80u64))
+    record_history(mut top, i_bucket_at(top_bucket, I_MIN), i_discharging(77u64))
+    assert history_runtime_minutes(top, std.u64.MAX, 6u64) == .Some(255i64)
+    assert history_runtime_minutes(top, std.u64.MAX, 720u64) == .Some(255i64)
+}
+
+test "insights history runtime: shared upper bound and malformed literal buckets fail closed" {
+    let n = 1000u64
+
+    // 100 at (n-9)+4min30s, 100 at (n-5)+2min, 97 at n+4min. Consecutive gaps
+    // are 27 minutes (n+4min to (n-5)+2min) and 17.5 minutes ((n-5)+2min to
+    // (n-9)+4min30s); elapsed 44.5 minutes, loss 3.
+    // 97*44.5/3 = 1438.83 -> nearest five 1440, accepted at the shared limit.
+    let at_limit = empty_history()
+    record_history(mut at_limit, i_bucket_at(n - 9u64, 4u64 * I_MIN + 30u64 * I_SEC), i_discharging(100u64))
+    record_history(mut at_limit, i_bucket_at(n - 5u64, 2u64 * I_MIN), i_discharging(100u64))
+    record_history(mut at_limit, i_bucket_at(n, 4u64 * I_MIN), i_discharging(97u64))
+    let now_limit = i_bucket_at(n, 4u64 * I_MIN + I_SEC)
+    assert history_runtime_minutes(at_limit, now_limit, 24u64) == .Some(1440i64)
+
+    // 45 minutes at the same 3-point loss: 97*45/3 = 1455 -> over 1440 -> None.
+    let over = empty_history()
+    record_history(mut over, i_bucket_at(n - 9u64, 2u64 * I_MIN), i_discharging(100u64))
+    record_history(mut over, i_bucket_at(n - 4u64, 2u64 * I_MIN), i_discharging(100u64))
+    record_history(mut over, i_bucket_at(n, 2u64 * I_MIN), i_discharging(97u64))
+    let now_over = i_bucket_at(n, 3u64 * I_MIN)
+    assert history_runtime_minutes(over, now_over, 24u64) is .None
+
+    // Malformed literal bucket: level 101 cannot be a valid observation.
+    let bad_level = empty_history()
+    let newest_ns = i_bucket_at(n, I_MIN)
+    let older_ns = i_bucket_at(n - 2u64, I_MIN)
+    bad_level.buckets[n % HISTORY_BUCKET_COUNT] = HistoryBucket {
+        level: 101u8,
+        low: 100u8,
+        high: 101u8,
+        charging: false,
+        discharging: true,
+        first_ns: newest_ns,
+        last_ns: newest_ns,
+    }
+    bad_level.buckets[(n - 2u64) % HISTORY_BUCKET_COUNT] = HistoryBucket {
+        level: 100u8,
+        low: 100u8,
+        high: 100u8,
+        charging: false,
+        discharging: true,
+        first_ns: older_ns,
+        last_ns: older_ns,
+    }
+    bad_level.newest_ns = newest_ns
+    let now_bad = i_bucket_at(n, 2u64 * I_MIN)
+    assert history_runtime_minutes(bad_level, now_bad, 24u64) is .None
+
+    // Malformed contradictory flags (charging and discharging both true) are
+    // not valid discharge observations and stop the scan.
+    let both_flags = empty_history()
+    both_flags.buckets[n % HISTORY_BUCKET_COUNT] = HistoryBucket {
+        level: 80u8,
+        low: 80u8,
+        high: 80u8,
+        charging: true,
+        discharging: true,
+        first_ns: newest_ns,
+        last_ns: newest_ns,
+    }
+    both_flags.buckets[(n - 2u64) % HISTORY_BUCKET_COUNT] = HistoryBucket {
+        level: 80u8,
+        low: 80u8,
+        high: 80u8,
+        charging: false,
+        discharging: true,
+        first_ns: older_ns,
+        last_ns: older_ns,
+    }
+    both_flags.newest_ns = newest_ns
+    assert history_runtime_minutes(both_flags, now_bad, 24u64) is .None
+}
+
+test "insights csv: exact fixture with all sections, round ordering and retention" {
+    let levels = empty_history()
+    let loads = empty_load_history()
+    let capacity = empty_capacity_history()
+    let b = I_CSV_BUCKET_2020 // 2026-12-25 20:20:00 UTC
+    let now = i_bucket_at(b, 2u64 * I_MIN)
+
+    // Expired battery bucket 8643 buckets old: older than 30 days and sharing a
+    // ring slot with the unoccupied in-window bucket b-3. It must never appear.
+    let ghost = b - 8643u64
+    record_history(mut levels, i_bucket_at(ghost, 10u64 * I_SEC), i_discharging(11u64))
+
+    // Bucket b-2 (20:10): battery only, three samples -> level 45, low 40, high 50.
+    record_history(mut levels, i_bucket_at(b - 2u64, 10u64 * I_SEC), i_charging(40u64))
+    record_history(mut levels, i_bucket_at(b - 2u64, 40u64 * I_SEC), i_charging(50u64))
+    record_history(mut levels, i_bucket_at(b - 2u64, 50u64 * I_SEC), i_not_charging(45u64))
+
+    // Bucket b-1 (20:15): battery, load and capacity.
+    record_history(mut levels, i_bucket_at(b - 1u64, I_MIN), i_discharging(66u64))
+    record_load(mut loads, i_bucket_at(b - 1u64, 10u64 * I_SEC), .Some(21i64))
+    record_load(mut loads, i_bucket_at(b - 1u64, 20u64 * I_SEC), .Some(30i64))
+    record_capacity(mut capacity, i_bucket_at(b - 1u64, 3u64 * I_MIN), CapacityReading {
+        design_mah: 5000u32,
+        full_mah: 4325u32,
+    })
+
+    // Bucket b (20:20): load and capacity only, no battery section.
+    record_load(mut loads, i_bucket_at(b, I_MIN), .Some(2000i64))
+    record_capacity(mut capacity, i_bucket_at(b, 30u64 * I_SEC), CapacityReading {
+        design_mah: 5000u32,
+        full_mah: 5500u32,
+    })
+
+    // Future bucket b+1: every section has a future-dated sample and stays hidden.
+    record_history(mut levels, i_bucket_at(b + 1u64, I_MIN), i_charging(99u64))
+    record_load(mut loads, i_bucket_at(b + 1u64, I_MIN), .Some(100i64))
+    record_capacity(mut capacity, i_bucket_at(b + 1u64, I_MIN), CapacityReading {
+        design_mah: 4000u32,
+        full_mah: 4000u32,
+    })
+
+    let csv = history_csv(levels, loads, capacity, now)
+    let row1 = "2026-12-25 20:10:00Z,1798229400,45,40,50,false,false,,,,,,\n"
+    let row2 = "2026-12-25 20:15:00Z,1798229700,66,66,66,false,true,2.6,3.0,2,5000,4325,87\n"
+    let row3 = "2026-12-25 20:20:00Z,1798230000,,,,,,200.0,200.0,1,5000,5500,100\n"
+    let expected_builder = std.text.Builder.with_capacity(512u64)
+    expected_builder.push_str(INSIGHTS_CSV_HEADER)
+    expected_builder.push_str(row1)
+    expected_builder.push_str(row2)
+    expected_builder.push_str(row3)
+    let expected = expected_builder.finish()
+    assert csv == expected
+    assert csv.len() == 174u64 + 59u64 + 75u64 + 65u64
+    assert csv.len() == 373u64
+
+    // Trailing newline and 13 comma-separated columns on every line.
+    assert csv.ends_with("\n")
+    let lines = csv.split("\n")
+    assert lines.len() == 5u64
+    assert lines[4] == ""
+    let i: u64 = 0u64
+    while i < 4u64 {
+        assert lines[i].split(",").len() == 13u64
+        i += 1u64
+    }
+    // The expired ghost bucket contributes no row.
+    let j: u64 = 0u64
+    while j < 4u64 {
+        assert !lines[j].contains("11,11,11")
+        assert !lines[j].contains("2026-11-25")
+        j += 1u64
+    }
+}
+
+test "insights csv: zero time is empty, empty histories are header only, epoch bucket formats" {
+    let empty_levels = empty_history()
+    let empty_loads = empty_load_history()
+    let empty_capacity = empty_capacity_history()
+    let now = 1_798_329_720_000_000_000u64
+
+    // now == 0 fails closed to an empty string, even with populated histories.
+    assert history_csv(empty_levels, empty_loads, empty_capacity, 0u64) == ""
+    let levels = empty_history()
+    record_history(mut levels, 60u64 * I_SEC, i_discharging(70u64))
+    assert history_csv(levels, empty_loads, empty_capacity, 0u64) == ""
+
+    // Nonzero now with no occupied buckets still returns the header and newline.
+    let header_only = history_csv(empty_levels, empty_loads, empty_capacity, now)
+    assert header_only == INSIGHTS_CSV_HEADER
+    assert header_only.ends_with("\n")
+    assert i_count_newlines(header_only) == 1u64
+
+    // Tiny now: bucket 0 (1970-01-01 00:00:00Z) is valid and offsets past it
+    // are skipped without underflow.
+    let tiny_levels = empty_history()
+    record_history(mut tiny_levels, 500_000_000u64, i_discharging(42u64))
+    let tiny_csv = history_csv(tiny_levels, empty_loads, empty_capacity, 1_000_000_000u64)
+    let row = "1970-01-01 00:00:00Z,0,42,42,42,false,true,,,,,,\n"
+    let expected_builder = std.text.Builder.with_capacity(256u64)
+    expected_builder.push_str(INSIGHTS_CSV_HEADER)
+    expected_builder.push_str(row)
+    assert tiny_csv == expected_builder.finish()
+}
+
+test "insights csv: codec fields and missing sections stay empty per row" {
+    let levels = empty_history()
+    let loads = empty_load_history()
+    let capacity = empty_capacity_history()
+    let b0 = I_SET_DAY_BUCKET + 10u64 // 2026-12-25 00:50:00 UTC
+    let b1 = b0 + 1u64
+    let b2 = b0 + 2u64
+    let b3 = b0 + 3u64
+    let b4 = b0 + 4u64
+    let now = i_bucket_at(b0 + 5u64, I_MIN)
+
+    // Charging, discharging, not charging, discharging on AC, discharging again.
+    record_history(mut levels, i_bucket_at(b0, I_MIN), i_charging(50u64))
+    record_history(mut levels, i_bucket_at(b1, I_MIN), i_discharging(60u64))
+    record_history(mut levels, i_bucket_at(b2, I_MIN), i_not_charging(70u64))
+    record_history(mut levels, i_bucket_at(b3, I_MIN), i_ac_discharging(80u64))
+    record_history(mut levels, i_bucket_at(b4, I_MIN), i_discharging(60u64))
+
+    // Valid capacity only on rows 1 and 5. Row 2-4 carry malformed literal
+    // capacity slots (zero or above 1,000,000 mAh) that must fail closed to
+    // empty capacity cells.
+    record_capacity(mut capacity, i_bucket_at(b0, I_MIN), CapacityReading {
+        design_mah: 1_000_000u32,
+        full_mah: 1_000_000u32,
+    })
+    capacity.buckets[b1 % HISTORY_BUCKET_COUNT] = CapacityBucket {
+        design_mah: 0u32,
+        full_mah: 4000u32,
+        last_ns: i_bucket_at(b1, I_MIN),
+    }
+    capacity.buckets[b2 % HISTORY_BUCKET_COUNT] = CapacityBucket {
+        design_mah: 5000u32,
+        full_mah: 0u32,
+        last_ns: i_bucket_at(b2, I_MIN),
+    }
+    capacity.buckets[b3 % HISTORY_BUCKET_COUNT] = CapacityBucket {
+        design_mah: 1_000_001u32,
+        full_mah: 1_000_000u32,
+        last_ns: i_bucket_at(b3, I_MIN),
+    }
+    record_capacity(mut capacity, i_bucket_at(b4, 2u64 * I_MIN), CapacityReading {
+        design_mah: 5000u32,
+        full_mah: 4325u32,
+    })
+    // Malformed capacity slot alone in the current bucket: no row is created.
+    capacity.buckets[(b0 + 5u64) % HISTORY_BUCKET_COUNT] = CapacityBucket {
+        design_mah: 0u32,
+        full_mah: 4000u32,
+        last_ns: i_bucket_at(b0 + 5u64, I_SEC),
+    }
+    capacity.newest_ns = now
+
+    let csv = history_csv(levels, loads, capacity, now)
+    assert csv.ends_with("\n")
+    let lines = csv.split("\n")
+    // Header + five occupied battery buckets + trailing empty piece.
+    assert lines.len() == 7u64
+    assert lines[6] == ""
+    let i: u64 = 0u64
+    while i < 6u64 {
+        assert lines[i].split(",").len() == 13u64
+        i += 1u64
+    }
+
+    let r0 = lines[1].split(",")
+    assert r0[5] == "true" && r0[6] == "false"
+    assert r0[7] == "" && r0[8] == "" && r0[9] == "" // load section absent
+    assert r0[10] == "1000000" && r0[11] == "1000000" && r0[12] == "100"
+
+    let r1 = lines[2].split(",")
+    assert r1[5] == "false" && r1[6] == "true"
+    assert r1[7] == "" && r1[8] == "" && r1[9] == ""
+    assert r1[10] == "" && r1[11] == "" && r1[12] == ""
+
+    let r2 = lines[3].split(",")
+    assert r2[5] == "false" && r2[6] == "false"
+    assert r2[7] == "" && r2[8] == "" && r2[9] == ""
+    assert r2[10] == "" && r2[11] == "" && r2[12] == ""
+
+    let r3 = lines[4].split(",")
+    assert r3[5] == "false" && r3[6] == "false"
+    assert r3[7] == "" && r3[8] == "" && r3[9] == ""
+    assert r3[10] == "" && r3[11] == "" && r3[12] == ""
+
+    let r4 = lines[5].split(",")
+    assert r4[5] == "false" && r4[6] == "true"
+    assert r4[7] == "" && r4[8] == "" && r4[9] == ""
+    assert r4[10] == "5000" && r4[11] == "4325" && r4[12] == "87"
+
+    // Row order is chronological: 00:50 through 01:10 UTC (cells 0 and 1).
+    assert r0[0] == "2026-12-25 00:50:00Z" && r0[1] == "1798159800"
+    assert r4[0] == "2026-12-25 01:10:00Z" && r4[1] == "1798161000"
+}
+
+test "insights csv: UTC dates across month, leap-year, leap-day and range limits" {
+    // 2027-02-28 23:55 UTC and 2027-03-01 00:00 UTC.
+    let cap_a = empty_capacity_history()
+    let b_feb = 6_012_863u64
+    let b_mar = 6_012_864u64
+    record_capacity(mut cap_a, i_bucket_at(b_feb, I_MIN), CapacityReading {
+        design_mah: 5000u32,
+        full_mah: 4300u32,
+    })
+    record_capacity(mut cap_a, i_bucket_at(b_mar, I_MIN), CapacityReading {
+        design_mah: 5000u32,
+        full_mah: 4300u32,
+    })
+    let now_a = i_bucket_at(b_mar, 2u64 * I_MIN)
+    let csv_a = history_csv(empty_history(), empty_load_history(), cap_a, now_a)
+    let row_a1 = "2027-02-28 23:55:00Z,1803858900,,,,,,,,,5000,4300,86\n"
+    let row_a2 = "2027-03-01 00:00:00Z,1803859200,,,,,,,,,5000,4300,86\n"
+    let expect_a = std.text.Builder.with_capacity(512u64)
+    expect_a.push_str(INSIGHTS_CSV_HEADER)
+    expect_a.push_str(row_a1)
+    expect_a.push_str(row_a2)
+    assert csv_a == expect_a.finish()
+
+    // 2028 is a leap year: 2028-02-29 12:00, 2028-03-01 00:00, 2028-03-01 23:55.
+    let cap_b = empty_capacity_history()
+    let b_leap = 6_118_128u64
+    let b_next = 6_118_272u64
+    let b_late = 6_118_559u64
+    record_capacity(mut cap_b, i_bucket_at(b_leap, I_MIN), CapacityReading {
+        design_mah: 5000u32,
+        full_mah: 4300u32,
+    })
+    record_capacity(mut cap_b, i_bucket_at(b_next, I_MIN), CapacityReading {
+        design_mah: 5000u32,
+        full_mah: 4300u32,
+    })
+    record_capacity(mut cap_b, i_bucket_at(b_late, I_MIN), CapacityReading {
+        design_mah: 5000u32,
+        full_mah: 4300u32,
+    })
+    let now_b = i_bucket_at(6_118_560u64, I_MIN) // 2028-03-02 00:01 UTC
+    let csv_b = history_csv(empty_history(), empty_load_history(), cap_b, now_b)
+    let row_b1 = "2028-02-29 12:00:00Z,1835438400,,,,,,,,,5000,4300,86\n"
+    let row_b2 = "2028-03-01 00:00:00Z,1835481600,,,,,,,,,5000,4300,86\n"
+    let row_b3 = "2028-03-01 23:55:00Z,1835567700,,,,,,,,,5000,4300,86\n"
+    let expect_b = std.text.Builder.with_capacity(640u64)
+    expect_b.push_str(INSIGHTS_CSV_HEADER)
+    expect_b.push_str(row_b1)
+    expect_b.push_str(row_b2)
+    expect_b.push_str(row_b3)
+    assert csv_b == expect_b.finish()
+
+    // Direct formatter checks at the supported calendar edges.
+    assert insights_utc_datetime(0u64) == "1970-01-01 00:00:00Z"
+    assert insights_utc_datetime(1u64) == "1970-01-01 00:05:00Z"
+    assert insights_utc_datetime(287u64) == "1970-01-01 23:55:00Z"
+    assert insights_utc_datetime(288u64) == "1970-01-02 00:00:00Z"
+    assert insights_utc_datetime(227_232u64) == "1972-02-29 00:00:00Z"
+    assert insights_utc_datetime(227_520u64) == "1972-03-01 00:00:00Z"
+    assert insights_utc_datetime(3_172_608u64) == "2000-02-29 00:00:00Z"
+    // 2100 is not a leap year in the Gregorian calendar.
+    assert insights_utc_datetime(13_691_807u64) == "2100-02-28 23:55:00Z"
+    assert insights_utc_datetime(13_691_808u64) == "2100-03-01 00:00:00Z"
+    // u64::MAX falls inside bucket 61,489,146, whose start is 18,446,743,800
+    // seconds after the epoch: the latest bucket start any u64 `now` can reach.
+    assert std.u64.MAX / I_BUCKET == 61_489_146u64
+    assert insights_utc_datetime(61_489_146u64) == "2554-07-21 23:30:00Z"
+    // Year 9999 is representable; year 10000 and overflowing buckets are not.
+    assert insights_utc_datetime(844_674_048u64) == "9999-12-31 00:00:00Z"
+    assert insights_utc_datetime(844_674_335u64) == "9999-12-31 23:55:00Z"
+    assert insights_utc_datetime(844_674_336u64) == ""
+    assert insights_utc_datetime(std.u64.MAX) == ""
+    assert insights_utc_datetime(std.u64.MAX / 300u64 + 1u64) == ""
+}
+
+test "insights csv: full 30-day window stays bounded, deterministic and column-complete" {
+    let levels = empty_history()
+    let loads = empty_load_history()
+    let capacity = empty_capacity_history()
+    let current = 10_000u64
+    let first = current - (HISTORY_BUCKET_COUNT - 1u64) // 1361
+    assert first == 1361u64
+    let now = i_bucket_at(current, 2u64 * I_MIN)
+    let i: u64 = 0u64
+    while i < HISTORY_BUCKET_COUNT {
+        let ts = i_bucket_at(first + i, I_MIN)
+        record_history(mut levels, ts, i_discharging(50u64))
+        record_load(mut loads, ts, .Some(60i64))
+        record_capacity(mut capacity, ts, CapacityReading { design_mah: 5000u32, full_mah: 4300u32 })
+        i += 1u64
+    }
+
+    let csv = history_csv(levels, loads, capacity, now)
+    // Header (174 bytes) + 8640 rows. First 1973 rows carry a six-digit epoch
+    // second (71-byte rows), the remaining 6667 rows a seven-digit one (72).
+    assert csv.len() == 620_281u64
+    assert i_count_newlines(csv) == 8641u64
+    assert csv.ends_with("\n")
+
+    let lines = csv.split("\n")
+    assert lines.len() == 8642u64
+    assert lines[0] == "bucket_start_utc,bucket_start_epoch_s,level,low,high,charging,discharging,load_average_w,load_peak_w,load_samples,design_capacity_mah,full_charge_capacity_mah,health_percent"
+    assert lines[1] == "1970-01-05 17:25:00Z,408300,50,50,50,false,true,6.0,6.0,1,5000,4300,86"
+    assert lines[8640] == "1970-02-04 17:20:00Z,3000000,50,50,50,false,true,6.0,6.0,1,5000,4300,86"
+    assert lines[8641] == ""
+    let k: u64 = 0u64
+    while k < 8641u64 {
+        assert lines[k].split(",").len() == 13u64
+        k += 1u64
+    }
+
+    // Deterministic: a second call yields the identical CSV.
+    let again = history_csv(levels, loads, capacity, now)
+    assert again == csv
+    // now hides any bucket whose latest sample is after it. Bucket `current`
+    // has its sample at +1min, so at current+30s its row is hidden while the
+    // 8639 older buckets remain.
+    let earlier = i_bucket_at(current, 30u64 * I_SEC)
+    let trimmed = history_csv(levels, loads, capacity, earlier)
+    assert i_count_newlines(trimmed) == 8640u64
+    assert trimmed.len() < csv.len()
+
+    // Header names only aggregate fields: no identifiers or user content.
+    assert INSIGHTS_CSV_HEADER.contains("bucket_start_utc")
+    assert INSIGHTS_CSV_HEADER.contains("health_percent")
+    assert !INSIGHTS_CSV_HEADER.contains("serial")
+    assert !INSIGHTS_CSV_HEADER.contains("user")
+    assert !INSIGHTS_CSV_HEADER.contains("host")
+    assert !INSIGHTS_CSV_HEADER.contains("path")
+    assert !INSIGHTS_CSV_HEADER.contains("uuid")
+    assert !INSIGHTS_CSV_HEADER.contains("device")
+    assert !INSIGHTS_CSV_HEADER.contains("name")
+}
+
+test "insights daily energy: ghost load slots from expired buckets never count" {
+    // Record an old load bucket 8641 buckets before the current day first, so
+    // its ring slot survives at the index of the in-window bucket (current-1),
+    // which has no load data of its own. The old bucket is outside the 30-day
+    // window and its ghost slot must not answer for the in-window bucket.
+    let current = I_SET_DAY_BUCKET + 100u64
+    let ghost_bucket = current - 8641u64
+    let loads = empty_load_history()
+    record_load(mut loads, i_bucket_at(ghost_bucket, I_MIN), .Some(2000i64))
+    // Visible bucket on the current local day: 60 tenths -> 50 hundredths.
+    record_load(mut loads, i_bucket_at(current, I_MIN), .Some(60i64))
+    let now = i_bucket_at(current, 2u64 * I_MIN)
+    let computed = daily_energy(loads, now, 2u64, 0i64)
+    let .Some(days) = computed else { assert false; return }
+    assert days.len() == 2u64
+    i_expect_day(days[0], I_SET_DAY_INDEX - 1i64, 0u64, 0u64, 0u64)
+    i_expect_day(days[1], I_SET_DAY_INDEX, 50u64, 1u64, 1u64)
+    let totals = energy_total(days)
+    assert totals == (50u64, 1u64, 576u64)
+    // The colliding in-window bucket (current-1) has no load of its own: the
+    // ghost's absolute bucket does not match, so the slot is not exposed.
+    assert load_lookup(loads, now, current - 1u64) is .None
+    assert (current - 1u64) % HISTORY_BUCKET_COUNT == ghost_bucket % HISTORY_BUCKET_COUNT
+    assert (current - ghost_bucket) == 8641u64
+}
+
+test "insights sessions: gaps and continuation at the oldest window bucket" {
+    let n = 20000u64
+    let now = i_bucket_at(n, 2u64 * I_MIN)
+    let h = empty_history()
+    // 6h offsets 0..71: charging at offsets 71 (oldest), 69 and 1.
+    record_history(mut h, i_bucket_at(n - 71u64, I_MIN), i_charging(10u64))
+    record_history(mut h, i_bucket_at(n - 69u64, I_MIN), i_charging(12u64))
+    record_history(mut h, i_bucket_at(n - 1u64, I_MIN), i_charging(20u64))
+
+    let s6 = charging_sessions(h, now, 6u64)
+    assert s6.len() == 2u64
+    i_expect_session(
+        s6[0],
+        i_bucket_at(n - 71u64, I_MIN),
+        i_bucket_at(n - 69u64, I_MIN),
+        10u64,
+        12u64,
+        2u64,
+        1u64,
+    )
+    i_expect_session(s6[1], i_bucket_at(n - 1u64, I_MIN), i_bucket_at(n - 1u64, I_MIN), 20u64, 20u64, 1u64, 0u64)
+
+    // One bucket older (offset 72) is outside 6h, but inside 24h it joins the
+    // oldest session as an adjacent charging bucket: buckets n-72, n-71, n-69
+    // with one skipped bucket (n-70).
+    record_history(mut h, i_bucket_at(n - 72u64, I_MIN), i_charging(9u64))
+    let still6 = charging_sessions(h, now, 6u64)
+    assert still6.len() == 2u64
+    i_expect_session(
+        still6[0],
+        i_bucket_at(n - 71u64, I_MIN),
+        i_bucket_at(n - 69u64, I_MIN),
+        10u64,
+        12u64,
+        2u64,
+        1u64,
+    )
+    let s24 = charging_sessions(h, now, 24u64)
+    assert s24.len() == 2u64
+    i_expect_session(
+        s24[0],
+        i_bucket_at(n - 72u64, I_MIN),
+        i_bucket_at(n - 69u64, I_MIN),
+        9u64,
+        12u64,
+        3u64,
+        1u64,
+    )
+    i_expect_session(s24[1], i_bucket_at(n - 1u64, I_MIN), i_bucket_at(n - 1u64, I_MIN), 20u64, 20u64, 1u64, 0u64)
+    assert charging_session_duration_minutes(s24[0]) == 15u64
+    assert charging_session_level_change(s24[0]) == 3i64
+}
+
+test "insights csv: load average ties and capacity health rounding stay exact" {
+    let levels = empty_history()
+    let loads = empty_load_history()
+    let capacity = empty_capacity_history()
+    let b0 = I_SET_DAY_BUCKET + 20u64 // 2026-12-25 01:40:00 UTC
+    let now = i_bucket_at(b0 + 5u64, 2u64 * I_MIN)
+
+    // Bucket b0: sum 5, count 2 (2 and 3 tenths): (5 + 1) / 2 = 3 tenths -> 0.3 W.
+    record_load(mut loads, i_bucket_at(b0, 10u64 * I_SEC), .Some(2i64))
+    record_load(mut loads, i_bucket_at(b0, 20u64 * I_SEC), .Some(3i64))
+    // Bucket b0+1: sum 3, count 2 (1 and 2 tenths): (3 + 1) / 2 = 2 tenths -> 0.2 W.
+    record_load(mut loads, i_bucket_at(b0 + 1u64, 10u64 * I_SEC), .Some(1i64))
+    record_load(mut loads, i_bucket_at(b0 + 1u64, 20u64 * I_SEC), .Some(2i64))
+    // Bucket b0+2: literal sum 1, count 3: (1 + 1) / 3 = 0 tenths -> 0.0 W.
+    // (record_load cannot produce this because each sample is at least 1 tenth.)
+    loads.buckets[(b0 + 2u64) % HISTORY_BUCKET_COUNT] = LoadBucket {
+        sum: 1u32,
+        count: 3u16,
+        peak: 2u16,
+        last_ns: i_bucket_at(b0 + 2u64, I_SEC),
+    }
+    // Bucket b0+3: design 8 mAh, full 1 mAh: (100 + 4) / 8 = 13% (half-up).
+    record_capacity(mut capacity, i_bucket_at(b0 + 3u64, I_MIN), CapacityReading {
+        design_mah: 8u32,
+        full_mah: 1u32,
+    })
+    // Bucket b0+4: design 1, full 1 -> 100%.
+    record_capacity(mut capacity, i_bucket_at(b0 + 4u64, I_MIN), CapacityReading {
+        design_mah: 1u32,
+        full_mah: 1u32,
+    })
+
+    assert capacity_health_percent(1u32, 8u32) == 13u64
+    assert capacity_health_percent(1u32, 1u32) == 100u64
+
+    let csv = history_csv(levels, loads, capacity, now)
+    assert csv.ends_with("\n")
+    let lines = csv.split("\n")
+    assert lines.len() == 7u64 // header + 5 rows + trailing empty
+    assert lines[6] == ""
+    let i: u64 = 0u64
+    while i < 6u64 {
+        assert lines[i].split(",").len() == 13u64
+        i += 1u64
+    }
+
+    let r0 = lines[1].split(",")
+    assert r0[7] == "0.3" && r0[8] == "0.3" && r0[9] == "2"
+    assert r0[2] == "" && r0[10] == ""
+    let r1 = lines[2].split(",")
+    assert r1[7] == "0.2" && r1[8] == "0.2" && r1[9] == "2"
+    let r2 = lines[3].split(",")
+    assert r2[7] == "0.0" && r2[8] == "0.2" && r2[9] == "3"
+    let r3 = lines[4].split(",")
+    assert r3[7] == "" && r3[8] == "" && r3[9] == ""
+    assert r3[10] == "8" && r3[11] == "1" && r3[12] == "13"
+    let r4 = lines[5].split(",")
+    assert r4[10] == "1" && r4[11] == "1" && r4[12] == "100"
+}
+
+test "insights history runtime: thirty-minute gap edge and newest_ns boundary" {
+    let n = 1000u64
+    let newest = i_bucket_at(n, 2u64 * I_MIN)
+
+    // Exactly 30:00 between the collected samples is allowed: 80 -> 75, loss 5,
+    // elapsed 30 min -> 75*30/5 = 450.
+    let exact = empty_history()
+    record_history(mut exact, i_bucket_at(n - 6u64, 2u64 * I_MIN), i_discharging(80u64))
+    record_history(mut exact, newest, i_discharging(75u64))
+    assert history_runtime_minutes(exact, newest, 24u64) == .Some(450i64)
+    assert history_runtime_minutes(exact, newest + 1u64, 24u64) == .Some(450i64)
+
+    // One nanosecond more (30:00 + 1ns) exceeds the limit, leaving only the
+    // newest sample -> None.
+    let next_ns = empty_history()
+    record_history(mut next_ns, i_bucket_at(n - 6u64, 2u64 * I_MIN - 1u64), i_discharging(80u64))
+    record_history(mut next_ns, newest, i_discharging(75u64))
+    assert history_runtime_minutes(next_ns, newest, 24u64) is .None
+
+    // One nanosecond before the newest sample, that bucket is still future and
+    // hidden; only the older 80% bucket remains, with zero elapsed -> None.
+    assert history_runtime_minutes(exact, newest - 1u64, 24u64) is .None
+}
+
+test "insights sessions: u64::MAX window and bucket zero at one nanosecond" {
+    // Bucket 0 has a charging sample at ns 1; now = 1ns sees it, now = 0 does not.
+    let zero = empty_history()
+    record_history(mut zero, 1u64, i_charging(50u64))
+    assert charging_sessions(zero, 0u64, 6u64).len() == 0u64
+    let zs = charging_sessions(zero, 1u64, 6u64)
+    assert zs.len() == 1u64
+    i_expect_session(zs[0], 1u64, 1u64, 50u64, 50u64, 1u64, 0u64)
+    assert charging_session_duration_minutes(zs[0]) == 0u64
+    assert charging_session_level_change(zs[0]) == 0i64
+
+    // u64::MAX is inside bucket 61,489,146. Charging buckets at (top-2)+1min
+    // and top+1min are 10 minutes apart with one empty bucket (top-1) between.
+    let top = empty_history()
+    let top_bucket = std.u64.MAX / I_BUCKET
+    assert top_bucket == 61_489_146u64
+    record_history(mut top, i_bucket_at(top_bucket - 2u64, I_MIN), i_charging(50u64))
+    record_history(mut top, i_bucket_at(top_bucket, I_MIN), i_charging(55u64))
+    let ts6 = charging_sessions(top, std.u64.MAX, 6u64)
+    assert ts6.len() == 1u64
+    i_expect_session(
+        ts6[0],
+        i_bucket_at(top_bucket - 2u64, I_MIN),
+        i_bucket_at(top_bucket, I_MIN),
+        50u64,
+        55u64,
+        2u64,
+        1u64,
+    )
+    assert charging_session_duration_minutes(ts6[0]) == 10u64
+    assert charging_session_level_change(ts6[0]) == 5i64
+    // All four ranges include both buckets at u64::MAX.
+    assert charging_sessions(top, std.u64.MAX, 24u64).len() == 1u64
+    assert charging_sessions(top, std.u64.MAX, 168u64).len() == 1u64
+    assert charging_sessions(top, std.u64.MAX, 720u64).len() == 1u64
+    // One nanosecond before the newest sample hides it; the older bucket alone
+    // remains as a one-bucket session.
+    let before = charging_sessions(top, i_bucket_at(top_bucket, I_MIN) - 1u64, 6u64)
+    assert before.len() == 1u64
+    i_expect_session(
+        before[0],
+        i_bucket_at(top_bucket - 2u64, I_MIN),
+        i_bucket_at(top_bucket - 2u64, I_MIN),
+        50u64,
+        50u64,
+        1u64,
+        0u64,
+    )
+}
+
+// --- history_runtime_minutes_recent: freshness gate -----------------------------------------
+
+test "insights history runtime recent: fresh boundary allowed and stale trends rejected" {
+    let n = 1000u64
+    // Fresh trend: 80% at (n-2)+1min and 77% at n+1min -> 10 minutes, 3 points -> 255 min.
+    let fresh = empty_history()
+    record_history(mut fresh, i_bucket_at(n - 2u64, I_MIN), i_discharging(80u64))
+    record_history(mut fresh, i_bucket_at(n, I_MIN), i_discharging(77u64))
+    let newest = i_bucket_at(n, I_MIN)
+    let max_age = INSIGHTS_RUNTIME_MAX_AGE_NS
+    assert max_age == 30u64 * I_MIN
+    // Sanity: the ungated estimator still reports the trend for every probe below
+    // where it stays inside the requested window.
+    assert history_runtime_minutes(fresh, newest, 24u64) == .Some(255i64)
+
+    // Age zero is fresh.
+    assert history_runtime_minutes_recent(fresh, newest, 24u64, max_age) == .Some(255u64)
+    // Age exactly max_age (30 minutes) is accepted (inclusive boundary).
+    let at_boundary = newest + max_age
+    assert history_runtime_minutes_recent(fresh, at_boundary, 24u64, max_age) == .Some(255u64)
+    // One nanosecond beyond the boundary is rejected.
+    assert history_runtime_minutes_recent(fresh, at_boundary + 1u64, 24u64, max_age) is .None
+    // One nanosecond before the boundary is accepted.
+    assert history_runtime_minutes_recent(fresh, at_boundary - 1u64, 24u64, max_age) == .Some(255u64)
+
+    // A zero bound accepts only an exactly current sample.
+    assert history_runtime_minutes_recent(fresh, newest, 24u64, 0u64) == .Some(255u64)
+    assert history_runtime_minutes_recent(fresh, newest + 1u64, 24u64, 0u64) is .None
+
+    // A 2-hour-old trend is a restored or previous-session observation: the
+    // ungated estimator still returns it inside 24 hours, the gated one rejects it.
+    let two_hours = newest + 2u64 * I_HOUR
+    assert history_runtime_minutes(fresh, two_hours, 24u64) == .Some(255i64)
+    assert history_runtime_minutes_recent(fresh, two_hours, 24u64, max_age) is .None
+
+    // 23 hours later the trend is still inside the 24-hour window and the ungated
+    // estimator still returns Some(255); the freshness gate rejects it.
+    let stale_23h = newest + 23u64 * I_HOUR
+    assert history_runtime_minutes(fresh, stale_23h, 24u64) == .Some(255i64)
+    assert history_runtime_minutes_recent(fresh, stale_23h, 24u64, max_age) is .None
+
+    // A 29-day-old trend is still visible to the 30-day ungated estimator, but
+    // it is neither inside the 24-hour window nor fresh.
+    let stale_29d = newest + 8352u64 * I_BUCKET
+    assert history_runtime_minutes(fresh, stale_29d, 720u64) == .Some(255i64)
+    assert history_runtime_minutes(fresh, stale_29d, 24u64) is .None
+    assert history_runtime_minutes_recent(fresh, stale_29d, 720u64, max_age) is .None
+    assert history_runtime_minutes_recent(fresh, stale_29d, 24u64, max_age) is .None
+
+    // The caller-supplied bound is honored: a very large bound lets the 23-hour
+    // trend through the freshness gate.
+    assert history_runtime_minutes_recent(fresh, stale_23h, 24u64, std.u64.MAX) == .Some(255u64)
+
+    // Every supported range works for a fresh trend; unsupported ranges fail closed.
+    assert history_runtime_minutes_recent(fresh, newest, 6u64, max_age) == .Some(255u64)
+    assert history_runtime_minutes_recent(fresh, newest, 168u64, max_age) == .Some(255u64)
+    assert history_runtime_minutes_recent(fresh, newest, 720u64, max_age) == .Some(255u64)
+    let bad_hours: [u64; 5] = [0u64, 1u64, 23u64, 169u64, 721u64]
+    for bad in bad_hours {
+        assert history_runtime_minutes_recent(fresh, newest, bad, max_age) is .None
+    }
+}
+
+test "insights history runtime recent: zero time, future samples and newest bucket state fail closed" {
+    let n = 1000u64
+    let max_age = INSIGHTS_RUNTIME_MAX_AGE_NS
+    let fresh = empty_history()
+    record_history(mut fresh, i_bucket_at(n - 2u64, I_MIN), i_discharging(80u64))
+    record_history(mut fresh, i_bucket_at(n, I_MIN), i_discharging(77u64))
+    let newest = i_bucket_at(n, I_MIN)
+
+    // Zero time and empty history never produce an estimate.
+    assert history_runtime_minutes_recent(fresh, 0u64, 24u64, max_age) is .None
+    assert history_runtime_minutes_recent(empty_history(), newest, 24u64, max_age) is .None
+
+    // Future-only history is hidden by the window lookup: nothing is fresh.
+    let future_only = empty_history()
+    record_history(mut future_only, i_bucket_at(n + 2u64, I_MIN), i_discharging(80u64))
+    record_history(mut future_only, i_bucket_at(n + 4u64, I_MIN), i_discharging(77u64))
+    assert history_runtime_minutes_recent(future_only, i_bucket_at(n, 2u64 * I_MIN), 24u64, max_age) is .None
+
+    // A future-dated sample in a later bucket stays hidden: at `newest` the
+    // visible trend is fresh (age zero) and is accepted.
+    let with_future = empty_history()
+    record_history(mut with_future, i_bucket_at(n - 2u64, I_MIN), i_discharging(80u64))
+    record_history(mut with_future, i_bucket_at(n, I_MIN), i_discharging(77u64))
+    record_history(mut with_future, i_bucket_at(n + 1u64, I_MIN), i_discharging(60u64))
+    assert history_runtime_minutes_recent(with_future, newest, 24u64, max_age) == .Some(255u64)
+
+    // A fresh charging bucket newer than the discharge trend stops the scan:
+    // the newest occupied sample is recent, but it is not an on-battery discharge.
+    let newest_charging = empty_history()
+    record_history(mut newest_charging, i_bucket_at(n - 2u64, I_MIN), i_discharging(80u64))
+    record_history(mut newest_charging, i_bucket_at(n, I_MIN), i_discharging(77u64))
+    record_history(mut newest_charging, i_bucket_at(n + 1u64, I_MIN), i_charging(79u64))
+    let charging_now = i_bucket_at(n + 1u64, 2u64 * I_MIN)
+    assert history_runtime_minutes(newest_charging, charging_now, 24u64) is .None
+    assert history_runtime_minutes_recent(newest_charging, charging_now, 24u64, max_age) is .None
+
+    // A fresh connected (not on-battery) discharging bucket is also rejected.
+    let newest_ac = empty_history()
+    record_history(mut newest_ac, i_bucket_at(n - 2u64, I_MIN), i_discharging(80u64))
+    record_history(mut newest_ac, i_bucket_at(n, I_MIN), i_discharging(77u64))
+    record_history(mut newest_ac, i_bucket_at(n + 1u64, I_MIN), i_ac_discharging(79u64))
+    assert history_runtime_minutes_recent(newest_ac, charging_now, 24u64, max_age) is .None
+
+    // A fresh NotCharging bucket likewise breaks the trend.
+    let newest_idle = empty_history()
+    record_history(mut newest_idle, i_bucket_at(n - 2u64, I_MIN), i_discharging(80u64))
+    record_history(mut newest_idle, i_bucket_at(n, I_MIN), i_discharging(77u64))
+    record_history(mut newest_idle, i_bucket_at(n + 1u64, I_MIN), i_not_charging(79u64))
+    assert history_runtime_minutes_recent(newest_idle, charging_now, 24u64, max_age) is .None
+
+    // A 30-minute-wide trend whose newest sample is exactly at the 30-minute
+    // bound is accepted; one nanosecond beyond is rejected. The trend is
+    // 80% at (n-10)+4min and 77% at (n-4)+4min: 77*30/3 = 770 minutes.
+    let old = empty_history()
+    record_history(mut old, i_bucket_at(n - 10u64, 4u64 * I_MIN), i_discharging(80u64))
+    record_history(mut old, i_bucket_at(n - 4u64, 4u64 * I_MIN), i_discharging(77u64))
+    let old_now = i_bucket_at(n - 4u64, 4u64 * I_MIN + max_age)
+    assert history_runtime_minutes_recent(old, old_now, 24u64, max_age) == .Some(770u64)
+    assert history_runtime_minutes_recent(old, old_now + 1u64, 24u64, max_age) is .None
+
+    // u64::MAX: the top bucket's newest sample is about 3.56 minutes before
+    // u64::MAX, so the fresh top-bucket trend is accepted there.
+    let top = empty_history()
+    let top_bucket = std.u64.MAX / I_BUCKET
+    assert top_bucket == 61_489_146u64
+    record_history(mut top, i_bucket_at(top_bucket - 2u64, I_MIN), i_discharging(80u64))
+    record_history(mut top, i_bucket_at(top_bucket, I_MIN), i_discharging(77u64))
+    assert history_runtime_minutes_recent(top, std.u64.MAX, 24u64, max_age) == .Some(255u64)
+
+    // Tiny timestamps clamp at bucket zero: the inclusive boundary holds there too.
+    let tiny = empty_history()
+    record_history(mut tiny, i_bucket_at(0u64, I_MIN), i_discharging(80u64))
+    record_history(mut tiny, i_bucket_at(2u64, I_MIN), i_discharging(77u64))
+    let tiny_newest = i_bucket_at(2u64, I_MIN)
+    assert history_runtime_minutes_recent(tiny, tiny_newest, 6u64, max_age) == .Some(255u64)
+    assert history_runtime_minutes_recent(tiny, tiny_newest + max_age, 6u64, max_age) == .Some(255u64)
+    assert history_runtime_minutes_recent(tiny, tiny_newest + max_age + 1u64, 6u64, max_age) is .None
+}

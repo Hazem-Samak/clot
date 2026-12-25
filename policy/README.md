@@ -1,0 +1,74 @@
+# Clot Phase 5 — pure simulated advisory policy
+
+This directory is a separate, isolated Blood package (`name: "policy"`, Blood 0.0.22). It has no entry point, no FFI, no dependencies and no executable. It does not call the reader, CLI, monitor, IOKit, CoreFoundation, SMC or any helper, and it has no hardware or command effects. The CLI and menu-bar apps exclude it. `./menubar/build.sh --test` runs all 12 tests in a separate temporary package.
+
+```sh
+cd policy
+BLOOD_OFFLINE=1 BLOOD_TOOLCHAIN_AUTO=0 blood check
+BLOOD_OFFLINE=1 BLOOD_TOOLCHAIN_AUTO=0 blood test --dev --engine native
+BLOOD_OFFLINE=1 BLOOD_TOOLCHAIN_AUTO=0 blood test --release --engine native
+```
+
+## Model
+
+All inputs are explicit synthetic values. The model is deterministic and returns a new state plus an advisory enum name. Advice names are descriptions only; none is a command, actuator request or write path.
+
+```blood
+let state = PolicyState.initial()
+let decision = policy_step(state, PolicyConfig { lower: 75u64, upper: 80u64, min_dwell_s: 30u64 }, PolicyInput {
+    now_s: 10u64, level: .Some(80u64), freshness: Freshness.Fresh,
+    power: PowerState.Connected, thermal: ThermalState.Normal,
+})
+// decision.advice is an advisory name; decision.state is the next pure state
+```
+
+Example `lower = 75`, `upper = 80`, `min_dwell_s = 30` is illustrative only and is not a recommended policy or a claim about Apple charging limits.
+
+### Sailing simulation
+
+These two policies see the same connected, fresh readings at normal temperature:
+
+| Simulated seconds | Level | Lower 70 / upper 80 | Lower 75 / upper 80 |
+| ---: | ---: | --- | --- |
+| 0 | 80% | `Holding` | `Holding` |
+| 40 | 75% | `Holding` | `BelowLimit` |
+| 50 | 78% | `Holding` | `BelowLimit` |
+
+Starting at 78% without either history gives `Unavailable`. A low reading
+while disconnected cannot release the hold. The [tests](policy_tests.blood)
+repeat the comparison at five ceilings. See [what macOS can control](../docs/standalone-charge-control.md#phase-124-sailing-mode).
+
+### Config
+
+`PolicyConfig { lower, upper, min_dwell_s }` is fixed for a run and uses simulated seconds. Valid config requires `0 <= lower < upper <= 100`; `min_dwell_s` may be 0. Invalid thresholds return `Unavailable` without changing state.
+
+### Input
+
+`PolicyInput` contains explicit simulated `now_s` (u64 seconds), optional `level` (valid when Some in 0..=100), `freshness` (`Fresh`/`Stale`/`Unknown`), `power` (`Connected`/`Disconnected`/`Unknown`), `thermal` (`Normal`/`Hot`/`Unknown`), and explicit `opted_out` (default false).
+
+### Advice
+
+| Advice | Meaning |
+| --- | --- |
+| `BelowLimit` | Valid ordinary policy region at/below lower, after a hold has cleared or with below-lower evidence. |
+| `Holding` | Valid ordinary hold at/above upper, or through the band while the hold condition remains. |
+| `ThermalHold` | Valid input while Hot or while cooling; overrides ordinary recommendations. |
+| `Unavailable` | Fail-closed advisory for startup in-band with no history, invalid config, time regression, stale/absent/invalid level, or unknown power/freshness/thermal. |
+| `Inactive` | External power explicitly disconnected; state is unchanged. |
+| `Disabled` | Explicit user opt-out; state is unchanged. |
+
+## Transitions and fail-closed choices
+
+- **Precedence.** Explicit opt-out returns `Disabled`, then explicit disconnect returns `Inactive`; both return the state unchanged and have no effects. Then invalid config, time regression, and unusable input return `Unavailable`.
+- **Startup.** `PolicyState.initial()` has no valid history. A fresh valid in-band startup (strictly between lower and upper) is `Unavailable`. At/below lower enters `BelowLimit`; at/above upper enters `Holding` immediately at the simulated time of that reading.
+- **Ordinary hysteresis.** Once `BelowLimit`, the band stays `BelowLimit` until `level >= upper`. Entering `Holding` records the simulated entry time. Repeated reports at/above upper never extend that dwell. `Holding` stays through the band and releases to `BelowLimit` only when `level <= lower` and `now_s - entered_hold_s >= min_dwell_s` (boundary inclusive).
+- **Thermal guard.** Freshness applies to the percentage level alone; the thermal observation is independent. With otherwise valid input, `Hot` immediately returns `ThermalHold` (even above upper or in the startup band). A `Hot` observation with valid config and non-regressing time records or renews thermal protection and `last_hot_s` even when the level is absent/stale/invalid or power is `Unknown`; that unusable step still returns `Unavailable`, and the next valid sample must wait for dwell since the most recent observed Hot (including partial samples). Explicit opt-out, explicit disconnect, invalid config and time regression return before recording Hot and leave state unchanged. While cooling (`ThermalHold` with Normal input), release to `BelowLimit` requires valid connected fresh Normal input at/below lower and `now_s - last_hot_s >= min_dwell_s` (inclusive); otherwise it stays `ThermalHold`. Cooling does not extend the timer.
+- **Uncertainty and history.** Stale/unknown freshness, absent or >100 level, unknown power, and unknown thermal return `Unavailable`. They advance `last_time_s` when time is non-regressing and preserve ordinary hold mode, hold-entry time and existing thermal protection. The exception is an observed Hot with valid config/time, which records or renews thermal protection even on an otherwise unusable sample; explicit opt-out, explicit disconnect, invalid config and time regression change nothing. Thus temporary bad data cannot erase a hold or release a guard/dwell early.
+- **Time safety.** Time is simulated `u64` seconds. A decrease versus `last_time_s` returns `Unavailable` and preserves the stored state without rewinding. Dwell subtraction checks `now >= since` before subtracting, preventing unsigned wrap even near `std.u64.MAX`.
+
+## Limits
+
+- Advisory simulation only: no executable, UI, persistence, scheduling, actuator, setter, battery hardware, SMC, helper or privilege path.
+- Not imported by the CLI or menu-bar packages. Nothing in production consumes `PolicyAdvice`; it never emits a command or write.
+- Discrete integer simulated seconds and fixed per-run configuration; no sensor/provider integration or claim about real charging controllers, charge limits, battery health or Apple firmware.
+- `ThermalHold` uses the same `min_dwell_s` as the thermal cooldown for simplicity; no separate cooling curve, temperature sensor or hysteresis model is modeled.

@@ -1,0 +1,368 @@
+namespace clot
+
+// Persistent-ready battery History model (Phase 13, pure and in-memory).
+//
+// Samples are placed by UTC wall-clock nanoseconds into 8640 five-minute
+// buckets: 30 days x 288 buckets. Bucket number = wall_ns / HISTORY_BUCKET_NS;
+// ring index = bucket % HISTORY_BUCKET_COUNT. A ring slot answers only for the
+// absolute bucket stored in it (identified by last_ns), so gaps and ring wrap
+// never expose stale data. Unobserved buckets stay empty.
+//
+// newest_ns is the maximum timestamp ever accepted (0 means empty). It is used
+// only to reject samples already outside the 30-day retention window and to
+// avoid overwriting newer slots; a wall-clock regression never clears history.
+// Restored samples are just stored observations: this module never presents
+// them as fresh live readings.
+//
+// Four ranges share the 72-column layout: 6h (1 bucket/column), 24h (4),
+// 7d (28) and 30d (120). Runtime estimation stays session-only and monotonic;
+// it is carried alongside the wall-clock History only for convenience.
+// Capacity/health aggregates live in a parallel 30-day ring (health_model.blood)
+// carried in HistoryData so the persisted snapshot is one fixed-size value.
+// All-zero bytes are a valid empty History. Pure chart text helpers (sample
+// age, range scope and axis captions) live at the end of this module so the
+// offline model tests cover them without AppKit.
+
+priv const HISTORY_BUCKET_NS: u64 = 300_000_000_000u64
+priv const HISTORY_BUCKET_COUNT: u64 = 8640u64
+priv const HISTORY_COLUMN_COUNT: u64 = 72u64
+priv const HISTORY_HOURS_6: u64 = 6u64
+priv const HISTORY_HOURS_24: u64 = 24u64
+priv const HISTORY_HOURS_7D: u64 = 168u64
+priv const HISTORY_HOURS_30D: u64 = 720u64
+priv const HISTORY_RANGE_COUNT: u64 = 4u64
+
+// Array lengths and repeat counts must be integer literals in Blood, so the
+// 8640 below always equals HISTORY_BUCKET_COUNT.
+// Copy is required by Blood 0.0.22's raw-pointer FFI transport: Surface is a
+// copied value and its HistoryData lives in a calloc buffer read/written with
+// Ptr.read / MutPtr.write (T: Copy). The model owns no heap fields, so a
+// bitwise copy is safe.
+@derive(Copy)
+priv struct HistoryData {
+    levels: History,
+    loads: LoadHistory,
+    capacity: CapacityHistory,
+    runtime: RuntimeSession,
+}
+
+priv fn empty_history_data() -> HistoryData {
+    HistoryData {
+        levels: empty_history(),
+        loads: empty_load_history(),
+        capacity: empty_capacity_history(),
+        runtime: empty_runtime(),
+    }
+}
+
+// Only accepted battery observations feed History. Sleep and failed reads
+// break the runtime trend, leaving the charts intact. Missing watts affect
+// only Power; a missing or invalid capacity sample affects only Health.
+// History, Power and Health use UTC wall-clock time; the session-only runtime
+// estimate uses the monotonic clock. A zero wall time or invalid battery
+// reading resets runtime without recording anything, including capacity.
+priv fn observe_history(
+    mut data: HistoryData,
+    wall_ns: u64,
+    monotonic_ns: u64,
+    reading: BatteryReading,
+    load: Option<i64>,
+    capacity: Option<CapacityReading>,
+) {
+    let valid = match reading.percentage {
+        .Some(level) => level <= 100,
+        .None => false,
+    }
+    if wall_ns == 0u64 || !valid {
+        data.runtime = empty_runtime()
+        return
+    }
+    record_history(mut data.levels, wall_ns, reading)
+    record_load(mut data.loads, wall_ns, load)
+    if capacity is .Some(sample) {
+        record_capacity(mut data.capacity, wall_ns, sample)
+    }
+    if monotonic_ns == 0u64 {
+        data.runtime = empty_runtime()
+    } else {
+        observe_runtime(mut data.runtime, monotonic_ns, reading)
+    }
+}
+
+@derive(Copy)
+priv struct HistoryBucket {
+    level: u8,
+    low: u8,
+    high: u8,
+    charging: bool,
+    discharging: bool,
+    first_ns: u64,
+    last_ns: u64,
+}
+
+/// Aggregate over every recorded sample in the trailing window.
+@derive(Copy, Eq, Show)
+priv struct HistorySummary {
+    pub low: u64,
+    pub high: u64,
+    pub count: u64,
+    pub latest: u64,
+    pub last_ns: u64,
+    pub first_ns: u64,
+}
+
+/// Fixed-size 30-day battery history keyed by UTC wall-clock nanoseconds.
+/// All-zero bytes are a valid empty history. The 8640 bucket length matches
+/// HISTORY_BUCKET_COUNT (array lengths require integer literals).
+// Copy is for raw-pointer FFI transport (Ptr.read / MutPtr.write require
+// Copy); the struct holds only a fixed inline array and a u64, with no owned
+// heap data.
+@derive(Copy)
+priv struct History {
+    priv buckets: [HistoryBucket; 8640],
+    priv newest_ns: u64,
+}
+
+priv fn history_zero_bucket() -> HistoryBucket {
+    HistoryBucket {
+        level: 0,
+        charging: false,
+        discharging: false,
+        low: 0,
+        high: 0,
+        first_ns: 0,
+        last_ns: 0,
+    }
+}
+
+priv fn empty_history() -> History {
+    History { buckets: [history_zero_bucket(); 8640], newest_ns: 0 }
+}
+
+/// Display ranges by segment index: 0 = 6h, 1 = 24h, 2 = 7d, 3 = 30d.
+priv fn range_hours(index: i64) -> Option<u64> {
+    if index == 0i64 { return .Some(HISTORY_HOURS_6) }
+    if index == 1i64 { return .Some(HISTORY_HOURS_24) }
+    if index == 2i64 { return .Some(HISTORY_HOURS_7D) }
+    if index == 3i64 { return .Some(HISTORY_HOURS_30D) }
+    .None
+}
+
+/// Inverse of range_hours; unsupported hour counts yield None.
+priv fn range_index(hours: u64) -> Option<i64> {
+    if hours == HISTORY_HOURS_6 { return .Some(0i64) }
+    if hours == HISTORY_HOURS_24 { return .Some(1i64) }
+    if hours == HISTORY_HOURS_7D { return .Some(2i64) }
+    if hours == HISTORY_HOURS_30D { return .Some(3i64) }
+    .None
+}
+
+/// Five-minute buckets per column: 6h = 1, 24h = 4, 7d = 28, 30d = 120.
+/// 72 columns therefore cover 72, 288, 2016 and 8640 buckets respectively.
+priv fn history_buckets_per_column(hours: u64) -> Option<u64> {
+    if hours == HISTORY_HOURS_6 { return .Some(1u64) }
+    if hours == HISTORY_HOURS_24 { return .Some(4u64) }
+    if hours == HISTORY_HOURS_7D { return .Some(28u64) }
+    if hours == HISTORY_HOURS_30D { return .Some(120u64) }
+    .None
+}
+
+/// Records one valid battery reading at UTC wall-clock `wall_ns`.
+///
+/// Zero time, a missing percentage, a percentage above 100 and samples older
+/// than the 30-day retention window relative to `newest_ns` (bucket difference
+/// of at least HISTORY_BUCKET_COUNT) are ignored without touching history, so
+/// invalid readings never reset the stored timeline.
+///
+/// A sample in an earlier bucket inside the window merges into that bucket
+/// instead of clearing newer data. Within one bucket, low/high cover every
+/// sample and first_ns is the earliest sample timestamp; the newest sample
+/// (last recorded wins on equal timestamps) supplies level, charging and
+/// discharging. Discharging is true only for ChargeState.Discharging with
+/// ExternalPower.Disconnected. If the wall clock moves backwards within a
+/// bucket, the newer representative is kept while low/high/first_ns still
+/// widen.
+priv fn record_history(mut h: History, wall_ns: u64, sample: BatteryReading) {
+    let .Some(value) = sample.percentage else { return }
+    if wall_ns == 0u64 || value > 100u64 { return }
+
+    let bucket = wall_ns / HISTORY_BUCKET_NS
+    if h.newest_ns != 0u64 && bucket + HISTORY_BUCKET_COUNT <= h.newest_ns / HISTORY_BUCKET_NS { return }
+
+    let level = value.to_u8()
+    let charging = sample.charging == ChargeState.Charging
+    let discharging = sample.charging == ChargeState.Discharging
+        && sample.external_power == ExternalPower.Disconnected
+    let index = bucket % HISTORY_BUCKET_COUNT
+    let slot = h.buckets[index]
+    let same = slot.last_ns != 0u64 && slot.last_ns / HISTORY_BUCKET_NS == bucket
+    if same {
+        let low = if level < slot.low { level } else { slot.low }
+        let high = if level > slot.high { level } else { slot.high }
+        let first_ns = if wall_ns < slot.first_ns { wall_ns } else { slot.first_ns }
+        if wall_ns < slot.last_ns {
+            h.buckets[index] = HistoryBucket {
+                level: slot.level,
+                charging: slot.charging,
+                discharging: slot.discharging,
+                low: low,
+                high: high,
+                first_ns: first_ns,
+                last_ns: slot.last_ns,
+            }
+        } else {
+            h.buckets[index] = HistoryBucket {
+                level: level,
+                charging: charging,
+                discharging: discharging,
+                low: low,
+                high: high,
+                first_ns: first_ns,
+                last_ns: wall_ns,
+            }
+        }
+    } else {
+        h.buckets[index] = HistoryBucket {
+            level: level,
+            charging: charging,
+            discharging: discharging,
+            low: level,
+            high: level,
+            first_ns: wall_ns,
+            last_ns: wall_ns,
+        }
+    }
+    if wall_ns > h.newest_ns { h.newest_ns = wall_ns }
+}
+
+// Compare absolute bucket numbers so that gaps and ring wrap never expose stale
+// slots. Future-dated samples (last_ns after the query time) stay hidden.
+priv fn history_lookup(h: History, now: u64, bucket: u64) -> Option<HistoryBucket> {
+    let slot = h.buckets[bucket % HISTORY_BUCKET_COUNT]
+    if slot.last_ns == 0 || slot.last_ns > now || slot.last_ns / HISTORY_BUCKET_NS != bucket { return .None }
+    .Some(slot)
+}
+
+// Columns run oldest (0) to newest (71), anchored on now's bucket. Within a
+// column, return the newest occupied bucket. Tiny `now` clamps the window at
+// bucket 0 instead of underflowing; unobserved buckets yield None.
+priv fn history_column_sample(h: History, now: u64, hours: u64, column: u64) -> Option<HistoryBucket> {
+    if now == 0u64 || column >= HISTORY_COLUMN_COUNT { return .None }
+    let .Some(span) = history_buckets_per_column(hours) else { return .None }
+    let current = now / HISTORY_BUCKET_NS
+    let back = (HISTORY_COLUMN_COUNT - 1u64 - column) * span
+    for step in 0..span {
+        if current < back + step { break }
+        if history_lookup(h, now, current - back - step) is .Some(slot) {
+            return .Some(slot)
+        }
+    }
+    .None
+}
+
+// Scan newest first over the trailing 72-column window. Min/max include every
+// reading, even extrema between plotted bars; count is occupied buckets.
+// first_ns is the earliest sample in the oldest occupied bucket, last_ns the
+// newest sample timestamp. Unsupported hours yield None.
+priv fn history_summary(h: History, now: u64, hours: u64) -> Option<HistorySummary> {
+    if now == 0u64 { return .None }
+    let .Some(span) = history_buckets_per_column(hours) else { return .None }
+    let current = now / HISTORY_BUCKET_NS
+    let result = HistorySummary { low: 100, high: 0, count: 0, latest: 0, last_ns: 0, first_ns: 0 }
+    for offset in 0..(HISTORY_COLUMN_COUNT * span) {
+        if current < offset { break }
+        let .Some(slot) = history_lookup(h, now, current - offset) else { continue }
+        if result.count == 0 {
+            result.latest = slot.level.to_u64()
+            result.last_ns = slot.last_ns
+        }
+        result.first_ns = slot.first_ns
+        if slot.low.to_u64() < result.low { result.low = slot.low.to_u64() }
+        if slot.high.to_u64() > result.high { result.high = slot.high.to_u64() }
+        result.count += 1
+    }
+    if result.count == 0 { return .None }
+    .Some(result)
+}
+
+/// Age of the actual sample when the chart was rendered. Long spans stay compact in days:
+/// under an hour is minutes, under a day is hours/minutes, and a day or more shows days
+/// plus whole hours (minutes are omitted once days are shown; exact days omit hours).
+priv fn history_ago_text(minutes: u64) -> str {
+    if minutes == 0u64 { return "just now" }
+    if minutes < 60u64 { return "${minutes} min ago" }
+    if minutes >= 1440u64 {
+        let days = minutes / 1440u64
+        let hours = (minutes % 1440u64) / 60u64
+        if hours == 0u64 {
+            "${days}d ago"
+        } else {
+            "${days}d ${hours}h ago"
+        }
+    } else {
+        let h = minutes / 60u64
+        let m = minutes % 60u64
+        if m == 0u64 {
+            "${h}h ago"
+        } else {
+            "${h}h ${m}m ago"
+        }
+    }
+}
+
+/// Scope phrase for chart accessibility text; unknown ranges fall back to the 6-hour view.
+priv fn history_scope_label(hours: u64) -> str {
+    if hours == HISTORY_HOURS_24 { return "last 24 hours" }
+    if hours == HISTORY_HOURS_7D { return "last 7 days" }
+    if hours == HISTORY_HOURS_30D { return "last 30 days" }
+    "last 6 hours"
+}
+
+/// Start and midpoint axis captions for the selected range; unknown ranges fall back to 6h.
+priv fn history_axis_labels(hours: u64) -> (str, str) {
+    if hours == HISTORY_HOURS_24 { return ("24h ago", "12h ago") }
+    if hours == HISTORY_HOURS_7D { return ("7d ago", "3d 12h ago") }
+    if hours == HISTORY_HOURS_30D { return ("30d ago", "15d ago") }
+    ("6h ago", "3h ago")
+}
+
+/// Footer caption for the selected History chart column, or "" when no column is selected
+/// (inspect outside 0..71). The selection is a column index, so every repaint recomputes the
+/// caption from the current data, range, metric and wall clock: an old column never keeps a
+/// stale reading, and an empty column says so instead of inventing one.
+///
+/// Battery: newest reading in the column, e.g. "80% · Charging · 2h ago" or "68% · 2h ago".
+/// Power: column average/peak from flow_magnitude_text, e.g. "4.8/5.2W avg/peak · 2h ago".
+/// Samples inside the trailing 30-day window are at most 8,639 five-minute buckets old, so
+/// history_ago_text tops out at "29d 23h ago". At OpenMono 11 (6.6 pt per character) the worst
+/// cases are "100% · Charging · 29d 23h ago" (29 chars, 191.4 pt) and
+/// "200.0/200.0W avg/peak · 29d 23h ago" (35 chars, 231.0 pt), both inside the 232 pt footer
+/// floor and the 254.5 pt measured footer, so the caption never truncates.
+///
+/// Unsupported hours, a zero query time and future-dated samples yield the same
+/// "No reading in that interval." caption for a valid column; an inspect value outside 0..71
+/// yields "". Depends on load_column (load_model.blood) and flow_magnitude_text (flow_model.blood).
+priv fn history_inspect_text(data: HistoryData, wall_now: u64, hours: u64, load: bool, inspect: i64) -> str needs { std.mem.Arena } {
+    if inspect < 0i64 || inspect >= HISTORY_COLUMN_COUNT.to_i64() { return "" }
+    let column = inspect.to_u64()
+    if load {
+        match load_column(data.loads, wall_now, hours, column) {
+            .Some(point) => {
+                let ago = history_ago_text((wall_now - point.last_ns) / 60_000_000_000u64)
+                let avg = flow_magnitude_text(.Some(point.average))
+                let peak = flow_magnitude_text(.Some(point.peak))
+                "${avg}/${peak}W avg/peak · ${ago}"
+            }
+            .None => "No reading in that interval.",
+        }
+    } else {
+        match history_column_sample(data.levels, wall_now, hours, column) {
+            .Some(point) => {
+                let ago = history_ago_text((wall_now - point.last_ns) / 60_000_000_000u64)
+                let charging = if point.charging { " · Charging" } else { "" }
+                "${point.level.to_u64()}%${charging} · ${ago}"
+            }
+            .None => "No reading in that interval.",
+        }
+    }
+}
