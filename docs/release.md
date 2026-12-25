@@ -1,6 +1,6 @@
 # Clot release runbook — Phase 18 (public release)
 
-**Prepared 25 December 2026; final offline verification recorded 26 December 2026 (early morning EET); updated 26 December 2026 after publication of the source repository and website. Status: public source repository [Hazem-Samak/clot](https://github.com/Hazem-Samak/clot) (code commit `48eebd6`; docs/verification/publication update `335103c`; subsequent commits are documentation/site/packaging-only and leave app code and tests unchanged) and website [hazem-samak.github.io/clot](https://hazem-samak.github.io/clot/) are published; no GitHub release/tag, no signed binary/DMG, no Homebrew tap/package and no Developer ID signing or notarization.**
+**Prepared 25 December 2026; final offline verification recorded 26 December 2026 (early morning EET); updated 26 December 2026 after publication of the source repository and website. Status: public source repository [Hazem-Samak/clot](https://github.com/Hazem-Samak/clot) (code commit `fca9fbf`; docs/verification/publication update `2dbd002`; subsequent commits are documentation/site/packaging-only and leave app code and tests unchanged) and website [hazem-samak.github.io/clot](https://hazem-samak.github.io/clot/) are published; no GitHub release/tag, no signed binary/DMG, no Homebrew tap/package and no Developer ID signing or notarization.**
 
 Clot is in development. The public GitHub repository and the GitHub Pages
 website now exist, but there is **no stable public binary release**: no GitHub
@@ -38,12 +38,12 @@ and the 26 December 2026 publication):
 | Latest recorded live session | The 25 December 2026 supervised session ran the earlier **0.11.9**, build **119** bundle with History format v1 (now historical; see `docs/phase-13-verification.md`). No live session has been run on 0.12.0. |
 | Standard monitor | **0.4.0**, build **4**, bundle ID `local.clot.menubar`, built ad-hoc at `build/Clot.app` by `./menubar/build.sh` (rebuilt 26 December 2026; arm64; readback confirmed). |
 | Earlier previews | Phase 9 preview 0.9.1 (91, `local.clot.menubar.preview9`); Phase 8.6 preview 0.8.6 (86, `local.clot.menubar.preview86`) — both rebuilt 26 December 2026 with readback confirmed; earlier Phase 10 preview 0.11.9 (119) was the bundle used for the 25 December live session and has been replaced at `build/Phase-10/Clot.app` by the 0.12.0 build. |
-| Next/public version | 0.12.0 / 120 is the current development preview in the public source (code commit `48eebd6`; docs/verification/publication update `335103c`; subsequent commits are documentation/site/packaging-only and leave app code and tests unchanged), not a binary release. There is no tag or GitHub release. A final public version/build and public identity are undecided; this document uses `<version>` in templates and examples for the eventual release. Do not tag, sign or announce 0.12.0 as a released binary until signing, notarization and publication actually happen. |
+| Next/public version | 0.12.0 / 120 is the current development preview in the public source (code commit `fca9fbf`; docs/verification/publication update `2dbd002`; subsequent commits are documentation/site/packaging-only and leave app code and tests unchanged), not a binary release. There is no tag or GitHub release. A final public version/build and public identity are undecided; this document uses `<version>` in templates and examples for the eventual release. Do not tag, sign or announce 0.12.0 as a released binary until signing, notarization and publication actually happen. |
 | Signing | Ad-hoc only. `security find-identity -v -p codesigning` reports **0 valid identities**. No Developer ID, no hardened runtime, no notarization, no stapling. |
 | Launch at Login | Blocked on ad-hoc builds: `SMAppService.mainAppService.status` returned NotFound (3) from the build path and a temporary `/Applications` copy (`docs/phase-13-verification.md`). Needs a signed build and live verification. |
 | Network | The standard monitor, CLI and previews contain no network code, telemetry, analytics, accounts or credential handling. |
 | License | Original code, documentation and artwork: **GPL-3.0-only**. OpenMono Regular/SemiBold: **SIL OFL 1.1**. |
-| Public surfaces | **Published:** source repository [Hazem-Samak/clot](https://github.com/Hazem-Samak/clot) (`main`; first/code commit `48eebd6` "Clot 0.12.0: battery intelligence, premium UI, and release preparation", 186 tracked files at that commit; docs/verification/publication update `335103c`; subsequent commits are documentation/site/packaging-only and leave app code and tests unchanged; `build/`, `dist/`, `.blood/`, `hello/`, `/clot`, design-dropdown mocks and `.DS_Store` excluded via `.gitignore`, with `/dist/` added), issue templates under `.github/ISSUE_TEMPLATE/` (`bug_report.yml`, `feature_request.yml`, `config.yml` linking private vulnerability reporting and `CONTRIBUTING.md`), private vulnerability reporting enabled, no Discussions, topics `battery`, `macos`, `menu-bar`, `swift-alternative`; website [https://hazem-samak.github.io/clot/](https://hazem-samak.github.io/clot/) served by GitHub Pages from the orphan `gh-pages` branch (root, built from `site/` via `git subtree split`), also set as the repository homepage; a read-only curl check on 26 December 2026 returned HTTP 200. **Not published:** GitHub release/tag, binary/DMG, Homebrew tap, custom domain, donation URL. |
+| Public surfaces | **Published:** source repository [Hazem-Samak/clot](https://github.com/Hazem-Samak/clot) (`main`; first/code commit `fca9fbf` "Clot 0.12.0: battery intelligence, premium UI, and release preparation", 186 tracked files at that commit; docs/verification/publication update `2dbd002`; subsequent commits are documentation/site/packaging-only and leave app code and tests unchanged; `build/`, `dist/`, `.blood/`, `hello/`, `/clot`, design-dropdown mocks and `.DS_Store` excluded via `.gitignore`, with `/dist/` added), issue templates under `.github/ISSUE_TEMPLATE/` (`bug_report.yml`, `feature_request.yml`, `config.yml` linking private vulnerability reporting and `CONTRIBUTING.md`), private vulnerability reporting enabled, no Discussions, topics `battery`, `macos`, `menu-bar`, `swift-alternative`; website [https://hazem-samak.github.io/clot/](https://hazem-samak.github.io/clot/) served by GitHub Pages from the orphan `gh-pages` branch (root, built from `site/` via `git subtree split`), also set as the repository homepage; a read-only curl check on 26 December 2026 returned HTTP 200. **Not published:** GitHub release/tag, binary/DMG, Homebrew tap, custom domain, donation URL. |
 | Local git state | `main` is clean and up to date with `origin/main`; local `build/` bundles are ignored and a local `gh-pages` branch/worktree may exist. Remote CI run status was not checked. |
 | Notary tooling | `xcrun notarytool` and `xcrun stapler` are present via Command Line Tools; no keychain profile or credentials exist. |
 | CI | `.github/workflows/macos.yml` exists on `main` and runs offline tests and both local builds on `macos-15` (arm64). It has no release or publishing job and no secrets. Remote run status not checked in this docs pass. |
@@ -53,7 +53,7 @@ and the 26 December 2026 publication):
 
 | # | Roadmap item | State at this revision | Still needs |
 | --- | --- | --- | --- |
-| 1 | Prepare and publish the public GitHub repository | **Done/published:** [Hazem-Samak/clot](https://github.com/Hazem-Samak/clot), default branch `main`, first commit `48eebd6`, 186 tracked files; repository hygiene and excludes verified; issue templates (`bug_report.yml`, `feature_request.yml`, `config.yml` linking private reporting and `CONTRIBUTING.md`) added; private vulnerability reporting enabled; no Discussions (§1) | Optional: branch/tag protection for `main` and `v*` tags, Discussions/Sponsors decision |
+| 1 | Prepare and publish the public GitHub repository | **Done/published:** [Hazem-Samak/clot](https://github.com/Hazem-Samak/clot), default branch `main`, first commit `fca9fbf`, 186 tracked files; repository hygiene and excludes verified; issue templates (`bug_report.yml`, `feature_request.yml`, `config.yml` linking private reporting and `CONTRIBUTING.md`) added; private vulnerability reporting enabled; no Discussions (§1) | Optional: branch/tag protection for `main` and `v*` tags, Discussions/Sponsors decision |
 | 2 | Distribute source under GPL-3.0-only with required notices | **Done/published for source:** `LICENSE` (GPL-3.0-only), `THIRD_PARTY_NOTICES.md`, OpenMono OFL and font hashes are in the public `main` tree; DMG script refuses bundles missing notices (§2) | For any future binary release: publish a source tag matching the built commit, attach GPL source/notices to the release; optional legal review |
 | 3 | Launch the official website with supported hardware and known limitations | **Done/published:** [https://hazem-samak.github.io/clot/](https://hazem-samak.github.io/clot/) from the orphan `gh-pages` branch (GitHub Pages, repo homepage/canonical URL set); curl check 26 December 2026 returned HTTP 200; content reflects 0.12.0 and links the public repo/security reporting; download, Homebrew and donation remain placeholders (§3) | Replace download/Homebrew/donation placeholders after a signed release; optional custom domain; re-verify after any site change |
 | 4 | Provide a downloadable DMG installer | `packaging/build-dmg.sh`; tested locally with the ad-hoc 0.11.9 preview (no 0.12.0 DMG built; ad-hoc images are not distributable); checksum written and verified (§4) | BLOCKED: Developer ID signed app + notarization before public download |
@@ -69,7 +69,7 @@ and the 26 December 2026 publication):
 ### 1.1 What is published
 
 The repository is public at [https://github.com/Hazem-Samak/clot](https://github.com/Hazem-Samak/clot):
-default branch `main`; code commit `48eebd6` ("Clot 0.12.0: battery intelligence, premium UI, and release preparation"; 186 tracked files at that commit); docs/verification/publication update `335103c`; subsequent commits are documentation/site/packaging-only and leave app code and tests unchanged.
+default branch `main`; code commit `fca9fbf` ("Clot 0.12.0: battery intelligence, premium UI, and release preparation"; 186 tracked files at that commit); docs/verification/publication update `2dbd002`; subsequent commits are documentation/site/packaging-only and leave app code and tests unchanged.
 `build/`, `dist/`, `.blood/`, `hello/`, `/clot`, the design-dropdown
 mocks and `.DS_Store` are excluded via `.gitignore` (`/dist/` was added).
 
@@ -98,8 +98,8 @@ mocks and `.DS_Store` are excluded via `.gitignore` (`/dist/` was added).
 ### 1.3 Repository hygiene (maintained after publication)
 
 The repository is initialised and public (`origin` = `https://github.com/Hazem-Samak/clot.git`;
-`main` tracks `origin/main` and is clean at this revision). Code commit `48eebd6`,
-docs/verification/publication update `335103c`; subsequent commits are documentation/site/packaging-only and leave app code and tests unchanged.
+`main` tracks `origin/main` and is clean at this revision). Code commit `fca9fbf`,
+docs/verification/publication update `2dbd002`; subsequent commits are documentation/site/packaging-only and leave app code and tests unchanged.
 Local `build/` bundles and the local `gh-pages` branch may remain in the working
 copy; both are ignored/not part of `main`. For every future commit, re-run:
 
@@ -122,7 +122,7 @@ passing `packaging/build-dmg.sh --output` a directory outside the repository.
 ### 1.4 Remaining GitHub actions
 
 Done on the public repository: created and pushed ([Hazem-Samak/clot](https://github.com/Hazem-Samak/clot),
-default branch `main`; code commit `48eebd6`; docs/verification/publication update `335103c`; subsequent commits documentation/site/packaging-only); private vulnerability reporting
+default branch `main`; code commit `fca9fbf`; docs/verification/publication update `2dbd002`; subsequent commits documentation/site/packaging-only); private vulnerability reporting
 enabled (PUT 204); issue templates added under `.github/ISSUE_TEMPLATE/`
 (`bug_report.yml` asks for variant/version/build — standard 0.4.0, Phase 9
 0.9.1, Phase 10 0.12.0; latest live session was 0.11.9 — plus macOS build, Mac
@@ -262,7 +262,7 @@ GitHub Pages serves the **orphan `gh-pages` branch at its root**, built from
 homepage and canonical site URL. A read-only `curl` check on 26 December 2026
 returned HTTP 200 at the canonical URL. There is no custom domain. The
 repository is public at [Hazem-Samak/clot](https://github.com/Hazem-Samak/clot)
-(code commit `48eebd6`; docs/verification/publication update `335103c`).
+(code commit `fca9fbf`; docs/verification/publication update `2dbd002`).
 
 `site/` is a static, self-contained site:
 
@@ -1123,7 +1123,7 @@ Notes:
       cleared assets and fonts with `OFL.txt`.
 - [ ] `git status`/`git ls-files` review: no `build/`, `dist/`, `.DS_Store`,
       credentials, certificates, `.env*` or design references (the first/code
-      commit `48eebd6` had 186 tracked files with those exclusions; local
+      commit `fca9fbf` had 186 tracked files with those exclusions; local
       `build/` and `gh-pages` remain ignored/untracked); CI workflow is
       unchanged and green on the release commit (remote CI status not checked
       in this pass).
@@ -1204,7 +1204,7 @@ Notes:
 | Developer ID Application certificate in login keychain | Owner | Signing the app/DMG with hardened runtime + timestamp | `security find-identity -v -p codesigning` → 0 identities today. |
 | Notary credentials (`notarytool store-credentials`) | Owner | `--notarize`, stapling, Gatekeeper acceptance | Keep in login keychain only; never in repo/CI logs. |
 | Final public version, bundle identifier and display name | Owner + integration | Signing, DMG naming, cask `zap` paths, History/preferences continuity | 0.12.0 / 120 is the current in-tree preview version (not signed, notarized or released as a binary; source repo/site are public); preview ID is `local.clot.menubar.preview10`, display "Clot Preview". The final public version/ID remain undecided. |
-| ~~Public GitHub repository, private vulnerability reporting, issue templates~~ | Owner | Public source distribution, security reporting | **Done 26 December 2026:** [Hazem-Samak/clot](https://github.com/Hazem-Samak/clot) published (code commit `48eebd6`, docs/verification/publication update `335103c`, 186 tracked files at the first commit); private vulnerability reporting enabled; issue templates under `.github/ISSUE_TEMPLATE/`; homepage set to Pages URL; topics set; no Discussions. Still open: branch/tag protection, optional Discussions/Sponsors, remote CI run status (not checked). |
+| ~~Public GitHub repository, private vulnerability reporting, issue templates~~ | Owner | Public source distribution, security reporting | **Done 26 December 2026:** [Hazem-Samak/clot](https://github.com/Hazem-Samak/clot) published (code commit `fca9fbf`, docs/verification/publication update `2dbd002`, 186 tracked files at the first commit); private vulnerability reporting enabled; issue templates under `.github/ISSUE_TEMPLATE/`; homepage set to Pages URL; topics set; no Discussions. Still open: branch/tag protection, optional Discussions/Sponsors, remote CI run status (not checked). |
 | ~~Domain, hosting and site deployment~~ | Owner | Official website launch | **Done 26 December 2026:** GitHub Pages from orphan `gh-pages` at [https://hazem-samak.github.io/clot/](https://hazem-samak.github.io/clot/) (curl HTTP 200); no custom domain; download/Homebrew/donation placeholders remain until a signed release exists. |
 | GitHub release/tag and public binary download | Blocked by signing | Downloadable DMG, cask URL/sha256, release notes | No release or tag exists. Local ad-hoc DMGs were built only for testing (0.11.9 preview; plus a removed 0.12.0 smoke test, 2,419,518 bytes) and must not be published; no release DMG exists. |
 | Homebrew tap creation and publication | Owner | `brew install --cask clot` | Template only in the public repo (`Hazem-Samak/clot` URLs, `sha256`/bundle-ID placeholders); `ruby -c` passes; no tap exists. |

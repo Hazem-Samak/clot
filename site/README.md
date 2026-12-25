@@ -13,7 +13,7 @@ served from the orphan `gh-pages` branch (site root built from `site/` via
 `git subtree split`). A read-only `curl` check on 26 December 2026 returned
 HTTP 200. Clot is still in development: the source repository is public at
 [https://github.com/Hazem-Samak/clot](https://github.com/Hazem-Samak/clot)
-(frozen 0.12.0 code commit `48eebd6`; docs/verification/publication commit `335103c`;
+(frozen 0.12.0 code commit `fca9fbf`; docs/verification/publication commit `2dbd002`;
 subsequent docs/site/packaging commits leave app code and tests unchanged), but there is no
 GitHub release/tag, signed DMG, Homebrew cask or notarized binary yet.
 

@@ -6,7 +6,7 @@ directory publishes, signs with a real identity, notarizes or uploads anything.
 
 **Current status (26 December 2026):** Clot is in development. The public
 source repository is [Hazem-Samak/clot](https://github.com/Hazem-Samak/clot)
-(code commit `48eebd6`; docs/verification/publication commit `335103c`; subsequent docs/site/packaging commits leave app code and tests unchanged) and the website is published with GitHub Pages at
+(code commit `fca9fbf`; docs/verification/publication commit `2dbd002`; subsequent docs/site/packaging commits leave app code and tests unchanged) and the website is published with GitHub Pages at
 [hazem-samak.github.io/clot](https://hazem-samak.github.io/clot/). The frozen
 Phase 10 preview **0.12.0** (build 120, `local.clot.menubar.preview10`) was
 built ad-hoc at `build/Phase-10/Clot.app` on 26 December 2026 and its offline
@@ -217,7 +217,7 @@ resolve to a downloadable release.
 | `clot.rb` cask template | Ready as a template; `ruby -c` passes; owner/repo set to `Hazem-Samak/clot`; `version`/`sha256`/bundle-ID remain placeholders until a signed release exists. Not in any tap. |
 | Homebrew tap / `brew install --cask clot` | Not published; owner action after the first signed release. |
 | `site/` website | Published at [hazem-samak.github.io/clot](https://hazem-samak.github.io/clot/) from the `gh-pages` branch (Pages HTTP 200 at 26 December 2026 check); download, Homebrew and donation placeholders remain. |
-| Public repository | Published at [Hazem-Samak/clot](https://github.com/Hazem-Samak/clot) (`main`; code commit `48eebd6`; docs/verification/publication commit `335103c`; subsequent docs/site/packaging commits leave app code and tests unchanged), with issue templates and private vulnerability reporting. |
+| Public repository | Published at [Hazem-Samak/clot](https://github.com/Hazem-Samak/clot) (`main`; code commit `fca9fbf`; docs/verification/publication commit `2dbd002`; subsequent docs/site/packaging commits leave app code and tests unchanged), with issue templates and private vulnerability reporting. |
 | Domain, custom hosting | Not set up; the site uses GitHub Pages under `hazem-samak.github.io`. No custom domain. |
 | Developer ID signing, notarization, stapling | Blocked on Apple Developer Program approval and credentials. |
 | Launch at Login on a signed build | Blocked until a signed build exists; unverified (ad-hoc `SMAppService` returns NotFound). |
