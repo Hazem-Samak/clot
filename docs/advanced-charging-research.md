@@ -394,7 +394,7 @@ Nothing below is approved or scheduled. Priority reflects how much a step could 
 
 **Roadmap and policy**
 
-- [docs/roadmap.md:164-197](roadmap.md#L180-L208) — Phase 15 items and guardrails; [roadmap.md:301-308](roadmap.md#L301-L308) — verification and approvals.
+- [docs/roadmap.md:180-208](roadmap.md#L180-L208) — Phase 15 items and guardrails; [roadmap.md:301-308](roadmap.md#L301-L308) — verification and approvals.
 - [policy/README.md](../policy/README.md) — simulated advisory model, sailing simulation, thermal guard, limits.
 - [policy/policy.blood:114-224](../policy/policy.blood#L114-L224) — `policy_step`, including thermal precedence and cooldown.
 - [policy/policy_tests.blood:26-40](../policy/policy_tests.blood#L26-L40) — same-ceiling, different-lower-threshold divergence.

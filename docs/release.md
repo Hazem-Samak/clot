@@ -385,7 +385,7 @@ It never builds, modifies, launches or uploads the app. In order it:
    symlink), an existing checksum file that is not a Clot checksum, and
    missing/foreign app bundles. If the output directory is inside the
    repository, it prints a warning that artifacts should stay out of commits
-   and ad-hoc images must never be published (`/dist/` is now in `.gitignore`).
+   and ad-hoc images must never be published (`/dist/` is in `.gitignore`).
 4. Copies the app with `ditto` into a temporary staging directory with an
    `Applications` symlink and creates the image with:
    `hdiutil create -volname Clot -srcfolder <staging> -ov -format UDZO`.
