@@ -4,21 +4,24 @@ Release packaging for Phase 18 (public release). Everything here is prepared
 offline and tested only against the local ad-hoc preview build. Nothing in this
 directory publishes, signs with a real identity, notarizes or uploads anything.
 
-**Current status (25 December 2026):** Clot is in development. The current
-working tree is the Phase 10 preview **0.12.0** (build 120,
-`local.clot.menubar.preview10`), built ad-hoc at `build/Phase-10/Clot.app` by
-`./menubar/build.sh --popover`. There is no stable public release, no Developer
-ID signature, no notarization, no published Homebrew tap and no public
-download; 0.12.0 is not signed with a Developer ID, notarized or published.
-The latest recorded local DMG test used the earlier ad-hoc 0.11.9 preview
-(see the historical note below); no DMG has been built from the 0.12.0 tree
-in this pass.
+**Current status (26 December 2026):** Clot is in development. The public
+source repository is [Hazem-Samak/clot](https://github.com/Hazem-Samak/clot)
+(commit `48eebd6`) and the website is published with GitHub Pages at
+[hazem-samak.github.io/clot](https://hazem-samak.github.io/clot/). The frozen
+Phase 10 preview **0.12.0** (build 120, `local.clot.menubar.preview10`) was
+built ad-hoc at `build/Phase-10/Clot.app` on 26 December 2026 and its offline
+suite passed. There is **no GitHub release or tag, no signed/notarized DMG, no
+public binary download, no Developer ID signature, no notarization and no
+published Homebrew tap**. 0.12.0 is built locally only; it is not a released
+binary. An ad-hoc DMG is for local testing only and must not be published. The
+latest recorded local DMG test used the earlier ad-hoc 0.11.9 preview (see the
+historical note below); no DMG has been built from the 0.12.0 tree.
 
 The full release runbook — repository preparation, GPL and third-party
-compliance, website launch, DMG details, Homebrew publishing, update design,
-donations, Developer ID signing and notarization, checklists and blockers — is
-[`docs/release.md`](../docs/release.md). The website draft is in
-[`site/`](../site/README.md).
+compliance, website deployment, DMG details, Homebrew publishing, update
+design, donations, Developer ID signing and notarization, checklists and
+blockers — is [`docs/release.md`](../docs/release.md). The published site
+source and deployment notes are in [`site/`](../site/README.md).
 
 ## Prerequisites
 
@@ -167,15 +170,20 @@ stale after `stapler staple`; regenerate it from the output directory (see
 ## `clot.rb` — Homebrew Cask template
 
 `clot.rb` is a **template only**. It is not in any tap or in `homebrew/cask`,
-and `brew install --cask clot` does not work today.
+and `brew install --cask clot` does not work today. The owner/repository
+placeholders have been set to `Hazem-Samak/clot` (the public source repository),
+so the `url` now points at where a future `Clot-<version>.dmg` release asset
+would live; there is no GitHub release or DMG there yet, so the URL does not
+resolve to a downloadable release.
 
 - Token: `clot`. Installs `Clot.app` from `Clot-<version>.dmg`; requires arm64
   and macOS 13 (Ventura) or later, matching current builds and the deployment
   target.
-- Placeholders to replace before publishing: `OWNER` in the URL, homepage and
-  `verified`; `version` (0.12.0 is the current in-tree development version, not
-  a published release); `sha256`; every `<bundle-id>` in `uninstall quit:` and
-  `zap trash:`.
+- Still placeholders before publishing: `version` (0.12.0 was built locally in
+  the working tree, but there is no release DMG yet) and `sha256`; every
+  `<bundle-id>` in `uninstall quit:` and `zap trash:`. Confirm the
+  `Hazem-Samak/clot` URL/homepage/`verified` values once a signed release
+  exists.
 - The stable public bundle identifier is not decided yet. The ad-hoc previews
   use `local.clot.menubar.preview10` (Phase 10) and `local.clot.menubar`
   (standard); `zap` paths must match whichever identifier the signed public
@@ -190,12 +198,13 @@ and `brew install --cask clot` does not work today.
 
 | Item | State |
 | --- | --- |
-| `build-dmg.sh` local ad-hoc DMG | Ready; tested locally with the 0.11.9 preview; the current 0.12.0 bundle has not been packaged in this pass. |
+| `build-dmg.sh` local ad-hoc DMG | Ready; tested locally with the 0.11.9 preview; no DMG has been built from the 0.12.0 tree. Ad-hoc images are not distributable. |
 | `build-dmg.sh --sign / --notarize` | Implemented, untested; blocked on Developer ID certificate and notary credentials. |
-| `clot.rb` cask template | Ready as a template; `ruby -c` passes; placeholders must be filled after a signed release. |
+| `clot.rb` cask template | Ready as a template; `ruby -c` passes; owner/repo set to `Hazem-Samak/clot`; `version`/`sha256`/bundle-ID remain placeholders until a signed release exists. Not in any tap. |
 | Homebrew tap / `brew install --cask clot` | Not published; owner action after the first signed release. |
-| `site/` website draft | Ready as a static draft; not deployed; placeholders for download and donation. |
-| Domain, hosting, public repository | Owner actions; nothing registered or published. |
+| `site/` website | Published at [hazem-samak.github.io/clot](https://hazem-samak.github.io/clot/) from the `gh-pages` branch (Pages HTTP 200 at 26 December 2026 check); download, Homebrew and donation placeholders remain. |
+| Public repository | Published at [Hazem-Samak/clot](https://github.com/Hazem-Samak/clot) (`main`, commit `48eebd6`), with issue templates and private vulnerability reporting. |
+| Domain, custom hosting | Not set up; the site uses GitHub Pages under `hazem-samak.github.io`. No custom domain. |
 | Developer ID signing, notarization, stapling | Blocked on Apple Developer Program approval and credentials. |
 | Launch at Login on a signed build | Blocked until a signed build exists; unverified (ad-hoc `SMAppService` returns NotFound). |
 | In-app automatic updates | Design only in `docs/release.md`; no network code or dependencies added. |

@@ -1,12 +1,16 @@
 # Security and privacy
 
-Clot is in development. No stable releases have been published.
+Clot is in development. The source repository ([Hazem-Samak/clot](https://github.com/Hazem-Samak/clot))
+and website are public; no signed binary release has been published.
 
 ## Reporting a problem
 
-On GitHub, use **Security → Report a vulnerability** if private reporting is enabled.
-If that option is missing, request a private contact from the maintainers before sending
-sensitive details. Keep exploit details, serial numbers, battery identifiers, personal
+Report vulnerabilities privately through GitHub: open the repository's
+[Security → Report a vulnerability](https://github.com/Hazem-Samak/clot/security/advisories/new)
+(private vulnerability reporting is enabled for this repository). If the
+advisory form is unavailable, open a minimal public issue asking the maintainers
+for a private contact before sending sensitive details.
+Keep exploit details, serial numbers, battery identifiers, personal
 paths and raw logs out of public issues.
 
 Please include the build variant, macOS version, hardware model, a minimal reproduction

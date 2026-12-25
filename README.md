@@ -5,6 +5,9 @@ Written in [Blood](https://github.com/anomalyco/blood), using AppKit and
 IOPowerSources. Clot works locally, without an account, telemetry, administrator
 access, a privileged helper or a Shortcuts setup.
 
+Source code: [github.com/Hazem-Samak/clot](https://github.com/Hazem-Samak/clot).
+Project site: [hazem-samak.github.io/clot](https://hazem-samak.github.io/clot/).
+
 <p>
   <img src="docs/popover-light.png" width="345" alt="Clot in light mode showing a 67% battery and the current 80% charge limit">
   <img src="docs/popover-dark.png" width="345" alt="Clot in dark mode with 90% selected for review and 80% still configured">
@@ -13,6 +16,17 @@ access, a privileged helper or a Shortcuts setup.
 *Preview with simulated readings.* The gauge shows the battery level. **Saved**
 shows the configured limit. Choosing a different percentage leaves that setting
 alone until you review and confirm.
+
+## Release and download status
+
+Clot is in development. The **source repository and website are public**, but
+there is **no signed installer or binary release yet**: no GitHub release or
+tag, no downloadable DMG, no published Homebrew cask and no Developer ID
+signing or notarization. Ad-hoc signed local previews are for testing only and must not be
+distributed. Until a signed release exists, build locally from source with the
+commands below or from the [menu-bar guide](menubar/README.md). See the
+[release runbook](docs/release.md) for what remains before a public binary
+release.
 
 ## Build locally
 
@@ -125,8 +139,10 @@ remains the latest recorded live session: a supervised verification on
 25 December 2026 checked the interactive UI and History, the normal sleep/wake
 path, and the daily reminder while Clot was closed; Launch at Login, live
 battery alerts and quantitative energy profiling remain unverified. The new
-0.12.0 screens are offline-verified and have not been live-tested, and nothing
-has been signed with a Developer ID, notarized or published. See the
+0.12.0 screens are offline-verified and have not been live-tested. The source
+repository and website are public; **no signed binary release, DMG or Homebrew
+package exists**, and nothing has been signed with a Developer ID or notarized.
+See the
 [Phase 13 live verification record](docs/phase-13-verification.md), the
 [compatibility and security notes](docs/compatibility-security.md), the
 [advanced charging research](docs/advanced-charging-research.md), the

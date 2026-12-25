@@ -2,12 +2,16 @@
 # frozen_string_literal: true
 
 # TEMPLATE ONLY — Clot is not published in Homebrew and this cask is not installable.
+# The public source repository is https://github.com/Hazem-Samak/clot, but there
+# is no GitHub release, tag or signed/notarized Clot-<version>.dmg yet, and there
+# is no Homebrew tap. The URLs below point at where future release assets would
+# live; they do not resolve to a release today.
 #
 # Before publishing (owner action; see docs/release.md, "Homebrew installation"):
-#   1. Replace OWNER in `url`, `homepage` and `livecheck` with the public GitHub
-#      account or organization that hosts the release (or use the official site).
-#   2. Set `version` to the released version (0.12.0 is the current in-tree
-#      development version, not a published release) and update the URL if the
+#   1. Confirm the release owner/repo (currently `Hazem-Samak`/`clot`) in `url`,
+#      `homepage` and `verified` once the signed release exists.
+#   2. Set `version` to the released version (0.12.0 was built locally in the
+#      working tree but has no release DMG yet) and update the URL if the
 #      release asset is named differently.
 #   3. Replace `sha256` with the 64-character SHA-256 from Clot-<version>.dmg.sha256.
 #   4. Replace every <bundle-id> with the stable CFBundleIdentifier chosen for
@@ -26,11 +30,11 @@ cask "clot" do
   version "0.12.0" # TEMPLATE: replace with the released version.
   sha256 "REPLACE_WITH_64_HEX_SHA256_FROM_DMG_CHECKSUM_FILE"
 
-  url "https://github.com/OWNER/clot/releases/download/v#{version}/Clot-#{version}.dmg",
-      verified: "github.com/OWNER/clot/"
+  url "https://github.com/Hazem-Samak/clot/releases/download/v#{version}/Clot-#{version}.dmg",
+      verified: "github.com/Hazem-Samak/clot/"
   name "Clot"
   desc "Menu-bar battery monitor with an optional charge-limit preview"
-  homepage "https://github.com/OWNER/clot"
+  homepage "https://github.com/Hazem-Samak/clot"
 
   livecheck do
     url :url
