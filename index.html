@@ -1,0 +1,562 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Clot — a local-first macOS menu-bar battery monitor</title>
+  <meta name="description" content="Clot is a native macOS menu-bar battery monitor with an optional experimental charge-limit preview. No account, no telemetry, no network access. GPL-3.0-only. In development: Phase 10 preview 0.12.0.">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#FAF5F2" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#1A0D12" media="(prefers-color-scheme: dark)">
+  <link rel="icon" type="image/png" href="assets/clot-icon.png">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header" id="top">
+    <div class="wrap header-inner">
+      <a class="brand" href="#top" aria-label="Clot, back to top">
+        <img class="brand-mark" src="assets/clot-icon.png" width="40" height="40" alt="">
+        <span class="brand-name">Clot</span>
+      </a>
+      <nav class="site-nav" aria-label="Primary">
+        <ul>
+          <li><a href="#features">Features</a></li>
+          <li><a href="#preview">Preview</a></li>
+          <li><a href="#hardware">Hardware</a></li>
+          <li><a href="#privacy">Privacy</a></li>
+          <li><a href="#download">Download</a></li>
+          <li><a href="#license">License</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" tabindex="-1">
+
+    <!-- ============================== Hero ============================== -->
+    <section class="hero" aria-labelledby="hero-title">
+      <div class="wrap hero-grid">
+        <div class="hero-copy">
+          <p class="eyebrow">macOS menu-bar battery monitor</p>
+          <h1 id="hero-title">Your battery, <span class="accent">plainly observed.</span></h1>
+          <p class="lede">
+            Clot sits in the menu bar and shows what macOS actually reports — battery level,
+            charging and external power, plus health, History, System Load, Battery Info and
+            onboarding in the Phase 10 preview — without an account, telemetry, analytics or
+            network access.
+          </p>
+          <p class="status-line">
+            <span class="pill pill-warn">In development</span>
+            <span>Phase 10 preview <strong>0.12.0</strong> (build 120) · no stable public release yet</span>
+          </p>
+          <div class="hero-actions">
+            <a class="btn btn-primary" href="#preview">Explore the preview</a>
+            <a class="btn btn-quiet" href="#download">Download status</a>
+          </div>
+          <p class="hero-fineprint">
+            Free software under GPL-3.0-only. Current builds are ad-hoc signed local previews,
+            not notarized public downloads.
+          </p>
+        </div>
+
+        <figure class="shot">
+          <picture>
+            <source srcset="assets/popover-dark.png" media="(prefers-color-scheme: dark)">
+            <img src="assets/popover-light.png" width="708" height="826"
+                 alt="Simulated Clot popovers showing a 67% battery, Discharging, health, cycles, temperature and System Load above an experimental Charge Limit picker: in light mode 80% is saved with no new selection; in dark mode 90% is selected for review while 80% remains saved.">
+          </picture>
+          <figcaption>
+            Simulated Phase 10 preview render (0.11.9 layout), light and dark. Readings in the
+            image are examples, not live data; the 0.12.0 additions are not pictured.
+          </figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <!-- ============================== Facts ============================== -->
+    <section class="facts" aria-label="Clot at a glance">
+      <div class="wrap facts-grid">
+        <div class="fact">
+          <span class="fact-value">None</span>
+          <span class="fact-label">accounts, telemetry, analytics or trackers</span>
+        </div>
+        <div class="fact">
+          <span class="fact-value">Read-only</span>
+          <span class="fact-label">standard monitor and CLI, on public IOPowerSources APIs</span>
+        </div>
+        <div class="fact">
+          <span class="fact-value">Local</span>
+          <span class="fact-label">preview preferences and 30-day History stay on your Mac</span>
+        </div>
+        <div class="fact">
+          <span class="fact-value">GPL-3.0-only</span>
+          <span class="fact-label">free software with no paid tier and no feature gating</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================== Features ============================== -->
+    <section class="section" id="features" aria-labelledby="features-title">
+      <div class="wrap">
+        <header class="section-head">
+          <p class="eyebrow">What it does</p>
+          <h2 id="features-title">Small in the menu bar. Careful about what it claims.</h2>
+          <p class="section-lede">
+            Clot distinguishes what macOS reports from what it cannot know. A missing reading
+            is shown as missing, a configured limit is only shown after a successful system
+            read, and charging controls stay in a separate, experimental preview.
+          </p>
+        </header>
+
+        <div class="card-grid">
+          <article class="card">
+            <p class="tag">Standard + preview</p>
+            <h3>The menu bar, honestly</h3>
+            <p>
+              Battery percentage, charging state, external power and the time of the last good
+              reading. If a reading goes missing, Clot shows a dash and a hint — never the old
+              percentage as if it were current. Retries are bounded at 5 and then 30 seconds,
+              and a wake notification starts one fresh read.
+            </p>
+          </article>
+
+          <article class="card">
+            <p class="tag">Phase 10 preview</p>
+            <h3>Battery detail</h3>
+            <p>
+              An estimated health percentage marked <strong>≈</strong> (full-charge capacity
+              over design capacity), the cycle count, and temperature when macOS reports it.
+              Time remaining or time to full appears only when the reported power source and
+              battery state agree. The standard read-only monitor shows battery level,
+              charging state, external power and the last update time only.
+            </p>
+          </article>
+
+          <article class="card">
+            <p class="tag">Phase 10 preview</p>
+            <h3>History that survives restarts</h3>
+            <p>
+              Battery and Power charts across 6 hours, 24 hours, 7 days or 30 days. Since
+              0.11.8 the preview saves five-minute aggregates locally for up to 30 days; 0.12.0
+              adds aggregate capacity records and a discharging flag (format v2). Click or
+              select a bar to inspect its reading and age in the footer. Missing intervals stay
+              gaps, and <strong>Clear History…</strong> removes the saved file.
+            </p>
+          </article>
+
+          <article class="card">
+            <p class="tag">Phase 10 preview · 0.12.0</p>
+            <h3>Battery Info &amp; local CSV</h3>
+            <p>
+              <strong>Settings → Battery Info…</strong> summarizes the last 30 days from saved
+              History: estimated health trend, design and full-charge capacity, loss from peak,
+              approximate charging sessions, daily energy for seven local days, time at or above
+              80%, and a runtime estimate that appears only while the newest recorded sample is
+              recent. It is labeled as History-derived, not a live session estimate.
+              <strong>Export CSV…</strong> writes 13 aggregate columns with UTC timestamps to
+              Downloads only when you click it.
+            </p>
+          </article>
+
+          <article class="card">
+            <p class="tag">Phase 10 preview · 0.12.0</p>
+            <h3>Onboarding, display options, clear Settings</h3>
+            <p>
+              A five-page first-launch tour explains local monitoring, privacy, saved History,
+              the experimental charge-limit preview and optional permissions. Choose
+              <strong>Icon + %</strong>, <strong>Icon only</strong> or <strong>% only</strong> in
+              the menu bar; settings are grouped under <strong>Appearance &amp; power</strong>
+              and <strong>Menu bar &amp; startup</strong>. These 0.12.0 screens are
+              covered by offline model tests only and have not been live-tested.
+            </p>
+          </article>
+
+          <article class="card">
+            <p class="tag">Phase 10 preview</p>
+            <h3>System Load &amp; runtime</h3>
+            <p>
+              Estimated Mac power use in watts under <strong>System Load</strong>, refreshed
+              every 1, 2, 5 or 10 seconds while the popover is open. On battery, a session-only
+              time-to-empty estimate uses recent discharge. Brief peaks between readings can
+              go unnoticed.
+            </p>
+          </article>
+
+          <article class="card card-experimental">
+            <p class="tag tag-warn">Experimental · supported host only</p>
+            <h3>Charge limit preview</h3>
+            <p>
+              Reads the saved limit and offers 80%, 85%, 90%, 95% or 100% on the supported
+              Mac. A change needs battery power, a fresh reading, a separate confirmation and
+              a matching readback. The saved limit can persist after Clot quits, so check
+              <strong>System Settings → Battery → Charging</strong> whenever a result is
+              uncertain.
+            </p>
+          </article>
+
+          <article class="card">
+            <p class="tag">Phase 10 preview</p>
+            <h3>Notifications, off by default</h3>
+            <p>
+              Low battery, reaching the last checked charge limit, charging started and
+              charging stopped — plus one optional daily reminder to review your limit. All
+              five switches start off, and macOS asks for permission only when you enable one.
+            </p>
+          </article>
+
+          <article class="card">
+            <p class="tag">Phase 10 preview</p>
+            <h3>One-time full charge guide</h3>
+            <p>
+              <strong>⌘I</strong> explains how macOS resumes charging and points to Apple’s
+              <strong>Charge to Full Now</strong> action in the macOS battery menu when macOS
+              offers it. Clot cannot force a full charge or set a separate restart percentage.
+            </p>
+          </article>
+
+          <article class="card">
+            <p class="tag">Phase 10 preview</p>
+            <h3>Appearance &amp; type</h3>
+            <p>
+              Follow the system or choose Light or Dark, pick the menu-bar display mode, show or
+              hide the battery detail row, and read everything in bundled OpenMono Regular and
+              SemiBold. Reduce Motion is honored for the popover and its utility windows, and
+              controls carry VoiceOver labels and help text. OpenMono typography is used in every
+              build, including the standard monitor; Settings and appearance controls are
+              preview-only.
+            </p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================== Preview / builds ============================== -->
+    <section class="section section-tinted" id="preview" aria-labelledby="preview-title">
+      <div class="wrap">
+        <header class="section-head">
+          <p class="eyebrow">Two local builds, one clear boundary</p>
+          <h2 id="preview-title">A read-only monitor, and a preview that goes further.</h2>
+          <p class="section-lede">
+            Both builds are ad-hoc signed and meant for local use while Clot is in development.
+            The standard monitor stays narrow; the Phase 10 preview is where daily-driver
+            features and experimental charging controls are tested.
+          </p>
+        </header>
+
+        <div class="build-grid">
+          <article class="build-card">
+            <p class="tag">Standard monitor</p>
+            <h3>Read-only by construction</h3>
+            <p class="build-path"><code>./menubar/build.sh</code> → <code>build/Clot.app</code></p>
+            <dl class="spec-list">
+              <div><dt>Version today</dt><dd>0.4.0 local build</dd></div>
+              <div><dt>Bundle ID</dt><dd><code>local.clot.menubar</code></dd></div>
+              <div><dt>Power data</dt><dd>Public IOPowerSources APIs only</dd></div>
+              <div><dt>Charging controls</dt><dd>None</dd></div>
+              <div><dt>Login item / History file</dt><dd>None</dd></div>
+              <div><dt>Signing</dt><dd>Ad-hoc, for local use</dd></div>
+            </dl>
+            <ul class="check-list">
+              <li>No privileged helper, SMC entry point, sleep prevention or root requirement.</li>
+              <li>Import checks in the build script reject preview-only symbols and filesystem calls.</li>
+              <li>The one-shot CLI prints a single three-line battery report and exits.</li>
+            </ul>
+          </article>
+
+          <article class="build-card build-card-featured">
+            <p class="tag">Phase 10 preview</p>
+            <h3>The daily-driver preview</h3>
+            <p class="build-path"><code>./menubar/build.sh --popover</code> → <code>build/Phase-10/Clot.app</code></p>
+            <dl class="spec-list">
+              <div><dt>Version today</dt><dd>0.12.0, build 120 (working tree; not signed with a Developer ID, notarized or published)</dd></div>
+              <div><dt>Bundle ID</dt><dd><code>local.clot.menubar.preview10</code></dd></div>
+              <div><dt>Power data</dt><dd>IOPowerSources, plus AppleSmartBattery registry fields for System Load, capacity and fallbacks</dd></div>
+              <div><dt>Charging controls</dt><dd>Experimental, via a short-lived unprivileged <code>ClotLimit</code></dd></div>
+              <div><dt>History file</dt><dd>Format v2: saved locally for up to 30 days, including aggregate capacity records</dd></div>
+              <div><dt>Signing</dt><dd>Ad-hoc, for local use</dd></div>
+            </dl>
+            <ul class="check-list">
+              <li>Popover, Settings, History with column inspection, Battery Info, onboarding, System Load, notifications and daily reminder.</li>
+              <li>Saved History uses a versioned binary file (v2; v1 still readable) with CRC-32, atomic replacement and mode 0600 in a 0700 directory; the largest valid store is 656,672 bytes.</li>
+              <li>CSV export writes 13 aggregate columns to Downloads only on an explicit click.</li>
+              <li>No network access, telemetry, accounts or credentials are added.</li>
+            </ul>
+          </article>
+        </div>
+
+        <div class="note">
+          <h3>What has been verified — and what has not</h3>
+          <p>
+            <code>./menubar/build.sh --test</code> runs isolated offline checks in development
+            and release modes using synthetic values: 39 menu/state and presentation tests,
+            36 panel tests, 273 preview tests (40 battery History, 10 flow, 20 System Load,
+            31 History store v2/v1, 12 Health, 37 Insights, 25 settings-model and 8
+            onboarding-model, plus the remaining preview models), 12 policy tests, 38
+            charge-status tests, plus notification and History file-bridge tests. The final
+            recorded run on 26 December 2026 (early morning EET, frozen 0.12.0 code) exited 0
+            with those counts in development and release and built all four menu-bar variants
+            ad-hoc; the Phase-10 bundle reads back as 0.12.0 build 120. A supervised
+            live session on 25 December 2026 on an Apple M4 MacBook (Mac16,12, macOS 27.3,
+            build 26C62) ran the <strong>0.11.9</strong> preview and exercised the interactive
+            UI, History ranges and persistence, the normal sleep/wake path, the daily reminder
+            while Clot was closed, and short idle and active resource samples.
+          </p>
+          <p>
+            The 0.12.0 additions — History format v2 in a running app, Battery Info, CSV
+            export, History inspection, menu-bar display options, onboarding and the new
+            Settings layout — are covered by the final offline test run and local ad-hoc
+            bundle builds only and have <strong>not</strong> been live-tested or visually
+            verified. Still unverified or blocked: Launch at Login
+            (the ad-hoc bundle gets <code>SMAppService</code> NotFound), live battery-alert
+            delivery, quantitative energy profiling, the temperature registry fallback,
+            plugged-in charge-limit changes, a physical cutoff above 80%, and any model or
+            macOS version other than Mac16,12 on macOS 27.3 (26C62). The 100% choice has only
+            been tested in simulation.
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================== Hardware & limitations ============================== -->
+    <section class="section" id="hardware" aria-labelledby="hardware-title">
+      <div class="wrap">
+        <header class="section-head">
+          <p class="eyebrow">Supported hardware &amp; known limitations</p>
+          <h2 id="hardware-title">Tested on one Mac. Honest about the rest.</h2>
+          <p class="section-lede">
+            Clot is in development. Monitoring and charge control are tracked separately:
+            charge control is restricted to one model and OS build, and monitoring elsewhere
+            still needs validation.
+          </p>
+        </header>
+
+        <div class="two-col">
+          <article class="panel">
+            <h3>Tested and targeted</h3>
+            <ul class="check-list">
+              <li><strong>Development and live testing:</strong> Apple silicon MacBook (Mac16,12, Apple M4) on macOS 27.3, build 26C62.</li>
+              <li><strong>Deployment target:</strong> macOS 13 or later. Current builds are arm64-only; Intel Macs and macOS 13–26 still need validation.</li>
+              <li><strong>Standard monitor:</strong> reads battery and power-source state through public IOPowerSources APIs. Works alongside another charging manager.</li>
+              <li><strong>Charge-limit preview:</strong> restricted to Mac16,12 on macOS 27.3 (26C62). macOS may change or remove this interface at any time.</li>
+              <li><strong>Offline checks:</strong> run on macOS with Apple Command Line Tools and Blood 0.0.22.</li>
+            </ul>
+          </article>
+
+          <article class="panel panel-warn">
+            <h3>Known limitations</h3>
+            <ul class="limit-list">
+              <li><strong>No stable public release yet.</strong> Current builds are ad-hoc signed local previews without Developer ID signing or notarization; Gatekeeper blocks them on other Macs.</li>
+              <li><strong>Charge control is experimental.</strong> It uses Apple’s private PowerUI framework through a short-lived, unprivileged <code>ClotLimit</code> executable. A configured limit can persist after Clot quits, and Clot never retries an uncertain change automatically.</li>
+              <li><strong>Limited physical evidence.</strong> Supervised unplugged trials verified configuration at 80–95%. Only the 80% cutoff has a physical observation; 100% has only been simulated, and choosing it can change the saved limit.</li>
+              <li><strong>Plugged-in changes are unverified.</strong> Keep the unplugged requirement; Clot cannot force or stop discharge when a limit is below the current level.</li>
+              <li><strong>Launch at Login is blocked on ad-hoc builds.</strong> <code>SMAppService</code> returned NotFound; the feature needs a signed build and live verification.</li>
+              <li><strong>History uses UTC wall-clock time.</strong> Moving the system clock forward by more than 30 days can drop older records, and setting it back can leave new readings ignored until the clock is back within range or Clot is relaunched. Daily Energy uses the current UTC offset, so a clock or timezone change can shift a day boundary by an hour (it falls back to labelled UTC days if local time is unavailable).</li>
+              <li><strong>Battery Info numbers are estimates from recorded five-minute buckets.</strong> Charging sessions, daily energy and high-charge time are approximate and gaps are never interpolated; the runtime (24h) figure is History-derived, not a live estimate, and appears only while the newest recorded sample is at most 30 minutes old.</li>
+              <li><strong>History downgrade loses v2 data.</strong> Older v1-only previews (0.11.8/0.11.9) reject a format v2 file, start with empty History and later write a new v1 file; format v2 capacity records are then lost. Existing v1 files upgrade to v2 on the next save.</li>
+              <li><strong>Missing readings stay missing.</strong> A dash means macOS did not provide a usable value; Clot never substitutes an old percentage or a UPS reading.</li>
+            </ul>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================== Privacy ============================== -->
+    <section class="section section-tinted" id="privacy" aria-labelledby="privacy-title">
+      <div class="wrap">
+        <header class="section-head">
+          <p class="eyebrow">Privacy &amp; security</p>
+          <h2 id="privacy-title">Offline by design, not by setting.</h2>
+          <p class="section-lede">
+            There is no account to create, no server to talk to, and no analytics SDK to
+            disable. The standard monitor and all preview builds (Phase 8.6, 9 and 10) send
+            no battery data over the network.
+          </p>
+        </header>
+
+        <div class="three-col">
+          <article class="panel">
+            <h3>No network, no telemetry</h3>
+            <ul class="check-list">
+              <li>No account, sign-in, license key or credential handling.</li>
+              <li>No telemetry, analytics, crash reporting or advertising.</li>
+              <li>No network code in the standard monitor or previews.</li>
+              <li>No administrator access, root, privileged helper, SMC access or Shortcuts setup.</li>
+            </ul>
+          </article>
+
+          <article class="panel">
+            <h3>What stays on your Mac</h3>
+            <ul class="check-list">
+              <li><strong>Preferences</strong> (previews only) live in local defaults for the build’s own bundle identifier; the standard monitor stores none. The 0.12.0 preview keeps its display option (<code>ClotMenuBarDisplay</code>), alert/reminder settings and <code>ClotOnboardingSeen</code> there.</li>
+              <li><strong>History</strong> (Phase 10 preview only, format v2, largest valid file 656,672 bytes): per occupied five-minute bucket for up to 30 days — battery level, low/high, charging and discharging flags and sample times; System Load sample count, sum, peak and latest time; and aggregate battery capacity (design and full-charge capacity in mAh with the latest reading time). Kept in:<code class="path">~/Library/Application Support/local.clot.menubar.preview10/history.bin</code></li>
+              <li>The History file is created with mode 0600 in a 0700 directory, replaces atomically, refuses symlinks and non-regular files, and contains no serial numbers, hardware identifiers, usernames, hostnames or paths. Battery Info computes its estimates locally from this file; the runtime (24h) estimate is shown only while the newest recorded sample is at most 30 minutes old.</li>
+              <li><strong>CSV export</strong> runs only on an explicit <strong>Export CSV…</strong> click and writes 13 aggregate columns with UTC timestamps — bucket times, battery levels/flags, System Load numbers and capacity values, with no serial numbers, usernames, hostnames, paths or credentials — to <code class="path">~/Downloads/Clot-History-YYYYMMDD-HHMMSS.csv</code>. Exported files stay until you delete them.</li>
+              <li>Clear History in the History window, or quit Clot and delete the file. Clear History does not delete previously exported CSV files. Older v1-only builds reject a v2 file and start with empty History; existing v1 files upgrade to v2 on the next save.</li>
+              <li><strong>Notifications</strong> are delivered by macOS. Delivered alerts can remain in Notification Center and appear on the lock screen; a daily reminder can be shown while Clot is closed.</li>
+            </ul>
+          </article>
+
+          <article class="panel">
+            <h3>Reporting a security problem</h3>
+            <p>
+              Security guidance lives in <code>SECURITY.md</code> in the source repository.
+              Once the repository is public on GitHub, use <strong>Security → Report a
+              vulnerability</strong> if private reporting is enabled. If that option is
+              missing, ask the maintainers for a private contact before sending sensitive
+              details.
+            </p>
+            <p>
+              Keep exploit details, serial numbers, battery identifiers, personal paths and
+              raw logs out of public issues. For an uncertain charge-limit change, check
+              <strong>System Settings → Battery → Charging</strong> before doing anything else.
+            </p>
+            <p class="small">No personal email address is published on this page.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================== Download ============================== -->
+    <section class="section" id="download" aria-labelledby="download-title">
+      <div class="wrap">
+        <header class="section-head">
+          <p class="eyebrow">Download</p>
+          <h2 id="download-title">Not available for download yet.</h2>
+          <p class="section-lede">
+            There is no public installer today. The first direct download will be a
+            Developer ID signed, notarized and stapled DMG with a published SHA-256
+            checksum. This page will only link to it once it exists.
+          </p>
+        </header>
+
+        <div class="three-col download-grid">
+          <article class="panel download-card">
+            <p class="tag">Direct download</p>
+            <h3>DMG installer</h3>
+            <p>
+              Planned for free direct distribution: drag <strong>Clot</strong> to
+              Applications, no account and no installer daemon.
+            </p>
+            <p class="placeholder-state">
+              <span class="btn btn-disabled">DMG coming soon</span>
+            </p>
+            <p class="small">
+              No download link is live. Current local previews are ad-hoc signed and not
+              notarized.
+            </p>
+          </article>
+
+          <article class="panel download-card">
+            <p class="tag">Homebrew</p>
+            <h3>Cask via a tap</h3>
+            <pre><code>brew install --cask clot</code></pre>
+            <p class="placeholder-state">
+              <span class="pill pill-muted">Not yet published</span>
+            </p>
+            <p class="small">
+              The command above is the intended interface, not a working install today.
+              A cask template is prepared; the tap and the signed release it points to do
+              not exist yet.
+            </p>
+          </article>
+
+          <article class="panel download-card">
+            <p class="tag">From source</p>
+            <h3>Build a local preview</h3>
+            <pre><code>./menubar/build.sh --test
+./menubar/build.sh
+./menubar/build.sh --popover</code></pre>
+            <p class="small">
+              Requires macOS with Apple Command Line Tools and Blood 0.0.22.
+              <code>--test</code> runs offline checks, the second command builds the
+              read-only monitor (<code>build/Clot.app</code>), and <code>--popover</code>
+              builds the Phase 10 preview (<code>build/Phase-10/Clot.app</code>). The
+              build script ad-hoc signs each app for local use and never installs or
+              launches it. The source repository is not public yet; these commands
+              apply once it is.
+            </p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================== Donate ============================== -->
+    <section class="section section-tinted" id="donate" aria-labelledby="donate-title">
+      <div class="wrap donate-wrap">
+        <div>
+          <p class="eyebrow">Donations</p>
+          <h2 id="donate-title">Optional. Never required.</h2>
+          <p class="section-lede">
+            Clot is free software under GPL-3.0-only. Every feature is available without
+            donating: there is no paid tier, no account and nothing gated behind a payment.
+            If a donation option is added later, it will appear here as a clearly optional
+            link supplied by the maintainer.
+          </p>
+        </div>
+        <div class="donate-action">
+          <!-- TODO(owner): add the verified donation URL here when one exists.
+               Do not add a payment link, button or QR code until the owner supplies it.
+               Never gate features or downloads on a donation. -->
+          <span class="btn btn-disabled">Donation link coming soon</span>
+          <p class="small">No payment link is live on this page.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================== License ============================== -->
+    <section class="section" id="license" aria-labelledby="license-title">
+      <div class="wrap">
+        <header class="section-head">
+          <p class="eyebrow">License &amp; credits</p>
+          <h2 id="license-title">Free software, with its notices intact.</h2>
+        </header>
+
+        <div class="two-col">
+          <article class="panel">
+            <h3>GPL-3.0-only</h3>
+            <p>
+              Clot’s original code, documentation and application artwork are available
+              under the <strong>GNU General Public License, version 3 only</strong>
+              (<code>GPL-3.0-only</code>), without warranty. The license does not grant
+              trademark rights or endorsement. Please identify modified builds clearly.
+            </p>
+            <p>
+              The license text ships in the source repository as <code>LICENSE</code> and
+              inside every app bundle at <code>Contents/Resources/LICENSE</code>.
+            </p>
+          </article>
+
+          <article class="panel">
+            <h3>Third-party notices</h3>
+            <ul class="check-list">
+              <li><strong>OpenMono v1.002</strong> Regular and SemiBold are bundled unmodified under the SIL Open Font License 1.1. The license travels with the fonts as <code>Fonts/OFL.txt</code>.</li>
+              <li><strong>Blood 0.0.22</strong> is the build toolchain (MIT). Its notices and the notices of works it derives from are recorded in <code>THIRD_PARTY_NOTICES.md</code>; the compiler is not bundled in the app.</li>
+              <li>macOS frameworks and SF Symbols are accessed from the system at runtime. No Apple framework or symbol library is included.</li>
+              <li>The original dropdown design references are excluded from distribution pending separate clearance.</li>
+            </ul>
+          </article>
+        </div>
+      </div>
+    </section>
+
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap footer-inner">
+      <div class="footer-brand">
+        <img class="brand-mark" src="assets/clot-icon.png" width="32" height="32" alt="">
+        <div>
+          <p class="footer-name">Clot</p>
+          <p class="footer-note">A native macOS menu-bar battery monitor, in development. No stable public release has been published.</p>
+        </div>
+      </div>
+      <p class="footer-meta">
+        Static draft: no scripts, trackers, external fonts or external requests.
+        <a href="#top">Back to top</a>
+      </p>
+    </div>
+  </footer>
+</body>
+</html>
