@@ -198,7 +198,7 @@ OUT=$(CDPATH= cd -- "$OUT" && pwd -P) || die "cannot resolve output directory"
 [ ! -L "$OUT" ] || die "refusing symlink output directory: $OUT"
 case $OUT in
     "$REPO"|"$REPO"/*)
-        warn "output directory is inside the repository ($OUT); keep DMG artifacts out of commits (dist/ is not git-ignored)" ;;
+        warn "output directory is inside the repository ($OUT); keep DMG artifacts out of commits (dist/ is git-ignored; never publish ad-hoc images)" ;;
 esac
 
 OUT_DMG="$OUT/Clot-$VERSION.dmg"

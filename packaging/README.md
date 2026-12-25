@@ -6,7 +6,7 @@ directory publishes, signs with a real identity, notarizes or uploads anything.
 
 **Current status (26 December 2026):** Clot is in development. The public
 source repository is [Hazem-Samak/clot](https://github.com/Hazem-Samak/clot)
-(commit `48eebd6`) and the website is published with GitHub Pages at
+(code commit `48eebd6`; docs/verification/publication commit `335103c`; subsequent docs/site/packaging commits leave app code and tests unchanged) and the website is published with GitHub Pages at
 [hazem-samak.github.io/clot](https://hazem-samak.github.io/clot/). The frozen
 Phase 10 preview **0.12.0** (build 120, `local.clot.menubar.preview10`) was
 built ad-hoc at `build/Phase-10/Clot.app` on 26 December 2026 and its offline
@@ -14,8 +14,11 @@ suite passed. There is **no GitHub release or tag, no signed/notarized DMG, no
 public binary download, no Developer ID signature, no notarization and no
 published Homebrew tap**. 0.12.0 is built locally only; it is not a released
 binary. An ad-hoc DMG is for local testing only and must not be published. The
-latest recorded local DMG test used the earlier ad-hoc 0.11.9 preview (see the
-historical note below); no DMG has been built from the 0.12.0 tree.
+latest recorded local DMG test with the 0.11.9 preview is below (historical).
+A local ad-hoc 0.12.0 DMG smoke test was also built with `build-dmg.sh` on
+26 December 2026 into a temporary `build/` subdirectory (2,419,518 bytes,
+checksum verified) and deleted; it was never published. **No release DMG
+exists.**
 
 The full release runbook — repository preparation, GPL and third-party
 compliance, website deployment, DMG details, Homebrew publishing, update
@@ -88,7 +91,8 @@ What it does:
    files, and re-checks the checksum in place. It prints a copy-pasteable
    `verify: (cd '<output>' && shasum -a 256 -c 'Clot-<version>.dmg.sha256')`
    line. If the output directory is inside the repository, it warns that
-   `dist/` is not git-ignored and the artifacts should stay out of commits.
+   artifacts should stay out of commits (`dist/` is git-ignored; ad-hoc images
+   must never be published).
 
 ### Local test image (no credentials)
 
@@ -108,12 +112,22 @@ the bare file name in the checksum file relative to the current directory), or:
 (cd "$OUT" && shasum -a 256 -c Clot-0.12.0.dmg.sha256)
 ```
 
+**Current 0.12.0 smoke test — 26 December 2026.** `sh -n packaging/build-dmg.sh`
+passes. Running `./packaging/build-dmg.sh --output "$PWD/build/dmg-smoke"` on
+the built 0.12.0 bundle printed the updated in-repo warning (`dist/` is
+git-ignored; never publish ad-hoc images), built a 2,419,518-byte ad-hoc
+`Clot-0.12.0.dmg` with its `.sha256`, verified the checksum ("OK") and the app
+inside (`0.12.0, build 120, local.clot.menubar.preview10, ad-hoc`), and printed
+the local-test-only warning. The temporary output directory was removed; no
+DMG was published or left in the repository. The only change to the script
+since the 0.11.9 record was the warning text (it no longer says `dist/` is not
+git-ignored).
+
 **Historical local test record — 25 December 2026, 0.11.9 preview.** The test
 run below was made with the existing **0.11.9** preview (build 119), the last
-release-stamped bundle before the 0.12.0 version bump, not with the current
-0.12.0 tree. The packaging script was not changed for 0.12.0; `sh -n
-packaging/build-dmg.sh` passes. The app bundle was rebuilt from the working tree
-during that session, so sizes and hashes vary between runs:
+release-stamped bundle before the 0.12.0 version bump. The app bundle was
+rebuilt from the working tree during that session, so sizes and hashes vary
+between runs:
 
 - `sh -n packaging/build-dmg.sh` passes.
 - Build produced a 2.2 MB UDZO image (latest run: 2,354,023 bytes, SHA-256
@@ -198,12 +212,12 @@ resolve to a downloadable release.
 
 | Item | State |
 | --- | --- |
-| `build-dmg.sh` local ad-hoc DMG | Ready; tested locally with the 0.11.9 preview; no DMG has been built from the 0.12.0 tree. Ad-hoc images are not distributable. |
+| `build-dmg.sh` local ad-hoc DMG | Ready; tested locally with the 0.11.9 preview and a removed ad-hoc 0.12.0 smoke test (2,419,518 bytes, 26 December 2026). No release DMG exists; ad-hoc images are not distributable. |
 | `build-dmg.sh --sign / --notarize` | Implemented, untested; blocked on Developer ID certificate and notary credentials. |
 | `clot.rb` cask template | Ready as a template; `ruby -c` passes; owner/repo set to `Hazem-Samak/clot`; `version`/`sha256`/bundle-ID remain placeholders until a signed release exists. Not in any tap. |
 | Homebrew tap / `brew install --cask clot` | Not published; owner action after the first signed release. |
 | `site/` website | Published at [hazem-samak.github.io/clot](https://hazem-samak.github.io/clot/) from the `gh-pages` branch (Pages HTTP 200 at 26 December 2026 check); download, Homebrew and donation placeholders remain. |
-| Public repository | Published at [Hazem-Samak/clot](https://github.com/Hazem-Samak/clot) (`main`, commit `48eebd6`), with issue templates and private vulnerability reporting. |
+| Public repository | Published at [Hazem-Samak/clot](https://github.com/Hazem-Samak/clot) (`main`; code commit `48eebd6`; docs/verification/publication commit `335103c`; subsequent docs/site/packaging commits leave app code and tests unchanged), with issue templates and private vulnerability reporting. |
 | Domain, custom hosting | Not set up; the site uses GitHub Pages under `hazem-samak.github.io`. No custom domain. |
 | Developer ID signing, notarization, stapling | Blocked on Apple Developer Program approval and credentials. |
 | Launch at Login on a signed build | Blocked until a signed build exists; unverified (ad-hoc `SMAppService` returns NotFound). |

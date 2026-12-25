@@ -37,7 +37,7 @@ Safe without a live gate: reading code and docs, bundle inspection with `plutil`
 
 ### Clicking and observation
 
-Where this plan says open, click, or read a window, use `ardia computer` only if it already has the Accessibility/Screen Recording access needed to drive native macOS apps. Otherwise the owner performs every click and reports the visible text/values at the checkpoints. Do not grant new TCC permissions to the automation harness as part of this plan, and do not let automation answer macOS permission or login-approval prompts for Clot; the owner answers those.
+Where this plan says open, click, or read a window, use a computer-use helper only if it already has the Accessibility/Screen Recording access needed to drive native macOS apps. Otherwise the owner performs every click and reports the visible text/values at the checkpoints. Do not grant new TCC permissions to the automation harness as part of this plan, and do not let automation answer macOS permission or login-approval prompts for Clot; the owner answers those.
 
 ### Privacy and evidence rules
 
@@ -148,7 +148,7 @@ fi
 
 > “I approve Phase 13-A: interactive UI/History QA on `build/Phase-10/Clot.app` (0.11.9), including opening and quitting Clot, Clot’s normal read-only charge-limit check when the popover opens, changing Clot’s local settings during the test, running Clear History on backed-up test History, and restoring the backed-up History and defaults afterward.”
 
-Complete section 2 first. Do not click **Launch at Login** or any notification switch during A. Use `ardia computer` or owner clicks per section 1.
+Complete section 2 first. Do not click **Launch at Login** or any notification switch during A. Use a computer-use helper or owner clicks per section 1.
 
 - [x] **A1 Launch and status item.** Launch with `open "$BUNDLE"`. Confirm one Phase-10 process and version 0.11.9. Click the menu-bar status item and confirm the custom popover opens. A plain text menu is a failure fallback, not a normal view. *Executed: popover opened from the status item.*
 - [x] **A2 Menu bar.** With Show Percentage on, the status item shows the fresh level beside a drop, or a bolt while charging. Hover/accessibility should match the current state. A stale/unavailable reading must show an outline drop and `—`, never the old percentage. *Executed: status item showed 80% beside the drop icon.*
@@ -168,9 +168,9 @@ Complete section 2 first. Do not click **Launch at Login** or any notification s
 
 ## 4. B. Sleep and wake
 
-**Approval required (Gate B).** Only the owner initiates sleep and wake. The agent cannot continue while the Mac is asleep and must not trigger sleep or synthesize wake notifications.
+**Approval required (Gate B).** Only the owner initiates sleep and wake. The tester cannot continue while the Mac is asleep and must not trigger sleep or synthesize wake notifications.
 
-> “I approve Phase 13-B: a supervised physical sleep/wake test of Clot 0.11.9. I will initiate sleep and wake the Mac myself and record what is shown; the agent must not trigger sleep or power changes.”
+> “I approve Phase 13-B: a supervised physical sleep/wake test of Clot 0.11.9. I will initiate sleep and wake the Mac myself and record what is shown; the tester must not trigger sleep or power changes.”
 
 - [x] **B1 Preconditions.** Complete section 2. Launch Clot, open the popover, and confirm a fresh reading (note percentage, charging/power state, Updated time). Open History and ensure at least one sample exists in the current five-minute bucket (use Refresh in History if needed); record the bar and `stat` of `history.bin`. Keep the popover or History window open if you want to see it on wake, or note that you will reopen them. *Executed: fresh 80% reading on AC; last occupied pre-sleep bucket 20:20 (sample 20:22:38), `history.bin` 240 bytes.*
 - [x] **B2 Owner sleeps the Mac.** Sleep for at least 1–2 minutes. To make a History gap visible, sleep across at least one complete empty five-minute bucket—for example, start shortly after a five-minute boundary and stay asleep past the next boundary (allow roughly 6–10 minutes or longer); a 1–2 minute sleep inside one bucket may merge into the same bar, so no gap is expected and its absence is not a failure. Record sleep start and wake time. Do not use `pmset`, `caffeinate`, or a script to sleep the Mac. *Executed by the owner: sleep about 20:35–20:45 local; the system power log showed maintenance sleep intervals and a final `Wake DarkWake to FullWake` at 20:45:35 local on AC at 80%.*
@@ -280,7 +280,7 @@ done
 ```
 
 3. **Idle (closed).** Close popover, Settings, Notifications, and History. Let launch settle (about 10 s), record the first History `stat`, then sample for 60–120 s. No clicks, manual refreshes, or power changes. If the percentage/power state changes naturally, note the time; such a change is a legitimate accepted-reading save. After settling, `pgrep -fl 'Phase-10/Clot\.app/Contents/MacOS/ClotLimit$'` should return nothing.
-4. **Active, default 5 s.** Open the popover (owner click or working `ardia computer`), wait for the initial charge-limit read to settle, record the History `stat`, then sample for 60 s with the popover left open and no manual refresh. The owner signals when it is open and keeps it open. No `ClotLimit` child should remain after the initial read settles.
+4. **Active, default 5 s.** Open the popover (owner click or a working computer-use helper), wait for the initial charge-limit read to settle, record the History `stat`, then sample for 60 s with the popover left open and no manual refresh. The owner signals when it is open and keeps it open. No `ClotLimit` child should remain after the initial read settles.
 5. **Active, 1 s.** Open Settings → Power refresh → `1s`; Settings closes the popover. Reopen the popover, wait for the limit read to settle, record `stat`, and sample for 60 s. The 1 s timer updates System Load only; `history.bin` should not rewrite every second. At the end, close the popover and optionally sample 30–60 s to confirm return to idle. Restore the starting interval (default 5 s) through Settings/backup.
 6. **Optional (redacted) call stacks.** If `sample` works without elevation, `sample "$PID" 5 -file "$BACKUP/sample-idle.txt"` is read-only output. If it asks for privileges or fails, record “unavailable” and do not use `sudo`. Do not commit the raw file. No `log show`.
 
@@ -326,7 +326,7 @@ Executed with explicit owner approval on 25 December 2026, roughly 19:43–20:50
 | Field | Value |
 | --- | --- |
 | Date / local time range | 25 December 2026, roughly 19:43–20:50 local |
-| Tester (role or initials; no usernames) | Owner-assisted supervised session; owner performed clicks, sleep/wake and confirmations; agent recorded observations |
+| Tester (role or initials; no usernames) | Owner-assisted supervised session; owner performed clicks, sleep/wake and confirmations; the tester recorded observations |
 | Bundle | `build/Phase-10/Clot.app` — 0.11.9 (119), `local.clot.menubar.preview10`, ad-hoc signed |
 | Mac model / macOS version and build | Mac16,12, Apple M4, macOS 27.3 (26C62) |
 | Approvals recorded | Owner explicitly approved the full supervised session on 25 December 2026 (scope: launch preview; interactive UI/History and clear; live profiling; real notification permission/reminder; Launch at Login on/off; owner-assisted sleep/wake and optional plug/unplug; no charge-limit writes; no SMC/root/private diagnostics; cleanup). Exact wording is not reproduced here. Gates exercised: A, B, C1, E and desk-only F. C2 and D registration were not run. |

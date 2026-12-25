@@ -1,6 +1,6 @@
 # Clot roadmap
 
-**Approved 25 December 2026 · Frozen 0.12.0 Phase 10 preview (build 120) — Phase 14 Battery Info, History format v2, and Phase 16 interface work are implemented and offline-verified (final `--test` run and four ad-hoc bundle builds recorded 26 December 2026, early morning EET). The public source repository ([Hazem-Samak/clot](https://github.com/Hazem-Samak/clot), `main` @ `48eebd6`) and website ([hazem-samak.github.io/clot](https://hazem-samak.github.io/clot/)) are published; there is no GitHub release/tag, signed binary/DMG, Homebrew tap or notarization, and the 0.12.0 UI has not been live-tested. The Phase 13 live session ran the 0.11.9 (build 119) bundle.**
+**Approved 25 December 2026 · Frozen 0.12.0 Phase 10 preview (build 120) — Phase 14 Battery Info, History format v2, and Phase 16 interface work are implemented and offline-verified (final `--test` run and four ad-hoc bundle builds recorded 26 December 2026, early morning EET). The public source repository ([Hazem-Samak/clot](https://github.com/Hazem-Samak/clot); frozen 0.12.0 code commit `48eebd6`, docs/verification/publication commit `335103c`, subsequent docs/site/packaging commits leave app code and tests unchanged) and website ([hazem-samak.github.io/clot](https://hazem-samak.github.io/clot/)) are published; there is no GitHub release/tag, signed binary/DMG, Homebrew tap or notarization, and the 0.12.0 UI has not been live-tested. The Phase 13 live session ran the 0.11.9 (build 119) bundle.**
 
 Clot aims to be a free, open-source macOS battery manager that people can
 leave running every day. Keep the app native, lightweight and useful offline,
@@ -34,9 +34,9 @@ reads back as `local.clot.menubar.preview10` 0.12.0 / 120 (arm64), while
 standard/Phase 9/Phase 8.6 read back 0.4.0/4, 0.9.1/91 and 0.8.6/86. These are
 synthetic/offline results only: **none of the 0.12.0 UI or v2 persistence/upgrade
 has been live-tested, there is no v2 codec benchmark or v2→v1-downgrade
-fixture, no DMG has been built from the 0.12.0 tree, and nothing has been
-signed with a Developer ID or notarized; the source repository and website are
-public, but there is no signed binary release.** Live battery-alert
+fixture, no release DMG exists (only a removed local ad-hoc 0.12.0 DMG smoke
+test), and nothing has been signed with a Developer ID or notarized; the source
+repository and website are public, but there is no signed binary release.** Live battery-alert
 delivery, a signed Launch at Login check, quantitative energy profiling,
 interactive failure paths, additional-model/OS validation and an independent
 security review remain open. See [Phase 13 live verification](phase-13-verification.md),
@@ -289,10 +289,10 @@ published; release tooling is in [`docs/release.md`](release.md),
 **No GitHub release or tag, signed binary/DMG, Homebrew tap or notarization
 exists yet — there is nothing downloadable to install.**
 
-- [x] Prepare and publish the public GitHub repository. *Published at [Hazem-Samak/clot](https://github.com/Hazem-Samak/clot): default branch `main`, first commit `48eebd6` ("Clot 0.12.0: battery intelligence, premium UI, and release preparation"), 186 tracked files; `build/`, `dist/`, `.blood/`, `hello/`, `/clot`, design-dropdown mocks and `.DS_Store` excluded via `.gitignore`; issue templates (`bug_report.yml`, `feature_request.yml`, `config.yml`) under `.github/ISSUE_TEMPLATE/`; private vulnerability reporting enabled; no Discussions. Optional follow-ups: branch/tag protection, remote CI status check.*
+- [x] Prepare and publish the public GitHub repository. *Published at [Hazem-Samak/clot](https://github.com/Hazem-Samak/clot): default branch `main`; first/code commit `48eebd6` ("Clot 0.12.0: battery intelligence, premium UI, and release preparation"; 186 tracked files at that commit); docs/verification/publication commit `335103c`; subsequent commits are documentation/site/packaging-only and leave app code and tests unchanged; `build/`, `dist/`, `.blood/`, `hello/`, `/clot`, design-dropdown mocks and `.DS_Store` excluded via `.gitignore`; issue templates (`bug_report.yml`, `feature_request.yml`, `config.yml`) under `.github/ISSUE_TEMPLATE/`; private vulnerability reporting enabled; no Discussions. Optional follow-ups: branch/tag protection, remote CI status check.*
 - [x] Distribute source under GPL-3.0-only with the required notices. *The public `main` tree carries `LICENSE` (GPL-3.0-only), `THIRD_PARTY_NOTICES.md`, and the OpenMono fonts with `OFL.txt` and matching hashes. No tagged binary release exists yet, so no per-release source tag/archive has been created.*
 - [x] Launch the official website with supported hardware and known limitations. *Published at [https://hazem-samak.github.io/clot/](https://hazem-samak.github.io/clot/) via GitHub Pages from the orphan `gh-pages` branch (built from `site/` via `git subtree split`), also set as the repository homepage; a read-only curl check on 26 December 2026 returned HTTP 200. Download, Homebrew and donation entries remain placeholders; no custom domain.*
-- [ ] Provide a downloadable DMG installer. *`packaging/build-dmg.sh` is ready and was tested locally with the ad-hoc 0.11.9 preview; no DMG has been built from the 0.12.0 tree and ad-hoc DMGs must not be published. Blocked on Developer ID signing and notarization.*
+- [ ] Provide a downloadable DMG installer. *`packaging/build-dmg.sh` is ready; it was tested locally with the ad-hoc 0.11.9 preview and a removed local ad-hoc 0.12.0 smoke test (2,419,518 bytes; not published). No release DMG exists and ad-hoc DMGs must not be published. Blocked on Developer ID signing and notarization.*
 - [ ] Support installation through Homebrew. *`packaging/clot.rb` Cask template only (`ruby -c` passes; owner/repo set to `Hazem-Samak/clot`, `sha256` and bundle-ID placeholders remain); no tap is published.*
 - [ ] Add optional automatic updates while preserving offline use. *Design only in `docs/release.md`; no updater code, network code or dependencies were added.*
 - [ ] Offer a way to donate without restricting features. *Policy and site placeholder only; no live donation URL. Features are never gated.*

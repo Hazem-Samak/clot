@@ -1,6 +1,6 @@
 # Clot release runbook — Phase 18 (public release)
 
-**Prepared 25 December 2026; final offline verification recorded 26 December 2026 (early morning EET); updated 26 December 2026 after publication of the source repository and website. Status: public source repository [Hazem-Samak/clot](https://github.com/Hazem-Samak/clot) (`main` @ `48eebd6`) and website [hazem-samak.github.io/clot](https://hazem-samak.github.io/clot/) are published; no GitHub release/tag, no signed binary/DMG, no Homebrew tap/package and no Developer ID signing or notarization.**
+**Prepared 25 December 2026; final offline verification recorded 26 December 2026 (early morning EET); updated 26 December 2026 after publication of the source repository and website. Status: public source repository [Hazem-Samak/clot](https://github.com/Hazem-Samak/clot) (code commit `48eebd6`; docs/verification/publication update `335103c`; subsequent commits are documentation/site/packaging-only and leave app code and tests unchanged) and website [hazem-samak.github.io/clot](https://hazem-samak.github.io/clot/) are published; no GitHub release/tag, no signed binary/DMG, no Homebrew tap/package and no Developer ID signing or notarization.**
 
 Clot is in development. The public GitHub repository and the GitHub Pages
 website now exist, but there is **no stable public binary release**: no GitHub
@@ -31,23 +31,23 @@ and the 26 December 2026 publication):
 
 ## 0. Current state
 
-| Item | State at this revision (26 December 2026, early morning EET) |
+| Item | State at this revision (26 December 2026; final offline verification early morning EET, publication updates later the same day) |
 | --- | --- |
 | Phase | Phase 14 Battery Info/CSV and Phase 16 interface work are implemented and offline-verified in the frozen 0.12.0 tree (final `--test` run and all four bundle builds recorded 26 December 2026); Phase 15 research is complete; Phase 18 source repository and website are published (items 1–3), while binary release items 4–8 remain open. Phases 13 and 17 still contain open live/verification work (see `docs/roadmap.md`). |
 | Current preview (working tree) | Phase 10 preview **0.12.0**, build **120**, bundle ID `local.clot.menubar.preview10`, display name `Clot Preview`, bundle file `Clot.app`, built ad-hoc at `build/Phase-10/Clot.app` by `./menubar/build.sh --popover` (rebuilt 26 December 2026; arm64; `Info.plist` readback 0.12.0/120). **Not signed with a Developer ID, not notarized, not published, and its new UI has not been live-tested.** |
 | Latest recorded live session | The 25 December 2026 supervised session ran the earlier **0.11.9**, build **119** bundle with History format v1 (now historical; see `docs/phase-13-verification.md`). No live session has been run on 0.12.0. |
 | Standard monitor | **0.4.0**, build **4**, bundle ID `local.clot.menubar`, built ad-hoc at `build/Clot.app` by `./menubar/build.sh` (rebuilt 26 December 2026; arm64; readback confirmed). |
 | Earlier previews | Phase 9 preview 0.9.1 (91, `local.clot.menubar.preview9`); Phase 8.6 preview 0.8.6 (86, `local.clot.menubar.preview86`) — both rebuilt 26 December 2026 with readback confirmed; earlier Phase 10 preview 0.11.9 (119) was the bundle used for the 25 December live session and has been replaced at `build/Phase-10/Clot.app` by the 0.12.0 build. |
-| Next/public version | 0.12.0 / 120 is the current development preview in the public source (`main` @ `48eebd6`), not a binary release. There is no tag or GitHub release. A final public version/build and public identity are undecided; this document uses `<version>` in templates and examples for the eventual release. Do not tag, sign or announce 0.12.0 as a released binary until signing, notarization and publication actually happen. |
+| Next/public version | 0.12.0 / 120 is the current development preview in the public source (code commit `48eebd6`; docs/verification/publication update `335103c`; subsequent commits are documentation/site/packaging-only and leave app code and tests unchanged), not a binary release. There is no tag or GitHub release. A final public version/build and public identity are undecided; this document uses `<version>` in templates and examples for the eventual release. Do not tag, sign or announce 0.12.0 as a released binary until signing, notarization and publication actually happen. |
 | Signing | Ad-hoc only. `security find-identity -v -p codesigning` reports **0 valid identities**. No Developer ID, no hardened runtime, no notarization, no stapling. |
 | Launch at Login | Blocked on ad-hoc builds: `SMAppService.mainAppService.status` returned NotFound (3) from the build path and a temporary `/Applications` copy (`docs/phase-13-verification.md`). Needs a signed build and live verification. |
 | Network | The standard monitor, CLI and previews contain no network code, telemetry, analytics, accounts or credential handling. |
 | License | Original code, documentation and artwork: **GPL-3.0-only**. OpenMono Regular/SemiBold: **SIL OFL 1.1**. |
-| Public surfaces | **Published:** source repository [Hazem-Samak/clot](https://github.com/Hazem-Samak/clot) (`main`, first commit `48eebd6` "Clot 0.12.0: battery intelligence, premium UI, and release preparation", 186 tracked files; `build/`, `dist/`, `.blood/`, `hello/`, `/clot`, design-dropdown mocks and `.DS_Store` excluded via `.gitignore`, with `/dist/` added), issue templates under `.github/ISSUE_TEMPLATE/` (`bug_report.yml`, `feature_request.yml`, `config.yml` linking private vulnerability reporting and `CONTRIBUTING.md`), private vulnerability reporting enabled, no Discussions, topics `battery`, `macos`, `menu-bar`, `swift-alternative`; website [https://hazem-samak.github.io/clot/](https://hazem-samak.github.io/clot/) served by GitHub Pages from the orphan `gh-pages` branch (root, built from `site/` via `git subtree split`), also set as the repository homepage; a read-only curl check on 26 December 2026 returned HTTP 200. **Not published:** GitHub release/tag, binary/DMG, Homebrew tap, custom domain, donation URL. |
+| Public surfaces | **Published:** source repository [Hazem-Samak/clot](https://github.com/Hazem-Samak/clot) (`main`; first/code commit `48eebd6` "Clot 0.12.0: battery intelligence, premium UI, and release preparation", 186 tracked files at that commit; docs/verification/publication update `335103c`; subsequent commits are documentation/site/packaging-only and leave app code and tests unchanged; `build/`, `dist/`, `.blood/`, `hello/`, `/clot`, design-dropdown mocks and `.DS_Store` excluded via `.gitignore`, with `/dist/` added), issue templates under `.github/ISSUE_TEMPLATE/` (`bug_report.yml`, `feature_request.yml`, `config.yml` linking private vulnerability reporting and `CONTRIBUTING.md`), private vulnerability reporting enabled, no Discussions, topics `battery`, `macos`, `menu-bar`, `swift-alternative`; website [https://hazem-samak.github.io/clot/](https://hazem-samak.github.io/clot/) served by GitHub Pages from the orphan `gh-pages` branch (root, built from `site/` via `git subtree split`), also set as the repository homepage; a read-only curl check on 26 December 2026 returned HTTP 200. **Not published:** GitHub release/tag, binary/DMG, Homebrew tap, custom domain, donation URL. |
 | Local git state | `main` is clean and up to date with `origin/main`; local `build/` bundles are ignored and a local `gh-pages` branch/worktree may exist. Remote CI run status was not checked. |
 | Notary tooling | `xcrun notarytool` and `xcrun stapler` are present via Command Line Tools; no keychain profile or credentials exist. |
 | CI | `.github/workflows/macos.yml` exists on `main` and runs offline tests and both local builds on `macos-15` (arm64). It has no release or publishing job and no secrets. Remote run status not checked in this docs pass. |
-| Working tree | 0.12.0 / 120 is version-bumped and includes **History format v2** (capacity records and a discharging flag, 656,672-byte maximum; decoder reads v1), Battery Info/insights, CSV export, History chart inspection, menu-bar display options (`ClotMenuBarDisplay`), grouped Settings, onboarding (`ClotOnboardingSeen`) and the Phase 16 polish. The offline docs/privacy wording in `README.md`, `SECURITY.md`, `CONTRIBUTING.md`, `menubar/README.md`, `docs/`, `site/` and this runbook was reconciled for 0.12.0 and the site `RELEASE TODO` was removed. **Final offline verification of the frozen code was recorded on 26 December 2026 (early morning EET):** `./menubar/build.sh --test` exited 0 (menu/state 39, panel 36, preview 273, policy 12, development and release; offline notification bridge, offline History file bridge and 38 charge-status cases passed; preview lint showed only 5 pre-existing `large_copy_struct` advices), and the standard, Phase 8.6, Phase 9 and Phase 10 bundles all built with `blood check`, `check_imports`, ad-hoc signing and strict `codesign` verification passing. Still pending: **live** UI/v2 persistence/upgrade verification, a v2→v1-downgrade fixture, a v2 codec benchmark, a DMG from the 0.12.0 tree, and all Developer ID signing/notarization/publication steps. |
+| Working tree | 0.12.0 / 120 is version-bumped and includes **History format v2** (capacity records and a discharging flag, 656,672-byte maximum; decoder reads v1), Battery Info/insights, CSV export, History chart inspection, menu-bar display options (`ClotMenuBarDisplay`), grouped Settings, onboarding (`ClotOnboardingSeen`) and the Phase 16 polish. The offline docs/privacy wording in `README.md`, `SECURITY.md`, `CONTRIBUTING.md`, `menubar/README.md`, `docs/`, `site/` and this runbook was reconciled for 0.12.0 and the site `RELEASE TODO` was removed. **Final offline verification of the frozen code was recorded on 26 December 2026 (early morning EET):** `./menubar/build.sh --test` exited 0 (menu/state 39, panel 36, preview 273, policy 12, development and release; offline notification bridge, offline History file bridge and 38 charge-status cases passed; preview lint showed only 5 pre-existing `large_copy_struct` advices), and the standard, Phase 8.6, Phase 9 and Phase 10 bundles all built with `blood check`, `check_imports`, ad-hoc signing and strict `codesign` verification passing. A local ad-hoc 0.12.0 DMG smoke test was built with `packaging/build-dmg.sh` and deleted (not published; ad-hoc images are not distributable). Still pending: **live** UI/v2 persistence/upgrade verification, a v2→v1-downgrade fixture, a v2 codec benchmark, a signed/notarized release DMG, and all Developer ID signing/notarization/publication steps. |
 
 ### Phase 18 roadmap mapping
 
@@ -69,8 +69,8 @@ and the 26 December 2026 publication):
 ### 1.1 What is published
 
 The repository is public at [https://github.com/Hazem-Samak/clot](https://github.com/Hazem-Samak/clot):
-default branch `main`, first commit `48eebd6` ("Clot 0.12.0: battery intelligence, premium UI, and release preparation"),
-186 tracked files. `build/`, `dist/`, `.blood/`, `hello/`, `/clot`, the design-dropdown
+default branch `main`; code commit `48eebd6` ("Clot 0.12.0: battery intelligence, premium UI, and release preparation"; 186 tracked files at that commit); docs/verification/publication update `335103c`; subsequent commits are documentation/site/packaging-only and leave app code and tests unchanged.
+`build/`, `dist/`, `.blood/`, `hello/`, `/clot`, the design-dropdown
 mocks and `.DS_Store` are excluded via `.gitignore` (`/dist/` was added).
 
 - **Source layout** is clear and already separated by boundary:
@@ -97,8 +97,9 @@ mocks and `.DS_Store` are excluded via `.gitignore` (`/dist/` was added).
 
 ### 1.3 Repository hygiene (maintained after publication)
 
-The repository is initialised and public (`origin` = `https://github.com/Hazem-Samak/clot.git`,
-`main` @ `48eebd6`, clean and up to date with `origin/main` at this revision).
+The repository is initialised and public (`origin` = `https://github.com/Hazem-Samak/clot.git`;
+`main` tracks `origin/main` and is clean at this revision). Code commit `48eebd6`,
+docs/verification/publication update `335103c`; subsequent commits are documentation/site/packaging-only and leave app code and tests unchanged.
 Local `build/` bundles and the local `gh-pages` branch may remain in the working
 copy; both are ignored/not part of `main`. For every future commit, re-run:
 
@@ -121,7 +122,7 @@ passing `packaging/build-dmg.sh --output` a directory outside the repository.
 ### 1.4 Remaining GitHub actions
 
 Done on the public repository: created and pushed ([Hazem-Samak/clot](https://github.com/Hazem-Samak/clot),
-`main` @ `48eebd6`, default branch `main`); private vulnerability reporting
+default branch `main`; code commit `48eebd6`; docs/verification/publication update `335103c`; subsequent commits documentation/site/packaging-only); private vulnerability reporting
 enabled (PUT 204); issue templates added under `.github/ISSUE_TEMPLATE/`
 (`bug_report.yml` asks for variant/version/build — standard 0.4.0, Phase 9
 0.9.1, Phase 10 0.12.0; latest live session was 0.11.9 — plus macOS build, Mac
@@ -261,7 +262,7 @@ GitHub Pages serves the **orphan `gh-pages` branch at its root**, built from
 homepage and canonical site URL. A read-only `curl` check on 26 December 2026
 returned HTTP 200 at the canonical URL. There is no custom domain. The
 repository is public at [Hazem-Samak/clot](https://github.com/Hazem-Samak/clot)
-(`main` @ `48eebd6`).
+(code commit `48eebd6`; docs/verification/publication update `335103c`).
 
 `site/` is a static, self-contained site:
 
@@ -320,8 +321,10 @@ were not independently re-run after publication.
 - **Launch at Login is blocked on ad-hoc builds** (`SMAppService` NotFound) and
   needs a signed build and live verification.
 - Do not claim verified live battery-alert delivery, quantitative energy
-  profiling, the temperature registry fallback, plugged-in charge-limit changes,
-  Intel support, or macOS versions other than the tested Mac16,12 on macOS 27.3.
+  profiling, a temperature registry fallback (none is implemented; desk
+  research only, conditional on a supervised observation), plugged-in
+  charge-limit changes, Intel support, or macOS versions other than the tested
+  Mac16,12 on macOS 27.3.
 - State that 0.12.0's new UI (Battery Info, CSV export, History inspection,
   menu-bar display picker, onboarding, Settings sections, polish/Reduce Motion)
   is offline-verified only and has not been live-tested or visually verified;
@@ -382,8 +385,7 @@ It never builds, modifies, launches or uploads the app. In order it:
    symlink), an existing checksum file that is not a Clot checksum, and
    missing/foreign app bundles. If the output directory is inside the
    repository, it prints a warning that artifacts should stay out of commits
-   (the script's warning text still says `dist/` is not git-ignored; `/dist/`
-   is now in `.gitignore`).
+   and ad-hoc images must never be published (`/dist/` is now in `.gitignore`).
 4. Copies the app with `ditto` into a temporary staging directory with an
    `Applications` symlink and creates the image with:
    `hdiutil create -volname Clot -srcfolder <staging> -ov -format UDZO`.
@@ -436,8 +438,11 @@ hdiutil detach "$MNT" && rmdir "$MNT"
 Do not launch the app from the mounted image as part of packaging checks.
 
 These commands are the current-tree instructions. The 0.12.0 app bundles were
-built on 26 December 2026 and `sh -n packaging/build-dmg.sh` passes, but **no
-DMG has been built from the 0.12.0 tree yet**. The recorded test below is
+built on 26 December 2026 and `sh -n packaging/build-dmg.sh` passes. A local
+ad-hoc 0.12.0 DMG smoke test was built with this script into a temporary
+`build/` subdirectory on 26 December 2026 (2,419,518 bytes; checksum verified;
+image and checksum deleted; never published — ad-hoc images are not
+distributable). **No release DMG exists.** The recorded test below is
 historical, from 0.11.9.
 
 **Historical local test record — 25 December 2026, 0.11.9 preview.** Ran with
@@ -464,8 +469,8 @@ hashes differ between runs) into a temporary output directory, before the
   (`CFBundleExecutable=Other`), `--notarize` without `--sign`, `--notarize`
   with a non-Developer-ID `--sign` value, and `--notarize` against the ad-hoc
   app. Running with the default output directory warned that `dist/` is inside
-  the repository and not git-ignored (true at the time; `/dist/` is now in
-  `.gitignore`).
+  the repository; the warning text was later updated now that `/dist/` is in
+  `.gitignore`.
 - macOS 27.3 prints `hdiutil: WARNING: 'hdiutil create -volname ...' is
   deprecated` in favour of `diskutil image create`; the image is still created
   and verified. The script keeps `hdiutil create` as required for compatibility.
@@ -748,8 +753,8 @@ under `CONTRIBUTING.md` and `SECURITY.md` before implementation.
 - `site/index.html` has a visible **Donations — Optional. Never required.**
   section with a disabled "Donation link coming soon" element and a note that
   no payment link is live, plus an HTML comment marking the owner TODO.
-- `README.md` was not changed in this pass. The integration/docs writer can add
-  an optional short section once the owner supplies a URL, for example:
+- `README.md` currently has no donation section. If the owner supplies a
+  verified URL, add an optional short section, for example:
 
   ```md
   ## Support Clot
@@ -1064,7 +1069,7 @@ Notes:
       `clotHistoryInspect:`, `clotOnboardingNext:` and `clotBatteryInfo:` are
       present only in the Phase-10 binary; it contains the insights/onboarding
       strings and `clot_history_export_path`/`clot_history_save`, and imports
-      `NSTimeZone`/`localTimeZone`/`secondsFromGMT`.
+      `NSTimeZone` and the `localTimeZone`/`secondsFromGMT` Objective-C selector strings (only `NSTimeZone` is an imported symbol).
 - [x] `--preview` and `--experimental` also built, passed `blood check` /
       `check_imports` / strict `codesign` verification and read back as
       `local.clot.menubar.preview9` 0.9.1 / 91 and
@@ -1117,8 +1122,8 @@ Notes:
       excluded from git and archives; screenshots are simulated; site uses only
       cleared assets and fonts with `OFL.txt`.
 - [ ] `git status`/`git ls-files` review: no `build/`, `dist/`, `.DS_Store`,
-      credentials, certificates, `.env*` or design references (the published
-      `main` at `48eebd6` had 186 tracked files with those exclusions; local
+      credentials, certificates, `.env*` or design references (the first/code
+      commit `48eebd6` had 186 tracked files with those exclusions; local
       `build/` and `gh-pages` remain ignored/untracked); CI workflow is
       unchanged and green on the release commit (remote CI status not checked
       in this pass).
@@ -1198,19 +1203,19 @@ Notes:
 | Apple Developer Program membership approved | Owner (paid) | Developer ID certificate, notarization, signed Launch at Login verification | No membership exists here; nothing was enrolled or purchased. |
 | Developer ID Application certificate in login keychain | Owner | Signing the app/DMG with hardened runtime + timestamp | `security find-identity -v -p codesigning` → 0 identities today. |
 | Notary credentials (`notarytool store-credentials`) | Owner | `--notarize`, stapling, Gatekeeper acceptance | Keep in login keychain only; never in repo/CI logs. |
-| Final public version, bundle identifier and display name | Owner + integration | Signing, DMG naming, cask `zap` paths, History/preferences continuity | 0.12.0 / 120 is the current in-tree preview version (not signed, notarized or published); preview ID is `local.clot.menubar.preview10`, display "Clot Preview". The final public version/ID remain undecided. |
-| ~~Public GitHub repository, private vulnerability reporting, issue templates~~ | Owner | Public source distribution, security reporting | **Done 26 December 2026:** [Hazem-Samak/clot](https://github.com/Hazem-Samak/clot) published (`main` @ `48eebd6`, 186 tracked files); private vulnerability reporting enabled; issue templates under `.github/ISSUE_TEMPLATE/`; homepage set to Pages URL; topics set; no Discussions. Still open: branch/tag protection, optional Discussions/Sponsors, remote CI run status (not checked). |
+| Final public version, bundle identifier and display name | Owner + integration | Signing, DMG naming, cask `zap` paths, History/preferences continuity | 0.12.0 / 120 is the current in-tree preview version (not signed, notarized or released as a binary; source repo/site are public); preview ID is `local.clot.menubar.preview10`, display "Clot Preview". The final public version/ID remain undecided. |
+| ~~Public GitHub repository, private vulnerability reporting, issue templates~~ | Owner | Public source distribution, security reporting | **Done 26 December 2026:** [Hazem-Samak/clot](https://github.com/Hazem-Samak/clot) published (code commit `48eebd6`, docs/verification/publication update `335103c`, 186 tracked files at the first commit); private vulnerability reporting enabled; issue templates under `.github/ISSUE_TEMPLATE/`; homepage set to Pages URL; topics set; no Discussions. Still open: branch/tag protection, optional Discussions/Sponsors, remote CI run status (not checked). |
 | ~~Domain, hosting and site deployment~~ | Owner | Official website launch | **Done 26 December 2026:** GitHub Pages from orphan `gh-pages` at [https://hazem-samak.github.io/clot/](https://hazem-samak.github.io/clot/) (curl HTTP 200); no custom domain; download/Homebrew/donation placeholders remain until a signed release exists. |
-| GitHub release/tag and public binary download | Blocked by signing | Downloadable DMG, cask URL/sha256, release notes | No release or tag exists. A local ad-hoc DMG was built only for testing with 0.11.9 and must not be published; no DMG has been built from the 0.12.0 tree. |
+| GitHub release/tag and public binary download | Blocked by signing | Downloadable DMG, cask URL/sha256, release notes | No release or tag exists. Local ad-hoc DMGs were built only for testing (0.11.9 preview; plus a removed 0.12.0 smoke test, 2,419,518 bytes) and must not be published; no release DMG exists. |
 | Homebrew tap creation and publication | Owner | `brew install --cask clot` | Template only in the public repo (`Hazem-Samak/clot` URLs, `sha256`/bundle-ID placeholders); `ruby -c` passes; no tap exists. |
 | Signed-build Launch at Login verification | Owner (after signing) | Claiming Launch at Login works | Ad-hoc `SMAppService` returns NotFound; unverified. |
-| Live battery-alert delivery, quantitative energy profiling, temperature fallback, plugged-in charge-limit decision | Owner (supervised, separate approvals) | Claiming those Phase 13/17 items | Open in `docs/roadmap.md`; none run here. |
+| Live battery-alert delivery, quantitative energy profiling, temperature fallback (none is implemented; desk research only, conditional on a supervised observation), plugged-in charge-limit decision | Owner (supervised, separate approvals) | Claiming those Phase 13/17 items | Open in `docs/roadmap.md`; none run here. |
 | Optional automatic-update decision and security review | Owner + engineering | In-app updates | Design only; no code/dependencies added; recommended to ship without an in-app updater first. |
 | Donation URL (optional) | Owner | Live donation link | None exists; site placeholder only; features are never gated. |
 | Legal review of GPL/third-party notices and private-API risk (optional) | Owner | Extra assurance before public launch | Not legal advice; existing license files were not changed. |
 | ~~Add `dist/` to `.gitignore` or always build outside the repo~~ | Integration | Avoiding accidental commit of DMG artifacts | **Done:** `/dist/` was added to `.gitignore`; `build/` and `dist/` are excluded from the public repo. `build-dmg.sh` still warns when the output is inside the repository. |
 | ~~Reconcile History v2 / insights / onboarding / version wording in site, README, SECURITY and release docs~~ | Integration | Accurate privacy claims and release notes | **Resolved in the offline 0.12.0 docs pass** for the current tree: site, README, SECURITY, CONTRIBUTING, menubar/README, docs/, packaging/README and this runbook now describe 0.12.0/120 and History v2; site `RELEASE TODO` removed (§9.1). Re-check only if code/claims change. |
-| Final 0.12.0 offline verification (frozen code) | Integration | Release evidence for 0.12.0 | **Recorded 26 December 2026 (early morning EET):** `--test` exit 0 (39/36/273/12 in dev and release; notification fake, History file bridge, 38 charge-status cases); all four menu-bar variants built ad-hoc with `blood check`/`check_imports`/strict `codesign`; Phase-10 readback 0.12.0/120; new selectors only in Phase-10. No DMG from the 0.12.0 tree. |
+| Final 0.12.0 offline verification (frozen code) | Integration | Release evidence for 0.12.0 | **Recorded 26 December 2026 (early morning EET):** `--test` exit 0 (39/36/273/12 in dev and release; notification fake, History file bridge, 38 charge-status cases); all four menu-bar variants built ad-hoc with `blood check`/`check_imports`/strict `codesign`; Phase-10 readback 0.12.0/120; new selectors only in Phase-10. A local ad-hoc 0.12.0 DMG smoke test (2,419,518 bytes, 26 December 2026) was built and deleted; not published. |
 | Live UI and persistence verification for 0.12.0: Battery Info/CSV export dialog, v2 persistence and v1→v2 upgrade, History inspection, menu-bar display picker, onboarding, Settings layout/Reduce Motion/VoiceOver, plus confirm the built bundle's live UI matches the offline checks | Owner + integration (fresh approval required for live checks) | Claiming the new UI works in a running app | Not done; needs supervised approval. The 25 December live session covers 0.11.9/119 and History v1 only. No v2→v1-downgrade fixture and no v2 codec benchmark exists; the only benchmark is v1. |
 
 ### What was done and verified (offline only)
@@ -1220,8 +1225,8 @@ Notes:
 - `./menubar/build.sh --test` **exit 0**: menu/state + presentation **39**, panel **36**, preview **273**, policy **12**, in development and release. Offline notification bridge passed; offline History file bridge passed; offline charge-status **38 cases passed**. Preview lint showed only 5 pre-existing `large_copy_struct` advices (`CapacityHistory`, `History`, `HistoryData`, `LoadHistory`, `RuntimeSession`).
 - `./menubar/build.sh --popover`, `--preview`, `--experimental` and the default standard build all succeeded; `blood check`, `check_imports`, ad-hoc signing and `codesign --verify --deep --strict` passed for all four.
 - Built bundles (arm64): `build/Phase-10/Clot.app` = `local.clot.menubar.preview10` **0.12.0 / 120**; `build/Phase-9/Clot.app` = `local.clot.menubar.preview9` 0.9.1 / 91; `build/Phase-8.6/Clot.app` = `local.clot.menubar.preview86` 0.8.6 / 86; `build/Clot.app` = `local.clot.menubar` 0.4.0 / 4.
-- Symbol/import check: `clotHistoryInspect:`, `clotOnboardingNext:` and `clotBatteryInfo:` present only in the Phase-10 binary, absent from standard/Phase 9/Phase 8.6. The Phase-10 binary contains the insights/onboarding strings and `clot_history_export_path`/`clot_history_save`, and imports `NSTimeZone`/`localTimeZone`/`secondsFromGMT`; standard, Phase 9 and Phase 8.6 are unaffected.
-- `sh -n menubar/build.sh`, `sh -n packaging/build-dmg.sh` and `ruby -c packaging/clot.rb` passed; docs link/anchor validation (1000+ relative links across 22 Markdown files), Markdown fence balance and site HTML checks passed. **No DMG was built from the 0.12.0 tree**, no Developer ID signing or notarization was attempted, and no live UI/v2 persistence/upgrade test was run. Still missing: a v2→v1-downgrade fixture, a v2 codec benchmark (the only benchmark is v1), and live verification of the 0.12.0 UI.
+- Symbol/import check: `clotHistoryInspect:`, `clotOnboardingNext:` and `clotBatteryInfo:` present only in the Phase-10 binary, absent from standard/Phase 9/Phase 8.6. The Phase-10 binary contains the insights/onboarding strings and `clot_history_export_path`/`clot_history_save`, and imports `NSTimeZone` and the `localTimeZone`/`secondsFromGMT` Objective-C selector strings (only `NSTimeZone` is an imported symbol); standard, Phase 9 and Phase 8.6 are unaffected.
+- `sh -n menubar/build.sh`, `sh -n packaging/build-dmg.sh` and `ruby -c packaging/clot.rb` passed; docs link/anchor validation (1000+ relative links across 22 Markdown files), Markdown fence balance and site HTML checks passed. A local **ad-hoc 0.12.0 DMG smoke test** was built with `packaging/build-dmg.sh` on 26 December 2026 (2,419,518 bytes, checksum verified, temporary `build/` output removed; the revised in-repo warning printed; not published), no Developer ID signing or notarization was attempted, and no live UI/v2 persistence/upgrade test was run. Still missing: a v2→v1-downgrade fixture, a v2 codec benchmark (the only benchmark is v1), and live verification of the 0.12.0 UI.
 
 *The subsection below records the earlier Phase 18 preparation pass with the 0.11.9 preview.*
 

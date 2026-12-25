@@ -450,9 +450,7 @@ the same time range. Clot remembers both selections until you quit; they are
 not saved. [Saved History](#saved-history-0118) covers what Power History
 keeps across restarts.
 
-<img src="../docs/power-light.png" width="350" alt="Simulated 24-hour power chart in Light mode"> <img src="../docs/power-dark.png" width="350" alt="Simulated six-hour power chart and estimated runtime in Dark mode">
-
-*Simulated examples of the 24-hour and 6-hour views.*
+*Screenshots of the 0.12.0 Power view have not been regenerated (that needs a live launch, which was not approved). Older simulated Power renders were removed from this guide because their footer said “History clears when you quit Clot.”, which is obsolete: since 0.11.8 History is saved locally for up to 30 days and is removed only by **Clear History…**.*
 
 Clot samples System Load when it accepts a battery reading, even with
 History closed. The dropdown’s faster refresh timer never adds samples.
@@ -530,10 +528,7 @@ Closing the window preserves History, and the Phase 10 preview keeps it across
 restarts for up to 30 days; see [Saved History](#saved-history-0118). Older
 tooltips show days, such as `2d 3h ago`.
 
-<img src="../docs/history-light.png" width="350" alt="Simulated 24-hour battery history with a long gap in Light mode"> <img src="../docs/history-dark.png" width="350" alt="Simulated 6-hour history with charging highlighted in Dark mode">
-
-*Simulated examples of the 24-hour and 6-hour views; the picker also offers
-7 Days and 30 Days.*
+*Screenshots of the 0.12.0 History view (including the new column-inspection capsule and footer caption) have not been regenerated (that needs a live launch, which was not approved). Older simulated History renders were removed because their footer said “History clears when you quit Clot.”, which contradicts saved History since 0.11.8; the picker offers 6 Hours, 24 Hours, 7 Days and 30 Days.*
 
 With **Show Battery Details** enabled, the popover can show the macOS
 estimate for time remaining on battery or time to full while charging.
@@ -564,7 +559,9 @@ timer.
 
 ### Appearance and settings (0.10.1)
 
-<img src="../docs/settings-light.png" width="325" alt="Light settings with menu-bar, detail and login switches"> <img src="../docs/settings-dark.png" width="325" alt="The same Clot settings in Dark mode">
+<img src="../docs/settings-light.png" width="325" alt="Pre-0.12.0 simulated settings in Light mode showing Version 0.11.7 and the older menu-bar, detail and login switches"> <img src="../docs/settings-dark.png" width="325" alt="Pre-0.12.0 simulated settings in Dark mode showing Version 0.11.7 and the older layout">
+
+*Simulated pre-0.12.0 Settings render (Version 0.11.7 and older layout), kept for historical reference only. In 0.12.0 Settings has grouped cards (**Appearance & power**, **Menu bar & startup**), a three-way **Menu bar** picker replacing Show Percentage, and **Battery Info…** in the footer; no 0.12.0 Settings screenshot has been rendered.*
 
 Open **Settings** in the popover. Changes take effect immediately; **Done**
 closes the window. **System** follows macOS and is the default. **Light** and

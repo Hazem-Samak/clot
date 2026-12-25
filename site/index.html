@@ -311,7 +311,8 @@
             bundle builds only and have <strong>not</strong> been live-tested or visually
             verified. Still unverified or blocked: Launch at Login
             (the ad-hoc bundle gets <code>SMAppService</code> NotFound), live battery-alert
-            delivery, quantitative energy profiling, the temperature registry fallback,
+            delivery, quantitative energy profiling, a temperature registry fallback (none is
+            implemented; desk research only, conditional on a supervised observation),
             plugged-in charge-limit changes, a physical cutoff above 80%, and any model or
             macOS version other than Mac16,12 on macOS 27.3 (26C62). The 100% choice has only
             been tested in simulation.
@@ -391,7 +392,7 @@
             <h3>What stays on your Mac</h3>
             <ul class="check-list">
               <li><strong>Preferences</strong> (previews only) live in local defaults for the build’s own bundle identifier; the standard monitor stores none. The 0.12.0 preview keeps its display option (<code>ClotMenuBarDisplay</code>), alert/reminder settings and <code>ClotOnboardingSeen</code> there.</li>
-              <li><strong>History</strong> (Phase 10 preview only, format v2, largest valid file 656,672 bytes): per occupied five-minute bucket for up to 30 days — battery level, low/high, charging and discharging flags and sample times; System Load sample count, sum, peak and latest time; and aggregate battery capacity (design and full-charge capacity in mAh with the latest reading time). Kept in:<code class="path">~/Library/Application Support/local.clot.menubar.preview10/history.bin</code></li>
+              <li><strong>History</strong> (Phase 10 preview only, format v2, largest valid file 656,672 bytes): per occupied five-minute bucket for up to 30 days — battery level, low/high, charging and discharging flags and sample times; System Load sample count, sum, peak and latest time; and aggregate battery capacity (design and full-charge capacity in mAh with the latest reading time). Kept in: <code class="path">~/Library/Application Support/local.clot.menubar.preview10/history.bin</code></li>
               <li>The History file is created with mode 0600 in a 0700 directory, replaces atomically, refuses symlinks and non-regular files, and contains no serial numbers, hardware identifiers, usernames, hostnames or paths. Battery Info computes its estimates locally from this file; the runtime (24h) estimate is shown only while the newest recorded sample is at most 30 minutes old.</li>
               <li><strong>CSV export</strong> runs only on an explicit <strong>Export CSV…</strong> click and writes 13 aggregate columns with UTC timestamps — bucket times, battery levels/flags, System Load numbers and capacity values, with no serial numbers, usernames, hostnames, paths or credentials — to <code class="path">~/Downloads/Clot-History-YYYYMMDD-HHMMSS.csv</code>. Exported files stay until you delete them.</li>
               <li>Clear History in the History window, or quit Clot and delete the file. Clear History does not delete previously exported CSV files. Older v1-only builds reject a v2 file and start with empty History; existing v1 files upgrade to v2 on the next save.</li>

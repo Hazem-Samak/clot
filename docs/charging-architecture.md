@@ -164,7 +164,7 @@ For **CSV export** (0.12.0), `history_file.m` also exposes
 `~/Downloads/Clot-History-YYYYMMDD-HHMMSS.csv` with a validated 15-character
 UTC timestamp and creates no file. `insights.blood` calls
 `clot_history_export_path` and then the existing atomic `clot_history_save`,
-which accepts any absolute destination for this purpose (still using the
+which accepts any destination path (absolute or relative; a bare filename resolves in the current directory) for this purpose, while `insights.blood` supplies the absolute Downloads path (still using the
 unique sibling temp file, `O_EXCL`/`O_NOFOLLOW`, `0600`, `fsync`, checked close
 and atomic rename). Export runs only from the explicit `clotInsightsExport:`
 button click and never on open, a timer or in the background.
