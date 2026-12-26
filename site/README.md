@@ -120,8 +120,9 @@ app launched, no hardware test.
   donations collected; charge control only on Mac16,12 / macOS 27.3 (26C62); 0.12.0
   has a [short live test on one Mac](../docs/phase-20-verification.md) covering
   onboarding, the popover, Settings, Battery Info, History upgrade, backup,
-  relaunch, export and clearing. Recovery failures have only been tested
-  offline. Keep the 0.11.9 sleep/wake and reminder evidence separate. Offline
+  relaunch, export and clearing. A follow-up [live check](../docs/phase-20-verification.md#follow-up-damaged-and-unsupported-history)
+  covered damaged and unknown-format History files; other recovery faults remain
+  offline-only or unverified. Keep the 0.11.9 sleep/wake and reminder evidence separate. Offline
   totals 403 tests per mode — 39 menu/state, 23 CLI policy, 39 panel, 290 preview
   (including 7 History recovery/protection), 12 policy — plus both bridges, 38
   charge-status cases, 62 PowerUI guards and the window-presentation fixture; five

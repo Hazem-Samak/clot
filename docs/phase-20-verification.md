@@ -59,9 +59,32 @@ remained. The temporary apps, test preferences, History, export and captures
 were removed. The regular preview's Application Support directory remained
 absent. No raw readings, screenshots or exported files are included here.
 
-Damaged files, conflicts and blocked saves remain covered by offline tests.
-This session did not exercise the normal bundle identity, notification
+The initial session did not exercise the normal bundle identity, notification
 delivery, login items, charge changes, sleep/wake, adapter transitions or
 other Mac and OS combinations. The [extended stability plan](compatibility-security.md#73-extended-supervised-stability-test-plan-proposal-requires-fresh-approval)
 requires separate approval. The [earlier 0.11.9 session](phase-13-verification.md)
 records sleep/wake and reminder evidence for that build.
+
+## Follow-up: damaged and unsupported History
+
+On 26 December 2026, a second supervised session used merged commit `a1dcdd8`
+on the same Mac. The 0.12.0 (120) preview used a fresh, temporary bundle ID
+with onboarding marked complete. Each synthetic file contained one older
+reading. Neither file was a copy of user History.
+
+| Input | What Clot showed | Recovery check |
+| --- | --- | --- |
+| Unknown version (99), valid checksum | History showed “History format is unknown.” Battery Info identified the unknown format and explained that readings were in memory only. | After confirming Clear History, the warning disappeared. The next observed file was a private v2 store with a valid checksum and one fresh reading. |
+| Version 2, one incorrect checksum bit | History showed “Saved History is damaged.” Battery Info identified the damaged file and explained that readings were in memory only. | Cancel kept the file and warning. After quitting, the tester replaced the file with its known-good counterpart. On relaunch the chart showed the original reading and a new one, and the warning cleared. The v2 checksum and original record bytes were verified. |
+
+For both inputs the chart initially showed only a current reading. Refresh,
+quit and relaunch left the input bytes, inode and modification time unchanged.
+Neither case created `history.v1.bin`. The warnings offered relaunch or Clear
+History. Replacing the damaged file was a manual test step; Clot did not
+repair it automatically.
+
+The test app was closed and its files, preferences, builds and captures were
+removed. The regular preview folder remained absent. No charging settings
+were changed. File permission errors, oversized files, symbolic links, backup
+conflicts and failed writes were outside this live session. The extended
+stability and energy assessment remains open.

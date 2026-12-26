@@ -155,7 +155,7 @@ The 0.12.0 windows and chart interactions are covered by the offline model
 tests and static/build checks listed under [Verification scope](#verification-scope).
 The [Phase 20 session](../docs/phase-20-verification.md) exercised onboarding,
 Settings, the popover, Battery Info, CSV export and History on one Mac.
-Recovery from damaged or unsupported files has only been tested offline.
+A follow-up [Phase 20 check](../docs/phase-20-verification.md#follow-up-damaged-and-unsupported-history) covered damaged and unknown-format History files live; other recovery faults remain offline-only or unverified.
 
 ### Saved History (0.11.8)
 
@@ -425,8 +425,10 @@ link or restore failed), the footer says readings are in memory only with
 original file was left untouched. The Battery Info window and CSV export
 (fields/contents) were exercised in the short [Phase 20 live
 session](../docs/phase-20-verification.md); visual/layout verification,
-collision/failure alerts and unsupported/corrupt/blocked recovery remain
-offline-tested only.
+collision/failure alerts remain offline-tested only; the follow-up
+[Phase 20 check](../docs/phase-20-verification.md#follow-up-damaged-and-unsupported-history) covered damaged and
+unknown-format files in History and Battery Info, while other recovery faults
+remain offline-only or unverified.
 
 The standard, Phase 9 and Phase 8.6 builds do not save History.
 
