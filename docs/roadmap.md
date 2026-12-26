@@ -7,8 +7,9 @@ is an explicit opt-in.
 
 - **Verified live:** [Phase 20](phase-20-verification.md) covered startup,
   display settings, History, Battery Info and CSV export in the 0.12.0 preview
-  on one Mac. [Phase 13](phase-13-verification.md) covered sleep/wake and a
-  daily reminder on 0.11.9.
+  on one Mac. A [follow-up](phase-20-verification.md#follow-up-damaged-and-unsupported-history) covered damaged and
+  unknown-format History files. [Phase 13](phase-13-verification.md) covered
+  sleep/wake and a daily reminder on 0.11.9.
 - **Verified offline:** the [overnight review](overnight-review.md) covers
   0.12.0 (120), the four local builds, compatibility guards and native views
   rendered with synthetic readings. Phase 19 is merged (#2). The current branch
@@ -16,7 +17,7 @@ is an explicit opt-in.
   including 7 History recovery/protection tests, 12 policy), both bridges, 38
   charge-status cases, 62 PowerUI guards and the window-presentation fixture.
   See the [History v2 report](history-v2.md) before trying a different version.
-- **Next:** a 24-hour stability and energy run, recovery from damaged files,
+- **Next:** a 24-hour stability and energy run, other recovery faults,
   more Mac and OS combinations, and external security review.
   Live tests require separate approval.
 
@@ -178,9 +179,10 @@ file bridges; preview includes 33 store, 40 Insights, 27 settings-model and 5
 selection tests ([overnight-review.md](overnight-review.md)); the 273-preview
 totals above remain historical for the original code. The short Phase 20 live
 session exercised Battery Info and CSV export/contents
-([phase-20-verification.md](phase-20-verification.md)); export collision/failure
-alerts, visible unsaved state and unsupported/corrupt/blocked recovery remain
-offline-tested only.
+([phase-20-verification.md](phase-20-verification.md)); a
+[follow-up](phase-20-verification.md#follow-up-damaged-and-unsupported-history) covered damaged and unknown-format files,
+while export collision/failure alerts, visible unsaved state and other recovery
+faults remain offline-only or unverified.
 
 ## Phase 15 — Advanced charging research
 
@@ -366,7 +368,9 @@ separate approval. Only items with recorded evidence are checked.
   data: onboarding, display settings, a v1 upgrade and backup, Battery Info,
   export, restart, History charts and Clear History.
 - [x] Record short open and closed CPU, memory and file replacement samples.
-- [ ] Verify recovery from damaged or unsupported files in the app.
+- [x] Verify recovery from damaged or unsupported files in the app. Damaged and
+  unknown-format files were checked in the [Phase 20 follow-up](phase-20-verification.md#follow-up-damaged-and-unsupported-history);
+  other recovery faults remain offline-only or unverified.
 - [ ] Complete the [extended stability plan](compatibility-security.md#73-extended-supervised-stability-test-plan-proposal-requires-fresh-approval)
   with separate approval, including sleep/wake and adapter transitions.
 

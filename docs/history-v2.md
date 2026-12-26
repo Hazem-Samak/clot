@@ -5,7 +5,8 @@ rejection fixture coverage, safe v1 upgrade coverage, and a repeatable release
 benchmark of the v2 codec. The coverage and benchmark sections here are
 synthetic and offline. The [Phase 20 session](phase-20-verification.md)
 checked a synthetic v1 upgrade, private backup and v2 restore on one Mac
-using a separate bundle ID. Format details
+using a separate bundle ID; a later [follow-up](phase-20-verification.md#follow-up-damaged-and-unsupported-history)
+covered damaged and unknown-format files. Format details
 and storage/clearing guidance are in
 [menubar/README.md](../menubar/README.md#saved-history-0118);
 the codec contract is in
@@ -210,6 +211,7 @@ stops if it cannot be removed (preserving `history.bin`), then attempts
 it also clears in-memory History, leaving exported CSV files and other manual
 backups until you delete them. See
 [menubar/README.md](../menubar/README.md#saved-history-0118) for clearing
-details. The live session covered successful export, restart and clearing.
-Long-term persistence, damaged or unsupported files and backup conflicts
-still need live verification.
+details. The live session covered successful export, restart and clearing,
+and a [follow-up](phase-20-verification.md#follow-up-damaged-and-unsupported-history) covered damaged and unknown-format
+files. Long-term persistence, backup conflicts and other recovery faults still
+need live verification.
