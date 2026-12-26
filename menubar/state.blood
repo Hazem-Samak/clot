@@ -193,8 +193,8 @@ pub fn menu_transition(mut state: MenuState, event: u32, reading: BatteryReading
         state.in_flight = false
         let current = !state.sleeping && state.read_generation == state.generation
         if !current {
-            // Late completion from before sleep; discard it even while still asleep.
-            // A wake that arrived while the old read owned the slot leaves one follow-up.
+            // Sleep or a missed dispatch invalidated this read. Discard its
+            // result, but honor a later wake or manual refresh once.
             if !state.sleeping && state.pending {
                 return menu_begin_read(mut state, true)
             }
@@ -280,14 +280,22 @@ pub fn menu_retry_timer_failed(mut state: MenuState) -> u32 {
 
 /// Handles failure to create the zero-delay dispatch timer for a pending update. Automatic
 /// updates become unavailable and the prior reading is cleared and marked stale, so a lost
-/// update cannot leave an old percentage presented as current. Returns a repaint flag only
-/// when state changed; manual refresh and wake still recover.
+/// update cannot leave an old percentage presented as current. An in-flight read started
+/// before the failure is invalidated so its late completion is discarded. A manual or wake
+/// follow-up pending after automatic updates were already disabled is kept for completion.
+/// Returns a repaint flag only when state changed; manual refresh and wake still recover.
 pub fn menu_dispatch_timer_failed(mut state: MenuState) -> u32 {
     if state.torn_down || !state.dispatch_queued || !state.pending { return 0u32 }
+    state.dispatch_queued = false
+    // In manual mode only the in-flight read can have deferred a refresh.
+    // Its completion will consume that request even without a timer.
+    if !state.automatic { return 0u32 }
     state.automatic = false
     state.pending = false
-    state.dispatch_queued = false
     state.stale = true
     state.reading = BatteryReading.from_sample(BatterySample.unavailable())
+    if state.in_flight && state.read_generation == state.generation {
+        state.generation += 1u64
+    }
     MENU_FLAG_RENDER
 }
