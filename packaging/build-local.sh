@@ -29,6 +29,7 @@ POPOVER=0 OFFLINE=0 CI=0
 WORK= BLOOD_DIR=
 
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+has_line() { printf '%s\n' "$1" | grep -Fx -- "$2" >/dev/null 2>&1; }
 usage() {
     cat >&2 <<EOF
 usage: $0 [--popover] [--offline]
@@ -91,7 +92,13 @@ blood_ok() {
     return 1
 }
 
+# Bash can return a relative path here. Keep the compiler we checked first
+# on PATH even after the build changes to its temporary staging directory.
 installed=$(command -v blood 2>/dev/null || true)
+case $installed in
+    /*|'') ;;
+    *) installed="$(pwd -P)/$installed" ;;
+esac
 if [ -n "$installed" ] && blood_ok "$installed"; then
     BLOOD_EXE=$installed
     printf 'using installed Blood %s: %s\n' "$BLOOD" "$BLOOD_EXE"
@@ -104,7 +111,8 @@ else
     fi
     command -v curl >/dev/null 2>&1 || die "curl not found (needed once to download Blood $BLOOD)"
     printf 'downloading official Blood %s toolchain (build tooling only; Clot itself has no network code):\n  %s\n' "$BLOOD" "$BLOOD_URL" >&2
-    curl -fsSL --retry 2 --proto '=https' --proto-redir '=https' -o "$WORK/$BLOOD_ARCHIVE" "$BLOOD_URL" \
+    curl -q -fsSL --connect-timeout 15 --max-time 300 --retry 2 --retry-delay 2 --retry-max-time 300 \
+        --proto '=https' --proto-redir '=https' -o "$WORK/$BLOOD_ARCHIVE" "$BLOOD_URL" \
         || die "failed to download Blood $BLOOD"
     printf '%s  %s\n' "$BLOOD_SHA" "$BLOOD_ARCHIVE" | (cd "$WORK" && shasum -a 256 -c - >/dev/null) \
         || die "SHA-256 verification failed for $BLOOD_ARCHIVE; refusing to extract or use it"
@@ -116,8 +124,16 @@ else
     BLOOD_EXE=$exe
 fi
 BLOOD_DIR=$(dirname -- "$BLOOD_EXE")
+case $BLOOD_DIR in /*) ;; *) die "cannot resolve Blood directory: $BLOOD_DIR" ;; esac
 
 # --- build and verify local ad-hoc bundles ---------------------------------
+verify_signature() {
+    info=$(codesign -dv --verbose=4 "$1" 2>&1) || die "$label: cannot read $2 signature"
+    has_line "$info" "Signature=adhoc" || die "$label: expected $2 to be ad-hoc signed"
+    case $info in *"Authority=Developer ID Application:"*) die "$label: unexpected Developer ID authority on $2" ;; esac
+    has_line "$info" "Identifier=$3" || die "$label: unexpected $2 signature identifier"
+}
+
 verify_bundle() {
     app=$1 label=$2 want_id=$3 want_version=$4 want_build=$5 expect_limit=$6 expect_icon=$7
     [ -d "$app" ] && [ ! -L "$app" ] || die "$label: bundle missing or symlinked: $app"
@@ -134,22 +150,17 @@ verify_bundle() {
     [ "$got_version" = "$want_version" ] || die "$label: version is '$got_version' (want '$want_version')"
     [ "$got_build" = "$want_build" ] || die "$label: build is '$got_build' (want '$want_build')"
     archs=$(lipo -archs "$exe" 2>/dev/null) || die "$label: cannot read executable architecture"
-    case " $archs " in *" arm64 "*) ;; *) die "$label: executable is not arm64 ($archs)" ;; esac
+    [ "$archs" = arm64 ] || die "$label: executable is not arm64-only ($archs)"
     codesign --verify --deep --strict "$app" >/dev/null 2>&1 || die "$label: strict codesign verification failed"
-    info=$(codesign -dv --verbose=4 "$app" 2>&1) || die "$label: cannot read signature"
-    case $info in *"Signature=adhoc"*) ;; *) die "$label: expected a local ad-hoc signature" ;; esac
-    case $info in *"Authority=Developer ID Application:"*) die "$label: unexpected Developer ID authority" ;; esac
+    verify_signature "$app" Clot "$want_id"
 
     limit="$app/Contents/MacOS/ClotLimit"
     if [ "$expect_limit" = 1 ]; then
         [ -f "$limit" ] && [ ! -L "$limit" ] && [ -x "$limit" ] || die "$label: missing executable ClotLimit"
         limit_archs=$(lipo -archs "$limit" 2>/dev/null) || die "$label: cannot read ClotLimit architecture"
-        case " $limit_archs " in *" arm64 "*) ;; *) die "$label: ClotLimit is not arm64 ($limit_archs)" ;; esac
+        [ "$limit_archs" = arm64 ] || die "$label: ClotLimit is not arm64-only ($limit_archs)"
         codesign --verify --strict "$limit" >/dev/null 2>&1 || die "$label: strict codesign verification failed for ClotLimit"
-        limit_info=$(codesign -dv --verbose=4 "$limit" 2>&1) || die "$label: cannot read ClotLimit signature"
-        case $limit_info in *"Signature=adhoc"*) ;; *) die "$label: expected ClotLimit to be ad-hoc signed" ;; esac
-        case $limit_info in *"Authority=Developer ID Application:"*) die "$label: unexpected Developer ID authority on ClotLimit" ;; esac
-        case $limit_info in *"Identifier=$want_id.limit"*) ;; *) die "$label: unexpected ClotLimit identifier" ;; esac
+        verify_signature "$limit" ClotLimit "$want_id.limit"
     else
         [ ! -e "$limit" ] && [ ! -L "$limit" ] || die "$label: standard read-only bundle must not contain ClotLimit"
     fi

@@ -78,13 +78,17 @@ not install, launch, register at login or publish anything.
   (`xcode-select -p` and `xcrun --find clang` must work). Current Clot builds
   are arm64-only and target macOS 13 or later.
 - **Toolchain reuse and network:** if an exact `blood 0.0.22` is already on
-  `PATH`, the script reuses it and makes **no network request**. Otherwise it
+  `PATH`, the script keeps its absolute location across directory changes
+  and makes **no network request**. Otherwise it
   downloads the official Blood 0.0.22 arm64 archive from
   `https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-macos-arm64.tar.gz`
   into a fresh temporary directory, verifies SHA-256
   `c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4` with
   `shasum -a 256 -c`, and refuses to extract or use the archive unless the
-  digest succeeds. The temporary directory is removed on exit, including
+  digest succeeds. The download ignores user curl configuration, requires
+  HTTPS even on redirects and allows two retries. The connection timeout is
+  15 seconds, with 300 seconds per transfer and a 300-second window for
+  starting retries. The temporary directory is removed on exit, including
   failure or interruption. `--offline` forbids any download and fails with a
   clear error unless an exact Blood 0.0.22 is already installed.
 - **Network boundary:** that optional toolchain download is the only network
@@ -97,8 +101,9 @@ not install, launch, register at login or publish anything.
   codesign verification). It then independently verifies the resulting local
   bundle: non-symlink bundle and `Info.plist`, executable `Clot`, expected
   bundle identifier/version/build (`local.clot.menubar` 0.4.0/4 for standard;
-  `local.clot.menubar.preview10` 0.12.1/121 for `--popover`), arm64
-  architecture, `codesign --verify --deep --strict`, an ad-hoc signature (no
+  `local.clot.menubar.preview10` 0.12.1/121 for `--popover`), arm64-only
+  architecture, an exact signing identifier matching the bundle ID,
+  `codesign --verify --deep --strict`, an ad-hoc signature (no
   Developer ID authority), and bundled resources compared byte-for-byte with
   `cmp` against the source: `LICENSE`, `THIRD_PARTY_NOTICES.md`,
   `Fonts/OFL.txt`, `Fonts/OpenMono-Regular.ttf` and
@@ -133,9 +138,11 @@ not install, launch, register at login or publish anything.
   require re-adding it. The build script never installs, copies or registers
   the app.
 - **Offline script checks:** `./packaging/test-build-local.sh` runs small
-  offline tests with fake `curl`/`tar`/`blood` shims: argument validation,
+  offline tests with temporary tool and bundle fixtures: argument validation,
   `--offline` refusal without Blood, rejection of a different Blood version,
-  SHA-256 failure before extraction, and temporary-directory cleanup. It makes
+  download limits, SHA-256 failure before extraction, temporary-directory
+  cleanup, relative paths with spaces, and rejection of incorrect signing
+  identifiers, signatures and extra architectures. It makes
   no network request, builds or launches no app, and touches no user files.
   CI runs it before `build-local.sh --ci`.
 
