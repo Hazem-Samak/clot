@@ -28,6 +28,13 @@ has **33 tests** (up from 31), including two new cases:
   data then accumulates and persists in v2, the upgraded store is rejected by
   the v1-only gate, and battery/load records remain intact.
 
+Phase 19 adds **7** pure protection/recovery tests in
+[history_protection_tests.blood](../menubar/popover/history_protection_tests.blood)
+covering restore-state classification, save gating, v1 backup intent and
+truthful recovery/clear copy, alongside expanded `history_file_test.m` bridge
+cases. The scoped suite now passes 290 preview tests (403 per mode including 23
+CLI policy tests).
+
 Run the scoped offline suite with `./menubar/build.sh --test` (development and
 release). Never run unfiltered `blood test` at the repository root.
 
@@ -103,7 +110,9 @@ and is not a direct comparison.
 
 This revision adds in-place reset helpers and `decode_history_store_into` (clears the reused
 snapshot; fails closed), preserving History format, codec results and the 33 store tests
-(extended with assertions). The benchmark times and FNV-1a verifies both decode paths.
+(extended with assertions). The production restore path uses the in-place decoder through
+`history_state_and_decode` (`history_protection.blood`/`history_io.blood`). The benchmark
+times and FNV-1a verify both decode paths.
 
 **Method.** Pre-change and revised release binaries were built offline with Blood 0.0.22 and run
 alternately 7 times each (Apple silicon arm64, macOS 27.3, 26 December 2026). Each run performs
@@ -137,25 +146,40 @@ remaining FFI copies.
 
 ### Upgrade: v1 (0.11.8 / 0.11.9) → v2 (0.12.0)
 
-Safe and supported: the v2 decoder reads v1, restores battery and power History
-with no capacity data and `discharging = false`, and the next accepted reading
-rewrites the file as v2. Capacity History starts accumulating only from the
-upgrade onward.
+The v2 decoder reads v1 at launch, restores battery and power History with no
+capacity data and `discharging = false`, and re-encodes the file as v2 on the
+next save; capacity History starts accumulating only from the upgrade onward.
+Before that first v2 save, Clot creates one new private fixed sibling backup,
+`history.v1.bin` (mode 0600, same Application Support folder), preserving the
+exact original v1 bytes with an atomic no-clobber publish. The upgrade requires
+the original `history.bin` still present and matching v1 header, framing and
+CRC validation (equal to the header CRC carried from restore) plus a private
+backup. A missing, changed or invalid original, or a conflicting backup entry
+at that path (for example a different file, symlink or directory), blocks
+migration: the save fails safely and leaves `history.bin` and the existing
+backup entry untouched. The backup may outlast the rolling 30-day active
+`history.bin` (max 656,672 bytes) until **Clear History…** or manual removal.
 
-Instructions: quit Clot before changing builds; optionally copy
-`~/Library/Application Support/local.clot.menubar.preview10/history.bin` to a
-private backup location first; install/launch 0.12.0. Do not hand-edit the
-file: malformed, truncated or unknown-version files fail closed to empty
-History.
+A missing `history.bin` starts empty normally. A failed restore is distinct:
+the original file is left untouched and saves are blocked while new readings
+continue in memory only, until relaunching retries restoration or **Clear
+History…**. Clear History removes any Clot-made backup first and stops if it
+cannot be removed (preserving `history.bin`), then attempts `history.bin`; a
+failed main removal may leave only `history.bin`, and exported CSV files are
+left in place. Do not hand-edit the file: malformed, truncated or
+unknown-version input fails closed.
 
 ### Downgrade: v2 (0.12.0) → v1-only (0.11.8 / 0.11.9)
 
-**Release warning: back up `history.bin` before downgrading.** A v1-only
-build rejects the version 2 file (fail closed), starts with empty History, and
-on its next accepted reading writes a fresh v1 file that overwrites the v2
+**Release warning: back up the v2 `history.bin` before downgrading.** A
+v1-only build rejects the version 2 file (fail closed), starts with empty
+History, and writes a fresh v1 file on its next save that overwrites the v2
 store. v2 History — including capacity records and discharging flags — is
-lost. This is fail-closed behavior, not corruption, and there is no automated
-v2→v1 downgrade.
+lost unless the exact v2 file is kept and restored after returning to 0.12.0.
+The automatic `history.v1.bin` backup contains only the original v1 bytes and
+cannot restore newer v2-only readings; copy the v2 file aside before
+downgrading. The backup may outlast rolling History until **Clear History…**
+or manual removal.
 
 Instructions:
 
@@ -163,18 +187,24 @@ Instructions:
 2. Copy
    `~/Library/Application Support/local.clot.menubar.preview10/history.bin`
    to a private backup location. `Battery Info… → Export CSV…` can also write
-   a readable aggregate CSV, but the binary backup is the exact rollback.
-3. Before launching a v1-only build, move the v2 `history.bin` out of the
-   Application Support folder (or rely on your backup) so the old build cannot
-   overwrite it on its next save. The old build will start empty and create a
-   fresh v1 file.
+   a readable aggregate CSV, but the binary copy is the exact v2 rollback.
+3. Keep the v2 `history.bin` aside before launching a v1-only build so the old
+   build cannot overwrite it on its next save; the old build starts empty and
+   writes a fresh v1 file. To roll back to the original v1 History instead, quit
+   Clot, move the v2 `history.bin` aside, copy `history.v1.bin` over
+   `history.bin`, and move or delete any old `history.v1.bin` that no longer
+   matches the v1 file you plan to upgrade later (an existing differing backup
+   blocks migration).
 4. To return to 0.12.0: quit the old build first, replace `history.bin` with
    the backed-up v2 file, and relaunch 0.12.0. Keep the v1 file separately if
    you need it. A v1-only build cannot read a v2 file; restoring the backup
    while the old build is running risks it being overwritten.
 
-**Clear History…** in the app removes the saved file and in-memory History;
-backups and exported CSV files remain until you delete them. See
+**Clear History…** removes any Clot-made `history.v1.bin` backup first and
+stops if it cannot be removed (preserving `history.bin`), then attempts
+`history.bin`; a failed main removal may leave only `history.bin`. On success
+it also clears in-memory History, leaving exported CSV files and other manual
+backups until you delete them. See
 [menubar/README.md](../menubar/README.md#saved-history-0118) for clearing
 details. Live upgrade/downgrade persistence across relaunch still requires
 supervised approval and has not been verified in a running app.

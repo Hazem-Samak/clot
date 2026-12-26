@@ -136,11 +136,23 @@ the later of the save wall time and the newest stored sample. Decoding fails
 closed on any malformed, corrupt, oversized, duplicate, unknown-version or
 out-of-range input, drops valid records outside the window relative to the
 load time, and always returns an empty runtime estimate. A valid v1 file has
-no capacity records; it decodes with empty capacity and `discharging = false`,
-and the next accepted reading re-encodes the store as v2. A v1-only build
-(0.11.8/0.11.9) rejects a v2 file, starts with empty History and writes a
-fresh v1 file on its next save, losing v2 History and capacity records. There
-is no automatic downgrade. The current snapshot adds a modeled v1-only
+no capacity records; it decodes with empty capacity and `discharging = false`.
+Before the next accepted reading re-encodes it as v2, the upgrade requires the
+original v1 file still present and passing v1 header, framing and CRC
+validation (including its stored header CRC) and a private fixed
+`history.v1.bin` backup (0600, published atomically without overwriting an
+existing entry); a changed/missing/invalid original or conflicting backup
+blocks migration and leaves both entries untouched. The backup holds original
+v1 bytes only, cannot restore newer v2-only readings (copy the v2 file aside
+before downgrading), and may outlast rolling 30-day History until Clear History
+or manual removal. A failed restore leaves the original file untouched and
+blocks saves for the session while monitoring continues in memory until
+relaunch retry or Clear History: Clear removes any Clot-made backup first and
+stops if it cannot be removed, then attempts `history.bin`; a failed main
+removal may leave only `history.bin`, and exports remain. A v1-only build
+(0.11.8/0.11.9) rejects a v2 file, starts with empty History and
+writes a fresh v1 file on its next save, losing v2 History and capacity
+records unless the exact v2 file was kept. There is no automatic downgrade. The current snapshot adds a modeled v1-only
 downgrade fixture (a test-side gate mirroring the documented v1 header,
 framing and flag constraints—not the original older binary) and a synthetic
 v2 codec benchmark, both recorded in [History v2](history-v2.md); the
@@ -184,10 +196,21 @@ unique sibling temporary file relative to the parent descriptor, opened with
 `fchmod`, writes all bytes, `fsync`s, checks `close`, publishes with
 `renameat` over the destination (replacing a symlink entry, never following
 it), and fsyncs the parent best-effort. Any failure unlinks the temporary file
-and leaves an existing destination intact. Clear uses `unlinkat` relative to
-the parent descriptor, removes only that entry and treats a missing file (or
-missing parent) as success. The bridge does not defend against another process
-that can write to the same directory or a parent directory.
+and leaves an existing destination intact. Phase 19 adds detailed read
+classification and `clot_history_upgrade_save`. An upgrade save requires the
+original entry still present and valid v1 (magic, version, reserved field,
+exact framing and a CRC matching the expected header CRC carried from restore)
+plus a private fixed `history.v1.bin` backup (0600, same owner, single link,
+atomic no-clobber publish; an identical existing backup is accepted without
+rewriting). Missing, changed or invalid originals and conflicting backup
+entries fail safely with both entries untouched. Clear uses `unlinkat`
+relative to the parent descriptor: it removes any Clot-made `history.v1.bin`
+backup first and stops with an error if that removal fails (other than ENOENT),
+preserving `history.bin`; only after backup removal succeeds or is absent does
+it attempt `history.bin`. A failed main removal is reported and may leave only
+`history.bin`. Missing entries or a missing parent succeed; symlinks are
+unlinked as entries; directories fail. The bridge does not defend against
+another process that can write to the same directory or a parent directory.
 
 For **CSV export** (0.12.0, current snapshot), `history_file.m` also exposes
 `clot_history_export_path`, which returns
@@ -211,13 +234,19 @@ previously exported CSV files.
 
 **Lifecycle.** `start_surface` calls `restore_history` once before the first
 reading. Restored data fills only the in-memory History rings (levels, loads,
-capacity); it is never a live reading, does not affect freshness, alerts, the
-power snapshot, the cycle baseline or runtime, and a missing, corrupt,
-oversized, symlinked or unreadable file (or an unknown format version) starts
-History empty. A valid v1 file is decoded with empty capacity and
-`discharging = false` and re-encoded as v2 on the next save. Each accepted
-recordable reading (percentage 0–100 and nonzero wall time) updates History
-immediately; a valid capacity sample from the same reading updates the
+capacity); it is never a live reading and does not affect freshness, alerts,
+the power snapshot, the cycle baseline or runtime. A missing file starts empty
+normally. A valid v1 file is decoded with empty capacity and
+`discharging = false`; the first v2 replacement requires the original still
+present and passing v1 header, framing and CRC validation (matching the
+restored header CRC) plus a private fixed `history.v1.bin` backup (mode 0600,
+atomic no-clobber; changed original or conflicting backup blocks migration)
+before re-encoding as v2. Any failed restore (unreadable, corrupt,
+oversized, symlinked, unknown version or restore failure) leaves the original
+untouched, clears the in-memory rings, and blocks saves for the session while
+monitoring continues in memory until relaunch retry or Clear History. Each
+accepted recordable reading (percentage 0–100 and nonzero wall time) updates
+History immediately; a valid capacity sample from the same reading updates the
 capacity ring; then the whole snapshot is saved at once, with no timer or
 debounce. The save anchors the retention window at the later of the triggering
 reading's wall time and the newest stored sample (`levels.newest_ns`,
@@ -236,12 +265,17 @@ is never restored.
 
 **Clear flow.** `Clear History…` opens a native confirmation (`Clear History?`;
 Cancel first and default, Clear History second). Only confirmation calls
-`clot_history_clear`. Success empties in-memory levels, loads, capacity and
-runtime and repaints; the current reading, preferences, power snapshot, cycles
-and alert state are untouched. Failure shows an error alert and leaves
-in-memory History unchanged. The History range, metric and selected-column
-inspection are session-only and are not stored in the file. Previously exported
-CSV files in Downloads are not removed by Clear History.
+`clot_history_clear`, which removes any Clot-made `history.v1.bin` backup
+first and stops if it cannot be removed (preserving `history.bin` and
+reporting failure); after the backup is gone or absent it attempts
+`history.bin`, and a failed main removal may leave only `history.bin`.
+Success (both entries removed or absent) resets the restore state to missing,
+empties in-memory levels, loads, capacity and runtime and repaints; the current
+reading, preferences, power snapshot, cycles and alert state are untouched.
+Failure shows an error alert and leaves in-memory History and restore state
+unchanged. The History range, metric and selected-column inspection are
+session-only and are not stored in the file. Previously exported CSV files in
+Downloads are not removed by Clear History.
 
 **Known limitation.** Retention uses UTC wall-clock timestamps. Moving the
 system clock forward by more than 30 days and saving can still drop older
@@ -279,7 +313,12 @@ and synthetic v2 codec benchmark in [History v2](history-v2.md) (the fixture is
 a test-side model, not the original 0.11.9 binary), corrected
 session/daily-energy tests, visible unsaved state, no-clobber export bridge
 tests, and the host preflight/final-recheck/unsupported/unconfirmed guard tests
-described in [Compatibility and security](compatibility-security.md). The supervised live
+described in [Compatibility and security](compatibility-security.md). The
+current Phase 19 branch passes 403 tests per mode — 39 menu/state, 23 CLI
+policy, 39 panel, 290 preview (including 7 History recovery/protection tests)
+and 12 policy — plus both bridges, 38 charge-status cases and 62 PowerUI
+guards, with no live tests; five `large_copy_struct` advisories remain
+unsuppressed. The supervised live
 session on 25 December 2026
 (Mac16,12, macOS 27.3 build 26C62, **0.11.9 build 119**, History format v1;
 see [Phase 13 live verification](phase-13-verification.md)) verified the
