@@ -89,6 +89,7 @@ stage_panel() {
     run blood check
     run blood lint
     run blood build --release -o "$WORK/out/ClotLimit"
+    check_local_only "$WORK/out/ClotLimit" 0
     nm -u "$WORK/out/ClotLimit" > "$WORK/panel-imports" || die "cannot inspect panel"
     if grep -Eq '_(IOService|IOConnect|AppleSMC|SMC|Authorization|setuid|seteuid|system$|execv|posix_spawn)' "$WORK/panel-imports"; then
         die "forbidden panel import"
@@ -130,6 +131,23 @@ check_dest() {
         [ "$id" = "$ID" ] && [ "$ex" = Clot ] || die "not an identified Clot menu-bar bundle: $OUT"
     fi
     { [ ! -e "$PARENT" ] || [ -d "$PARENT" ]; } && { [ ! -L "$PARENT" ] || [ -d "$PARENT" ]; } || die "output parent is not a usable directory: $PARENT"
+}
+# Inspect the full symbol table: linked-in Objective-C functions do not appear
+# in nm -u. This catches accidental dependencies, not dynamic lookups.
+check_local_only() {
+    nm "$1" > "$WORK/symbols" || die "cannot inspect symbols: $1"
+    [ -s "$WORK/symbols" ] || die "empty symbol table: $1"
+    bad=$(awk -v history="$2" '
+        {
+            s = $NF
+            sub(/^_+/, "", s)
+            sub(/\$.*/, "", s)
+            if (!history && s ~ /^clot_history_/) print $NF
+            if (s ~ /^(socket|connect|connectx|getaddrinfo|sendto|recvfrom|nw_connection_.*|CFHTTPStream.*|CFReadStreamCreateForHTTPRequest)$/ ||
+                $NF ~ /OBJC_CLASS_\$_(NSURLSession|NSURLConnection|NWConnection)$/) print $NF
+        }
+    ' "$WORK/symbols") || die "cannot scan symbols: $1"
+    [ -z "$bad" ] || die "unexpected network or History symbols in $1: $bad"
 }
 check_imports() {
     nm -u "$1" > "$WORK/nm" 2>"$WORK/nm.err" || die "nm -u failed: $(cat "$WORK/nm.err" 2>/dev/null)"
@@ -297,6 +315,7 @@ build_mode() {
     run blood check
     run blood build --release -o "$WORK/out/Clot"
     check_imports "$WORK/out/Clot"
+    check_local_only "$WORK/out/Clot" "$POPOVER"
     if [ "$EXPERIMENT" = 1 ]; then stage_panel; fi
     install "$WORK/out/Clot"
     printf 'built: %s\n' "$OUT"
