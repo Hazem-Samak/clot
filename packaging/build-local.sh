@@ -1,0 +1,223 @@
+#!/bin/sh
+# Clot reviewed-source local build (macOS arm64, Blood 0.0.22).
+#
+#   packaging/build-local.sh [--popover] [--offline]
+#   packaging/build-local.sh --ci [--offline]
+#
+# Builds Clot from this checkout with the same menubar/build.sh used by the
+# project. The default is the standard read-only app; --popover is an explicit
+# opt-in for the Phase 10 preview. The result is a local ad-hoc bundle: it is
+# verified, but never installed, launched, registered at login or published.
+#
+# Toolchain network access is confined to this script: if Blood 0.0.22 is not
+# already installed, the official release archive is downloaded into a
+# disposable temporary directory, its pinned SHA-256 is verified before
+# extraction, and the directory is removed on exit. --offline forbids that
+# download. The Clot app, CLI and previews themselves contain no network code.
+set -eu
+umask 022
+
+BLOOD=0.0.22
+BLOOD_ARCHIVE=blood-0.0.22-macos-arm64.tar.gz
+BLOOD_URL="https://github.com/anomalyco/blood/releases/download/v0.0.22/$BLOOD_ARCHIVE"
+BLOOD_SHA=c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+REPO=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd -P)
+
+POPOVER=0 OFFLINE=0 CI=0
+WORK= BLOOD_DIR=
+
+die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+usage() {
+    cat >&2 <<EOF
+usage: $0 [--popover] [--offline]
+       $0 --ci [--offline]
+  (default)     build the standard read-only app -> build/Clot.app
+  --popover     build the Phase 10 preview (explicit opt-in) -> build/Phase-10/Clot.app
+  --offline     never download Blood; require an installed Blood $BLOOD
+  --ci          CI only: run the offline suite and all four local builds with one toolchain
+  --help        show this help
+EOF
+    exit "${1:-2}"
+}
+signals() { trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; }
+cleanup() {
+    s=$?; trap - EXIT HUP INT TERM
+    [ -z "$WORK" ] || rm -rf -- "$WORK" 2>/dev/null || true
+    exit "$s"
+}
+trap cleanup EXIT; signals
+
+while [ $# -gt 0 ]; do
+    case $1 in
+        --popover) POPOVER=1; shift ;;
+        --offline) OFFLINE=1; shift ;;
+        --ci) CI=1; shift ;;
+        -h|--help) usage 0 ;;
+        *) printf 'error: unknown argument: %s\n' "$1" >&2; usage ;;
+    esac
+done
+[ "$CI" = 0 ] || [ "$POPOVER" = 0 ] || die "--ci and --popover cannot be combined"
+
+# --- platform and Command Line Tools ---------------------------------------
+[ "$(uname -s)" = Darwin ] || die "macOS is required"
+[ "$(uname -m)" = arm64 ] || die "Apple silicon (arm64) is required; current builds are arm64-only"
+xcode-select -p >/dev/null 2>&1 || die "Apple Command Line Tools required (run: xcode-select --install)"
+command -v xcrun >/dev/null 2>&1 && xcrun --find clang >/dev/null 2>&1 || die "Apple Command Line Tools (clang via xcrun) required"
+for tool in codesign plutil nm lipo shasum tar mktemp; do
+    command -v "$tool" >/dev/null 2>&1 || die "$tool not found (run on macOS with Command Line Tools)"
+done
+if [ "$CI" = 1 ] || [ "$POPOVER" = 1 ]; then
+    for tool in iconutil sips; do
+        command -v "$tool" >/dev/null 2>&1 || die "$tool not found (run on macOS with Command Line Tools)"
+    done
+fi
+
+# Disposable working directory: holds any downloaded toolchain and receives the
+# build script's temporary staging (via TMPDIR), so everything is removed on exit.
+t=${TMPDIR:-/tmp}
+case $t in /*) t=${t%/} ;; *) t=/tmp ;; esac
+[ -d "$t" ] || t=/tmp
+WORK=$(mktemp -d "$t/clot-local.XXXXXX") || die "mktemp failed under $t"
+
+# --- Blood 0.0.22: reuse exact install, otherwise verified temp download ---
+blood_ok() {
+    [ -x "$1" ] || return 1
+    v=$(BLOOD_OFFLINE=1 BLOOD_TOOLCHAIN_AUTO=0 "$1" --version 2>/dev/null) || return 1
+    case $v in
+        "blood $BLOOD"|"blood $BLOOD "*) return 0 ;;
+    esac
+    return 1
+}
+
+installed=$(command -v blood 2>/dev/null || true)
+if [ -n "$installed" ] && blood_ok "$installed"; then
+    BLOOD_EXE=$installed
+    printf 'using installed Blood %s: %s\n' "$BLOOD" "$BLOOD_EXE"
+else
+    if [ "$OFFLINE" = 1 ]; then
+        if [ -n "$installed" ]; then
+            die "installed blood is not $BLOOD ($installed); --offline forbids downloading the pinned toolchain"
+        fi
+        die "Blood $BLOOD is not installed and --offline forbids downloading it"
+    fi
+    command -v curl >/dev/null 2>&1 || die "curl not found (needed once to download Blood $BLOOD)"
+    printf 'downloading official Blood %s toolchain (build tooling only; Clot itself has no network code):\n  %s\n' "$BLOOD" "$BLOOD_URL" >&2
+    curl -fsSL --retry 2 --proto '=https' --proto-redir '=https' -o "$WORK/$BLOOD_ARCHIVE" "$BLOOD_URL" \
+        || die "failed to download Blood $BLOOD"
+    printf '%s  %s\n' "$BLOOD_SHA" "$BLOOD_ARCHIVE" | (cd "$WORK" && shasum -a 256 -c - >/dev/null) \
+        || die "SHA-256 verification failed for $BLOOD_ARCHIVE; refusing to extract or use it"
+    mkdir "$WORK/toolchain" || die "cannot create temporary toolchain directory"
+    tar -xzf "$WORK/$BLOOD_ARCHIVE" -C "$WORK/toolchain" || die "cannot extract $BLOOD_ARCHIVE"
+    exe=$(find "$WORK/toolchain" -type f -name blood -print -quit)
+    [ -n "$exe" ] && [ -x "$exe" ] || die "downloaded Blood archive did not contain an executable blood"
+    blood_ok "$exe" || die "downloaded blood is not version $BLOOD"
+    BLOOD_EXE=$exe
+fi
+BLOOD_DIR=$(dirname -- "$BLOOD_EXE")
+
+# --- build and verify local ad-hoc bundles ---------------------------------
+verify_bundle() {
+    app=$1 label=$2 want_id=$3 want_version=$4 want_build=$5 expect_limit=$6 expect_icon=$7
+    [ -d "$app" ] && [ ! -L "$app" ] || die "$label: bundle missing or symlinked: $app"
+    plist="$app/Contents/Info.plist"
+    exe="$app/Contents/MacOS/Clot"
+    [ -f "$plist" ] && [ ! -L "$plist" ] || die "$label: missing Info.plist"
+    [ -f "$exe" ] && [ ! -L "$exe" ] && [ -x "$exe" ] || die "$label: missing executable Clot"
+    got_id=$(plutil -extract CFBundleIdentifier raw -o - "$plist" 2>/dev/null) || die "$label: missing CFBundleIdentifier"
+    got_version=$(plutil -extract CFBundleShortVersionString raw -o - "$plist" 2>/dev/null) || die "$label: missing CFBundleShortVersionString"
+    got_build=$(plutil -extract CFBundleVersion raw -o - "$plist" 2>/dev/null) || die "$label: missing CFBundleVersion"
+    got_exec=$(plutil -extract CFBundleExecutable raw -o - "$plist" 2>/dev/null) || die "$label: missing CFBundleExecutable"
+    [ "$got_exec" = Clot ] || die "$label: unexpected CFBundleExecutable: $got_exec"
+    [ "$got_id" = "$want_id" ] || die "$label: bundle id is '$got_id' (want '$want_id')"
+    [ "$got_version" = "$want_version" ] || die "$label: version is '$got_version' (want '$want_version')"
+    [ "$got_build" = "$want_build" ] || die "$label: build is '$got_build' (want '$want_build')"
+    archs=$(lipo -archs "$exe" 2>/dev/null) || die "$label: cannot read executable architecture"
+    case " $archs " in *" arm64 "*) ;; *) die "$label: executable is not arm64 ($archs)" ;; esac
+    codesign --verify --deep --strict "$app" >/dev/null 2>&1 || die "$label: strict codesign verification failed"
+    info=$(codesign -dv --verbose=4 "$app" 2>&1) || die "$label: cannot read signature"
+    case $info in *"Signature=adhoc"*) ;; *) die "$label: expected a local ad-hoc signature" ;; esac
+    case $info in *"Authority=Developer ID Application:"*) die "$label: unexpected Developer ID authority" ;; esac
+
+    limit="$app/Contents/MacOS/ClotLimit"
+    if [ "$expect_limit" = 1 ]; then
+        [ -f "$limit" ] && [ ! -L "$limit" ] && [ -x "$limit" ] || die "$label: missing executable ClotLimit"
+        limit_archs=$(lipo -archs "$limit" 2>/dev/null) || die "$label: cannot read ClotLimit architecture"
+        case " $limit_archs " in *" arm64 "*) ;; *) die "$label: ClotLimit is not arm64 ($limit_archs)" ;; esac
+        codesign --verify --strict "$limit" >/dev/null 2>&1 || die "$label: strict codesign verification failed for ClotLimit"
+        limit_info=$(codesign -dv --verbose=4 "$limit" 2>&1) || die "$label: cannot read ClotLimit signature"
+        case $limit_info in *"Signature=adhoc"*) ;; *) die "$label: expected ClotLimit to be ad-hoc signed" ;; esac
+        case $limit_info in *"Authority=Developer ID Application:"*) die "$label: unexpected Developer ID authority on ClotLimit" ;; esac
+        case $limit_info in *"Identifier=$want_id.limit"*) ;; *) die "$label: unexpected ClotLimit identifier" ;; esac
+    else
+        [ ! -e "$limit" ] && [ ! -L "$limit" ] || die "$label: standard read-only bundle must not contain ClotLimit"
+    fi
+
+    if [ "$expect_icon" = 1 ]; then
+        icon="$app/Contents/Resources/Clot.icns"
+        [ -f "$icon" ] && [ ! -L "$icon" ] || die "$label: missing bundled Clot.icns"
+        cmp -s "$REPO/assets/Clot.icns" "$icon" || die "$label: bundled Clot.icns differs from source"
+        got_icon=$(plutil -extract CFBundleIconFile raw -o - "$plist" 2>/dev/null) || die "$label: missing CFBundleIconFile"
+        [ "$got_icon" = Clot.icns ] || die "$label: CFBundleIconFile is '$got_icon' (want 'Clot.icns')"
+    else
+        icon="$app/Contents/Resources/Clot.icns"
+        [ ! -e "$icon" ] && [ ! -L "$icon" ] || die "$label: unexpected bundled Clot.icns"
+        if plutil -extract CFBundleIconFile raw -o - "$plist" >/dev/null 2>&1; then
+            die "$label: unexpected CFBundleIconFile"
+        fi
+    fi
+
+    for rel in LICENSE THIRD_PARTY_NOTICES.md Fonts/OFL.txt Fonts/OpenMono-Regular.ttf Fonts/OpenMono-SemiBold.ttf; do
+        dest="$app/Contents/Resources/$rel"
+        case $rel in
+            LICENSE) src="$REPO/LICENSE" ;;
+            THIRD_PARTY_NOTICES.md) src="$REPO/THIRD_PARTY_NOTICES.md" ;;
+            Fonts/OFL.txt) src="$REPO/menubar/fonts/OFL.txt" ;;
+            Fonts/OpenMono-Regular.ttf) src="$REPO/menubar/fonts/OpenMono-Regular.ttf" ;;
+            Fonts/OpenMono-SemiBold.ttf) src="$REPO/menubar/fonts/OpenMono-SemiBold.ttf" ;;
+        esac
+        [ -f "$dest" ] && [ ! -L "$dest" ] || die "$label: missing bundled resource $rel"
+        [ -f "$src" ] && [ ! -L "$src" ] || die "$label: missing source resource $rel"
+        cmp -s "$src" "$dest" || die "$label: bundled resource differs from source: $rel"
+    done
+    printf 'verified local ad-hoc bundle: %s (%s %s/%s, arm64, limit=%s, icon=%s)\n' \
+        "$app" "$got_id" "$got_version" "$got_build" "$expect_limit" "$expect_icon"
+}
+
+build_variant() {
+    case $1 in
+        standard)
+            label="standard read-only app"; want_id=local.clot.menubar; want_version=0.4.0; want_build=4
+            app="$REPO/build/Clot.app"; expect_limit=0; expect_icon=1 ;;
+        popover)
+            label="Phase 10 popover preview"; want_id=local.clot.menubar.preview10; want_version=0.12.0; want_build=120
+            app="$REPO/build/Phase-10/Clot.app"; expect_limit=1; expect_icon=1 ;;
+        preview)
+            label="Phase 9 preview"; want_id=local.clot.menubar.preview9; want_version=0.9.1; want_build=91
+            app="$REPO/build/Phase-9/Clot.app"; expect_limit=1; expect_icon=0 ;;
+        experimental)
+            label="Phase 8.6 experimental preview"; want_id=local.clot.menubar.preview86; want_version=0.8.6; want_build=86
+            app="$REPO/build/Phase-8.6/Clot.app"; expect_limit=1; expect_icon=0 ;;
+        *) die "unknown build variant: $1" ;;
+    esac
+    shift
+    printf '==> building %s\n' "$label"
+    (cd "$REPO" && PATH="$BLOOD_DIR:$PATH" TMPDIR="$WORK" ./menubar/build.sh "$@") || die "$label build failed"
+    verify_bundle "$app" "$label" "$want_id" "$want_version" "$want_build" "$expect_limit" "$expect_icon"
+}
+
+if [ "$CI" = 1 ]; then
+    printf '==> running offline test suite\n'
+    (cd "$REPO" && PATH="$BLOOD_DIR:$PATH" TMPDIR="$WORK" ./menubar/build.sh --test) || die "offline test suite failed"
+    build_variant standard
+    build_variant popover --popover
+    build_variant preview --preview
+    build_variant experimental --experimental
+elif [ "$POPOVER" = 1 ]; then
+    build_variant popover --popover
+else
+    build_variant standard
+fi
+
+printf 'local ad-hoc build complete. It was not installed, launched, registered at login or published.\n'
