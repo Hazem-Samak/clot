@@ -495,12 +495,25 @@ priv fn handle_event(p_ptr: std.ffi.Ptr<u8>, start_event: u32, start_reading: Ba
             cancel_retry_timer(p_ptr)
         }
         if (action & ACT_RETRY_5S) != 0u32 {
-            schedule_retry_timer(p_ptr, 5.0f64)
+            if !schedule_retry_timer(p_ptr, 5.0f64) {
+                render_pending = true
+            }
         } else if (action & ACT_RETRY_30S) != 0u32 {
-            schedule_retry_timer(p_ptr, 30.0f64)
+            if !schedule_retry_timer(p_ptr, 30.0f64) {
+                render_pending = true
+            }
         }
         if (action & ACT_ENQUEUE_DISPATCH) != 0u32 {
             if !enqueue_dispatch_timer(p_ptr) {
+                // A missed source update also breaks the live discharge trend and
+                // alert baseline. Zero timestamps keep this gap out of saved History.
+                let missed = read_platform(p_ptr)
+                if !missed.alive { return true }
+                record_surface(mut missed.surface, 0u64, 0u64, missed.state.reading)
+                provide { std.mem.Arena } {
+                    record_alerts(mut missed.surface, missed.state.reading, true)
+                }
+                write_platform(p_ptr, missed)
                 render_pending = true
             }
         }
@@ -591,29 +604,40 @@ priv fn schedule_one_shot_timer(p_ptr: std.ffi.Ptr<u8>, delay: f64, callback: st
     .Some(timer)
 }
 
-/// Schedules one delayed retry; any earlier retry timer is cancelled first.
-priv fn schedule_retry_timer(p_ptr: std.ffi.Ptr<u8>, delay: f64) needs { ClotSys, std.Unsafe } {
+/// Schedules one delayed retry; any earlier retry timer is cancelled first. Returns false
+/// when no timer could be armed; a live platform then clears the reducer's retrying promise
+/// with menu_retry_timer_failed so the hint cannot promise an unarmed retry.
+priv fn schedule_retry_timer(p_ptr: std.ffi.Ptr<u8>, delay: f64) -> bool needs { ClotSys, std.Unsafe } {
     cancel_retry_timer(p_ptr)
     let p = read_platform(p_ptr)
-    if !p.alive { return }
+    if !p.alive { return false }
     match schedule_one_shot_timer(p_ptr, delay, ClotSys.retry_cb(), p.mode) {
         .Some(timer) => {
             let updated = read_platform(p_ptr)
             if !updated.alive || !updated.retry_timer.is_null() {
                 ClotSys.cf_timer_invalidate(timer)
                 ClotSys.cf_release(timer)
-                return
+                return updated.alive
             }
             updated.retry_timer = timer
             write_platform(p_ptr, updated)
+            true
         }
-        .None => {}
+        .None => {
+            let failed = read_platform(p_ptr)
+            if failed.alive && failed.retry_timer.is_null() {
+                let _ = menu_retry_timer_failed(mut failed.state)
+                write_platform(p_ptr, failed)
+            }
+            false
+        }
     }
 }
 
 /// Enqueues at most one asynchronous event 7 as a zero-delay run-loop timer. Returns false when
 /// the timer cannot be scheduled; that failure marks automatic updates unavailable, clears any
-/// pending dispatch in the reducer state, and leaves manual refresh as the only path.
+/// pending dispatch in the reducer state, and invalidates the prior reading so a lost update is
+/// never presented as current. Manual refresh and wake remain available.
 priv fn enqueue_dispatch_timer(p_ptr: std.ffi.Ptr<u8>) -> bool needs { ClotSys, std.Unsafe } {
     let p = read_platform(p_ptr)
     if !p.alive { return true }
@@ -632,12 +656,9 @@ priv fn enqueue_dispatch_timer(p_ptr: std.ffi.Ptr<u8>) -> bool needs { ClotSys, 
         }
         .None => {
             let fallback = read_platform(p_ptr)
-            if fallback.alive {
-                fallback.state.automatic = false
-                fallback.state.pending = false
-                fallback.state.dispatch_queued = false
-                write_platform(p_ptr, fallback)
-            }
+            if !fallback.alive || !fallback.dispatch_timer.is_null() { return true }
+            if menu_dispatch_timer_failed(mut fallback.state) == 0u32 { return true }
+            write_platform(p_ptr, fallback)
             false
         }
     }
