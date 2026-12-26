@@ -2,10 +2,14 @@
 
 This note closes the offline Phase 14 History v2 verification gaps: downgrade
 rejection fixture coverage, safe v1 upgrade coverage, and a repeatable release
-benchmark of the v2 codec. Everything here is synthetic and offline. It is not
-live app, UI, hardware or persistence verification. Format details and
-storage/clearing guidance are in [menubar/README.md](../menubar/README.md#saved-history-0118);
-the codec contract is in [history_store.blood](../menubar/popover/history_store.blood).
+benchmark of the v2 codec. The coverage and benchmark sections here are
+synthetic and offline. The [Phase 20 session](phase-20-verification.md)
+checked a synthetic v1 upgrade, private backup and v2 restore on one Mac
+using a separate bundle ID. Format details
+and storage/clearing guidance are in
+[menubar/README.md](../menubar/README.md#saved-history-0118);
+the codec contract is in
+[history_store.blood](../menubar/popover/history_store.blood).
 
 ## Offline downgrade and upgrade coverage
 
@@ -21,7 +25,7 @@ has **33 tests** (up from 31), including two new cases:
   the same gate as a baseline. The gate mirrors documented v1 constraints
   (magic, version 1, zero reserved field, no capacity section, charging-only
   flags 0/1, exact framing and CRC). It is **not the original 0.11.9 binary**;
-  no live downgrade or upgrade in a running app has been exercised.
+  no live downgrade has been exercised.
 - **Safe v1 upgrade.** A v1 fixture is accepted by the gate and current decoder,
   restores battery and load History with empty capacity and
   `discharging = false`, and re-encodes as v2 on the next save. New capacity
@@ -206,5 +210,6 @@ stops if it cannot be removed (preserving `history.bin`), then attempts
 it also clears in-memory History, leaving exported CSV files and other manual
 backups until you delete them. See
 [menubar/README.md](../menubar/README.md#saved-history-0118) for clearing
-details. Live upgrade/downgrade persistence across relaunch still requires
-supervised approval and has not been verified in a running app.
+details. The live session covered successful export, restart and clearing.
+Long-term persistence, damaged or unsupported files and backup conflicts
+still need live verification.

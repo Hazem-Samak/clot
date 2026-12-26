@@ -118,12 +118,16 @@ app launched, no hardware test.
   then fast-forward push to `gh-pages`) and confirm the canonical URL and assets load.
 - **Claims to keep true:** 0.12.0 in development; no signed binary/DMG/Homebrew; no
   donations collected; charge control only on Mac16,12 / macOS 27.3 (26C62); 0.12.0
-  offline-verified only; last live run 0.11.9 (25 December 2026); offline totals 403
-  tests per mode — 39 menu/state, 23 CLI policy, 39 panel, 290 preview (including 7
-  History recovery/protection), 12 policy — plus both bridges, 38 charge-status cases,
-  62 PowerUI guards; five `large_copy_struct` lint advisories remain unsuppressed due
-  to Blood `Copy` FFI requirements and live 0.12.0 validation/release remains open;
-  Launch at Login blocked on ad-hoc builds. History storage claims: 30-day active
+  has a [short live test on one Mac](../docs/phase-20-verification.md) covering
+  onboarding, the popover, Settings, Battery Info, History upgrade, backup,
+  relaunch, export and clearing. Recovery failures have only been tested
+  offline. Keep the 0.11.9 sleep/wake and reminder evidence separate. Offline
+  totals 403 tests per mode — 39 menu/state, 23 CLI policy, 39 panel, 290 preview
+  (including 7 History recovery/protection), 12 policy — plus both bridges, 38
+  charge-status cases, 62 PowerUI guards and the window-presentation fixture; five
+  `large_copy_struct` lint advisories remain unsuppressed due to Blood `Copy` FFI
+  requirements and extended live 0.12.0 validation/release remains open; Launch at
+  Login blocked on ad-hoc builds. History storage claims: 30-day active
   `history.bin` (max 656,672 bytes) plus one private fixed `history.v1.bin` v1-upgrade
   backup until Clear History or manual removal; upgrade requires the original still
   present matching v1 header, framing and CRC validation plus a private backup, so

@@ -5,18 +5,21 @@ Distribute GPL-3.0-only source for Apple silicon. Keep the standard app
 read-only, local and usable without an account. The [0.12.0 preview](../menubar/README.md#phase-10-popover)
 is an explicit opt-in.
 
-- **Verified live:** [0.11.9 on one Mac](phase-13-verification.md), including
-  History v1, normal sleep/wake and a daily reminder while Clot was closed.
+- **Verified live:** [Phase 20](phase-20-verification.md) covered startup,
+  display settings, History, Battery Info and CSV export in the 0.12.0 preview
+  on one Mac. [Phase 13](phase-13-verification.md) covered sleep/wake and a
+  daily reminder on 0.11.9.
 - **Verified offline:** the [overnight review](overnight-review.md) covers
   0.12.0 (120), the four local builds, compatibility guards and native views
-  rendered with synthetic readings. The current Phase 19 branch passes 403
-  tests per mode (39 menu/state, 23 CLI policy, 39 panel, 290 preview including
-  7 History recovery/protection tests, 12 policy), both bridges, 38
-  charge-status cases and 62 PowerUI guards; no live tests were run. See the
-  [History v2 report](history-v2.md) before trying a different version.
-- **Next:** supervised 0.12.0 UI and persistence testing, more Mac and OS
-  combinations, a 24-hour stability and energy run, and external security review.
+  rendered with synthetic readings. Phase 19 is merged (#2). The current branch
+  passes 403 tests per mode (39 menu/state, 23 CLI policy, 39 panel, 290 preview
+  including 7 History recovery/protection tests, 12 policy), both bridges, 38
+  charge-status cases, 62 PowerUI guards and the window-presentation fixture.
+  See the [History v2 report](history-v2.md) before trying a different version.
+- **Next:** a 24-hour stability and energy run, recovery from damaged files,
+  more Mac and OS combinations, and external security review.
   Live tests require separate approval.
+
 The checklists track planned work. For features available in the 0.12.0
 preview, see the [menu-bar guide](../menubar/README.md). Check off an item
 when its behavior has been verified and documented; for investigations,
@@ -141,7 +144,7 @@ over time. Label estimates and show when the available data is incomplete.
 - [x] Improve runtime estimates using observed usage patterns.
 - [x] Let users export their history to a local CSV file.
 
-**Status (0.12.0, offline-verified; not live-verified).** All eight items are
+**Status (0.12.0; offline-verified and exercised in the short [Phase 20 live session](phase-20-verification.md)).** All eight items are
 implemented in the **Battery Info** window (Settings → **Battery Info…**),
 computed locally from saved History by `insights_model.blood` and drawn by
 `insights_view.blood`/`insights.blood`; see the
@@ -173,8 +176,11 @@ final offline run for the current snapshot passed 39 menu/state, 39 panel,
 charge-status cases, 62 fake PowerUI cases, and both notification and History
 file bridges; preview includes 33 store, 40 Insights, 27 settings-model and 5
 selection tests ([overnight-review.md](overnight-review.md)); the 273-preview
-totals above remain historical for the original code. **No Battery Info or
-CSV-export UI has been live-tested.**
+totals above remain historical for the original code. The short Phase 20 live
+session exercised Battery Info and CSV export/contents
+([phase-20-verification.md](phase-20-verification.md)); export collision/failure
+alerts, visible unsaved state and unsupported/corrupt/blocked recovery remain
+offline-tested only.
 
 ## Phase 15 — Advanced charging research
 
@@ -225,7 +231,7 @@ Keep the native AppKit controls, OpenMono typography and
 - [x] Introduce first-launch onboarding that explains permissions and supported features.
 - [x] Organize Settings into clear sections.
 
-**Status (0.12.0, implemented and audited offline; live UI checks pending).**
+**Status (0.12.0; implemented, audited offline and exercised in the short [Phase 20 live session](phase-20-verification.md)).**
 Implemented: dropdown polish (hint text in primary color, fuller Review/picker/
 root accessibility labels and help); a Reduce Motion audit across the popover
 and utility windows; History chart column inspection (click/keyboard, selected
@@ -244,9 +250,10 @@ passed; preview includes 40 History, 10 flow, 20 load, 33 store, 12 Health, 40
 Insights, 27 settings-model, 8 onboarding-model and 5 selection tests. The
 0.12.0 bundle built ad-hoc (readback 0.12.0 / 120), and static and built-bundle
 symbol checks passed. The original recorded run's 273 preview tests (31 store,
-37 Insights, 25 settings-model, 2 selection) are preserved as historical. **Not verified live:** every new window, onboarding,
-Settings picker, History inspection interaction, Reduce Motion behavior and
-VoiceOver output in a running app; guide screenshots were not regenerated from a live app (the revised site uses 0.12.0 popover and Battery Info views rendered offline with synthetic readings).
+37 Insights, 25 settings-model, 2 selection) are preserved as historical.
+[Phase 20](phase-20-verification.md) covered onboarding, display settings,
+the popover and History controls. Live Reduce Motion and VoiceOver checks
+and a full layout review remain open. The site still uses synthetic images.
 
 ## Phase 17 — Compatibility and security
 
@@ -278,9 +285,12 @@ status and copy (instead of inviting a retry), sticky blocking after an
 unconfirmed or abnormal review until Clot restarts, and fake guard tests,
 verified by the final offline run recorded in [overnight-review.md](overnight-review.md)
 (39/39/283/12 in development and release, 38 charge-status cases, 62 fake
-PowerUI cases, both bridges). **Additional models/OS
-builds, live 0.12.0 hardware/UI checks, quantitative energy, an independent
-external security review and extended stability runs are NOT done** — the two
+PowerUI cases, both bridges). The short [Phase 20 live
+session](phase-20-verification.md) added limited 0.12.0 UI/History evidence on
+that same host only. **Additional models/OS builds, extended 0.12.0 hardware/UI
+checks (including live notifications/login, live charge changes, sleep/wake and
+adapter transitions), quantitative energy, an independent external security
+review and extended stability runs are NOT done** — the two
 "detect/future macOS" items are only partly addressed by the fail-closed guards,
 the current-tree changes and the written update protocol. See the [compatibility and security](compatibility-security.md)
 evidence matrix, [battery temperature](battery-temperature.md) and
@@ -336,7 +346,8 @@ separate approval. Only items with recorded evidence are checked.
   39 menu/state, 23 CLI policy, 39 panel, 290 preview (including 7
   recovery/protection tests) and 12 policy tests in development and release —
   403 per mode — plus both bridges, 38 charge-status cases and 62 PowerUI
-  guards, with zero skips and no live tests.
+  guards, with zero skips; Phase 19 itself ran no live tests (the later Phase 20
+  session is recorded above and in [phase-20-verification.md](phase-20-verification.md)).
 - [ ] Resolve the five unsuppressed `large_copy_struct` lint advisories
   (`CapacityHistory`, `History`, `HistoryData`, `LoadHistory`,
   `RuntimeSession`); Blood `Copy` FFI requirements currently keep them open.
@@ -345,10 +356,19 @@ separate approval. Only items with recorded evidence are checked.
   counts and scoped tests. Site edits since the verified `gh-pages` deployment
   are local and pending owner approval; they are not deployed.
 
-**Status:** Offline Phase 19 work is implemented and verified on the current
-branch as recorded above. No live tests were run. Live 0.12.0 validation and
-release, resolving the five `large_copy_struct` advisories, and owner approval
-and deployment of the local site edits remain open.
+**Status:** Phase 19 merged in [PR #2](https://github.com/Hazem-Samak/clot/pull/2).
+
+## Phase 20 — First launch and History on macOS
+
+- [x] Reproduce and fix the first-launch crash. Test utility window presentation
+  with and without an existing popover in both build modes.
+- [x] [Verify the preview on one Mac](phase-20-verification.md) with disposable
+  data: onboarding, display settings, a v1 upgrade and backup, Battery Info,
+  export, restart, History charts and Clear History.
+- [x] Record short open and closed CPU, memory and file replacement samples.
+- [ ] Verify recovery from damaged or unsupported files in the app.
+- [ ] Complete the [extended stability plan](compatibility-security.md#73-extended-supervised-stability-test-plan-proposal-requires-fresh-approval)
+  with separate approval, including sleep/wake and adapter transitions.
 
 ## Verification and approvals
 

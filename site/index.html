@@ -317,8 +317,8 @@ cd clot
         <header class="section-head section-head-wide">
           <h2 id="hardware-title">Tested on one Mac</h2>
           <p>
-            Offline, 26 December 2026: 403 tests per mode, plus both bridges, 38 charge-status
-            cases and 62 simulated PowerUI cases. Last live run: 0.11.9, 25 December 2026.
+            We tested the 0.12.0 preview on 26 December 2026 on Mac16,12 running macOS 27.3 (26C62).
+            The offline suite passed 403 tests in each build mode.
           </p>
         </header>
 
@@ -327,8 +327,12 @@ cd clot
             <h3>Verified</h3>
             <ul class="ticks">
               <li>
-                <strong>Live session (0.11.9):</strong> UI, History, sleep/wake and daily
-                reminder while closed, on one Mac16,12 / macOS 27.3 (26C62).
+                <strong>Preview 0.12.0:</strong> onboarding, display settings, Battery Info and CSV export.
+                History survived an upgrade and restart. Clear History removed the readings and
+                backup while keeping the export and settings.
+              </li>
+              <li>
+                <strong>Preview 0.11.9:</strong> sleep and wake, plus a daily reminder while Clot was closed.
               </li>
               <li>
                 <strong>Charge limit:</strong> supervised unplugged trials verified 80–95%
@@ -341,7 +345,9 @@ cd clot
             <h3>Unverified</h3>
             <ul class="ticks">
               <li>
-                <strong>0.12.0:</strong> The new interface, History persistence, older-version backup/restore recovery and CSV export still need a live test.
+                <strong>Preview 0.12.0:</strong> recovery from damaged or unsupported files has only
+                been tested offline. The short session excluded notifications, login, charge changes,
+                sleep and adapter transitions.
               </li>
               <li>
                 <strong>One Mac, one OS:</strong> arm64-only; macOS 13–26 and Intel are
@@ -361,7 +367,8 @@ cd clot
         </div>
 
         <p class="record-links">
-          <a href="https://github.com/Hazem-Samak/clot/blob/main/docs/phase-13-verification.md">Live verification</a>
+          <a href="https://github.com/Hazem-Samak/clot/blob/main/docs/phase-20-verification.md">Phase 20 live test</a>
+          <a href="https://github.com/Hazem-Samak/clot/blob/main/docs/phase-13-verification.md">Phase 13 live record</a>
           <a href="https://github.com/Hazem-Samak/clot/blob/main/docs/compatibility-security.md">Compatibility &amp; security</a>
           <a href="https://github.com/Hazem-Samak/clot/blob/main/docs/standalone-charge-control.md">Charging evidence</a>
           <a href="https://github.com/Hazem-Samak/clot/blob/main/docs/overnight-review.md">Review findings</a>
