@@ -68,6 +68,21 @@ test "sysctl values are exact and bounded" {
     assert !value_ok("26C620", 6, "26C62")
 }
 
+test "host gate requires exact model, build and arm64" {
+    assert host_rule(true, true, true)
+    assert !host_rule(false, true, true)
+    assert !host_rule(true, false, true)
+    assert !host_rule(true, true, false)
+    assert !host_rule(false, false, false)
+    assert value_ok("arm64", 5, "arm64")
+    assert value_ok("arm64\0", 6, "arm64")
+    assert !value_ok("x86_64", 6, "arm64")
+    assert !value_ok("arm64e", 6, "arm64")
+    assert !value_ok("", 0, "arm64")
+    assert !value_ok("arm64", 6, "arm64")
+    assert !value_ok("arm64\0X", 7, "arm64")
+}
+
 test "helper names, truncation, and newer controllers" {
     assert competing_name("com.apphousekitchen.aldente-pro.helper")
     assert competing_name("com.apphousekitchen.aldente-pro")

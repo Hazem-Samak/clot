@@ -98,6 +98,22 @@ pub fn menu_bar_display_effective(stored: Option<str>, legacy_show_percentage: O
     }
 }
 
+/// True only when a reread stored display string is the exact canonical name for `display` AND
+/// the legacy Show Percentage boolean is present with the matching value. Effective-mode
+/// equality alone would ignore a missing or wrong-typed legacy boolean because the stored string
+/// takes priority. Used to verify writes.
+pub fn menu_bar_display_verified(
+    stored: Option<str>,
+    legacy_show_percentage: Option<bool>,
+    display: MenuBarDisplay,
+) -> bool {
+    let exact_stored = match stored {
+        .Some(name) => name == menu_bar_display_stored_name(display),
+        .None => false,
+    }
+    exact_stored && legacy_show_percentage == .Some(menu_bar_display_shows_percentage(display))
+}
+
 /// Stable picker order: 0 IconAndPercentage, 1 IconOnly, 2 PercentageOnly.
 pub fn menu_bar_display_index(display: MenuBarDisplay) -> i64 {
     match display {
@@ -135,6 +151,17 @@ pub fn menu_bar_display_shows_percentage(display: MenuBarDisplay) -> bool {
         MenuBarDisplay.IconAndPercentage => true,
         MenuBarDisplay.IconOnly => false,
         MenuBarDisplay.PercentageOnly => true,
+    }
+}
+
+/// Display mode produced by toggling the native Show Percentage submenu item from `current`.
+/// An effective percentage-visible mode (IconAndPercentage or PercentageOnly) toggles off to
+/// IconOnly; IconOnly toggles on to IconAndPercentage.
+pub fn percentage_toggled_display(current: MenuBarDisplay) -> MenuBarDisplay {
+    if menu_bar_display_shows_percentage(current) {
+        MenuBarDisplay.IconOnly
+    } else {
+        MenuBarDisplay.IconAndPercentage
     }
 }
 

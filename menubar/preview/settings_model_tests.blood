@@ -132,6 +132,39 @@ test "menu bar display effective migrates the legacy percentage preference" {
     assert menu_bar_display_shows_percentage(menu_bar_display_effective(.None, .Some(false))) == !hide_percentage_from(.Some(false))
 }
 
+test "menu bar display verification requires exact string and matching legacy boolean" {
+    let displays: Vec<MenuBarDisplay> = [
+        MenuBarDisplay.IconAndPercentage,
+        MenuBarDisplay.IconOnly,
+        MenuBarDisplay.PercentageOnly,
+    ]
+    for display in displays {
+        let name = menu_bar_display_stored_name(display)
+        let legacy = menu_bar_display_shows_percentage(display)
+        assert menu_bar_display_verified(.Some(name.clone()), .Some(legacy), display)
+        // Stored string alone is not enough: missing or wrong legacy must fail even
+        // though effective mode still returns the stored display.
+        assert menu_bar_display_effective(.Some(name.clone()), .None) == display
+        assert !menu_bar_display_verified(.Some(name.clone()), .None, display)
+        assert !menu_bar_display_verified(.Some(name.clone()), .Some(!legacy), display)
+        // Legacy alone is not enough: missing or non-canonical stored text fails.
+        assert !menu_bar_display_verified(.None, .Some(legacy), display)
+        assert !menu_bar_display_verified(.Some("icon_only "), .Some(legacy), display)
+    }
+    assert menu_bar_display_verified(.Some("icon_percentage"), .Some(true), MenuBarDisplay.IconAndPercentage)
+    assert menu_bar_display_verified(.Some("icon_only"), .Some(false), MenuBarDisplay.IconOnly)
+    assert menu_bar_display_verified(.Some("percentage_only"), .Some(true), MenuBarDisplay.PercentageOnly)
+    assert !menu_bar_display_verified(.Some("ICON_ONLY"), .Some(false), MenuBarDisplay.IconOnly)
+    assert !menu_bar_display_verified(.Some("icon_only"), .Some(true), MenuBarDisplay.IconOnly)
+    assert !menu_bar_display_verified(.Some("icon_only"), .Some(false), MenuBarDisplay.IconAndPercentage)
+}
+
+test "percentage toggle maps all three display modes" {
+    assert percentage_toggled_display(MenuBarDisplay.IconAndPercentage) == MenuBarDisplay.IconOnly
+    assert percentage_toggled_display(MenuBarDisplay.IconOnly) == MenuBarDisplay.IconAndPercentage
+    assert percentage_toggled_display(MenuBarDisplay.PercentageOnly) == MenuBarDisplay.IconOnly
+}
+
 test "menu bar display index mapping covers valid options and rejects invalid indices" {
     assert menu_bar_display_index(MenuBarDisplay.IconAndPercentage) == 0i64
     assert menu_bar_display_index(MenuBarDisplay.IconOnly) == 1i64

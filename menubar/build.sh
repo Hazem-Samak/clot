@@ -138,7 +138,8 @@ check_imports() {
         !popover && /OBJC_CLASS_\$_UN(UserNotificationCenter|NotificationRequest|MutableNotificationContent|CalendarNotificationTrigger)$/ { print; next }
         $0 ~ /^(Authorization|SMJob|SMC|AppleSMC|mach_|task_)/ { print; next }
         $0 ~ /^(geteuid|getuid|seteuid|setuid|setreuid|setresuid)$/ { print; next }
-        !popover && /^(open|openat|rename|renameat|unlink|unlinkat|fsync|fchmod|mkdir|stat|lstat|fstat|fstatat|read|pread|close|chmod)$/ { print }
+        !popover && /^sysctlbyname$/ { print; next }
+        !popover && /^(open|openat|rename|renameat|renamex_np|renameatx_np|link|linkat|unlink|unlinkat|fsync|fchmod|mkdir|stat|lstat|fstat|fstatat|read|pread|close|chmod)$/ { print }
     ' "$WORK/imports") || die "cannot scan imports"
     [ -z "$bad" ] || die "forbidden imports: $(echo $bad)"
 }
@@ -146,9 +147,7 @@ stage_icons() {
     assets="$REPO/menubar/popover/assets"
     resources="$NEW/Contents/Resources"
     iconset="$WORK/Clot.iconset"
-    cp "$REPO/assets/Clot.icns" "$resources/Clot.icns" || die "missing icon: assets/Clot.icns"
     iconutil -c iconset "$REPO/assets/Clot.icns" -o "$iconset" || die "cannot unpack Clot.icns"
-    plutil -insert CFBundleIconFile -string Clot.icns "$NEW/Contents/Info.plist"
     cp "$iconset/icon_32x32@2x.png" "$resources/ClotMark.png"
     cp "$iconset/icon_128x128.png" "$resources/ClotMark@2x.png"
     for name in ClotDrop ClotBolt ClotIdle; do
@@ -169,6 +168,11 @@ install() {
         cp "$REPO/menubar/fonts/$font" "$NEW/Contents/Resources/Fonts/$font"
     done
     cp "$REPO/LICENSE" "$REPO/THIRD_PARTY_NOTICES.md" "$NEW/Contents/Resources/"
+    # Finder icon: standard read-only monitor and Phase 10 popover; older previews unchanged.
+    if [ "$POPOVER" = 1 ] || [ "$EXPERIMENT" = 0 ]; then
+        cp "$REPO/assets/Clot.icns" "$NEW/Contents/Resources/Clot.icns" || die "missing icon: assets/Clot.icns"
+        plutil -insert CFBundleIconFile -string Clot.icns "$NEW/Contents/Info.plist"
+    fi
     if [ "$POPOVER" = 1 ]; then stage_icons; fi
     chmod 755 "$NEW/Contents/MacOS/Clot"
     if [ "$EXPERIMENT" = 1 ]; then
@@ -256,6 +260,7 @@ test_mode() {
         "$REPO/menubar/popover/history_file.m" "$REPO/menubar/popover/history_file_test.m" -o "$WORK/test-history-file"
     "$WORK/test-history-file"
     sh "$REPO/menubar/experimental/charge-status/test.sh"
+    sh "$REPO/menubar/experimental/panel/fixtures/test.sh"
 }
 build_mode() {
     if [ "$POPOVER" = 1 ]; then

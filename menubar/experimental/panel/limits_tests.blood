@@ -423,6 +423,15 @@ test "verification rejects every unoffered target even with matching readback" {
     assert limit_verify_change(1u8, 0u64, 1u8, opts, 0u64, 1u64, 0u64, 255u8, 255u8) == LimitResult.Unconfirmed
 }
 
+test "only ambiguous Unconfirmed review results exit nonzero" {
+    assert review_exit_code(LimitResult.Changed) == 0u8
+    assert review_exit_code(LimitResult.Unchanged) == 0u8
+    assert review_exit_code(LimitResult.Conflict) == 0u8
+    assert review_exit_code(LimitResult.Unavailable) == 0u8
+    assert review_exit_code(LimitResult.Unconfirmed) == REVIEW_UNCONFIRMED_EXIT
+    assert review_exit_code(LimitResult.Unconfirmed) != 0u8
+}
+
 test "setter failure, disabled after setter, errors and flag drift are Unconfirmed at every offered target" {
     assert LIMIT_CHOICES.len() == 5u64
     let opts = [80i64, 85i64, 90i64, 95i64, 100i64]

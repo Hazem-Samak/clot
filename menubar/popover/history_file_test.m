@@ -18,6 +18,7 @@
 //   -7  save: temporary file creation/write/fsync/close (or temp naming) failed
 //   -8  save: rename over the destination failed
 //   -9  clear: unlink failed with an error other than ENOENT
+//  -10  export: destination already exists (no-clobber collision)
 //
 // Security properties exercised below: read uses O_NOFOLLOW (symlink refused)
 // and rejects non-regular entries without reading them; oversize reads are
@@ -25,9 +26,13 @@
 // O_CREAT|O_EXCL|O_NOFOLLOW, fsyncs it, and atomically rename()s it over the
 // destination, replacing (not following) a destination symlink; failures
 // leave the previous destination and directory contents untouched and never
-// leave a temporary sibling behind; clear unlinks only the named entry and
-// treats ENOENT as success; parent directories are created 0700 without
-// touching existing ones.
+// leave a temporary sibling behind; export publishes with RENAME_EXCL and
+// refuses existing files, symlinks and directories without touching them,
+// never creates missing parent directories, and never changes parent
+// permissions; a symlink at the app-directory parent component is refused by
+// read/save/clear while normal ancestor symlinks (such as macOS /var) still
+// work; clear unlinks only the named entry and treats ENOENT as success;
+// parent directories are created 0700 without touching existing ones.
 //
 // Build and run (offline; matches menubar/build.sh warnings):
 //   xcrun clang -fobjc-arc -Wall -Wextra -Werror -mmacosx-version-min=13.0 \
@@ -55,6 +60,7 @@ extern const char *clot_history_path(void);
 extern const char *clot_history_export_path(void);
 extern int64_t clot_history_read(const char *path, uint8_t *out, size_t cap);
 extern int64_t clot_history_save(const char *path, const uint8_t *bytes, size_t len);
+extern int64_t clot_history_export(const char *path, const uint8_t *bytes, size_t len);
 extern int64_t clot_history_clear(const char *path);
 
 // Keep in sync with history_file.m.
@@ -68,6 +74,7 @@ extern int64_t clot_history_clear(const char *path);
 #define CLOT_HISTORY_ERR_WRITE (-7)
 #define CLOT_HISTORY_ERR_RENAME (-8)
 #define CLOT_HISTORY_ERR_CLEAR (-9)
+#define CLOT_HISTORY_ERR_EXISTS (-10)
 
 static bool check(bool condition, const char *expression, const char *file, int line) {
     if (condition) return true;
@@ -867,6 +874,264 @@ int main(void) {
             CHECK(again[0] != '\0');
             CHECK(strstr(again, "/Downloads/") != NULL);
             CHECK(endsWith(again, ".csv"));
+        }
+
+        // 11. CSV export uses no-clobber atomic publish: collisions leave the
+        //     existing file, symlink or directory untouched, missing parent
+        //     directories are never created, and parent permissions are never
+        //     changed. All paths are synthetic temp-directory paths; the real
+        //     Downloads directory is never touched.
+        {
+            uint8_t payload[24];
+            for (size_t i = 0; i < sizeof(payload); i++) payload[i] = (uint8_t)(0x60 + i);
+            uint8_t replacement[9];
+            for (size_t i = 0; i < sizeof(replacement); i++) replacement[i] = (uint8_t)(0xC0 + i);
+
+            char downloads[PATH_MAX];
+            CHECK(joinPath(downloads, sizeof(downloads), root, "Downloads"));
+            CHECK(mkdir(downloads, 0755) == 0);
+            CHECK(chmod(downloads, 0755) == 0);
+            struct stat status;
+            CHECK(lstat(downloads, &status) == 0 && S_ISDIR(status.st_mode));
+            CHECK((status.st_mode & 0777) == 0755);
+
+            // First export creates a 0600 regular file with exact bytes, leaves
+            // no temporary sibling, and leaves the parent directory mode alone.
+            char path[PATH_MAX];
+            CHECK(joinPath(path, sizeof(path), downloads, "Clot-History-20261226-120000.csv"));
+            CHECK(clot_history_export(path, payload, sizeof(payload)) == CLOT_HISTORY_OK);
+            CHECK(lstat(path, &status) == 0 && S_ISREG(status.st_mode));
+            CHECK((status.st_mode & 0777) == 0600);
+            CHECK(status.st_size == (off_t)sizeof(payload));
+            CHECK(fileEquals(path, payload, sizeof(payload)));
+            CHECK(directoryHasOnly(downloads, "Clot-History-20261226-120000.csv"));
+            CHECK(lstat(downloads, &status) == 0 && (status.st_mode & 0777) == 0755);
+
+            // A same-name export collides: returns the distinct collision code,
+            // preserves the existing bytes/inode, and leaves no temp sibling.
+            struct stat beforeCollision;
+            CHECK(lstat(path, &beforeCollision) == 0);
+            CHECK(clot_history_export(path, replacement, sizeof(replacement)) == CLOT_HISTORY_ERR_EXISTS);
+            struct stat afterCollision;
+            CHECK(lstat(path, &afterCollision) == 0 && S_ISREG(afterCollision.st_mode));
+            CHECK(afterCollision.st_ino == beforeCollision.st_ino);
+            CHECK(afterCollision.st_size == beforeCollision.st_size);
+            CHECK((afterCollision.st_mode & 0777) == 0600);
+            CHECK(fileEquals(path, payload, sizeof(payload)));
+            CHECK(directoryHasOnly(downloads, "Clot-History-20261226-120000.csv"));
+            CHECK(lstat(downloads, &status) == 0 && (status.st_mode & 0777) == 0755);
+
+            // Collision with a symlink leaves the symlink and its target intact.
+            char target[PATH_MAX];
+            char linkPath[PATH_MAX];
+            CHECK(joinPath(target, sizeof(target), downloads, "existing-target.txt"));
+            CHECK(writeRawFile(target, (const uint8_t *)"TARGET", 6));
+            CHECK(joinPath(linkPath, sizeof(linkPath), downloads, "Clot-History-20261226-120001.csv"));
+            CHECK(symlink(target, linkPath) == 0);
+            CHECK(clot_history_export(linkPath, replacement, sizeof(replacement)) == CLOT_HISTORY_ERR_EXISTS);
+            CHECK(lstat(linkPath, &status) == 0 && S_ISLNK(status.st_mode));
+            CHECK(fileEquals(target, (const uint8_t *)"TARGET", 6));
+            CHECK(directoryEntryCount(downloads) == 3);
+
+            // Collision with a directory leaves the directory in place.
+            char dirDest[PATH_MAX];
+            CHECK(joinPath(dirDest, sizeof(dirDest), downloads, "Clot-History-20261226-120002.csv"));
+            CHECK(mkdir(dirDest, 0700) == 0);
+            CHECK(clot_history_export(dirDest, replacement, sizeof(replacement)) == CLOT_HISTORY_ERR_EXISTS);
+            CHECK(lstat(dirDest, &status) == 0 && S_ISDIR(status.st_mode));
+            CHECK(directoryEntryCount(downloads) == 4);
+            CHECK(lstat(downloads, &status) == 0 && (status.st_mode & 0777) == 0755);
+
+            // Zero-length export is allowed once; a second attempt collides.
+            char emptyExport[PATH_MAX];
+            CHECK(joinPath(emptyExport, sizeof(emptyExport), downloads, "empty.csv"));
+            CHECK(clot_history_export(emptyExport, NULL, 0) == CLOT_HISTORY_OK);
+            CHECK(lstat(emptyExport, &status) == 0 && S_ISREG(status.st_mode) && status.st_size == 0);
+            CHECK((status.st_mode & 0777) == 0600);
+            CHECK(clot_history_export(emptyExport, payload, sizeof(payload)) == CLOT_HISTORY_ERR_EXISTS);
+            CHECK(lstat(emptyExport, &status) == 0 && status.st_size == 0);
+
+            // Invalid export arguments fail without changing the directory.
+            int entriesBeforeInvalid = directoryEntryCount(downloads);
+            CHECK(clot_history_export(NULL, payload, sizeof(payload)) == CLOT_HISTORY_ERR_ARGUMENT);
+            CHECK(clot_history_export("", payload, sizeof(payload)) == CLOT_HISTORY_ERR_ARGUMENT);
+            CHECK(clot_history_export(path, NULL, sizeof(payload)) == CLOT_HISTORY_ERR_ARGUMENT);
+            CHECK(clot_history_export(path, payload, (size_t)INT64_MAX) == CLOT_HISTORY_ERR_ARGUMENT);
+            char badName[PATH_MAX];
+            int badLength = snprintf(badName, sizeof(badName), "%s/", downloads);
+            CHECK(badLength > 0 && (size_t)badLength < sizeof(badName));
+            CHECK(clot_history_export(badName, payload, sizeof(payload)) == CLOT_HISTORY_ERR_ARGUMENT);
+            CHECK(joinPath(badName, sizeof(badName), downloads, "."));
+            CHECK(clot_history_export(badName, payload, sizeof(payload)) == CLOT_HISTORY_ERR_ARGUMENT);
+            CHECK(joinPath(badName, sizeof(badName), downloads, ".."));
+            CHECK(clot_history_export(badName, payload, sizeof(payload)) == CLOT_HISTORY_ERR_ARGUMENT);
+            char tooLong[PATH_MAX + 16];
+            memset(tooLong, 'x', PATH_MAX + 8);
+            tooLong[PATH_MAX + 8] = '\0';
+            CHECK(clot_history_export(tooLong, payload, sizeof(payload)) == CLOT_HISTORY_ERR_ARGUMENT);
+            CHECK(directoryEntryCount(downloads) == entriesBeforeInvalid);
+            CHECK(lstat(downloads, &status) == 0 && (status.st_mode & 0777) == 0755);
+
+            // Missing parent directory (including a Downloads-like directory) is
+            // never created by export.
+            char missingDownloads[PATH_MAX];
+            char missingExport[PATH_MAX];
+            CHECK(joinPath(missingDownloads, sizeof(missingDownloads), root, "MissingDownloads"));
+            CHECK(joinPath(missingExport, sizeof(missingExport), missingDownloads,
+                           "Clot-History-20261226-120003.csv"));
+            CHECK(clot_history_export(missingExport, payload, sizeof(payload)) == CLOT_HISTORY_ERR_DIRECTORY);
+            CHECK(lstat(missingDownloads, &status) != 0 && errno == ENOENT);
+
+            // Parent path is a regular file: refused and untouched.
+            char blocker[PATH_MAX];
+            char blockedExport[PATH_MAX];
+            CHECK(joinPath(blocker, sizeof(blocker), root, "export-blocker"));
+            CHECK(writeRawFile(blocker, (const uint8_t *)"block", 5));
+            CHECK(joinPath(blockedExport, sizeof(blockedExport), blocker, "out.csv"));
+            CHECK(clot_history_export(blockedExport, payload, sizeof(payload)) == CLOT_HISTORY_ERR_DIRECTORY);
+            CHECK(fileEquals(blocker, (const uint8_t *)"block", 5));
+
+            // Symlinked parent directory is refused and its target is untouched.
+            char realDir[PATH_MAX];
+            char linkDir[PATH_MAX];
+            char viaLink[PATH_MAX];
+            CHECK(joinPath(realDir, sizeof(realDir), root, "export-real"));
+            CHECK(mkdir(realDir, 0700) == 0);
+            CHECK(chmod(realDir, 0755) == 0);
+            CHECK(joinPath(linkDir, sizeof(linkDir), root, "export-link"));
+            CHECK(symlink(realDir, linkDir) == 0);
+            CHECK(joinPath(viaLink, sizeof(viaLink), linkDir, "out.csv"));
+            CHECK(clot_history_export(viaLink, payload, sizeof(payload)) == CLOT_HISTORY_ERR_DIRECTORY);
+            CHECK(lstat(viaLink, &status) != 0 && errno == ENOENT);
+            CHECK(directoryEntryCount(realDir) == 0);
+            CHECK(lstat(linkDir, &status) == 0 && S_ISLNK(status.st_mode));
+            CHECK(lstat(realDir, &status) == 0 && (status.st_mode & 0777) == 0755);
+
+            // Unwritable parent fails without creating anything and keeps mode.
+            char readOnlyDir[PATH_MAX];
+            char readOnlyExport[PATH_MAX];
+            CHECK(joinPath(readOnlyDir, sizeof(readOnlyDir), root, "export-readonly"));
+            CHECK(mkdir(readOnlyDir, 0700) == 0);
+            CHECK(chmod(readOnlyDir, 0500) == 0);
+            CHECK(joinPath(readOnlyExport, sizeof(readOnlyExport), readOnlyDir, "out.csv"));
+            int64_t deniedExport = CLOT_HISTORY_OK;
+            if (geteuid() != 0) {
+                deniedExport = clot_history_export(readOnlyExport, payload, sizeof(payload));
+            }
+            CHECK(chmod(readOnlyDir, 0700) == 0);
+            if (geteuid() != 0) {
+                CHECK(deniedExport == CLOT_HISTORY_ERR_WRITE);
+                CHECK(lstat(readOnlyExport, &status) != 0 && errno == ENOENT);
+                CHECK(directoryEntryCount(readOnlyDir) == 0);
+                CHECK(lstat(readOnlyDir, &status) == 0 && (status.st_mode & 0777) == 0700);
+            }
+
+            // Normal store save and clear inside a Downloads-like existing
+            // directory never change that directory's permissions either.
+            char storeFile[PATH_MAX];
+            CHECK(joinPath(storeFile, sizeof(storeFile), downloads, "store.bin"));
+            CHECK(clot_history_save(storeFile, payload, sizeof(payload)) == CLOT_HISTORY_OK);
+            CHECK(lstat(storeFile, &status) == 0 && S_ISREG(status.st_mode));
+            CHECK((status.st_mode & 0777) == 0600);
+            CHECK(lstat(downloads, &status) == 0 && (status.st_mode & 0777) == 0755);
+            CHECK(clot_history_clear(storeFile) == CLOT_HISTORY_OK);
+            CHECK(lstat(storeFile, &status) != 0 && errno == ENOENT);
+            CHECK(lstat(downloads, &status) == 0 && (status.st_mode & 0777) == 0755);
+
+            // clear removes only its file and never changes the parent mode.
+            char clearMe[PATH_MAX];
+            CHECK(joinPath(clearMe, sizeof(clearMe), downloads, "clear-me.csv"));
+            CHECK(writeRawFile(clearMe, payload, sizeof(payload)));
+            CHECK(chmod(downloads, 0755) == 0);
+            CHECK(clot_history_clear(clearMe) == CLOT_HISTORY_OK);
+            CHECK(lstat(clearMe, &status) != 0 && errno == ENOENT);
+            CHECK(lstat(downloads, &status) == 0 && (status.st_mode & 0777) == 0755);
+        }
+
+        // 12. History parent symlink handling: a symlink at the app-directory
+        //     component is refused by read, save and clear without touching the
+        //     link target, while a normal ancestor symlink (the macOS /var
+        //     compatibility shape, exercised explicitly here) still works.
+        {
+            uint8_t payload[20];
+            for (size_t i = 0; i < sizeof(payload); i++) payload[i] = (uint8_t)(0x30 + i);
+            uint8_t original[11];
+            for (size_t i = 0; i < sizeof(original); i++) original[i] = (uint8_t)(0x90 + i);
+
+            char targetDir[PATH_MAX];
+            char targetFile[PATH_MAX];
+            char appLink[PATH_MAX];
+            char viaLink[PATH_MAX];
+            CHECK(joinPath(targetDir, sizeof(targetDir), root, "app-target"));
+            CHECK(mkdir(targetDir, 0700) == 0);
+            CHECK(chmod(targetDir, 0755) == 0);
+            CHECK(joinPath(targetFile, sizeof(targetFile), targetDir, "history.bin"));
+            CHECK(writeRawFile(targetFile, original, sizeof(original)));
+            CHECK(joinPath(appLink, sizeof(appLink), root, "app-dir-link"));
+            CHECK(symlink(targetDir, appLink) == 0);
+            CHECK(joinPath(viaLink, sizeof(viaLink), appLink, "history.bin"));
+
+            // Read fails closed and leaves the output buffer and target untouched.
+            uint8_t out[32];
+            memset(out, 0x55, sizeof(out));
+            CHECK(clot_history_read(viaLink, out, sizeof(out)) == CLOT_HISTORY_ERR_OPEN);
+            bool untouched = true;
+            for (size_t i = 0; i < sizeof(out); i++) {
+                if (out[i] != 0x55) untouched = false;
+            }
+            CHECK(untouched);
+            CHECK(fileEquals(targetFile, original, sizeof(original)));
+
+            // Save refuses the symlinked app directory: no replacement, no temp,
+            // no chmod on the target directory.
+            CHECK(clot_history_save(viaLink, payload, sizeof(payload)) == CLOT_HISTORY_ERR_DIRECTORY);
+            CHECK(fileEquals(targetFile, original, sizeof(original)));
+            struct stat status;
+            CHECK(lstat(targetDir, &status) == 0 && S_ISDIR(status.st_mode));
+            CHECK((status.st_mode & 0777) == 0755);
+            CHECK(directoryHasOnly(targetDir, "history.bin"));
+            CHECK(lstat(appLink, &status) == 0 && S_ISLNK(status.st_mode));
+
+            // Clear refuses the symlinked app directory and leaves target file.
+            CHECK(clot_history_clear(viaLink) == CLOT_HISTORY_ERR_CLEAR);
+            CHECK(lstat(targetFile, &status) == 0 && S_ISREG(status.st_mode));
+            CHECK(fileEquals(targetFile, original, sizeof(original)));
+            CHECK(directoryHasOnly(targetDir, "history.bin"));
+
+            // Dangling app-directory symlink: save must not create the target
+            // directory or file; read and clear fail closed.
+            char danglingTarget[PATH_MAX];
+            char danglingLink[PATH_MAX];
+            char danglingPath[PATH_MAX];
+            CHECK(joinPath(danglingTarget, sizeof(danglingTarget), root, "dangling-target"));
+            CHECK(joinPath(danglingLink, sizeof(danglingLink), root, "dangling-app-link"));
+            CHECK(symlink(danglingTarget, danglingLink) == 0);
+            CHECK(joinPath(danglingPath, sizeof(danglingPath), danglingLink, "history.bin"));
+            CHECK(clot_history_save(danglingPath, payload, sizeof(payload)) == CLOT_HISTORY_ERR_DIRECTORY);
+            CHECK(lstat(danglingTarget, &status) != 0 && errno == ENOENT);
+            CHECK(clot_history_read(danglingPath, out, sizeof(out)) == CLOT_HISTORY_ERR_OPEN);
+            CHECK(clot_history_clear(danglingPath) == CLOT_HISTORY_ERR_CLEAR);
+            CHECK(lstat(danglingTarget, &status) != 0 && errno == ENOENT);
+
+            // An ancestor symlink above the final app directory still resolves,
+            // preserving normal macOS paths like /var -> /private/var.
+            char realBase[PATH_MAX];
+            char subDir[PATH_MAX];
+            char ancestorLink[PATH_MAX];
+            char ancestorPath[PATH_MAX];
+            CHECK(joinPath(realBase, sizeof(realBase), root, "ancestor-real"));
+            CHECK(mkdir(realBase, 0700) == 0);
+            CHECK(joinPath(subDir, sizeof(subDir), realBase, "sub"));
+            CHECK(mkdir(subDir, 0700) == 0);
+            CHECK(joinPath(ancestorLink, sizeof(ancestorLink), root, "ancestor-link"));
+            CHECK(symlink(realBase, ancestorLink) == 0);
+            CHECK(joinPath(ancestorPath, sizeof(ancestorPath), ancestorLink, "sub/history.bin"));
+            CHECK(clot_history_save(ancestorPath, payload, sizeof(payload)) == CLOT_HISTORY_OK);
+            memset(out, 0, sizeof(out));
+            CHECK(clot_history_read(ancestorPath, out, sizeof(out)) == (int64_t)sizeof(payload));
+            CHECK(memcmp(out, payload, sizeof(payload)) == 0);
+            CHECK(clot_history_clear(ancestorPath) == CLOT_HISTORY_OK);
+            CHECK(lstat(ancestorPath, &status) != 0 && errno == ENOENT);
         }
 
 cleanup:

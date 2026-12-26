@@ -28,6 +28,11 @@ priv extern service PopSys {
     fn string_type() -> u64 = "CFStringGetTypeID";
     @objc("setAppearance:") fn set_app_theme(target: Obj, appearance: Option<Obj>)
 
+    // Local timezone offset used by Battery Info Daily Energy.
+    @objc_class("NSTimeZone") fn timezone_cls() -> Obj
+    @objc("localTimeZone") fn local_timezone(cls: Obj) -> Obj
+    @objc("secondsFromGMT") fn seconds_from_gmt(zone: Obj) -> i64
+
     @objc_class("NSPopover") fn surface_class() -> Obj
     @objc_class("NSViewController") fn controller_class() -> Obj
     @objc("setBehavior:") fn pop_behavior(pop: Obj, behavior: i64)

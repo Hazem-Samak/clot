@@ -1,0 +1,79 @@
+#!/bin/sh
+# Standalone opt-in synthetic History format v2 codec benchmark (Blood 0.0.22).
+#
+# Usage: ./menubar/benchmarks/history_v2.sh
+#
+# Builds and runs only inside a temporary directory. It never touches the real
+# History file, Application Support, Downloads, hardware, AppKit/IOKit, or the
+# network, and it does not modify the repository or the app build scripts.
+# Input is synthetic: a full 30-day store (8,640 occupied buckets in each of
+# battery, load and capacity; 656,672 bytes in v2). Five release-mode process
+# runs each perform 20 warmup and 1,000 timed encodes and decodes; the harness
+# retains outputs and verifies byte/data hashes so release optimization cannot
+# elide the work.
+set -eu
+umask 022
+BLOOD=0.0.22
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+REPO=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd -P)
+WORK=
+
+die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+cleanup() {
+    s=$?; trap - EXIT HUP INT TERM
+    [ -z "$WORK" ] || rm -rf -- "$WORK"
+    exit "$s"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+make_work() {
+    t=${TMPDIR:-/tmp}
+    case $t in /*) t=${t%/} ;; *) t=/tmp ;; esac
+    [ -d "$t" ] || t=/tmp
+    WORK=$(mktemp -d "$t/clot-history-v2-bench.XXXXXX") || die "mktemp failed under $t"
+}
+
+check_blood() {
+    command -v blood >/dev/null 2>&1 || die "blood not found (need $BLOOD)"
+    v=$(cd "$WORK" && BLOOD_OFFLINE=1 BLOOD_TOOLCHAIN_AUTO=0 blood --version 2>&1) || die "blood --version failed"
+    case $v in "blood $BLOOD"|"blood $BLOOD "*) ;; *) die "Blood $BLOOD required (found: $v)" ;; esac
+}
+
+make_work
+check_blood
+STAGE="$WORK/src"
+mkdir "$STAGE"
+for f in \
+    battery.blood \
+    menubar/preview/estimate_model.blood \
+    menubar/popover/runtime_model.blood \
+    menubar/popover/load_model.blood \
+    menubar/popover/health_model.blood \
+    menubar/popover/flow_model.blood \
+    menubar/popover/history_model.blood \
+    menubar/popover/history_store.blood \
+    menubar/benchmarks/history_v2_bench.blood \
+    menubar/benchmarks/package.blood; do
+    cp "$REPO/$f" "$STAGE/" || die "missing source: $f"
+done
+
+run() {
+    (cd "$STAGE" && BLOOD_OFFLINE=1 BLOOD_TOOLCHAIN_AUTO=0 BLOOD_NO_VERDICT_CACHE=1 \
+        MACOSX_DEPLOYMENT_TARGET=13.0 "$@")
+}
+run blood check
+run blood build --release -o "$WORK/history-v2-bench"
+if nm -u "$WORK/history-v2-bench" 2>/dev/null | grep -Fq 'clot_history_'; then
+    die "benchmark unexpectedly references History file bridge symbols"
+fi
+
+printf 'History v2 synthetic benchmark (Blood %s, release, full 30-day store)\n' "$BLOOD"
+i=1
+while [ "$i" -le 5 ]; do
+    printf 'run %s: ' "$i"
+    "$WORK/history-v2-bench"
+    i=$((i + 1))
+done

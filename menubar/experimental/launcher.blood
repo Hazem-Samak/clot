@@ -124,6 +124,7 @@ priv fn limit_show_failure(title: str, detail: str) needs { ClotSys, ClotLaunche
 /// Only an explicit menu action enters this function. An abnormal exit may follow a
 /// successful system change, so require dismissal before another attempt.
 priv fn limit_request_launch(this: std.ffi.Ptr<u8>) needs { ClotSys, ClotLauncherSys, std.Unsafe, std.mem.Arena } {
+    if !legacy_limit_menu() { return }
     let .Some(p_ptr) = platform_from_self(this) else { return }
     let p = read_platform(p_ptr)
     if !p.alive || p.extension_busy { return }
@@ -163,6 +164,7 @@ priv fn limit_request_launch(this: std.ffi.Ptr<u8>) needs { ClotSys, ClotLaunche
 
 /// Registers the row's action method on the observer class before it is registered.
 priv fn menu_extension_install(cls: Obj) -> bool needs { ClotSys, ClotLauncherSys } {
+    if !legacy_limit_menu() { return true }
     let selector = ClotSys.sel_register_name(LIMIT_SELECTOR)
     ClotSys.class_add_method(cls, selector, ClotLauncherSys.charge_limit_imp_cb().raw(), METHOD_TYPES_VOID_ID) != 0u8
 }
@@ -170,6 +172,7 @@ priv fn menu_extension_install(cls: Obj) -> bool needs { ClotSys, ClotLauncherSy
 /// Adds "Charge Limit…" immediately above Refresh. Never launches anything: it only releases a
 /// previously finished child task handle and builds the row.
 priv fn menu_extension_add_items(p_ptr: std.ffi.Ptr<u8>, menu: Obj, target: Obj) needs { ClotSys, ClotLauncherSys, std.Unsafe, std.mem.Arena } {
+    if !legacy_limit_menu() { return }
     let p = read_platform(p_ptr)
     if p.extension_task.raw != 0u64 && !ClotLauncherSys.is_running(p.extension_task) {
         if ClotLauncherSys.termination_status(p.extension_task) != 0i32 {

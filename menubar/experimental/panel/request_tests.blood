@@ -191,6 +191,21 @@ test "the parsed opened timestamp is the single original 60s deadline" {
     assert max_parsed == .Some(ReviewRequest { baseline: 100u8, target: 80u8, opened: 0xffff_ffff_ffff_ffffu64 })
 }
 
+test "unsupported --read host uses a separate non-offered exit code" {
+    assert REQUEST_FAIL_CODE == 2u8
+    assert REQUEST_UNSUPPORTED_CODE == 3u8
+    assert REQUEST_UNSUPPORTED_CODE != REQUEST_FAIL_CODE
+    assert !selectable_limit(REQUEST_UNSUPPORTED_CODE)
+    let i: u64 = 0u64
+    while i < 256u64 {
+        if selectable_limit(i.to_u8()) {
+            assert i.to_u8() != REQUEST_UNSUPPORTED_CODE
+            assert i.to_u8() != REQUEST_FAIL_CODE
+        }
+        i += 1u64
+    }
+}
+
 test "read exit code returns only verified offered values and 2 on anything else" {
     assert read_exit_code(.None) == 2u8
     assert read_exit_code(.Some(80u8)) == 80u8

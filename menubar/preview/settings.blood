@@ -127,9 +127,9 @@ priv fn write_setting(key: str, value: bool) -> bool needs { ClotSys, SettingsSy
 
 // --- Menu-bar display mode (ClotMenuBarDisplay) ---------------------------------------------
 
-/// Reads the stored display string only when it is a genuine CFString. Missing, null,
-/// non-string, malformed and empty values return None so the model falls back to the legacy
-/// Show Percentage boolean and then to the default.
+/// Reads the stored display string only when it is a genuine CFString equal to one of the
+/// three exact canonical stored names. Missing, null, non-string and unknown values return None
+/// so the model falls back to the legacy Show Percentage boolean and then to the default.
 priv fn stored_menu_bar_text(defaults: Obj, key_obj: Obj) -> Option<str> needs { ClotSys, SettingsSys, std.mem.Arena } {
     let value = match SettingsSys.object_for_key(defaults, key_obj) {
         .Some(found) => found,
@@ -137,11 +137,13 @@ priv fn stored_menu_bar_text(defaults: Obj, key_obj: Obj) -> Option<str> needs {
     }
     if value.raw == 0u64 { return .None }
     if SettingsSys.value_type(value.raw) != SettingsSys.string_type() { return .None }
-    let c_text = SettingsSys.utf8_string(value)
-    if c_text.len() == 0u64 { return .None }
-    let text = try { c_text.to_str()? } catch { std.Malformed { .. } => return .None }
-    if text.len() == 0u64 { return .None }
-    .Some(text)
+    let both = nsstr(MENU_BAR_DISPLAY_NAME_ICON_PERCENTAGE)
+    if both.raw != 0u64 && ClotSys.same_text(value, both) { return .Some(MENU_BAR_DISPLAY_NAME_ICON_PERCENTAGE) }
+    let icon = nsstr(MENU_BAR_DISPLAY_NAME_ICON_ONLY)
+    if icon.raw != 0u64 && ClotSys.same_text(value, icon) { return .Some(MENU_BAR_DISPLAY_NAME_ICON_ONLY) }
+    let percentage = nsstr(MENU_BAR_DISPLAY_NAME_PERCENTAGE_ONLY)
+    if percentage.raw != 0u64 && ClotSys.same_text(value, percentage) { return .Some(MENU_BAR_DISPLAY_NAME_PERCENTAGE_ONLY) }
+    .None
 }
 
 priv fn read_stored_display(defaults: Obj) -> Option<str> needs { ClotSys, SettingsSys, std.mem.Arena } {
@@ -164,8 +166,8 @@ priv fn read_menu_bar_display() -> MenuBarDisplay needs { ClotSys, SettingsSys, 
 }
 
 /// Persists one display mode as its exact stored string and mirrors the legacy Show Percentage
-/// boolean so older builds and the native Settings submenu keep agreeing. Verifies both the
-/// exact stored string and the effective mode by rereading; returns false on any mismatch.
+/// boolean so older builds and the native Settings submenu keep agreeing. Verifies the exact
+/// stored string and the matching legacy boolean by rereading; returns false on any mismatch.
 priv fn write_menu_bar_display(display: MenuBarDisplay) -> bool needs { ClotSys, SettingsSys, std.mem.Arena } {
     let tok = ClotSys.pool_push()
     defer pop_pool_opt(tok)
@@ -180,11 +182,7 @@ priv fn write_menu_bar_display(display: MenuBarDisplay) -> bool needs { ClotSys,
     SettingsSys.set_bool(defaults, menu_bar_display_shows_percentage(display), legacy_key)
     let stored = stored_menu_bar_text(defaults, key_obj)
     let legacy = stored_bool_from(defaults, legacy_key)
-    if !(menu_bar_display_effective(stored, legacy) == display) { return false }
-    match stored {
-        .Some(name) => name == menu_bar_display_stored_name(display),
-        .None => false,
-    }
+    menu_bar_display_verified(stored, legacy, display)
 }
 
 /// True when the status item should show the Clot status icon.
@@ -322,19 +320,6 @@ priv fn report_login_outcome(outcome: LoginOutcome, reread: LoginStatus, err_tex
 }
 
 // --- Explicit toggle handlers ---------------------------------------------------------------
-
-/// Display mode produced by toggling the native Show Percentage submenu item from `current`.
-/// Hiding the percentage keeps the icon (IconOnly); showing it keeps PercentageOnly when that is
-/// already the effective mode, otherwise selects the default IconAndPercentage.
-priv fn percentage_toggled_display(current: MenuBarDisplay) -> MenuBarDisplay {
-    if menu_bar_display_shows_percentage(current) {
-        MenuBarDisplay.IconOnly
-    } else if current == MenuBarDisplay.PercentageOnly {
-        MenuBarDisplay.PercentageOnly
-    } else {
-        MenuBarDisplay.IconAndPercentage
-    }
-}
 
 priv fn toggle_percentage(p_ptr: std.ffi.Ptr<u8>) needs { ClotSys, SettingsSys, std.Unsafe, std.mem.Arena } {
     // Toggle the effective percentage visibility, not only the legacy boolean: once a

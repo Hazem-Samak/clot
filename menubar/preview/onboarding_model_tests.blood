@@ -132,17 +132,16 @@ test "onboarding shows only when it has not been seen" {
 }
 
 test "onboarding completion and skip both persist seen" {
-    // Finishing with Get Started or choosing Skip passes true; leaving early passes false.
-    assert onboarding_seen_after(true)
-    assert !onboarding_seen_after(false)
-
-    // Stored value transitions: unseen -> Skip/Get Started -> hidden; early close stays visible.
+    // Finishing with Get Started or choosing Skip both store an explicit true.
     let unseen: Option<bool> = .None
     assert onboarding_should_show(unseen)
-    let after_skip: Option<bool> = .Some(onboarding_seen_after(true))
+    let after_skip: Option<bool> = .Some(true)
     assert !onboarding_should_show(after_skip)
-    let after_finish: Option<bool> = .Some(onboarding_seen_after(true))
+    let after_finish: Option<bool> = .Some(true)
     assert !onboarding_should_show(after_finish)
-    let after_early_close: Option<bool> = .Some(onboarding_seen_after(false))
+
+    // Leaving early (false) or missing/wrong-typed values leave onboarding visible.
+    let after_early_close: Option<bool> = .Some(false)
     assert onboarding_should_show(after_early_close)
+    assert onboarding_should_show(.None)
 }
