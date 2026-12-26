@@ -9,6 +9,8 @@
 
 static char fixtureCase[96];
 static uint64_t fixtureSetterCalls;
+static uint64_t fixtureSupportedCalls;
+static uint64_t fixtureOtherReadCalls;
 
 static BOOL IsCase(const char *name) {
     return strcmp(fixtureCase, name) == 0;
@@ -19,6 +21,8 @@ static void SetCaseName(const char *name) {
     if (n >= sizeof fixtureCase) n = sizeof fixtureCase - 1;
     memcpy(fixtureCase, name, n);
     fixtureCase[n] = 0;
+    fixtureSupportedCalls = 0;
+    fixtureOtherReadCalls = 0;
 }
 
 static void ClearError(NSError **error) {
@@ -52,11 +56,13 @@ static NSArray *ValidChoices(void) {
 }
 
 - (BOOL)isMCLSupported {
+    fixtureSupportedCalls += 1;
     if (IsCase("read-supported-false")) return NO;
     return YES;
 }
 
 - (NSArray *)availableChargeLimitsWithError:(NSError **)error {
+    fixtureOtherReadCalls += 1;
     ClearError(error);
     if (IsCase("options-error")) {
         SetError(error);
@@ -90,6 +96,7 @@ static NSArray *ValidChoices(void) {
 }
 
 - (uint8_t)getMCLLimitWithError:(NSError **)error {
+    fixtureOtherReadCalls += 1;
     if (IsCase("read-limit-error")) {
         SetError(error);
         return 80;
@@ -104,6 +111,7 @@ static NSArray *ValidChoices(void) {
 }
 
 - (uint64_t)isMCLCurrentlyEnabled:(NSError **)error {
+    fixtureOtherReadCalls += 1;
     if (IsCase("read-enabled-error")) {
         SetError(error);
         return 1;
@@ -229,4 +237,12 @@ void *clot_fixture_select(const char *name) {
 
 uint64_t clot_fixture_setter_calls(void) {
     return fixtureSetterCalls;
+}
+
+uint64_t clot_fixture_supported_calls(void) {
+    return fixtureSupportedCalls;
+}
+
+uint64_t clot_fixture_other_read_calls(void) {
+    return fixtureOtherReadCalls;
 }

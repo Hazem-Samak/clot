@@ -29,7 +29,9 @@ Package {
             "CFNumberGetValue",
             "getpid",
             "clot_fixture_select",
-            "clot_fixture_setter_calls"
+            "clot_fixture_setter_calls",
+            "clot_fixture_supported_calls",
+            "clot_fixture_other_read_calls"
         ]
         macos: Link {
             c_sources: ["fake.m"]

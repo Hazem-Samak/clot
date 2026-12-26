@@ -199,10 +199,21 @@ priv fn powerui_capture_limit(client: std.ffi.Ptr<u8>, sel: std.ffi.Ptr<u8>) -> 
     PowerUILimitRead { err: err, value: value }
 }
 
-/// Fresh in-process reads: supported, options, enabled, then current limit last.
+/// Fresh in-process reads: supported first, then options, enabled, and current limit last.
+/// Any supported value other than exactly 1 stops before the remaining selectors.
 priv fn powerui_fetch(client: std.ffi.Ptr<u8>) -> PowerUISnapshot needs { ProbeSys, std.Unsafe } {
     let supported_sel = ProbeSys.sel_register_name(c"isMCLSupported")
     let supported = ProbeSys.msg_send2_byte(client, supported_sel)
+    if limit_supported_class(supported) != 1u8 {
+        return PowerUISnapshot {
+            supported: supported
+            options: Vec.new()
+            enabled_err: 0u64
+            enabled_raw: 0u64
+            limit_err: 0u64
+            limit: 0u8
+        }
+    }
 
     let options_sel = ProbeSys.sel_register_name(c"availableChargeLimitsWithError:")
     let options_vec = powerui_capture_options(client, options_sel)

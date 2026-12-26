@@ -291,11 +291,11 @@ test_mode() {
         "$REPO/menubar/popover/history_file.m" "$REPO/menubar/popover/history_file_test.m" -o "$WORK/test-history-file"
     "$WORK/test-history-file"
     sh "$REPO/menubar/experimental/charge-status/test.sh"
-    sh "$REPO/menubar/experimental/panel/fixtures/test.sh"
-    sh "$REPO/menubar/popover/fixtures/window-presentation/test.sh" dev
-    sh "$REPO/menubar/popover/fixtures/window-presentation/test.sh" release
-    sh "$REPO/menubar/popover/fixtures/history-io/test.sh" dev
-    sh "$REPO/menubar/popover/fixtures/history-io/test.sh" release
+    for mode in dev release; do
+        sh "$REPO/menubar/experimental/panel/fixtures/test.sh" "$mode"
+        sh "$REPO/menubar/popover/fixtures/window-presentation/test.sh" "$mode"
+        sh "$REPO/menubar/popover/fixtures/history-io/test.sh" "$mode"
+    done
 }
 build_mode() {
     if [ "$POPOVER" = 1 ]; then
