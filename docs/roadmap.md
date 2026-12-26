@@ -393,6 +393,15 @@ snapshot and its fields. Replacing that storage needs a separate design
 and measurements. Live keyboard and VoiceOver checks, real disk conflicts,
 the extended stability run and additional Macs remain open.
 
+## Phase 22 — Unsupported charge-limit reads
+
+- [x] Stop after the support query if the service does not return exactly 1.
+  Keep the existing hardware and macOS allowlist, consent checks, readback
+  rules and unavailable state. Monitoring remains independent.
+- [x] Check the number of calls on supported and unsupported fake clients
+  and run the 62-case PowerUI fixture in both modes. No private framework
+  or hardware is needed. Live behavior on other systems remains unverified.
+
 ## Verification and approvals
 
 Use the [scoped offline suite](../CONTRIBUTING.md#development-and-verification)

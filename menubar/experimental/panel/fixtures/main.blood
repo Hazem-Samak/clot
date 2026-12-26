@@ -7,6 +7,8 @@ namespace limitpanel
 extern service FixtureSys {
     fn select(name: std.ffi.CStr) -> std.ffi.Ptr<u8> = "clot_fixture_select";
     fn setter_calls() -> u64 = "clot_fixture_setter_calls";
+    fn supported_calls() -> u64 = "clot_fixture_supported_calls";
+    fn other_read_calls() -> u64 = "clot_fixture_other_read_calls";
 }
 
 priv fn signatures_match(name: std.ffi.CStr) -> bool needs { FixtureSys, ProbeSys } {
@@ -134,6 +136,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
         if !options_valid(c"options-valid", 5u64, exact) { return 40u8 }
         cases += 1u64
         if !read_accepts(c"options-valid", 80u8) { return 41u8 }
+        if FixtureSys.supported_calls() != 1u64 || FixtureSys.other_read_calls() != 3u64 { return 93u8 }
         cases += 1u64
         if !read_accepts(c"read-limit-100", 100u8) { return 42u8 }
         cases += 1u64
@@ -184,6 +187,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
         cases += 1u64
 
         if !read_rejected(c"read-supported-false") { return 80u8 }
+        if FixtureSys.supported_calls() != 1u64 || FixtureSys.other_read_calls() != 0u64 { return 92u8 }
         cases += 1u64
         if !read_rejected(c"read-enabled-zero") { return 81u8 }
         cases += 1u64
