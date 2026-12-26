@@ -1,0 +1,76 @@
+# Offline native layout smoke check
+
+Standalone, opt-in check for the real Blood view factories behind Settings,
+onboarding, History and Battery Info. It constructs the production AppKit
+views offscreen with deterministic synthetic History data, in light and dark
+appearances, and checks layout, rendered controls, state copy and navigation
+wiring without launching Clot.
+
+It is not part of `menubar/build.sh --test` or CI. AppKit needs a local
+graphical session and its text metrics vary by OS, so the check is local-only
+until portability is proven.
+
+```sh
+./menubar/popover/fixtures/layout/test.sh [dev|release] [--output DIR]
+```
+
+Requires Blood 0.0.22 on `PATH` and Apple Command Line Tools. The script runs
+Blood with `BLOOD_OFFLINE=1 BLOOD_TOOLCHAIN_AUTO=0`, stages a temporary package
+from the production sources below (never `build/`), and removes it on exit.
+
+## What it checks
+
+- **Factories:** `preferences_view`, `onboarding_view`, `history_view` and
+  `insights_view` from the working tree, plus their pure models and shared
+  layout helpers.
+- **Geometry and clipping:** root canvas size, every direct subview frame stays
+  inside the canvas, single-line labels fit their frames, wrapping labels fit
+  their measured height/width, and button/segment titles fit their controls.
+- **Settings:** appearance and power pickers, menu-bar picker, Details and
+  Launch at Login switches, Welcome…/Notifications…/Battery Info…/Done and
+  conditional Open Login Items… buttons, action selectors, Return shortcut,
+  guidance copy and disabled Login states, light/dark palettes.
+- **Onboarding:** all five pages in light and dark: page title, wrapped body,
+  step counter, primary button (Continue / Get Started), Skip, Back only after
+  page one, action selectors and Return/Escape shortcuts.
+- **History:** populated/empty/single-bar battery and power charts, stats,
+  pickers, Refresh/Clear/Done actions and shortcuts, 72 tagged inspect buttons,
+  Previous/Next navigation buttons and enabled states, selected-column caption,
+  saved/damaged-blocked/save-failed notices with their accessibility details.
+- **Battery Info:** populated, empty and UTC-fallback states; health, capacity,
+  charging sessions, daily energy, high-charge and runtime estimates; Export CSV…
+  and Done actions; saved, unsaved and damaged-History copy and details.
+
+## Optional private snapshots
+
+`--output DIR` must name an existing directory **outside the repository**; the
+script refuses paths inside it so generated PNGs are never committed. The 31
+cases include disk conflicts in History and Battery Info. Each case renders to
+`<case>.png` for private inspection. Existing images are never replaced.
+Without `--output`, no snapshots are written.
+
+## Safety boundary
+
+- The temporary package includes only pure popover models/view files, shared
+  layout helpers and fixture support; no app entry point, live power reader,
+  PowerUI/SMC code, notifications bridge, History file bridge or preferences
+  controller.
+- `inspect.m` only constructs in-process AppKit views and reads their properties.
+  It sets the process's `NSApplication` appearance in memory, registers
+  `OpenMono` fonts for the process only (CoreText, no installation), and writes
+  PNGs only to the explicit outside-repo output directory.
+- Before running, the script checks `otool -L`, `nm -u` and `strings`: it
+  allows only AppKit/Foundation/CoreText/CoreFoundation system libraries and
+  rejects IOPowerSources/IOKit/PowerUI/SMC symbols, ServiceManagement,
+  UserNotifications, NSUserDefaults, NSWindow/NSPopover/NSAlert, History/alert/
+  reminder bridges, process spawning and direct filesystem mutation imports.
+- No live Clot app, hardware reads, real preferences/History, onscreen windows,
+  prompts, network, installation, root actions or unfiltered Blood tests.
+
+## Limits
+
+This is a smoke check of view construction and static wiring, not a UI click or
+end-to-end test. It does not invoke button actions, controllers, window
+presentation, confirmation alerts, preferences or History persistence, CSV
+export, notifications, or live hardware behavior. Layout checks use the host's
+AppKit text metrics; snapshots are for private inspection only.

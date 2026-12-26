@@ -1,0 +1,200 @@
+namespace clot
+
+// Minimal AppKit/Foundation FFI support for the offline native layout fixture.
+// Only the bindings and helpers reached by the real Blood view factories and
+// their pure models are declared here; nothing in this file reads preferences,
+// files, hardware, PowerSources, PowerUI or the network.
+
+@derive(Copy)
+@repr(transparent)
+priv struct Obj { priv raw: u64 }
+
+@derive(Copy)
+@repr(transparent)
+priv struct Sel { priv raw: u64 }
+
+priv fn null_obj() -> Obj { Obj { raw: 0u64 } }
+
+// Shared preview layout constants used by design.blood and content.blood.
+priv const OVERVIEW_WIDTH: f64 = 330.0f64
+priv const OVERVIEW_CARD_BORDER: f64 = 1.0f64
+
+priv extern service ClotSys {
+    @objc_class("NSString") fn nsstring_cls() -> Obj
+    @objc_class("NSApplication") fn nsapplication_cls() -> Obj
+    @objc_class("NSImage") fn nsimage_cls() -> Obj
+    @objc_class("NSImageSymbolConfiguration") fn symbol_config_cls() -> Obj
+    @objc_class("NSFont") fn nsfont_cls() -> Obj
+
+    @objc("stringWithUTF8String:") fn string_with_utf8(cls: Obj, s: std.ffi.CStr) -> Obj
+    @objc("sharedApplication") fn shared_application(cls: Obj) -> Obj
+    @objc("imageNamed:") fn status_asset(cls: Obj, name: Obj) -> Option<Obj>
+    @objc("setImage:") fn set_image(obj: Obj, image: u64)
+    @objc("setImagePosition:") fn set_image_position(obj: Obj, position: i64)
+    @objc("setToolTip:") fn set_tooltip(obj: Obj, tip: Obj)
+    @objc("setAccessibilityLabel:") fn set_accessibility_label(obj: Obj, label: Obj)
+    @objc("setFont:") fn set_font(obj: Obj, font: Obj)
+    @objc("imageWithSystemSymbolName:accessibilityDescription:") fn system_symbol_image(cls: Obj, name: Obj, description: Obj) -> Option<Obj>
+    @objc("configurationWithPointSize:weight:") fn symbol_configuration(cls: Obj, point_size: f64, weight: f64) -> Option<Obj>
+    @objc("imageWithSymbolConfiguration:") fn image_with_configuration(image: Obj, configuration: Obj) -> Option<Obj>
+    @objc("setTemplate:") fn set_template(image: Obj, flag: bool)
+    @objc("alloc") fn alloc(cls: Obj) -> Option<Obj>
+    @objc("init") fn init(obj: Obj) -> Option<Obj>
+    @objc("setEnabled:") fn set_enabled(item: Obj, flag: bool)
+    @objc("setTarget:") fn set_target(item: Obj, target: Obj)
+    @objc("setKeyEquivalentModifierMask:") fn set_key_modifiers(item: Obj, mask: u64)
+    @objc("fontWithName:size:") fn font_with_name(cls: Obj, name: Obj, size: f64) -> Option<Obj>
+
+    fn sel_register_name(name: std.ffi.CStr) -> Sel = "sel_registerName"
+    fn objc_release(obj: Obj) = "objc_release"
+    fn pool_push() -> Option<std.ffi.Ptr<u8>> = "objc_autoreleasePoolPush"
+    fn pool_pop(token: std.ffi.Ptr<u8>) = "objc_autoreleasePoolPop"
+}
+
+priv extern service PopSys {
+    @objc_class("NSSwitch") fn switch_cls() -> Obj
+    @objc_class("NSButton") fn popui_button_cls() -> Obj
+    @objc_class("NSSegmentedControl") fn popui_segmented_cls() -> Obj
+    @objc_class("NSMutableArray") fn popui_mutable_array_cls() -> Obj
+    @objc_class("NSColor") fn popui_color_cls() -> Obj
+    @objc_class("NSAppearance") fn appearance_type() -> Obj
+
+    @objc("setAppearance:") fn set_app_theme(target: Obj, appearance: Option<Obj>)
+    @objc("bounds") fn surface_bounds(view: Obj) -> OverviewRect
+    @objc("setAction:") fn surface_action(button: Obj, selector: u64)
+    @objc("selectedSegment") fn choice_index(picker: Obj) -> i64
+    @objc("buttonWithTitle:target:action:") fn popui_button_with_title(cls: Obj, title: Obj, target: Obj, action: u64) -> Option<Obj>
+    @objc("setBezelStyle:") fn popui_set_bezel_style(button: Obj, style: u64)
+    @objc("setBordered:") fn set_bordered(button: Obj, bordered: bool)
+    @objc("setBezelColor:") fn popui_set_bezel_color(button: Obj, color: Obj)
+    @objc("appearanceNamed:") fn appearance_named(cls: Obj, name: Obj) -> Option<Obj>
+    @objc("setSelectedSegmentBezelColor:") fn segment_color(control: Obj, color: Obj)
+    @objc("setContentTintColor:") fn popui_set_content_tint(button: Obj, color: Obj)
+    @objc("setControlSize:") fn popui_set_control_size(control: Obj, size: u64)
+    @objc("setKeyEquivalent:") fn popui_set_key_equivalent(button: Obj, key: Obj)
+    @objc("setImageHugsTitle:") fn popui_set_image_hugs_title(button: Obj, flag: bool)
+    @objc("sizeToFit") fn popui_size_to_fit(control: Obj)
+    @objc("frame") fn popui_frame(view: Obj) -> OverviewRect
+    @objc("setAccessibilityHelp:") fn popui_set_accessibility_help(obj: Obj, help: Obj)
+    @objc("setMaximumNumberOfLines:") fn popui_set_max_lines(label: Obj, lines: i64)
+    @objc("array") fn popui_array(cls: Obj) -> Option<Obj>
+    @objc("addObject:") fn popui_add_object(array: Obj, item: Obj)
+    @objc("segmentedControlWithLabels:trackingMode:target:action:") fn popui_segmented_with_labels(cls: Obj, labels: Obj, tracking_mode: u64, target: Option<Obj>, action: u64) -> Option<Obj>
+    @objc("setSelectedSegment:") fn popui_set_selected_segment(control: Obj, segment: i64)
+    @objc("setWidth:forSegment:") fn popui_set_width_for_segment(control: Obj, width: f64, segment: i64)
+    @objc("wrappingLabelWithString:") fn popui_wrapping_label(cls: Obj, text: Obj) -> Option<Obj>
+    @objc("labelColor") fn popui_label_color(cls: Obj) -> Obj
+    @objc("secondaryLabelColor") fn popui_secondary_label_color(cls: Obj) -> Obj
+    @objc("separatorColor") fn popui_separator_color(cls: Obj) -> Obj
+    @objc("setTag:") fn tag_control(control: Obj, tag: i64)
+}
+
+priv extern service OverviewSys {
+    @objc_class("NSView") fn nsview_cls() -> Obj
+    @objc_class("NSImageView") fn nsimage_view_cls() -> Obj
+    @objc_class("NSTextField") fn nstextfield_cls() -> Obj
+    @objc_class("NSFont") fn nsfont_cls() -> Obj
+    @objc_class("NSColor") fn nscolor_cls() -> Obj
+    @objc_class("NSBox") fn nsbox_cls() -> Obj
+    @objc_class("NSMutableArray") fn ns_mutable_array_cls() -> Obj
+
+    @objc("initWithFrame:") fn init_with_frame(obj: Obj, move frame: OverviewRect) -> Option<Obj>
+    @objc("setFrame:") fn set_frame(view: Obj, move frame: OverviewRect)
+    @objc("addSubview:") fn add_subview(parent: Obj, child: Obj)
+    @objc("setImage:") fn set_image(view: Obj, image: Obj)
+    @objc("setContentTintColor:") fn set_content_tint_color(view: Obj, color: Obj)
+    @objc("setImageScaling:") fn set_image_scaling(view: Obj, scaling: u64)
+    @objc("labelWithString:") fn label_with_string(cls: Obj, text: Obj) -> Option<Obj>
+    @objc("setFont:") fn set_font(label: Obj, font: Obj)
+    @objc("setTextColor:") fn set_text_color(label: Obj, color: Obj)
+    @objc("setAlignment:") fn set_alignment(label: Obj, alignment: i64)
+    @objc("setLineBreakMode:") fn set_line_break_mode(label: Obj, mode: u64)
+    @objc("setToolTip:") fn set_tool_tip(label: Obj, tip: Obj)
+    @objc("systemFontOfSize:weight:") fn system_font(cls: Obj, size: f64, weight: f64) -> Option<Obj>
+    @objc("monospacedDigitSystemFontOfSize:weight:") fn monospaced_font(cls: Obj, size: f64, weight: f64) -> Option<Obj>
+    @objc("colorWithSRGBRed:green:blue:alpha:") fn srgb_color(cls: Obj, red: f64, green: f64, blue: f64, alpha: f64) -> Option<Obj>
+    @objc("effectiveAppearance") fn effective_appearance(app: Obj) -> Option<Obj>
+    @objc("bestMatchFromAppearancesWithNames:") fn best_match(appearance: Obj, names: Obj) -> Option<Obj>
+    @objc("isEqualToString:") fn string_equals(a: Obj, b: Obj) -> bool
+    @objc("addObject:") fn add_object(array: Obj, item: Obj)
+    @objc("setBoxType:") fn set_box_type(box: Obj, box_type: u64)
+    @objc("setTitlePosition:") fn set_title_position(box: Obj, position: u64)
+    @objc("setBorderType:") fn set_border_type(box: Obj, border_type: u64)
+    @objc("setBorderWidth:") fn set_border_width(box: Obj, width: f64)
+    @objc("setBorderColor:") fn set_border_color(box: Obj, color: Obj)
+    @objc("setFillColor:") fn set_fill_color(box: Obj, color: Obj)
+    @objc("setCornerRadius:") fn set_corner_radius(box: Obj, radius: f64)
+}
+
+priv extern service SettingsSys {
+    @objc("setState:") fn set_state(item: Obj, state: i64)
+}
+
+priv fn pop_pool_opt(token: Option<std.ffi.Ptr<u8>>) needs { ClotSys } {
+    if token is .Some(tok) { ClotSys.pool_pop(tok) }
+}
+
+priv fn nsstr(text: str) -> Obj needs { ClotSys, std.mem.Arena } {
+    let cs: std.ffi.CStr = try { std.ffi.CStr.from_str(text)? } catch { std.Malformed { .. } => c"" }
+    ClotSys.string_with_utf8(ClotSys.nsstring_cls(), cs)
+}
+
+priv fn clot_font(size: f64, strong: bool) -> Option<Obj> needs { ClotSys, std.mem.Arena } {
+    let cls = ClotSys.nsfont_cls()
+    if cls.raw == 0u64 { return .None }
+    let name = if strong { "OpenMono-SemiBold" } else { "OpenMono-Regular" }
+    match ClotSys.font_with_name(cls, nsstr(name), size) {
+        .Some(font) => if font.raw == 0u64 { .None } else { .Some(font) },
+        .None => .None,
+    }
+}
+
+priv fn symbol_image(name: str, description: str) -> Obj needs { ClotSys, std.mem.Arena } {
+    let raw_image = match ClotSys.system_symbol_image(ClotSys.nsimage_cls(), nsstr(name), nsstr(description)) {
+        .Some(found) => found,
+        .None => return null_obj(),
+    }
+    let image = match ClotSys.symbol_configuration(ClotSys.symbol_config_cls(), 14.0f64, 0.0f64) {
+        .Some(config) => match ClotSys.image_with_configuration(raw_image, config) {
+            .Some(configured) => configured,
+            .None => raw_image,
+        },
+        .None => raw_image,
+    }
+    ClotSys.set_template(image, true)
+    image
+}
+
+priv fn style_surface(root: Obj, dark: bool) needs { PopSys, ClotSys, std.mem.Arena } {
+    let name = if dark { APPEARANCE_NAME_DARK_AQUA } else { APPEARANCE_NAME_AQUA }
+    if PopSys.appearance_named(PopSys.appearance_type(), nsstr(name)) is .Some(appearance) {
+        PopSys.set_app_theme(root, .Some(appearance))
+    }
+}
+
+priv fn canvas_color(dark: bool, palette: OverviewPalette) -> Obj needs { OverviewSys } {
+    if !dark {
+        if overview_rgb(250, 245, 242) is .Some(ivory) { return ivory }
+    }
+    palette.card_fill
+}
+
+priv extern service InspectSys {
+    fn init() -> bool = "clot_layout_init";
+    fn begin_case(name: std.ffi.CStr) = "clot_layout_begin_case";
+    fn set_appearance(dark: bool) -> bool = "clot_layout_set_appearance";
+    fn expect_appearance(view: Obj, dark: bool) -> bool = "clot_layout_expect_appearance";
+    fn check_tree(view: Obj, width: f64, height: f64) -> bool = "clot_layout_check_tree";
+    fn expect_a11y(view: Obj, expected: std.ffi.CStr) -> bool = "clot_layout_expect_a11y";
+    fn expect_a11y_contains(view: Obj, needle: std.ffi.CStr, min_count: i64) -> bool = "clot_layout_expect_a11y_contains";
+    fn expect_text_count(view: Obj, text: std.ffi.CStr, count: i64) -> bool = "clot_layout_expect_text_count";
+    fn expect_text_at_least(view: Obj, text: std.ffi.CStr) -> bool = "clot_layout_expect_text_count_at_least";
+    fn expect_detail(view: Obj, text: std.ffi.CStr, needle: std.ffi.CStr) -> bool = "clot_layout_expect_detail";
+    fn expect_button(view: Obj, title: std.ffi.CStr, action: std.ffi.CStr, enabled: i64, key: std.ffi.CStr, modifiers: i64) -> bool = "clot_layout_expect_button";
+    fn expect_button_count(view: Obj, title: std.ffi.CStr, action: std.ffi.CStr, count: i64) -> bool = "clot_layout_expect_button_count";
+    fn expect_action_count(view: Obj, action: std.ffi.CStr, count: i64) -> bool = "clot_layout_expect_action_count";
+    fn expect_switch(view: Obj, a11y: std.ffi.CStr, state: i64, enabled: i64, action: std.ffi.CStr) -> bool = "clot_layout_expect_switch";
+    fn expect_segmented(view: Obj, labels: std.ffi.CStr, selected: i64, enabled: i64, action: std.ffi.CStr) -> bool = "clot_layout_expect_segmented";
+    fn expect_tag_range(view: Obj, action: std.ffi.CStr, count: i64) -> bool = "clot_layout_expect_tag_range";
+    fn render(view: Obj, filename: std.ffi.CStr) -> bool = "clot_layout_render";
+}
