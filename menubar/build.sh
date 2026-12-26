@@ -57,7 +57,7 @@ stage_build() {
         if [ "$POPOVER" = 1 ]; then
             cp "$REPO/menubar/popover/notifications.m" "$REPO/menubar/popover/history_file.m" "$STAGE/"
             variant="$variant menubar/preview/onboarding_model.blood"
-            for unit in package content surface selection guide controls preferences preferences_view appearance appearance_model history history_model health_model insights_model history_store history_io history_view insights insights_view load_model runtime_model power power_model capacity_reader live_power cycles_model flow_model alerts alerts_model alerts_view reminder reminder_model onboarding_view onboarding; do
+            for unit in package content surface selection guide controls preferences preferences_view appearance appearance_model history history_model health_model insights_model history_store history_io history_protection history_view insights insights_view load_model runtime_model power power_model capacity_reader live_power cycles_model flow_model alerts alerts_model alerts_view reminder reminder_model onboarding_view onboarding; do
                 variant="$variant menubar/popover/$unit.blood"
             done
         else
@@ -247,6 +247,7 @@ test_mode() {
     cp "$REPO/menubar/popover/health_model.blood" "$REPO/menubar/popover/health_tests.blood" "$STAGE/"
     cp "$REPO/menubar/popover/insights_model.blood" "$REPO/menubar/popover/insights_tests.blood" "$STAGE/"
     cp "$REPO/menubar/popover/history_store.blood" "$REPO/menubar/popover/history_store_tests.blood" "$STAGE/"
+    cp "$REPO/menubar/popover/history_protection.blood" "$REPO/menubar/popover/history_protection_tests.blood" "$STAGE/"
     cp "$REPO/menubar/preview/estimate_model.blood" "$REPO/menubar/preview/estimate_tests.blood" "$STAGE/"
     for f in cycles flow power alerts load runtime reminder; do
         cp "$REPO/menubar/popover/${f}_model.blood" "$REPO/menubar/popover/${f}_tests.blood" "$STAGE/"
@@ -255,7 +256,7 @@ test_mode() {
     cp "$REPO/menubar/popover/guide.blood" "$REPO/menubar/popover/guide_tests.blood" "$STAGE/"
     cp "$REPO/menubar/popover/connected_tests.blood" "$STAGE/"
     cp "$WORK/src/package.blood" "$REPO/battery.blood" "$STAGE/"
-    test_suite 283
+    test_suite 290
     # Keep the simulated policy in its own package, outside all app and CLI builds.
     STAGE="$WORK/policy-tests"; mkdir "$STAGE"
     for f in package policy policy_tests; do

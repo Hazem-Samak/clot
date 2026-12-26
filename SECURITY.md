@@ -45,20 +45,49 @@ Please don't repeat a real write to reproduce a bug.
   stores no serial numbers, hardware identifiers, usernames, hostnames or
   paths, and no app usage or screen content. The file is created with mode
   0600 in a directory created with mode 0700; reads refuse symlinks and
-  non-regular files, and saves replace the file atomically. This adds no
+  non-regular files and distinguish missing, unreadable, symbolic-link,
+  oversized, malformed and unknown-version input, and saves replace the file
+  atomically. A failed restore leaves the original file untouched; new
+  observations continue in memory only with no save attempted, and the History
+  and Battery Info windows show the reason and safe recovery actions (quit and
+  relaunch to retry first, or use **Clear History…** when the app folder is a
+  real directory; a symlinked app folder is refused and a leaf link at
+  `history.bin` is removed without changing its target) rather than claiming
+  the data is saved. Before the first v2 save after restoring a valid v1 file,
+  Clot preserves the exact original v1 bytes in a private sibling
+  `history.v1.bin` (mode 0600, same app folder) using an atomic no-clobber
+  publish. The original v1 entry and its app folder must still exist unchanged
+  (same stored v1 header CRC) or the upgrade fails closed without creating a
+  folder or replacement file. An existing backup is accepted only when it is a
+  private 0600 regular file with one hard link owned by the same user as the
+  original file and app folder with identical bytes; a different file,
+  symlink, directory, unsafe permissions/links/owner, changed or vanished
+  original, or unwritable folder makes the upgrade save fail safely without
+  replacing the original v1 file or existing backup. The backup exists only
+  for that upgrade rollback, is removed by **Clear History…** together with
+  `history.bin` (and Clear stops before touching `history.bin` if the backup
+  cannot be removed), and can be deleted manually when no longer needed. That
+  fixed rollback copy can outlast the rolling 30-day History data. Clear
+  History removes both named entries `history.bin` and `history.v1.bin`
+  (including a conflicting file at either name when removable) and clears
+  in-memory History; it does not remove exported CSV files. This adds no
   network access or privileges. The file bridge protects against accidental
   symlink following, truncation and partial replacement, not against another
   process that can write to the same directory or a parent directory. Clear it
-  with **Clear History…** in the History window, or quit Clot and delete the
-  file. A build older than v2 (for example 0.11.8/0.11.9) rejects a v2 file,
-  starts with empty History and later writes a fresh v1 file; that loses v2
-  History, including capacity records. A modeled v1-only fixture covers that
-  downgrade path offline (it is not the original older binary; see
-  [docs/history-v2.md](docs/history-v2.md)). Other builds do not create it.
-  History can be included in local or cloud backups; to avoid that exposure,
-  exclude the app's Application Support folder from backups and delete files
-  you no longer need. If a save fails, the History window and Battery Info
-  show that History is not saved rather than presenting unsaved data as saved.
+  with **Clear History…** in the History window, or quit Clot and delete both
+  files. A build older than v2 (for example 0.11.8/0.11.9) rejects a v2 file,
+  starts with empty History and later writes a fresh v1 file. Rolling back to
+  v1 always loses newer v2-only data — capacity records and discharging flags
+  from v2 plus readings recorded after the v1 backup was made — unless the user
+  separately copies the current v2 `history.bin` somewhere safe while Clot is
+  quit; the preserved `history.v1.bin` is only the original pre-upgrade
+  snapshot. A modeled v1-only fixture covers that downgrade path offline (it is
+  not the original older binary; see [docs/history-v2.md](docs/history-v2.md)).
+  Other builds do not create it. History and any v1 backup can be included in
+  local or cloud backups; to avoid that exposure, exclude the app's Application
+  Support folder from backups and delete files you no longer need. If a save or
+  upgrade backup fails, the History window and Battery Info show that History
+  is not saved rather than presenting unsaved data as saved.
 - **Battery Info and CSV export (Phase 10 preview).** The Battery Info window
   computes health trend, charging sessions, daily energy, high-charge time and
   a freshness-gated runtime estimate locally from the History file; it reads

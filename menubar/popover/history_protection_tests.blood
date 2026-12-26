@@ -1,0 +1,382 @@
+namespace clot
+
+// Pure offline tests for Phase 19 History data protection: restore-state
+// classification, save gating, v1 backup intent and truthful recovery/clear
+// copy. No filesystem, clocks, AppKit or hardware helpers are touched; the C
+// bridge's actual file behavior lives in history_file_test.m.
+
+priv const HP_NOW: u64 = 1_803_859_920_000_000_000u64
+priv const HP_BUCKET: u64 = 300_000_000_000u64
+
+priv fn hp_v2_empty(now: u64) -> Vec<u8> {
+    let data = empty_history_data()
+    encode_history_store(data.levels, data.loads, data.capacity, now)
+}
+
+priv fn hp_header(version: u16, magic: [u8; 8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(32u64)
+    let i: u64 = 0u64
+    while i < 8u64 {
+        out.push_byte(magic[i])
+        i += 1u64
+    }
+    out.push_u16_le(version)
+    out.push_u16_le(0u16)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u64_le(0u64)
+    let crc = history_store_crc32_update(0xFFFFFFFFu32, out.view_of()) ^ 0xFFFFFFFFu32
+    out.push_u32_le(crc)
+    out
+}
+
+// Hand-built valid legacy v1 store with one charging battery bucket.
+priv fn hp_v1_store(now: u64) -> Vec<u8> {
+    let bucket = now / HP_BUCKET
+    let first = bucket * HP_BUCKET + 1_000_000_000u64
+    let last = first + 2_000_000_000u64
+    let record: Vec<u8> = Vec.with_capacity(28u64)
+    record.push_u64_le(bucket)
+    record.push_byte(64u8)
+    record.push_byte(60u8)
+    record.push_byte(70u8)
+    record.push_byte(1u8) // v1 charging-only flag
+    record.push_u64_le(first)
+    record.push_u64_le(last)
+    let payload = record.view_of()
+    let out: Vec<u8> = Vec.with_capacity(60u64)
+    let magic = HISTORY_STORE_MAGIC
+    let i: u64 = 0u64
+    while i < 8u64 {
+        out.push_byte(magic[i])
+        i += 1u64
+    }
+    out.push_u16_le(1u16)
+    out.push_u16_le(0u16)
+    out.push_u32_le(1u32)
+    out.push_u32_le(0u32)
+    out.push_u64_le(28u64)
+    let crc_state = history_store_crc32_update(0xFFFFFFFFu32, out.view_of())
+    let crc_state = history_store_crc32_update(crc_state, payload)
+    out.push_u32_le(crc_state ^ 0xFFFFFFFFu32)
+    out.push_bytes(payload)
+    out
+}
+
+priv fn hp_state_of(bytes: [u8], now: u64) -> HistoryState {
+    let out = empty_history_data()
+    history_state_and_decode(bytes, now, mut out)
+}
+
+priv fn hp_prefix(bytes: Vec<u8>, count: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(count)
+    let i: u64 = 0u64
+    while i < count && i < bytes.len() {
+        out.push_byte(bytes[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn hp_failure_states() -> [HistoryState; 6] {
+    [
+        HistoryState.Unreadable,
+        HistoryState.Malformed,
+        HistoryState.UnknownFormat,
+        HistoryState.Oversize,
+        HistoryState.Symlink,
+        HistoryState.RestoreFailed,
+    ]
+}
+
+test "history protection maps detailed read codes to distinct restore states" {
+    assert history_state_from_read_code(HISTORY_READ_ERR_MISSING) == .Missing
+    assert history_state_from_read_code(HISTORY_READ_ERR_UNREADABLE) == .Unreadable
+    assert history_state_from_read_code(HISTORY_READ_ERR_NOT_REGULAR) == .Unreadable
+    assert history_state_from_read_code(HISTORY_READ_ERR_READ) == .Unreadable
+    assert history_state_from_read_code(HISTORY_READ_ERR_SYMLINK) == .Symlink
+    assert history_state_from_read_code(HISTORY_READ_ERR_TOO_LARGE) == .Oversize
+    assert history_state_from_read_code(HISTORY_READ_ERR_ARGUMENT) == .RestoreFailed
+    assert history_state_from_read_code(-999i64) == .RestoreFailed
+    assert history_state_from_read_code(HISTORY_READ_ERR_MISSING) != history_state_from_read_code(HISTORY_READ_ERR_UNREADABLE)
+    assert history_state_from_read_code(HISTORY_READ_ERR_SYMLINK) != history_state_from_read_code(HISTORY_READ_ERR_TOO_LARGE)
+}
+
+test "history protection classifies valid v1 and v2 stores and tracks v1 backup intent" {
+    // Valid v2 store with one battery observation restores as Ready.
+    let data = empty_history_data()
+    record_history(mut data.levels, HP_NOW, BatteryReading {
+        percentage: .Some(72u64),
+        charging: ChargeState.Charging,
+        external_power: ExternalPower.Connected,
+    })
+    let v2 = encode_history_store(data.levels, data.loads, data.capacity, HP_NOW)
+    let v2_data = empty_history_data()
+    let v2_state = history_state_and_decode(v2, HP_NOW, mut v2_data)
+    assert v2_state == .Ready
+    let .Some(v2_summary) = history_summary(v2_data.levels, HP_NOW, 6u64) else { assert false; return }
+    assert v2_summary.count == 1u64 && v2_summary.latest == 72u64
+    assert !history_state_blocks_save(v2_state)
+    assert !history_uses_upgrade_save(v2_state)
+    assert history_state_after_save(v2_state, true) == .Ready
+    assert history_state_after_save(v2_state, false) == .Ready
+
+    // Valid legacy v1 store restores as LegacyV1 with an empty capacity ring
+    // and charging-only flags, and requires a backup before its first v2 save.
+    let v1 = hp_v1_store(HP_NOW)
+    let v1_data = empty_history_data()
+    let v1_state = history_state_and_decode(v1, HP_NOW, mut v1_data)
+    assert v1_state == .LegacyV1
+    assert history_uses_upgrade_save(v1_state)
+    assert !history_state_blocks_save(v1_state)
+    let .Some(v1_summary) = history_summary(v1_data.levels, HP_NOW, 6u64) else { assert false; return }
+    assert v1_summary.count == 1u64 && v1_summary.latest == 64u64
+    assert v1_summary.low == 60u64 && v1_summary.high == 70u64
+    let .Some(slot) = history_column_sample(v1_data.levels, HP_NOW, 6u64, 71u64) else { assert false; return }
+    assert slot.charging && !slot.discharging
+    assert v1_data.capacity.newest_ns == 0u64
+
+    // Re-encoding the restored snapshot emits v2, which no longer needs backup.
+    let upgraded = encode_history_store(v1_data.levels, v1_data.loads, v1_data.capacity, HP_NOW)
+    let upgraded_data = empty_history_data()
+    let upgraded_state = history_state_and_decode(upgraded, HP_NOW, mut upgraded_data)
+    assert upgraded_state == .Ready
+    let .Some(upgraded_summary) = history_summary(upgraded_data.levels, HP_NOW, 6u64) else { assert false; return }
+    assert upgraded_summary.latest == 64u64
+    assert !history_uses_upgrade_save(upgraded_state)
+
+    // The stored header CRC of the restored v1 file is available to carry
+    // into the upgrade save; short input has none.
+    let v1Crc = history_stored_crc(v1.view_of()) ?? 0u32
+    assert v1Crc != 0u32
+    let noBytes: [u8] = []
+    assert history_stored_crc(noBytes) is .None
+
+    // A failed upgrade save keeps LegacyV1 (and the original untouched); a
+    // successful one transitions to Ready. Missing starts Ready after save.
+    assert history_state_after_save(.LegacyV1, false) == .LegacyV1
+    assert history_state_after_save(.LegacyV1, true) == .Ready
+    assert history_state_after_save(.Missing, true) == .Ready
+    assert history_state_after_save(.Missing, false) == .Missing
+}
+
+test "history protection fails closed on empty, malformed, unknown and oversized input" {
+    let empty: [u8] = []
+    assert hp_state_of(empty, HP_NOW) == .Malformed
+
+    let good_v2 = hp_v2_empty(HP_NOW)
+    let short = hp_prefix(good_v2, 7u64)
+    assert hp_state_of(short, HP_NOW) == .Malformed
+
+    let truncated = hp_prefix(good_v2, 20u64)
+    assert hp_state_of(truncated, HP_NOW) == .Malformed
+
+    let wrong_magic = hp_header(2u16, [0x43u8, 0x4Cu8, 0x4Fu8, 0x54u8, 0x48u8, 0x49u8, 0x53u8, 0x55u8])
+    assert hp_state_of(wrong_magic, HP_NOW) == .Malformed
+
+    // Good framing but a bad CRC is malformed, not unknown.
+    let bad_crc = good_v2.clone()
+    bad_crc[bad_crc.len() - 1u64] = bad_crc[bad_crc.len() - 1u64] ^ 0xFFu8
+    assert hp_state_of(bad_crc, HP_NOW) == .Malformed
+
+    // Valid magic with unsupported versions is unknown (e.g. a newer format).
+    let unknown_3 = hp_header(3u16, HISTORY_STORE_MAGIC)
+    assert hp_state_of(unknown_3, HP_NOW) == .UnknownFormat
+    let unknown_0 = hp_header(0u16, HISTORY_STORE_MAGIC)
+    assert hp_state_of(unknown_0, HP_NOW) == .UnknownFormat
+
+    // A v1 header with nonzero reserved bytes is malformed in the codec.
+    let bad_v1 = hp_v1_store(HP_NOW)
+    bad_v1[10u64] = 1u8
+    assert hp_state_of(bad_v1, HP_NOW) == .Malformed
+
+    // Anything larger than the maximum valid store is Oversize, even with
+    // valid-looking leading bytes.
+    let oversized: Vec<u8> = Vec.zeroed_u8(HISTORY_STORE_MAX_VALID_BYTES + 1u64)
+    assert hp_state_of(oversized, HP_NOW) == .Oversize
+
+    // A failed decode clears a reused destination instead of exposing stale
+    // or partial History data.
+    let stale = empty_history_data()
+    record_history(mut stale.levels, HP_NOW, BatteryReading {
+        percentage: .Some(55u64),
+        charging: ChargeState.NotCharging,
+        external_power: ExternalPower.Connected,
+    })
+    assert history_state_and_decode(bad_crc, HP_NOW, mut stale) == .Malformed
+    assert stale.levels.newest_ns == 0u64
+    assert history_summary(stale.levels, HP_NOW, 6u64) is .None
+    let stale_unknown = empty_history_data()
+    record_history(mut stale_unknown.levels, HP_NOW, BatteryReading {
+        percentage: .Some(55u64),
+        charging: ChargeState.NotCharging,
+        external_power: ExternalPower.Connected,
+    })
+    assert history_state_and_decode(unknown_3, HP_NOW, mut stale_unknown) == .UnknownFormat
+    assert stale_unknown.levels.newest_ns == 0u64
+
+    // Records outside the retention window drop out without making the file
+    // malformed; valid bytes still restore only retained records.
+    let old_now = HP_NOW + 31u64 * 86_400_000_000_000u64
+    let old_restored = empty_history_data()
+    let old_state = history_state_and_decode(hp_v1_store(HP_NOW), old_now, mut old_restored)
+    assert old_state == .LegacyV1
+    assert old_restored.levels.newest_ns == 0u64
+}
+
+test "history protection gates saves only for failed restores" {
+    assert !history_state_blocks_save(.Missing)
+    assert !history_state_blocks_save(.Ready)
+    assert !history_state_blocks_save(.LegacyV1)
+    assert !history_state_needs_recovery(.Missing)
+    assert !history_state_needs_recovery(.Ready)
+    assert !history_state_needs_recovery(.LegacyV1)
+    let states = hp_failure_states()
+    let i: u64 = 0u64
+    while i < states.len() {
+        let state = states[i]
+        assert history_state_blocks_save(state)
+        assert history_state_needs_recovery(state)
+        assert !history_uses_upgrade_save(state)
+        assert history_state_after_save(state, true) == state
+        assert history_state_after_save(state, false) == state
+        i += 1u64
+    }
+}
+
+test "history protection gives every restore failure distinct truthful recovery copy" {
+    let states = hp_failure_states()
+    let i: u64 = 0u64
+    while i < states.len() {
+        let state = states[i]
+        let reason = history_state_reason(state)
+        assert !reason.is_empty()
+        assert reason.len() <= 64u64
+        assert history_state_action(state) == "Relaunch to retry, or Clear History…"
+        assert history_state_action(state).len() <= 40u64
+        let detail = history_state_detail(state)
+        assert detail.contains("left untouched")
+        assert detail.contains("memory only")
+        assert detail.contains("Clear History")
+        assert detail.contains("relaunch")
+        assert detail.contains("backup")
+        assert !detail.contains("/")
+        let j: u64 = 0u64
+        while j < i {
+            assert history_state_reason(states[j]) != reason
+            assert history_state_detail(states[j]) != detail
+            j += 1u64
+        }
+        i += 1u64
+    }
+    assert history_state_detail(.Unreadable).contains("couldn’t read")
+    assert history_state_detail(.Malformed).contains("damaged or truncated")
+    assert history_state_detail(.UnknownFormat).contains("newer version")
+    assert history_state_detail(.Oversize).contains("larger than a valid History file")
+    assert history_state_detail(.Symlink).contains("symbolic link")
+    assert history_state_detail(.Symlink).contains("symlinked app folder is refused")
+    assert history_state_detail(.Symlink).contains("without changing its target")
+    assert history_state_detail(.RestoreFailed).contains("couldn’t restore")
+    // Normal/healthy states show no problem reason or action.
+    assert history_state_reason(.Missing).is_empty()
+    assert history_state_reason(.Ready).is_empty()
+    assert history_state_reason(.LegacyV1).is_empty()
+    assert history_state_action(.Ready).is_empty()
+    assert history_state_detail(.Missing).is_empty()
+}
+
+test "history protection keeps History and Battery Info copy truthful in normal and save-failed states" {
+    assert history_retention_text(.Missing, false) == "History is kept for 30 days."
+    assert history_retention_text(.Ready, false) == "History is kept for 30 days."
+    assert history_retention_text(.LegacyV1, false) == "History is kept for 30 days."
+    assert history_retention_text(.Ready, true) == "History couldn’t be saved."
+    assert history_retention_tip(.Ready, false).is_empty()
+    assert history_retention_tip(.Ready, true).contains("New readings stay in memory")
+    assert history_retention_tip(.LegacyV1, true).contains("original v1 History file was left untouched")
+    assert history_retention_tip(.LegacyV1, true).contains("v1 backup")
+    assert history_retention_text(.Malformed, true) == history_state_reason(.Malformed)
+    assert history_retention_tip(.Malformed, true) == history_state_detail(.Malformed)
+
+    assert insights_subtitle_text(.Ready, false) == "Last 30 days · saved on this Mac"
+    assert insights_subtitle_text(.Ready, true) == "Last 30 days · unsaved changes on this Mac"
+    assert insights_subtitle_tip(.Ready, false).contains("saved on this Mac")
+    assert insights_subtitle_tip(.Ready, true).contains("could not be saved")
+    assert insights_footer_text(.Ready, false) == "Estimates use recorded five-minute History; missing intervals stay gaps."
+    assert insights_footer_tip(.Ready, false).contains("recorded History saved on this Mac")
+    assert insights_footer_tip(.Ready, true).contains("latest changes could not be saved")
+
+    // Every restore failure gets a distinct subtitle, actionable footer and
+    // detail-bearing subtitle/footer tooltips.
+    let states = hp_failure_states()
+    let i: u64 = 0u64
+    while i < states.len() {
+        let state = states[i]
+        let subtitle = insights_subtitle_text(state, false)
+        assert subtitle.contains("History unavailable")
+        assert !subtitle.contains("saved on this Mac")
+        assert insights_footer_text(state, false) == "Readings are in memory only. Relaunch to retry, or use Clear History…"
+        assert insights_footer_tip(state, false).contains("left untouched")
+        assert insights_subtitle_tip(state, false).contains("left untouched")
+        assert insights_subtitle_tip(state, false).contains("Nothing is sent over the network")
+        assert insights_subtitle_a11y(state, false).contains("in-memory readings only")
+        assert insights_subtitle_a11y(state, false).contains(history_state_detail(state))
+        assert insights_subtitle_text(state, true) == subtitle
+        let j: u64 = 0u64
+        while j < i {
+            assert insights_subtitle_text(states[j], false) != subtitle
+            j += 1u64
+        }
+        i += 1u64
+    }
+    assert insights_subtitle_text(.Unreadable, false).contains("unreadable")
+    assert insights_subtitle_text(.Malformed, false).contains("damaged file")
+    assert insights_subtitle_text(.UnknownFormat, false).contains("unknown format")
+    assert insights_subtitle_text(.Oversize, false).contains("file too large")
+    assert insights_subtitle_text(.Symlink, false).contains("symbolic link")
+    assert insights_subtitle_text(.RestoreFailed, false).contains("restore failed")
+}
+
+test "history protection Clear History confirmation is honest about backups and exports" {
+    let normal = history_clear_confirmation_text(.Ready)
+    assert normal.contains("both saved History entries")
+    assert normal.contains("history.bin")
+    assert normal.contains("history.v1.bin")
+    assert normal.contains("conflicting file")
+    assert normal.contains("clears in-memory History")
+    assert normal.contains("Exported CSV files")
+    assert normal.contains("current reading and preferences are not affected")
+    assert !normal.contains("couldn’t restore")
+
+    let legacy = history_clear_confirmation_text(.LegacyV1)
+    assert legacy == normal
+
+    let symlink = history_clear_confirmation_text(.Symlink)
+    assert symlink.contains("both saved History entries")
+    assert symlink.contains("history.bin")
+    assert symlink.contains("history.v1.bin")
+    assert symlink.contains("conflicting file")
+    assert symlink.contains("clears in-memory History")
+    assert symlink.contains("symlink at history.bin is removed without changing its target")
+    assert symlink.contains("symlinked app folder is refused")
+    assert symlink.contains("Exported CSV files")
+    assert symlink != normal
+
+    let states = hp_failure_states()
+    let i: u64 = 0u64
+    while i < states.len() {
+        let state = states[i]
+        let text = history_clear_confirmation_text(state)
+        assert text.contains("history.v1.bin")
+        assert text.contains("conflicting file")
+        assert text.contains("clears in-memory History")
+        assert text.contains("Exported CSV files")
+        assert text.contains("preferences are not affected")
+        if state == .Symlink {
+            assert text == symlink
+        } else {
+            assert text.contains("the entry Clot couldn’t restore")
+            assert text == history_clear_confirmation_text(.Malformed)
+        }
+        i += 1u64
+    }
+}

@@ -26,6 +26,8 @@ priv struct Surface {
     choice: u64,
     guide: bool,
     blocked: bool,
+    history_state: HistoryState,
+    history_v1_crc: u32,
     history_save_failed: bool,
     // History chart column (0..71) whose reading is shown in the footer, or -1 for none. Kept
     // across History close/reopen for this session; cleared on range/metric change and Clear.
@@ -38,7 +40,7 @@ priv fn empty_surface() -> Surface {
         cycles: empty_cycles(), power: no_power_snapshot(), power_time: .None, live_load: .None,
         settings: null_obj(), pop: null_obj(), reader: null_obj(),
         alerts: null_obj(), insights: null_obj(), onboarding: null_obj(), onboarding_step: 0u64, alert_prefs: default_alerts(), alert_session: empty_alert_session(),
-        opened: 0, current: 0, choice: 0, guide: false, blocked: false, history_save_failed: false, history_inspect: -1i64,
+        opened: 0, current: 0, choice: 0, guide: false, blocked: false, history_state: .Missing, history_v1_crc: 0u32, history_save_failed: false, history_inspect: -1i64,
     }
 }
 

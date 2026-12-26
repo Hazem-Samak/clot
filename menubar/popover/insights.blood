@@ -73,7 +73,7 @@ priv fn paint_insights(p: Platform) -> bool needs { PopSys, ClotSys, OverviewSys
     let data = history_data(p.surface)
     let wall_now = ClotSys.clock_monotonic_ns(CLOCK_REALTIME_ID)
     let offset = local_offset_seconds()
-    let .Some(view) = insights_view(p.observer, data, wall_now, offset, p.surface.history_save_failed) else { return false }
+    let .Some(view) = insights_view(p.observer, data, wall_now, offset, p.surface.history_state, p.surface.history_save_failed) else { return false }
     defer ClotSys.objc_release(view)
     PopSys.window_content(p.surface.insights, view)
     true

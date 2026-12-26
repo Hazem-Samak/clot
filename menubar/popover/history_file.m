@@ -51,6 +51,17 @@
 //       fails (-5) instead of returning a partial or inconsistent snapshot.
 //       The descriptor is closed on every path.
 //
+//   int64_t clot_history_read_detailed(const char *path, uint8_t *out, size_t cap);
+//       Same safe read as clot_history_read, but open failures distinguish
+//       missing History (CLOT_HISTORY_READ_MISSING -20, including a missing
+//       parent directory), unreadable (CLOT_HISTORY_READ_UNREADABLE -21,
+//       including EACCES and other open errors) and a symbolic link at the
+//       leaf or app-directory component (CLOT_HISTORY_READ_SYMLINK -22, never
+//       followed). Oversize (-2), non-regular (-4), read failure (-5) and
+//       invalid argument (-1) keep their existing codes. A zero-byte file
+//       returns 0. Blood classifies these codes and the returned bytes in
+//       history_protection.blood.
+//
 //   int64_t clot_history_save(const char *path, const uint8_t *bytes, size_t len);
 //       Atomically replaces path with len bytes; len == 0 writes an empty file
 //       and bytes may then be NULL. Returns 0 on success and a negative code on
@@ -76,6 +87,36 @@
 //       temporary file is closed and unlinked, so no temporary file is left
 //       behind and a previous destination is preserved.
 //
+//   int64_t clot_history_upgrade_save(const char *path, const uint8_t *bytes,
+//                                     size_t len, uint32_t expectedV1Crc);
+//       First v2 save after restoring a valid legacy v1 store. This fails
+//       closed and never creates a missing app folder or replacement file:
+//       the parent directory must already exist and open O_NOFOLLOW, and the
+//       original history entry must still exist as a regular non-symlink
+//       file. The original is rechecked as a valid v1 store (magic, version 1,
+//       zero reserved field, exact framing and matching CRC) and its stored
+//       header CRC must equal expectedV1Crc carried from the Blood restore, so
+//       disappearance or an accidental change (including a different
+//       well-formed v1 file) fails safely without a write. Before path is
+//       replaced, the exact original v1 bytes are preserved in the sibling
+//       backup `<stem>.v1.bin` (for history.bin: history.v1.bin) in the same
+//       directory via a private 0600 atomic no-clobber publish
+//       (renameatx_np RENAME_EXCL, O_EXCL|O_NOFOLLOW temp, fsync, checked
+//       close, cleanup on failure). An existing backup is accepted only when
+//       it is a regular file with mode exactly 0600, one hard link, owned by
+//       the same user as the original file and app directory (fstat owner
+//       comparison; no getuid/geteuid imports), and byte-identical to the
+//       original; it is not rewritten. Any other backup entry (different
+//       file, symlink, directory, permissive mode, extra hard link, wrong
+//       owner, oversized/unreadable) or a backup that cannot be published
+//       fails with CLOT_HISTORY_ERR_BACKUP (-11) and leaves path and the
+//       backup entry untouched (no temp left behind). Only after the backup
+//       is secured is the v2 payload published with the normal atomic
+//       replace; if that replace fails, a backup created by this attempt is
+//       removed and the original v1 remains intact. The backup is retained
+//       for rollback until Clear History removes it or the user deletes it
+//       manually.
+//
 //   int64_t clot_history_export(const char *path, const uint8_t *bytes, size_t len);
 //       No-clobber atomic publish for CSV export. Writes a 0600 sibling
 //       temporary file in the already-existing parent directory and publishes
@@ -91,13 +132,21 @@
 //       file is removed and no destination is created or changed.
 //
 //   int64_t clot_history_clear(const char *path);
-//       unlinkat(parent, path, 0) relative to the O_DIRECTORY | O_NOFOLLOW
-//       parent descriptor. Returns 0 when the entry was removed or did not
-//       exist (ENOENT, including a missing parent directory); any other error
-//       is negative. A symlink at the app-directory component is refused; a
-//       symlink at path itself is unlinked and its target is untouched.
-//       Directories are refused by unlinkat() and the bundle directory is left
-//       in place. It never chmods or otherwise changes directory permissions.
+//       Removes any app-created v1 backup sibling (`<stem>.v1.bin`, for
+//       history.bin: history.v1.bin) FIRST, then path, relative to the
+//       O_DIRECTORY | O_NOFOLLOW parent descriptor, so Clear History never
+//       leaves a backup copy of battery History behind. If removing the backup
+//       fails (other than ENOENT, e.g. a directory or permission error), the
+//       call stops before touching path, preserves the main entry and returns
+//       CLOT_HISTORY_ERR_CLEAR (-9), so a later save cannot resurrect cleared
+//       data. After backup removal succeeds/absent, path is unlinked; its
+//       failure is also CLOT_HISTORY_ERR_CLEAR (-9), reporting the partial
+//       state honestly. Missing entries and a missing parent directory return
+//       0 idempotently. A symlink at the app-directory component is refused;
+//       symlinks at path or the backup path are unlinked as entries and their
+//       targets are untouched. Directories are refused by unlinkat() and the
+//       bundle directory is left in place. It never chmods or otherwise
+//       changes directory permissions.
 //
 // Return codes (stable; Blood should treat any negative value as failure):
 //
@@ -136,12 +185,23 @@
 //                                    an accessible real directory.
 //   CLOT_HISTORY_ERR_EXISTS     -10  export: destination already exists
 //                                    (collision; nothing was replaced).
+//   CLOT_HISTORY_ERR_BACKUP     -11  upgrade_save: the original v1 could not
+//                                    be preserved in a private no-clobber
+//                                    backup (conflicting/invalid existing
+//                                    backup, unsafe/changed original, read or
+//                                    write failure); original untouched.
 //
-// Threat model: this protects the user's History file and CSV export against
-// accidental symlink following, truncation, partial writes, torn replacement,
-// overwriting an existing export, and stale temporary files. It does not
-// defend against another process that can write to the same directory or to a
-// parent directory.
+//   Detailed-read-only codes (clot_history_read still maps open failures to -3):
+//   CLOT_HISTORY_READ_MISSING   -20  History entry or its app folder absent.
+//   CLOT_HISTORY_READ_UNREADABLE -21 parent/leaf open failed (EACCES, ...).
+//   CLOT_HISTORY_READ_SYMLINK   -22  symbolic link at leaf or app directory.
+//
+// Threat model: this protects the user's History file, its automatic v1
+// backup and CSV export against accidental symlink following, truncation,
+// partial writes, torn replacement, overwriting an existing export or
+// conflicting backup, leaving backup copies after Clear History, and stale
+// temporary files. It does not defend against another process that can write
+// to the same directory or to a parent directory.
 
 #import <Foundation/Foundation.h>
 
@@ -171,6 +231,18 @@
 #define CLOT_HISTORY_ERR_RENAME (-8)
 #define CLOT_HISTORY_ERR_CLEAR (-9)
 #define CLOT_HISTORY_ERR_EXISTS (-10)
+#define CLOT_HISTORY_ERR_BACKUP (-11)
+
+// Detailed read codes returned only by clot_history_read_detailed (the legacy
+// clot_history_read maps all open failures to CLOT_HISTORY_ERR_OPEN -3).
+#define CLOT_HISTORY_READ_MISSING (-20)
+#define CLOT_HISTORY_READ_UNREADABLE (-21)
+#define CLOT_HISTORY_READ_SYMLINK (-22)
+
+// Maximum valid History store (656,672 bytes: 32-byte header plus 8,640
+// records in each of the battery, load and capacity sections). Used to bound
+// the original v1 file copied into a backup and to classify oversized reads.
+#define CLOT_HISTORY_MAX_STORE_BYTES ((size_t)656672)
 
 // Generous upper bound for a single store. The History codec needs a few
 // hundred KiB for a month of five-minute buckets; 64 MiB leaves ample room
@@ -195,6 +267,30 @@ static size_t historyBoundedLength(const char *text) {
     size_t length = 0;
     while (length < PATH_MAX && text[length] != '\0') length++;
     return length;
+}
+
+// Derives the private v1 backup sibling name from the History basename:
+// "history.bin" becomes "history.v1.bin" (or <base>.v1.bin for other names).
+// Returns false when the name cannot be a valid single path component.
+static bool historyBackupName(const char *base, char *out, size_t outCap) {
+    if (base == NULL || out == NULL) return false;
+    size_t length = strlen(base);
+    if (length == 0 || (length == 1 && base[0] == '.') ||
+        (length == 2 && base[0] == '.' && base[1] == '.')) {
+        return false;
+    }
+    static const char suffix[] = ".v1.bin";
+    size_t suffixLength = sizeof(suffix) - 1;
+    size_t stem = length;
+    if (length > 4 && strcmp(base + length - 4, ".bin") == 0) stem = length - 4;
+    if (stem == 0 || stem + suffixLength > (size_t)NAME_MAX ||
+        stem + suffixLength >= outCap) {
+        return false;
+    }
+    memcpy(out, base, stem);
+    memcpy(out + stem, suffix, suffixLength);
+    out[stem + suffixLength] = '\0';
+    return true;
 }
 
 // Splits path into a parent directory path (no trailing slashes except root)
@@ -510,7 +606,7 @@ cleanup:
     return result;
 }
 
-int64_t clot_history_read(const char *path, uint8_t *out, size_t cap) {
+static int64_t historyReadDetailed(const char *path, uint8_t *out, size_t cap) {
     if (path == NULL || path[0] == '\0' || out == NULL || cap == 0) {
         return CLOT_HISTORY_ERR_ARGUMENT;
     }
@@ -520,17 +616,34 @@ int64_t clot_history_read(const char *path, uint8_t *out, size_t cap) {
     char parent[PATH_MAX];
     char base[PATH_MAX];
     if (!historySplitPath(path, pathLength, parent, sizeof(parent), base, sizeof(base))) {
-        return CLOT_HISTORY_ERR_OPEN;
+        return CLOT_HISTORY_READ_UNREADABLE;
     }
 
     int parentfd = historyOpenParentDirectory(parent);
-    if (parentfd < 0) return CLOT_HISTORY_ERR_OPEN;
+    if (parentfd < 0) {
+        int parentError = errno;
+        if (parentError == ENOENT) return CLOT_HISTORY_READ_MISSING;
+        if (parentError == ELOOP) return CLOT_HISTORY_READ_SYMLINK;
+        // O_DIRECTORY | O_NOFOLLOW can report ENOTDIR for a final-component
+        // symlink on macOS; lstat identifies it for the detailed state while
+        // the refusal itself stays the same.
+        struct stat parentLink;
+        if (lstat(parent, &parentLink) == 0 && S_ISLNK(parentLink.st_mode)) {
+            return CLOT_HISTORY_READ_SYMLINK;
+        }
+        return CLOT_HISTORY_READ_UNREADABLE;
+    }
     // O_NOFOLLOW refuses a symlink at path with ELOOP. O_NONBLOCK keeps a FIFO
     // placed at path from blocking open(); the fstat check below rejects every
     // non-regular entry before a single byte is read.
     int fd = openat(parentfd, base, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    int leafError = errno;
     (void)close(parentfd);
-    if (fd < 0) return CLOT_HISTORY_ERR_OPEN;
+    if (fd < 0) {
+        if (leafError == ENOENT) return CLOT_HISTORY_READ_MISSING;
+        if (leafError == ELOOP) return CLOT_HISTORY_READ_SYMLINK;
+        return CLOT_HISTORY_READ_UNREADABLE;
+    }
 
     int64_t result = CLOT_HISTORY_ERR_READ;
     struct stat before;
@@ -573,6 +686,20 @@ done:
     // failure instead of claiming success.
     if (close(fd) != 0 && result >= 0) result = CLOT_HISTORY_ERR_READ;
     return result;
+}
+
+int64_t clot_history_read_detailed(const char *path, uint8_t *out, size_t cap) {
+    return historyReadDetailed(path, out, cap);
+}
+
+int64_t clot_history_read(const char *path, uint8_t *out, size_t cap) {
+    int64_t result = historyReadDetailed(path, out, cap);
+    if (result >= 0 || result == CLOT_HISTORY_ERR_ARGUMENT ||
+        result == CLOT_HISTORY_ERR_TOO_LARGE || result == CLOT_HISTORY_ERR_NOT_REGULAR ||
+        result == CLOT_HISTORY_ERR_READ) {
+        return result;
+    }
+    return CLOT_HISTORY_ERR_OPEN;
 }
 
 // Shared validation, parent-directory handling and publish path for save and
@@ -621,6 +748,258 @@ int64_t clot_history_export(const char *path, const uint8_t *bytes, size_t len) 
     return historyPublishPath(path, bytes, len, HISTORY_PUBLISH_EXCLUSIVE);
 }
 
+// Reads an existing regular non-symlink entry relative to parentfd into a
+// malloc'd buffer (caller frees). Missing entries return
+// CLOT_HISTORY_READ_MISSING; every unsafe, non-regular, oversized or I/O
+// failure returns CLOT_HISTORY_ERR_BACKUP without touching the entry. When
+// outStatus is non-NULL it receives the fstat result for that regular file.
+static int64_t historyReadSibling(int parentfd, const char *base,
+                                  uint8_t **outBytes, size_t *outLength,
+                                  struct stat *outStatus) {
+    *outBytes = NULL;
+    *outLength = 0;
+    if (outStatus != NULL) memset(outStatus, 0, sizeof(*outStatus));
+    int fd = openat(parentfd, base, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) {
+        return errno == ENOENT ? CLOT_HISTORY_READ_MISSING : CLOT_HISTORY_ERR_BACKUP;
+    }
+    struct stat before;
+    struct stat after;
+    uint8_t *buffer = NULL;
+    int64_t result = CLOT_HISTORY_ERR_BACKUP;
+    if (fstat(fd, &before) != 0) goto done;
+    if (!S_ISREG(before.st_mode)) goto done;
+    if (outStatus != NULL) *outStatus = before;
+    if (before.st_size < 0 || (uint64_t)before.st_size > (uint64_t)CLOT_HISTORY_MAX_STORE_BYTES ||
+        (uint64_t)before.st_size > (uint64_t)INT64_MAX) {
+        goto done;
+    }
+    size_t wanted = (size_t)before.st_size;
+    if (wanted > 0) {
+        buffer = malloc(wanted);
+        if (buffer == NULL) goto done;
+        size_t received = 0;
+        while (received < wanted) {
+            ssize_t count = read(fd, buffer + received, wanted - received);
+            if (count < 0) {
+                if (errno == EINTR) continue;
+                goto done;
+            }
+            if (count == 0) goto done;
+            received += (size_t)count;
+        }
+    }
+    if (fstat(fd, &after) != 0) goto done;
+    if (!S_ISREG(after.st_mode) || after.st_size != before.st_size) goto done;
+    *outBytes = buffer;
+    *outLength = wanted;
+    buffer = NULL;
+    result = CLOT_HISTORY_OK;
+done:
+    free(buffer);
+    if (close(fd) != 0 && result == CLOT_HISTORY_OK) {
+        free(*outBytes);
+        *outBytes = NULL;
+        *outLength = 0;
+        result = CLOT_HISTORY_ERR_BACKUP;
+    }
+    return result;
+}
+
+static uint32_t historyReadU32LE(const uint8_t *bytes) {
+    return (uint32_t)bytes[0] | ((uint32_t)bytes[1] << 8) |
+        ((uint32_t)bytes[2] << 16) | ((uint32_t)bytes[3] << 24);
+}
+
+static uint64_t historyReadU64LE(const uint8_t *bytes) {
+    return (uint64_t)historyReadU32LE(bytes) |
+        ((uint64_t)historyReadU32LE(bytes + 4) << 32);
+}
+
+// CRC-32/ISO-HDLC, matching the Blood codec and clot_history_export tests.
+static uint32_t historyCrc32Update(uint32_t state, const uint8_t *bytes, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        state ^= (uint32_t)bytes[i];
+        for (int bit = 0; bit < 8; bit++) {
+            uint32_t mask = (state & 1u) != 0u ? 0xEDB88320u : 0u;
+            state = (state >> 1) ^ mask;
+        }
+    }
+    return state;
+}
+
+// A valid legacy v1 History store: CLOTHIST magic, little-endian version 1,
+// zero reserved field, no capacity section, at most 8,640 records per section,
+// exact framing and matching CRC. The Blood codec already validated the loaded
+// bytes; re-checking refuses to back up or overwrite a file that changed
+// underneath Clot.
+static bool historyIsValidV1(const uint8_t *bytes, size_t len) {
+    if (bytes == NULL || len < 32u || len > CLOT_HISTORY_MAX_STORE_BYTES) return false;
+    if (memcmp(bytes, "CLOTHIST", 8u) != 0) return false;
+    if (bytes[8] != 1u || bytes[9] != 0u) return false;
+    if (bytes[10] != 0u || bytes[11] != 0u) return false;
+    uint32_t batteryCount = historyReadU32LE(bytes + 12);
+    uint32_t loadCount = historyReadU32LE(bytes + 16);
+    uint64_t payloadLength = historyReadU64LE(bytes + 20);
+    if (batteryCount > 8640u || loadCount > 8640u) return false;
+    uint64_t expected = (uint64_t)batteryCount * 28u + (uint64_t)loadCount * 24u;
+    if (payloadLength != expected) return false;
+    if ((uint64_t)len != 32u + payloadLength) return false;
+    uint32_t state = historyCrc32Update(0xFFFFFFFFu, bytes, 28u);
+    if (payloadLength > 0u) {
+        state = historyCrc32Update(state, bytes + 32u, (size_t)payloadLength);
+    }
+    uint32_t stored = historyReadU32LE(bytes + 28);
+    return (state ^ 0xFFFFFFFFu) == stored;
+}
+
+// Checks an existing backup sibling against the original v1 bytes and privacy
+// requirements: a regular file, mode exactly 0600, one hard link, owned by the
+// same user as the original file and the app directory (compared with fstat;
+// getuid/geteuid imports are forbidden), with byte-identical contents.
+// Returns CLOT_HISTORY_OK only when all requirements hold, MISSING when the
+// entry is absent, or BACKUP for any unsafe/mismatched/unreadable entry.
+static int64_t historyExistingBackupCheck(int parentfd, const char *backupName,
+                                          const uint8_t *bytes, size_t len,
+                                          const struct stat *originalStatus) {
+    if (originalStatus == NULL) return CLOT_HISTORY_ERR_BACKUP;
+    struct stat directoryStatus;
+    if (fstat(parentfd, &directoryStatus) != 0) return CLOT_HISTORY_ERR_BACKUP;
+    int fd = openat(parentfd, backupName, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) {
+        return errno == ENOENT ? CLOT_HISTORY_READ_MISSING : CLOT_HISTORY_ERR_BACKUP;
+    }
+    struct stat before;
+    struct stat after;
+    uint8_t *buffer = NULL;
+    int64_t result = CLOT_HISTORY_ERR_BACKUP;
+    if (fstat(fd, &before) != 0) goto done;
+    if (!S_ISREG(before.st_mode)) goto done;
+    if (before.st_nlink != 1) goto done;
+    if ((before.st_mode & (mode_t)07777) != (mode_t)0600) goto done;
+    if (before.st_uid != originalStatus->st_uid || before.st_uid != directoryStatus.st_uid) {
+        goto done;
+    }
+    if (before.st_size < 0 || (uint64_t)before.st_size != (uint64_t)len) goto done;
+    if (len > 0) {
+        buffer = malloc(len);
+        if (buffer == NULL) goto done;
+        size_t received = 0;
+        while (received < len) {
+            ssize_t count = read(fd, buffer + received, len - received);
+            if (count < 0) {
+                if (errno == EINTR) continue;
+                goto done;
+            }
+            if (count == 0) goto done;
+            received += (size_t)count;
+        }
+        if (memcmp(buffer, bytes, len) != 0) goto done;
+    }
+    if (fstat(fd, &after) != 0) goto done;
+    if (!S_ISREG(after.st_mode) || after.st_size != before.st_size ||
+        after.st_ino != before.st_ino || after.st_nlink != before.st_nlink) {
+        goto done;
+    }
+    result = CLOT_HISTORY_OK;
+done:
+    free(buffer);
+    if (close(fd) != 0 && result == CLOT_HISTORY_OK) result = CLOT_HISTORY_ERR_BACKUP;
+    return result;
+}
+
+// Upgrade save for the first v2 write after a valid v1 restore. Before the
+// original history.bin is replaced, the exact v1 bytes are preserved in a
+// sibling backup (history.v1.bin) with a private 0600 atomic no-clobber
+// publish. The original must still exist in its existing real directory, be a
+// valid v1 store with the same stored CRC seen at restore (so disappearance or
+// an accidental change, including a different well-formed v1 file, fails
+// closed without creating files or directories), and an existing backup is
+// accepted only when it is a private regular single-linked file owned by the
+// same user with identical bytes. Any other backup entry or failure leaves the
+// original and backup untouched.
+int64_t clot_history_upgrade_save(const char *path, const uint8_t *bytes, size_t len,
+                                  uint32_t expectedV1Crc) {
+    if (path == NULL || path[0] == '\0') return CLOT_HISTORY_ERR_ARGUMENT;
+    size_t pathLength = historyBoundedLength(path);
+    if (pathLength >= PATH_MAX) return CLOT_HISTORY_ERR_ARGUMENT;
+    if (len > CLOT_HISTORY_MAX_SAVE_BYTES) return CLOT_HISTORY_ERR_ARGUMENT;
+    if (len > 0 && bytes == NULL) return CLOT_HISTORY_ERR_ARGUMENT;
+    if (path[pathLength - 1] == '/') return CLOT_HISTORY_ERR_ARGUMENT;
+
+    char parent[PATH_MAX];
+    char base[PATH_MAX];
+    if (!historySplitPath(path, pathLength, parent, sizeof(parent), base, sizeof(base))) {
+        return CLOT_HISTORY_ERR_ARGUMENT;
+    }
+    size_t baseLength = strlen(base);
+    if ((baseLength == 1 && base[0] == '.') ||
+        (baseLength == 2 && base[0] == '.' && base[1] == '.')) {
+        return CLOT_HISTORY_ERR_ARGUMENT;
+    }
+    size_t prefixLength = pathLength - baseLength;
+    char backupName[NAME_MAX + 1];
+    if (!historyBackupName(base, backupName, sizeof(backupName))) {
+        return CLOT_HISTORY_ERR_BACKUP;
+    }
+    size_t backupNameLength = strlen(backupName);
+
+    // Legacy v1 upgrade never creates a missing app folder or replacement
+    // file: the original v1 entry and its directory must already exist.
+    int parentfd = historyOpenParentDirectory(parent);
+    if (parentfd < 0) return CLOT_HISTORY_ERR_BACKUP;
+
+    int64_t result = CLOT_HISTORY_ERR_BACKUP;
+    uint8_t *original = NULL;
+    size_t originalLength = 0;
+    struct stat originalStatus;
+    memset(&originalStatus, 0, sizeof(originalStatus));
+    bool backupCreated = false;
+
+    int64_t originalRead = historyReadSibling(parentfd, base, &original, &originalLength,
+                                              &originalStatus);
+    if (originalRead != CLOT_HISTORY_OK) goto done;
+    if (!historyIsValidV1(original, originalLength)) goto done;
+    if (historyReadU32LE(original + 28) != expectedV1Crc) goto done;
+
+    int64_t backupCheck = historyExistingBackupCheck(
+        parentfd, backupName, original, originalLength, &originalStatus);
+    if (backupCheck == CLOT_HISTORY_OK) {
+        // Existing private identical backup is already secured; leave it as is.
+    } else if (backupCheck == CLOT_HISTORY_READ_MISSING) {
+        int64_t publishedBackup = historyPublishBytes(
+            parentfd, path, prefixLength, backupName, backupNameLength,
+            original, originalLength, HISTORY_PUBLISH_EXCLUSIVE);
+        if (publishedBackup == CLOT_HISTORY_OK) {
+            backupCreated = true;
+        } else if (publishedBackup == CLOT_HISTORY_ERR_EXISTS) {
+            int64_t afterRace = historyExistingBackupCheck(
+                parentfd, backupName, original, originalLength, &originalStatus);
+            if (afterRace != CLOT_HISTORY_OK) goto done;
+        } else {
+            goto done;
+        }
+    } else {
+        goto done;
+    }
+
+    int64_t saved = historyPublishBytes(parentfd, path, prefixLength, base, baseLength,
+                                        bytes, len, HISTORY_PUBLISH_REPLACE);
+    if (saved != CLOT_HISTORY_OK) {
+        // The original v1 is still intact, so a backup made by this failed
+        // attempt is redundant; remove it to minimize retention.
+        if (backupCreated) (void)unlinkat(parentfd, backupName, 0);
+        result = saved;
+        goto done;
+    }
+    result = CLOT_HISTORY_OK;
+
+done:
+    free(original);
+    (void)close(parentfd);
+    return result;
+}
+
 int64_t clot_history_clear(const char *path) {
     if (path == NULL || path[0] == '\0') return CLOT_HISTORY_ERR_ARGUMENT;
     size_t pathLength = historyBoundedLength(path);
@@ -633,9 +1012,22 @@ int64_t clot_history_clear(const char *path) {
     }
     int parentfd = historyOpenParentDirectory(parent);
     if (parentfd < 0) {
-        // A missing parent means the entry does not exist; anything else
+        // A missing parent means the entries do not exist; anything else
         // (including a symlinked app directory) fails closed.
         return errno == ENOENT ? CLOT_HISTORY_OK : CLOT_HISTORY_ERR_CLEAR;
+    }
+    // Clear History removes any app-created v1 backup sibling FIRST so a clear
+    // never deletes history.bin while leaving a backup copy behind. If the
+    // backup entry cannot be removed (for example a directory or permission
+    // error), stop and preserve history.bin so a later save cannot resurrect
+    // data; report failure. Symlinks are unlinked as entries themselves (never
+    // followed). Only after the backup is gone (or absent) is history.bin
+    // removed; a main-entry failure is also reported honestly.
+    char backupName[NAME_MAX + 1];
+    bool hasBackup = historyBackupName(base, backupName, sizeof(backupName));
+    if (hasBackup && unlinkat(parentfd, backupName, 0) != 0 && errno != ENOENT) {
+        (void)close(parentfd);
+        return CLOT_HISTORY_ERR_CLEAR;
     }
     int64_t result = CLOT_HISTORY_OK;
     if (unlinkat(parentfd, base, 0) != 0 && errno != ENOENT) {
