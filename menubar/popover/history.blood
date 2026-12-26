@@ -239,6 +239,27 @@ priv fn history_action(this: std.ffi.Ptr<u8>, ptr: std.ffi.Ptr<u8>, cmd: Sel, se
         }
         return
     }
+    if cmd.raw == ClotSys.sel_register_name(c"clotHistoryPrevious:").raw ||
+        cmd.raw == ClotSys.sel_register_name(c"clotHistoryNext:").raw {
+        // Select the previous/next recorded column from the pure summary; never touch
+        // persistence, restore state or Clear. Immediate repaint adds no motion, and a
+        // failed rebuild leaves the previous selection intact.
+        let data = history_data(p.surface)
+        let wall_now = ClotSys.clock_monotonic_ns(CLOCK_REALTIME_ID)
+        let chart_hours = range_hours(range_index(p.surface.hours) ?? 0i64) ?? HISTORY_HOURS_6
+        let summary = history_nav_summary(data, wall_now, chart_hours, p.surface.show_load, p.surface.history_inspect)
+        let target = if cmd.raw == ClotSys.sel_register_name(c"clotHistoryPrevious:").raw {
+            summary.previous
+        } else {
+            summary.next
+        }
+        let .Some(column) = target else { return }
+        p.surface.history_inspect = column.to_i64()
+        if paint_history(p) {
+            write_platform(ptr, p)
+        }
+        return
+    }
     if cmd.raw == ClotSys.sel_register_name(c"clotHistoryInspect:").raw {
         // Transparent column buttons carry their 0..71 index as the NSControl tag. Selecting the
         // current column again clears the inspection. Build the candidate view first and write

@@ -1,0 +1,266 @@
+namespace clot
+
+// Pure offline tests for History recorded-column navigation summaries. Synthetic
+// UTC timestamps and in-memory data only; no clocks, power APIs, FFI, files,
+// AppKit or user state are touched.
+
+priv const NAV_MIN: u64 = 60_000_000_000u64
+priv const NAV_BUCKET: u64 = 300_000_000_000u64
+priv const NAV_NOW: u64 = 10_000u64 * NAV_BUCKET + 2u64 * NAV_MIN
+
+priv fn nav_reading(level: u64) -> BatteryReading {
+    BatteryReading {
+        percentage: .Some(level),
+        charging: ChargeState.Unknown,
+        external_power: ExternalPower.Unknown,
+    }
+}
+
+priv fn nav_bucket_wall(now: u64, hours: u64, column: u64) -> u64 {
+    let .Some(span) = history_buckets_per_column(hours) else { return 0u64 }
+    let current = now / NAV_BUCKET
+    let offset = (HISTORY_COLUMN_COUNT - 1u64 - column) * span
+    let bucket = current - offset
+    bucket * NAV_BUCKET + NAV_MIN
+}
+
+priv fn nav_battery_at(mut data: HistoryData, now: u64, hours: u64, column: u64, level: u64) {
+    let .Some(span) = history_buckets_per_column(hours) else { return }
+    let current = now / NAV_BUCKET
+    let offset = (HISTORY_COLUMN_COUNT - 1u64 - column) * span
+    let bucket = current - offset
+    record_history(mut data.levels, bucket * NAV_BUCKET + NAV_MIN, nav_reading(level))
+}
+
+priv fn nav_load_at(mut data: HistoryData, now: u64, hours: u64, column: u64, tenths: i64) {
+    let .Some(span) = history_buckets_per_column(hours) else { return }
+    let current = now / NAV_BUCKET
+    let offset = (HISTORY_COLUMN_COUNT - 1u64 - column) * span
+    let bucket = current - offset
+    record_load(mut data.loads, bucket * NAV_BUCKET + NAV_MIN, .Some(tenths))
+}
+
+priv fn nav_fill_battery(mut data: HistoryData, now: u64, hours: u64, columns: [u64]) {
+    for i in 0..columns.len() {
+        let column = columns[i]
+        nav_battery_at(mut data, now, hours, column, column + 10u64)
+    }
+}
+
+priv fn nav_fill_load(mut data: HistoryData, now: u64, hours: u64, columns: [u64]) {
+    for i in 0..columns.len() {
+        let column = columns[i]
+        nav_load_at(mut data, now, hours, column, 10i64 + column.to_i64())
+    }
+}
+
+priv fn nav_range_list() -> [u64; 4] {
+    [HISTORY_HOURS_6, HISTORY_HOURS_24, HISTORY_HOURS_7D, HISTORY_HOURS_30D]
+}
+
+priv fn nav_expect(data: HistoryData, now: u64, hours: u64, load: bool, inspect: i64, visible: u64, latest: Option<u64>, previous: Option<u64>, next: Option<u64>) {
+    let s = history_nav_summary(data, now, hours, load, inspect)
+    assert s.visible == visible
+    assert s.latest == latest
+    assert s.previous == previous
+    assert s.next == next
+}
+
+test "history navigation empty charts disable both directions for every range" {
+    let now = NAV_NOW
+    let data = empty_history_data()
+    let ranges = nav_range_list()
+    let invalid: [i64; 7] = [-1i64, 0i64, 35i64, 71i64, 72i64, std.i64.MIN, std.i64.MAX]
+    let direct = history_nav_summary(data, now, HISTORY_HOURS_6, false, -1i64)
+    assert direct.visible == 0u64
+    assert direct.latest is .None
+    assert direct.previous is .None
+    assert direct.next is .None
+    let r: u64 = 0u64
+    while r < 4u64 {
+        let hours = ranges[r]
+        for metric_load in [false, true] {
+            let i: u64 = 0u64
+            while i < 7u64 {
+                nav_expect(data, now, hours, metric_load, invalid[i], 0u64, .None, .None, .None)
+                i += 1u64
+            }
+        }
+        r += 1u64
+    }
+}
+
+test "history navigation starts at latest recorded column when nothing is selected" {
+    let now = NAV_NOW
+    let ranges = nav_range_list()
+    let invalid: [i64; 7] = [-1i64, -2i64, -100i64, 72i64, 100i64, std.i64.MIN, std.i64.MAX]
+    let r: u64 = 0u64
+    while r < 4u64 {
+        let hours = ranges[r]
+        let data = empty_history_data()
+        nav_fill_battery(mut data, now, hours, [5u64, 31u64, 64u64])
+        let i: u64 = 0u64
+        while i < 7u64 {
+            nav_expect(data, now, hours, false, invalid[i], 3u64, .Some(64u64), .Some(64u64), .Some(64u64))
+            i += 1u64
+        }
+        nav_expect(data, now, hours, false, 64i64, 3u64, .Some(64u64), .Some(31u64), .None)
+        nav_expect(data, now, hours, false, 31i64, 3u64, .Some(64u64), .Some(5u64), .Some(64u64))
+        r += 1u64
+    }
+
+    let edge = empty_history_data()
+    nav_fill_battery(mut edge, now, HISTORY_HOURS_24, [0u64, 71u64])
+    nav_expect(edge, now, HISTORY_HOURS_24, false, -1i64, 2u64, .Some(71u64), .Some(71u64), .Some(71u64))
+    nav_expect(edge, now, HISTORY_HOURS_24, false, 71i64, 2u64, .Some(71u64), .Some(0u64), .None)
+    nav_expect(edge, now, HISTORY_HOURS_24, false, 0i64, 2u64, .Some(71u64), .None, .Some(71u64))
+}
+
+test "history navigation walks recorded columns and skips gaps in both directions" {
+    let now = NAV_NOW
+    let hours = HISTORY_HOURS_24
+    let data = empty_history_data()
+    nav_fill_battery(mut data, now, hours, [2u64, 19u64, 20u64, 55u64, 70u64])
+    nav_expect(data, now, hours, false, -1i64, 5u64, .Some(70u64), .Some(70u64), .Some(70u64))
+    // Previous walks older: 70 -> 55 -> 20 -> 19 -> 2 -> disabled.
+    nav_expect(data, now, hours, false, 70i64, 5u64, .Some(70u64), .Some(55u64), .None)
+    nav_expect(data, now, hours, false, 55i64, 5u64, .Some(70u64), .Some(20u64), .Some(70u64))
+    nav_expect(data, now, hours, false, 20i64, 5u64, .Some(70u64), .Some(19u64), .Some(55u64))
+    nav_expect(data, now, hours, false, 19i64, 5u64, .Some(70u64), .Some(2u64), .Some(20u64))
+    nav_expect(data, now, hours, false, 2i64, 5u64, .Some(70u64), .None, .Some(19u64))
+    nav_expect(data, now, hours, false, 3i64, 5u64, .Some(70u64), .Some(2u64), .Some(19u64))
+}
+
+test "history navigation skips gap selections and disables endpoints" {
+    let now = NAV_NOW
+    let hours = HISTORY_HOURS_7D
+    let data = empty_history_data()
+    nav_fill_battery(mut data, now, hours, [5u64, 30u64, 60u64])
+
+    nav_expect(data, now, hours, false, 5i64, 3u64, .Some(60u64), .None, .Some(30u64))
+    nav_expect(data, now, hours, false, 30i64, 3u64, .Some(60u64), .Some(5u64), .Some(60u64))
+    nav_expect(data, now, hours, false, 60i64, 3u64, .Some(60u64), .Some(30u64), .None)
+    nav_expect(data, now, hours, false, 0i64, 3u64, .Some(60u64), .None, .Some(5u64))
+    nav_expect(data, now, hours, false, 4i64, 3u64, .Some(60u64), .None, .Some(5u64))
+    nav_expect(data, now, hours, false, 6i64, 3u64, .Some(60u64), .Some(5u64), .Some(30u64))
+    nav_expect(data, now, hours, false, 29i64, 3u64, .Some(60u64), .Some(5u64), .Some(30u64))
+    nav_expect(data, now, hours, false, 45i64, 3u64, .Some(60u64), .Some(30u64), .Some(60u64))
+    nav_expect(data, now, hours, false, 61i64, 3u64, .Some(60u64), .Some(60u64), .None)
+    nav_expect(data, now, hours, false, 71i64, 3u64, .Some(60u64), .Some(60u64), .None)
+
+    let single = empty_history_data()
+    nav_fill_battery(mut single, now, hours, [33u64])
+    nav_expect(single, now, hours, false, -1i64, 1u64, .Some(33u64), .Some(33u64), .Some(33u64))
+    nav_expect(single, now, hours, false, 33i64, 1u64, .Some(33u64), .None, .None)
+    nav_expect(single, now, hours, false, 32i64, 1u64, .Some(33u64), .None, .Some(33u64))
+    nav_expect(single, now, hours, false, 34i64, 1u64, .Some(33u64), .Some(33u64), .None)
+}
+
+test "history navigation covers all four ranges and the oldest column boundary" {
+    let now = NAV_NOW
+    let ranges = nav_range_list()
+    let r: u64 = 0u64
+    while r < 4u64 {
+        let hours = ranges[r]
+        let data = empty_history_data()
+        nav_fill_battery(mut data, now, hours, [0u64, 36u64, 71u64])
+        nav_expect(data, now, hours, false, -1i64, 3u64, .Some(71u64), .Some(71u64), .Some(71u64))
+        nav_expect(data, now, hours, false, 71i64, 3u64, .Some(71u64), .Some(36u64), .None)
+        nav_expect(data, now, hours, false, 36i64, 3u64, .Some(71u64), .Some(0u64), .Some(71u64))
+        nav_expect(data, now, hours, false, 0i64, 3u64, .Some(71u64), .None, .Some(36u64))
+
+        let old = empty_history_data()
+        let .Some(span) = history_buckets_per_column(hours) else { assert false; return }
+        let old_bucket = now / NAV_BUCKET - 72u64 * span
+        record_history(mut old.levels, old_bucket * NAV_BUCKET + NAV_MIN, nav_reading(50u64))
+        nav_expect(old, now, hours, false, -1i64, 0u64, .None, .None, .None)
+        r += 1u64
+    }
+}
+
+test "history navigation keeps battery and power metrics separate" {
+    let now = NAV_NOW
+    let hours = HISTORY_HOURS_24
+    let data = empty_history_data()
+    nav_fill_battery(mut data, now, hours, [10u64, 71u64])
+    nav_expect(data, now, hours, false, -1i64, 2u64, .Some(71u64), .Some(71u64), .Some(71u64))
+    nav_expect(data, now, hours, false, 71i64, 2u64, .Some(71u64), .Some(10u64), .None)
+    nav_expect(data, now, hours, false, 10i64, 2u64, .Some(71u64), .None, .Some(71u64))
+    nav_expect(data, now, hours, true, -1i64, 0u64, .None, .None, .None)
+    nav_expect(data, now, hours, true, 71i64, 0u64, .None, .None, .None)
+
+    nav_fill_load(mut data, now, hours, [30u64, 50u64])
+    nav_expect(data, now, hours, false, 50i64, 2u64, .Some(71u64), .Some(10u64), .Some(71u64))
+    nav_expect(data, now, hours, true, -1i64, 2u64, .Some(50u64), .Some(50u64), .Some(50u64))
+    nav_expect(data, now, hours, true, 50i64, 2u64, .Some(50u64), .Some(30u64), .None)
+    nav_expect(data, now, hours, true, 30i64, 2u64, .Some(50u64), .None, .Some(50u64))
+
+    record_load(mut data.loads, nav_bucket_wall(now, hours, 64u64), .None)
+    nav_expect(data, now, hours, true, -1i64, 2u64, .Some(50u64), .Some(50u64), .Some(50u64))
+    let battery_only = empty_history_data()
+    nav_fill_battery(mut battery_only, now, hours, [1u64, 2u64])
+    nav_expect(battery_only, now, hours, true, -1i64, 0u64, .None, .None, .None)
+}
+
+test "history navigation hides future samples and rejects zero time and unsupported ranges" {
+    let now = NAV_NOW
+    let hours = HISTORY_HOURS_6
+    let data = empty_history_data()
+    let future = now + 2u64 * NAV_BUCKET
+    record_history(mut data.levels, future, nav_reading(77u64))
+    record_load(mut data.loads, future, .Some(45i64))
+    nav_expect(data, now, hours, false, -1i64, 0u64, .None, .None, .None)
+    nav_expect(data, now, hours, true, 71i64, 0u64, .None, .None, .None)
+
+    let later = future + NAV_MIN
+    nav_expect(data, later, hours, false, -1i64, 1u64, .Some(71u64), .Some(71u64), .Some(71u64))
+    nav_expect(data, later, hours, true, 71i64, 1u64, .Some(71u64), .None, .None)
+    nav_expect(data, 0u64, hours, false, -1i64, 0u64, .None, .None, .None)
+    nav_expect(data, 0u64, hours, true, -1i64, 0u64, .None, .None, .None)
+
+    let bad_ranges: [u64; 16] = [
+        0u64, 1u64, 5u64, 7u64, 12u64, 23u64, 25u64, 48u64, 100u64, 167u64, 169u64, 719u64,
+        721u64, 1440u64, std.u64.MAX, std.u64.MAX - 1u64,
+    ]
+    let b: u64 = 0u64
+    while b < 16u64 {
+        nav_expect(data, later, bad_ranges[b], false, -1i64, 0u64, .None, .None, .None)
+        nav_expect(data, later, bad_ranges[b], true, -1i64, 0u64, .None, .None, .None)
+        b += 1u64
+    }
+}
+
+test "history navigation traverses all 72 recorded columns without off-by-one" {
+    let now = NAV_NOW
+    let hours = HISTORY_HOURS_30D
+    let data = empty_history_data()
+    let c: u64 = 0u64
+    while c < HISTORY_COLUMN_COUNT {
+        nav_battery_at(mut data, now, hours, c, 50u64)
+        c += 1u64
+    }
+    nav_expect(data, now, hours, false, -1i64, 72u64, .Some(71u64), .Some(71u64), .Some(71u64))
+    let col: u64 = 0u64
+    while col < HISTORY_COLUMN_COUNT {
+        let expected_previous: Option<u64> = if col == 0u64 { .None } else { .Some(col - 1u64) }
+        let expected_next: Option<u64> = if col == 71u64 { .None } else { .Some(col + 1u64) }
+        nav_expect(data, now, hours, false, col.to_i64(), 72u64, .Some(71u64), expected_previous, expected_next)
+        col += 1u64
+    }
+}
+
+test "history navigation handles large timestamps without overflow" {
+    let base_bucket: u64 = 61_000_000u64
+    let now = base_bucket * NAV_BUCKET + 2u64 * NAV_MIN
+    let hours = HISTORY_HOURS_30D
+    let data = empty_history_data()
+    let .Some(span) = history_buckets_per_column(hours) else { assert false; return }
+    let oldest_bucket = base_bucket - 71u64 * span
+    record_history(mut data.levels, oldest_bucket * NAV_BUCKET + NAV_MIN, nav_reading(44u64))
+    record_load(mut data.loads, oldest_bucket * NAV_BUCKET + NAV_MIN, .Some(33i64))
+    nav_expect(data, now, hours, false, -1i64, 1u64, .Some(0u64), .Some(0u64), .Some(0u64))
+    nav_expect(data, now, hours, false, 0i64, 1u64, .Some(0u64), .None, .None)
+    nav_expect(data, now, hours, false, 71i64, 1u64, .Some(0u64), .Some(0u64), .None)
+    nav_expect(data, now, hours, true, -1i64, 1u64, .Some(0u64), .Some(0u64), .Some(0u64))
+    nav_expect(data, now, hours, true, 0i64, 1u64, .Some(0u64), .None, .None)
+}
