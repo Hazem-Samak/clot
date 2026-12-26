@@ -288,7 +288,7 @@ Package {
             "clot_history_export",
             "clot_history_read",
             "clot_history_read_detailed",
-            "clot_history_save",
+            "clot_history_save_checked",
             "clot_history_upgrade_save",
             "clot_history_clear",
             "clotReminder:",

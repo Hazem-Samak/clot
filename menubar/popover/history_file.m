@@ -61,6 +61,17 @@
 //       invalid argument (-1) keep their existing codes. A zero-byte file
 //       returns 0. Blood classifies these codes and the returned bytes in
 //       history_protection.blood.
+//       In-process change tracking: a successful read (including 0 bytes)
+//       records the metadata-only file identity (device, inode, mode, link
+//       count, owner/group, size and nanosecond st_mtimespec) of the open
+//       descriptor; metadata is rechecked before and after the read so a
+//       metadata change during the read fails (-5) instead of recording an
+//       inconsistent snapshot. CLOT_HISTORY_READ_MISSING records that the
+//       single tracked path is expected absent. Argument or other read
+//       failures leave any previous tracked path/baseline unchanged. The
+//       legacy clot_history_read does not update tracking. Tracking is a
+//       single main-thread-only, in-memory path/baseline (never saved); a
+//       later observation of another path replaces it.
 //
 //   int64_t clot_history_save(const char *path, const uint8_t *bytes, size_t len);
 //       Atomically replaces path with len bytes; len == 0 writes an empty file
@@ -86,6 +97,13 @@
 //       directory is fsync'ed best-effort afterwards. On any failure the
 //       temporary file is closed and unlinked, so no temporary file is left
 //       behind and a previous destination is preserved.
+//       In-process change tracking: on success, the single tracked path is
+//       set to this path with the published file's metadata identity (captured
+//       from the open temporary descriptor before rename, so ctime changes on
+//       rename do not matter); on failure any previous tracking entry is
+//       retained. This raw entry point still replaces any destination without
+//       consulting the tracking record (kept for API compatibility); the
+//       popover should use clot_history_save_checked for ordinary saves.
 //
 //   int64_t clot_history_upgrade_save(const char *path, const uint8_t *bytes,
 //                                     size_t len, uint32_t expectedV1Crc);
@@ -111,11 +129,54 @@
 //       owner, oversized/unreadable) or a backup that cannot be published
 //       fails with CLOT_HISTORY_ERR_BACKUP (-11) and leaves path and the
 //       backup entry untouched (no temp left behind). Only after the backup
-//       is secured is the v2 payload published with the normal atomic
-//       replace; if that replace fails, a backup created by this attempt is
-//       removed and the original v1 remains intact. The backup is retained
-//       for rollback until Clear History removes it or the user deletes it
-//       manually.
+//       is secured, the final v2 publish rechecks that path still has the
+//       original v1 metadata identity (dev/ino/mode/nlink/uid/gid/size/
+//       st_mtimespec) captured by the original read, so original changes made
+//       while the backup was being written are not silently lost. If that
+//       publish fails, a backup created by this attempt is unlinked only when
+//       the backup path still has the dev/ino recorded when we published it;
+//       any other replacement is left alone and the original v1 remains
+//       intact. The backup is retained for rollback until Clear History
+//       removes it or the user deletes it manually. On success, the single
+//       tracked path is set to the published v2 metadata identity; on failure
+//       any previous tracked path/baseline is retained unchanged.
+//
+//   int64_t clot_history_save_checked(const char *path, const uint8_t *bytes,
+//                                     size_t len);
+//       Opt-in guarded ordinary History save. Arguments and payload limits
+//       match clot_history_save. Before creating a temporary file or writing
+//       anything, path must equal the single tracked path and the metadata
+//       observed via fstatat(AT_SYMLINK_NOFOLLOW) must match its baseline:
+//         * baseline present: still a regular, single-link file with matching
+//           device/inode/mode/links/uid/gid/size and nanosecond st_mtimespec;
+//           removal, replacement by another regular file, in-place edits that
+//           change metadata (including mtime), hard links, symlinks,
+//           directories and devices fail with
+//           CLOT_HISTORY_ERR_CONFLICT (-12). The guard is metadata-only: it
+//           returns a retryable error for transient I/O faults. A rewrite that
+//           preserves mtime and all other metadata is not distinguished;
+//         * baseline absent: no directory entry may exist at path. Missing
+//           parent directories are created 0700 as in clot_history_save only
+//           when the baseline was absent and the parent is still missing; a
+//           symlinked or non-directory final parent fails closed (normally
+//           CLOT_HISTORY_ERR_CONFLICT; directory creation failures keep -6).
+//           Publication uses the same no-clobber RENAME_EXCL pathway as
+//           export, so even an entry appearing after the final pre-publish
+//           check is not overwritten: EEXIST/ENOTEMPTY maps to -12.
+//       No baseline for path (never observed, moved to another single path,
+//       or only a failed detailed read) fails closed with
+//       CLOT_HISTORY_ERR_UNTRACKED (-13) without creating files or folders.
+//       The metadata guard is rechecked immediately before publish, narrowing
+//       (but not eliminating) the check-to-publish race; a conflict removes
+//       the temporary file and leaves destination/tracking untouched. Other
+//       operational failures keep their save codes (-1, -6, -7, -8). On
+//       success the single tracked path is updated with the metadata identity
+//       fstat'ed from our open temporary descriptor before rename (ctime is
+//       deliberately not part of the identity). This guards against another
+//       instance or user changing/removing/replacing the file between
+//       observations; it does not authenticate content, replace upgrade_save
+//       for a legacy v1 file, validate History bytes, or defend against a
+//       same-user writer racing after the final check.
 //
 //   int64_t clot_history_export(const char *path, const uint8_t *bytes, size_t len);
 //       No-clobber atomic publish for CSV export. Writes a 0600 sibling
@@ -147,6 +208,12 @@
 //       targets are untouched. Directories are refused by unlinkat() and the
 //       bundle directory is left in place. It never chmods or otherwise
 //       changes directory permissions.
+//       In-process change tracking: a successful clear (including an already
+//       missing path or missing parent directory) records that path is
+//       expected absent; any failure (invalid argument, backup obstruction,
+//       unlink error, symlinked app folder) leaves the previous tracking
+//       entry unchanged, so a failed Clear never weakens the guarded-save
+//       baseline. Clear itself remains unconditional and unguarded.
 //
 // Return codes (stable; Blood should treat any negative value as failure):
 //
@@ -190,18 +257,54 @@
 //                                    backup (conflicting/invalid existing
 //                                    backup, unsafe/changed original, read or
 //                                    write failure); original untouched.
+//   CLOT_HISTORY_ERR_CONFLICT   -12  save_checked: the on-disk path or its
+//                                    parent no longer matches the in-process
+//                                    baseline (changed/replaced/removed file,
+//                                    unexpected entry after a missing
+//                                    baseline, symlink, hard link, directory,
+//                                    unreadable or otherwise unverifiable
+//                                    state); destination untouched and the
+//                                    baseline retained. Also returned if the
+//                                    final pre-rename check detects a change.
+//   CLOT_HISTORY_ERR_UNTRACKED  -13  save_checked: no in-process baseline for
+//                                    path; destination untouched. Observe the
+//                                    path with clot_history_read_detailed, or
+//                                    establish a baseline with Clear or a
+//                                    successful save/upgrade first.
 //
 //   Detailed-read-only codes (clot_history_read still maps open failures to -3):
 //   CLOT_HISTORY_READ_MISSING   -20  History entry or its app folder absent.
 //   CLOT_HISTORY_READ_UNREADABLE -21 parent/leaf open failed (EACCES, ...).
 //   CLOT_HISTORY_READ_SYMLINK   -22  symbolic link at leaf or app directory.
 //
+// In-process save guard and limits:
+//   The guarded save bridge (clot_history_save_checked) is opt-in and tracks
+//   one exact path string with one metadata baseline in process memory (lost
+//   on relaunch, main-thread-only, never persisted, no data files or format
+//   changes). The baseline is captured from the open descriptor on a detailed
+//   read, from our open temporary descriptor before rename on saves/upgrades,
+//   or recorded absent by a missing detailed read/Clear. Re-observing a
+//   different path replaces the single tracked path; a checked save for any
+//   other path is untracked and fails closed. The guard is metadata-only
+//   using fstatat(AT_SYMLINK_NOFOLLOW): dev, inode, mode, nlink, uid, gid,
+//   size and nanosecond st_mtimespec (never ctime, which can change on
+//   rename). It does not read/hash file bytes, so a same-size rewrite that
+//   also restores mtime and all other metadata can evade detection (accepted
+//   limitation); it also cannot defend against a same-user write racing after
+//   the final check, though an expected-missing save uses RENAME_EXCL so a
+//   last-moment entry is never replaced. Clear remains unconditional: a stale
+//   instance's Clear can remove a file another instance just created, while
+//   its later guarded saves see a metadata mismatch and fail closed. Raw
+//   clot_history_save/clot_history_clear keep their prior behavior.
+//
 // Threat model: this protects the user's History file, its automatic v1
 // backup and CSV export against accidental symlink following, truncation,
 // partial writes, torn replacement, overwriting an existing export or
-// conflicting backup, leaving backup copies after Clear History, and stale
-// temporary files. It does not defend against another process that can write
-// to the same directory or to a parent directory.
+// conflicting backup, guarded-save overwrites of a changed/replaced/removed
+// History entry (metadata-visible changes), leaving backup copies after Clear
+// History, and stale temporary files. Same-size/mtime spoofing, a same-user
+// writer racing the final check, and another process that can write to the
+// same directory or a parent directory are explicitly not defended against.
 
 #import <Foundation/Foundation.h>
 
@@ -232,6 +335,8 @@
 #define CLOT_HISTORY_ERR_CLEAR (-9)
 #define CLOT_HISTORY_ERR_EXISTS (-10)
 #define CLOT_HISTORY_ERR_BACKUP (-11)
+#define CLOT_HISTORY_ERR_CONFLICT (-12)
+#define CLOT_HISTORY_ERR_UNTRACKED (-13)
 
 // Detailed read codes returned only by clot_history_read_detailed (the legacy
 // clot_history_read maps all open failures to CLOT_HISTORY_ERR_OPEN -3).
@@ -260,6 +365,31 @@
 // kernel count the expanded path against its PATH_MAX-sized buffer.
 #define CLOT_HISTORY_TEMP_BASENAME_MAX 64u
 
+// Single main-thread-only in-process baseline (Clot has one History path).
+// present == true stores a metadata-only identity copied from struct stat;
+// present == false means the tracked path is expected absent. No content
+// digest or extra file read is stored. Observing another path replaces this.
+typedef struct {
+    bool present;
+    struct stat identity;
+} HistoryBaseline;
+
+typedef struct {
+    bool tracked;
+    char path[PATH_MAX];
+    HistoryBaseline baseline;
+} HistoryTrackedEntry;
+
+static HistoryTrackedEntry historyTracked;
+
+typedef struct {
+    char parent[PATH_MAX];
+    char base[PATH_MAX];
+    size_t parentLength;
+    size_t baseLength;
+    size_t prefixLength;
+} HistoryDestination;
+
 // Bounded length for untrusted path arguments. Returns PATH_MAX when no NUL
 // appears within the first PATH_MAX bytes, which callers treat as too long
 // without scanning past that bound.
@@ -267,6 +397,91 @@ static size_t historyBoundedLength(const char *text) {
     size_t length = 0;
     while (length < PATH_MAX && text[length] != '\0') length++;
     return length;
+}
+
+// Copies only the metadata fields used as the in-process guard identity.
+// ctime is deliberately excluded because rename can change it.
+static void historyCopyIdentity(struct stat *out, const struct stat *status) {
+    memset(out, 0, sizeof(*out));
+    out->st_dev = status->st_dev;
+    out->st_ino = status->st_ino;
+    out->st_mode = status->st_mode;
+    out->st_nlink = status->st_nlink;
+    out->st_uid = status->st_uid;
+    out->st_gid = status->st_gid;
+    out->st_size = status->st_size;
+    out->st_mtimespec = status->st_mtimespec;
+}
+
+// Metadata-only identity equality (regular file plus device/inode/mode/links/
+// owner/group/size/nanosecond mtime). No file contents are read.
+static bool historyIdentityMatches(const struct stat *expected, const struct stat *actual) {
+    if (expected == NULL || actual == NULL) return false;
+    if (!S_ISREG(expected->st_mode) || !S_ISREG(actual->st_mode)) return false;
+    return expected->st_dev == actual->st_dev &&
+        expected->st_ino == actual->st_ino &&
+        expected->st_mode == actual->st_mode &&
+        expected->st_nlink == actual->st_nlink &&
+        expected->st_uid == actual->st_uid &&
+        expected->st_gid == actual->st_gid &&
+        expected->st_size == actual->st_size &&
+        expected->st_mtimespec.tv_sec == actual->st_mtimespec.tv_sec &&
+        expected->st_mtimespec.tv_nsec == actual->st_mtimespec.tv_nsec;
+}
+
+// Checks the path relative to parentfd against expected using one
+// fstatat(AT_SYMLINK_NOFOLLOW). Expected-absent accepts only ENOENT; any
+// entry (regular/symlink/directory/...) is a conflict. Expected-present
+// requires matching metadata identity (and therefore a regular file).
+static int64_t historyVerifyBaseline(int parentfd, const char *base,
+                                     const HistoryBaseline *expected) {
+    if (parentfd < 0 || base == NULL || expected == NULL) {
+        return CLOT_HISTORY_ERR_CONFLICT;
+    }
+    struct stat current;
+    if (fstatat(parentfd, base, &current, AT_SYMLINK_NOFOLLOW) != 0) {
+        if (errno != ENOENT) return CLOT_HISTORY_ERR_READ;
+        return expected->present ? CLOT_HISTORY_ERR_CONFLICT : CLOT_HISTORY_OK;
+    }
+    if (!expected->present) return CLOT_HISTORY_ERR_CONFLICT;
+    if (!historyIdentityMatches(&expected->identity, &current)) {
+        return CLOT_HISTORY_ERR_CONFLICT;
+    }
+    return CLOT_HISTORY_OK;
+}
+
+// Single tracked path helpers. Any new observation replaces the whole struct
+// (including the old identity), so a different/replaced path never reuses a
+// previous baseline. Main thread only.
+static bool historyTrackPathValid(const char *path) {
+    return path != NULL && path[0] != '\0' &&
+        historyBoundedLength(path) < PATH_MAX;
+}
+
+static void historyTrackSetMissing(const char *path) {
+    if (!historyTrackPathValid(path)) return;
+    size_t length = strlen(path);
+    memset(&historyTracked, 0, sizeof(historyTracked));
+    historyTracked.tracked = true;
+    memcpy(historyTracked.path, path, length + 1);
+}
+
+static void historyTrackSetPresent(const char *path, const struct stat *status) {
+    if (!historyTrackPathValid(path) || status == NULL) return;
+    size_t length = strlen(path);
+    memset(&historyTracked, 0, sizeof(historyTracked));
+    historyTracked.tracked = true;
+    memcpy(historyTracked.path, path, length + 1);
+    historyTracked.baseline.present = true;
+    historyCopyIdentity(&historyTracked.baseline.identity, status);
+}
+
+static HistoryTrackedEntry *historyTrackLookup(const char *path) {
+    if (!historyTrackPathValid(path) || !historyTracked.tracked ||
+        strcmp(historyTracked.path, path) != 0) {
+        return NULL;
+    }
+    return &historyTracked;
 }
 
 // Derives the private v1 backup sibling name from the History basename:
@@ -322,6 +537,31 @@ static bool historySplitPath(const char *path, size_t pathLength,
         parent[parentLength] = '\0';
     }
     return true;
+}
+
+// Shared destination validation for save/export/upgrade/checked save.
+// Applies the documented argument limits and splits path into parent/base.
+static int64_t historyValidateDestination(const char *path, const uint8_t *bytes,
+                                          size_t len, HistoryDestination *out) {
+    if (out == NULL) return CLOT_HISTORY_ERR_ARGUMENT;
+    if (path == NULL || path[0] == '\0') return CLOT_HISTORY_ERR_ARGUMENT;
+    size_t pathLength = historyBoundedLength(path);
+    if (pathLength >= PATH_MAX) return CLOT_HISTORY_ERR_ARGUMENT;
+    if (len > CLOT_HISTORY_MAX_SAVE_BYTES) return CLOT_HISTORY_ERR_ARGUMENT;
+    if (len > 0 && bytes == NULL) return CLOT_HISTORY_ERR_ARGUMENT;
+    if (path[pathLength - 1] == '/') return CLOT_HISTORY_ERR_ARGUMENT;
+    if (!historySplitPath(path, pathLength, out->parent, sizeof(out->parent),
+                          out->base, sizeof(out->base))) {
+        return CLOT_HISTORY_ERR_ARGUMENT;
+    }
+    out->baseLength = strlen(out->base);
+    if ((out->baseLength == 1 && out->base[0] == '.') ||
+        (out->baseLength == 2 && out->base[0] == '.' && out->base[1] == '.')) {
+        return CLOT_HISTORY_ERR_ARGUMENT;
+    }
+    out->parentLength = strlen(out->parent);
+    out->prefixLength = pathLength - out->baseLength;
+    return CLOT_HISTORY_OK;
 }
 
 // Opens the parent directory without following a symlink at the app-directory
@@ -483,6 +723,24 @@ static int64_t historyEnsureDirectory(char *dir) {
     return CLOT_HISTORY_OK;
 }
 
+// Opens the destination's parent directory, optionally creating missing
+// directories with historyEnsureDirectory. Shared by raw save/export.
+static int64_t historyOpenDestinationParent(const HistoryDestination *dest,
+                                            bool createParents, int *outParentFd) {
+    if (dest == NULL || outParentFd == NULL) return CLOT_HISTORY_ERR_ARGUMENT;
+    *outParentFd = -1;
+    if (createParents) {
+        char parentCopy[PATH_MAX];
+        memcpy(parentCopy, dest->parent, dest->parentLength + 1);
+        int64_t ready = historyEnsureDirectory(parentCopy);
+        if (ready < 0) return ready;
+    }
+    int parentfd = historyOpenParentDirectory(dest->parent);
+    if (parentfd < 0) return CLOT_HISTORY_ERR_DIRECTORY;
+    *outParentFd = parentfd;
+    return CLOT_HISTORY_OK;
+}
+
 // Build the temporary sibling name only: "." <basename prefix> suffix. The
 // name is used relative to the already-open parent descriptor. The basename
 // portion is shortened when required so the final component fits within
@@ -535,7 +793,10 @@ typedef enum {
 // return CLOT_HISTORY_ERR_EXISTS.
 static int64_t historyPublishBytes(int parentfd, const char *path, size_t prefixLength,
                                    const char *base, size_t baseLength,
-                                   const uint8_t *bytes, size_t len, historyPublishMode mode) {
+                                   const uint8_t *bytes, size_t len, historyPublishMode mode,
+                                   const HistoryBaseline *guard,
+                                   struct stat *outPublishedStatus) {
+    if (outPublishedStatus != NULL) memset(outPublishedStatus, 0, sizeof(*outPublishedStatus));
     // Nonce seed: unpredictable temporary names, unique per pid and attempt.
     // O_EXCL is what actually guarantees that an existing entry is never used.
     uint64_t seed = ((uint64_t)arc4random() << 32) | (uint64_t)arc4random();
@@ -543,6 +804,9 @@ static int64_t historyPublishBytes(int parentfd, const char *path, size_t prefix
     int fd = -1;
     bool tempExists = false;
     char tempName[NAME_MAX + 1];
+    struct stat publishedStatus;
+    memset(&publishedStatus, 0, sizeof(publishedStatus));
+    bool havePublishedStatus = false;
     int64_t result = CLOT_HISTORY_ERR_WRITE;
 
     for (unsigned attempt = 0; attempt < CLOT_HISTORY_TEMP_ATTEMPTS; attempt++) {
@@ -572,11 +836,26 @@ static int64_t historyPublishBytes(int parentfd, const char *path, size_t prefix
         written += (size_t)count;
     }
     if (fsync(fd) != 0) goto cleanup;
+    if (outPublishedStatus != NULL) {
+        if (fstat(fd, &publishedStatus) != 0) goto cleanup;
+        havePublishedStatus = true;
+    }
     if (close(fd) != 0) {
         fd = -1; // close() released the descriptor even when it reported an error.
         goto cleanup;
     }
     fd = -1;
+
+    // Guarded/v1 publish rechecks destination metadata immediately before the
+    // atomic publish. Expected-missing guarded saves use RENAME_EXCL below, so
+    // even an entry appearing after this check cannot be replaced.
+    if (guard != NULL) {
+        int64_t verified = historyVerifyBaseline(parentfd, base, guard);
+        if (verified != CLOT_HISTORY_OK) {
+            result = verified;
+            goto cleanup;
+        }
+    }
 
     if (mode == HISTORY_PUBLISH_REPLACE) {
         // renameat() atomically replaces the entry at path. If path is a
@@ -597,6 +876,9 @@ static int64_t historyPublishBytes(int parentfd, const char *path, size_t prefix
         }
     }
     tempExists = false; // The temporary name no longer exists after rename.
+    if (outPublishedStatus != NULL && havePublishedStatus) {
+        *outPublishedStatus = publishedStatus;
+    }
     historySyncDirectory(parentfd);
     return CLOT_HISTORY_OK;
 
@@ -606,7 +888,9 @@ cleanup:
     return result;
 }
 
-static int64_t historyReadDetailed(const char *path, uint8_t *out, size_t cap) {
+static int64_t historyReadDetailed(const char *path, uint8_t *out, size_t cap,
+                                   struct stat *outStatus) {
+    if (outStatus != NULL) memset(outStatus, 0, sizeof(*outStatus));
     if (path == NULL || path[0] == '\0' || out == NULL || cap == 0) {
         return CLOT_HISTORY_ERR_ARGUMENT;
     }
@@ -675,11 +959,13 @@ static int64_t historyReadDetailed(const char *path, uint8_t *out, size_t cap) {
         received += (size_t)count;
     }
 
-    // Only an unchanged file size counts as a coherent snapshot. No byte past
-    // the initial size is read; growth is detected via fstat instead.
+    // Only an unchanged metadata identity counts as a coherent snapshot. No
+    // byte past the initial size is read; size/mtime/mode/link/owner changes
+    // during the read fail instead of recording a raced baseline.
     if (fstat(fd, &after) != 0) goto done;
-    if (!S_ISREG(after.st_mode) || after.st_size != before.st_size) goto done;
+    if (!historyIdentityMatches(&before, &after)) goto done;
     result = (int64_t)received;
+    if (outStatus != NULL) *outStatus = after;
 
 done:
     // Keep the first error if close() also fails; otherwise report the close
@@ -689,11 +975,22 @@ done:
 }
 
 int64_t clot_history_read_detailed(const char *path, uint8_t *out, size_t cap) {
-    return historyReadDetailed(path, out, cap);
+    struct stat status;
+    memset(&status, 0, sizeof(status));
+    int64_t result = historyReadDetailed(path, out, cap, &status);
+    if (result >= 0) {
+        historyTrackSetPresent(path, &status);
+    } else if (result == CLOT_HISTORY_READ_MISSING) {
+        historyTrackSetMissing(path);
+    }
+    // Other failures retain any prior baseline; a path that was never
+    // observed stays untracked, so guarded saves fail closed.
+    return result;
 }
 
 int64_t clot_history_read(const char *path, uint8_t *out, size_t cap) {
-    int64_t result = historyReadDetailed(path, out, cap);
+    // Legacy raw read; does not update in-process guarded-save tracking.
+    int64_t result = historyReadDetailed(path, out, cap, NULL);
     if (result >= 0 || result == CLOT_HISTORY_ERR_ARGUMENT ||
         result == CLOT_HISTORY_ERR_TOO_LARGE || result == CLOT_HISTORY_ERR_NOT_REGULAR ||
         result == CLOT_HISTORY_ERR_READ) {
@@ -702,50 +999,97 @@ int64_t clot_history_read(const char *path, uint8_t *out, size_t cap) {
     return CLOT_HISTORY_ERR_OPEN;
 }
 
-// Shared validation, parent-directory handling and publish path for save and
-// export. Replacement mode creates missing store parent directories (0700) and
-// atomically replaces the leaf; exclusive mode requires an existing real parent
-// and never creates/chmods it. Neither mode ever chmods an existing parent.
+// Shared path publisher for raw save/export. Replacement mode creates missing
+// store parent directories (0700) and atomically replaces the leaf; exclusive
+// mode requires an existing real parent and never creates/chmods it. Neither
+// mode ever chmods an existing parent.
 static int64_t historyPublishPath(const char *path, const uint8_t *bytes, size_t len,
-                                  historyPublishMode mode) {
-    if (path == NULL || path[0] == '\0') return CLOT_HISTORY_ERR_ARGUMENT;
-    size_t pathLength = historyBoundedLength(path);
-    if (pathLength >= PATH_MAX) return CLOT_HISTORY_ERR_ARGUMENT;
-    if (len > CLOT_HISTORY_MAX_SAVE_BYTES) return CLOT_HISTORY_ERR_ARGUMENT;
-    if (len > 0 && bytes == NULL) return CLOT_HISTORY_ERR_ARGUMENT;
-    // A trailing slash, "." or ".." cannot name a regular destination file.
-    if (path[pathLength - 1] == '/') return CLOT_HISTORY_ERR_ARGUMENT;
-
-    char parent[PATH_MAX];
-    char base[PATH_MAX];
-    if (!historySplitPath(path, pathLength, parent, sizeof(parent), base, sizeof(base))) {
-        return CLOT_HISTORY_ERR_ARGUMENT;
-    }
-    size_t baseLength = strlen(base);
-    if ((baseLength == 1 && base[0] == '.') ||
-        (baseLength == 2 && base[0] == '.' && base[1] == '.')) {
-        return CLOT_HISTORY_ERR_ARGUMENT;
-    }
-    size_t prefixLength = pathLength - baseLength;
-
-    if (mode == HISTORY_PUBLISH_REPLACE) {
-        int64_t ready = historyEnsureDirectory(parent);
-        if (ready < 0) return ready;
-    }
-    int parentfd = historyOpenParentDirectory(parent);
-    if (parentfd < 0) return CLOT_HISTORY_ERR_DIRECTORY;
-    int64_t result = historyPublishBytes(parentfd, path, prefixLength, base, baseLength,
-                                         bytes, len, mode);
+                                  historyPublishMode mode, struct stat *outPublishedStatus) {
+    if (outPublishedStatus != NULL) memset(outPublishedStatus, 0, sizeof(*outPublishedStatus));
+    HistoryDestination dest;
+    memset(&dest, 0, sizeof(dest));
+    int64_t valid = historyValidateDestination(path, bytes, len, &dest);
+    if (valid < 0) return valid;
+    int parentfd = -1;
+    int64_t opened = historyOpenDestinationParent(
+        &dest, mode == HISTORY_PUBLISH_REPLACE, &parentfd);
+    if (opened < 0) return opened;
+    int64_t result = historyPublishBytes(parentfd, path, dest.prefixLength,
+                                         dest.base, dest.baseLength,
+                                         bytes, len, mode, NULL, outPublishedStatus);
     (void)close(parentfd);
     return result;
 }
 
 int64_t clot_history_save(const char *path, const uint8_t *bytes, size_t len) {
-    return historyPublishPath(path, bytes, len, HISTORY_PUBLISH_REPLACE);
+    struct stat publishedStatus;
+    memset(&publishedStatus, 0, sizeof(publishedStatus));
+    int64_t result = historyPublishPath(path, bytes, len, HISTORY_PUBLISH_REPLACE,
+                                        &publishedStatus);
+    if (result == CLOT_HISTORY_OK) {
+        historyTrackSetPresent(path, &publishedStatus);
+    }
+    return result;
+}
+
+int64_t clot_history_save_checked(const char *path, const uint8_t *bytes, size_t len) {
+    HistoryDestination dest;
+    memset(&dest, 0, sizeof(dest));
+    int64_t valid = historyValidateDestination(path, bytes, len, &dest);
+    if (valid < 0) return valid;
+
+    HistoryTrackedEntry *tracked = historyTrackLookup(path);
+    if (tracked == NULL) return CLOT_HISTORY_ERR_UNTRACKED;
+    // Work with a snapshot; a replaced/re-observed path never reuses an old
+    // baseline, and failures below leave historyTracked untouched.
+    HistoryBaseline expected = tracked->baseline;
+    if (expected.present && expected.identity.st_nlink != 1) {
+        return CLOT_HISTORY_ERR_CONFLICT;
+    }
+
+    int parentfd = historyOpenParentDirectory(dest.parent);
+    if (parentfd < 0) {
+        int parentError = errno;
+        if (!expected.present && parentError == ENOENT) {
+            char parentCopy[PATH_MAX];
+            memcpy(parentCopy, dest.parent, dest.parentLength + 1);
+            int64_t ready = historyEnsureDirectory(parentCopy);
+            if (ready < 0) return ready;
+            parentfd = historyOpenParentDirectory(dest.parent);
+        }
+        if (parentfd < 0) {
+            // Permission and resource failures can clear on the next observation.
+            return (errno == ENOENT || errno == ENOTDIR || errno == ELOOP)
+                ? CLOT_HISTORY_ERR_CONFLICT : CLOT_HISTORY_ERR_DIRECTORY;
+        }
+    }
+
+    // Fail before creating a temporary sibling if metadata no longer matches.
+    // historyPublishBytes checks again immediately before the publish.
+    int64_t verified = historyVerifyBaseline(parentfd, dest.base, &expected);
+    if (verified != CLOT_HISTORY_OK) {
+        (void)close(parentfd);
+        return verified;
+    }
+    // A present baseline is atomically replaced after the metadata guard; an
+    // absent baseline uses the no-clobber RENAME_EXCL pathway so a last-moment
+    // entry can never be overwritten.
+    historyPublishMode mode = expected.present
+        ? HISTORY_PUBLISH_REPLACE : HISTORY_PUBLISH_EXCLUSIVE;
+    struct stat publishedStatus;
+    memset(&publishedStatus, 0, sizeof(publishedStatus));
+    int64_t result = historyPublishBytes(parentfd, path, dest.prefixLength,
+                                         dest.base, dest.baseLength,
+                                         bytes, len, mode, &expected, &publishedStatus);
+    (void)close(parentfd);
+    if (result == CLOT_HISTORY_ERR_EXISTS) return CLOT_HISTORY_ERR_CONFLICT;
+    if (result != CLOT_HISTORY_OK) return result; // Baseline retained after failure.
+    historyTrackSetPresent(path, &publishedStatus);
+    return CLOT_HISTORY_OK;
 }
 
 int64_t clot_history_export(const char *path, const uint8_t *bytes, size_t len) {
-    return historyPublishPath(path, bytes, len, HISTORY_PUBLISH_EXCLUSIVE);
+    return historyPublishPath(path, bytes, len, HISTORY_PUBLISH_EXCLUSIVE, NULL);
 }
 
 // Reads an existing regular non-symlink entry relative to parentfd into a
@@ -790,7 +1134,7 @@ static int64_t historyReadSibling(int parentfd, const char *base,
         }
     }
     if (fstat(fd, &after) != 0) goto done;
-    if (!S_ISREG(after.st_mode) || after.st_size != before.st_size) goto done;
+    if (!historyIdentityMatches(&before, &after)) goto done;
     *outBytes = buffer;
     *outLength = wanted;
     buffer = NULL;
@@ -897,10 +1241,7 @@ static int64_t historyExistingBackupCheck(int parentfd, const char *backupName,
         if (memcmp(buffer, bytes, len) != 0) goto done;
     }
     if (fstat(fd, &after) != 0) goto done;
-    if (!S_ISREG(after.st_mode) || after.st_size != before.st_size ||
-        after.st_ino != before.st_ino || after.st_nlink != before.st_nlink) {
-        goto done;
-    }
+    if (!historyIdentityMatches(&before, &after)) goto done;
     result = CLOT_HISTORY_OK;
 done:
     free(buffer);
@@ -920,33 +1261,19 @@ done:
 // original and backup untouched.
 int64_t clot_history_upgrade_save(const char *path, const uint8_t *bytes, size_t len,
                                   uint32_t expectedV1Crc) {
-    if (path == NULL || path[0] == '\0') return CLOT_HISTORY_ERR_ARGUMENT;
-    size_t pathLength = historyBoundedLength(path);
-    if (pathLength >= PATH_MAX) return CLOT_HISTORY_ERR_ARGUMENT;
-    if (len > CLOT_HISTORY_MAX_SAVE_BYTES) return CLOT_HISTORY_ERR_ARGUMENT;
-    if (len > 0 && bytes == NULL) return CLOT_HISTORY_ERR_ARGUMENT;
-    if (path[pathLength - 1] == '/') return CLOT_HISTORY_ERR_ARGUMENT;
-
-    char parent[PATH_MAX];
-    char base[PATH_MAX];
-    if (!historySplitPath(path, pathLength, parent, sizeof(parent), base, sizeof(base))) {
-        return CLOT_HISTORY_ERR_ARGUMENT;
-    }
-    size_t baseLength = strlen(base);
-    if ((baseLength == 1 && base[0] == '.') ||
-        (baseLength == 2 && base[0] == '.' && base[1] == '.')) {
-        return CLOT_HISTORY_ERR_ARGUMENT;
-    }
-    size_t prefixLength = pathLength - baseLength;
+    HistoryDestination dest;
+    memset(&dest, 0, sizeof(dest));
+    int64_t valid = historyValidateDestination(path, bytes, len, &dest);
+    if (valid < 0) return valid;
     char backupName[NAME_MAX + 1];
-    if (!historyBackupName(base, backupName, sizeof(backupName))) {
+    if (!historyBackupName(dest.base, backupName, sizeof(backupName))) {
         return CLOT_HISTORY_ERR_BACKUP;
     }
     size_t backupNameLength = strlen(backupName);
 
     // Legacy v1 upgrade never creates a missing app folder or replacement
     // file: the original v1 entry and its directory must already exist.
-    int parentfd = historyOpenParentDirectory(parent);
+    int parentfd = historyOpenParentDirectory(dest.parent);
     if (parentfd < 0) return CLOT_HISTORY_ERR_BACKUP;
 
     int64_t result = CLOT_HISTORY_ERR_BACKUP;
@@ -954,9 +1281,11 @@ int64_t clot_history_upgrade_save(const char *path, const uint8_t *bytes, size_t
     size_t originalLength = 0;
     struct stat originalStatus;
     memset(&originalStatus, 0, sizeof(originalStatus));
+    struct stat backupPublished;
+    memset(&backupPublished, 0, sizeof(backupPublished));
     bool backupCreated = false;
 
-    int64_t originalRead = historyReadSibling(parentfd, base, &original, &originalLength,
+    int64_t originalRead = historyReadSibling(parentfd, dest.base, &original, &originalLength,
                                               &originalStatus);
     if (originalRead != CLOT_HISTORY_OK) goto done;
     if (!historyIsValidV1(original, originalLength)) goto done;
@@ -968,8 +1297,9 @@ int64_t clot_history_upgrade_save(const char *path, const uint8_t *bytes, size_t
         // Existing private identical backup is already secured; leave it as is.
     } else if (backupCheck == CLOT_HISTORY_READ_MISSING) {
         int64_t publishedBackup = historyPublishBytes(
-            parentfd, path, prefixLength, backupName, backupNameLength,
-            original, originalLength, HISTORY_PUBLISH_EXCLUSIVE);
+            parentfd, path, dest.prefixLength, backupName, backupNameLength,
+            original, originalLength, HISTORY_PUBLISH_EXCLUSIVE, NULL,
+            &backupPublished);
         if (publishedBackup == CLOT_HISTORY_OK) {
             backupCreated = true;
         } else if (publishedBackup == CLOT_HISTORY_ERR_EXISTS) {
@@ -983,15 +1313,33 @@ int64_t clot_history_upgrade_save(const char *path, const uint8_t *bytes, size_t
         goto done;
     }
 
-    int64_t saved = historyPublishBytes(parentfd, path, prefixLength, base, baseLength,
-                                        bytes, len, HISTORY_PUBLISH_REPLACE);
+    // Recheck the original's metadata identity immediately before replacing it
+    // so changes made while writing the backup are not lost.
+    HistoryBaseline originalBaseline;
+    originalBaseline.present = true;
+    historyCopyIdentity(&originalBaseline.identity, &originalStatus);
+    struct stat publishedStatus;
+    memset(&publishedStatus, 0, sizeof(publishedStatus));
+    int64_t saved = historyPublishBytes(parentfd, path, dest.prefixLength,
+                                        dest.base, dest.baseLength,
+                                        bytes, len, HISTORY_PUBLISH_REPLACE,
+                                        &originalBaseline, &publishedStatus);
     if (saved != CLOT_HISTORY_OK) {
-        // The original v1 is still intact, so a backup made by this failed
-        // attempt is redundant; remove it to minimize retention.
-        if (backupCreated) (void)unlinkat(parentfd, backupName, 0);
-        result = saved;
+        // Remove only a backup this attempt created and can still identify by
+        // dev/ino; never unlink a different replacement at the backup name.
+        if (backupCreated) {
+            struct stat currentBackup;
+            if (fstatat(parentfd, backupName, &currentBackup, AT_SYMLINK_NOFOLLOW) == 0 &&
+                currentBackup.st_dev == backupPublished.st_dev &&
+                currentBackup.st_ino == backupPublished.st_ino) {
+                (void)unlinkat(parentfd, backupName, 0);
+            }
+        }
+        result = (saved == CLOT_HISTORY_ERR_CONFLICT)
+            ? CLOT_HISTORY_ERR_BACKUP : saved;
         goto done;
     }
+    historyTrackSetPresent(path, &publishedStatus);
     result = CLOT_HISTORY_OK;
 
 done:
@@ -1014,7 +1362,11 @@ int64_t clot_history_clear(const char *path) {
     if (parentfd < 0) {
         // A missing parent means the entries do not exist; anything else
         // (including a symlinked app directory) fails closed.
-        return errno == ENOENT ? CLOT_HISTORY_OK : CLOT_HISTORY_ERR_CLEAR;
+        if (errno == ENOENT) {
+            historyTrackSetMissing(path);
+            return CLOT_HISTORY_OK;
+        }
+        return CLOT_HISTORY_ERR_CLEAR;
     }
     // Clear History removes any app-created v1 backup sibling FIRST so a clear
     // never deletes history.bin while leaving a backup copy behind. If the
@@ -1034,5 +1386,8 @@ int64_t clot_history_clear(const char *path) {
         result = CLOT_HISTORY_ERR_CLEAR;
     }
     (void)close(parentfd);
+    if (result == CLOT_HISTORY_OK) {
+        historyTrackSetMissing(path);
+    }
     return result;
 }

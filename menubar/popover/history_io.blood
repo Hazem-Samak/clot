@@ -7,7 +7,7 @@ namespace clot
 priv extern service StoreSys {
     fn path() -> std.ffi.CStr = "clot_history_path";
     fn read_detailed(path: std.ffi.CStr, mut out: [u8]) -> i64 = "clot_history_read_detailed";
-    fn save(path: std.ffi.CStr, bytes: [u8]) -> i64 = "clot_history_save";
+    fn save_checked(path: std.ffi.CStr, bytes: [u8]) -> i64 = "clot_history_save_checked";
     fn upgrade_save(path: std.ffi.CStr, bytes: [u8], expected_v1_crc: u32) -> i64 = "clot_history_upgrade_save";
     fn clear(path: std.ffi.CStr) -> i64 = "clot_history_clear";
 }
@@ -55,12 +55,16 @@ priv fn load_saved_history(now_ns: u64, mut out: HistoryData) -> (HistoryState, 
     (state, legacy_crc)
 }
 
-// Encodes the current History snapshot and asks the bridge for an atomic save.
-// A non-zero bridge result (bad path, write error, rename error) is failure.
-priv fn save_history_data(data: HistoryData, now_ns: u64) -> bool needs { StoreSys, std.mem.Arena } {
-    let .Some(path) = store_path() else { return false }
+// Encodes the current History snapshot and asks the bridge for a guarded
+// ordinary save. The bridge compares the tracked on-disk file baseline first:
+// -12 is a distinct conflict, while every other negative code (bad path,
+// write/rename error, untracked baseline) is an ordinary failure. A missing or
+// malformed bridge path is also an ordinary failure. The legacy v1 upgrade
+// remains a separate path below because it must preserve the v1 backup first.
+priv fn save_history_data(data: HistoryData, now_ns: u64) -> HistorySaveOutcome needs { StoreSys, std.mem.Arena } {
+    let .Some(path) = store_path() else { return .Failed }
     let encoded = encode_history_store(data.levels, data.loads, data.capacity, now_ns)
-    StoreSys.save(path, encoded) == 0i64
+    history_save_outcome_from_code(StoreSys.save_checked(path, encoded))
 }
 
 // First v2 save after restoring a valid v1 file. The bridge preserves the

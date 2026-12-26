@@ -13,13 +13,17 @@
 //   -2  read: file larger than cap (or invalid/overflowing size)
 //   -3  read: open failed (missing, permission, symlink refused by O_NOFOLLOW)
 //   -4  read: entry is not a regular file (directory, FIFO, ...)
-//   -5  read: I/O error, close error, or file size changed while reading
+//   -5  read: I/O error, close error, or file size/metadata changed while reading
 //   -6  save: parent is not a directory or missing parents cannot be created
 //   -7  save: temporary file creation/write/fsync/close (or temp naming) failed
 //   -8  save: rename over the destination failed
 //   -9  clear: unlink failed with an error other than ENOENT
 //  -10  export: destination already exists (no-clobber collision)
 //  -11  upgrade_save: v1 backup could not be secured; original untouched
+//  -12  save_checked: on-disk metadata/parent no longer matches the in-process
+//       baseline (changed, replaced, removed, unexpected entry, symlink,
+//       hard link, non-regular or unverifiable); destination untouched
+//  -13  save_checked: path is not the single tracked path / has no baseline
 //  -20/-21/-22 detailed read: missing / unreadable / symlink
 //
 // Security properties exercised below: read uses O_NOFOLLOW (symlink refused)
@@ -42,7 +46,17 @@
 // originals and unwritable folders; clear removes any app-created backup
 // sibling first and stops before the main entry if that fails, then removes
 // the main entry and treats ENOENT as success; parent directories are created
-// 0700 without touching existing ones.
+// 0700 without touching existing ones. The opt-in clot_history_save_checked
+// bridge and single-path metadata-only tracking (dev/ino/mode/nlink/uid/gid/
+// size/nanosecond st_mtimespec, never ctime, no content reads) on detailed
+// reads, raw/upgrade/checked saves and Clear are exercised below in temporary
+// directories: matching baselines save, metadata changes/replacement/removal/
+// hard links/symlinks/directories/expected-missing collisions (including the
+// RENAME_EXCL no-clobber path) fail closed with -12, other/untracked paths
+// fail closed with -13, failed saves/upgrades/Clear retain baseline, failed
+// detailed reads do not establish a new baseline, same-size+mtime spoofing is
+// explicitly documented as undetected metadata-only behavior, and legacy raw
+// save/export/read APIs keep their prior behavior.
 //
 // Build and run (offline; matches menubar/build.sh warnings):
 //   xcrun clang -fobjc-arc -Wall -Wextra -Werror -mmacosx-version-min=13.0 \
@@ -71,6 +85,7 @@ extern const char *clot_history_export_path(void);
 extern int64_t clot_history_read(const char *path, uint8_t *out, size_t cap);
 extern int64_t clot_history_read_detailed(const char *path, uint8_t *out, size_t cap);
 extern int64_t clot_history_save(const char *path, const uint8_t *bytes, size_t len);
+extern int64_t clot_history_save_checked(const char *path, const uint8_t *bytes, size_t len);
 extern int64_t clot_history_upgrade_save(const char *path, const uint8_t *bytes, size_t len, uint32_t expectedV1Crc);
 extern int64_t clot_history_export(const char *path, const uint8_t *bytes, size_t len);
 extern int64_t clot_history_clear(const char *path);
@@ -88,6 +103,8 @@ extern int64_t clot_history_clear(const char *path);
 #define CLOT_HISTORY_ERR_CLEAR (-9)
 #define CLOT_HISTORY_ERR_EXISTS (-10)
 #define CLOT_HISTORY_ERR_BACKUP (-11)
+#define CLOT_HISTORY_ERR_CONFLICT (-12)
+#define CLOT_HISTORY_ERR_UNTRACKED (-13)
 #define CLOT_HISTORY_READ_MISSING (-20)
 #define CLOT_HISTORY_READ_UNREADABLE (-21)
 #define CLOT_HISTORY_READ_SYMLINK (-22)
@@ -141,6 +158,29 @@ static bool writeRawFile(const char *path, const uint8_t *bytes, size_t length) 
     return ok;
 }
 
+// Fixture helper: truncate/overwrite an existing file in place (keeps inode).
+static bool overwriteRawFile(const char *path, const uint8_t *bytes, size_t length) {
+    int fd = open(path, O_WRONLY | O_TRUNC | O_CLOEXEC);
+    if (fd < 0) return false;
+    size_t written = 0;
+    bool ok = true;
+    while (written < length) {
+        ssize_t count = write(fd, bytes + written, length - written);
+        if (count < 0) {
+            if (errno == EINTR) continue;
+            ok = false;
+            break;
+        }
+        if (count == 0) {
+            ok = false;
+            break;
+        }
+        written += (size_t)count;
+    }
+    if (close(fd) != 0) ok = false;
+    return ok;
+}
+
 // Fixture helper: verify a file holds exactly expected (no more, no less).
 static bool fileEquals(const char *path, const uint8_t *expected, size_t length) {
     if (length > 256) return false;
@@ -172,6 +212,61 @@ static bool fileEquals(const char *path, const uint8_t *expected, size_t length)
     }
     close(fd);
     return ok && memcmp(buffer, expected, length) == 0;
+}
+
+static void fillPattern(uint8_t *bytes, size_t length, uint8_t start, uint8_t step) {
+    for (size_t i = 0; i < length; i++) {
+        bytes[i] = (uint8_t)(start + i * step);
+    }
+}
+
+static bool makeDir(char *out, size_t capacity, const char *root, const char *name) {
+    return joinPath(out, capacity, root, name) && mkdir(out, 0700) == 0;
+}
+
+// Establish a present baseline through the detailed-read bridge and verify it
+// returned exactly the expected bytes.
+static bool establishPresentBaseline(const char *path, const uint8_t *bytes, size_t length) {
+    if (length > 256) return false;
+    uint8_t out[256];
+    if (clot_history_read_detailed(path, out, sizeof(out)) != (int64_t)length) return false;
+    return length == 0 || memcmp(out, bytes, length) == 0;
+}
+
+static bool establishMissingBaseline(const char *path) {
+    uint8_t out[1];
+    return clot_history_read_detailed(path, out, sizeof(out)) == CLOT_HISTORY_READ_MISSING;
+}
+
+static bool conflictPreserves(const char *path, const uint8_t *attempt, size_t attemptLength,
+                              const uint8_t *expected, size_t expectedLength) {
+    return clot_history_save_checked(path, attempt, attemptLength) == CLOT_HISTORY_ERR_CONFLICT &&
+        fileEquals(path, expected, expectedLength);
+}
+
+static bool setupBaselineFile(const char *root, const char *name,
+                              const uint8_t *bytes, size_t length,
+                              char *dir, size_t dirCapacity,
+                              char *path, size_t pathCapacity) {
+    return makeDir(dir, dirCapacity, root, name) &&
+        joinPath(path, pathCapacity, dir, "history.bin") &&
+        writeRawFile(path, bytes, length) &&
+        establishPresentBaseline(path, bytes, length);
+}
+
+static bool setupMissingFile(const char *root, const char *name,
+                             char *dir, size_t dirCapacity,
+                             char *path, size_t pathCapacity) {
+    return makeDir(dir, dirCapacity, root, name) &&
+        joinPath(path, pathCapacity, dir, "history.bin") &&
+        establishMissingBaseline(path);
+}
+
+static bool setFileMtime(const char *path, struct timespec mtime) {
+    struct timespec times[2];
+    times[0] = mtime;
+    times[1] = mtime;
+    return utimensat(AT_FDCWD, path, times, 0) == 0;
 }
 
 // Number of entries other than "." and ".."; -1 when the directory cannot be read.
@@ -1520,6 +1615,545 @@ int main(void) {
             CHECK(lstat(history, &status) == 0 && S_ISDIR(status.st_mode));
             CHECK(rmdir(history) == 0);
             CHECK(clot_history_clear(history) == CLOT_HISTORY_OK);
+        }
+
+        // 16. Guarded save happy paths: detailed-read baselines for an
+        //     existing file, a missing parent and an empty parent save
+        //     atomically; zero-length is allowed; only one path is tracked.
+        {
+            uint8_t first[24], second[17], finalPayload[11], attempt[8];
+            fillPattern(first, sizeof(first), 0x11, 1);
+            fillPattern(second, sizeof(second), 0x80, 1);
+            fillPattern(finalPayload, sizeof(finalPayload), 0xF0, (uint8_t)-1);
+            fillPattern(attempt, sizeof(attempt), 0x77, 2);
+
+            char dir[PATH_MAX], path[PATH_MAX];
+            struct stat before, after;
+            CHECK(setupBaselineFile(root, "guarded-happy", first, sizeof(first),
+                                    dir, sizeof(dir), path, sizeof(path)));
+            CHECK(lstat(path, &before) == 0);
+            CHECK(clot_history_save_checked(path, second, sizeof(second)) == CLOT_HISTORY_OK);
+            CHECK(lstat(path, &after) == 0 && S_ISREG(after.st_mode));
+            CHECK(after.st_ino != before.st_ino);
+            CHECK((after.st_mode & 0777) == 0600 && after.st_size == (off_t)sizeof(second));
+            CHECK(fileEquals(path, second, sizeof(second)) && directoryHasOnly(dir, "history.bin"));
+            CHECK(clot_history_save_checked(path, finalPayload, sizeof(finalPayload)) == CLOT_HISTORY_OK);
+            CHECK(fileEquals(path, finalPayload, sizeof(finalPayload)));
+            CHECK(clot_history_save_checked(path, NULL, 0) == CLOT_HISTORY_OK);
+            CHECK(lstat(path, &after) == 0 && after.st_size == 0 && (after.st_mode & 0777) == 0600);
+            CHECK(directoryHasOnly(dir, "history.bin"));
+            CHECK(establishPresentBaseline(path, NULL, 0));
+            CHECK(clot_history_save_checked(path, second, sizeof(second)) == CLOT_HISTORY_OK);
+            CHECK(fileEquals(path, second, sizeof(second)) && directoryHasOnly(dir, "history.bin"));
+
+            char missingParent[PATH_MAX], missingPath[PATH_MAX];
+            CHECK(joinPath(missingParent, sizeof(missingParent), root, "guarded-missing"));
+            CHECK(joinPath(missingPath, sizeof(missingPath), missingParent, "history.bin"));
+            CHECK(establishMissingBaseline(missingPath));
+            CHECK(lstat(missingParent, &after) != 0 && errno == ENOENT);
+            CHECK(clot_history_save_checked(missingPath, first, sizeof(first)) == CLOT_HISTORY_OK);
+            CHECK(lstat(missingParent, &after) == 0 && S_ISDIR(after.st_mode));
+            CHECK((after.st_mode & 0777) == 0700);
+            CHECK(lstat(missingPath, &after) == 0 && S_ISREG(after.st_mode));
+            CHECK((after.st_mode & 0777) == 0600 && fileEquals(missingPath, first, sizeof(first)));
+            CHECK(directoryHasOnly(missingParent, "history.bin"));
+            CHECK(clot_history_save_checked(missingPath, second, sizeof(second)) == CLOT_HISTORY_OK);
+            CHECK(fileEquals(missingPath, second, sizeof(second)));
+
+            char emptyDir[PATH_MAX], emptyPath[PATH_MAX];
+            CHECK(makeDir(emptyDir, sizeof(emptyDir), root, "guarded-empty"));
+            CHECK(joinPath(emptyPath, sizeof(emptyPath), emptyDir, "history.bin"));
+            CHECK(establishMissingBaseline(emptyPath));
+            CHECK(clot_history_save_checked(emptyPath, first, sizeof(first)) == CLOT_HISTORY_OK);
+            CHECK(fileEquals(emptyPath, first, sizeof(first)) && directoryHasOnly(emptyDir, "history.bin"));
+
+            // Single tracked path: observing B replaces A's baseline.
+            char singleDir[PATH_MAX], pathA[PATH_MAX], pathB[PATH_MAX];
+            CHECK(makeDir(singleDir, sizeof(singleDir), root, "guarded-single"));
+            CHECK(joinPath(pathA, sizeof(pathA), singleDir, "historyA.bin"));
+            CHECK(joinPath(pathB, sizeof(pathB), singleDir, "historyB.bin"));
+            CHECK(writeRawFile(pathA, first, sizeof(first)));
+            CHECK(writeRawFile(pathB, second, sizeof(second)));
+            CHECK(establishPresentBaseline(pathA, first, sizeof(first)));
+            CHECK(establishPresentBaseline(pathB, second, sizeof(second)));
+            CHECK(clot_history_save_checked(pathA, attempt, sizeof(attempt)) == CLOT_HISTORY_ERR_UNTRACKED);
+            CHECK(fileEquals(pathA, first, sizeof(first)));
+            CHECK(clot_history_save_checked(pathB, attempt, sizeof(attempt)) == CLOT_HISTORY_OK);
+            CHECK(fileEquals(pathB, attempt, sizeof(attempt)));
+            CHECK(directoryEntryCount(singleDir) == 2);
+        }
+
+        // 17. Present-baseline conflicts: replacement, removal, in-place edit
+        //     (mtime metadata), mode change, hard links, symlink and directory
+        //     are refused and preserved; restored metadata revives the baseline.
+        {
+            uint8_t original[20], edited[20], attempt[9];
+            fillPattern(original, sizeof(original), 0x30, 1);
+            fillPattern(edited, sizeof(edited), 0xA0, 1);
+            fillPattern(attempt, sizeof(attempt), 0x50, 1);
+
+            // (a) Atomic replacement by another regular file.
+            {
+                char dir[PATH_MAX], path[PATH_MAX], other[PATH_MAX];
+                struct stat before, replaced;
+                CHECK(setupBaselineFile(root, "guarded-replace", original, sizeof(original),
+                                        dir, sizeof(dir), path, sizeof(path)));
+                CHECK(joinPath(other, sizeof(other), dir, "other.tmp"));
+                CHECK(lstat(path, &before) == 0);
+                CHECK(writeRawFile(other, edited, sizeof(edited)));
+                CHECK(rename(other, path) == 0);
+                CHECK(lstat(path, &replaced) == 0 && replaced.st_ino != before.st_ino);
+                CHECK(conflictPreserves(path, attempt, sizeof(attempt), edited, sizeof(edited)));
+                CHECK(lstat(path, &replaced) == 0 && replaced.st_ino != before.st_ino);
+                CHECK(directoryHasOnly(dir, "history.bin"));
+            }
+            // (b) Removal of the original.
+            {
+                char dir[PATH_MAX], path[PATH_MAX];
+                struct stat status;
+                CHECK(setupBaselineFile(root, "guarded-removed", original, sizeof(original),
+                                        dir, sizeof(dir), path, sizeof(path)));
+                CHECK(unlink(path) == 0);
+                CHECK(clot_history_save_checked(path, attempt, sizeof(attempt)) == CLOT_HISTORY_ERR_CONFLICT);
+                CHECK(lstat(path, &status) != 0 && errno == ENOENT);
+                CHECK(directoryEntryCount(dir) == 0);
+            }
+            // (c) Same inode/size in-place edit with changed mtime.
+            {
+                char dir[PATH_MAX], path[PATH_MAX];
+                struct stat before, after;
+                struct timespec moved;
+                CHECK(setupBaselineFile(root, "guarded-inplace", original, sizeof(original),
+                                        dir, sizeof(dir), path, sizeof(path)));
+                CHECK(lstat(path, &before) == 0);
+                memcpy(edited, original, sizeof(edited));
+                edited[sizeof(edited) - 1] ^= 0x7F;
+                CHECK(overwriteRawFile(path, edited, sizeof(edited)));
+                moved = before.st_mtimespec;
+                moved.tv_sec += 5;
+                CHECK(setFileMtime(path, moved));
+                CHECK(lstat(path, &after) == 0 && after.st_ino == before.st_ino);
+                CHECK(after.st_size == before.st_size);
+                CHECK(conflictPreserves(path, attempt, sizeof(attempt), edited, sizeof(edited)));
+                CHECK(lstat(path, &after) == 0 && after.st_mtimespec.tv_sec == moved.tv_sec);
+                CHECK(directoryHasOnly(dir, "history.bin"));
+            }
+            // (d) Mode change conflicts; restoring 0600 lets the baseline save.
+            {
+                char dir[PATH_MAX], path[PATH_MAX];
+                struct stat status;
+                CHECK(setupBaselineFile(root, "guarded-mode", original, sizeof(original),
+                                        dir, sizeof(dir), path, sizeof(path)));
+                CHECK(chmod(path, 0644) == 0);
+                CHECK(conflictPreserves(path, attempt, sizeof(attempt), original, sizeof(original)));
+                CHECK(lstat(path, &status) == 0 && (status.st_mode & 0777) == 0644);
+                CHECK(chmod(path, 0600) == 0);
+                CHECK(clot_history_save_checked(path, attempt, sizeof(attempt)) == CLOT_HISTORY_OK);
+                CHECK(fileEquals(path, attempt, sizeof(attempt)) && directoryHasOnly(dir, "history.bin"));
+            }
+            // (e) Hard link added after baseline; removing it restores baseline.
+            {
+                char dir[PATH_MAX], path[PATH_MAX], hard[PATH_MAX];
+                struct stat status;
+                CHECK(setupBaselineFile(root, "guarded-hardlink", original, sizeof(original),
+                                        dir, sizeof(dir), path, sizeof(path)));
+                CHECK(joinPath(hard, sizeof(hard), dir, "history.hard"));
+                CHECK(link(path, hard) == 0);
+                CHECK(conflictPreserves(path, attempt, sizeof(attempt), original, sizeof(original)));
+                CHECK(lstat(path, &status) == 0 && status.st_nlink == 2);
+                CHECK(fileEquals(hard, original, sizeof(original)) && directoryEntryCount(dir) == 2);
+                CHECK(unlink(hard) == 0);
+                CHECK(clot_history_save_checked(path, attempt, sizeof(attempt)) == CLOT_HISTORY_OK);
+                CHECK(fileEquals(path, attempt, sizeof(attempt)) && directoryHasOnly(dir, "history.bin"));
+            }
+            // (f) File already hard-linked at read time is rejected until re-read.
+            {
+                char dir[PATH_MAX], path[PATH_MAX], hard[PATH_MAX];
+                CHECK(makeDir(dir, sizeof(dir), root, "guarded-hardlink-read"));
+                CHECK(joinPath(path, sizeof(path), dir, "history.bin"));
+                CHECK(joinPath(hard, sizeof(hard), dir, "history.hard"));
+                CHECK(writeRawFile(path, original, sizeof(original)));
+                CHECK(link(path, hard) == 0);
+                CHECK(establishPresentBaseline(path, original, sizeof(original)));
+                CHECK(conflictPreserves(path, attempt, sizeof(attempt), original, sizeof(original)));
+                CHECK(unlink(hard) == 0);
+                CHECK(conflictPreserves(path, attempt, sizeof(attempt), original, sizeof(original)));
+                CHECK(establishPresentBaseline(path, original, sizeof(original)));
+                CHECK(clot_history_save_checked(path, attempt, sizeof(attempt)) == CLOT_HISTORY_OK);
+                CHECK(fileEquals(path, attempt, sizeof(attempt)) && directoryHasOnly(dir, "history.bin"));
+            }
+            // (g) Symlink planted at tracked path and (h) directory planted there.
+            {
+                char dir[PATH_MAX], path[PATH_MAX], target[PATH_MAX];
+                struct stat status;
+                CHECK(setupBaselineFile(root, "guarded-symlink", original, sizeof(original),
+                                        dir, sizeof(dir), path, sizeof(path)));
+                CHECK(joinPath(target, sizeof(target), dir, "target.txt"));
+                CHECK(writeRawFile(target, (const uint8_t *)"TARGET", 6));
+                CHECK(unlink(path) == 0 && symlink(target, path) == 0);
+                CHECK(clot_history_save_checked(path, attempt, sizeof(attempt)) == CLOT_HISTORY_ERR_CONFLICT);
+                CHECK(lstat(path, &status) == 0 && S_ISLNK(status.st_mode));
+                CHECK(fileEquals(target, (const uint8_t *)"TARGET", 6));
+                CHECK(directoryEntryCount(dir) == 2);
+            }
+            {
+                char dir[PATH_MAX], path[PATH_MAX];
+                struct stat status;
+                CHECK(setupBaselineFile(root, "guarded-dir", original, sizeof(original),
+                                        dir, sizeof(dir), path, sizeof(path)));
+                CHECK(unlink(path) == 0 && mkdir(path, 0700) == 0);
+                CHECK(clot_history_save_checked(path, attempt, sizeof(attempt)) == CLOT_HISTORY_ERR_CONFLICT);
+                CHECK(lstat(path, &status) == 0 && S_ISDIR(status.st_mode));
+                CHECK(directoryHasOnly(dir, "history.bin"));
+            }
+        }
+
+        // 18. Missing-baseline conflicts: a regular file, symlink, directory
+        //     or symlinked parent appearing after the missing observation is
+        //     refused and left untouched (expected-absent uses RENAME_EXCL).
+        {
+            uint8_t outsider[14], attempt[7];
+            fillPattern(outsider, sizeof(outsider), 0x40, 1);
+            fillPattern(attempt, sizeof(attempt), 0x60, 1);
+
+            // (a) Regular file appears.
+            {
+                char dir[PATH_MAX], path[PATH_MAX];
+                CHECK(setupMissingFile(root, "guarded-missing-file",
+                                       dir, sizeof(dir), path, sizeof(path)));
+                CHECK(writeRawFile(path, outsider, sizeof(outsider)));
+                CHECK(conflictPreserves(path, attempt, sizeof(attempt), outsider, sizeof(outsider)));
+                CHECK(directoryHasOnly(dir, "history.bin"));
+            }
+            // (b) Symlink appears.
+            {
+                char dir[PATH_MAX], path[PATH_MAX], target[PATH_MAX];
+                struct stat status;
+                CHECK(setupMissingFile(root, "guarded-missing-link",
+                                       dir, sizeof(dir), path, sizeof(path)));
+                CHECK(joinPath(target, sizeof(target), dir, "target.txt"));
+                CHECK(writeRawFile(target, (const uint8_t *)"TARGET", 6));
+                CHECK(symlink(target, path) == 0);
+                CHECK(clot_history_save_checked(path, attempt, sizeof(attempt)) == CLOT_HISTORY_ERR_CONFLICT);
+                CHECK(lstat(path, &status) == 0 && S_ISLNK(status.st_mode));
+                CHECK(fileEquals(target, (const uint8_t *)"TARGET", 6));
+                CHECK(directoryEntryCount(dir) == 2);
+            }
+            // (c) Directory appears.
+            {
+                char dir[PATH_MAX], path[PATH_MAX];
+                struct stat status;
+                CHECK(setupMissingFile(root, "guarded-missing-dir",
+                                       dir, sizeof(dir), path, sizeof(path)));
+                CHECK(mkdir(path, 0700) == 0);
+                CHECK(clot_history_save_checked(path, attempt, sizeof(attempt)) == CLOT_HISTORY_ERR_CONFLICT);
+                CHECK(lstat(path, &status) == 0 && S_ISDIR(status.st_mode));
+                CHECK(directoryHasOnly(dir, "history.bin"));
+            }
+            // (d) Symlink appears at parent; its target stays empty.
+            {
+                char base[PATH_MAX], targetDir[PATH_MAX], linkParent[PATH_MAX], path[PATH_MAX];
+                struct stat status;
+                CHECK(makeDir(base, sizeof(base), root, "guarded-missing-parentlink"));
+                CHECK(joinPath(targetDir, sizeof(targetDir), base, "target"));
+                CHECK(mkdir(targetDir, 0700) == 0);
+                CHECK(joinPath(linkParent, sizeof(linkParent), base, "App"));
+                CHECK(joinPath(path, sizeof(path), linkParent, "history.bin"));
+                CHECK(establishMissingBaseline(path));
+                CHECK(symlink(targetDir, linkParent) == 0);
+                CHECK(clot_history_save_checked(path, attempt, sizeof(attempt)) == CLOT_HISTORY_ERR_CONFLICT);
+                CHECK(lstat(linkParent, &status) == 0 && S_ISLNK(status.st_mode));
+                CHECK(lstat(targetDir, &status) == 0 && S_ISDIR(status.st_mode));
+                CHECK(directoryEntryCount(targetDir) == 0);
+            }
+        }
+
+        // 19. Failed guarded save (read-only parent) retains the baseline.
+        {
+            char dir[PATH_MAX], path[PATH_MAX];
+            uint8_t original[16], attempt[16];
+            fillPattern(original, sizeof(original), 0x20, 1);
+            fillPattern(attempt, sizeof(attempt), 0xB0, 1);
+            CHECK(setupBaselineFile(root, "guarded-retain-save", original, sizeof(original),
+                                    dir, sizeof(dir), path, sizeof(path)));
+            if (geteuid() != 0) {
+                memcpy(preserveDir, dir, strlen(dir) + 1);
+                CHECK(chmod(dir, 0500) == 0);
+                int64_t denied = clot_history_save_checked(path, attempt, sizeof(attempt));
+                int restore = chmod(dir, 0700);
+                preserveDir[0] = '\0';
+                CHECK(restore == 0 && denied == CLOT_HISTORY_ERR_WRITE);
+                // A temporarily inaccessible parent must not latch a permanent conflict.
+                memcpy(preserveDir, dir, strlen(dir) + 1);
+                CHECK(chmod(dir, 0000) == 0);
+                denied = clot_history_save_checked(path, attempt, sizeof(attempt));
+                restore = chmod(dir, 0700);
+                preserveDir[0] = '\0';
+                CHECK(restore == 0 && (denied == CLOT_HISTORY_ERR_DIRECTORY ||
+                                       denied == CLOT_HISTORY_ERR_READ));
+                CHECK(fileEquals(path, original, sizeof(original)) && directoryHasOnly(dir, "history.bin"));
+            }
+            CHECK(clot_history_save_checked(path, attempt, sizeof(attempt)) == CLOT_HISTORY_OK);
+            CHECK(fileEquals(path, attempt, sizeof(attempt)) && directoryHasOnly(dir, "history.bin"));
+        }
+
+        // 20. Clear failures retain tracking (invalid args, backup obstacle,
+        //     read-only main unlink); Clear success records absent, refuses a
+        //     new file appearing after Clear, then allows creation after removal.
+        {
+            uint8_t original[12], outsider[12], attempt[9];
+            fillPattern(original, sizeof(original), 0x44, 1);
+            fillPattern(outsider, sizeof(outsider), 0x99, 1);
+            fillPattern(attempt, sizeof(attempt), 0x10, 1);
+
+            // (a) Failed clears retain baseline.
+            {
+                char dir[PATH_MAX], history[PATH_MAX], backup[PATH_MAX];
+                struct stat status;
+                CHECK(setupBaselineFile(root, "guarded-clear-fail", original, sizeof(original),
+                                        dir, sizeof(dir), history, sizeof(history)));
+                CHECK(joinPath(backup, sizeof(backup), dir, "history.v1.bin"));
+                CHECK(mkdir(backup, 0700) == 0);
+                CHECK(clot_history_clear(NULL) == CLOT_HISTORY_ERR_ARGUMENT);
+                CHECK(clot_history_clear("") == CLOT_HISTORY_ERR_ARGUMENT);
+                CHECK(clot_history_clear(history) == CLOT_HISTORY_ERR_CLEAR);
+                CHECK(lstat(backup, &status) == 0 && S_ISDIR(status.st_mode));
+                CHECK(fileEquals(history, original, sizeof(original)));
+                CHECK(rmdir(backup) == 0);
+                CHECK(clot_history_save_checked(history, attempt, sizeof(attempt)) == CLOT_HISTORY_OK);
+                CHECK(fileEquals(history, attempt, sizeof(attempt)) && directoryHasOnly(dir, "history.bin"));
+
+                char deniedDir[PATH_MAX], deniedHistory[PATH_MAX];
+                CHECK(setupBaselineFile(root, "guarded-clear-denied", original, sizeof(original),
+                                        deniedDir, sizeof(deniedDir), deniedHistory, sizeof(deniedHistory)));
+                if (geteuid() != 0) {
+                    memcpy(preserveDir, deniedDir, strlen(deniedDir) + 1);
+                    CHECK(chmod(deniedDir, 0500) == 0);
+                    int64_t deniedClear = clot_history_clear(deniedHistory);
+                    int restore = chmod(deniedDir, 0700);
+                    preserveDir[0] = '\0';
+                    CHECK(restore == 0 && deniedClear == CLOT_HISTORY_ERR_CLEAR);
+                    CHECK(fileEquals(deniedHistory, original, sizeof(original)));
+                    CHECK(directoryHasOnly(deniedDir, "history.bin"));
+                }
+                CHECK(clot_history_save_checked(deniedHistory, attempt, sizeof(attempt)) == CLOT_HISTORY_OK);
+                CHECK(fileEquals(deniedHistory, attempt, sizeof(attempt)));
+                CHECK(directoryHasOnly(deniedDir, "history.bin"));
+            }
+            // (b) Successful Clear records absent; new file conflicts.
+            {
+                char dir[PATH_MAX], history[PATH_MAX], backup[PATH_MAX];
+                struct stat status;
+                CHECK(setupBaselineFile(root, "guarded-clear-success", original, sizeof(original),
+                                        dir, sizeof(dir), history, sizeof(history)));
+                CHECK(joinPath(backup, sizeof(backup), dir, "history.v1.bin"));
+                CHECK(writeRawFile(backup, original, sizeof(original)));
+                CHECK(clot_history_clear(history) == CLOT_HISTORY_OK);
+                CHECK(lstat(history, &status) != 0 && errno == ENOENT);
+                CHECK(lstat(backup, &status) != 0 && errno == ENOENT);
+                CHECK(writeRawFile(history, outsider, sizeof(outsider)));
+                CHECK(conflictPreserves(history, attempt, sizeof(attempt), outsider, sizeof(outsider)));
+                CHECK(directoryHasOnly(dir, "history.bin"));
+                CHECK(unlink(history) == 0);
+                CHECK(clot_history_save_checked(history, attempt, sizeof(attempt)) == CLOT_HISTORY_OK);
+                CHECK(fileEquals(history, attempt, sizeof(attempt)) && directoryHasOnly(dir, "history.bin"));
+            }
+            // (c) Clear missing parent reports success and records absent.
+            {
+                char dir[PATH_MAX], path[PATH_MAX];
+                struct stat status;
+                CHECK(joinPath(dir, sizeof(dir), root, "guarded-clear-missing"));
+                CHECK(joinPath(path, sizeof(path), dir, "history.bin"));
+                CHECK(clot_history_clear(path) == CLOT_HISTORY_OK);
+                CHECK(lstat(dir, &status) != 0 && errno == ENOENT);
+                CHECK(clot_history_save_checked(path, attempt, sizeof(attempt)) == CLOT_HISTORY_OK);
+                CHECK(lstat(dir, &status) == 0 && S_ISDIR(status.st_mode) && (status.st_mode & 0777) == 0700);
+                CHECK(fileEquals(path, attempt, sizeof(attempt)) && directoryHasOnly(dir, "history.bin"));
+            }
+        }
+
+        // 21. Upgrade records the new v2 baseline on success and retains it on
+        //     failure; v1 backup/CRC validation and backup contents stay intact.
+        {
+            static const uint8_t v1Store[32] = {
+                0x43, 0x4C, 0x4F, 0x54, 0x48, 0x49, 0x53, 0x54,
+                0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x6E, 0x34, 0x8D, 0x47,
+            };
+            const uint32_t v1Crc = 0x478D346Eu;
+            uint8_t v2Payload[24], v2Next[12];
+            fillPattern(v2Payload, sizeof(v2Payload), 0xC0, 1);
+            fillPattern(v2Next, sizeof(v2Next), 0x70, 1);
+            char dir[PATH_MAX], history[PATH_MAX], backup[PATH_MAX];
+            CHECK(setupBaselineFile(root, "guarded-upgrade", v1Store, sizeof(v1Store),
+                                    dir, sizeof(dir), history, sizeof(history)));
+            CHECK(joinPath(backup, sizeof(backup), dir, "history.v1.bin"));
+            CHECK(writeRawFile(backup, (const uint8_t *)"OTHER", 5));
+            CHECK(clot_history_upgrade_save(history, v2Payload, sizeof(v2Payload), v1Crc) == CLOT_HISTORY_ERR_BACKUP);
+            CHECK(fileEquals(history, v1Store, sizeof(v1Store)));
+            CHECK(fileEquals(backup, (const uint8_t *)"OTHER", 5));
+            CHECK(unlink(backup) == 0);
+            CHECK(clot_history_upgrade_save(history, v2Payload, sizeof(v2Payload), v1Crc) == CLOT_HISTORY_OK);
+            CHECK(fileEquals(history, v2Payload, sizeof(v2Payload)));
+            CHECK(fileEquals(backup, v1Store, sizeof(v1Store)));
+            CHECK(clot_history_upgrade_save(history, v2Next, sizeof(v2Next), v1Crc) == CLOT_HISTORY_ERR_BACKUP);
+            CHECK(fileEquals(history, v2Payload, sizeof(v2Payload)));
+            CHECK(clot_history_save_checked(history, v2Next, sizeof(v2Next)) == CLOT_HISTORY_OK);
+            CHECK(fileEquals(history, v2Next, sizeof(v2Next)));
+            CHECK(fileEquals(backup, v1Store, sizeof(v1Store)) && directoryEntryCount(dir) == 2);
+        }
+
+        // 22. Raw save stays unguarded and records the replacement baseline;
+        //     legacy raw read does not create tracking.
+        {
+            uint8_t original[12], outsider[12], rawNext[10], attempt[8];
+            fillPattern(original, sizeof(original), 0x21, 1);
+            fillPattern(outsider, sizeof(outsider), 0x31, 1);
+            fillPattern(rawNext, sizeof(rawNext), 0x41, 1);
+            fillPattern(attempt, sizeof(attempt), 0x51, 1);
+            uint8_t out[64];
+
+            char dir[PATH_MAX], path[PATH_MAX];
+            CHECK(setupBaselineFile(root, "guarded-raw", original, sizeof(original),
+                                    dir, sizeof(dir), path, sizeof(path)));
+            CHECK(unlink(path) == 0 && writeRawFile(path, outsider, sizeof(outsider)));
+            CHECK(clot_history_save(path, rawNext, sizeof(rawNext)) == CLOT_HISTORY_OK);
+            CHECK(fileEquals(path, rawNext, sizeof(rawNext)));
+            CHECK(clot_history_save_checked(path, attempt, sizeof(attempt)) == CLOT_HISTORY_OK);
+            CHECK(fileEquals(path, attempt, sizeof(attempt)) && directoryHasOnly(dir, "history.bin"));
+
+            char readDir[PATH_MAX], readPath[PATH_MAX];
+            CHECK(makeDir(readDir, sizeof(readDir), root, "guarded-raw-read"));
+            CHECK(joinPath(readPath, sizeof(readPath), readDir, "history.bin"));
+            CHECK(writeRawFile(readPath, original, sizeof(original)));
+            CHECK(clot_history_read(readPath, out, sizeof(out)) == (int64_t)sizeof(original));
+            CHECK(memcmp(out, original, sizeof(original)) == 0);
+            CHECK(clot_history_save_checked(readPath, rawNext, sizeof(rawNext)) == CLOT_HISTORY_ERR_UNTRACKED);
+            CHECK(fileEquals(readPath, original, sizeof(original)));
+            CHECK(directoryHasOnly(readDir, "history.bin"));
+        }
+
+        // 23. Metadata-only guard: nanosecond mtime change conflicts (and
+        //     restoring it revives the baseline); same-size rewrite with mtime
+        //     restored is explicitly not detected because no bytes are read.
+        {
+            uint8_t original[16], edited[16], attempt[8];
+            fillPattern(original, sizeof(original), 0x55, 1);
+            fillPattern(attempt, sizeof(attempt), 0x15, 1);
+            char dir[PATH_MAX], path[PATH_MAX];
+            struct stat baseline, status;
+            CHECK(setupBaselineFile(root, "guarded-mtime", original, sizeof(original),
+                                    dir, sizeof(dir), path, sizeof(path)));
+            CHECK(lstat(path, &baseline) == 0);
+            struct timespec moved = baseline.st_mtimespec;
+            moved.tv_sec += 10;
+            moved.tv_nsec = moved.tv_nsec == 0 ? 1 : 0;
+            CHECK(setFileMtime(path, moved));
+            CHECK(conflictPreserves(path, attempt, sizeof(attempt), original, sizeof(original)));
+            CHECK(lstat(path, &status) == 0 && status.st_mtimespec.tv_sec == moved.tv_sec);
+            CHECK(status.st_mtimespec.tv_nsec == moved.tv_nsec);
+            CHECK(setFileMtime(path, baseline.st_mtimespec));
+            CHECK(clot_history_save_checked(path, attempt, sizeof(attempt)) == CLOT_HISTORY_OK);
+            CHECK(fileEquals(path, attempt, sizeof(attempt)) && directoryHasOnly(dir, "history.bin"));
+
+            char spoofDir[PATH_MAX], spoofPath[PATH_MAX];
+            uint8_t base16[16];
+            fillPattern(base16, sizeof(base16), 0x35, 1);
+            CHECK(setupBaselineFile(root, "guarded-meta-spoof", base16, sizeof(base16),
+                                    spoofDir, sizeof(spoofDir), spoofPath, sizeof(spoofPath)));
+            CHECK(lstat(spoofPath, &baseline) == 0);
+            memcpy(edited, base16, sizeof(edited));
+            edited[sizeof(edited) - 1] ^= 0x7F;
+            CHECK(overwriteRawFile(spoofPath, edited, sizeof(edited)));
+            CHECK(setFileMtime(spoofPath, baseline.st_mtimespec));
+            CHECK(lstat(spoofPath, &status) == 0 && status.st_ino == baseline.st_ino &&
+                  status.st_size == baseline.st_size);
+            CHECK(status.st_mtimespec.tv_sec == baseline.st_mtimespec.tv_sec &&
+                  status.st_mtimespec.tv_nsec == baseline.st_mtimespec.tv_nsec);
+            CHECK(clot_history_save_checked(spoofPath, attempt, sizeof(attempt)) == CLOT_HISTORY_OK);
+            CHECK(fileEquals(spoofPath, attempt, sizeof(attempt)) && directoryHasOnly(spoofDir, "history.bin"));
+        }
+
+        // 24. Detailed-read re-observation updates tracking; failed non-missing
+        //     detailed read retains the previous baseline.
+        {
+            uint8_t original[14], attempt[8];
+            fillPattern(original, sizeof(original), 0x66, 1);
+            fillPattern(attempt, sizeof(attempt), 0x16, 1);
+            char dir[PATH_MAX], path[PATH_MAX];
+            struct stat status;
+
+            CHECK(setupBaselineFile(root, "guarded-reread", original, sizeof(original),
+                                    dir, sizeof(dir), path, sizeof(path)));
+            CHECK(unlink(path) == 0);
+            CHECK(clot_history_save_checked(path, attempt, sizeof(attempt)) == CLOT_HISTORY_ERR_CONFLICT);
+            CHECK(lstat(path, &status) != 0 && errno == ENOENT);
+            CHECK(establishMissingBaseline(path));
+            CHECK(clot_history_save_checked(path, attempt, sizeof(attempt)) == CLOT_HISTORY_OK);
+            CHECK(fileEquals(path, attempt, sizeof(attempt)) && directoryHasOnly(dir, "history.bin"));
+
+            char failDir[PATH_MAX], failPath[PATH_MAX];
+            CHECK(setupBaselineFile(root, "guarded-reread-fail", original, sizeof(original),
+                                    failDir, sizeof(failDir), failPath, sizeof(failPath)));
+            uint8_t out[32];
+            CHECK(unlink(failPath) == 0 && mkdir(failPath, 0700) == 0);
+            CHECK(clot_history_read_detailed(failPath, out, sizeof(out)) == CLOT_HISTORY_ERR_NOT_REGULAR);
+            CHECK(rmdir(failPath) == 0);
+            CHECK(writeRawFile(failPath, original, sizeof(original)));
+            CHECK(conflictPreserves(failPath, attempt, sizeof(attempt), original, sizeof(original)));
+            CHECK(establishPresentBaseline(failPath, original, sizeof(original)));
+            CHECK(clot_history_save_checked(failPath, attempt, sizeof(attempt)) == CLOT_HISTORY_OK);
+            CHECK(fileEquals(failPath, attempt, sizeof(attempt)) && directoryHasOnly(failDir, "history.bin"));
+        }
+
+        // 25. Untracked and failed-read paths fail closed; invalid arguments
+        //     return argument errors without changing a tracked file.
+        {
+            uint8_t payload[8], original[10];
+            fillPattern(payload, sizeof(payload), 0x2A, 1);
+            fillPattern(original, sizeof(original), 0x3A, 1);
+            uint8_t out[32];
+            char untrackedParent[PATH_MAX], untrackedPath[PATH_MAX];
+            struct stat status;
+            CHECK(joinPath(untrackedParent, sizeof(untrackedParent), root, "guarded-untracked"));
+            CHECK(joinPath(untrackedPath, sizeof(untrackedPath), untrackedParent, "history.bin"));
+            CHECK(clot_history_save_checked(untrackedPath, payload, sizeof(payload)) == CLOT_HISTORY_ERR_UNTRACKED);
+            CHECK(lstat(untrackedParent, &status) != 0 && errno == ENOENT);
+            CHECK(lstat(untrackedPath, &status) != 0 && errno == ENOENT);
+
+            char linkDir[PATH_MAX], linkTarget[PATH_MAX], linkPath[PATH_MAX];
+            CHECK(makeDir(linkDir, sizeof(linkDir), root, "guarded-failed-read"));
+            CHECK(joinPath(linkTarget, sizeof(linkTarget), linkDir, "target.txt"));
+            CHECK(joinPath(linkPath, sizeof(linkPath), linkDir, "history.bin"));
+            CHECK(writeRawFile(linkTarget, (const uint8_t *)"TARGET", 6));
+            CHECK(symlink(linkTarget, linkPath) == 0);
+            CHECK(clot_history_read_detailed(linkPath, out, sizeof(out)) == CLOT_HISTORY_READ_SYMLINK);
+            CHECK(clot_history_save_checked(linkPath, payload, sizeof(payload)) == CLOT_HISTORY_ERR_UNTRACKED);
+            CHECK(lstat(linkPath, &status) == 0 && S_ISLNK(status.st_mode));
+            CHECK(fileEquals(linkTarget, (const uint8_t *)"TARGET", 6));
+
+            char dir[PATH_MAX], path[PATH_MAX];
+            CHECK(setupBaselineFile(root, "guarded-args", original, sizeof(original),
+                                    dir, sizeof(dir), path, sizeof(path)));
+            CHECK(clot_history_save_checked(NULL, payload, sizeof(payload)) == CLOT_HISTORY_ERR_ARGUMENT);
+            CHECK(clot_history_save_checked("", payload, sizeof(payload)) == CLOT_HISTORY_ERR_ARGUMENT);
+            CHECK(clot_history_save_checked(path, NULL, sizeof(payload)) == CLOT_HISTORY_ERR_ARGUMENT);
+            CHECK(clot_history_save_checked(path, payload, (size_t)INT64_MAX) == CLOT_HISTORY_ERR_ARGUMENT);
+            char badName[PATH_MAX];
+            int badLength = snprintf(badName, sizeof(badName), "%s/", path);
+            CHECK(badLength > 0 && (size_t)badLength < sizeof(badName));
+            CHECK(clot_history_save_checked(badName, payload, sizeof(payload)) == CLOT_HISTORY_ERR_ARGUMENT);
+            CHECK(joinPath(badName, sizeof(badName), dir, "."));
+            CHECK(clot_history_save_checked(badName, payload, sizeof(payload)) == CLOT_HISTORY_ERR_ARGUMENT);
+            CHECK(joinPath(badName, sizeof(badName), dir, ".."));
+            CHECK(clot_history_save_checked(badName, payload, sizeof(payload)) == CLOT_HISTORY_ERR_ARGUMENT);
+            char tooLong[PATH_MAX + 16];
+            memset(tooLong, 'g', PATH_MAX + 8);
+            tooLong[PATH_MAX + 8] = '\0';
+            CHECK(clot_history_save_checked(tooLong, payload, sizeof(payload)) == CLOT_HISTORY_ERR_ARGUMENT);
+            CHECK(clot_history_save_checked(untrackedPath, NULL, sizeof(payload)) == CLOT_HISTORY_ERR_ARGUMENT);
+            CHECK(fileEquals(path, original, sizeof(original)) && directoryHasOnly(dir, "history.bin"));
         }
 
 cleanup:

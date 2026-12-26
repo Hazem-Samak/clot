@@ -380,3 +380,84 @@ test "history protection Clear History confirmation is honest about backups and 
         i += 1u64
     }
 }
+
+test "history protection maps guarded save outcomes and keeps conflict sticky" {
+    assert history_save_outcome_from_code(0i64) == .Saved
+    assert history_save_outcome_from_code(HISTORY_SAVE_ERR_CONFLICT) == .Conflict
+    assert history_save_outcome_from_code(-1i64) == .Failed
+    assert history_save_outcome_from_code(-6i64) == .Failed
+    assert history_save_outcome_from_code(-7i64) == .Failed
+    assert history_save_outcome_from_code(-8i64) == .Failed
+    // -13 untracked is not evidence that the saved file changed.
+    assert history_save_outcome_from_code(-13i64) == .Failed
+    assert history_save_outcome_from_code(-999i64) == .Failed
+
+    // Ordinary success upgrades Missing/Ready to Ready; ordinary failure keeps
+    // state and only marks the transient failure so the next reading retries.
+    // Conflict enters sticky ChangedOnDisk.
+    assert history_state_after_save_outcome(.Missing, .Saved) == .Ready
+    assert history_state_after_save_outcome(.Ready, .Saved) == .Ready
+    assert history_state_after_save_outcome(.Missing, .Failed) == .Missing
+    assert history_state_after_save_outcome(.Ready, .Failed) == .Ready
+    assert history_state_after_save_outcome(.Missing, .Conflict) == .ChangedOnDisk
+    assert history_state_after_save_outcome(.Ready, .Conflict) == .ChangedOnDisk
+
+    assert !history_save_failed_after_outcome(.Saved)
+    assert history_save_failed_after_outcome(.Failed)
+    assert !history_save_failed_after_outcome(.Conflict)
+
+    // An ordinary failure does not block saves; conflict blocks and stays
+    // sticky regardless of later outcomes until relaunch or Clear.
+    assert !history_state_blocks_save(history_state_after_save_outcome(.Ready, .Failed))
+    assert history_state_blocks_save(.ChangedOnDisk)
+    assert history_state_needs_recovery(.ChangedOnDisk)
+    assert !history_uses_upgrade_save(.ChangedOnDisk)
+    assert history_state_after_save_outcome(.ChangedOnDisk, .Saved) == .ChangedOnDisk
+    assert history_state_after_save_outcome(.ChangedOnDisk, .Failed) == .ChangedOnDisk
+    assert history_state_after_save_outcome(.ChangedOnDisk, .Conflict) == .ChangedOnDisk
+    assert history_state_after_save(.ChangedOnDisk, false) == .ChangedOnDisk
+    assert history_state_after_save(.ChangedOnDisk, true) == .ChangedOnDisk
+
+    // The v1 upgrade stays a separate explicit bool path: failure retains
+    // LegacyV1 for retry with its backup requirement; success becomes Ready.
+    assert history_uses_upgrade_save(.LegacyV1)
+    assert history_state_after_save(.LegacyV1, false) == .LegacyV1
+    assert history_state_after_save(.LegacyV1, true) == .Ready
+    assert !history_state_blocks_save(.LegacyV1)
+}
+
+test "disk conflict warns before quitting or removing potentially newer files" {
+    let state = HistoryState.ChangedOnDisk
+    let reason = history_state_reason(state)
+    let action = history_state_action(state)
+    assert reason.contains("changed on disk")
+    assert reason.len() <= 38u64
+    assert action.contains("Export CSV")
+    assert action.len() <= 38u64
+    assert !action.contains("Clear")
+    let detail = history_state_detail(state)
+    // A file could have appeared after a missing restore, or disappeared after a save.
+    assert !detail.contains("restored")
+    assert detail.contains("memory only")
+    assert detail.contains("Export CSV")
+    assert detail.contains("relaunch")
+    for failed in [true, false] {
+        assert history_retention_text(state, failed) == reason
+        assert history_retention_tip(state, failed) == detail
+        assert insights_subtitle_text(state, failed).contains("changed on disk")
+        assert insights_subtitle_a11y(state, failed).contains(detail)
+        assert insights_subtitle_tip(state, failed).contains(detail)
+        let footer = insights_footer_text(state, failed)
+        assert footer.len() <= 72u64
+        assert footer.contains("Export CSV")
+        assert footer.contains("relaunch")
+        assert insights_footer_tip(state, failed).contains(detail)
+    }
+    let clear = history_clear_confirmation_text(state)
+    assert clear.contains("newer")
+    assert clear.contains("history.bin")
+    assert clear.contains("history.v1.bin")
+    assert clear.contains("in-memory History")
+    assert clear.contains("Exported CSV files")
+    assert !clear.contains("couldn’t restore")
+}

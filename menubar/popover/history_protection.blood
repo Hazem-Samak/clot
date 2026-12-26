@@ -19,6 +19,10 @@ priv enum HistoryState {
     /// A valid v1 History file was restored; it needs a v1 backup before the
     /// first v2 save.
     LegacyV1,
+    /// The saved file or its expected absence changed during this session.
+    /// This sticky state blocks saves until relaunch or an explicit Clear, so
+    /// newer saved data is never overwritten and in-memory readings survive.
+    ChangedOnDisk,
     /// The file (or its app folder) could not be read or is not a regular file.
     Unreadable,
     /// A recognized History file is truncated, corrupt or structurally invalid.
@@ -31,6 +35,36 @@ priv enum HistoryState {
     Symlink,
     /// Restoration itself failed (for example path validation or allocation).
     RestoreFailed,
+}
+
+/// Bridge return code for clot_history_save_checked (history_file.m): the
+/// on-disk History file no longer matches the in-process baseline recorded at
+/// restore or save. Other negative save codes (including -13 untracked) are
+/// ordinary failures, not conflicts.
+priv const HISTORY_SAVE_ERR_CONFLICT: i64 = -12i64
+
+/// Result of one guarded ordinary History save. Only Conflict is sticky;
+/// Saved and Failed both leave the next accepted reading free to try again.
+@derive(Copy, Eq, Show)
+priv enum HistorySaveOutcome {
+    /// The bridge published the History file and refreshed its baseline.
+    Saved,
+    /// An ordinary failure (bad path, I/O, untracked baseline or other save
+    /// error): keep readings in memory and retry on the next reading.
+    Failed,
+    /// The on-disk file changed since the tracked baseline; the bridge left
+    /// both the destination and the baseline untouched.
+    Conflict,
+}
+
+/// Maps a clot_history_save_checked return code to a typed outcome. -12 is a
+/// change conflict; 0 is success; every other code (including -13 untracked,
+/// path validation and ordinary I/O failures) is an ordinary failure because
+/// the saved file was not shown to have changed.
+priv fn history_save_outcome_from_code(code: i64) -> HistorySaveOutcome {
+    if code == 0i64 { return .Saved }
+    if code == HISTORY_SAVE_ERR_CONFLICT { return .Conflict }
+    .Failed
 }
 
 /// Bridge return codes for clot_history_read_detailed (history_file.m). The
@@ -111,11 +145,13 @@ priv fn history_stored_crc(bytes: [u8]) -> Option<u32> {
     history_store_read_u32_le(bytes, HISTORY_STORE_CRC_COVERED_HEADER_BYTES)
 }
 
-/// True when restoring failed in a way that must preserve the original file.
-/// These states keep in-memory observations and never overwrite the saved file.
+/// True when restoring failed or the restored file changed on disk. These
+/// states keep in-memory observations and never overwrite the saved file;
+/// ChangedOnDisk stays sticky until relaunch or Clear History.
 priv fn history_state_blocks_save(state: HistoryState) -> bool {
-    if state == .Unreadable || state == .Malformed || state == .UnknownFormat ||
-        state == .Oversize || state == .Symlink || state == .RestoreFailed {
+    if state == .ChangedOnDisk || state == .Unreadable || state == .Malformed ||
+        state == .UnknownFormat || state == .Oversize || state == .Symlink ||
+        state == .RestoreFailed {
         return true
     }
     false
@@ -135,13 +171,30 @@ priv fn history_state_after_save(state: HistoryState, saved: bool) -> HistorySta
     state
 }
 
+/// State after one guarded ordinary save outcome. Conflict enters the sticky
+/// ChangedOnDisk state so no later reading attempts a save until relaunch or
+/// Clear; an ordinary failure keeps the prior state so the next accepted
+/// reading retries. Success preserves the existing Missing/LegacyV1 upgrade.
+priv fn history_state_after_save_outcome(state: HistoryState, outcome: HistorySaveOutcome) -> HistoryState {
+    if outcome == .Conflict { return .ChangedOnDisk }
+    history_state_after_save(state, outcome == .Saved)
+}
+
+/// Whether an ordinary save outcome shows the transient save-failure notice.
+/// Only an ordinary failure does; conflict uses the distinct ChangedOnDisk
+/// state and a successful save clears the notice.
+priv fn history_save_failed_after_outcome(outcome: HistorySaveOutcome) -> bool {
+    outcome == .Failed
+}
+
 /// True for states that need visible recovery UI instead of a saved notice.
 priv fn history_state_needs_recovery(state: HistoryState) -> bool {
     history_state_blocks_save(state)
 }
 
-/// Short History footer reason for a restore problem, otherwise "".
-/// Kept under 38 OpenMono 11 pt characters to fit the History footer.
+/// Short History footer reason for a restore problem or changed-on-disk
+/// file, otherwise "". Kept under 38 OpenMono 11 pt characters to fit the
+/// History footer.
 priv fn history_state_reason(state: HistoryState) -> str {
     match state {
         .Unreadable => "Saved History is unreadable.",
@@ -150,23 +203,28 @@ priv fn history_state_reason(state: HistoryState) -> str {
         .Oversize => "Saved History is too large.",
         .Symlink => "History file is a symbolic link.",
         .RestoreFailed => "History couldn’t be restored.",
+        .ChangedOnDisk => "Saved History file changed on disk.",
         _ => "",
     }
 }
 
-/// Short visible action for recovery, under 38 characters. Relaunching is
-/// listed first because Clear History cannot remove a symlinked app folder.
+/// Short visible action under 38 characters. ChangedOnDisk prefers exporting
+/// and relaunching over destructive Clear; relaunching is listed first for
+/// restore problems because Clear cannot remove a symlinked app folder.
 priv fn history_state_action(state: HistoryState) -> str {
+    if state == .ChangedOnDisk { return "Export CSV in Battery Info; relaunch." }
     if history_state_blocks_save(state) {
         return "Relaunch to retry, or Clear History…"
     }
     ""
 }
 
-/// Full truthful tooltip/accessibility text for a restore problem. This is
-/// static copy only: it never includes file bytes, paths or other input.
+/// Full truthful tooltip/accessibility text for a restore problem or a file
+/// that changed on disk after restore. This is static copy only: it never
+/// includes file bytes, paths or other input.
 priv fn history_state_detail(state: HistoryState) -> str {
     match state {
+        .ChangedOnDisk => "Clot stopped saving because History changed on disk. New readings stay in memory only. Before quitting, use Export CSV… in Battery Info to keep them, then relaunch Clot to check for saved History. Clear History… deletes any saved readings and upgrade backup.",
         .Unreadable => "Clot couldn’t read the saved History file. The original file was left untouched. New readings are kept in memory only. First quit and relaunch to try again, or use Clear History… to remove history.bin and any Clot-made v1 backup.",
         .Malformed => "The saved History file is damaged or truncated. The original file was left untouched. New readings are kept in memory only. First quit and relaunch to try again, or use Clear History… to remove history.bin and any Clot-made v1 backup.",
         .UnknownFormat => "The saved History file uses a format this version of Clot does not recognize; it may come from a newer version. The original file was left untouched. New readings are kept in memory only. First quit and relaunch to try again, or use Clear History… to remove history.bin and any Clot-made v1 backup.",
@@ -179,6 +237,7 @@ priv fn history_state_detail(state: HistoryState) -> str {
 
 /// Tooltip for a failed ordinary save or an unsecured v1 upgrade backup.
 priv fn history_save_failed_detail(state: HistoryState) -> str {
+    if state == .ChangedOnDisk { return history_state_detail(state) }
     if state == .LegacyV1 {
         return "Clot couldn’t save upgraded History or secure its v1 backup, so the original v1 History file was left untouched. New readings stay in memory until a save succeeds. Check that the Application Support folder is writable, or use Clear History…."
     }
@@ -204,6 +263,7 @@ priv fn history_retention_tip(state: HistoryState, save_failed: bool) -> str {
 priv fn insights_subtitle_text(state: HistoryState, save_failed: bool) -> str {
     if history_state_blocks_save(state) {
         match state {
+            .ChangedOnDisk => return "Last 30 days · History changed on disk",
             .Unreadable => return "Last 30 days · History unavailable: unreadable",
             .Malformed => return "Last 30 days · History unavailable: damaged file",
             .UnknownFormat => return "Last 30 days · History unavailable: unknown format",
@@ -218,6 +278,9 @@ priv fn insights_subtitle_text(state: HistoryState, save_failed: bool) -> str {
 
 /// Battery Info subtitle accessibility label.
 priv fn insights_subtitle_a11y(state: HistoryState, save_failed: bool) -> str {
+    if state == .ChangedOnDisk {
+        return "Battery Info. Last 30 days. ${history_state_detail(state)}"
+    }
     if history_state_blocks_save(state) {
         return "Battery Info. Last 30 days of in-memory readings only; saved History could not be restored. ${history_state_detail(state)}"
     }
@@ -238,8 +301,12 @@ priv fn insights_subtitle_tip(state: HistoryState, save_failed: bool) -> str {
     "Battery Info summarizes recorded History saved on this Mac. Nothing is sent over the network."
 }
 
-/// Battery Info footer note: actionable recovery text while restore is blocked.
+/// Battery Info footer note: actionable recovery text while restore is blocked
+/// or the restored file changed on disk. Fits the fixed 72-character note line.
 priv fn insights_footer_text(state: HistoryState, save_failed: bool) -> str {
+    if state == .ChangedOnDisk {
+        return "Use Export CSV before quitting, then relaunch to reload History."
+    }
     if history_state_blocks_save(state) {
         return "Readings are in memory only. Relaunch to retry, or use Clear History…"
     }
@@ -264,6 +331,9 @@ priv fn insights_footer_tip(state: HistoryState, save_failed: bool) -> str {
 priv fn history_clear_confirmation_text(state: HistoryState) -> str {
     if state == .Symlink {
         return "This permanently removes both saved History entries in Clot’s app folder — history.bin and history.v1.bin (including any conflicting file at either name) — and clears in-memory History. A symlink at history.bin is removed without changing its target; a symlinked app folder is refused. Exported CSV files, your current reading and preferences are not affected."
+    }
+    if state == .ChangedOnDisk {
+        return "History changed on disk. Clearing it permanently removes history.bin and history.v1.bin, including any newer readings or conflicting files, and clears in-memory History. Exported CSV files, your current reading and preferences are not affected."
     }
     if history_state_blocks_save(state) {
         return "This permanently removes both saved History entries in Clot’s app folder — history.bin (the entry Clot couldn’t restore) and history.v1.bin (including any conflicting file at either name) — and clears in-memory History. Exported CSV files, your current reading and preferences are not affected."
