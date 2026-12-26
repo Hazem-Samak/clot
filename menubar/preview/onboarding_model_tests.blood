@@ -181,9 +181,9 @@ test "onboarding completion and skip both persist seen" {
 }
 
 test "onboarding window plan handles new, hidden and visible windows" {
-    assert onboarding_window_plan(false, false) == OnboardingWindowPlan.Create
-    assert onboarding_window_plan(true, false) == OnboardingWindowPlan.Replay
-    assert onboarding_window_plan(true, true) == OnboardingWindowPlan.Raise
+    assert onboarding_window_plan(.None) == OnboardingWindowPlan.Create
+    assert onboarding_window_plan(.Some(false)) == OnboardingWindowPlan.Replay
+    assert onboarding_window_plan(.Some(true)) == OnboardingWindowPlan.Raise
 
     // New and replayed tours open at Welcome, where Back is unavailable; finishing and
     // out-of-range resets also return there. A visible tour is raised without repainting.

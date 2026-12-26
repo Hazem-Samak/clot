@@ -114,10 +114,12 @@ pub enum OnboardingWindowPlan {
 
 /// A missing handle creates the window, a hidden reused window replays from Welcome, and a
 /// visible tour is raised unchanged.
-pub fn onboarding_window_plan(exists: bool, visible: bool) -> OnboardingWindowPlan {
-    if !exists { OnboardingWindowPlan.Create }
-    else if visible { OnboardingWindowPlan.Raise }
-    else { OnboardingWindowPlan.Replay }
+pub fn onboarding_window_plan(visibility: Option<bool>) -> OnboardingWindowPlan {
+    match visibility {
+        .None => OnboardingWindowPlan.Create,
+        .Some(true) => OnboardingWindowPlan.Raise,
+        .Some(false) => OnboardingWindowPlan.Replay,
+    }
 }
 
 /// Zero-based page where a new or replayed tour opens and where finishing resets to: Welcome.

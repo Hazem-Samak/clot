@@ -86,8 +86,12 @@ priv fn new_welcome_window() -> Option<Obj> needs { PopSys, ClotSys, std.mem.Are
 priv fn present_onboarding_window(ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, ClotLauncherSys, OverviewSys, SettingsSys, std.Unsafe, std.mem.Arena } {
     let p = read_platform(ptr)
     if !p.alive { return }
-    let exists = p.surface.onboarding.raw != 0u64
-    let plan = onboarding_window_plan(exists, exists && PopSys.window_visible(p.surface.onboarding))
+    let visibility: Option<bool> = if p.surface.onboarding.raw == 0u64 {
+        .None
+    } else {
+        .Some(PopSys.window_visible(p.surface.onboarding))
+    }
+    let plan = onboarding_window_plan(visibility)
     if plan == OnboardingWindowPlan.Raise {
         // Already open: raise it without losing the current page or rebuilding its view.
         present_window(p, p.surface.onboarding)
