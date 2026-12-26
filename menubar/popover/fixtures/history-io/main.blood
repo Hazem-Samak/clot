@@ -1,0 +1,105 @@
+namespace clot
+
+// Offline History I/O integration fixture (Blood 0.0.22). test.sh stages the
+// real production history_io/history_store/history_protection/history_file.m
+// and only renames the staged clot_history_path definition to unused; fixture.m
+// supplies the temporary-root path. No app launch, registration, AppKit or
+// hardware access.
+
+priv const FX_NOW: u64 = 1_800_000_060_000_000_000u64
+
+priv extern service FixtureSys {
+    fn replace() -> i64 = "clot_fixture_replace";
+    fn delete() -> i64 = "clot_fixture_delete";
+    fn exists() -> i64 = "clot_fixture_exists";
+}
+
+priv fn reading(level: u64) -> BatteryReading {
+    BatteryReading {
+        percentage: .Some(level),
+        charging: ChargeState.NotCharging,
+        external_power: ExternalPower.Connected,
+    }
+}
+
+priv fn parse_u64(text: str) -> Option<u64> {
+    let value = try { std.num.parse_u64(text)? } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    .Some(value)
+}
+
+priv fn scenario_upgrade(expected_crc: u64) -> u8 needs { StoreSys, std.mem.Arena } {
+    let restored = empty_history_data()
+    let (state, legacy_crc) = load_saved_history(FX_NOW, mut restored)
+    if state != .LegacyV1 || legacy_crc.to_u64() != expected_crc { return 10u8 }
+    if history_state_blocks_save(state) || !history_uses_upgrade_save(state) { return 11u8 }
+    let .Some(summary) = history_summary(restored.levels, FX_NOW, 6u64) else { return 12u8 }
+    if summary.count != 1u64 || summary.latest != 64u64 || summary.low != 60u64 || summary.high != 70u64 { return 13u8 }
+    if restored.capacity.newest_ns != 0u64 { return 14u8 }
+    if !upgrade_history_data(restored, FX_NOW, legacy_crc) { return 15u8 }
+    let ready = history_state_after_save(state, true)
+    if ready != .Ready || history_state_blocks_save(ready) || history_uses_upgrade_save(ready) { return 16u8 }
+    record_history(mut restored.levels, FX_NOW, reading(77u64))
+    if save_history_data(restored, FX_NOW) != .Saved { return 17u8 }
+    record_history(mut restored.levels, FX_NOW, reading(78u64))
+    if save_history_data(restored, FX_NOW) != .Saved { return 18u8 }
+    if history_state_after_save_outcome(ready, .Saved) != .Ready { return 19u8 }
+    0u8
+}
+
+priv fn scenario_replace() -> u8 needs { StoreSys, FixtureSys, std.mem.Arena } {
+    let restored = empty_history_data()
+    let (state, crc) = load_saved_history(FX_NOW, mut restored)
+    if state != .Ready || crc != 0u32 { return 20u8 }
+    let .Some(summary) = history_summary(restored.levels, FX_NOW, 6u64) else { return 21u8 }
+    if summary.latest != 78u64 { return 22u8 }
+    if FixtureSys.replace() != 0i64 { return 23u8 }
+    record_history(mut restored.levels, FX_NOW, reading(99u64))
+    let outcome = save_history_data(restored, FX_NOW)
+    if outcome != .Conflict { return 24u8 }
+    if history_state_after_save_outcome(state, outcome) != .ChangedOnDisk { return 25u8 }
+    if !history_state_blocks_save(.ChangedOnDisk) { return 26u8 }
+    if save_history_data(restored, FX_NOW) != .Conflict { return 27u8 }
+    0u8
+}
+
+priv fn scenario_delete_clear_save() -> u8 needs { StoreSys, FixtureSys, std.mem.Arena } {
+    let restored = empty_history_data()
+    let (state, crc) = load_saved_history(FX_NOW, mut restored)
+    if state != .Ready || crc != 0u32 { return 30u8 }
+    let .Some(summary) = history_summary(restored.levels, FX_NOW, 6u64) else { return 31u8 }
+    if summary.latest != 91u64 { return 32u8 }
+    if FixtureSys.delete() != 0i64 { return 33u8 }
+    record_history(mut restored.levels, FX_NOW, reading(99u64))
+    let outcome = save_history_data(restored, FX_NOW)
+    if outcome != .Conflict { return 34u8 }
+    if history_state_after_save_outcome(state, outcome) != .ChangedOnDisk { return 35u8 }
+    if FixtureSys.exists() != 0i64 { return 36u8 }
+    if !clear_saved_history() { return 37u8 }
+    let fresh = empty_history_data()
+    record_history(mut fresh.levels, FX_NOW, reading(55u64))
+    if save_history_data(fresh, FX_NOW) != .Saved { return 38u8 }
+    if history_state_after_save_outcome(.Missing, .Saved) != .Ready { return 39u8 }
+    record_history(mut fresh.levels, FX_NOW, reading(56u64))
+    if save_history_data(fresh, FX_NOW) != .Saved { return 40u8 }
+    0u8
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() < 1u64 { return 2u8 }
+    let mode = args[0]
+    provide { StoreSys, FixtureSys, std.mem.Arena } {
+        if mode == "upgrade" {
+            if args.len() != 2u64 { return 3u8 }
+            let crc_text = args[1]
+            let .Some(expected_crc) = parse_u64(crc_text) else { return 4u8 }
+            return scenario_upgrade(expected_crc)
+        }
+        if mode == "replace-guard" { return scenario_replace() }
+        if mode == "delete-clear-save" { return scenario_delete_clear_save() }
+        return 5u8
+    }
+}

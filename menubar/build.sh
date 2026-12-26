@@ -294,6 +294,8 @@ test_mode() {
     sh "$REPO/menubar/experimental/panel/fixtures/test.sh"
     sh "$REPO/menubar/popover/fixtures/window-presentation/test.sh" dev
     sh "$REPO/menubar/popover/fixtures/window-presentation/test.sh" release
+    sh "$REPO/menubar/popover/fixtures/history-io/test.sh" dev
+    sh "$REPO/menubar/popover/fixtures/history-io/test.sh" release
 }
 build_mode() {
     if [ "$POPOVER" = 1 ]; then
