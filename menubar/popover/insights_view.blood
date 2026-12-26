@@ -15,7 +15,9 @@ namespace clot
 //   with the age of the latest capacity reading in the card caption and tooltips. Empty
 //   capacity history shows em dashes and a placeholder, never a fabricated value or bar.
 // - Charging Sessions are approximate groups of recorded charging intervals (up to 10 minutes
-//   apart); only the three newest are listed and the rest are counted.
+//   apart); only the three newest are listed and the rest are counted. Each row's start and
+//   end are the first and last observed charging readings in the session, not continuous
+//   charging endpoints; the subtitle, tooltips and accessibility text say so.
 // - Daily Energy is an estimate from recorded System Load intervals in the local timezone;
 //   coverage is shown against 288 five-minute intervals per day and today is labelled partial.
 //   The current local UTC offset is applied to all seven days, which the card and bar tooltips
@@ -183,6 +185,12 @@ priv fn insights_duration_text(minutes: u64) -> str {
     } else {
         "${minutes}m"
     }
+}
+
+/// Formats one day's energy for visible text, tooltips and accessibility. A day with no
+/// occupied System Load buckets says "No readings" rather than a misleading 0 Wh value.
+priv fn insights_day_wh_text(wh_hundredths: u64, occupied: u64) -> str {
+    if occupied == 0u64 { "No readings" } else { insights_wh_text(wh_hundredths) }
 }
 
 /// Formats watt-hours times 100 as "12.3 Wh" (rounded half up to tenths), or "0.42 Wh" with
@@ -419,9 +427,12 @@ priv fn insights_export_button(target: Obj, font: Obj, accent: Obj) -> Option<Ob
 /// `data` is the recorded History snapshot (borrowed; the caller calls history_data once per
 /// paint), `wall_now` is wall-clock epoch nanoseconds, and `offset_seconds` is the local UTC
 /// offset passed to daily_energy, or None when Foundation could not supply local time (the
-/// view then uses UTC day boundaries and labels them as UTC). Caller holds an autorelease
-/// pool. This function never reads or writes preferences, files, hardware or the network.
-priv fn insights_view(target: Obj, data: HistoryData, wall_now: u64, offset_seconds: Option<i64>) -> Option<Obj> needs { ClotSys, PopSys, OverviewSys, std.mem.Arena } {
+/// view then uses UTC day boundaries and labels them as UTC). `history_save_failed` reports
+/// that the latest in-memory History changes could not be saved on disk; the subtitle,
+/// accessibility label and tooltips then describe the unsaved state instead of claiming the
+/// shown data is saved. Caller holds an autorelease pool. This function never reads or writes
+/// preferences, files, hardware or the network.
+priv fn insights_view(target: Obj, data: HistoryData, wall_now: u64, offset_seconds: Option<i64>, history_save_failed: bool) -> Option<Obj> needs { ClotSys, PopSys, OverviewSys, std.mem.Arena } {
     if target.raw == 0u64 { return .None }
     let tok = ClotSys.pool_push()
     defer pop_pool_opt(tok)
@@ -530,9 +541,9 @@ priv fn insights_view(target: Obj, data: HistoryData, wall_now: u64, offset_seco
     let sessions_card_a11y_text = if session_count == 0u64 {
         "Charging sessions in the last 30 days: none recorded"
     } else if session_count == 1u64 {
-        "Charging sessions in the last 30 days: 1 session"
+        "Charging sessions in the last 30 days: 1 session, based on the first and last observed charging readings"
     } else {
-        "Charging sessions in the last 30 days: ${session_count} sessions"
+        "Charging sessions in the last 30 days: ${session_count} sessions, based on the first and last observed charging readings"
     };
 
     // --- Daily Energy snapshot (last 7 local days, or UTC when local time is unavailable) ----
@@ -589,7 +600,9 @@ priv fn insights_view(target: Obj, data: HistoryData, wall_now: u64, offset_seco
         .None => {}
     }
     let total_wh_text = insights_wh_text(total_wh)
-    let today_wh_text = insights_wh_text(today_wh)
+    let today_occupied = if energy_has_data { day_occupied[INSIGHTS_ENERGY_DAYS - 1u64] } else { 0u64 }
+    let today_has_data = energy_has_data && today_occupied > 0u64
+    let today_wh_text = insights_day_wh_text(today_wh, today_occupied)
     let coverage_pct = insights_percent(occupied, expected)
     let energy_window_label = if local_available { "7 local days" } else { "7 UTC days" }
     let energy_placeholder_text = if energy_ok {
@@ -606,10 +619,15 @@ priv fn insights_view(target: Obj, data: HistoryData, wall_now: u64, offset_seco
     }
     let energy_zone_a11y = if local_available { "" } else { " (UTC days; local time is unavailable)" }
     let energy_card_a11y_text = if energy_has_data {
-        if occupied == 1u64 {
+        let total_part = if occupied == 1u64 {
             "Daily energy for the last 7 days${energy_zone_a11y}: ${total_wh_text} estimated from 1 occupied interval"
         } else {
             "Daily energy for the last 7 days${energy_zone_a11y}: ${total_wh_text} estimated from ${occupied} occupied intervals"
+        };
+        if today_has_data {
+            "${total_part}. Today: ${today_wh_text} so far, partial day"
+        } else {
+            "${total_part}. Today: No readings recorded yet, partial day"
         }
     } else if energy_ok {
         "Daily energy for the last 7 days${energy_zone_a11y}: no System Load readings recorded in the last ${energy_window_label}"
@@ -678,8 +696,19 @@ priv fn insights_view(target: Obj, data: HistoryData, wall_now: u64, offset_seco
     }
 
     // --- Header: title and honest scope subtitle ---------------------------------------------
+    let subtitle_text = if history_save_failed { "Last 30 days · unsaved changes on this Mac" } else { "Last 30 days · saved on this Mac" }
+    let subtitle_a11y = if history_save_failed {
+        "Battery Info. Last 30 days of recorded History, with unsaved changes on this Mac."
+    } else {
+        "Battery Info. Last 30 days of recorded History saved on this Mac."
+    }
+    let subtitle_tip = if history_save_failed {
+        "Battery Info summarizes recorded History on this Mac. The latest changes could not be saved; if Clot quits before a save succeeds, they will be lost. Nothing is sent over the network."
+    } else {
+        "Battery Info summarizes recorded History saved on this Mac. Nothing is sent over the network."
+    }
     let header_ok = insights_add_text(root, INSIGHTS_MARGIN, INSIGHTS_TITLE_TOP, INSIGHTS_TITLE_W, INSIGHTS_TITLE_H, "Battery Info", "", font_title, pal.text_primary, OVERVIEW_ALIGN_LEFT, "")
-        && insights_add_text(root, INSIGHTS_MARGIN, INSIGHTS_SUBTITLE_TOP, INSIGHTS_INNER, INSIGHTS_SUBTITLE_H, "Last 30 days · saved on this Mac", "", font_subtitle, secondary, OVERVIEW_ALIGN_LEFT, "Battery Info summarizes recorded History saved on this Mac. Nothing is sent over the network.")
+        && insights_add_text(root, INSIGHTS_MARGIN, INSIGHTS_SUBTITLE_TOP, INSIGHTS_INNER, INSIGHTS_SUBTITLE_H, subtitle_text, subtitle_a11y, font_subtitle, secondary, OVERVIEW_ALIGN_LEFT, subtitle_tip)
     if !header_ok { return insights_discard(root) }
 
     // --- Battery Health card -----------------------------------------------------------------
@@ -767,10 +796,10 @@ priv fn insights_view(target: Obj, data: HistoryData, wall_now: u64, offset_seco
     if !overview_add_box(root, move sessions_card, pal.card, pal.card_border, INSIGHTS_CARD_RADIUS, true, sessions_card_a11y) {
         return insights_discard(root)
     }
-    let sessions_tip = "Grouped from charging intervals up to 10 minutes apart. Timestamps are observed samples, not a claim about unobserved minutes."
-    let sessions_title_ok = insights_add_text(root, INSIGHTS_TEXT_X, sessions_top + INSIGHTS_CARD_TITLE_TOP, 200.0f64, INSIGHTS_CARD_TITLE_H, "Charging Sessions", "", font_card, pal.text_primary, OVERVIEW_ALIGN_LEFT, "Approximate charging sessions from recorded charging intervals in the last 30 days.")
+    let sessions_tip = "Approximate sessions grouped from charging intervals up to 10 minutes apart. Start and end use the first and last observed charging readings, not continuous charge endpoints. Timestamps are observed samples, not a claim about unobserved minutes."
+    let sessions_title_ok = insights_add_text(root, INSIGHTS_TEXT_X, sessions_top + INSIGHTS_CARD_TITLE_TOP, 200.0f64, INSIGHTS_CARD_TITLE_H, "Charging Sessions", "", font_card, pal.text_primary, OVERVIEW_ALIGN_LEFT, "Approximate charging sessions from recorded charging intervals in the last 30 days. Start and end use the first and last observed charging readings.")
         && insights_add_text(root, 240.0f64, sessions_top + INSIGHTS_CARD_CAPTION_TOP, 224.0f64, INSIGHTS_CARD_CAPTION_H, sessions_caption, "", font_caption, secondary, OVERVIEW_ALIGN_RIGHT, "Number of charging sessions recorded in the last 30 days.")
-        && insights_add_text(root, INSIGHTS_TEXT_X, sessions_top + 30.0f64, INSIGHTS_TEXT_W, 13.0f64, "From recorded charging intervals; approximate.", "", font_small, secondary, OVERVIEW_ALIGN_LEFT, sessions_tip)
+        && insights_add_text(root, INSIGHTS_TEXT_X, sessions_top + 30.0f64, INSIGHTS_TEXT_W, 13.0f64, "Start and end are the first and last observed charging readings.", "", font_small, secondary, OVERVIEW_ALIGN_LEFT, sessions_tip)
     if !sessions_title_ok { return insights_discard(root) }
 
     if session_count == 0u64 {
@@ -798,9 +827,9 @@ priv fn insights_view(target: Obj, data: HistoryData, wall_now: u64, offset_seco
             };
             let bucket_count = s.bucket_count
             let gap_buckets = s.gap_buckets
-            let row_tip = "Grouped from charging intervals up to 10 minutes apart. ${bucket_count} charging intervals, ${gap_buckets} missing intervals bridged. Net change ${change_text} points. Started ${start_ago}."
-            let row_a11y_left = "Charging session: ${s.start_level}% to ${s.end_level}%, net change ${change_text} percentage points"
-            let row_a11y_right = "Duration ${duration}, started ${start_ago}"
+            let row_tip = "Grouped from charging intervals up to 10 minutes apart. ${bucket_count} charging intervals, ${gap_buckets} missing intervals bridged. Start and end are the first and last observed charging readings in the session. Net change ${change_text} points. Started ${start_ago}."
+            let row_a11y_left = "Charging session from first observed ${s.start_level}% to last observed ${s.end_level}%, net change ${change_text} percentage points"
+            let row_a11y_right = "Observed duration ${duration} from first to last charging reading, started ${start_ago}"
             let row_right_text = "${duration} · ${start_ago}"
             let row_ok = insights_add_text(root, INSIGHTS_TEXT_X, row_top + INSIGHTS_SESSIONS_ROW_TEXT_TOP, INSIGHTS_SESSIONS_LEVEL_W, 15.0f64, level_text, row_a11y_left, font_row, pal.text_primary, OVERVIEW_ALIGN_LEFT, row_tip)
                 && insights_add_text(root, INSIGHTS_SESSIONS_RIGHT_X, row_top + INSIGHTS_SESSIONS_ROW_TEXT_TOP, INSIGHTS_SESSIONS_RIGHT_W, 15.0f64, row_right_text, row_a11y_right, font_body_small, secondary, OVERVIEW_ALIGN_RIGHT, row_tip)
@@ -853,7 +882,13 @@ priv fn insights_view(target: Obj, data: HistoryData, wall_now: u64, offset_seco
         } else {
             "Today (UTC): ${today_wh_text} (partial day)"
         }
-        let today_tip = if local_available {
+        let today_tip = if !today_has_data {
+            if local_available {
+                "No System Load readings recorded today yet. Today is not complete. Local days use the current UTC offset; a clock change may shift a day boundary by an hour."
+            } else {
+                "No System Load readings recorded today yet on the UTC day. Today is not complete. Using UTC because local time is unavailable."
+            }
+        } else if local_available {
             "Energy estimated so far today from recorded System Load readings. Today is not complete. Local days use the current UTC offset; a clock change may shift a day boundary by an hour."
         } else {
             "Energy estimated so far today on the UTC day from recorded System Load readings. Today is not complete. Using UTC because local time is unavailable."
@@ -878,7 +913,7 @@ priv fn insights_view(target: Obj, data: HistoryData, wall_now: u64, offset_seco
             let bar_x = INSIGHTS_ENERGY_BAR_X + i.to_f64() * INSIGHTS_ENERGY_BAR_STEP
             let date_label = insights_day_label(day_index[i])
             let when = if is_today { "Today, ${date_label}" } else { date_label }
-            let wh_text = insights_wh_text(day_wh[i])
+            let wh_text = insights_day_wh_text(day_wh[i], day_occupied[i])
             let dom_text = "${day_dom[i]}"
             let day_base = "${when}: ${wh_text} · ${day_occupied[i]} of ${day_expected[i]} intervals"
             let day_tip = if is_today { "${day_base} (partial day). ${zone_note}" } else { "${day_base}. ${zone_note}" }
@@ -935,7 +970,12 @@ priv fn insights_view(target: Obj, data: HistoryData, wall_now: u64, offset_seco
     if !overview_add_box(root, move footer_rule, pal.hairline, pal.hairline, 0.0f64, false, null_obj()) {
         return insights_discard(root)
     }
-    let footer_ok = insights_add_text(root, INSIGHTS_MARGIN, INSIGHTS_FOOTER_NOTE_TOP, INSIGHTS_INNER, INSIGHTS_FOOTER_NOTE_H, "Estimates use recorded five-minute History; missing intervals stay gaps.", "", font_small, secondary, OVERVIEW_ALIGN_LEFT, "Battery Info uses only recorded History saved on this Mac. Missing intervals stay gaps and are never interpolated.")
+    let footer_tip = if history_save_failed {
+        "Battery Info uses recorded History on this Mac. Missing intervals stay gaps and are never interpolated. The latest changes could not be saved; if Clot quits before a save succeeds, they will be lost."
+    } else {
+        "Battery Info uses only recorded History saved on this Mac. Missing intervals stay gaps and are never interpolated."
+    }
+    let footer_ok = insights_add_text(root, INSIGHTS_MARGIN, INSIGHTS_FOOTER_NOTE_TOP, INSIGHTS_INNER, INSIGHTS_FOOTER_NOTE_H, "Estimates use recorded five-minute History; missing intervals stay gaps.", "", font_small, secondary, OVERVIEW_ALIGN_LEFT, footer_tip)
     if !footer_ok { return insights_discard(root) }
     let done_frame = overview_rect(done_x, done_top, done_w, done_h, INSIGHTS_HEIGHT)
     OverviewSys.set_frame(done_button, move done_frame)

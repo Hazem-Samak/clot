@@ -36,45 +36,68 @@
 //       Reads the regular file at path into out, bounded by cap. Returns the
 //       number of bytes read (0..cap) on success; a zero-byte file returns 0.
 //       On failure returns a negative code and out is unspecified.
-//       Security: the file is opened O_RDONLY | O_CLOEXEC | O_NOFOLLOW |
-//       O_NONBLOCK, then fstat'ed and rejected unless it is a regular file.
-//       Symlinks are refused by O_NOFOLLOW (ELOOP); directories, FIFOs and
-//       devices are refused before any read. O_NONBLOCK only stops a FIFO
-//       planted at path from blocking open(); regular-file reads are
-//       unaffected. A file larger than cap is rejected (-2), never truncated.
-//       The read loop handles EINTR and partial reads and never reads more
-//       than the file's initial size. The size is checked again afterwards:
-//       if the file shrank or grew, the read fails (-5) instead of returning
-//       a partial or inconsistent snapshot. The descriptor is closed on every
-//       path.
+//       Security: the parent directory is opened O_RDONLY | O_DIRECTORY |
+//       O_CLOEXEC | O_NOFOLLOW, so a symlink at the app-directory component is
+//       refused (normal system ancestor symlinks such as /var -> /private/var
+//       still resolve normally). The leaf is opened relative to that directory
+//       with O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, then fstat'ed and
+//       rejected unless it is a regular file. Symlinks are refused by
+//       O_NOFOLLOW (ELOOP); directories, FIFOs and devices are refused before
+//       any read. O_NONBLOCK only stops a FIFO planted at path from blocking
+//       open(); regular-file reads are unaffected. A file larger than cap is
+//       rejected (-2), never truncated. The read loop handles EINTR and
+//       partial reads and never reads more than the file's initial size. The
+//       size is checked again afterwards: if the file shrank or grew, the read
+//       fails (-5) instead of returning a partial or inconsistent snapshot.
+//       The descriptor is closed on every path.
 //
 //   int64_t clot_history_save(const char *path, const uint8_t *bytes, size_t len);
 //       Atomically replaces path with len bytes; len == 0 writes an empty file
 //       and bytes may then be NULL. Returns 0 on success and a negative code on
-//       failure, leaving any existing destination intact. Any absolute
-//       destination is accepted (for example the export path above), not only
-//       the Application Support History store.
+//       failure, leaving any existing destination intact. This is the History
+//       store entry point (normal atomic replacement). Any absolute
+//       destination is accepted by the low-level bridge, not only the
+//       Application Support store; CSV export uses clot_history_export below.
 //       Security: missing parent directories are created with mode 0700;
 //       directories that already exist are never chmod'ed or replaced. The
-//       payload goes to a unique sibling temporary file in the same directory
-//       (".<basename>.tmp.<pid>.<nonce>", with the temp component capped at
-//       1 + 64 + suffix bytes: the basename portion is kept to at most 64
-//       bytes and shortened further if needed to fit NAME_MAX and PATH_MAX)
-//       opened with
-//       O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW and mode 0600,
-//       then fchmod'ed to exactly 0600. The file is written completely
+//       parent directory is opened O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW, so a
+//       symlink at the app-directory component is refused (normal system
+//       ancestor symlinks still resolve). The payload goes to a unique sibling
+//       temporary file in the same directory (".<basename>.tmp.<pid>.<nonce>",
+//       with the temp component capped at 1 + 64 + suffix bytes: the basename
+//       portion is kept to at most 64 bytes and shortened further if needed to
+//       fit NAME_MAX and PATH_MAX) opened relative to the parent descriptor
+//       with O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW and mode
+//       0600, then fchmod'ed to exactly 0600. The file is written completely
 //       (handling EINTR and partial writes), fsync'ed, closed (checking close),
-//       and rename()d over path, which atomically replaces the directory entry
-//       itself: a symlink at path is replaced, never followed. The parent
+//       and renameat()ed over path, which atomically replaces the directory
+//       entry itself: a symlink at path is replaced, never followed. The parent
 //       directory is fsync'ed best-effort afterwards. On any failure the
 //       temporary file is closed and unlinked, so no temporary file is left
 //       behind and a previous destination is preserved.
 //
+//   int64_t clot_history_export(const char *path, const uint8_t *bytes, size_t len);
+//       No-clobber atomic publish for CSV export. Writes a 0600 sibling
+//       temporary file in the already-existing parent directory and publishes
+//       it with renameatx_np(..., RENAME_EXCL). If path already exists (regular
+//       file, symlink, directory, or any other entry), the export fails with
+//       CLOT_HISTORY_ERR_EXISTS and leaves the existing entry untouched; a
+//       symlink destination is never replaced or followed. The parent
+//       directory must already exist and be a real directory (not a symlink):
+//       this function never creates directories, never chmods the parent, and
+//       never changes its permissions. It never creates or modifies Downloads
+//       itself; the caller supplies the path. Invalid arguments and payloads
+//       follow the same limits as clot_history_save. On failure the temporary
+//       file is removed and no destination is created or changed.
+//
 //   int64_t clot_history_clear(const char *path);
-//       unlink(path). Returns 0 when the entry was removed or did not exist
-//       (ENOENT); any other error is negative. Directories are refused by
-//       unlink() and the bundle directory is left in place. A symlink at path
-//       is unlinked itself and its target is untouched.
+//       unlinkat(parent, path, 0) relative to the O_DIRECTORY | O_NOFOLLOW
+//       parent descriptor. Returns 0 when the entry was removed or did not
+//       exist (ENOENT, including a missing parent directory); any other error
+//       is negative. A symlink at the app-directory component is refused; a
+//       symlink at path itself is unlinked and its target is untouched.
+//       Directories are refused by unlinkat() and the bundle directory is left
+//       in place. It never chmods or otherwise changes directory permissions.
 //
 // Return codes (stable; Blood should treat any negative value as failure):
 //
@@ -82,33 +105,43 @@
 //   CLOT_HISTORY_ERR_ARGUMENT    -1  invalid argument:
 //                                    read:  NULL/empty/too-long (>= PATH_MAX)
 //                                           path, NULL out, or cap == 0;
-//                                    save:  NULL/empty/too-long path, path
-//                                           ending in '/' or naming "." or "..",
-//                                           NULL bytes with len > 0, or len above
-//                                           CLOT_HISTORY_MAX_SAVE_BYTES
+//                                    save/export: NULL/empty/too-long path,
+//                                           path ending in '/' or naming "." or
+//                                           "..", NULL bytes with len > 0, or
+//                                           len above CLOT_HISTORY_MAX_SAVE_BYTES
 //                                           (64 MiB);
 //                                    clear: NULL/empty/too-long path.
 //   CLOT_HISTORY_ERR_TOO_LARGE   -2  read: st_size is negative, exceeds cap, or
 //                                    does not fit in int64_t.
-//   CLOT_HISTORY_ERR_OPEN        -3  read: open() failed (missing, EACCES,
-//                                    symlink refused by O_NOFOLLOW, ...).
+//   CLOT_HISTORY_ERR_OPEN        -3  read: parent or leaf open() failed
+//                                    (missing, EACCES, symlink refused by
+//                                    O_NOFOLLOW, ...).
 //   CLOT_HISTORY_ERR_NOT_REGULAR -4  read: the entry is not a regular file
 //                                    (directory, FIFO, device, socket, ...).
 //   CLOT_HISTORY_ERR_READ        -5  read: fstat/read/close failed or the file
 //                                    size changed during the read.
-//   CLOT_HISTORY_ERR_DIRECTORY   -6  save: a parent path is not a directory or
-//                                    a missing parent could not be created.
-//   CLOT_HISTORY_ERR_WRITE       -7  save: the temporary file could not be
-//                                    named, created (32 total attempts, 0..31),
-//                                    written, fsync'ed, or closed.
-//   CLOT_HISTORY_ERR_RENAME      -8  save: rename() over the destination failed.
-//   CLOT_HISTORY_ERR_CLEAR       -9  clear: unlink() failed with an error other
-//                                    than ENOENT.
+//   CLOT_HISTORY_ERR_DIRECTORY   -6  save: a parent path is not a directory, a
+//                                    parent symlink was refused, or a missing
+//                                    parent could not be created.
+//                                    export: parent is missing, not a directory,
+//                                    or is a symlink.
+//   CLOT_HISTORY_ERR_WRITE       -7  save/export: the temporary file could not
+//                                    be named, created (32 total attempts,
+//                                    0..31), written, fsync'ed, or closed.
+//   CLOT_HISTORY_ERR_RENAME      -8  save: renameat() over the destination
+//                                    failed. export: non-collision publish
+//                                    failure.
+//   CLOT_HISTORY_ERR_CLEAR       -9  clear: unlinkat() failed with an error
+//                                    other than ENOENT, or the parent was not
+//                                    an accessible real directory.
+//   CLOT_HISTORY_ERR_EXISTS     -10  export: destination already exists
+//                                    (collision; nothing was replaced).
 //
-// Threat model: this protects the user's History file against accidental
-// symlink following, truncation, partial writes, torn replacement and stale
-// temporary files. It does not defend against another process that can write
-// to the same directory or to a parent directory.
+// Threat model: this protects the user's History file and CSV export against
+// accidental symlink following, truncation, partial writes, torn replacement,
+// overwriting an existing export, and stale temporary files. It does not
+// defend against another process that can write to the same directory or to a
+// parent directory.
 
 #import <Foundation/Foundation.h>
 
@@ -122,6 +155,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/stdio.h>
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
@@ -136,6 +170,7 @@
 #define CLOT_HISTORY_ERR_WRITE (-7)
 #define CLOT_HISTORY_ERR_RENAME (-8)
 #define CLOT_HISTORY_ERR_CLEAR (-9)
+#define CLOT_HISTORY_ERR_EXISTS (-10)
 
 // Generous upper bound for a single store. The History codec needs a few
 // hundred KiB for a month of five-minute buckets; 64 MiB leaves ample room
@@ -160,6 +195,45 @@ static size_t historyBoundedLength(const char *text) {
     size_t length = 0;
     while (length < PATH_MAX && text[length] != '\0') length++;
     return length;
+}
+
+// Splits path into a parent directory path (no trailing slashes except root)
+// and final component. Returns false for empty, trailing-slash, root-only or
+// too-long paths. The caller still rejects "." and ".." for save/export.
+static bool historySplitPath(const char *path, size_t pathLength,
+                             char *parent, size_t parentCapacity,
+                             char *base, size_t baseCapacity) {
+    if (path == NULL || pathLength == 0 || pathLength >= PATH_MAX) return false;
+    if (path[pathLength - 1] == '/') return false;
+    size_t trimmed = pathLength;
+
+    size_t prefixLength = trimmed;
+    while (prefixLength > 0 && path[prefixLength - 1] != '/') prefixLength--;
+    size_t baseLength = trimmed - prefixLength;
+    if (baseLength == 0 || baseLength >= baseCapacity) return false;
+    memcpy(base, path + prefixLength, baseLength);
+    base[baseLength] = '\0';
+
+    if (prefixLength == 0) {
+        if (parentCapacity < 2) return false;
+        parent[0] = '.';
+        parent[1] = '\0';
+    } else {
+        size_t parentLength = prefixLength;
+        while (parentLength > 1 && path[parentLength - 1] == '/') parentLength--;
+        if (parentLength >= parentCapacity) return false;
+        memcpy(parent, path, parentLength);
+        parent[parentLength] = '\0';
+    }
+    return true;
+}
+
+// Opens the parent directory without following a symlink at the app-directory
+// (or destination-directory) component. Ancestor symlinks such as the macOS
+// /var -> /private/var system link still resolve normally because O_NOFOLLOW
+// only applies to the final component of the path passed to open().
+static int historyOpenParentDirectory(const char *parent) {
+    return open(parent, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
 }
 
 // A bundle identifier becomes one path component under Application Support.
@@ -275,8 +349,10 @@ const char *clot_history_export_path(void) {
 // Create dir (and any missing parents) with mode 0700. dir is modified in
 // place while splitting it into prefixes and restored before returning.
 // Existing directories, including symlinks that resolve to directories, are
-// accepted as-is and never chmod'ed. Only directories created by this call are
-// tightened to exactly 0700 (mkdir is filtered by umask; chmod is best-effort).
+// accepted here as-is and never chmod'ed; the caller immediately opens the
+// final parent with O_NOFOLLOW so a symlinked app directory is still refused.
+// Only directories created by this call are tightened to exactly 0700 (mkdir
+// is filtered by umask; chmod is best-effort).
 static int64_t historyEnsureDirectory(char *dir) {
     struct stat status;
     if (stat(dir, &status) == 0) {
@@ -311,22 +387,22 @@ static int64_t historyEnsureDirectory(char *dir) {
     return CLOT_HISTORY_OK;
 }
 
-// Build the temporary sibling path: <dir prefix> "." <basename prefix> suffix.
-// The basename portion is shortened when required so the final component fits
-// within NAME_MAX and the whole path fits within outCap (PATH_MAX), and it is
-// capped at CLOT_HISTORY_TEMP_BASENAME_MAX bytes. Uniqueness comes from the
-// pid and nonce in suffix plus O_EXCL, not from the basename.
-static bool historyBuildTempPath(char *out, size_t outCap, const char *path,
-                                 size_t prefixLength, const char *base,
-                                 size_t baseLength, uint64_t nonce) {
+// Build the temporary sibling name only: "." <basename prefix> suffix. The
+// name is used relative to the already-open parent descriptor. The basename
+// portion is shortened when required so the final component fits within
+// NAME_MAX and the full destination path still fits within PATH_MAX, capped at
+// CLOT_HISTORY_TEMP_BASENAME_MAX bytes. Uniqueness comes from the pid and nonce
+// in suffix plus O_EXCL, not from the basename.
+static bool historyBuildTempName(char *out, size_t outCap, size_t prefixLength,
+                                 const char *base, size_t baseLength, uint64_t nonce) {
     char suffix[64];
     int suffixLength = snprintf(suffix, sizeof(suffix), ".tmp.%ld.%016llx",
                                 (long)getpid(), (unsigned long long)nonce);
     if (suffixLength <= 0 || (size_t)suffixLength >= sizeof(suffix)) return false;
-    if (prefixLength >= outCap) return false;
+    if (prefixLength >= PATH_MAX) return false;
 
     // Bytes available for the temporary file name itself, excluding the NUL.
-    size_t room = outCap - prefixLength - 1;
+    size_t room = (size_t)PATH_MAX - prefixLength - 1;
     if (room > (size_t)NAME_MAX) room = (size_t)NAME_MAX;
 
     // Leading '.', at least one basename byte, and the suffix.
@@ -336,35 +412,124 @@ static bool historyBuildTempPath(char *out, size_t outCap, const char *path,
     if (baseBytes > CLOT_HISTORY_TEMP_BASENAME_MAX) baseBytes = CLOT_HISTORY_TEMP_BASENAME_MAX;
     if (baseBytes == 0) return false;
 
-    memcpy(out, path, prefixLength);
-    size_t position = prefixLength;
-    out[position++] = '.';
-    memcpy(out + position, base, baseBytes);
-    position += baseBytes;
-    memcpy(out + position, suffix, (size_t)suffixLength);
-    position += (size_t)suffixLength;
-    out[position] = '\0';
+    size_t nameLength = 1 + baseBytes + (size_t)suffixLength;
+    if (nameLength >= outCap) return false;
+    out[0] = '.';
+    memcpy(out + 1, base, baseBytes);
+    memcpy(out + 1 + baseBytes, suffix, (size_t)suffixLength);
+    out[nameLength] = '\0';
     return true;
 }
 
-// Best-effort durability for the directory entry created by rename().
-static void historySyncDirectory(const char *directory) {
-    int dirfd = open(directory, O_RDONLY | O_CLOEXEC);
+// Best-effort durability for the directory entry created by rename/renameat.
+static void historySyncDirectory(int dirfd) {
     if (dirfd < 0) return;
     (void)fsync(dirfd);
-    (void)close(dirfd);
+}
+
+typedef enum {
+    HISTORY_PUBLISH_REPLACE,
+    HISTORY_PUBLISH_EXCLUSIVE,
+} historyPublishMode;
+
+// Writes the payload to a unique 0600 sibling temporary file relative to
+// parentfd and publishes it either as an atomic replacement (History store) or
+// as an atomic no-clobber export (CSV). On any failure the temporary sibling is
+// unlinked and the destination is untouched. Collisions in exclusive mode
+// return CLOT_HISTORY_ERR_EXISTS.
+static int64_t historyPublishBytes(int parentfd, const char *path, size_t prefixLength,
+                                   const char *base, size_t baseLength,
+                                   const uint8_t *bytes, size_t len, historyPublishMode mode) {
+    // Nonce seed: unpredictable temporary names, unique per pid and attempt.
+    // O_EXCL is what actually guarantees that an existing entry is never used.
+    uint64_t seed = ((uint64_t)arc4random() << 32) | (uint64_t)arc4random();
+    seed ^= (uint64_t)(uintptr_t)path;
+    int fd = -1;
+    bool tempExists = false;
+    char tempName[NAME_MAX + 1];
+    int64_t result = CLOT_HISTORY_ERR_WRITE;
+
+    for (unsigned attempt = 0; attempt < CLOT_HISTORY_TEMP_ATTEMPTS; attempt++) {
+        uint64_t nonce = seed + (uint64_t)attempt * UINT64_C(0x9E3779B97F4A7C15);
+        if (!historyBuildTempName(tempName, sizeof(tempName), prefixLength, base, baseLength, nonce)) {
+            return CLOT_HISTORY_ERR_WRITE; // No room for a temp sibling in this directory.
+        }
+        fd = openat(parentfd, tempName, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (fd >= 0) {
+            tempExists = true;
+            break;
+        }
+        if (errno != EEXIST) return CLOT_HISTORY_ERR_WRITE;
+    }
+    if (fd < 0) return CLOT_HISTORY_ERR_WRITE;
+
+    size_t written = 0;
+    // mkdir/open modes are filtered by umask; fchmod makes 0600 exact.
+    if (fchmod(fd, 0600) != 0) goto cleanup;
+    while (written < len) {
+        ssize_t count = write(fd, bytes + written, len - written);
+        if (count < 0) {
+            if (errno == EINTR) continue;
+            goto cleanup;
+        }
+        if (count == 0) goto cleanup; // Should not happen for a regular file.
+        written += (size_t)count;
+    }
+    if (fsync(fd) != 0) goto cleanup;
+    if (close(fd) != 0) {
+        fd = -1; // close() released the descriptor even when it reported an error.
+        goto cleanup;
+    }
+    fd = -1;
+
+    if (mode == HISTORY_PUBLISH_REPLACE) {
+        // renameat() atomically replaces the entry at path. If path is a
+        // symlink, the symlink itself is replaced and its target is never
+        // followed.
+        if (renameat(parentfd, tempName, parentfd, base) != 0) {
+            result = CLOT_HISTORY_ERR_RENAME;
+            goto cleanup;
+        }
+    } else {
+        // No-clobber atomic publish: an existing file, symlink or directory at
+        // the destination yields EEXIST and is left untouched.
+        if (renameatx_np(parentfd, tempName, parentfd, base, RENAME_EXCL) != 0) {
+            int renameError = errno;
+            result = (renameError == EEXIST || renameError == ENOTEMPTY)
+                ? CLOT_HISTORY_ERR_EXISTS : CLOT_HISTORY_ERR_RENAME;
+            goto cleanup;
+        }
+    }
+    tempExists = false; // The temporary name no longer exists after rename.
+    historySyncDirectory(parentfd);
+    return CLOT_HISTORY_OK;
+
+cleanup:
+    if (fd >= 0) (void)close(fd);
+    if (tempExists) (void)unlinkat(parentfd, tempName, 0); // Never leave a temp sibling.
+    return result;
 }
 
 int64_t clot_history_read(const char *path, uint8_t *out, size_t cap) {
     if (path == NULL || path[0] == '\0' || out == NULL || cap == 0) {
         return CLOT_HISTORY_ERR_ARGUMENT;
     }
-    if (historyBoundedLength(path) >= PATH_MAX) return CLOT_HISTORY_ERR_ARGUMENT;
+    size_t pathLength = historyBoundedLength(path);
+    if (pathLength >= PATH_MAX) return CLOT_HISTORY_ERR_ARGUMENT;
 
+    char parent[PATH_MAX];
+    char base[PATH_MAX];
+    if (!historySplitPath(path, pathLength, parent, sizeof(parent), base, sizeof(base))) {
+        return CLOT_HISTORY_ERR_OPEN;
+    }
+
+    int parentfd = historyOpenParentDirectory(parent);
+    if (parentfd < 0) return CLOT_HISTORY_ERR_OPEN;
     // O_NOFOLLOW refuses a symlink at path with ELOOP. O_NONBLOCK keeps a FIFO
     // placed at path from blocking open(); the fstat check below rejects every
     // non-regular entry before a single byte is read.
-    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    int fd = openat(parentfd, base, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    (void)close(parentfd);
     if (fd < 0) return CLOT_HISTORY_ERR_OPEN;
 
     int64_t result = CLOT_HISTORY_ERR_READ;
@@ -410,7 +575,12 @@ done:
     return result;
 }
 
-int64_t clot_history_save(const char *path, const uint8_t *bytes, size_t len) {
+// Shared validation, parent-directory handling and publish path for save and
+// export. Replacement mode creates missing store parent directories (0700) and
+// atomically replaces the leaf; exclusive mode requires an existing real parent
+// and never creates/chmods it. Neither mode ever chmods an existing parent.
+static int64_t historyPublishPath(const char *path, const uint8_t *bytes, size_t len,
+                                  historyPublishMode mode) {
     if (path == NULL || path[0] == '\0') return CLOT_HISTORY_ERR_ARGUMENT;
     size_t pathLength = historyBoundedLength(path);
     if (pathLength >= PATH_MAX) return CLOT_HISTORY_ERR_ARGUMENT;
@@ -419,93 +589,58 @@ int64_t clot_history_save(const char *path, const uint8_t *bytes, size_t len) {
     // A trailing slash, "." or ".." cannot name a regular destination file.
     if (path[pathLength - 1] == '/') return CLOT_HISTORY_ERR_ARGUMENT;
 
-    const char *slash = strrchr(path, '/');
-    size_t prefixLength = (slash != NULL) ? (size_t)(slash - path) + 1 : 0;
-    const char *base = path + prefixLength;
-    size_t baseLength = pathLength - prefixLength;
+    char parent[PATH_MAX];
+    char base[PATH_MAX];
+    if (!historySplitPath(path, pathLength, parent, sizeof(parent), base, sizeof(base))) {
+        return CLOT_HISTORY_ERR_ARGUMENT;
+    }
+    size_t baseLength = strlen(base);
     if ((baseLength == 1 && base[0] == '.') ||
         (baseLength == 2 && base[0] == '.' && base[1] == '.')) {
         return CLOT_HISTORY_ERR_ARGUMENT;
     }
+    size_t prefixLength = pathLength - baseLength;
 
-    // Parent directory without trailing slashes (except the root itself).
-    char parent[PATH_MAX];
-    if (prefixLength == 0) {
-        parent[0] = '.';
-        parent[1] = '\0';
-    } else {
-        size_t parentLength = prefixLength;
-        while (parentLength > 1 && path[parentLength - 1] == '/') parentLength--;
-        memcpy(parent, path, parentLength);
-        parent[parentLength] = '\0';
+    if (mode == HISTORY_PUBLISH_REPLACE) {
+        int64_t ready = historyEnsureDirectory(parent);
+        if (ready < 0) return ready;
     }
-
-    int64_t ready = historyEnsureDirectory(parent);
-    if (ready < 0) return ready;
-
-    // Nonce seed: unpredictable temporary names, unique per pid and attempt.
-    // O_EXCL is what actually guarantees that an existing entry is never used.
-    uint64_t seed = ((uint64_t)arc4random() << 32) | (uint64_t)arc4random();
-    seed ^= (uint64_t)(uintptr_t)path;
-    int fd = -1;
-    bool tempExists = false;
-    char temp[PATH_MAX];
-
-    for (unsigned attempt = 0; attempt < CLOT_HISTORY_TEMP_ATTEMPTS; attempt++) {
-        uint64_t nonce = seed + (uint64_t)attempt * UINT64_C(0x9E3779B97F4A7C15);
-        if (!historyBuildTempPath(temp, sizeof(temp), path, prefixLength, base, baseLength, nonce)) {
-            return CLOT_HISTORY_ERR_WRITE; // No room for a temp sibling in this directory.
-        }
-        fd = open(temp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
-        if (fd >= 0) {
-            tempExists = true;
-            break;
-        }
-        if (errno != EEXIST) return CLOT_HISTORY_ERR_WRITE;
-    }
-    if (fd < 0) return CLOT_HISTORY_ERR_WRITE;
-
-    int64_t result = CLOT_HISTORY_ERR_WRITE;
-    size_t written = 0;
-
-    // mkdir/open modes are filtered by umask; fchmod makes 0600 exact.
-    if (fchmod(fd, 0600) != 0) goto fail;
-    while (written < len) {
-        ssize_t count = write(fd, bytes + written, len - written);
-        if (count < 0) {
-            if (errno == EINTR) continue;
-            goto fail;
-        }
-        if (count == 0) goto fail; // Should not happen for a regular file.
-        written += (size_t)count;
-    }
-    if (fsync(fd) != 0) goto fail;
-    if (close(fd) != 0) {
-        fd = -1; // close() released the descriptor even when it reported an error.
-        goto fail;
-    }
-    fd = -1;
-
-    // rename() atomically replaces the entry at path. If path is a symlink,
-    // the symlink itself is replaced and its target is never followed.
-    if (rename(temp, path) != 0) {
-        result = CLOT_HISTORY_ERR_RENAME;
-        goto fail;
-    }
-    tempExists = false; // The temporary name no longer exists after rename().
-    historySyncDirectory(parent);
-    return CLOT_HISTORY_OK;
-
-fail:
-    if (fd >= 0) (void)close(fd);
-    if (tempExists) (void)unlink(temp); // Never leave a temporary sibling behind.
+    int parentfd = historyOpenParentDirectory(parent);
+    if (parentfd < 0) return CLOT_HISTORY_ERR_DIRECTORY;
+    int64_t result = historyPublishBytes(parentfd, path, prefixLength, base, baseLength,
+                                         bytes, len, mode);
+    (void)close(parentfd);
     return result;
+}
+
+int64_t clot_history_save(const char *path, const uint8_t *bytes, size_t len) {
+    return historyPublishPath(path, bytes, len, HISTORY_PUBLISH_REPLACE);
+}
+
+int64_t clot_history_export(const char *path, const uint8_t *bytes, size_t len) {
+    return historyPublishPath(path, bytes, len, HISTORY_PUBLISH_EXCLUSIVE);
 }
 
 int64_t clot_history_clear(const char *path) {
     if (path == NULL || path[0] == '\0') return CLOT_HISTORY_ERR_ARGUMENT;
-    if (historyBoundedLength(path) >= PATH_MAX) return CLOT_HISTORY_ERR_ARGUMENT;
-    if (unlink(path) == 0) return CLOT_HISTORY_OK;
-    if (errno == ENOENT) return CLOT_HISTORY_OK; // Nothing to clear is success.
-    return CLOT_HISTORY_ERR_CLEAR;
+    size_t pathLength = historyBoundedLength(path);
+    if (pathLength >= PATH_MAX) return CLOT_HISTORY_ERR_ARGUMENT;
+
+    char parent[PATH_MAX];
+    char base[PATH_MAX];
+    if (!historySplitPath(path, pathLength, parent, sizeof(parent), base, sizeof(base))) {
+        return CLOT_HISTORY_ERR_CLEAR;
+    }
+    int parentfd = historyOpenParentDirectory(parent);
+    if (parentfd < 0) {
+        // A missing parent means the entry does not exist; anything else
+        // (including a symlinked app directory) fails closed.
+        return errno == ENOENT ? CLOT_HISTORY_OK : CLOT_HISTORY_ERR_CLEAR;
+    }
+    int64_t result = CLOT_HISTORY_OK;
+    if (unlinkat(parentfd, base, 0) != 0 && errno != ENOENT) {
+        result = CLOT_HISTORY_ERR_CLEAR;
+    }
+    (void)close(parentfd);
+    return result;
 }

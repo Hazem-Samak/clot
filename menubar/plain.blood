@@ -19,3 +19,6 @@ priv fn start_surface(_ptr: std.ffi.Ptr<u8>) {}
 priv fn record_alerts(mut _s: Surface, _reading: BatteryReading, _stale: bool) {}
 
 priv fn record_surface(mut _s: Surface, _observed: u64, _wall: u64, _reading: BatteryReading) {}
+
+// Only the Phase 8.6 and 9 launchers use this flag. The standard monitor has no launcher.
+priv fn legacy_limit_menu() -> bool { true }

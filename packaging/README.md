@@ -1,8 +1,10 @@
 # Clot packaging
 
 Release packaging for Phase 18 (public release). Everything here is prepared
-offline and tested only against the local ad-hoc preview build. Nothing in this
-directory publishes, signs with a real identity, notarizes or uploads anything.
+offline and tested only against local ad-hoc builds. Nothing in this directory
+publishes, signs with a real identity, notarizes or uploads anything. The only
+network access in this directory is the optional pinned Blood toolchain
+download in `build-local.sh` (build tooling only; see below).
 
 **Current status (26 December 2026):** Clot is in development. The public
 source repository is [Hazem-Samak/clot](https://github.com/Hazem-Samak/clot)
@@ -20,6 +22,16 @@ A local ad-hoc 0.12.0 DMG smoke test was also built with `build-dmg.sh` on
 checksum verified) and deleted; it was never published. **No release DMG
 exists.**
 
+**The actual release plan is source-only:** publish reviewed source (already
+public) and let people build locally for free with
+`./packaging/build-local.sh [--popover]` using macOS arm64 and Apple Command
+Line Tools. No Apple Developer Program membership, Apple account, Developer ID
+certificate, notarization or paid service is required. No ad-hoc/unsigned app,
+DMG or Homebrew package is published, and no Gatekeeper or security setting is
+bypassed. The DMG and Homebrew material in this directory is **parked**,
+conditional engineering for a possible future signed binary release only; it
+is not required for or part of the current plan.
+
 The full release runbook — repository preparation, GPL and third-party
 compliance, website deployment, DMG details, Homebrew publishing, update
 design, donations, Developer ID signing and notarization, checklists and
@@ -28,22 +40,112 @@ source and deployment notes are in [`site/`](../site/README.md).
 
 ## Prerequisites
 
-- macOS with Apple Command Line Tools (`hdiutil`, `ditto`, `shasum`, `codesign`,
-  `plutil`, `xcrun`).
-- Ruby is only needed to syntax-check the cask template (`ruby -c`); Homebrew is
-  only needed later to publish or test the tap.
-- A built app bundle. For the current local preview:
+- macOS arm64 with Apple Command Line Tools (`hdiutil`, `ditto`, `shasum`,
+  `codesign`, `plutil`, `xcrun`). For the local build script, Blood 0.0.22 is
+  reused if already installed exactly; otherwise the script downloads the
+  official pinned release into a disposable temporary directory (see below).
+- Ruby is only needed to syntax-check the parked cask template (`ruby -c`);
+  Homebrew is only needed if the parked tap is ever published or tested.
+- A built app bundle. The free reviewed-source path builds and verifies one:
 
   ```sh
-  ./menubar/build.sh --popover   # → build/Phase-10/Clot.app (ad-hoc, local)
+  ./packaging/build-local.sh             # standard read-only → build/Clot.app
+  ./packaging/build-local.sh --popover   # Phase 10 preview → build/Phase-10/Clot.app
   ```
 
-- Developer ID signing and notarization additionally need an approved Apple
-  Developer Program membership, a **Developer ID Application** certificate in
-  the login keychain, and a `notarytool` keychain profile (owner-only; see
-  `docs/release.md`). None of these exist in this workspace.
+  You can still call `./menubar/build.sh [--popover]` directly if Blood 0.0.22
+  is already on your `PATH`.
+- Developer ID signing and notarization are **not part of the current release
+  plan**. The parked binary notes in `docs/release.md` §8 additionally need an
+  approved paid Apple Developer Program membership, a **Developer ID
+  Application** certificate in the login keychain, and a `notarytool`
+  keychain profile (owner-only). None of these exist in this workspace and none
+  are required to build or use Clot locally.
 
-## `build-dmg.sh`
+## Local reviewed-source build (free; no Apple account)
+
+```sh
+./packaging/build-local.sh [--popover] [--offline]
+./packaging/build-local.sh --ci [--offline]
+```
+
+`packaging/build-local.sh` is the simple reviewed-source command. The default
+builds the **standard read-only app** (`build/Clot.app`); the Phase 10 preview
+is an explicit opt-in with `--popover` (`build/Phase-10/Clot.app`). It does
+not install, launch, register at login or publish anything.
+
+- **Platform:** macOS on Apple silicon (arm64) with Apple Command Line Tools
+  (`xcode-select -p` and `xcrun --find clang` must work). Current Clot builds
+  are arm64-only and target macOS 13 or later.
+- **Toolchain reuse and network:** if an exact `blood 0.0.22` is already on
+  `PATH`, the script reuses it and makes **no network request**. Otherwise it
+  downloads the official Blood 0.0.22 arm64 archive from
+  `https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-macos-arm64.tar.gz`
+  into a fresh temporary directory, verifies SHA-256
+  `c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4` with
+  `shasum -a 256 -c`, and refuses to extract or use the archive unless the
+  digest succeeds. The temporary directory is removed on exit, including
+  failure or interruption. `--offline` forbids any download and fails with a
+  clear error unless an exact Blood 0.0.22 is already installed.
+- **Network boundary:** that optional toolchain download is the only network
+  access in this path and is confined to build tooling. The Clot app, CLI,
+  standard monitor and previews contain no network code, telemetry, analytics,
+  accounts or credential handling; building does not contact Apple or any
+  account service.
+- **Build and verification:** the script invokes `menubar/build.sh` (which
+  runs `blood check`, the package import checks, ad-hoc signing and strict
+  codesign verification). It then independently verifies the resulting local
+  bundle: non-symlink bundle and `Info.plist`, executable `Clot`, expected
+  bundle identifier/version/build (`local.clot.menubar` 0.4.0/4 for standard;
+  `local.clot.menubar.preview10` 0.12.0/120 for `--popover`), arm64
+  architecture, `codesign --verify --deep --strict`, an ad-hoc signature (no
+  Developer ID authority), and bundled resources compared byte-for-byte with
+  `cmp` against the source: `LICENSE`, `THIRD_PARTY_NOTICES.md`,
+  `Fonts/OFL.txt`, `Fonts/OpenMono-Regular.ttf` and
+  `Fonts/OpenMono-SemiBold.ttf`. Standard must not contain
+  `Contents/MacOS/ClotLimit`; `--popover` and the CI preview/experimental
+  variants must contain an executable arm64 `ClotLimit` with strict
+  verification, an ad-hoc signature, no Developer ID authority and identifier
+  `<bundle-id>.limit`.
+- **Finder icon:** the standard read-only app and `--popover` preview copy
+  `assets/Clot.icns` unchanged into `Contents/Resources/Clot.icns` and set
+  `CFBundleIconFile=Clot.icns`, so Finder shows the Clot icon. The verification
+  step checks the copy with `cmp`. The older Phase 9 and Phase 8.6 previews are
+  unchanged (no bundled `Clot.icns` or `CFBundleIconFile`), and the menu-bar
+  template icons (`ClotDrop`, `ClotBolt`, `ClotIdle`) remain popover-only.
+- **CI mode:** `--ci` is for the GitHub Actions workflow. It bootstraps the
+  toolchain once and then runs the offline suite (`./menubar/build.sh --test`)
+  plus all four local builds (standard, Phase 10 popover, Phase 9 preview and
+  Phase 8.6 experimental) and verifies each bundle. It still makes no release,
+  upload or publish step.
+- **Local-only result:** bundles are ad-hoc signed for this Mac only, not
+  Developer ID signed or notarized, and not distributable. Do not upload them
+  or tell others to bypass Gatekeeper; a downloaded copy may be blocked. The
+  source-only release plan publishes no binaries.
+- **Login at startup (manual alternative):** the in-app **Launch at Login**
+  switch uses `SMAppService` and is unavailable on ad-hoc builds. As an
+  alternative, you can copy a locally built app to a stable location such as
+  `/Applications` (or `~/Applications`) yourself and add it manually under
+  **System Settings → General → Login Items & Extensions** (Login Items on
+  macOS 13). This is a manual user choice: no account, registration, helper or
+  script edits your login items, and rebuilding/replacing an ad-hoc bundle may
+  require re-adding it. The build script never installs, copies or registers
+  the app.
+- **Offline script checks:** `./packaging/test-build-local.sh` runs small
+  offline tests with fake `curl`/`tar`/`blood` shims: argument validation,
+  `--offline` refusal without Blood, rejection of a different Blood version,
+  SHA-256 failure before extraction, and temporary-directory cleanup. It makes
+  no network request, builds or launches no app, and touches no user files.
+  CI runs it before `build-local.sh --ci`.
+
+## `build-dmg.sh` (parked optional binary path; not the current release plan)
+
+This script is retained for reference only. Clot's actual release plan is
+source-only (see above): no ad-hoc/unsigned DMG is published and no Apple
+Developer Program membership is required or planned. The local ad-hoc test
+image described below is for local packaging checks only; it must not be
+distributed. A public signed/notarized DMG would only be considered after a
+separate explicit owner decision to enroll and ship binaries.
 
 Packages an already-built, already-signed `Clot.app` into a drag-to-Install disk
 image. It never builds, modifies, launches or uploads the app; it stages a copy
@@ -71,11 +173,23 @@ What it does:
    `codesign --verify --deep --strict`. Ad-hoc and Developer ID signatures are
    both accepted for local images; the signing authority is printed in the
    summary.
-2. Refuses symlinked or foreign inputs and outputs: symlinked app or output
-   directory, an existing output file that is not a disk image or is a disk
-   image that is not a Clot image (it is attached read-only without browsing
-   and must contain `Clot.app` and the `Applications` symlink), an existing
-   checksum file that is not a Clot checksum, or a missing/foreign app.
+2. Refuses symlinked or foreign inputs and outputs:
+   - `--output` that resolves to the input app bundle or any directory inside
+     it, including through symlinked parents, `..`, or case-insensitive
+     aliases (compared by device/inode before anything is created; a rejected
+     new output directory is not created).
+   - An existing output file that is not a disk image, or an existing disk
+     image that is not a clean Clot image. It is attached read-only without
+     browsing and must contain exactly `Clot.app` (a non-symlink bundle with
+     `Contents/Info.plist` naming executable `Clot` and an executable
+     `Contents/MacOS/Clot`) and `Applications -> /Applications`, with no
+     other entries (so images with unexpected/user files or a wrong
+     `Applications` target are refused).
+   - An existing checksum file unless it is the exact single-line record
+     `<64 lowercase hex>  Clot-<version>.dmg` for this output and matches the
+     existing DMG. Multi-line/extra records, wrong filenames or spacing, and
+     mismatched checksums are refused without modifying either file.
+   - A missing/foreign app bundle or symlinked app/output/checksum.
    `--notarize` additionally requires `--sign` to name a Developer ID
    Application identity and requires the app and `ClotLimit` (if present) to
    carry a Developer ID Application authority, the hardened runtime flag
@@ -181,9 +295,37 @@ published `.sha256` matches the stapled DMG. In a manual workflow where
 stale after `stapler staple`; regenerate it from the output directory (see
 `docs/release.md`, section 8.5).
 
-## `clot.rb` — Homebrew Cask template
+## `test-dmg.sh` — optional offline DMG regression tests
 
-`clot.rb` is a **template only**. It is not in any tap or in `homebrew/cask`,
+`./packaging/test-dmg.sh` tests `build-dmg.sh` entirely in an isolated
+temporary directory. It creates a tiny ad-hoc fixture app (using `/usr/bin/true`
+as the executable, not Clot itself), builds temporary disk images, and removes
+everything on exit. It never signs with a real identity, launches the app,
+installs anything, deploys, probes hardware or touches project outputs or user
+files. It is **optional and not run in CI by default** because it mounts
+temporary disk images with `hdiutil attach`/`detach`; run it manually on a Mac
+with Command Line Tools:
+
+```sh
+./packaging/test-dmg.sh
+```
+
+It covers the updated safeguards: refusing `--output` equal to or inside the
+input app bundle (including symlinked parents, `..`, and case-insensitive
+aliases) without changing the app; valid initial builds and replacement;
+replacing an existing valid Clot DMG/checksum while preserving unrelated files
+in the output directory; refusing multi-record, wrong-filename, extra-line,
+wrong-spacing and mismatched checksum files without altering the existing DMG
+or checksum; and refusing existing images containing extra user files, a wrong
+`Applications` target or a non-Clot `Clot.app`, as well as non-image files at
+the output path. The test prints a TAP-style `ok`/summary count and exits
+non-zero on failure.
+
+## `clot.rb` — Homebrew Cask template (parked; not the current release plan)
+
+`clot.rb` is a **parked template only** for a possible future signed binary
+release; it is not part of the source-only release plan. It is not in any tap
+or in `homebrew/cask`,
 and `brew install --cask clot` does not work today. The owner/repository
 placeholders have been set to `Hazem-Samak/clot` (the public source repository),
 so the `url` now points at where a future `Clot-<version>.dmg` release asset
@@ -212,14 +354,17 @@ resolve to a downloadable release.
 
 | Item | State |
 | --- | --- |
-| `build-dmg.sh` local ad-hoc DMG | Ready; tested locally with the 0.11.9 preview and a removed ad-hoc 0.12.0 smoke test (2,419,518 bytes, 26 December 2026). No release DMG exists; ad-hoc images are not distributable. |
-| `build-dmg.sh --sign / --notarize` | Implemented, untested; blocked on Developer ID certificate and notary credentials. |
-| `clot.rb` cask template | Ready as a template; `ruby -c` passes; owner/repo set to `Hazem-Samak/clot`; `version`/`sha256`/bundle-ID remain placeholders until a signed release exists. Not in any tap. |
-| Homebrew tap / `brew install --cask clot` | Not published; owner action after the first signed release. |
-| `site/` website | Published at [hazem-samak.github.io/clot](https://hazem-samak.github.io/clot/) from the `gh-pages` branch (Pages HTTP 200 at 26 December 2026 check); download, Homebrew and donation placeholders remain. |
+| `build-local.sh` reviewed-source local build | **Current release path (free, no Apple account):** builds standard (`build/Clot.app`, with Finder icon `Clot.icns`) or `--popover` Phase 10 (`build/Phase-10/Clot.app`, icon plus popover menu-bar templates) with `menubar/build.sh`, reuses exact Blood 0.0.22 or downloads the official pinned toolchain with SHA-256 verification into a cleaned temporary directory, supports `--offline`, verifies the local ad-hoc arm64 bundle (including `ClotLimit` presence/absence, `cmp` of notices/fonts/icon) and never installs/launches/publishes. CI runs `test-build-local.sh` and `--ci` for the offline suite and all four local builds. |
+| `build-dmg.sh` local ad-hoc DMG | Parked optional packaging check, not the release plan. Tested locally with the 0.11.9 preview and a removed ad-hoc 0.12.0 smoke test (2,419,518 bytes, 26 December 2026). Refuses output inside the input app, existing DMGs with unexpected files/wrong layout, and wrong/multi-line checksum files. No release DMG exists; ad-hoc images are not distributable or published. |
+| `test-dmg.sh` DMG regression tests | Optional manual offline tests in isolated temp directories; requires mounting temporary disk images with `hdiutil`, so not run in CI by default. |
+| `test-build-local.sh` local-build offline checks | Run in CI before `build-local.sh --ci`; fake shims, no network, no app build or launch. |
+| `build-dmg.sh --sign / --notarize` | Parked conditional code, implemented but untested; would require a separate owner decision, paid Apple Developer Program membership, Developer ID certificate and notary credentials. Not required or planned for the source-only release. |
+| `clot.rb` cask template | Parked template; `ruby -c` passes; owner/repo set to `Hazem-Samak/clot`; `version`/`sha256`/bundle-ID remain placeholders. Not in any tap and not part of the current plan. |
+| Homebrew tap / `brew install --cask clot` | Parked; not published and not part of the source-only release plan. |
+| `site/` website | Published at [hazem-samak.github.io/clot](https://hazem-samak.github.io/clot/) from the `gh-pages` branch (Pages HTTP 200 at 26 December 2026 check). Current `site/index.html` source presents the source-only **Build from source** path with `./packaging/build-local.sh` / `--popover`, has no binary/Homebrew download card, and states no donations are collected; owner should refresh `gh-pages` if the published copy still shows older placeholders. |
 | Public repository | Published at [Hazem-Samak/clot](https://github.com/Hazem-Samak/clot) (`main`; code commit `fca9fbf`; docs/verification/publication commit `2dbd002`; subsequent docs/site/packaging commits leave app code and tests unchanged), with issue templates and private vulnerability reporting. |
 | Domain, custom hosting | Not set up; the site uses GitHub Pages under `hazem-samak.github.io`. No custom domain. |
-| Developer ID signing, notarization, stapling | Blocked on Apple Developer Program approval and credentials. |
-| Launch at Login on a signed build | Blocked until a signed build exists; unverified (ad-hoc `SMAppService` returns NotFound). |
+| Developer ID signing, notarization, stapling | Parked, not part of the source-only release plan; would require a separate owner decision and paid membership/credentials. |
+| Launch at Login on a signed build | Not applicable to the source-only plan. Built-in `SMAppService` Launch at Login returns NotFound on ad-hoc builds; manual login via System Settings with a locally built app in a stable location is documented above (no registration, no account). |
 | In-app automatic updates | Design only in `docs/release.md`; no network code or dependencies added. |
-| Donation link | None; placeholder only, owner supplies URL. |
+| Donation link | None; the current site states **No donations are collected.** Owner may optionally supply a verified URL later. |

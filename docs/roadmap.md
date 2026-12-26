@@ -1,55 +1,29 @@
 # Clot roadmap
 
-**Approved 25 December 2026 · Frozen 0.12.0 Phase 10 preview (build 120) — Phase 14 Battery Info, History format v2, and Phase 16 interface work are implemented and offline-verified (final `--test` run and four ad-hoc bundle builds recorded 26 December 2026, early morning EET). The public source repository ([Hazem-Samak/clot](https://github.com/Hazem-Samak/clot); frozen 0.12.0 code commit `fca9fbf`, docs/verification/publication commit `2dbd002`, subsequent docs/site/packaging commits leave app code and tests unchanged) and website ([hazem-samak.github.io/clot](https://hazem-samak.github.io/clot/)) are published; there is no GitHub release/tag, signed binary/DMG, Homebrew tap or notarization, and the 0.12.0 UI has not been live-tested. The Phase 13 live session ran the 0.11.9 (build 119) bundle.**
+**Updated 26 December 2026.** Clot is a free, native macOS battery monitor.
+Distribute GPL-3.0-only source for Apple silicon. Keep the standard app
+read-only, local and usable without an account. The [0.12.0 preview](../menubar/README.md#phase-10-popover)
+is an explicit opt-in.
 
-Clot aims to be a free, open-source macOS battery manager that people can
-leave running every day. Keep the app native, lightweight and useful offline,
-with no account, telemetry, administrator access, privileged helper or manual
-Shortcuts setup.
-
-The 0.11.8 preview shipped persistent local History with 7-day and 30-day
-views; 0.11.9 added faster History encoding, wake/retry recovery and clearer
-charge-limit hints. A supervised live session on 25 December 2026 ran the
-**0.11.9** bundle and verified the interactive UI and History, the normal
-sleep/wake path, the daily reminder while Clot was closed, and short live
-resource samples; it also found the Launch at Login blocker for ad-hoc builds
-([0.11.9 record](phase-13-verification.md)).
-
-The current working tree is **0.12.0 (build 120)**, still the Phase 10 preview
-bundle (`local.clot.menubar.preview10`). It adds the **Battery Info** window and
-local CSV export (Phase 14), **History format v2** with aggregate capacity
-records and a discharging flag, **History chart inspection**, **menu-bar
-display options**, grouped Settings and first-launch onboarding (Phase 16),
-plus the completed Phase 15 desk research. **Phase 18:** the public source
-repository [Hazem-Samak/clot](https://github.com/Hazem-Samak/clot) and website
-[hazem-samak.github.io/clot](https://hazem-samak.github.io/clot/) are now
-published (no release/tag, DMG, Homebrew tap or custom domain yet).
-**Final offline verification was recorded on 26 December 2026 (early
-morning EET):** `./menubar/build.sh --test` exited 0 with 39 menu/state, 36
-panel, 273 preview and 12 policy tests in development and release (plus the
-offline notification bridge, offline History file bridge and 38 charge-status
-cases), and all four menu-bar variants built ad-hoc and passed `blood check`,
-`check_imports` and strict `codesign` verification. `build/Phase-10/Clot.app`
-reads back as `local.clot.menubar.preview10` 0.12.0 / 120 (arm64), while
-standard/Phase 9/Phase 8.6 read back 0.4.0/4, 0.9.1/91 and 0.8.6/86. These are
-synthetic/offline results only: **none of the 0.12.0 UI or v2 persistence/upgrade
-has been live-tested, there is no v2 codec benchmark or v2→v1-downgrade
-fixture, no release DMG exists (only a removed local ad-hoc 0.12.0 DMG smoke
-test), and nothing has been signed with a Developer ID or notarized; the source
-repository and website are public, but there is no signed binary release.** Live battery-alert
-delivery, a signed Launch at Login check, quantitative energy profiling,
-interactive failure paths, additional-model/OS validation and an independent
-security review remain open. See [Phase 13 live verification](phase-13-verification.md),
-[Compatibility and security](compatibility-security.md),
-[Advanced charging research](advanced-charging-research.md) and the
-[release runbook](release.md).
-
+- **Verified live:** [0.11.9 on one Mac](phase-13-verification.md), including
+  History v1, normal sleep/wake and a daily reminder while Clot was closed.
+- **Verified offline:** the [overnight review](overnight-review.md) covers
+  0.12.0 (120), the four local builds, compatibility guards and native views
+  rendered with synthetic readings. See the [History v2 report](history-v2.md)
+  before trying a different version.
+- **Next:** supervised 0.12.0 UI and persistence testing, more Mac and OS
+  combinations, a 24-hour stability and energy run, and external security review.
+  Live tests require separate approval.
 The checklists track planned work. For features available in the 0.12.0
 preview, see the [menu-bar guide](../menubar/README.md). Check off an item
 when its behavior has been verified and documented; for investigations,
 record the findings and any remaining limitations. Items below that are
 checked as implemented or investigated are explicitly marked offline-only
-where live verification is still pending.
+where live verification is still pending. Under the source-only release plan,
+binary packaging/signing/publication items are parked and conditional, not
+required work; Launch at Login uses the manual System Settings login-item
+workaround because `SMAppService` is unavailable on ad-hoc builds, and no
+login registration tests are planned.
 
 ## Phase 13 — Daily-driver reliability
 
@@ -68,7 +42,7 @@ verified and keeps the unplugged requirement.
 - [ ] Measure and reduce CPU use, memory use and energy consumption during idle monitoring and active use.
 - [x] Improve sleep and wake recovery, including stale readings and missed samples.
 - [ ] Verify real notification permissions, battery alerts and daily reminder delivery while Clot is closed.
-- [ ] Verify Launch at Login registration, startup and removal on macOS.
+- [ ] Verify Launch at Login registration, startup and removal on macOS. *Built-in `SMAppService` registration is not planned/tested under the source-only plan; manual System Settings → General → Login Items (+/–, stable app copy) is documented instead. A signed-build registration test is conditional only.*
 - [x] Improve error messages and recovery when readings or charge-limit checks fail.
 - [x] Investigate a reliable, read-only battery temperature source.
 - [x] Investigate whether confirmed charge-limit changes can be made safely while plugged in. Keep the current unplugged requirement until verified.
@@ -125,16 +99,25 @@ persisted after relaunch. Live battery-alert delivery was not observed: the
 battery stayed at 80% on AC with the saved limit at 80% and reported Not
 charging, and no adapter plug/unplug was performed. Pending reminder removal
 past a future slot was not waited; offline and simulated tests cover the
-trigger logic and cancellation.
+trigger logic and cancellation. To avoid lock-screen/Notification Center
+exposure, leave battery alerts and reminders off (or turn them off and clear
+delivered notifications); History and CSV exports can also appear in backups,
+so exclude or delete them if that matters.
 
-**Launch at Login (still open).** The 25 December 2026 session was blocked
-before registration: Settings showed Launch at Login disabled with
-`Clot isn’t listed in Login Items.` and `SMAppService.mainAppService.status`
-returned NotFound (3) both from the build path and from a temporary
-`/Applications` copy. The bundle is ad-hoc signed with no team identifier, and
-no valid code-signing identity was available. Registration, logout/restart
-startup and removal were not exercised; the item needs a signed build
-(Phase 18) or further investigation.
+**Launch at Login (still open; manual alternative for source-only builds).**
+The 25 December 2026 session was blocked before registration: Settings showed
+Launch at Login disabled with `Clot isn’t listed in Login Items.` and
+`SMAppService.mainAppService.status` returned NotFound (3) both from the build
+path and from a temporary `/Applications` copy. The bundle is ad-hoc signed
+with no team identifier, and no valid code-signing identity was available. The
+in-app `SMAppService` path remains unavailable on ad-hoc/local builds, and no
+login registration tests are planned under the source-only release plan. The
+documented alternative is for the user to copy a locally built app to a stable
+location (for example `/Applications`) and add/remove it manually with **+**/**–**
+in **System Settings → General → Login Items & Extensions** (Login Items on
+macOS 13); the build script never installs or registers the app, and replacing
+an ad-hoc bundle may require re-adding it. A signed-build Launch at Login test
+is conditional only if a signed binary release is ever chosen.
 
 The redacted session record, per-check results and cleanup checklist are in
 [Phase 13 live verification](phase-13-verification.md). Interactive failure
@@ -170,12 +153,25 @@ five-minute buckets; the runtime (24h) estimate is History-derived (not the
 live session estimate) and is shown only when the newest recorded sample is at
 most 30 minutes old; CSV export runs only on an explicit click and writes 13
 aggregate columns with UTC timestamps to `~/Downloads/Clot-History-YYYYMMDD-HHMMSS.csv`.
-Offline coverage: 12 Health, 37 Insights, 31 store-v2, 40 History and 10 flow
-tests; the final recorded run on 26 December 2026 passed the full preview
-suite in development and release (39/36/273/12 across suites) and built the
-0.12.0 Phase-10 bundle ad-hoc (readback 0.12.0 / 120). **No Battery Info or
-CSV-export UI has been live-tested or visually verified, and no v2 codec
-benchmark is recorded.**
+Historical offline coverage in the recorded 26 December 2026 early-morning
+run: 12 Health, 37 Insights, 31 store-v2, 40 History and 10 flow tests passed
+with the full preview suite in development and release (39/36/273/12 across
+suites), and the 0.12.0 Phase-10 bundle built ad-hoc (readback 0.12.0 / 120).
+The current snapshot corrects the estimates (charging sessions use the
+confirmed latest reading timestamp of their first and last charging buckets;
+daily energy accumulates fractional watt-hours and rounds once per day), shows
+unsaved state when a History save fails, writes CSV through a separate atomic
+no-clobber path that never overwrites an existing file (Clear History does not
+delete exports), and records a synthetic v2 codec benchmark plus a modeled
+v1-only downgrade fixture in [History v2](history-v2.md) (the fixture models
+the documented v1 reader; it is not the original older binary). The
+final offline run for the current snapshot passed 39 menu/state, 39 panel,
+283 preview and 12 policy tests in development and release, with 38
+charge-status cases, 62 fake PowerUI cases, and both notification and History
+file bridges; preview includes 33 store, 40 Insights, 27 settings-model and 5
+selection tests ([overnight-review.md](overnight-review.md)); the 273-preview
+totals above remain historical for the original code. **No Battery Info or
+CSV-export UI has been live-tested.**
 
 ## Phase 15 — Advanced charging research
 
@@ -237,13 +233,17 @@ shows effective mode); keyboard/VoiceOver/readability improvements including
 cleared Return modifier masks; five-page first-launch onboarding
 (`ClotOnboardingSeen`, Skip/Back/Continue/Get Started, Return/Escape); and
 Settings grouped under **Appearance & power** and **Menu-bar & startup**.
-Covered offline by 273 preview tests (40 History including 6 caption-formatter
-tests, 10 flow, 25 settings-model, 8 onboarding-model, 37 Insights, etc.) —
-passed in the recorded 26 December 2026 final run in development and release,
-with the 0.12.0 bundle built ad-hoc (readback 0.12.0 / 120) — and by static
-and built-bundle symbol checks. **Not verified live:** every new window, onboarding,
+Covered offline by the final recorded 26 December 2026 run
+([overnight-review.md](overnight-review.md)): **39 menu/state, 39 panel, 283
+preview and 12 policy** tests in development and release, 38 charge-status
+cases, 62 fake PowerUI cases, and both notification and History file bridges
+passed; preview includes 40 History, 10 flow, 20 load, 33 store, 12 Health, 40
+Insights, 27 settings-model, 8 onboarding-model and 5 selection tests. The
+0.12.0 bundle built ad-hoc (readback 0.12.0 / 120), and static and built-bundle
+symbol checks passed. The original recorded run's 273 preview tests (31 store,
+37 Insights, 25 settings-model, 2 selection) are preserved as historical. **Not verified live:** every new window, onboarding,
 Settings picker, History inspection interaction, Reduce Motion behavior and
-VoiceOver output in a running app; no screenshots were regenerated for 0.12.0.
+VoiceOver output in a running app; guide screenshots were not regenerated from a live app (the revised site uses 0.12.0 popover and Battery Info views rendered offline with synthetic readings).
 
 ## Phase 17 — Compatibility and security
 
@@ -264,14 +264,22 @@ open.** Only Mac16,12 on macOS 27.3 (26C62) has live evidence; no other Apple
 silicon MacBook, macOS 13–26/27.0–27.2 build or Intel Mac has been validated
 (artifacts are arm64-only). The charge-limit child checks the exact host/build,
 method signatures, option list, enabled flag and power source and fails closed;
-monitoring is independent of charging. The final 0.12.0 offline verification
-(26 December 2026) confirmed the built-bundle boundary: the new
-History/Battery Info/onboarding selectors are present only in the Phase-10
-binary and absent from standard, Phase 9 and Phase 8.6. **Additional models/OS
-builds, a distinct unsupported-host message in the popover, an independent
-security review and extended stability runs are NOT done** — the two
-"detect/future macOS" items are only partly addressed by the existing
-fail-closed guards and the written update protocol. See the [compatibility and security](compatibility-security.md)
+monitoring is independent of charging. The historical final 0.12.0 offline
+verification (26 December 2026, early morning EET) confirmed the built-bundle
+boundary: the new History/Battery Info/onboarding selectors are present only
+in the Phase-10 binary and absent from standard, Phase 9 and Phase 8.6. The
+current post-mission snapshot adds a read-only host/OS/arm64 preflight in the
+popover, an explicit arm64 rule in the child host gate, a final host recheck
+immediately before a confirmed write, distinct non-retry unsupported-host/build
+status and copy (instead of inviting a retry), sticky blocking after an
+unconfirmed or abnormal review until Clot restarts, and fake guard tests,
+verified by the final offline run recorded in [overnight-review.md](overnight-review.md)
+(39/39/283/12 in development and release, 38 charge-status cases, 62 fake
+PowerUI cases, both bridges). **Additional models/OS
+builds, live 0.12.0 hardware/UI checks, quantitative energy, an independent
+external security review and extended stability runs are NOT done** — the two
+"detect/future macOS" items are only partly addressed by the fail-closed guards,
+the current-tree changes and the written update protocol. See the [compatibility and security](compatibility-security.md)
 evidence matrix, [battery temperature](battery-temperature.md) and
 [plugged-in charge limits](plugged-in-charge-limit.md). Each live check needs
 fresh approval and the protocol in
@@ -279,30 +287,33 @@ fresh approval and the protocol in
 
 ## Phase 18 — Public release
 
-Plan for free, direct distribution. Keep donations optional and retain
-Clot’s branding. Review [licensing and third-party assets](../README.md#license)
-before publishing. The public source repository
-([Hazem-Samak/clot](https://github.com/Hazem-Samak/clot)) and website
-([hazem-samak.github.io/clot](https://hazem-samak.github.io/clot/)) are
-published; release tooling is in [`docs/release.md`](release.md),
-[`packaging/`](../packaging/README.md) and [`site/`](../site/README.md).
-**No GitHub release or tag, signed binary/DMG, Homebrew tap or notarization
-exists yet — there is nothing downloadable to install.**
+Use [reviewed source](release.md) for distribution. Anyone with Apple silicon
+and Command Line Tools can run `./packaging/build-local.sh`. The build needs
+no Apple account, membership or certificate. For automatic startup, add a
+stable local copy in System Settings → General → Login Items.
 
-- [x] Prepare and publish the public GitHub repository. *Published at [Hazem-Samak/clot](https://github.com/Hazem-Samak/clot): default branch `main`; first/code commit `fca9fbf` ("Clot 0.12.0: battery intelligence, premium UI, and release preparation"; 186 tracked files at that commit); docs/verification/publication commit `2dbd002`; subsequent commits are documentation/site/packaging-only and leave app code and tests unchanged; `build/`, `dist/`, `.blood/`, `hello/`, `/clot`, design-dropdown mocks and `.DS_Store` excluded via `.gitignore`; issue templates (`bug_report.yml`, `feature_request.yml`, `config.yml`) under `.github/ISSUE_TEMPLATE/`; private vulnerability reporting enabled; no Discussions. Optional follow-ups: branch/tag protection, remote CI status check.*
-- [x] Distribute source under GPL-3.0-only with the required notices. *The public `main` tree carries `LICENSE` (GPL-3.0-only), `THIRD_PARTY_NOTICES.md`, and the OpenMono fonts with `OFL.txt` and matching hashes. No tagged binary release exists yet, so no per-release source tag/archive has been created.*
-- [x] Launch the official website with supported hardware and known limitations. *Published at [https://hazem-samak.github.io/clot/](https://hazem-samak.github.io/clot/) via GitHub Pages from the orphan `gh-pages` branch (built from `site/` via `git subtree split`), also set as the repository homepage; a read-only curl check on 26 December 2026 returned HTTP 200. Download, Homebrew and donation entries remain placeholders; no custom domain.*
-- [ ] Provide a downloadable DMG installer. *`packaging/build-dmg.sh` is ready; it was tested locally with the ad-hoc 0.11.9 preview and a removed local ad-hoc 0.12.0 smoke test (2,419,518 bytes; not published). No release DMG exists and ad-hoc DMGs must not be published. Blocked on Developer ID signing and notarization.*
-- [ ] Support installation through Homebrew. *`packaging/clot.rb` Cask template only (`ruby -c` passes; owner/repo set to `Hazem-Samak/clot`, `sha256` and bundle-ID placeholders remain); no tap is published.*
-- [ ] Add optional automatic updates while preserving offline use. *Design only in `docs/release.md`; no updater code, network code or dependencies were added.*
-- [ ] Offer a way to donate without restricting features. *Policy and site placeholder only; no live donation URL. Features are never gated.*
-- [ ] Arrange Developer ID signing and notarization when Apple Developer membership is approved. *Blocked: 0 signing identities, no membership/certificate/notary credentials; 0.12.0 is ad-hoc local only and no notarization has been attempted.*
+- [x] Publish the [GitHub repository](https://github.com/Hazem-Samak/clot)
+  with issue templates and private vulnerability reporting.
+- [x] Include the [GPL license and third-party notices](../README.md#license)
+  in source and local builds, including the OpenMono font license.
+- [x] Publish the [website](https://hazem-samak.github.io/clot/) with hardware
+  limitations. GitHub Pages serves `gh-pages` independently of `main`.
+- [x] Provide a [local build](../packaging/README.md) that verifies the
+  compiler download and the finished bundles.
+- [ ] After approval, [deploy the revised site](../site/README.md) and
+  check the live page, links and assets.
 
+Developer ID signing, notarization, a public DMG, a Homebrew cask and
+automatic updates are outside this plan. The local DMG tests check packaging
+behavior only. No payment or donation is required for any feature.
 ## Verification and approvals
 
 Use the [scoped offline suite](../CONTRIBUTING.md#development-and-verification)
 for routine checks. Batch physical tests where possible and record simulated
 results separately from hardware observations. Live charging changes and
 PowerUI diagnostics each require fresh, explicit approval. Obtain separate
-approval before real permission prompts, login registration, publication
-or paid enrollment.
+approval before real permission prompts, publication, paid enrollment, or any
+signed binary release. Under the source-only plan, Apple Developer Program
+membership, Developer ID signing, notarization, binary/tap/cask publication
+and updater work are not scheduled; login registration tests are not planned
+(use the manual System Settings login-item path for local ad-hoc builds).

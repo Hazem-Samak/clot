@@ -10,6 +10,16 @@ pub enum LimitResult {
     Unconfirmed
 }
 
+/// Only an ambiguous post-write result blocks future popover reviews.
+priv const REVIEW_UNCONFIRMED_EXIT: u8 = 1u8
+
+priv fn review_exit_code(result: LimitResult) -> u8 {
+    match result {
+        .Unconfirmed => REVIEW_UNCONFIRMED_EXIT,
+        _ => 0u8,
+    }
+}
+
 /// The single canonical ordered set of offered limits. Mapping, selection and
 /// exact option-list validation all derive from this array.
 priv const LIMIT_CHOICES: [i64; 5] = [80i64, 85i64, 90i64, 95i64, 100i64]

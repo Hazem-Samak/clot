@@ -142,12 +142,11 @@ priv fn history_confirm_clear() -> bool needs { ClotSys, ClotLauncherSys, std.me
         ClotLauncherSys.activate_ignoring_other_apps(app, true)
     }
     let .Some(allocated) = ClotSys.alloc(ClotLauncherSys.nsalert_cls()) else { return false }
+    // -init consumes the +1 allocation, including on failure; releasing it again here
+    // would be a double release.
     let alert = match ClotSys.init(allocated) {
         .Some(found) => found,
-        .None => {
-            ClotSys.objc_release(allocated)
-            return false
-        }
+        .None => return false,
     }
     ClotLauncherSys.alert_set_message_text(alert, nsstr("Clear History?"))
     ClotLauncherSys.alert_set_informative_text(alert, nsstr("This removes saved battery and power history from this Mac. Your current reading and preferences are not affected."))
@@ -202,7 +201,11 @@ priv fn history_action(this: std.ffi.Ptr<u8>, ptr: std.ffi.Ptr<u8>, cmd: Sel, se
         live.surface.history_save_failed = false
         live.surface.history_inspect = -1i64
         write_platform(live_ptr, live)
+        // Clear also empties the in-memory snapshot shown by Battery Info. Repaint it if
+        // visible (or cancel its expiry timer when hidden) so it cannot show cleared data.
+        refresh_visible_insights(live)
         if !paint_history(live) {
+            PopSys.dismiss(live.surface.chart)
             show_alert("History unavailable", "Clot could not display battery history.")
         }
         return

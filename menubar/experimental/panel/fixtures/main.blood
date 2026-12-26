@@ -1,0 +1,216 @@
+namespace limitpanel
+
+// Offline guard-drift fixture. Calls the production read/guard functions in
+// powerui.blood against isolated fake Objective-C classes. Never loads or
+// touches the real PowerUI framework or any power/hardware API.
+
+extern service FixtureSys {
+    fn select(name: std.ffi.CStr) -> std.ffi.Ptr<u8> = "clot_fixture_select";
+    fn setter_calls() -> u64 = "clot_fixture_setter_calls";
+}
+
+priv fn signatures_match(name: std.ffi.CStr) -> bool needs { FixtureSys, ProbeSys } {
+    let cls = FixtureSys.select(name)
+    if cls.is_null() { return false }
+    powerui_check_signatures(cls)
+}
+
+priv fn capture_options_case(name: std.ffi.CStr) -> Option<Vec<i64>> needs { FixtureSys, ProbeSys, std.Unsafe } {
+    let cls = FixtureSys.select(name)
+    if cls.is_null() { return .None }
+    let client = match powerui_new_client(cls) {
+        .Some(c) => c,
+        .None => return .None,
+    }
+    defer { ProbeSys.objc_release(client) }
+    let sel = ProbeSys.sel_register_name(c"availableChargeLimitsWithError:")
+    powerui_capture_options(client, sel)
+}
+
+priv fn read_client_case(name: std.ffi.CStr) -> Option<u8> needs { FixtureSys, ProbeSys, std.Unsafe } {
+    let cls = FixtureSys.select(name)
+    if cls.is_null() { return .None }
+    let client = match powerui_new_client(cls) {
+        .Some(c) => c,
+        .None => return .None,
+    }
+    defer { ProbeSys.objc_release(client) }
+    powerui_read_client(client)
+}
+
+priv fn options_valid(name: std.ffi.CStr, want_len: u64, want: [i64]) -> bool needs { FixtureSys, ProbeSys, std.Unsafe } {
+    let values = match capture_options_case(name) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if values.len() != want_len { return false }
+    let i: u64 = 0u64
+    while i < want.len() {
+        if values[i] != want[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn options_rejected(name: std.ffi.CStr) -> bool needs { FixtureSys, ProbeSys, std.Unsafe } {
+    capture_options_case(name).is_none() && read_client_case(name).is_none()
+}
+
+priv fn read_rejected(name: std.ffi.CStr) -> bool needs { FixtureSys, ProbeSys, std.Unsafe } {
+    read_client_case(name).is_none()
+}
+
+priv fn read_accepts(name: std.ffi.CStr, want: u8) -> bool needs { FixtureSys, ProbeSys, std.Unsafe } {
+    read_client_case(name) == .Some(want)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { FixtureSys, ProbeSys, std.Unsafe } {
+        let token = match ProbeSys.pool_push() {
+            .Some(t) => t,
+            .None => return 1u8,
+        }
+        defer { ProbeSys.pool_pop(token) }
+
+        let cases: u64 = 0u64
+        let exact = [80i64, 85i64, 90i64, 95i64, 100i64]
+        let reordered = [85i64, 80i64, 90i64, 95i64, 100i64]
+        let added = [80i64, 85i64, 90i64, 95i64, 100i64, 50i64]
+        let removed = [80i64, 85i64, 90i64, 95i64]
+        let changed = [80i64, 85i64, 90i64, 95i64, 99i64]
+        let many = [1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64, 8i64, 9i64, 10i64, 11i64, 12i64, 13i64, 14i64, 15i64, 16i64, 17i64, 18i64, 19i64, 20i64, 21i64, 22i64, 23i64, 24i64, 25i64, 26i64, 27i64, 28i64, 29i64, 30i64, 31i64, 32i64]
+
+        if !signatures_match(c"sig-good") { return 10u8 }
+        cases += 1u64
+        if !signatures_match(c"sig-drift-control") { return 9u8 }
+        cases += 1u64
+        if signatures_match(c"sig-missing-alloc") { return 11u8 }
+        cases += 1u64
+        if signatures_match(c"sig-missing-init") { return 12u8 }
+        cases += 1u64
+        if signatures_match(c"sig-missing-supported") { return 13u8 }
+        cases += 1u64
+        if signatures_match(c"sig-missing-options") { return 14u8 }
+        cases += 1u64
+        if signatures_match(c"sig-missing-limit") { return 15u8 }
+        cases += 1u64
+        if signatures_match(c"sig-missing-enabled") { return 16u8 }
+        cases += 1u64
+        if signatures_match(c"sig-missing-setter") { return 17u8 }
+        cases += 1u64
+        if signatures_match(c"sig-renamed-supported") { return 18u8 }
+        cases += 1u64
+        if signatures_match(c"sig-renamed-setter") { return 19u8 }
+        cases += 1u64
+        if signatures_match(c"sig-retyped-alloc") { return 20u8 }
+        cases += 1u64
+        if signatures_match(c"sig-retyped-init-ret") { return 21u8 }
+        cases += 1u64
+        if signatures_match(c"sig-retyped-init-arg") { return 22u8 }
+        cases += 1u64
+        if signatures_match(c"sig-retyped-supported-ret") { return 23u8 }
+        cases += 1u64
+        if signatures_match(c"sig-retyped-supported-args") { return 24u8 }
+        cases += 1u64
+        if signatures_match(c"sig-retyped-options-ret") { return 25u8 }
+        cases += 1u64
+        if signatures_match(c"sig-retyped-options-arg") { return 26u8 }
+        cases += 1u64
+        if signatures_match(c"sig-retyped-limit-ret") { return 27u8 }
+        cases += 1u64
+        if signatures_match(c"sig-retyped-limit-arg") { return 28u8 }
+        cases += 1u64
+        if signatures_match(c"sig-retyped-enabled-ret") { return 29u8 }
+        cases += 1u64
+        if signatures_match(c"sig-retyped-enabled-arg") { return 30u8 }
+        cases += 1u64
+        if signatures_match(c"sig-retyped-setter-ret") { return 31u8 }
+        cases += 1u64
+        if signatures_match(c"sig-retyped-setter-limit") { return 32u8 }
+        cases += 1u64
+        if signatures_match(c"sig-retyped-setter-error") { return 33u8 }
+        cases += 1u64
+
+        if !options_valid(c"options-valid", 5u64, exact) { return 40u8 }
+        cases += 1u64
+        if !read_accepts(c"options-valid", 80u8) { return 41u8 }
+        cases += 1u64
+        if !read_accepts(c"read-limit-100", 100u8) { return 42u8 }
+        cases += 1u64
+        if !options_valid(c"options-reordered", 5u64, reordered) { return 43u8 }
+        cases += 1u64
+        if !read_rejected(c"options-reordered") { return 44u8 }
+        cases += 1u64
+        if !options_valid(c"options-added", 6u64, added) { return 45u8 }
+        cases += 1u64
+        if !read_rejected(c"options-added") { return 46u8 }
+        cases += 1u64
+        if !options_valid(c"options-removed", 4u64, removed) { return 47u8 }
+        cases += 1u64
+        if !read_rejected(c"options-removed") { return 48u8 }
+        cases += 1u64
+        if !options_valid(c"options-changed", 5u64, changed) { return 49u8 }
+        cases += 1u64
+        if !read_rejected(c"options-changed") { return 50u8 }
+        cases += 1u64
+        if !options_valid(c"options-32", 32u64, many) { return 51u8 }
+        cases += 1u64
+        if !read_rejected(c"options-32") { return 52u8 }
+        cases += 1u64
+
+        if !options_rejected(c"options-nil") { return 60u8 }
+        cases += 1u64
+        if !options_rejected(c"options-error") { return 61u8 }
+        cases += 1u64
+        if !options_rejected(c"options-non-array-string") { return 62u8 }
+        cases += 1u64
+        if !options_rejected(c"options-non-array-dictionary") { return 63u8 }
+        cases += 1u64
+        if !options_rejected(c"options-empty") { return 64u8 }
+        cases += 1u64
+        if !options_rejected(c"options-duplicated") { return 65u8 }
+        cases += 1u64
+        if !options_rejected(c"options-float") { return 66u8 }
+        cases += 1u64
+        if !options_rejected(c"options-out-of-range-low") { return 67u8 }
+        cases += 1u64
+        if !options_rejected(c"options-out-of-range-high") { return 68u8 }
+        cases += 1u64
+        if !options_rejected(c"options-non-number") { return 69u8 }
+        cases += 1u64
+        if !options_rejected(c"options-boolean") { return 70u8 }
+        cases += 1u64
+        if !options_rejected(c"options-too-many") { return 71u8 }
+        cases += 1u64
+
+        if !read_rejected(c"read-supported-false") { return 80u8 }
+        cases += 1u64
+        if !read_rejected(c"read-enabled-zero") { return 81u8 }
+        cases += 1u64
+        if !read_rejected(c"read-enabled-invalid") { return 82u8 }
+        cases += 1u64
+        if !read_rejected(c"read-enabled-invalid-large") { return 83u8 }
+        cases += 1u64
+        if !read_rejected(c"read-enabled-error") { return 84u8 }
+        cases += 1u64
+        if !read_rejected(c"read-limit-error") { return 85u8 }
+        cases += 1u64
+        if !read_rejected(c"read-limit-zero") { return 86u8 }
+        cases += 1u64
+        if !read_rejected(c"read-limit-79") { return 87u8 }
+        cases += 1u64
+        if !read_rejected(c"read-limit-81") { return 88u8 }
+        cases += 1u64
+        if !read_rejected(c"read-limit-255") { return 89u8 }
+        cases += 1u64
+
+        if !read_rejected(c"client-init-nil") { return 90u8 }
+        cases += 1u64
+
+        if FixtureSys.setter_calls() != 0u64 { return 91u8 }
+        cases += 1u64
+
+        std.sys.Stdio.write_out("Offline PowerUI guards: ${cases} cases passed\n")?
+        0u8
+    }
+}

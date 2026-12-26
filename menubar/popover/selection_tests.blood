@@ -33,3 +33,73 @@ test "review needs an authorized fresh and distinct pair" {
     assert allow_review(80, 85, 1, 60_000_000_000u64, true)
     assert !allow_review(80, 85, 1, 60_000_000_001u64, true)
 }
+
+test "parent host preflight is exact and fails closed on sysctl failure or malformed values" {
+    assert pop_sysctl_value_ok("Mac16,12", 8, "Mac16,12")
+    assert pop_sysctl_value_ok("Mac16,12\0", 9, "Mac16,12")
+    assert pop_sysctl_value_ok("26C62", 5, "26C62")
+    assert pop_sysctl_value_ok("26C62\0", 6, "26C62")
+    assert pop_sysctl_value_ok("arm64", 5, "arm64")
+    assert pop_sysctl_value_ok("arm64\0", 6, "arm64")
+    assert !pop_sysctl_value_ok("Mac16,13", 8, "Mac16,12")
+    assert !pop_sysctl_value_ok("Mac16,120", 9, "Mac16,12")
+    assert !pop_sysctl_value_ok("26C63", 5, "26C62")
+    assert !pop_sysctl_value_ok("26C620", 6, "26C62")
+    assert !pop_sysctl_value_ok("x86_64", 6, "arm64")
+    assert !pop_sysctl_value_ok("arm64e", 6, "arm64")
+    assert !pop_sysctl_value_ok("", 0, "Mac16,12")
+    assert !pop_sysctl_value_ok("Mac16,12", 0, "Mac16,12")
+    assert !pop_sysctl_value_ok("Mac16,12", 65, "Mac16,12")
+    assert !pop_sysctl_value_ok("Mac16,12", 9, "Mac16,12")
+    assert !pop_sysctl_value_ok("\0Mac16,12", 9, "Mac16,12")
+    assert !pop_sysctl_value_ok("Mac16,12\0X", 10, "Mac16,12")
+    assert !pop_sysctl_value_ok("Mac16,12X\0", 10, "Mac16,12")
+    assert pop_host_rule(true, true, true)
+    assert !pop_host_rule(false, true, true)
+    assert !pop_host_rule(true, false, true)
+    assert !pop_host_rule(true, true, false)
+    assert !pop_host_rule(false, false, false)
+}
+
+test "unsupported read exit is distinct from malformed values and signals" {
+    assert READ_UNSUPPORTED_CODE == 3i32
+    assert CURRENT_UNSUPPORTED == 2u64
+    assert !offered(CURRENT_UNSUPPORTED)
+    assert read_result(READ_UNSUPPORTED_CODE, 1) == CURRENT_UNSUPPORTED
+    assert read_result(READ_UNSUPPORTED_CODE, 2) == 0
+    assert read_result(READ_UNSUPPORTED_CODE, 0) == 0
+    assert read_result(2, 1) == 0
+    assert read_result(0, 1) == 0
+    assert read_result(-3, 1) == 0
+    assert read_result(3, 1) == CURRENT_UNSUPPORTED
+    for i in 0..5 {
+        let n = 80u64 + i * 5u64
+        assert read_result(n.to_i32(), 1) == n
+        assert read_result(n.to_i32(), 2) == 0
+    }
+    let i: u64 = 0u64
+    while i < 256u64 {
+        let code = i.to_i32()
+        let expected = if offered(i) { i } else if code == READ_UNSUPPORTED_CODE { CURRENT_UNSUPPORTED } else { 0u64 }
+        assert read_result(code, 1) == expected
+        if i != 0u64 { assert read_result(code, 2) == 0 }
+        i += 1u64
+    }
+}
+
+test "abnormal review exits block stickily and relaunch resets" {
+    assert !review_blocked(false, 0, 1)
+    assert review_blocked(false, 1, 1)
+    assert review_blocked(false, 2, 1)
+    assert review_blocked(false, 0, 2)
+    assert review_blocked(false, -1, 2)
+    assert review_blocked(true, 0, 1)
+    assert review_blocked(true, 0, 2)
+    let i: u64 = 1u64
+    while i < 256u64 {
+        assert review_blocked(false, i.to_i32(), 1)
+        i += 1u64
+    }
+    // A fresh process (relaunch) starts with prior=false and a clean normal exit.
+    assert !review_blocked(false, 0, 1)
+}

@@ -102,7 +102,7 @@ priv fn present_window(p: Platform, window: Obj) needs { ClotSys, PopSys, ClotLa
 
 // A switch sends its new state. NSMenuItem sends the previous checkmark.
 // Both go through the same fresh login check and verification.
-priv fn preference_action(this: std.ffi.Ptr<u8>, cmd: Sel, sender: Obj) needs { PopSys, ClotSys, ClotLauncherSys, SettingsSys, OverviewSys, DetailSys, PowerSourcesSys, InsightsSys, std.Unsafe, std.mem.Arena } {
+priv fn preference_action(this: std.ffi.Ptr<u8>, cmd: Sel, sender: Obj) needs { PopSys, ClotSys, ClotLauncherSys, SettingsSys, OverviewSys, DetailSys, PowerSourcesSys, std.Unsafe, std.mem.Arena } {
     let .Some(ptr) = platform_from_self(this) else { return }
     let p = read_platform(ptr)
     let window = p.surface.settings
@@ -145,7 +145,6 @@ priv fn preference_action(this: std.ffi.Ptr<u8>, cmd: Sel, sender: Obj) needs { 
         let _ = paint_settings(p)
         repaint_alerts(p)
         repaint_onboarding(p)
-        repaint_insights(p)
         update_surface(ptr)
         return
     }

@@ -43,6 +43,19 @@ priv fn empty_surface() -> Surface {
 }
 
 priv fn release_surface(s: Surface, observer: Obj) needs { PopSys, ClotSys } {
+    // Cancel every delayed selector before releasing its target token, so no callback can
+    // run after teardown.
+    if observer.raw != 0 {
+        if s.reader.raw != 0 {
+            PopSys.cancel_timer(PopSys.base_class(), observer, ClotSys.sel_register_name(c"clotReadFinished:").raw, s.reader)
+        }
+        if s.pop.raw != 0 {
+            PopSys.cancel_timer(PopSys.base_class(), observer, ClotSys.sel_register_name(c"clotExpire:").raw, s.pop)
+        }
+        if s.insights.raw != 0 {
+            PopSys.cancel_timer(PopSys.base_class(), observer, ClotSys.sel_register_name(c"clotInsightsExpire:").raw, s.insights)
+        }
+    }
     stop_power(observer, s.pop)
     if s.alerts.raw != 0 {
         PopSys.dismiss(s.alerts)
@@ -80,7 +93,7 @@ priv fn install_surface(cls: Obj) -> bool needs { PopSys, ClotSys } {
         c"clotReminder:", c"clotReminderHour:", c"clotReminderMinute:", c"clotReminderStatus:",
         c"clotStartAlert:", c"clotStopAlert:", c"clotThreshold:", c"clotAlertSystem:", c"clotAlertsDone:",
         c"clotHistory:", c"clotHistoryRange:", c"clotHistoryMetric:", c"clotHistoryRefresh:", c"clotHistoryDone:", c"clotHistoryClear:", c"clotHistoryInspect:",
-        c"clotBatteryInfo:", c"clotInsightsDone:", c"clotInsightsExport:",
+        c"clotBatteryInfo:", c"clotInsightsDone:", c"clotInsightsExport:", c"clotInsightsExpire:",
         c"clotOnboardingNext:", c"clotOnboardingBack:", c"clotOnboardingSkip:"] {
         if ClotSys.class_add_method(cls, ClotSys.sel_register_name(name), PopSys.surface_imp().raw(), METHOD_TYPES_VOID_ID) == 0u8 { return false }
     }
@@ -104,8 +117,40 @@ priv fn surface_ready(p: Platform) -> bool {
         p.state.reading.percentage.is_some() && !p.surface.blocked
 }
 
+// The Phase 10 fallback menu is monitoring-only for charge changes; the popover owns read/review.
+priv fn legacy_limit_menu() -> bool { false }
+
+@repr(C) @derive(Copy) priv struct PopSysctlBuf { bytes: [u8; 64] }
+@repr(C) priv struct PopSysctlSize { value: u64 }
+
+// Read-only host preflight. Only hw.model, kern.osversion and hw.machine are read;
+// newp is None so no value can be written.
+priv extern service HostCheckSys {
+    fn sysctlbyname(name: std.ffi.CStr, mut oldp: PopSysctlBuf, mut oldlenp: PopSysctlSize, newp: Option<PopSysctlBuf>, newlen: u64) -> i32 = "sysctlbyname"
+}
+
+priv fn pop_sysctl_equals(name: std.ffi.CStr, want: str) -> bool needs { HostCheckSys, std.Unsafe } {
+    let buf = PopSysctlBuf { bytes: [0; 64] }
+    let size = PopSysctlSize { value: 64 }
+    let r = HostCheckSys.sysctlbyname(name, mut buf, mut size, Option.None, 0)
+    r == 0 && pop_sysctl_value_ok(buf.bytes, size.value, want)
+}
+
+// Exact same host allowlist as ClotLimit: Mac16,12, build 26C62, arm64. Any
+// sysctl failure or malformed/truncated value fails closed.
+priv fn popover_host_supported() -> bool needs { HostCheckSys, std.Unsafe } {
+    pop_host_rule(
+        pop_sysctl_equals(c"hw.model", "Mac16,12"),
+        pop_sysctl_equals(c"kern.osversion", "26C62"),
+        pop_sysctl_equals(c"hw.machine", "arm64"),
+    )
+}
+
 priv fn surface_hint(p: Platform, now: u64) -> str {
     if p.surface.blocked { return "Check charge limit in System Settings" }
+    if p.surface.current == CURRENT_UNSUPPORTED {
+        return "Limits unavailable on this Mac or OS"
+    }
     if p.surface.current == 1 { return "" }
     if !offered(p.surface.current) { return "Couldn’t read charge limit · Try Refresh" }
     if !current_session(p.surface.opened, now) { return "Refresh to review a new limit" }
@@ -155,6 +200,11 @@ priv fn update_surface(ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, OverviewSy
     if p.surface.chart.raw != 0 && PopSys.window_visible(p.surface.chart) {
         provide { std.mem.Arena } { let _ = paint_history(p) }
     }
+    // Ordinary History updates (and theme changes) also refresh an open Battery Info window.
+    // Only a visible window gets a coalesced repaint; hidden windows and timers stay idle.
+    if p.surface.insights.raw != 0 && PopSys.window_visible(p.surface.insights) {
+        schedule_insights_refresh(p)
+    }
     if p.surface.pop.raw == 0 || !PopSys.shown(p.surface.pop) { return }
     provide { std.mem.Arena } {
         if !surface_render(ptr) { surface_fallback(p) }
@@ -187,7 +237,7 @@ priv fn surface_result(ptr: std.ffi.Ptr<u8>, task: Obj) needs { ClotSys, PopSys,
 }
 
 // Never poll the battery limit while idle. Only a user open or refresh starts a reader.
-priv fn surface_open(ptr: std.ffi.Ptr<u8>, button: Obj, refresh: bool) needs { ClotSys, PopSys, ClotLauncherSys, StoreSys, OverviewSys, SettingsSys, DetailSys, PowerSourcesSys, std.Unsafe, std.mem.Arena } {
+priv fn surface_open(ptr: std.ffi.Ptr<u8>, button: Obj, refresh: bool) needs { ClotSys, PopSys, ClotLauncherSys, HostCheckSys, StoreSys, OverviewSys, SettingsSys, DetailSys, PowerSourcesSys, std.Unsafe, std.mem.Arena } {
     let initial = read_platform(ptr)
     if !refresh && initial.surface.pop.raw != 0 && PopSys.shown(initial.surface.pop) {
         PopSys.dismiss(initial.surface.pop)
@@ -210,7 +260,11 @@ priv fn surface_open(ptr: std.ffi.Ptr<u8>, button: Obj, refresh: bool) needs { C
             write_platform(ptr, p)
             return
         }
-        p.surface.blocked = PopSys.exit_reason(p.extension_task) != 1 || ClotLauncherSys.termination_status(p.extension_task) != 0
+        p.surface.blocked = review_blocked(
+            p.surface.blocked,
+            ClotLauncherSys.termination_status(p.extension_task),
+            PopSys.exit_reason(p.extension_task),
+        )
         ClotSys.objc_release(p.extension_task)
         p.extension_task = null_obj()
     }
@@ -218,7 +272,9 @@ priv fn surface_open(ptr: std.ffi.Ptr<u8>, button: Obj, refresh: bool) needs { C
         p.surface.opened = ClotSys.clock_monotonic_ns(CLOCK_MONOTONIC_ID)
         p.surface.current = 0
         p.surface.choice = 0
-        if surface_arguments(false, p.surface) is .Some(args) {
+        if !popover_host_supported() {
+            p.surface.current = CURRENT_UNSUPPORTED
+        } else if surface_arguments(false, p.surface) is .Some(args) {
             defer ClotSys.objc_release(args)
             if limit_launch_child(.Some(args)) is .Some(reader) {
                 p.surface.reader = reader
@@ -263,12 +319,20 @@ priv fn surface_arguments(review: bool, s: Surface) -> Option<Obj> needs { ClotS
     .Some(arr)
 }
 
-priv fn surface_review(ptr: std.ffi.Ptr<u8>) needs { ClotSys, PopSys, ClotLauncherSys, OverviewSys, SettingsSys, DetailSys, PowerSourcesSys, std.Unsafe, std.mem.Arena } {
+priv fn surface_review(ptr: std.ffi.Ptr<u8>) needs { ClotSys, PopSys, ClotLauncherSys, HostCheckSys, OverviewSys, SettingsSys, DetailSys, PowerSourcesSys, std.Unsafe, std.mem.Arena } {
     let p = read_platform(ptr)
     let s = p.surface
     if p.extension_busy || p.extension_task.raw != 0 || s.reader.raw != 0 { return }
     let now = ClotSys.clock_monotonic_ns(CLOCK_MONOTONIC_ID)
     if !allow_review(s.current, s.choice, s.opened, now, surface_ready(p)) {
+        update_surface(ptr)
+        return
+    }
+    if !popover_host_supported() {
+        p.surface.current = CURRENT_UNSUPPORTED
+        p.surface.choice = 0
+        p.surface.opened = 0
+        write_platform(ptr, p)
         update_surface(ptr)
         return
     }
@@ -291,7 +355,7 @@ priv fn surface_review(ptr: std.ffi.Ptr<u8>) needs { ClotSys, PopSys, ClotLaunch
 
 @c_fn("clot_surface_action")
 fn surface_action_imp(this: std.ffi.Ptr<u8>, cmd: Sel, sender: Obj) {
-    provide { ClotSys, PopSys, ClotLauncherSys, StoreSys, SettingsSys, OverviewSys, DetailSys, PowerSourcesSys, InsightsSys, InsightsStoreSys, std.Unsafe, std.mem.Arena } {
+    provide { ClotSys, PopSys, ClotLauncherSys, HostCheckSys, StoreSys, SettingsSys, OverviewSys, DetailSys, PowerSourcesSys, InsightsStoreSys, std.Unsafe, std.mem.Arena } {
         let tok = ClotSys.pool_push()
         defer pop_pool_opt(tok)
         let .Some(ptr) = platform_from_self(this) else { return }
@@ -312,7 +376,6 @@ fn surface_action_imp(this: std.ffi.Ptr<u8>, cmd: Sel, sender: Obj) {
                 if p.surface.settings.raw != 0 && PopSys.window_visible(p.surface.settings) { let _ = paint_settings(p) }
                 repaint_alerts(p)
                 repaint_onboarding(p)
-                repaint_insights(p)
                 update_surface(ptr)
             }
         } else if cmd.raw == ClotSys.sel_register_name(c"clotAlertStatus:").raw {
@@ -346,6 +409,8 @@ fn surface_action_imp(this: std.ffi.Ptr<u8>, cmd: Sel, sender: Obj) {
         } else if cmd.raw == ClotSys.sel_register_name(c"clotInsightsDone:").raw ||
                 cmd.raw == ClotSys.sel_register_name(c"clotInsightsExport:").raw {
             insights_action(this, ptr, cmd, sender)
+        } else if cmd.raw == ClotSys.sel_register_name(c"clotInsightsExpire:").raw {
+            insights_expire(ptr, sender)
         } else if cmd.raw == ClotSys.sel_register_name(c"clotOnboardingNext:").raw ||
                 cmd.raw == ClotSys.sel_register_name(c"clotOnboardingBack:").raw ||
                 cmd.raw == ClotSys.sel_register_name(c"clotOnboardingSkip:").raw {

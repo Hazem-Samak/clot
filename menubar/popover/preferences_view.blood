@@ -378,7 +378,10 @@ priv fn pref_menu_bar_picker(target: Obj, display_index: i64, font: Obj, accent:
 priv fn pref_login_guidance(login: LoginStatus) -> str {
     match login {
         LoginStatus.RequiresApproval => "Approve Clot in Login Items to turn it on.",
-        LoginStatus.NotFound => "Clot isn’t listed in Login Items.",
+        // NotFound cannot be registered through SMAppService here; point to the manual
+        // step instead. Kept to 33 characters so it wraps to two lines in the 120 pt
+        // minimum guidance column without truncation.
+        LoginStatus.NotFound => "Add Clot manually in Login Items.",
         LoginStatus.Unknown(_) => "Check the status in Login Items.",
         LoginStatus.NotRegistered => "",
         LoginStatus.Enabled => "",

@@ -50,13 +50,14 @@ priv fn request_arg_at(array: RequestObj, index: u64) -> Option<RequestArg> need
 }
 
 /// --read: one bounded read-only snapshot after launch_parent and host_supported.
+/// A host/build/arch mismatch returns a distinct non-offered status; 2 stays the catch-all.
 /// No dialog, start_dialog, activation, writes, session/AC checks or retries.
 priv fn run_read_snapshot() -> u8 needs { PanelSys, SafetySys, ProbeSys, std.Unsafe } {
     match launch_parent() {
         .Some(_) => {}
         .None => return REQUEST_FAIL_CODE,
     }
-    if !host_supported() { return REQUEST_FAIL_CODE }
+    if !host_supported() { return REQUEST_UNSUPPORTED_CODE }
     read_exit_code(bounded_read())
 }
 

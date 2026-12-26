@@ -14,9 +14,11 @@ namespace clot
 // - Charging sessions are approximate: they are inferred from per-bucket
 //   "latest reading was charging" flags, can merge up to two missing
 //   five-minute buckets (ten minutes) inside one session and stop at any
-//   occupied non-charging bucket. Their timestamps are the earliest/latest
-//   observed sample bounds of the first/last charging bucket, not a claim
-//   about unobserved minutes.
+//   occupied non-charging bucket. Because only the latest sample's charging
+//   state is stored, a session starts at the latest sample timestamp of its
+//   first charging bucket and ends at the latest sample timestamp of its last
+//   charging bucket: confirmed charging representatives, not a claim about
+//   earlier or unobserved minutes in those buckets.
 // - High-charge time and daily energy are estimates from occupied
 //   five-minute buckets (each contributing at most five minutes or one
 //   bucket's average power), not continuous measurements. Energy "days"
@@ -42,7 +44,8 @@ namespace clot
 /// One approximate charging session inferred from History buckets.
 @derive(Copy, Eq, Show)
 priv struct ChargingSession {
-    /// Earliest observed sample timestamp in the first charging bucket.
+    /// Latest sample timestamp in the first charging bucket, the only
+    /// confirmed charging representative stored for that bucket.
     pub start_ns: u64,
     /// Latest observed sample timestamp in the last charging bucket.
     pub end_ns: u64,
@@ -93,6 +96,18 @@ priv const ENERGY_OFFSET_MAX_ABS_SECONDS: u64 = 50_400u64
 priv const ENERGY_SECONDS_PER_DAY: i64 = 86_400i64
 priv const ENERGY_BUCKET_SECONDS: u64 = 300u64
 
+// Fixed-point scale for accumulating each day's fractional watt-hour
+// hundredths before the single half-up rounding to hundredths. It is
+// lcm(1..=32) * 180, so common sample counts and their 6x energy denominators
+// divide it exactly. Each bucket whose scaled fraction is truncated adds one
+// scaled unit of compensation, bounding the residual boundary error below
+// 288 / scale (< 1.2e-14 hundredths across a full 288-bucket day) while
+// preserving exact half ties for arbitrary sample counts. Whole hundredths
+// stay below 2^41 and fractional accumulators (including compensation) below
+// 2^63 for all possible bucket fields.
+priv const ENERGY_ACCUM_SCALE: u64 = 25_992_639_520_848_000u64
+priv const ENERGY_ACCUM_HALF: u64 = 12_996_319_760_424_000u64
+
 /// Sized constants used for fail-closed overflow checks before converting to i64.
 priv const INSIGHTS_I64_MAX_U64: u64 = 9_223_372_036_854_775_807u64
 priv const INSIGHTS_NS_PER_SECOND: u64 = 1_000_000_000u64
@@ -125,8 +140,11 @@ priv const INSIGHTS_CSV_HEADER: str =
 /// only when its latest reading was reported as charging. Empty buckets are
 /// skipped but counted as `gap_buckets` when a later charging bucket remains
 /// within `SESSION_MAX_GAP_BUCKETS` missing buckets; any occupied non-charging
-/// bucket closes the active session. Zero time, unsupported hours or no
-/// charging buckets yield an empty Vec. No readings are fabricated.
+/// bucket closes the active session. A session's start is the latest sample
+/// timestamp of its first charging bucket (the only sample whose charging
+/// state is stored) and its end is the latest sample timestamp of its last
+/// charging bucket. Zero time, unsupported hours or no charging buckets yield
+/// an empty Vec. No readings are fabricated.
 priv fn charging_sessions(levels: History, now: u64, hours: u64) -> Vec<ChargingSession> {
     let sessions = Vec.new<ChargingSession>()
     if now == 0u64 { return sessions }
@@ -167,7 +185,7 @@ priv fn charging_sessions(levels: History, now: u64, hours: u64) -> Vec<Charging
                     })
                 }
                 active = true
-                start_ns = slot.first_ns
+                start_ns = slot.last_ns
                 end_ns = slot.last_ns
                 start_level = slot.level.to_u64()
                 end_level = slot.level.to_u64()
@@ -267,11 +285,16 @@ priv fn insights_floor_div(a: i64, b: i64) -> i64 {
 /// practice). Returns None for zero time, invalid days or offset, or extreme
 /// timestamps that cannot be converted safely.
 ///
-/// One bucket's energy in hundredths of a watt-hour is the exact rational
-/// (sum_tenths * 5) / (count * 6) rounded half up, where sum_tenths/count is
-/// the bucket's mean load in tenths of a watt over five minutes. Missing
-/// buckets are absent, never interpolated. `expected_buckets` is always 288
-/// per day, including today.
+/// Each bucket's energy in hundredths of a watt-hour is the exact rational
+/// (sum_tenths * 5) / (count * 6), where sum_tenths/count is the bucket's mean
+/// load in tenths of a watt over five minutes. Whole hundredths and fractional
+/// remainders are accumulated separately at high fixed-point precision, with
+/// one bounded scaled unit added for each bucket whose scaled fraction was
+/// truncated, then the completed day is rounded half up to hundredths once so
+/// per-bucket rounding error cannot accumulate and true mathematical half ties
+/// still round up. Residual error is limited to at most 288 / scale
+/// (< 1.2e-14 hundredths) at the half boundary. Missing buckets are absent,
+/// never interpolated. `expected_buckets` is always 288 per day, including today.
 priv fn daily_energy(
     loads: LoadHistory,
     now: u64,
@@ -292,6 +315,7 @@ priv fn daily_energy(
     let current = now / HISTORY_BUCKET_NS
 
     let wh: [u64; 30] = [0u64; 30]
+    let wh_fraction: [u64; 30] = [0u64; 30]
     let occupied: [u64; 30] = [0u64; 30]
     let samples: [u64; 30] = [0u64; 30]
 
@@ -311,10 +335,25 @@ priv fn daily_energy(
         if day_index < first_day || day_index > current_day { continue }
         let slot_index = (day_index - first_day).to_u64()
         let sum = slot.sum.to_u64()
-        // Round half up: floor((5*sum + 3*count) / (6*count)). Bounded by
-        // u32 sum * 5 + u16 count * 3, far below u64 overflow.
-        let bucket_wh_hundredths = (sum * 5u64 + count * 3u64) / (count * 6u64)
-        wh[slot_index] += bucket_wh_hundredths
+        // Exact bucket energy is (5*sum) / (6*count) hundredths. Split into
+        // whole hundredths and a fractional remainder so the remainder can be
+        // carried at high precision until the final daily rounding.
+        let numerator = sum * 5u64
+        let denominator = count * 6u64
+        wh[slot_index] += numerator / denominator
+        let remainder = numerator % denominator
+        // floor(remainder * scale / denominator), decomposed as
+        // r * (scale / d) + floor(r * (scale % d) / d) so the products stay
+        // bounded even for the largest possible count and remainder.
+        let scale_whole = remainder * (ENERGY_ACCUM_SCALE / denominator)
+        let scale_part_numerator = remainder * (ENERGY_ACCUM_SCALE % denominator)
+        let scale_part = scale_part_numerator / denominator
+        // Compensate for this bucket's dropped sub-unit remainder so exact
+        // half ties still round up even when the denominator does not divide
+        // the scale. At most one scaled unit per truncated bucket accumulates.
+        let compensation = if scale_part_numerator % denominator != 0u64 { 1u64 } else { 0u64 }
+        let scaled_fraction = scale_whole + scale_part + compensation
+        wh_fraction[slot_index] += scaled_fraction
         occupied[slot_index] += 1u64
         samples[slot_index] += count
     }
@@ -322,9 +361,11 @@ priv fn daily_energy(
     let result = Vec.with_capacity<EnergyDay>(days)
     let i: u64 = 0u64
     while i < days {
+        // One half-up rounding per day: floor(wh + fraction/scale + 1/2).
+        let rounded_fraction = (wh_fraction[i] + ENERGY_ACCUM_HALF) / ENERGY_ACCUM_SCALE
         result.push(EnergyDay {
             day_index: first_day + i.to_i64(),
-            wh_hundredths: wh[i],
+            wh_hundredths: wh[i] + rounded_fraction,
             occupied_buckets: occupied[i],
             expected_buckets: ENERGY_EXPECTED_BUCKETS_PER_DAY,
             sample_count: samples[i],

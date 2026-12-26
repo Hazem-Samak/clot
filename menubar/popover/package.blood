@@ -145,6 +145,7 @@ Package {
             "calloc",
             "free",
             "clock_gettime_nsec_np",
+            "sysctlbyname",
 
             // Blood callback definitions referenced by address (@c_fn / @c_symbol).
             "clot_menu_iops_cb",
@@ -284,6 +285,7 @@ Package {
             "clot_reminder_status",
             "clot_history_path",
             "clot_history_export_path",
+            "clot_history_export",
             "clot_history_read",
             "clot_history_save",
             "clot_history_clear",
@@ -331,6 +333,7 @@ Package {
             "clotBatteryInfo:",
             "clotInsightsDone:",
             "clotInsightsExport:",
+            "clotInsightsExpire:",
             "clotOnboardingNext:",
             "clotOnboardingBack:",
             "clotOnboardingSkip:",

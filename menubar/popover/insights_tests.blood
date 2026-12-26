@@ -144,11 +144,12 @@ test "insights sessions: empty, zero time, unsupported ranges and non-charging d
     assert charging_sessions(g, at, 6u64).len() == 1u64
 }
 
-test "insights sessions: single contiguous session uses first and last observed sample bounds" {
+test "insights sessions: single contiguous session uses latest sample bounds" {
     let h = empty_history()
     let b = 1000u64
     // First bucket has two samples: 40 then 41; the latest (41) is the bucket's
-    // level while start_ns stays the earliest observed sample in the bucket.
+    // level and its only confirmed charging representative, so start_ns is the
+    // latest sample rather than the bucket's earliest observed timestamp.
     let first_bucket = b - 4u64
     record_history(mut h, i_bucket_at(first_bucket, 1u64 * I_MIN), i_charging(40u64))
     record_history(mut h, i_bucket_at(first_bucket, 4u64 * I_MIN), i_charging(41u64))
@@ -160,18 +161,63 @@ test "insights sessions: single contiguous session uses first and last observed 
 
     let sessions = charging_sessions(h, now, 6u64)
     assert sessions.len() == 1u64
-    // Start 19 minutes before bucket boundary b, end 30 seconds before it: 18.5 minutes.
+    // Start 16 minutes before bucket boundary b, end 30 seconds before it: 15.5 minutes.
     i_expect_session(
         sessions[0],
-        i_bucket_at(first_bucket, 1u64 * I_MIN),
+        i_bucket_at(first_bucket, 4u64 * I_MIN),
         i_bucket_at(last_bucket, 4u64 * I_MIN + 30u64 * I_SEC),
         41u64,
         60u64,
         4u64,
         0u64,
     )
-    assert charging_session_duration_minutes(sessions[0]) == 18u64
+    assert charging_session_duration_minutes(sessions[0]) == 15u64
     assert charging_session_level_change(sessions[0]) == 19i64
+}
+
+test "insights sessions: mixed-state buckets use the confirmed charging representative" {
+    let h = empty_history()
+    let b = 1000u64
+    // First bucket starts non-charging at +1min and ends charging at +4min.
+    // Only the latest sample's charging flag is stored, so the session must
+    // start at +4min and exclude the earlier non-charging minutes.
+    record_history(mut h, i_bucket_at(b - 4u64, 1u64 * I_MIN), i_not_charging(40u64))
+    record_history(mut h, i_bucket_at(b - 4u64, 4u64 * I_MIN), i_charging(41u64))
+    record_history(mut h, i_bucket_at(b - 3u64, 2u64 * I_MIN), i_charging(50u64))
+    // An earlier charging sample followed by a latest non-charging sample is
+    // an occupied non-charging bucket and closes the active session.
+    record_history(mut h, i_bucket_at(b - 2u64, 1u64 * I_MIN), i_charging(55u64))
+    record_history(mut h, i_bucket_at(b - 2u64, 4u64 * I_MIN), i_not_charging(56u64))
+    // The next session is a single mixed-state bucket whose latest sample is
+    // charging, so start and end both use that latest sample.
+    record_history(mut h, i_bucket_at(b - 1u64, 1u64 * I_MIN), i_charging(57u64))
+    record_history(mut h, i_bucket_at(b - 1u64, 3u64 * I_MIN), i_charging(58u64))
+    let now = i_bucket_start(b) + 2u64 * I_MIN
+
+    let sessions = charging_sessions(h, now, 6u64)
+    assert sessions.len() == 2u64
+    i_expect_session(
+        sessions[0],
+        i_bucket_at(b - 4u64, 4u64 * I_MIN),
+        i_bucket_at(b - 3u64, 2u64 * I_MIN),
+        41u64,
+        50u64,
+        2u64,
+        0u64,
+    )
+    i_expect_session(
+        sessions[1],
+        i_bucket_at(b - 1u64, 3u64 * I_MIN),
+        i_bucket_at(b - 1u64, 3u64 * I_MIN),
+        58u64,
+        58u64,
+        1u64,
+        0u64,
+    )
+    // From the confirmed charging start at (b-4)+4min to (b-3)+2min is 3
+    // minutes; the earlier non-charging minute is not included.
+    assert charging_session_duration_minutes(sessions[0]) == 3u64
+    assert charging_session_level_change(sessions[0]) == 9i64
 }
 
 test "insights sessions: one and two missing buckets continue, three missing buckets split" {
@@ -486,7 +532,7 @@ test "insights high charge: tiny timestamps clamp the window at bucket zero" {
     i_expect_high(high_charge_summary(h, now, 720u64, 0u64), 0u64, 2u64, 2u64)
 }
 
-test "insights daily energy: exact per-bucket watt-hours, half-up rounding and totals" {
+test "insights daily energy: fractional remainders and one half-up rounding per day" {
     let loads = empty_load_history()
     let b0 = I_SET_DAY_BUCKET
     // Previous local day (23:55) is outside days=1 but inside days=2 and retention.
@@ -511,22 +557,89 @@ test "insights daily energy: exact per-bucket watt-hours, half-up rounding and t
     record_load(mut loads, i_bucket_at(b0 + 4u64, 5u64 * I_SEC), .Some(20i64))
     let now = i_bucket_at(b0 + 4u64, 2u64 * I_MIN)
 
-    // Offset 0: current local day is 2026-12-25 (day 20_812).
+    // Offset 0: current local day is 2026-12-25 (day 20_812). Exact bucket
+    // energies are 50 + 8.333... + 2.5 + 3.5 + 10 = 74.333... -> 74 once.
     let one = daily_energy(loads, now, 1u64, 0i64)
     let .Some(days1) = one else { assert false; return }
     assert days1.len() == 1u64
-    i_expect_day(days1[0], I_SET_DAY_INDEX, 75u64, 5u64, 13u64)
+    i_expect_day(days1[0], I_SET_DAY_INDEX, 74u64, 5u64, 13u64)
     let totals1 = energy_total(days1)
-    assert totals1 == (75u64, 5u64, 288u64)
+    assert totals1 == (74u64, 5u64, 288u64)
 
-    // Two days include the previous day's single 200.0 W bucket: 1667 hundredths.
+    // Two days include the previous day's single 200.0 W bucket:
+    // 10000/6 = 1666.666... -> 1667 hundredths.
     let two = daily_energy(loads, now, 2u64, 0i64)
     let .Some(days2) = two else { assert false; return }
     assert days2.len() == 2u64
     i_expect_day(days2[0], I_SET_DAY_INDEX - 1i64, 1667u64, 1u64, 1u64)
-    i_expect_day(days2[1], I_SET_DAY_INDEX, 75u64, 5u64, 13u64)
+    i_expect_day(days2[1], I_SET_DAY_INDEX, 74u64, 5u64, 13u64)
     let totals2 = energy_total(days2)
-    assert totals2 == (1742u64, 6u64, 576u64)
+    assert totals2 == (1741u64, 6u64, 576u64)
+}
+
+test "insights daily energy: nonuniform buckets accumulate fractions and round half ties once" {
+    // Nonuniform sample counts (1, 2, 3) and sums (10, 20, 30 tenths) each
+    // carry exact energy 50/6 = 8.333... hundredths; the final 3-tenth bucket
+    // carries 15/6 = 2.5 hundredths. Exact daily total is 27.5 hundredths,
+    // rounded half up once to 28 (per-bucket rounding would have produced
+    // 8 + 8 + 8 + 3 = 27).
+    let loads = empty_load_history()
+    let b0 = I_SET_DAY_BUCKET
+    record_load(mut loads, i_bucket_at(b0, I_MIN), .Some(10i64))
+    record_load(mut loads, i_bucket_at(b0 + 1u64, I_MIN), .Some(10i64))
+    record_load(mut loads, i_bucket_at(b0 + 1u64, 2u64 * I_MIN), .Some(10i64))
+    record_load(mut loads, i_bucket_at(b0 + 2u64, I_MIN), .Some(10i64))
+    record_load(mut loads, i_bucket_at(b0 + 2u64, 2u64 * I_MIN), .Some(10i64))
+    record_load(mut loads, i_bucket_at(b0 + 2u64, 3u64 * I_MIN), .Some(10i64))
+    record_load(mut loads, i_bucket_at(b0 + 3u64, I_MIN), .Some(3i64))
+    let now = i_bucket_at(b0 + 3u64, 2u64 * I_MIN)
+
+    let computed = daily_energy(loads, now, 1u64, 0i64)
+    let .Some(days) = computed else { assert false; return }
+    assert days.len() == 1u64
+    i_expect_day(days[0], I_SET_DAY_INDEX, 28u64, 4u64, 7u64)
+
+    // A full day of 200.0 W (2000 tenths) is exactly 4800.00 Wh; the
+    // per-bucket 1666.666... fractions sum to a whole before rounding.
+    let full = empty_load_history()
+    let day1 = b0 + 288u64
+    let i: u64 = 0u64
+    while i < 288u64 {
+        record_load(mut full, i_bucket_at(day1 + i, I_SEC), .Some(2000i64))
+        i += 1u64
+    }
+    let full_now = i_bucket_at(day1 + 287u64, 2u64 * I_MIN)
+    let full_result = daily_energy(full, full_now, 1u64, 0i64)
+    let .Some(full_days) = full_result else { assert false; return }
+    assert full_days.len() == 1u64
+    i_expect_day(full_days[0], I_SET_DAY_INDEX + 1i64, 480_000u64, 288u64, 288u64)
+}
+
+test "insights daily energy: large-count exact half ties compensate truncated fractions" {
+    // Two buckets with 37 samples each and sums 38 and 73 tenths have exact
+    // energy (5*38 + 5*73) / (6*37) = 555/222 = 2.5 hundredths. The count 37
+    // does not divide the fixed-point scale, so both scaled fractions truncate;
+    // bounded compensation must still round the true half tie up to 3.
+    let loads = empty_load_history()
+    let b0 = I_SET_DAY_BUCKET
+    let i: u64 = 0u64
+    while i < 36u64 {
+        record_load(mut loads, i_bucket_at(b0, (i + 1u64) * I_SEC), .Some(1i64))
+        i += 1u64
+    }
+    record_load(mut loads, i_bucket_at(b0, 37u64 * I_SEC), .Some(2i64))
+    let j: u64 = 0u64
+    while j < 36u64 {
+        record_load(mut loads, i_bucket_at(b0 + 1u64, (j + 1u64) * I_SEC), .Some(2i64))
+        j += 1u64
+    }
+    record_load(mut loads, i_bucket_at(b0 + 1u64, 37u64 * I_SEC), .Some(1i64))
+    let now = i_bucket_at(b0 + 1u64, 2u64 * I_MIN)
+
+    let computed = daily_energy(loads, now, 1u64, 0i64)
+    let .Some(days) = computed else { assert false; return }
+    assert days.len() == 1u64
+    i_expect_day(days[0], I_SET_DAY_INDEX, 3u64, 2u64, 74u64)
 }
 
 test "insights daily energy: multiple days, empty day, partial today and out-of-range days" {
@@ -539,11 +652,13 @@ test "insights daily energy: multiple days, empty day, partial today and out-of-
     record_load(mut loads, i_bucket_at(d0, I_MIN), .Some(60i64))
     record_load(mut loads, i_bucket_at(d0 + 287u64, I_MIN), .Some(60i64))
     // Day 20_813 (D1): 12:00 with samples 30 and 50 (sum 80, count 2):
-    // 400/12 = 33.33 -> 33 hundredths; 23:55 with 10 tenths -> 8 hundredths.
+    // 400/12 = 33.333...; 23:55 with 10 tenths -> 50/6 = 8.333...
+    // Daily total 41.666... rounds once to 42 hundredths.
     record_load(mut loads, i_bucket_at(d1 + 144u64, 10u64 * I_SEC), .Some(30i64))
     record_load(mut loads, i_bucket_at(d1 + 144u64, 20u64 * I_SEC), .Some(50i64))
     record_load(mut loads, i_bucket_at(d1 + 287u64, I_MIN), .Some(10i64))
-    // Day 20_814 (D2): 00:00 -> 50, 00:05 -> 3. Day is partial at now = 12:02.
+    // Day 20_814 (D2): 00:00 -> 50, 00:05 -> 15/6 = 2.5; total 52.5 rounds
+    // half up once to 53. Day is partial at now = 12:02.
     record_load(mut loads, i_bucket_at(d2, I_MIN), .Some(60i64))
     record_load(mut loads, i_bucket_at(d2 + 1u64, I_MIN), .Some(3i64))
     // Day 20_810, two days before d0 (four days before today 20_814): stored but
@@ -559,10 +674,10 @@ test "insights daily energy: multiple days, empty day, partial today and out-of-
     // Range is [20_811, 20_814]; 20_811 is empty and 20_810 is excluded.
     i_expect_day(days[0], 20_811i64, 0u64, 0u64, 0u64)
     i_expect_day(days[1], 20_812i64, 100u64, 2u64, 2u64)
-    i_expect_day(days[2], 20_813i64, 41u64, 2u64, 3u64)
+    i_expect_day(days[2], 20_813i64, 42u64, 2u64, 3u64)
     i_expect_day(days[3], 20_814i64, 53u64, 2u64, 2u64)
     let totals = energy_total(days)
-    assert totals == (194u64, 6u64, 1152u64)
+    assert totals == (195u64, 6u64, 1152u64)
 
     // A one-day range covers only today (partial: 2 of 288 expected buckets).
     let today = daily_energy(loads, now, 1u64, 0i64)
@@ -577,9 +692,9 @@ test "insights daily energy: multiple days, empty day, partial today and out-of-
     i_expect_day(month_days[0], 20_814i64 - 29i64, 0u64, 0u64, 0u64)
     let month_totals = energy_total(month_days)
     // The 30-day range [20_785, 20_814] does include day 20_810's single
-    // 100-tenth bucket: 5*100/6 = 83.33 -> 83 hundredths. 194 + 83 = 277 Wh x 100,
+    // 100-tenth bucket: 5*100/6 = 83.333... -> 83 hundredths. 195 + 83 = 278 Wh x 100,
     // 6 + 1 = 7 occupied buckets, 2 + 3 + 2 + 1 = 8 samples.
-    assert month_totals == (277u64, 7u64, 8640u64)
+    assert month_totals == (278u64, 7u64, 8640u64)
     i_expect_day(month_days[25], 20_810i64, 83u64, 1u64, 1u64)
 }
 
@@ -826,15 +941,17 @@ test "insights daily energy: maximum values stay within u64 arithmetic and full-
     let maxed = daily_energy(loads, now, 1u64, 0i64)
     let .Some(max_days) = maxed else { assert false; return }
     assert max_days.len() == 1u64
-    // First bucket: (5*131_070_000 + 3*65_535) / (6*65_535) = 1667.
-    // Second bucket: (5*4_294_967_295 + 3) / 6 = 3_579_139_413.
-    let expected_wh: u64 = 1667u64 + 3_579_139_413u64
+    // First bucket: 5*131_070_000 / (6*65_535) = 1666.666... hundredths.
+    // Second bucket: 5*4_294_967_295 / 6 = 3_579_139_412.5 hundredths.
+    // Daily total 3_579_141_079.166... rounds once to 3_579_141_079.
+    let expected_wh: u64 = 3_579_141_079u64
     i_expect_day(max_days[0], I_SET_DAY_INDEX, expected_wh, 2u64, 65_536u64)
     let max_total = energy_total(max_days)
     assert max_total == (expected_wh, 2u64, 288u64)
 
-    // Full local day: 288 buckets at 2000 tenths (200.0 W) each -> 1667 each,
-    // 480_096 hundredths (4800.96 Wh), 288 occupied of 288 expected.
+    // Full local day: 288 buckets at 2000 tenths (200.0 W) each ->
+    // 288 * 5000/3 = 480_000 hundredths (4800.00 Wh), not 480_096.
+    // 288 occupied of 288 expected.
     let full = empty_load_history()
     let day1 = b0 + 288u64 // 2026-12-26, day 20_813
     let i: u64 = 0u64
@@ -847,9 +964,9 @@ test "insights daily energy: maximum values stay within u64 arithmetic and full-
     let .Some(full_days) = full_result else { assert false; return }
     assert full_days.len() == 2u64
     i_expect_day(full_days[0], 20_812i64, 0u64, 0u64, 0u64)
-    i_expect_day(full_days[1], 20_813i64, 480_096u64, 288u64, 288u64)
+    i_expect_day(full_days[1], 20_813i64, 480_000u64, 288u64, 288u64)
     let full_total = energy_total(full_days)
-    assert full_total == (480_096u64, 288u64, 576u64)
+    assert full_total == (480_000u64, 288u64, 576u64)
     // Adding a one-day call confirms today's expected count stays 288 even when full.
     let full_one = daily_energy(full, full_now, 1u64, 0i64)
     let .Some(full_one_days) = full_one else { assert false; return }

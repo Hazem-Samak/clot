@@ -69,17 +69,38 @@ require_developer_id() {
 }
 
 # An existing output may only be replaced if it is a Clot disk image: attach it
-# read-only without browsing and require Clot.app plus the Applications symlink.
+# read-only without browsing and require a Clot.app bundle, Applications ->
+# /Applications, and no other entries (so user files are never discarded).
 is_clot_image() {
     img=$1; mnt=
     mnt=$(mktemp -d "$WORK/existing.XXXXXX") || return 1
     if hdiutil attach -nobrowse -readonly -noautoopen -mountpoint "$mnt" "$img" >/dev/null 2>&1; then
-        if [ -d "$mnt/Clot.app" ] && [ ! -L "$mnt/Clot.app" ] && [ -L "$mnt/Applications" ]; then
-            hdiutil detach "$mnt" >/dev/null 2>&1 || hdiutil detach -force "$mnt" >/dev/null 2>&1 || true
-            rmdir "$mnt" 2>/dev/null || true
-            return 0
+        img_ok=1
+        [ -d "$mnt/Clot.app" ] && [ ! -L "$mnt/Clot.app" ] || img_ok=0
+        [ -d "$mnt/Clot.app/Contents" ] && [ ! -L "$mnt/Clot.app/Contents" ] || img_ok=0
+        [ -f "$mnt/Clot.app/Contents/Info.plist" ] && [ ! -L "$mnt/Clot.app/Contents/Info.plist" ] || img_ok=0
+        [ -f "$mnt/Clot.app/Contents/MacOS/Clot" ] && [ ! -L "$mnt/Clot.app/Contents/MacOS/Clot" ] \
+            && [ -x "$mnt/Clot.app/Contents/MacOS/Clot" ] || img_ok=0
+        if [ "$img_ok" = 1 ]; then
+            img_exe=$(plutil -extract CFBundleExecutable raw -o - "$mnt/Clot.app/Contents/Info.plist" 2>/dev/null) || img_ok=0
+            [ "$img_exe" = Clot ] || img_ok=0
+        fi
+        [ -L "$mnt/Applications" ] && [ "$(readlink "$mnt/Applications")" = /Applications ] || img_ok=0
+        img_count=0
+        if [ "$img_ok" = 1 ]; then
+            for img_entry in "$mnt"/* "$mnt"/.[!.]* "$mnt"/..?*; do
+                [ -e "$img_entry" ] || [ -L "$img_entry" ] || continue
+                case ${img_entry##*/} in
+                    Clot.app|Applications) img_count=$((img_count + 1)) ;;
+                    *) img_ok=0 ;;
+                esac
+            done
+            [ "$img_count" -eq 2 ] || img_ok=0
         fi
         hdiutil detach "$mnt" >/dev/null 2>&1 || hdiutil detach -force "$mnt" >/dev/null 2>&1 || true
+        rmdir "$mnt" 2>/dev/null || true
+        [ "$img_ok" = 1 ] && return 0
+        return 1
     fi
     rmdir "$mnt" 2>/dev/null || true
     return 1
@@ -102,7 +123,7 @@ done
 [ -n "$OUT" ] || OUT="$REPO/dist"
 case $OUT in /*) ;; *) OUT="$PWD/$OUT" ;; esac
 
-for tool in hdiutil ditto shasum codesign plutil; do
+for tool in hdiutil ditto shasum codesign plutil readlink stat; do
     command -v "$tool" >/dev/null 2>&1 || die "$tool not found (run on macOS with Command Line Tools)"
 done
 
@@ -185,6 +206,25 @@ if [ "$NOTARIZE" = 1 ]; then
 fi
 
 # --- output checks ----------------------------------------------------------
+# Refuse an output directory that is the app bundle or inside it, comparing
+# device:inode identities so symlinked parents and case-insensitive aliases are
+# caught before anything is created.
+app_id=$(stat -f '%d:%i' "$APP" 2>/dev/null) || die "cannot stat app bundle: $APP"
+check_output_not_in_app() {
+    p=$1
+    [ -e "$p" ] || p=$(dirname -- "$p")
+    while :; do
+        p_id=$(stat -f '%d:%i' "$p" 2>/dev/null) && [ -n "$p_id" ] \
+            || die "cannot stat output path '$p'; refusing output: $OUT"
+        [ "$p_id" != "$app_id" ] \
+            || die "refusing output directory inside the app bundle: $OUT"
+        [ "$p" = / ] && break
+        next=$(dirname -- "$p")
+        [ "$next" = "$p" ] && break
+        p=$next
+    done
+}
+
 while [ "${OUT%/}" != "$OUT" ]; do OUT=${OUT%/}; done
 [ -n "$OUT" ] || die "empty output directory"
 [ ! -L "$OUT" ] || die "refusing symlink output directory: $OUT"
@@ -193,9 +233,17 @@ if [ -e "$OUT" ]; then
 fi
 out_parent=$(dirname "$OUT")
 [ -d "$out_parent" ] || die "output parent directory does not exist: $out_parent"
+out_parent=$(CDPATH= cd -P -- "$out_parent" && pwd -P) || die "cannot resolve output parent: $out_parent"
+if [ -e "$OUT" ]; then
+    OUT=$(CDPATH= cd -P -- "$OUT" && pwd -P) || die "cannot resolve output directory: $OUT"
+else
+    OUT="$out_parent/${OUT##*/}"
+fi
+check_output_not_in_app "$OUT"
 mkdir -p "$OUT" || die "cannot create output directory: $OUT"
-OUT=$(CDPATH= cd -- "$OUT" && pwd -P) || die "cannot resolve output directory"
+OUT=$(CDPATH= cd -P -- "$OUT" && pwd -P) || die "cannot resolve output directory"
 [ ! -L "$OUT" ] || die "refusing symlink output directory: $OUT"
+check_output_not_in_app "$OUT"
 case $OUT in
     "$REPO"|"$REPO"/*)
         warn "output directory is inside the repository ($OUT); keep DMG artifacts out of commits (dist/ is git-ignored; never publish ad-hoc images)" ;;
@@ -209,18 +257,26 @@ if [ -e "$OUT_DMG" ]; then
     [ -f "$OUT_DMG" ] || die "refusing foreign output path: $OUT_DMG"
     hdiutil imageinfo "$OUT_DMG" >/dev/null 2>&1 || die "refusing existing file that is not a disk image: $OUT_DMG"
     is_clot_image "$OUT_DMG" \
-        || die "refusing existing disk image that is not a Clot image (needs Clot.app and Applications): $OUT_DMG"
+        || die "refusing existing disk image that is not a Clot image (needs Clot.app and Applications -> /Applications): $OUT_DMG"
 fi
 if [ -e "$SUM_FILE" ]; then
     [ -f "$SUM_FILE" ] || die "refusing foreign checksum path: $SUM_FILE"
-    awk 'NF == 2 && length($1) == 64 && $1 !~ /[^0-9a-f]/ && $2 ~ /^Clot-.*\.dmg$/ { ok = 1 } END { exit !ok }' "$SUM_FILE" \
-        || die "refusing existing file that is not a Clot checksum: $SUM_FILE"
+    awk -v name="Clot-$VERSION.dmg" '
+        { lines++ }
+        lines == 1 && $0 == $1 "  " name && length($1) == 64 && $1 ~ /^[0-9a-f]+$/ { ok = 1 }
+        END { exit !(ok && lines == 1) }
+    ' "$SUM_FILE" \
+        || die "refusing existing file that is not the exact checksum record for Clot-$VERSION.dmg: $SUM_FILE"
+    if [ -e "$OUT_DMG" ]; then
+        ( cd "$OUT" && shasum -a 256 -c "Clot-$VERSION.dmg.sha256" >/dev/null 2>&1 ) \
+            || die "refusing existing checksum that does not match $OUT_DMG: $SUM_FILE"
+    fi
 fi
 
 # --- stage and build the image ---------------------------------------------
 STAGE="$WORK/stage"
 mkdir "$STAGE" || die "cannot create staging directory"
-ditto "$APP" "$STAGE/${APP##*/}" || die "cannot copy app bundle into staging"
+ditto "$APP" "$STAGE/Clot.app" || die "cannot copy app bundle into staging"
 ln -s /Applications "$STAGE/Applications" || die "cannot create Applications symlink"
 TMP_DMG="$WORK/Clot-$VERSION.dmg"
 

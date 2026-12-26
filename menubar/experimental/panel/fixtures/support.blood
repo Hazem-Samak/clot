@@ -1,0 +1,16 @@
+namespace limitpanel
+
+// Only the production powerui read/guard functions are exercised. The
+// write path's external services and consent helper are inert stubs for the
+// unreachable definitions that remain in powerui.blood.
+priv extern service PanelSys {
+    fn noop() -> i32 = "getpid";
+}
+priv extern service SafetySys {
+    fn noop() -> i32 = "getpid";
+}
+priv extern service PowerCheckSys {
+    fn noop() -> i32 = "getpid";
+}
+
+priv fn consent_still_valid(parent: i32, opened: u64) -> bool { false }

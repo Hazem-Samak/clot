@@ -1,7 +1,45 @@
 namespace clot
 
-// The native picker uses the same five choices as the guarded child. 0 and 1
-// represent missing and loading states and are never passed to a review.
+priv fn pop_nul_end(bytes: [u8], limit: u64) -> u64 {
+    let n = if limit < bytes.len() { limit } else { bytes.len() }
+    loop (i: u64 = 0) {
+        if i >= n { break n }
+        else if bytes[i] == 0 { break i }
+        else { continue(i + 1) }
+    }
+}
+
+priv fn pop_bytes_eq_str(bytes: [u8], want: str) -> bool {
+    if bytes.len() != want.len() {
+        false
+    } else {
+        loop (i: u64 = 0) {
+            if i >= bytes.len() { break true }
+            else if bytes[i] != want.byte(i) { break false }
+            else { continue(i + 1) }
+        }
+    }
+}
+
+priv fn pop_sysctl_value_ok(buf: [u8], reported: u64, want: str) -> bool {
+    if reported == 0 || reported > buf.len() {
+        false
+    } else {
+        let n = pop_nul_end(buf, reported)
+        n > 0 && (n == reported || n + 1 == reported) && pop_bytes_eq_str(buf[0..n], want)
+    }
+}
+
+priv fn pop_host_rule(model_ok: bool, build_ok: bool, arch_ok: bool) -> bool {
+    model_ok && build_ok && arch_ok
+}
+
+// The native picker uses the same five choices as the guarded child. 0, 1 and
+// 2 represent unavailable, loading and unsupported host/build states and are
+// never passed to a review.
+priv const CURRENT_UNSUPPORTED: u64 = 2u64
+priv const READ_UNSUPPORTED_CODE: i32 = 3i32
+
 priv fn offered(n: u64) -> bool {
     n >= 80 && n <= 100 && n % 5 == 0
 }
@@ -12,8 +50,16 @@ priv fn picked_limit(index: i64) -> u64 {
 }
 
 priv fn read_result(code: i32, reason: i64) -> u64 {
-    if reason != 1 || code < 0 || !offered(code.to_u64()) { return 0 }
+    if reason != 1 || code < 0 { return 0 }
+    if code == READ_UNSUPPORTED_CODE { return CURRENT_UNSUPPORTED }
+    if !offered(code.to_u64()) { return 0 }
     code.to_u64()
+}
+
+// Only a normal zero exit is non-blocking; a prior block stays sticky for the
+// running process. Relaunch starts with prior=false in a fresh Surface.
+priv fn review_blocked(prior: bool, code: i32, reason: i64) -> bool {
+    prior || reason != 1 || code != 0
 }
 
 priv fn current_session(start: u64, now: u64) -> bool {

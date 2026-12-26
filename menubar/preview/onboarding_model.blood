@@ -4,9 +4,8 @@ namespace clot
 //
 // Onboarding is five concise pages shown once. This file has no UI, no timers and no native
 // calls: the window layer shows onboarding when onboarding_should_show(read_setting(ONBOARDING_KEY))
-// is true and persists onboarding_seen_after(...) under ONBOARDING_KEY. Missing, wrong-typed or
-// false stored values show onboarding; only an explicit stored true hides it. Finishing with
-// Get Started and choosing Skip both persist true.
+// is true and persists true under ONBOARDING_KEY when finishing or skipping. Missing,
+// wrong-typed or false stored values show onboarding; only an explicit stored true hides it.
 
 /// NSUserDefaults key in the standard defaults domain of the current app bundle.
 pub const ONBOARDING_KEY: str = "ClotOnboardingSeen"
@@ -111,10 +110,4 @@ pub fn onboarding_should_show(stored_seen: Option<bool>) -> bool {
         .Some(false) => true,
         .None => true,
     }
-}
-
-/// Value to persist when onboarding closes. Finishing or Skip passes true; leaving it early
-/// passes false so onboarding appears again next launch.
-pub fn onboarding_seen_after(completed: bool) -> bool {
-    completed
 }

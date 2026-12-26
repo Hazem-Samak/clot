@@ -138,9 +138,17 @@ priv fn sysctl_equals(name: std.ffi.CStr, want: str) -> bool needs { SafetySys, 
     r == 0 && value_ok(buf.bytes, size.value, want)
 }
 
-// Only the host tested is accepted.
+priv fn host_rule(model_ok: bool, build_ok: bool, arch_ok: bool) -> bool {
+    model_ok && build_ok && arch_ok
+}
+
+// Only the host tested is accepted: exact model, exact OS build, and arm64.
 priv fn host_supported() -> bool needs { SafetySys, std.Unsafe } {
-    sysctl_equals(c"hw.model", "Mac16,12") && sysctl_equals(c"kern.osversion", "26C62")
+    host_rule(
+        sysctl_equals(c"hw.model", "Mac16,12"),
+        sysctl_equals(c"kern.osversion", "26C62"),
+        sysctl_equals(c"hw.machine", "arm64"),
+    )
 }
 
 priv fn parent_paths_valid(parent: i32) -> bool needs { SafetySys, std.Unsafe } {

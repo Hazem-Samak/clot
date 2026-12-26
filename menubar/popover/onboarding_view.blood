@@ -15,22 +15,12 @@ namespace clot
 // noninteractive page dots, and a footer with quiet Skip/Back on the left and the crimson
 // primary button (Return) on the right. Skip carries Escape; Back is hidden on the first page.
 //
-// Integration contract:
-//   onboarding_view(target, page) -> Option<Obj>
-//     target: the observer object. The three buttons send clotOnboardingNext:,
-//             clotOnboardingBack: and clotOnboardingSkip: to it, so it must be non-null and
-//             its class must implement those selectors (routed to onboarding_action).
-//     page:   the OnboardingPage to show; model copy, button titles and the per-page symbol
-//             are selected from it (the step indicator and Back label/help are local text).
-//     Returns an owned (+1) NSView that the caller must release after handing it to
-//     -[NSWindow setContentView:] (which retains it). Returns None when any AppKit object
-//     cannot be created; no partial view or leaked root escapes on failure.
-//   Caller holds an autorelease pool. The view reads no preferences; only NSApp's effective
-//   appearance (via overview_is_dark) selects the palette.
-//
-// Staging: stage preview/onboarding_model.blood, this file and onboarding.blood in the popover
-// build, and add "clotOnboardingNext:", "clotOnboardingBack:" and "clotOnboardingSkip:" to the
-// popover package.blood symbol list. No new @objc bindings or C symbols are introduced.
+// onboarding_view(target, page) returns an owned (+1) NSView for the given page; the caller
+// releases it after handing it to -[NSWindow setContentView:]. The three buttons send
+// clotOnboardingNext:, clotOnboardingBack: and clotOnboardingSkip: to the observer target.
+// Returns None without leaking a partial view when any AppKit object cannot be created.
+// Caller holds an autorelease pool. The view reads no preferences; only NSApp's effective
+// appearance (via overview_is_dark) selects the palette.
 
 // --- Geometry -------------------------------------------------------------------------------
 

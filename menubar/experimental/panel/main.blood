@@ -15,7 +15,7 @@ priv fn bounded_read() -> Option<u8> needs { PanelSys, ProbeSys, std.Unsafe } {
 }
 
 priv fn consent_still_valid(parent: i32, opened: u64) -> bool needs { PanelSys, SafetySys, PowerCheckSys, std.Unsafe } {
-    session_safe(parent) && on_battery() && fresh_consent(opened, PanelSys.clock_ns(6i32))
+    session_safe(parent) && host_supported() && on_battery() && fresh_consent(opened, PanelSys.clock_ns(6i32))
 }
 
 priv fn bounded_change(expected: u8, target: u8, parent: i32, opened: u64) -> LimitResult needs { PanelSys, SafetySys, PowerCheckSys, ProbeSys, std.Unsafe } {
@@ -107,8 +107,9 @@ priv fn review_change(parent: i32, current: u8, target: u8, opened: u64) -> u8 n
         expired_notice()
         return 0u8
     }
-    report_result(bounded_change(current, target, parent, opened), target)
-    0u8
+    let result = bounded_change(current, target, parent, opened)
+    report_result(result, target)
+    review_exit_code(result)
 }
 
 pub fn main() -> u8 {

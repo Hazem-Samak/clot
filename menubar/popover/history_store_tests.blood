@@ -454,6 +454,81 @@ priv fn hs_rejects_all(stores: Vec<Vec<u8>>, now: u64) -> bool {
     true
 }
 
+
+// Representative test-side version 1-only reader gate for downgrade coverage.
+// This is NOT the original 0.11.9 binary and does not claim to reproduce its
+// implementation: it mirrors the documented v1 format constraints (magic,
+// version == 1, zero reserved field at bytes 10..12, no capacity section,
+// charging-only flags 0/1, exact framing and CRC) so the v2-to-v1 rejection
+// path is exercised offline. It returns true only for a structurally valid
+// version 1 store.
+priv fn hs_v1_only_gate_accepts(bytes: [u8], now: u64) -> bool {
+    if now == 0u64 { return false }
+    let len = bytes.len()
+    if len < 32u64 { return false }
+    if len > 32u64 + HISTORY_BUCKET_COUNT * (28u64 + 24u64) { return false }
+    let magic = hs_magic()
+    let m: u64 = 0u64
+    while m < 8u64 {
+        if bytes[m] != magic[m] { return false }
+        m += 1u64
+    }
+    // The old v1-only reader knows only format version 1. A current v2 store is
+    // rejected here, before any payload is parsed, so it fails closed to empty.
+    if hs_u16(bytes, 8u64) != 1u16 { return false }
+    // Version 1 reserved field must stay zero and there are no capacity records.
+    if hs_u16(bytes, 10u64) != 0u16 { return false }
+    let battery_count = hs_u32(bytes, 12u64).to_u64()
+    let load_count = hs_u32(bytes, 16u64).to_u64()
+    if battery_count > HISTORY_BUCKET_COUNT || load_count > HISTORY_BUCKET_COUNT { return false }
+    let payload_len = battery_count * 28u64 + load_count * 24u64
+    if hs_u64(bytes, 20u64) != payload_len { return false }
+    if len != 32u64 + payload_len { return false }
+    if hs_u32(bytes, 28u64) != hs_file_crc(bytes) { return false }
+
+    let at: u64 = 32u64
+    let seen_battery = Set.new<u64>()
+    let b: u64 = 0u64
+    while b < battery_count {
+        let bucket = hs_u64(bytes, at)
+        let level = bytes[at + 8u64]
+        let low = bytes[at + 9u64]
+        let high = bytes[at + 10u64]
+        let flags = bytes[at + 11u64]
+        let first_ns = hs_u64(bytes, at + 12u64)
+        let last_ns = hs_u64(bytes, at + 20u64)
+        // v1 battery flags are charging only: 0 or 1. Bit 1 (discharging) is v2.
+        if flags > 1u8 { return false }
+        let slot = HistoryBucket {
+            level: level,
+            low: low,
+            high: high,
+            charging: flags == 1u8,
+            discharging: false,
+            first_ns: first_ns,
+            last_ns: last_ns,
+        }
+        if !history_store_battery_valid(bucket, slot) { return false }
+        if !seen_battery.insert(bucket) { return false }
+        at += 28u64
+        b += 1u64
+    }
+    let seen_loads = Set.new<u64>()
+    let l: u64 = 0u64
+    while l < load_count {
+        let bucket = hs_u64(bytes, at)
+        let sum = hs_u32(bytes, at + 8u64)
+        let count = hs_u16(bytes, at + 12u64)
+        let peak = hs_u16(bytes, at + 14u64)
+        let last_ns = hs_u64(bytes, at + 16u64)
+        if !history_store_load_valid(bucket, sum, count, peak, last_ns) { return false }
+        if !seen_loads.insert(bucket) { return false }
+        at += 24u64
+        l += 1u64
+    }
+    at == len
+}
+
 // --- 1. CRC-32/ISO-HDLC ---
 
 test "history store crc32 matches CRC-32/ISO-HDLC vectors" {
@@ -2263,7 +2338,189 @@ test "history store rejects malformed legacy version 1 records, flags and framin
     assert hs_rejects_all(rejected_late, late_now)
 }
 
+// --- 8c. Version 2 downgrade gate and safe v1 upgrade ---
+
+test "history store v2 output is rejected by a representative v1-only reader gate" {
+    // Fixture is a realistic v2 store written by the current encoder: mixed
+    // charging/discharging/neutral buckets, load aggregates and capacity
+    // records. The old-format gate below is a test-side representative of the
+    // documented v1-only reader, not the original 0.11.9 binary.
+    let now_bucket = 30_000u64
+    let now = hs_bucket_at(now_bucket, 2u64 * HS_T_MIN)
+    let h = empty_history()
+    let l = empty_load_history()
+    let c = empty_capacity_history()
+    record_history(
+        mut h,
+        hs_bucket_at(now_bucket - 4u64, HS_T_MIN),
+        hs_reading_disconnected(82u64, ChargeState.Discharging),
+    )
+    record_history(mut h, hs_bucket_at(now_bucket - 3u64, HS_T_MIN), hs_reading(76u64, ChargeState.NotCharging))
+    record_history(mut h, hs_bucket_at(now_bucket - 2u64, HS_T_MIN), hs_reading(70u64, ChargeState.Charging))
+    record_history(
+        mut h,
+        hs_bucket_at(now_bucket - 1u64, HS_T_MIN),
+        hs_reading_disconnected(68u64, ChargeState.Discharging),
+    )
+    record_history(mut h, hs_bucket_at(now_bucket, HS_T_MIN), hs_reading(90u64, ChargeState.Charged))
+    record_load(mut l, hs_bucket_at(now_bucket - 4u64, HS_T_MIN), .Some(250i64))
+    record_load(mut l, hs_bucket_at(now_bucket - 2u64, HS_T_MIN), .Some(125i64))
+    record_load(mut l, hs_bucket_at(now_bucket, HS_T_MIN), .Some(900i64))
+    record_capacity(
+        mut c,
+        hs_bucket_at(now_bucket - 4u64, HS_T_MIN),
+        hs_capacity_reading(5000u32, 5100u32),
+    )
+    record_capacity(
+        mut c,
+        hs_bucket_at(now_bucket - 1u64, HS_T_MIN),
+        hs_capacity_reading(5000u32, 4800u32),
+    )
+    record_capacity(
+        mut c,
+        hs_bucket_at(now_bucket, HS_T_MIN),
+        hs_capacity_reading(5000u32, 4750u32),
+    )
+    let v2 = encode_history_store(h, l, c, now)
+    assert v2.len() == 32u64 + 5u64 * 28u64 + 3u64 * 24u64 + 3u64 * 24u64
+    assert v2.len() == 316u64
+    assert hs_u16(v2, 8u64) == 2u16
+    assert hs_u16(v2, 10u64) == 3u16
+    assert hs_u32(v2, 12u64) == 5u32 && hs_u32(v2, 16u64) == 3u32
+    assert hs_u64(v2, 20u64) == 5u64 * 28u64 + 3u64 * 24u64 + 3u64 * 24u64
+    assert hs_u32(v2, 28u64) == hs_file_crc(v2)
+    // The oldest and one newer battery record carry the v2 discharging bit (2).
+    assert v2[32u64 + 11u64] == 2u8
+    assert v2[32u64 + 3u64 * 28u64 + 11u64] == 2u8
+    let .Some(data) = decode_history_store(v2, now) else { assert false; return }
+    assert hs_expect_same_rings(data, h, l, c)
+    assert hs_runtime_empty(data.runtime)
+
+    // A v1-only reader rejects the current v2 fixture and starts empty.
+    assert !hs_v1_only_gate_accepts(v2, now)
+
+    // Rejection is by version, not merely by capacity records: v2 stores with
+    // capacity_count == 0 and the empty v2 store are rejected too.
+    let h2 = empty_history()
+    let l2 = empty_load_history()
+    let c2 = empty_capacity_history()
+    record_history(mut h2, hs_bucket_at(now_bucket, HS_T_MIN), hs_reading(50u64, ChargeState.Charging))
+    record_load(mut l2, hs_bucket_at(now_bucket, HS_T_MIN), .Some(100i64))
+    let v2_no_capacity = encode_history_store(h2, l2, c2, now)
+    assert hs_u16(v2_no_capacity, 8u64) == 2u16
+    assert hs_u16(v2_no_capacity, 10u64) == 0u16
+    let .Some(no_capacity_data) = decode_history_store(v2_no_capacity, now) else { assert false; return }
+    assert no_capacity_data.levels.newest_ns == hs_bucket_at(now_bucket, HS_T_MIN)
+    assert !hs_v1_only_gate_accepts(v2_no_capacity, now)
+    let v2_empty = encode_history_store(
+        empty_history(), empty_load_history(), empty_capacity_history(), now,
+    )
+    assert v2_empty.len() == 32u64
+    let .Some(empty_data) = decode_history_store(v2_empty, now) else { assert false; return }
+    assert empty_data.levels.newest_ns == 0u64 && empty_data.loads.newest_ns == 0u64
+    assert empty_data.capacity.newest_ns == 0u64
+    assert !hs_v1_only_gate_accepts(v2_empty, now)
+
+    // Baseline: a genuine v1 fixture passes the same gate and current decoder,
+    // so the rejection above is not a trivially always-false gate.
+    let b1 = now_bucket
+    let t1 = hs_bucket_at(b1, HS_T_MIN)
+    let bp = hs_battery_record(b1, 50u8, 50u8, 50u8, 1u8, t1, t1)
+    let lp = hs_load_record(b1, 100u32, 1u16, 100u16, t1)
+    let v1 = hs_craft_records_v1(bp.view_of(), 1u32, lp.view_of(), 1u32)
+    assert hs_v1_only_gate_accepts(v1, now)
+    let .Some(v1_data) = decode_history_store(v1, now) else { assert false; return }
+    assert v1_data.levels.newest_ns == t1 && v1_data.loads.newest_ns == t1
+    assert v1_data.levels.buckets[b1 % HISTORY_BUCKET_COUNT].charging
+
+    // Even if a v2 payload were wrapped in a version-1 header (valid CRC), the
+    // old gate rejects the capacity-sized payload that v1 framing cannot hold.
+    let v2_payload = v2.view_range(32u64, v2.len())
+    let confused = hs_craft_store(
+        hs_magic(),
+        1u16,
+        0u16,
+        5u32,
+        3u32,
+        v2_payload.len(),
+        v2_payload,
+    )
+    assert !hs_v1_only_gate_accepts(confused, now)
+}
+
+test "history store v1 upgrade preserves data and re-encodes as v2 rejected by v1-only gate" {
+    let now_bucket = 32_000u64
+    let now = hs_bucket_at(now_bucket, 2u64 * HS_T_MIN)
+    let first = hs_bucket_at(now_bucket - 2u64, HS_T_MIN)
+    let last = hs_bucket_at(now_bucket - 1u64, HS_T_MIN)
+    let bp: Vec<u8> = Vec.with_capacity(2u64 * 28u64)
+    bp.push_bytes(hs_battery_record(
+        now_bucket - 2u64, 80u8, 75u8, 80u8, 1u8, first, first,
+    ).view_of())
+    bp.push_bytes(hs_battery_record(
+        now_bucket - 1u64, 79u8, 79u8, 79u8, 0u8, last, last,
+    ).view_of())
+    let lp: Vec<u8> = Vec.with_capacity(2u64 * 24u64)
+    lp.push_bytes(hs_load_record(
+        now_bucket - 2u64, 200u32, 1u16, 200u16, first,
+    ).view_of())
+    lp.push_bytes(hs_load_record(
+        now_bucket - 1u64, 150u32, 1u16, 150u16, last,
+    ).view_of())
+    let v1 = hs_craft_records_v1(bp.view_of(), 2u32, lp.view_of(), 2u32)
+    assert hs_v1_only_gate_accepts(v1, now)
+    let .Some(decoded) = decode_history_store(v1, now) else { assert false; return }
+    assert decoded.levels.newest_ns == last
+    assert decoded.loads.newest_ns == last
+    assert decoded.capacity.newest_ns == 0u64
+    assert hs_runtime_empty(decoded.runtime)
+    // v1 restores no discharging flags and no capacity data.
+    let i: u64 = 0u64
+    while i < HISTORY_BUCKET_COUNT {
+        assert !decoded.levels.buckets[i].discharging
+        assert decoded.capacity.buckets[i].design_mah == 0u32
+        assert decoded.capacity.buckets[i].full_mah == 0u32
+        assert decoded.capacity.buckets[i].last_ns == 0u64
+        i += 1u64
+    }
+
+    // Saving after the upgrade writes v2 and keeps all battery/load history.
+    let levels = decoded.levels
+    let loads = decoded.loads
+    let capacity = decoded.capacity
+    let upgraded = encode_history_store(levels, loads, capacity, now)
+    assert hs_u16(upgraded, 8u64) == 2u16
+    assert hs_u16(upgraded, 10u64) == 0u16
+    assert upgraded.len() == 32u64 + 2u64 * 28u64 + 2u64 * 24u64
+    assert !hs_v1_only_gate_accepts(upgraded, now)
+    let .Some(roundtrip) = decode_history_store(upgraded, now) else { assert false; return }
+    assert hs_expect_same_rings(roundtrip, levels, loads, capacity)
+    assert roundtrip.levels.buckets[(now_bucket - 2u64) % HISTORY_BUCKET_COUNT].charging
+    assert roundtrip.loads.buckets[(now_bucket - 2u64) % HISTORY_BUCKET_COUNT].sum == 200u32
+
+    // Capacity starts accumulating after the upgrade and persists in the next
+    // v2 save; the upgraded store remains rejected by the v1-only gate.
+    record_capacity(
+        mut capacity,
+        hs_bucket_at(now_bucket, HS_T_MIN),
+        hs_capacity_reading(5000u32, 4700u32),
+    )
+    let with_capacity = encode_history_store(levels, loads, capacity, now)
+    assert hs_u16(with_capacity, 8u64) == 2u16
+    assert hs_u16(with_capacity, 10u64) == 1u16
+    assert !hs_v1_only_gate_accepts(with_capacity, now)
+    let .Some(cap_data) = decode_history_store(with_capacity, now) else { assert false; return }
+    assert hs_expect_same_rings(cap_data, levels, loads, capacity)
+    let newest = cap_data.capacity.buckets[now_bucket % HISTORY_BUCKET_COUNT]
+    assert newest.design_mah == 5000u32 && newest.full_mah == 4700u32
+    assert newest.last_ns == hs_bucket_at(now_bucket, HS_T_MIN)
+    assert cap_data.levels.buckets[(now_bucket - 2u64) % HISTORY_BUCKET_COUNT].charging
+    assert !cap_data.levels.buckets[(now_bucket - 2u64) % HISTORY_BUCKET_COUNT].discharging
+    assert cap_data.loads.buckets[(now_bucket - 2u64) % HISTORY_BUCKET_COUNT].sum == 200u32
+}
+
 // --- 9. Defensive encoding and determinism ---
+
 
 test "history store encode skips invalid slots instead of emitting malformed records" {
     let now_bucket = 60_000u64

@@ -3,6 +3,7 @@ namespace limitpanel
 /// Longest canonical argument is the 20-digit maximum u64; flags are shorter.
 priv const REQUEST_ARG_MAX: u64 = 20u64
 priv const REQUEST_FAIL_CODE: u8 = 2u8
+priv const REQUEST_UNSUPPORTED_CODE: u8 = 3u8
 
 @derive(Copy, Eq)
 priv enum RequestForm {
@@ -91,7 +92,8 @@ priv fn parse_review_request(baseline_arg: [u8], target_arg: [u8], opened_arg: [
     .Some(ReviewRequest { baseline: baseline, target: target, opened: opened })
 }
 
-/// --read returns the verified offered limit as the process exit status, or 2.
+/// --read returns the verified offered limit as the process exit status, 3 for an
+/// unsupported host/build/arch (checked earlier), or 2 for any other failure.
 priv fn read_exit_code(value: Option<u8>) -> u8 {
     match value {
         .Some(v) => if selectable_limit(v) { v } else { REQUEST_FAIL_CODE },

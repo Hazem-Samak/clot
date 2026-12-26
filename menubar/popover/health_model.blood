@@ -135,19 +135,11 @@ priv fn record_capacity(mut h: CapacityHistory, wall_ns: u64, sample: CapacityRe
     let index = bucket % HISTORY_BUCKET_COUNT
     let slot = h.buckets[index]
     let same = slot.last_ns != 0u64 && slot.last_ns / HISTORY_BUCKET_NS == bucket
-    if same {
-        if wall_ns < slot.last_ns { return }
-        h.buckets[index] = CapacityBucket {
-            design_mah: sample.design_mah,
-            full_mah: sample.full_mah,
-            last_ns: wall_ns,
-        }
-    } else {
-        h.buckets[index] = CapacityBucket {
-            design_mah: sample.design_mah,
-            full_mah: sample.full_mah,
-            last_ns: wall_ns,
-        }
+    if same && wall_ns < slot.last_ns { return }
+    h.buckets[index] = CapacityBucket {
+        design_mah: sample.design_mah,
+        full_mah: sample.full_mah,
+        last_ns: wall_ns,
     }
     if wall_ns > h.newest_ns { h.newest_ns = wall_ns }
 }
