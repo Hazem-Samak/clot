@@ -151,9 +151,11 @@ The 0.12.0 preview (build 120) keeps the Phase 10 bundle identity and adds:
   **Continue** / **Get Started**, **Back** and **Skip**. See
   [First-launch onboarding](#first-launch-onboarding-0120).
 
-None of the new 0.12.0 windows or chart interactions has been live-tested or
-visually verified in a running app; they are covered by the offline model
+The 0.12.0 windows and chart interactions are covered by the offline model
 tests and static/build checks listed under [Verification scope](#verification-scope).
+The [Phase 20 session](../docs/phase-20-verification.md) exercised onboarding,
+Settings, the popover, Battery Info, CSV export and History on one Mac.
+Recovery from damaged or unsupported files has only been tested offline.
 
 ### Saved History (0.11.8)
 
@@ -420,9 +422,11 @@ couldn’t be restored, the subtitle names `History unavailable` with the
 reason (unreadable, damaged file, unknown format, file too large, symbolic
 link or restore failed), the footer says readings are in memory only with
 **Relaunch to retry, or use Clear History…**, and tooltips explain that the
-original file was left untouched. **The Battery Info window and CSV export
-have not been live-tested or visually verified**; they are covered by offline
-model tests only.
+original file was left untouched. The Battery Info window and CSV export
+(fields/contents) were exercised in the short [Phase 20 live
+session](../docs/phase-20-verification.md); visual/layout verification,
+collision/failure alerts and unsupported/corrupt/blocked recovery remain
+offline-tested only.
 
 The standard, Phase 9 and Phase 8.6 builds do not save History.
 
@@ -496,8 +500,10 @@ that monitoring is read-only, there are no accounts, telemetry or network
 access, History is local and clearable, the charge-limit preview is
 experimental and unplugged-only, and notifications and Launch at Login are
 optional. It never requests notification permission or registers a login item
-by itself. The onboarding window and view have **not** been live-tested; the
-page order, copy, button logic, seen-flag semantics and layout contract are
+by itself. The five-page onboarding window was exercised in the short
+[Phase 20 live session](../docs/phase-20-verification.md), including one
+quit/relaunch that skipped onboarding after completion. The page order, copy,
+button logic, seen-flag semantics, failure handling and layout contract remain
 covered by 8 offline model tests in `preview/onboarding_model_tests.blood` and
 build/staging checks.
 
@@ -553,7 +559,7 @@ the same time range. Clot remembers both selections until you quit; they are
 not saved. [Saved History](#saved-history-0118) covers what Power History
 keeps across restarts.
 
-*Screenshots of the 0.12.0 Power view have not been regenerated (that needs a live launch, which was not approved). Older simulated Power renders were removed from this guide because their footer said “History clears when you quit Clot.”, which is obsolete: since 0.11.8 History is saved locally for up to 30 days and is removed only by **Clear History…**.*
+*Screenshots of the 0.12.0 Power view have not been regenerated. Older simulated Power renders were removed from this guide because their footer said “History clears when you quit Clot.”, which is obsolete: since 0.11.8 History is saved locally for up to 30 days and is removed only by **Clear History…**.*
 
 Clot samples System Load when it accepts a battery reading, even with
 History closed. The dropdown’s faster refresh timer never adds samples.
@@ -635,7 +641,7 @@ Closing the window preserves History, and the Phase 10 preview keeps it across
 restarts for up to 30 days; see [Saved History](#saved-history-0118). Older
 tooltips show days, such as `2d 3h ago`.
 
-*Screenshots of the 0.12.0 History view (including the new column-inspection capsule and footer caption) have not been regenerated (that needs a live launch, which was not approved). Older simulated History renders were removed because their footer said “History clears when you quit Clot.”, which contradicts saved History since 0.11.8; the picker offers 6 Hours, 24 Hours, 7 Days and 30 Days.*
+*Screenshots of the 0.12.0 History view (including the new column-inspection capsule and footer caption) have not been regenerated. Older simulated History renders were removed because their footer said “History clears when you quit Clot.”, which contradicts saved History since 0.11.8; the picker offers 6 Hours, 24 Hours, 7 Days and 30 Days.*
 
 With **Show Battery Details** enabled, the popover can show the macOS
 estimate for time remaining on battery or time to full while charging.
@@ -888,13 +894,18 @@ PowerUI cases; both bridges; 33 store, 40 Insights, 27 settings-model and 5
 selection in the 283 preview tests). The historical 31-store/37-Insights/
 25-settings counts above remain historical for the original run. The 0.12.0 UI (Battery Info, CSV
 export, onboarding, MenuBarDisplay picker, History inspection, dropdown/a11y
-polish) is built into the ad-hoc 0.12.0 Phase-10 bundle and offline-tested
-only; it has **not** been live-tested or visually verified.
+polish) is built into the ad-hoc 0.12.0 Phase-10 bundle. The
+[Phase 20 session](../docs/phase-20-verification.md) used a disposable bundle
+ID on Mac16,12 with macOS 27.3. It verified a byte-identical private backup
+of synthetic v1 History, live v2 readings, export, one restart and Clear.
+Other hardware, extended stability, VoiceOver and a full layout review
+remain open.
 (`clotHistoryInspect:`, `clotOnboardingNext:` and `clotBatteryInfo:` are
 present only in the Phase-10 binary and absent from standard, Phase 9 and
 Phase 8.6.) Short live idle and active samples on
-25 December 2026 recorded CPU and memory on the 0.11.9 bundle (see below), but
-energy was not quantitatively measured. The battery temperature source
+25 December 2026 recorded CPU and memory on the 0.11.9 bundle (see below);
+the Phase 20 session collected short CPU/RSS samples only, and energy was not
+quantitatively measured. The battery temperature source
 investigation is documented in
 [battery temperature](../docs/battery-temperature.md); it is desk research with
 no live observation. The plugged-in charge-limit investigation is in
@@ -928,13 +939,13 @@ History persistence, the interactive UI and recovery were also exercised in a
 supervised live session on 25 December 2026 using the **0.11.9** bundle
 (Mac16,12, macOS 27.3; see
 [Phase 13 live verification](../docs/phase-13-verification.md)). That record
-describes 0.11.9/119 and History format v1; the current 0.12.0 tree differs
-(see [What 0.12.0 adds](#what-0120-adds)) and has not been re-verified live. Passed:
+describes 0.11.9/119 and History format v1. The Phase 13 session passed:
 popover and History ranges, Clear History cancel and confirm, a new History
 file, persistence across quit and relaunch, the normal sleep → wake gap with a
 fresh post-wake reading, and daily reminder delivery while Clot was closed.
 Short idle and active samples showed 0.0% CPU, `top` MEM about 54–56M and `ps`
-RSS about 100 MB. Not verified live: loading/unavailable/blocked/retry hints,
+RSS about 100 MB. Not verified live in that historical session:
+loading/unavailable/blocked/retry hints,
 History failure paths, live battery-alert delivery (no plug/unplug), Launch at
 Login (blocked by the ad-hoc signature: `SMAppService` returned NotFound and no
 signing identity was available; the source-only alternative is the manual

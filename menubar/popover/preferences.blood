@@ -47,10 +47,6 @@ priv fn start_surface(ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, ClotLaunche
     maybe_open_onboarding(ptr)
 }
 
-priv fn motion_enabled() -> bool needs { PopSys, ClotSys } {
-    !PopSys.reduce_motion(ClotSys.shared_workspace(ClotSys.nsworkspace_cls()))
-}
-
 // NSWindow releases its content; Clot owns the window until application teardown.
 // The same window is reused, including after clicking the traffic-light close button.
 priv fn utility_window(title: str, width: f64, height: f64) -> Option<Obj> needs { PopSys, ClotSys, std.mem.Arena } {
@@ -89,15 +85,6 @@ priv fn surface_settings(ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, ClotLaun
         return
     }
     present_window(p, p.surface.settings)
-}
-
-priv fn present_window(p: Platform, window: Obj) needs { ClotSys, PopSys, ClotLauncherSys } {
-    PopSys.animate(p.surface.pop, false)
-    PopSys.dismiss(p.surface.pop)
-    ClotLauncherSys.activate_ignoring_other_apps(p.app, true)
-    // NSWindowAnimationBehaviorUtilityWindow or None.
-    PopSys.window_animation(window, if motion_enabled() { 4i64 } else { 2i64 })
-    PopSys.raise_window(window, p.observer)
 }
 
 // A switch sends its new state. NSMenuItem sends the previous checkmark.

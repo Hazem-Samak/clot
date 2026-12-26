@@ -71,9 +71,9 @@ The [build script](packaging/README.md) reuses Blood 0.0.22 or downloads a tempo
 
 ## Tested on one Mac
 
-The [last live session](docs/phase-13-verification.md) used 0.11.9 on Mac16,12 with macOS 27.3 (26C62). It covered the interface, History, sleep/wake and a daily reminder. Other models and older macOS versions remain unverified. There is no Intel build.
+On 26 December 2026, we [tested the 0.12.0 preview](docs/phase-20-verification.md) on Mac16,12 with macOS 27.3 (26C62). After fixing a first-launch crash, we verified onboarding, display settings, Battery Info, History upgrade and backup, CSV export, relaunch and Clear History using disposable data. The [earlier 0.11.9 session](docs/phase-13-verification.md) also covered sleep/wake and a daily reminder. Other models and older macOS versions remain unverified. There is no Intel build.
 
-- **[0.12.0 review](docs/overnight-review.md) and offline suite:** 403 tests per mode pass in development and release, plus both bridges, 38 charge-status cases and 62 simulated PowerUI cases. Live 0.12.0 validation/release, a 24-hour stability run and external review remain open; see [CONTRIBUTING.md](CONTRIBUTING.md#development-and-verification) for test details.
+- **[Offline tests](CONTRIBUTING.md#development-and-verification):** 403 tests pass in each build mode. Recovery from damaged or unsupported files has only been tested offline. The 24-hour stability and energy assessment and external review remain open.
 - **[Charge limits](docs/standalone-charge-control.md):** Charge changes require that exact model and build. Unplugged trials confirmed settings from 80–95%. Only the 80% cutoff was observed physically. The 100% option has only been tested in simulation. A saved limit can persist after quitting; verify uncertain changes in System Settings → Battery → Charging.
 
 ## Privacy and where data lives
