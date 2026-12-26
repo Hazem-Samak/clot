@@ -20,25 +20,28 @@ entry point. It can run alongside a separate charging manager.
 
 ## Build and launch
 
-The build targets macOS 13 or later. Use Apple Command Line Tools and Blood
-0.0.22. From the Clot project root:
+On an Apple silicon Mac with Command Line Tools, run this from the checkout:
 
 ```sh
-./menubar/build.sh --test
-./menubar/build.sh
-open build/Clot.app
+./packaging/build-local.sh
 ```
 
-The script stages a separate Blood package in a temporary directory. It reuses
-`battery.blood` and `power_sources.blood` without copying the CLI entry or its
-tests into the app. Use the script for menu-bar builds and tests. The default
-root package remains the one-shot `clot` CLI. Its unfiltered test suite includes
-a live battery test.
+This creates `build/Clot.app`. To build the experimental 0.12.0 preview
+instead, use `./packaging/build-local.sh --popover`. The [wrapper](../packaging/README.md)
+uses Blood 0.0.22 from your path or verifies a temporary download against
+the pinned SHA-256 before extraction. Add `--offline` to require an installed
+compiler. No Apple account is needed.
 
-The app bundle is ad-hoc signed for local use. It has no developer certificate
-or notarization. Building does not launch, install, or register it at login.
-Quit any existing instance before replacing the bundle.
+Quit any existing instance before replacing it. Open the locally built app
+in Finder. The script never installs, starts or registers Clot. Its ad-hoc
+signature is for local use only. For automatic startup, add a stable copy
+under **System Settings → General → Login Items**.
 
+Developers with Blood installed can use `./menubar/build.sh --test` for
+isolated checks or `./menubar/build.sh` for the standard build. Temporary
+packages share `battery.blood` and `power_sources.blood` with the CLI but
+exclude its entry point and tests. Avoid unfiltered root tests: they include
+a live battery read.
 ## Typography
 
 All menu-bar builds include [Anomaly’s OpenMono](fonts/README.md) Regular and
@@ -64,16 +67,27 @@ The battery icon uses a bolt during charging and a drop during discharge.
   after changing a setting elsewhere.
 - A selection is provisional. **Review…** opens a separate confirmation where
   **Cancel** is the default. Only **Set to …** can request a change.
+- The popover runs a read-only host/OS/arm64 preflight and the child enforces
+  the same exact host/build/architecture rule. On any other Mac, macOS build or
+  architecture the charge-limit preview is not offered: selection and Review
+  stay disabled with non-retry copy saying “Limits unavailable on this Mac or OS” while monitoring continues. Host support is rechecked
+  immediately before a confirmed write.
 - Opening or refreshing starts a single one-minute window. When it expires,
   refresh and select again. The picker is disabled while plugged in, while a
-  reading is missing or stale, and after an abnormal review exit.
-- If the review process stops unexpectedly, check **System Settings → Battery →
-  Charging**. Quit and reopen the preview after checking. Clot does not attempt
-  an automatic retry or restore an earlier limit.
+  reading is missing or stale, when the host/build/architecture is unsupported,
+  and after an unconfirmed or abnormal review exit.
+- If a review result is unconfirmed or the review process stops unexpectedly,
+  check **System Settings → Battery → Charging**. Further reviews stay blocked
+  for the rest of the running Clot process; quit and reopen the preview after
+  checking. Clot does not attempt an automatic retry or restore an earlier
+  limit.
 
 The [Phase 8.6 safety constraints](#charge-limit-preview-phase-86) still apply.
 Phase 10's control flow has been exercised with simulated power and a fake
 charge backend. The preview has no new physical write or cutoff validation.
+If native view construction fails and the classic fallback menu is used, the
+Phase 10 popover keeps the legacy charge-limit action out of that fallback;
+Phase 8.6 and Phase 9 retain it.
 
 ### Wake recovery and retry status (0.11.9)
 
@@ -178,10 +192,14 @@ aggregate numbers only, not identifiers.
 **Where it is kept.** `~/Library/Application Support/local.clot.menubar.preview10/history.bin`
 (bundle identifier from `Info.plist`). The file is created with mode 0600 in a
 bundle directory created with mode 0700; existing directories are left
-unchanged. Saves write a uniquely named sibling temporary file, flush it, and
-rename it over the destination, so a failed save keeps the previous file.
-Reads refuse symlinks and non-regular files and reject files over 1 MiB rather
-than truncating them.
+unchanged. Saves open the app directory without following a symlink at that
+component, write a uniquely named sibling temporary file relative to it,
+flush it, and rename it over the destination, so a failed save keeps the
+previous file. Reads refuse symlinks and non-regular files and reject files
+over 1 MiB rather than truncating them. The History file can be included in
+local or cloud backups; if you want to avoid that exposure, exclude this
+Application Support folder from backups and delete the file when it is no
+longer needed.
 
 **Format version 2 (0.12.0).** Little-endian `CLOTHIST` file:
 
@@ -207,20 +225,23 @@ older capacity records are supplied in a v2 file). Going back to a v1-only
 build (0.11.8 or 0.11.9) makes that build reject the v2 file and start with
 empty History, then write a fresh v1 file on its next save — v2 History,
 including capacity records, is lost. This is fail-closed, not corruption, and
-there is **no automated v2→v1 downgrade or fixture test** in the 31 store
-tests. The legacy v1 decode/retention/full-window cases and v1→v2 re-encode
-are tested.
+there is no automated downgrade. The historical 31 store tests cover legacy v1
+decode/retention/full-window and v1→v2 re-encode; the current snapshot adds a
+modeled v1-only downgrade fixture (a test-side model of the documented v1
+header/framing/flags, **not** the original older binary) and records it in
+[History v2](../docs/history-v2.md).
 
 **Performance.** The 0.11.9 codec changes (table-driven CRC-32 with
 slicing-by-16 for inputs of at least 1,024 bytes, range-based bucket
 validation without divisions, and a single-allocation chronological encode)
-are kept in v2. The recorded offline release benchmark covers only the
-synthetic full 30-day **v1** store (8,640 battery + 8,640 load buckets,
-449,312 bytes): encode about 2.7 ms → 0.16 ms (roughly 16–17×), decode about
-2.7 ms → 0.25 ms (roughly 11×), CRC-32 about 2.6 ms → 0.11 ms (roughly 24×);
-encode and CRC used about 51 KB of stack. **No benchmark has been run for the
-v2 codec** (full v2 store 656,672 bytes with capacity records). Live CPU,
-memory and energy use were not measured for the new code.
+are kept in v2. The historical recorded offline release benchmark for 0.11.9
+covers only the synthetic full 30-day **v1** store (8,640 battery + 8,640 load
+buckets, 449,312 bytes): encode about 2.7 ms → 0.16 ms (roughly 16–17×), decode
+about 2.7 ms → 0.25 ms (roughly 11×), CRC-32 about 2.6 ms → 0.11 ms (roughly
+24×); encode and CRC used about 51 KB of stack. A synthetic benchmark for the
+current **v2** codec (full 656,672-byte store with capacity records) is
+recorded in [History v2](../docs/history-v2.md). Live CPU, memory and energy
+use were not measured for the new code.
 
 **Retention and limits.** On save and on load, records older than 30 days
 (relative to the current UTC wall-clock time) are dropped, and each section
@@ -249,7 +270,8 @@ reading is valid. Sleep and stale passes record nothing, keep existing History
 and reset the runtime trend; invalid readings record and save nothing and also
 reset runtime. If a save fails, in-memory History continues for the session
 and the first footer note changes to **History couldn’t be saved.** until a
-later save succeeds.
+later save succeeds; the Battery Info window also shows the unsaved state
+instead of presenting the data as saved.
 
 **Clearing History.** Choose **Clear History…** (left of **Done**) in the
 History window. A confirmation titled **Clear History?** explains that this
@@ -262,7 +284,8 @@ alert appears and in-memory History is left unchanged. New readings start a
 new saved History. You can also clear History manually by quitting Clot and
 deleting `~/Library/Application Support/local.clot.menubar.preview10/history.bin`.
 Clearing History does not delete CSV files previously exported to
-`~/Downloads`; delete those yourself.
+`~/Downloads`; delete those yourself. They can also be included in backups,
+so exclude or delete them if that matters.
 
 ### Battery Info and CSV export (0.12.0)
 
@@ -282,14 +305,19 @@ chosen appearance change while open. It adds no timer and does not poll.
   chart is accessibility-labeled with the bar count and latest value/age.
 - **Charging Sessions**: approximate sessions inferred from recorded
   charging buckets; up to two missing five-minute buckets (10 minutes) may
-  bridge one session, while any occupied non-charging bucket ends it.
-  Each row shows level start → end, net change, duration and how long ago it
-  started; only the most recent sessions are listed, with an “older sessions”
-  note.
+  bridge one session, while any occupied non-charging bucket ends it. Because
+  only the latest sample's charging state is stored, a session starts at the
+  latest sample timestamp of its first charging bucket (the confirmed charging
+  representative) and ends at the latest sample timestamp of its last charging
+  bucket; earlier or unobserved minutes are not claimed. Each row shows level
+  start → end, net change, duration and how long ago it started; only the most
+  recent sessions are listed, with an “older sessions” note.
 - **Daily Energy**: estimated watt-hours for the last **7 local days** from
   stored System Load samples, with observed-interval coverage and a separate
-  “Today … (partial day)” line. Days use the **current UTC offset**, so a
-  clock or timezone change can shift a day boundary by an hour (the window
+  “Today … (partial day)” line. Bucket fractions are accumulated at high
+  precision and the completed day is rounded half up once, so per-bucket
+  rounding error does not accumulate. Days use the **current UTC offset**, so
+  a clock or timezone change can shift a day boundary by an hour (the window
   says so). If local time is unavailable, it falls back to 7 UTC days and
   labels the card **UTC**.
 - **High charge**: estimated time at or above **80%**, as a share of recorded
@@ -306,18 +334,25 @@ chosen appearance change while open. It adds no timer and does not poll.
 - **Export CSV…** (crimson button) writes the trailing 30-day History to
   `~/Downloads/Clot-History-YYYYMMDD-HHMMSS.csv` only when clicked (no key
   equivalent, never on open, a timer or in the background), then reports
-  success or failure in an alert. The file has 13 columns:
+  success, collision or failure in an alert. The file has 13 columns:
   `bucket_start_utc`, `bucket_start_epoch_s`, `level`, `low`, `high`,
   `charging`, `discharging`, `load_average_w`, `load_peak_w`,
   `load_samples`, `design_capacity_mah`, `full_charge_capacity_mah`,
   `health_percent`. Timestamps are UTC (`YYYY-MM-DD HH:MM:SSZ`); missing
   sections stay empty; the file contains only numbers, booleans and UTC
   timestamps — no serial numbers, usernames, hostnames, paths or credentials.
-  It uses the same atomic, `0600` save path as History.
+  Export uses a separate atomic **no-clobber** path: a `0600` temp sibling in
+  the existing Downloads folder is published with an exclusive rename. If the
+  destination already exists (file, symlink or directory), the existing entry
+  is left untouched and the alert reports the collision; Clot never overwrites
+  an existing export and never creates or changes the Downloads directory.
+  Clear History does not delete exported CSV files; delete exports yourself,
+  and exclude them from backups if you want to avoid that exposure.
 
 The estimate caveats are shown in the window itself: sessions, high-charge
 time and daily energy are estimates from recorded five-minute buckets, not
-continuous measurements, and gaps are never interpolated. **The Battery Info
+continuous measurements, and gaps are never interpolated. If History could
+not be saved, the window visibly shows the unsaved state. **The Battery Info
 window and CSV export have not been live-tested or visually verified**; they
 are covered by offline model tests only.
 
@@ -496,6 +531,10 @@ from missing readings establish a baseline silently. A single reading can
 produce at most one notification. Preferences stay in local defaults. The
 notification window uses a small Objective-C bridge to the macOS
 UserNotifications framework for asynchronous permission checks and delivery.
+Delivered alerts (including a battery percentage) may be retained in
+Notification Center and shown on the lock screen; to avoid that exposure,
+leave battery alerts and reminders off, or turn them off and clear delivered
+notifications.
 
 ### Live system load (0.11.2)
 
@@ -575,8 +614,15 @@ menu bar only. **Show Battery Details** controls the health, cycles and
 temperature row. **Launch at Login** reads the current macOS registration;
 changing the appearance or opening Settings never registers the app. If
 approval is needed, open Login Items from Settings and return to Clot to see
-the updated status. Since 0.12.0 the controls are grouped under **Appearance &
-power** and **Menu bar & startup**; see
+the updated status. On ad-hoc/local builds `SMAppService` Launch at Login is
+unavailable (status NotFound) and the in-app switch stays disabled; no login
+registration tests are planned in the source-only plan. To start Clot at login,
+copy the locally built app to a stable location yourself (for example
+`/Applications`) and add it manually with **+**/**–** in **System Settings →
+General → Login Items & Extensions** (Login Items on macOS 13). The build
+script never installs, copies or registers the app, and rebuilding or replacing
+an ad-hoc bundle may require re-adding it. Since 0.12.0 the controls are
+grouped under **Appearance & power** and **Menu bar & startup**; see
 [Menu-bar display and Settings](#menu-bar-display-and-settings-0120).
 
 ## Phase 9 preview
@@ -606,7 +652,11 @@ still shows the percentage if you hide it in the menu bar.
   at a stable path before enabling it. If macOS requires approval, follow the
   link to Login Items in System Settings. Clot checks the resulting status
   once and reports any uncertainty. Quitting Clot leaves the setting in place.
-  To disable it, uncheck the item or use System Settings.
+  To disable it, uncheck the item or use System Settings. On ad-hoc/local
+  builds `SMAppService` returns NotFound and cannot register; use the manual
+  **System Settings → General → Login Items & Extensions** (+/–) alternative
+  with a stable app copy instead, and note that no registration tests are
+  planned.
 
 
 ## Charge Limit preview (Phase 8.6)
@@ -714,44 +764,56 @@ popover and status item include it in the tooltip and accessibility label.
 
 ## Verification scope
 
-`./menubar/build.sh --test` runs 39 menu/state and presentation, 36 panel,
-**273 preview** and 12 isolated [policy](../policy/README.md) tests in
+`./menubar/build.sh --test` runs **39 menu/state and presentation, 39 panel,
+283 preview and 12 isolated [policy](../policy/README.md)** tests in
 development and release modes. They use synthetic values and do not open a
 power source or touch the network. **Final recorded run (26 December 2026,
-early morning EET, frozen code): exit 0** — 39/36/273/12 in development and
-release; offline notification bridge passed; offline History file bridge
-passed; offline charge-status 38 cases passed; preview lint reported only 5
-pre-existing `large_copy_struct` advices (`CapacityHistory`, `History`,
-`HistoryData`, `LoadHistory`, `RuntimeSession`). All four menu-bar variants
-(`--popover`, `--preview`, `--experimental`, default standard) built, passed
-`blood check`, `check_imports`, ad-hoc signing and
+[overnight review](../docs/overnight-review.md)): exit 0** — 39/39/283/12 in
+development and release; notification and History file bridges passed; 38
+charge-status cases passed (including separate AddressSanitizer and
+UndefinedBehaviorSanitizer runs); 62 fake PowerUI cases passed with fake
+Objective-C classes (no private-framework load or setter); preview lint
+reported only 5 pre-existing `large_copy_struct` advices (`CapacityHistory`,
+`History`, `HistoryData`, `LoadHistory`, `RuntimeSession`). All four menu-bar
+variants (`--popover`, `--preview`, `--experimental`, default standard) built,
+passed `blood check`, `check_imports`, ad-hoc signing and
 `codesign --verify --deep --strict`; the built Phase-10 bundle reads back as
 `local.clot.menubar.preview10` 0.12.0 / 120 (arm64), and the other three as
-0.9.1/91, 0.8.6/86 and 0.4.0/4. The preview composition is: 40 battery
-History (`history_tests.blood`, including the chart-inspection caption
-formatter tests), 10 flow, 20 System Load, 31 History store codec,
-12 Health/capacity, 37 Insights (sessions, high charge, daily energy, runtime
-including the recent-sample gate, CSV), 25 settings-model (including
-`MenuBarDisplay` and legacy migration), 8 onboarding-model, and the remaining
-pre-existing preview tests (10 details-model, 14 estimate, 11 appearance, 7
-cycles, 4 power, 14 alerts, 12 runtime, 9 reminder, 2 selection, 6 guide and
-1 connected) — 273 in total. The 39 menu/state and presentation tests include
+0.9.1/91, 0.8.6/86 and 0.4.0/4. The 283-preview composition includes: 40
+battery History, 10 flow, 20 System Load, **33** History store codec (including
+the modeled v1-only downgrade fixture and v1 upgrade cases), 12
+Health/capacity, **40** Insights, **27** settings-model, 8 onboarding-model,
+**5** selection, and the remaining pre-existing preview tests (10
+details-model, 14 estimate, 11 appearance, 7 cycles, 4 power, 14 alerts, 12
+runtime, 9 reminder, 6 guide and 1 connected). **Original recorded run (26
+December 2026, early morning EET, original code):** historical 39/36/273/12;
+preview included 31 store, 37 Insights, 25 settings-model and 2 selection
+tests (273 total). The 39 menu/state and presentation tests include
 the 0.11.9 wake and retry cases (fresh silent wake, duplicate coalescing, retry
 budget reset after wake, wake after exhausted retries, stale clearing only on
 a good read, a queued dispatch with no pending work) and the retry hint and
 tooltip mapping.
 
-The 31 History store codec tests in 0.12.0 cover v2 round trips, header/flags/
-records, the 30-day retention boundary, malformed v1 and v2 headers, invalid
-records, CRC corruption, duplicate buckets, full 8,640-bucket windows, CRC
-table parity, ring-wrap ordering, legacy v1 decode and re-encode as v2, legacy
-retention and full legacy windows. They do **not** include a v2→v1-downgrade
-fixture. The recorded offline release microbenchmark covers only the v1 codec
-and synthetic data; it verified the 0.11.9 speedup and byte-identical v1
-output. **No v2 codec benchmark has been recorded.** The new 0.12.0 UI (Battery
-Info, CSV export, onboarding, MenuBarDisplay picker, History inspection,
-dropdown/a11y polish) is built into the ad-hoc 0.12.0 Phase-10 bundle and
-offline-tested only; it has **not** been live-tested or visually verified.
+The historical 31 History store codec tests in the recorded 26 December 2026
+early-morning run cover v2 round trips, header/flags/records, the 30-day
+retention boundary, malformed v1 and v2 headers, invalid records, CRC
+corruption, duplicate buckets, full 8,640-bucket windows, CRC table parity,
+ring-wrap ordering, legacy v1 decode and re-encode as v2, legacy retention and
+full legacy windows. The historical recorded offline release microbenchmark
+covers only the v1 codec and synthetic data; it verified the 0.11.9 speedup and
+byte-identical v1 output. **Current final snapshot** adds a modeled
+v1-only downgrade fixture (a test-side model of documented v1 framing/version
+checks, not the original older binary), corrected session/daily-energy tests,
+visible unsaved state, no-clobber CSV export bridge tests, and a synthetic v2
+codec benchmark recorded in [History v2](../docs/history-v2.md). The final
+offline run is recorded in [docs/overnight-review.md](../docs/overnight-review.md)
+(39/39/283/12 in development and release; 38 charge-status cases; 62 fake
+PowerUI cases; both bridges; 33 store, 40 Insights, 27 settings-model and 5
+selection in the 283 preview tests). The historical 31-store/37-Insights/
+25-settings counts above remain historical for the original run. The 0.12.0 UI (Battery Info, CSV
+export, onboarding, MenuBarDisplay picker, History inspection, dropdown/a11y
+polish) is built into the ad-hoc 0.12.0 Phase-10 bundle and offline-tested
+only; it has **not** been live-tested or visually verified.
 (`clotHistoryInspect:`, `clotOnboardingNext:` and `clotBatteryInfo:` are
 present only in the Phase-10 binary and absent from standard, Phase 9 and
 Phase 8.6.) Short live idle and active samples on
@@ -796,8 +858,10 @@ Short idle and active samples showed 0.0% CPU, `top` MEM about 54–56M and `ps`
 RSS about 100 MB. Not verified live: loading/unavailable/blocked/retry hints,
 History failure paths, live battery-alert delivery (no plug/unplug), Launch at
 Login (blocked by the ad-hoc signature: `SMAppService` returned NotFound and no
-signing identity was available), quantitative energy use, the 1 s refresh
-interval, and charge-limit writes (none were attempted). Layout was reviewed
+signing identity was available; the source-only alternative is the manual
+System Settings login-item path and no registration tests are planned),
+quantitative energy use, the 1 s refresh interval, and charge-limit writes
+(none were attempted). Layout was reviewed
 interactively with no truncation or overlap observed; screenshots were not
 regenerated.
 The regression cases cover the narrow omitted-`Is Charged` battery rule,

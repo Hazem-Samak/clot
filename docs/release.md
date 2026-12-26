@@ -1,29 +1,45 @@
 # Clot release runbook — Phase 18 (public release)
 
-**Prepared 25 December 2026; final offline verification recorded 26 December 2026 (early morning EET); updated 26 December 2026 after publication of the source repository and website. Status: public source repository [Hazem-Samak/clot](https://github.com/Hazem-Samak/clot) (code commit `fca9fbf`; docs/verification/publication update `2dbd002`; subsequent commits are documentation/site/packaging-only and leave app code and tests unchanged) and website [hazem-samak.github.io/clot](https://hazem-samak.github.io/clot/) are published; no GitHub release/tag, no signed binary/DMG, no Homebrew tap/package and no Developer ID signing or notarization.**
+The [repository](https://github.com/Hazem-Samak/clot) and [website](https://hazem-samak.github.io/clot/) are public. The original verification record covers the overnight code at `fca9fbf` and publication through `9ee8a9a`. See the [follow-up review](overnight-review.md) for subsequent app, build and website changes.
+
+> **Release plan: source-only.** Clot is released as
+> reviewed source. Anyone on macOS arm64 with Apple Command Line Tools can
+> build it locally for free with `./packaging/build-local.sh [--popover]`
+> (default: standard read-only app; `--popover` is an explicit opt-in for the
+> Phase 10 preview). **No Apple Developer Program membership, Apple account,
+> Developer ID certificate, notarization, paid service or registration is
+> required.** No ad-hoc/unsigned app, DMG or Homebrew package is published, and
+> users are never told to bypass Gatekeeper or disable security settings. The
+> binary packaging, Homebrew, Developer ID and notarization material in
+> §4.4, §5, §6 and §8 (and §9.2–§9.4) is **parked** conditional reference: it
+> applies only if the owner later makes a separate explicit decision to enroll
+> in the paid program and publish signed, notarized binaries. It is not a
+> current blocker or task.
 
 Clot is in development. The public GitHub repository and the GitHub Pages
-website now exist, but there is **no stable public binary release**: no GitHub
-release or tag, no public signed/notarized DMG, no published Homebrew tap and
-no Developer ID certificate or notarization credentials in this workspace.
-Everything below separates what is published and verified offline from owner
-actions that still need credentials, an approved paid Apple Developer Program
-membership, a custom domain purchase, or explicit approval to publish a binary
-release.
+website now exist, and the free reviewed-source build path is the release
+plan. There is **no stable public binary release**: no GitHub release or tag,
+no public signed/notarized DMG, no published Homebrew tap and no Developer ID
+certificate or notarization credentials in this workspace. Everything below
+separates what is published and verified offline from parked optional binary
+steps and owner actions (such as a custom domain purchase or explicit approval
+to publish anything).
 
 Nothing in this document authorizes creating tags or releases, publishing
-binaries or ad-hoc DMGs, registering a custom domain, spending money, signing
-with credentials, or running live hardware, SMC, charging or login-item tests.
-Those steps are marked **OWNER ACTION** or **BLOCKED**.
+binaries or ad-hoc DMGs, registering a custom domain, spending money, enrolling
+in any developer program, signing with credentials, or running live hardware,
+SMC, charging or login-item tests. Those steps are marked **OWNER ACTION**,
+**PARKED** or **BLOCKED**.
 
-Related files (prepared in the Phase 18 offline pass; docs updated for 0.12.0
-and the 26 December 2026 publication):
+Related files (prepared in the Phase 18 offline pass; docs updated for 0.12.0,
+the 26 December 2026 publication, and the source-only release plan):
 
 | File | Purpose |
 | --- | --- |
-| `packaging/build-dmg.sh` | Builds `Clot-<version>.dmg` + `.sha256` from a built app; optional DMG signing and notarization. |
-| `packaging/clot.rb` | Homebrew Cask template (`Hazem-Samak/clot` URLs; `sha256`/bundle-ID placeholders); not in any tap. |
-| `packaging/README.md` | How to use the packaging scripts and templates. |
+| `packaging/build-local.sh` | **Current free release path:** builds the standard read-only app or `--popover` preview from reviewed source, reuses installed Blood 0.0.22 or downloads the official pinned toolchain with SHA-256 verification into a cleaned temp directory, supports `--offline`, and verifies the local ad-hoc bundle without installing, launching or publishing. |
+| `packaging/build-dmg.sh` | **Parked optional binary path:** builds `Clot-<version>.dmg` + `.sha256` from a built app; optional DMG signing and notarization. Not part of the source-only plan; no ad-hoc DMG is published. |
+| `packaging/clot.rb` | **Parked** Homebrew Cask template (`Hazem-Samak/clot` URLs; `sha256`/bundle-ID placeholders); not in any tap and not part of the source-only plan. |
+| `packaging/README.md` | How to use the local build script and the parked packaging scripts/templates. |
 | `site/index.html`, `site/styles.css`, `site/README.md`, `site/assets/` | Published static website (GitHub Pages from the orphan `gh-pages` branch) with no scripts, trackers or external resources. |
 | `docs/release.md` | This runbook. |
 
@@ -33,21 +49,22 @@ and the 26 December 2026 publication):
 
 | Item | State at this revision (26 December 2026; final offline verification early morning EET, publication updates later the same day) |
 | --- | --- |
-| Phase | Phase 14 Battery Info/CSV and Phase 16 interface work are implemented and offline-verified in the frozen 0.12.0 tree (final `--test` run and all four bundle builds recorded 26 December 2026); Phase 15 research is complete; Phase 18 source repository and website are published (items 1–3), while binary release items 4–8 remain open. Phases 13 and 17 still contain open live/verification work (see `docs/roadmap.md`). |
+| Release plan | **Source-only (actual plan).** Public reviewed source + website; local free build via `./packaging/build-local.sh [--popover]` on macOS arm64 with Command Line Tools (Blood 0.0.22 reused if installed exactly, otherwise official pinned download verified by SHA-256 in a disposable temp directory; `--offline` supported). No Apple account, paid membership, Developer ID, notarization, registration or unsigned binary publishing is required or planned. Binary packaging/Homebrew/signing material is parked optional reference (§4.4, §5, §8). |
+| Phase | Phase 14 Battery Info/CSV and Phase 16 interface work are implemented and offline-verified in the frozen 0.12.0 tree (final `--test` run and all four bundle builds recorded 26 December 2026); Phase 15 research is complete; Phase 18 source repository, website and reviewed-source local build path are published (items 1–3); binary release items 4–8 are **parked, not part of the current plan**. Phases 13 and 17 still contain open live/verification work (see `docs/roadmap.md`). |
 | Current preview (working tree) | Phase 10 preview **0.12.0**, build **120**, bundle ID `local.clot.menubar.preview10`, display name `Clot Preview`, bundle file `Clot.app`, built ad-hoc at `build/Phase-10/Clot.app` by `./menubar/build.sh --popover` (rebuilt 26 December 2026; arm64; `Info.plist` readback 0.12.0/120). **Not signed with a Developer ID, not notarized, not published, and its new UI has not been live-tested.** |
 | Latest recorded live session | The 25 December 2026 supervised session ran the earlier **0.11.9**, build **119** bundle with History format v1 (now historical; see `docs/phase-13-verification.md`). No live session has been run on 0.12.0. |
 | Standard monitor | **0.4.0**, build **4**, bundle ID `local.clot.menubar`, built ad-hoc at `build/Clot.app` by `./menubar/build.sh` (rebuilt 26 December 2026; arm64; readback confirmed). |
 | Earlier previews | Phase 9 preview 0.9.1 (91, `local.clot.menubar.preview9`); Phase 8.6 preview 0.8.6 (86, `local.clot.menubar.preview86`) — both rebuilt 26 December 2026 with readback confirmed; earlier Phase 10 preview 0.11.9 (119) was the bundle used for the 25 December live session and has been replaced at `build/Phase-10/Clot.app` by the 0.12.0 build. |
-| Next/public version | 0.12.0 / 120 is the current development preview in the public source (code commit `fca9fbf`; docs/verification/publication update `2dbd002`; subsequent commits are documentation/site/packaging-only and leave app code and tests unchanged), not a binary release. There is no tag or GitHub release. A final public version/build and public identity are undecided; this document uses `<version>` in templates and examples for the eventual release. Do not tag, sign or announce 0.12.0 as a released binary until signing, notarization and publication actually happen. |
-| Signing | Ad-hoc only. `security find-identity -v -p codesigning` reports **0 valid identities**. No Developer ID, no hardened runtime, no notarization, no stapling. |
-| Launch at Login | Blocked on ad-hoc builds: `SMAppService.mainAppService.status` returned NotFound (3) from the build path and a temporary `/Applications` copy (`docs/phase-13-verification.md`). Needs a signed build and live verification. |
+| Next/public version | 0.12.0 / 120 is the current development preview in the public source (code commit `fca9fbf`; docs/verification/publication update `2dbd002`; documentation, site and packaging follow-ups through `9ee8a9a`), not a binary release. There is no tag or GitHub release. Under the source-only plan no binary release is planned; local builds use `./packaging/build-local.sh [--popover]` and the standard/preview identities documented in §4.0. A final public version/build and public identity would only matter for the parked binary path. Do not tag, sign or announce 0.12.0 as a released binary. |
+| Signing | Ad-hoc only for local builds; signing is not part of the source-only release plan. `security find-identity -v -p codesigning` reports **0 valid identities**. No Developer ID, hardened runtime, notarization or stapling exists; the Developer ID path is parked optional reference (§8) for a possible future signed binary release. |
+| Launch at Login | Built-in `SMAppService` Launch at Login is unavailable on ad-hoc builds: status returned NotFound (3) from the build path and a temporary `/Applications` copy (`docs/phase-13-verification.md`). For the source-only plan, users can copy a locally built app to a stable location (for example `/Applications`) and add it manually in **System Settings → General → Login Items & Extensions** (Login Items on macOS 13) — a manual choice with no account or registration; the build script never installs, copies or registers the app. A signed-build Launch at Login test is parked with the binary path. |
 | Network | The standard monitor, CLI and previews contain no network code, telemetry, analytics, accounts or credential handling. |
 | License | Original code, documentation and artwork: **GPL-3.0-only**. OpenMono Regular/SemiBold: **SIL OFL 1.1**. |
-| Public surfaces | **Published:** source repository [Hazem-Samak/clot](https://github.com/Hazem-Samak/clot) (`main`; first/code commit `fca9fbf` "Clot 0.12.0: battery intelligence, premium UI, and release preparation", 186 tracked files at that commit; docs/verification/publication update `2dbd002`; subsequent commits are documentation/site/packaging-only and leave app code and tests unchanged; `build/`, `dist/`, `.blood/`, `hello/`, `/clot`, design-dropdown mocks and `.DS_Store` excluded via `.gitignore`, with `/dist/` added), issue templates under `.github/ISSUE_TEMPLATE/` (`bug_report.yml`, `feature_request.yml`, `config.yml` linking private vulnerability reporting and `CONTRIBUTING.md`), private vulnerability reporting enabled, no Discussions, topics `battery`, `macos`, `menu-bar`, `swift-alternative`; website [https://hazem-samak.github.io/clot/](https://hazem-samak.github.io/clot/) served by GitHub Pages from the orphan `gh-pages` branch (root, built from `site/` via `git subtree split`), also set as the repository homepage; a read-only curl check on 26 December 2026 returned HTTP 200. **Not published:** GitHub release/tag, binary/DMG, Homebrew tap, custom domain, donation URL. |
-| Local git state | `main` is clean and up to date with `origin/main`; local `build/` bundles are ignored and a local `gh-pages` branch/worktree may exist. Remote CI run status was not checked. |
+| Public surfaces | **Published:** source repository [Hazem-Samak/clot](https://github.com/Hazem-Samak/clot) (`main`; first/code commit `fca9fbf` "Clot 0.12.0: battery intelligence, premium UI, and release preparation", 186 tracked files at that commit; docs/verification/publication update `2dbd002`; documentation, site and packaging follow-ups through `9ee8a9a`; `build/`, `dist/`, `.blood/`, `hello/`, `/clot`, design-dropdown mocks and `.DS_Store` excluded via `.gitignore`, with `/dist/` added), issue templates under `.github/ISSUE_TEMPLATE/` (`bug_report.yml`, `feature_request.yml`, `config.yml` linking private vulnerability reporting and `CONTRIBUTING.md`), private vulnerability reporting enabled, no Discussions, topics `battery`, `macos`, `menu-bar`, `swift-alternative`; website [https://hazem-samak.github.io/clot/](https://hazem-samak.github.io/clot/) served by GitHub Pages from the orphan `gh-pages` branch (root, built from `site/` via `git subtree split`), also set as the repository homepage; a read-only curl check on 26 December 2026 returned HTTP 200. **Not published:** GitHub release/tag, binary/DMG, Homebrew tap, custom domain, donation URL. |
+| Review baseline | `main` at `9ee8a9a` passed [macOS CI](https://github.com/Hazem-Samak/clot/actions/runs/51905239079). Check the PR’s own run before merging. |
 | Notary tooling | `xcrun notarytool` and `xcrun stapler` are present via Command Line Tools; no keychain profile or credentials exist. |
-| CI | `.github/workflows/macos.yml` exists on `main` and runs offline tests and both local builds on `macos-15` (arm64). It has no release or publishing job and no secrets. Remote run status not checked in this docs pass. |
-| Working tree | 0.12.0 / 120 is version-bumped and includes **History format v2** (capacity records and a discharging flag, 656,672-byte maximum; decoder reads v1), Battery Info/insights, CSV export, History chart inspection, menu-bar display options (`ClotMenuBarDisplay`), grouped Settings, onboarding (`ClotOnboardingSeen`) and the Phase 16 polish. The offline docs/privacy wording in `README.md`, `SECURITY.md`, `CONTRIBUTING.md`, `menubar/README.md`, `docs/`, `site/` and this runbook was reconciled for 0.12.0 and the site `RELEASE TODO` was removed. **Final offline verification of the frozen code was recorded on 26 December 2026 (early morning EET):** `./menubar/build.sh --test` exited 0 (menu/state 39, panel 36, preview 273, policy 12, development and release; offline notification bridge, offline History file bridge and 38 charge-status cases passed; preview lint showed only 5 pre-existing `large_copy_struct` advices), and the standard, Phase 8.6, Phase 9 and Phase 10 bundles all built with `blood check`, `check_imports`, ad-hoc signing and strict `codesign` verification passing. A local ad-hoc 0.12.0 DMG smoke test was built with `packaging/build-dmg.sh` and deleted (not published; ad-hoc images are not distributable). Still pending: **live** UI/v2 persistence/upgrade verification, a v2→v1-downgrade fixture, a v2 codec benchmark, a signed/notarized release DMG, and all Developer ID signing/notarization/publication steps. |
+| CI | The revised `.github/workflows/macos.yml` runs `./packaging/build-local.sh --ci` on `macos-15` (arm64): one pinned Blood 0.0.22 bootstrap (official URL + SHA-256), the offline test suite, and all four local builds (standard, Phase 10 popover, Phase 9 preview, Phase 8.6 experimental), verifying each ad-hoc bundle. It has no release, publishing or upload job and no secrets. |
+| Review build | 0.12.0 / 120 remains experimental. [Updated verification](overnight-review.md#verification) covers all four bundles and 39/39/283/12 tests in each mode. [History v2](history-v2.md) includes a codec benchmark and a modeled downgrade check. Live UI, upgrade and persistence checks remain open. |
 
 ### Phase 18 roadmap mapping
 
@@ -55,12 +72,12 @@ and the 26 December 2026 publication):
 | --- | --- | --- | --- |
 | 1 | Prepare and publish the public GitHub repository | **Done/published:** [Hazem-Samak/clot](https://github.com/Hazem-Samak/clot), default branch `main`, first commit `fca9fbf`, 186 tracked files; repository hygiene and excludes verified; issue templates (`bug_report.yml`, `feature_request.yml`, `config.yml` linking private reporting and `CONTRIBUTING.md`) added; private vulnerability reporting enabled; no Discussions (§1) | Optional: branch/tag protection for `main` and `v*` tags, Discussions/Sponsors decision |
 | 2 | Distribute source under GPL-3.0-only with required notices | **Done/published for source:** `LICENSE` (GPL-3.0-only), `THIRD_PARTY_NOTICES.md`, OpenMono OFL and font hashes are in the public `main` tree; DMG script refuses bundles missing notices (§2) | For any future binary release: publish a source tag matching the built commit, attach GPL source/notices to the release; optional legal review |
-| 3 | Launch the official website with supported hardware and known limitations | **Done/published:** [https://hazem-samak.github.io/clot/](https://hazem-samak.github.io/clot/) from the orphan `gh-pages` branch (GitHub Pages, repo homepage/canonical URL set); curl check 26 December 2026 returned HTTP 200; content reflects 0.12.0 and links the public repo/security reporting; download, Homebrew and donation remain placeholders (§3) | Replace download/Homebrew/donation placeholders after a signed release; optional custom domain; re-verify after any site change |
-| 4 | Provide a downloadable DMG installer | `packaging/build-dmg.sh`; tested locally with the ad-hoc 0.11.9 preview (no 0.12.0 DMG built; ad-hoc images are not distributable); checksum written and verified (§4) | BLOCKED: Developer ID signed app + notarization before public download |
-| 5 | Support installation through Homebrew | `packaging/clot.rb` Cask template; `ruby -c` passes; owner/repo set to `Hazem-Samak/clot`; no tap/cask published (§5) | OWNER: after a signed release exists, fill `version`/`sha256`/bundle ID, create tap, audit/test, publish |
-| 6 | Optional automatic updates preserving offline use | Design evaluation of Sparkle 2 vs. custom lightweight check, privacy/security requirements, recommendation (§6) | OWNER/engineering: decision and security review after signing; no code or dependencies added |
-| 7 | Offer a way to donate without restricting features | Site placeholder with no live URL; wording and policy (§7) | OWNER: supply verified donation URL; no feature gating |
-| 8 | Developer ID signing and notarization when membership approved | Step-by-step runbook, entitlements/sandbox analysis, `--sign`/`--notarize` support in `build-dmg.sh` (§8) | BLOCKED: Apple Developer Program approval, certificate, notary credentials |
+| 3 | Launch the official website with supported hardware and known limitations | **Done/published:** [https://hazem-samak.github.io/clot/](https://hazem-samak.github.io/clot/) from the orphan `gh-pages` branch (GitHub Pages, repo homepage/canonical URL set); curl check 26 December 2026 returned HTTP 200; content reflects 0.12.0 and links the public repo/security reporting. Current `site/index.html` source presents the source-only **Build from source** path with `./packaging/build-local.sh` / `--popover`; no binary download or Homebrew card (§3) | OWNER: refresh `gh-pages` from `site/` if the published copy still shows older placeholder wording; optional custom domain; re-verify after any site change |
+| 4 | Provide a downloadable DMG installer | **Parked; not part of the source-only plan.** `packaging/build-dmg.sh` remains as optional reference; tested locally with the ad-hoc 0.11.9 preview and a removed ad-hoc 0.12.0 smoke test (ad-hoc images are not distributable or published); checksum written and verified (§4). The free local build path is `packaging/build-local.sh` (§4.0) | Only if the owner later explicitly opts into a signed binary release: paid membership, Developer ID signed app + notarization, explicit publish approval |
+| 5 | Support installation through Homebrew | **Parked; not part of the source-only plan.** `packaging/clot.rb` Cask template; `ruby -c` passes; owner/repo set to `Hazem-Samak/clot`; no tap/cask published (§5) | Only with a future signed binary release: fill `version`/`sha256`/bundle ID, create tap, audit/test, publish |
+| 6 | Optional automatic updates preserving offline use | **Parked; not planned for the source-only path.** Design evaluation of Sparkle 2 vs. custom lightweight check, privacy/security requirements, recommendation (§6) | Only after a separate security review and signed-release decision; no code or dependencies added |
+| 7 | Offer a way to donate without restricting features | No donations collected; no live URL; wording and policy (§7) | OWNER: optionally supply verified donation URL; no feature gating |
+| 8 | Developer ID signing and notarization when membership approved | **Parked optional reference; not required or planned.** Step-by-step runbook, entitlements/sandbox analysis, `--sign`/`--notarize` support in `build-dmg.sh` (§8) | Only if the owner later chooses paid Apple Developer Program membership, certificate and notary credentials |
 
 ---
 
@@ -69,7 +86,7 @@ and the 26 December 2026 publication):
 ### 1.1 What is published
 
 The repository is public at [https://github.com/Hazem-Samak/clot](https://github.com/Hazem-Samak/clot):
-default branch `main`; code commit `fca9fbf` ("Clot 0.12.0: battery intelligence, premium UI, and release preparation"; 186 tracked files at that commit); docs/verification/publication update `2dbd002`; subsequent commits are documentation/site/packaging-only and leave app code and tests unchanged.
+default branch `main`; code commit `fca9fbf` ("Clot 0.12.0: battery intelligence, premium UI, and release preparation"; 186 tracked files at that commit); docs/verification/publication update `2dbd002`; documentation, site and packaging follow-ups through `9ee8a9a`.
 `build/`, `dist/`, `.blood/`, `hello/`, `/clot`, the design-dropdown
 mocks and `.DS_Store` are excluded via `.gitignore` (`/dist/` was added).
 
@@ -81,10 +98,10 @@ mocks and `.DS_Store` are excluded via `.gitignore` (`/dist/` was added).
   - Assets: `assets/` (icon artwork), `docs/*.png` (simulated renders), `site/` (website source), `packaging/` (release tooling).
   - CI: `.github/workflows/macos.yml`; issue templates: `.github/ISSUE_TEMPLATE/` (`bug_report.yml`, `feature_request.yml`, `config.yml`).
 - **README.md** covers the repository/website links, release and download status, build commands, the preview's features, the experimental charge-control caveat, the roadmap, contributing and licensing. It links `CONTRIBUTING.md`, `SECURITY.md`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `menubar/fonts/OFL.txt` and the architecture/evidence docs.
-- **SECURITY.md** states that the source repository and website are public while no signed binary release has been published, and directs reports to GitHub **Security → Report a vulnerability** at `https://github.com/Hazem-Samak/clot/security/advisories/new` (private vulnerability reporting is enabled on the repository).
+- **SECURITY.md** explains private vulnerability reporting, local storage, notification visibility and charging safeguards.
 - **Issue templates and reporting:** `.github/ISSUE_TEMPLATE/bug_report.yml` and `feature_request.yml` ask for synthetic values only; `config.yml` links to private vulnerability reporting and `CONTRIBUTING.md`. Discussions are not enabled.
 - **CONTRIBUTING.md** states GPL-3.0-only, font obligations, the read-only boundary, privacy rules, the scoped offline test command and the prohibition on running unfiltered `blood test` at the root.
-- **CI** is read-only (`permissions: contents: read`), pins `actions/checkout` to a commit SHA, downloads Blood 0.0.22 with a pinned SHA-256, runs `./menubar/build.sh --test`, `./menubar/build.sh` and `./menubar/build.sh --popover`. It has no publishing job, no secrets and no release upload. The workflow exists on `main`; remote CI run status was not checked in this pass.
+- **CI** is read-only (`permissions: contents: read`), pins `actions/checkout` to a commit SHA, and runs `./packaging/build-local.sh --ci` on `macos-15` arm64. That script is the single toolchain bootstrap (installed exact Blood 0.0.22 or official pinned archive with SHA-256 verification in a cleaned temp directory), runs the offline suite (`./menubar/build.sh --test`) and builds and verifies all four local ad-hoc bundles (standard, Phase 10 popover, Phase 9 preview, Phase 8.6 experimental). It has no publishing job, no secrets and no release upload.
 - **`.gitignore`** excludes `.DS_Store`, `.blood/`, `build/`, `dist/`, `/clot`, `/hello/`, `*.dSYM/`, `*.xcuserstate`, `*.p12`, `*.p8`, `*.mobileprovision`, `.env`, `.env.*` and the local-only design references `/docs/design-dropdown-mock-*.png`.
 - **Screenshots and examples** in `README.md`, `menubar/README.md` and `docs/` are simulated and use synthetic values. Do not replace them with real serial numbers, hardware identifiers, usernames, hostnames or device logs.
 
@@ -99,7 +116,7 @@ mocks and `.DS_Store` are excluded via `.gitignore` (`/dist/` was added).
 
 The repository is initialised and public (`origin` = `https://github.com/Hazem-Samak/clot.git`;
 `main` tracks `origin/main` and is clean at this revision). Code commit `fca9fbf`,
-docs/verification/publication update `2dbd002`; subsequent commits are documentation/site/packaging-only and leave app code and tests unchanged.
+docs/verification/publication update `2dbd002`; documentation, site and packaging follow-ups through `9ee8a9a`.
 Local `build/` bundles and the local `gh-pages` branch may remain in the working
 copy; both are ignored/not part of `main`. For every future commit, re-run:
 
@@ -122,7 +139,7 @@ passing `packaging/build-dmg.sh --output` a directory outside the repository.
 ### 1.4 Remaining GitHub actions
 
 Done on the public repository: created and pushed ([Hazem-Samak/clot](https://github.com/Hazem-Samak/clot),
-default branch `main`; code commit `fca9fbf`; docs/verification/publication update `2dbd002`; subsequent commits documentation/site/packaging-only); private vulnerability reporting
+default branch `main`; code commit `fca9fbf`; docs/verification/publication update `2dbd002`; follow-ups through `9ee8a9a`); private vulnerability reporting
 enabled (PUT 204); issue templates added under `.github/ISSUE_TEMPLATE/`
 (`bug_report.yml` asks for variant/version/build — standard 0.4.0, Phase 9
 0.9.1, Phase 10 0.12.0; latest live session was 0.11.9 — plus macOS build, Mac
@@ -140,11 +157,12 @@ Still open (owner/integration):
   security policy link in the repository sidebar.
 - **OWNER:** decide whether to enable Discussions or Sponsors (see §7);
   neither is enabled today.
-- **OWNER:** check the remote CI run status of `.github/workflows/macos.yml` on
-  `main` (the workflow exists; remote status was not checked in this pass).
-- **OWNER:** create a tag and GitHub release only after a signed/notarized
-  binary exists (§8, §9.2–9.3). No tag/release exists now; update the README and
-  site download/release links at that point.
+- Confirm the macOS job passes on the exact revision under review.
+- **PARKED / OWNER:** a tag and GitHub release with binary assets are **not
+  part of the source-only release plan** and are not authorized here. No
+  tag/release exists now. Only if the owner later explicitly chooses a signed
+  binary release (§8, §9.2–9.3) would a tag/release be considered; never
+  publish ad-hoc/unsigned apps, DMGs or a Homebrew cask.
 - **OWNER:** keep `gh-pages` in sync whenever `site/` changes (see `site/README.md`).
 
 ---
@@ -212,6 +230,14 @@ cmp menubar/fonts/OpenMono-SemiBold.ttf "$APP/Contents/Resources/Fonts/OpenMono-
 
 ### 2.3 GPLv3 source-distribution checklist
 
+**Source-only plan:** the public repository already carries `LICENSE`
+(GPL-3.0-only), `THIRD_PARTY_NOTICES.md`, the OpenMono OFL notice and font
+hashes, and the public build instructions including the free
+`./packaging/build-local.sh` path and the pinned Blood 0.0.22 URL/SHA-256.
+No binary is published, so there is no object-code distribution to accompany.
+The checklist below is **parked conditional reference** for a possible future
+binary/DMG release only; it is not part of the current plan.
+
 GPLv3 §6(d) allows conveying object code by offering it from a designated place
 if equivalent access to the Corresponding Source is offered from the same place
 at no further charge. For Clot's direct distribution this means:
@@ -230,8 +256,9 @@ at no further charge. For Clot's direct distribution this means:
       (run after the release tag exists and after excluding
       `docs/design-dropdown-mock-*.png`, which are git-ignored).
 - [ ] Build instructions are public (`README.md`, `CONTRIBUTING.md`,
-      `menubar/README.md`), including the pinned Blood 0.0.22 toolchain and how
-      to obtain it. The CI workflow shows the exact pinned download and SHA-256
+      `menubar/README.md`, `packaging/README.md`), including the pinned Blood
+      0.0.22 toolchain and how to obtain it. `packaging/build-local.sh` and the
+      CI workflow use the exact pinned download and SHA-256
       (`c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4`).
 - [ ] The shipped app bundle contains `LICENSE`, `THIRD_PARTY_NOTICES.md` and
       `Fonts/OFL.txt`; the website and release notes link to the license and
@@ -264,62 +291,42 @@ returned HTTP 200 at the canonical URL. There is no custom domain. The
 repository is public at [Hazem-Samak/clot](https://github.com/Hazem-Samak/clot)
 (code commit `fca9fbf`; docs/verification/publication update `2dbd002`).
 
-`site/` is a static, self-contained site:
-
-- `site/index.html` — one page with: hero and current status (Phase 10 preview
-  0.12.0, build 120, in development, no stable public release); features (menu
-  bar, battery detail, saved History with column inspection and v2 capacity
-  aggregates, Battery Info & local CSV, onboarding/menu-bar display/Settings
-  sections, System Load/runtime, experimental charge limit, notifications,
-  one-time full charge guide, appearance/type); the standard vs. Phase 10
-  preview boundary and verification scope (273 preview tests, 26 December 2026
-  final offline run/build, 0.11.9 live session, 0.12.0 UI offline-only);
-  supported hardware and known limitations; privacy and security reporting
-  (History v2 fields, CSV export on click, preferences, repository security
-  links); download placeholders with the source repository linked; optional
-  donation placeholder; GPL/OFL/third-party credits. Outbound anchors point to
-  `https://github.com/Hazem-Samak/clot`, its `SECURITY.md` and
-  `https://github.com/Hazem-Samak/clot/security/advisories/new`; no external
-  scripts, styles, fonts, images or trackers are loaded. The screenshots remain
-  the simulated 0.11.9 layout and are captioned as such.
-- `site/styles.css` — light and dark palettes from `docs/design-palette.md`,
-  responsive layout, local `@font-face` for OpenMono, focus styles, reduced
-  motion support. No JavaScript.
-- `site/assets/` — copies of `assets/clot-icon-1024.png`, the simulated
-  `docs/popover-light.png`/`popover-dark.png` renders, and OpenMono Regular,
-  SemiBold and `OFL.txt` (hashes match the source files).
-- `site/README.md` — file provenance, local preview command and the actual
-  GitHub Pages/`gh-pages` deployment notes.
-
-Checked offline: HTML tags balance with no duplicate IDs, all in-page anchors
-resolve, all image/font references exist, no `<script>` tags, no inline
-styles, no external resource URLs in HTML/CSS (only outbound `<a href>` links
-to the GitHub repository, `SECURITY.md` and the private advisory form), CSS
-braces balance, and all text/background pairs used for body, muted text, accent
-text and buttons meet WCAG AA contrast (light and dark). The recorded online
-check on 26 December 2026 was a single `curl` request to the canonical URL
-(HTTP 200); browser console/network and responsive renders on the live site
-were not independently re-run after publication.
-
+The proposed `site/` revision is a static page with local OpenMono fonts,
+the supplied icon and light/dark AppKit renders of the 0.12.0 popover and
+Battery Info using synthetic readings. It distinguishes the read-only
+monitor from the opt-in preview, gives the source build commands and links to
+the evidence, privacy and security documentation. See the [site guide](../site/README.md)
+for provenance and deployment. Changes to `site/` do not update the published
+page until the separate `gh-pages` deployment is approved and completed.
 ### 3.2 Accuracy constraints (keep these until they change in the repo)
 
 - State that Clot is in development, that the **source repository and website
   are public**, and that **no stable public binary release has been published**
   (no GitHub release/tag, no DMG, no Homebrew cask).
+- State that the actual release plan is **source-only**: build locally for free
+  with `./packaging/build-local.sh [--popover]` on macOS arm64 with Command
+  Line Tools. No Apple account, paid Developer Program membership, Developer ID
+  certificate or notarization is required; binary packaging/Homebrew/signing is
+  parked and no ad-hoc/unsigned app or DMG is published. Never advise bypassing
+  Gatekeeper or disabling security settings.
 - State that current builds are **ad-hoc signed local previews**, not
   Developer ID signed or notarized, and that Gatekeeper blocks them on other
   Macs. Ad-hoc DMGs must not be published.
 - State that the website is served by GitHub Pages from `gh-pages` with no
-  custom domain; the source is linked, but download, Homebrew and donation
-  entries remain placeholders.
+  custom domain. The current `site/index.html` source presents **Build from
+  source** with `./packaging/build-local.sh` / `--popover`, has no binary
+  download or Homebrew card. Deploy the revision only after approval.
 - Charge control is **experimental**, uses Apple's private PowerUI framework
   through a short-lived unprivileged `ClotLimit`, and is restricted to
   **Mac16,12 on macOS 27.3 (26C62)**. Configuration was verified at 80–95% in
   supervised unplugged trials; only the 80% cutoff has a physical observation;
   100% has only been simulated and can change the saved limit; a saved limit
   can persist after Clot quits; there is no automatic retry.
-- **Launch at Login is blocked on ad-hoc builds** (`SMAppService` NotFound) and
-  needs a signed build and live verification.
+- **Launch at Login is blocked on ad-hoc builds** (`SMAppService` NotFound);
+  the source-only alternative is a manual user copy to a stable location and
+  adding it in **System Settings → General → Login Items & Extensions** (Login
+  Items on macOS 13), with no account or registration. A signed-build
+  Launch at Login test is parked with the binary path.
 - Do not claim verified live battery-alert delivery, quantitative energy
   profiling, a temperature registry fallback (none is implemented; desk
   research only, conditional on a supervised observation), plugged-in
@@ -327,7 +334,7 @@ were not independently re-run after publication.
   Mac16,12 on macOS 27.3.
 - State that 0.12.0's new UI (Battery Info, CSV export, History inspection,
   menu-bar display picker, onboarding, Settings sections, polish/Reduce Motion)
-  is offline-verified only and has not been live-tested or visually verified;
+  has only been checked offline, including offscreen layout probes;
   the latest recorded live session used 0.11.9/119 and History format v1.
 - Do not claim a download, Homebrew install, automatic updates or donation link
   until each exists and is tested.
@@ -344,11 +351,8 @@ Still open (owner/integration):
 
 - **OWNER:** optional custom domain and registrar choice (none registered; the
   site uses `hazem-samak.github.io/clot/`).
-- **OWNER / integration:** after a signed release exists, replace the download
-  placeholder in `site/index.html` with the real DMG link + SHA-256, replace
-  Homebrew "Not yet published" only after the tap is live and tested, and add
-  the donation URL only if the owner supplies one. There is no GitHub release
-  or tag today.
+- Keep the source build and optional preview paths clear. Do not add a
+  download link, package or donation URL without an explicit decision.
 - **OWNER:** keep `gh-pages` in sync whenever `site/` changes (refresh the
   orphan branch from `site/` and push; see `site/README.md`), then confirm the
   canonical URL returns HTTP 200.
@@ -361,7 +365,90 @@ Still open (owner/integration):
 
 ---
 
-## 4. Downloadable DMG installer
+## 4. Local builds and optional disk images
+
+> **Parked optional binary path (not the current release plan).** Clot's actual
+> release plan is source-only. No DMG is published, no ad-hoc/unsigned app is
+> distributed, and no Apple Developer Program membership is required or
+> planned. §4.1–§4.4 are retained as accurate conditional reference for a
+> possible future signed/notarized binary release only. For the free local
+> build path, see §4.0.
+
+### 4.0 Local reviewed-source build (free; no Apple account)
+
+```sh
+./packaging/build-local.sh             # standard monitor
+./packaging/build-local.sh --popover   # optional preview
+./packaging/build-local.sh --ci        # tests and all four builds
+```
+
+This is the release path for the source-only plan. It works on macOS arm64
+with Apple Command Line Tools and requires **no Apple account, Apple Developer
+Program membership, paid enrollment, certificate, notarization or
+registration**. It builds from the reviewed checkout, never installs or
+launches the app, and never publishes anything.
+
+- **Default:** standard read-only monitor → `build/Clot.app`
+  (`local.clot.menubar`, 0.4.0 / 4). **`--popover`** is the explicit opt-in
+  for the Phase 10 preview → `build/Phase-10/Clot.app`
+  (`local.clot.menubar.preview10`, 0.12.0 / 120). The standard build remains
+  read-only; preview/experimental code stays in its separately built packages.
+- **Toolchain reuse:** if an exact `blood 0.0.22` is already installed on
+  `PATH`, the script reuses it and makes no network request. Otherwise it
+  downloads the official
+  `https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-macos-arm64.tar.gz`
+  into a disposable temporary directory, verifies SHA-256
+  `c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4` with
+  `shasum -a 256 -c`, and refuses to extract or use the archive unless the
+  digest succeeds. The temporary directory is removed on exit, including
+  failure or interruption. **`--offline`** forbids the download and fails
+  clearly unless exact Blood 0.0.22 is already installed.
+- **Network boundary:** the optional Blood download is the only network access
+  in the build path and is confined to build tooling. Clot's app, CLI, standard
+  monitor and previews contain no network code, telemetry, analytics, accounts
+  or credential handling. Building contacts no Apple or account service.
+- **Build and verify:** the script calls `menubar/build.sh` (which runs
+  `blood check`, package import checks, ad-hoc signing and strict codesign
+  verification) and then verifies the resulting local bundle itself: bundle
+  and `Info.plist` shape, executable, expected bundle ID/version/build, arm64
+  architecture, `codesign --verify --deep --strict`, ad-hoc signature with no
+  Developer ID authority, and bundled resources compared byte-for-byte with
+  `cmp` against the source: `LICENSE`, `THIRD_PARTY_NOTICES.md`,
+  `Fonts/OFL.txt`, `Fonts/OpenMono-Regular.ttf` and
+  `Fonts/OpenMono-SemiBold.ttf`. Standard must not contain `ClotLimit`;
+  `--popover` and the CI preview/experimental variants must contain an
+  executable arm64 `ClotLimit` with strict codesign verification, an ad-hoc
+  signature, no Developer ID authority and identifier `<bundle-id>.limit`.
+  It does **not** install, launch, register at login or publish the app.
+- **Finder icon:** standard and `--popover` bundles copy `assets/Clot.icns`
+  unchanged into `Contents/Resources/Clot.icns` and set
+  `CFBundleIconFile=Clot.icns` (verified with `cmp`); the older Phase 9 and
+  Phase 8.6 previews are unchanged without it, and menu-bar template icons
+  remain popover-only.
+- **CI:** `.github/workflows/macos.yml` runs `./packaging/test-build-local.sh`
+  (offline shim checks) and `./packaging/build-local.sh --ci`, which
+  bootstraps Blood once and runs the offline suite plus all four local builds
+  (standard, Phase 10 popover, Phase 9 preview, Phase 8.6 experimental) and
+  verifies each bundle. `./packaging/test-dmg.sh` is optional manual coverage
+  and is not in CI because it mounts temporary disk images with `hdiutil`.
+  CI keeps `permissions: contents: read`, the commit-pinned checkout action,
+  no secrets and no release/publish step.
+- **Local-only ad-hoc result:** the bundles are ad-hoc signed for local use,
+  not Developer ID signed or notarized, and not distributable. Do not upload
+  them, publish a DMG, or instruct anyone to bypass Gatekeeper or disable
+  security settings. A downloaded ad-hoc copy may be blocked; building
+  locally from reviewed source is the supported path.
+- **Login at startup (manual alternative, no registration):** the built-in
+  **Launch at Login** switch uses `SMAppService` and returns NotFound on
+  ad-hoc builds. Instead, a user who wants Clot to start at login can copy the
+  locally built app to a stable local location (for example `/Applications`
+  or `~/Applications`) and add it manually in **System Settings → General →
+  Login Items & Extensions** (called **Login Items** on macOS 13). This is a
+  manual user action with no account, registration, helper or script editing
+  login items; the build script never installs, copies or registers the app.
+  Rebuilding/replacing an ad-hoc bundle changes its identity, so the entry may
+  need to be re-added. This alternative has not been exercised automatically
+  and should not be described as built-in Launch at Login.
 
 ### 4.1 What the script does
 
@@ -379,15 +466,26 @@ It never builds, modifies, launches or uploads the app. In order it:
    ID Application authority, the hardened runtime flag (`(runtime)`) and a
    secure timestamp (`Timestamp=`). Ad-hoc apps or apps signed without
    `--options runtime`/`--timestamp` are refused before any image is built.
-3. Refuses symlinked app or output directory, an existing output file that is
-   not a disk image or is a disk image that is not a Clot image (it is attached
-   read-only without browsing and must contain `Clot.app` and the `Applications`
-   symlink), an existing checksum file that is not a Clot checksum, and
-   missing/foreign app bundles. If the output directory is inside the
-   repository, it prints a warning that artifacts should stay out of commits
-   and ad-hoc images must never be published (`/dist/` is in `.gitignore`).
-4. Copies the app with `ditto` into a temporary staging directory with an
-   `Applications` symlink and creates the image with:
+3. Refuses unsafe inputs, outputs and existing artifacts:
+   - An `--output` that is the input app bundle or inside it (including
+     symlinked parents, `..` and case-insensitive aliases, compared by
+     device/inode before creating anything).
+   - An existing output file that is not a disk image, or an existing disk
+     image that is not a clean Clot image. The image is attached read-only
+     without browsing and must contain exactly `Clot.app` (non-symlink bundle
+     with `Contents/Info.plist` naming executable `Clot` and executable
+     `Contents/MacOS/Clot`) and `Applications -> /Applications`, with no
+     unexpected/user files or wrong target.
+   - An existing checksum file unless it is the exact single-line record
+     `<64 lowercase hex>  Clot-<version>.dmg` matching the existing DMG;
+     multi-line/extra records, wrong filenames or spacing, and mismatched
+     checksums are refused without modifying the DMG or checksum.
+   - Symlinked app/output/checksum or missing/foreign app bundles.
+   If the output directory is inside the repository, it prints a warning that
+   artifacts should stay out of commits and ad-hoc images must never be
+   published (`/dist/` is in `.gitignore`).
+4. Copies the app with `ditto` as `Clot.app` into a temporary staging
+   directory with an `Applications` symlink and creates the image with:
    `hdiutil create -volname Clot -srcfolder <staging> -ov -format UDZO`.
 5. Verifies the image with `hdiutil verify`; optionally signs the DMG
    (`codesign --force --sign <identity> --timestamp`); with `--notarize` runs
@@ -436,6 +534,13 @@ hdiutil detach "$MNT" && rmdir "$MNT"
 ```
 
 Do not launch the app from the mounted image as part of packaging checks.
+
+Optional offline DMG regression tests (isolated temporary fixture bundle and
+disk images; mounts temporary images with `hdiutil`, so not run in CI):
+
+```sh
+./packaging/test-dmg.sh
+```
 
 These commands are the current-tree instructions. The 0.12.0 app bundles were
 built on 26 December 2026 and `sh -n packaging/build-dmg.sh` passes. A local
@@ -491,7 +596,12 @@ layout, but it is not a public installer:
 
 Do not publish, attach to a release, or send this test image to users.
 
-### 4.4 Public release DMG (after §8)
+### 4.4 Public release DMG (parked; only after a future signed-release decision and §8)
+
+**Parked — not part of the source-only release plan.** The steps below are
+conditional reference only and would require an explicit owner decision to
+enroll (paid), obtain credentials, and publish a signed binary. Nothing here
+is authorized or planned now, and no ad-hoc/unsigned DMG may be published.
 
 Once the app is Developer ID signed with hardened runtime and a secure
 timestamp, and the notary credentials exist:
@@ -515,6 +625,11 @@ on the exact files being uploaded.
 ---
 
 ## 5. Homebrew installation
+
+> **Parked optional binary path (not the current release plan).** No Homebrew
+> tap or cask is published, and none is part of the source-only plan. This
+> section is retained as conditional reference only for a possible future
+> signed/notarized binary release.
 
 ### 5.1 Template
 
@@ -591,8 +706,9 @@ Syntax check performed: `ruby -c packaging/clot.rb` → `Syntax OK`
 5. **Optional: submit to `homebrew/cask`.** Only after the app is stable,
    notarized and meets Homebrew's notability and maintenance requirements; the
    token `clot` must be available and the maintainers may decline. Until then
-   the tap is the supported route. The site's "Homebrew" card stays "Not yet
-   published" until the tap is live and tested.
+   the tap is the supported route. The current source-only site has no
+   Homebrew install card; do not add one unless the parked binary path is
+   explicitly chosen and the tap is live and tested.
 6. **Every new release:** bump `version`, replace `sha256` (and URL if the asset
    pattern changes), re-run audit, test, and push. Never change the checksum of
    an already-published version in place; publish a new version instead.
@@ -604,8 +720,11 @@ installed in this pass.
 
 ## 6. Optional automatic updates while preserving offline use
 
-**Status: design only. No updater code, network code, dependencies or keys were
-added.** Adding any updater changes Clot's security and privacy boundary
+**Status: design only, parked and not part of the source-only release plan. No
+updater code, network code, dependencies or keys were added.** The source-only
+plan keeps Clot network-free; any updater would require a separate explicit
+decision, a signed binary release, and a full security review before
+implementation. Adding any updater changes Clot's security and privacy boundary
 (network access, new code and signing keys) and requires an explicit review
 under `CONTRIBUTING.md` and `SECURITY.md` before implementation.
 
@@ -704,7 +823,7 @@ under `CONTRIBUTING.md` and `SECURITY.md` before implementation.
 | Review this design and choose Option A, B or C. | Ship a working in-app updater that installs updates. |
 | Define feed schema, privacy rules and threat model; write UI copy. | Generate production update keys or embed a public key in a shipping app. |
 | Prepare a static HTTPS location and release-note workflow on paper. | Test update installation end to end (needs a signed/notarized app). |
-| Add a manual "Download the latest version" link on the site once releases exist. | Guarantee Gatekeeper acceptance of updated builds. |
+| (Parked) Add a manual "Download the latest version" link only if a signed release ever exists; not part of the source-only plan. | Guarantee Gatekeeper acceptance of updated builds. |
 
 ### 6.5 Security and privacy review checklist (before any implementation)
 
@@ -748,11 +867,9 @@ under `CONTRIBUTING.md` and `SECURITY.md` before implementation.
 - The app contains no donation or payment code and makes no network requests.
 - Clot stays GPL-3.0-only regardless of donations.
 
-### 7.2 Current placeholder
+### 7.2 Current donation wording
 
-- `site/index.html` has a visible **Donations — Optional. Never required.**
-  section with a disabled "Donation link coming soon" element and a note that
-  no payment link is live, plus an HTML comment marking the owner TODO.
+- Neither the website nor the app takes payments.
 - `README.md` currently has no donation section. If the owner supplies a
   verified URL, add an optional short section, for example:
 
@@ -771,24 +888,32 @@ under `CONTRIBUTING.md` and `SECURITY.md` before implementation.
   (for example a GitHub Sponsors profile, Open Collective, Liberapay or another
   provider). Create the account only if desired; do not put an unverified or
   placeholder URL in the README or site.
-- **OWNER / integration:** add the URL to the site's Donations section and
-  (optionally) README; remove the "coming soon" placeholder text; keep the
-  wording clear that donations are optional and do not change features.
+- **OWNER / integration:** if a donation URL is supplied, update the site and
+  (optionally) add the URL to the README; keep the wording clear that
+  donations are optional and do not change features.
 - Do not add payment SDKs, trackers or third-party embeds to the app; if the
   site links to a provider, it is an ordinary link.
 - Do not claim tax-deductibility or charitable status unless it is true.
-- If donations are never set up, remove the placeholder section before launch
-  rather than leaving a dead "coming soon" block indefinitely.
+- Leave donation links out until a verified URL is available.
 
 ---
 
 ## 8. Developer ID signing and notarization (BLOCKED until membership/credentials)
 
-**Status: blocked.** `security find-identity -v -p codesigning` reports 0 valid
-identities; no Apple Developer Program membership, Developer ID certificate,
-Team ID or notary credentials exist in this workspace. Do not run the commands
-in this section until the owner has an approved membership and has installed
-the certificate and credentials. No signing or notarization was attempted.
+> **Parked optional reference — not required or planned for the source-only
+> release plan.** Clot is released as reviewed source that users build locally
+> with `./packaging/build-local.sh [--popover]`; no Apple Developer Program
+> membership, Apple account, Developer ID certificate or notarization is
+> needed. The paid membership/credential path below applies only if the owner
+> later explicitly chooses to pursue a signed binary release. Do not enroll,
+> purchase, sign, notarize or publish as part of the current plan.
+
+**Status: parked / blocked on credentials.** `security find-identity -v -p codesigning`
+reports 0 valid identities; no Apple Developer Program membership, Developer
+ID certificate, Team ID or notary credentials exist in this workspace. Do not
+run the commands in this section unless the owner explicitly chooses the
+parked binary path and has an approved membership with the certificate and
+credentials installed. No signing or notarization was attempted.
 
 ### 8.1 Owner prerequisites
 
@@ -1020,11 +1145,12 @@ Notes:
 - **Never replace a published DMG/checksum under the same version and build
   number.** Publish a new version/build with the fix so checksums, notarization
   tickets and Homebrew casks stay consistent.
-- **Bad but not security-critical release:** mark the GitHub release as a
-  pre-release or add a clear advisory note, update the website download card to
-  the fixed release, update the Homebrew tap cask (`version`/`sha256`) or revert
-  its commit to the previous good version, and publish a fixed patch release.
-  Keep the old tag and source available for GPL compliance.
+- **Bad but not security-critical parked binary release:** mark the GitHub
+  release as a pre-release or add a clear advisory note, update the website
+  download card (if one exists for the signed binary) to the fixed release,
+  update the Homebrew tap cask (`version`/`sha256`) or revert its commit to
+  the previous good version, and publish a fixed patch release. Keep the old
+  tag and source available for GPL compliance.
 - **Update feed (if one exists in future):** point the appcast/feed at the fixed
   release, mark the withdrawn build as critical/withdrawn per the chosen
   updater's mechanism, and confirm clients reject the bad version. Never sign a
@@ -1043,6 +1169,69 @@ Notes:
 ---
 
 ## 9. Release checklist
+
+**Current plan — source-only.** The release is the reviewed public source and
+website; users build locally for free with `./packaging/build-local.sh
+[--popover]`. §9.1 records routine offline pre-release evidence used by both
+plans. §9.0 is the source-only release checklist; no binary signing,
+notarization, DMG, Homebrew tap, tag, GitHub release or upload is part of the
+current plan. §9.2–§9.4 are **parked conditional reference** for a possible
+future signed binary release only.
+
+### 9.0 Source-only release checklist (current plan)
+
+- [x] Public source repository [Hazem-Samak/clot](https://github.com/Hazem-Samak/clot)
+      and website [hazem-samak.github.io/clot](https://hazem-samak.github.io/clot/)
+      are published with `LICENSE`, `THIRD_PARTY_NOTICES.md`, OpenMono OFL
+      and font hashes (§1–§3).
+- [x] Free reviewed-source build path `./packaging/build-local.sh [--popover]`
+      is documented in `packaging/README.md` and §4.0: default standard
+      read-only app, preview explicit opt-in, Blood 0.0.22 reused if installed
+      exactly or downloaded from the official pinned URL with SHA-256 verified
+      before extraction in a cleaned disposable temp directory, `--offline`
+      supported, local ad-hoc bundle verified, no install/launch/publish.
+- [x] Network boundary documented: the optional Blood toolchain download is
+      confined to build tooling; the app, CLI and previews have no network
+      code, telemetry, analytics, accounts or credential handling.
+- [x] Source-only release plan recorded: no Apple Developer Program
+      membership, Apple account, paid enrollment, Developer ID certificate,
+      notarization or registration required; no ad-hoc/unsigned app, DMG or
+      Homebrew package published; no Gatekeeper or security bypass advised.
+      Binary packaging/Homebrew/signing/updater material is clearly parked
+      (§4.4, §5, §6, §8, §9.2–§9.4).
+- [x] Manual login alternative documented (§4.0 and `packaging/README.md`):
+      copy a locally built app to a stable location and add it under
+      **System Settings → General → Login Items & Extensions** (Login Items on
+      macOS 13), with no account or registration; the build script never
+      installs or registers it.
+- [x] CI workflow `.github/workflows/macos.yml` runs
+      `./packaging/test-build-local.sh` and
+      `./packaging/build-local.sh --ci` on `macos-15` arm64: one pinned
+      Blood bootstrap, the offline test suite, and all four local builds with
+      bundle verification; read-only permissions, pinned checkout action, no
+      secrets and no publish/upload step. `./packaging/test-dmg.sh` remains
+      optional manual coverage (not in CI because it mounts temporary disk
+      images with `hdiutil`).
+- [x] Local offline checks in isolated temporary copies (no install, launch,
+      hardware, diagnostics or user-file access): `sh -n packaging/build-local.sh`,
+      `packaging/test-build-local.sh` (argument validation, `--offline`
+      refusal, wrong-version rejection, SHA-256 failure before extraction,
+      temp cleanup), default standard build, `--popover` build, pinned Blood
+      download with verified digest and cleanup, and `--ci --offline` running
+      the offline suite plus all four local builds and bundle verifications.
+      Bundle checks cover `ClotLimit` absent on standard and present as arm64
+      ad-hoc `<bundle-id>.limit` on popover/preview/experimental, byte-for-byte
+      `cmp` of bundled notices and fonts against source, and `Clot.icns`
+      copied unchanged with `CFBundleIconFile=Clot.icns` on standard and
+      popover only (Phase 9/8.6 unchanged). `packaging/test-dmg.sh` remains
+      optional manual coverage (mounts temporary disk images; not run in CI).
+- [ ] OWNER: refresh `gh-pages` from `site/` if the published site still
+      shows older placeholder wording; the current site source already uses
+      **Build from source** instructions. Under the source-only plan no DMG/Homebrew link
+      should be added unless the owner later chooses the parked signed binary
+      path. Do not publish an ad-hoc build.
+- [ ] Do not tag or publish a binary release as part of this plan; no such
+      action is authorized here.
 
 ### 9.1 Pre-release (offline, routine)
 
@@ -1097,8 +1286,9 @@ Notes:
       (`local.clot.menubar`). All are arm64 and ad-hoc signed; none is
       Developer ID signed or notarized. Re-check release notes and docs if code
       or claims change before publication.
-- [ ] Public identity decision recorded: stable bundle identifier, display
-      name, app file name (`Clot.app`), minimum macOS and architecture support.
+- [ ] (Parked binary path only; not needed for the source-only plan) Public
+      identity decision recorded: stable bundle identifier, display name, app
+      file name (`Clot.app`), minimum macOS and architecture support.
 - [x] **Reconcile privacy and History wording for 0.12.0 (offline docs pass).**
       History format v2 (capacity records and discharging flag, 656,672-byte
       maximum, v1 decode/upgrade), Battery Info/insights, CSV export to
@@ -1135,7 +1325,7 @@ Notes:
       dialog, History column inspection, onboarding, menu-bar display picker,
       Settings layout, Reduce Motion/VoiceOver). Record what was not verified.
 
-### 9.2 Build and sign the release (owner; after §8 prerequisites)
+### 9.2 Build and sign the release (PARKED binary path; owner only after §8 prerequisites)
 
 - [ ] `security find-identity -v -p codesigning` shows the Developer ID
       Application identity; `xcrun notarytool history --keychain-profile clot-notary` works.
@@ -1154,7 +1344,7 @@ Notes:
 - [ ] Record: version, build, bundle ID, DMG size, SHA-256, notarization
       submission ID/date, signing identity (team), and test results.
 
-### 9.3 Publish (owner; only after explicit approval)
+### 9.3 Publish binary (PARKED; owner only after explicit approval and signed release)
 
 - [ ] Push the release commit and annotated tag `v<version>`; verify the tag
       points at the built commit.
@@ -1165,10 +1355,11 @@ Notes:
       corresponding source for that tag.
 - [ ] Verify the uploaded assets' checksum matches the local artifact
       (`shasum -a 256` after download).
-- [ ] Update `site/index.html`: version, download link + checksum, remove
-      "coming soon" for what now exists (repository/security links are already
-      live); refresh `gh-pages` from `site/` and verify the canonical URL live
-      (curl HTTP 200 and a browser check).
+- [ ] Only for a parked signed binary release: update `site/index.html` with
+      version, signed DMG link + checksum and matching release wording; refresh
+      `gh-pages` from `site/` and verify the canonical URL live (curl HTTP 200
+      and a browser check). The current source-only site has no download card
+      or placeholder to replace.
 - [ ] Update and publish the Homebrew tap cask (`version`, `sha256`, URLs,
       bundle ID; owner/repo `Hazem-Samak/clot` is already set); run
       `brew audit --cask --strict`, install, launch, uninstall and (carefully)
@@ -1179,7 +1370,7 @@ Notes:
       alerts, energy results, broader hardware support or automatic updates
       unless those are verified and documented.
 
-### 9.4 Post-release
+### 9.4 Post-release for a parked signed binary (not applicable to the source-only plan)
 
 - [ ] On a clean Mac or clean user account: download via browser, verify
       Gatekeeper opens the DMG and app without bypass, drag-install, launch,
@@ -1198,25 +1389,31 @@ Notes:
 
 ## 10. Current blockers and owner actions
 
+**No Apple account, membership, certificate, notarization or binary publishing
+is a blocker for the current source-only release plan.** The free path is
+`./packaging/build-local.sh [--popover]` (with optional `--offline`). Rows
+marked **Parked** below are retained only for a possible future signed binary
+release after a separate explicit owner decision; they are not current tasks.
+
 | Blocker / action | Who | Needed for | Notes |
 | --- | --- | --- | --- |
-| Apple Developer Program membership approved | Owner (paid) | Developer ID certificate, notarization, signed Launch at Login verification | No membership exists here; nothing was enrolled or purchased. |
-| Developer ID Application certificate in login keychain | Owner | Signing the app/DMG with hardened runtime + timestamp | `security find-identity -v -p codesigning` → 0 identities today. |
-| Notary credentials (`notarytool store-credentials`) | Owner | `--notarize`, stapling, Gatekeeper acceptance | Keep in login keychain only; never in repo/CI logs. |
-| Final public version, bundle identifier and display name | Owner + integration | Signing, DMG naming, cask `zap` paths, History/preferences continuity | 0.12.0 / 120 is the current in-tree preview version (not signed, notarized or released as a binary; source repo/site are public); preview ID is `local.clot.menubar.preview10`, display "Clot Preview". The final public version/ID remain undecided. |
+| ~~Apple Developer Program membership approved~~ | **Parked — not part of the source-only plan** | Would only matter for a future signed binary release (Developer ID certificate, notarization, signed-build Launch at Login verification) | No membership exists or is required here; nothing was enrolled or purchased. The free local build path needs no Apple account. |
+| ~~Developer ID Application certificate in login keychain~~ | **Parked — not part of the source-only plan** | Would only matter for signing a future binary/DMG with hardened runtime + timestamp | `security find-identity -v -p codesigning` → 0 identities today; not a blocker for source-only release. |
+| ~~Notary credentials (`notarytool store-credentials`)~~ | **Parked — not part of the source-only plan** | Would only matter for `--notarize`, stapling, Gatekeeper acceptance of a future binary | Keep in login keychain only if ever used; never in repo/CI logs. None exist. |
+| Final public version, bundle identifier and display name | Owner + integration (parked binary path only) | Only if a signed binary/DMG/cask is ever chosen; local builds use the documented standard and preview identities | 0.12.0 / 120 is the current in-tree preview version (not signed, notarized or released as a binary; source repo/site are public); preview ID is `local.clot.menubar.preview10`, display "Clot Preview"; standard ID is `local.clot.menubar`. Not needed for the source-only plan. |
 | ~~Public GitHub repository, private vulnerability reporting, issue templates~~ | Owner | Public source distribution, security reporting | **Done 26 December 2026:** [Hazem-Samak/clot](https://github.com/Hazem-Samak/clot) published (code commit `fca9fbf`, docs/verification/publication update `2dbd002`, 186 tracked files at the first commit); private vulnerability reporting enabled; issue templates under `.github/ISSUE_TEMPLATE/`; homepage set to Pages URL; topics set; no Discussions. Still open: branch/tag protection, optional Discussions/Sponsors, remote CI run status (not checked). |
-| ~~Domain, hosting and site deployment~~ | Owner | Official website launch | **Done 26 December 2026:** GitHub Pages from orphan `gh-pages` at [https://hazem-samak.github.io/clot/](https://hazem-samak.github.io/clot/) (curl HTTP 200); no custom domain; download/Homebrew/donation placeholders remain until a signed release exists. |
-| GitHub release/tag and public binary download | Blocked by signing | Downloadable DMG, cask URL/sha256, release notes | No release or tag exists. Local ad-hoc DMGs were built only for testing (0.11.9 preview; plus a removed 0.12.0 smoke test, 2,419,518 bytes) and must not be published; no release DMG exists. |
-| Homebrew tap creation and publication | Owner | `brew install --cask clot` | Template only in the public repo (`Hazem-Samak/clot` URLs, `sha256`/bundle-ID placeholders); `ruby -c` passes; no tap exists. |
-| Signed-build Launch at Login verification | Owner (after signing) | Claiming Launch at Login works | Ad-hoc `SMAppService` returns NotFound; unverified. |
+| ~~Domain, hosting and site deployment~~ | Owner | Official website launch | **Done 26 December 2026:** GitHub Pages from orphan `gh-pages` at [https://hazem-samak.github.io/clot/](https://hazem-samak.github.io/clot/) (curl HTTP 200); no custom domain. Current `site/index.html` source uses the source-only **Build from source** UI with `./packaging/build-local.sh` / `--popover`, no binary/Homebrew download card, and states no donations are collected. OWNER: refresh `gh-pages` if the published copy still shows older placeholders. A DMG/Homebrew link is parked unless a signed release is ever chosen. |
+| GitHub release/tag and public binary download | **Parked — not part of the source-only plan** | Would only be needed for a future signed binary release | No release or tag exists. Local ad-hoc DMGs were built only for testing (0.11.9 preview; plus a removed 0.12.0 smoke test, 2,419,518 bytes) and must not be published; no release DMG exists. Under the current plan, users build from reviewed source with `./packaging/build-local.sh [--popover]`. |
+| Homebrew tap creation and publication | **Parked — not part of the source-only plan** | Would only be needed for `brew install --cask clot` after a signed release | Template only in the public repo (`Hazem-Samak/clot` URLs, `sha256`/bundle-ID placeholders); `ruby -c` passes; no tap exists. |
+| Signed-build Launch at Login verification | **Parked — not part of the source-only plan** | Would only matter for claiming built-in Launch at Login works on a signed build | Ad-hoc `SMAppService` returns NotFound; unverified. Source-only alternative: manual copy to a stable location and add in **System Settings → General → Login Items & Extensions** (Login Items on macOS 13), no account/registration; the build script never installs or registers it. |
 | Live battery-alert delivery, quantitative energy profiling, temperature fallback (none is implemented; desk research only, conditional on a supervised observation), plugged-in charge-limit decision | Owner (supervised, separate approvals) | Claiming those Phase 13/17 items | Open in `docs/roadmap.md`; none run here. |
 | Optional automatic-update decision and security review | Owner + engineering | In-app updates | Design only; no code/dependencies added; recommended to ship without an in-app updater first. |
-| Donation URL (optional) | Owner | Live donation link | None exists; site placeholder only; features are never gated. |
+| Donation URL (optional) | Owner | Live donation link | None exists; no payment is requested; features are never gated. |
 | Legal review of GPL/third-party notices and private-API risk (optional) | Owner | Extra assurance before public launch | Not legal advice; existing license files were not changed. |
 | ~~Add `dist/` to `.gitignore` or always build outside the repo~~ | Integration | Avoiding accidental commit of DMG artifacts | **Done:** `/dist/` was added to `.gitignore`; `build/` and `dist/` are excluded from the public repo. `build-dmg.sh` still warns when the output is inside the repository. |
 | ~~Reconcile History v2 / insights / onboarding / version wording in site, README, SECURITY and release docs~~ | Integration | Accurate privacy claims and release notes | **Resolved in the offline 0.12.0 docs pass** for the current tree: site, README, SECURITY, CONTRIBUTING, menubar/README, docs/, packaging/README and this runbook now describe 0.12.0/120 and History v2; site `RELEASE TODO` removed (§9.1). Re-check only if code/claims change. |
 | Final 0.12.0 offline verification (frozen code) | Integration | Release evidence for 0.12.0 | **Recorded 26 December 2026 (early morning EET):** `--test` exit 0 (39/36/273/12 in dev and release; notification fake, History file bridge, 38 charge-status cases); all four menu-bar variants built ad-hoc with `blood check`/`check_imports`/strict `codesign`; Phase-10 readback 0.12.0/120; new selectors only in Phase-10. A local ad-hoc 0.12.0 DMG smoke test (2,419,518 bytes, 26 December 2026) was built and deleted; not published. |
-| Live UI and persistence verification for 0.12.0: Battery Info/CSV export dialog, v2 persistence and v1→v2 upgrade, History inspection, menu-bar display picker, onboarding, Settings layout/Reduce Motion/VoiceOver, plus confirm the built bundle's live UI matches the offline checks | Owner + integration (fresh approval required for live checks) | Claiming the new UI works in a running app | Not done; needs supervised approval. The 25 December live session covers 0.11.9/119 and History v1 only. No v2→v1-downgrade fixture and no v2 codec benchmark exists; the only benchmark is v1. |
+| Live UI and persistence verification for 0.12.0: Battery Info/CSV export dialog, v2 persistence and v1→v2 upgrade, History inspection, menu-bar display picker, onboarding, Settings layout/Reduce Motion/VoiceOver, plus confirm the built bundle's live UI matches the offline checks | Owner + integration (fresh approval required for live checks) | Claiming the new UI works in a running app | Not done; needs supervised approval. The 25 December live session covers 0.11.9/119 and History v1 only. See [synthetic format checks and benchmark](history-v2.md). |
 
 ### What was done and verified (offline only)
 

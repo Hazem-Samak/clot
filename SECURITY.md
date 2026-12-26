@@ -1,7 +1,6 @@
 # Security and privacy
 
-Clot is in development. The source repository ([Hazem-Samak/clot](https://github.com/Hazem-Samak/clot))
-and website are public; no signed binary release has been published.
+Clot is distributed as [source](https://github.com/Hazem-Samak/clot) for Apple silicon.
 
 ## Reporting a problem
 
@@ -25,8 +24,15 @@ Please don't repeat a real write to reproduce a bug.
 - The previews store local preferences in their own `NSUserDefaults` domain,
   including display options (`ClotMenuBarDisplay`, with legacy
   `ClotShowPercentage` as a fallback), alert and reminder settings, and the
-  Phase 10 preview's `ClotOnboardingSeen` flag. Login registration requires a
-  deliberate selection. An unexpected settings change is a bug.
+  Phase 10 preview's `ClotOnboardingSeen` flag. An unexpected settings change is
+  a bug. The in-app **Launch at Login** switch uses `SMAppService`, which is
+  unavailable on ad-hoc/local builds (it returns NotFound and does not
+  register); no login registration tests are planned. If you want Clot to start
+  at login, copy the locally built app to a stable location yourself (for
+  example `/Applications`) and add it manually with **+**/**–** in **System
+  Settings → General → Login Items & Extensions** (Login Items on macOS 13).
+  The build script never installs, copies or registers the app; rebuilding or
+  replacing an ad-hoc bundle may require re-adding it.
 - The Phase 10 popover preview (0.12.0) also saves local History in
   `~/Library/Application Support/local.clot.menubar.preview10/history.bin`,
   using format v2 (`CLOTHIST`, version 2; decoder also reads v1; maximum valid
@@ -38,36 +44,59 @@ Please don't repeat a real write to reproduce a bug.
   observation history only and is never presented as a live reading. History
   stores no serial numbers, hardware identifiers, usernames, hostnames or
   paths, and no app usage or screen content. The file is created with mode
-  0600 in a directory
-  created with mode 0700; reads refuse symlinks and non-regular files, and
-  saves replace the file atomically. This adds no network access or
-  privileges. The file bridge protects against accidental symlink following,
-  truncation and partial replacement, not against another process that can
-  write to the same directory or a parent directory. Clear it with **Clear
-  History…** in the History window, or quit Clot and delete the file. A build
-  older than v2 (for example 0.11.8/0.11.9) rejects a v2 file, starts with
-  empty History and later writes a fresh v1 file; that loses v2 History,
-  including capacity records. Other builds do not create it.
+  0600 in a directory created with mode 0700; reads refuse symlinks and
+  non-regular files, and saves replace the file atomically. This adds no
+  network access or privileges. The file bridge protects against accidental
+  symlink following, truncation and partial replacement, not against another
+  process that can write to the same directory or a parent directory. Clear it
+  with **Clear History…** in the History window, or quit Clot and delete the
+  file. A build older than v2 (for example 0.11.8/0.11.9) rejects a v2 file,
+  starts with empty History and later writes a fresh v1 file; that loses v2
+  History, including capacity records. A modeled v1-only fixture covers that
+  downgrade path offline (it is not the original older binary; see
+  [docs/history-v2.md](docs/history-v2.md)). Other builds do not create it.
+  History can be included in local or cloud backups; to avoid that exposure,
+  exclude the app's Application Support folder from backups and delete files
+  you no longer need. If a save fails, the History window and Battery Info
+  show that History is not saved rather than presenting unsaved data as saved.
 - **Battery Info and CSV export (Phase 10 preview).** The Battery Info window
   computes health trend, charging sessions, daily energy, high-charge time and
   a freshness-gated runtime estimate locally from the History file; it reads
-  no new data. **Export CSV…** runs only on an explicit click and writes 13
-  aggregate columns with UTC timestamps to
-  `~/Downloads/Clot-History-YYYYMMDD-HHMMSS.csv` through the same `0600`,
-  no-follow, temp-sibling and atomic-replacement save path. The CSV contains
-  only bucket times, battery levels/flags, System Load numbers and capacity
-  values: no serial numbers, usernames, hostnames, paths or credentials.
-  Exported files remain in Downloads until you delete them, and backups of
-  Application Support or Downloads can include them.
+  no new data. Sessions and daily energy are estimates from recorded
+  five-minute History (a session starts and ends at confirmed latest reading
+  timestamps in its charging buckets; daily energy rounds once per day), and
+  gaps are never interpolated. **Export CSV…** runs only on an explicit click
+  and writes 13 aggregate columns with UTC timestamps to
+  `~/Downloads/Clot-History-YYYYMMDD-HHMMSS.csv` through a separate atomic
+  no-clobber path (`clot_history_export`: `0600` temp sibling in the existing
+  Downloads directory, `O_EXCL`/`O_NOFOLLOW`, `fsync`, checked close, and an
+  exclusive rename publish). An existing file, symlink or directory at that
+  path is left untouched and the export reports the collision instead of
+  overwriting it; it never creates or changes the Downloads directory. The CSV
+  contains only bucket times, battery levels/flags, System Load numbers and
+  capacity values: no serial numbers, usernames, hostnames, paths or
+  credentials. Exported files remain in Downloads until you delete them; Clear
+  History does not remove exported CSV files, and backups of Application
+  Support or Downloads can include them. To avoid backup exposure, exclude
+  these locations from backups and delete exports you no longer need.
 - The popover preview stores four alert choices, a low-battery threshold
   and an optional daily reminder time and switch locally. Only enabling a
   notification may request permission. macOS can deliver a scheduled reminder
   after Clot quits. Its text contains no battery reading or saved limit.
   macOS may retain delivered alerts, including the battery percentage,
-  in Notification Center and show them on the lock screen.
+  in Notification Center and show them on the lock screen. Leave battery alerts
+  and reminders off, or turn them off and clear delivered notifications in
+  Notification Center/System Settings, if you want to avoid that exposure.
 - The charge-control previews use a short-lived sibling executable and a private
   macOS interface. A change requires explicit confirmation, fresh checks and exact
-  readback. Report any silent retry, stale confirmation, or ambiguous result presented
+  readback. The popover and child require Mac16,12, build 26C62 and arm64.
+  Other hosts see “Limits unavailable on this Mac or OS”. The child checks
+  again immediately before a confirmed write. In the popover, an unconfirmed
+  result or abnormal review exit blocks further
+  reviews in that running process until you quit and reopen Clot, and Clot never
+  retries or silently restores an uncertain write. The Phase 10 popover fallback
+  menu keeps the legacy charge-limit action out; Phase 8.6 and Phase 9 retain it.
+  Report any silent retry, stale confirmation, or ambiguous result presented
   as success.
 - Report unexpected network access, untrusted build inputs, callbacks after teardown,
   and incorrect ownership of native objects.
