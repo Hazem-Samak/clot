@@ -15,7 +15,7 @@ the codec contract is in
 ## Offline downgrade and upgrade coverage
 
 [history_store_tests.blood](../menubar/popover/history_store_tests.blood) now
-has **33 tests** (up from 31), including two new cases:
+has **35 tests**, including these two migration cases:
 
 - **v2 rejected by a representative v1-only reader gate.** A realistic v2
   fixture written by the current encoder (5 battery buckets with charging,
@@ -37,8 +37,10 @@ Phase 19 adds **7** pure protection/recovery tests in
 [history_protection_tests.blood](../menubar/popover/history_protection_tests.blood)
 covering restore-state classification, save gating, v1 backup intent and
 truthful recovery/clear copy, alongside expanded `history_file_test.m` bridge
-cases. The scoped suite now passes 290 preview tests (403 per mode including 23
-CLI policy tests).
+cases. Phase 21 adds two protection tests and a [temporary-file fixture](../menubar/popover/fixtures/history-io/test.sh)
+that restores v1, verifies backup and v2 bytes, simulates replacement and
+deletion, and checks recovery after Clear. The scoped suite passes 314
+preview tests (430 total per mode).
 
 Run the scoped offline suite with `./menubar/build.sh --test` (development and
 release). Never run unfiltered `blood test` at the repository root.
@@ -147,7 +149,59 @@ not an unsafe cast. Production FFI snapshot copies are outside this codec benchm
 not cover file I/O, app startup, AppKit, hardware, UI, energy, live performance or the
 remaining FFI copies.
 
+## Preview 0.12.1 benchmark
+
+Run `./menubar/benchmarks/history_v2.sh --hotpaths` for observation, chart,
+CRC and codec timings with synthetic data. It reports total nanoseconds per
+loop. These medians compare five release processes per version on the same
+arm64 Mac (Blood 0.0.22, macOS 27.3). Both used the same benchmark, first
+with the `dfd41ff` models and then with the optimized models. The 30-day
+store holds 8,640 buckets per section. All reported hashes matched.
+
+| Full-store operation | Calls/run | Before (µs/call) | After (µs/call) |
+| --- | ---: | ---: | ---: |
+| Encode | 500 | 230.5 | 199.6 |
+| Decode, returning | 500 | 325.1 | 205.9 |
+| Decode, in place | 500 | 316.1 | 194.1 |
+| Capacity chart query | 200 | 8.0 | 6.2 |
+
+The codec derives wider CRC tables for long inputs and tracks duplicate
+buckets in separate bounded tables. Capacity queries walk the ring directly.
+Sparse encoding (72 buckets) varied from 13.1 to 13.4 µs/call in this
+comparison. Timing varies by machine and load. These measurements exclude
+disk I/O, UI rendering and energy use. The file format and immediate save
+policy are unchanged.
+
+## Changes to History while Clot is open (0.12.1)
+
+The popover preview remembers one file path and its state in memory. A
+successful restore or save records the file's device, inode, mode, owner,
+group, link count, size and modification time (nanoseconds). A missing
+restore or successful Clear records that Clot expects no file.
+
+For an ordinary save, `clot_history_save_checked` checks this state before
+writing and again just before publishing the temporary file. It checks the
+entry relative to the open parent directory without following the final
+symlink. An existing destination must still be a single-link regular file.
+For an absent destination, `RENAME_EXCL` also prevents replacing a file
+created after the last check. The v1 upgrade keeps its separate CRC and
+backup requirements and rechecks the v1 file before publishing v2.
+
+- A mismatch (`-12`) pauses saves for this session. Monitoring continues.
+  To keep unsaved readings, **Export CSV…** from Battery Info before quitting.
+  Close other copies, check the saved files and relaunch to load from disk.
+  Clot does not merge two sessions. **Clear History…** deliberately removes
+  both named entries, even if another copy changed them.
+- An untracked path (`-13`) cannot be saved. Ordinary I/O errors keep the
+  previous baseline and retry on the next accepted reading.
+- These metadata checks detect common accidental changes. A same-size edit
+  that preserves the modification time and all other checked metadata can
+  escape detection. Another writer can also race the last check and rename
+  of an existing file, or replace a parent directory. Run one copy at a time.
+
 ## Upgrade and downgrade release warning
+
+The 0.12.0 instructions below also apply to 0.12.1. Both use format v2.
 
 ### Upgrade: v1 (0.11.8 / 0.11.9) → v2 (0.12.0)
 
