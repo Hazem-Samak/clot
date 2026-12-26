@@ -1,0 +1,22 @@
+namespace clot
+
+// Non-default live battery test.
+// Staging only: keep this file as battery_live_tests.blood.in outside Blood discovery.
+// After separate explicit approval, copy the root battery.blood, power_sources.blood,
+// report.blood, main.blood, package.blood and this template into a fresh disposable
+// directory outside the repo, rename the template to battery_live_tests.blood, then:
+//   blood test battery_live_tests.blood --tag live --list
+//   blood test battery_live_tests.blood --tag live
+// It reads the real power source through PowerSourcesSys. Never commit it as .blood.
+@tag("live")
+test "live power source read returns a coherent reading" {
+    provide { PowerSourcesSys } {
+        let sample = read_sample()
+        let reading = BatteryReading.from_sample(sample)
+        let coherent = match reading.percentage {
+            .Some(percent) => percent <= 100u64,
+            .None => true,
+        }
+        assert coherent
+    }
+}

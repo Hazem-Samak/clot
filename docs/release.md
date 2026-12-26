@@ -91,7 +91,7 @@ default branch `main`; code commit `fca9fbf` ("Clot 0.12.0: battery intelligence
 mocks and `.DS_Store` are excluded via `.gitignore` (`/dist/` was added).
 
 - **Source layout** is clear and already separated by boundary:
-  - Root CLI: `main.blood`, `battery.blood`, `power_sources.blood`, `report.blood`, `battery_tests.blood`, `package.blood`.
+  - Root CLI: `main.blood`, `battery.blood`, `power_sources.blood`, `report.blood`, `battery_tests.blood`, disabled `battery_live_tests.blood.in`, `package.blood`.
   - Menu-bar app: `menubar/` (`build.sh`, `Info.plist`, shared `state.blood`/`presentation.blood`/`platform.blood`, `preview/`, `popover/`, `experimental/`, `fonts/`).
   - Isolated research packages: `policy/` (simulated only) and `smc/` (disabled diagnostics).
   - Documentation: `README.md`, `CONTRIBUTING.md`, `SECURITY.md`, `THIRD_PARTY_NOTICES.md`, `LICENSE`, `docs/`.
@@ -100,7 +100,7 @@ mocks and `.DS_Store` are excluded via `.gitignore` (`/dist/` was added).
 - **README.md** covers the repository/website links, release and download status, build commands, the preview's features, the experimental charge-control caveat, the roadmap, contributing and licensing. It links `CONTRIBUTING.md`, `SECURITY.md`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `menubar/fonts/OFL.txt` and the architecture/evidence docs.
 - **SECURITY.md** explains private vulnerability reporting, local storage, notification visibility and charging safeguards.
 - **Issue templates and reporting:** `.github/ISSUE_TEMPLATE/bug_report.yml` and `feature_request.yml` ask for synthetic values only; `config.yml` links to private vulnerability reporting and `CONTRIBUTING.md`. Discussions are not enabled.
-- **CONTRIBUTING.md** states GPL-3.0-only, font obligations, the read-only boundary, privacy rules, the scoped offline test command and the prohibition on running unfiltered `blood test` at the root.
+- **CONTRIBUTING.md** states GPL-3.0-only, font obligations, the read-only boundary, privacy rules, the scoped offline test command, the disabled `battery_live_tests.blood.in` live-test template and the prohibition on running unfiltered `blood test` at the root.
 - **CI** is read-only (`permissions: contents: read`), pins `actions/checkout` to a commit SHA, and runs `./packaging/build-local.sh --ci` on `macos-15` arm64. That script is the single toolchain bootstrap (installed exact Blood 0.0.22 or official pinned archive with SHA-256 verification in a cleaned temp directory), runs the offline suite (`./menubar/build.sh --test`) and builds and verifies all four local ad-hoc bundles (standard, Phase 10 popover, Phase 9 preview, Phase 8.6 experimental). It has no publishing job, no secrets and no release upload.
 - **`.gitignore`** excludes `.DS_Store`, `.blood/`, `build/`, `dist/`, `/clot`, `/hello/`, `*.dSYM/`, `*.xcuserstate`, `*.p12`, `*.p8`, `*.mobileprovision`, `.env`, `.env.*` and the local-only design references `/docs/design-dropdown-mock-*.png`.
 - **Screenshots and examples** in `README.md`, `menubar/README.md` and `docs/` are simulated and use synthetic values. Do not replace them with real serial numbers, hardware identifiers, usernames, hostnames or device logs.

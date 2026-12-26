@@ -11,8 +11,10 @@ GitHub (repository, `SECURITY.md`, advisory form, docs, license, notices, OFL,
 orphan `gh-pages` branch (site root from `site/` via `git subtree split`; HTTP 200 on
 26 December 2026). Source is public at
 [https://github.com/Hazem-Samak/clot](https://github.com/Hazem-Samak/clot). No GitHub
-release/tag, signed DMG, Homebrew cask or notarized binary exists. This redesign is not
-yet pushed to `gh-pages`.
+release/tag, signed DMG, Homebrew cask or notarized binary exists. The redesign matches
+`main:site` at `e6c4049`; remote `gh-pages` at `15b599f` was built by GitHub Pages, and
+on 26 December 2026 HTML, CSS and all site assets byte-matched over HTTP 200 with all 11
+in-page anchors resolved. Later site edits need a fresh `gh-pages` deployment and check.
 
 ## Structure and anchors
 
@@ -115,9 +117,10 @@ app launched, no hardware test.
 - **Claims to keep true:** 0.12.0 in development; no signed binary/DMG/Homebrew; no
   donations collected; charge control only on Mac16,12 / macOS 27.3 (26C62); 0.12.0
   offline-verified only; last live run 0.11.9 (25 December 2026); offline totals 39
-  menu/state, 39 panel, 283 preview, 12 policy, both bridges, 38 charge-status cases, 62
-  PowerUI guards; Launch at Login blocked on ad-hoc builds. When a signed release
-  exists, replace the hero fineprint, build lede and comparison copy with real
+  menu/state, 23 CLI policy, 39 panel, 283 preview, 12 policy, both bridges, 38
+  charge-status cases, 62 PowerUI guards; Launch at Login blocked on ad-hoc builds.
+  When a signed release exists, replace the hero fineprint, build lede and
+  comparison copy with real
   download/checksum info while keeping build-from-source; add a donation URL only if the
   maintainer supplies one, outside the build path.
 - **No analytics or third-party assets.** Keep palette, fonts, README (it mirrors copy,
