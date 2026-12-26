@@ -1,0 +1,44 @@
+namespace clot
+
+// Minimal fixture declarations for standalone staging of window_presentation.blood.
+// The fake services below map every production presentation call to a local C stub.
+@derive(Copy)
+@repr(transparent)
+priv struct Obj { priv raw: u64 }
+
+@derive(Copy)
+priv struct Surface { pop: Obj }
+
+@derive(Copy)
+priv struct Platform {
+    app: Obj,
+    observer: Obj,
+    surface: Surface,
+}
+
+priv extern service PopSys {
+    fn animate(pop: Obj, flag: bool) = "clot_fixture_animate";
+    fn dismiss(pop: Obj) = "clot_fixture_dismiss";
+    fn reduce_motion(workspace: Obj) -> bool = "clot_fixture_reduce_motion";
+    fn window_animation(window: Obj, behavior: i64) = "clot_fixture_window_animation";
+    fn raise_window(window: Obj, sender: Obj) = "clot_fixture_raise_window";
+}
+
+priv extern service ClotSys {
+    fn nsworkspace_cls() -> Obj = "clot_fixture_workspace_cls";
+    fn shared_workspace(cls: Obj) -> Obj = "clot_fixture_shared_workspace";
+}
+
+priv extern service ClotLauncherSys {
+    fn activate_ignoring_other_apps(app: Obj, flag: bool) = "clot_fixture_activate";
+}
+
+priv fn fixture_obj(raw: u64) -> Obj { Obj { raw: raw } }
+
+priv fn fixture_platform(pop: u64, app: u64, observer: u64) -> Platform {
+    Platform {
+        app: fixture_obj(app),
+        observer: fixture_obj(observer),
+        surface: Surface { pop: fixture_obj(pop) },
+    }
+}

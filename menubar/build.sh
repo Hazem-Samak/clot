@@ -57,7 +57,7 @@ stage_build() {
         if [ "$POPOVER" = 1 ]; then
             cp "$REPO/menubar/popover/notifications.m" "$REPO/menubar/popover/history_file.m" "$STAGE/"
             variant="$variant menubar/preview/onboarding_model.blood"
-            for unit in package content surface selection guide controls preferences preferences_view appearance appearance_model history history_model health_model insights_model history_store history_io history_protection history_view insights insights_view load_model runtime_model power power_model capacity_reader live_power cycles_model flow_model alerts alerts_model alerts_view reminder reminder_model onboarding_view onboarding; do
+            for unit in package content surface selection guide controls preferences preferences_view window_presentation appearance appearance_model history history_model health_model insights_model history_store history_io history_protection history_view insights insights_view load_model runtime_model power power_model capacity_reader live_power cycles_model flow_model alerts alerts_model alerts_view reminder reminder_model onboarding_view onboarding; do
                 variant="$variant menubar/popover/$unit.blood"
             done
         else
@@ -273,6 +273,8 @@ test_mode() {
     "$WORK/test-history-file"
     sh "$REPO/menubar/experimental/charge-status/test.sh"
     sh "$REPO/menubar/experimental/panel/fixtures/test.sh"
+    sh "$REPO/menubar/popover/fixtures/window-presentation/test.sh" dev
+    sh "$REPO/menubar/popover/fixtures/window-presentation/test.sh" release
 }
 build_mode() {
     if [ "$POPOVER" = 1 ]; then
