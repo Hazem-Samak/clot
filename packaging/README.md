@@ -8,8 +8,8 @@ download in `build-local.sh` (build tooling only; see below).
 
 **Current status (26 December 2026):** Clot is in development. The public
 source repository is [Hazem-Samak/clot](https://github.com/Hazem-Samak/clot)
-(code commit `fca9fbf`; docs/verification/publication commit `2dbd002`; subsequent docs/site/packaging commits leave app code and tests unchanged) and the website is published with GitHub Pages at
-[hazem-samak.github.io/clot](https://hazem-samak.github.io/clot/). The frozen
+and the website is published with GitHub Pages at
+[hazem-samak.github.io/clot](https://hazem-samak.github.io/clot/). The current Phase 10 preview is **0.12.1 (121)**. The earlier
 Phase 10 preview **0.12.0** (build 120, `local.clot.menubar.preview10`) was
 built ad-hoc at `build/Phase-10/Clot.app` on 26 December 2026 and its offline
 suite passed. There is **no GitHub release or tag, no signed/notarized DMG, no
@@ -97,7 +97,7 @@ not install, launch, register at login or publish anything.
   codesign verification). It then independently verifies the resulting local
   bundle: non-symlink bundle and `Info.plist`, executable `Clot`, expected
   bundle identifier/version/build (`local.clot.menubar` 0.4.0/4 for standard;
-  `local.clot.menubar.preview10` 0.12.0/120 for `--popover`), arm64
+  `local.clot.menubar.preview10` 0.12.1/121 for `--popover`), arm64
   architecture, `codesign --verify --deep --strict`, an ad-hoc signature (no
   Developer ID authority), and bundled resources compared byte-for-byte with
   `cmp` against the source: `LICENSE`, `THIRD_PARTY_NOTICES.md`,
@@ -117,7 +117,8 @@ not install, launch, register at login or publish anything.
   toolchain once and then runs the offline suite (`./menubar/build.sh --test`)
   plus all four local builds (standard, Phase 10 popover, Phase 9 preview and
   Phase 8.6 experimental) and verifies each bundle. It still makes no release,
-  upload or publish step.
+  upload or publish step. See [GitHub Actions CI](#github-actions-ci-macosyml)
+  for triggers, concurrency, permissions and the site validation job.
 - **Local-only result:** bundles are ad-hoc signed for this Mac only, not
   Developer ID signed or notarized, and not distributable. Do not upload them
   or tell others to bypass Gatekeeper; a downloaded copy may be blocked. The
@@ -137,6 +138,25 @@ not install, launch, register at login or publish anything.
   SHA-256 failure before extraction, and temporary-directory cleanup. It makes
   no network request, builds or launches no app, and touches no user files.
   CI runs it before `build-local.sh --ci`.
+
+## GitHub Actions CI (`macos.yml`)
+
+`.github/workflows/macos.yml` runs on pushes to `main`, pull requests targeting
+`main`, and manual `workflow_dispatch`; feature-branch pushes alone do not run,
+so same-repo PRs build once while post-merge `main` pushes still run. Concurrency
+groups PRs by workflow and ref, so newer commits cancel obsolete runs of the same
+PR. `main` pushes and manual runs use a unique group per `run_id` (GitHub can
+replace pending runs within a shared group even with `cancel-in-progress: false`)
+so newer pushes do not cancel earlier checks.
+
+The workflow keeps top-level `permissions: contents: read`,
+`persist-credentials: false` on both checkouts, no secrets and no write,
+release, upload or deployment step. `actions/checkout` is pinned to full commit
+SHA `3d3c42e5aac5ba805825da76410c181273ba90b1` (`v7.0.1`, `node24`). Jobs: `offline` (`macos-15`) runs
+`./packaging/test-build-local.sh` then `./packaging/build-local.sh --ci`
+(offline suite, four local builds, bundle verification); `site`
+(`ubuntu-24.04`) runs the stdlib validator `python3 site/check.py` and fails if
+it is missing or failing. Neither job deploys or launches the app.
 
 ## `build-dmg.sh` (parked optional binary path; not the current release plan)
 
@@ -361,7 +381,7 @@ resolve to a downloadable release.
 | `build-dmg.sh --sign / --notarize` | Parked conditional code, implemented but untested; would require a separate owner decision, paid Apple Developer Program membership, Developer ID certificate and notary credentials. Not required or planned for the source-only release. |
 | `clot.rb` cask template | Parked template; `ruby -c` passes; owner/repo set to `Hazem-Samak/clot`; `version`/`sha256`/bundle-ID remain placeholders. Not in any tap and not part of the current plan. |
 | Homebrew tap / `brew install --cask clot` | Parked; not published and not part of the source-only release plan. |
-| `site/` website | Published at [hazem-samak.github.io/clot](https://hazem-samak.github.io/clot/) from the `gh-pages` branch (Pages HTTP 200 at 26 December 2026 check). Current `site/index.html` source presents the source-only **Build from source** path with `./packaging/build-local.sh` / `--popover`, has no binary/Homebrew download card, and states no donations are collected; owner should refresh `gh-pages` if the published copy still shows older placeholders. |
+| `site/` website | Published at [hazem-samak.github.io/clot](https://hazem-samak.github.io/clot/) from the `gh-pages` branch (Pages HTTP 200 at 26 December 2026 check). CI runs the local stdlib validator `python3 site/check.py` on `ubuntu-24.04` without deploying. Current `site/index.html` source presents the source-only **Build from source** path with `./packaging/build-local.sh` / `--popover`, has no binary/Homebrew download card, and states no donations are collected; owner should refresh `gh-pages` if the published copy still shows older placeholders. |
 | Public repository | Published at [Hazem-Samak/clot](https://github.com/Hazem-Samak/clot) (`main`; code commit `fca9fbf`; docs/verification/publication commit `2dbd002`; subsequent docs/site/packaging commits leave app code and tests unchanged), with issue templates and private vulnerability reporting. |
 | Domain, custom hosting | Not set up; the site uses GitHub Pages under `hazem-samak.github.io`. No custom domain. |
 | Developer ID signing, notarization, stapling | Parked, not part of the source-only release plan; would require a separate owner decision and paid membership/credentials. |
