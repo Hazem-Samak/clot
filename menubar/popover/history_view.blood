@@ -305,14 +305,16 @@ priv fn load_bar(root: Obj, pal: HistoryPalette, col: u64, point: LoadStats, sca
 
 /// Builds the owned (+1) History content view, or None when any step fails. `hours` selects
 /// one of 6, 24, 168 or 720 hours (unknown values fall back to 6 hours); `now` is wall-clock
-/// epoch nanoseconds, matching the timestamps stored in History. `save_failed` reports that
-/// the caller's last local History save failed and swaps the retention footnote for a quiet
-/// notice; nothing else in the layout or data changes. `inspect` is the selected chart column
+/// epoch nanoseconds, matching the timestamps stored in History. `history_state` says whether
+/// saved History was restored, missing, v1 (backup pending) or failed (unreadable, malformed,
+/// unknown, oversized, symlink, restore failed); `save_failed` reports that the caller's last
+/// local History save failed. Either notice swaps the retention footnote for truthful recovery
+/// text; nothing else in the layout or data changes. `inspect` is the selected chart column
 /// (0..71, anything else means none) and `inspect_text` is its caller-formatted footer caption:
 /// when nonempty it replaces the second footnote in the primary text color, the selected column
 /// gets a quiet capsule behind its bar, and all 72 columns get transparent inspection buttons
 /// over the plot. With no selection, the Battery legend row shows a quiet inspect hint.
-priv fn history_view(target: Obj, data: HistoryData, now: u64, hours: u64, load: bool, runtime: str, power: PowerSnapshot, cycles: str, stamp: str, save_failed: bool, inspect: i64, inspect_text: str) -> Option<Obj> needs { ClotSys, PopSys, OverviewSys, std.mem.Arena } {
+priv fn history_view(target: Obj, data: HistoryData, now: u64, hours: u64, load: bool, runtime: str, power: PowerSnapshot, cycles: str, stamp: str, history_state: HistoryState, save_failed: bool, inspect: i64, inspect_text: str) -> Option<Obj> needs { ClotSys, PopSys, OverviewSys, std.mem.Arena } {
     if target.raw == 0u64 { return .None }
     let tok = ClotSys.pool_push()
     defer pop_pool_opt(tok)
@@ -677,20 +679,38 @@ priv fn history_view(target: Obj, data: HistoryData, now: u64, hours: u64, load:
     let footnote_tip = if !load { "" }
         else if runtime.is_empty() { "Runtime needs at least 10 minutes and a 3% drop on battery." }
         else { "Runtime estimates time to empty from your recent battery drain rate." }
-    let retention_text = if save_failed { "History couldn’t be saved." } else { "History is kept for 30 days." }
-    let retention_font = if save_failed { font_footer_notice } else { font_footer }
+    let restore_problem = history_state_needs_recovery(history_state)
+    let notice_active = restore_problem || save_failed
+    let retention_text = history_retention_text(history_state, save_failed)
+    let retention_font = if notice_active { font_footer_notice } else { font_footer }
+    let retention_tip = history_retention_tip(history_state, save_failed)
+    let retention_a11y = if restore_problem { history_state_detail(history_state) } else if save_failed {
+        history_save_failed_detail(history_state)
+    } else {
+        ""
+    }
     // A selected column swaps the second footnote (gaps/runtime) for the caller's inspect
-    // caption in primary text so the reading stands out; the retention/save note above stays.
+    // caption in primary text so the reading stands out; restore recovery action stays visible
+    // unless a column is being inspected, and the retention/state note above always stays.
     let inspect_active = !inspect_text.is_empty()
-    let second_text = if inspect_active { inspect_text.clone() } else { footnote }
-    let second_tip = if inspect_active { "${inspect_text} Select the same bar again to clear." } else { footnote_tip.clone() }
-    let second_color = if inspect_active { pal.text_primary } else { pal.text_secondary }
+    let second_text = if inspect_active { inspect_text.clone() } else if restore_problem {
+        history_state_action(history_state)
+    } else {
+        footnote
+    }
+    let second_tip = if inspect_active { "${inspect_text} Select the same bar again to clear." } else if restore_problem {
+        history_state_detail(history_state)
+    } else {
+        footnote_tip.clone()
+    }
+    let second_color = if inspect_active || restore_problem { pal.text_primary } else { pal.text_secondary }
+    let second_font = if restore_problem && !inspect_active { font_footer_notice } else { font_footer }
     let footer_ok = power_ok && history_add_text(root, 37.0f64, 308.0f64, 108.0f64, 16.0f64, legend, "", font_legend, pal.text_secondary, OVERVIEW_ALIGN_LEFT, detail)
         && history_add_text(root, 161.0f64, 308.0f64, 92.0f64, 16.0f64, other, "", font_legend, pal.text_secondary, OVERVIEW_ALIGN_LEFT, other_detail)
         && (load || inspect_active || history_add_text(root, 270.0f64, 308.0f64, 210.0f64, 16.0f64, "Select a bar to inspect", "", font_legend, pal.text_secondary, OVERVIEW_ALIGN_RIGHT, "Select any bar to inspect its reading and time."))
         && (!load || history_add_text(root, 270.0f64, 308.0f64, 210.0f64, 16.0f64, sample_text, "", font_legend, pal.text_secondary, OVERVIEW_ALIGN_RIGHT, "System Load samples in the selected range."))
-        && history_add_text(root, HISTORY_MARGIN, 438.0f64, footer_w, 15.0f64, retention_text, "", retention_font, pal.text_secondary, OVERVIEW_ALIGN_LEFT, "")
-        && history_add_text(root, HISTORY_MARGIN, 454.0f64, footer_w, 15.0f64, second_text, "", font_footer, second_color, OVERVIEW_ALIGN_LEFT, second_tip)
+        && history_add_text(root, HISTORY_MARGIN, 438.0f64, footer_w, 15.0f64, retention_text, retention_a11y, retention_font, pal.text_secondary, OVERVIEW_ALIGN_LEFT, retention_tip)
+        && history_add_text(root, HISTORY_MARGIN, 454.0f64, footer_w, 15.0f64, second_text, "", second_font, second_color, OVERVIEW_ALIGN_LEFT, second_tip)
     if !footer_ok {
         ClotSys.objc_release(root)
         return .None

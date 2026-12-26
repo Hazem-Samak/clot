@@ -57,7 +57,7 @@ stage_build() {
         if [ "$POPOVER" = 1 ]; then
             cp "$REPO/menubar/popover/notifications.m" "$REPO/menubar/popover/history_file.m" "$STAGE/"
             variant="$variant menubar/preview/onboarding_model.blood"
-            for unit in package content surface selection guide controls preferences preferences_view appearance appearance_model history history_model health_model insights_model history_store history_io history_view insights insights_view load_model runtime_model power power_model capacity_reader live_power cycles_model flow_model alerts alerts_model alerts_view reminder reminder_model onboarding_view onboarding; do
+            for unit in package content surface selection guide controls preferences preferences_view appearance appearance_model history history_model health_model insights_model history_store history_io history_protection history_view insights insights_view load_model runtime_model power power_model capacity_reader live_power cycles_model flow_model alerts alerts_model alerts_view reminder reminder_model onboarding_view onboarding; do
                 variant="$variant menubar/popover/$unit.blood"
             done
         else
@@ -98,6 +98,14 @@ stage_test() {
     STAGE="$WORK/src"; mkdir "$STAGE"
     for f in battery.blood menubar/presentation.blood menubar/state.blood menubar/presentation_tests.blood menubar/state_tests.blood; do
         cp "$REPO/$f" "$STAGE/" || die "missing source: $f"
+    done
+    printf 'Package {\n    name: "clot"\n    version: "0.1.0"\n    toolchain: "0.0.22"\n}\n' > "$STAGE/package.blood"
+}
+stage_cli_tests() {
+    STAGE="$WORK/cli-tests"; mkdir "$STAGE"
+    # Pure CLI tests only: no power_sources.blood, FFI manifest or live read capability.
+    for f in battery.blood report.blood battery_tests.blood; do
+        cp "$REPO/$f" "$STAGE/" || die "missing CLI test source: $f"
     done
     printf 'Package {\n    name: "clot"\n    version: "0.1.0"\n    toolchain: "0.0.22"\n}\n' > "$STAGE/package.blood"
 }
@@ -206,6 +214,7 @@ install() {
 }
 
 test_suite() {
+    expected=$1
     run blood check
     run blood lint
     for pair in "dev --dev" "release --release"; do
@@ -213,20 +222,22 @@ test_suite() {
         log="$WORK/$label.log"
         if ! run blood test "$@" --engine native >"$log" 2>&1; then cat "$log" >&2; die "offline $label tests failed"; fi
         cat "$log"
-        grep -Eq 'passed=[1-9][0-9]*' "$log" && grep -Eq 'failed=0' "$log" && grep -Eq 'refused=0' "$log" || die "offline $label tests did not pass"
+        grep -Eq "^ok .* passed=$expected failed=0 skipped=0 refused=0$" "$log" || die "offline $label tests did not pass exactly $expected with zero failures or skips"
     done
-    printf 'offline tests passed: dev and release\n'
+    printf 'offline tests passed: dev and release (%s each)\n' "$expected"
 }
 test_mode() {
     make_work; check_blood; stage_test
-    test_suite
+    test_suite 39
+    stage_cli_tests
+    test_suite 23
     STAGE="$WORK/panel-tests"; mkdir "$STAGE"
     for f in choice limits safety; do
         cp "$REPO/menubar/experimental/panel/$f.blood" "$REPO/menubar/experimental/panel/${f}_tests.blood" "$STAGE/"
     done
     cp "$REPO/menubar/experimental/panel/request_model.blood" "$REPO/menubar/experimental/panel/request_tests.blood" "$STAGE/"
     sed '/^    entry:/d' "$REPO/menubar/experimental/panel/package.blood" > "$STAGE/package.blood"
-    test_suite
+    test_suite 39
     STAGE="$WORK/preview-tests"; mkdir "$STAGE"
     for f in details_model settings_model onboarding_model; do
         cp "$REPO/menubar/preview/$f.blood" "$REPO/menubar/preview/${f}_tests.blood" "$STAGE/"
@@ -236,6 +247,7 @@ test_mode() {
     cp "$REPO/menubar/popover/health_model.blood" "$REPO/menubar/popover/health_tests.blood" "$STAGE/"
     cp "$REPO/menubar/popover/insights_model.blood" "$REPO/menubar/popover/insights_tests.blood" "$STAGE/"
     cp "$REPO/menubar/popover/history_store.blood" "$REPO/menubar/popover/history_store_tests.blood" "$STAGE/"
+    cp "$REPO/menubar/popover/history_protection.blood" "$REPO/menubar/popover/history_protection_tests.blood" "$STAGE/"
     cp "$REPO/menubar/preview/estimate_model.blood" "$REPO/menubar/preview/estimate_tests.blood" "$STAGE/"
     for f in cycles flow power alerts load runtime reminder; do
         cp "$REPO/menubar/popover/${f}_model.blood" "$REPO/menubar/popover/${f}_tests.blood" "$STAGE/"
@@ -244,13 +256,13 @@ test_mode() {
     cp "$REPO/menubar/popover/guide.blood" "$REPO/menubar/popover/guide_tests.blood" "$STAGE/"
     cp "$REPO/menubar/popover/connected_tests.blood" "$STAGE/"
     cp "$WORK/src/package.blood" "$REPO/battery.blood" "$STAGE/"
-    test_suite
+    test_suite 290
     # Keep the simulated policy in its own package, outside all app and CLI builds.
     STAGE="$WORK/policy-tests"; mkdir "$STAGE"
     for f in package policy policy_tests; do
         cp "$REPO/policy/$f.blood" "$STAGE/"
     done
-    test_suite
+    test_suite 12
     xcrun clang -fobjc-arc -mmacosx-version-min="$MACOS" -framework AppKit -framework UserNotifications \
         "$REPO/menubar/popover/notifications_test.m" -o "$WORK/test-notifications"
     nm -u "$WORK/test-notifications" > "$WORK/notification-imports"

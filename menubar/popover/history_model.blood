@@ -55,6 +55,15 @@ priv fn empty_history_data() -> HistoryData {
     }
 }
 
+// Resets an existing snapshot in place. Callers that reuse a HistoryData slot
+// avoid constructing and copying a fresh 484,392-byte value.
+priv fn clear_history_data(mut data: HistoryData) {
+    clear_history(mut data.levels)
+    clear_load_history(mut data.loads)
+    clear_capacity_history(mut data.capacity)
+    clear_runtime(mut data.runtime)
+}
+
 // Only accepted battery observations feed History. Sleep and failed reads
 // break the runtime trend, leaving the charts intact. Missing watts affect
 // only Power; a missing or invalid capacity sample affects only Health.
@@ -74,7 +83,7 @@ priv fn observe_history(
         .None => false,
     }
     if wall_ns == 0u64 || !valid {
-        data.runtime = empty_runtime()
+        clear_runtime(mut data.runtime)
         return
     }
     record_history(mut data.levels, wall_ns, reading)
@@ -83,7 +92,7 @@ priv fn observe_history(
         record_capacity(mut data.capacity, wall_ns, sample)
     }
     if monotonic_ns == 0u64 {
-        data.runtime = empty_runtime()
+        clear_runtime(mut data.runtime)
     } else {
         observe_runtime(mut data.runtime, monotonic_ns, reading)
     }
@@ -137,6 +146,12 @@ priv fn history_zero_bucket() -> HistoryBucket {
 
 priv fn empty_history() -> History {
     History { buckets: [history_zero_bucket(); 8640], newest_ns: 0 }
+}
+
+// Clears in place for callers that reuse a History value.
+priv fn clear_history(mut h: History) {
+    h.buckets = [history_zero_bucket(); 8640]
+    h.newest_ns = 0u64
 }
 
 /// Display ranges by segment index: 0 = 6h, 1 = 24h, 2 = 7d, 3 = 30d.

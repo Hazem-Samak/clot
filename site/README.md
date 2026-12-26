@@ -11,8 +11,12 @@ GitHub (repository, `SECURITY.md`, advisory form, docs, license, notices, OFL,
 orphan `gh-pages` branch (site root from `site/` via `git subtree split`; HTTP 200 on
 26 December 2026). Source is public at
 [https://github.com/Hazem-Samak/clot](https://github.com/Hazem-Samak/clot). No GitHub
-release/tag, signed DMG, Homebrew cask or notarized binary exists. This redesign is not
-yet pushed to `gh-pages`.
+release/tag, signed DMG, Homebrew cask or notarized binary exists. The redesign matches
+`main:site` at `e6c4049`; remote `gh-pages` at `15b599f` was built by GitHub Pages, and
+on 26 December 2026 HTML, CSS and all site assets byte-matched over HTTP 200 with all 11
+in-page anchors resolved. Current local site edits (History backup/recovery/privacy
+wording, counts and the scoped-test warning) are **not deployed**; they remain pending
+owner approval and a fresh `gh-pages` deployment and check.
 
 ## Structure and anchors
 
@@ -114,12 +118,23 @@ app launched, no hardware test.
   then fast-forward push to `gh-pages`) and confirm the canonical URL and assets load.
 - **Claims to keep true:** 0.12.0 in development; no signed binary/DMG/Homebrew; no
   donations collected; charge control only on Mac16,12 / macOS 27.3 (26C62); 0.12.0
-  offline-verified only; last live run 0.11.9 (25 December 2026); offline totals 39
-  menu/state, 39 panel, 283 preview, 12 policy, both bridges, 38 charge-status cases, 62
-  PowerUI guards; Launch at Login blocked on ad-hoc builds. When a signed release
-  exists, replace the hero fineprint, build lede and comparison copy with real
-  download/checksum info while keeping build-from-source; add a donation URL only if the
-  maintainer supplies one, outside the build path.
+  offline-verified only; last live run 0.11.9 (25 December 2026); offline totals 403
+  tests per mode — 39 menu/state, 23 CLI policy, 39 panel, 290 preview (including 7
+  History recovery/protection), 12 policy — plus both bridges, 38 charge-status cases,
+  62 PowerUI guards; five `large_copy_struct` lint advisories remain unsuppressed due
+  to Blood `Copy` FFI requirements and live 0.12.0 validation/release remains open;
+  Launch at Login blocked on ad-hoc builds. History storage claims: 30-day active
+  `history.bin` (max 656,672 bytes) plus one private fixed `history.v1.bin` v1-upgrade
+  backup until Clear History or manual removal; upgrade requires the original still
+  present matching v1 header, framing and CRC validation plus a private backup, so
+  changed originals or existing backup conflicts block migration; the backup cannot
+  restore newer v2-only readings, and a failed restore blocks saves while monitoring
+  continues in memory until relaunch retry or Clear History (removes any Clot-made
+  backup first and stops if it cannot be removed, then attempts `history.bin`; failed
+  main removal may leave only `history.bin`, and exports stay). When a
+  signed release exists, replace the hero fineprint, build lede and comparison copy with
+  real download/checksum info while keeping build-from-source; add a donation URL only
+  if the maintainer supplies one, outside the build path.
 - **No analytics or third-party assets.** Keep palette, fonts, README (it mirrors copy,
   quick start, Battery Info render; docs link its `## Privacy and where data lives` and
   `## License` headings) and the popover stage geometry/alt/caption in sync. Never link

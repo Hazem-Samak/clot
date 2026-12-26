@@ -8,9 +8,9 @@
 # network, and it does not modify the repository or the app build scripts.
 # Input is synthetic: a full 30-day store (8,640 occupied buckets in each of
 # battery, load and capacity; 656,672 bytes in v2). Five release-mode process
-# runs each perform 20 warmup and 1,000 timed encodes and decodes; the harness
-# retains outputs and verifies byte/data hashes so release optimization cannot
-# elide the work.
+# runs each perform 20 warmup and 1,000 timed encodes, returning decodes and
+# in-place decodes; the harness retains outputs and verifies byte/data hashes
+# so release optimization cannot elide the work.
 set -eu
 umask 022
 BLOOD=0.0.22

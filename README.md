@@ -67,20 +67,22 @@ The [build script](packaging/README.md) reuses Blood 0.0.22 or downloads a tempo
 | **Build** | `./packaging/build-local.sh` → `build/Clot.app` | `./packaging/build-local.sh --popover` → 0.12.0, `build/Phase-10/Clot.app` |
 | **Shows** | Level, charging, power source, last update | Plus health, cycles, temperature, System Load, History, Battery Info, alerts |
 | **Changes** | Nothing: read-only, no helper, login item or admin | Optional charge limit (80–100%) via private PowerUI and an unprivileged helper on Mac16,12 / macOS 27.3 only |
-| **Saves** | Nothing | Local settings and History v2 (30 days, max 656,672 bytes); CSV only on click |
+| **Saves** | Nothing | Local settings and up to 30 days of History (max 656,672 bytes), plus one older-version backup until cleared; CSV only on click |
 
 ## Tested on one Mac
 
 The [last live session](docs/phase-13-verification.md) used 0.11.9 on Mac16,12 with macOS 27.3 (26C62). It covered the interface, History, sleep/wake and a daily reminder. Other models and older macOS versions remain unverified. There is no Intel build.
 
-- **[0.12.0 review](docs/overnight-review.md):** 39 menu/state, 39 panel, 283 preview and 12 policy tests passed in both modes, plus both bridges, 38 charge-status cases and 62 simulated PowerUI cases. Live UI, persistence, a 24-hour stability run and external review are still open.
+- **[0.12.0 review](docs/overnight-review.md) and offline suite:** 403 tests per mode pass in development and release, plus both bridges, 38 charge-status cases and 62 simulated PowerUI cases. Live 0.12.0 validation/release, a 24-hour stability run and external review remain open; see [CONTRIBUTING.md](CONTRIBUTING.md#development-and-verification) for test details.
 - **[Charge limits](docs/standalone-charge-control.md):** Charge changes require that exact model and build. Unplugged trials confirmed settings from 80–95%. Only the 80% cutoff was observed physically. The 100% option has only been tested in simulation. A saved limit can persist after quitting; verify uncertain changes in System Settings → Battery → Charging.
 
 ## Privacy and where data lives
 
-The standard app saves no readings. The preview stores preferences locally and keeps up to 30 days of five-minute battery, load and capacity summaries in `~/Library/Application Support/local.clot.menubar.preview10/history.bin`.
+The standard app saves no readings. The preview keeps preferences locally and stores up to 30 days of five-minute battery, load and capacity summaries in `~/Library/Application Support/local.clot.menubar.preview10/history.bin` (max 656,672 bytes). **Clear History** removes saved History and any backup Clot made (if removal fails, Clot reports an error); exported CSVs in Downloads are left alone. You can also quit Clot and delete both files when present.
 
-**Clear History** leaves exported CSVs in Downloads. macOS can retain notifications and show them on the lock screen. See [security and privacy](SECURITY.md) or [report a vulnerability privately](https://github.com/Hazem-Samak/clot/security/advisories/new).
+When upgrading from an older version, Clot first saves one backup of the original History as `history.v1.bin` in the same folder. That backup may stay after the 30-day History has rolled over, until you clear History or delete both files; it only holds older history and cannot restore newer readings, so keep a copy of the current file before downgrading. If the original file has changed or Clot cannot save the backup, the upgrade stops without changing either file.
+
+If saved History cannot be restored, Clot leaves the file alone and keeps new readings in memory only. Relaunch to retry, or use **Clear History** to remove the saved files and start fresh. macOS can retain notifications and show them on the lock screen. See [security and privacy](SECURITY.md), the [version guide](docs/history-v2.md#upgrade-and-downgrade-release-warning), or [report a vulnerability privately](https://github.com/Hazem-Samak/clot/security/advisories/new).
 
 ## License
 

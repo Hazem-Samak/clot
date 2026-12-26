@@ -35,12 +35,19 @@ priv fn empty_runtime() -> RuntimeSession {
     }
 }
 
+// Clears in place so a reset does not build and copy a 528-byte temporary.
+priv fn clear_runtime(mut s: RuntimeSession) {
+    s.buckets = [RuntimeBucket { time_ns: 0, percentage: 0 }; 32]
+    s.latest_ns = 0u64
+    s.latest_percentage = 0u8
+}
+
 /// Records one reading at monotonic time `now` (nanoseconds).
 /// Invalid, non-discharging, AC/unknown or zero readings clear all state. Backwards time,
 /// gaps over ten minutes and percentage increases start a fresh session from this reading.
 priv fn observe_runtime(mut s: RuntimeSession, now: u64, reading: BatteryReading) {
     if estimate_direction(reading) != .Some(EstimateDirection.Remaining) {
-        s = empty_runtime()
+        clear_runtime(mut s)
         return
     }
     let .Some(percentage) = reading.percentage else { return }
@@ -48,7 +55,7 @@ priv fn observe_runtime(mut s: RuntimeSession, now: u64, reading: BatteryReading
         if now < s.latest_ns || now - s.latest_ns > RUNTIME_MAX_GAP_NS ||
             percentage > s.latest_percentage.to_u64() ||
             (now == s.latest_ns && percentage != s.latest_percentage.to_u64()) {
-            s = empty_runtime()
+            clear_runtime(mut s)
         }
     }
     s.latest_ns = now

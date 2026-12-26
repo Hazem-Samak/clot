@@ -506,15 +506,3 @@ test "omitted charged rule needs agreeing battery source and no percentage" {
     assert other_percentage.charging == ChargeState.Discharging
     assert render_report(other_percentage) == "Battery: 37%\nCharging: discharging\nExternal power: disconnected\n"
 }
-
-test "live power source read returns a coherent reading" {
-    provide { PowerSourcesSys } {
-        let sample = read_sample()
-        let reading = BatteryReading.from_sample(sample)
-        let coherent = match reading.percentage {
-            .Some(percent) => percent <= 100u64,
-            .None => true,
-        }
-        assert coherent
-    }
-}

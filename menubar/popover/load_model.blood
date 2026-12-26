@@ -54,6 +54,12 @@ priv fn empty_load_history() -> LoadHistory {
     LoadHistory { buckets: [load_zero_bucket(); 8640], newest_ns: 0u64 }
 }
 
+// Clears in place for callers that reuse a LoadHistory value.
+priv fn clear_load_history(mut h: LoadHistory) {
+    h.buckets = [load_zero_bucket(); 8640]
+    h.newest_ns = 0u64
+}
+
 /// Records one valid sample in [1, 2000] tenths of a watt at UTC wall-clock
 /// `wall_ns`.
 ///

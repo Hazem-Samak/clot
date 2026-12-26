@@ -19,6 +19,8 @@
 //   -8  save: rename over the destination failed
 //   -9  clear: unlink failed with an error other than ENOENT
 //  -10  export: destination already exists (no-clobber collision)
+//  -11  upgrade_save: v1 backup could not be secured; original untouched
+//  -20/-21/-22 detailed read: missing / unreadable / symlink
 //
 // Security properties exercised below: read uses O_NOFOLLOW (symlink refused)
 // and rejects non-regular entries without reading them; oversize reads are
@@ -31,8 +33,16 @@
 // never creates missing parent directories, and never changes parent
 // permissions; a symlink at the app-directory parent component is refused by
 // read/save/clear while normal ancestor symlinks (such as macOS /var) still
-// work; clear unlinks only the named entry and treats ENOENT as success;
-// parent directories are created 0700 without touching existing ones.
+// work; detailed reads distinguish missing, unreadable, symlink, oversize
+// and non-regular entries; upgrade_save preserves a valid v1 original in a
+// 0600 atomic no-clobber sibling backup (history.v1.bin) before replacing it
+// with v2, requires the same stored v1 CRC and existing original/folder (no
+// creation when missing), accepts only a private 0600 single-link same-owner
+// identical existing backup, and fails safely on conflicting backups, unsafe
+// originals and unwritable folders; clear removes any app-created backup
+// sibling first and stops before the main entry if that fails, then removes
+// the main entry and treats ENOENT as success; parent directories are created
+// 0700 without touching existing ones.
 //
 // Build and run (offline; matches menubar/build.sh warnings):
 //   xcrun clang -fobjc-arc -Wall -Wextra -Werror -mmacosx-version-min=13.0 \
@@ -59,7 +69,9 @@
 extern const char *clot_history_path(void);
 extern const char *clot_history_export_path(void);
 extern int64_t clot_history_read(const char *path, uint8_t *out, size_t cap);
+extern int64_t clot_history_read_detailed(const char *path, uint8_t *out, size_t cap);
 extern int64_t clot_history_save(const char *path, const uint8_t *bytes, size_t len);
+extern int64_t clot_history_upgrade_save(const char *path, const uint8_t *bytes, size_t len, uint32_t expectedV1Crc);
 extern int64_t clot_history_export(const char *path, const uint8_t *bytes, size_t len);
 extern int64_t clot_history_clear(const char *path);
 
@@ -75,6 +87,11 @@ extern int64_t clot_history_clear(const char *path);
 #define CLOT_HISTORY_ERR_RENAME (-8)
 #define CLOT_HISTORY_ERR_CLEAR (-9)
 #define CLOT_HISTORY_ERR_EXISTS (-10)
+#define CLOT_HISTORY_ERR_BACKUP (-11)
+#define CLOT_HISTORY_READ_MISSING (-20)
+#define CLOT_HISTORY_READ_UNREADABLE (-21)
+#define CLOT_HISTORY_READ_SYMLINK (-22)
+#define CLOT_HISTORY_MAX_STORE_BYTES ((size_t)656672)
 
 static bool check(bool condition, const char *expression, const char *file, int line) {
     if (condition) return true;
@@ -1132,6 +1149,377 @@ int main(void) {
             CHECK(memcmp(out, payload, sizeof(payload)) == 0);
             CHECK(clot_history_clear(ancestorPath) == CLOT_HISTORY_OK);
             CHECK(lstat(ancestorPath, &status) != 0 && errno == ENOENT);
+        }
+
+
+        // 13. Detailed read classification distinguishes missing, unreadable,
+        //     symlink, oversize, non-regular and invalid input, while legacy
+        //     clot_history_read keeps its original codes.
+        {
+            char directory[PATH_MAX];
+            CHECK(joinPath(directory, sizeof(directory), root, "detailed-read"));
+            CHECK(mkdir(directory, 0700) == 0);
+            struct stat status;
+            uint8_t out[64];
+            memset(out, 0x4D, sizeof(out));
+
+            char missing[PATH_MAX];
+            char missingParent[PATH_MAX];
+            CHECK(joinPath(missing, sizeof(missing), directory, "missing.bin"));
+            CHECK(clot_history_read_detailed(missing, out, sizeof(out)) == CLOT_HISTORY_READ_MISSING);
+            CHECK(out[0] == 0x4D);
+            CHECK(joinPath(missingParent, sizeof(missingParent), directory, "no-such-dir/history.bin"));
+            CHECK(clot_history_read_detailed(missingParent, out, sizeof(out)) == CLOT_HISTORY_READ_MISSING);
+
+            // Legacy codes are unchanged for missing and symlinks.
+            CHECK(clot_history_read(missing, out, sizeof(out)) == CLOT_HISTORY_ERR_OPEN);
+
+            char target[PATH_MAX];
+            CHECK(joinPath(target, sizeof(target), directory, "target.bin"));
+            uint8_t payload[24];
+            for (size_t i = 0; i < sizeof(payload); i++) payload[i] = (uint8_t)(0x60 + i);
+            CHECK(writeRawFile(target, payload, sizeof(payload)));
+
+            // Unreadable regular file (permission denied). Skipped for root.
+            if (geteuid() != 0) {
+                CHECK(chmod(target, 0000) == 0);
+                int64_t denied = clot_history_read_detailed(target, out, sizeof(out));
+                CHECK(chmod(target, 0600) == 0);
+                CHECK(denied == CLOT_HISTORY_READ_UNREADABLE);
+                CHECK(out[0] == 0x4D);
+            }
+
+            // A symlinked leaf and symlinked app directory classify as symlink.
+            char link[PATH_MAX];
+            CHECK(joinPath(link, sizeof(link), directory, "link.bin"));
+            CHECK(symlink(target, link) == 0);
+            CHECK(clot_history_read_detailed(link, out, sizeof(out)) == CLOT_HISTORY_READ_SYMLINK);
+            CHECK(clot_history_read(link, out, sizeof(out)) == CLOT_HISTORY_ERR_OPEN);
+            char linkDirParent[PATH_MAX];
+            char linkDirFile[PATH_MAX];
+            char realDirForLink[PATH_MAX];
+            CHECK(joinPath(realDirForLink, sizeof(realDirForLink), directory, "real-app-dir"));
+            CHECK(mkdir(realDirForLink, 0700) == 0);
+            CHECK(joinPath(linkDirParent, sizeof(linkDirParent), directory, "app-dir-link"));
+            CHECK(symlink(realDirForLink, linkDirParent) == 0);
+            CHECK(joinPath(linkDirFile, sizeof(linkDirFile), linkDirParent, "history.bin"));
+            CHECK(clot_history_read_detailed(linkDirFile, out, sizeof(out)) == CLOT_HISTORY_READ_SYMLINK);
+
+            // Directory/FIFO classify as not regular (-4); Blood maps that to unreadable.
+            char subdir[PATH_MAX];
+            CHECK(joinPath(subdir, sizeof(subdir), directory, "dir.bin"));
+            CHECK(mkdir(subdir, 0700) == 0);
+            CHECK(clot_history_read_detailed(subdir, out, sizeof(out)) == CLOT_HISTORY_ERR_NOT_REGULAR);
+            char fifo[PATH_MAX];
+            CHECK(joinPath(fifo, sizeof(fifo), directory, "fifo.bin"));
+            CHECK(mkfifo(fifo, 0600) == 0);
+            CHECK(clot_history_read_detailed(fifo, out, sizeof(out)) == CLOT_HISTORY_ERR_NOT_REGULAR);
+
+            // Oversize is rejected without truncating into a smaller cap.
+            uint8_t tiny[4] = {0x33, 0x33, 0x33, 0x33};
+            CHECK(clot_history_read_detailed(target, tiny, sizeof(tiny)) == CLOT_HISTORY_ERR_TOO_LARGE);
+            CHECK(tiny[0] == 0x33);
+            char bigPath[PATH_MAX];
+            CHECK(joinPath(bigPath, sizeof(bigPath), directory, "big.bin"));
+            CHECK(clot_history_save(bigPath, payload, sizeof(payload)) == CLOT_HISTORY_OK);
+            uint8_t bigOut[64];
+            CHECK(clot_history_read_detailed(bigPath, bigOut, sizeof(bigOut)) == (int64_t)sizeof(payload));
+            CHECK(memcmp(bigOut, payload, sizeof(payload)) == 0);
+
+            // Empty file reads as zero bytes; Blood classifies empty bytes as malformed.
+            char emptyPath[PATH_MAX];
+            CHECK(joinPath(emptyPath, sizeof(emptyPath), directory, "empty.bin"));
+            CHECK(clot_history_save(emptyPath, NULL, 0) == CLOT_HISTORY_OK);
+            CHECK(clot_history_read_detailed(emptyPath, out, sizeof(out)) == 0);
+
+            CHECK(clot_history_read_detailed(NULL, out, sizeof(out)) == CLOT_HISTORY_ERR_ARGUMENT);
+            CHECK(clot_history_read_detailed(target, NULL, sizeof(out)) == CLOT_HISTORY_ERR_ARGUMENT);
+            CHECK(clot_history_read_detailed(target, out, 0) == CLOT_HISTORY_ERR_ARGUMENT);
+            CHECK(lstat(link, &status) == 0 && S_ISLNK(status.st_mode));
+        }
+
+        // 14. Upgrade save preserves a valid v1 original as a private atomic
+        //     no-clobber backup before replacing it with v2, and fails safely
+        //     on backup collisions or unsafe original entries.
+        {
+            // Valid empty legacy v1 store: CLOTHIST, version 1, reserved 0,
+            // zero records and a correct CRC-32/ISO-HDLC (synthetic fixture).
+            static const uint8_t v1Store[32] = {
+                0x43, 0x4C, 0x4F, 0x54, 0x48, 0x49, 0x53, 0x54,
+                0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x6E, 0x34, 0x8D, 0x47,
+            };
+            const uint32_t v1Crc = 0x478D346Eu;
+            // A different well-formed legacy v1 store (one battery record,
+            // stored CRC 0x2615D3C7) used for change-detection coverage.
+            static const uint8_t otherV1[60] = {
+                0x43, 0x4c, 0x4f, 0x54, 0x48, 0x49, 0x53, 0x54, 0x01, 0x00, 0x00, 0x00,
+                0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1c, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0xc7, 0xd3, 0x15, 0x26, 0x2a, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x32, 0x28, 0x3c, 0x01, 0x00, 0xfa, 0x20, 0xe6,
+                0x75, 0x0b, 0x00, 0x00, 0x00, 0xc4, 0xbb, 0x21, 0x76, 0x0b, 0x00, 0x00,
+            };
+            uint8_t v2Payload[40];
+            for (size_t i = 0; i < sizeof(v2Payload); i++) v2Payload[i] = (uint8_t)(0xC0 + i);
+            uint8_t v2Next[18];
+            for (size_t i = 0; i < sizeof(v2Next); i++) v2Next[i] = (uint8_t)(0x10 + i);
+
+            char directory[PATH_MAX];
+            char history[PATH_MAX];
+            char backup[PATH_MAX];
+            CHECK(joinPath(directory, sizeof(directory), root, "upgrade"));
+            CHECK(mkdir(directory, 0700) == 0);
+            CHECK(joinPath(history, sizeof(history), directory, "history.bin"));
+            CHECK(joinPath(backup, sizeof(backup), directory, "history.v1.bin"));
+            CHECK(writeRawFile(history, v1Store, sizeof(v1Store)));
+            struct stat status;
+
+            // First v2 save creates the exact private backup, then replaces the store.
+            CHECK(clot_history_upgrade_save(history, v2Payload, sizeof(v2Payload), v1Crc) == CLOT_HISTORY_OK);
+            CHECK(fileEquals(history, v2Payload, sizeof(v2Payload)));
+            CHECK(lstat(history, &status) == 0 && S_ISREG(status.st_mode));
+            CHECK((status.st_mode & 0777) == 0600);
+            CHECK(lstat(backup, &status) == 0 && S_ISREG(status.st_mode));
+            CHECK((status.st_mode & 0777) == 0600);
+            CHECK(status.st_size == (off_t)sizeof(v1Store));
+            CHECK(fileEquals(backup, v1Store, sizeof(v1Store)));
+            struct stat backupBefore;
+            CHECK(lstat(backup, &backupBefore) == 0);
+            CHECK(directoryEntryCount(directory) == 2);
+
+            // Ordinary v2 saves leave the backup untouched.
+            CHECK(clot_history_save(history, v2Next, sizeof(v2Next)) == CLOT_HISTORY_OK);
+            CHECK(fileEquals(history, v2Next, sizeof(v2Next)));
+            CHECK(fileEquals(backup, v1Store, sizeof(v1Store)));
+            CHECK(lstat(backup, &status) == 0 && status.st_ino == backupBefore.st_ino);
+
+            // Restoring a v1 original with an identical existing backup succeeds
+            // without rewriting the backup.
+            CHECK(unlink(history) == 0);
+            CHECK(writeRawFile(history, v1Store, sizeof(v1Store)));
+            CHECK(clot_history_upgrade_save(history, v2Payload, sizeof(v2Payload), v1Crc) == CLOT_HISTORY_OK);
+            CHECK(fileEquals(history, v2Payload, sizeof(v2Payload)));
+            CHECK(lstat(backup, &status) == 0 && status.st_ino == backupBefore.st_ino);
+            CHECK(fileEquals(backup, v1Store, sizeof(v1Store)));
+
+            // An existing identical backup is accepted only when it is a
+            // private 0600 regular file with one link owned by the same user:
+            // overly permissive mode and extra hard links are rejected safely.
+            CHECK(unlink(history) == 0);
+            CHECK(writeRawFile(history, v1Store, sizeof(v1Store)));
+            CHECK(chmod(backup, 0644) == 0);
+            CHECK(clot_history_upgrade_save(history, v2Payload, sizeof(v2Payload), v1Crc) == CLOT_HISTORY_ERR_BACKUP);
+            CHECK(fileEquals(history, v1Store, sizeof(v1Store)));
+            CHECK(fileEquals(backup, v1Store, sizeof(v1Store)));
+            CHECK(chmod(backup, 0600) == 0);
+            char backupHardlink[PATH_MAX];
+            CHECK(joinPath(backupHardlink, sizeof(backupHardlink), directory, "history.v1.hard"));
+            CHECK(link(backup, backupHardlink) == 0);
+            CHECK(clot_history_upgrade_save(history, v2Payload, sizeof(v2Payload), v1Crc) == CLOT_HISTORY_ERR_BACKUP);
+            CHECK(fileEquals(history, v1Store, sizeof(v1Store)));
+            CHECK(lstat(backup, &status) == 0 && status.st_nlink == 2);
+            CHECK(unlink(backupHardlink) == 0);
+            CHECK(lstat(backup, &status) == 0 && status.st_nlink == 1);
+
+            // The stored v1 CRC carried from restore must match the reread
+            // original: an expected-CRC mismatch or a different well-formed v1
+            // file fails closed without backing up or replacing either file.
+            CHECK(clot_history_upgrade_save(history, v2Payload, sizeof(v2Payload), v1Crc ^ 1u) == CLOT_HISTORY_ERR_BACKUP);
+            CHECK(fileEquals(history, v1Store, sizeof(v1Store)));
+            CHECK(fileEquals(backup, v1Store, sizeof(v1Store)));
+            CHECK(unlink(history) == 0);
+            CHECK(writeRawFile(history, otherV1, sizeof(otherV1)));
+            CHECK(clot_history_upgrade_save(history, v2Payload, sizeof(v2Payload), v1Crc) == CLOT_HISTORY_ERR_BACKUP);
+            CHECK(fileEquals(history, otherV1, sizeof(otherV1)));
+            CHECK(fileEquals(backup, v1Store, sizeof(v1Store)));
+
+            // A different existing regular backup collides: fail safely, leave
+            // both files untouched and leave no temporary sibling behind.
+            uint8_t otherBackup[9];
+            memcpy(otherBackup, (const uint8_t *)"OTHER-BK", 9);
+            CHECK(unlink(backup) == 0);
+            CHECK(writeRawFile(backup, otherBackup, sizeof(otherBackup)));
+            CHECK(unlink(history) == 0);
+            CHECK(writeRawFile(history, v1Store, sizeof(v1Store)));
+            CHECK(clot_history_upgrade_save(history, v2Payload, sizeof(v2Payload), v1Crc) == CLOT_HISTORY_ERR_BACKUP);
+            CHECK(fileEquals(history, v1Store, sizeof(v1Store)));
+            CHECK(fileEquals(backup, otherBackup, sizeof(otherBackup)));
+            CHECK(directoryEntryCount(directory) == 2);
+
+            // A symlink at the backup path is refused and its target untouched.
+            char target[PATH_MAX];
+            CHECK(joinPath(target, sizeof(target), root, "upgrade-backup-target"));
+            CHECK(writeRawFile(target, (const uint8_t *)"TARGET", 6));
+            CHECK(unlink(backup) == 0);
+            CHECK(symlink(target, backup) == 0);
+            CHECK(clot_history_upgrade_save(history, v2Payload, sizeof(v2Payload), v1Crc) == CLOT_HISTORY_ERR_BACKUP);
+            CHECK(fileEquals(history, v1Store, sizeof(v1Store)));
+            CHECK(fileEquals(target, (const uint8_t *)"TARGET", 6));
+            CHECK(lstat(backup, &status) == 0 && S_ISLNK(status.st_mode));
+            CHECK(unlink(backup) == 0);
+
+            // A directory at the backup path is a collision.
+            CHECK(mkdir(backup, 0700) == 0);
+            CHECK(clot_history_upgrade_save(history, v2Payload, sizeof(v2Payload), v1Crc) == CLOT_HISTORY_ERR_BACKUP);
+            CHECK(fileEquals(history, v1Store, sizeof(v1Store)));
+            CHECK(lstat(backup, &status) == 0 && S_ISDIR(status.st_mode));
+            CHECK(rmdir(backup) == 0);
+
+            // An unwritable app folder cannot secure the backup: fail safely.
+            if (geteuid() != 0) {
+                CHECK(chmod(directory, 0500) == 0);
+                int64_t denied = clot_history_upgrade_save(history, v2Payload, sizeof(v2Payload), v1Crc);
+                CHECK(chmod(directory, 0700) == 0);
+                CHECK(denied == CLOT_HISTORY_ERR_BACKUP);
+                CHECK(fileEquals(history, v1Store, sizeof(v1Store)));
+                CHECK(lstat(backup, &status) != 0 && errno == ENOENT);
+                CHECK(directoryHasOnly(directory, "history.bin"));
+            }
+
+            // Unsafe or changed original entries fail safely without a backup:
+            // symlink original, directory original, non-v1 bytes and truncated bytes.
+            char originalTarget[PATH_MAX];
+            CHECK(joinPath(originalTarget, sizeof(originalTarget), root, "upgrade-original-target"));
+            CHECK(writeRawFile(originalTarget, v1Store, sizeof(v1Store)));
+            char originalLink[PATH_MAX];
+            CHECK(joinPath(originalLink, sizeof(originalLink), root, "upgrade-original-link"));
+            CHECK(symlink(originalTarget, originalLink) == 0);
+            CHECK(clot_history_upgrade_save(originalLink, v2Payload, sizeof(v2Payload), v1Crc) == CLOT_HISTORY_ERR_BACKUP);
+            CHECK(fileEquals(originalTarget, v1Store, sizeof(v1Store)));
+            CHECK(lstat(originalLink, &status) == 0 && S_ISLNK(status.st_mode));
+            CHECK(fileEquals(history, v1Store, sizeof(v1Store)));
+
+            uint8_t notV1[32];
+            memcpy(notV1, v1Store, sizeof(notV1));
+            notV1[8] = 2; // version 2 header is not a v1 original
+            CHECK(unlink(history) == 0);
+            CHECK(writeRawFile(history, notV1, sizeof(notV1)));
+            CHECK(clot_history_upgrade_save(history, v2Payload, sizeof(v2Payload), v1Crc) == CLOT_HISTORY_ERR_BACKUP);
+            CHECK(fileEquals(history, notV1, sizeof(notV1)));
+            CHECK(lstat(backup, &status) != 0 && errno == ENOENT);
+
+            uint8_t truncated[16];
+            memset(truncated, 0, sizeof(truncated));
+            memcpy(truncated, v1Store, 10);
+            CHECK(unlink(history) == 0);
+            CHECK(writeRawFile(history, truncated, sizeof(truncated)));
+            CHECK(clot_history_upgrade_save(history, v2Payload, sizeof(v2Payload), v1Crc) == CLOT_HISTORY_ERR_BACKUP);
+            CHECK(fileEquals(history, truncated, sizeof(truncated)));
+            CHECK(lstat(backup, &status) != 0 && errno == ENOENT);
+
+            // A v1 header with a corrupted CRC is not a valid original.
+            uint8_t badCrc[32];
+            memcpy(badCrc, v1Store, sizeof(badCrc));
+            badCrc[31] = (uint8_t)(badCrc[31] ^ 0x01u);
+            CHECK(unlink(history) == 0);
+            CHECK(writeRawFile(history, badCrc, sizeof(badCrc)));
+            CHECK(clot_history_upgrade_save(history, v2Payload, sizeof(v2Payload), v1Crc) == CLOT_HISTORY_ERR_BACKUP);
+            CHECK(fileEquals(history, badCrc, sizeof(badCrc)));
+            CHECK(lstat(backup, &status) != 0 && errno == ENOENT);
+
+            // A directory at the original path is refused, not replaced.
+            CHECK(unlink(history) == 0);
+            CHECK(mkdir(history, 0700) == 0);
+            CHECK(clot_history_upgrade_save(history, v2Payload, sizeof(v2Payload), v1Crc) == CLOT_HISTORY_ERR_BACKUP);
+            CHECK(lstat(history, &status) == 0 && S_ISDIR(status.st_mode));
+            CHECK(rmdir(history) == 0);
+
+            // A vanished original fails closed: no replacement file and no
+            // backup are created.
+            CHECK(clot_history_upgrade_save(history, v2Payload, sizeof(v2Payload), v1Crc) == CLOT_HISTORY_ERR_BACKUP);
+            CHECK(lstat(history, &status) != 0 && errno == ENOENT);
+            CHECK(lstat(backup, &status) != 0 && errno == ENOENT);
+            CHECK(directoryEntryCount(directory) == 0);
+
+            // A missing app folder also fails closed for a legacy upgrade: it
+            // is not created and no file or backup appears.
+            char nestedParent[PATH_MAX];
+            char nestedHistory[PATH_MAX];
+            char nestedBackup[PATH_MAX];
+            CHECK(joinPath(nestedParent, sizeof(nestedParent), root, "upgrade-new"));
+            CHECK(joinPath(nestedHistory, sizeof(nestedHistory), nestedParent, "history.bin"));
+            CHECK(joinPath(nestedBackup, sizeof(nestedBackup), nestedParent, "history.v1.bin"));
+            CHECK(clot_history_upgrade_save(nestedHistory, v2Payload, sizeof(v2Payload), v1Crc) == CLOT_HISTORY_ERR_BACKUP);
+            CHECK(lstat(nestedParent, &status) != 0 && errno == ENOENT);
+            CHECK(lstat(nestedHistory, &status) != 0 && errno == ENOENT);
+            CHECK(lstat(nestedBackup, &status) != 0 && errno == ENOENT);
+
+            // Invalid arguments never touch anything.
+            CHECK(clot_history_upgrade_save(NULL, v2Payload, sizeof(v2Payload), v1Crc) == CLOT_HISTORY_ERR_ARGUMENT);
+            CHECK(clot_history_upgrade_save("", v2Payload, sizeof(v2Payload), v1Crc) == CLOT_HISTORY_ERR_ARGUMENT);
+            CHECK(clot_history_upgrade_save(history, NULL, sizeof(v2Payload), v1Crc) == CLOT_HISTORY_ERR_ARGUMENT);
+            CHECK(clot_history_upgrade_save(history, v2Payload, (size_t)INT64_MAX, v1Crc) == CLOT_HISTORY_ERR_ARGUMENT);
+            CHECK(lstat(history, &status) != 0 && errno == ENOENT);
+            CHECK(lstat(nestedParent, &status) != 0 && errno == ENOENT);
+        }
+
+        // 15. Clear History accounts for the app-created v1 backup sibling:
+        //     removes both entries, unlinks backup symlinks without touching
+        //     targets, reports failures and stays idempotent.
+        {
+            char directory[PATH_MAX];
+            char history[PATH_MAX];
+            char backup[PATH_MAX];
+            char keep[PATH_MAX];
+            CHECK(joinPath(directory, sizeof(directory), root, "clear-backup"));
+            CHECK(mkdir(directory, 0700) == 0);
+            CHECK(joinPath(history, sizeof(history), directory, "history.bin"));
+            CHECK(joinPath(backup, sizeof(backup), directory, "history.v1.bin"));
+            CHECK(joinPath(keep, sizeof(keep), directory, "keep.txt"));
+            uint8_t payload[12];
+            memset(payload, 0x5E, sizeof(payload));
+            CHECK(writeRawFile(history, payload, sizeof(payload)));
+            CHECK(writeRawFile(backup, payload, sizeof(payload)));
+            CHECK(writeRawFile(keep, (const uint8_t *)"keep me", 7));
+            struct stat status;
+
+            CHECK(clot_history_clear(history) == CLOT_HISTORY_OK);
+            CHECK(lstat(history, &status) != 0 && errno == ENOENT);
+            CHECK(lstat(backup, &status) != 0 && errno == ENOENT);
+            CHECK(fileEquals(keep, (const uint8_t *)"keep me", 7));
+            CHECK(directoryHasOnly(directory, "keep.txt"));
+            CHECK(clot_history_clear(history) == CLOT_HISTORY_OK);
+
+            // Backup-only cleanup still works.
+            CHECK(writeRawFile(backup, payload, sizeof(payload)));
+            CHECK(clot_history_clear(history) == CLOT_HISTORY_OK);
+            CHECK(lstat(backup, &status) != 0 && errno == ENOENT);
+            CHECK(fileEquals(keep, (const uint8_t *)"keep me", 7));
+
+            // A symlink at the backup path is removed as an entry; its target is intact.
+            char target[PATH_MAX];
+            CHECK(joinPath(target, sizeof(target), directory, "backup-target.txt"));
+            CHECK(writeRawFile(target, (const uint8_t *)"TARGET", 6));
+            CHECK(symlink(target, backup) == 0);
+            CHECK(clot_history_clear(history) == CLOT_HISTORY_OK);
+            CHECK(lstat(backup, &status) != 0 && errno == ENOENT);
+            CHECK(fileEquals(target, (const uint8_t *)"TARGET", 6));
+
+            // Backup directory cannot be unlinked: Clear stops before the
+            // main file and preserves it, reporting failure. Retrying after
+            // the obstruction is gone completes cleanly.
+            CHECK(mkdir(backup, 0700) == 0);
+            CHECK(writeRawFile(history, payload, sizeof(payload)));
+            CHECK(clot_history_clear(history) == CLOT_HISTORY_ERR_CLEAR);
+            CHECK(lstat(backup, &status) == 0 && S_ISDIR(status.st_mode));
+            CHECK(fileEquals(history, payload, sizeof(payload)));
+            CHECK(rmdir(backup) == 0);
+            CHECK(clot_history_clear(history) == CLOT_HISTORY_OK);
+            CHECK(lstat(history, &status) != 0 && errno == ENOENT);
+            CHECK(lstat(backup, &status) != 0 && errno == ENOENT);
+            CHECK(directoryEntryCount(directory) == 2); // keep.txt and backup-target.txt
+
+            // If the backup can be removed but the main entry cannot (for
+            // example a directory at history.bin), report failure after the
+            // backup is gone and keep the obstruction; a later clear finishes.
+            CHECK(mkdir(history, 0700) == 0);
+            CHECK(writeRawFile(backup, payload, sizeof(payload)));
+            CHECK(clot_history_clear(history) == CLOT_HISTORY_ERR_CLEAR);
+            CHECK(lstat(backup, &status) != 0 && errno == ENOENT);
+            CHECK(lstat(history, &status) == 0 && S_ISDIR(status.st_mode));
+            CHECK(rmdir(history) == 0);
+            CHECK(clot_history_clear(history) == CLOT_HISTORY_OK);
         }
 
 cleanup:

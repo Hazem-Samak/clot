@@ -743,6 +743,59 @@ test "history store roundtrips mixed battery, load and capacity across 6h, 24h, 
     assert six_hour_capacity.health_percent == 90u64
     assert six_hour_capacity.peak_full_mah == 4700u32 && six_hour_capacity.count == 3u64
     assert six_hour_capacity.last_ns == now
+
+    // In-place decode reuses an existing snapshot without a return copy and
+    // clears stale rings and session runtime before restoring the store.
+    let reused = empty_history_data()
+    reused.levels.newest_ns = 123u64
+    reused.loads.newest_ns = 456u64
+    reused.capacity.newest_ns = 789u64
+    reused.runtime.latest_ns = 1_000u64
+    reused.runtime.latest_percentage = 50u8
+    reused.runtime.buckets[0u64] = RuntimeBucket { time_ns: 1_000u64, percentage: 50u8 }
+    assert decode_history_store_into(bytes, now, mut reused)
+    assert hs_expect_same_rings(reused, h, l, c)
+    assert reused.levels.newest_ns == now
+    assert reused.loads.newest_ns == now
+    assert reused.capacity.newest_ns == now
+    assert hs_runtime_empty(reused.runtime)
+
+    // A valid empty store clears every old bucket and runtime field in place.
+    let empty_bytes = encode_history_store(
+        empty_history(),
+        empty_load_history(),
+        empty_capacity_history(),
+        now,
+    )
+    assert decode_history_store_into(empty_bytes, now, mut reused)
+    assert hs_expect_same_rings(
+        reused,
+        empty_history(),
+        empty_load_history(),
+        empty_capacity_history(),
+    )
+    assert reused.levels.newest_ns == 0u64
+    assert reused.loads.newest_ns == 0u64
+    assert reused.capacity.newest_ns == 0u64
+    assert hs_runtime_empty(reused.runtime)
+
+    // A failure after a valid first record leaves the reused snapshot empty
+    // rather than exposing partially decoded data.
+    let t = hs_bucket_at(now_bucket, HS_T_MIN)
+    let good_record = hs_battery_record(now_bucket, 50u8, 50u8, 50u8, 0u8, t, t)
+    let bad_record = hs_battery_record(now_bucket, 50u8, 50u8, 50u8, 3u8, t, t)
+    let bad_payload = hs_concat(good_record.view_of(), bad_record.view_of())
+    let partial_bad = hs_craft_records(bad_payload.view_of(), 2u32, [], 0u32)
+    let dirty = empty_history_data()
+    dirty.levels.newest_ns = 999u64
+    dirty.loads.newest_ns = 999u64
+    dirty.runtime.latest_ns = 9_999u64
+    assert !decode_history_store_into(partial_bad, now, mut dirty)
+    assert dirty.levels.newest_ns == 0u64
+    assert dirty.loads.newest_ns == 0u64
+    assert dirty.capacity.newest_ns == 0u64
+    assert hs_runtime_empty(dirty.runtime)
+    assert !hs_has_battery(dirty.levels, now_bucket)
 }
 
 test "history store roundtrips battery-only, load-only and capacity-only snapshots" {

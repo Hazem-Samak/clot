@@ -427,12 +427,13 @@ priv fn insights_export_button(target: Obj, font: Obj, accent: Obj) -> Option<Ob
 /// `data` is the recorded History snapshot (borrowed; the caller calls history_data once per
 /// paint), `wall_now` is wall-clock epoch nanoseconds, and `offset_seconds` is the local UTC
 /// offset passed to daily_energy, or None when Foundation could not supply local time (the
-/// view then uses UTC day boundaries and labels them as UTC). `history_save_failed` reports
-/// that the latest in-memory History changes could not be saved on disk; the subtitle,
-/// accessibility label and tooltips then describe the unsaved state instead of claiming the
-/// shown data is saved. Caller holds an autorelease pool. This function never reads or writes
-/// preferences, files, hardware or the network.
-priv fn insights_view(target: Obj, data: HistoryData, wall_now: u64, offset_seconds: Option<i64>, history_save_failed: bool) -> Option<Obj> needs { ClotSys, PopSys, OverviewSys, std.mem.Arena } {
+/// view then uses UTC day boundaries and labels them as UTC). `history_state` reports
+/// missing/v1/v2 or a distinct failed-restore state, and `history_save_failed` reports that the
+/// latest in-memory History changes could not be saved on disk; the subtitle, accessibility
+/// label and tooltips then describe in-memory-only readings and actionable recovery instead of
+/// claiming the shown data is saved. Caller holds an autorelease pool. This function never reads
+/// or writes preferences, files, hardware or the network.
+priv fn insights_view(target: Obj, data: HistoryData, wall_now: u64, offset_seconds: Option<i64>, history_state: HistoryState, history_save_failed: bool) -> Option<Obj> needs { ClotSys, PopSys, OverviewSys, std.mem.Arena } {
     if target.raw == 0u64 { return .None }
     let tok = ClotSys.pool_push()
     defer pop_pool_opt(tok)
@@ -696,17 +697,9 @@ priv fn insights_view(target: Obj, data: HistoryData, wall_now: u64, offset_seco
     }
 
     // --- Header: title and honest scope subtitle ---------------------------------------------
-    let subtitle_text = if history_save_failed { "Last 30 days · unsaved changes on this Mac" } else { "Last 30 days · saved on this Mac" }
-    let subtitle_a11y = if history_save_failed {
-        "Battery Info. Last 30 days of recorded History, with unsaved changes on this Mac."
-    } else {
-        "Battery Info. Last 30 days of recorded History saved on this Mac."
-    }
-    let subtitle_tip = if history_save_failed {
-        "Battery Info summarizes recorded History on this Mac. The latest changes could not be saved; if Clot quits before a save succeeds, they will be lost. Nothing is sent over the network."
-    } else {
-        "Battery Info summarizes recorded History saved on this Mac. Nothing is sent over the network."
-    }
+    let subtitle_text = insights_subtitle_text(history_state, history_save_failed)
+    let subtitle_a11y = insights_subtitle_a11y(history_state, history_save_failed)
+    let subtitle_tip = insights_subtitle_tip(history_state, history_save_failed)
     let header_ok = insights_add_text(root, INSIGHTS_MARGIN, INSIGHTS_TITLE_TOP, INSIGHTS_TITLE_W, INSIGHTS_TITLE_H, "Battery Info", "", font_title, pal.text_primary, OVERVIEW_ALIGN_LEFT, "")
         && insights_add_text(root, INSIGHTS_MARGIN, INSIGHTS_SUBTITLE_TOP, INSIGHTS_INNER, INSIGHTS_SUBTITLE_H, subtitle_text, subtitle_a11y, font_subtitle, secondary, OVERVIEW_ALIGN_LEFT, subtitle_tip)
     if !header_ok { return insights_discard(root) }
@@ -970,12 +963,9 @@ priv fn insights_view(target: Obj, data: HistoryData, wall_now: u64, offset_seco
     if !overview_add_box(root, move footer_rule, pal.hairline, pal.hairline, 0.0f64, false, null_obj()) {
         return insights_discard(root)
     }
-    let footer_tip = if history_save_failed {
-        "Battery Info uses recorded History on this Mac. Missing intervals stay gaps and are never interpolated. The latest changes could not be saved; if Clot quits before a save succeeds, they will be lost."
-    } else {
-        "Battery Info uses only recorded History saved on this Mac. Missing intervals stay gaps and are never interpolated."
-    }
-    let footer_ok = insights_add_text(root, INSIGHTS_MARGIN, INSIGHTS_FOOTER_NOTE_TOP, INSIGHTS_INNER, INSIGHTS_FOOTER_NOTE_H, "Estimates use recorded five-minute History; missing intervals stay gaps.", "", font_small, secondary, OVERVIEW_ALIGN_LEFT, footer_tip)
+    let footer_tip = insights_footer_tip(history_state, history_save_failed)
+    let footer_text = insights_footer_text(history_state, history_save_failed)
+    let footer_ok = insights_add_text(root, INSIGHTS_MARGIN, INSIGHTS_FOOTER_NOTE_TOP, INSIGHTS_INNER, INSIGHTS_FOOTER_NOTE_H, footer_text, "", font_small, secondary, OVERVIEW_ALIGN_LEFT, footer_tip)
     if !footer_ok { return insights_discard(root) }
     let done_frame = overview_rect(done_x, done_top, done_w, done_h, INSIGHTS_HEIGHT)
     OverviewSys.set_frame(done_button, move done_frame)

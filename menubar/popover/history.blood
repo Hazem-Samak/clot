@@ -66,26 +66,53 @@ priv fn record_surface(mut s: Surface, observed: u64, wall_ns: u64, reading: Bat
         let newest = if newest_level > newest_load { newest_level } else { newest_load }
         let newest = if newest_capacity > newest { newest_capacity } else { newest }
         let anchor = if wall_ns > newest { wall_ns } else { newest }
-        // Persist the updated snapshot immediately. A failed save keeps the
-        // in-memory data and shows the footer notice on the next paint.
-        let saved = provide { std.mem.Arena } { save_history_data(data, anchor) }
-        s.history_save_failed = !saved
+        // Failed restores keep the original saved file untouched: observations
+        // continue in memory but no save is attempted until the user clears the
+        // saved History or relaunches. Otherwise persist immediately; a legacy
+        // v1 restore is backed up before the first v2 replacement. A failed
+        // save keeps the in-memory data and shows the footer notice next paint.
+        if !history_state_blocks_save(s.history_state) {
+            let saved = if history_uses_upgrade_save(s.history_state) {
+                provide { std.mem.Arena } { upgrade_history_data(data, anchor, s.history_v1_crc) }
+            } else {
+                provide { std.mem.Arena } { save_history_data(data, anchor) }
+            }
+            s.history_state = history_state_after_save(s.history_state, saved)
+            if saved { s.history_v1_crc = 0u32 }
+            s.history_save_failed = !saved
+        }
     }
     std.ffi.MutPtr.from_raw<HistoryData>(s.samples.raw()).write(move data)
 }
 
 // Restores the saved History snapshot once at startup. Restored samples are
 // observations only: live reading, freshness, alerts, power snapshot and the
-// session-only runtime estimate are left untouched. Missing, corrupt or
-// oversized files leave the in-memory History empty.
+// session-only runtime estimate are left untouched. Missing History starts
+// empty and may be saved normally; every failed-restore state leaves the
+// original file untouched and blocks saves for this session. A valid v1 file
+// restores as LegacyV1 so its original is backed up before the first v2 save.
 priv fn restore_history(ptr: std.ffi.Ptr<u8>) needs { ClotSys, StoreSys, std.Unsafe, std.mem.Arena } {
     let p = read_platform(ptr)
     if !p.alive || !p.surface.samples.is_null() { return }
     let wall = ClotSys.clock_monotonic_ns(CLOCK_REALTIME_ID)
-    let .Some(data) = load_saved_history(wall) else { return }
-    let .Some(storage) = ClotSys.calloc_mem(1u64, std.mem.size_of<HistoryData>()) else { return }
+    // Decode directly into one caller-owned local snapshot; only valid data is
+    // copied once into the heap slot owned by Surface.
+    let loaded = empty_history_data()
+    let (state, legacy_crc) = load_saved_history(wall, mut loaded)
+    p.surface.history_state = state
+    p.surface.history_v1_crc = legacy_crc
+    p.surface.history_save_failed = false
+    if state == .Missing || history_state_blocks_save(state) {
+        write_platform(ptr, p)
+        return
+    }
+    let .Some(storage) = ClotSys.calloc_mem(1u64, std.mem.size_of<HistoryData>()) else {
+        p.surface.history_state = .RestoreFailed
+        write_platform(ptr, p)
+        return
+    }
     p.surface.samples = storage
-    std.ffi.MutPtr.from_raw<HistoryData>(storage.raw()).write(move data)
+    std.ffi.MutPtr.from_raw<HistoryData>(storage.raw()).write(move loaded)
     write_platform(ptr, p)
 }
 
@@ -110,7 +137,7 @@ priv fn paint_history(p: Platform) -> bool needs { PopSys, ClotSys, OverviewSys,
         estimate_text(p.state.reading, runtime_minutes(data.runtime, mono_now))
     } else { "" }
     let inspect_text = history_inspect_text(data, wall_now, p.surface.hours, p.surface.show_load, p.surface.history_inspect)
-    let .Some(view) = history_view(p.observer, data, wall_now, p.surface.hours, p.surface.show_load, runtime, power, cycles, stamp, p.surface.history_save_failed, p.surface.history_inspect, inspect_text) else { return false }
+    let .Some(view) = history_view(p.observer, data, wall_now, p.surface.hours, p.surface.show_load, runtime, power, cycles, stamp, p.surface.history_state, p.surface.history_save_failed, p.surface.history_inspect, inspect_text) else { return false }
     defer ClotSys.objc_release(view)
     PopSys.window_content(p.surface.chart, view)
     true
@@ -136,7 +163,9 @@ priv fn surface_history(ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, ClotLaunc
 
 // Confirmation alert for Clear History. Cancel is the first/default button;
 // Clear History is the second. Returns true only when the second was chosen.
-priv fn history_confirm_clear() -> bool needs { ClotSys, ClotLauncherSys, std.mem.Arena } {
+// The text is tailored to the restore state and always names the app-created
+// v1 backup and exported CSV files that Clear does not remove.
+priv fn history_confirm_clear(state: HistoryState) -> bool needs { ClotSys, ClotLauncherSys, std.mem.Arena } {
     let app = ClotSys.shared_application(ClotSys.nsapplication_cls())
     if app.raw != 0u64 {
         ClotLauncherSys.activate_ignoring_other_apps(app, true)
@@ -149,7 +178,7 @@ priv fn history_confirm_clear() -> bool needs { ClotSys, ClotLauncherSys, std.me
         .None => return false,
     }
     ClotLauncherSys.alert_set_message_text(alert, nsstr("Clear History?"))
-    ClotLauncherSys.alert_set_informative_text(alert, nsstr("This removes saved battery and power history from this Mac. Your current reading and preferences are not affected."))
+    ClotLauncherSys.alert_set_informative_text(alert, nsstr(history_clear_confirmation_text(state)))
     let cancel = ClotLauncherSys.alert_add_button(alert, nsstr("Cancel"))
     let clear = ClotLauncherSys.alert_add_button(alert, nsstr("Clear History"))
     // Set the second button's OpenMono font before style_notice lays out the
@@ -183,7 +212,7 @@ priv fn history_action(this: std.ffi.Ptr<u8>, ptr: std.ffi.Ptr<u8>, cmd: Sel, se
         return
     }
     if cmd.raw == ClotSys.sel_register_name(c"clotHistoryClear:").raw {
-        if !history_confirm_clear() { return }
+        if !history_confirm_clear(p.surface.history_state) { return }
         // The modal alert can pump events, including teardown. Never touch the
         // pre-alert Platform pointer; recover the live one from the retained
         // observer's cleared-on-teardown context.
@@ -192,12 +221,14 @@ priv fn history_action(this: std.ffi.Ptr<u8>, ptr: std.ffi.Ptr<u8>, cmd: Sel, se
         if !live.alive { return }
         let cleared = provide { std.mem.Arena } { clear_saved_history() }
         if !cleared {
-            show_alert("Could not clear History", "Clot could not remove the saved History file. Close other copies of Clot and try again.")
+            show_alert("Could not clear History", "Clot could not remove all saved History files, so in-memory History was not cleared. Some saved files may already be gone. Close other copies of Clot, check the app folder, and try again.")
             return
         }
         if !live.surface.samples.is_null() {
             std.ffi.MutPtr.from_raw<HistoryData>(live.surface.samples.raw()).write(empty_history_data())
         }
+        live.surface.history_state = .Missing
+        live.surface.history_v1_crc = 0u32
         live.surface.history_save_failed = false
         live.surface.history_inspect = -1i64
         write_platform(live_ptr, live)

@@ -9,8 +9,11 @@ is an explicit opt-in.
   History v1, normal sleep/wake and a daily reminder while Clot was closed.
 - **Verified offline:** the [overnight review](overnight-review.md) covers
   0.12.0 (120), the four local builds, compatibility guards and native views
-  rendered with synthetic readings. See the [History v2 report](history-v2.md)
-  before trying a different version.
+  rendered with synthetic readings. The current Phase 19 branch passes 403
+  tests per mode (39 menu/state, 23 CLI policy, 39 panel, 290 preview including
+  7 History recovery/protection tests, 12 policy), both bridges, 38
+  charge-status cases and 62 PowerUI guards; no live tests were run. See the
+  [History v2 report](history-v2.md) before trying a different version.
 - **Next:** supervised 0.12.0 UI and persistence testing, more Mac and OS
   combinations, a 24-hour stability and energy run, and external security review.
   Live tests require separate approval.
@@ -300,12 +303,53 @@ stable local copy in System Settings → General → Login Items.
   limitations. GitHub Pages serves `gh-pages` independently of `main`.
 - [x] Provide a [local build](../packaging/README.md) that verifies the
   compiler download and the finished bundles.
-- [ ] After approval, [deploy the revised site](../site/README.md) and
-  check the live page, links and assets.
+- [x] After approval, [deploy the revised site](../site/README.md) and
+  check the live page, links and assets. *Verified 26 December 2026: remote
+  `gh-pages` at `15b599f` matched `main:site` at `e6c4049`, GitHub Pages
+  built it, all HTML, CSS and site assets byte-matched over HTTP 200 and all
+  11 in-page anchors resolved. Later site edits need a fresh deployment and
+  check; current local site edits (History backup/recovery/privacy wording,
+  counts and scoped-test warning) are not deployed and await owner approval.*
 
 Developer ID signing, notarization, a public DMG, a Homebrew cask and
 automatic updates are outside this plan. The local DMG tests check packaging
 behavior only. No payment or donation is required for any feature.
+
+## Phase 19 — History reliability and verification
+
+Current work is tracked offline-first; live hardware or UI checks still need
+separate approval. Only items with recorded evidence are checked.
+
+- [x] Offline History recovery behavior: 7 pure protection/recovery tests plus
+  native bridge tests cover restore-state classification, save gating, the
+  atomic no-clobber v1 upgrade backup, conflict handling and truthful
+  recovery/clear copy without presenting old data as current. No live recovery
+  test was run.
+- [x] Offline measured performance for the current History changes: synthetic
+  codec encode/returning-decode/in-place-decode medians are recorded in
+  [History v2](history-v2.md); production restore uses the in-place decoder.
+  These measurements are synthetic and do not prove live performance or energy.
+- [x] CLI offline coverage and latest suite counts: 23 pure CLI policy tests in
+  the isolated offline `--test` suite (no `PowerSourcesSys`, FFI manifest or
+  live capability); live read remains disabled in root
+  `battery_live_tests.blood.in`. Current `./menubar/build.sh --test` passes
+  39 menu/state, 23 CLI policy, 39 panel, 290 preview (including 7
+  recovery/protection tests) and 12 policy tests in development and release —
+  403 per mode — plus both bridges, 38 charge-status cases and 62 PowerUI
+  guards, with zero skips and no live tests.
+- [ ] Resolve the five unsuppressed `large_copy_struct` lint advisories
+  (`CapacityHistory`, `History`, `HistoryData`, `LoadHistory`,
+  `RuntimeSession`); Blood `Copy` FFI requirements currently keep them open.
+- [x] Documentation: contributor, user-facing and site copy updated for the v1
+  backup/storage limits, failed-restore save gating, downgrade warning, latest
+  counts and scoped tests. Site edits since the verified `gh-pages` deployment
+  are local and pending owner approval; they are not deployed.
+
+**Status:** Offline Phase 19 work is implemented and verified on the current
+branch as recorded above. No live tests were run. Live 0.12.0 validation and
+release, resolving the five `large_copy_struct` advisories, and owner approval
+and deployment of the local site edits remain open.
+
 ## Verification and approvals
 
 Use the [scoped offline suite](../CONTRIBUTING.md#development-and-verification)

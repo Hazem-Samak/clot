@@ -260,7 +260,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood test
 BLOOD_NO_VERDICT_CACHE=1 blood test --release
 BLOOD_NO_VERDICT_CACHE=1 blood test --asan
 BLOOD_NO_VERDICT_CACHE=1 blood test --ubsan
-# Return to the root of the disposable copy. Unfiltered root tests include a live battery read.
+# Return to the root of the disposable copy. Avoid unfiltered root tests; use the scoped offline suite.
 cd ..
 blood check
 blood lint

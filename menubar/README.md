@@ -40,8 +40,8 @@ under **System Settings → General → Login Items**.
 Developers with Blood installed can use `./menubar/build.sh --test` for
 isolated checks or `./menubar/build.sh` for the standard build. Temporary
 packages share `battery.blood` and `power_sources.blood` with the CLI but
-exclude its entry point and tests. Avoid unfiltered root tests: they include
-a live battery read.
+exclude its entry point and tests. Avoid unfiltered root tests: use the scoped
+offline suite instead.
 ## Typography
 
 All menu-bar builds include [Anomaly’s OpenMono](fonts/README.md) Regular and
@@ -195,11 +195,23 @@ bundle directory created with mode 0700; existing directories are left
 unchanged. Saves open the app directory without following a symlink at that
 component, write a uniquely named sibling temporary file relative to it,
 flush it, and rename it over the destination, so a failed save keeps the
-previous file. Reads refuse symlinks and non-regular files and reject files
-over 1 MiB rather than truncating them. The History file can be included in
-local or cloud backups; if you want to avoid that exposure, exclude this
-Application Support folder from backups and delete the file when it is no
-longer needed.
+previous file. Reads refuse symlinks and non-regular files, reject files
+larger than the 656,672-byte maximum rather than truncating them, and
+distinguish missing, unreadable, symlink, oversize, malformed and
+unknown-version input. After a valid v1
+restore, the first v2 save also preserves the exact original v1 bytes in the
+sibling backup `history.v1.bin` in the same app directory, created with mode
+0600 by an atomic no-clobber publish. A pre-existing identical backup is
+accepted only when it is a private 0600 regular file with one hard link owned
+by the same user as the original file and app folder; any other entry fails
+safely. The History file and any v1 backup can be included in local or cloud
+backups; if you want to avoid that exposure, exclude this Application Support
+folder from backups and delete files when they are no longer needed. The v1
+backup is created only for an actual v1→v2 upgrade and stays until **Clear
+History…** or manual deletion; it can outlast the rolling 30-day History data
+because it is a fixed copy from upgrade time, so delete `history.v1.bin`
+manually when it is no longer needed. Delete both files to remove saved
+History manually.
 
 **Format version 2 (0.12.0).** Little-endian `CLOTHIST` file:
 
@@ -221,11 +233,33 @@ A v1 file has no capacity records: decoding restores empty capacity and
 **Upgrade and downgrade.** Upgrading 0.11.9 → 0.12.0 reads the old v1 file at
 launch, keeps its battery and power History, and re-encodes it as v2 on the
 next save; capacity History starts accumulating only from the upgrade (unless
-older capacity records are supplied in a v2 file). Going back to a v1-only
-build (0.11.8 or 0.11.9) makes that build reject the v2 file and start with
-empty History, then write a fresh v1 file on its next save — v2 History,
-including capacity records, is lost. This is fail-closed, not corruption, and
-there is no automated downgrade. The historical 31 store tests cover legacy v1
+older capacity records are supplied in a v2 file). Before that first v2 save,
+Clot automatically preserves the exact original v1 bytes in the sibling
+backup `history.v1.bin` (mode 0600, same app directory, atomic no-clobber
+publish). If the backup cannot be secured — an existing different file,
+symlink, directory, non-private or multiply-linked file at the backup path,
+an unwritable folder, a missing parent folder or vanished original, or an
+original that changed (including a different well-formed v1 file) or is no
+longer valid v1 — the save fails safely without creating a folder or
+replacement file, and leaves both the original `history.bin` and the existing
+backup entry untouched; Clot shows **History couldn’t be saved.** and keeps
+new readings in memory. The upgrade requires the original v1 file to still
+exist with the same stored header CRC seen at restore. An existing private,
+single-link backup with identical bytes is accepted without rewriting it, and
+a backup created by a failed v2 save attempt is removed. The backup is retained
+as the rollback copy of the original v1 until **Clear History…** (which
+removes both files) or manual deletion; it is not created on a fresh install,
+for v2 files, or before an actual save. To recover the original v1 file, quit
+Clot and copy `history.v1.bin` over `history.bin` (or move the current v2 file
+aside first); delete `history.v1.bin` yourself if you no longer need the
+rollback copy, and note that this fixed rollback copy can outlast the rolling
+30-day History data. Going back to a v1-only build (0.11.8 or 0.11.9) makes
+that build reject the v2 file and start with empty History, then write a fresh
+v1 file on its next save. **Rolling back to v1 always loses newer v2-only
+data** — capacity records and discharging flags from v2, plus readings
+recorded after the v1 backup was made — unless you first copy the current v2
+`history.bin` somewhere safe while Clot is quit. This is fail-closed, not
+corruption, and there is no automated downgrade. The historical 31 store tests cover legacy v1
 decode/retention/full-window and v1→v2 re-encode; the current snapshot adds a
 modeled v1-only downgrade fixture (a test-side model of the documented v1
 header/framing/flags, **not** the original older binary) and records it in
@@ -259,31 +293,60 @@ limitation, not a feature. Missing intervals stay gaps and are never
 interpolated.
 
 **Restore and save behavior.** Clot restores the file once at startup into
-in-memory History only. A valid v1 file is accepted and upgraded to v2 on the
-next save; a missing, corrupt, oversized, symlinked or unreadable file (or an
-unknown format version) is ignored and History starts empty; the next accepted
-reading writes a fresh valid v2 file. Each accepted reading (battery level
-0–100% with a valid wall-clock time) is recorded immediately and the whole
-snapshot is saved right away, with no timer or debounce. A capacity sample is
-recorded only for that same accepted reading, and only when the registry
-reading is valid. Sleep and stale passes record nothing, keep existing History
-and reset the runtime trend; invalid readings record and save nothing and also
-reset runtime. If a save fails, in-memory History continues for the session
-and the first footer note changes to **History couldn’t be saved.** until a
-later save succeeds; the Battery Info window also shows the unsaved state
-instead of presenting the data as saved.
+in-memory History only. A missing file starts empty normally; a valid v1 file
+is accepted (as above) and upgraded to v2 on the next save. Failed restores
+are distinct: unreadable, malformed/damaged, unknown format version, oversize,
+symbolic link, and restore failure. On any failed restore the original file is
+left untouched, new readings continue in memory only, and no save is attempted
+for the session so the original cannot be overwritten. The History window
+replaces the first footer note with the reason (for example **Saved History is
+damaged.** or **History file is a symbolic link.**) and the second with
+**Relaunch to retry, or Clear History…**. Tooltips and accessibility text
+explain that the original was left untouched, new readings stay in memory,
+and Clear History removes both named saved entries only when the app folder is
+a real directory: a symlinked app folder is refused, while a link at
+`history.bin` itself is removed without changing its target. Battery Info
+shows a matching `History unavailable: …` scope subtitle and says readings
+are in memory only. Relaunching retries restoration; **Clear History…** removes
+`history.bin`, any `history.v1.bin` backup (including a conflicting file at
+either name when removable) and resets the in-memory History for this session.
+The file is never shown as saved or restored data in the meantime. Each accepted reading (battery level 0–100%
+with a valid wall-clock time) is recorded immediately and the whole snapshot
+is saved right away, with no timer or debounce. A capacity sample is recorded
+only for that same accepted reading, and only when the registry reading is
+valid. Sleep and stale passes record nothing, keep existing History and reset
+the runtime trend; invalid readings record and save nothing and also reset
+runtime. If an ordinary save or the v1 upgrade backup fails, in-memory History
+continues for the session and the first footer note changes to **History
+couldn’t be saved.** until a later save succeeds; the Battery Info window also
+shows the unsaved state instead of presenting the data as saved. An upgrade
+backup failure leaves the original v1 file and any existing backup entry
+untouched.
 
 **Clearing History.** Choose **Clear History…** (left of **Done**) in the
 History window. A confirmation titled **Clear History?** explains that this
-removes saved battery and power history from this Mac and leaves the current
-reading and preferences unaffected. **Cancel** is the default; only **Clear
-History** removes the file and clears in-memory History (levels, loads,
-capacity and runtime). The current reading, preferences, power snapshot,
-cycles and alert state are unaffected. If the file cannot be removed, an error
-alert appears and in-memory History is left unchanged. New readings start a
-new saved History. You can also clear History manually by quitting Clot and
-deleting `~/Library/Application Support/local.clot.menubar.preview10/history.bin`.
-Clearing History does not delete CSV files previously exported to
+permanently removes both saved History entries in Clot’s app folder —
+`history.bin` and `history.v1.bin` (including any conflicting file at either
+name) — and clears in-memory History from this Mac, leaves exported CSV files,
+the current reading and preferences unaffected, and — when restore failed —
+names the saved entry it couldn’t restore. It also states that a symlink at
+`history.bin` is removed without changing its target while a symlinked app
+folder is refused. **Cancel** is the default; only **Clear History** removes
+`history.v1.bin` first and then `history.bin`, clears in-memory History
+(levels, loads, capacity and runtime), resets the restore state to missing,
+and lets later readings start a new saved History. The current reading,
+preferences, power snapshot, cycles and alert state are unaffected. If the
+backup entry cannot be removed (for example a directory or permission error),
+Clot stops before touching `history.bin`, reports an error, and leaves
+in-memory History and the restore state unchanged so a later save cannot
+resurrect data. If `history.bin` cannot be removed after the backup is gone,
+an error alert also appears and in-memory History and the restore state stay
+unchanged; remove the obstruction and retry. A symlinked app folder is
+refused. You can also clear History manually by quitting Clot
+and deleting
+`~/Library/Application Support/local.clot.menubar.preview10/history.bin` and
+`~/Library/Application Support/local.clot.menubar.preview10/history.v1.bin` if
+present. Clearing History does not delete CSV files previously exported to
 `~/Downloads`; delete those yourself. They can also be included in backups,
 so exclude or delete them if that matters.
 
@@ -352,9 +415,14 @@ chosen appearance change while open. It adds no timer and does not poll.
 The estimate caveats are shown in the window itself: sessions, high-charge
 time and daily energy are estimates from recorded five-minute buckets, not
 continuous measurements, and gaps are never interpolated. If History could
-not be saved, the window visibly shows the unsaved state. **The Battery Info
-window and CSV export have not been live-tested or visually verified**; they
-are covered by offline model tests only.
+not be saved, the window visibly shows the unsaved state. If saved History
+couldn’t be restored, the subtitle names `History unavailable` with the
+reason (unreadable, damaged file, unknown format, file too large, symbolic
+link or restore failed), the footer says readings are in memory only with
+**Relaunch to retry, or use Clear History…**, and tooltips explain that the
+original file was left untouched. **The Battery Info window and CSV export
+have not been live-tested or visually verified**; they are covered by offline
+model tests only.
 
 The standard, Phase 9 and Phase 8.6 builds do not save History.
 
@@ -751,9 +819,11 @@ popover and status item include it in the tooltip and accessibility label.
   caption `history_inspect_text`) live in `history_model.blood`.
   `history_store.blood` is the pure format-v2 codec (encoder writes v2;
   decoder accepts v1 and v2; table-driven CRC-32 and a single-allocation
-  encode). `history_io.blood` and `history_file.m` are the popover-only
+  encode). `history_protection.blood` holds the pure restore-state
+  classification, save/backup gating and truthful recovery/clear copy.
+  `history_io.blood` and `history_file.m` are the popover-only
   persistence path; `insights.blood` reads the aggregate History snapshot and
-  exports CSV through `clot_history_export_path` / `clot_history_save`
+  exports CSV through `clot_history_export_path` / `clot_history_export`
   (`~/Downloads/Clot-History-YYYYMMDD-HHMMSS.csv`, only on an explicit click),
   and `capacity_reader.blood` performs the fail-closed `BatteryData` capacity
   read. `StoreSys` is popover-only: classic builds stage `plain.blood`, whose
@@ -764,10 +834,15 @@ popover and status item include it in the tooltip and accessibility label.
 
 ## Verification scope
 
-`./menubar/build.sh --test` runs **39 menu/state and presentation, 39 panel,
-283 preview and 12 isolated [policy](../policy/README.md)** tests in
-development and release modes. They use synthetic values and do not open a
-power source or touch the network. **Final recorded run (26 December 2026,
+`./menubar/build.sh --test` runs **39 menu/state and presentation, 23 isolated
+CLI policy, 39 panel, 290 preview and 12 isolated
+[policy](../policy/README.md)** tests in development and release modes. The CLI
+stage copies only `battery.blood`, `report.blood` and `battery_tests.blood`,
+with no `power_sources.blood`, `PowerSourcesSys` or FFI manifest. They use
+synthetic values and do not open a power source or touch the network. The
+current branch run on 26 December 2026 passed 39/23/39/290/12 in development
+and release with zero skips, plus both bridges, 38 charge-status cases and 62
+fake PowerUI cases. **Recorded overnight run (26 December 2026,
 [overnight review](../docs/overnight-review.md)): exit 0** — 39/39/283/12 in
 development and release; notification and History file bridges passed; 38
 charge-status cases passed (including separate AddressSanitizer and
@@ -779,13 +854,14 @@ variants (`--popover`, `--preview`, `--experimental`, default standard) built,
 passed `blood check`, `check_imports`, ad-hoc signing and
 `codesign --verify --deep --strict`; the built Phase-10 bundle reads back as
 `local.clot.menubar.preview10` 0.12.0 / 120 (arm64), and the other three as
-0.9.1/91, 0.8.6/86 and 0.4.0/4. The 283-preview composition includes: 40
+0.9.1/91, 0.8.6/86 and 0.4.0/4. The 290-preview composition includes: 40
 battery History, 10 flow, 20 System Load, **33** History store codec (including
-the modeled v1-only downgrade fixture and v1 upgrade cases), 12
-Health/capacity, **40** Insights, **27** settings-model, 8 onboarding-model,
-**5** selection, and the remaining pre-existing preview tests (10
-details-model, 14 estimate, 11 appearance, 7 cycles, 4 power, 14 alerts, 12
-runtime, 9 reminder, 6 guide and 1 connected). **Original recorded run (26
+the modeled v1-only downgrade fixture and v1 upgrade cases), **7** history
+protection (restore-state classification, recovery/clear copy and v1 backup
+gating), 12 Health/capacity, **40** Insights, **27** settings-model, 8
+onboarding-model, **5** selection, and the remaining pre-existing preview
+tests (10 details-model, 14 estimate, 11 appearance, 7 cycles, 4 power, 14
+alerts, 12 runtime, 9 reminder, 6 guide and 1 connected). **Original recorded run (26
 December 2026, early morning EET, original code):** historical 39/36/273/12;
 preview included 31 store, 37 Insights, 25 settings-model and 2 selection
 tests (273 total). The 39 menu/state and presentation tests include
@@ -839,12 +915,15 @@ banners were not triggered.
 The History file bridge (`history_file.m` with `history_file_test.m`) is
 compiled with `-Wall -Wextra -Werror` and run offline in temporary
 directories. It checks 0600/0700 creation, atomic replacement, symlink and
-non-regular-file refusal, oversized-file rejection, failure cleanup, clear
-behavior and the shape of the Downloads export path (without creating files);
+non-regular-file refusal, oversized-file rejection, detailed read states,
+private no-clobber v1-upgrade backup creation/collisions/change detection,
+failure cleanup, clear ordering with the backup sibling, and the shape of the
+Downloads export path (without creating files);
 the real Application Support path is inspected only as a string. Other native
 checks run the notification bridge against an in-memory replacement and the
-38 isolated charge-status cases with a fake client; the root CLI suite has 23
-offline policy tests.
+38 isolated charge-status cases with a fake client; the isolated CLI stage runs
+the 23 offline policy tests from root `battery_tests.blood` in development and
+release.
 History persistence, the interactive UI and recovery were also exercised in a
 supervised live session on 25 December 2026 using the **0.11.9** bundle
 (Mac16,12, macOS 27.3; see
@@ -868,9 +947,14 @@ The regression cases cover the narrow omitted-`Is Charged` battery rule,
 wrong-type, lookup-failed, missing and contradictory flags,
 fallback/disagreeing sources, and the fresh Discharging menu text.
 
-Separately, the root `battery_tests.blood` has 23 offline CLI policy tests;
-its final live hardware test is not part of routine offline verification.
-Those tests cover the pure battery policy and the three-line CLI report.
+The root `battery_tests.blood` has the 23 offline CLI policy tests now run in
+the isolated `--test` stage. The live hardware read is disabled in root
+`battery_live_tests.blood.in`, outside Blood discovery and not part of routine
+offline verification. Only after separate approval, copy it (as
+`battery_live_tests.blood`) with the root CLI sources and `package.blood` into a
+disposable directory outside the repo and run
+`blood test battery_live_tests.blood --tag live` there. The offline tests cover
+the pure battery policy and the three-line CLI report.
 
 In a separate native test on macOS 27.3 (Apple M4), a temporary build
 replaced all five power-source calls with test functions. AppKit and the main

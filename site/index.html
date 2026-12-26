@@ -245,7 +245,7 @@
               <tr role="row">
                 <th scope="row" role="rowheader">Saves</th>
                 <td role="cell" data-label="Standard monitor">Nothing.</td>
-                <td role="cell" data-label="Popover preview">Local settings and History v2 (30 days, max 656,672 bytes); CSV on click.</td>
+                <td role="cell" data-label="Popover preview">Local settings and up to 30 days of History (max 656,672 bytes), plus one older-version backup until cleared; CSV on click.</td>
               </tr>
             </tbody>
           </table>
@@ -304,7 +304,7 @@ cd clot
             </p>
             <p class="callout-small">
               With Blood 0.0.22 installed, run offline checks with <code>./menubar/build.sh --test</code>. Never run unfiltered
-              <code>blood test</code> at the root; it hits live battery hardware.
+              <code>blood test</code> at the root; use the scoped offline suite instead.
             </p>
           </div>
         </div>
@@ -317,9 +317,8 @@ cd clot
         <header class="section-head section-head-wide">
           <h2 id="hardware-title">Tested on one Mac</h2>
           <p>
-            Offline, 26 December 2026: 39 menu/state, 39 panel, 283 preview, 12 policy,
-            both bridges, 38 charge-status cases and 62 simulated PowerUI cases. Last live run:
-            0.11.9, 25 December 2026.
+            Offline, 26 December 2026: 403 tests per mode, plus both bridges, 38 charge-status
+            cases and 62 simulated PowerUI cases. Last live run: 0.11.9, 25 December 2026.
           </p>
         </header>
 
@@ -342,7 +341,7 @@ cd clot
             <h3>Unverified</h3>
             <ul class="ticks">
               <li>
-                <strong>0.12.0:</strong> The new interface, History v2 persistence and CSV export still need a live test.
+                <strong>0.12.0:</strong> The new interface, History persistence, older-version backup/restore recovery and CSV export still need a live test.
               </li>
               <li>
                 <strong>One Mac, one OS:</strong> arm64-only; macOS 13–26 and Intel are
@@ -398,11 +397,28 @@ cd clot
             <div class="data-row">
               <dt>History <span>preview only</span></dt>
               <dd>
-                Up to 30 days of five-minute aggregates in
-                <code>~/Library/Application Support/local.clot.menubar.preview10/history.bin</code>:
-                level, flags, System Load, aggregate capacity. No serials, usernames,
-                hostnames or screen content. Clear it in History, or quit Clot and delete
-                the file.
+                <p>
+                  Up to 30 days of five-minute battery, load and capacity summaries in
+                  <code>~/Library/Application Support/local.clot.menubar.preview10/history.bin</code>
+                  (max 656,672 bytes). No serials, usernames, hostnames or screen content.
+                  <strong>Clear History</strong> removes saved History and any backup Clot made
+                  (if removal fails, Clot reports an error); exported CSVs in Downloads are left
+                  alone. You can also quit Clot and delete both files when present.
+                </p>
+                <p>
+                  When upgrading from an older version, Clot first saves one backup of the
+                  original History as <code>history.v1.bin</code> in the same folder. That backup
+                  may stay after the 30-day History has rolled over, until you clear History or
+                  delete both files; it only holds older history and cannot restore newer
+                  readings, so keep a copy of the current file before downgrading. If the
+                  original file has changed or Clot cannot save the backup, the upgrade stops
+                  without changing either file.
+                </p>
+                <p>
+                  If saved History cannot be restored, Clot leaves the file alone and keeps new
+                  readings in memory only. Relaunch to retry, or use Clear History to remove the
+                  saved files and start fresh.
+                </p>
               </dd>
             </div>
             <div class="data-row">

@@ -568,12 +568,20 @@ priv fn encode_history_store(
     out
 }
 
-/// Validates and decodes a store in format version 2 or legacy version 1.
-/// Returns None on any malformed/corrupt/out-of-bounds input. Returns
-/// Some(HistoryData) with levels/loads/capacity restored and runtime =
-/// empty_runtime(). Version 1 stores restore an empty CapacityHistory and
-/// discharging = false for every battery bucket. Pure; no I/O.
-priv fn decode_history_store(bytes: [u8], now_ns: u64) -> Option<HistoryData> {
+/// Validated header fields shared by the returning and in-place decoders.
+@derive(Copy)
+priv struct HistoryStoreHeader {
+    len: u64,
+    is_legacy: bool,
+    battery_count: u32,
+    load_count: u32,
+    capacity_count: u64,
+    now_bucket: u64,
+}
+
+// Validates the header, framing and CRC without touching a HistoryData value,
+// so invalid input fails before any 484 KB snapshot storage is initialized.
+priv fn history_store_header(bytes: [u8], now_ns: u64) -> Option<HistoryStoreHeader> {
     if now_ns == 0u64 { return .None }
     let len = bytes.len()
     if len < HISTORY_STORE_HEADER_BYTES || len > HISTORY_STORE_MAX_BYTES { return .None }
@@ -629,8 +637,29 @@ priv fn decode_history_store(bytes: [u8], now_ns: u64) -> Option<HistoryData> {
     let computed_crc = crc_state ^ 0xFFFFFFFFu32
     if stored_crc != computed_crc { return .None }
 
-    let now_bucket = now_ns / HISTORY_BUCKET_NS
-    let data = empty_history_data()
+    .Some(HistoryStoreHeader {
+        len: len,
+        is_legacy: is_legacy,
+        battery_count: battery_count,
+        load_count: load_count,
+        capacity_count: capacity_count,
+        now_bucket: now_ns / HISTORY_BUCKET_NS,
+    })
+}
+
+// Fills an already-empty snapshot from a validated store. Returns None on any
+// malformed record; callers must discard or clear the snapshot on failure.
+priv fn history_store_decode_records(
+    bytes: [u8],
+    header: HistoryStoreHeader,
+    mut data: HistoryData,
+) -> Option<()> {
+    let len = header.len
+    let is_legacy = header.is_legacy
+    let battery_count = header.battery_count
+    let load_count = header.load_count
+    let capacity_count = header.capacity_count
+    let now_bucket = header.now_bucket
     let newest_level_ns: u64 = 0u64
     let newest_load_ns: u64 = 0u64
     let newest_capacity_ns: u64 = 0u64
@@ -724,6 +753,42 @@ priv fn decode_history_store(bytes: [u8], now_ns: u64) -> Option<HistoryData> {
     data.levels.newest_ns = newest_level_ns
     data.loads.newest_ns = newest_load_ns
     data.capacity.newest_ns = newest_capacity_ns
-    data.runtime = empty_runtime()
-    .Some(data)
+    clear_runtime(mut data.runtime)
+    .Some(())
+}
+
+/// Validates and decodes a store in format version 2 or legacy version 1.
+/// Returns None on any malformed/corrupt/out-of-bounds input. Returns
+/// Some(HistoryData) with levels/loads/capacity restored and runtime =
+/// empty_runtime(). Version 1 stores restore an empty CapacityHistory and
+/// discharging = false for every battery bucket. Pure; no I/O.
+priv fn decode_history_store(bytes: [u8], now_ns: u64) -> Option<HistoryData> {
+    let .Some(header) = history_store_header(bytes, now_ns) else { return .None }
+    let data = empty_history_data()
+    match history_store_decode_records(bytes, header, mut data) {
+        .Some(_) => .Some(data),
+        .None => .None,
+    }
+}
+
+/// Validates and decodes into an existing snapshot, clearing it first and
+/// leaving it empty on failure so partial data is never exposed. Reusing a
+/// slot avoids the returning decoder's full-snapshot copy. Pure; no I/O.
+priv fn decode_history_store_into(
+    bytes: [u8],
+    now_ns: u64,
+    mut out: HistoryData,
+) -> bool {
+    let .Some(header) = history_store_header(bytes, now_ns) else {
+        clear_history_data(mut out)
+        return false
+    }
+    clear_history_data(mut out)
+    match history_store_decode_records(bytes, header, mut out) {
+        .Some(_) => true,
+        .None => {
+            clear_history_data(mut out)
+            false
+        }
+    }
 }

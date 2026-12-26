@@ -76,14 +76,15 @@ pub fn onboarding_title(page: OnboardingPage) -> str {
 }
 
 /// Concise body copy. Claims stay within the current preview: read-only monitoring, no
-/// accounts, telemetry or network access, local History kept for up to 30 days and clearable,
+/// accounts, telemetry or network access, local History kept for up to 30 days (a separate
+/// local upgrade backup of older history can last longer; Clear History removes both),
 /// an experimental charge-limit preview for supported Macs while unplugged, and optional
 /// notifications and Launch at Login.
 pub fn onboarding_body(page: OnboardingPage) -> str {
     match page {
         OnboardingPage.Welcome => "Clot lives in your menu bar and shows battery level, charging state and power source. Battery monitoring is read-only.",
         OnboardingPage.PrivacyLocal => "Clot has no accounts, telemetry or network access. Your preferences stay on this Mac.",
-        OnboardingPage.HistorySaved => "Battery and power history is saved on this Mac for up to 30 days. Use Clear History in the History window to remove it.",
+        OnboardingPage.HistorySaved => "Clot keeps 30 days of battery and power readings on this Mac. A separate local upgrade backup of older history can last longer. Clear History removes both.",
         OnboardingPage.LimitsCare => "The charge-limit preview is experimental, works only on a supported Mac, and requires an unplugged Mac. You confirm every change; macOS decides when charging resumes.",
         OnboardingPage.Ready => "Notifications and Launch at Login are optional. Clot asks for notification permission only when you turn on a notification feature. You can change both in Settings.",
     }
