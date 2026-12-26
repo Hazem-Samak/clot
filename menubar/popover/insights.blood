@@ -48,18 +48,17 @@ priv fn local_offset_seconds() -> Option<i64> needs { PopSys } {
     .Some(PopSys.seconds_from_gmt(zone))
 }
 
-/// Writes `csv` to the bridge's fresh Downloads export path with no-clobber atomic publish.
-/// Returns the saved path on success, Collision(path) when that file already exists (left
-/// untouched), and Failed for an empty CSV, an invalid or oversized path, or any other bridge
+/// Writes raw UTF-8 `bytes` to the bridge's fresh Downloads export path with no-clobber atomic
+/// publish. Returns the saved path on success, Collision(path) when that file already exists (left
+/// untouched), and Failed for empty bytes, an invalid or oversized path, or any other bridge
 /// failure. The returned path borrows the bridge's static buffer and stays valid until the next
-/// export path call.
-priv fn export_csv(csv: str) -> ExportOutcome needs { InsightsStoreSys, std.mem.Arena } {
-    if csv.is_empty() { return .Failed }
+/// export path call. Passing the CSV byte slice directly avoids a second full-window copy.
+priv fn export_csv(bytes: [u8]) -> ExportOutcome needs { InsightsStoreSys, std.mem.Arena } {
+    if bytes.len() == 0u64 { return .Failed }
     let raw = InsightsStoreSys.export_path()
     let text = try { raw.to_str()? } catch { std.Malformed { .. } => return .Failed }
     if text.is_empty() || text.len() >= HISTORY_PATH_MAX { return .Failed }
     let path = try { std.ffi.CStr.from_str(text)? } catch { std.Malformed { .. } => return .Failed }
-    let bytes = std.bytes.of_str(csv)
     let result = InsightsStoreSys.export_file(path, bytes)
     if result == 0i64 { return .Exported(text) }
     if result == HISTORY_EXPORT_EXISTS { return .Collision(text) }
@@ -91,18 +90,16 @@ priv fn cancel_insights_expiry(observer: Obj, window: Obj) needs { ClotSys, PopS
 // 30 minutes old. If Battery Info is left open with no new samples, schedule one repaint
 // just after that boundary so the estimate cannot remain on screen as current. Only a
 // visible window with a currently displayed runtime estimate schedules a timer; repeated
-// scheduling replaces the previous request, and teardown/clear/Done cancel it.
+// scheduling replaces the previous request, and teardown/clear/Done cancel it. The pure
+// deadline helper shares the view's newest-sample freshness gate so the timer and the
+// displayed row cannot disagree about when the estimate expires.
 priv fn schedule_insights_expiry(p: Platform) needs { ClotSys, PopSys, std.Unsafe } {
     let window = p.surface.insights
     cancel_insights_expiry(p.observer, window)
     if p.observer.raw == 0u64 || window.raw == 0u64 || !PopSys.window_visible(window) { return }
     let wall_now = ClotSys.clock_monotonic_ns(CLOCK_REALTIME_ID)
     let data = history_data(p.surface)
-    if history_runtime_minutes_recent(data.levels, wall_now, 24u64, INSIGHTS_RUNTIME_MAX_AGE_NS).is_none() { return }
-    let .Some(summary) = history_summary(data.levels, wall_now, 24u64) else { return }
-    if summary.last_ns == 0u64 || summary.last_ns > wall_now { return }
-    if summary.last_ns > std.u64.MAX - INSIGHTS_RUNTIME_MAX_AGE_NS { return }
-    let deadline = summary.last_ns + INSIGHTS_RUNTIME_MAX_AGE_NS
+    let .Some(deadline) = history_runtime_recent_deadline_ns(data.levels, wall_now, 24u64, INSIGHTS_RUNTIME_MAX_AGE_NS) else { return }
     if wall_now > deadline { return }
     let delay = (deadline - wall_now).to_f64() / 1_000_000_000.0f64 + 1.0f64
     PopSys.schedule(p.observer, ClotSys.sel_register_name(c"clotInsightsExpire:").raw, window, delay)
@@ -181,10 +178,10 @@ priv fn insights_action(this: std.ffi.Ptr<u8>, ptr: std.ffi.Ptr<u8>, cmd: Sel, s
     if cmd.raw == ClotSys.sel_register_name(c"clotInsightsExport:").raw {
         let data = history_data(p.surface)
         let wall_now = ClotSys.clock_monotonic_ns(CLOCK_REALTIME_ID)
-        let csv = history_csv(data.levels, data.loads, data.capacity, wall_now)
-        // Write the CSV before opening any modal alert. export_csv only borrows `csv` and the
-        // bridge path until the synchronous export returns.
-        let exported = export_csv(csv)
+        let csv = history_csv_bytes(data.levels, data.loads, data.capacity, wall_now)
+        // Write the CSV before opening any modal alert. export_csv only borrows the byte slice
+        // and bridge path until the synchronous export returns; no extra full-window copy.
+        let exported = export_csv(csv.view_of())
         // The modal alert can pump events, including teardown. Never touch the pre-alert
         // Platform pointer; recover the live one from the retained observer's context.
         let .Some(live_ptr) = platform_from_self(this) else { return }

@@ -14,12 +14,14 @@ namespace clot
 //   100%) from AppleSmartBattery BatteryData readings recorded in the last 30 days, together
 //   with the age of the latest capacity reading in the card caption and tooltips. Empty
 //   capacity history shows em dashes and a placeholder, never a fabricated value or bar.
-// - Charging Sessions are approximate groups of recorded charging intervals (up to 10 minutes
-//   apart); only the three newest are listed and the rest are counted. Each row's start and
-//   end are the first and last observed charging readings in the session, not continuous
-//   charging endpoints; the subtitle, tooltips and accessibility text say so.
+// - Charging Sessions are approximate groups of recorded charging intervals where gaps of up
+//   to two missing five-minute intervals (ten missing minutes) may be bridged; only the three
+//   newest are listed and the rest are counted. Each row's start and end are the latest charging
+//   readings in the first and last charging intervals, not continuous charging endpoints;
+//   the subtitle, tooltips and accessibility text say so.
 // - Daily Energy is an estimate from recorded System Load intervals in the local timezone;
-//   coverage is shown against 288 five-minute intervals per day and today is labelled partial.
+//   coverage is shown as recorded intervals out of 288 per day with a bounded percentage
+//   (nonzero never reads 0%, partial never rounds to 100%) and today is labelled partial.
 //   The current local UTC offset is applied to all seven days, which the card and bar tooltips
 //   state; if Foundation cannot supply local time, the card caption, today line and tooltips
 //   say that UTC is being used.
@@ -206,13 +208,6 @@ priv fn insights_wh_text(wh_hundredths: u64) -> str {
     }
 }
 
-/// Rounded percentage of part within whole, capped at 100. A zero whole yields zero.
-priv fn insights_percent(part: u64, whole: u64) -> u64 {
-    if whole == 0u64 { return 0u64 }
-    let rounded = (part * 100u64 + whole / 2u64) / whole
-    if rounded > 100u64 { 100u64 } else { rounded }
-}
-
 priv fn insights_month_name(month: u64) -> str {
     match month {
         1u64 => "Jan",
@@ -275,24 +270,6 @@ priv fn insights_high_total_text(summary: Option<HighChargeSummary>) -> str {
     }
 }
 
-/// Coverage note under the high-charge headline; names counts only, never a percentage of a
-/// range when no intervals were recorded.
-priv fn insights_high_note_text(summary: Option<HighChargeSummary>) -> str {
-    match summary {
-        .Some(h) => {
-            if h.buckets_total == 0u64 {
-                "No battery level readings recorded in the last 30 days."
-            } else if h.buckets_total == 1u64 {
-                let pct = insights_percent(h.minutes_high, h.minutes_total)
-                "${h.buckets_high} of 1 recorded interval · ${pct}% of recorded time"
-            } else {
-                let pct = insights_percent(h.minutes_high, h.minutes_total)
-                "${h.buckets_high} of ${h.buckets_total} recorded intervals · ${pct}% of recorded time"
-            }
-        }
-        .None => "No battery level readings recorded in the last 30 days.",
-    }
-}
 
 // --- Local contrast colors (Battery Info only; History is untouched) -------------------------
 
@@ -463,11 +440,16 @@ priv fn insights_view(target: Obj, data: HistoryData, wall_now: u64, offset_seco
     // --- Battery Health snapshot (last 30 days) ----------------------------------------------
     let capacity_opt = capacity_summary(data.capacity, wall_now, 720u64)
     let has_capacity = capacity_opt.is_some()
-    let health_value = match capacity_opt { .Some(s) => "≈${s.health_percent}%", .None => "—" }
-    let latest_health_text = match capacity_opt { .Some(s) => "${s.health_percent}%", .None => "" }
+    let health_value = match capacity_opt {
+        .Some(s) => insights_health_text(s.full_mah, s.design_mah),
+        .None => "—",
+    }
     let design_value = match capacity_opt { .Some(s) => "${s.design_mah} mAh", .None => "—" }
     let full_value = match capacity_opt { .Some(s) => "${s.full_mah} mAh", .None => "—" }
-    let loss_value = match capacity_opt { .Some(s) => "${s.loss_from_peak_percent}%", .None => "—" }
+    let loss_value = match capacity_opt {
+        .Some(s) => insights_loss_text(s.peak_full_mah, s.full_mah),
+        .None => "—",
+    }
 
     // Age of the latest capacity reading, shown in the card caption and every stat tooltip so a
     // days-old reading is never mistaken for a current measurement.
@@ -518,9 +500,9 @@ priv fn insights_view(target: Obj, data: HistoryData, wall_now: u64, offset_seco
     let chart_a11y_text = if !has_capacity {
         "Battery health chart for the last 30 days: no capacity readings yet"
     } else if health_single {
-        "Battery health chart for the last 30 days: one bar, latest ≈${latest_health_text}, latest reading ${health_ago}"
+        "Battery health chart for the last 30 days: one bar, latest ${health_value}, latest reading ${health_ago}"
     } else {
-        "Battery health chart for the last 30 days: ${health_visible} bars, latest ≈${latest_health_text}, latest reading ${health_ago}"
+        "Battery health chart for the last 30 days: ${health_visible} bars, latest ${health_value}, latest reading ${health_ago}"
     };
 
     // --- Charging Sessions snapshot (last 30 days, newest first, at most three rows) ---------
@@ -542,9 +524,9 @@ priv fn insights_view(target: Obj, data: HistoryData, wall_now: u64, offset_seco
     let sessions_card_a11y_text = if session_count == 0u64 {
         "Charging sessions in the last 30 days: none recorded"
     } else if session_count == 1u64 {
-        "Charging sessions in the last 30 days: 1 session, based on the first and last observed charging readings"
+        "Charging sessions in the last 30 days: 1 session, from the latest charging readings in the first and last charging intervals"
     } else {
-        "Charging sessions in the last 30 days: ${session_count} sessions, based on the first and last observed charging readings"
+        "Charging sessions in the last 30 days: ${session_count} sessions, from the latest charging readings in the first and last charging intervals"
     };
 
     // --- Daily Energy snapshot (last 7 local days, or UTC when local time is unavailable) ----
@@ -604,7 +586,8 @@ priv fn insights_view(target: Obj, data: HistoryData, wall_now: u64, offset_seco
     let today_occupied = if energy_has_data { day_occupied[INSIGHTS_ENERGY_DAYS - 1u64] } else { 0u64 }
     let today_has_data = energy_has_data && today_occupied > 0u64
     let today_wh_text = insights_day_wh_text(today_wh, today_occupied)
-    let coverage_pct = insights_percent(occupied, expected)
+    let coverage_pct_text = insights_percent_text(occupied, expected)
+    let coverage_a11y_text = insights_energy_coverage_a11y_text(occupied, expected)
     let energy_window_label = if local_available { "7 local days" } else { "7 UTC days" }
     let energy_placeholder_text = if energy_ok {
         "Energy estimates will appear as System Load readings are recorded."
@@ -620,11 +603,7 @@ priv fn insights_view(target: Obj, data: HistoryData, wall_now: u64, offset_seco
     }
     let energy_zone_a11y = if local_available { "" } else { " (UTC days; local time is unavailable)" }
     let energy_card_a11y_text = if energy_has_data {
-        let total_part = if occupied == 1u64 {
-            "Daily energy for the last 7 days${energy_zone_a11y}: ${total_wh_text} estimated from 1 occupied interval"
-        } else {
-            "Daily energy for the last 7 days${energy_zone_a11y}: ${total_wh_text} estimated from ${occupied} occupied intervals"
-        };
+        let total_part = "Daily energy for the last 7 days${energy_zone_a11y}: ${total_wh_text} estimated from ${coverage_a11y_text}";
         if today_has_data {
             "${total_part}. Today: ${today_wh_text} so far, partial day"
         } else {
@@ -773,7 +752,8 @@ priv fn insights_view(target: Obj, data: HistoryData, wall_now: u64, offset_seco
                 let ago = history_ago_text(minutes)
                 let full_mah = point.full_mah
                 let design_mah = point.design_mah
-                let tip = nsstr("${health}% · ${full_mah} of ${design_mah} mAh · ${ago}")
+                let health_text = insights_health_text(full_mah, design_mah)
+                let tip = nsstr("${health_text} · ${full_mah} of ${design_mah} mAh · ${ago}")
                 if tip.raw == 0u64 || !insights_add_bar(root, move bar_frame, bar_fill, tip) {
                     return insights_discard(root)
                 }
@@ -789,10 +769,10 @@ priv fn insights_view(target: Obj, data: HistoryData, wall_now: u64, offset_seco
     if !overview_add_box(root, move sessions_card, pal.card, pal.card_border, INSIGHTS_CARD_RADIUS, true, sessions_card_a11y) {
         return insights_discard(root)
     }
-    let sessions_tip = "Approximate sessions grouped from charging intervals up to 10 minutes apart. Start and end use the first and last observed charging readings, not continuous charge endpoints. Timestamps are observed samples, not a claim about unobserved minutes."
-    let sessions_title_ok = insights_add_text(root, INSIGHTS_TEXT_X, sessions_top + INSIGHTS_CARD_TITLE_TOP, 200.0f64, INSIGHTS_CARD_TITLE_H, "Charging Sessions", "", font_card, pal.text_primary, OVERVIEW_ALIGN_LEFT, "Approximate charging sessions from recorded charging intervals in the last 30 days. Start and end use the first and last observed charging readings.")
+    let sessions_tip = "Approximate sessions grouped from recorded charging intervals; gaps of up to two missing five-minute intervals may be bridged inside one session, and any recorded non-charging interval ends it. Start and end are the latest charging readings in the first and last charging intervals, not continuous charge endpoints. Timestamps are observed samples, not a claim about unobserved minutes."
+    let sessions_title_ok = insights_add_text(root, INSIGHTS_TEXT_X, sessions_top + INSIGHTS_CARD_TITLE_TOP, 200.0f64, INSIGHTS_CARD_TITLE_H, "Charging Sessions", "", font_card, pal.text_primary, OVERVIEW_ALIGN_LEFT, "Approximate charging sessions from recorded charging intervals in the last 30 days. Start and end use the latest charging readings in the first and last charging intervals.")
         && insights_add_text(root, 240.0f64, sessions_top + INSIGHTS_CARD_CAPTION_TOP, 224.0f64, INSIGHTS_CARD_CAPTION_H, sessions_caption, "", font_caption, secondary, OVERVIEW_ALIGN_RIGHT, "Number of charging sessions recorded in the last 30 days.")
-        && insights_add_text(root, INSIGHTS_TEXT_X, sessions_top + 30.0f64, INSIGHTS_TEXT_W, 13.0f64, "Start and end are the first and last observed charging readings.", "", font_small, secondary, OVERVIEW_ALIGN_LEFT, sessions_tip)
+        && insights_add_text(root, INSIGHTS_TEXT_X, sessions_top + 30.0f64, INSIGHTS_TEXT_W, 13.0f64, "Start and end are latest readings in the first and last intervals.", "", font_small, secondary, OVERVIEW_ALIGN_LEFT, sessions_tip)
     if !sessions_title_ok { return insights_discard(root) }
 
     if session_count == 0u64 {
@@ -820,9 +800,9 @@ priv fn insights_view(target: Obj, data: HistoryData, wall_now: u64, offset_seco
             };
             let bucket_count = s.bucket_count
             let gap_buckets = s.gap_buckets
-            let row_tip = "Grouped from charging intervals up to 10 minutes apart. ${bucket_count} charging intervals, ${gap_buckets} missing intervals bridged. Start and end are the first and last observed charging readings in the session. Net change ${change_text} points. Started ${start_ago}."
-            let row_a11y_left = "Charging session from first observed ${s.start_level}% to last observed ${s.end_level}%, net change ${change_text} percentage points"
-            let row_a11y_right = "Observed duration ${duration} from first to last charging reading, started ${start_ago}"
+            let row_tip = "Grouped from recorded charging intervals; gaps of up to two missing five-minute intervals may be bridged. ${bucket_count} charging intervals, ${gap_buckets} missing intervals bridged total. Start and end are the latest charging readings in the session. Net change ${change_text} points. Started ${start_ago}."
+            let row_a11y_left = "Charging session from ${s.start_level}% to ${s.end_level}%, net change ${change_text} percentage points"
+            let row_a11y_right = "Duration ${duration} between latest charging readings, started ${start_ago}"
             let row_right_text = "${duration} · ${start_ago}"
             let row_ok = insights_add_text(root, INSIGHTS_TEXT_X, row_top + INSIGHTS_SESSIONS_ROW_TEXT_TOP, INSIGHTS_SESSIONS_LEVEL_W, 15.0f64, level_text, row_a11y_left, font_row, pal.text_primary, OVERVIEW_ALIGN_LEFT, row_tip)
                 && insights_add_text(root, INSIGHTS_SESSIONS_RIGHT_X, row_top + INSIGHTS_SESSIONS_ROW_TEXT_TOP, INSIGHTS_SESSIONS_RIGHT_W, 15.0f64, row_right_text, row_a11y_right, font_body_small, secondary, OVERVIEW_ALIGN_RIGHT, row_tip)
@@ -863,13 +843,9 @@ priv fn insights_view(target: Obj, data: HistoryData, wall_now: u64, offset_seco
         }
     } else {
         let energy_total_text = "Last 7 days: ${total_wh_text}"
-        let coverage_text = if occupied == 1u64 {
-            "from 1 occupied interval · ${coverage_pct}% coverage"
-        } else {
-            "from ${occupied} occupied intervals · ${coverage_pct}% coverage"
-        }
+        let coverage_text = insights_energy_coverage_text(occupied, expected)
         let coverage_days = if local_available { "in the last 7 local days" } else { "in the last 7 UTC days" }
-        let coverage_tip = "Recorded System Load readings cover ${occupied} of ${expected} five-minute intervals ${coverage_days}. Today is partial, so coverage is conservative. Missing intervals are not interpolated. ${zone_note}"
+        let coverage_tip = "Recorded System Load readings cover ${occupied} of ${expected} five-minute intervals ${coverage_days} (${coverage_pct_text} coverage). Today is partial, so coverage is conservative. Missing intervals are not interpolated. ${zone_note}"
         let today_text = if local_available {
             "Today: ${today_wh_text} (partial day)"
         } else {

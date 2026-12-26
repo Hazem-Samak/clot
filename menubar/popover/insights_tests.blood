@@ -109,6 +109,18 @@ priv fn i_count_newlines(text: str) -> u64 {
     count
 }
 
+// Displayed characters (not UTF-8 bytes), for fixed-width frame budgets.
+priv fn i_char_count(text: str) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < 128u8 || b >= 192u8 { count += 1u64 }
+        i += 1u64
+    }
+    count
+}
+
 test "insights sessions: empty, zero time, unsupported ranges and non-charging data yield none" {
     let empty = empty_history()
     let now = i_bucket_start(1000u64) + I_MIN
@@ -2058,4 +2070,232 @@ test "insights history runtime recent: zero time, future samples and newest buck
     assert history_runtime_minutes_recent(tiny, tiny_newest, 6u64, max_age) == .Some(255u64)
     assert history_runtime_minutes_recent(tiny, tiny_newest + max_age, 6u64, max_age) == .Some(255u64)
     assert history_runtime_minutes_recent(tiny, tiny_newest + max_age + 1u64, 6u64, max_age) is .None
+}
+
+test "insights percentages: zero, tiny and partial shares stay bounded" {
+    assert insights_percent_text(0u64, 0u64) == "0%"
+    assert insights_percent_text(0u64, 2016u64) == "0%"
+    assert insights_percent_text(1u64, 2016u64) == "<1%"
+    assert insights_percent_text(20u64, 2016u64) == "<1%"
+    assert insights_percent_text(21u64, 2016u64) == "1%"
+    assert insights_percent_text(1u64, 100u64) == "1%"
+    assert insights_percent_text(1u64, 101u64) == "<1%"
+    assert insights_percent_text(2u64, 201u64) == "<1%"
+    assert insights_percent_text(2u64, 200u64) == "1%"
+    assert insights_percent_text(99u64, 100u64) == "99%"
+    assert insights_percent_text(199u64, 200u64) == ">99%"
+    assert insights_percent_text(2015u64, 2016u64) == ">99%"
+    assert insights_percent_text(2016u64, 2016u64) == "100%"
+    assert insights_percent_text(8640u64, 8640u64) == "100%"
+    assert insights_percent_text(5u64, 3u64) == "100%"
+}
+
+test "insights energy coverage: sparse captions and VoiceOver avoid 0% and false 100%" {
+    assert insights_energy_coverage_text(2u64, 2016u64) == "2 of 2016 intervals · <1% coverage"
+    assert insights_energy_coverage_a11y_text(2u64, 2016u64) == "2 of 2016 intervals recorded (<1% coverage)"
+    assert insights_energy_coverage_text(0u64, 2016u64) == "0 of 2016 intervals · 0% coverage"
+    assert insights_energy_coverage_text(2016u64, 2016u64) == "2016 of 2016 intervals · 100% coverage"
+    assert insights_energy_coverage_a11y_text(2016u64, 2016u64) == "2016 of 2016 intervals recorded (100% coverage)"
+    assert insights_energy_coverage_text(2015u64, 2016u64) == "2015 of 2016 intervals · >99% coverage"
+    assert insights_energy_coverage_a11y_text(2015u64, 2016u64) == "2015 of 2016 intervals recorded (>99% coverage)"
+    let max_visible = insights_energy_coverage_text(8640u64, 8640u64)
+    assert i_char_count(max_visible) == 38u64
+    // 276 pt frame at 9.5 pt OpenMono (5.7 pt per character) fits 48 characters.
+    assert i_char_count(insights_energy_coverage_text(2u64, 2016u64)) <= 48u64
+    assert i_char_count(insights_energy_coverage_text(2015u64, 2016u64)) <= 48u64
+    assert i_char_count(max_visible) <= 48u64
+    // Sparse data never reads like no data; partial coverage never reads complete.
+    assert !insights_energy_coverage_text(2u64, 2016u64).contains("0% coverage")
+    assert !insights_energy_coverage_text(2015u64, 2016u64).contains("100% coverage")
+}
+
+test "insights high charge note and loss: shared bounds and fitting widths" {
+    let sparse = HighChargeSummary {
+        threshold: 80u64,
+        buckets_total: 8640u64,
+        buckets_high: 1u64,
+        minutes_total: 43_200u64,
+        minutes_high: 5u64,
+    }
+    let sparse_note = insights_high_note_text(.Some(sparse))
+    assert sparse_note == "1 of 8640 recorded intervals · <1% of recorded time"
+    assert !sparse_note.contains("0% of recorded time")
+    assert i_char_count(sparse_note) <= 74u64
+
+    let almost = HighChargeSummary {
+        threshold: 80u64,
+        buckets_total: 8640u64,
+        buckets_high: 8639u64,
+        minutes_total: 43_200u64,
+        minutes_high: 43_195u64,
+    }
+    let almost_note = insights_high_note_text(.Some(almost))
+    assert almost_note == "8639 of 8640 recorded intervals · >99% of recorded time"
+    assert !almost_note.contains("100% of recorded time")
+    assert i_char_count(almost_note) <= 74u64
+
+    let full = HighChargeSummary {
+        threshold: 80u64,
+        buckets_total: 8640u64,
+        buckets_high: 8640u64,
+        minutes_total: 43_200u64,
+        minutes_high: 43_200u64,
+    }
+    assert insights_high_note_text(.Some(full)) == "8640 of 8640 recorded intervals · 100% of recorded time"
+
+    let one_high = HighChargeSummary {
+        threshold: 80u64,
+        buckets_total: 1u64,
+        buckets_high: 1u64,
+        minutes_total: 5u64,
+        minutes_high: 5u64,
+    }
+    assert insights_high_note_text(.Some(one_high)) == "1 of 1 recorded interval · 100% of recorded time"
+    let one_low = HighChargeSummary {
+        threshold: 80u64,
+        buckets_total: 1u64,
+        buckets_high: 0u64,
+        minutes_total: 5u64,
+        minutes_high: 0u64,
+    }
+    assert insights_high_note_text(.Some(one_low)) == "0 of 1 recorded interval · 0% of recorded time"
+    let no_readings = HighChargeSummary {
+        threshold: 80u64,
+        buckets_total: 0u64,
+        buckets_high: 0u64,
+        minutes_total: 0u64,
+        minutes_high: 0u64,
+    }
+    assert insights_high_note_text(.Some(no_readings)) == "No battery level readings recorded in the last 30 days."
+    assert insights_high_note_text(.None) == "No battery level readings recorded in the last 30 days."
+
+    assert insights_health_text(1u32, 5000u32) == "<1%"
+    assert insights_health_text(4999u32, 5000u32) == ">99%"
+    assert insights_health_text(5000u32, 5000u32) == "≈100%"
+    assert insights_health_text(5100u32, 5000u32) == "≈100%"
+    assert insights_health_text(4500u32, 5000u32) == "≈90%"
+    assert insights_loss_text(5000u32, 4996u32) == "<1%"
+    assert insights_loss_text(5000u32, 5000u32) == "0%"
+    assert insights_loss_text(5000u32, 4900u32) == "2%"
+    assert insights_loss_text(1_000_000u32, 1u32) == ">99%"
+    assert insights_loss_text(5000u32, 0u32) == "100%"
+}
+
+test "insights sessions: bridged gap counts missing buckets, not endpoint minutes" {
+    let n = 2500u64
+    let now = i_bucket_at(n, 2u64 * I_MIN)
+    let h = empty_history()
+    // Latest charging samples at (first)+4min and (first+3)+4min: two missing
+    // buckets (10 unrecorded minutes) bridge one session, but the observed
+    // endpoint timestamps are 15 minutes apart. The rule counts missing
+    // five-minute buckets, never "up to 10 minutes apart" endpoints.
+    let first = 2000u64
+    record_history(mut h, i_bucket_at(first, 4u64 * I_MIN), i_charging(50u64))
+    record_history(mut h, i_bucket_at(first + 3u64, 4u64 * I_MIN), i_charging(55u64))
+    let sessions = charging_sessions(h, now, 720u64)
+    assert sessions.len() == 1u64
+    i_expect_session(
+        sessions[0],
+        i_bucket_at(first, 4u64 * I_MIN),
+        i_bucket_at(first + 3u64, 4u64 * I_MIN),
+        50u64,
+        55u64,
+        2u64,
+        2u64,
+    )
+    assert sessions[0].gap_buckets <= SESSION_MAX_GAP_BUCKETS
+    assert charging_session_duration_minutes(sessions[0]) == 15u64
+
+    // Three missing buckets still split into separate sessions.
+    let h3 = empty_history()
+    record_history(mut h3, i_bucket_at(first, I_MIN), i_charging(50u64))
+    record_history(mut h3, i_bucket_at(first + 4u64, I_MIN), i_charging(55u64))
+    let split = charging_sessions(h3, now, 720u64)
+    assert split.len() == 2u64
+    i_expect_session(split[0], i_bucket_at(first, I_MIN), i_bucket_at(first, I_MIN), 50u64, 50u64, 1u64, 0u64)
+    i_expect_session(split[1], i_bucket_at(first + 4u64, I_MIN), i_bucket_at(first + 4u64, I_MIN), 55u64, 55u64, 1u64, 0u64)
+}
+
+test "insights history runtime recent: expiry deadline follows shared freshness gate" {
+    let n = 1000u64
+    let max_age = INSIGHTS_RUNTIME_MAX_AGE_NS
+    let fresh = empty_history()
+    record_history(mut fresh, i_bucket_at(n - 2u64, I_MIN), i_discharging(80u64))
+    record_history(mut fresh, i_bucket_at(n, I_MIN), i_discharging(77u64))
+    let newest = i_bucket_at(n, I_MIN)
+    let .Some(deadline) = history_runtime_recent_deadline_ns(fresh, newest, 24u64, max_age) else {
+        assert false
+        return
+    }
+    assert deadline == newest + max_age
+    assert history_runtime_recent_deadline_ns(fresh, newest + max_age, 24u64, max_age) == .Some(deadline)
+    assert history_runtime_recent_deadline_ns(fresh, newest + max_age + 1u64, 24u64, max_age) is .None
+    assert history_runtime_recent_deadline_ns(fresh, newest + 2u64 * I_HOUR, 24u64, max_age) is .None
+
+    // Fresh summary but no usable runtime trend: the view hides the runtime and
+    // the controller schedules no expiry timer.
+    let no_trend = empty_history()
+    record_history(mut no_trend, i_bucket_at(n, I_MIN), i_discharging(77u64))
+    assert history_runtime_minutes_recent(no_trend, newest, 24u64, max_age) is .None
+    assert history_runtime_recent_deadline_ns(no_trend, newest, 24u64, max_age) is .None
+
+    // A newer charging sample blocks the runtime and the deadline together.
+    let charging = empty_history()
+    record_history(mut charging, i_bucket_at(n - 2u64, I_MIN), i_discharging(80u64))
+    record_history(mut charging, i_bucket_at(n, I_MIN), i_discharging(77u64))
+    record_history(mut charging, i_bucket_at(n + 1u64, I_MIN), i_charging(79u64))
+    let charging_now = i_bucket_at(n + 1u64, 2u64 * I_MIN)
+    assert history_runtime_minutes_recent(charging, charging_now, 24u64, max_age) is .None
+    assert history_runtime_recent_deadline_ns(charging, charging_now, 24u64, max_age) is .None
+
+    // Unsupported hours, zero time and an overflowing deadline fail closed.
+    assert history_runtime_recent_deadline_ns(fresh, newest, 23u64, max_age) is .None
+    assert history_runtime_recent_deadline_ns(fresh, 0u64, 24u64, max_age) is .None
+    let top = empty_history()
+    let top_bucket = std.u64.MAX / I_BUCKET
+    record_history(mut top, i_bucket_at(top_bucket - 2u64, I_MIN), i_discharging(80u64))
+    record_history(mut top, i_bucket_at(top_bucket, I_MIN), i_discharging(77u64))
+    assert history_runtime_minutes_recent(top, std.u64.MAX, 24u64, max_age) == .Some(255u64)
+    assert history_runtime_recent_deadline_ns(top, std.u64.MAX, 24u64, max_age) is .None
+}
+
+test "insights csv: raw export bytes match the 13-column string contract" {
+    assert INSIGHTS_CSV_INITIAL_CAPACITY == 174u64 + 8640u64 * 103u64
+    let levels = empty_history()
+    let loads = empty_load_history()
+    let capacity = empty_capacity_history()
+    let b = I_SET_DAY_BUCKET
+    let now = i_bucket_at(b + 2u64, I_MIN)
+    assert history_csv_bytes(levels, loads, capacity, 0u64).len() == 0u64
+
+    record_history(mut levels, i_bucket_at(b - 1u64, I_MIN), i_discharging(66u64))
+    record_load(mut loads, i_bucket_at(b - 1u64, 10u64 * I_SEC), .Some(21i64))
+    record_capacity(mut capacity, i_bucket_at(b - 1u64, 2u64 * I_MIN), CapacityReading {
+        design_mah: 5000u32,
+        full_mah: 4325u32,
+    })
+    record_history(mut levels, i_bucket_at(b, I_MIN), i_charging(70u64))
+    record_load(mut loads, i_bucket_at(b, 20u64 * I_SEC), .Some(2000i64))
+    record_capacity(mut capacity, i_bucket_at(b, 30u64 * I_SEC), CapacityReading {
+        design_mah: 5000u32,
+        full_mah: 5500u32,
+    })
+    let csv = history_csv(levels, loads, capacity, now)
+    let raw = history_csv_bytes(levels, loads, capacity, now)
+    assert raw.len() == csv.len()
+    assert raw.len() > INSIGHTS_CSV_HEADER.len()
+    let i: u64 = 0u64
+    while i < raw.len() {
+        assert raw[i] == csv.byte(i)
+        i += 1u64
+    }
+    let text = std.text.from_utf8(raw) ?? ""
+    assert text == csv
+    assert i_count_newlines(text) == 3u64
+    let lines = text.split("\n")
+    let j: u64 = 0u64
+    while j < 3u64 {
+        assert lines[j].split(",").len() == 13u64
+        j += 1u64
+    }
 }
