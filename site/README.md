@@ -1,133 +1,126 @@
 # Clot website
 
-Static, self-contained website for Clot. It is a plain `index.html` +
-`styles.css` site with no JavaScript, no analytics, no cookies, no external
-fonts and no external resources (fonts and images are local files). Outbound
-links are plain anchors to the public GitHub repository, its `SECURITY.md` and
-the private security advisory form. Download, Homebrew and donation items remain
-deliberately marked as not yet available.
+Static, script-free site for Clot: plain `index.html` + `styles.css`, local OpenMono
+fonts and local artwork only. No JavaScript, analytics, cookies, third-party requests,
+download buttons, Homebrew card or donation link. Outbound links are plain anchors to
+GitHub (repository, `SECURITY.md`, advisory form, docs, license, notices, OFL,
+`CONTRIBUTING.md`).
 
-**Status (26 December 2026):** **published** with GitHub Pages at the
-canonical URL [https://hazem-samak.github.io/clot/](https://hazem-samak.github.io/clot/),
-served from the orphan `gh-pages` branch (site root built from `site/` via
-`git subtree split`). A read-only `curl` check on 26 December 2026 returned
-HTTP 200. Clot is still in development: the source repository is public at
-[https://github.com/Hazem-Samak/clot](https://github.com/Hazem-Samak/clot)
-(frozen 0.12.0 code commit `fca9fbf`; docs/verification/publication commit `2dbd002`;
-subsequent docs/site/packaging commits leave app code and tests unchanged), but there is no
-GitHub release/tag, signed DMG, Homebrew cask or notarized binary yet.
+**Status:** published via GitHub Pages at
+[https://hazem-samak.github.io/clot/](https://hazem-samak.github.io/clot/) from the
+orphan `gh-pages` branch (site root from `site/` via `git subtree split`; HTTP 200 on
+26 December 2026). Source is public at
+[https://github.com/Hazem-Samak/clot](https://github.com/Hazem-Samak/clot). No GitHub
+release/tag, signed DMG, Homebrew cask or notarized binary exists. This redesign is not
+yet pushed to `gh-pages`.
+
+## Structure and anchors
+
+- **Hero** (`#hero-title`): "Your battery, told straight."; primary call **Build from
+  source** → `#build`. Right column is a script-free preview stage with an Auto /
+  Light / Dark control (caption: native 0.12.0 preview with synthetic readings).
+- **Facts strip**: read-only, 30 days, no network, GPL-3.0-only.
+- **Battery Info** (`#battery-info`): prominent second section; `<picture>` swaps
+  `assets/battery-info-light.png` / `battery-info-dark.png` with `prefers-color-scheme`.
+  Caption: offline native render with synthetic readings.
+- **What Clot does** (`#features`): four rows (At a glance, System Load,
+  History, Charge limit).
+- **Choose your build** (`#preview`): four-row table (Build, Shows, Changes, Saves).
+  ARIA table roles keep it a table when rows stack at ≤760 px.
+- **Build from source** (`#build`, alias `#download`, heading id `download-title`):
+  terminal block, three notes, callout on manual login items, charge-limit recovery and
+  the off-limit `blood test` warning.
+- **Tested on one Mac** (`#hardware`), **Local by default** (`#privacy`, `#security`),
+  **License** (`#license`, with `#donate` on "No donations are collected."), footer.
+- **Legacy IDs kept:** `#top`, `#main`, `#hero-title`, `#features`,
+  `#features-title`, `#preview`, `#preview-title`, `#hardware`, `#hardware-title`,
+  `#privacy`, `#privacy-title`, `#download`, `#download-title`, `#license`,
+  `#license-title`, `#donate`. New: `#battery-info`, `#battery-info-title`,
+  `#security`, `#build`.
+
+## Preview stage
+
+- Clipped native radios `#pv-auto` (default), `#pv-light`, `#pv-dark` share
+  `name="pv-theme"` in a `<fieldset>` with an `.sr-only` legend; labels are the
+  segmented control. Arrow keys work natively; the focus ring is drawn on the label via
+  `#pv-…:focus-visible ~ .pv-bar label[for="pv-…"]`.
+- `#pv-auto` follows `prefers-color-scheme`; Light/Dark override the preview only.
+  Sibling rules swap `.pv-img-light` / `.pv-img-dark` with `display`, so the hidden
+  image leaves the accessibility tree and each keeps its own alt text.
+- Stage colours match the renders: light `#f9f5f2` / ink `#241318`; dark `#180e12` /
+  ink `#f5f2f0`; `--pv-*` also sets bar tint, hairline, border and shadow.
+- **Alignment:** the menu-bar strip spans the stage; `.pv-menubar` and `.pv-device`
+  share 44 px gutters, and `.pv-menubar-inner` uses `padding-inline: 3.39%`, matching
+  the render's right content inset (24 / 708). The 67% item's right edge aligns with the
+  popover panel's right edge at every width; below 520 px gutters become 0 and the
+  percentage holds alignment. Measured in Chromium: 1440 px → 1243.37 vs 1243.38 px;
+  390 px → 360.93 vs 360.94 px. Re-measure these, the gutters and `--pv-*` colours if
+  the popover renders change. The menu-bar item is `aria-hidden`.
 
 ## Files
 
 | Path | Purpose |
 | --- | --- |
-| `index.html` | Single-page site: features, preview boundary, hardware and limitations, privacy, download placeholders, optional donation placeholder, license. |
-| `styles.css` | Light and dark themes derived from `docs/design-palette.md`, responsive layout, local `@font-face` rules. |
-| `assets/clot-icon.png` | Copy of `assets/clot-icon-1024.png` (Clot application artwork, GPL-3.0-only). |
-| `assets/popover-light.png`, `assets/popover-dark.png` | Copies of the simulated Phase 10 preview screenshots in `docs/` (0.11.9 layout; the 0.12.0 screens are not pictured); captioned as simulated in the page. |
-| `assets/fonts/OpenMono-Regular.ttf`, `OpenMono-SemiBold.ttf`, `OFL.txt` | Unmodified OpenMono v1.002 fonts with the SIL Open Font License 1.1. SHA-256 hashes match `menubar/fonts/README.md`. |
+| `index.html`, `styles.css` | Page and styles: palette from `docs/design-palette.md`, OpenMono headings with system sans body, preview control, responsive rules. |
+| `assets/clot-icon.png` | Copy of `assets/clot-icon-1024.png` (GPL-3.0-only). |
+| `assets/popover-light.png`, `popover-dark.png` | Native 0.12.0 popover views (708×826) rendered offscreen with synthetic readings. The website and GitHub README share these files. |
+| `assets/battery-info-light.png`, `battery-info-dark.png` | Native NSView Retina renders of 0.12.0 Battery Info (1008×1344, 504×672 layout, synthetic readings; offline render, not a live capture). Used by the showcase `<picture>` and root README via `site/assets/`. |
+| `assets/fonts/` | Unmodified OpenMono v1.002 Regular/SemiBold + `OFL.txt` (SIL OFL 1.1); hashes match `menubar/fonts/README.md`. |
 
-No local design-reference images (`docs/design-dropdown-mock-*.png`) and no
-other repository screenshots are used. The obsolete `docs/history-*.png`,
-`docs/power-*.png` (footer claimed History clears on quit) and the pre-0.12.0
-Settings screenshots are not used here; the history and power image files
-were removed from `docs/` on 26 December 2026.
+`docs/design-dropdown-mock-*.png`, `docs/history-*.png`, `docs/power-*.png` and older
+Settings/Notifications/guide renders are not used.
 
-## Preview locally
-
-From the repository root:
+## Build instructions
 
 ```sh
-python3 -m http.server 8000 --directory site
-# open http://localhost:8000/ in a browser
+git clone https://github.com/Hazem-Samak/clot.git
+cd clot
+./packaging/build-local.sh              # read-only monitor → build/Clot.app
+./packaging/build-local.sh --popover    # opt-in 0.12.0 preview → build/Phase-10/Clot.app
 ```
 
-Opening `site/index.html` directly as a `file://` URL also renders the page,
-but some browsers restrict local `@font-face` loading under `file://`; the text
-then falls back to the system monospace stack. Use the local HTTP server above
-for an exact font check. Toggle macOS Appearance between Light and Dark to
-check both palettes; the popover image switches via `<picture>` and
-`prefers-color-scheme`.
+Default: standard read-only app 0.4.0 (`local.clot.menubar`). `--popover`: opt-in Phase 10
+preview 0.12.0 / 120 (`local.clot.menubar.preview10`). The wrapper reuses Blood 0.0.22 if
+installed, else temporarily downloads the official arm64 archive, verifies its pinned
+SHA-256 before extraction, and removes it on exit; `--offline` forbids the download and
+requires installed Blood 0.0.22. Needs an Apple silicon Mac with Apple Command Line
+Tools; no Apple account. It ad-hoc signs and verifies, and never installs, launches,
+registers at login or publishes. Manual login: move the app to Applications, open once,
+add under System Settings → General → Login Items. Offline checks:
+`./menubar/build.sh --test`; never run unfiltered `blood test` at the root.
 
-## Deployment (current setup) and remaining owner actions
+## Preview locally and checks
 
-**Current hosting.** GitHub Pages serves the site from the orphan `gh-pages`
-branch at the repository root, built from `site/` with `git subtree split`
-(push the split commit to `gh-pages`; Pages is configured for that branch).
-Canonical URL: `https://hazem-samak.github.io/clot/` (also set as the GitHub
-repository homepage). There is no custom domain. Page loads as static files
-with no build step or server-side code. Do not deploy from a fork or a modified
-copy under the Clot name.
+```sh
+python3 -m http.server 8000 --bind 127.0.0.1 --directory site
+```
 
-To publish later `site/` changes: update `site/`, validate locally, then
-refresh `gh-pages` from `site/` (for example, `git subtree split --prefix=site
--b gh-pages-tmp` followed by a fast-forward push of that commit to `gh-pages`)
-and confirm the Pages URL returns HTTP 200 with the expected content. Keep the
-site source and `gh-pages` in sync.
+Check before every change: no scripts, inline handlers, iframes or external resources;
+unique IDs, working anchors, legacy IDs present; no horizontal overflow at 320, 360,
+375, 390, 520, 768, 1024 and 1440 px; table stacks at ≤760 px; terminal wraps without
+sideways scrolling on mobile; both OS schemes and all preview states; arrow keys,
+focus rings, skip link; menu-bar/popover alignment; Battery Info pair present at
+1008×1344 and loading via `<picture>`; README image paths resolve. Contrast: light ink
+16.4:1, muted `#66535a` 6.6:1, accent `#b80d28` 6.2:1, white on `#b80d28` 6.7:1; dark ink
+17.0:1, muted `#b7a9ae` 8.4:1, accent `#ff7a86` 7.6:1, white on `#c8102e` 5.9:1; terminal
+`#f5f2f0` 17.0:1 on `#1a0d12`. Checked with a local server
+and headless Chromium/Playwright in both schemes using the real Battery Info PNGs; no
+app launched, no hardware test.
 
-1. **Repository and security links are live.** `index.html` links the public
-   repository `https://github.com/Hazem-Samak/clot` (nav, source card, footer
-   and security panel), its policy at
-   `https://github.com/Hazem-Samak/clot/blob/main/SECURITY.md`, and private
-   vulnerability reporting at
-   `https://github.com/Hazem-Samak/clot/security/advisories/new`. The site
-   does not link the `.github/ISSUE_TEMPLATE/` files directly; GitHub surfaces
-   those on the repository's new-issue page. License and notices remain in the
-   repository (`LICENSE`, `THIRD_PARTY_NOTICES.md`, `SECURITY.md`,
-   `docs/release.md`).
-2. **Remaining placeholders in `index.html`:**
-   - Replace the "DMG coming soon" block with the actual signed, notarized and
-     stapled `Clot-<version>.dmg` link and its published SHA-256 **only after
-     the release exists**. There is no GitHub release or tag today. Prefer a
-     relative link to the file on the same host or a link to the GitHub release
-     asset.
-   - Replace "Not yet published" for Homebrew only after the tap is live and
-     the cask has been tested. The cask template is in the repository only.
-   - Add the verified donation URL only when the maintainer supplies one. Keep
-     donations optional, outside the download path, and never gate features.
-   - Update the version/build strings when a new release or preview ships. Do
-     not claim a stable release, notarization, broader hardware support or
-     unverified features before they are true.
-   - Update the "Tested and targeted" and "What has been verified — and what
-     has not" text if the release verification record changes.
-3. **Check claims against the release.** The page deliberately says: Phase 10
-   preview 0.12.0 (build 120, built locally and offline-verified; no released
-   binary), ad-hoc local previews only, charge-limit control restricted to
-   Mac16,12 on macOS 27.3 (26C62), physical cutoff observed only at 80%, 100%
-   simulated only, Launch at Login blocked on ad-hoc builds, no stable public
-   binary release. Keep those caveats until the corresponding work is done and
-   documented.
-   - **History/privacy wording and publication state were reconciled.** The
-     page describes History format v2 (battery level/flags, System Load,
-     aggregate design/full-charge capacity per five-minute bucket), CSV export
-     on click to `~/Downloads`, Battery Info, onboarding and menu-bar display
-     options; the recorded final offline verification (26 December 2026) is
-     noted; the source repository is linked as public while download/Homebrew/
-     donation remain placeholders. The screenshots are still the simulated
-     0.11.9 layout and the caption says so. **Before or after any further
-     change, re-check every count, claim and privacy item against the actual
-     built tree**; the 0.12.0 UI has not been live-tested or visually verified.
-4. **No analytics decision.** The site has none and should stay that way unless
-   the maintainer explicitly chooses otherwise and updates the privacy wording.
-   Do not add third-party fonts, embeds, trackers or CDNs. Outbound `<a>` links
-   to GitHub are allowed; external scripts, stylesheets, fonts, images or
-   trackers are not.
-5. **Verify after deploy:** page loads with no console errors and no requests
-   to third-party origins for page resources; Light and Dark modes both pass
-   contrast checks; keyboard focus is visible; the layout holds at ~360 px,
-   ~768 px and desktop widths; every link resolves; no placeholder token such
-   as `TODO` or `OWNER` remains in rendered text (the donation placeholder is
-   intentional). The offline validation script checks HTML structure, IDs,
-   local assets, scripts, external resource URLs and in-page anchors; outbound
-   anchor URLs (GitHub repo/security/issues) are expected and should return
-   HTTP 200 when checked.
+## Deploy and maintain
 
-## Maintenance notes
-
-- Keep the palette in sync with `docs/design-palette.md` if it changes.
-- If OpenMono is updated, replace the font files and `OFL.txt` together and
-  update the hashes in `menubar/fonts/README.md` and this directory.
-- If a screenshot is refreshed, copy the new simulated render from `docs/` and
-  re-check the alt text and caption.
-- The page must not link to `docs/design-dropdown-mock-*.png`; those design
-  references are excluded from distribution pending separate clearance.
+- **Publishing:** Pages serves `gh-pages` at the repository root. After approval and updating
+  `site/`, refresh it from `site/` (e.g. `git subtree split --prefix=site -b gh-pages-tmp`
+  then fast-forward push to `gh-pages`) and confirm the canonical URL and assets load.
+- **Claims to keep true:** 0.12.0 in development; no signed binary/DMG/Homebrew; no
+  donations collected; charge control only on Mac16,12 / macOS 27.3 (26C62); 0.12.0
+  offline-verified only; last live run 0.11.9 (25 December 2026); offline totals 39
+  menu/state, 39 panel, 283 preview, 12 policy, both bridges, 38 charge-status cases, 62
+  PowerUI guards; Launch at Login blocked on ad-hoc builds. When a signed release
+  exists, replace the hero fineprint, build lede and comparison copy with real
+  download/checksum info while keeping build-from-source; add a donation URL only if the
+  maintainer supplies one, outside the build path.
+- **No analytics or third-party assets.** Keep palette, fonts, README (it mirrors copy,
+  quick start, Battery Info render; docs link its `## Privacy and where data lives` and
+  `## License` headings) and the popover stage geometry/alt/caption in sync. Never link
+  `docs/design-dropdown-mock-*.png`.
