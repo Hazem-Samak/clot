@@ -822,6 +822,12 @@ flight), and **Manual refresh only — reading unavailable** when automatic
 updates are unavailable. The standard dropdown shows the hint as a row; the
 popover and status item include it in the tooltip and accessibility label.
 
+If Clot cannot schedule a retry, the retry hint clears. If a source update
+cannot be queued, Clot hides the previous reading and switches to manual
+refresh. A read started before that failure cannot restore the old value.
+Use **Refresh** or wake the Mac to read again. Relaunch Clot to retry
+automatic updates.
+
 ## Source layout
 
 - `main.blood` starts the monitor and connects the existing read-only adapter.

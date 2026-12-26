@@ -635,9 +635,8 @@ priv fn schedule_retry_timer(p_ptr: std.ffi.Ptr<u8>, delay: f64) -> bool needs {
 }
 
 /// Enqueues at most one asynchronous event 7 as a zero-delay run-loop timer. Returns false when
-/// the timer cannot be scheduled; that failure marks automatic updates unavailable, clears any
-/// pending dispatch in the reducer state, and invalidates the prior reading so a lost update is
-/// never presented as current. Manual refresh and wake remain available.
+/// a failed timer invalidates an automatic update. In manual mode, a pending request can
+/// still run when the in-flight read completes.
 priv fn enqueue_dispatch_timer(p_ptr: std.ffi.Ptr<u8>) -> bool needs { ClotSys, std.Unsafe } {
     let p = read_platform(p_ptr)
     if !p.alive { return true }
@@ -657,9 +656,11 @@ priv fn enqueue_dispatch_timer(p_ptr: std.ffi.Ptr<u8>) -> bool needs { ClotSys, 
         .None => {
             let fallback = read_platform(p_ptr)
             if !fallback.alive || !fallback.dispatch_timer.is_null() { return true }
-            if menu_dispatch_timer_failed(mut fallback.state) == 0u32 { return true }
+            // A pending manual refresh can still run on completion. Save the
+            // cleared dispatch flag even when no repaint is needed.
+            let action = menu_dispatch_timer_failed(mut fallback.state)
             write_platform(p_ptr, fallback)
-            false
+            (action & ACT_RENDER) == 0u32
         }
     }
 }

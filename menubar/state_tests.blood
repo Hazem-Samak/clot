@@ -826,4 +826,63 @@ test "dispatch timer failure invalidates prior reading and preserves manual and 
     assert sleep.stale
     assert !sleep.automatic
     assert sleep.reading.percentage is .None
+
+    // A dispatch failure while the startup read is still in flight invalidates that read.
+    let late_good = menu_initial()
+    assert menu_transition(mut late_good, T_EVT_START_AUTO, t_good_80()) == (T_F_READ | T_F_RENDER)
+    assert menu_transition(mut late_good, T_EVT_SOURCE, t_good_80()) == T_F_ENQUEUE
+    assert menu_dispatch_timer_failed(mut late_good) == T_F_RENDER
+    assert !late_good.automatic
+    assert late_good.stale
+    assert !late_good.retrying
+    assert late_good.reading.percentage is .None
+    // The pre-failure completion is discarded instead of becoming fresh or alerting.
+    assert menu_transition(mut late_good, T_EVT_DONE, t_good_80()) == 0u32
+    assert late_good.stale
+    assert !late_good.retrying
+    assert late_good.reading.percentage is .None
+    assert menu_transition(mut late_good, T_EVT_RETRY, t_good_80()) == 0u32
+
+    // A late invalid completion is discarded too: no stale reading and no retry timer.
+    let late_invalid = menu_initial()
+    assert menu_transition(mut late_invalid, T_EVT_START_AUTO, t_good_80()) == (T_F_READ | T_F_RENDER)
+    assert menu_transition(mut late_invalid, T_EVT_SOURCE, t_good_80()) == T_F_ENQUEUE
+    assert menu_dispatch_timer_failed(mut late_invalid) == T_F_RENDER
+    assert menu_transition(mut late_invalid, T_EVT_DONE, t_unavailable_ac()) == 0u32
+    assert late_invalid.stale
+    assert !late_invalid.retrying
+    assert late_invalid.reading.percentage is .None
+    assert late_invalid.reading.external_power == ExternalPower.Unknown
+    assert menu_transition(mut late_invalid, T_EVT_RETRY, t_unavailable_ac()) == 0u32
+    // Manual recovery after a discarded completion still reads and becomes fresh.
+    assert menu_transition(mut late_invalid, T_EVT_MANUAL, t_discharging_45()) == T_F_READ
+    assert menu_transition(mut late_invalid, T_EVT_DONE, t_discharging_45()) == T_F_RENDER
+    assert !late_invalid.stale
+    assert !late_invalid.retrying
+    assert late_invalid.reading == t_discharging_45()
+
+    // A new manual request while the invalidated read is still in flight stays pending;
+    // its late completion starts exactly one recovery read.
+    let manual_wait = menu_initial()
+    assert menu_transition(mut manual_wait, T_EVT_START_AUTO, t_good_80()) == (T_F_READ | T_F_RENDER)
+    assert menu_transition(mut manual_wait, T_EVT_SOURCE, t_good_80()) == T_F_ENQUEUE
+    assert menu_dispatch_timer_failed(mut manual_wait) == T_F_RENDER
+    assert menu_transition(mut manual_wait, T_EVT_MANUAL, t_good_80()) == T_F_ENQUEUE
+    // A second dispatch-timer failure must not discard that manual follow-up.
+    assert menu_dispatch_timer_failed(mut manual_wait) == 0u32
+    assert manual_wait.stale
+    assert !manual_wait.automatic
+    assert manual_wait.reading.percentage is .None
+    // The old completion is discarded but consumes the pending manual request into one read.
+    assert menu_transition(mut manual_wait, T_EVT_DONE, t_good_80()) == T_F_READ
+    assert manual_wait.stale
+    assert manual_wait.reading.percentage is .None
+    assert menu_transition(mut manual_wait, T_EVT_DONE, t_discharging_45()) == T_F_RENDER
+    assert !manual_wait.stale
+    assert !manual_wait.retrying
+    assert manual_wait.reading == t_discharging_45()
+    assert menu_transition(mut manual_wait, T_EVT_DONE, t_good_80()) == 0u32
+    // The absent timer cannot claim a later dispatch slot.
+    assert menu_transition(mut manual_wait, T_EVT_MANUAL, t_good_80()) == T_F_READ
+    assert menu_transition(mut manual_wait, T_EVT_MANUAL, t_good_80()) == T_F_ENQUEUE
 }
