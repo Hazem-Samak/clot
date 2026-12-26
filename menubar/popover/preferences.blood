@@ -104,6 +104,12 @@ priv fn preference_action(this: std.ffi.Ptr<u8>, cmd: Sel, sender: Obj) needs { 
         PopSys.close_settings(window, sender)
         return
     }
+    if cmd.raw == ClotSys.sel_register_name(c"clotShowWelcome:").raw {
+        // Reopens the reusable Welcome tour without changing settings or clearing the seen flag.
+        // Settings stays open behind the tour so Done still closes it afterward.
+        present_onboarding_window(ptr)
+        return
+    }
     if cmd.raw == ClotSys.sel_register_name(c"clotAlerts:").raw {
         open_alerts(ptr)
         return

@@ -274,7 +274,7 @@ test_mode() {
     cp "$REPO/menubar/popover/guide.blood" "$REPO/menubar/popover/guide_tests.blood" "$STAGE/"
     cp "$REPO/menubar/popover/connected_tests.blood" "$STAGE/"
     cp "$WORK/src/package.blood" "$REPO/battery.blood" "$STAGE/"
-    test_suite 290
+    test_suite 292
     # Keep the simulated policy in its own package, outside all app and CLI builds.
     STAGE="$WORK/policy-tests"; mkdir "$STAGE"
     for f in package policy policy_tests; do
@@ -297,7 +297,7 @@ test_mode() {
 build_mode() {
     if [ "$POPOVER" = 1 ]; then
         ID=local.clot.menubar.preview10
-        VERSION=0.12.0 BUILD=120
+        VERSION=0.12.1 BUILD=121
         [ -n "$OUT" ] || OUT="$REPO/build/Phase-10/Clot.app"
     elif [ "$PREVIEW" = 1 ]; then
         ID=local.clot.menubar.preview9

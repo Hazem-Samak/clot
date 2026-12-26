@@ -1,6 +1,6 @@
 Package {
     name: "clot"
-    version: "0.12.0"
+    version: "0.12.1"
     entry: "clot.main"
     ffi: Ffi {
         symbols: [
@@ -339,6 +339,7 @@ Package {
             "clotOnboardingNext:",
             "clotOnboardingBack:",
             "clotOnboardingSkip:",
+            "clotShowWelcome:",
             "clot_surface_action",
             "NSButton",
             "NSSegmentedControl",
