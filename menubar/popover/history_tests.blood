@@ -1913,3 +1913,46 @@ test "history inspect caption worst cases fit the footer at the oldest 30-day bu
         assert power_text.len == 36u64
     }
 }
+
+test "history ring-boundary queries keep wrap order and hide future samples" {
+    // now_bucket % 8640 == 0: the newest slot is ring index 0 and the oldest
+    // scanned slot wraps to index 1. Future-dated slots stay hidden until now
+    // reaches them, and oldest/middle samples stay in their columns.
+    let now_bucket = 103_680u64
+    assert now_bucket % HISTORY_BUCKET_COUNT == 0u64
+    let h = empty_history()
+    let newest_at = t_bucket_start(now_bucket) + 2u64 * T_MIN
+    // Leave bucket now_bucket - 8639 free: it shares ring index 1 with the
+    // future bucket now_bucket + 1 and would be overwritten by it.
+    let oldest_bucket = now_bucket - (HISTORY_BUCKET_COUNT - 2u64)
+    let oldest_at = t_bucket_start(oldest_bucket) + T_MIN
+    let mid_bucket = now_bucket - 130u64
+    let mid_at = t_bucket_start(mid_bucket) + 2u64 * T_MIN
+    let future_bucket = now_bucket + 1u64
+    let future_at = t_bucket_start(future_bucket) + T_MIN
+    record_history(mut h, newest_at, t_reading(80u64, ChargeState.Charging))
+    record_history(mut h, oldest_at, t_reading(40u64, ChargeState.Discharging))
+    record_history(mut h, mid_at, t_reading(60u64, ChargeState.NotCharging))
+    record_history(mut h, future_at, t_reading(90u64, ChargeState.Charging))
+    assert h.newest_ns == future_at
+
+    let now = t_bucket_start(now_bucket) + 4u64 * T_MIN
+    assert history_summary(h, now, 720u64) == t_summary(40u64, 80u64, 3u64, 80u64, newest_at, oldest_at)
+    assert history_column(h, now, 720u64, 71u64) == t_point(80u64, true)
+    assert history_column(h, now, 720u64, 70u64) == t_point(60u64, false)
+    assert history_column(h, now, 720u64, 0u64) == t_point(40u64, false)
+
+    assert history_summary(h, now, 24u64) == t_summary(60u64, 80u64, 2u64, 80u64, newest_at, mid_at)
+    assert history_column(h, now, 24u64, 71u64) == t_point(80u64, true)
+    assert history_column(h, now, 24u64, 39u64) == t_point(60u64, false)
+    assert history_column(h, now, 24u64, 0u64) is .None
+
+    assert history_summary(h, now, 6u64) == t_summary(80u64, 80u64, 1u64, 80u64, newest_at, newest_at)
+    assert history_column(h, now, 6u64, 71u64) == t_point(80u64, true)
+    assert history_column(h, now, 6u64, 70u64) is .None
+
+    // Once now reaches the future bucket, that sample becomes the newest one.
+    assert history_summary(h, future_at, 6u64) == t_summary(80u64, 90u64, 2u64, 90u64, future_at, newest_at)
+    assert history_column(h, future_at, 6u64, 71u64) == t_point(90u64, true)
+    assert history_column(h, future_at, 6u64, 70u64) == t_point(80u64, true)
+}

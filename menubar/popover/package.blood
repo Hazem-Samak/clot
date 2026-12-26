@@ -1,6 +1,6 @@
 Package {
     name: "clot"
-    version: "0.12.0"
+    version: "0.12.1"
     entry: "clot.main"
     ffi: Ffi {
         symbols: [
@@ -288,7 +288,7 @@ Package {
             "clot_history_export",
             "clot_history_read",
             "clot_history_read_detailed",
-            "clot_history_save",
+            "clot_history_save_checked",
             "clot_history_upgrade_save",
             "clot_history_clear",
             "clotReminder:",
@@ -332,6 +332,8 @@ Package {
             "clotHistoryDone:",
             "clotHistoryClear:",
             "clotHistoryInspect:",
+            "clotHistoryPrevious:",
+            "clotHistoryNext:",
             "clotBatteryInfo:",
             "clotInsightsDone:",
             "clotInsightsExport:",
@@ -339,6 +341,7 @@ Package {
             "clotOnboardingNext:",
             "clotOnboardingBack:",
             "clotOnboardingSkip:",
+            "clotShowWelcome:",
             "clot_surface_action",
             "NSButton",
             "NSSegmentedControl",

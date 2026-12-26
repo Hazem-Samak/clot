@@ -173,23 +173,36 @@ priv fn capacity_summary(h: CapacityHistory, now: u64, hours: u64) -> Option<Cap
     if now == 0u64 { return .None }
     let .Some(span) = capacity_buckets_per_column(hours) else { return .None }
     let current = now / HISTORY_BUCKET_NS
+    let limit = HISTORY_COLUMN_COUNT * span
+    let steps = if current + 1u64 < limit { current + 1u64 } else { limit }
     let count: u64 = 0u64
     let design_mah: u32 = 0u32
     let full_mah: u32 = 0u32
     let peak_full_mah: u32 = 0u32
     let first_ns: u64 = 0u64
     let last_ns: u64 = 0u64
-    for offset in 0..(HISTORY_COLUMN_COUNT * span) {
-        if current < offset { break }
-        let .Some(slot) = capacity_lookup(h, now, current - offset) else { continue }
-        if count == 0u64 {
-            design_mah = slot.design_mah
-            full_mah = slot.full_mah
-            last_ns = slot.last_ns
+    let bucket_start = current * HISTORY_BUCKET_NS
+    let index = current % HISTORY_BUCKET_COUNT
+    for step in 0..steps {
+        let slot = h.buckets[index]
+        if slot.last_ns != 0u64 && slot.last_ns <= now
+            && slot.last_ns >= bucket_start
+            && slot.last_ns - bucket_start < HISTORY_BUCKET_NS {
+            if count == 0u64 {
+                design_mah = slot.design_mah
+                full_mah = slot.full_mah
+                last_ns = slot.last_ns
+            }
+            first_ns = slot.last_ns
+            if slot.full_mah > peak_full_mah { peak_full_mah = slot.full_mah }
+            count += 1u64
         }
-        first_ns = slot.last_ns
-        if slot.full_mah > peak_full_mah { peak_full_mah = slot.full_mah }
-        count += 1u64
+        bucket_start = bucket_start.wrapping_sub(HISTORY_BUCKET_NS)
+        if index == 0u64 {
+            index = HISTORY_BUCKET_COUNT - 1u64
+        } else {
+            index -= 1u64
+        }
     }
     if count == 0u64 { return .None }
     .Some(CapacitySummary {
@@ -218,15 +231,28 @@ priv fn capacity_column(
     let .Some(span) = capacity_buckets_per_column(hours) else { return .None }
     let current = now / HISTORY_BUCKET_NS
     let back = (HISTORY_COLUMN_COUNT - 1u64 - column) * span
-    for step in 0..span {
-        if current < back + step { break }
-        if capacity_lookup(h, now, current - back - step) is .Some(slot) {
+    if current < back { return .None }
+    let start = current - back
+    let steps = if start + 1u64 < span { start + 1u64 } else { span }
+    let bucket_start = start * HISTORY_BUCKET_NS
+    let index = start % HISTORY_BUCKET_COUNT
+    for step in 0..steps {
+        let slot = h.buckets[index]
+        if slot.last_ns != 0u64 && slot.last_ns <= now
+            && slot.last_ns >= bucket_start
+            && slot.last_ns - bucket_start < HISTORY_BUCKET_NS {
             return .Some(CapacityPoint {
                 full_mah: slot.full_mah,
                 design_mah: slot.design_mah,
                 health_percent: capacity_health_percent(slot.full_mah, slot.design_mah),
                 last_ns: slot.last_ns,
             })
+        }
+        bucket_start = bucket_start.wrapping_sub(HISTORY_BUCKET_NS)
+        if index == 0u64 {
+            index = HISTORY_BUCKET_COUNT - 1u64
+        } else {
+            index -= 1u64
         }
     }
     .None

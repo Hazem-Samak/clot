@@ -57,7 +57,7 @@ stage_build() {
         if [ "$POPOVER" = 1 ]; then
             cp "$REPO/menubar/popover/notifications.m" "$REPO/menubar/popover/history_file.m" "$STAGE/"
             variant="$variant menubar/preview/onboarding_model.blood"
-            for unit in package content surface selection guide controls preferences preferences_view window_presentation appearance appearance_model history history_model health_model insights_model history_store history_io history_protection history_view insights insights_view load_model runtime_model power power_model capacity_reader live_power cycles_model flow_model alerts alerts_model alerts_view reminder reminder_model onboarding_view onboarding; do
+            for unit in package content surface selection guide controls preferences preferences_view window_presentation appearance appearance_model history history_model health_model insights_model history_store history_io history_protection history_navigation history_view insights insights_view load_model runtime_model power power_model capacity_reader live_power cycles_model flow_model alerts alerts_model alerts_view reminder reminder_model onboarding_view onboarding; do
                 variant="$variant menubar/popover/$unit.blood"
             done
         else
@@ -89,6 +89,7 @@ stage_panel() {
     run blood check
     run blood lint
     run blood build --release -o "$WORK/out/ClotLimit"
+    check_local_only "$WORK/out/ClotLimit" 0
     nm -u "$WORK/out/ClotLimit" > "$WORK/panel-imports" || die "cannot inspect panel"
     if grep -Eq '_(IOService|IOConnect|AppleSMC|SMC|Authorization|setuid|seteuid|system$|execv|posix_spawn)' "$WORK/panel-imports"; then
         die "forbidden panel import"
@@ -130,6 +131,23 @@ check_dest() {
         [ "$id" = "$ID" ] && [ "$ex" = Clot ] || die "not an identified Clot menu-bar bundle: $OUT"
     fi
     { [ ! -e "$PARENT" ] || [ -d "$PARENT" ]; } && { [ ! -L "$PARENT" ] || [ -d "$PARENT" ]; } || die "output parent is not a usable directory: $PARENT"
+}
+# Inspect the full symbol table: linked-in Objective-C functions do not appear
+# in nm -u. This catches accidental dependencies, not dynamic lookups.
+check_local_only() {
+    nm "$1" > "$WORK/symbols" || die "cannot inspect symbols: $1"
+    [ -s "$WORK/symbols" ] || die "empty symbol table: $1"
+    bad=$(awk -v history="$2" '
+        {
+            s = $NF
+            sub(/^_+/, "", s)
+            sub(/\$.*/, "", s)
+            if (!history && s ~ /^clot_history_/) print $NF
+            if (s ~ /^(socket|connect|connectx|getaddrinfo|sendto|recvfrom|nw_connection_.*|CFHTTPStream.*|CFReadStreamCreateForHTTPRequest)$/ ||
+                $NF ~ /OBJC_CLASS_\$_(NSURLSession|NSURLConnection|NWConnection)$/) print $NF
+        }
+    ' "$WORK/symbols") || die "cannot scan symbols: $1"
+    [ -z "$bad" ] || die "unexpected network or History symbols in $1: $bad"
 }
 check_imports() {
     nm -u "$1" > "$WORK/nm" 2>"$WORK/nm.err" || die "nm -u failed: $(cat "$WORK/nm.err" 2>/dev/null)"
@@ -228,7 +246,7 @@ test_suite() {
 }
 test_mode() {
     make_work; check_blood; stage_test
-    test_suite 39
+    test_suite 42
     stage_cli_tests
     test_suite 23
     STAGE="$WORK/panel-tests"; mkdir "$STAGE"
@@ -243,6 +261,7 @@ test_mode() {
         cp "$REPO/menubar/preview/$f.blood" "$REPO/menubar/preview/${f}_tests.blood" "$STAGE/"
     done
     cp "$REPO/menubar/popover/appearance_model.blood" "$REPO/menubar/popover/appearance_tests.blood" "$STAGE/"
+    cp "$REPO/menubar/popover/history_navigation.blood" "$REPO/menubar/popover/history_navigation_tests.blood" "$STAGE/"
     cp "$REPO/menubar/popover/history_model.blood" "$REPO/menubar/popover/history_tests.blood" "$STAGE/"
     cp "$REPO/menubar/popover/health_model.blood" "$REPO/menubar/popover/health_tests.blood" "$STAGE/"
     cp "$REPO/menubar/popover/insights_model.blood" "$REPO/menubar/popover/insights_tests.blood" "$STAGE/"
@@ -256,7 +275,7 @@ test_mode() {
     cp "$REPO/menubar/popover/guide.blood" "$REPO/menubar/popover/guide_tests.blood" "$STAGE/"
     cp "$REPO/menubar/popover/connected_tests.blood" "$STAGE/"
     cp "$WORK/src/package.blood" "$REPO/battery.blood" "$STAGE/"
-    test_suite 290
+    test_suite 314
     # Keep the simulated policy in its own package, outside all app and CLI builds.
     STAGE="$WORK/policy-tests"; mkdir "$STAGE"
     for f in package policy policy_tests; do
@@ -275,11 +294,13 @@ test_mode() {
     sh "$REPO/menubar/experimental/panel/fixtures/test.sh"
     sh "$REPO/menubar/popover/fixtures/window-presentation/test.sh" dev
     sh "$REPO/menubar/popover/fixtures/window-presentation/test.sh" release
+    sh "$REPO/menubar/popover/fixtures/history-io/test.sh" dev
+    sh "$REPO/menubar/popover/fixtures/history-io/test.sh" release
 }
 build_mode() {
     if [ "$POPOVER" = 1 ]; then
         ID=local.clot.menubar.preview10
-        VERSION=0.12.0 BUILD=120
+        VERSION=0.12.1 BUILD=121
         [ -n "$OUT" ] || OUT="$REPO/build/Phase-10/Clot.app"
     elif [ "$PREVIEW" = 1 ]; then
         ID=local.clot.menubar.preview9
@@ -297,6 +318,7 @@ build_mode() {
     run blood check
     run blood build --release -o "$WORK/out/Clot"
     check_imports "$WORK/out/Clot"
+    check_local_only "$WORK/out/Clot" "$POPOVER"
     if [ "$EXPERIMENT" = 1 ]; then stage_panel; fi
     install "$WORK/out/Clot"
     printf 'built: %s\n' "$OUT"

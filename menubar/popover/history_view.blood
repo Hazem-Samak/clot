@@ -40,6 +40,15 @@ priv const HISTORY_BUTTON_GAP: f64 = 12.0f64
 priv const HISTORY_CLEAR_FALLBACK_W: f64 = 128.5f64
 priv const HISTORY_NOTE_MIN_W: f64 = 232.0f64
 
+/// Legend-row navigation controls; 28 x 24 pt minimum, above the footer warning and Clear.
+priv const HISTORY_LEGEND_CENTER: f64 = 316.0f64
+priv const HISTORY_LEGEND_TEXT_LEFT: f64 = 248.0f64
+priv const HISTORY_LEGEND_SECOND_W: f64 = 82.0f64
+priv const HISTORY_NAV_MIN_W: f64 = 28.0f64
+priv const HISTORY_NAV_MIN_H: f64 = 24.0f64
+priv const HISTORY_NAV_GAP: f64 = 4.0f64
+priv const HISTORY_NAV_TEXT_GAP: f64 = 8.0f64
+
 /// Chart card and plot geometry (top-based layout converted through overview_rect).
 priv const HISTORY_CARD_TOP: f64 = 104.0f64
 priv const HISTORY_CARD_H: f64 = 196.0f64
@@ -260,6 +269,15 @@ priv fn history_clear_button(target: Obj, font: Obj, tint: Obj) -> Option<Obj> n
     .Some(button)
 }
 
+/// Quiet icon-only navigation button targeting clotHistoryPrevious:/clotHistoryNext:
+/// with a ⌘[ / ⌘] shortcut and explicit enabled state. Returns an autoreleased button.
+priv fn history_nav_button(target: Obj, symbol: str, action: Sel, font: Obj, tint: Obj, key: str, a11y: str, help: str, enabled: bool) -> Option<Obj> needs { ClotSys, PopSys, std.mem.Arena } {
+    let .Some(button) = pop_footer_button("", symbol, target, action, font, tint, key, a11y, help) else { return .None }
+    if button.raw == 0u64 { return .None }
+    ClotSys.set_enabled(button, enabled)
+    .Some(button)
+}
+
 /// Builds one transparent, borderless button covering a chart column's 5.5 x 144 pt plot slot.
 /// The column index (0..71) is stored as the NSControl tag and read back by history_action via
 /// clotHistoryInspect:; the button draws nothing, but keeps a tooltip, VoiceOver label and help
@@ -314,6 +332,9 @@ priv fn load_bar(root: Obj, pal: HistoryPalette, col: u64, point: LoadStats, sca
 /// when nonempty it replaces the second footnote in the primary text color, the selected column
 /// gets a quiet capsule behind its bar, and all 72 columns get transparent inspection buttons
 /// over the plot. With no selection, the Battery legend row shows a quiet inspect hint.
+/// Compact Previous/Next buttons in the legend row move between recorded columns,
+/// start at latest when nothing is selected, disable at empty/endpoints, and expose
+/// accessible labels/help plus ⌘[ / ⌘] shortcuts.
 priv fn history_view(target: Obj, data: HistoryData, now: u64, hours: u64, load: bool, runtime: str, power: PowerSnapshot, cycles: str, stamp: str, history_state: HistoryState, save_failed: bool, inspect: i64, inspect_text: str) -> Option<Obj> needs { ClotSys, PopSys, OverviewSys, std.mem.Arena } {
     if target.raw == 0u64 { return .None }
     let tok = ClotSys.pool_push()
@@ -329,6 +350,25 @@ priv fn history_view(target: Obj, data: HistoryData, now: u64, hours: u64, load:
     }
     let inspect_valid = inspect >= 0i64 && inspect < HISTORY_COLUMN_COUNT.to_i64()
     let inspect_col = if inspect_valid { inspect.to_u64() } else { 0u64 }
+    // One scan feeds the visible count, latest column and both navigation targets.
+    let nav = history_nav_summary(data, now, window_hours, load, inspect)
+    let nav_previous = nav.previous
+    let nav_next = nav.next
+    let nav_has_data = nav.latest.is_some()
+    let prev_help_text = if nav_previous.is_some() {
+        if inspect_valid { "Show the previous recorded column (⌘[)." } else { "Show the latest recorded column (⌘[)." }
+    } else if nav_has_data {
+        "No earlier recorded column."
+    } else {
+        "No recorded columns to navigate."
+    }
+    let next_help_text = if nav_next.is_some() {
+        if inspect_valid { "Show the next recorded column (⌘])." } else { "Show the latest recorded column (⌘])." }
+    } else if nav_has_data {
+        "No newer recorded column."
+    } else {
+        "No recorded columns to navigate."
+    }
     let dark = overview_is_dark()
     let .Some(pal) = history_palette(dark) else { return .None }
 
@@ -373,6 +413,25 @@ priv fn history_view(target: Obj, data: HistoryData, now: u64, hours: u64, load:
     let clear_h = if clear_measured.size.height > 0.0f64 { clear_measured.size.height } else { 24.0f64 }
     let clear_x = done_x - HISTORY_BUTTON_GAP - clear_w
     let clear_top = HISTORY_FOOTER_CENTER - clear_h / 2.0f64
+
+    // Compact navigation controls at the right of the legend row; 28 x 24 pt minimum,
+    // above the footer warning and Clear. Disabled buttons explain why in help text, and
+    // history_action re-checks the summary so a stale shortcut cannot move selection.
+    let .Some(prev_button) = history_nav_button(target, "chevron.left", ClotSys.sel_register_name(c"clotHistoryPrevious:"), font_button, pal.text_secondary, "[", "Previous recorded column", prev_help_text, nav_previous.is_some()) else { return .None }
+    let prev_measured = PopSys.popui_frame(prev_button)
+    let prev_w = if prev_measured.size.width > HISTORY_NAV_MIN_W { prev_measured.size.width } else { HISTORY_NAV_MIN_W }
+    let prev_h = if prev_measured.size.height > HISTORY_NAV_MIN_H { prev_measured.size.height } else { HISTORY_NAV_MIN_H }
+    let prev_top = HISTORY_LEGEND_CENTER - prev_h / 2.0f64
+    let .Some(next_button) = history_nav_button(target, "chevron.right", ClotSys.sel_register_name(c"clotHistoryNext:"), font_button, pal.text_secondary, "]", "Next recorded column", next_help_text, nav_next.is_some()) else { return .None }
+    let next_measured = PopSys.popui_frame(next_button)
+    let next_w = if next_measured.size.width > HISTORY_NAV_MIN_W { next_measured.size.width } else { HISTORY_NAV_MIN_W }
+    let next_h = if next_measured.size.height > HISTORY_NAV_MIN_H { next_measured.size.height } else { HISTORY_NAV_MIN_H }
+    let next_top = HISTORY_LEGEND_CENTER - next_h / 2.0f64
+    let next_x = HISTORY_WIDTH - HISTORY_MARGIN - next_w
+    let prev_x = next_x - HISTORY_NAV_GAP - prev_w
+    let legend_text_raw_w = prev_x - HISTORY_NAV_TEXT_GAP - HISTORY_LEGEND_TEXT_LEFT
+    let legend_text_w = if legend_text_raw_w > 0.0f64 { legend_text_raw_w } else { 0.0f64 }
+
     // Raw space between the 24 pt left margin and the 12 pt gutter before Clear History… .
     // The footnote frames clamp to that raw width (and to 0) instead of expanding to the
     // HISTORY_NOTE_MIN_W target, so a wider future or fallback Clear History… button can never
@@ -411,17 +470,12 @@ priv fn history_view(target: Obj, data: HistoryData, now: u64, hours: u64, load:
     let last_tip = if load { "Time to empty at the recent discharge rate. Requires at least 10 minutes and a drop of 3 percentage points on battery." } else { "Latest observed battery level." }
 
     // Several five-minute buckets share one bar in the 24-hour, 7-day and 30-day views.
-    let single_col = 0u64
-    let visible_bars = 0u64
-    for scan in 0..HISTORY_COLUMN_COUNT {
-        let present = if load { load_column(data.loads, now, window_hours, scan).is_some() }
-            else { history_column_sample(data.levels, now, window_hours, scan).is_some() }
-        if present {
-            single_col = scan
-            visible_bars += 1
-        }
+    let visible_bars = nav.visible
+    let single_col = match nav.latest {
+        .Some(column) => column,
+        .None => 0u64,
     }
-    let single = visible_bars == 1
+    let single = visible_bars == 1u64
 
     // --- Owned (+1) root view ----------------------------------------------------------------
     let view_cls = OverviewSys.nsview_cls()
@@ -463,6 +517,14 @@ priv fn history_view(target: Obj, data: HistoryData, now: u64, hours: u64, load:
     OverviewSys.set_frame(metric, move metric_frame)
     OverviewSys.add_subview(root, metric)
 
+    // Navigation controls sit in the legend row without covering the plot.
+    let prev_frame = overview_rect(prev_x, prev_top, prev_w, prev_h, HISTORY_HEIGHT)
+    OverviewSys.set_frame(prev_button, move prev_frame)
+    OverviewSys.add_subview(root, prev_button)
+    let next_frame = overview_rect(next_x, next_top, next_w, next_h, HISTORY_HEIGHT)
+    OverviewSys.set_frame(next_button, move next_frame)
+    OverviewSys.add_subview(root, next_button)
+
     // --- Chart card: guides, axis labels and bars --------------------------------------------
     let scope = history_scope_label(window_hours)
     let sample_text = if samples == 1 { "1 reading" } else { "${samples} readings" }
@@ -477,10 +539,15 @@ priv fn history_view(target: Obj, data: HistoryData, now: u64, hours: u64, load:
     } else {
         "Battery history chart for the ${scope}: no readings yet"
     }
-    let chart_a11y_text = if inspect_valid {
-        "${chart_summary}. Column ${inspect_col + 1u64} of ${HISTORY_COLUMN_COUNT} selected. Select a bar to inspect its reading; columns run oldest to newest."
+    let nav_chart_hint = if nav_has_data {
+        " Use Previous and Next (Command-[ and Command-]) to move between recorded columns."
     } else {
-        "${chart_summary}. Select a bar to inspect its reading; columns run oldest to newest."
+        ""
+    }
+    let chart_a11y_text = if inspect_valid {
+        "${chart_summary}. Column ${inspect_col + 1u64} of ${HISTORY_COLUMN_COUNT} selected. Select a bar to inspect its reading; columns run oldest to newest.${nav_chart_hint}"
+    } else {
+        "${chart_summary}. Select a bar to inspect its reading; columns run oldest to newest.${nav_chart_hint}"
     }
     let chart_a11y = nsstr(chart_a11y_text)
     if chart_a11y.raw == 0u64 {
@@ -705,10 +772,14 @@ priv fn history_view(target: Obj, data: HistoryData, now: u64, hours: u64, load:
     }
     let second_color = if inspect_active || restore_problem { pal.text_primary } else { pal.text_secondary }
     let second_font = if restore_problem && !inspect_active { font_footer_notice } else { font_footer }
+    let legend_tip = "Select any bar to inspect its reading and time. Use Previous and Next (⌘[ / ⌘]) to move between recorded columns."
+    let sample_tip = "System Load samples in the selected range. Use Previous and Next (⌘[ / ⌘]) to move between recorded columns."
+    // Use the shorter hint if wide measured buttons leave less than the full caption width.
+    let legend_hint = if legend_text_w >= 146.0f64 { "Select a bar to inspect" } else { "Select a bar" }
     let footer_ok = power_ok && history_add_text(root, 37.0f64, 308.0f64, 108.0f64, 16.0f64, legend, "", font_legend, pal.text_secondary, OVERVIEW_ALIGN_LEFT, detail)
-        && history_add_text(root, 161.0f64, 308.0f64, 92.0f64, 16.0f64, other, "", font_legend, pal.text_secondary, OVERVIEW_ALIGN_LEFT, other_detail)
-        && (load || inspect_active || history_add_text(root, 270.0f64, 308.0f64, 210.0f64, 16.0f64, "Select a bar to inspect", "", font_legend, pal.text_secondary, OVERVIEW_ALIGN_RIGHT, "Select any bar to inspect its reading and time."))
-        && (!load || history_add_text(root, 270.0f64, 308.0f64, 210.0f64, 16.0f64, sample_text, "", font_legend, pal.text_secondary, OVERVIEW_ALIGN_RIGHT, "System Load samples in the selected range."))
+        && history_add_text(root, 161.0f64, 308.0f64, HISTORY_LEGEND_SECOND_W, 16.0f64, other, "", font_legend, pal.text_secondary, OVERVIEW_ALIGN_LEFT, other_detail)
+        && (load || inspect_active || history_add_text(root, HISTORY_LEGEND_TEXT_LEFT, 308.0f64, legend_text_w, 16.0f64, legend_hint, "", font_legend, pal.text_secondary, OVERVIEW_ALIGN_RIGHT, legend_tip))
+        && (!load || history_add_text(root, HISTORY_LEGEND_TEXT_LEFT, 308.0f64, legend_text_w, 16.0f64, sample_text, "", font_legend, pal.text_secondary, OVERVIEW_ALIGN_RIGHT, sample_tip))
         && history_add_text(root, HISTORY_MARGIN, 438.0f64, footer_w, 15.0f64, retention_text, retention_a11y, retention_font, pal.text_secondary, OVERVIEW_ALIGN_LEFT, retention_tip)
         && history_add_text(root, HISTORY_MARGIN, 454.0f64, footer_w, 15.0f64, second_text, "", second_font, second_color, OVERVIEW_ALIGN_LEFT, second_tip)
     if !footer_ok {

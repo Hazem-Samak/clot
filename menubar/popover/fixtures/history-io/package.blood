@@ -1,0 +1,23 @@
+Package {
+    name: "clot"
+    version: "0.0.0"
+    entry: "clot.main"
+    ffi: Ffi {
+        symbols: [
+            "clot_history_path",
+            "clot_history_read_detailed",
+            "clot_history_save_checked",
+            "clot_history_upgrade_save",
+            "clot_history_clear",
+            "clot_fixture_replace",
+            "clot_fixture_delete",
+            "clot_fixture_exists"
+        ]
+        macos: Link {
+            c_sources: ["history_file.m", "fixture.m"]
+            c_flags: ["-fobjc-arc", "-Wall", "-Wextra", "-Werror"]
+            frameworks: ["Foundation"]
+        }
+    }
+    toolchain: "0.0.22"
+}

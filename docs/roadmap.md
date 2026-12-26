@@ -2,7 +2,7 @@
 
 **Updated 26 December 2026.** Clot is a free, native macOS battery monitor.
 Distribute GPL-3.0-only source for Apple silicon. Keep the standard app
-read-only, local and usable without an account. The [0.12.0 preview](../menubar/README.md#phase-10-popover)
+read-only, local and usable without an account. The [0.12.1 preview](../menubar/README.md#phase-10-popover)
 is an explicit opt-in.
 
 - **Verified live:** [Phase 20](phase-20-verification.md) covered startup,
@@ -10,18 +10,17 @@ is an explicit opt-in.
   on one Mac. A [follow-up](phase-20-verification.md#follow-up-damaged-and-unsupported-history) covered damaged and
   unknown-format History files. [Phase 13](phase-13-verification.md) covered
   sleep/wake and a daily reminder on 0.11.9.
-- **Verified offline:** the [overnight review](overnight-review.md) covers
-  0.12.0 (120), the four local builds, compatibility guards and native views
-  rendered with synthetic readings. Phase 19 is merged (#2). The current branch
-  passes 403 tests per mode (39 menu/state, 23 CLI policy, 39 panel, 290 preview
-  including 7 History recovery/protection tests, 12 policy), both bridges, 38
-  charge-status cases, 62 PowerUI guards and the window-presentation fixture.
+- **Verified offline:** 0.12.1 (121) passes 430 tests per mode (42 menu/state,
+  23 CLI policy, 39 panel, 314 preview and 12 policy), both bridges, 38
+  charge-status cases, 62 PowerUI guards and the presentation and History
+  I/O fixtures. All four ad-hoc builds passed. The [overnight review](overnight-review.md)
+  records the earlier 0.12.0 results.
   See the [History v2 report](history-v2.md) before trying a different version.
 - **Next:** a 24-hour stability and energy run, other recovery faults,
   more Mac and OS combinations, and external security review.
   Live tests require separate approval.
 
-The checklists track planned work. For features available in the 0.12.0
+The checklists track planned work. For features available in the 0.12.1
 preview, see the [menu-bar guide](../menubar/README.md). Check off an item
 when its behavior has been verified and documented; for investigations,
 record the findings and any remaining limitations. Items below that are
@@ -344,7 +343,7 @@ separate approval. Only items with recorded evidence are checked.
 - [x] CLI offline coverage and latest suite counts: 23 pure CLI policy tests in
   the isolated offline `--test` suite (no `PowerSourcesSys`, FFI manifest or
   live capability); live read remains disabled in root
-  `battery_live_tests.blood.in`. Current `./menubar/build.sh --test` passes
+  `battery_live_tests.blood.in`. At Phase 19, `./menubar/build.sh --test` passed
   39 menu/state, 23 CLI policy, 39 panel, 290 preview (including 7
   recovery/protection tests) and 12 policy tests in development and release —
   403 per mode — plus both bridges, 38 charge-status cases and 62 PowerUI
@@ -373,6 +372,26 @@ separate approval. Only items with recorded evidence are checked.
   other recovery faults remain offline-only or unverified.
 - [ ] Complete the [extended stability plan](compatibility-security.md#73-extended-supervised-stability-test-plan-proposal-requires-fresh-approval)
   with separate approval, including sleep/wake and adapter transitions.
+
+## Phase 21 — Preview 0.12.1 (121)
+
+- [x] Protect ordinary saves when the History file appears, disappears or
+  changes. Explain how to keep unsaved readings and test recovery through
+  the production Blood and Objective-C code with disposable files.
+- [x] Reopen Welcome from Settings, step through recorded chart columns,
+  distinguish sparse coverage from zero, and keep CSV output byte-compatible.
+- [x] Stop advertising an unarmed retry and invalidate stale data when
+  dispatch scheduling fails. Manual refresh and wake can still recover.
+- [x] Measure [History codec and chart costs](history-v2.md#preview-0121-benchmark)
+  and check 31 offscreen [native layouts](../menubar/popover/fixtures/layout/README.md).
+- [x] Check linked symbols, validate the static site in CI and avoid duplicate
+  builds when a PR branch is pushed. Pages deployment still needs approval.
+
+Only offline evidence covers this revision. Five large-copy advisories
+remain: Blood 0.0.22 pointer reads and writes require `Copy` for the History
+snapshot and its fields. Replacing that storage needs a separate design
+and measurements. Live keyboard and VoiceOver checks, real disk conflicts,
+the extended stability run and additional Macs remain open.
 
 ## Verification and approvals
 

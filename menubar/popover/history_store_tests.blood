@@ -3169,7 +3169,7 @@ test "history store crc32 tables match bitwise reference across sizes and splits
         len += 1u64
     }
 
-    // Slicing-by-16 path (>= 1024 bytes): 16-byte chunks, 8-byte tail and odd
+    // Slicing-by-8 and slicing-by-32 paths: aligned chunks and odd
     // tail lengths, plus incremental splits before/inside/after the threshold.
     let big_lens: [u64; 12] = [
         1023u64, 1024u64, 1025u64, 1031u64, 1032u64, 1033u64,
@@ -3337,4 +3337,43 @@ test "history store full window wrap ordering skips stale wrapped slots" {
     // Decoding then re-encoding is a fixed point at the wrap boundary too.
     let again = encode_history_store(data.levels, data.loads, data.capacity, now)
     assert hs_bytes_equal(bytes, again)
+}
+
+test "history store crc32 agrees at the slicing threshold and every tail length" {
+    let bytes: Vec<u8> = Vec.with_capacity(8224u64)
+    for index in 0..8191u64 {
+        bytes.push_byte((index % 251u64).to_u8())
+    }
+    assert history_store_crc32(bytes) == hs_crc32_bitwise(bytes)
+    for index in 8191u64..8224u64 {
+        bytes.push_byte((index % 251u64).to_u8())
+        assert history_store_crc32(bytes) == hs_crc32_bitwise(bytes)
+    }
+}
+
+test "history store duplicate detection handles high buckets and probing collisions" {
+    // The highest representable bucket still fits the compact u32 seen keys.
+    let max_bucket = HISTORY_STORE_MAX_BUCKET
+    let max_at = max_bucket * HS_T_BUCKET + HS_T_MIN
+    let max_record = hs_battery_record(max_bucket, 55u8, 55u8, 55u8, 0u8, max_at, max_at)
+    let single = hs_craft_records(max_record.view_of(), 1u32, [], 0u32)
+    let .Some(data) = decode_history_store(single, max_at) else { assert false; return }
+    assert hs_has_battery(data.levels, max_bucket)
+    let dup_battery_payload = hs_concat(max_record.view_of(), max_record.view_of())
+    let dup_battery = hs_craft_records(dup_battery_payload.view_of(), 2u32, [], 0u32)
+    assert decode_history_store(dup_battery, max_at) is .None
+
+    // Both buckets start at slot 5 in the eight-entry table. The second
+    // must survive probing once, then be rejected when repeated.
+    let a = 50000u64
+    let b = 50001u64
+    let first = hs_load_record(a, 100u32, 1u16, 100u16, hs_bucket_at(a, HS_T_MIN))
+    let second = hs_load_record(b, 100u32, 1u16, 100u16, hs_bucket_at(b, HS_T_MIN))
+    let pair = hs_concat(first.view_of(), second.view_of())
+    let now = hs_bucket_at(b, 2u64 * HS_T_MIN)
+    let ok = hs_craft_records([], 0u32, pair.view_of(), 2u32)
+    assert decode_history_store(ok, now) is .Some(_)
+    let repeats = hs_concat(pair.view_of(), second.view_of())
+    let dup_loads = hs_craft_records([], 0u32, repeats.view_of(), 3u32)
+    assert decode_history_store(dup_loads, now) is .None
 }

@@ -51,11 +51,11 @@ the 26 December 2026 publication, and the source-only release plan):
 | --- | --- |
 | Release plan | **Source-only (actual plan).** Public reviewed source + website; local free build via `./packaging/build-local.sh [--popover]` on macOS arm64 with Command Line Tools (Blood 0.0.22 reused if installed exactly, otherwise official pinned download verified by SHA-256 in a disposable temp directory; `--offline` supported). No Apple account, paid membership, Developer ID, notarization, registration or unsigned binary publishing is required or planned. Binary packaging/Homebrew/signing material is parked optional reference (§4.4, §5, §8). |
 | Phase | Phase 14 Battery Info/CSV and Phase 16 interface work are implemented and offline-verified in the frozen 0.12.0 tree (final `--test` run and all four bundle builds recorded 26 December 2026); Phase 15 research is complete; Phase 18 source repository, website and reviewed-source local build path are published (items 1–3); binary release items 4–8 are **parked, not part of the current plan**. Phases 13 and 17 still contain open live/verification work (see `docs/roadmap.md`). |
-| Current preview (working tree) | Phase 10 preview **0.12.0**, build **120**, bundle ID `local.clot.menubar.preview10`, display name `Clot Preview`, bundle file `Clot.app`, built ad-hoc at `build/Phase-10/Clot.app` by `./menubar/build.sh --popover` (rebuilt 26 December 2026; arm64; `Info.plist` readback 0.12.0/120). **Not signed with a Developer ID, not notarized, not published, and its new UI has not been live-tested.** |
-| Latest recorded live session | The 25 December 2026 supervised session ran the earlier **0.11.9**, build **119** bundle with History format v1 (now historical; see `docs/phase-13-verification.md`). No live session has been run on 0.12.0. |
+| Current preview (working tree) | Phase 10 **0.12.1 (121)**, bundle ID `local.clot.menubar.preview10`, display name `Clot Preview`. `./menubar/build.sh --popover` builds `build/Phase-10/Clot.app`. Verified offline on arm64, ad-hoc only. |
+| Latest recorded live session | [Phase 20](phase-20-verification.md) exercised 0.12.0 (120) with disposable History on Mac16,12 / macOS 27.3. The earlier [Phase 13](phase-13-verification.md) session used 0.11.9 (119). |
 | Standard monitor | **0.4.0**, build **4**, bundle ID `local.clot.menubar`, built ad-hoc at `build/Clot.app` by `./menubar/build.sh` (rebuilt 26 December 2026; arm64; readback confirmed). |
 | Earlier previews | Phase 9 preview 0.9.1 (91, `local.clot.menubar.preview9`); Phase 8.6 preview 0.8.6 (86, `local.clot.menubar.preview86`) — both rebuilt 26 December 2026 with readback confirmed; earlier Phase 10 preview 0.11.9 (119) was the bundle used for the 25 December live session and has been replaced at `build/Phase-10/Clot.app` by the 0.12.0 build. |
-| Next/public version | 0.12.0 / 120 is the current development preview in the public source (code commit `fca9fbf`; docs/verification/publication update `2dbd002`; documentation, site and packaging follow-ups through `9ee8a9a`), not a binary release. There is no tag or GitHub release. Under the source-only plan no binary release is planned; local builds use `./packaging/build-local.sh [--popover]` and the standard/preview identities documented in §4.0. A final public version/build and public identity would only matter for the parked binary path. Do not tag, sign or announce 0.12.0 as a released binary. |
+| Next/public version | Source only. Build locally with `./packaging/build-local.sh [--popover]`. There is no binary release or tag. |
 | Signing | Ad-hoc only for local builds; signing is not part of the source-only release plan. `security find-identity -v -p codesigning` reports **0 valid identities**. No Developer ID, hardened runtime, notarization or stapling exists; the Developer ID path is parked optional reference (§8) for a possible future signed binary release. |
 | Launch at Login | Built-in `SMAppService` Launch at Login is unavailable on ad-hoc builds: status returned NotFound (3) from the build path and a temporary `/Applications` copy (`docs/phase-13-verification.md`). For the source-only plan, users can copy a locally built app to a stable location (for example `/Applications`) and add it manually in **System Settings → General → Login Items & Extensions** (Login Items on macOS 13) — a manual choice with no account or registration; the build script never installs, copies or registers the app. A signed-build Launch at Login test is parked with the binary path. |
 | Network | The standard monitor, CLI and previews contain no network code, telemetry, analytics, accounts or credential handling. |
@@ -64,7 +64,7 @@ the 26 December 2026 publication, and the source-only release plan):
 | Review baseline | `main` at `9ee8a9a` passed [macOS CI](https://github.com/Hazem-Samak/clot/actions/runs/51905239079). Check the PR’s own run before merging. |
 | Notary tooling | `xcrun notarytool` and `xcrun stapler` are present via Command Line Tools; no keychain profile or credentials exist. |
 | CI | The revised `.github/workflows/macos.yml` runs `./packaging/build-local.sh --ci` on `macos-15` (arm64): one pinned Blood 0.0.22 bootstrap (official URL + SHA-256), the offline test suite, and all four local builds (standard, Phase 10 popover, Phase 9 preview, Phase 8.6 experimental), verifying each ad-hoc bundle. It has no release, publishing or upload job and no secrets. |
-| Review build | 0.12.0 / 120 remains experimental. [Updated verification](overnight-review.md#verification) covers all four bundles and 39/39/283/12 tests in each mode. [History v2](history-v2.md) includes a codec benchmark and a modeled downgrade check. Live UI, upgrade and persistence checks remain open. |
+| Review build | [Phase 21](roadmap.md#phase-21--preview-0121-121) covers all four bundles, 430 tests per mode and [History performance](history-v2.md#preview-0121-benchmark). Live testing of 0.12.1 remains open. |
 
 ### Phase 18 roadmap mapping
 
@@ -142,7 +142,7 @@ Done on the public repository: created and pushed ([Hazem-Samak/clot](https://gi
 default branch `main`; code commit `fca9fbf`; docs/verification/publication update `2dbd002`; follow-ups through `9ee8a9a`); private vulnerability reporting
 enabled (PUT 204); issue templates added under `.github/ISSUE_TEMPLATE/`
 (`bug_report.yml` asks for variant/version/build — standard 0.4.0, Phase 9
-0.9.1, Phase 10 0.12.0; latest live session was 0.11.9 — plus macOS build, Mac
+0.9.1, Phase 10 0.12.0 or later; latest live session was 0.12.0 — plus macOS build, Mac
 model, steps, expected vs observed and synthetic-only values; `feature_request.yml`
 covers the problem, proposed behavior and read-only/privacy/safety impact; `config.yml`
 links private vulnerability reporting and `CONTRIBUTING.md`); repository homepage
@@ -332,10 +332,8 @@ page until the separate `gh-pages` deployment is approved and completed.
   research only, conditional on a supervised observation), plugged-in
   charge-limit changes, Intel support, or macOS versions other than the tested
   Mac16,12 on macOS 27.3.
-- State that 0.12.0's new UI (Battery Info, CSV export, History inspection,
-  menu-bar display picker, onboarding, Settings sections, polish/Reduce Motion)
-  has only been checked offline, including offscreen layout probes;
-  the latest recorded live session used 0.11.9/119 and History format v1.
+- Separate the short [0.12.0 live session](phase-20-verification.md) from
+  the offline 0.12.1 verification.
 - Do not claim a download, Homebrew install, automatic updates or donation link
   until each exists and is tested.
 
@@ -391,7 +389,7 @@ launches the app, and never publishes anything.
 - **Default:** standard read-only monitor → `build/Clot.app`
   (`local.clot.menubar`, 0.4.0 / 4). **`--popover`** is the explicit opt-in
   for the Phase 10 preview → `build/Phase-10/Clot.app`
-  (`local.clot.menubar.preview10`, 0.12.0 / 120). The standard build remains
+  (`local.clot.menubar.preview10`, 0.12.1 / 121). The standard build remains
   read-only; preview/experimental code stays in its separately built packages.
 - **Toolchain reuse:** if an exact `blood 0.0.22` is already installed on
   `PATH`, the script reuses it and makes no network request. Otherwise it
@@ -506,7 +504,7 @@ Options and defaults are documented in `packaging/README.md`.
 
 ```sh
 ./menubar/build.sh --test
-./menubar/build.sh --popover                 # → build/Phase-10/Clot.app (0.12.0, ad-hoc)
+./menubar/build.sh --popover                 # → build/Phase-10/Clot.app (0.12.1, ad-hoc)
 packaging/build-dmg.sh --output "$(mktemp -d "${TMPDIR:-/tmp}/clot-dmg.XXXXXX")"
 ```
 

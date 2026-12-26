@@ -26,7 +26,7 @@ On an Apple silicon Mac with Command Line Tools, run this from the checkout:
 ./packaging/build-local.sh
 ```
 
-This creates `build/Clot.app`. To build the experimental 0.12.0 preview
+This creates `build/Clot.app`. To build the experimental 0.12.1 preview
 instead, use `./packaging/build-local.sh --popover`. The [wrapper](../packaging/README.md)
 uses Blood 0.0.22 from your path or verifies a temporary download against
 the pinned SHA-256 before extraction. Add `--offline` to require an installed
@@ -52,8 +52,8 @@ Clot keeps the native styling.
 
 ## Phase 10 popover
 
-Build `./menubar/build.sh --popover` for `build/Phase-10/Clot.app` (0.12.0,
-build 120, `local.clot.menubar.preview10`). The standard monitor and the
+Build `./menubar/build.sh --popover` for `build/Phase-10/Clot.app` (0.12.1,
+build 121, `local.clot.menubar.preview10`). The standard monitor and the
 previous previews remain separate targets. Later previews keep the Phase 10
 path and bundle identity to preserve your preferences.
 
@@ -127,6 +127,13 @@ Normal physical sleep/wake was exercised live on 25 December 2026 (see
 [Phase 13 live verification](../docs/phase-13-verification.md)); the awake-wake
 rule, missed sleep notifications and armed-retry cancellation were not
 triggered and remain covered by offline reducer and presentation tests only.
+
+### What 0.12.1 adds
+
+Reopen **Welcome…** from Settings, step through recorded History columns
+with **⌘[** and **⌘]**, and see when coverage is below 1%. Clot pauses saves
+if another process changes the History file. This preview has been verified
+offline; the last supervised session used 0.12.0.
 
 ### What 0.12.0 adds
 
@@ -312,9 +319,17 @@ shows a matching `History unavailable: …` scope subtitle and says readings
 are in memory only. Relaunching retries restoration; **Clear History…** removes
 `history.bin`, any `history.v1.bin` backup (including a conflicting file at
 either name when removable) and resets the in-memory History for this session.
-The file is never shown as saved or restored data in the meantime. Each accepted reading (battery level 0–100%
+The file is never shown as saved or restored data in the meantime.
+
+**Changes on disk.** If the file appears, disappears or its metadata changes
+while Clot is running, ordinary saves pause. To keep unsaved readings, use
+**Battery Info → Export CSV…** before quitting. Close other copies and
+relaunch to reload the file. **Clear History…** also deletes external changes.
+See [detection limits](../docs/history-v2.md#changes-to-history-while-clot-is-open-0121).
+
+**Recording.** Each accepted reading (battery level 0–100%
 with a valid wall-clock time) is recorded immediately and the whole snapshot
-is saved right away, with no timer or debounce. A capacity sample is recorded
+is saved right away when saving is enabled. A capacity sample is recorded
 only for that same accepted reading, and only when the registry reading is
 valid. Sleep and stale passes record nothing, keep existing History and reset
 the runtime trend; invalid readings record and save nothing and also reset
@@ -369,8 +384,8 @@ chosen appearance change while open. It adds no timer and does not poll.
   Missing capacity records show dashes and an explanatory empty state. The
   chart is accessibility-labeled with the bar count and latest value/age.
 - **Charging Sessions**: approximate sessions inferred from recorded
-  charging buckets; up to two missing five-minute buckets (10 minutes) may
-  bridge one session, while any occupied non-charging bucket ends it. Because
+  charging buckets; each gap of up to two missing five-minute buckets may
+  be bridged, while any occupied non-charging bucket ends it. Because
   only the latest sample's charging state is stored, a session starts at the
   latest sample timestamp of its first charging bucket (the confirmed charging
   representative) and ends at the latest sample timestamp of its last charging
@@ -434,6 +449,10 @@ The standard, Phase 9 and Phase 8.6 builds do not save History.
 
 ### History chart inspection (0.12.0)
 
+In 0.12.1, **Previous** (⌘[) and **Next** (⌘]) skip empty intervals.
+With no selection, either starts at the most recent recorded column.
+The controls stop at the first and last recorded columns.
+
 Click any bar in the Battery or Power chart (or select it with the keyboard or
 VoiceOver and activate it) to inspect that column. A 6 pt capsule marks the
 selected column, and the footer's second note is replaced by a caption in
@@ -488,7 +507,7 @@ unconditional animation was added.
 
 ### First-launch onboarding (0.12.0)
 
-On first launch of the 0.12.0 preview, a five-page window welcomes you:
+On first launch of the preview, a five-page window welcomes you:
 Welcome → Private by Design → History Stays Local → Charge Limit Preview →
 You’re Ready. Each page has a title, short body copy, a “Step N of 5”
 indicator and page dots. The primary button reads **Continue** (Return) on the
@@ -496,7 +515,9 @@ first four pages and **Get Started** (Return) on the last. **Back** appears
 after the first page; **Skip** (Escape) is available on every page.
 
 Finishing with Get Started or choosing Skip writes `ClotOnboardingSeen = true`
-in the preview's defaults domain, and onboarding is not shown again. Missing,
+in the preview's defaults domain, so it stays closed at startup. From 0.12.1,
+**Settings → Welcome…** reopens the tour or brings the current page forward.
+Replaying preserves the completion flag. Missing,
 wrong-typed or false values show it on the next launch. Onboarding explains
 that monitoring is read-only, there are no accounts, telemetry or network
 access, History is local and clearable, the charge-limit preview is
@@ -842,15 +863,17 @@ popover and status item include it in the tooltip and accessibility label.
 
 ## Verification scope
 
-`./menubar/build.sh --test` runs **39 menu/state and presentation, 23 isolated
-CLI policy, 39 panel, 290 preview and 12 isolated
+`./menubar/build.sh --test` runs **42 menu/state and presentation, 23 isolated
+CLI policy, 39 panel, 314 preview and 12 isolated
 [policy](../policy/README.md)** tests in development and release modes. The CLI
 stage copies only `battery.blood`, `report.blood` and `battery_tests.blood`,
 with no `power_sources.blood`, `PowerSourcesSys` or FFI manifest. They use
 synthetic values and do not open a power source or touch the network. The
-current branch run on 26 December 2026 passed 39/23/39/290/12 in development
+0.12.1 run passed 42/23/39/314/12 in development
 and release with zero skips, plus both bridges, 38 charge-status cases and 62
-fake PowerUI cases. **Recorded overnight run (26 December 2026,
+fake PowerUI cases. The presentation and History I/O fixtures passed
+in both modes. The optional [layout check](popover/fixtures/layout/README.md)
+also passed all 31 cases. **Recorded overnight run (26 December 2026,
 [overnight review](../docs/overnight-review.md)): exit 0** — 39/39/283/12 in
 development and release; notification and History file bridges passed; 38
 charge-status cases passed (including separate AddressSanitizer and
@@ -862,7 +885,7 @@ variants (`--popover`, `--preview`, `--experimental`, default standard) built,
 passed `blood check`, `check_imports`, ad-hoc signing and
 `codesign --verify --deep --strict`; the built Phase-10 bundle reads back as
 `local.clot.menubar.preview10` 0.12.0 / 120 (arm64), and the other three as
-0.9.1/91, 0.8.6/86 and 0.4.0/4. The 290-preview composition includes: 40
+0.9.1/91, 0.8.6/86 and 0.4.0/4. The Phase 19 run had 290 preview tests: 40
 battery History, 10 flow, 20 System Load, **33** History store codec (including
 the modeled v1-only downgrade fixture and v1 upgrade cases), **7** history
 protection (restore-state classification, recovery/clear copy and v1 backup

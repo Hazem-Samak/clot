@@ -1,0 +1,449 @@
+namespace clot
+
+// Offline native layout smoke fixture. It calls the production Blood view
+// factories (Settings, onboarding, History, Battery Info) with deterministic
+// synthetic data and AppKit offscreen in light and dark appearances. No live
+// Clot app, PowerSources, PowerUI, preferences, History files, windows or
+// prompts are used. Optional PNG snapshots are written only when the test
+// script passes an output directory outside the repository.
+
+priv const FIXTURE_NOW_NS: u64 = 1_798_286_400_000_000_000u64 // 2026-12-26 12:00:00 UTC
+priv const FIXTURE_BUCKET_NS: u64 = 300_000_000_000u64
+priv const FIXTURE_HOUR_NS: u64 = 3_600_000_000_000u64
+priv const FIXTURE_DAY_NS: u64 = 86_400_000_000_000u64
+priv const FIXTURE_CMD_MASK: i64 = 0x0010_0000i64
+
+priv fn cstr(text: str) -> std.ffi.CStr needs { std.mem.Arena } {
+    try { std.ffi.CStr.from_str(text)? } catch { std.Malformed { .. } => c"" }
+}
+
+priv fn reading(level: u64, charging: bool) -> BatteryReading {
+    if charging {
+        BatteryReading { percentage: .Some(level), charging: .Charging, external_power: .Connected }
+    } else {
+        BatteryReading { percentage: .Some(level), charging: .Discharging, external_power: .Disconnected }
+    }
+}
+
+priv fn populate_recent(mut data: HistoryData) {
+    let b = FIXTURE_BUCKET_NS
+    // Four discharging samples over the last 15 minutes: 78 -> 75%.
+    record_history(mut data.levels, FIXTURE_NOW_NS - 3u64 * b, reading(78u64, false))
+    record_history(mut data.levels, FIXTURE_NOW_NS - 2u64 * b, reading(77u64, false))
+    record_history(mut data.levels, FIXTURE_NOW_NS - b, reading(76u64, false))
+    record_history(mut data.levels, FIXTURE_NOW_NS, reading(75u64, false))
+    // Four synthetic System Load values in tenths of a watt: 4.2, 4.8, 5.4, 6.0 W.
+    record_load(mut data.loads, FIXTURE_NOW_NS - 3u64 * b, .Some(42i64))
+    record_load(mut data.loads, FIXTURE_NOW_NS - 2u64 * b, .Some(48i64))
+    record_load(mut data.loads, FIXTURE_NOW_NS - b, .Some(54i64))
+    record_load(mut data.loads, FIXTURE_NOW_NS, .Some(60i64))
+}
+
+priv fn populate_full(mut data: HistoryData) {
+    populate_recent(mut data)
+    let b = FIXTURE_BUCKET_NS
+    let now = FIXTURE_NOW_NS
+    // Two charging sessions (3 buckets each) older than 6 hours.
+    let old_session = now - 26u64 * FIXTURE_HOUR_NS
+    record_history(mut data.levels, old_session, reading(30u64, true))
+    record_history(mut data.levels, old_session + b, reading(35u64, true))
+    record_history(mut data.levels, old_session + 2u64 * b, reading(40u64, true))
+    let recent_session = now - 7u64 * FIXTURE_HOUR_NS
+    record_history(mut data.levels, recent_session, reading(45u64, true))
+    record_history(mut data.levels, recent_session + b, reading(50u64, true))
+    record_history(mut data.levels, recent_session + 2u64 * b, reading(55u64, true))
+    // Four non-charging high-charge buckets (~3 hours ago), all >= 80%.
+    record_history(mut data.levels, now - 36u64 * b, reading(85u64, false))
+    record_history(mut data.levels, now - 35u64 * b, reading(84u64, false))
+    record_history(mut data.levels, now - 34u64 * b, reading(80u64, false))
+    record_history(mut data.levels, now - 33u64 * b, reading(86u64, false))
+    // Capacity history: design 5000 mAh, peak 4800 mAh, latest 4550 mAh (91%).
+    record_capacity(mut data.capacity, now - 20u64 * FIXTURE_DAY_NS, CapacityReading { design_mah: 5000u32, full_mah: 4800u32 })
+    record_capacity(mut data.capacity, now - 10u64 * FIXTURE_DAY_NS, CapacityReading { design_mah: 5000u32, full_mah: 4700u32 })
+    record_capacity(mut data.capacity, now - 5u64 * FIXTURE_DAY_NS, CapacityReading { design_mah: 5000u32, full_mah: 4600u32 })
+    record_capacity(mut data.capacity, now - FIXTURE_HOUR_NS, CapacityReading { design_mah: 5000u32, full_mah: 4550u32 })
+}
+
+priv fn check_settings(
+    name: std.ffi.CStr,
+    png: std.ffi.CStr,
+    target: Obj,
+    theme: i64,
+    appearance_dark: bool,
+    display: MenuBarDisplay,
+    details: bool,
+    login: LoginStatus,
+    interval: i64,
+    theme_sel: i64,
+    menu_sel: i64,
+    power_sel: i64,
+    details_on: i64,
+    login_on: i64,
+    login_enabled: i64,
+    guidance: str,
+) -> bool needs { ClotSys, PopSys, OverviewSys, SettingsSys, InspectSys, std.mem.Arena } {
+    InspectSys.begin_case(name)
+    if !InspectSys.set_appearance(appearance_dark) { return false }
+    let .Some(view) = preferences_view(target, theme, display, details, login, interval) else { return false }
+    defer ClotSys.objc_release(view)
+    let guidance_expected = !guidance.is_empty()
+    if !InspectSys.check_tree(view, 440.0f64, 590.0f64) { return false }
+    if !InspectSys.expect_appearance(view, appearance_dark) { return false }
+    if !InspectSys.expect_a11y(view, c"Clot settings") { return false }
+    if !InspectSys.expect_text_at_least(view, c"Clot") ||
+        !InspectSys.expect_text_at_least(view, c"Appearance & power") ||
+        !InspectSys.expect_text_at_least(view, c"Appearance") ||
+        !InspectSys.expect_text_at_least(view, c"Power refresh") ||
+        !InspectSys.expect_text_at_least(view, c"Menu bar & startup") ||
+        !InspectSys.expect_text_at_least(view, c"Menu Bar") ||
+        !InspectSys.expect_text_at_least(view, c"Choose the icon, percentage or both.") ||
+        !InspectSys.expect_text_at_least(view, c"Show Battery Details") ||
+        !InspectSys.expect_text_at_least(view, c"Show extra metrics and time estimates.") ||
+        !InspectSys.expect_text_at_least(view, c"Launch at Login") ||
+        !InspectSys.expect_text_at_least(view, c"Open Clot when you sign in to this Mac.") {
+        return false
+    }
+    if guidance_expected {
+        if !InspectSys.expect_text_at_least(view, cstr(guidance)) { return false }
+        if !InspectSys.expect_button(view, c"Open Login Items…", c"clotOpenLoginItems:", 1i64, c"", -1i64) { return false }
+    } else {
+        if !InspectSys.expect_button_count(view, c"Open Login Items…", c"clotOpenLoginItems:", 0i64) { return false }
+    }
+    if !InspectSys.expect_button(view, c"Welcome…", c"clotShowWelcome:", 1i64, c"", -1i64) ||
+        !InspectSys.expect_button(view, c"Notifications…", c"clotAlerts:", 1i64, c"", -1i64) ||
+        !InspectSys.expect_button(view, c"Battery Info…", c"clotBatteryInfo:", 1i64, c"", -1i64) ||
+        !InspectSys.expect_button(view, c"Done", c"clotDone:", 1i64, c"return", 0i64) {
+        return false
+    }
+    if !InspectSys.expect_switch(view, c"Show Battery Details", details_on, 1i64, c"clotDetailsSwitch:") ||
+        !InspectSys.expect_switch(view, c"Launch at Login", login_on, login_enabled, c"clotLoginSwitch:") {
+        return false
+    }
+    if !InspectSys.expect_segmented(view, c"System|Light|Dark", theme_sel, 1i64, c"clotTheme:") ||
+        !InspectSys.expect_segmented(view, c"1s|2s|5s|10s", power_sel, 1i64, c"clotPowerInterval:") ||
+        !InspectSys.expect_segmented(view, c"Icon + %|Icon only|% only", menu_sel, 1i64, c"clotMenuBarDisplay:") {
+        return false
+    }
+    InspectSys.render(view, png)
+}
+
+priv fn check_onboarding(
+    name: std.ffi.CStr,
+    png: std.ffi.CStr,
+    target: Obj,
+    dark: bool,
+    page: OnboardingPage,
+) -> bool needs { ClotSys, PopSys, OverviewSys, InspectSys, std.mem.Arena } {
+    InspectSys.begin_case(name)
+    if !InspectSys.set_appearance(dark) { return false }
+    let .Some(view) = onboarding_view(target, page) else { return false }
+    defer ClotSys.objc_release(view)
+    let index = onboarding_page_index(page)
+    let title = onboarding_title(page)
+    let body = onboarding_body(page)
+    let primary = onboarding_primary_button(page)
+    let step = "Step ${index + 1u64} of ${onboarding_page_count()}"
+    if !InspectSys.check_tree(view, 440.0f64, 380.0f64) { return false }
+    if !InspectSys.expect_appearance(view, dark) { return false }
+    if !InspectSys.expect_a11y(view, c"Clot onboarding") { return false }
+    if !InspectSys.expect_text_at_least(view, cstr(title)) ||
+        !InspectSys.expect_text_at_least(view, cstr(body)) ||
+        !InspectSys.expect_text_at_least(view, cstr(step)) {
+        return false
+    }
+    if !InspectSys.expect_button(view, cstr(primary), c"clotOnboardingNext:", 1i64, c"return", 0i64) ||
+        !InspectSys.expect_button(view, c"Skip", c"clotOnboardingSkip:", 1i64, c"escape", 0i64) {
+        return false
+    }
+    if index == 0u64 {
+        if !InspectSys.expect_button_count(view, c"Back", c"clotOnboardingBack:", 0i64) { return false }
+    } else {
+        if !InspectSys.expect_button(view, c"Back", c"clotOnboardingBack:", 1i64, c"", -1i64) { return false }
+    }
+    InspectSys.render(view, png)
+}
+
+priv fn history_power_snapshot() -> PowerSnapshot {
+    PowerSnapshot { battery: .Some(-42i64), system: .Some(72i64), cycles: .Some(32i64) }
+}
+
+priv fn check_history(
+    name: std.ffi.CStr,
+    png: std.ffi.CStr,
+    target: Obj,
+    dark: bool,
+    data: HistoryData,
+    hours: u64,
+    load: bool,
+    runtime: str,
+    state: HistoryState,
+    save_failed: bool,
+    inspect: i64,
+    inspect_text: str,
+    range_sel: i64,
+    metric_sel: i64,
+    expect_empty: bool,
+    expect_single: bool,
+    expect_blocked_reason: str,
+    expect_save_failed: bool,
+) -> bool needs { ClotSys, PopSys, OverviewSys, InspectSys, std.mem.Arena } {
+    InspectSys.begin_case(name)
+    if !InspectSys.set_appearance(dark) { return false }
+    let .Some(view) = history_view(target, data, FIXTURE_NOW_NS, hours, load, runtime, history_power_snapshot(), "32", "Updated 12:00", state, save_failed, inspect, inspect_text) else { return false }
+    defer ClotSys.objc_release(view)
+    if !InspectSys.check_tree(view, 504.0f64, 484.0f64) { return false }
+    if !InspectSys.expect_appearance(view, dark) { return false }
+    if !InspectSys.expect_a11y(view, if load { c"Power History" } else { c"Battery History" }) { return false }
+    if !InspectSys.expect_text_at_least(view, c"History") ||
+        !InspectSys.expect_text_at_least(view, c"Power snapshot") ||
+        !InspectSys.expect_text_at_least(view, c"Updated 12:00") ||
+        !InspectSys.expect_text_at_least(view, c"BATTERY DRAW") ||
+        !InspectSys.expect_text_at_least(view, c"SYSTEM LOAD") ||
+        !InspectSys.expect_text_at_least(view, c"CYCLES") ||
+        !InspectSys.expect_text_at_least(view, c"4.2 W") ||
+        !InspectSys.expect_text_at_least(view, c"7.2 W") ||
+        !InspectSys.expect_text_at_least(view, c"32") {
+        return false
+    }
+    if !InspectSys.expect_segmented(view, c"6H|24H|7D|30D", range_sel, 1i64, c"clotHistoryRange:") ||
+        !InspectSys.expect_segmented(view, c"Battery|Power", metric_sel, 1i64, c"clotHistoryMetric:") {
+        return false
+    }
+    if !InspectSys.expect_button(view, c"Refresh", c"clotHistoryRefresh:", 1i64, c"r", FIXTURE_CMD_MASK) ||
+        !InspectSys.expect_button(view, c"Clear History…", c"clotHistoryClear:", 1i64, c"", -1i64) ||
+        !InspectSys.expect_button(view, c"Done", c"clotHistoryDone:", 1i64, c"return", 0i64) {
+        return false
+    }
+    let nav = history_nav_summary(data, FIXTURE_NOW_NS, hours, load, inspect)
+    let prev_enabled: i64 = if nav.previous.is_some() { 1i64 } else { 0i64 }
+    let next_enabled: i64 = if nav.next.is_some() { 1i64 } else { 0i64 }
+    if !InspectSys.expect_button(view, c"", c"clotHistoryPrevious:", prev_enabled, c"[", FIXTURE_CMD_MASK) ||
+        !InspectSys.expect_button(view, c"", c"clotHistoryNext:", next_enabled, c"]", FIXTURE_CMD_MASK) {
+        return false
+    }
+    if !InspectSys.expect_action_count(view, c"clotHistoryInspect:", 72i64) ||
+        !InspectSys.expect_tag_range(view, c"clotHistoryInspect:", 72i64) {
+        return false
+    }
+    if expect_empty {
+        if !InspectSys.expect_text_count(view, c"—", 3i64) { return false }
+        if load {
+            if !InspectSys.expect_text_at_least(view, c"Waiting for valid System Load readings.") ||
+                !InspectSys.expect_text_at_least(view, c"0 readings") ||
+                !InspectSys.expect_text_at_least(view, c"Runtime needs 10+ min and 3% drop.") {
+                return false
+            }
+        } else {
+            if !InspectSys.expect_text_at_least(view, c"No readings yet") ||
+                !InspectSys.expect_text_at_least(view, c"Clot will plot new battery readings here.") ||
+                !InspectSys.expect_text_at_least(view, c"Select a bar to inspect") {
+                return false
+            }
+        }
+    } else if load {
+        if !InspectSys.expect_text_at_least(view, c"AVERAGE LOAD") ||
+            !InspectSys.expect_text_at_least(view, c"PEAK LOAD") ||
+            !InspectSys.expect_text_at_least(view, c"EST. RUNTIME") ||
+            !InspectSys.expect_text_at_least(view, c"5.1 W") ||
+            !InspectSys.expect_text_at_least(view, c"6.0 W") ||
+            !InspectSys.expect_text_at_least(view, c"4 readings") {
+            return false
+        }
+        if !runtime.is_empty() {
+            if !InspectSys.expect_text_at_least(view, cstr(runtime)) ||
+                !InspectSys.expect_text_at_least(view, c"Runtime uses recent battery drain.") {
+                return false
+            }
+        }
+    } else {
+        if !InspectSys.expect_text_at_least(view, c"LOW") ||
+            !InspectSys.expect_text_at_least(view, c"HIGH") ||
+            !InspectSys.expect_text_at_least(view, c"LATEST OBSERVED") ||
+            !InspectSys.expect_text_count(view, c"75%", 2i64) ||
+            !InspectSys.expect_text_at_least(view, c"78%") {
+            return false
+        }
+        if expect_single {
+            if !InspectSys.expect_text_at_least(view, c"History has started") ||
+                !InspectSys.expect_text_at_least(view, c"More bars will appear") ||
+                !InspectSys.expect_text_at_least(view, c"as readings arrive.") {
+                return false
+            }
+        }
+    }
+    if !inspect_text.is_empty() {
+        if !InspectSys.expect_text_at_least(view, cstr(inspect_text)) { return false }
+    }
+    if state == .ChangedOnDisk {
+        if !InspectSys.expect_text_at_least(view, c"Export CSV in Battery Info; relaunch.") ||
+            !InspectSys.expect_detail(view, c"Saved History file changed on disk.", c"memory only") {
+            return false
+        }
+    } else if !expect_blocked_reason.is_empty() {
+        if !InspectSys.expect_text_at_least(view, cstr(expect_blocked_reason)) ||
+            !InspectSys.expect_text_at_least(view, c"Relaunch to retry, or Clear History…") ||
+            !InspectSys.expect_detail(view, cstr(expect_blocked_reason), c"left untouched") {
+            return false
+        }
+    } else if expect_save_failed {
+        if !InspectSys.expect_text_at_least(view, c"History couldn’t be saved.") ||
+            !InspectSys.expect_detail(view, c"History couldn’t be saved.", c"v1 backup") {
+            return false
+        }
+    } else {
+        if !InspectSys.expect_text_at_least(view, c"History is kept for 30 days.") { return false }
+    }
+    InspectSys.render(view, png)
+}
+
+priv fn check_insights(
+    name: std.ffi.CStr,
+    png: std.ffi.CStr,
+    target: Obj,
+    dark: bool,
+    data: HistoryData,
+    offset: Option<i64>,
+    state: HistoryState,
+    save_failed: bool,
+    expect_empty: bool,
+) -> bool needs { ClotSys, PopSys, OverviewSys, InspectSys, std.mem.Arena } {
+    InspectSys.begin_case(name)
+    if !InspectSys.set_appearance(dark) { return false }
+    let .Some(view) = insights_view(target, data, FIXTURE_NOW_NS, offset, state, save_failed) else { return false }
+    defer ClotSys.objc_release(view)
+    if !InspectSys.check_tree(view, 504.0f64, 672.0f64) { return false }
+    if !InspectSys.expect_appearance(view, dark) { return false }
+    if !InspectSys.expect_a11y(view, c"Battery Info") { return false }
+    if !InspectSys.expect_text_at_least(view, c"Battery Info") ||
+        !InspectSys.expect_text_at_least(view, c"Battery Health") ||
+        !InspectSys.expect_text_at_least(view, c"Charging Sessions") ||
+        !InspectSys.expect_text_at_least(view, c"Daily Energy") ||
+        !InspectSys.expect_text_at_least(view, c"High Charge") {
+        return false
+    }
+    if !InspectSys.expect_button(view, c"Export CSV…", c"clotInsightsExport:", 1i64, c"", -1i64) ||
+        !InspectSys.expect_button(view, c"Done", c"clotInsightsDone:", 1i64, c"return", 0i64) {
+        return false
+    }
+    let utc_only = offset.is_none()
+    if expect_empty {
+        if !InspectSys.expect_text_at_least(view, c"No capacity readings yet") ||
+            !InspectSys.expect_text_at_least(view, c"Capacity readings will appear as Clot records battery data.") ||
+            !InspectSys.expect_text_at_least(view, c"0 SESSIONS · 30 DAYS") ||
+            !InspectSys.expect_text_at_least(view, c"No charging sessions recorded yet.") ||
+            !InspectSys.expect_text_at_least(view, c"Energy estimates will appear as System Load readings are recorded.") ||
+            !InspectSys.expect_text_at_least(view, c"Time at or above 80%: —") ||
+            !InspectSys.expect_text_at_least(view, c"No battery level readings recorded in the last 30 days.") ||
+            !InspectSys.expect_text_at_least(view, c"Runtime (24h): Not enough recent on-battery data") ||
+            !InspectSys.expect_text_at_least(view, c"LAST 30 DAYS · EST. HEALTH = FULL ÷ DESIGN") ||
+            !InspectSys.expect_text_at_least(view, if utc_only { c"LAST 7 DAYS · ESTIMATE · UTC" } else { c"LAST 7 DAYS · ESTIMATE" }) ||
+            !InspectSys.expect_text_count(view, c"—", 4i64) {
+            return false
+        }
+    } else {
+        if !InspectSys.expect_text_at_least(view, c"≈91%") ||
+            !InspectSys.expect_text_at_least(view, c"5000 mAh") ||
+            !InspectSys.expect_text_at_least(view, c"4550 mAh") ||
+            !InspectSys.expect_text_at_least(view, c"5%") ||
+            !InspectSys.expect_text_at_least(view, c"30 DAYS · LATEST 1H AGO · EST. = FULL ÷ DESIGN") ||
+            !InspectSys.expect_text_at_least(view, c"2 SESSIONS · 30 DAYS") ||
+            !InspectSys.expect_text_at_least(view, c"45% → 55%") ||
+            !InspectSys.expect_text_at_least(view, c"10m · 7h ago") ||
+            !InspectSys.expect_text_at_least(view, c"30% → 40%") ||
+            !InspectSys.expect_text_at_least(view, c"10m · 1d 2h ago") ||
+            !InspectSys.expect_a11y_contains(view, c"net change +10 percentage points", 2i64) ||
+            !InspectSys.expect_text_at_least(view, c"Last 7 days: 1.7 Wh") ||
+            !InspectSys.expect_text_at_least(view, c"4 of 2016 intervals · <1% coverage") ||
+            !InspectSys.expect_text_at_least(view, c"Today: 1.7 Wh (partial day)") ||
+            !InspectSys.expect_text_at_least(view, c"Time at or above 80%: 20m") ||
+            !InspectSys.expect_text_at_least(view, c"of 1h 10m observed") ||
+            !InspectSys.expect_text_at_least(view, c"4 of 14 recorded intervals · 29% of recorded time") ||
+            !InspectSys.expect_text_at_least(view, c"Runtime (24h): 6h 15m") {
+            return false
+        }
+    }
+    if state == .Malformed && !save_failed {
+        if !InspectSys.expect_text_at_least(view, c"Last 30 days · History unavailable: damaged file") ||
+            !InspectSys.expect_text_at_least(view, c"Readings are in memory only. Relaunch to retry, or use Clear History…") ||
+            !InspectSys.expect_detail(view, c"Last 30 days · History unavailable: damaged file", c"left untouched") {
+            return false
+        }
+    }
+    if save_failed {
+        if !InspectSys.expect_text_at_least(view, c"Last 30 days · unsaved changes on this Mac") ||
+            !InspectSys.expect_detail(view, c"Last 30 days · unsaved changes on this Mac", c"could not be saved") {
+            return false
+        }
+    } else if state == .ChangedOnDisk {
+        if !InspectSys.expect_text_at_least(view, c"Use Export CSV before quitting, then relaunch to reload History.") ||
+            !InspectSys.expect_detail(view, c"Last 30 days · History changed on disk", c"memory only") {
+            return false
+        }
+    } else if !history_state_blocks_save(state) && !expect_empty {
+        if !InspectSys.expect_text_at_least(view, c"Last 30 days · saved on this Mac") { return false }
+    }
+    InspectSys.render(view, png)
+}
+
+priv fn run_checks() -> bool needs { ClotSys, PopSys, OverviewSys, SettingsSys, InspectSys, std.mem.Arena } {
+    if !InspectSys.init() { return false }
+    let target = ClotSys.shared_application(ClotSys.nsapplication_cls())
+
+    let recent = empty_history_data()
+    populate_recent(mut recent)
+    let full = empty_history_data()
+    populate_full(mut full)
+    let empty = empty_history_data()
+
+    // Settings: all Launch at Login states, both appearances, guidance and switches.
+    if !check_settings(c"settings-light-normal", c"settings-light-normal.png", target, 1i64, false, MenuBarDisplay.IconAndPercentage, true, LoginStatus.NotRegistered, 2i64, 1i64, 0i64, 2i64, 1i64, 0i64, 1i64, "") { return false }
+    if !check_settings(c"settings-dark-guidance", c"settings-dark-guidance.png", target, 2i64, true, MenuBarDisplay.PercentageOnly, false, LoginStatus.RequiresApproval, 0i64, 2i64, 2i64, 0i64, 0i64, 0i64, 0i64, "Approve Clot in Login Items to turn it on.") { return false }
+    if !check_settings(c"settings-light-enabled-system", c"settings-light-enabled-system.png", target, 0i64, false, MenuBarDisplay.IconOnly, false, LoginStatus.Enabled, 3i64, 0i64, 1i64, 3i64, 0i64, 1i64, 1i64, "") { return false }
+    if !check_settings(c"settings-dark-notfound", c"settings-dark-notfound.png", target, 2i64, true, MenuBarDisplay.IconAndPercentage, true, LoginStatus.NotFound, 1i64, 2i64, 0i64, 1i64, 1i64, 0i64, 0i64, "Add Clot manually in Login Items.") { return false }
+    if !check_settings(c"settings-light-unknown", c"settings-light-unknown.png", target, 1i64, false, MenuBarDisplay.IconOnly, true, LoginStatus.Unknown(9i64), 2i64, 1i64, 1i64, 2i64, 1i64, 0i64, 0i64, "Check the status in Login Items.") { return false }
+
+    // Onboarding: all five pages in light and dark; hiding Back on page 1.
+    if !check_onboarding(c"onboarding-welcome-light", c"onboarding-welcome-light.png", target, false, OnboardingPage.Welcome) { return false }
+    if !check_onboarding(c"onboarding-welcome-dark", c"onboarding-welcome-dark.png", target, true, OnboardingPage.Welcome) { return false }
+    if !check_onboarding(c"onboarding-privacy-light", c"onboarding-privacy-light.png", target, false, OnboardingPage.PrivacyLocal) { return false }
+    if !check_onboarding(c"onboarding-privacy-dark", c"onboarding-privacy-dark.png", target, true, OnboardingPage.PrivacyLocal) { return false }
+    if !check_onboarding(c"onboarding-history-light", c"onboarding-history-light.png", target, false, OnboardingPage.HistorySaved) { return false }
+    if !check_onboarding(c"onboarding-history-dark", c"onboarding-history-dark.png", target, true, OnboardingPage.HistorySaved) { return false }
+    if !check_onboarding(c"onboarding-limits-light", c"onboarding-limits-light.png", target, false, OnboardingPage.LimitsCare) { return false }
+    if !check_onboarding(c"onboarding-limits-dark", c"onboarding-limits-dark.png", target, true, OnboardingPage.LimitsCare) { return false }
+    if !check_onboarding(c"onboarding-ready-light", c"onboarding-ready-light.png", target, false, OnboardingPage.Ready) { return false }
+    if !check_onboarding(c"onboarding-ready-dark", c"onboarding-ready-dark.png", target, true, OnboardingPage.Ready) { return false }
+
+    // History: battery/power, populated/empty/single-bar, light/dark, blocked/unsaved, inspect.
+    if !check_history(c"history-battery-6h-light", c"history-battery-6h-light.png", target, false, recent, 6u64, false, "", .Missing, false, -1i64, "", 0i64, 0i64, false, false, "", false) { return false }
+    if !check_history(c"history-battery-6h-dark-inspect", c"history-battery-6h-dark-inspect.png", target, true, recent, 6u64, false, "", .Missing, false, 71i64, "75% · just now", 0i64, 0i64, false, false, "", false) { return false }
+    if !check_history(c"history-battery-24h-light", c"history-battery-24h-light.png", target, false, recent, 24u64, false, "", .Missing, false, -1i64, "", 1i64, 0i64, false, true, "", false) { return false }
+    if !check_history(c"history-power-6h-dark", c"history-power-6h-dark.png", target, true, recent, 6u64, true, "1h 15m", .Missing, false, -1i64, "", 0i64, 1i64, false, false, "", false) { return false }
+    if !check_history(c"history-empty-light", c"history-empty-light.png", target, false, empty, 6u64, false, "", .Missing, false, -1i64, "", 0i64, 0i64, true, false, "", false) { return false }
+    if !check_history(c"history-empty-power-dark", c"history-empty-power-dark.png", target, true, empty, 6u64, true, "", .Missing, false, -1i64, "", 0i64, 1i64, true, false, "", false) { return false }
+    if !check_history(c"history-blocked-malformed-dark", c"history-blocked-malformed-dark.png", target, true, recent, 6u64, false, "", .Malformed, false, -1i64, "", 0i64, 0i64, false, false, "Saved History is damaged.", false) { return false }
+    if !check_history(c"history-conflict-light", c"history-conflict-light.png", target, false, recent, 6u64, false, "", .ChangedOnDisk, false, -1i64, "", 0i64, 0i64, false, false, "", false) { return false }
+    if !check_history(c"history-save-failed-light", c"history-save-failed-light.png", target, false, recent, 6u64, false, "", .LegacyV1, true, -1i64, "", 0i64, 0i64, false, false, "", true) { return false }
+
+    // Battery Info: populated/empty, light/dark, UTC fallback, blocked/unsaved.
+    if !check_insights(c"insights-populated-light", c"insights-populated-light.png", target, false, full, .Some(0i64), .Ready, false, false) { return false }
+    if !check_insights(c"insights-populated-dark", c"insights-populated-dark.png", target, true, full, .Some(3600i64), .Ready, false, false) { return false }
+    if !check_insights(c"insights-empty-dark", c"insights-empty-dark.png", target, true, empty, .Some(0i64), .Missing, false, true) { return false }
+    if !check_insights(c"insights-empty-light-utc", c"insights-empty-light-utc.png", target, false, empty, .None, .Missing, false, true) { return false }
+    if !check_insights(c"insights-blocked-malformed-dark", c"insights-blocked-malformed-dark.png", target, true, full, .Some(0i64), .Malformed, false, false) { return false }
+    if !check_insights(c"insights-conflict-dark", c"insights-conflict-dark.png", target, true, full, .Some(0i64), .ChangedOnDisk, false, false) { return false }
+    if !check_insights(c"insights-unsaved-light", c"insights-unsaved-light.png", target, false, full, .Some(0i64), .Ready, true, false) { return false }
+
+    true
+}
+
+pub fn main() -> u8 {
+    provide { ClotSys } {
+        let tok = ClotSys.pool_push()
+        defer pop_pool_opt(tok)
+        let ok = provide { ClotSys, PopSys, OverviewSys, SettingsSys, InspectSys, std.mem.Arena } {
+            run_checks()
+        }
+        if ok { 0u8 } else { 1u8 }
+    }
+}

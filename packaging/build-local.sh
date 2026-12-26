@@ -191,7 +191,7 @@ build_variant() {
             label="standard read-only app"; want_id=local.clot.menubar; want_version=0.4.0; want_build=4
             app="$REPO/build/Clot.app"; expect_limit=0; expect_icon=1 ;;
         popover)
-            label="Phase 10 popover preview"; want_id=local.clot.menubar.preview10; want_version=0.12.0; want_build=120
+            label="Phase 10 popover preview"; want_id=local.clot.menubar.preview10; want_version=0.12.1; want_build=121
             app="$REPO/build/Phase-10/Clot.app"; expect_limit=1; expect_icon=1 ;;
         preview)
             label="Phase 9 preview"; want_id=local.clot.menubar.preview9; want_version=0.9.1; want_build=91

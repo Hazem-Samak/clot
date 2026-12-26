@@ -1015,3 +1015,38 @@ test "load count saturation keeps mean, peak, and timestamps safe" {
     load_t_expect(load_column(h, next, 6u64, 71u64), 100i64, 100i64, 1u64, next)
     load_t_expect(load_summary(h, next, 6u64), 55i64, 100i64, 65_536u64, next)
 }
+
+test "load ring-boundary queries preserve wrap order and hide future samples" {
+    let now_bucket = 103_680u64
+    assert now_bucket % HISTORY_BUCKET_COUNT == 0u64
+    let h = empty_load_history()
+    let newest_at = load_t_bucket_start(now_bucket) + 2u64 * LOAD_T_MIN
+    // Leave bucket now_bucket - 8639 free: it shares ring index 1 with the
+    // future bucket now_bucket + 1 and would be overwritten by it.
+    let oldest_bucket = now_bucket - (HISTORY_BUCKET_COUNT - 2u64)
+    let oldest_at = load_t_bucket_start(oldest_bucket) + LOAD_T_MIN
+    let mid_bucket = now_bucket - 130u64
+    let mid_at = load_t_bucket_start(mid_bucket) + 2u64 * LOAD_T_MIN
+    let future_bucket = now_bucket + 1u64
+    let future_at = load_t_bucket_start(future_bucket) + LOAD_T_MIN
+    record_load(mut h, newest_at, .Some(300i64))
+    record_load(mut h, oldest_at, .Some(100i64))
+    record_load(mut h, mid_at, .Some(200i64))
+    record_load(mut h, future_at, .Some(500i64))
+    assert h.newest_ns == future_at
+
+    let now = load_t_bucket_start(now_bucket) + 4u64 * LOAD_T_MIN
+    load_t_expect(load_summary(h, now, 720u64), 200i64, 300i64, 3u64, newest_at)
+    load_t_expect(load_column(h, now, 720u64, 71u64), 300i64, 300i64, 1u64, newest_at)
+    load_t_expect(load_column(h, now, 720u64, 70u64), 200i64, 200i64, 1u64, mid_at)
+    load_t_expect(load_column(h, now, 720u64, 0u64), 100i64, 100i64, 1u64, oldest_at)
+
+    load_t_expect(load_summary(h, now, 24u64), 250i64, 300i64, 2u64, newest_at)
+    load_t_expect(load_column(h, now, 24u64, 39u64), 200i64, 200i64, 1u64, mid_at)
+    load_t_expect(load_summary(h, now, 6u64), 300i64, 300i64, 1u64, newest_at)
+    assert load_column(h, now, 6u64, 70u64) is .None
+
+    load_t_expect(load_summary(h, future_at, 6u64), 400i64, 500i64, 2u64, future_at)
+    load_t_expect(load_column(h, future_at, 6u64, 71u64), 500i64, 500i64, 1u64, future_at)
+    load_t_expect(load_column(h, future_at, 6u64, 70u64), 300i64, 300i64, 1u64, newest_at)
+}

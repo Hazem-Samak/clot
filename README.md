@@ -45,7 +45,7 @@ The [build script](packaging/README.md) reuses Blood 0.0.22 or downloads a tempo
 
 **Start at login:** Move your local build to Applications, open it once, then add it in **System Settings → General → Login Items**. The preview’s built-in switch can’t register a locally signed copy.
 
-## Battery Info in 0.12.0
+## Battery Info
 
 <p align="center">
   <picture>
@@ -64,16 +64,18 @@ The [build script](packaging/README.md) reuses Blood 0.0.22 or downloads a tempo
 
 | | Standard monitor | Popover preview (`--popover`) |
 | --- | --- | --- |
-| **Build** | `./packaging/build-local.sh` → `build/Clot.app` | `./packaging/build-local.sh --popover` → 0.12.0, `build/Phase-10/Clot.app` |
+| **Build** | `./packaging/build-local.sh` → `build/Clot.app` | `./packaging/build-local.sh --popover` → 0.12.1, `build/Phase-10/Clot.app` |
 | **Shows** | Level, charging, power source, last update | Plus health, cycles, temperature, System Load, History, Battery Info, alerts |
 | **Changes** | Nothing: read-only, no helper, login item or admin | Optional charge limit (80–100%) via private PowerUI and an unprivileged helper on Mac16,12 / macOS 27.3 only |
 | **Saves** | Nothing | Local settings and up to 30 days of History (max 656,672 bytes), plus one older-version backup until cleared; CSV only on click |
 
 ## Tested on one Mac
 
+Preview **0.12.1** adds **Welcome…** in Settings, **Previous** and **Next** for recorded History columns, and warnings if another copy changes saved History. These changes have been tested offline.
+
 On 26 December 2026, we [tested the 0.12.0 preview](docs/phase-20-verification.md) on Mac16,12 with macOS 27.3 (26C62). After fixing a first-launch crash, we verified onboarding, display settings, Battery Info, History upgrade and backup, CSV export, relaunch and Clear History using disposable data. A [follow-up test](docs/phase-20-verification.md#follow-up-damaged-and-unsupported-history) confirmed that Clot left damaged and unsupported History files intact while monitoring continued. The [earlier 0.11.9 session](docs/phase-13-verification.md) also covered sleep/wake and a daily reminder. Other models and older macOS versions remain unverified. There is no Intel build.
 
-- **[Offline tests](CONTRIBUTING.md#development-and-verification):** 403 tests pass in each build mode. The 24-hour stability and energy assessment and external review remain open.
+- **[Offline tests](CONTRIBUTING.md#development-and-verification):** 430 tests pass in each build mode. The 24-hour stability and energy assessment and external review remain open.
 - **[Charge limits](docs/standalone-charge-control.md):** Charge changes require that exact model and build. Unplugged trials confirmed settings from 80–95%. Only the 80% cutoff was observed physically. The 100% option has only been tested in simulation. A saved limit can persist after quitting; verify uncertain changes in System Settings → Battery → Charging.
 
 ## Privacy and where data lives
@@ -82,7 +84,7 @@ The standard app saves no readings. The preview keeps preferences locally and st
 
 When upgrading from an older version, Clot first saves one backup of the original History as `history.v1.bin` in the same folder. That backup may stay after the 30-day History has rolled over, until you clear History or delete both files; it only holds older history and cannot restore newer readings, so keep a copy of the current file before downgrading. If the original file has changed or Clot cannot save the backup, the upgrade stops without changing either file.
 
-If saved History cannot be restored, Clot leaves the file alone and keeps new readings in memory only. Relaunch to retry, or use **Clear History** to remove the saved files and start fresh. macOS can retain notifications and show them on the lock screen. See [security and privacy](SECURITY.md), the [version guide](docs/history-v2.md#upgrade-and-downgrade-release-warning), or [report a vulnerability privately](https://github.com/Hazem-Samak/clot/security/advisories/new).
+The preview pauses saving if it cannot restore History or detects that the file changed while Clot was open. New readings stay in memory. **Export CSV…** from Battery Info before quitting to keep a copy, then relaunch to retry. **Clear History** also deletes changes made by another copy of Clot. macOS can retain notifications and show them on the lock screen. See [security and privacy](SECURITY.md), the [version guide](docs/history-v2.md#upgrade-and-downgrade-release-warning), or [report a vulnerability privately](https://github.com/Hazem-Samak/clot/security/advisories/new).
 
 ## License
 

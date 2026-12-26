@@ -66,20 +66,18 @@ priv fn record_surface(mut s: Surface, observed: u64, wall_ns: u64, reading: Bat
         let newest = if newest_level > newest_load { newest_level } else { newest_load }
         let newest = if newest_capacity > newest { newest_capacity } else { newest }
         let anchor = if wall_ns > newest { wall_ns } else { newest }
-        // Failed restores keep the original saved file untouched: observations
-        // continue in memory but no save is attempted until the user clears the
-        // saved History or relaunches. Otherwise persist immediately; a legacy
-        // v1 restore is backed up before the first v2 replacement. A failed
-        // save keeps the in-memory data and shows the footer notice next paint.
+        // Transient I/O errors retry on the next reading. Failed restores and
+        // disk conflicts preserve the in-memory session until Clear or relaunch.
         if !history_state_blocks_save(s.history_state) {
-            let saved = if history_uses_upgrade_save(s.history_state) {
-                provide { std.mem.Arena } { upgrade_history_data(data, anchor, s.history_v1_crc) }
+            let outcome = if history_uses_upgrade_save(s.history_state) {
+                let saved = provide { std.mem.Arena } { upgrade_history_data(data, anchor, s.history_v1_crc) }
+                if saved { HistorySaveOutcome.Saved } else { HistorySaveOutcome.Failed }
             } else {
                 provide { std.mem.Arena } { save_history_data(data, anchor) }
             }
-            s.history_state = history_state_after_save(s.history_state, saved)
-            if saved { s.history_v1_crc = 0u32 }
-            s.history_save_failed = !saved
+            s.history_state = history_state_after_save_outcome(s.history_state, outcome)
+            if outcome == .Saved { s.history_v1_crc = 0u32 }
+            s.history_save_failed = history_save_failed_after_outcome(outcome)
         }
     }
     std.ffi.MutPtr.from_raw<HistoryData>(s.samples.raw()).write(move data)
@@ -238,6 +236,27 @@ priv fn history_action(this: std.ffi.Ptr<u8>, ptr: std.ffi.Ptr<u8>, cmd: Sel, se
         if !paint_history(live) {
             PopSys.dismiss(live.surface.chart)
             show_alert("History unavailable", "Clot could not display battery history.")
+        }
+        return
+    }
+    if cmd.raw == ClotSys.sel_register_name(c"clotHistoryPrevious:").raw ||
+        cmd.raw == ClotSys.sel_register_name(c"clotHistoryNext:").raw {
+        // Select the previous/next recorded column from the pure summary; never touch
+        // persistence, restore state or Clear. Immediate repaint adds no motion, and a
+        // failed rebuild leaves the previous selection intact.
+        let data = history_data(p.surface)
+        let wall_now = ClotSys.clock_monotonic_ns(CLOCK_REALTIME_ID)
+        let chart_hours = range_hours(range_index(p.surface.hours) ?? 0i64) ?? HISTORY_HOURS_6
+        let summary = history_nav_summary(data, wall_now, chart_hours, p.surface.show_load, p.surface.history_inspect)
+        let target = if cmd.raw == ClotSys.sel_register_name(c"clotHistoryPrevious:").raw {
+            summary.previous
+        } else {
+            summary.next
+        }
+        let .Some(column) = target else { return }
+        p.surface.history_inspect = column.to_i64()
+        if paint_history(p) {
+            write_platform(ptr, p)
         }
         return
     }

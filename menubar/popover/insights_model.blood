@@ -12,13 +12,16 @@ namespace clot
 //   missing; gaps are counted or reported as reduced coverage, never
 //   interpolated or filled with fabricated readings.
 // - Charging sessions are approximate: they are inferred from per-bucket
-//   "latest reading was charging" flags, can merge up to two missing
-//   five-minute buckets (ten minutes) inside one session and stop at any
-//   occupied non-charging bucket. Because only the latest sample's charging
-//   state is stored, a session starts at the latest sample timestamp of its
-//   first charging bucket and ends at the latest sample timestamp of its last
-//   charging bucket: confirmed charging representatives, not a claim about
-//   earlier or unobserved minutes in those buckets.
+//   "latest reading was charging" flags, can bridge a gap of up to two missing
+//   five-minute buckets (ten unrecorded minutes) inside one session and stop
+//   at any occupied non-charging bucket. The bridge rule counts missing
+//   buckets, not elapsed minutes, so latest-sample endpoint timestamps can be
+//   farther apart than ten minutes, and several separate gaps can be bridged
+//   in one session. Because only the latest sample's charging state is stored,
+//   a session starts at the latest sample timestamp of its first charging
+//   bucket and ends at the latest sample timestamp of its last charging
+//   bucket: confirmed charging representatives, not a claim about earlier or
+//   unobserved minutes in those buckets.
 // - High-charge time and daily energy are estimates from occupied
 //   five-minute buckets (each contributing at most five minutes or one
 //   bucket's average power), not continuous measurements. Energy "days"
@@ -494,13 +497,117 @@ priv fn history_runtime_minutes_recent(
     hours: u64,
     max_age_ns: u64,
 ) -> Option<u64> {
+    match history_runtime_recent_estimate(levels, now_ns, hours, max_age_ns) {
+        .Some(entry) => .Some(entry.minutes),
+        .None => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct RecentRuntimeEstimate {
+    minutes: u64,
+    last_ns: u64,
+}
+
+priv fn history_runtime_recent_estimate(
+    levels: History,
+    now_ns: u64,
+    hours: u64,
+    max_age_ns: u64,
+) -> Option<RecentRuntimeEstimate> {
     if now_ns == 0u64 { return .None }
     let .Some(summary) = history_summary(levels, now_ns, hours) else { return .None }
     if summary.last_ns == 0u64 || summary.last_ns > now_ns { return .None }
     if now_ns - summary.last_ns > max_age_ns { return .None }
     let .Some(minutes) = history_runtime_minutes(levels, now_ns, hours) else { return .None }
     if minutes <= 0i64 { return .None }
-    .Some(minutes.to_u64())
+    .Some(RecentRuntimeEstimate {
+        minutes: minutes.to_u64(),
+        last_ns: summary.last_ns,
+    })
+}
+
+/// Inclusive freshness deadline (newest sample timestamp + max_age_ns) for a
+/// currently displayable History runtime estimate, or None when the shared
+/// newest-sample freshness gate rejects the estimate or the sum would overflow.
+/// The controller schedules one repaint just after this boundary so a stale
+/// runtime estimate cannot remain on screen; the view uses the same gate.
+priv fn history_runtime_recent_deadline_ns(
+    levels: History,
+    now_ns: u64,
+    hours: u64,
+    max_age_ns: u64,
+) -> Option<u64> {
+    let .Some(entry) = history_runtime_recent_estimate(levels, now_ns, hours, max_age_ns) else {
+        return .None
+    }
+    if entry.last_ns > std.u64.MAX - max_age_ns { return .None }
+    .Some(entry.last_ns + max_age_ns)
+}
+
+/// Bounded whole-percent text for a share of recorded counts. A nonzero share
+/// below one percent is shown as "<1%" rather than collapsing to 0%, and a
+/// partial share that would round to 100% is shown as ">99%" so incomplete
+/// coverage is never presented as complete. Zero whole or zero part yields
+/// "0%"; part at or above whole yields "100%". Callers pass bounded counts
+/// (intervals or u32 capacity values), so part * 100 stays far below u64 overflow.
+priv fn insights_percent_text(part: u64, whole: u64) -> str {
+    if whole == 0u64 || part == 0u64 { return "0%" }
+    if part >= whole { return "100%" }
+    let scaled = part * 100u64
+    if scaled < whole { return "<1%" }
+    let rounded = (scaled + whole / 2u64) / whole
+    if rounded >= 100u64 { return ">99%" }
+    "${rounded}%"
+}
+
+/// Visible Daily Energy coverage caption: recorded interval count and bounded
+/// percentage in consistent plain wording. The longest output ("8640 of 8640
+/// intervals · 100% coverage", 38 characters at 9.5 pt OpenMono = 216.6 pt)
+/// fits the fixed 276 pt frame without clipping.
+priv fn insights_energy_coverage_text(occupied: u64, expected: u64) -> str {
+    let pct = insights_percent_text(occupied, expected)
+    "${occupied} of ${expected} intervals · ${pct} coverage"
+}
+
+/// VoiceOver/tooltip counterpart for the same coverage counts and bounded
+/// percentage, keeping visible and spoken wording consistent.
+priv fn insights_energy_coverage_a11y_text(occupied: u64, expected: u64) -> str {
+    let pct = insights_percent_text(occupied, expected)
+    "${occupied} of ${expected} intervals recorded (${pct} coverage)"
+}
+
+/// Coverage note under the high-charge headline; names counts and uses the same
+/// bounded percentage as Daily Energy so a nonzero share never reads 0% and a
+/// partial share never rounds to 100%. No percentage is shown without data.
+priv fn insights_high_note_text(summary: Option<HighChargeSummary>) -> str {
+    match summary {
+        .Some(h) => {
+            if h.buckets_total == 0u64 {
+                "No battery level readings recorded in the last 30 days."
+            } else {
+                let pct = insights_percent_text(h.buckets_high, h.buckets_total)
+                if h.buckets_total == 1u64 {
+                    "${h.buckets_high} of 1 recorded interval · ${pct} of recorded time"
+                } else {
+                    "${h.buckets_high} of ${h.buckets_total} recorded intervals · ${pct} of recorded time"
+                }
+            }
+        }
+        .None => "No battery level readings recorded in the last 30 days.",
+    }
+}
+
+/// The raw mAh values retain sub-percent differences lost when rounding
+/// health for plotting and CSV. Keep their display consistent with coverage.
+priv fn insights_health_text(full: u32, design: u32) -> str {
+    let text = insights_percent_text(full.to_u64(), design.to_u64())
+    if text == "<1%" || text == ">99%" { text } else { "≈${text}" }
+}
+
+priv fn insights_loss_text(peak: u32, full: u32) -> str {
+    if full >= peak { return "0%" }
+    insights_percent_text((peak - full).to_u64(), peak.to_u64())
 }
 
 /// Convert days since 1970-01-01 to a proleptic Gregorian (year, month, day).
@@ -520,36 +627,34 @@ priv fn insights_civil_from_days(days: i64) -> (i64, u64, u64) {
     (year, m.to_u64(), d.to_u64())
 }
 
-priv fn insights_push_2(mut b: std.text.Builder, value: u64) {
+priv fn insights_push_2(mut b: std.bytes.Bytes, value: u64) {
     if value < 10u64 { b.push_byte(48u8) }
     b.push_u64(value)
 }
 
-priv fn insights_push_year(mut b: std.text.Builder, year: u64) {
+priv fn insights_push_year(mut b: std.bytes.Bytes, year: u64) {
     if year < 1000u64 { b.push_byte(48u8) }
     if year < 100u64 { b.push_byte(48u8) }
     if year < 10u64 { b.push_byte(48u8) }
     b.push_u64(year)
 }
 
-/// UTC timestamp `YYYY-MM-DD HH:MM:SSZ` for the start of absolute five-minute
-/// bucket `bucket` (`bucket * 300` seconds after the Unix epoch).
-///
-/// Buckets whose start would overflow or fall outside years 0000..=9999 yield
-/// an empty string so callers can skip the row rather than print a bad date.
-/// Every bucket reachable from the trailing 30-day window relative to any u64
-/// `now` starts in 1970..=2554 and formats normally.
-priv fn insights_utc_datetime(bucket: u64) -> str {
-    if bucket > std.u64.MAX / ENERGY_BUCKET_SECONDS { return "" }
+/// Appends UTC timestamp `YYYY-MM-DD HH:MM:SSZ` for the start of absolute
+/// five-minute bucket `bucket` directly to `b`, with no temporary string or
+/// heap allocation. Returns false without writing when the bucket overflows or
+/// falls outside years 0000..=9999 so callers can skip the row rather than print
+/// a bad date. Every bucket reachable from the trailing 30-day window relative
+/// to any u64 `now` starts in 1970..=2554 and formats normally.
+priv fn insights_push_utc_datetime(mut b: std.bytes.Bytes, bucket: u64) -> bool {
+    if bucket > std.u64.MAX / ENERGY_BUCKET_SECONDS { return false }
     let total_seconds = bucket * ENERGY_BUCKET_SECONDS
     let days = total_seconds / INSIGHTS_SECONDS_PER_DAY_U64
     let rem = total_seconds % INSIGHTS_SECONDS_PER_DAY_U64
     let (year, month, day) = insights_civil_from_days(days.to_i64())
-    if year < 0i64 || year > 9999i64 { return "" }
+    if year < 0i64 || year > 9999i64 { return false }
     let hour = rem / INSIGHTS_SECONDS_PER_HOUR
     let minute = (rem % INSIGHTS_SECONDS_PER_HOUR) / INSIGHTS_SECONDS_PER_MINUTE
     let second = rem % INSIGHTS_SECONDS_PER_MINUTE
-    let b = std.text.Builder.with_capacity(24u64)
     insights_push_year(mut b, year.to_u64())
     b.push_byte(45u8)
     insights_push_2(mut b, month)
@@ -562,15 +667,28 @@ priv fn insights_utc_datetime(bucket: u64) -> str {
     b.push_byte(58u8)
     insights_push_2(mut b, second)
     b.push_byte(90u8)
-    b.finish()
+    true
 }
 
-priv fn insights_push_bool(mut b: std.text.Builder, value: bool) {
+/// UTC timestamp `YYYY-MM-DD HH:MM:SSZ` for the start of absolute five-minute
+/// bucket `bucket` (`bucket * 300` seconds after the Unix epoch).
+///
+/// Buckets whose start would overflow or fall outside years 0000..=9999 yield
+/// an empty string so callers can skip the row rather than print a bad date.
+/// Every bucket reachable from the trailing 30-day window relative to any u64
+/// `now` starts in 1970..=2554 and formats normally.
+priv fn insights_utc_datetime(bucket: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(24u64)
+    if !insights_push_utc_datetime(mut b, bucket) { return "" }
+    b.into_str() ?? ""
+}
+
+priv fn insights_push_bool(mut b: std.bytes.Bytes, value: bool) {
     if value { b.push_str("true") } else { b.push_str("false") }
 }
 
 /// One-decimal watts from tenths of a watt, e.g. 125 -> "12.5".
-priv fn insights_push_tenths_watts(mut b: std.text.Builder, tenths: u64) {
+priv fn insights_push_tenths_watts(mut b: std.bytes.Bytes, tenths: u64) {
     b.push_u64(tenths / 10u64)
     b.push_byte(46u8)
     b.push_u64(tenths % 10u64)
@@ -590,27 +708,26 @@ priv fn insights_capacity_slot(
     .Some(slot)
 }
 
-/// Deterministic CSV export of the trailing 30-day History window, oldest row
-/// first with a trailing newline. Returns an empty string for zero time.
-///
-/// The union of occupied battery, load and capacity buckets forms the rows;
-/// sections missing for a row keep their cells empty. Battery buckets supply
-/// level/low/high/charging/discharging; load buckets supply the one-decimal
-/// average and peak watts (average rounded half up to tenths as in
-/// `load_summary`) and sample count; capacity buckets supply design/full mAh
-/// and the capped, rounded health percentage. An occupied capacity slot with
-/// implausible values fails closed like a missing section. Cells contain only
-/// numbers, UTC timestamps and true/false, so no quoting is needed and no
-/// identifier or user-visible text can enter the export.
-priv fn history_csv(
+// Pre-size for the fixed header (174 bytes) plus a full 30-day window of
+// 8,640 maximum-length valid rows (103 bytes each): 174 + 8640 * 103 =
+// 890,094 bytes. Covers 11-digit epoch seconds, 3-digit levels, 12-character
+// average watts, 6-character peak watts, 5-digit counts, 7-digit capacities and
+// 3-digit health, so even a full-window export allocates once without
+// grow-and-copy churn (typical live rows are ~76 bytes, ~657 KB).
+priv const INSIGHTS_CSV_INITIAL_CAPACITY: u64 = 890_094u64
+
+/// Appends the deterministic CSV payload for the trailing 30-day History
+/// window to `b`, oldest row first with a trailing newline. Shared by the string
+/// and raw-byte export entry points so their 13-column byte contract cannot
+/// diverge; timestamps are appended directly with no per-row allocation.
+priv fn insights_append_csv(
+    mut b: std.bytes.Bytes,
     levels: History,
     loads: LoadHistory,
     capacity: CapacityHistory,
     now: u64,
-) -> str {
-    if now == 0u64 { return "" }
+) {
     let current = now / HISTORY_BUCKET_NS
-    let b = std.text.Builder.with_capacity(4096u64)
     b.push_str(INSIGHTS_CSV_HEADER)
     for step in 0..HISTORY_BUCKET_COUNT {
         let back = HISTORY_BUCKET_COUNT - 1u64 - step
@@ -623,9 +740,7 @@ priv fn history_csv(
         // and on its own does not create an otherwise empty row.
         let capacity_slot = insights_capacity_slot(capacity, now, bucket)
         if level_slot is .None && load_slot is .None && capacity_slot is .None { continue }
-        let date = insights_utc_datetime(bucket)
-        if date.is_empty() { continue }
-        b.push_str(date)
+        if !insights_push_utc_datetime(mut b, bucket) { continue }
         b.push_byte(44u8)
         b.push_u64(bucket * ENERGY_BUCKET_SECONDS)
         b.push_byte(44u8)
@@ -677,5 +792,43 @@ priv fn history_csv(
         }
         b.push_byte(10u8)
     }
-    b.finish()
+}
+
+/// Deterministic CSV export of the trailing 30-day History window, oldest row
+/// first with a trailing newline. Returns an empty string for zero time.
+///
+/// The union of occupied battery, load and capacity buckets forms the rows;
+/// sections missing for a row keep their cells empty. Battery buckets supply
+/// level/low/high/charging/discharging; load buckets supply the one-decimal
+/// average and peak watts (average rounded half up to tenths as in
+/// `load_summary`) and sample count; capacity buckets supply design/full mAh
+/// and the capped, rounded health percentage. An occupied capacity slot with
+/// implausible values fails closed like a missing section. Cells contain only
+/// numbers, UTC timestamps and true/false, so no quoting is needed and no
+/// identifier or user-visible text can enter the export.
+priv fn history_csv(
+    levels: History,
+    loads: LoadHistory,
+    capacity: CapacityHistory,
+    now: u64,
+) -> str {
+    if now == 0u64 { return "" }
+    let b = std.bytes.Bytes.with_capacity(INSIGHTS_CSV_INITIAL_CAPACITY)
+    insights_append_csv(mut b, levels, loads, capacity, now)
+    b.into_str() ?? ""
+}
+
+/// Raw UTF-8 CSV bytes for the explicit Downloads export bridge, with the same
+/// 13-column bytes as history_csv and no intermediate string copy. Returns an
+/// empty list for zero time so export_csv_bytes fails closed like an empty CSV.
+priv fn history_csv_bytes(
+    levels: History,
+    loads: LoadHistory,
+    capacity: CapacityHistory,
+    now: u64,
+) -> Vec<u8> {
+    if now == 0u64 { return Vec.new<u8>() }
+    let b = std.bytes.Bytes.with_capacity(INSIGHTS_CSV_INITIAL_CAPACITY)
+    insights_append_csv(mut b, levels, loads, capacity, now)
+    std.bytes.Bytes.into_vec(move b)
 }

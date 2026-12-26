@@ -1,7 +1,9 @@
 #!/bin/sh
 # Standalone opt-in synthetic History format v2 codec benchmark (Blood 0.0.22).
 #
-# Usage: ./menubar/benchmarks/history_v2.sh
+# Usage: ./menubar/benchmarks/history_v2.sh [--hotpaths]
+# --hotpaths adds sparse data, chart queries and observation timings; its
+# iteration counts differ from the default full-store benchmark below.
 #
 # Builds and runs only inside a temporary directory. It never touches the real
 # History file, Application Support, Downloads, hardware, AppKit/IOKit, or the
@@ -42,6 +44,13 @@ check_blood() {
     case $v in "blood $BLOOD"|"blood $BLOOD "*) ;; *) die "Blood $BLOOD required (found: $v)" ;; esac
 }
 
+source=history_v2_bench
+case "$#:${1:-}" in
+    0:) ;;
+    1:--hotpaths) source=history_hotpaths_bench ;;
+    *) die "usage: $0 [--hotpaths]" ;;
+esac
+
 make_work
 check_blood
 STAGE="$WORK/src"
@@ -55,7 +64,7 @@ for f in \
     menubar/popover/flow_model.blood \
     menubar/popover/history_model.blood \
     menubar/popover/history_store.blood \
-    menubar/benchmarks/history_v2_bench.blood \
+    menubar/benchmarks/$source.blood \
     menubar/benchmarks/package.blood; do
     cp "$REPO/$f" "$STAGE/" || die "missing source: $f"
 done
@@ -66,11 +75,12 @@ run() {
 }
 run blood check
 run blood build --release -o "$WORK/history-v2-bench"
-if nm -u "$WORK/history-v2-bench" 2>/dev/null | grep -Fq 'clot_history_'; then
+nm "$WORK/history-v2-bench" > "$WORK/symbols" || die "cannot inspect benchmark symbols"
+if grep -Fq 'clot_history_' "$WORK/symbols"; then
     die "benchmark unexpectedly references History file bridge symbols"
 fi
 
-printf 'History v2 synthetic benchmark (Blood %s, release, full 30-day store)\n' "$BLOOD"
+printf '%s (Blood %s, release, synthetic)\n' "$source" "$BLOOD"
 i=1
 while [ "$i" -le 5 ]; do
     printf 'run %s: ' "$i"

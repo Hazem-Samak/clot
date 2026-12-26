@@ -1,11 +1,12 @@
 namespace clot
 
-// Pure first-launch onboarding model for Clot (Blood 0.0.22).
+// Pure first-launch and reusable Welcome tour model for Clot (Blood 0.0.22).
 //
-// Onboarding is five concise pages shown once. This file has no UI, no timers and no native
-// calls: the window layer shows onboarding when onboarding_should_show(read_setting(ONBOARDING_KEY))
-// is true and persists true under ONBOARDING_KEY when finishing or skipping. Missing,
-// wrong-typed or false stored values show onboarding; only an explicit stored true hides it.
+// Onboarding is five concise pages shown once on first launch. This file has no UI, no timers
+// and no native calls: the window layer shows onboarding when onboarding_should_show(
+// read_setting(ONBOARDING_KEY)) is true, persists true under ONBOARDING_KEY when finishing or
+// skipping, and reopens the same tour from Settings. Missing, wrong-typed or false stored
+// values show onboarding; only an explicit stored true hides it.
 
 /// NSUserDefaults key in the standard defaults domain of the current app bundle.
 pub const ONBOARDING_KEY: str = "ClotOnboardingSeen"
@@ -75,14 +76,14 @@ pub fn onboarding_title(page: OnboardingPage) -> str {
     }
 }
 
-/// Concise body copy. Claims stay within the current preview: read-only monitoring, no
-/// accounts, telemetry or network access, local History kept for up to 30 days (a separate
-/// local upgrade backup of older history can last longer; Clear History removes both),
-/// an experimental charge-limit preview for supported Macs while unplugged, and optional
-/// notifications and Launch at Login.
+/// Concise body copy. Claims stay within the current preview: read-only monitoring that can
+/// be revisited from Settings, no accounts, telemetry or network access, local History kept
+/// for up to 30 days (a separate local upgrade backup of older history can last longer; Clear
+/// History removes both), an experimental charge-limit preview for supported Macs while
+/// unplugged, and optional notifications and Launch at Login.
 pub fn onboarding_body(page: OnboardingPage) -> str {
     match page {
-        OnboardingPage.Welcome => "Clot lives in your menu bar and shows battery level, charging state and power source. Battery monitoring is read-only.",
+        OnboardingPage.Welcome => "Clot lives in your menu bar and shows battery level, charging state and power source. Monitoring is read-only, and you can reopen this tour from Settings.",
         OnboardingPage.PrivacyLocal => "Clot has no accounts, telemetry or network access. Your preferences stay on this Mac.",
         OnboardingPage.HistorySaved => "Clot keeps 30 days of battery and power readings on this Mac. A separate local upgrade backup of older history can last longer. Clear History removes both.",
         OnboardingPage.LimitsCare => "The charge-limit preview is experimental, works only on a supported Mac, and requires an unplugged Mac. You confirm every change; macOS decides when charging resumes.",
@@ -103,8 +104,32 @@ pub fn onboarding_skip_label() -> str {
     "Skip"
 }
 
-/// Whether first-launch onboarding should appear. Missing, wrong-typed (None) and false stored
-/// values show it; only an explicit stored true hides it.
+/// Action chosen for the owned onboarding window handle.
+@derive(Copy, Eq, Show)
+pub enum OnboardingWindowPlan {
+    Create,
+    Raise,
+    Replay,
+}
+
+/// A missing handle creates the window, a hidden reused window replays from Welcome, and a
+/// visible tour is raised unchanged.
+pub fn onboarding_window_plan(visibility: Option<bool>) -> OnboardingWindowPlan {
+    match visibility {
+        .None => OnboardingWindowPlan.Create,
+        .Some(true) => OnboardingWindowPlan.Raise,
+        .Some(false) => OnboardingWindowPlan.Replay,
+    }
+}
+
+/// Zero-based page where a new or replayed tour opens and where finishing resets to: Welcome.
+pub fn onboarding_start_step() -> u64 {
+    onboarding_page_index(OnboardingPage.Welcome)
+}
+
+/// Whether onboarding should appear. finish_onboarding also checks this before writing
+/// ClotOnboardingSeen, so replaying with an explicit true never rewrites the preference.
+/// Missing, wrong-typed (None) and false stored values show it; only an explicit true hides it.
 pub fn onboarding_should_show(stored_seen: Option<bool>) -> bool {
     match stored_seen {
         .Some(true) => false,

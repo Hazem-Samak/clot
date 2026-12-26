@@ -33,7 +33,7 @@ Please don't repeat a real write to reproduce a bug.
   Settings → General → Login Items & Extensions** (Login Items on macOS 13).
   The build script never installs, copies or registers the app; rebuilding or
   replacing an ad-hoc bundle may require re-adding it.
-- The Phase 10 popover preview (0.12.0) also saves local History in
+- The Phase 10 popover preview (since 0.12.0) also saves local History in
   `~/Library/Application Support/local.clot.menubar.preview10/history.bin`,
   using format v2 (`CLOTHIST`, version 2; decoder also reads v1; maximum valid
   file 656,672 bytes). It retains, for each occupied five-minute bucket in the
@@ -71,7 +71,12 @@ Please don't repeat a real write to reproduce a bug.
   History removes both named entries `history.bin` and `history.v1.bin`
   (including a conflicting file at either name when removable) and clears
   in-memory History; it does not remove exported CSV files. This adds no
-  network access or privileges. The file bridge protects against accidental
+  network access or privileges. Starting with 0.12.1, ordinary saves check for
+  [changes to the file on disk](docs/history-v2.md#changes-to-history-while-clot-is-open-0121).
+  If a file appears, vanishes or its recorded metadata changes, Clot pauses
+  saves. Export unsaved readings before quitting. Metadata checks can miss a
+  same-size edit with a preserved timestamp, and Clear still removes changed
+  files after confirmation. The file bridge protects against accidental
   symlink following, truncation and partial replacement, not against another
   process that can write to the same directory or a parent directory. Clear it
   with **Clear History…** in the History window, or quit Clot and delete both

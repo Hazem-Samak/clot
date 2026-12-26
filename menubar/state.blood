@@ -5,6 +5,8 @@ namespace clot
 // Shared interface (namespace clot, staged with `battery.blood`):
 //   menu_initial() -> MenuState
 //   menu_transition(mut state, event: u32, reading: BatteryReading) -> u32 flags
+//   menu_retry_timer_failed(mut state) -> u32 flags
+//   menu_dispatch_timer_failed(mut state) -> u32 flags
 //   MenuState is Copy with fixed-size fields; public fields are reading, stale, automatic,
 //   retrying.
 //
@@ -262,4 +264,30 @@ pub fn menu_transition(mut state: MenuState, event: u32, reading: BatteryReading
     }
 
     0u32
+}
+
+/// Handles failure to create the retry timer the reducer just requested. A stale failure,
+/// teardown, or state that is no longer retrying is left untouched. Otherwise clears
+/// `retrying` so the hint never promises an automatic retry that is not armed, and only
+/// requests a repaint. It starts no read and schedules no replacement timer; manual refresh,
+/// source events and wake remain the recovery paths.
+pub fn menu_retry_timer_failed(mut state: MenuState) -> u32 {
+    if state.torn_down || !state.retrying { return 0u32 }
+    state.retrying = false
+    state.stale = true
+    MENU_FLAG_RENDER
+}
+
+/// Handles failure to create the zero-delay dispatch timer for a pending update. Automatic
+/// updates become unavailable and the prior reading is cleared and marked stale, so a lost
+/// update cannot leave an old percentage presented as current. Returns a repaint flag only
+/// when state changed; manual refresh and wake still recover.
+pub fn menu_dispatch_timer_failed(mut state: MenuState) -> u32 {
+    if state.torn_down || !state.dispatch_queued || !state.pending { return 0u32 }
+    state.automatic = false
+    state.pending = false
+    state.dispatch_queued = false
+    state.stale = true
+    state.reading = BatteryReading.from_sample(BatterySample.unavailable())
+    MENU_FLAG_RENDER
 }

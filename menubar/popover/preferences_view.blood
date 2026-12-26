@@ -15,7 +15,7 @@ priv const PREFS_TEXT_W: f64 = 356.0f64
 priv const PREFS_CARD_RADIUS: f64 = 12.0f64
 priv const PREFS_CARD_BOTTOM_PAD: f64 = 12.0f64
 
-/// Header: 52 pt mark, wordmark and muted version line.
+/// The header reserves x 90..270 for the wordmark/version and right-aligns the tour button.
 priv const PREFS_HEADER_TOP: f64 = 20.0f64
 priv const PREFS_MARK_X: f64 = 24.0f64
 priv const PREFS_MARK_SIZE: f64 = 52.0f64
@@ -23,10 +23,16 @@ priv const PREFS_MARK_FALLBACK_PT: f64 = 40.0f64
 priv const PREFS_HEADER_TEXT_X: f64 = 90.0f64
 priv const PREFS_TITLE_TOP: f64 = 21.0f64
 priv const PREFS_TITLE_H: f64 = 30.0f64
-priv const PREFS_TITLE_W: f64 = 220.0f64
+priv const PREFS_TITLE_W: f64 = 180.0f64
 priv const PREFS_VERSION_TOP: f64 = 52.0f64
 priv const PREFS_VERSION_H: f64 = 16.0f64
-priv const PREFS_VERSION_W: f64 = 220.0f64
+priv const PREFS_VERSION_W: f64 = 180.0f64
+/// Welcome… replay button: a measured accessory control with at least 104 x 24 pt, vertically
+/// centered in the 52 pt header block (top 34..58 at the minimum height). The fallback width
+/// covers OpenMono 12 pt "Welcome…" plus the leading replay symbol and bezel padding.
+priv const PREFS_WELCOME_MIN_W: f64 = 104.0f64
+priv const PREFS_WELCOME_MIN_H: f64 = 24.0f64
+priv const PREFS_WELCOME_ICON: str = "arrow.counterclockwise"
 
 /// Section captions sit above each card, aligned to the card edge. Caption 1: 84..100, card 1:
 /// 106..218, caption 2: 236..252, card 2: 258..(490 normal / 519 with login guidance), footer:
@@ -100,8 +106,8 @@ priv const PREFS_LINE_WRAP: u64 = 0u64
 // --- Copy -----------------------------------------------------------------------------------
 
 priv const PREFS_TITLE: str = "Clot"
-priv const PREFS_VERSION_LABEL: str = "Version 0.12.0"
-priv const PREFS_VERSION_HELP: str = "Clot version 0.12.0"
+priv const PREFS_VERSION_LABEL: str = "Version 0.12.1"
+priv const PREFS_VERSION_HELP: str = "Clot version 0.12.1"
 priv const PREFS_APPEARANCE_LABEL: str = "Appearance"
 priv const PREFS_APPEARANCE_TIP: str = "Choose how Clot looks."
 priv const PREFS_APPEARANCE_HELP: str = "Choose whether Clot follows the system appearance or always uses light or dark."
@@ -126,6 +132,9 @@ priv const PREFS_DONE_HELP: str = "Close settings (Return)."
 priv const PREFS_BATTERY_TITLE: str = "Battery Info…"
 priv const PREFS_BATTERY_A11Y: str = "Battery Info"
 priv const PREFS_BATTERY_HELP: str = "Open battery health, charging sessions, energy estimates and History export."
+priv const PREFS_WELCOME_TITLE: str = "Welcome…"
+priv const PREFS_WELCOME_A11Y: str = "Welcome tour"
+priv const PREFS_WELCOME_HELP: str = "Open the Welcome tour again without changing your settings."
 
 // --- Palette --------------------------------------------------------------------------------
 
@@ -529,6 +538,11 @@ priv fn preferences_view(target: Obj, theme: i64, menu_display: MenuBarDisplay, 
     let .Some(battery_info) = pop_footer_button(PREFS_BATTERY_TITLE, "", target, ClotSys.sel_register_name(c"clotBatteryInfo:"), font_button, pal.text_primary, "", PREFS_BATTERY_A11Y, PREFS_BATTERY_HELP) else { return .None }
     let battery_w = pref_at_least(pref_measure_width(battery_info, PREFS_BATTERY_FALLBACK_W), PREFS_BATTERY_FALLBACK_W)
     let battery_x = PREFS_CARD_X + alerts_w + PREFS_FOOTER_GAP
+    let .Some(welcome_button) = pop_footer_button(PREFS_WELCOME_TITLE, PREFS_WELCOME_ICON, target, ClotSys.sel_register_name(c"clotShowWelcome:"), font_button, pal.text_primary, "", PREFS_WELCOME_A11Y, PREFS_WELCOME_HELP) else { return .None }
+    let welcome_w = pref_at_least(pref_measure_width(welcome_button, PREFS_WELCOME_MIN_W), PREFS_WELCOME_MIN_W)
+    let welcome_h = pref_at_least(pref_measure_height(welcome_button, PREFS_WELCOME_MIN_H), PREFS_WELCOME_MIN_H)
+    let welcome_x = PREFS_CARD_X + PREFS_CARD_W - welcome_w
+    let welcome_top = PREFS_HEADER_TOP + (PREFS_MARK_SIZE - welcome_h) / 2.0f64
 
     // --- Owned (+1) root view ----------------------------------------------------------------
     let view_cls = OverviewSys.nsview_cls()
@@ -569,6 +583,9 @@ priv fn preferences_view(target: Obj, theme: i64, menu_display: MenuBarDisplay, 
         ClotSys.objc_release(root)
         return .None
     }
+    let welcome_frame = overview_rect(welcome_x, welcome_top, welcome_w, welcome_h, PREFS_HEIGHT)
+    OverviewSys.set_frame(welcome_button, move welcome_frame)
+    OverviewSys.add_subview(root, welcome_button)
 
     // --- Section caption: Appearance & power -------------------------------------------------
     if !pref_add_label(root, PREFS_CARD_X, PREFS_SECTION1_TOP, PREFS_CARD_W, PREFS_SECTION_H, PREFS_SECTION_APPEARANCE, font_caption, pal.text_secondary, PREFS_ALIGN_LEFT, "") {

@@ -95,8 +95,9 @@ priv fn install_surface(cls: Obj) -> bool needs { PopSys, ClotSys } {
         c"clotReminder:", c"clotReminderHour:", c"clotReminderMinute:", c"clotReminderStatus:",
         c"clotStartAlert:", c"clotStopAlert:", c"clotThreshold:", c"clotAlertSystem:", c"clotAlertsDone:",
         c"clotHistory:", c"clotHistoryRange:", c"clotHistoryMetric:", c"clotHistoryRefresh:", c"clotHistoryDone:", c"clotHistoryClear:", c"clotHistoryInspect:",
+        c"clotHistoryPrevious:", c"clotHistoryNext:",
         c"clotBatteryInfo:", c"clotInsightsDone:", c"clotInsightsExport:", c"clotInsightsExpire:",
-        c"clotOnboardingNext:", c"clotOnboardingBack:", c"clotOnboardingSkip:"] {
+        c"clotOnboardingNext:", c"clotOnboardingBack:", c"clotOnboardingSkip:", c"clotShowWelcome:"] {
         if ClotSys.class_add_method(cls, ClotSys.sel_register_name(name), PopSys.surface_imp().raw(), METHOD_TYPES_VOID_ID) == 0u8 { return false }
     }
     true
@@ -406,7 +407,9 @@ fn surface_action_imp(this: std.ffi.Ptr<u8>, cmd: Sel, sender: Obj) {
                 cmd.raw == ClotSys.sel_register_name(c"clotHistoryRefresh:").raw ||
                 cmd.raw == ClotSys.sel_register_name(c"clotHistoryDone:").raw ||
                 cmd.raw == ClotSys.sel_register_name(c"clotHistoryClear:").raw ||
-                cmd.raw == ClotSys.sel_register_name(c"clotHistoryInspect:").raw {
+                cmd.raw == ClotSys.sel_register_name(c"clotHistoryInspect:").raw ||
+                cmd.raw == ClotSys.sel_register_name(c"clotHistoryPrevious:").raw ||
+                cmd.raw == ClotSys.sel_register_name(c"clotHistoryNext:").raw {
             history_action(this, ptr, cmd, sender)
         } else if cmd.raw == ClotSys.sel_register_name(c"clotInsightsDone:").raw ||
                 cmd.raw == ClotSys.sel_register_name(c"clotInsightsExport:").raw {
@@ -422,6 +425,7 @@ fn surface_action_imp(this: std.ffi.Ptr<u8>, cmd: Sel, sender: Obj) {
                 cmd.raw == ClotSys.sel_register_name(c"clotAlerts:").raw ||
                 cmd.raw == ClotSys.sel_register_name(c"clotBatteryInfo:").raw ||
                 cmd.raw == ClotSys.sel_register_name(c"clotPowerInterval:").raw ||
+                cmd.raw == ClotSys.sel_register_name(c"clotShowWelcome:").raw ||
                 cmd.raw == ClotSys.sel_register_name(c"clotPercentageSwitch:").raw ||
                 cmd.raw == ClotSys.sel_register_name(c"clotDetailsSwitch:").raw ||
                 cmd.raw == ClotSys.sel_register_name(c"clotLoginSwitch:").raw ||

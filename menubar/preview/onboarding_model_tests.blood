@@ -1,7 +1,39 @@
 namespace clot
 
-// Offline synthetic tests for the pure first-launch onboarding model.
+// Offline synthetic tests for the pure first-launch and reusable Welcome tour model.
 // These tests use no native calls and touch no user defaults or windows.
+
+// Layout budget for the fixed 440 x 380 onboarding view: the 352 pt body column at 13 pt
+// OpenMono (7.8 pt per glyph) holds 45 columns and its 100 pt frame fits six lines (16.25 pt
+// each); the 326 pt heading at 24 pt (14.4 pt per glyph) holds 22 characters.
+priv const TEST_BODY_COLUMNS: u64 = 45u64
+priv const TEST_BODY_MAX_LINES: u64 = 6u64
+priv const TEST_TITLE_COLUMNS: u64 = 22u64
+
+/// Greedy word-wrap line count for monospaced copy; overlong words consume extra lines.
+priv fn test_wrapped_lines(text: str, columns: u64) -> u64 {
+    if text.is_empty() || columns == 0u64 { return 0u64 }
+    let lines: u64 = 1u64
+    let used: u64 = 0u64
+    for word in text.split(" ") {
+        let word_len = word.len()
+        if word_len != 0u64 {
+            if used == 0u64 {
+                used = word_len
+            } else if used + 1u64 + word_len <= columns {
+                used += 1u64 + word_len
+            } else {
+                lines += 1u64
+                used = word_len
+            }
+            while used > columns {
+                lines += 1u64
+                used -= columns
+            }
+        }
+    }
+    lines
+}
 
 test "onboarding preference key is stable" {
     assert ONBOARDING_KEY == "ClotOnboardingSeen"
@@ -102,7 +134,7 @@ test "onboarding copy is present, concise and has unique titles" {
         assert title.len() != 0u64
         assert body.len() != 0u64
         assert primary.len() != 0u64
-        // Short enough for the 440 x ~360 pt onboarding window.
+        // Short enough for the 440 x 380 pt onboarding window.
         assert title.len() <= 40u64
         assert body.len() <= 200u64
         // Primary actions: Continue advances, Get Started finishes on the final page only.
@@ -132,7 +164,9 @@ test "onboarding shows only when it has not been seen" {
 }
 
 test "onboarding completion and skip both persist seen" {
-    // Finishing with Get Started or choosing Skip both store an explicit true.
+    // finish_onboarding writes only when onboarding_should_show(...) is true: finishing with
+    // Get Started or choosing Skip stores an explicit true, while a replay with an already-true
+    // flag needs no preference write.
     let unseen: Option<bool> = .None
     assert onboarding_should_show(unseen)
     let after_skip: Option<bool> = .Some(true)
@@ -144,4 +178,51 @@ test "onboarding completion and skip both persist seen" {
     let after_early_close: Option<bool> = .Some(false)
     assert onboarding_should_show(after_early_close)
     assert onboarding_should_show(.None)
+}
+
+test "onboarding window plan handles new, hidden and visible windows" {
+    assert onboarding_window_plan(.None) == OnboardingWindowPlan.Create
+    assert onboarding_window_plan(.Some(false)) == OnboardingWindowPlan.Replay
+    assert onboarding_window_plan(.Some(true)) == OnboardingWindowPlan.Raise
+
+    // New and replayed tours open at Welcome, where Back is unavailable; finishing and
+    // out-of-range resets also return there. A visible tour is raised without repainting.
+    assert onboarding_start_step() == 0u64
+    assert onboarding_start_step() == onboarding_page_index(OnboardingPage.Welcome)
+    assert onboarding_page_at(onboarding_start_step()) == .Some(OnboardingPage.Welcome)
+    assert onboarding_previous_page(OnboardingPage.Welcome).is_none()
+    assert onboarding_page_index(OnboardingPage.Ready) != onboarding_start_step()
+}
+
+test "onboarding copy fits the fixed view and preserves disclosure" {
+    assert onboarding_page_count() == 5u64
+    let index: u64 = 0u64
+    while index < onboarding_page_count() {
+        let .Some(page) = onboarding_page_at(index) else {
+            assert false
+            return
+        }
+        let title = onboarding_title(page)
+        let body = onboarding_body(page)
+        assert title.len() <= TEST_TITLE_COLUMNS
+        let lines = test_wrapped_lines(body, TEST_BODY_COLUMNS)
+        assert lines >= 1u64
+        assert lines <= TEST_BODY_MAX_LINES
+        assert body.len() <= 200u64
+        index += 1u64
+    }
+    assert index == onboarding_page_count()
+
+    let history = onboarding_body(OnboardingPage.HistorySaved)
+    assert history.contains("30 days")
+    assert history.contains("local upgrade backup")
+    assert history.contains("can last longer")
+    assert history.contains("Clear History removes both")
+    let privacy = onboarding_body(OnboardingPage.PrivacyLocal)
+    assert privacy.contains("no accounts")
+    assert privacy.contains("telemetry")
+    assert privacy.contains("network access")
+    let welcome = onboarding_body(OnboardingPage.Welcome)
+    assert welcome.contains("read-only")
+    assert welcome.contains("Settings")
 }
