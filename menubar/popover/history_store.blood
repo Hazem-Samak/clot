@@ -90,8 +90,8 @@ priv const HISTORY_STORE_MAX_BUCKET: u64 = 61_489_146u64
 // CRC-32/ISO-HDLC: reflected polynomial 0xEDB88320, initial value 0xFFFFFFFF,
 // final XOR 0xFFFFFFFF. "123456789" => 0xCBF43926.
 //
-// Table 0 holds the reflected CRC of every byte value; slicing-by-16 derives
-// tables 1..15 from it once per large update. `history_store_crc32_update`
+// Table 0 holds the reflected CRC of every byte value; slicing-by-32 derives
+// up to 31 more tables per large update. `history_store_crc32_update`
 // keeps the exact byte-at-a-time incremental semantics: callers pass and
 // receive the raw (uninverted) CRC state, so splitting the input at any point
 // yields the same result.
@@ -167,7 +167,7 @@ priv fn history_store_crc32_update(crc: u32, bytes: [u8]) -> u32 {
     let n = bytes.len()
     let i: u64 = 0u64
     // Short inputs (headers, small stores, tests) skip table derivation and use
-    // the const byte table directly; deriving 15 tables costs more than it saves
+    // the const byte table directly; deriving more tables costs more than it saves
     // below about 1 KiB.
     if n < 1024u64 {
         while i < n {
@@ -178,16 +178,17 @@ priv fn history_store_crc32_update(crc: u32, bytes: [u8]) -> u32 {
         return state
     }
 
-    // Slicing-by-16: tables 1..15 advance the CRC state by one more zero byte
-    // each, so one 16-byte chunk folds through sixteen independent lookups.
-    let tables: [u32; 4096] = [0u32; 4096]
+    // A smaller store needs only the eight-byte loop. Derive the remaining
+    // tables for long inputs instead of embedding another 7,936 constants.
+    let slices = if n < 8192u64 { 8u64 } else { 32u64 }
+    let tables: [u32; 8192] = [0u32; 8192]
     let k: u64 = 0u64
     while k < 256u64 {
         tables[k] = HISTORY_STORE_CRC32_TABLE[k]
         k += 1u64
     }
     let t: u64 = 1u64
-    while t < 16u64 {
+    while t < slices {
         let base = t * 256u64
         let prev = base - 256u64
         let j: u64 = 0u64
@@ -199,29 +200,45 @@ priv fn history_store_crc32_update(crc: u32, bytes: [u8]) -> u32 {
         t += 1u64
     }
 
-    while n - i >= 16u64 {
+    while slices == 32u64 && n - i >= 32u64 {
         let lo = state
             ^ (bytes[i].to_u32()
                 | (bytes[i + 1u64].to_u32() << 8u32)
                 | (bytes[i + 2u64].to_u32() << 16u32)
                 | (bytes[i + 3u64].to_u32() << 24u32))
-        state = tables[3840u64 + (lo & 0xFFu32).to_u64()]
-            ^ tables[3584u64 + ((lo >> 8u32) & 0xFFu32).to_u64()]
-            ^ tables[3328u64 + ((lo >> 16u32) & 0xFFu32).to_u64()]
-            ^ tables[3072u64 + ((lo >> 24u32) & 0xFFu32).to_u64()]
-            ^ tables[2816u64 + bytes[i + 4u64].to_u64()]
-            ^ tables[2560u64 + bytes[i + 5u64].to_u64()]
-            ^ tables[2304u64 + bytes[i + 6u64].to_u64()]
-            ^ tables[2048u64 + bytes[i + 7u64].to_u64()]
-            ^ tables[1792u64 + bytes[i + 8u64].to_u64()]
-            ^ tables[1536u64 + bytes[i + 9u64].to_u64()]
-            ^ tables[1280u64 + bytes[i + 10u64].to_u64()]
-            ^ tables[1024u64 + bytes[i + 11u64].to_u64()]
-            ^ tables[768u64 + bytes[i + 12u64].to_u64()]
-            ^ tables[512u64 + bytes[i + 13u64].to_u64()]
-            ^ tables[256u64 + bytes[i + 14u64].to_u64()]
-            ^ tables[bytes[i + 15u64].to_u64()]
-        i += 16u64
+        state = tables[7936u64 + (lo & 0xFFu32).to_u64()]
+            ^ tables[7680u64 + ((lo >> 8u32) & 0xFFu32).to_u64()]
+            ^ tables[7424u64 + ((lo >> 16u32) & 0xFFu32).to_u64()]
+            ^ tables[7168u64 + ((lo >> 24u32) & 0xFFu32).to_u64()]
+            ^ tables[6912u64 + bytes[i + 4u64].to_u64()]
+            ^ tables[6656u64 + bytes[i + 5u64].to_u64()]
+            ^ tables[6400u64 + bytes[i + 6u64].to_u64()]
+            ^ tables[6144u64 + bytes[i + 7u64].to_u64()]
+            ^ tables[5888u64 + bytes[i + 8u64].to_u64()]
+            ^ tables[5632u64 + bytes[i + 9u64].to_u64()]
+            ^ tables[5376u64 + bytes[i + 10u64].to_u64()]
+            ^ tables[5120u64 + bytes[i + 11u64].to_u64()]
+            ^ tables[4864u64 + bytes[i + 12u64].to_u64()]
+            ^ tables[4608u64 + bytes[i + 13u64].to_u64()]
+            ^ tables[4352u64 + bytes[i + 14u64].to_u64()]
+            ^ tables[4096u64 + bytes[i + 15u64].to_u64()]
+            ^ tables[3840u64 + bytes[i + 16u64].to_u64()]
+            ^ tables[3584u64 + bytes[i + 17u64].to_u64()]
+            ^ tables[3328u64 + bytes[i + 18u64].to_u64()]
+            ^ tables[3072u64 + bytes[i + 19u64].to_u64()]
+            ^ tables[2816u64 + bytes[i + 20u64].to_u64()]
+            ^ tables[2560u64 + bytes[i + 21u64].to_u64()]
+            ^ tables[2304u64 + bytes[i + 22u64].to_u64()]
+            ^ tables[2048u64 + bytes[i + 23u64].to_u64()]
+            ^ tables[1792u64 + bytes[i + 24u64].to_u64()]
+            ^ tables[1536u64 + bytes[i + 25u64].to_u64()]
+            ^ tables[1280u64 + bytes[i + 26u64].to_u64()]
+            ^ tables[1024u64 + bytes[i + 27u64].to_u64()]
+            ^ tables[768u64 + bytes[i + 28u64].to_u64()]
+            ^ tables[512u64 + bytes[i + 29u64].to_u64()]
+            ^ tables[256u64 + bytes[i + 30u64].to_u64()]
+            ^ tables[bytes[i + 31u64].to_u64()]
+        i += 32u64
     }
     while n - i >= 8u64 {
         let lo = state
@@ -647,6 +664,32 @@ priv fn history_store_header(bytes: [u8], now_ns: u64) -> Option<HistoryStoreHea
     })
 }
 
+// Compact open-addressed seen-bucket table for decode duplicate detection.
+// Buckets are validated first, so every key is <= HISTORY_STORE_MAX_BUCKET and
+// bucket + 1 fits in u32; 0 marks an empty slot. Tables are sized to at most
+// 2/3 load, and allocated per section so empty/sparse stores stay tiny.
+priv fn history_store_seen_size(count: u64) -> u64 {
+    if count == 0u64 { return 0u64 }
+    let want = count + (count + 1u64) / 2u64
+    let size: u64 = 8u64
+    while size < want { size *= 2u64 }
+    size
+}
+
+priv fn history_store_seen_insert(mut table: Vec<u32>, mask: u64, bucket: u64) -> bool {
+    let key = (bucket + 1u64).to_u32()
+    let slot = ((bucket + 1u64).wrapping_mul(0x9E3779B97F4A7C15u64) >> 48u64) & mask
+    loop {
+        let current = table[slot]
+        if current == 0u32 {
+            table[slot] = key
+            return true
+        }
+        if current == key { return false }
+        slot = (slot + 1u64) & mask
+    }
+}
+
 // Fills an already-empty snapshot from a validated store. Returns None on any
 // malformed record; callers must discard or clear the snapshot on failure.
 priv fn history_store_decode_records(
@@ -663,9 +706,12 @@ priv fn history_store_decode_records(
     let newest_level_ns: u64 = 0u64
     let newest_load_ns: u64 = 0u64
     let newest_capacity_ns: u64 = 0u64
-    let seen_battery = Set.new<u64>()
-    let seen_loads = Set.new<u64>()
-    let seen_capacity = Set.new<u64>()
+    let seen_battery = Vec.filled(history_store_seen_size(battery_count.to_u64()), 0u32)
+    let seen_battery_mask = if battery_count == 0u32 { 0u64 } else { seen_battery.len() - 1u64 }
+    let seen_loads = Vec.filled(history_store_seen_size(load_count.to_u64()), 0u32)
+    let seen_loads_mask = if load_count == 0u32 { 0u64 } else { seen_loads.len() - 1u64 }
+    let seen_capacity = Vec.filled(history_store_seen_size(capacity_count), 0u32)
+    let seen_capacity_mask = if capacity_count == 0u64 { 0u64 } else { seen_capacity.len() - 1u64 }
 
     let at: u64 = HISTORY_STORE_HEADER_BYTES
     let i: u64 = 0u64
@@ -697,7 +743,7 @@ priv fn history_store_decode_records(
             last_ns,
         }
         if !history_store_battery_valid(bucket, slot) { return .None }
-        if !seen_battery.insert(bucket) { return .None }
+        if !history_store_seen_insert(mut seen_battery, seen_battery_mask, bucket) { return .None }
         if history_store_bucket_retained(bucket, now_bucket) {
             let index = bucket % HISTORY_BUCKET_COUNT
             let existing = data.levels.buckets[index]
@@ -716,7 +762,7 @@ priv fn history_store_decode_records(
         let peak = history_store_read_u16_le(bytes, at + 14u64)?
         let last_ns = history_store_read_u64_le(bytes, at + 16u64)?
         if !history_store_load_valid(bucket, sum, count, peak, last_ns) { return .None }
-        if !seen_loads.insert(bucket) { return .None }
+        if !history_store_seen_insert(mut seen_loads, seen_loads_mask, bucket) { return .None }
         if history_store_bucket_retained(bucket, now_bucket) {
             let index = bucket % HISTORY_BUCKET_COUNT
             let existing = data.loads.buckets[index]
@@ -735,7 +781,7 @@ priv fn history_store_decode_records(
         let full_mah = history_store_read_u32_le(bytes, at + 12u64)?
         let last_ns = history_store_read_u64_le(bytes, at + 16u64)?
         if !history_store_capacity_valid(bucket, design_mah, full_mah, last_ns) { return .None }
-        if !seen_capacity.insert(bucket) { return .None }
+        if !history_store_seen_insert(mut seen_capacity, seen_capacity_mask, bucket) { return .None }
         if history_store_bucket_retained(bucket, now_bucket) {
             let index = bucket % HISTORY_BUCKET_COUNT
             let existing = data.capacity.buckets[index]

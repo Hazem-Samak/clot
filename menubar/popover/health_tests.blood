@@ -973,3 +973,46 @@ test "capacity history copy is independent and value-safe" {
     let reading_copy = reading
     assert reading_copy.design_mah == 5000u32 && reading_copy.full_mah == 4400u32
 }
+
+test "capacity ring-boundary queries preserve wrap order and hide future samples" {
+    let now_bucket = 103_680u64
+    assert now_bucket % HISTORY_BUCKET_COUNT == 0u64
+    let now = h_bucket_start(now_bucket) + 4u64 * H_MIN
+    let h = empty_capacity_history()
+    let newest_at = h_bucket_start(now_bucket) + 2u64 * H_MIN
+    // Leave bucket now_bucket - 8639 free: it shares ring index 1 with the
+    // future bucket now_bucket + 1 and would be overwritten by it.
+    let oldest_bucket = now_bucket - (HISTORY_BUCKET_COUNT - 2u64)
+    let oldest_at = h_bucket_start(oldest_bucket) + H_MIN
+    let mid_bucket = now_bucket - 130u64
+    let mid_at = h_bucket_start(mid_bucket) + 2u64 * H_MIN
+    let future_bucket = now_bucket + 1u64
+    let future_at = h_bucket_start(future_bucket) + H_MIN
+    record_capacity(mut h, newest_at, h_reading(5000u32, 4200u32))
+    record_capacity(mut h, oldest_at, h_reading(5000u32, 4000u32))
+    record_capacity(mut h, mid_at, h_reading(5000u32, 4500u32))
+    record_capacity(mut h, future_at, h_reading(5000u32, 5000u32))
+    assert h.newest_ns == future_at
+
+    assert capacity_summary(h, now, 720u64) == h_summary(
+        5000u32, 4200u32, 84u64, 4500u32, 7u64, 3u64, oldest_at, newest_at,
+    )
+    assert capacity_column(h, now, 720u64, 71u64) == h_point(4200u32, 5000u32, 84u64, newest_at)
+    assert capacity_column(h, now, 720u64, 70u64) == h_point(4500u32, 5000u32, 90u64, mid_at)
+    assert capacity_column(h, now, 720u64, 0u64) == h_point(4000u32, 5000u32, 80u64, oldest_at)
+
+    assert capacity_summary(h, now, 24u64) == h_summary(
+        5000u32, 4200u32, 84u64, 4500u32, 7u64, 2u64, mid_at, newest_at,
+    )
+    assert capacity_column(h, now, 24u64, 39u64) == h_point(4500u32, 5000u32, 90u64, mid_at)
+    assert capacity_summary(h, now, 6u64) == h_summary(
+        5000u32, 4200u32, 84u64, 4200u32, 0u64, 1u64, newest_at, newest_at,
+    )
+    assert capacity_column(h, now, 6u64, 70u64) is .None
+
+    assert capacity_summary(h, future_at, 6u64) == h_summary(
+        5000u32, 5000u32, 100u64, 5000u32, 0u64, 2u64, newest_at, future_at,
+    )
+    assert capacity_column(h, future_at, 6u64, 71u64) == h_point(5000u32, 5000u32, 100u64, future_at)
+    assert capacity_column(h, future_at, 6u64, 70u64) == h_point(4200u32, 5000u32, 84u64, newest_at)
+}
