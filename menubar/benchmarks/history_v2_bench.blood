@@ -11,9 +11,10 @@ namespace clot
 // and the 656,672-byte maximum v2 layout.
 //
 // Work is retained and verified so release optimization cannot elide it:
-// encoded buffers rotate through 8 slots and decoded HistoryData values
-// rotate through 2 slots; after the timed loops the retained output and data
-// are FNV-1a hashed and compared with the source snapshot/encoded bytes.
+// encoded buffers rotate through 8 slots and returning decoded HistoryData
+// values rotate through 2 slots while in-place decodes reuse one snapshot slot;
+// after the timed loops the retained outputs and both decoded snapshots are
+// FNV-1a hashed and compared with the source snapshot/encoded bytes.
 
 priv const BENCH_BUCKET_NS: u64 = 300_000_000_000u64
 priv const BENCH_NOW_BUCKET: u64 = 100_000u64
@@ -129,14 +130,16 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
         i += 1u64
     }
     let decoded_slots: [HistoryData; 2] = [empty_history_data(); 2]
+    let decoded_in_place = empty_history_data()
 
-    // Warm both paths before timing.
+    // Warm both decode paths before timing.
     let w: u64 = 0u64
     while w < BENCH_WARMUP {
         let enc = encode_history_store(levels, loads, capacity, now)
         encoded_slots[w % BENCH_SLOTS] = enc
         let .Some(dec) = decode_history_store(bytes.view_of(), now) else { fail std.sys.io(std.sys.IoKind.Invalid, "history v2 benchmark") }
         decoded_slots[w % 2u64] = dec
+        if !decode_history_store_into(bytes.view_of(), now, mut decoded_in_place) { bench_fail()? }
         w += 1u64
     }
 
@@ -158,14 +161,24 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     }
     let decode_ns = std.perf.now_ns() - decode_start
 
-    // Verify the last retained outputs (all fields for decode, all bytes for
-    // encode) so the timed loops cannot be optimized away or return wrong data.
+    let decode_into_start = std.perf.now_ns()
+    let p: u64 = 0u64
+    while p < BENCH_ITERATIONS {
+        if !decode_history_store_into(bytes.view_of(), now, mut decoded_in_place) { bench_fail()? }
+        p += 1u64
+    }
+    let decode_into_ns = std.perf.now_ns() - decode_into_start
+
+    // Verify the last retained outputs (all fields for both decode paths, all
+    // bytes for encode) so the timed loops cannot be optimized away or return
+    // wrong data.
     let last_encoded = (BENCH_ITERATIONS - 1u64) % BENCH_SLOTS
     let last_decoded = (BENCH_ITERATIONS - 1u64) % 2u64
     if encoded_slots[last_encoded].len() != BENCH_EXPECTED_BYTES { bench_fail()? }
     if bench_hash_bytes(encoded_slots[last_encoded].view_of()) != expected_bytes { bench_fail()? }
     if bench_hash_data(decoded_slots[last_decoded]) != expected_data { bench_fail()? }
+    if bench_hash_data(decoded_in_place) != expected_data { bench_fail()? }
 
-    let line = "encode_ns=${encode_ns} decode_ns=${decode_ns} iterations=${BENCH_ITERATIONS} warmup=${BENCH_WARMUP} bytes=${bytes.len()} encode_hash=${expected_bytes} data_hash=${expected_data}\n"
+    let line = "encode_ns=${encode_ns} decode_ns=${decode_ns} decode_into_ns=${decode_into_ns} iterations=${BENCH_ITERATIONS} warmup=${BENCH_WARMUP} bytes=${bytes.len()} encode_hash=${expected_bytes} data_hash=${expected_data}\n"
     std.sys.Stdio.write_out(line)?
 }

@@ -62,7 +62,11 @@ only the pure codec and pure models.
   slots. After timing, the last retained encoded bytes and decoded fields are
   FNV-1a hashed and compared with the source snapshot; a mismatch fails the
   run. The script also rejects any reference to `clot_history_` file-bridge
-  symbols.
+  symbols. The Phase 19 harness adds a third timed loop of 1,000 in-place
+  decodes through `decode_history_store_into` into one reused snapshot
+  (`decode_into_ns` in the output) and hashes that result too; the Phase 14
+  table below predates that extra loop, and the paired Phase 19 section below
+  reports both decode paths from the revised harness.
 - **Host:** Apple silicon (`arm64`), macOS 27.3 (26C62), Blood 0.0.22,
   26 December 2026, offline development host.
 
@@ -94,6 +98,40 @@ one host/toolchain and does not prove live app performance, memory behavior or
 persistence; the older v1 benchmark in
 [phase-13-verification.md](phase-13-verification.md) used a separate harness
 and is not a direct comparison.
+
+## Phase 19 copy and performance revision (26 December 2026)
+
+This revision adds in-place reset helpers and `decode_history_store_into` (clears the reused
+snapshot; fails closed), preserving History format, codec results and the 33 store tests
+(extended with assertions). The benchmark times and FNV-1a verifies both decode paths.
+
+**Method.** Pre-change and revised release binaries were built offline with Blood 0.0.22 and run
+alternately 7 times each (Apple silicon arm64, macOS 27.3, 26 December 2026). Each run performs
+20 warmup and 1,000 timed operations per path on the same deterministic 30-day store (8,640
+buckets per section, 656,672 bytes); values are median µs/op (range). Returning decode retains
+two rotating slots while in-place decode reuses one, so slot handling also differs.
+
+| Path | Baseline median µs/op (range) | Revised median µs/op (range) | Change |
+| --- | ---: | ---: | ---: |
+| Encode (`encode_history_store`) | 230.5 (221.0–234.2) | 230.2 (224.1–231.8) | unchanged code; within noise |
+| Decode returning (`decode_history_store`) | 325.2 (319.4–330.2) | 320.9 (315.6–324.6) | about 1.3% lower |
+| Decode in place (`decode_history_store_into`) | not present | 310.6 (304.4–314.7) | 4.5% lower than baseline returning; 3.2% lower than revised returning |
+
+Every run produced the same store size and hashes:
+`encode_hash=13265688501108730349`, `data_hash=9622394141628532700`.
+
+`blood lint` still reports the same **5** `large_copy_struct` advices (`CapacityHistory`
+138,248 B, `History` 207,368 B, `HistoryData` 484,392 B, `LoadHistory` 138,248 B,
+`RuntimeSession` 528 B), with no lint suppression configured. Blood 0.0.22
+`Ptr.read`/`Ptr.read_at`/`MutPtr.write`/`MutPtr.write_at` require `T: std.Copy`,
+`@derive(Copy)` requires every field to be `Copy`, and `menubar/popover/history.blood`
+accesses its calloc-backed `HistoryData` only through those calls. Removing `Copy` therefore
+needs a transport/storage change in `history.blood` and `surface.blood`/`platform.blood`,
+not an unsafe cast. Production FFI snapshot copies are outside this codec benchmark.
+
+**Scope.** Offline, synthetic, in-memory codec measurements on one host and toolchain; they do
+not cover file I/O, app startup, AppKit, hardware, UI, energy, live performance or the
+remaining FFI copies.
 
 ## Upgrade and downgrade release warning
 

@@ -84,6 +84,12 @@ priv fn empty_capacity_history() -> CapacityHistory {
     CapacityHistory { buckets: [capacity_zero_bucket(); 8640], newest_ns: 0u64 }
 }
 
+// Clears in place for callers that reuse a CapacityHistory value.
+priv fn clear_capacity_history(mut h: CapacityHistory) {
+    h.buckets = [capacity_zero_bucket(); 8640]
+    h.newest_ns = 0u64
+}
+
 // Raw capacities are plausible only when both values are positive and at most
 // 1_000_000 mAh. full_mah may legitimately exceed design_mah on a new battery.
 priv fn capacity_reading_valid(sample: CapacityReading) -> bool {
