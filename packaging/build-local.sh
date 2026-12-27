@@ -2,6 +2,7 @@
 # Clot reviewed-source local build (macOS arm64, Blood 0.0.22).
 #
 #   packaging/build-local.sh [--popover] [--offline]
+#   packaging/build-local.sh --doctor [--popover] [--offline]
 #   packaging/build-local.sh --ci [--offline]
 #
 # Builds Clot from this checkout with the same menubar/build.sh used by the
@@ -14,6 +15,8 @@
 # disposable temporary directory, its pinned SHA-256 is verified before
 # extraction, and the directory is removed on exit. --offline forbids that
 # download. The Clot app, CLI and previews themselves contain no network code.
+# --doctor is a read-only setup check: it never builds, downloads, signs,
+# launches, prompts or creates temporary files.
 set -eu
 umask 022
 
@@ -27,7 +30,7 @@ MACOS_TARGET=13.0
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 REPO=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd -P)
 
-POPOVER=0 OFFLINE=0 CI=0
+POPOVER=0 OFFLINE=0 CI=0 DOCTOR=0
 WORK= BLOOD_DIR=
 
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
@@ -35,10 +38,12 @@ has_line() { printf '%s\n' "$1" | grep -Fx -- "$2" >/dev/null 2>&1; }
 usage() {
     cat >&2 <<EOF
 usage: $0 [--popover] [--offline]
+       $0 --doctor [--popover] [--offline]
        $0 --ci [--offline]
   (default)     build the standard read-only app -> build/Clot.app
   --popover     build the Phase 10 preview (explicit opt-in) -> build/Phase-10/Clot.app
   --offline     never download Blood; require an installed Blood $BLOOD
+  --doctor      read-only setup check; no build, download, install or temp files
   --ci          CI only: run the offline suite and all four local builds with one toolchain
   --help        show this help
 EOF
@@ -50,41 +55,8 @@ cleanup() {
     [ -z "$WORK" ] || rm -rf -- "$WORK" 2>/dev/null || true
     exit "$s"
 }
-trap cleanup EXIT; signals
 
-while [ $# -gt 0 ]; do
-    case $1 in
-        --popover) POPOVER=1; shift ;;
-        --offline) OFFLINE=1; shift ;;
-        --ci) CI=1; shift ;;
-        -h|--help) usage 0 ;;
-        *) printf 'error: unknown argument: %s\n' "$1" >&2; usage ;;
-    esac
-done
-[ "$CI" = 0 ] || [ "$POPOVER" = 0 ] || die "--ci and --popover cannot be combined"
-
-# --- platform and Command Line Tools ---------------------------------------
-[ "$(uname -s)" = Darwin ] || die "macOS is required"
-[ "$(uname -m)" = arm64 ] || die "Apple silicon (arm64) is required; current builds are arm64-only"
-xcode-select -p >/dev/null 2>&1 || die "Apple Command Line Tools required (run: xcode-select --install)"
-command -v xcrun >/dev/null 2>&1 && xcrun --find clang >/dev/null 2>&1 || die "Apple Command Line Tools (clang via xcrun) required"
-for tool in codesign plutil nm lipo otool shasum tar mktemp; do
-    command -v "$tool" >/dev/null 2>&1 || die "$tool not found (run on macOS with Command Line Tools)"
-done
-if [ "$CI" = 1 ] || [ "$POPOVER" = 1 ]; then
-    for tool in iconutil sips; do
-        command -v "$tool" >/dev/null 2>&1 || die "$tool not found (run on macOS with Command Line Tools)"
-    done
-fi
-
-# Disposable working directory: holds any downloaded toolchain and receives the
-# build script's temporary staging (via TMPDIR), so everything is removed on exit.
-t=${TMPDIR:-/tmp}
-case $t in /*) t=${t%/} ;; *) t=/tmp ;; esac
-[ -d "$t" ] || t=/tmp
-WORK=$(mktemp -d "$t/clot-local.XXXXXX") || die "mktemp failed under $t"
-
-# --- Blood 0.0.22: reuse exact install, otherwise verified temp download ---
+# --- Blood 0.0.22 check and read-only --doctor ----------------------------
 blood_ok() {
     [ -x "$1" ] || return 1
     v=$(BLOOD_OFFLINE=1 BLOOD_TOOLCHAIN_AUTO=0 "$1" --version 2>/dev/null) || return 1
@@ -96,11 +68,122 @@ blood_ok() {
 
 # Bash can return a relative path here. Keep the compiler we checked first
 # on PATH even after the build changes to its temporary staging directory.
-installed=$(command -v blood 2>/dev/null || true)
-case $installed in
-    /*|'') ;;
-    *) installed="$(pwd -P)/$installed" ;;
-esac
+find_installed_blood() {
+    installed=$(command -v blood 2>/dev/null || true)
+    case $installed in
+        /*|'') ;;
+        *) installed="$(pwd -P)/$installed" ;;
+    esac
+}
+
+# Only print fixed labels. Tool output can include personal paths.
+doc_ok() { printf 'ok: %s\n' "$*"; }
+doc_fail() { FAILED=1; printf 'FAIL: %s\n' "$*"; }
+doctor() {
+    FAILED=0
+    kernel=$(uname -s 2>/dev/null) || kernel=
+    arch=$(uname -m 2>/dev/null) || arch=
+    if [ "$kernel" = Darwin ]; then
+        doc_ok "macOS"
+    else
+        doc_fail "macOS required - run on a Mac"
+    fi
+    if [ "$arch" = arm64 ]; then
+        doc_ok "Apple silicon (arm64)"
+    else
+        doc_fail "Apple silicon required - use a native Terminal session without Rosetta"
+    fi
+
+    # sw_vers may report major, major.minor or major.minor.patch.
+    ver=$(sw_vers -productVersion 2>/dev/null) || ver=
+    case $ver in
+        ''|.*|*.|*..*|*.*.*.*|*[!0-9.]*)
+            doc_fail "Cannot read macOS version - check sw_vers" ;;
+        *)
+            if [ "${ver%%.*}" -ge "${MACOS_TARGET%%.*}" ] 2>/dev/null; then
+                doc_ok "macOS $MACOS_TARGET or later"
+            else
+                doc_fail "macOS $MACOS_TARGET or later required"
+            fi ;;
+    esac
+
+    # Do not run a developer tool shim before checking the selected tools.
+    if ! developer=$(xcode-select -p 2>/dev/null) || [ ! -d "$developer" ]; then
+        doc_fail "Apple Command Line Tools missing - run: xcode-select --install"
+    elif ! clang=$(xcrun --find clang 2>/dev/null) || [ ! -f "$clang" ] || [ ! -x "$clang" ]; then
+        doc_fail "clang unavailable - check the selected Apple Command Line Tools"
+    else
+        doc_ok "Apple Command Line Tools and clang"
+    fi
+    missing=
+    for tool in $BUILD_TOOLS; do
+        command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"
+    done
+    if [ -n "$missing" ]; then
+        doc_fail "Missing build tools:$missing - check Command Line Tools and PATH"
+    else
+        doc_ok "Build tools"
+    fi
+
+    find_installed_blood
+    if [ -n "$installed" ] && blood_ok "$installed"; then
+        doc_ok "Blood $BLOOD installed (no download needed)"
+    elif [ "$OFFLINE" = 1 ]; then
+        doc_fail "Install Blood $BLOOD or rerun without --offline"
+    elif command -v curl >/dev/null 2>&1; then
+        printf 'note: The build will download a temporary copy of Blood %s and verify its SHA-256.\n' "$BLOOD"
+    else
+        doc_fail "Install curl for the temporary download or install Blood $BLOOD"
+    fi
+
+    if [ "$FAILED" = 1 ]; then
+        printf 'doctor: blocked - fix the FAIL items above and retry.\n'
+        exit 1
+    fi
+    next="./packaging/build-local.sh"
+    [ "$POPOVER" = 0 ] || next="$next --popover"
+    [ "$OFFLINE" = 0 ] || next="$next --offline"
+    printf 'doctor: ready\nnext: %s\n' "$next"
+    exit 0
+}
+
+while [ $# -gt 0 ]; do
+    case $1 in
+        --popover) POPOVER=1; shift ;;
+        --offline) OFFLINE=1; shift ;;
+        --doctor) DOCTOR=1; shift ;;
+        --ci) CI=1; shift ;;
+        -h|--help) usage 0 ;;
+        *) printf 'error: unknown argument: %s\n' "$1" >&2; usage ;;
+    esac
+done
+[ "$CI" = 0 ] || [ "$DOCTOR" = 0 ] || die "--ci and --doctor cannot be combined"
+[ "$CI" = 0 ] || [ "$POPOVER" = 0 ] || die "--ci and --popover cannot be combined"
+BUILD_TOOLS="codesign plutil nm lipo otool shasum tar mktemp cmp"
+if [ "$CI" = 1 ] || [ "$POPOVER" = 1 ]; then
+    BUILD_TOOLS="$BUILD_TOOLS iconutil sips"
+fi
+[ "$DOCTOR" = 0 ] || doctor
+trap cleanup EXIT; signals
+
+# --- platform and Command Line Tools ---------------------------------------
+[ "$(uname -s)" = Darwin ] || die "macOS is required"
+[ "$(uname -m)" = arm64 ] || die "Apple silicon (arm64) is required; current builds are arm64-only"
+xcode-select -p >/dev/null 2>&1 || die "Apple Command Line Tools required (run: xcode-select --install)"
+command -v xcrun >/dev/null 2>&1 && xcrun --find clang >/dev/null 2>&1 || die "Apple Command Line Tools (clang via xcrun) required"
+for tool in $BUILD_TOOLS; do
+    command -v "$tool" >/dev/null 2>&1 || die "$tool not found (run on macOS with Command Line Tools)"
+done
+
+# Disposable working directory: holds any downloaded toolchain and receives the
+# build script's temporary staging (via TMPDIR), so everything is removed on exit.
+t=${TMPDIR:-/tmp}
+case $t in /*) t=${t%/} ;; *) t=/tmp ;; esac
+[ -d "$t" ] || t=/tmp
+WORK=$(mktemp -d "$t/clot-local.XXXXXX") || die "mktemp failed under $t"
+
+# --- Blood 0.0.22: reuse exact install, otherwise verified temp download ---
+find_installed_blood
 if [ -n "$installed" ] && blood_ok "$installed"; then
     BLOOD_EXE=$installed
     printf 'using installed Blood %s: %s\n' "$BLOOD" "$BLOOD_EXE"

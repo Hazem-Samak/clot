@@ -76,18 +76,15 @@ pub fn onboarding_title(page: OnboardingPage) -> str {
     }
 }
 
-/// Concise body copy. Claims stay within the current preview: read-only monitoring that can
-/// be revisited from Settings, no accounts, telemetry or network access, local History kept
-/// for up to 30 days (a separate local upgrade backup of older history can last longer; Clear
-/// History removes both), an experimental charge-limit preview for supported Macs while
-/// unplugged, and optional notifications and Launch at Login.
+/// First-launch guidance for locally built previews. Keep the copy within the
+/// fixed body label and preserve the privacy, backup and opt-in disclosures.
 pub fn onboarding_body(page: OnboardingPage) -> str {
     match page {
-        OnboardingPage.Welcome => "Clot lives in your menu bar and shows battery level, charging state and power source. Monitoring is read-only, and you can reopen this tour from Settings.",
-        OnboardingPage.PrivacyLocal => "Clot has no accounts, telemetry or network access. Your preferences stay on this Mac.",
-        OnboardingPage.HistorySaved => "Clot keeps 30 days of battery and power readings on this Mac. A separate local upgrade backup of older history can last longer. Clear History removes both.",
+        OnboardingPage.Welcome => "Click the battery icon in your menu bar to see the battery level, charging state and power source. Monitoring is read-only. To replay this tour, choose Settings → Welcome…",
+        OnboardingPage.PrivacyLocal => "Clot has no accounts, telemetry or network access. Your preferences and History stay on this Mac.",
+        OnboardingPage.HistorySaved => "History fills in over time. See up to 30 days in Settings → Battery Info… → Trends. A local upgrade backup of older readings can last longer. Clear History removes both.",
         OnboardingPage.LimitsCare => "The charge-limit preview is experimental, works only on a supported Mac, and requires an unplugged Mac. You confirm every change; macOS decides when charging resumes.",
-        OnboardingPage.Ready => "Notifications and Launch at Login are optional. Clot asks for notification permission only when you turn on a notification feature. You can change both in Settings.",
+        OnboardingPage.Ready => "Notifications are optional. Clot asks for permission only when you enable an alert or reminder. To start a local build at login, add Clot in System Settings → General → Login Items.",
     }
 }
 

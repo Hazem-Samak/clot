@@ -19,9 +19,13 @@ pass() { printf 'ok: %s\n' "$*"; }
 sh -n "$BUILD" || fail "build-local.sh syntax"
 pass "syntax and executable bit"
 
-"$BUILD" --help >/dev/null 2>&1 || fail "--help should exit 0"
+"$BUILD" --help >"$WORK/help.log" 2>&1 || fail "--help should exit 0"
+grep -q -- '--doctor' "$WORK/help.log" || fail "--help should document --doctor"
 if "$BUILD" --bogus >/dev/null 2>&1; then fail "unknown argument should fail"; fi
 if "$BUILD" --ci --popover >/dev/null 2>&1; then fail "--ci --popover should fail"; fi
+if "$BUILD" --ci --doctor >"$WORK/ci-doctor.log" 2>&1; then fail "--ci --doctor should fail"; fi
+grep -q 'cannot be combined' "$WORK/ci-doctor.log" || fail "--ci --doctor error message missing"
+if "$BUILD" --doctor --ci >/dev/null 2>&1; then fail "--doctor --ci should fail"; fi
 pass "argument validation"
 
 mkdir -p "$WORK/fakebin" "$WORK/tmp"
@@ -295,5 +299,100 @@ verify_fail "invalid Clot with valid ClotLimit" "Clot requires one macOS LC_BUIL
 verify_fail "Clot otool exit" "otool -l failed for Clot" standard FIXTURE_MAIN_OTOOL_EXIT=7
 verify_fail "ClotLimit otool exit" "otool -l failed for ClotLimit" popover FIXTURE_LIMIT_OTOOL_EXIT=9
 pass "Clot and ClotLimit require independent macOS 13.0 deployment targets"
+
+# Private PATH: only the selected tools can be called, and every attempted
+# build, download or staging command leaves a marker even if it fails.
+root="$WORK/PRIVATESECRET with spaces"
+bin="$root/bin"
+mkdir -p "$bin" "$root/tmp" "$root/packaging"
+cp "$BUILD" "$root/packaging/build-local.sh"
+ln -s /usr/bin/dirname "$bin/dirname"
+cat > "$bin/stub" <<'EOF'
+#!/bin/sh
+printf 'PRIVATESECRET diagnostic\n' >&2
+case ${0##*/} in
+    uname)
+        case $1 in
+            -s) echo "${SYSTEM-Darwin}" ;;
+            -m) echo "${ARCH-arm64}" ;;
+        esac ;;
+    sw_vers)
+        [ "$*" = -productVersion ] || exit 97
+        echo "${OS-13.0}"
+        exit "${OS_RC-0}" ;;
+    xcode-select)
+        [ "$*" = -p ] || exit 97
+        echo "${DEVELOPER_PATH-$HOME}"
+        exit "${CLT_RC-0}" ;;
+    xcrun)
+        [ "$*" = "--find clang" ] && [ "${CLT_RC-0}" = 0 ] && [ -z "${DEVELOPER_PATH+x}" ] || echo "$0" >> "$HOME/forbidden"
+        echo "${CLANG_PATH-$HOME/bin/stub}"
+        exit "${CLANG_RC-0}" ;;
+    blood)
+        [ "$*" = --version ] && [ "$BLOOD_OFFLINE" = 1 ] && [ "$BLOOD_TOOLCHAIN_AUTO" = 0 ] || exit 97
+        echo "${VERSION-blood 0.0.22}"
+        exit "${BLOOD_RC-0}" ;;
+    *) echo "$0" >> "$HOME/forbidden"; exit 99 ;;
+esac
+EOF
+chmod +x "$bin/stub"
+tools="codesign plutil nm lipo otool shasum tar mktemp cmp"
+for t in uname sw_vers xcode-select xcrun blood curl $tools iconutil sips; do
+    ln -s stub "$bin/$t"
+done
+
+doctor_case() {
+    want=$1 match=$2; shift 2
+    rc=0
+    # Extra environment settings come before the script; the remaining
+    # arguments after the script name are the actual flags under test.
+    env -i HOME="$root" TMPDIR="$root/tmp" USER=PRIVATESECRET PATH="$bin" "$@" \
+        </dev/null >"$WORK/doctor.log" 2>&1 || rc=$?
+    [ ! -e "$root/forbidden" ] || fail "doctor called a forbidden command"
+    [ ! -e "$root/build" ] && [ -z "$(ls -A "$root/tmp")" ] || fail "doctor wrote files"
+    if grep -q PRIVATESECRET "$WORK/doctor.log"; then fail "doctor leaked private output"; fi
+    if [ "$rc" != "$want" ] || ! grep -Fq -- "$match" "$WORK/doctor.log"; then
+        cat "$WORK/doctor.log" >&2
+        fail "doctor expected status $want and $match"
+    fi
+    if [ "$want" = 0 ]; then
+        grep -qx 'doctor: ready' "$WORK/doctor.log" || fail "missing ready status"
+    elif grep -q '^next:' "$WORK/doctor.log"; then
+        fail "blocked doctor suggested a build"
+    fi
+}
+doc="$root/packaging/build-local.sh"
+doctor_case 0 'next: ./packaging/build-local.sh' "$doc" --doctor
+doctor_case 0 'next: ./packaging/build-local.sh --popover --offline' OS=27.3.1 "$doc" --popover --doctor --offline
+doctor_case 1 'macOS required' SYSTEM=PRIVATESECRET "$doc" --doctor
+doctor_case 1 'Apple silicon required' ARCH=x86_64 "$doc" --doctor
+doctor_case 1 '13.0 or later required' OS=12.7.1 "$doc" --doctor
+doctor_case 1 'Cannot read' OS_RC=1 "$doc" --doctor
+for v in '' 13. 13..2 13.1.2.3 PRIVATESECRET; do
+    doctor_case 1 'Cannot read' OS="$v" "$doc" --doctor
+done
+doctor_case 1 'xcode-select --install' CLT_RC=1 "$doc" --doctor
+doctor_case 1 'xcode-select --install' DEVELOPER_PATH="$root/missing" "$doc" --doctor
+doctor_case 1 'clang unavailable' CLANG_PATH="$root/missing" "$doc" --doctor
+doctor_case 1 'clang unavailable' CLANG_RC=1 "$doc" --doctor
+for t in $tools iconutil sips; do
+    rm "$bin/$t"
+    doctor_case 1 "Missing build tools: $t" "$doc" --doctor --popover
+    case $t in iconutil|sips) doctor_case 0 'doctor: ready' "$doc" --doctor ;; esac
+    ln -s stub "$bin/$t"
+done
+pass "doctor checks platform, macOS target, Command Line Tools and variant tools"
+
+doctor_case 0 'verify its SHA-256' VERSION='blood 0.0.21 PRIVATESECRET' "$doc" --doctor
+doctor_case 1 'Install Blood 0.0.22' VERSION='blood 0.0.220' "$doc" --doctor --offline
+doctor_case 1 'Install Blood 0.0.22' BLOOD_RC=1 "$doc" --doctor --offline
+rm "$bin/curl"
+doctor_case 0 'no download needed' "$doc" --doctor
+rm "$bin/blood"
+doctor_case 1 'Install curl' "$doc" --doctor
+doctor_case 1 'Install Blood 0.0.22' "$doc" --doctor --offline
+ln -s stub "$bin/curl"
+doctor_case 0 'temporary copy' "$doc" --doctor
+pass "doctor reports compiler requirements without downloads, file creation or private output"
 
 printf 'all build-local offline checks passed\n'

@@ -167,16 +167,31 @@
         </div>
 
         <figure class="bi-shot">
-          <div class="bi-frame">
-            <picture>
-              <source srcset="assets/battery-info-dark.png" media="(prefers-color-scheme: dark)">
-              <img src="assets/battery-info-light.png" width="1008" height="1344"
-                   alt="Clot 0.12.0 Battery Info window: estimated health about 97% with a 30-day trend, charging sessions, seven days of energy, time at or above 80%, a 24-hour runtime estimate, and Export CSV and Done buttons.">
-            </picture>
-          </div>
-          <figcaption>
-            Clot 0.12.0 Battery Info, rendered offline in AppKit with synthetic readings — not a live capture.
-          </figcaption>
+          <fieldset class="pv-widget">
+            <legend class="sr-only">Battery Info preview</legend>
+            <input class="pv-input" type="radio" id="bi-overview" name="bi-page" checked>
+            <input class="pv-input" type="radio" id="bi-trends" name="bi-page">
+            <div class="pv-bar">
+              <span class="pv-bar-label" aria-hidden="true">Battery Info preview</span>
+              <div class="pv-switch">
+                <label for="bi-overview">Overview</label>
+                <label for="bi-trends">Trends</label>
+              </div>
+            </div>
+            <div class="bi-frame">
+              <picture class="bi-overview">
+                <source srcset="assets/battery-info-dark.png" media="(prefers-color-scheme: dark)">
+                <img src="assets/battery-info-light.png" width="1008" height="1344"
+                     alt="Battery Info: estimated health of 91%, two charging sessions, partial daily energy, time at or above 80% and a runtime estimate with limited evidence.">
+              </picture>
+              <picture class="bi-trends">
+                <source srcset="assets/trends-dark.png" media="(prefers-color-scheme: dark)">
+                <img src="assets/trends-light.png" width="1008" height="1344"
+                     alt="Trends: a calendar of daily energy use with a gap on December 7, day and week comparisons, capacity trend and battery care advice.">
+              </picture>
+            </div>
+          </fieldset>
+          <figcaption>Clot 0.12.1 preview. Each page uses a separate set of synthetic readings rendered offline in AppKit.</figcaption>
         </figure>
       </div>
     </section>
@@ -283,7 +298,7 @@
         <div class="build-grid">
           <header class="section-head">
             <h2 id="download-title">Build from source</h2>
-            <p>Build the read-only monitor locally with <code>./packaging/build-local.sh</code>. For the experimental 0.12.1 preview, add <code>--popover</code> to the last command.</p>
+            <p>Start with the read-only monitor. For the experimental preview, add <code>--popover</code> to both setup and build commands.</p>
           </header>
 
           <div class="terminal" role="group" aria-label="Build commands">
@@ -293,15 +308,16 @@
             </div>
             <pre tabindex="0" aria-label="Commands to clone Clot and build the read-only monitor"><code>git clone https://github.com/Hazem-Samak/clot.git
 cd clot
-./packaging/build-local.sh</code></pre>
+./packaging/build-local.sh --doctor &amp;&amp;
+  ./packaging/build-local.sh</code></pre>
           </div>
         </div>
 
         <div class="build-notes">
           <div class="build-note">
-            <h3>Toolchain</h3>
+            <h3>Setup check</h3>
             <p>
-              Uses Blood 0.0.22 if installed; otherwise downloads a temporary copy, verifies its SHA-256, and removes it on exit. <code>--offline</code> requires an installed copy.
+              <code>--doctor</code> checks your Mac offline. The build uses Blood 0.0.22 or downloads a temporary copy and verifies its SHA-256. <code>--offline</code> requires an installed copy.
             </p>
           </div>
           <div class="build-note">
@@ -311,7 +327,7 @@ cd clot
           <div class="build-note">
             <h3>Output</h3>
             <p>
-              Open <code>build/Clot.app</code> in Finder. The script ad-hoc signs the app for local use and leaves installation and launch to you.
+              In Finder, open <code>build/Clot.app</code> or, for the preview, <code>build/Phase-10/Clot.app</code>. Look for Clot in the menu bar.
             </p>
           </div>
         </div>
@@ -333,6 +349,7 @@ cd clot
         </div>
 
         <p class="record-links build-links">
+          <a href="https://github.com/Hazem-Samak/clot/blob/main/docs/getting-started.md">Setup, troubleshooting and removal</a>
           <a href="https://github.com/Hazem-Samak/clot/blob/main/packaging/README.md">Build script notes</a>
           <a href="https://github.com/Hazem-Samak/clot/blob/main/CONTRIBUTING.md">Contributing</a>
           <a href="https://github.com/Hazem-Samak/clot/blob/main/menubar/README.md">User guide</a>

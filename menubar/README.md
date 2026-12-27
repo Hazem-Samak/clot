@@ -32,8 +32,10 @@ uses Blood 0.0.22 from your path or verifies a temporary download against
 the pinned SHA-256 before extraction. Add `--offline` to require an installed
 compiler. No Apple account is needed.
 
-Quit any existing instance before replacing it. Open the locally built app
-in Finder. The script never installs, starts or registers Clot. Its ad-hoc
+See the [setup guide](../docs/getting-started.md) for the offline `--doctor`
+check, troubleshooting, backup and removal. Quit any existing instance before
+replacing it. Open the locally built app in Finder. The script never
+installs, starts or registers Clot. Its ad-hoc
 signature is for local use only. For automatic startup, add a stable copy
 under **System Settings → General → Login Items**.
 
@@ -574,7 +576,7 @@ by itself. The five-page onboarding window was exercised in the short
 [Phase 20 live session](../docs/phase-20-verification.md), including one
 quit/relaunch that skipped onboarding after completion. The page order, copy,
 button logic, seen-flag semantics, failure handling and layout contract remain
-covered by 8 offline model tests in `preview/onboarding_model_tests.blood` and
+covered by 10 offline model tests in `preview/onboarding_model_tests.blood` and
 build/staging checks.
 
 ### How limits work (0.11.7)

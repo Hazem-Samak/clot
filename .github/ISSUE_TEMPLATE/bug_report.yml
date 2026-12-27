@@ -20,6 +20,7 @@ body:
         - Phase 9 preview (0.9.1, build 91)
         - Phase 8.6 preview (0.8.6, build 86)
         - Phase 10 preview (0.12.0, build 120, or later)
+        - Setup or build check (--doctor)
         - CLI
         - Other / not sure
     validations:
@@ -42,7 +43,7 @@ body:
     id: steps
     attributes:
       label: Steps to reproduce
-      description: Use synthetic values and describe what you clicked or ran.
+      description: Use synthetic values and describe what you clicked or ran. For setup, include the build option and failed check label only.
     validations:
       required: true
   - type: textarea

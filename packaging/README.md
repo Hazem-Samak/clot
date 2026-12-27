@@ -65,9 +65,19 @@ source and deployment notes are in [`site/`](../site/README.md).
 ## Local reviewed-source build (free; no Apple account)
 
 ```sh
+./packaging/build-local.sh --doctor [--popover] [--offline]
 ./packaging/build-local.sh [--popover] [--offline]
 ./packaging/build-local.sh --ci [--offline]
 ```
+
+Use `--doctor` alone for the standard setup check, or add `--popover`
+to check the preview tools too. It checks the platform, macOS version,
+Command Line Tools and compiler availability offline. If the compiler
+is missing or incompatible, the check explains the verified download
+needed at build time. With `--offline`, that condition blocks the build.
+A failed check exits nonzero. The check does not build, sign, install
+or open Clot. It cannot establish hardware support or verify a download.
+See the [setup guide](../docs/getting-started.md) for troubleshooting.
 
 `packaging/build-local.sh` is the simple reviewed-source command. The default
 builds the **standard read-only app** (`build/Clot.app`); the Phase 10 preview

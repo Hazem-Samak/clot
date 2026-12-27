@@ -31,15 +31,19 @@
 
 ## Build from source
 
+[First build, troubleshooting, upgrades and removal](docs/getting-started.md)
+
 **Apple silicon · macOS 13+ target · Command Line Tools.** No Apple account or paid membership is needed. Clot is distributed as source. If needed, install the tools with `xcode-select --install`.
 
 ```sh
 git clone https://github.com/Hazem-Samak/clot.git
 cd clot
-./packaging/build-local.sh
+./packaging/build-local.sh --doctor && ./packaging/build-local.sh
 ```
 
-Open `build/Clot.app` in Finder. For the **experimental preview**, run `./packaging/build-local.sh --popover` and use `build/Phase-10/Clot.app`. Back up existing preview History before [changing versions](docs/history-v2.md#upgrade-and-downgrade-release-warning).
+The offline setup check (`--doctor`) runs first. Once the build succeeds, open `build/Clot.app` in Finder and click the drop in the menu bar.
+
+For the **experimental preview**, add `--popover` to both commands on the last line. Open `build/Phase-10/Clot.app` and click the menu-bar battery. [Back up existing preview History](docs/getting-started.md#update-clot) before changing versions.
 
 The [build script](packaging/README.md) reuses Blood 0.0.22 or downloads a temporary copy and verifies its SHA-256 before extraction. Add `--offline` to require an installed compiler. The script signs locally and verifies the app. It leaves installation and launch to you.
 
@@ -50,12 +54,17 @@ The [build script](packaging/README.md) reuses Blood 0.0.22 or downloads a tempo
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="site/assets/battery-info-dark.png">
-    <img src="site/assets/battery-info-light.png" width="440" alt="Clot 0.12.0 Battery Info window with Battery Health, Charging Sessions, Daily Energy, High Charge and Runtime (24h) sections.">
+    <img src="site/assets/battery-info-light.png" width="350" alt="Battery Info Overview with estimated health, charging sessions, daily energy, high charge and runtime.">
+  </picture>
+  &nbsp;&nbsp;
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="site/assets/trends-dark.png">
+    <img src="site/assets/trends-light.png" width="350" alt="Trends with a daily energy calendar, day and week comparisons, capacity trend and battery care.">
   </picture>
 </p>
 
 <p align="center">
-  <sub><em>Battery Info (0.12.0 preview): native AppKit view with synthetic readings.</em></sub>
+  <sub><em>Overview and Trends (0.12.1 preview). Each AppKit view uses a separate set of synthetic readings.</em></sub>
 </p>
 
 **Settings → Battery Info…** shows capacity, charging sessions, estimated energy use and time at or above 80%. A runtime estimate appears when recent on-battery readings support it. Open **Trends** to compare days and weeks, see gaps in the energy calendar and check how reported full-charge capacity has changed. **Export CSV…** writes 13 aggregate columns to Downloads only on click.

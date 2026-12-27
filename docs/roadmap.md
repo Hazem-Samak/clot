@@ -472,6 +472,21 @@ preferences. The Phase 25 stability baseline is still `1460073`.
   and check v1/v2 compatibility, discarded duplicates and recovery after
   an invalid file. The five large-copy advisories remain open.
 
+## Phase 30 — macOS deployment targets
+
+- [x] Check the minimum macOS version in the final plist and every bundled
+  executable, including the preview helper. The build targets macOS 13.0.
+- [ ] Verify runtime behavior on older releases and additional MacBooks.
+
+## Phase 31 — Getting started
+
+- [x] Add an offline setup check for the standard monitor and preview.
+- [x] Document [first launch, troubleshooting, updates and removal](getting-started.md).
+  Explain manual Login Items and where to find Trends in the Welcome tour.
+- [x] Show Overview and Trends in the README and website source using
+  synthetic AppKit readings in both appearances.
+- [ ] Publish the website changes after owner approval and check the live site.
+
 ## Verification and approvals
 
 Use the [scoped offline suite](../CONTRIBUTING.md#development-and-verification)
