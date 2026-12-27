@@ -398,7 +398,7 @@ Status values: Open → Triaged → Fix in progress → Fixed → Retest passed,
 
 - Any soak longer than about an hour; no 8 h, 24 h, 72 h or multi-day run.
 - Memory-leak proof (no RSS trend over hours, no heap/leak tooling), no long-term thread/fd trend.
-- Quantitative energy or wakeup measurement (both require tools outside the unprivileged boundary; no `powermetrics`, no `sudo`, no SMC/private diagnostics).
+- Quantitative energy or wakeup measurement for Clot. A [separate unprivileged check](idle-wakeups.md) can sample process idle wakeups on systems where `top` exposes `IDLEW`. Energy remains unmeasured.
 - Repeated sleep/wake cycles (only one normal physical cycle recorded) and repeated adapter plug/unplug cycles, especially with notifications enabled.
 - A low-battery crossing, a full charge/discharge cycle, or a charge-limit change during a long run.
 - The 1 s refresh interval across a full session and the return to idle after closing the popover (E3/E4).
@@ -441,7 +441,8 @@ No step below is authorized by this note. Approvals follow [CONTRIBUTING.md:60-6
 | History writes | `stat -f '%z %Sm'` on `history.bin` | Unchanged while closed with a stable reading; changes only with accepted readings | Rewrites on System Load ticks, rewrites with no accepted reading, or failure footer |
 | Child lifetime | `pgrep -fl` for `/Clot.app/Contents/MacOS/Clot` and `/ClotLimit` | No ClotLimit while closed; at most one short-lived child per open/Refresh | Lingering child, repeated spawns while idle, abnormal exit blocks |
 | Correctness | Displayed values, Updated time, hints, charts; owner observation | Fresh after wake or honest unavailable; stale never shown as current; gaps stay gaps; alerts only on real crossings; reminder once at slot | Any stale value as current, invented bar, duplicate/missed alert or reminder, unexpected dialog, crash, hang |
-| Energy / wakeups | Not measurable without privileged tools; optional manual Activity Monitor Energy view | Recorded as “not measured” or a qualitative observation only | Any claim of numeric energy/wakeup improvement from this test |
+| Idle wakeups | Optional [one-minute process sample](idle-wakeups.md) in a separate supervised session | Report valid counts or mark unavailable | Repeated increases under matching idle conditions |
+| Energy | Optional manual Activity Monitor Energy view | Qualitative observation only | Inferring battery drain from idle wakeups or CPU samples |
 
 **Evidence collection and privacy.** Keep raw metrics in a private `0700` scratch directory under `$TMPDIR`; log only local time, role/pid, numeric metrics and the app/model/OS/build identifiers allowed by [phase-13-verification.md:42-48](phase-13-verification.md#L42-L48). Do not record or publish usernames, serials, hostnames, Wi-Fi names, full personal paths, raw `sample` output, raw defaults dumps, unfiltered system logs, or screenshots of Notification Center with unrelated items. Publish only a redacted result table in the chosen record; delete the scratch directory and restore baseline data when finished.
 
@@ -453,7 +454,7 @@ No step below is authorized by this note. Approvals follow [CONTRIBUTING.md:60-6
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | S-A-1 | | | | 24 h idle closed | 6 | | | | | | |
 
-**Limitations of this plan.** No privileged counters means wakeups and package energy remain unmeasured; sampling misses sub-second work; one host/OS pair does not generalize; owner availability limits sleep/adapter cycles; failure injection is excluded; a single failing sample is re-run before being called a regression; live 30-day growth and v2 capacity persistence require separate offline evidence; results do not validate charge-limit writes or private framework behavior.
+**Limitations of this plan.** Process idle wakeups are only available on some systems. Package energy remains unmeasured; sampling misses sub-second work; one host/OS pair does not generalize; owner availability limits sleep/adapter cycles; failure injection is excluded; a single failing sample is re-run before being called a regression; live 30-day growth and v2 capacity persistence require separate offline evidence; results do not validate charge-limit writes or private framework behavior.
 
 ## 8. Item 7 — Release compatibility and security risks
 
