@@ -47,12 +47,12 @@ the 26 December 2026 publication, and the source-only release plan):
 
 ## 0. Current state
 
-| Item | State at this revision (26 December 2026; final offline verification early morning EET, publication updates later the same day) |
+| Item | State as of 27 December 2026 |
 | --- | --- |
 | Release plan | **Source-only (actual plan).** Public reviewed source + website; local free build via `./packaging/build-local.sh [--popover]` on macOS arm64 with Command Line Tools (Blood 0.0.22 reused if installed exactly, otherwise official pinned download verified by SHA-256 in a disposable temp directory; `--offline` supported). No Apple account, paid membership, Developer ID, notarization, registration or unsigned binary publishing is required or planned. Binary packaging/Homebrew/signing material is parked optional reference (§4.4, §5, §8). |
 | Phase | Phase 14 Battery Info/CSV and Phase 16 interface work are implemented and offline-verified in the frozen 0.12.0 tree (final `--test` run and all four bundle builds recorded 26 December 2026); Phase 15 research is complete; Phase 18 source repository, website and reviewed-source local build path are published (items 1–3); binary release items 4–8 are **parked, not part of the current plan**. Phases 13 and 17 still contain open live/verification work (see `docs/roadmap.md`). |
 | Current preview (working tree) | Phase 10 **0.12.1 (121)**, bundle ID `local.clot.menubar.preview10`, display name `Clot Preview`. `./menubar/build.sh --popover` builds `build/Phase-10/Clot.app`. Verified offline on arm64, ad-hoc only. |
-| Latest recorded live session | [Phase 20](phase-20-verification.md) exercised 0.12.0 (120) with disposable History on Mac16,12 / macOS 27.3. The earlier [Phase 13](phase-13-verification.md) session used 0.11.9 (119). |
+| Latest recorded live session | [Phase 25](phase-25-verification.md) tested 0.12.1 at `1460073` on the same Mac, including conflict recovery. [Phase 20](phase-20-verification.md) exercised 0.12.0 (120) with disposable History on Mac16,12 / macOS 27.3. The earlier [Phase 13](phase-13-verification.md) session used 0.11.9 (119). |
 | Standard monitor | **0.4.0**, build **4**, bundle ID `local.clot.menubar`, built ad-hoc at `build/Clot.app` by `./menubar/build.sh` (rebuilt 26 December 2026; arm64; readback confirmed). |
 | Earlier previews | Phase 9 preview 0.9.1 (91, `local.clot.menubar.preview9`); Phase 8.6 preview 0.8.6 (86, `local.clot.menubar.preview86`) — both rebuilt 26 December 2026 with readback confirmed; earlier Phase 10 preview 0.11.9 (119) was the bundle used for the 25 December live session and has been replaced at `build/Phase-10/Clot.app` by the 0.12.0 build. |
 | Next/public version | Source only. Build locally with `./packaging/build-local.sh [--popover]`. There is no binary release or tag. |
@@ -64,7 +64,7 @@ the 26 December 2026 publication, and the source-only release plan):
 | Review baseline | `main` at `9ee8a9a` passed [macOS CI](https://github.com/Hazem-Samak/clot/actions/runs/51905239079). Check the PR’s own run before merging. |
 | Notary tooling | `xcrun notarytool` and `xcrun stapler` are present via Command Line Tools; no keychain profile or credentials exist. |
 | CI | The revised `.github/workflows/macos.yml` runs `./packaging/build-local.sh --ci` on `macos-15` (arm64): one pinned Blood 0.0.22 bootstrap (official URL + SHA-256), the offline test suite, and all four local builds (standard, Phase 10 popover, Phase 9 preview, Phase 8.6 experimental), verifying each ad-hoc bundle. It has no release, publishing or upload job and no secrets. |
-| Review build | [Phase 21](roadmap.md#phase-21--preview-0121-121) covers all four bundles, 430 tests per mode and [History performance](history-v2.md#preview-0121-benchmark). Live testing of 0.12.1 remains open. |
+| Review build | [Phase 21](roadmap.md#phase-21--preview-0121-121) covers all four bundles, 430 tests per mode and [History performance](history-v2.md#preview-0121-benchmark). Extended stability and energy checks remain open. |
 
 ### Phase 18 roadmap mapping
 

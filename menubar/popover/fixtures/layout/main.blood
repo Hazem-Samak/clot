@@ -309,7 +309,8 @@ priv fn check_insights(
 ) -> bool needs { ClotSys, PopSys, OverviewSys, InspectSys, std.mem.Arena } {
     InspectSys.begin_case(name)
     if !InspectSys.set_appearance(dark) { return false }
-    let .Some(view) = insights_view(target, data, FIXTURE_NOW_NS, offset, state, save_failed) else { return false }
+    let runtime_minutes = history_runtime_minutes_recent(data.levels, FIXTURE_NOW_NS, 24u64, INSIGHTS_RUNTIME_MAX_AGE_NS)
+    let .Some(view) = insights_view(target, data, FIXTURE_NOW_NS, offset, state, save_failed, runtime_minutes) else { return false }
     defer ClotSys.objc_release(view)
     if !InspectSys.check_tree(view, 504.0f64, 672.0f64) { return false }
     if !InspectSys.expect_appearance(view, dark) { return false }

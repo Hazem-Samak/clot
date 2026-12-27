@@ -1,14 +1,15 @@
 # Compatibility and security — Phase 17
 
-**26 December 2026 · Apple silicon only.** The default monitor uses public APIs.
+**27 December 2026 · Apple silicon only.** The default monitor uses public APIs.
 Only Mac16,12 on macOS 27.3 (26C62) has live evidence, now including the short
-supervised [Phase 20 session](phase-20-verification.md). Preview 0.12.1 has
-offline coverage only. Charge changes require an exact host, OS build and
+supervised [Phase 20](phase-20-verification.md) and [Phase 25](phase-25-verification.md)
+sessions. Charge changes require an exact host, OS build and
 architecture match, fresh evidence and user confirmation.
 The [Phase 17 checklist](roadmap.md#phase-17--compatibility-and-security) remains open.
 
 | Evidence | Scope |
 | --- | --- |
+| [Phase 25 live session](phase-25-verification.md) | 0.12.1 (121) at `1460073`, isolated bundle. Welcome replay, History navigation, file replacement conflict and five relaunches. |
 | [Phase 21](roadmap.md#phase-21--preview-0121-121) | 0.12.1 (121), 430 tests per mode, guarded History saves, native I/O integration, 31 offscreen layouts and four ad-hoc builds. |
 | [Phase 20 live session](phase-20-verification.md) | 0.12.0 (120) at `c340316`, disposable bundle ID. Startup, Settings, History upgrade and backup, Battery Info, export, restart, Clear and short resource samples. |
 | [Phase 13 live session (historical)](phase-13-verification.md) | 0.11.9 (119), History v1, one Mac; UI, sleep/wake and reminder. |

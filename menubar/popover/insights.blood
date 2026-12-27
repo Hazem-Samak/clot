@@ -65,17 +65,35 @@ priv fn export_csv(bytes: [u8]) -> ExportOutcome needs { InsightsStoreSys, std.m
     .Failed
 }
 
+@derive(Copy)
+priv struct InsightsPaint {
+    painted: bool,
+    deadline_ns: Option<u64>,
+}
+
 /// Repaints the Battery Info content from one History snapshot copy, the wall clock and the
-/// local timezone offset (None when Foundation cannot supply local time). Returns false when
-/// the view cannot be built.
-priv fn paint_insights(p: Platform) -> bool needs { PopSys, ClotSys, OverviewSys, std.Unsafe, std.mem.Arena } {
+/// local timezone offset (None when Foundation cannot supply local time). The same snapshot,
+/// clock and runtime trend estimate supply both the displayed minutes and the next expiry
+/// deadline, so scheduling needs no second snapshot read or trend scan.
+priv fn paint_insights(p: Platform) -> InsightsPaint needs { PopSys, ClotSys, OverviewSys, std.Unsafe, std.mem.Arena } {
     let data = history_data(p.surface)
     let wall_now = ClotSys.clock_monotonic_ns(CLOCK_REALTIME_ID)
     let offset = local_offset_seconds()
-    let .Some(view) = insights_view(p.observer, data, wall_now, offset, p.surface.history_state, p.surface.history_save_failed) else { return false }
+    let runtime = history_runtime_recent_estimate(data.levels, wall_now, 24u64, INSIGHTS_RUNTIME_MAX_AGE_NS)
+    let runtime_minutes: Option<u64> = match runtime {
+        .Some(entry) => .Some(entry.minutes),
+        .None => .None,
+    }
+    let deadline: Option<u64> = match runtime {
+        .Some(entry) => entry.deadline_ns,
+        .None => .None,
+    }
+    let .Some(view) = insights_view(p.observer, data, wall_now, offset, p.surface.history_state, p.surface.history_save_failed, runtime_minutes) else {
+        return InsightsPaint { painted: false, deadline_ns: .None }
+    }
     defer ClotSys.objc_release(view)
     PopSys.window_content(p.surface.insights, view)
-    true
+    InsightsPaint { painted: true, deadline_ns: deadline }
 }
 
 // Battery Info shows a fresh History snapshot. Repaint a visible window after ordinary
@@ -89,31 +107,36 @@ priv fn cancel_insights_expiry(observer: Obj, window: Obj) needs { ClotSys, PopS
 // The 24 h runtime estimate is gated on the newest recorded battery sample being at most
 // 30 minutes old. If Battery Info is left open with no new samples, schedule one repaint
 // just after that boundary so the estimate cannot remain on screen as current. Only a
-// visible window with a currently displayed runtime estimate schedules a timer; repeated
-// scheduling replaces the previous request, and teardown/clear/Done cancel it. The pure
-// deadline helper shares the view's newest-sample freshness gate so the timer and the
-// displayed row cannot disagree about when the estimate expires.
-priv fn schedule_insights_expiry(p: Platform) needs { ClotSys, PopSys, std.Unsafe } {
+// visible window whose last paint displayed a runtime estimate schedules a timer; repeated
+// scheduling replaces the previous request, and teardown/clear/Done cancel it. The deadline
+// comes from that paint's estimate (same snapshot, clock and trend scan as the displayed
+// row), and if it crossed before scheduling, the timer runs immediately so the stale row is
+// cleared on the next run-loop turn instead of being left without a timer.
+priv fn schedule_insights_expiry(p: Platform, deadline_ns: Option<u64>) needs { ClotSys, PopSys } {
     let window = p.surface.insights
     cancel_insights_expiry(p.observer, window)
     if p.observer.raw == 0u64 || window.raw == 0u64 || !PopSys.window_visible(window) { return }
-    let wall_now = ClotSys.clock_monotonic_ns(CLOCK_REALTIME_ID)
-    let data = history_data(p.surface)
-    let .Some(deadline) = history_runtime_recent_deadline_ns(data.levels, wall_now, 24u64, INSIGHTS_RUNTIME_MAX_AGE_NS) else { return }
-    if wall_now > deadline { return }
-    let delay = (deadline - wall_now).to_f64() / 1_000_000_000.0f64 + 1.0f64
+    let .Some(deadline) = deadline_ns else { return }
+    let now = ClotSys.clock_monotonic_ns(CLOCK_REALTIME_ID)
+    let delay = insights_expiry_delay_seconds(deadline, now)
     PopSys.schedule(p.observer, ClotSys.sel_register_name(c"clotInsightsExpire:").raw, window, delay)
 }
 
 priv fn refresh_visible_insights(p: Platform) needs { PopSys, ClotSys, OverviewSys, std.Unsafe, std.mem.Arena } {
     let window = p.surface.insights
-    if window.raw != 0u64 && PopSys.window_visible(window) {
-        if !paint_insights(p) {
+    let deadline: Option<u64> = if window.raw != 0u64 && PopSys.window_visible(window) {
+        let painted = paint_insights(p)
+        if !painted.painted {
             // Never leave a stale Battery Info view visible when it cannot be rebuilt.
             PopSys.dismiss(window)
+            .None
+        } else {
+            painted.deadline_ns
         }
-    }
-    schedule_insights_expiry(p)
+    } else {
+        .None
+    };
+    schedule_insights_expiry(p, deadline)
 }
 
 // Coalesces ordinary History updates into one repaint on the next run-loop turn while the
@@ -149,12 +172,13 @@ priv fn surface_insights(ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, ClotLaun
         p.surface.insights = window
         write_platform(ptr, p)
     }
-    if !paint_insights(p) {
+    let painted = paint_insights(p)
+    if !painted.painted {
         show_alert("Battery Info unavailable", "Clot could not display battery information.")
         return
     }
     present_window(p, p.surface.insights)
-    schedule_insights_expiry(p)
+    schedule_insights_expiry(p, painted.deadline_ns)
 }
 
 /// Handles clotInsightsDone: and clotInsightsExport: from the Battery Info window. Mirrors

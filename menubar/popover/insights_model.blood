@@ -503,10 +503,13 @@ priv fn history_runtime_minutes_recent(
     }
 }
 
+/// Freshness-gated runtime estimate with the inclusive expiry deadline
+/// (newest sample timestamp + max_age_ns), or None when the sum overflows.
+/// One call supplies both the displayed minutes and Battery Info's expiry timer.
 @derive(Copy, Eq, Show)
 priv struct RecentRuntimeEstimate {
-    minutes: u64,
-    last_ns: u64,
+    pub minutes: u64,
+    pub deadline_ns: Option<u64>,
 }
 
 priv fn history_runtime_recent_estimate(
@@ -521,9 +524,14 @@ priv fn history_runtime_recent_estimate(
     if now_ns - summary.last_ns > max_age_ns { return .None }
     let .Some(minutes) = history_runtime_minutes(levels, now_ns, hours) else { return .None }
     if minutes <= 0i64 { return .None }
+    let deadline_ns: Option<u64> = if summary.last_ns > std.u64.MAX - max_age_ns {
+        .None
+    } else {
+        .Some(summary.last_ns + max_age_ns)
+    }
     .Some(RecentRuntimeEstimate {
         minutes: minutes.to_u64(),
-        last_ns: summary.last_ns,
+        deadline_ns: deadline_ns,
     })
 }
 
@@ -538,11 +546,20 @@ priv fn history_runtime_recent_deadline_ns(
     hours: u64,
     max_age_ns: u64,
 ) -> Option<u64> {
-    let .Some(entry) = history_runtime_recent_estimate(levels, now_ns, hours, max_age_ns) else {
-        return .None
+    match history_runtime_recent_estimate(levels, now_ns, hours, max_age_ns) {
+        .Some(entry) => entry.deadline_ns,
+        .None => .None,
     }
-    if entry.last_ns > std.u64.MAX - max_age_ns { return .None }
-    .Some(entry.last_ns + max_age_ns)
+}
+
+/// Delay in seconds for Battery Info's next runtime-expiry repaint, using the
+/// deadline captured by the paint that displayed the estimate. At or before the
+/// inclusive deadline it waits one second past the boundary; if the deadline
+/// already crossed between painting and scheduling it returns 0 so the stale
+/// estimate is rebuilt on the next run-loop turn instead of leaving no timer.
+priv fn insights_expiry_delay_seconds(deadline_ns: u64, now_ns: u64) -> f64 {
+    if now_ns > deadline_ns { return 0.0f64 }
+    (deadline_ns - now_ns).to_f64() / 1_000_000_000.0f64 + 1.0f64
 }
 
 /// Bounded whole-percent text for a share of recorded counts. A nonzero share

@@ -15,13 +15,8 @@ priv struct HistoryNavSummary {
     pub next: Option<u64>,
 }
 
-/// Scan the 72 columns once for the active metric/range, query time and selection.
-/// Columns run oldest (0) to newest (71). A valid selection moves strictly toward
-/// older/newer recorded columns, skipping gaps; an invalid selection starts both
-/// directions at the latest recorded column. Endpoints and empty charts yield None.
-priv fn history_nav_summary(data: HistoryData, now: u64, hours: u64, load: bool, inspect: i64) -> HistoryNavSummary {
-    let empty = HistoryNavSummary { visible: 0u64, latest: .None, previous: .None, next: .None }
-    if now == 0u64 || history_buckets_per_column(hours).is_none() { return empty }
+/// Build the navigation summary from a 72-entry recorded-column presence table.
+priv fn history_nav_summary_from_presence(present: [bool], inspect: i64) -> HistoryNavSummary {
     let selecting = inspect >= 0i64 && inspect < HISTORY_COLUMN_COUNT.to_i64()
     let selected = if selecting { inspect.to_u64() } else { 0u64 }
     let visible = 0u64
@@ -29,9 +24,7 @@ priv fn history_nav_summary(data: HistoryData, now: u64, hours: u64, load: bool,
     let previous: Option<u64> = .None
     let next: Option<u64> = .None
     for column in 0..HISTORY_COLUMN_COUNT {
-        let present = if load { load_column(data.loads, now, hours, column).is_some() }
-            else { history_column_sample(data.levels, now, hours, column).is_some() }
-        if !present { continue }
+        if !present[column] { continue }
         visible += 1u64
         latest = .Some(column)
         if selecting {
@@ -46,4 +39,36 @@ priv fn history_nav_summary(data: HistoryData, now: u64, hours: u64, load: bool,
         return HistoryNavSummary { visible: visible, latest: latest, previous: latest, next: latest }
     }
     HistoryNavSummary { visible: visible, latest: latest, previous: previous, next: next }
+}
+
+/// Scan the 72 columns once for the active metric/range, query time and selection.
+/// Columns run oldest (0) to newest (71). A valid selection moves strictly toward
+/// older/newer recorded columns, skipping gaps; an invalid selection starts both
+/// directions at the latest recorded column. Endpoints and empty charts yield None.
+priv fn history_nav_summary(data: HistoryData, now: u64, hours: u64, load: bool, inspect: i64) -> HistoryNavSummary {
+    let empty = HistoryNavSummary { visible: 0u64, latest: .None, previous: .None, next: .None }
+    if now == 0u64 { return empty }
+    let .Some(span) = history_buckets_per_column(hours) else { return empty }
+    let present: [bool; 72] = [false; 72]
+    if load {
+        // Presence only: skip load_range's mean/peak math when no bucket is occupied.
+        if data.loads.newest_ns != 0u64 {
+            let current = now / HISTORY_BUCKET_NS
+            for column in 0..HISTORY_COLUMN_COUNT {
+                let back = (HISTORY_COLUMN_COUNT - 1u64 - column) * span
+                for step in 0..span {
+                    if current < back + step { break }
+                    if load_lookup(data.loads, now, current - back - step) is .Some(_) {
+                        present[column] = true
+                        break
+                    }
+                }
+            }
+        }
+    } else if data.levels.newest_ns != 0u64 {
+        for column in 0..HISTORY_COLUMN_COUNT {
+            present[column] = history_column_sample(data.levels, now, hours, column).is_some()
+        }
+    }
+    history_nav_summary_from_presence(present, inspect)
 }

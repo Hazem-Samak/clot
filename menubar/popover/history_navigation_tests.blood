@@ -264,3 +264,66 @@ test "history navigation handles large timestamps without overflow" {
     nav_expect(data, now, hours, true, -1i64, 1u64, .Some(0u64), .Some(0u64), .Some(0u64))
     nav_expect(data, now, hours, true, 0i64, 1u64, .Some(0u64), .None, .None)
 }
+
+priv fn nav_present_from_columns(data: HistoryData, now: u64, hours: u64, load: bool) -> [bool; 72] {
+    let present: [bool; 72] = [false; 72]
+    for column in 0..HISTORY_COLUMN_COUNT {
+        present[column] = if load { load_column(data.loads, now, hours, column).is_some() }
+            else { history_column_sample(data.levels, now, hours, column).is_some() }
+    }
+    present
+}
+
+test "history navigation presence matches column helpers for both metrics" {
+    let now = NAV_NOW
+    let ranges = nav_range_list()
+    let inspects: [i64; 7] = [-1i64, 0i64, 5i64, 30i64, 64i64, 71i64, 72i64]
+    let r: u64 = 0u64
+    while r < 4u64 {
+        let hours = ranges[r]
+        let data = empty_history_data()
+        nav_fill_battery(mut data, now, hours, [0u64, 5u64, 31u64, 64u64, 71u64])
+        nav_fill_load(mut data, now, hours, [2u64, 30u64, 50u64, 71u64])
+        // Load only at the oldest bucket of an otherwise empty column.
+        let .Some(span) = history_buckets_per_column(hours) else { assert false; return }
+        let current = now / NAV_BUCKET
+        let back = (HISTORY_COLUMN_COUNT - 1u64 - 10u64) * span
+        let oldest_bucket = current - (back + span - 1u64)
+        record_load(mut data.loads, oldest_bucket * NAV_BUCKET + NAV_MIN, .Some(123i64))
+        for metric_load in [false, true] {
+            let present = nav_present_from_columns(data, now, hours, metric_load)
+            if metric_load { assert present[10u64] }
+            for i in 0..7u64 {
+                let expected = history_nav_summary(data, now, hours, metric_load, inspects[i])
+                let cached = history_nav_summary_from_presence(present, inspects[i])
+                assert expected.visible == cached.visible && expected.latest == cached.latest
+                    && expected.previous == cached.previous && expected.next == cached.next
+            }
+        }
+        r += 1u64
+    }
+
+    // Tiny query time with a real valid early reading in bucket 0.
+    let tiny_now = 2u64 * NAV_MIN
+    let early_wall = NAV_MIN
+    let tiny_inspects: [i64; 2] = [-1i64, 71i64]
+    let t: u64 = 0u64
+    while t < 4u64 {
+        let hours = ranges[t]
+        let early = empty_history_data()
+        record_history(mut early.levels, early_wall, nav_reading(42u64))
+        record_load(mut early.loads, early_wall, .Some(75i64))
+        for metric_load in [false, true] {
+            let present = nav_present_from_columns(early, tiny_now, hours, metric_load)
+            assert present[71u64]
+            for i in 0..2u64 {
+                let expected = history_nav_summary(early, tiny_now, hours, metric_load, tiny_inspects[i])
+                let cached = history_nav_summary_from_presence(present, tiny_inspects[i])
+                assert expected.visible == 1u64 && expected.latest == .Some(71u64)
+                assert expected.visible == cached.visible && expected.latest == cached.latest
+                    && expected.previous == cached.previous && expected.next == cached.next
+            }
+        }
+        t += 1u64
+    }
+}

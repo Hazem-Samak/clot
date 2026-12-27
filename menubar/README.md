@@ -162,7 +162,9 @@ The 0.12.0 windows and chart interactions are covered by the offline model
 tests and static/build checks listed under [Verification scope](#verification-scope).
 The [Phase 20 session](../docs/phase-20-verification.md) exercised onboarding,
 Settings, the popover, Battery Info, CSV export and History on one Mac.
-A follow-up [Phase 20 check](../docs/phase-20-verification.md#follow-up-damaged-and-unsupported-history) covered damaged and unknown-format History files live; other recovery faults remain offline-only or unverified.
+A follow-up [Phase 20 check](../docs/phase-20-verification.md#follow-up-damaged-and-unsupported-history) covered damaged and unknown-format History files live.
+[Phase 25](../docs/phase-25-verification.md) exercised a replacement file conflict,
+five relaunches, chart navigation and Welcome replay in 0.12.1.
 
 ### Saved History (0.11.8)
 
@@ -870,12 +872,12 @@ automatic updates.
 ## Verification scope
 
 `./menubar/build.sh --test` runs **42 menu/state and presentation, 23 isolated
-CLI policy, 39 panel, 314 preview and 12 isolated
+CLI policy, 39 panel, 317 preview and 12 isolated
 [policy](../policy/README.md)** tests in development and release modes. The CLI
 stage copies only `battery.blood`, `report.blood` and `battery_tests.blood`,
 with no `power_sources.blood`, `PowerSourcesSys` or FFI manifest. They use
 synthetic values and do not open a power source or touch the network. The
-0.12.1 run passed 42/23/39/314/12 in development
+0.12.1 run passed 42/23/39/317/12 in development
 and release with zero skips, plus both bridges, 38 charge-status cases and 62
 fake PowerUI cases. The presentation and History I/O fixtures passed
 in both modes. The optional [layout check](popover/fixtures/layout/README.md)
