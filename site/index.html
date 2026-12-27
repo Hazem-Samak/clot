@@ -347,8 +347,8 @@ cd clot
         <header class="section-head section-head-wide">
           <h2 id="hardware-title">Tested on one Mac</h2>
           <p>
-            On 26 December 2026 we tested the 0.12.0 preview on one Mac16,12 running macOS 27.3 (26C62).
-            The 0.12.1 changes have only been tested offline.
+            We tested previews 0.12.0 and 0.12.1 on one Mac16,12 running macOS 27.3 (26C62)
+            on 26–27 December 2026.
           </p>
         </header>
 
@@ -356,6 +356,11 @@ cd clot
           <div class="evidence-col">
             <h3>Verified</h3>
             <ul class="ticks">
+              <li>
+                <strong>Preview 0.12.1:</strong> Clot warned when a test History file changed on disk,
+                preserved the replacement and resumed saving after a restart. We also checked
+                chart navigation and replayed Welcome.
+              </li>
               <li>
                 <strong>Preview 0.12.0:</strong> onboarding, display settings, Battery Info and CSV export.
                 History survived an upgrade and restart. Clear History removed the readings and
@@ -382,7 +387,7 @@ cd clot
               </li>
               <li>
                 <strong>One Mac, one OS:</strong> arm64 only; macOS 13–26 and Intel are
-                unverified. No external audit or 24-hour soak has been run.
+                unverified. An external audit and full 24-hour stability checks remain open.
               </li>
               <li>
                 <strong>Charge control is experimental:</strong> private PowerUI can change;
@@ -398,7 +403,8 @@ cd clot
         </div>
 
         <p class="record-links">
-          <a href="https://github.com/Hazem-Samak/clot/blob/main/docs/phase-20-verification.md">Phase 20 live test</a>
+          <a href="https://github.com/Hazem-Samak/clot/blob/main/docs/phase-25-verification.md">0.12.1 live test</a>
+          <a href="https://github.com/Hazem-Samak/clot/blob/main/docs/phase-20-verification.md">0.12.0 live test</a>
           <a href="https://github.com/Hazem-Samak/clot/blob/main/docs/phase-13-verification.md">Phase 13 live record</a>
           <a href="https://github.com/Hazem-Samak/clot/blob/main/docs/compatibility-security.md">Compatibility &amp; security</a>
           <a href="https://github.com/Hazem-Samak/clot/blob/main/docs/standalone-charge-control.md">Charging evidence</a>
