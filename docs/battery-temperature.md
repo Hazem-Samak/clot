@@ -1,8 +1,10 @@
 # Battery temperature sources — Phase 13 investigation
 
 > **27 December update:** [Phase 33](charge-management.md#battery-temperature)
-> verified the pack path on one Mac and added a display fallback. The
-> investigation below records the earlier evidence and proposed checks.
+> verified the pack path on one Mac and added a display fallback. Phase 39
+> added a separate uniqueness check using `IOServiceGetMatchingServices`,
+> `IOIteratorNext` and `IOIteratorIsValid` in the popover only. The investigation
+> below records the earlier evidence and original four-symbol proposal.
 
 **Status · 25 December 2026.** This note covers the Phase 13 item "Investigate a reliable, read-only battery temperature source" in the [roadmap](roadmap.md). **No live hardware read, SMC request, registry dump, root command or app launch was run for this note.** The evidence is the local macOS 27.3 SDK, Apple's published open-source PowerManagement code, and public project code and reports. Anything learned from another Mac or another OS build is labelled as such.
 

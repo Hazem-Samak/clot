@@ -1,0 +1,16 @@
+Package {
+    name: "clot"
+    version: "0.0.0"
+    entry: "clot.main"
+    ffi: Ffi {
+        symbols: [
+            "fixture_match", "fixture_release", "fixture_reset", "fixture_done",
+            "IOServiceGetMatchingServices", "IOIteratorNext", "IOIteratorIsValid"
+        ]
+        macos: Link {
+            c_sources: ["fake.c"]
+            c_flags: ["-UNDEBUG", "-Wall", "-Wextra", "-Werror"]
+        }
+    }
+    toolchain: "0.0.22"
+}

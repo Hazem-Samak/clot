@@ -1,0 +1,25 @@
+namespace clot
+
+/// Returns the sole matching service, owned by the caller; none or multiple fail closed.
+priv fn unique_service(class_name: std.ffi.CStr) -> Option<u32> needs { DetailSys, PopSys } {
+    let .Some(matching) = DetailSys.io_service_matching(class_name) else { return .None }
+    let iterator: u32 = 0u32
+    // IOServiceGetMatchingServices consumes the matching dictionary reference.
+    let status = PopSys.io_service_get_matching_services(K_IO_MAIN_PORT_DEFAULT, matching, mut iterator)
+    if status != 0i32 { return .None }
+    if iterator == 0u32 { return .None }
+    defer release_io_object(iterator)
+    let first = PopSys.io_iterator_next(iterator)
+    if first == 0u32 { return .None }
+    let second = PopSys.io_iterator_next(iterator)
+    if second != 0u32 {
+        release_io_object(second)
+        release_io_object(first)
+        return .None
+    }
+    if PopSys.io_iterator_is_valid(iterator) == 0i32 {
+        release_io_object(first)
+        return .None
+    }
+    .Some(first)
+}

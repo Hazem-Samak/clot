@@ -130,7 +130,7 @@ if ! awk '/\.(dylib|framework)/ && !/(AppKit|Foundation|CoreFoundation|CoreText)
 fi
 
 awk 'NF { s=$NF; sub(/^_+/, "", s); print s }' "$work/imports" | LC_ALL=C sort -u >"$work/imports-clean"
-if grep -Eq '^(IOPSCopyPowerSourcesInfo|IOPSCopyPowerSourcesList|IOPSGetPowerSourceDescription|IOPSGetProvidingPowerSourceType|IOPSNotificationCreateRunLoopSource|IOServiceMatching|IOServiceGetMatchingService|IORegistryEntryCreateCFProperty|IOObjectRelease|IOConnect|AppleSMC|Authorization|SMJob|sysctlbyname|posix_spawn|execv|execve|system|setuid|seteuid|geteuid|getuid|dlopen|clot_history_.*|clot_alert_.*|clot_reminder_.*|clot_surface_action)$' "$work/imports-clean"; then
+if grep -Eq '^(IOPSCopyPowerSourcesInfo|IOPSCopyPowerSourcesList|IOPSGetPowerSourceDescription|IOPSGetProvidingPowerSourceType|IOPSNotificationCreateRunLoopSource|IOServiceMatching|IOServiceGetMatchingService|IOServiceGetMatchingServices|IOIteratorNext|IOIteratorIsValid|IORegistryEntryCreateCFProperty|IOObjectRelease|IOConnect|AppleSMC|Authorization|SMJob|sysctlbyname|posix_spawn|execv|execve|system|setuid|seteuid|geteuid|getuid|dlopen|clot_history_.*|clot_alert_.*|clot_reminder_.*|clot_surface_action)$' "$work/imports-clean"; then
     printf 'error: forbidden live/hardware/History import in layout fixture\n' >&2
     exit 1
 fi
