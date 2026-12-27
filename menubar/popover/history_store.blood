@@ -667,7 +667,8 @@ priv fn history_store_header(bytes: [u8], now_ns: u64) -> Option<HistoryStoreHea
 // Compact open-addressed seen-bucket table for decode duplicate detection.
 // Buckets are validated first, so every key is <= HISTORY_STORE_MAX_BUCKET and
 // bucket + 1 fits in u32; 0 marks an empty slot. Tables are sized to at most
-// 2/3 load, and allocated per section so empty/sparse stores stay tiny.
+// 2/3 load and built only for a section whose dropped keys are unordered,
+// so chronological stores never allocate a table to detect duplicates.
 priv fn history_store_seen_size(count: u64) -> u64 {
     if count == 0u64 { return 0u64 }
     let want = count + (count + 1u64) / 2u64
@@ -690,6 +691,31 @@ priv fn history_store_seen_insert(mut table: Vec<u32>, mask: u64, bucket: u64) -
     }
 }
 
+// Retained buckets occupy unique ring positions within the 8,640-bucket
+// window. The existing occupied-slot checks catch every retained duplicate.
+// Dropped keys are disjoint from retained keys, so only their order matters.
+// If they are not strictly increasing, check the whole validated section,
+// including the prefix before the first reversal.
+priv fn history_store_unordered_section_unique(
+    bytes: [u8],
+    section_start: u64,
+    count: u64,
+    stride: u64,
+) -> bool {
+    if count == 0u64 { return true }
+    let seen = Vec.filled(history_store_seen_size(count), 0u32)
+    let mask = seen.len() - 1u64
+    let at = section_start
+    let i: u64 = 0u64
+    while i < count {
+        let .Some(bucket) = history_store_read_u64_le(bytes, at) else { return false }
+        if !history_store_seen_insert(mut seen, mask, bucket) { return false }
+        at += stride
+        i += 1u64
+    }
+    true
+}
+
 // Fills an already-empty snapshot from a validated store. Returns None on any
 // malformed record; callers must discard or clear the snapshot on failure.
 priv fn history_store_decode_records(
@@ -706,15 +732,12 @@ priv fn history_store_decode_records(
     let newest_level_ns: u64 = 0u64
     let newest_load_ns: u64 = 0u64
     let newest_capacity_ns: u64 = 0u64
-    let seen_battery = Vec.filled(history_store_seen_size(battery_count.to_u64()), 0u32)
-    let seen_battery_mask = if battery_count == 0u32 { 0u64 } else { seen_battery.len() - 1u64 }
-    let seen_loads = Vec.filled(history_store_seen_size(load_count.to_u64()), 0u32)
-    let seen_loads_mask = if load_count == 0u32 { 0u64 } else { seen_loads.len() - 1u64 }
-    let seen_capacity = Vec.filled(history_store_seen_size(capacity_count), 0u32)
-    let seen_capacity_mask = if capacity_count == 0u64 { 0u64 } else { seen_capacity.len() - 1u64 }
 
-    let at: u64 = HISTORY_STORE_HEADER_BYTES
+    let battery_start = HISTORY_STORE_HEADER_BYTES
+    let at = battery_start
     let i: u64 = 0u64
+    let battery_next_dropped = 0u64
+    let battery_unordered = false
     while i < battery_count.to_u64() {
         let bucket = history_store_read_u64_le(bytes, at)?
         let level = history_store_read_u8(bytes, at + 8u64)?
@@ -743,18 +766,29 @@ priv fn history_store_decode_records(
             last_ns,
         }
         if !history_store_battery_valid(bucket, slot) { return .None }
-        if !history_store_seen_insert(mut seen_battery, seen_battery_mask, bucket) { return .None }
         if history_store_bucket_retained(bucket, now_bucket) {
             let index = bucket % HISTORY_BUCKET_COUNT
             let existing = data.levels.buckets[index]
             if existing.last_ns != 0u64 { return .None }
             data.levels.buckets[index] = slot
             if last_ns > newest_level_ns { newest_level_ns = last_ns }
+        } else {
+            if bucket < battery_next_dropped { battery_unordered = true }
+            battery_next_dropped = bucket + 1u64
         }
         at += HISTORY_STORE_BATTERY_BYTES
         i += 1u64
     }
+    if battery_unordered
+        && !history_store_unordered_section_unique(
+            bytes, battery_start, battery_count.to_u64(), HISTORY_STORE_BATTERY_BYTES,
+        ) {
+        return .None
+    }
 
+    let load_start = at
+    let load_next_dropped = 0u64
+    let load_unordered = false
     while i < battery_count.to_u64() + load_count.to_u64() {
         let bucket = history_store_read_u64_le(bytes, at)?
         let sum = history_store_read_u32_le(bytes, at + 8u64)?
@@ -762,18 +796,29 @@ priv fn history_store_decode_records(
         let peak = history_store_read_u16_le(bytes, at + 14u64)?
         let last_ns = history_store_read_u64_le(bytes, at + 16u64)?
         if !history_store_load_valid(bucket, sum, count, peak, last_ns) { return .None }
-        if !history_store_seen_insert(mut seen_loads, seen_loads_mask, bucket) { return .None }
         if history_store_bucket_retained(bucket, now_bucket) {
             let index = bucket % HISTORY_BUCKET_COUNT
             let existing = data.loads.buckets[index]
             if existing.last_ns != 0u64 || existing.count != 0u16 { return .None }
             data.loads.buckets[index] = LoadBucket { sum, count, peak, last_ns }
             if last_ns > newest_load_ns { newest_load_ns = last_ns }
+        } else {
+            if bucket < load_next_dropped { load_unordered = true }
+            load_next_dropped = bucket + 1u64
         }
         at += HISTORY_STORE_LOAD_BYTES
         i += 1u64
     }
+    if load_unordered
+        && !history_store_unordered_section_unique(
+            bytes, load_start, load_count.to_u64(), HISTORY_STORE_LOAD_BYTES,
+        ) {
+        return .None
+    }
 
+    let capacity_start = at
+    let capacity_next_dropped = 0u64
+    let capacity_unordered = false
     let c: u64 = 0u64
     while c < capacity_count {
         let bucket = history_store_read_u64_le(bytes, at)?
@@ -781,16 +826,24 @@ priv fn history_store_decode_records(
         let full_mah = history_store_read_u32_le(bytes, at + 12u64)?
         let last_ns = history_store_read_u64_le(bytes, at + 16u64)?
         if !history_store_capacity_valid(bucket, design_mah, full_mah, last_ns) { return .None }
-        if !history_store_seen_insert(mut seen_capacity, seen_capacity_mask, bucket) { return .None }
         if history_store_bucket_retained(bucket, now_bucket) {
             let index = bucket % HISTORY_BUCKET_COUNT
             let existing = data.capacity.buckets[index]
             if existing.last_ns != 0u64 { return .None }
             data.capacity.buckets[index] = CapacityBucket { design_mah, full_mah, last_ns }
             if last_ns > newest_capacity_ns { newest_capacity_ns = last_ns }
+        } else {
+            if bucket < capacity_next_dropped { capacity_unordered = true }
+            capacity_next_dropped = bucket + 1u64
         }
         at += HISTORY_STORE_CAPACITY_BYTES
         c += 1u64
+    }
+    if capacity_unordered
+        && !history_store_unordered_section_unique(
+            bytes, capacity_start, capacity_count, HISTORY_STORE_CAPACITY_BYTES,
+        ) {
+        return .None
     }
 
     // Exact length was verified above; this guards the record cursor as well.

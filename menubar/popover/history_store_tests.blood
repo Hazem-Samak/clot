@@ -445,6 +445,21 @@ priv fn hs_concat(a: [u8], b: [u8]) -> Vec<u8> {
     out
 }
 
+priv fn hs_concat4(a: [u8], b: [u8], c: [u8], d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(a.len() + b.len() + c.len() + d.len())
+    out.push_bytes(a)
+    out.push_bytes(b)
+    out.push_bytes(c)
+    out.push_bytes(d)
+    out
+}
+
+// Private zero-allocation wrapper for decode phases that must stay heap-clean.
+@budget(max_heap_allocs: 0)
+priv fn hs_decode_into_no_heap(bytes: [u8], now: u64, mut out: HistoryData) -> bool {
+    decode_history_store_into(bytes, now, mut out)
+}
+
 priv fn hs_rejects_all(stores: Vec<Vec<u8>>, now: u64) -> bool {
     let i: u64 = 0u64
     while i < stores.len() {
@@ -1138,6 +1153,9 @@ test "history store roundtrips a full 30-day window of 8640 buckets in all three
     assert hs_u32(bytes, 16u64) == 8640u32
     assert hs_u64(bytes, 20u64) == 656_640u64
     assert hs_u32(bytes, 28u64) == hs_file_crc(bytes)
+    let reused = empty_history_data()
+    assert hs_decode_into_no_heap(bytes, now, mut reused)
+    assert hs_expect_same_rings(reused, h, l, c)
     // The full valid store is below the 1 MiB read limit.
     assert bytes.len() <= HISTORY_STORE_MAX_BYTES
 
@@ -3363,17 +3381,236 @@ test "history store duplicate detection handles high buckets and probing collisi
     let dup_battery = hs_craft_records(dup_battery_payload.view_of(), 2u32, [], 0u32)
     assert decode_history_store(dup_battery, max_at) is .None
 
-    // Both buckets start at slot 5 in the eight-entry table. The second
-    // must survive probing once, then be rejected when repeated.
+    // Both buckets start at slot 5 in the eight-entry table. Reverse
+    // them to exercise probing and repeat the second outside retention.
     let a = 50000u64
     let b = 50001u64
     let first = hs_load_record(a, 100u32, 1u16, 100u16, hs_bucket_at(a, HS_T_MIN))
     let second = hs_load_record(b, 100u32, 1u16, 100u16, hs_bucket_at(b, HS_T_MIN))
-    let pair = hs_concat(first.view_of(), second.view_of())
-    let now = hs_bucket_at(b, 2u64 * HS_T_MIN)
+    let pair = hs_concat(second.view_of(), first.view_of())
+    let now = hs_bucket_at(a - 1u64, 2u64 * HS_T_MIN)
     let ok = hs_craft_records([], 0u32, pair.view_of(), 2u32)
     assert decode_history_store(ok, now) is .Some(_)
-    let repeats = hs_concat(pair.view_of(), second.view_of())
+    let repeats = hs_concat(pair.view_of(), first.view_of())
     let dup_loads = hs_craft_records([], 0u32, repeats.view_of(), 3u32)
     assert decode_history_store(dup_loads, now) is .None
+}
+
+test "history store fallback rejects nonadjacent duplicates in unordered sections" {
+    let now_bucket = 50_000u64
+    // Expire every record to exercise the fallback independently of ring collisions.
+    let now = hs_bucket_at(now_bucket + HISTORY_BUCKET_COUNT, 3u64 * HS_T_MIN)
+    let a = now_bucket - 5u64
+    let b = now_bucket - 3u64
+    let c = now_bucket - 4u64
+    let ta = hs_bucket_at(a, HS_T_MIN)
+    let tb = hs_bucket_at(b, HS_T_MIN)
+    let tc = hs_bucket_at(c, HS_T_MIN)
+
+    // Battery: a, b is ordered; c causes disorder, then the closing a repeats
+    // the ordered prefix after two other records.
+    let ba = hs_battery_record(a, 40u8, 40u8, 40u8, 0u8, ta, ta)
+    let bb = hs_battery_record(b, 50u8, 50u8, 50u8, 1u8, tb, tb)
+    let bc = hs_battery_record(c, 60u8, 60u8, 60u8, 2u8, tc, tc)
+    let bp = hs_concat4(ba.view_of(), bb.view_of(), bc.view_of(), ba.view_of())
+    let dup_battery = hs_craft_records(bp.view_of(), 4u32, [], 0u32)
+    assert decode_history_store(dup_battery, now) is .None
+
+    // Load: disorder at c, then the middle record b repeats nonadjacently.
+    let la = hs_load_record(a, 100u32, 1u16, 100u16, ta)
+    let lb = hs_load_record(b, 200u32, 2u16, 150u16, tb)
+    let lc = hs_load_record(c, 300u32, 3u16, 200u16, tc)
+    let lp = hs_concat4(la.view_of(), lb.view_of(), lc.view_of(), lb.view_of())
+    let dup_load = hs_craft_records([], 0u32, lp.view_of(), 4u32)
+    assert decode_history_store(dup_load, now) is .None
+
+    // Capacity: a, c, b is strictly increasing until the final a repeats the
+    // first record and itself triggers the fallback scan over the prefix.
+    let ca = hs_capacity_record(a, 5000u32, 4500u32, ta)
+    let cb = hs_capacity_record(b, 5000u32, 4600u32, tb)
+    let cc = hs_capacity_record(c, 5000u32, 4700u32, tc)
+    let cp = hs_concat4(ca.view_of(), cc.view_of(), cb.view_of(), ca.view_of())
+    let dup_capacity = hs_craft_records_v2([], 0u32, [], 0u32, cp.view_of(), 4u32)
+    assert decode_history_store(dup_capacity, now) is .None
+}
+
+test "history store preserves unordered unique mixed-retention records" {
+    let now_bucket = 50_000u64
+    let now = hs_bucket_at(now_bucket, 3u64 * HS_T_MIN)
+    let expired = now_bucket - 9000u64
+    let older = now_bucket - 100u64
+    let newer = now_bucket - 10u64
+    let future = now_bucket + 50u64
+    let t_expired = hs_bucket_at(expired, HS_T_MIN)
+    let t_older = hs_bucket_at(older, HS_T_MIN)
+    let t_newer = hs_bucket_at(newer, HS_T_MIN)
+    let t_future = hs_bucket_at(future, HS_T_MIN)
+
+    let bp = hs_concat4(
+        hs_battery_record(newer, 50u8, 50u8, 50u8, 0u8, t_newer, t_newer).view_of(),
+        hs_battery_record(expired, 40u8, 40u8, 40u8, 0u8, t_expired, t_expired).view_of(),
+        hs_battery_record(future, 60u8, 60u8, 60u8, 0u8, t_future, t_future).view_of(),
+        hs_battery_record(older, 45u8, 45u8, 45u8, 1u8, t_older, t_older).view_of(),
+    )
+    let lp = hs_concat4(
+        hs_load_record(newer, 300u32, 3u16, 100u16, t_newer).view_of(),
+        hs_load_record(expired, 100u32, 1u16, 100u16, t_expired).view_of(),
+        hs_load_record(future, 200u32, 2u16, 100u16, t_future).view_of(),
+        hs_load_record(older, 150u32, 1u16, 150u16, t_older).view_of(),
+    )
+    let cp = hs_concat4(
+        hs_capacity_record(newer, 5000u32, 4600u32, t_newer).view_of(),
+        hs_capacity_record(expired, 5000u32, 4500u32, t_expired).view_of(),
+        hs_capacity_record(future, 5000u32, 4700u32, t_future).view_of(),
+        hs_capacity_record(older, 5000u32, 4400u32, t_older).view_of(),
+    )
+    let store = hs_craft_records_v2(bp.view_of(), 4u32, lp.view_of(), 4u32, cp.view_of(), 4u32)
+    let .Some(data) = decode_history_store(store, now) else { assert false; return }
+    assert data.levels.newest_ns == t_newer
+    assert data.loads.newest_ns == t_newer
+    assert data.capacity.newest_ns == t_newer
+    assert hs_has_battery(data.levels, newer) && hs_has_battery(data.levels, older)
+    assert hs_has_load(data.loads, newer) && hs_has_load(data.loads, older)
+    assert hs_has_capacity(data.capacity, newer) && hs_has_capacity(data.capacity, older)
+    assert !hs_has_battery(data.levels, expired) && !hs_has_battery(data.levels, future)
+    assert !hs_has_load(data.loads, expired) && !hs_has_load(data.loads, future)
+    assert !hs_has_capacity(data.capacity, expired) && !hs_has_capacity(data.capacity, future)
+    assert data.levels.buckets[newer % HISTORY_BUCKET_COUNT].level == 50u8
+    assert data.loads.buckets[newer % HISTORY_BUCKET_COUNT].sum == 300u32
+    assert data.capacity.buckets[newer % HISTORY_BUCKET_COUNT].full_mah == 4600u32
+    assert hs_runtime_empty(data.runtime)
+}
+
+test "history store rejects mixed-retention early and late duplicates and resets reused snapshot" {
+    let now_bucket = 50_000u64
+    let now = hs_bucket_at(now_bucket, 3u64 * HS_T_MIN)
+    let expired = now_bucket - 9000u64
+    let older = now_bucket - 100u64
+    let newer = now_bucket - 10u64
+    let future = now_bucket + 50u64
+    let t_expired = hs_bucket_at(expired, HS_T_MIN)
+    let t_older = hs_bucket_at(older, HS_T_MIN)
+    let t_newer = hs_bucket_at(newer, HS_T_MIN)
+    let t_future = hs_bucket_at(future, HS_T_MIN)
+
+    // Battery repeats an expired bucket across the entire section. Both
+    // copies fall outside retention, with a future record in between.
+    let be = hs_battery_record(expired, 40u8, 40u8, 40u8, 0u8, t_expired, t_expired)
+    let bo = hs_battery_record(older, 45u8, 45u8, 45u8, 1u8, t_older, t_older)
+    let bn = hs_battery_record(newer, 50u8, 50u8, 50u8, 0u8, t_newer, t_newer)
+    let bf = hs_battery_record(future, 60u8, 60u8, 60u8, 0u8, t_future, t_future)
+    let bp4 = hs_concat4(be.view_of(), bo.view_of(), bf.view_of(), bn.view_of())
+    let bp = hs_concat(bp4.view_of(), be.view_of())
+    let dup_battery = hs_craft_records(bp.view_of(), 5u32, [], 0u32)
+    assert decode_history_store(dup_battery, now) is .None
+
+    // Load repeats a future bucket early and late around retained/expired rows.
+    let le = hs_load_record(expired, 100u32, 1u16, 100u16, t_expired)
+    let lo = hs_load_record(older, 150u32, 1u16, 150u16, t_older)
+    let ln = hs_load_record(newer, 300u32, 3u16, 100u16, t_newer)
+    let lf = hs_load_record(future, 200u32, 2u16, 100u16, t_future)
+    let lp4 = hs_concat4(lo.view_of(), lf.view_of(), ln.view_of(), le.view_of())
+    let lp = hs_concat(lp4.view_of(), lf.view_of())
+    let dup_load = hs_craft_records([], 0u32, lp.view_of(), 5u32)
+    assert decode_history_store(dup_load, now) is .None
+
+    // Capacity repeats a retained bucket across an unordered mixed window.
+    let ce = hs_capacity_record(expired, 5000u32, 4500u32, t_expired)
+    let co = hs_capacity_record(older, 5000u32, 4400u32, t_older)
+    let cn = hs_capacity_record(newer, 5000u32, 4600u32, t_newer)
+    let cf = hs_capacity_record(future, 5000u32, 4700u32, t_future)
+    let cp4 = hs_concat4(co.view_of(), cf.view_of(), cn.view_of(), ce.view_of())
+    let cp = hs_concat(cp4.view_of(), co.view_of())
+    let dup_capacity = hs_craft_records_v2([], 0u32, [], 0u32, cp.view_of(), 5u32)
+    assert decode_history_store(dup_capacity, now) is .None
+
+    // A valid chronological snapshot populates a reused slot before each failed
+    // decode, which must clear rings, newest_ns and runtime state.
+    let h = empty_history()
+    let l = empty_load_history()
+    let c = empty_capacity_history()
+    record_history(mut h, t_older, hs_reading(45u64, ChargeState.Charging))
+    record_history(mut h, t_newer, hs_reading(50u64, ChargeState.NotCharging))
+    record_load(mut l, t_older, .Some(150i64))
+    record_load(mut l, t_newer, .Some(300i64))
+    record_capacity(mut c, t_older, hs_capacity_reading(5000u32, 4400u32))
+    record_capacity(mut c, t_newer, hs_capacity_reading(5000u32, 4600u32))
+    let valid_ordered = encode_history_store(h, l, c, now)
+    let empty_h = empty_history()
+    let empty_l = empty_load_history()
+    let empty_c = empty_capacity_history()
+    let dirty = empty_history_data()
+
+    assert decode_history_store_into(valid_ordered, now, mut dirty)
+    assert hs_has_battery(dirty.levels, older) && hs_has_battery(dirty.levels, newer)
+    dirty.runtime.latest_ns = 999u64
+    dirty.runtime.latest_percentage = 77u8
+    dirty.runtime.buckets[0u64] = RuntimeBucket { time_ns: 999u64, percentage: 77u8 }
+    assert !decode_history_store_into(dup_battery, now, mut dirty)
+    assert hs_expect_same_rings(dirty, empty_h, empty_l, empty_c)
+    assert dirty.levels.newest_ns == 0u64 && dirty.loads.newest_ns == 0u64
+    assert dirty.capacity.newest_ns == 0u64
+    assert hs_runtime_empty(dirty.runtime)
+
+    assert decode_history_store_into(valid_ordered, now, mut dirty)
+    assert !decode_history_store_into(dup_load, now, mut dirty)
+    assert hs_expect_same_rings(dirty, empty_h, empty_l, empty_c)
+    assert dirty.levels.newest_ns == 0u64 && dirty.loads.newest_ns == 0u64
+    assert dirty.capacity.newest_ns == 0u64
+    assert hs_runtime_empty(dirty.runtime)
+
+    assert decode_history_store_into(valid_ordered, now, mut dirty)
+    assert !decode_history_store_into(dup_capacity, now, mut dirty)
+    assert hs_expect_same_rings(dirty, empty_h, empty_l, empty_c)
+    assert dirty.levels.newest_ns == 0u64 && dirty.loads.newest_ns == 0u64
+    assert dirty.capacity.newest_ns == 0u64
+    assert hs_runtime_empty(dirty.runtime)
+
+    // The reset slot remains reusable for a valid decode.
+    assert decode_history_store_into(valid_ordered, now, mut dirty)
+    assert hs_has_battery(dirty.levels, newer) && hs_has_load(dirty.loads, older)
+    assert dirty.capacity.buckets[newer % HISTORY_BUCKET_COUNT].full_mah == 4600u32
+}
+
+test "history store chronological decode needs no heap allocations across mixed retention" {
+    let now_bucket = 50_000u64
+    let now = hs_bucket_at(now_bucket, 3u64 * HS_T_MIN)
+    // Writer order is strictly increasing, including expired, retained and
+    // future keys, so duplicate detection uses no fallback table allocation.
+    let expired = now_bucket - 9000u64
+    let older = now_bucket - 100u64
+    let newer = now_bucket - 10u64
+    let future = now_bucket + 50u64
+    let t_expired = hs_bucket_at(expired, HS_T_MIN)
+    let t_older = hs_bucket_at(older, HS_T_MIN)
+    let t_newer = hs_bucket_at(newer, HS_T_MIN)
+    let t_future = hs_bucket_at(future, HS_T_MIN)
+    let bp = hs_concat4(
+        hs_battery_record(expired, 40u8, 40u8, 40u8, 0u8, t_expired, t_expired).view_of(),
+        hs_battery_record(older, 45u8, 45u8, 45u8, 1u8, t_older, t_older).view_of(),
+        hs_battery_record(newer, 50u8, 50u8, 50u8, 0u8, t_newer, t_newer).view_of(),
+        hs_battery_record(future, 60u8, 60u8, 60u8, 0u8, t_future, t_future).view_of(),
+    )
+    let lp = hs_concat4(
+        hs_load_record(expired, 100u32, 1u16, 100u16, t_expired).view_of(),
+        hs_load_record(older, 150u32, 1u16, 150u16, t_older).view_of(),
+        hs_load_record(newer, 300u32, 3u16, 100u16, t_newer).view_of(),
+        hs_load_record(future, 200u32, 2u16, 100u16, t_future).view_of(),
+    )
+    let cp = hs_concat4(
+        hs_capacity_record(expired, 5000u32, 4500u32, t_expired).view_of(),
+        hs_capacity_record(older, 5000u32, 4400u32, t_older).view_of(),
+        hs_capacity_record(newer, 5000u32, 4600u32, t_newer).view_of(),
+        hs_capacity_record(future, 5000u32, 4700u32, t_future).view_of(),
+    )
+    let store = hs_craft_records_v2(bp.view_of(), 4u32, lp.view_of(), 4u32, cp.view_of(), 4u32)
+    let out = empty_history_data()
+    assert hs_decode_into_no_heap(store, now, mut out)
+    assert hs_has_battery(out.levels, older) && hs_has_battery(out.levels, newer)
+    assert hs_has_load(out.loads, older) && hs_has_load(out.loads, newer)
+    assert hs_has_capacity(out.capacity, older) && hs_has_capacity(out.capacity, newer)
+    assert !hs_has_battery(out.levels, expired) && !hs_has_battery(out.levels, future)
+    assert out.levels.newest_ns == t_newer && out.loads.newest_ns == t_newer
+    assert out.capacity.newest_ns == t_newer
+    assert hs_runtime_empty(out.runtime)
 }
