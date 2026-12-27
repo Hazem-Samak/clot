@@ -15,7 +15,7 @@ the codec contract is in
 ## Offline downgrade and upgrade coverage
 
 [history_store_tests.blood](../menubar/popover/history_store_tests.blood) now
-has **35 tests**, including these two migration cases:
+has **39 tests**, including these two migration cases:
 
 - **v2 rejected by a representative v1-only reader gate.** A realistic v2
   fixture written by the current encoder (5 battery buckets with charging,
@@ -39,8 +39,8 @@ covering restore-state classification, save gating, v1 backup intent and
 truthful recovery/clear copy, alongside expanded `history_file_test.m` bridge
 cases. Phase 21 adds two protection tests and a [temporary-file fixture](../menubar/popover/fixtures/history-io/test.sh)
 that restores v1, verifies backup and v2 bytes, simulates replacement and
-deletion, and checks recovery after Clear. The scoped suite passes 350
-preview tests (466 total per mode).
+deletion, and checks recovery after Clear. The scoped suite passes 354
+preview tests (470 total per mode).
 
 Run the scoped offline suite with `./menubar/build.sh --test` (development and
 release). Never run unfiltered `blood test` at the repository root.
@@ -165,12 +165,45 @@ store holds 8,640 buckets per section. All reported hashes matched.
 | Decode, in place | 500 | 316.1 | 194.1 |
 | Capacity chart query | 200 | 8.0 | 6.2 |
 
-The codec derives wider CRC tables for long inputs and tracks duplicate
+This version used wider CRC tables for long inputs and tracked duplicate
 buckets in separate bounded tables. Capacity queries walk the ring directly.
 Sparse encoding (72 buckets) varied from 13.1 to 13.4 µs/call in this
 comparison. Timing varies by machine and load. These measurements exclude
 disk I/O, UI rendering and energy use. The file format and immediate save
 policy are unchanged.
+
+## Phase 29 — History restore memory
+
+Clot writes each section in chronological order. The decoder now detects
+duplicate retained buckets in the destination ring itself: two different
+buckets in the same 8,640-bucket window cannot occupy the same slot.
+Expired and future records still undergo validation. If the discarded
+bucket numbers in a section fail to increase strictly, the decoder checks
+that whole section with a bounded table. This preserves compatibility with
+unordered files and rejects duplicates even when neither copy is retained.
+
+A full chronological v2 restore avoids three temporary tables of 16,384
+four-byte entries each (192 KiB total). A native test enforces zero heap
+allocations for the in-place decoder on ordered input. It starts with the
+input bytes and output snapshot already allocated. This does not measure
+app memory, disk I/O or energy consumption.
+
+Median microseconds per in-place decode on Mac16,12, macOS 27.3, Blood
+0.0.22 release. Seven alternating process runs per version, 20 warmups per
+case. The full chronological input uses the [benchmark](../menubar/benchmarks/history_hotpaths_bench.blood)
+fixture. The other inputs use synthetic v2 records with identical bucket
+numbers across all three sections.
+
+| Records per section | Decodes per run | Before (`7e08aec`) | After |
+| --- | ---: | ---: | ---: |
+| 8,640 chronological | 500 | 193.24 | 180.22 |
+| 72 chronological | 5,000 | 10.34 | 10.24 |
+| 8,640 reversed, all retained | 300 | 194.80 | 182.65 |
+| 8,640 reversed, all expired | 300 | 187.78 | 197.48 |
+
+Reversed, fully expired files cost about 10 µs more per decode because
+every section needs a second pass. The normal writer produces ordered
+sections. The file format, retention window and save policy are unchanged.
 
 ## Preview 0.12.1 chart queries
 
