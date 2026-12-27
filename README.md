@@ -71,7 +71,7 @@ The [build script](packaging/README.md) reuses Blood 0.0.22 or downloads a tempo
 
 ## Tested on one Mac
 
-Preview **0.12.1** adds **Welcome…** in Settings, **Previous** and **Next** for recorded History columns, and warnings if another copy changes saved History. These changes have been tested offline.
+Preview **0.12.1** adds **Welcome…** in Settings, **Previous** and **Next** for recorded History columns, and warnings if another copy changes saved History. In a [live test on 27 December](docs/phase-25-verification.md), Clot preserved a replacement History file across two refreshes and resumed saving after relaunch.
 
 On 26 December 2026, we [tested the 0.12.0 preview](docs/phase-20-verification.md) on Mac16,12 with macOS 27.3 (26C62). After fixing a first-launch crash, we verified onboarding, display settings, Battery Info, History upgrade and backup, CSV export, relaunch and Clear History using disposable data. A [follow-up test](docs/phase-20-verification.md#follow-up-damaged-and-unsupported-history) confirmed that Clot left damaged and unsupported History files intact while monitoring continued. The [earlier 0.11.9 session](docs/phase-13-verification.md) also covered sleep/wake and a daily reminder. Other models and older macOS versions remain unverified. There is no Intel build.
 

@@ -1,11 +1,13 @@
 # Clot roadmap
 
-**Updated 26 December 2026.** Clot is a free, native macOS battery monitor.
+**Updated 27 December 2026.** Clot is a free, native macOS battery monitor.
 Distribute GPL-3.0-only source for Apple silicon. Keep the standard app
 read-only, local and usable without an account. The [0.12.1 preview](../menubar/README.md#phase-10-popover)
 is an explicit opt-in.
 
-- **Verified live:** [Phase 20](phase-20-verification.md) covered startup,
+- **Verified live:** [Phase 25](phase-25-verification.md) covered 0.12.1
+  History navigation, an external file replacement, five relaunches and
+  Welcome replay on one Mac. [Phase 20](phase-20-verification.md) covered startup,
   display settings, History, Battery Info and CSV export in the 0.12.0 preview
   on one Mac. A [follow-up](phase-20-verification.md#follow-up-damaged-and-unsupported-history) covered damaged and
   unknown-format History files. [Phase 13](phase-13-verification.md) covered
@@ -390,7 +392,7 @@ separate approval. Only items with recorded evidence are checked.
 Only offline evidence covers this revision. Five large-copy advisories
 remain: Blood 0.0.22 pointer reads and writes require `Copy` for the History
 snapshot and its fields. Replacing that storage needs a separate design
-and measurements. Live keyboard and VoiceOver checks, real disk conflicts,
+and measurements. Live keyboard and VoiceOver checks, other disk faults,
 the extended stability run and additional Macs remain open.
 
 ## Phase 22 — Unsupported charge-limit reads
@@ -401,6 +403,13 @@ the extended stability run and additional Macs remain open.
 - [x] Check the number of calls on supported and unsupported fake clients
   and run the 62-case PowerUI fixture in both modes. No private framework
   or hardware is needed. Live behavior on other systems remains unverified.
+
+## Phase 25 — Daily use on macOS
+
+- [x] [Verify conflict recovery](phase-25-verification.md), five relaunches,
+  chart navigation, Welcome replay and short resource samples on 0.12.1.
+- [ ] Complete the extended run, including power transitions and longer
+  interval checks. Record energy separately from process CPU and memory.
 
 ## Verification and approvals
 

@@ -162,7 +162,9 @@ The 0.12.0 windows and chart interactions are covered by the offline model
 tests and static/build checks listed under [Verification scope](#verification-scope).
 The [Phase 20 session](../docs/phase-20-verification.md) exercised onboarding,
 Settings, the popover, Battery Info, CSV export and History on one Mac.
-A follow-up [Phase 20 check](../docs/phase-20-verification.md#follow-up-damaged-and-unsupported-history) covered damaged and unknown-format History files live; other recovery faults remain offline-only or unverified.
+A follow-up [Phase 20 check](../docs/phase-20-verification.md#follow-up-damaged-and-unsupported-history) covered damaged and unknown-format History files live.
+[Phase 25](../docs/phase-25-verification.md) exercised a replacement file conflict,
+five relaunches, chart navigation and Welcome replay in 0.12.1.
 
 ### Saved History (0.11.8)
 
