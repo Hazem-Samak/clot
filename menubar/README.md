@@ -372,11 +372,16 @@ so exclude or delete them if that matters.
 ### Battery Info and CSV export (0.12.0)
 
 Open **Settings → Battery Info…** (footer, left of **Done**) for a
-non-modal window summarizing the last 30 days from the saved History file on
-this Mac. Nothing is sent over the network. It reads no hardware directly; the
-window is computed from the in-memory History snapshot each time it is opened
-(reopening it after a reading shows newer History) and repaints on a system or
-chosen appearance change while open. It adds no timer and does not poll.
+non-modal window summarizing up to 30 days of local History. The window
+uses the in-memory snapshot, including readings that could not be saved.
+Check the subtitle and footer for any save warning. Nothing is sent over
+the network. The window refreshes on new readings and appearance changes.
+Overview schedules a one-time refresh when a displayed runtime estimate
+expires. Neither page polls the battery.
+
+Choose **Trends** at the top right to see the energy calendar, comparisons
+and capacity changes. **Overview** returns to the original summary. Both
+pages offer **Export CSV…** and **Done**.
 
 - **Battery Health**: estimated health (full-charge capacity ÷ design
   capacity, capped at 100%) for the latest recorded capacity reading, its age
@@ -393,7 +398,11 @@ chosen appearance change while open. It adds no timer and does not poll.
   representative) and ends at the latest sample timestamp of its last charging
   bucket; earlier or unobserved minutes are not claimed. Each row shows level
   start → end, net change, duration and how long ago it started; only the most
-  recent sessions are listed, with an “older sessions” note.
+  recent sessions are listed, with an “older sessions” note. A rate in **pp/h**
+  means net percentage points gained per hour. For example, 45% to 55%
+  over ten minutes averages 60 pp/h. The rate requires ten minutes, at
+  least three points gained, no missing intervals and no recorded drops.
+  Charging can slow down as the battery fills.
 - **Daily Energy**: estimated watt-hours for the last **7 local days** from
   stored System Load samples, with observed-interval coverage and a separate
   “Today … (partial day)” line. Bucket fractions are accumulated at high
@@ -412,7 +421,31 @@ chosen appearance change while open. It adds no timer and does not poll.
   and the newest recorded battery sample in the window is **no more than
   30 minutes old**; otherwise the card says “Not enough recent on-battery
   data”. This freshness gate keeps a restored or stale trend from being shown
-  as current.
+  as current. Hover over the estimate for the elapsed time, percentage
+  points lost and coverage. **Well supported** requires 60 minutes, five
+  points and 80% of five-minute intervals; **moderate evidence** requires
+  30 minutes, three points and 60% coverage. Other eligible estimates
+  show **limited evidence**. These labels describe the observations. Future
+  runtime still depends on what you do next.
+- **Trends** shows estimated System Load energy in Wh for the current
+  Monday–Sunday week and the previous three weeks. A ring marks today
+  (partial). A dash means no readings. Hover for dates and coverage.
+  The colors scale to the largest visible estimate. These figures include
+  use on external power. Missing intervals can make a day look quieter.
+- **Comparisons** show the change in recorded Wh from the day before
+  yesterday to yesterday, and from the preceding seven days to the last
+  seven days ending yesterday. Both periods need at least 50% coverage
+  and their coverage must be within 15 percentage points. Even then, gaps
+  can affect the comparison. The current UTC offset applies throughout;
+  if local time is unavailable, the calendar uses UTC.
+- **Full Capacity Trend** compares the earliest and latest readings in
+  the most recent stretch with the same design capacity. They must be
+  at least three days apart. Changes below 2% show as no clear change.
+  Calibration and temperature can affect reported capacity.
+- **Battery Care** uses five-minute battery level intervals in the last
+  30 days. Once 288 intervals are recorded, Clot suggests considering
+  Optimized Battery Charging if at least 15% were at or above 80%.
+  This suggestion leaves your settings unchanged.
 - **Export CSV…** (crimson button) writes the trailing 30-day History to
   `~/Downloads/Clot-History-YYYYMMDD-HHMMSS.csv` only when clicked (no key
   equivalent, never on open, a timer or in the background), then reports
@@ -624,6 +657,19 @@ settings can also affect delivery.
   enforced a cutoff.
 - **Charging started** and **Charging stopped** follow changes reported by
   macOS. Charging can stop while your Mac is still plugged in.
+
+**Quiet hours** and **Cooldown** apply only to **Charging Started** and
+**Charging Stopped**. Both default to Off. Changing either setting leaves
+notification permission, Low Battery, Charge Limit Reached and the daily
+reminder alone.
+
+- Quiet hours mute transitions from 22:00 to 07:00 or 23:00 to 08:00
+  local time. Alerts resume at the end time. Muted events are discarded.
+- Cooldown spaces repeat alerts of the same kind by 5 or 15 minutes.
+  A start can still be followed immediately by a stop. Each alert has
+  its own timestamp, checked only when readings arrive.
+  Changing the delay, losing readings or restarting resets the cooldown.
+- Each filter lets alerts through when its clock is unavailable.
 
 The four battery alerts use the readings Clot already receives. Launch, wake and recovery
 from missing readings establish a baseline silently. A single reading can
@@ -872,16 +918,16 @@ automatic updates.
 ## Verification scope
 
 `./menubar/build.sh --test` runs **42 menu/state and presentation, 23 isolated
-CLI policy, 39 panel, 317 preview and 12 isolated
+CLI policy, 39 panel, 345 preview and 12 isolated
 [policy](../policy/README.md)** tests in development and release modes. The CLI
 stage copies only `battery.blood`, `report.blood` and `battery_tests.blood`,
 with no `power_sources.blood`, `PowerSourcesSys` or FFI manifest. They use
 synthetic values and do not open a power source or touch the network. The
-0.12.1 run passed 42/23/39/317/12 in development
+0.12.1 run passed 42/23/39/345/12 in development
 and release with zero skips, plus both bridges, 38 charge-status cases and 62
 fake PowerUI cases. The presentation and History I/O fixtures passed
 in both modes. The optional [layout check](popover/fixtures/layout/README.md)
-also passed all 31 cases. **Recorded overnight run (26 December 2026,
+also passed all 40 cases. **Recorded overnight run (26 December 2026,
 [overnight review](../docs/overnight-review.md)): exit 0** — 39/39/283/12 in
 development and release; notification and History file bridges passed; 38
 charge-status cases passed (including separate AddressSanitizer and

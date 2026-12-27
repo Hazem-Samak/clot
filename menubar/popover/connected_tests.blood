@@ -5,7 +5,7 @@ namespace clot
 test "decline across the saved limit on AC cannot produce battery runtime, draw or a limit alert" {
     let runtime = empty_runtime()
     let alerts = empty_alert_session()
-    let prefs = AlertPrefs { low: true, limit: true, start: true, stop: true, threshold: 20 }
+    let prefs = AlertPrefs { low: true, limit: true, start: true, stop: true, threshold: 20, quiet_mode: 0, cooldown_minutes: 0 }
     let minute = 60_000_000_000u64
     let now = 0u64
     for level in [84u64, 82u64, 80u64, 78u64, 74u64] {

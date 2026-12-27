@@ -46,12 +46,19 @@ priv extern service ClotSys {
     @objc("fontWithName:size:") fn font_with_name(cls: Obj, name: Obj, size: f64) -> Option<Obj>
 
     fn sel_register_name(name: std.ffi.CStr) -> Sel = "sel_registerName"
+    fn objc_retain(obj: Obj) -> Obj = "objc_retain"
     fn objc_release(obj: Obj) = "objc_release"
     fn pool_push() -> Option<std.ffi.Ptr<u8>> = "objc_autoreleasePoolPush"
     fn pool_pop(token: std.ffi.Ptr<u8>) = "objc_autoreleasePoolPop"
 }
 
 priv extern service PopSys {
+    @objc_class("NSPopUpButton") fn popup_cls() -> Obj
+    @objc("initWithFrame:pullsDown:") fn init_popup(obj: Obj, move frame: OverviewRect, pulls_down: bool) -> Option<Obj>
+    @objc("addItemWithTitle:") fn popup_add(popup: Obj, title: Obj)
+    @objc("selectItemAtIndex:") fn popup_select(popup: Obj, index: i64)
+    @objc("indexOfSelectedItem") fn popup_index(popup: Obj) -> i64
+    @objc("menu") fn popup_menu(popup: Obj) -> Option<Obj>
     @objc_class("NSSwitch") fn switch_cls() -> Obj
     @objc_class("NSButton") fn popui_button_cls() -> Obj
     @objc_class("NSSegmentedControl") fn popui_segmented_cls() -> Obj

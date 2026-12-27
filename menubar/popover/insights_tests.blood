@@ -371,6 +371,7 @@ test "insights sessions: helper metrics handle zero, floor, negative and reverse
         end_level: 70u64,
         bucket_count: 1u64,
         gap_buckets: 0u64,
+        noisy: false,
     }
     assert charging_session_duration_minutes(same) == 0u64
     assert charging_session_level_change(same) == 0i64
@@ -382,6 +383,7 @@ test "insights sessions: helper metrics handle zero, floor, negative and reverse
         end_level: 20u64,
         bucket_count: 2u64,
         gap_buckets: 0u64,
+        noisy: false,
     }
     // 2 minutes 59.999999999 seconds floors to 2 minutes.
     assert charging_session_duration_minutes(floor_case) == 2u64
@@ -394,6 +396,7 @@ test "insights sessions: helper metrics handle zero, floor, negative and reverse
         end_level: 100u64,
         bucket_count: 3u64,
         gap_buckets: 1u64,
+        noisy: false,
     }
     assert charging_session_duration_minutes(exact) == 3u64
     assert charging_session_level_change(exact) == 100i64
@@ -406,6 +409,7 @@ test "insights sessions: helper metrics handle zero, floor, negative and reverse
         end_level: 2u64,
         bucket_count: 2u64,
         gap_buckets: 0u64,
+        noisy: false,
     }
     assert charging_session_duration_minutes(reversed) == 0u64
     assert charging_session_level_change(reversed) == -3i64
@@ -417,6 +421,7 @@ test "insights sessions: helper metrics handle zero, floor, negative and reverse
         end_level: 100u64,
         bucket_count: 288u64,
         gap_buckets: 0u64,
+        noisy: false,
     }
     assert charging_session_duration_minutes(long) == 1440u64
     assert charging_session_level_change(long) == 90i64
@@ -2336,4 +2341,345 @@ test "insights csv: raw export bytes match the 13-column string contract" {
         assert lines[j].split(",").len() == 13u64
         j += 1u64
     }
+}
+
+test "insights runtime evidence: quality and tooltip come from the same scan" {
+    let n = 1000u64
+    let now = i_bucket_at(n, 2u64 * I_MIN)
+    let max_age = INSIGHTS_RUNTIME_MAX_AGE_NS
+
+    // Strong: 13 occupied discharge buckets over 60 minutes, 12 points of drop,
+    // no gaps. Levels fall from 100 at the oldest bucket to 88 at the newest.
+    let strong = empty_history()
+    let s: u64 = 0u64
+    while s < 13u64 {
+        record_history(mut strong, i_bucket_at(n - 12u64 + s, I_MIN), i_discharging(100u64 - s))
+        s += 1u64
+    }
+    let .Some(entry) = history_runtime_recent_estimate(strong, now, 24u64, max_age) else {
+        assert false
+        return
+    }
+    assert entry.minutes == 440u64
+    assert entry.evidence.duration_minutes == 60u64
+    assert entry.evidence.observed_intervals == 13u64
+    assert entry.evidence.expected_intervals == 13u64
+    assert entry.evidence.missing_intervals == 0u64
+    assert entry.evidence.loss_percent == 12u64
+    assert entry.deadline_ns == .Some(i_bucket_at(n, I_MIN) + max_age)
+    assert history_runtime_recent_estimate(strong, now, 24u64, max_age) == .Some(entry)
+    assert history_runtime_minutes(strong, now, 24u64) == .Some(440i64)
+    let strong_label = insights_runtime_quality_label(entry.evidence)
+    assert strong_label == "well supported"
+    let strong_detail = insights_runtime_evidence_text(entry.evidence)
+    assert strong_detail == "Evidence: 1h 0m elapsed, down 12 percentage points, 13 of 13 five-minute intervals recorded (100% coverage, 0 missing intervals)."
+    assert !strong_detail.contains("certain") && !strong_detail.contains("guarantee")
+
+    // Moderate: 30 minutes contiguous with a 6-point drop is shorter than the
+    // well-supported threshold, so it never claims the stronger label.
+    let moderate = empty_history()
+    let m: u64 = 0u64
+    while m < 7u64 {
+        record_history(mut moderate, i_bucket_at(n - 6u64 + m, I_MIN), i_discharging(90u64 - m))
+        m += 1u64
+    }
+    let .Some(mod_entry) = history_runtime_recent_estimate(moderate, now, 24u64, max_age) else {
+        assert false
+        return
+    }
+    assert mod_entry.evidence.duration_minutes == 30u64
+    assert mod_entry.evidence.observed_intervals == 7u64
+    assert mod_entry.evidence.expected_intervals == 7u64
+    assert mod_entry.evidence.loss_percent == 6u64
+    assert insights_runtime_quality_label(mod_entry.evidence) == "moderate evidence"
+
+    // Limited: the minimum 10-minute / 3-point trend has one missing interval
+    // in its bucket span (two occupied of three expected, 67% coverage).
+    let limited = empty_history()
+    record_history(mut limited, i_bucket_at(n - 2u64, I_MIN), i_discharging(80u64))
+    record_history(mut limited, i_bucket_at(n, I_MIN), i_discharging(77u64))
+    let .Some(lim_entry) = history_runtime_recent_estimate(limited, now, 24u64, max_age) else {
+        assert false
+        return
+    }
+    assert lim_entry.minutes == 255u64
+    assert lim_entry.evidence.duration_minutes == 10u64
+    assert lim_entry.evidence.observed_intervals == 2u64
+    assert lim_entry.evidence.expected_intervals == 3u64
+    assert lim_entry.evidence.missing_intervals == 1u64
+    assert lim_entry.evidence.loss_percent == 3u64
+    assert insights_runtime_quality_label(lim_entry.evidence) == "limited evidence"
+    assert insights_runtime_evidence_text(lim_entry.evidence) == "Evidence: 10m elapsed, down 3 percentage points, 2 of 3 five-minute intervals recorded (67% coverage, 1 missing interval)."
+
+    // Sparse: a 60-minute / 10-point span with only three occupied buckets has
+    // 23% coverage, so duration and loss alone cannot justify a stronger label.
+    let sparse = empty_history()
+    record_history(mut sparse, i_bucket_at(n - 12u64, I_MIN), i_discharging(90u64))
+    record_history(mut sparse, i_bucket_at(n - 6u64, I_MIN), i_discharging(85u64))
+    record_history(mut sparse, i_bucket_at(n, I_MIN), i_discharging(80u64))
+    let .Some(sparse_entry) = history_runtime_recent_estimate(sparse, now, 24u64, max_age) else {
+        assert false
+        return
+    }
+    assert sparse_entry.minutes == 480u64
+    assert sparse_entry.evidence.duration_minutes == 60u64
+    assert sparse_entry.evidence.observed_intervals == 3u64
+    assert sparse_entry.evidence.expected_intervals == 13u64
+    assert sparse_entry.evidence.missing_intervals == 10u64
+    assert sparse_entry.evidence.loss_percent == 10u64
+    assert insights_runtime_quality_label(sparse_entry.evidence) == "limited evidence"
+    assert insights_runtime_evidence_text(sparse_entry.evidence) == "Evidence: 1h 0m elapsed, down 10 percentage points, 3 of 13 five-minute intervals recorded (23% coverage, 10 missing intervals)."
+
+    // Unsupported evidence is always limited; thresholds do not round up to certainty.
+    let full = RuntimeEvidence {
+        duration_minutes: 60u64,
+        observed_intervals: 10u64,
+        expected_intervals: 10u64,
+        missing_intervals: 0u64,
+        loss_percent: 5u64,
+    }
+    assert insights_runtime_quality_label(full) == "well supported"
+    let border = RuntimeEvidence {
+        duration_minutes: 60u64,
+        observed_intervals: 8u64,
+        expected_intervals: 10u64,
+        missing_intervals: 2u64,
+        loss_percent: 5u64,
+    }
+    assert insights_runtime_quality_label(border) == "well supported"
+    let sparse_border = RuntimeEvidence {
+        duration_minutes: 60u64,
+        observed_intervals: 7u64,
+        expected_intervals: 10u64,
+        missing_intervals: 3u64,
+        loss_percent: 5u64,
+    }
+    assert insights_runtime_quality_label(sparse_border) == "moderate evidence"
+    let below_coverage = RuntimeEvidence {
+        duration_minutes: 60u64,
+        observed_intervals: 5u64,
+        expected_intervals: 10u64,
+        missing_intervals: 5u64,
+        loss_percent: 5u64,
+    }
+    assert insights_runtime_quality_label(below_coverage) == "limited evidence"
+    let short = RuntimeEvidence {
+        duration_minutes: 59u64,
+        observed_intervals: 10u64,
+        expected_intervals: 10u64,
+        missing_intervals: 0u64,
+        loss_percent: 5u64,
+    }
+    assert insights_runtime_quality_label(short) == "moderate evidence"
+    let small_loss = RuntimeEvidence {
+        duration_minutes: 60u64,
+        observed_intervals: 10u64,
+        expected_intervals: 10u64,
+        missing_intervals: 0u64,
+        loss_percent: 4u64,
+    }
+    assert insights_runtime_quality_label(small_loss) == "moderate evidence"
+    let too_little_loss = RuntimeEvidence {
+        duration_minutes: 60u64,
+        observed_intervals: 10u64,
+        expected_intervals: 10u64,
+        missing_intervals: 0u64,
+        loss_percent: 2u64,
+    }
+    assert insights_runtime_quality_label(too_little_loss) == "limited evidence"
+    let empty_expected = RuntimeEvidence {
+        duration_minutes: 60u64,
+        observed_intervals: 0u64,
+        expected_intervals: 0u64,
+        missing_intervals: 0u64,
+        loss_percent: 0u64,
+    }
+    assert insights_runtime_quality_label(empty_expected) == "limited evidence"
+    let impossible = RuntimeEvidence {
+        duration_minutes: 60u64,
+        observed_intervals: 11u64,
+        expected_intervals: 10u64,
+        missing_intervals: 0u64,
+        loss_percent: 5u64,
+    }
+    assert insights_runtime_quality_label(impossible) == "limited evidence"
+    let huge = RuntimeEvidence {
+        duration_minutes: 60u64,
+        observed_intervals: std.u64.MAX,
+        expected_intervals: std.u64.MAX,
+        missing_intervals: 0u64,
+        loss_percent: 5u64,
+    }
+    assert insights_runtime_quality_label(huge) == "limited evidence"
+}
+
+test "insights charging speed: contiguous rising sessions show net pp/h" {
+    let n = 1000u64
+    let h = empty_history()
+    let first = n - 2u64
+    record_history(mut h, i_bucket_at(first, I_MIN), i_charging(45u64))
+    record_history(mut h, i_bucket_at(first + 1u64, I_MIN), i_charging(50u64))
+    record_history(mut h, i_bucket_at(first + 2u64, I_MIN), i_charging(55u64))
+    let now = i_bucket_at(first + 2u64, 2u64 * I_MIN)
+    let sessions = charging_sessions(h, now, 6u64)
+    assert sessions.len() == 1u64
+    let s = sessions[0]
+    assert !s.noisy
+    assert s.gap_buckets == 0u64
+    assert charging_session_duration_minutes(s) == 10u64
+    assert charging_session_speed(s).tenths_pph == .Some(600u64)
+    assert insights_charging_speed_text(600u64) == "≈60 pp/h"
+    assert insights_charging_speed_a11y_text(600u64) == "60 percentage points per hour"
+    let note = charging_session_speed(s).note
+    assert note.contains("Estimated net charging speed ≈60 pp/h")
+    assert note.contains("+10 points over 10m")
+    assert note.contains("Charging can slow")
+
+    // A contiguous 15-minute rise of 10 points is 40 pp/h.
+    let exact = ChargingSession {
+        start_ns: 100u64 * I_SEC,
+        end_ns: 1000u64 * I_SEC,
+        start_level: 45u64,
+        end_level: 55u64,
+        bucket_count: 4u64,
+        gap_buckets: 0u64,
+        noisy: false,
+    }
+    assert charging_session_speed(exact).tenths_pph == .Some(400u64)
+    assert insights_charging_speed_text(400u64) == "≈40 pp/h"
+    assert insights_charging_speed_a11y_text(400u64) == "40 percentage points per hour"
+
+    // Non-integer result: +5 points over 13 minutes = 23.077 pp/h -> 23.1.
+    let fractional = ChargingSession {
+        start_ns: 0u64,
+        end_ns: 13u64 * I_MIN,
+        start_level: 50u64,
+        end_level: 55u64,
+        bucket_count: 3u64,
+        gap_buckets: 0u64,
+        noisy: false,
+    }
+    assert charging_session_speed(fractional).tenths_pph == .Some(231u64)
+    assert insights_charging_speed_text(231u64) == "≈23.1 pp/h"
+    assert insights_charging_speed_a11y_text(231u64) == "23.1 percentage points per hour"
+
+    // Sub-0.1 pp/h never renders as a false zero rate.
+    let very_slow = ChargingSession {
+        start_ns: 0u64,
+        end_ns: 30u64 * I_DAY,
+        start_level: 50u64,
+        end_level: 53u64,
+        bucket_count: 8640u64,
+        gap_buckets: 0u64,
+        noisy: false,
+    }
+    assert charging_session_speed(very_slow).tenths_pph == .Some(0u64)
+    assert insights_charging_speed_text(0u64) == "<0.1 pp/h"
+    assert insights_charging_speed_a11y_text(0u64) == "less than 0.1 percentage points per hour"
+}
+
+test "insights charging speed: missing, noisy, short and invalid sessions invent no rate" {
+    // Bridged missing intervals: even a 10-point rise over 10 minutes is not a
+    // contiguous rate. Both the session and the pure helper reject it.
+    let gapped = empty_history()
+    let first = 2000u64
+    record_history(mut gapped, i_bucket_at(first, I_MIN), i_charging(45u64))
+    record_history(mut gapped, i_bucket_at(first + 2u64, I_MIN), i_charging(55u64))
+    let g = charging_sessions(gapped, i_bucket_at(first + 2u64, 2u64 * I_MIN), 6u64)
+    assert g.len() == 1u64
+    assert g[0].gap_buckets == 1u64
+    assert charging_session_speed(g[0]).tenths_pph is .None
+    assert charging_session_speed(g[0]).note.contains("bridges missing intervals")
+
+    // Noisy: recorded levels dip inside an otherwise contiguous session.
+    let noisy_h = empty_history()
+    record_history(mut noisy_h, i_bucket_at(first, I_MIN), i_charging(50u64))
+    record_history(mut noisy_h, i_bucket_at(first + 1u64, I_MIN), i_charging(56u64))
+    record_history(mut noisy_h, i_bucket_at(first + 2u64, I_MIN), i_charging(53u64))
+    record_history(mut noisy_h, i_bucket_at(first + 3u64, I_MIN), i_charging(60u64))
+    let noisy_sessions = charging_sessions(noisy_h, i_bucket_at(first + 3u64, 2u64 * I_MIN), 6u64)
+    assert noisy_sessions.len() == 1u64
+    assert noisy_sessions[0].noisy
+    assert noisy_sessions[0].gap_buckets == 0u64
+    assert charging_session_speed(noisy_sessions[0]).tenths_pph is .None
+    assert charging_session_speed(noisy_sessions[0]).note.contains("dipped")
+
+    // Short contiguous session: five minutes, +5 points.
+    let short = ChargingSession {
+        start_ns: 0u64,
+        end_ns: 5u64 * I_MIN,
+        start_level: 40u64,
+        end_level: 45u64,
+        bucket_count: 2u64,
+        gap_buckets: 0u64,
+        noisy: false,
+    }
+    assert charging_session_speed(short).tenths_pph is .None
+    assert charging_session_speed(short).note.contains("too short")
+
+    // Zero or negative net gain.
+    let flat = ChargingSession {
+        start_ns: 0u64,
+        end_ns: 15u64 * I_MIN,
+        start_level: 50u64,
+        end_level: 50u64,
+        bucket_count: 4u64,
+        gap_buckets: 0u64,
+        noisy: false,
+    }
+    assert charging_session_speed(flat).tenths_pph is .None
+    assert charging_session_speed(flat).note.contains("zero or negative")
+    let falling = ChargingSession {
+        start_ns: 0u64,
+        end_ns: 15u64 * I_MIN,
+        start_level: 55u64,
+        end_level: 50u64,
+        bucket_count: 4u64,
+        gap_buckets: 0u64,
+        noisy: false,
+    }
+    assert charging_session_speed(falling).tenths_pph is .None
+    assert charging_session_speed(falling).note.contains("zero or negative")
+
+    // Too little net gain to separate from one-point rounding.
+    let tiny_gain = ChargingSession {
+        start_ns: 0u64,
+        end_ns: 15u64 * I_MIN,
+        start_level: 50u64,
+        end_level: 52u64,
+        bucket_count: 4u64,
+        gap_buckets: 0u64,
+        noisy: false,
+    }
+    assert charging_session_speed(tiny_gain).tenths_pph is .None
+    assert charging_session_speed(tiny_gain).note.contains("too small")
+
+    // Invalid levels or reversed timestamps.
+    let invalid_level = ChargingSession {
+        start_ns: 0u64,
+        end_ns: 15u64 * I_MIN,
+        start_level: 99u64,
+        end_level: 110u64,
+        bucket_count: 4u64,
+        gap_buckets: 0u64,
+        noisy: false,
+    }
+    assert charging_session_speed(invalid_level).tenths_pph is .None
+    assert charging_session_speed(invalid_level).note.contains("invalid")
+    let reversed = ChargingSession {
+        start_ns: 15u64 * I_MIN,
+        end_ns: 0u64,
+        start_level: 50u64,
+        end_level: 55u64,
+        bucket_count: 4u64,
+        gap_buckets: 0u64,
+        noisy: false,
+    }
+    assert charging_session_speed(reversed).tenths_pph is .None
+    assert charging_session_speed(reversed).note.contains("invalid")
+}
+
+test "insights page toggle title offers the other page" {
+    assert insights_page_button_title(false) == "Trends"
+    assert insights_page_button_title(true) == "Overview"
 }

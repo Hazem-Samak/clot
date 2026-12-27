@@ -3,8 +3,9 @@ namespace clot
 // Phase 14/16 Battery Info window controller (Blood 0.0.22, AppKit).
 //
 // The controller owns the nonmodal "Battery Info" utility window (Surface.insights), paints the
-// view built in insights_view.blood from the recorded History snapshot, and handles the two
+// selected page from the recorded History snapshot and handles the
 // actions that originate inside that window:
+//   clotInsightsToggle: switch between Overview and Trends
 //   clotInsightsDone:   close the window (performClose:; the window stays owned for reuse)
 //   clotInsightsExport: write the trailing 30-day History CSV to the Downloads path supplied by
 //                       history_file.m (clot_history_export_path) through the no-clobber
@@ -71,24 +72,45 @@ priv struct InsightsPaint {
     deadline_ns: Option<u64>,
 }
 
-/// Repaints the Battery Info content from one History snapshot copy, the wall clock and the
-/// local timezone offset (None when Foundation cannot supply local time). The same snapshot,
-/// clock and runtime trend estimate supply both the displayed minutes and the next expiry
-/// deadline, so scheduling needs no second snapshot read or trend scan.
-priv fn paint_insights(p: Platform) -> InsightsPaint needs { PopSys, ClotSys, OverviewSys, std.Unsafe, std.mem.Arena } {
+/// Candidate page produced from one borrowed History snapshot, wall clock and local offset.
+/// The returned view is owned (+1) by the caller when present. Overview computes the shared
+/// runtime estimate once for both the view and its expiry deadline; Trends carries no runtime
+/// expiry deadline.
+@derive(Copy)
+priv struct InsightsPageRender {
+    view: Option<Obj>,
+    deadline_ns: Option<u64>,
+}
+
+priv fn render_insights_page(p: Platform, trends: bool) -> InsightsPageRender needs { ClotSys, PopSys, OverviewSys, std.Unsafe, std.mem.Arena } {
+    let target = p.observer
     let data = history_data(p.surface)
     let wall_now = ClotSys.clock_monotonic_ns(CLOCK_REALTIME_ID)
-    let offset = local_offset_seconds()
-    let runtime = history_runtime_recent_estimate(data.levels, wall_now, 24u64, INSIGHTS_RUNTIME_MAX_AGE_NS)
-    let runtime_minutes: Option<u64> = match runtime {
-        .Some(entry) => .Some(entry.minutes),
-        .None => .None,
+    let offset_seconds = local_offset_seconds()
+    let history_state = p.surface.history_state
+    let history_save_failed = p.surface.history_save_failed
+    if trends {
+        let view = trends_view(target, data, wall_now, offset_seconds, history_state, history_save_failed)
+        return InsightsPageRender { view: view, deadline_ns: .None }
     }
+    let runtime = history_runtime_recent_estimate(data.levels, wall_now, 24u64, INSIGHTS_RUNTIME_MAX_AGE_NS)
     let deadline: Option<u64> = match runtime {
         .Some(entry) => entry.deadline_ns,
         .None => .None,
     }
-    let .Some(view) = insights_view(p.observer, data, wall_now, offset, p.surface.history_state, p.surface.history_save_failed, runtime_minutes) else {
+    let view = insights_view(target, data, wall_now, offset_seconds, history_state, history_save_failed, runtime)
+    InsightsPageRender { view: view, deadline_ns: deadline }
+}
+
+/// Repaints the current Battery Info page from one History snapshot copy, the wall clock and
+/// the local timezone offset (None when Foundation cannot supply local time). On Overview, the
+/// same snapshot, clock and runtime trend estimate supply both the displayed minutes/evidence
+/// and the next expiry deadline, so scheduling needs no second snapshot read or trend scan.
+/// The stored page survives History refreshes and Clear History.
+priv fn paint_insights(p: Platform) -> InsightsPaint needs { PopSys, ClotSys, OverviewSys, std.Unsafe, std.mem.Arena } {
+    let rendered = render_insights_page(p, p.surface.insights_trends)
+    let deadline = rendered.deadline_ns
+    let .Some(view) = rendered.view else {
         return InsightsPaint { painted: false, deadline_ns: .None }
     }
     defer ClotSys.objc_release(view)
@@ -160,8 +182,9 @@ priv fn insights_expire(ptr: std.ffi.Ptr<u8>, sender: Obj) needs { ClotSys, PopS
     refresh_visible_insights(p)
 }
 
-/// Opens or reuses the owned Battery Info utility window, paints fresh History and presents it.
-/// Called from the Settings footer's Battery Info… button (preference_action).
+/// Opens or reuses the owned Battery Info utility window, resets it to Overview, paints fresh
+/// History and presents it. Called from the Settings footer's Battery Info… button
+/// (preference_action).
 priv fn surface_insights(ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, ClotLauncherSys, SettingsSys, OverviewSys, std.Unsafe, std.mem.Arena } {
     let p = read_platform(ptr)
     if p.surface.insights.raw == 0 {
@@ -172,16 +195,19 @@ priv fn surface_insights(ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, ClotLaun
         p.surface.insights = window
         write_platform(ptr, p)
     }
+    let switching = p.surface.insights_trends
+    p.surface.insights_trends = false
     let painted = paint_insights(p)
     if !painted.painted {
         show_alert("Battery Info unavailable", "Clot could not display battery information.")
         return
     }
+    if switching { write_platform(ptr, p) }
     present_window(p, p.surface.insights)
     schedule_insights_expiry(p, painted.deadline_ns)
 }
 
-/// Handles clotInsightsDone: and clotInsightsExport: from the Battery Info window. Mirrors
+/// Handles navigation, Done and Export CSV from the Battery Info window. Mirrors
 /// history_action's liveness, visibility and owner-window checks and retains the observer and
 /// sender across the modal result alert.
 priv fn insights_action(this: std.ffi.Ptr<u8>, ptr: std.ffi.Ptr<u8>, cmd: Sel, sender: Obj) needs { PopSys, ClotSys, ClotLauncherSys, SettingsSys, OverviewSys, InsightsStoreSys, std.Unsafe, std.mem.Arena } {
@@ -197,6 +223,24 @@ priv fn insights_action(this: std.ffi.Ptr<u8>, ptr: std.ffi.Ptr<u8>, cmd: Sel, s
     if cmd.raw == ClotSys.sel_register_name(c"clotInsightsDone:").raw {
         cancel_insights_expiry(p.observer, window)
         PopSys.close_settings(window, sender)
+        return
+    }
+    if cmd.raw == ClotSys.sel_register_name(c"clotInsightsToggle:").raw {
+        // Build the candidate page from one History snapshot before touching stored page state,
+        // the window content or the timer. A failed switch changes nothing and writes nothing.
+        let next = !p.surface.insights_trends
+        let rendered = render_insights_page(p, next)
+        let .Some(view) = rendered.view else { return }
+        defer ClotSys.objc_release(view)
+        // The retained observer/sender guard the window across view construction; recover the
+        // live Platform and commit only if the same visible window is still owned.
+        let live = read_platform(ptr)
+        if !live.alive || live.surface.insights.raw != window.raw || !PopSys.window_visible(window) { return }
+        live.surface.insights_trends = next
+        write_platform(ptr, live)
+        PopSys.window_content(window, view)
+        // Scheduling with no deadline cancels any previous expiry on Trends.
+        schedule_insights_expiry(live, rendered.deadline_ns)
         return
     }
     if cmd.raw == ClotSys.sel_register_name(c"clotInsightsExport:").raw {

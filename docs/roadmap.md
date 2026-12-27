@@ -12,8 +12,8 @@ is an explicit opt-in.
   on one Mac. A [follow-up](phase-20-verification.md#follow-up-damaged-and-unsupported-history) covered damaged and
   unknown-format History files. [Phase 13](phase-13-verification.md) covered
   sleep/wake and a daily reminder on 0.11.9.
-- **Verified offline:** 0.12.1 (121) passes 433 tests per mode (42 menu/state,
-  23 CLI policy, 39 panel, 317 preview and 12 policy), both bridges, 38
+- **Verified offline:** 0.12.1 (121) passes 461 tests per mode (42 menu/state,
+  23 CLI policy, 39 panel, 345 preview and 12 policy), both bridges, 38
   charge-status cases, 62 PowerUI guards and the presentation and History
   I/O fixtures. All four ad-hoc builds passed. The [overnight review](overnight-review.md)
   records the earlier 0.12.0 results.
@@ -438,6 +438,20 @@ used the same 8,640 occupied five-minute buckets, with an on-battery
 discharge trend and a varying query time. The result sums matched. This
 measures the pure calculation; it excludes snapshot transfer, native
 drawing and power use.
+
+## Phase 27 — Battery Info trends and quieter charging alerts
+
+- [x] Show how much evidence supports the runtime estimate and when a
+  charging session has enough readings to estimate its net rate.
+- [x] Add an energy calendar, daily and weekly comparisons, full-charge
+  capacity changes and battery care guidance to the Trends page.
+- [x] Add optional quiet hours and a repeat delay for charging transitions,
+  independent of low-battery and limit alerts and the daily reminder.
+- [ ] Exercise the new pages with keyboard navigation and VoiceOver.
+  Check delivery with explicit permission in a separate supervised session.
+
+These preview changes use the existing 30-day History v2 data and local
+preferences. The Phase 25 stability baseline is still `1460073`.
 
 ## Verification and approvals
 
