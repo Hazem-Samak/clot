@@ -2259,6 +2259,44 @@ test "insights history runtime recent: expiry deadline follows shared freshness 
     assert history_runtime_recent_deadline_ns(top, std.u64.MAX, 24u64, max_age) is .None
 }
 
+test "insights history runtime recent: one estimate shares minutes and deadline" {
+    let n = 1000u64
+    let max_age = INSIGHTS_RUNTIME_MAX_AGE_NS
+    let fresh = empty_history()
+    record_history(mut fresh, i_bucket_at(n - 2u64, I_MIN), i_discharging(80u64))
+    record_history(mut fresh, i_bucket_at(n, I_MIN), i_discharging(77u64))
+    let newest = i_bucket_at(n, I_MIN)
+    let .Some(entry) = history_runtime_recent_estimate(fresh, newest, 24u64, max_age) else {
+        assert false
+        return
+    }
+    assert entry.minutes == 255u64
+    assert entry.deadline_ns == .Some(newest + max_age)
+    assert history_runtime_minutes_recent(fresh, newest, 24u64, max_age) == .Some(entry.minutes)
+    assert history_runtime_recent_deadline_ns(fresh, newest, 24u64, max_age) == entry.deadline_ns
+    // An overflowed deadline still shows minutes, with no timer deadline.
+    let top = empty_history()
+    let top_bucket = std.u64.MAX / I_BUCKET
+    record_history(mut top, i_bucket_at(top_bucket - 2u64, I_MIN), i_discharging(80u64))
+    record_history(mut top, i_bucket_at(top_bucket, I_MIN), i_discharging(77u64))
+    let .Some(top_entry) = history_runtime_recent_estimate(top, std.u64.MAX, 24u64, max_age) else {
+        assert false
+        return
+    }
+    assert top_entry.minutes == 255u64
+    assert top_entry.deadline_ns is .None
+}
+
+test "insights history runtime recent: crossed expiry deadline schedules immediate repaint" {
+    let deadline = 10_000_000_000_000u64
+    assert insights_expiry_delay_seconds(deadline, deadline - INSIGHTS_RUNTIME_MAX_AGE_NS) == 1_801.0f64
+    assert insights_expiry_delay_seconds(deadline, deadline) == 1.0f64
+    // Once the inclusive boundary crossed between paint and scheduling, the
+    // timer runs on the next run-loop turn instead of being skipped.
+    assert insights_expiry_delay_seconds(deadline, deadline + 1u64) == 0.0f64
+    assert insights_expiry_delay_seconds(deadline, deadline + 2u64 * INSIGHTS_RUNTIME_MAX_AGE_NS) == 0.0f64
+}
+
 test "insights csv: raw export bytes match the 13-column string contract" {
     assert INSIGHTS_CSV_INITIAL_CAPACITY == 174u64 + 8640u64 * 103u64
     let levels = empty_history()
