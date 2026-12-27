@@ -55,10 +55,15 @@ The preview uses the documented IOPS reading first. Only a genuine omission
 on a single present internal battery permits the fallback. The popover checks
 the host and build, verifies `BatteryInstalled`, requires an integer in
 −4000…10000 hundredths of a degree and rounds to the nearest degree. A stale
-reading, missing service, wrong type or invalid value leaves a dash. The
-single-pack count was checked separately on this Mac; the app uses the first
-matching pack and cannot distinguish multiple packs. Clot does not add temperature
-samples to History or export them.
+reading, missing service, wrong type or invalid value leaves a dash.
+
+For both the display and the charging alert, the fallback requires exactly
+one registered `AppleSmartBattery` and one `AppleSmartBatteryPack`. Clot
+checks for a second match in each lookup and verifies that the iterator
+is still valid at the end. A duplicate, lookup failure or invalid iterator
+suppresses the fallback. These checks cannot establish sensor accuracy or
+prove that the registry stayed unchanged between lookups. Clot does not
+add temperature samples to History or export them.
 
 ### Charging temperature alerts
 

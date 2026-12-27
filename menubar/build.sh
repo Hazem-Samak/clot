@@ -57,7 +57,7 @@ stage_build() {
         if [ "$POPOVER" = 1 ]; then
             cp "$REPO/menubar/popover/notifications.m" "$REPO/menubar/popover/history_file.m" "$STAGE/"
             variant="$variant menubar/preview/onboarding_model.blood"
-            for unit in package content surface selection guide controls preferences preferences_view window_presentation appearance appearance_model history history_model health_model insights_model history_store history_io history_protection history_navigation history_view insights insights_view trends_model trends_view load_model runtime_model power power_model pack_temperature pack_temperature_model capacity_reader live_power cycles_model flow_model alerts alerts_model heat_model alerts_view reminder reminder_view reminder_model onboarding_view onboarding; do
+            for unit in package content surface selection guide controls preferences preferences_view window_presentation appearance appearance_model history history_model health_model insights_model history_store history_io history_protection history_navigation history_view insights insights_view trends_model trends_view load_model runtime_model power power_model pack_service pack_temperature pack_temperature_model capacity_reader live_power cycles_model flow_model alerts alerts_model heat_model alerts_view reminder reminder_view reminder_model onboarding_view onboarding; do
                 variant="$variant menubar/popover/$unit.blood"
             done
         else
@@ -159,6 +159,7 @@ check_imports() {
     bad=$(awk -v preview="$PREVIEW" -v popover="$POPOVER" '
         BEGIN { ok = "^(IOPSCopyPowerSourcesInfo|IOPSCopyPowerSourcesList|IOPSGetPowerSourceDescription|IOPSGetProvidingPowerSourceType|IOPSNotificationCreateRunLoopSource)$" }
         preview && /^(IOServiceMatching|IOServiceGetMatchingService|IORegistryEntryCreateCFProperty|IOObjectRelease)$/ { next }
+        popover && /^(IOServiceGetMatchingServices|IOIteratorNext|IOIteratorIsValid)$/ { next }
         $0 ~ /^IO/ && $0 !~ ok { print; next }
         !preview && /OBJC_CLASS_\$_(SMAppService|NSUserDefaults)$/ { print; next }
         !popover && /OBJC_CLASS_\$_UN(UserNotificationCenter|NotificationRequest|MutableNotificationContent|CalendarNotificationTrigger)$/ { print; next }
@@ -293,6 +294,7 @@ test_mode() {
     sh "$REPO/menubar/experimental/charge-status/test.sh"
     for mode in dev release; do
         sh "$REPO/menubar/experimental/panel/fixtures/test.sh" "$mode"
+        sh "$REPO/menubar/popover/fixtures/pack-service/test.sh" "$mode"
         sh "$REPO/menubar/popover/fixtures/window-presentation/test.sh" "$mode"
         sh "$REPO/menubar/popover/fixtures/history-io/test.sh" "$mode"
     done
