@@ -27,6 +27,7 @@ priv struct Surface {
     current: u64,
     choice: u64,
     guide: bool,
+    pack_supported: bool,
     blocked: bool,
     history_state: HistoryState,
     history_v1_crc: u32,
@@ -43,7 +44,7 @@ priv fn empty_surface() -> Surface {
         settings: null_obj(), pop: null_obj(), reader: null_obj(),
         alerts: null_obj(), insights: null_obj(), insights_trends: false, trends_day: .None,
         onboarding: null_obj(), onboarding_step: 0u64, alert_prefs: default_alerts(), alert_session: empty_alert_session(),
-        opened: 0, current: 0, choice: 0, guide: false, blocked: false, history_state: .Missing, history_v1_crc: 0u32, history_save_failed: false, history_inspect: -1i64,
+        opened: 0, current: 0, choice: 0, guide: false, pack_supported: false, blocked: false, history_state: .Missing, history_v1_crc: 0u32, history_save_failed: false, history_inspect: -1i64,
     }
 }
 
@@ -96,6 +97,7 @@ priv fn install_surface(cls: Obj) -> bool needs { PopSys, ClotSys } {
         c"clotPowerInterval:", c"clotPowerTick:", c"clotPowerStop:",
         c"clotAlerts:", c"clotAlertKey:", c"clotAlertStatus:", c"clotLowAlert:", c"clotLimitAlert:",
         c"clotReminder:", c"clotReminderHour:", c"clotReminderMinute:", c"clotReminderStatus:",
+        c"clotBatterySettings:", c"clotRangeAlert:", c"clotRangeLow:", c"clotRangeHigh:",
         c"clotStartAlert:", c"clotStopAlert:", c"clotThreshold:", c"clotAlertQuiet:", c"clotAlertCooldown:",
         c"clotAlertSystem:", c"clotAlertsDone:",
         c"clotHistory:", c"clotHistoryRange:", c"clotHistoryMetric:", c"clotHistoryRefresh:", c"clotHistoryDone:", c"clotHistoryClear:", c"clotHistoryInspect:",
@@ -163,7 +165,7 @@ priv fn surface_hint(p: Platform, now: u64) -> str {
     if !offered(p.surface.current) { return "Couldn’t read charge limit · Try Refresh" }
     if !current_session(p.surface.opened, now) { return "Refresh to review a new limit" }
     if p.state.stale { return "Refresh to check battery status" }
-    if p.state.reading.external_power == .Connected { return "Unplug to change your limit" }
+    if p.state.reading.external_power == .Connected { return AC_LIMIT_HINT }
     if !surface_ready(p) { return "Power source unavailable" }
     ""
 }
@@ -181,13 +183,17 @@ priv fn surface_render(ptr: std.ffi.Ptr<u8>) -> bool needs { PopSys, ClotSys, Ov
         else { "" }
     let show = !hide_details()
     let missing: Option<i64> = .None
-    let (data, minutes) = if show && level.is_some() { details_snapshot(.Some(state.reading)) } else { (no_details(), missing) }
+    let (data, minutes, omitted) = if show && level.is_some() { details_snapshot(.Some(state.reading)) } else { (no_details(), missing, false) }
+    if omitted && !state.stale && p.surface.pack_supported {
+        data.temperature = pack_temperature()
+    }
     let estimate = estimate_text(state.reading, minutes)
     let (health, cycles, temp) = details_text(data)
     let .Some(header) = overview_view(text, level, updated, OverviewDetails { health, cycles, temp, estimate }, show, POWER_ROW_HEIGHT) else { return false }
     defer ClotSys.objc_release(header)
     if !add_power_row(header, p.surface.live_load) { return false }
-    let .Some(view) = pop_content(header, p.observer, p.surface.current, p.surface.choice, surface_hint(p, now), p.surface.guide) else { return false }
+    let plugged = !state.stale && state.reading.external_power == .Connected
+    let .Some(view) = pop_content(header, p.observer, p.surface.current, p.surface.choice, surface_hint(p, now), p.surface.guide, plugged) else { return false }
     defer ClotSys.objc_release(view)
     let .Some(vc) = surface_new(PopSys.controller_class()) else { return false }
     defer ClotSys.objc_release(vc)
@@ -280,7 +286,11 @@ priv fn surface_open(ptr: std.ffi.Ptr<u8>, button: Obj, refresh: bool) needs { C
         p.surface.opened = ClotSys.clock_monotonic_ns(CLOCK_MONOTONIC_ID)
         p.surface.current = 0
         p.surface.choice = 0
-        if !popover_host_supported() {
+        // The pack format has been observed only on this model and OS build.
+        // Cache this for rendering only; Review always repeats the host check.
+        let supported = popover_host_supported()
+        p.surface.pack_supported = supported
+        if !supported {
             p.surface.current = CURRENT_UNSUPPORTED
         } else if surface_arguments(false, p.surface) is .Some(args) {
             defer ClotSys.objc_release(args)
@@ -361,6 +371,23 @@ priv fn surface_review(ptr: std.ffi.Ptr<u8>) needs { ClotSys, PopSys, ClotLaunch
     }
 }
 
+// Open only the Battery pane. Discard the cached limit before handing off:
+// a change outside Clot must not leave the previous alert target armed.
+priv fn surface_battery_settings(ptr: std.ffi.Ptr<u8>) needs { ClotSys, PopSys, SettingsSys, std.Unsafe, std.mem.Arena } {
+    let p = read_platform(ptr)
+    if p.surface.reader.raw != 0 || p.extension_busy || p.extension_task.raw != 0 { return }
+    p.surface.current = 0
+    p.surface.choice = 0
+    p.surface.opened = 0
+    write_platform(ptr, p)
+    PopSys.dismiss(p.surface.pop)
+    let link = nsstr("x-apple.systempreferences:com.apple.Battery-Settings.extension")
+    if PopSys.settings_url(PopSys.url_cls(), link) is .Some(url) {
+        if PopSys.open_settings_url(ClotSys.shared_workspace(ClotSys.nsworkspace_cls()), url) { return }
+    }
+    show_alert("Open System Settings", "Choose Battery, then Charging to review your charge limit.")
+}
+
 @c_fn("clot_surface_action")
 fn surface_action_imp(this: std.ffi.Ptr<u8>, cmd: Sel, sender: Obj) {
     provide { ClotSys, PopSys, ClotLauncherSys, HostCheckSys, StoreSys, SettingsSys, OverviewSys, DetailSys, PowerSourcesSys, InsightsStoreSys, std.Unsafe, std.mem.Arena } {
@@ -394,6 +421,9 @@ fn surface_action_imp(this: std.ffi.Ptr<u8>, cmd: Sel, sender: Obj) {
         } else if cmd.raw == ClotSys.sel_register_name(c"clotAlertKey:").raw {
             PopSys.alert_check(false)
         } else if cmd.raw == ClotSys.sel_register_name(c"clotLowAlert:").raw ||
+                cmd.raw == ClotSys.sel_register_name(c"clotRangeAlert:").raw ||
+                cmd.raw == ClotSys.sel_register_name(c"clotRangeLow:").raw ||
+                cmd.raw == ClotSys.sel_register_name(c"clotRangeHigh:").raw ||
                 cmd.raw == ClotSys.sel_register_name(c"clotReminder:").raw ||
                 cmd.raw == ClotSys.sel_register_name(c"clotReminderHour:").raw ||
                 cmd.raw == ClotSys.sel_register_name(c"clotReminderMinute:").raw ||
@@ -456,6 +486,8 @@ fn surface_action_imp(this: std.ffi.Ptr<u8>, cmd: Sel, sender: Obj) {
                 p.surface.guide = p.surface.choice == 100 && p.surface.current != 100
                 write_platform(ptr, p)
                 update_surface(ptr)
+            } else if cmd.raw == ClotSys.sel_register_name(c"clotBatterySettings:").raw {
+                surface_battery_settings(ptr)
             } else if cmd.raw == ClotSys.sel_register_name(c"clotReview:").raw {
                 surface_review(ptr)
             } else if cmd.raw == ClotSys.sel_register_name(c"clotRefreshPop:").raw {

@@ -8,7 +8,7 @@ namespace clot
 //
 // Layout is 354 pt wide with 12 pt side margins. The supplied overview header sits at the top
 // with a live power row, followed by the charge-limit row, an inline
-// single-select 80/85/90/95/100 picker, a separate crimson Review… button, a short hint
+// single-select 80/85/90/95/100 picker, a Review… or Battery Settings button, a short hint
 // line, a hairline divider and a footer with Refresh, History, Settings and Quit.
 //
 // Foreground text uses AppKit's semantic label colors so the native popover material handles
@@ -226,16 +226,18 @@ priv fn add_limit_guide(root: Obj, top: f64, height: f64, dark: bool) -> bool ne
 /// selection: selected percentage; anything outside POP_LIMITS leaves Review… disabled.
 /// hint: nonempty caller hint (for example an AC-power explanation); it is shown verbatim in
 /// the status line and disables the picker and Review… while present.
-priv fn pop_content(header: Obj, target: Obj, current: u64, selection: u64, hint: str, guide: bool) -> Option<Obj> needs { ClotSys, OverviewSys, PopSys, std.mem.Arena } {
+priv fn pop_content(header: Obj, target: Obj, current: u64, selection: u64, hint: str, guide: bool, plugged: bool) -> Option<Obj> needs { ClotSys, OverviewSys, PopSys, std.mem.Arena } {
     if header.raw == 0u64 || target.raw == 0u64 { return .None }
     let tok = ClotSys.pool_push()
     defer pop_pool_opt(tok)
 
     let current_ready = offered(current)
     let has_hint = !hint.is_empty()
-    let selection_index = pop_selection_index(selection)
+    // A provisional selection cannot be passed to System Settings.
+    let selection_index = pop_selection_index(if plugged { current } else { selection })
     let selection_valid = selection_index >= 0i64
-    let picker_enabled = current_ready && !has_hint
+    let settings = plugged && current_ready
+    let picker_enabled = current_ready && !has_hint && !plugged
     let review_enabled = picker_enabled && selection_valid && selection != current
     let status_text = limit_guidance(current, selection, hint)
 
@@ -299,8 +301,8 @@ priv fn pop_content(header: Obj, target: Obj, current: u64, selection: u64, hint
     // --- Separate prominent crimson Review… button ----------------------------------------
     let button_cls = PopSys.popui_button_cls()
     if button_cls.raw == 0u64 { return .None }
-    let review_action = ClotSys.sel_register_name(c"clotReview:").raw
-    let label = if review_enabled { "Review ${current}% → ${selection}%…" } else { "Review…" }
+    let review_action = if settings { ClotSys.sel_register_name(c"clotBatterySettings:").raw } else { ClotSys.sel_register_name(c"clotReview:").raw }
+    let label = if settings { "Open Battery Settings…" } else if review_enabled { "Review ${current}% → ${selection}%…" } else { "Review…" }
     let .Some(review_title) = pop_nsstr(label) else { return .None }
     let .Some(review) = PopSys.popui_button_with_title(button_cls, review_title, target, review_action) else { return .None }
     if review.raw == 0u64 { return .None }
@@ -313,12 +315,12 @@ priv fn pop_content(header: Obj, target: Obj, current: u64, selection: u64, hint
         // Match History's Done button: Return alone (no Command/Shift mask) triggers Review.
         ClotSys.set_key_modifiers(review, 0u64)
     }
-    ClotSys.set_enabled(review, review_enabled)
+    ClotSys.set_enabled(review, review_enabled || settings)
     // When enabled, VoiceOver hears the same from → to change as the visible title.
-    let review_a11y_text = if review_enabled { "Review charge limit change from ${current}% to ${selection}%" } else { "Review charge limit change" }
+    let review_a11y_text = if settings { "Open Battery Settings" } else if review_enabled { "Review charge limit change from ${current}% to ${selection}%" } else { "Review charge limit change" }
     let .Some(review_a11y) = pop_nsstr(review_a11y_text) else { return .None }
     ClotSys.set_accessibility_label(review, review_a11y)
-    let review_help = pop_review_help(review_enabled, has_hint, status_text, current_ready, current, selection_valid, selection == current)
+    let review_help = if settings { AC_LIMIT_HELP } else { pop_review_help(review_enabled, has_hint, status_text, current_ready, current, selection_valid, selection == current) }
     let .Some(review_help_obj) = pop_nsstr(review_help) else { return .None }
     PopSys.popui_set_accessibility_help(review, review_help_obj)
     ClotSys.set_tooltip(review, review_help_obj)
@@ -352,8 +354,8 @@ priv fn pop_content(header: Obj, target: Obj, current: u64, selection: u64, hint
     let .Some(current_a11y) = pop_nsstr(current_a11y_text) else { return .None }
     let current_color = if current_ready { if dark { palette.glow_red } else { palette.clot_crimson } } else { secondary_color }
     let .Some(root_a11y) = pop_nsstr("Charge limit controls") else { return .None }
-    let .Some(root_help) = pop_nsstr("Choose a charge limit, then review it before applying. Keyboard shortcuts: ⌘R Refresh, ⌘Y History, ⌘I charging guide, ⌘, Settings, ⌘Q Quit; Return reviews an enabled change.") else { return .None }
-    let .Some(row_title_tip) = pop_nsstr("The value on the right is the last checked charge limit; choose a new limit below, then review it.") else { return .None }
+    let .Some(root_help) = pop_nsstr("Keyboard shortcuts: ⌘R Refresh, ⌘Y History, ⌘I charging guide, ⌘, Settings, ⌘Q Quit; Return reviews an enabled change.") else { return .None }
+    let .Some(row_title_tip) = pop_nsstr("The value on the right is the last checked charge limit.") else { return .None }
 
     // Keep labels on the two destinations. Native symbol buttons at each end
     // provide Refresh and Quit with their keyboard equivalents and tooltips.

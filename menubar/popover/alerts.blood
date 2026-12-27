@@ -7,6 +7,7 @@ priv const ALERT_STOP_KEY: str = "ClotAlertStop"
 priv const ALERT_THRESHOLD_KEY: str = "ClotAlertThreshold"
 priv const ALERT_QUIET_KEY: str = "ClotAlertQuiet"
 priv const ALERT_COOLDOWN_KEY: str = "ClotAlertCooldown"
+priv const ALERT_RANGE_KEY: str = "ClotChargeRange"
 
 priv fn stored_threshold() -> Option<u64> needs { ClotSys, PopSys, SettingsSys, std.mem.Arena } {
     let .Some(value) = stored_choice(ALERT_THRESHOLD_KEY) else { return .None }
@@ -50,6 +51,20 @@ priv fn save_cooldown_minutes(index: i64) -> bool needs { ClotSys, PopSys, Setti
     save_choice(ALERT_COOLDOWN_KEY, minutes)
 }
 
+/// Stored manual Charge Range from the single canonical ClotChargeRange integer code.
+/// Missing, malformed or non-canonical values fall back to the disabled 30/80 range.
+priv fn stored_range() -> ChargeRange needs { ClotSys, PopSys, SettingsSys, std.mem.Arena } {
+    let .Some(text) = stored_choice(ALERT_RANGE_KEY) else { return default_range() }
+    let code = PopSys.integer_value(text)
+    let .Some(value) = range_decode(code) else { return default_range() }
+    if ClotSys.same_text(text, nsstr("${code}")) { value } else { default_range() }
+}
+
+priv fn save_range(value: ChargeRange) -> bool needs { ClotSys, PopSys, SettingsSys, std.mem.Arena } {
+    let .Some(code) = range_encode(value) else { return false }
+    save_choice(ALERT_RANGE_KEY, code)
+}
+
 /// Local minute of day for quiet hours. Unavailable or unusual calendar values return None.
 priv fn alert_local_minute() -> Option<u64> needs { ClotSys } {
     let .Some((hour, minute)) = current_hhmm() else { return .None }
@@ -65,12 +80,13 @@ priv fn read_alert_prefs() -> AlertPrefs needs { ClotSys, PopSys, SettingsSys, s
     prefs.stop = read_setting(ALERT_STOP_KEY) == .Some(true)
     prefs.quiet_mode = stored_quiet_mode()
     prefs.cooldown_minutes = stored_cooldown_minutes()
+    prefs.range = stored_range()
     if stored_threshold() is .Some(level) { prefs.threshold = level }
     prefs
 }
 
 priv fn alerts_enabled(prefs: AlertPrefs) -> bool {
-    prefs.low || prefs.limit || prefs.start || prefs.stop
+    prefs.low || prefs.limit || prefs.start || prefs.stop || prefs.range.enabled
 }
 
 // Only the last successful read in this process can supply a target.
@@ -111,8 +127,16 @@ priv fn record_alerts(mut s: Surface, reading: BatteryReading, stale: bool) need
         PopSys.alert_send(nsstr("clot.low"), nsstr("Low battery"), nsstr("${level}% remaining. ${detail}"))
     } else if (events & 2) != 0 {
         let .Some(limit) = target else { return }
-        let detail = if (events & 8) != 0 { "Charging stopped." } else { "Battery is at ${level}%." }
+        let detail = if (events & 32) != 0 { "Unplug reminder at ${level}%." }
+            else if (events & 8) != 0 { "Charging stopped." }
+            else { "Battery is at ${level}%." }
         PopSys.alert_send(nsstr("clot.limit"), nsstr("Charge limit reached"), nsstr("Last checked limit: ${limit}%. ${detail}"))
+    } else if (events & 16) != 0 {
+        let bounds = s.alert_prefs.range
+        PopSys.alert_send(nsstr("clot.range"), nsstr("Plug in reminder"), nsstr("Battery at ${level}%. Your lower reminder is ${bounds.lower}%."))
+    } else if (events & 32) != 0 {
+        let bounds = s.alert_prefs.range
+        PopSys.alert_send(nsstr("clot.range"), nsstr("Unplug reminder"), nsstr("Battery at ${level}%. Your upper reminder is ${bounds.upper}%."))
     } else if (events & 4) != 0 {
         PopSys.alert_send(nsstr("clot.charging"), nsstr("Charging started"), nsstr("Battery is at ${level}%."))
     } else if (events & 8) != 0 {
@@ -193,11 +217,25 @@ priv fn alert_action(ptr: std.ffi.Ptr<u8>, cmd: Sel, sender: Obj) needs { PopSys
     }
     let enable = false
     let saved = if cmd.raw == ClotSys.sel_register_name(c"clotThreshold:").raw {
-        save_threshold(PopSys.choice_index(sender))
+        save_threshold(PopSys.popup_index(sender))
     } else if cmd.raw == ClotSys.sel_register_name(c"clotAlertQuiet:").raw {
         save_quiet_mode(PopSys.choice_index(sender))
     } else if cmd.raw == ClotSys.sel_register_name(c"clotAlertCooldown:").raw {
         save_cooldown_minutes(PopSys.choice_index(sender))
+    } else if cmd.raw == ClotSys.sel_register_name(c"clotRangeAlert:").raw {
+        let state = SettingsSys.item_state(sender)
+        if state != 0 && state != 1 { return }
+        let value = p.surface.alert_prefs.range
+        value.enabled = state == 1
+        enable = state == 1
+        save_range(value)
+    } else if cmd.raw == ClotSys.sel_register_name(c"clotRangeLow:").raw ||
+            cmd.raw == ClotSys.sel_register_name(c"clotRangeHigh:").raw {
+        let value = p.surface.alert_prefs.range
+        let lower = cmd.raw == ClotSys.sel_register_name(c"clotRangeLow:").raw
+        let .Some(chosen) = range_choice(value, lower, PopSys.popup_index(sender)) else { return }
+        if lower { value.lower = chosen } else { value.upper = chosen }
+        save_range(value)
     } else {
         let key = if cmd.raw == ClotSys.sel_register_name(c"clotLowAlert:").raw { ALERT_LOW_KEY }
             else if cmd.raw == ClotSys.sel_register_name(c"clotLimitAlert:").raw { ALERT_LIMIT_KEY }

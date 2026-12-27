@@ -19,47 +19,49 @@ priv const K_IO_MAIN_PORT_DEFAULT: u32 = 0u32
 /// capacity keys from the verified battery's BatteryData dictionary may supply an estimate. When
 /// IOPS omits CycleCount, the verified battery's CycleCount may supply it.
 priv fn battery_details() -> BatteryDetails needs { PowerSourcesSys, DetailSys } {
-    let (details, _) = details_snapshot(.None)
+    let (details, _, _) = details_snapshot(.None)
     details
 }
 
 // Reuse this description for the optional time estimate. Classic menus
-// don't request one. The popover independently verifies the displayed reading.
-priv fn details_snapshot(reading: Option<BatteryReading>) -> (BatteryDetails, Option<i64>) needs { PowerSourcesSys, DetailSys } {
+// don't request one. The last flag identifies a genuinely omitted temperature
+// on a single verified source; lookup failures and invalid values leave it false. The popover independently verifies the displayed reading.
+priv fn details_snapshot(reading: Option<BatteryReading>) -> (BatteryDetails, Option<i64>, bool) needs { PowerSourcesSys, DetailSys } {
     let missing: Option<i64> = .None
     let blob = match PowerSourcesSys.copy_info() {
         .Some(value) => value,
-        .None => return (no_details(), missing),
+        .None => return (no_details(), missing, false),
     }
     defer PowerSourcesSys.cf_release(blob)
 
     let list = match PowerSourcesSys.copy_list(blob) {
         .Some(value) => value,
-        .None => return (no_details(), missing),
+        .None => return (no_details(), missing, false),
     }
     defer PowerSourcesSys.cf_release(list)
 
     if PowerSourcesSys.cf_get_type_id(list) != PowerSourcesSys.cf_array_get_type_id() {
-        return (no_details(), missing)
+        return (no_details(), missing, false)
     }
     let count = PowerSourcesSys.cf_array_get_count(list)
-    if count <= 0i64 || count > 128i64 { return (no_details(), missing) }
+    if count <= 0i64 || count > 128i64 { return (no_details(), missing, false) }
 
     let selected: Option<u64> = .None
     for i in 0..count.to_u64() {
         let candidate = candidate_at(list, blob, i.to_i64())
         if candidate.internal && candidate.present == .Some(true) {
-            if selected.is_some() { return (no_details(), missing) }
+            if selected.is_some() { return (no_details(), missing, false) }
             selected = .Some(i)
         }
     }
-    let .Some(index) = selected else { return (no_details(), missing) }
-    let .Some(description) = description_at(list, blob, index) else { return (no_details(), missing) }
+    let .Some(index) = selected else { return (no_details(), missing, false) }
+    let .Some(description) = description_at(list, blob, index) else { return (no_details(), missing, false) }
     let minutes = match reading {
         .Some(sample) => time_estimate(blob, description, sample),
         .None => missing,
     }
-    (details_from_description(description), minutes)
+    let (details, omitted) = details_from_description(description)
+    (details, minutes, omitted)
 }
 
 @derive(Copy)
@@ -84,10 +86,10 @@ priv struct RegistryFallback {
 
 priv fn details_from_description(
     description: std.ffi.Ptr<u8>,
-) -> BatteryDetails needs { PowerSourcesSys, DetailSys } {
+) -> (BatteryDetails, bool) needs { PowerSourcesSys, DetailSys } {
     let health_read = read_iops_health(description)
     let cycle_read = read_iops_cycles(description)
-    let temperature = read_iops_temperature(description)
+    let (temperature, omitted) = read_iops_temperature(description)
 
     let health_missing = match health_read {
         HealthRead.Missing => true,
@@ -112,7 +114,7 @@ priv fn details_from_description(
         CycleRead.Missing => fallback.cycles,
         CycleRead.Invalid => Option<i64>.None,
     }
-    BatteryDetails { health, cycles, temperature }
+    (BatteryDetails { health, cycles, temperature }, omitted)
 }
 
 priv fn read_iops_health(description: std.ffi.Ptr<u8>) -> HealthRead needs { PowerSourcesSys } {
@@ -144,18 +146,15 @@ priv fn read_iops_cycles(description: std.ffi.Ptr<u8>) -> CycleRead needs { Powe
     }
 }
 
-priv fn read_iops_temperature(description: std.ffi.Ptr<u8>) -> Option<i64> needs { PowerSourcesSys, DetailSys } {
+priv fn read_iops_temperature(description: std.ffi.Ptr<u8>) -> (Option<i64>, bool) needs { PowerSourcesSys, DetailSys } {
     let value = match lookup_dictionary_value(description, c"Temperature") {
         DictionaryLookup.Found(found) => found,
-        DictionaryLookup.Omitted => return .None,
-        DictionaryLookup.LookupFailed => return .None,
+        DictionaryLookup.Omitted => return (.None, true),
+        DictionaryLookup.LookupFailed => return (.None, false),
     }
-    match read_integer_value(value) {
-        .Some(temperature) => {
-            if temperature_in_range(temperature) { .Some(temperature) } else { .None }
-        }
-        .None => .None,
-    }
+    let .Some(temperature) = read_integer_value(value) else { return (.None, false) }
+    if !temperature_in_range(temperature) { return (.None, false) }
+    (.Some(temperature), false)
 }
 
 /// Validates a CFNumber as a non-floating integer and reads it as SInt64.

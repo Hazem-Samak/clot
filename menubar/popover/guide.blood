@@ -1,5 +1,8 @@
 namespace clot
 
+priv const AC_LIMIT_HINT: str = "Edit in Charging, or unplug to use Clot."
+priv const AC_LIMIT_HELP: str = "Open Battery in System Settings, then choose Charging. Clot won’t apply a change. Reopen Clot to check the limit."
+
 /// Copy for the two sections of the charging guide card.
 priv const GUIDE_CHARGE_TITLE: str = "Charge to full once"
 priv const GUIDE_CHARGE_BODY: str = "Plug in and wait for your charge limit.\nOpen the macOS battery menu and choose\n“Charge to Full Now” if available."

@@ -59,7 +59,7 @@ test "lowering hint is no wider than the 100 percent hint" {
 
 test "nonempty caller hints win verbatim in every state" {
     let hints = [
-        "Unplug to change your limit",
+        AC_LIMIT_HINT,
         "Refresh to check battery status",
         "Refresh to review a new limit",
         "Couldn’t read charge limit · Try Refresh",

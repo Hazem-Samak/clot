@@ -69,6 +69,14 @@ The battery icon uses a bolt during charging and a drop during discharge.
   after changing a setting elsewhere.
 - A selection is provisional. **Review…** opens a separate confirmation where
   **Cancel** is the default. Only **Set to …** can request a change.
+- While plugged in, after a successful limit read, **Open Battery Settings…**
+  takes the place of Review. Select **Charging** in macOS to inspect or edit
+  the limit. The button sends no percentage or charging command. Clot clears
+  the cached limit and selection; reopen the popover for a fresh check.
+  If the shortcut fails, open **System Settings → Battery** manually.
+- The preview can display [battery pack temperature](../docs/charge-management.md)
+  on Mac16,12 / 26C62 when macOS omits the usual reading. It never controls
+  charging based on temperature.
 - The popover runs a read-only host/OS/arm64 preflight and the child enforces
   the same exact host/build/architecture rule. On any other Mac, macOS build or
   architecture the charge-limit preview is not offered: selection and Review
@@ -655,13 +663,13 @@ The dropdown uses macOS’s own estimate, so the two can differ.
 
 ### Battery notifications (0.11.3)
 
-Open **Settings → Notifications**. All five switches start off. Enabling the
+Open **Settings → Notifications**. All six switches start off. Enabling the
 first alert requests macOS notification permission. You can change the low
-battery threshold without granting permission. If macOS blocks notifications,
+battery threshold and range without granting permission. If macOS blocks notifications,
 open **System Settings → Notifications** and find Clot. Focus and banner
 settings can also affect delivery.
 
-<img src="../docs/notifications-light.png" width="325" alt="Battery notifications in Light mode"> <img src="../docs/notifications-dark.png" width="325" alt="Battery notifications in Dark mode with the default 20% threshold">
+<img src="../docs/notifications-light.png" width="325" alt="Battery notifications with default settings"> <img src="../docs/notifications-dark.png" width="325" alt="Battery notifications with a 25–85% charge range in Dark mode">
 
 - **Low battery** follows a downward crossing on battery power. Choose 10%,
   15%, 20% (default), 25% or 30%.
@@ -671,10 +679,17 @@ settings can also affect delivery.
   enforced a cutoff.
 - **Charging started** and **Charging stopped** follow changes reported by
   macOS. Charging can stop while your Mac is still plugged in.
+- **Charge Range** sends a **Plug in** reminder when the battery crosses
+  down to the lower percentage on battery power. **Unplug** follows a
+  crossing up to the higher percentage while connected, with charging
+  observed on the previous reading. The defaults are 30% and 80%. Choose
+  any two distinct values from 10% through 100% in five-point steps.
+  These alerts never change a limit, pause charging or initiate discharge.
+  For example, a Mac holding at 80% may never reach an 85% reminder.
 
 **Quiet hours** and **Cooldown** apply only to **Charging Started** and
 **Charging Stopped**. Both default to Off. Changing either setting leaves
-notification permission, Low Battery, Charge Limit Reached and the daily
+notification permission, Low Battery, Charge Range, Charge Limit Reached and the daily
 reminder alone.
 
 - Quiet hours mute transitions from 22:00 to 07:00 or 23:00 to 08:00
@@ -685,7 +700,7 @@ reminder alone.
   Changing the delay, losing readings or restarting resets the cooldown.
 - Each filter lets alerts through when its clock is unavailable.
 
-The four battery alerts use the readings Clot already receives. Launch, wake and recovery
+Battery alerts use the readings Clot already receives. Launch, wake and recovery
 from missing readings establish a baseline silently. A single reading can
 produce at most one notification. Preferences stay in local defaults. The
 notification window uses a small Objective-C bridge to the macOS
@@ -932,16 +947,16 @@ automatic updates.
 ## Verification scope
 
 `./menubar/build.sh --test` runs **42 menu/state and presentation, 23 isolated
-CLI policy, 39 panel, 354 preview and 12 isolated
+CLI policy, 39 panel, 372 preview and 12 isolated
 [policy](../policy/README.md)** tests in development and release modes. The CLI
 stage copies only `battery.blood`, `report.blood` and `battery_tests.blood`,
 with no `power_sources.blood`, `PowerSourcesSys` or FFI manifest. They use
 synthetic values and do not open a power source or touch the network. The
-0.12.1 run passed 42/23/39/354/12 in development
+0.12.1 run passed 42/23/39/372/12 in development
 and release with zero skips, plus both bridges, 38 charge-status cases and 62
 fake PowerUI cases. The presentation and History I/O fixtures passed
 in both modes. The optional [layout check](popover/fixtures/layout/README.md)
-also passed all 43 cases. **Recorded overnight run (26 December 2026,
+also passed all 45 cases. **Recorded overnight run (26 December 2026,
 [overnight review](../docs/overnight-review.md)): exit 0** — 39/39/283/12 in
 development and release; notification and History file bridges passed; 38
 charge-status cases passed (including separate AddressSanitizer and
@@ -998,12 +1013,10 @@ present only in the Phase-10 binary and absent from standard, Phase 9 and
 Phase 8.6.) Short live idle and active samples on
 25 December 2026 recorded CPU and memory on the 0.11.9 bundle (see below);
 the Phase 20 session collected short CPU/RSS samples only, and energy was not
-quantitatively measured. The battery temperature source
-investigation is documented in
-[battery temperature](../docs/battery-temperature.md); it is desk research with
-no live observation. The plugged-in charge-limit investigation is in
-[plugged-in charge limits](../docs/plugged-in-charge-limit.md); it is desk
-research only, and the unplugged requirement remains. The seven Phase 15
+quantitatively measured. See the [read-only follow-up](../docs/charge-management.md)
+to the [temperature](../docs/battery-temperature.md) and
+[plugged-in charge limit](../docs/plugged-in-charge-limit.md) investigations.
+Writing a limit directly from Clot still requires unplugging. The seven Phase 15
 investigations are summarized in
 [advanced charging research](../docs/advanced-charging-research.md); none adds
 code or enables an unsafe control.
