@@ -87,7 +87,7 @@ Before considering an override in Clot:
 
 | Feature | What the current design can support |
 | --- | --- |
-| Scheduled limits | The [daily reminder](../menubar/README.md#daily-limit-reminder-0116) invites the user to review a limit. Neither delivery nor a missed reminder launches `ClotLimit`. Scheduled changes would lack the required fresh confirmation and could run on AC. |
+| Scheduled limits | The [daily or weekly reminder](../menubar/README.md#charge-reminder) invites the user to review a limit. Neither delivery nor a missed reminder launches `ClotLimit`. Scheduled changes would lack the required fresh confirmation and could run on AC. |
 | [Sailing mode](#phase-124-sailing-mode) | macOS manages when charging resumes. Clot can set a ceiling on the verified host. Independent lower thresholds remain simulated. |
 | [Controlled discharge](#phase-125-controlled-discharge) | macOS may use battery power above a lower target. Clot has no verified way to request, stop or independently confirm that behavior. |
 

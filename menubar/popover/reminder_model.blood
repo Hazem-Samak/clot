@@ -3,10 +3,13 @@ namespace clot
 // Pure local reminder model for Clot (Blood 0.0.22).
 //
 // A reminder is a daily local wall-clock time on a five-minute grid from 00:00
-// through 23:55, plus an enabled flag. It stores no clock, sends no notification
-// and performs no I/O. Persistence uses one integer code:
-//   disabled  0..=1435      minutes after midnight
-//   enabled   1440..=2875   1440 + minutes after midnight
+// through 23:55, plus an enabled flag, an optional weekday (0 every day, 1..=7
+// Sunday through Saturday) and an optional target (0 generic/review, 80, 85,
+// 90 or 95). It stores no clock, sends no notification and performs no I/O.
+// Persistence uses one canonical integer code:
+//   daily generic  0..=2875 (disabled minutes, then enabled 1440 + minutes)
+//   extended       1000000 + (weekday*5 + target_slot)*10000 + base_code
+// where target_slot is 0..=4 for target 0/80/85/90/95 and group 0 is excluded.
 // Malformed values fail closed to None instead of guessing a time.
 
 /// Inclusive largest minutes-after-midnight value: 23:55.
@@ -18,13 +21,24 @@ priv const REMINDER_ENABLED_OFFSET: u64 = 1440u64
 /// Inclusive largest valid persisted code: 1440 + 1435 = 2875 (enabled 23:55).
 priv const REMINDER_LAST_CODE: i64 = 2875i64
 
-/// Daily reminder time. minutes counts from 00:00 and must be 0..=1435 on a
+// Group zero uses the original codes. Each other group contains the same
+// five-minute grid and enabled offset, with gaps reserved as invalid.
+priv const REMINDER_EXTENDED_BASE: u64 = 1_000_000u64
+priv const REMINDER_EXTENDED_STRIDE: u64 = 10_000u64
+priv const REMINDER_TARGETS: [u64; 5] = [0, 80, 85, 90, 95]
+// Popup order is Monday first. Foundation uses 1 for Sunday.
+priv const REMINDER_WEEKDAYS: [u64; 8] = [0, 2, 3, 4, 5, 6, 7, 1]
+
+/// Local reminder time. minutes counts from 00:00 and must be 0..=1435 on a
 /// five-minute step; callers should obtain validated values from
-/// default_reminder, reminder_decode or reminder_edit.
+/// default_reminder, reminder_decode or reminder_edit. weekday is 0 for every
+/// day or 1..=7 (Sunday through Saturday); target is 0, 80, 85, 90 or 95.
 @derive(Copy, Eq)
 priv struct Reminder {
     enabled: bool,
     minutes: u64,
+    weekday: u64 = 0u64,
+    target: u64 = 0u64,
 }
 
 /// Default reminder: disabled at 09:00 (540 minutes after midnight).
@@ -32,57 +46,87 @@ priv fn default_reminder() -> Reminder {
     Reminder {
         enabled: false,
         minutes: 540u64,
+        weekday: 0u64,
+        target: 0u64,
     }
 }
 
-/// Decodes the single persisted code: 0..=1435 is a disabled reminder and
-/// 1440..=2875 is an enabled one, both on five-minute steps from 00:00.
-/// Negative, out-of-range and off-grid codes return None.
+priv fn reminder_target_slot(target: u64) -> Option<u64> {
+    for i in 0..REMINDER_TARGETS.len() {
+        if target == REMINDER_TARGETS[i] { return .Some(i) }
+    }
+    .None
+}
+
 priv fn reminder_decode(code: i64) -> Option<Reminder> {
-    if code < 0i64 || code > REMINDER_LAST_CODE { return .None }
-    let raw = code.to_u64()
-    if raw % 5u64 != 0u64 { return .None }
-    if raw >= REMINDER_ENABLED_OFFSET {
-        return .Some(Reminder {
-            enabled: true,
-            minutes: raw - REMINDER_ENABLED_OFFSET,
-        })
+    if code < 0 { return .None }
+    let base = code.to_u64()
+    let group = 0u64
+    if base >= REMINDER_EXTENDED_BASE {
+        let offset = base - REMINDER_EXTENDED_BASE
+        group = offset / REMINDER_EXTENDED_STRIDE
+        if group == 0 || group >= REMINDER_WEEKDAYS.len() * REMINDER_TARGETS.len() { return .None }
+        base = offset % REMINDER_EXTENDED_STRIDE
     }
+    if base > REMINDER_LAST_CODE.to_u64() || base % 5 != 0 { return .None }
     .Some(Reminder {
-        enabled: false,
-        minutes: raw,
+        enabled: base >= REMINDER_ENABLED_OFFSET,
+        minutes: base % REMINDER_ENABLED_OFFSET,
+        weekday: group / REMINDER_TARGETS.len(),
+        target: REMINDER_TARGETS[group % REMINDER_TARGETS.len()],
     })
 }
 
-/// Encodes a reminder as its persisted code, or None when the value is not on
-/// the five-minute grid between 00:00 and 23:55. Inverse of reminder_decode.
 priv fn reminder_encode(value: Reminder) -> Option<u64> {
-    if value.minutes > REMINDER_LAST_MINUTE || value.minutes % 5u64 != 0u64 { return .None }
-    if value.enabled { return .Some(REMINDER_ENABLED_OFFSET + value.minutes) }
-    .Some(value.minutes)
+    if value.minutes > REMINDER_LAST_MINUTE || value.minutes % 5 != 0 ||
+            value.weekday >= REMINDER_WEEKDAYS.len() { return .None }
+    let .Some(slot) = reminder_target_slot(value.target) else { return .None }
+    let base = if value.enabled { REMINDER_ENABLED_OFFSET + value.minutes } else { value.minutes }
+    let group = value.weekday * REMINDER_TARGETS.len() + slot
+    if group == 0 { return .Some(base) }
+    .Some(REMINDER_EXTENDED_BASE + group * REMINDER_EXTENDED_STRIDE + base)
 }
 
-/// Returns a copy with only one field replaced: the hour when hour is true
-/// (index 0..=23), or the minute when hour is false (index 0..=11 meaning
-/// 00, 05, ..., 55). The other field and enabled are preserved; editing never
-/// enables a reminder. The value and index are validated before any
-/// arithmetic, and an invalid value or out-of-range index returns None.
+// All edits preserve the switch and the other three choices.
 priv fn reminder_edit(value: Reminder, hour: bool, index: i64) -> Option<Reminder> {
-    if reminder_encode(value).is_none() { return .None }
+    if reminder_encode(value).is_none() || index < 0 { return .None }
+    let next = value
     if hour {
-        if index < 0i64 || index > 23i64 { return .None }
-        let minutes = index.to_u64() * 60u64 + value.minutes % 60u64
-        return .Some(Reminder {
-            enabled: value.enabled,
-            minutes: minutes,
-        })
+        if index > 23 { return .None }
+        next.minutes = index.to_u64() * 60u64 + value.minutes % 60u64
+    } else {
+        if index > 11 { return .None }
+        next.minutes = (value.minutes / 60u64) * 60u64 + index.to_u64() * 5u64
     }
-    if index < 0i64 || index > 11i64 { return .None }
-    let minutes = (value.minutes / 60u64) * 60u64 + index.to_u64() * 5u64
-    .Some(Reminder {
-        enabled: value.enabled,
-        minutes: minutes,
-    })
+    .Some(next)
+}
+
+priv fn reminder_day_edit(value: Reminder, index: i64) -> Option<Reminder> {
+    if reminder_encode(value).is_none() || index < 0 || index.to_u64() >= REMINDER_WEEKDAYS.len() { return .None }
+    let next = value
+    next.weekday = REMINDER_WEEKDAYS[index.to_u64()]
+    .Some(next)
+}
+
+priv fn reminder_day_index(value: Reminder) -> i64 {
+    if reminder_encode(value).is_none() { return -1i64 }
+    for i in 0..REMINDER_WEEKDAYS.len() {
+        if REMINDER_WEEKDAYS[i] == value.weekday { return i.to_i64() }
+    }
+    -1i64
+}
+
+priv fn reminder_target_edit(value: Reminder, index: i64) -> Option<Reminder> {
+    if reminder_encode(value).is_none() || index < 0 || index.to_u64() >= REMINDER_TARGETS.len() { return .None }
+    let next = value
+    next.target = REMINDER_TARGETS[index.to_u64()]
+    .Some(next)
+}
+
+priv fn reminder_target_index(value: Reminder) -> i64 {
+    if reminder_encode(value).is_none() { return -1i64 }
+    let .Some(slot) = reminder_target_slot(value.target) else { return -1i64 }
+    slot.to_i64()
 }
 
 /// Formats a number for two-digit clock display: 0..=9 are zero-padded

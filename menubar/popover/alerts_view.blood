@@ -115,9 +115,8 @@ priv const ALERTS_RANGE_HIGH_A11Y: str = "Unplug alert percentage"
 priv const ALERTS_RANGE_LOW_HELP: str = "Lower percentage for the Plug in alert. Alerts only: Clot makes no automatic power changes."
 priv const ALERTS_RANGE_HIGH_HELP: str = "Upper percentage for the Unplug alert. Alerts only: Clot makes no automatic power changes."
 
-priv const DAILY_TITLE: str = "Daily Limit Reminder"
-priv const DAILY_HELP: str = "Turn on a daily reminder to review your charge limit, or turn it off to cancel. The reminder never changes the limit."
-priv const ALERTS_TIME_HELP: str = "Choose a local time in five-minute steps. Use the Daily Limit Reminder switch to turn reminders on or off."
+priv const DAILY_TITLE: str = "Charge Reminder"
+priv const DAILY_HELP: str = "Turn on a repeating Charge Reminder for a chosen day, target and local 24-hour time, or turn it off to cancel. The plan is only a reminder and never changes the limit."
 
 priv const ALERTS_QUIET_TITLE: str = "Quiet hours"
 priv const ALERTS_QUIET_DESC: str = "Charging start/stop only."
@@ -125,7 +124,7 @@ priv const ALERTS_QUIET_HELP: str = "Mute Charging Started and Charging Stopped 
 priv const ALERTS_COOLDOWN_TITLE: str = "Cooldown"
 priv const ALERTS_COOLDOWN_DESC: str = "Repeat start/stop alerts."
 priv const ALERTS_COOLDOWN_HELP: str = "Wait 5 or 15 minutes between repeat alerts. Charging Started and Charging Stopped have separate cooldowns. Other alerts and reminders are unaffected."
-priv const ALERTS_ROOT_HELP: str = "Choose battery, temperature, charge range, quiet hours and daily reminder alerts. Return closes Notifications."
+priv const ALERTS_ROOT_HELP: str = "Choose battery, temperature, charge range, quiet hours and charge reminder alerts. Return closes Notifications."
 
 priv const ALERTS_SYSTEM_TITLE: str = "System Settings…"
 priv const ALERTS_SYSTEM_A11Y: str = "Open System Settings Notifications"
@@ -194,8 +193,8 @@ priv fn alert_row(root: Obj, top: f64, text_w: f64, title: str, subtitle: str, h
 /// Creates one owned (+1) native popup with the shared font, menu, accessibility,
 /// tooltip, target/action and enabled wiring. The caller adds choices, selects an item,
 /// attaches it to the root and releases it.
-priv fn alert_choice_popup(x: f64, top: f64, font: Obj, enabled: bool, target: Obj, action: Sel, a11y_text: str, help_text: str) -> Option<Obj> needs { PopSys, ClotSys, std.mem.Arena } {
-    let frame = overview_rect(x, top, ALERTS_POPUP_W, ALERTS_POPUP_H, ALERTS_HEIGHT)
+priv fn alert_choice_popup(x: f64, top: f64, width: f64, font: Obj, enabled: bool, target: Obj, action: Sel, a11y_text: str, help_text: str) -> Option<Obj> needs { PopSys, ClotSys, std.mem.Arena } {
+    let frame = overview_rect(x, top, width, ALERTS_POPUP_H, ALERTS_HEIGHT)
     let .Some(raw) = ClotSys.alloc(PopSys.popup_cls()) else { return .None }
     let .Some(picker) = PopSys.init_popup(raw, move frame, false) else { return .None }
     let .Some(menu) = PopSys.popup_menu(picker) else {
@@ -222,7 +221,7 @@ priv fn alert_choice_popup(x: f64, top: f64, font: Obj, enabled: bool, target: O
 /// Use the same native menu and selected index for display and edits. A
 /// missing range denotes the independent five-choice Low Battery threshold.
 priv fn alert_percentage_popup(root: Obj, target: Obj, x: f64, top: f64, range: Option<ChargeRange>, lower: bool, selected_level: u64, action: Sel, a11y_text: str, help_text: str, font: Obj) -> bool needs { PopSys, ClotSys, OverviewSys, std.mem.Arena } {
-    let .Some(picker) = alert_choice_popup(x, top, font, true, target, action, a11y_text, help_text) else { return false }
+    let .Some(picker) = alert_choice_popup(x, top, ALERTS_POPUP_W, font, true, target, action, a11y_text, help_text) else { return false }
     defer ClotSys.objc_release(picker)
     let selected: i64 = -1i64
     for i in 0..19u64 {
@@ -249,7 +248,7 @@ priv fn alert_percentage_popup(root: Obj, target: Obj, x: f64, top: f64, range: 
 priv fn alert_heat_popup(root: Obj, target: Obj, x: f64, top: f64, selected_degrees: i64, enabled: bool, font: Obj) -> bool needs { PopSys, ClotSys, OverviewSys, std.mem.Arena } {
     let action = ClotSys.sel_register_name(c"clotHeatThreshold:")
     let help = if enabled { ALERTS_HEAT_THRESHOLD_HELP } else { ALERTS_HEAT_THRESHOLD_UNAVAILABLE_HELP }
-    let .Some(picker) = alert_choice_popup(x, top, font, enabled, target, action, ALERTS_HEAT_THRESHOLD_TITLE, help) else { return false }
+    let .Some(picker) = alert_choice_popup(x, top, ALERTS_POPUP_W, font, enabled, target, action, ALERTS_HEAT_THRESHOLD_TITLE, help) else { return false }
     defer ClotSys.objc_release(picker)
     let selected: i64 = -1i64
     let count: u64 = 0u64
@@ -339,7 +338,7 @@ priv fn alerts_view(target: Obj, prefs: AlertPrefs, status: str, daily: Reminder
     let done_w = pref_at_least(pref_measure_width(done_button, ALERTS_DONE_MIN_W), ALERTS_DONE_MIN_W)
     let done_h = pref_at_least(pref_measure_height(done_button, ALERTS_DONE_MIN_H), ALERTS_DONE_MIN_H)
 
-    // Vertical layout: header, event alerts, charge range, daily reminder and footer.
+    // Vertical layout: header, event alerts, charge range, charge reminder and footer.
     let row1_top = ALERTS_CLUSTER_TOP
     let row2_top = ALERTS_CLUSTER_TOP + ALERTS_ROW_H
     let row3_top = ALERTS_CLUSTER_TOP + 2.0f64 * ALERTS_ROW_H
@@ -465,12 +464,13 @@ priv fn alerts_view(target: Obj, prefs: AlertPrefs, status: str, daily: Reminder
     OverviewSys.set_frame(cooldown_picker, move cooldown_frame)
     OverviewSys.add_subview(root, cooldown_picker)
 
-    // Keep both time menus available so choosing a time never requires permission.
+    // Keep the schedule and time menus available so planning a reminder never requires permission.
     let daily_frame = overview_rect(ALERTS_CARD_X, daily_top, ALERTS_CARD_W, 96.0f64, ALERTS_HEIGHT)
     if !overview_add_box(root, move daily_frame, pal.card_fill, pal.card_border, ALERTS_CARD_RADIUS, true, null_obj()) { return alert_discard(root) }
     if !alert_row(root, daily_top, ALERTS_ROW_TEXT_W, DAILY_TITLE, detail, DAILY_HELP, font_label, font_body, pal, daily.enabled, true, target, ClotSys.sel_register_name(c"clotReminder:")) { return alert_discard(root) }
     let time_top = daily_top + 57.0f64
-    if !alert_add_label(root, ALERTS_TEXT_X, time_top + 4.0f64, 196.0f64, 18.0f64, "Local time (24h)", font_label, pal.text_primary, ALERTS_ALIGN_LEFT, ALERTS_TIME_HELP) ||
+    if !reminder_day_picker(root, target, time_top, daily, font_label) ||
+        !reminder_target_picker(root, target, time_top, daily, font_label) ||
         !reminder_picker(root, target, time_top, true, daily, font_label) ||
         !alert_add_label(root, 320.0f64, time_top + 4.0f64, 14.0f64, 18.0f64, ":", font_label, pal.text_secondary, ALERTS_ALIGN_LEFT, "") ||
         !reminder_picker(root, target, time_top, false, daily, font_label) { return alert_discard(root) }

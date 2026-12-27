@@ -296,6 +296,8 @@ Package {
             "clot_history_upgrade_save",
             "clot_history_clear",
             "clotReminder:",
+            "clotReminderDay:",
+            "clotReminderTarget:",
             "clotReminderHour:",
             "clotReminderMinute:",
             "clotReminderStatus:",

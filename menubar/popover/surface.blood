@@ -99,7 +99,7 @@ priv fn install_surface(cls: Obj) -> bool needs { PopSys, ClotSys } {
         c"clotTheme:", c"clotMenuBarDisplay:", c"clotPercentageSwitch:", c"clotDetailsSwitch:", c"clotLoginSwitch:", c"clotDone:", c"clotPalette:", c"clotWindowKey:",
         c"clotPowerInterval:", c"clotPowerTick:", c"clotPowerStop:",
         c"clotAlerts:", c"clotAlertKey:", c"clotAlertStatus:", c"clotLowAlert:", c"clotLimitAlert:",
-        c"clotReminder:", c"clotReminderHour:", c"clotReminderMinute:", c"clotReminderStatus:",
+        c"clotReminder:", c"clotReminderDay:", c"clotReminderTarget:", c"clotReminderHour:", c"clotReminderMinute:", c"clotReminderStatus:",
         c"clotHeatAlert:", c"clotHeatThreshold:",
         c"clotBatterySettings:", c"clotRangeAlert:", c"clotRangeLow:", c"clotRangeHigh:",
         c"clotStartAlert:", c"clotStopAlert:", c"clotThreshold:", c"clotAlertQuiet:", c"clotAlertCooldown:",
@@ -431,6 +431,8 @@ fn surface_action_imp(this: std.ffi.Ptr<u8>, cmd: Sel, sender: Obj) {
                 cmd.raw == ClotSys.sel_register_name(c"clotRangeLow:").raw ||
                 cmd.raw == ClotSys.sel_register_name(c"clotRangeHigh:").raw ||
                 cmd.raw == ClotSys.sel_register_name(c"clotReminder:").raw ||
+                cmd.raw == ClotSys.sel_register_name(c"clotReminderDay:").raw ||
+                cmd.raw == ClotSys.sel_register_name(c"clotReminderTarget:").raw ||
                 cmd.raw == ClotSys.sel_register_name(c"clotReminderHour:").raw ||
                 cmd.raw == ClotSys.sel_register_name(c"clotReminderMinute:").raw ||
                 cmd.raw == ClotSys.sel_register_name(c"clotLimitAlert:").raw ||
