@@ -21,7 +21,10 @@ namespace clot
 //   a session starts at the latest sample timestamp of its first charging
 //   bucket and ends at the latest sample timestamp of its last charging
 //   bucket: confirmed charging representatives, not a claim about earlier or
-//   unobserved minutes in those buckets.
+//   unobserved minutes in those buckets. Net charging speed is shown only
+//   for a contiguous session (no bridged missing buckets), with rising
+//   recorded levels, at least ten minutes of observed duration and a net
+//   gain of at least three percentage points; otherwise no rate is invented.
 // - High-charge time and daily energy are estimates from occupied
 //   five-minute buckets (each contributing at most five minutes or one
 //   bucket's average power), not continuous measurements. Energy "days"
@@ -60,6 +63,9 @@ priv struct ChargingSession {
     pub bucket_count: u64,
     /// Empty five-minute buckets skipped between charging buckets (0 = contiguous).
     pub gap_buckets: u64,
+    /// True when any later recorded charging bucket in the session had a lower
+    /// level than the previous bucket (a noisy, non-monotonic session).
+    pub noisy: bool,
 }
 
 /// Up to two missing five-minute buckets (ten minutes) may sit inside one
@@ -161,6 +167,7 @@ priv fn charging_sessions(levels: History, now: u64, hours: u64) -> Vec<Charging
     let end_level: u64 = 0u64
     let bucket_count: u64 = 0u64
     let gap_buckets: u64 = 0u64
+    let noisy: bool = false
     let last_bucket: u64 = 0u64
     let offset = width
     while offset > 0u64 {
@@ -173,7 +180,9 @@ priv fn charging_sessions(levels: History, now: u64, hours: u64) -> Vec<Charging
             if continues {
                 gap_buckets += bucket - last_bucket - 1u64
                 end_ns = slot.last_ns
-                end_level = slot.level.to_u64()
+                let next_level = slot.level.to_u64()
+                if next_level < end_level { noisy = true }
+                end_level = next_level
                 bucket_count += 1u64
                 last_bucket = bucket
             } else {
@@ -185,6 +194,7 @@ priv fn charging_sessions(levels: History, now: u64, hours: u64) -> Vec<Charging
                         end_level: end_level,
                         bucket_count: bucket_count,
                         gap_buckets: gap_buckets,
+                        noisy: noisy,
                     })
                 }
                 active = true
@@ -194,6 +204,7 @@ priv fn charging_sessions(levels: History, now: u64, hours: u64) -> Vec<Charging
                 end_level = slot.level.to_u64()
                 bucket_count = 1u64
                 gap_buckets = 0u64
+                noisy = false
                 last_bucket = bucket
             }
         } else if active {
@@ -204,8 +215,10 @@ priv fn charging_sessions(levels: History, now: u64, hours: u64) -> Vec<Charging
                 end_level: end_level,
                 bucket_count: bucket_count,
                 gap_buckets: gap_buckets,
+                noisy: noisy,
             })
             active = false
+            noisy = false
         }
     }
     if active {
@@ -216,6 +229,7 @@ priv fn charging_sessions(levels: History, now: u64, hours: u64) -> Vec<Charging
             end_level: end_level,
             bucket_count: bucket_count,
             gap_buckets: gap_buckets,
+            noisy: noisy,
         })
     }
     sessions
@@ -232,6 +246,82 @@ priv fn charging_session_duration_minutes(s: ChargingSession) -> u64 {
 /// when the last recorded level in the session is below the first.
 priv fn charging_session_level_change(s: ChargingSession) -> i64 {
     s.end_level.to_i64() - s.start_level.to_i64()
+}
+
+// Charging speed is still an estimate from discrete recorded intervals. Require
+// at least ten minutes between confirmed charging readings and at least three
+// percentage points of net gain so one-point rounding steps are not turned into
+// a confident rate. Missing (bridged) intervals, noisy non-monotonic levels,
+// invalid levels or reversed timestamps never produce a rate.
+priv const INSIGHTS_CHARGE_SPEED_MIN_NS: u64 = 600_000_000_000u64
+priv const INSIGHTS_CHARGE_SPEED_MIN_GAIN: u64 = 3u64
+// pp/h times ten per net point per 3.6e12 ns: gain * 36_000_000_000_000 / elapsed_ns.
+priv const INSIGHTS_CHARGE_SPEED_NUMERATOR_PER_POINT: u64 = 36_000_000_000_000u64
+
+/// Compute the rate and its explanation together, so they always describe the
+/// same interval. The numeric value is rounded half up to tenths of a point/hour.
+priv struct ChargingSpeed {
+    tenths_pph: Option<u64>,
+    note: str,
+}
+
+priv fn unavailable_speed(reason: str) -> ChargingSpeed {
+    ChargingSpeed { tenths_pph: .None, note: "No charging speed estimate: ${reason}." }
+}
+
+priv fn charging_session_speed(s: ChargingSession) -> ChargingSpeed {
+    if s.gap_buckets != 0u64 { return unavailable_speed("this session bridges missing intervals") }
+    if s.noisy { return unavailable_speed("recorded levels dipped during this session") }
+    if s.start_level > 100u64 || s.end_level > 100u64 { return unavailable_speed("invalid level") }
+    if s.end_ns < s.start_ns { return unavailable_speed("invalid timestamps") }
+    let elapsed = s.end_ns - s.start_ns
+    if elapsed < INSIGHTS_CHARGE_SPEED_MIN_NS { return unavailable_speed("session too short (under 10 minutes)") }
+    if s.end_level <= s.start_level { return unavailable_speed("zero or negative net change") }
+    let gain = s.end_level - s.start_level
+    if gain < INSIGHTS_CHARGE_SPEED_MIN_GAIN { return unavailable_speed("gain too small (under 3 points)") }
+    // At most 100 points; even half of the maximum elapsed u64 leaves ample room.
+    let numerator = gain * INSIGHTS_CHARGE_SPEED_NUMERATOR_PER_POINT
+    let tenths = (numerator + elapsed / 2u64) / elapsed
+    let duration = insights_duration_text(charging_session_duration_minutes(s))
+    let speed = insights_charging_speed_text(tenths)
+    ChargingSpeed {
+        tenths_pph: .Some(tenths),
+        note: "Estimated net charging speed ${speed}: +${gain} points over ${duration}. Charging can slow as the battery fills.",
+    }
+}
+
+/// Visible charging-speed text from tenths of a point per hour, e.g. 600 ->
+/// "≈60 pp/h", 231 -> "≈23.1 pp/h"; sub-0.1 rates say "<0.1 pp/h".
+priv fn insights_charging_speed_text(tenths: u64) -> str {
+    if tenths == 0u64 { return "<0.1 pp/h" }
+    let whole = tenths / 10u64
+    let fraction = tenths % 10u64
+    if fraction == 0u64 { return "≈${whole} pp/h" }
+    "≈${whole}.${fraction} pp/h"
+}
+
+/// Spoken/accessibility counterpart for the same charging-speed estimate.
+priv fn insights_charging_speed_a11y_text(tenths: u64) -> str {
+    if tenths == 0u64 { return "less than 0.1 percentage points per hour" }
+    let whole = tenths / 10u64
+    let fraction = tenths % 10u64
+    if fraction == 0u64 { return "${whole} percentage points per hour" }
+    "${whole}.${fraction} percentage points per hour"
+}
+
+/// Duration text for one evidence span, e.g. 60 -> "1h 0m".
+priv fn insights_duration_text(minutes: u64) -> str {
+    if minutes >= 1440u64 {
+        let days = minutes / 1440u64
+        let hours = (minutes % 1440u64) / 60u64
+        "${days}d ${hours}h"
+    } else if minutes >= 60u64 {
+        let hours = minutes / 60u64
+        let rest = minutes % 60u64
+        "${hours}h ${rest}m"
+    } else {
+        "${minutes}m"
+    }
 }
 
 /// Estimated observed time at or above `threshold` in the trailing window.
@@ -395,6 +485,15 @@ priv fn energy_total(day_list: [EnergyDay]) -> (u64, u64, u64) {
     (wh_hundredths, occupied, expected)
 }
 
+/// One runtime trend scan's validated estimate and evidence. Callers share
+/// this result so the displayed minutes, quality label, tooltip evidence and
+/// expiry deadline all come from the same observations.
+@derive(Copy, Eq, Show)
+priv struct RuntimeScan {
+    pub minutes: u64,
+    pub evidence: RuntimeEvidence,
+}
+
 /// History-based runtime estimate in minutes, rounded to the nearest five and
 /// validated by the shared 24-hour bound.
 ///
@@ -411,11 +510,24 @@ priv fn energy_total(day_list: [EnergyDay]) -> (u64, u64, u64) {
 /// zero time, unsupported hours, empty/non-discharging history and estimates
 /// outside the shared bounds.
 priv fn history_runtime_minutes(levels: History, now: u64, hours: u64) -> Option<i64> {
+    match history_runtime_scan(levels, now, hours) {
+        .Some(scan) => .Some(scan.minutes.to_i64()),
+        .None => .None,
+    }
+}
+
+/// Single-pass runtime trend scan shared by the plain estimate and the
+/// freshness-gated Battery Info estimate. The estimate math and gating exactly
+/// match history_runtime_minutes; evidence counts only collected discharge
+/// buckets and the bucket span between the newest and oldest collected buckets.
+priv fn history_runtime_scan(levels: History, now: u64, hours: u64) -> Option<RuntimeScan> {
     if now == 0u64 { return .None }
     let .Some(span) = history_buckets_per_column(hours) else { return .None }
     let current = now / HISTORY_BUCKET_NS
     let width = HISTORY_COLUMN_COUNT * span
     let collected: u64 = 0u64
+    let newest_bucket: u64 = 0u64
+    let oldest_bucket: u64 = 0u64
     let newest_ns: u64 = 0u64
     let newest_level: u64 = 0u64
     let oldest_ns: u64 = 0u64
@@ -435,6 +547,8 @@ priv fn history_runtime_minutes(levels: History, now: u64, hours: u64) -> Option
         if collected == 0u64 {
             if level == 0u64 { break }
             collected = 1u64
+            newest_bucket = bucket
+            oldest_bucket = bucket
             newest_ns = slot.last_ns
             newest_level = level
             oldest_ns = slot.last_ns
@@ -450,6 +564,8 @@ priv fn history_runtime_minutes(levels: History, now: u64, hours: u64) -> Option
         // Older levels must be at least the newer level; a lower older level
         // means the level rose going forward, so this is not a discharge trend.
         if level < newer_level { break }
+        collected += 1u64
+        oldest_bucket = bucket
         oldest_ns = slot.last_ns
         oldest_level = level
         newer_ns = slot.last_ns
@@ -472,7 +588,24 @@ priv fn history_runtime_minutes(levels: History, now: u64, hours: u64) -> Option
     let numerator = newest_level * elapsed
     let denominator = loss * INSIGHTS_RUNTIME_NS_PER_MINUTE * 5u64
     let nearest_five = ((numerator + denominator / 2u64) / denominator) * 5u64
-    validated_estimate_minutes(.Some(nearest_five.to_i64()))
+    let .Some(minutes) = validated_estimate_minutes(.Some(nearest_five.to_i64())) else { return .None }
+    if minutes <= 0i64 { return .None }
+    // Collected buckets are distinct absolute buckets inside newest..oldest,
+    // so the bucket span is the expected interval count and the difference is
+    // the count of unrecorded five-minute buckets inside the trend.
+    let expected = newest_bucket - oldest_bucket + 1u64
+    let observed = collected
+    let missing = expected - observed
+    .Some(RuntimeScan {
+        minutes: minutes.to_u64(),
+        evidence: RuntimeEvidence {
+            duration_minutes: elapsed / INSIGHTS_RUNTIME_NS_PER_MINUTE,
+            observed_intervals: observed,
+            expected_intervals: expected,
+            missing_intervals: missing,
+            loss_percent: loss,
+        },
+    })
 }
 
 /// Freshness-gated History runtime estimate in whole minutes (1..=1440).
@@ -503,13 +636,29 @@ priv fn history_runtime_minutes_recent(
     }
 }
 
+/// Evidence captured during the same runtime trend scan that produced the
+/// estimate: elapsed span between confirmed sample timestamps, occupied
+/// five-minute intervals out of the bucket span between the oldest and newest
+/// collected intervals (missing counts empty buckets inside that span), and
+/// total percentage-point loss. No extra scan or interpolation is performed.
+@derive(Copy, Eq, Show)
+priv struct RuntimeEvidence {
+    pub duration_minutes: u64,
+    pub observed_intervals: u64,
+    pub expected_intervals: u64,
+    pub missing_intervals: u64,
+    pub loss_percent: u64,
+}
+
 /// Freshness-gated runtime estimate with the inclusive expiry deadline
 /// (newest sample timestamp + max_age_ns), or None when the sum overflows.
-/// One call supplies both the displayed minutes and Battery Info's expiry timer.
+/// One call supplies the displayed minutes, its evidence-based quality context
+/// and Battery Info's expiry timer from one trend scan.
 @derive(Copy, Eq, Show)
 priv struct RecentRuntimeEstimate {
     pub minutes: u64,
     pub deadline_ns: Option<u64>,
+    pub evidence: RuntimeEvidence,
 }
 
 priv fn history_runtime_recent_estimate(
@@ -522,16 +671,16 @@ priv fn history_runtime_recent_estimate(
     let .Some(summary) = history_summary(levels, now_ns, hours) else { return .None }
     if summary.last_ns == 0u64 || summary.last_ns > now_ns { return .None }
     if now_ns - summary.last_ns > max_age_ns { return .None }
-    let .Some(minutes) = history_runtime_minutes(levels, now_ns, hours) else { return .None }
-    if minutes <= 0i64 { return .None }
+    let .Some(scan) = history_runtime_scan(levels, now_ns, hours) else { return .None }
     let deadline_ns: Option<u64> = if summary.last_ns > std.u64.MAX - max_age_ns {
         .None
     } else {
         .Some(summary.last_ns + max_age_ns)
     }
     .Some(RecentRuntimeEstimate {
-        minutes: minutes.to_u64(),
+        minutes: scan.minutes,
         deadline_ns: deadline_ns,
+        evidence: scan.evidence,
     })
 }
 
@@ -576,6 +725,60 @@ priv fn insights_percent_text(part: u64, whole: u64) -> str {
     let rounded = (scaled + whole / 2u64) / whole
     if rounded >= 100u64 { return ">99%" }
     "${rounded}%"
+}
+
+// Runtime evidence quality thresholds. Labels describe recorded support only;
+// they never claim statistical confidence or certainty. Stronger wording needs
+// longer duration, a larger recorded drop and denser interval coverage.
+priv const INSIGHTS_RUNTIME_WELL_MIN_MINUTES: u64 = 60u64
+priv const INSIGHTS_RUNTIME_MODERATE_MIN_MINUTES: u64 = 30u64
+priv const INSIGHTS_RUNTIME_WELL_MIN_LOSS: u64 = 5u64
+priv const INSIGHTS_RUNTIME_WELL_COVERAGE_PCT: u64 = 80u64
+priv const INSIGHTS_RUNTIME_MODERATE_COVERAGE_PCT: u64 = 60u64
+
+/// Concise, evidence-based quality label for the 24 h runtime estimate:
+/// "well supported" only with at least 60 recorded minutes, a 5-point drop
+/// and at least 80% interval coverage; "moderate evidence" with at least 30
+/// minutes, a 3-point drop and at least 60% coverage; otherwise "limited
+/// evidence". Invalid or empty evidence always yields limited evidence.
+priv fn insights_runtime_quality_label(evidence: RuntimeEvidence) -> str {
+    if evidence.expected_intervals == 0u64 || evidence.observed_intervals == 0u64 ||
+        evidence.observed_intervals > evidence.expected_intervals ||
+        evidence.expected_intervals > std.u64.MAX / 100u64 {
+        return "limited evidence"
+    }
+    let covered_pct = evidence.observed_intervals * 100u64
+    if evidence.duration_minutes >= INSIGHTS_RUNTIME_WELL_MIN_MINUTES &&
+        evidence.loss_percent >= INSIGHTS_RUNTIME_WELL_MIN_LOSS &&
+        covered_pct >= evidence.expected_intervals * INSIGHTS_RUNTIME_WELL_COVERAGE_PCT {
+        return "well supported"
+    }
+    if evidence.duration_minutes >= INSIGHTS_RUNTIME_MODERATE_MIN_MINUTES &&
+        evidence.loss_percent >= INSIGHTS_RUNTIME_MIN_LOSS &&
+        covered_pct >= evidence.expected_intervals * INSIGHTS_RUNTIME_MODERATE_COVERAGE_PCT {
+        return "moderate evidence"
+    }
+    "limited evidence"
+}
+
+/// Accessible tooltip detail for the same evidence used by the quality label:
+/// elapsed recorded span, percentage-point drop, occupied/expected five-minute
+/// intervals, bounded coverage percentage and missing-interval count.
+priv fn insights_runtime_evidence_text(evidence: RuntimeEvidence) -> str {
+    let duration = insights_duration_text(evidence.duration_minutes)
+    let pct = insights_percent_text(evidence.observed_intervals, evidence.expected_intervals)
+    let missing = if evidence.missing_intervals == 1u64 {
+        "1 missing interval"
+    } else {
+        "${evidence.missing_intervals} missing intervals"
+    }
+    "Evidence: ${duration} elapsed, down ${evidence.loss_percent} percentage points, ${evidence.observed_intervals} of ${evidence.expected_intervals} five-minute intervals recorded (${pct} coverage, ${missing})."
+}
+
+/// Page title offered by Battery Info's toggle: true means the Trends page is
+/// showing and the button offers Overview; false means Overview offers Trends.
+priv fn insights_page_button_title(trends: bool) -> str {
+    if trends { "Overview" } else { "Trends" }
 }
 
 /// Visible Daily Energy coverage caption: recorded interval count and bounded

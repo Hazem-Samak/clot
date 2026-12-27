@@ -18,7 +18,10 @@ namespace clot
 //   to two missing five-minute intervals (ten missing minutes) may be bridged; only the three
 //   newest are listed and the rest are counted. Each row's start and end are the latest charging
 //   readings in the first and last charging intervals, not continuous charging endpoints;
-//   the subtitle, tooltips and accessibility text say so.
+//   the subtitle, tooltips and accessibility text say so. Net charging speed (percentage points
+//   per hour) is shown only when the session is contiguous, rising, at least ten minutes long
+//   and has at least three points of net gain; gaps, noisy levels, short sessions, invalid data
+//   and flat/negative sessions show no rate and explain why in the tooltip.
 // - Daily Energy is an estimate from recorded System Load intervals in the local timezone;
 //   coverage is shown as recorded intervals out of 288 per day with a bounded percentage
 //   (nonzero never reads 0%, partial never rounds to 100%) and today is labelled partial.
@@ -31,7 +34,10 @@ namespace clot
 //   history_runtime_recent_estimate (30-minute freshness bound): it is shown only when the newest
 //   recorded battery sample (in any charging state) is within 30 minutes and the recent record
 //   is an on-battery discharge trend; otherwise the label states that there is not enough recent
-//   on-battery data. The same estimate supplies the controller's expiry deadline.
+//   on-battery data. The same estimate supplies the controller's expiry deadline. A concise
+//   evidence-based quality label ("well supported", "moderate evidence", "limited evidence")
+//   is visible beside the row and the tooltip/accessibility text names the recorded duration,
+//   drop, interval coverage and missing intervals behind it; no unsupported certainty is claimed.
 //
 // All layout numbers are top-based and converted to AppKit bottom-left frames through
 // overview_rect(..., INSIGHTS_HEIGHT). Palette colors come from history_palette so Battery Info
@@ -49,11 +55,17 @@ priv const INSIGHTS_TEXT_W: f64 = 424.0f64
 priv const INSIGHTS_CARD_RADIUS: f64 = 12.0f64
 
 /// Header: title at x = 24..264 and subtitle below, both above the first card at y = 72.
+/// The Overview page's Trends/Overview toggle sits at x = 350..480, top 18..44 so it stays clear
+/// of the title and above the subtitle.
 priv const INSIGHTS_TITLE_TOP: f64 = 18.0f64
 priv const INSIGHTS_TITLE_W: f64 = 240.0f64
 priv const INSIGHTS_TITLE_H: f64 = 28.0f64
 priv const INSIGHTS_SUBTITLE_TOP: f64 = 48.0f64
 priv const INSIGHTS_SUBTITLE_H: f64 = 14.0f64
+priv const INSIGHTS_PAGE_X: f64 = 350.0f64
+priv const INSIGHTS_PAGE_TOP: f64 = 18.0f64
+priv const INSIGHTS_PAGE_W: f64 = 130.0f64
+priv const INSIGHTS_PAGE_H: f64 = 26.0f64
 
 /// Battery Health card: title row, four stat columns, 60 pt trend plot and axis captions.
 /// Stat columns span x = 40..464 in four widths with three 12 pt gutters:
@@ -97,8 +109,11 @@ priv const INSIGHTS_SESSIONS_OLDER_H: f64 = 15.0f64
 priv const INSIGHTS_SESSIONS_BOTTOM_PAD: f64 = 9.0f64
 priv const INSIGHTS_SESSIONS_MAX_ROWS: u64 = 3u64
 priv const INSIGHTS_SESSIONS_LEVEL_W: f64 = 150.0f64
-priv const INSIGHTS_SESSIONS_RIGHT_X: f64 = 204.0f64
-priv const INSIGHTS_SESSIONS_RIGHT_W: f64 = 260.0f64
+// Reserve space for both a fractional rate and a multi-day duration and age.
+priv const INSIGHTS_SESSIONS_SPEED_X: f64 = 204.0f64
+priv const INSIGHTS_SESSIONS_SPEED_W: f64 = 94.0f64
+priv const INSIGHTS_SESSIONS_RIGHT_X: f64 = 304.0f64
+priv const INSIGHTS_SESSIONS_RIGHT_W: f64 = 160.0f64
 
 /// Daily Energy card: 276 pt text column (x = 40..316) beside a 134 pt 7-bar chart column
 /// (x = 330..464). Seven 10 pt bars step 18.5 pt from x = 337 to x = 458, centered under a
@@ -147,9 +162,11 @@ priv const INSIGHTS_HIGH_NOTE_H: f64 = 12.0f64
 priv const INSIGHTS_HIGH_RULE_TOP: f64 = 66.0f64
 priv const INSIGHTS_HIGH_RUNTIME_TOP: f64 = 70.0f64
 priv const INSIGHTS_HIGH_RUNTIME_H: f64 = 15.0f64
-priv const INSIGHTS_HIGH_RUNTIME_W: f64 = 300.0f64
-priv const INSIGHTS_HIGH_RUNTIME_SIDE_X: f64 = 308.0f64
-priv const INSIGHTS_HIGH_RUNTIME_SIDE_W: f64 = 156.0f64
+// Runtime value occupies x = 40..210; the visible evidence label shares the row at
+// x = 220..464 (244 pt fits the longest "moderate evidence · on-battery" label with margin).
+priv const INSIGHTS_HIGH_RUNTIME_VALUE_W: f64 = 170.0f64
+priv const INSIGHTS_HIGH_RUNTIME_SIDE_X: f64 = 220.0f64
+priv const INSIGHTS_HIGH_RUNTIME_SIDE_W: f64 = 244.0f64
 priv const INSIGHTS_HIGH_RUNTIME_SIDE_TOP: f64 = 71.0f64
 priv const INSIGHTS_HIGH_RUNTIME_SIDE_H: f64 = 12.0f64
 priv const INSIGHTS_HIGH_THRESHOLD: u64 = 80u64
@@ -174,21 +191,6 @@ priv const INSIGHTS_BEZEL_ACCESSORY_ACTION: u64 = 12u64
 priv const INSIGHTS_CONTROL_SMALL: u64 = 1u64
 
 // --- Formatting helpers (pure) ---------------------------------------------------------------
-
-/// Formats whole minutes as "1h 20m", "1d 2h" (one day or more) or "45m".
-priv fn insights_duration_text(minutes: u64) -> str {
-    if minutes >= 1440u64 {
-        let days = minutes / 1440u64
-        let hours = (minutes % 1440u64) / 60u64
-        "${days}d ${hours}h"
-    } else if minutes >= 60u64 {
-        let hours = minutes / 60u64
-        let rest = minutes % 60u64
-        "${hours}h ${rest}m"
-    } else {
-        "${minutes}m"
-    }
-}
 
 /// Formats one day's energy for visible text, tooltips and accessibility. A day with no
 /// occupied System Load buckets says "No readings" rather than a misleading 0 Wh value.
@@ -398,6 +400,34 @@ priv fn insights_export_button(target: Obj, font: Obj, accent: Obj) -> Option<Ob
     .Some(button)
 }
 
+/// Reusable Battery Info page toggle targeting clotInsightsToggle:. `trends` is the page
+/// currently showing: true builds the "Overview" button offered from Trends, false builds the
+/// "Trends" button offered from Overview. Returns an owned (+1) NSButton; the caller places it
+/// in its page header, adds it to the root (which retains it), and releases its reference.
+priv fn insights_page_button(target: Obj, font: Obj, tint: Obj, trends: bool) -> Option<Obj> needs { ClotSys, PopSys, OverviewSys, std.mem.Arena } {
+    let cls = PopSys.popui_button_cls()
+    if cls.raw == 0u64 { return .None }
+    let title = nsstr(insights_page_button_title(trends))
+    if title.raw == 0u64 { return .None }
+    let action = ClotSys.sel_register_name(c"clotInsightsToggle:").raw
+    let .Some(button) = PopSys.popui_button_with_title(cls, title, target, action) else { return .None }
+    if button.raw == 0u64 { return .None }
+    PopSys.popui_set_bezel_style(button, INSIGHTS_BEZEL_ACCESSORY_ACTION)
+    PopSys.popui_set_control_size(button, INSIGHTS_CONTROL_SMALL)
+    ClotSys.set_font(button, font)
+    PopSys.popui_set_content_tint(button, tint)
+    let a11y = nsstr(if trends { "Show Overview" } else { "Show Trends" })
+    let help = nsstr(if trends { "Switch Battery Info to the Overview page." } else { "Switch Battery Info to the Trends page." })
+    if a11y.raw == 0u64 || help.raw == 0u64 { return .None }
+    ClotSys.set_accessibility_label(button, a11y)
+    PopSys.popui_set_accessibility_help(button, help)
+    ClotSys.set_tooltip(button, help)
+    PopSys.popui_size_to_fit(button)
+    let owned = ClotSys.objc_retain(button)
+    if owned.raw == 0u64 { return .None }
+    .Some(owned)
+}
+
 // --- Battery Info content view ---------------------------------------------------------------
 
 /// Builds the owned (+1) Battery Info content NSView, or None when any step fails.
@@ -409,11 +439,13 @@ priv fn insights_export_button(target: Obj, font: Obj, accent: Obj) -> Option<Ob
 /// missing/v1/v2 or a distinct failed-restore state, and `history_save_failed` reports that the
 /// latest in-memory History changes could not be saved on disk; the subtitle, accessibility
 /// label and tooltips then describe in-memory-only readings and actionable recovery instead of
-/// claiming the shown data is saved. `runtime_minutes` is the shared one-per-paint History
-/// runtime estimate (None when stale or insufficient), so the view and expiry deadline come
-/// from one snapshot, clock and trend scan. Caller holds an autorelease pool. This function
-/// never reads or writes preferences, files, hardware or the network.
-priv fn insights_view(target: Obj, data: HistoryData, wall_now: u64, offset_seconds: Option<i64>, history_state: HistoryState, history_save_failed: bool, runtime_minutes: Option<u64>) -> Option<Obj> needs { ClotSys, PopSys, OverviewSys, std.mem.Arena } {
+/// claiming the shown data is saved. `runtime` is the shared one-per-paint History runtime
+/// estimate (None when stale or insufficient), including the evidence used for the visible
+/// quality label and accessible evidence tooltip; the same estimate supplies the expiry
+/// deadline, so the view and timer come from one snapshot, clock and trend scan. Caller holds
+/// an autorelease pool. This function never reads or writes preferences, files, hardware or
+/// the network.
+priv fn insights_view(target: Obj, data: HistoryData, wall_now: u64, offset_seconds: Option<i64>, history_state: HistoryState, history_save_failed: bool, runtime: Option<RecentRuntimeEstimate>) -> Option<Obj> needs { ClotSys, PopSys, OverviewSys, std.mem.Arena } {
     if target.raw == 0u64 { return .None }
     let tok = ClotSys.pool_push()
     defer pop_pool_opt(tok)
@@ -636,13 +668,34 @@ priv fn insights_view(target: Obj, data: HistoryData, wall_now: u64, offset_seco
     // The History-based runtime trend is shown only when the newest recorded battery sample is
     // within 30 minutes of the wall clock; a restored or long-stale trend is never presented
     // as current. The caller computes this once per paint and reuses its deadline for expiry.
-    let runtime_has = runtime_minutes.is_some()
-    let runtime_text = match runtime_minutes {
-        .Some(minutes) => {
-            let runtime_duration = insights_duration_text(minutes)
+    // Quality wording and tooltip text come from the same evidence record, never a second scan.
+    let runtime_has = runtime.is_some()
+    let runtime_text = match runtime {
+        .Some(entry) => {
+            let runtime_duration = insights_duration_text(entry.minutes)
             "Runtime (24h): ${runtime_duration}"
         }
         .None => "Runtime (24h): Not enough recent on-battery data",
+    };
+    let runtime_quality = match runtime {
+        .Some(entry) => insights_runtime_quality_label(entry.evidence),
+        .None => "",
+    };
+    let runtime_evidence = match runtime {
+        .Some(entry) => insights_runtime_evidence_text(entry.evidence),
+        .None => "",
+    };
+    let runtime_a11y = match runtime {
+        .Some(entry) => "${runtime_text}. ${runtime_quality}. ${runtime_evidence}",
+        .None => runtime_text,
+    };
+    let runtime_side_a11y = match runtime {
+        .Some(entry) => "${runtime_quality} · ${runtime_evidence}",
+        .None => "",
+    };
+    let runtime_tip = match runtime {
+        .Some(entry) => "History-based 24h runtime estimate (${runtime_quality}). ${runtime_evidence} Shown only when the newest recorded battery sample (in any charging state) is within 30 minutes and the recent record is an on-battery discharge trend of at least 10 minutes and a 3% drop. Rounded to the nearest 5 minutes; approximate and separate from the live session runtime estimate.",
+        .None => "Not enough recent on-battery data for a History-based estimate. Requires the newest recorded battery sample (in any charging state) to be within 30 minutes and the recent record to be an on-battery discharge trend of at least 10 minutes and a 3% drop. This is separate from the live session runtime estimate.",
     };
 
     // Convenience-constructed controls are autoreleased; build and measure them before the root.
@@ -659,6 +712,11 @@ priv fn insights_view(target: Obj, data: HistoryData, wall_now: u64, offset_seco
     let export_h = if export_measured.size.height > 0.0f64 { export_measured.size.height } else { INSIGHTS_EXPORT_FALLBACK_H }
     let export_x = done_x - INSIGHTS_BUTTON_GAP - export_w
     let export_top = INSIGHTS_BUTTON_CENTER - export_h / 2.0f64
+
+    // Page toggle on Overview offers Trends; it is an owned (+1) button released by the defer
+    // after the root retains it as a subview.
+    let .Some(page_button) = insights_page_button(target, font_button, pal.text_primary, false) else { return .None }
+    defer ClotSys.objc_release(page_button)
 
     // --- Owned (+1) root view ----------------------------------------------------------------
     let view_cls = OverviewSys.nsview_cls()
@@ -684,6 +742,9 @@ priv fn insights_view(target: Obj, data: HistoryData, wall_now: u64, offset_seco
     let header_ok = insights_add_text(root, INSIGHTS_MARGIN, INSIGHTS_TITLE_TOP, INSIGHTS_TITLE_W, INSIGHTS_TITLE_H, "Battery Info", "", font_title, pal.text_primary, OVERVIEW_ALIGN_LEFT, "")
         && insights_add_text(root, INSIGHTS_MARGIN, INSIGHTS_SUBTITLE_TOP, INSIGHTS_INNER, INSIGHTS_SUBTITLE_H, subtitle_text, subtitle_a11y, font_subtitle, secondary, OVERVIEW_ALIGN_LEFT, subtitle_tip)
     if !header_ok { return insights_discard(root) }
+    let page_frame = overview_rect(INSIGHTS_PAGE_X, INSIGHTS_PAGE_TOP, INSIGHTS_PAGE_W, INSIGHTS_PAGE_H, INSIGHTS_HEIGHT)
+    OverviewSys.set_frame(page_button, move page_frame)
+    OverviewSys.add_subview(root, page_button)
 
     // --- Battery Health card -----------------------------------------------------------------
     let health_card = overview_rect(INSIGHTS_MARGIN, INSIGHTS_HEALTH_TOP, INSIGHTS_INNER, INSIGHTS_HEALTH_H, INSIGHTS_HEIGHT)
@@ -771,7 +832,7 @@ priv fn insights_view(target: Obj, data: HistoryData, wall_now: u64, offset_seco
     if !overview_add_box(root, move sessions_card, pal.card, pal.card_border, INSIGHTS_CARD_RADIUS, true, sessions_card_a11y) {
         return insights_discard(root)
     }
-    let sessions_tip = "Approximate sessions grouped from recorded charging intervals; gaps of up to two missing five-minute intervals may be bridged inside one session, and any recorded non-charging interval ends it. Start and end are the latest charging readings in the first and last charging intervals, not continuous charge endpoints. Timestamps are observed samples, not a claim about unobserved minutes."
+    let sessions_tip = "Approximate sessions grouped from recorded charging intervals; gaps of up to two missing five-minute intervals may be bridged inside one session, and any recorded non-charging interval ends it. Start and end are the latest charging readings in the first and last charging intervals, not continuous charge endpoints. Timestamps are observed samples, not a claim about unobserved minutes. Net charging speed is shown only for a contiguous rising session of at least 10 minutes and at least 3 points of net gain; missing intervals, noisy levels, short sessions or invalid data show no rate."
     let sessions_title_ok = insights_add_text(root, INSIGHTS_TEXT_X, sessions_top + INSIGHTS_CARD_TITLE_TOP, 200.0f64, INSIGHTS_CARD_TITLE_H, "Charging Sessions", "", font_card, pal.text_primary, OVERVIEW_ALIGN_LEFT, "Approximate charging sessions from recorded charging intervals in the last 30 days. Start and end use the latest charging readings in the first and last charging intervals.")
         && insights_add_text(root, 240.0f64, sessions_top + INSIGHTS_CARD_CAPTION_TOP, 224.0f64, INSIGHTS_CARD_CAPTION_H, sessions_caption, "", font_caption, secondary, OVERVIEW_ALIGN_RIGHT, "Number of charging sessions recorded in the last 30 days.")
         && insights_add_text(root, INSIGHTS_TEXT_X, sessions_top + 30.0f64, INSIGHTS_TEXT_W, 13.0f64, "Start and end are latest readings in the first and last intervals.", "", font_small, secondary, OVERVIEW_ALIGN_LEFT, sessions_tip)
@@ -802,12 +863,22 @@ priv fn insights_view(target: Obj, data: HistoryData, wall_now: u64, offset_seco
             };
             let bucket_count = s.bucket_count
             let gap_buckets = s.gap_buckets
-            let row_tip = "Grouped from recorded charging intervals; gaps of up to two missing five-minute intervals may be bridged. ${bucket_count} charging intervals, ${gap_buckets} missing intervals bridged total. Start and end are the latest charging readings in the session. Net change ${change_text} points. Started ${start_ago}."
-            let row_a11y_left = "Charging session from ${s.start_level}% to ${s.end_level}%, net change ${change_text} percentage points"
+            let speed = charging_session_speed(s)
+            let speed_text = match speed.tenths_pph {
+                .Some(tenths) => insights_charging_speed_text(tenths),
+                .None => "",
+            };
+            let speed_a11y = match speed.tenths_pph {
+                .Some(tenths) => "Estimated net charging speed ${insights_charging_speed_a11y_text(tenths)}",
+                .None => "",
+            };
+            let row_tip = "Grouped from recorded charging intervals; gaps of up to two missing five-minute intervals may be bridged. ${bucket_count} charging intervals, ${gap_buckets} missing intervals bridged total. Start and end are the latest charging readings in the session. Net change ${change_text} points. Started ${start_ago}. ${speed.note}"
+            let row_a11y_left = "Charging session from ${s.start_level}% to ${s.end_level}%, net change ${change_text} percentage points. ${speed.note}"
             let row_a11y_right = "Duration ${duration} between latest charging readings, started ${start_ago}"
             let row_right_text = "${duration} · ${start_ago}"
             let row_ok = insights_add_text(root, INSIGHTS_TEXT_X, row_top + INSIGHTS_SESSIONS_ROW_TEXT_TOP, INSIGHTS_SESSIONS_LEVEL_W, 15.0f64, level_text, row_a11y_left, font_row, pal.text_primary, OVERVIEW_ALIGN_LEFT, row_tip)
                 && insights_add_text(root, INSIGHTS_SESSIONS_RIGHT_X, row_top + INSIGHTS_SESSIONS_ROW_TEXT_TOP, INSIGHTS_SESSIONS_RIGHT_W, 15.0f64, row_right_text, row_a11y_right, font_body_small, secondary, OVERVIEW_ALIGN_RIGHT, row_tip)
+                && (speed_text.is_empty() || insights_add_text(root, INSIGHTS_SESSIONS_SPEED_X, row_top + INSIGHTS_SESSIONS_ROW_TEXT_TOP, INSIGHTS_SESSIONS_SPEED_W, 15.0f64, speed_text, speed_a11y, font_body_small, secondary, OVERVIEW_ALIGN_LEFT, row_tip))
             if !row_ok { return insights_discard(root) }
             k += 1u64
         }
@@ -925,15 +996,11 @@ priv fn insights_view(target: Obj, data: HistoryData, wall_now: u64, offset_seco
     if !overview_add_box(root, move high_rule, pal.hairline, pal.hairline, 0.0f64, false, null_obj()) {
         return insights_discard(root)
     }
-    let runtime_tip = if runtime_has {
-        "Estimated from recorded on-battery intervals in the last 24 hours. Shown only when the newest recorded battery sample (in any charging state) is within 30 minutes and the recent record is an on-battery discharge trend of at least 10 minutes and a 3% drop. This History-based estimate is separate from the live session runtime estimate."
-    } else {
-        "Not enough recent on-battery data for a History-based estimate. Requires the newest recorded battery sample (in any charging state) to be within 30 minutes and the recent record to be an on-battery discharge trend of at least 10 minutes and a 3% drop. This is separate from the live session runtime estimate."
-    }
-    let runtime_w = if runtime_has { INSIGHTS_HIGH_RUNTIME_W } else { INSIGHTS_TEXT_W }
+    let runtime_w = if runtime_has { INSIGHTS_HIGH_RUNTIME_VALUE_W } else { INSIGHTS_TEXT_W }
     let runtime_color = if runtime_has { pal.text_primary } else { secondary }
-    let runtime_ok = insights_add_text(root, INSIGHTS_TEXT_X, high_top + INSIGHTS_HIGH_RUNTIME_TOP, runtime_w, INSIGHTS_HIGH_RUNTIME_H, runtime_text, "", font_body, runtime_color, OVERVIEW_ALIGN_LEFT, runtime_tip)
-        && (!runtime_has || insights_add_text(root, INSIGHTS_HIGH_RUNTIME_SIDE_X, high_top + INSIGHTS_HIGH_RUNTIME_SIDE_TOP, INSIGHTS_HIGH_RUNTIME_SIDE_W, INSIGHTS_HIGH_RUNTIME_SIDE_H, "from on-battery intervals", "", font_caption, secondary, OVERVIEW_ALIGN_RIGHT, runtime_tip))
+    let runtime_side_text = if runtime_has { "${runtime_quality} · on-battery" } else { "" }
+    let runtime_ok = insights_add_text(root, INSIGHTS_TEXT_X, high_top + INSIGHTS_HIGH_RUNTIME_TOP, runtime_w, INSIGHTS_HIGH_RUNTIME_H, runtime_text, runtime_a11y, font_body, runtime_color, OVERVIEW_ALIGN_LEFT, runtime_tip)
+        && (!runtime_has || insights_add_text(root, INSIGHTS_HIGH_RUNTIME_SIDE_X, high_top + INSIGHTS_HIGH_RUNTIME_SIDE_TOP, INSIGHTS_HIGH_RUNTIME_SIDE_W, INSIGHTS_HIGH_RUNTIME_SIDE_H, runtime_side_text, runtime_side_a11y, font_caption, secondary, OVERVIEW_ALIGN_RIGHT, runtime_tip))
     if !runtime_ok { return insights_discard(root) }
 
     // --- Footer: estimates note, Export CSV… and Done ----------------------------------------

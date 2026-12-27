@@ -1,0 +1,645 @@
+namespace clot
+
+// Phase 27 Battery Info Trends window content (Blood 0.0.22, AppKit).
+//
+// trends_view builds only the owned (+1) 504 x 672 pt content NSView placed
+// under the caller's "Battery Info" utility window when Trends is selected.
+// All values come from the supplied recorded History snapshot and wall clock;
+// nothing here reads hardware, files, clocks, preferences or the network, and
+// nothing is exported on open. The caller owns page switching, repainting and
+// Export CSV / Done actions through clotInsightsToggle:, clotInsightsDone:
+// and clotInsightsExport:.
+//
+// Layout (top-based, converted through overview_rect with TRENDS_HEIGHT):
+//   Header 18..62: "Trends", existing subtitle helper (saved/unsaved/restore
+//     state), and the retained top-right "Overview" page button at 350,18 130x26.
+//   Card 1 72..286: 4-week Monday-first System Load Wh calendar.
+//   Card 2 294..386: last complete day vs prior, last 7 complete days vs prior 7.
+//   Card 3 394..480: multi-day full-capacity trend on stable design capacity.
+//   Card 4 488..574: contextual battery care from observed time at high charge.
+//   Footer 594..645: existing estimates/recovery note, Export CSV… and Done.
+//
+// Honesty rules live in trends_model.blood; this file renders them. Estimated
+// daily System Load Wh is not battery drain. Gaps (outlined cells with –) are
+// distinct from recorded zero estimates (filled neutral cells with 0.0), today
+// is partial and ringed, and every cell carries its full date, estimate,
+// coverage and local/UTC note in its tooltip and VoiceOver label. Comparisons
+// withheld by the model render "Not enough data" or "Not comparable" with the
+// coverage reason instead of a misleading delta. The capacity card shows only
+// stable-design readings separated by at least three days and never calls a
+// fluctuation permanent degradation. Care guidance is conservative when
+// observations are empty or sparse and does not diagnose or predict.
+
+/// Content geometry. Card bottoms leave 8 pt gutters and 20 pt above the footer.
+priv const TRENDS_WIDTH: f64 = 504.0f64
+priv const TRENDS_HEIGHT: f64 = 672.0f64
+priv const TRENDS_MARGIN: f64 = 24.0f64
+priv const TRENDS_INNER: f64 = 456.0f64
+priv const TRENDS_TEXT_X: f64 = 40.0f64
+priv const TRENDS_TEXT_W: f64 = 424.0f64
+priv const TRENDS_CARD_RADIUS: f64 = 12.0f64
+priv const TRENDS_TITLE_TOP: f64 = 18.0f64
+priv const TRENDS_TITLE_W: f64 = 240.0f64
+priv const TRENDS_TITLE_H: f64 = 28.0f64
+priv const TRENDS_SUBTITLE_TOP: f64 = 48.0f64
+priv const TRENDS_SUBTITLE_H: f64 = 14.0f64
+priv const TRENDS_PAGE_X: f64 = 350.0f64
+priv const TRENDS_PAGE_TOP: f64 = 18.0f64
+priv const TRENDS_PAGE_W: f64 = 130.0f64
+priv const TRENDS_PAGE_H: f64 = 26.0f64
+priv const TRENDS_CARD_TITLE_TOP: f64 = 12.0f64
+priv const TRENDS_CARD_TITLE_H: f64 = 15.0f64
+priv const TRENDS_CARD_CAPTION_TOP: f64 = 14.0f64
+priv const TRENDS_CARD_CAPTION_H: f64 = 12.0f64
+
+/// Calendar card: title row, weekday initials, 4 x 7 grid of 55.43 x 34 pt
+/// cells (6 pt column gutters, 4 pt row gutters) and a legend line.
+priv const TRENDS_CAL_TOP: f64 = 72.0f64
+priv const TRENDS_CAL_H: f64 = 214.0f64
+priv const TRENDS_CAL_TITLE_W: f64 = 210.0f64
+priv const TRENDS_CAL_CAPTION_X: f64 = 250.0f64
+priv const TRENDS_CAL_CAPTION_W: f64 = 214.0f64
+priv const TRENDS_CAL_WEEKDAY_TOP: f64 = 31.0f64
+priv const TRENDS_CAL_WEEKDAY_H: f64 = 11.0f64
+priv const TRENDS_CAL_GRID_TOP: f64 = 45.0f64
+priv const TRENDS_CAL_CELL_W: f64 = 55.42857142857143f64
+priv const TRENDS_CAL_CELL_H: f64 = 34.0f64
+priv const TRENDS_CAL_COL_STEP: f64 = 61.42857142857143f64
+priv const TRENDS_CAL_ROW_STEP: f64 = 38.0f64
+priv const TRENDS_CAL_CELL_RADIUS: f64 = 6.0f64
+priv const TRENDS_CAL_DATE_TOP: f64 = 3.0f64
+priv const TRENDS_CAL_DATE_H: f64 = 11.0f64
+priv const TRENDS_CAL_VALUE_TOP: f64 = 14.0f64
+priv const TRENDS_CAL_VALUE_H: f64 = 15.0f64
+priv const TRENDS_CAL_LEGEND_TOP: f64 = 197.0f64
+priv const TRENDS_CAL_LEGEND_H: f64 = 12.0f64
+priv const TRENDS_CAL_PLACEHOLDER_TOP: f64 = 108.0f64
+priv const TRENDS_CAL_PLACEHOLDER_H: f64 = 15.0f64
+priv const TRENDS_RING_PAD_X: f64 = 2.0f64
+priv const TRENDS_RING_PAD_Y: f64 = 2.0f64
+priv const TRENDS_RING_RADIUS: f64 = 8.0f64
+priv const TRENDS_RING_WIDTH: f64 = 1.5f64
+
+/// Comparisons card: two columns split by a hairline.
+priv const TRENDS_CMP_TOP: f64 = 294.0f64
+priv const TRENDS_CMP_H: f64 = 92.0f64
+priv const TRENDS_CMP_TITLE_W: f64 = 200.0f64
+priv const TRENDS_CMP_CAPTION_X: f64 = 260.0f64
+priv const TRENDS_CMP_CAPTION_W: f64 = 204.0f64
+priv const TRENDS_CMP_DIVIDER_X: f64 = 252.0f64
+priv const TRENDS_CMP_DIVIDER_TOP: f64 = 34.0f64
+priv const TRENDS_CMP_DIVIDER_H: f64 = 46.0f64
+priv const TRENDS_CMP_CAPTION_TOP: f64 = 34.0f64
+priv const TRENDS_CMP_CAPTION_H: f64 = 11.0f64
+priv const TRENDS_CMP_VALUE_TOP: f64 = 46.0f64
+priv const TRENDS_CMP_VALUE_H: f64 = 19.0f64
+priv const TRENDS_CMP_DETAIL_TOP: f64 = 67.0f64
+priv const TRENDS_CMP_DETAIL_H: f64 = 12.0f64
+priv const TRENDS_CMP_LEFT_X: f64 = 40.0f64
+priv const TRENDS_CMP_LEFT_W: f64 = 204.0f64
+priv const TRENDS_CMP_RIGHT_X: f64 = 262.0f64
+priv const TRENDS_CMP_RIGHT_W: f64 = 202.0f64
+
+/// Capacity card: headline, values line and conservative note.
+priv const TRENDS_CAP_TOP: f64 = 394.0f64
+priv const TRENDS_CAP_H: f64 = 86.0f64
+priv const TRENDS_CAP_TITLE_W: f64 = 200.0f64
+priv const TRENDS_CAP_CAPTION_X: f64 = 260.0f64
+priv const TRENDS_CAP_CAPTION_W: f64 = 204.0f64
+priv const TRENDS_CAP_HEADLINE_TOP: f64 = 31.0f64
+priv const TRENDS_CAP_HEADLINE_H: f64 = 19.0f64
+priv const TRENDS_CAP_DETAIL_TOP: f64 = 51.0f64
+priv const TRENDS_CAP_DETAIL_H: f64 = 12.0f64
+priv const TRENDS_CAP_NOTE_TOP: f64 = 66.0f64
+priv const TRENDS_CAP_NOTE_H: f64 = 12.0f64
+
+/// Care card: observation, advice and coverage lines.
+priv const TRENDS_CARE_TOP: f64 = 488.0f64
+priv const TRENDS_CARE_H: f64 = 86.0f64
+priv const TRENDS_CARE_TITLE_W: f64 = 180.0f64
+priv const TRENDS_CARE_CAPTION_X: f64 = 224.0f64
+priv const TRENDS_CARE_CAPTION_W: f64 = 240.0f64
+priv const TRENDS_CARE_OBS_TOP: f64 = 31.0f64
+priv const TRENDS_CARE_OBS_H: f64 = 15.0f64
+priv const TRENDS_CARE_ADVICE_TOP: f64 = 48.0f64
+priv const TRENDS_CARE_ADVICE_H: f64 = 13.0f64
+priv const TRENDS_CARE_COVER_TOP: f64 = 64.0f64
+priv const TRENDS_CARE_COVER_H: f64 = 12.0f64
+
+/// Footer mirrors Battery Info: hairline, one-line note, Export CSV… and Done.
+priv const TRENDS_FOOTER_RULE_TOP: f64 = 594.0f64
+priv const TRENDS_FOOTER_NOTE_TOP: f64 = 601.0f64
+priv const TRENDS_FOOTER_NOTE_H: f64 = 13.0f64
+priv const TRENDS_BUTTON_CENTER: f64 = 630.0f64
+priv const TRENDS_BUTTON_GAP: f64 = 12.0f64
+priv const TRENDS_DONE_FALLBACK_W: f64 = 68.0f64
+priv const TRENDS_DONE_FALLBACK_H: f64 = 20.0f64
+priv const TRENDS_EXPORT_FALLBACK_W: f64 = 114.0f64
+priv const TRENDS_EXPORT_FALLBACK_H: f64 = 24.0f64
+priv const TRENDS_ALIGN_CENTER: i64 = 1i64
+
+// --- Small date and copy helpers -------------------------------------------------
+
+priv fn trends_weekday_short(index: u64) -> str {
+    match index {
+        0u64 => "Mon",
+        1u64 => "Tue",
+        2u64 => "Wed",
+        3u64 => "Thu",
+        4u64 => "Fri",
+        5u64 => "Sat",
+        6u64 => "Sun",
+        _ => "",
+    }
+}
+
+priv fn trends_weekday_header(index: u64) -> str {
+    match index {
+        0u64 => "MON",
+        1u64 => "TUE",
+        2u64 => "WED",
+        3u64 => "THU",
+        4u64 => "FRI",
+        5u64 => "SAT",
+        6u64 => "SUN",
+        _ => "",
+    }
+}
+
+/// Civil date with weekday for tooltips and VoiceOver, e.g. "Fri, Dec 25, 2026".
+priv fn trends_date_label(day_index: i64) -> str {
+    let (year, month, day) = insights_civil_from_days(day_index)
+    let weekday = trends_weekday_short(trends_weekday_monday0(day_index))
+    let month_name = insights_month_name(month)
+    "${weekday}, ${month_name} ${day}, ${year}"
+}
+
+priv fn trends_zone_note(local_available: bool) -> str {
+    if local_available {
+        "Local days use the current UTC offset; a clock change may shift a day boundary by an hour."
+    } else {
+        "Using UTC because local time is unavailable."
+    }
+}
+
+/// Full tooltip and VoiceOver text for one calendar cell, including date,
+/// estimate, coverage, partial-today state and local/UTC note.
+priv fn trends_day_tooltip(day: TrendsDay, is_today: bool, local_available: bool) -> str {
+    let date = trends_date_label(day.day_index)
+    let phrase = if is_today { "Today, ${date}" } else { date }
+    let zone = trends_zone_note(local_available)
+    let pct = insights_percent_text(day.occupied_buckets, day.expected_buckets)
+    match day.kind {
+        .Future => "",
+        .Gap => {
+            if is_today {
+                "${phrase}: no System Load readings recorded yet (partial day, 0 of ${day.expected_buckets} five-minute intervals). ${zone}"
+            } else {
+                "${phrase}: no System Load readings recorded (gap, 0 of ${day.expected_buckets} five-minute intervals). ${zone}"
+            }
+        }
+        .Zero => {
+            let partial = if is_today { " Today is partial." } else { "" };
+            "${phrase}: 0.00 Wh estimated from recorded System Load (not battery drain); ${day.occupied_buckets} of ${day.expected_buckets} intervals recorded (${pct} coverage). Recorded zero, distinct from a gap.${partial} ${zone}"
+        }
+        .Measured => {
+            let partial = if is_today { " Today is partial." } else { "" };
+            "${phrase}: ${trends_wh_text(day.wh_hundredths)} estimated from recorded System Load (not battery drain); ${day.occupied_buckets} of ${day.expected_buckets} intervals recorded (${pct} coverage).${partial} ${zone}"
+        }
+    }
+}
+
+// --- Trends-only colors (History and Battery Info palettes stay untouched) --------
+
+/// Quartile heat fill for measured calendar days, with sufficient text contrast.
+/// Light: pale rose to Clot Crimson; dark: deep rose to Glow Red (#FF4D5C).
+priv fn trends_heat_color(dark: bool, level: u64, accent_fill: Obj) -> Option<Obj> needs { OverviewSys } {
+    if level >= 4u64 { return .Some(accent_fill) }
+    if dark {
+        if level <= 1u64 { history_rgba(71u64, 49u64, 56u64, 1.0f64) }
+        else if level == 2u64 { history_rgba(107u64, 54u64, 65u64, 1.0f64) }
+        else { history_rgba(147u64, 64u64, 78u64, 1.0f64) }
+    } else {
+        if level <= 1u64 { history_rgba(249u64, 233u64, 236u64, 1.0f64) }
+        else if level == 2u64 { history_rgba(242u64, 207u64, 213u64, 1.0f64) }
+        else { history_rgba(230u64, 164u64, 175u64, 1.0f64) }
+    }
+}
+
+/// Text on the heat fill: white on light crimson, deep ink on dark Glow Red,
+/// primary text on the paler levels (all at least 5:1).
+priv fn trends_heat_text_color(dark: bool, level: u64, pal: HistoryPalette) -> Option<Obj> needs { OverviewSys } {
+    if level >= 4u64 {
+        if dark { history_rgba(28u64, 16u64, 20u64, 1.0f64) } else { history_rgba(255u64, 255u64, 255u64, 1.0f64) }
+    } else {
+        .Some(pal.text_primary)
+    }
+}
+
+/// Neutral fill for a recorded day whose estimate rounds to zero, distinct
+/// from both the card background/gap outline and the rose heat scale.
+priv fn trends_zero_fill(dark: bool) -> Option<Obj> needs { OverviewSys } {
+    if dark { history_rgba(59u64, 62u64, 67u64, 1.0f64) } else { history_rgba(233u64, 228u64, 230u64, 1.0f64) }
+}
+
+/// Adds one rounded cell box with optional border, tooltip and VoiceOver label.
+priv fn trends_add_cell(
+    parent: Obj,
+    move frame: OverviewRect,
+    fill: Obj,
+    border: Obj,
+    border_width: f64,
+    radius: f64,
+    tip: Obj,
+) -> bool needs { ClotSys, OverviewSys } {
+    if fill.raw == 0u64 { return false }
+    let cls = OverviewSys.nsbox_cls()
+    if cls.raw == 0u64 { return false }
+    let .Some(allocated) = ClotSys.alloc(cls) else { return false }
+    if allocated.raw == 0u64 { return false }
+    let .Some(box) = OverviewSys.init_with_frame(allocated, move frame) else { return false }
+    if box.raw == 0u64 { return false }
+    OverviewSys.set_box_type(box, OVERVIEW_BOX_CUSTOM)
+    OverviewSys.set_title_position(box, OVERVIEW_BOX_TITLE_NONE)
+    OverviewSys.set_fill_color(box, fill)
+    OverviewSys.set_corner_radius(box, radius)
+    if border_width > 0.0f64 {
+        if border.raw == 0u64 {
+            ClotSys.objc_release(box)
+            return false
+        }
+        OverviewSys.set_border_type(box, OVERVIEW_BORDER_LINE)
+        OverviewSys.set_border_width(box, border_width)
+        OverviewSys.set_border_color(box, border)
+    } else {
+        OverviewSys.set_border_type(box, OVERVIEW_BORDER_NONE)
+        OverviewSys.set_border_width(box, 0.0f64)
+    }
+    if tip.raw != 0u64 {
+        ClotSys.set_accessibility_label(box, tip)
+        OverviewSys.set_tool_tip(box, tip)
+    }
+    OverviewSys.add_subview(parent, box)
+    ClotSys.objc_release(box)
+    true
+}
+
+// --- Trends page content view -------------------------------------------------------
+
+/// Builds the owned (+1) Trends content NSView, or None when any step fails.
+/// `data` is the recorded History snapshot (borrowed), `wall_now` is wall-clock
+/// epoch nanoseconds, `offset_seconds` is the local UTC offset (None uses UTC
+/// day boundaries and labels them as UTC), `history_state` and
+/// `history_save_failed` drive the existing subtitle/footer recovery copy.
+/// Caller holds an autorelease pool.
+priv fn trends_view(
+    target: Obj,
+    data: HistoryData,
+    wall_now: u64,
+    offset_seconds: Option<i64>,
+    history_state: HistoryState,
+    history_save_failed: bool,
+) -> Option<Obj> needs { ClotSys, PopSys, OverviewSys, std.mem.Arena } {
+    if target.raw == 0u64 { return .None }
+    let tok = ClotSys.pool_push()
+    defer pop_pool_opt(tok)
+
+    let dark = overview_is_dark()
+    let .Some(pal) = history_palette(dark) else { return .None }
+    let .Some(secondary) = insights_secondary(dark, pal) else { return .None }
+    let .Some(accent_fill) = insights_bar_color(dark, pal) else { return .None }
+    if secondary.raw == 0u64 || accent_fill.raw == 0u64 { return .None }
+    let .Some(zero_fill) = trends_zero_fill(dark) else { return .None }
+    if zero_fill.raw == 0u64 { return .None }
+
+    // OpenMono faces (SF fallback) resolved before any control is sized.
+    let .Some(font_title) = overview_font(false, 20.0f64, 0.3f64) else { return .None }
+    let .Some(font_subtitle) = overview_font(false, 10.5f64, 0.0f64) else { return .None }
+    let .Some(font_card) = overview_font(false, 12.5f64, 0.3f64) else { return .None }
+    let .Some(font_caption) = overview_font(false, 9.0f64, 0.0f64) else { return .None }
+    let .Some(font_axis) = overview_font(false, 9.0f64, 0.0f64) else { return .None }
+    let .Some(font_stat_small) = overview_font(true, 13.5f64, 0.3f64) else { return .None }
+    let .Some(font_body) = overview_font(false, 10.5f64, 0.0f64) else { return .None }
+    let .Some(font_body_small) = overview_font(false, 10.0f64, 0.0f64) else { return .None }
+    let .Some(font_small) = overview_font(false, 9.5f64, 0.0f64) else { return .None }
+    let .Some(font_cell) = overview_font(true, 10.5f64, 0.3f64) else { return .None }
+    let .Some(font_button) = overview_font(false, 12.0f64, 0.0f64) else { return .None }
+    let .Some(font_button_strong) = overview_font(false, 12.0f64, 0.3f64) else { return .None }
+
+    // --- Model: one daily_energy call (28 days), one capacity scan, one care scan ---
+    let local_available = offset_seconds.is_some()
+    let zone_note = trends_zone_note(local_available)
+    let calendar_opt = trends_calendar(data.loads, wall_now, offset_seconds)
+    let has_calendar = calendar_opt.is_some()
+    let day_cmp = match calendar_opt {
+        .Some(cal) => trends_day_compare(cal),
+        .None => trends_unavailable_compare(),
+    }
+    let week_cmp = match calendar_opt {
+        .Some(cal) => trends_week_compare(cal),
+        .None => trends_unavailable_compare(),
+    }
+    let cap_trend = trends_capacity_trend(data.capacity, wall_now)
+    let care = trends_care_guidance(data.levels, wall_now)
+
+    // Calendar summary counts for card accessibility.
+    let read_days: u64 = 0u64
+    let gap_days: u64 = 0u64
+    match calendar_opt {
+        .Some(cal) => {
+            let i: u64 = 0u64
+            while i <= cal.today_slot {
+                let d = cal.days[i]
+                if d.kind == .Gap { gap_days += 1u64 } else { read_days += 1u64 }
+                i += 1u64
+            }
+        }
+        .None => {}
+    }
+    let zone_a11y = if local_available { "" } else { " (UTC days; local time is unavailable)" }
+    let cal_energy_tip = "Estimated daily System Load energy in watt-hours for the last 4 weeks, not battery drain. Wall power can differ. Missing intervals are gaps and are never interpolated. Darker color indicates more recorded energy in light mode; brighter color indicates more in dark mode. Today is ringed and partial. ${zone_note}"
+    let zone = if local_available { "LOCAL" } else { "UTC" }
+    let cal_caption = match calendar_opt {
+        .Some(cal) => {
+            let (_, first_month, first_day) = insights_civil_from_days(cal.days[0].day_index)
+            let (_, last_month, last_day) = insights_civil_from_days(cal.today_index)
+            "${insights_month_name(first_month)} ${first_day} – ${insights_month_name(last_month)} ${last_day} · Wh · ${zone}"
+        }
+        .None => "Wh · ${zone}",
+    }
+    let cal_card_a11y = if !has_calendar {
+        "Daily system load calendar for the last 4 weeks${zone_a11y}: unavailable for the current clock or timezone"
+    } else {
+        "Daily system load calendar for the last 4 weeks${zone_a11y}: estimated System Load energy, not battery drain. ${read_days} days with readings and ${gap_days} days without readings; today is partial."
+    }
+    let cal_has_data = read_days > 0u64
+
+    // Comparisons copy and labels.
+    let day_headline = trends_compare_headline(day_cmp)
+    let week_headline = trends_compare_headline(week_cmp)
+    let day_detail = if has_calendar { trends_compare_detail(day_cmp) } else { "Daily energy unavailable" }
+    let week_detail = if has_calendar { trends_compare_detail(week_cmp) } else { "Daily energy unavailable" }
+    let day_tip = match calendar_opt {
+        .Some(cal) => {
+            let today = cal.today_slot
+            let cur_day = cal.days[today - 1u64].day_index
+            let prev_day = cal.days[today - 2u64].day_index
+            let cur_label = "Last complete day (${trends_date_label(cur_day)})"
+            let prev_label = "Prior day (${trends_date_label(prev_day)})"
+            trends_compare_tooltip(day_cmp, cur_label, prev_label, zone_note)
+        }
+        .None => "Daily energy is unavailable for the current clock or timezone, so the last complete day cannot be compared. ${zone_note}",
+    }
+    let week_tip = match calendar_opt {
+        .Some(cal) => {
+            let today = cal.today_slot
+            let cur_start = cal.days[today - 7u64].day_index
+            let cur_end = cal.days[today - 1u64].day_index
+            let prev_start = cal.days[today - 14u64].day_index
+            let prev_end = cal.days[today - 8u64].day_index
+            let cur_label = "Last 7 complete days (${trends_date_label(cur_start)} to ${trends_date_label(cur_end)})"
+            let prev_label = "Preceding 7 days (${trends_date_label(prev_start)} to ${trends_date_label(prev_end)})"
+            trends_compare_tooltip(week_cmp, cur_label, prev_label, zone_note)
+        }
+        .None => "Daily energy is unavailable for the current clock or timezone, so the last 7 complete days cannot be compared. ${zone_note}",
+    }
+    let cmp_tip = "Complete days only; today's partial day is excluded. Day comparison: last complete day vs the day before. Week comparison: the 7 complete days ending yesterday vs the preceding 7 days. Changes are withheld when either side has no readings, coverage is below 50%, or coverage differs by more than 15 percentage points. Estimates use recorded System Load, not battery drain; wall power can differ; gaps are never interpolated. ${zone_note}"
+    let cmp_card_a11y = "Comparisons of recorded complete days. Last complete day: ${day_headline}, ${day_detail}. Last 7 complete days: ${week_headline}, ${week_detail}."
+
+    // Capacity copy.
+    let cap_headline = trends_capacity_headline(cap_trend)
+    let cap_detail = trends_capacity_detail(cap_trend)
+    let cap_note = trends_capacity_note(cap_trend)
+    let cap_caption = if cap_trend.design_mah > 0u32 {
+        "DESIGN ${cap_trend.design_mah} mAh · 30 DAYS"
+    } else { "LAST 30 DAYS" }
+    let cap_age = if cap_trend.latest_ns > 0u64 && wall_now >= cap_trend.latest_ns {
+        let minutes = (wall_now - cap_trend.latest_ns) / 60_000_000_000u64
+        history_ago_text(minutes)
+    } else { "" };
+    let cap_tip = trends_capacity_tooltip(cap_trend, cap_age)
+
+    // Care copy.
+    let care_obs = trends_care_observation(care)
+    let care_advice = trends_care_advice(care)
+    let care_cover = trends_care_coverage(care)
+    let care_tip = trends_care_tooltip(care)
+    let care_card_a11y = "${care_obs} ${care_advice} ${care_cover}"
+
+    // Convenience-constructed buttons are autoreleased; build and measure before the root.
+    let .Some(done_button) = insights_done_button(target, font_button, pal.text_primary) else { return .None }
+    let done_measured = PopSys.popui_frame(done_button)
+    let done_w = if done_measured.size.width > 0.0f64 { done_measured.size.width } else { TRENDS_DONE_FALLBACK_W }
+    let done_h = if done_measured.size.height > 0.0f64 { done_measured.size.height } else { TRENDS_DONE_FALLBACK_H }
+    let done_x = TRENDS_WIDTH - TRENDS_MARGIN - done_w
+    let done_top = TRENDS_BUTTON_CENTER - done_h / 2.0f64
+    let .Some(export_button) = insights_export_button(target, font_button_strong, pal.accent) else { return .None }
+    let export_measured = PopSys.popui_frame(export_button)
+    let export_w = if export_measured.size.width > 0.0f64 { export_measured.size.width } else { TRENDS_EXPORT_FALLBACK_W }
+    let export_h = if export_measured.size.height > 0.0f64 { export_measured.size.height } else { TRENDS_EXPORT_FALLBACK_H }
+    let export_x = done_x - TRENDS_BUTTON_GAP - export_w
+    let export_top = TRENDS_BUTTON_CENTER - export_h / 2.0f64
+
+    // Retained page button from the shared helper; defer balances the helper's retain.
+    let .Some(page_button) = insights_page_button(target, font_button, pal.text_primary, true) else { return .None }
+    defer ClotSys.objc_release(page_button)
+
+    // --- Owned (+1) root view ----------------------------------------------------------
+    let view_cls = OverviewSys.nsview_cls()
+    if view_cls.raw == 0u64 { return .None }
+    let .Some(allocated) = ClotSys.alloc(view_cls) else { return .None }
+    if allocated.raw == 0u64 { return .None }
+    let root_frame = overview_rect(0.0f64, 0.0f64, TRENDS_WIDTH, TRENDS_HEIGHT, TRENDS_HEIGHT)
+    let .Some(root) = OverviewSys.init_with_frame(allocated, move root_frame) else { return .None }
+    if root.raw == 0u64 { return .None }
+    let root_a11y = nsstr("Battery Info Trends")
+    if root_a11y.raw == 0u64 { return insights_discard(root) }
+    ClotSys.set_accessibility_label(root, root_a11y)
+    style_surface(root, dark)
+    let background = overview_rect(0.0f64, 0.0f64, TRENDS_WIDTH, TRENDS_HEIGHT, TRENDS_HEIGHT)
+    if !overview_add_box(root, move background, pal.canvas, pal.canvas, 0.0f64, false, null_obj()) {
+        return insights_discard(root)
+    }
+
+    // --- Header: title, existing subtitle helper and Overview page button --------------
+    let subtitle_text = insights_subtitle_text(history_state, history_save_failed)
+    let subtitle_a11y = insights_subtitle_a11y(history_state, history_save_failed)
+    let subtitle_tip = insights_subtitle_tip(history_state, history_save_failed)
+    let header_ok = insights_add_text(root, TRENDS_MARGIN, TRENDS_TITLE_TOP, TRENDS_TITLE_W, TRENDS_TITLE_H, "Trends", "", font_title, pal.text_primary, OVERVIEW_ALIGN_LEFT, "")
+        && insights_add_text(root, TRENDS_MARGIN, TRENDS_SUBTITLE_TOP, TRENDS_INNER, TRENDS_SUBTITLE_H, subtitle_text, subtitle_a11y, font_subtitle, secondary, OVERVIEW_ALIGN_LEFT, subtitle_tip)
+    if !header_ok { return insights_discard(root) }
+    let page_frame = overview_rect(TRENDS_PAGE_X, TRENDS_PAGE_TOP, TRENDS_PAGE_W, TRENDS_PAGE_H, TRENDS_HEIGHT)
+    OverviewSys.set_frame(page_button, move page_frame)
+    OverviewSys.add_subview(root, page_button)
+
+    // --- Card 1: Daily System Load 4-week calendar --------------------------------------
+    let cal_card = overview_rect(TRENDS_MARGIN, TRENDS_CAL_TOP, TRENDS_INNER, TRENDS_CAL_H, TRENDS_HEIGHT)
+    let cal_card_a11y_obj = nsstr(cal_card_a11y)
+    if cal_card_a11y_obj.raw == 0u64 { return insights_discard(root) }
+    if !overview_add_box(root, move cal_card, pal.card, pal.card_border, TRENDS_CARD_RADIUS, true, cal_card_a11y_obj) {
+        return insights_discard(root)
+    }
+    let cal_title_ok = insights_add_text(root, TRENDS_TEXT_X, TRENDS_CAL_TOP + TRENDS_CARD_TITLE_TOP, TRENDS_CAL_TITLE_W, TRENDS_CARD_TITLE_H, "Daily System Load", "", font_card, pal.text_primary, OVERVIEW_ALIGN_LEFT, cal_energy_tip)
+        && insights_add_text(root, TRENDS_CAL_CAPTION_X, TRENDS_CAL_TOP + TRENDS_CARD_CAPTION_TOP, TRENDS_CAL_CAPTION_W, TRENDS_CARD_CAPTION_H, cal_caption, "", font_caption, secondary, OVERVIEW_ALIGN_RIGHT, cal_energy_tip)
+    if !cal_title_ok { return insights_discard(root) }
+
+    if !has_calendar {
+        if !insights_add_text(root, TRENDS_TEXT_X, TRENDS_CAL_TOP + TRENDS_CAL_PLACEHOLDER_TOP, TRENDS_TEXT_W, TRENDS_CAL_PLACEHOLDER_H, "Daily system load is unavailable for the current clock or timezone.", "", font_body, secondary, OVERVIEW_ALIGN_LEFT, "Daily system load is unavailable for the current clock or timezone, so no calendar estimate can be shown. No readings are invented.") {
+            return insights_discard(root)
+        }
+    } else {
+        let .Some(cal) = calendar_opt else { return insights_discard(root) }
+        // Weekday headers.
+        let col: u64 = 0u64
+        while col < 7u64 {
+            let hx = TRENDS_TEXT_X + col.to_f64() * TRENDS_CAL_COL_STEP
+            if !insights_add_text(root, hx, TRENDS_CAL_TOP + TRENDS_CAL_WEEKDAY_TOP, TRENDS_CAL_CELL_W, TRENDS_CAL_WEEKDAY_H, trends_weekday_header(col), "", font_axis, secondary, TRENDS_ALIGN_CENTER, "") {
+                return insights_discard(root)
+            }
+            col += 1u64
+        }
+        // Cells: outlined – is a gap; neutral filled 0.0 is a recorded zero.
+        let slot: u64 = 0u64
+        while slot < TRENDS_CALENDAR_DAYS {
+            let d = cal.days[slot]
+            if d.kind != .Future {
+                let row = slot / 7u64
+                let c = slot % 7u64
+                let cx = TRENDS_TEXT_X + c.to_f64() * TRENDS_CAL_COL_STEP
+                let cy = TRENDS_CAL_TOP + TRENDS_CAL_GRID_TOP + row.to_f64() * TRENDS_CAL_ROW_STEP
+                let is_today = slot == cal.today_slot
+                let tip_str = trends_day_tooltip(d, is_today, local_available)
+                let tip_obj = nsstr(tip_str)
+                if tip_obj.raw == 0u64 { return insights_discard(root) }
+                if is_today {
+                    let ring = overview_rect(cx - TRENDS_RING_PAD_X, cy - TRENDS_RING_PAD_Y, TRENDS_CAL_CELL_W + 2.0f64 * TRENDS_RING_PAD_X, TRENDS_CAL_CELL_H + 2.0f64 * TRENDS_RING_PAD_Y, TRENDS_HEIGHT)
+                    if !trends_add_cell(root, move ring, pal.card, accent_fill, TRENDS_RING_WIDTH, TRENDS_RING_RADIUS, null_obj()) {
+                        return insights_discard(root)
+                    }
+                }
+                let cell_frame = overview_rect(cx, cy, TRENDS_CAL_CELL_W, TRENDS_CAL_CELL_H, TRENDS_HEIGHT)
+                let value_text = match d.kind {
+                    .Gap => "–",
+                    .Zero => "0.0",
+                    .Measured => trends_cell_value_text(d.wh_hundredths),
+                    .Future => "",
+                }
+                let cell_ok = match d.kind {
+                    .Gap => trends_add_cell(root, move cell_frame, pal.card, secondary, 1.0f64, TRENDS_CAL_CELL_RADIUS, tip_obj),
+                    .Zero => trends_add_cell(root, move cell_frame, zero_fill, pal.card, 0.0f64, TRENDS_CAL_CELL_RADIUS, tip_obj),
+                    .Measured => {
+                        let lvl = if d.heat_level == 0u64 { 1u64 } else { d.heat_level }
+                        let .Some(fill) = trends_heat_color(dark, lvl, accent_fill) else { return insights_discard(root) }
+                        trends_add_cell(root, move cell_frame, fill, pal.card, 0.0f64, TRENDS_CAL_CELL_RADIUS, tip_obj)
+                    }
+                    .Future => false,
+                }
+                if !cell_ok { return insights_discard(root) }
+                let label_color = match d.kind {
+                    .Gap => secondary,
+                    .Zero => pal.text_primary,
+                    .Measured => {
+                        let lvl = if d.heat_level == 0u64 { 1u64 } else { d.heat_level }
+                        match trends_heat_text_color(dark, lvl, pal) {
+                            .Some(color) => color,
+                            .None => pal.text_primary,
+                        }
+                    }
+                    .Future => secondary,
+                }
+                let (_, _, dom) = insights_civil_from_days(d.day_index)
+                let dom_text = "${dom}"
+                let date_ok = insights_add_text(root, cx, cy + TRENDS_CAL_DATE_TOP, TRENDS_CAL_CELL_W, TRENDS_CAL_DATE_H, dom_text, "", font_axis, label_color, TRENDS_ALIGN_CENTER, tip_str)
+                let value_ok = insights_add_text(root, cx, cy + TRENDS_CAL_VALUE_TOP, TRENDS_CAL_CELL_W, TRENDS_CAL_VALUE_H, value_text, "", font_cell, label_color, TRENDS_ALIGN_CENTER, tip_str)
+                if !date_ok || !value_ok { return insights_discard(root) }
+            }
+            slot += 1u64
+        }
+        let legend = if cal_has_data {
+            "Estimated Wh · – = no readings · ring = today (partial)"
+        } else {
+            "No readings yet · – = gap · ring = today (partial)"
+        };
+        let legend_tip = if cal_has_data {
+            "Cell color shows estimated daily System Load Wh relative to the largest day shown. An outlined cell with – is a gap with no readings, distinct from a filled 0.0 cell for a recorded day whose estimate rounds to zero. The ring marks today, which is partial. Full dates, estimates and coverage are in each cell's tooltip and VoiceOver label."
+        } else {
+            "No System Load readings were recorded in the displayed weeks. Empty outlined cells are gaps, not zero estimates; dates and coverage are in each cell's tooltip and VoiceOver label."
+        };
+        if !insights_add_text(root, TRENDS_TEXT_X, TRENDS_CAL_TOP + TRENDS_CAL_LEGEND_TOP, TRENDS_TEXT_W, TRENDS_CAL_LEGEND_H, legend, "", font_small, secondary, OVERVIEW_ALIGN_LEFT, legend_tip) {
+            return insights_discard(root)
+        }
+    }
+
+    // --- Card 2: Comparisons ------------------------------------------------------------
+    let cmp_card = overview_rect(TRENDS_MARGIN, TRENDS_CMP_TOP, TRENDS_INNER, TRENDS_CMP_H, TRENDS_HEIGHT)
+    let cmp_a11y_obj = nsstr(cmp_card_a11y)
+    if cmp_a11y_obj.raw == 0u64 { return insights_discard(root) }
+    if !overview_add_box(root, move cmp_card, pal.card, pal.card_border, TRENDS_CARD_RADIUS, true, cmp_a11y_obj) {
+        return insights_discard(root)
+    }
+    let cmp_title_ok = insights_add_text(root, TRENDS_TEXT_X, TRENDS_CMP_TOP + TRENDS_CARD_TITLE_TOP, TRENDS_CMP_TITLE_W, TRENDS_CARD_TITLE_H, "Comparisons", "", font_card, pal.text_primary, OVERVIEW_ALIGN_LEFT, cmp_tip)
+        && insights_add_text(root, TRENDS_CMP_CAPTION_X, TRENDS_CMP_TOP + TRENDS_CARD_CAPTION_TOP, TRENDS_CMP_CAPTION_W, TRENDS_CARD_CAPTION_H, "COMPLETE DAYS ONLY", "", font_caption, secondary, OVERVIEW_ALIGN_RIGHT, cmp_tip)
+    if !cmp_title_ok { return insights_discard(root) }
+    let divider = overview_rect(TRENDS_CMP_DIVIDER_X, TRENDS_CMP_TOP + TRENDS_CMP_DIVIDER_TOP, 1.0f64, TRENDS_CMP_DIVIDER_H, TRENDS_HEIGHT)
+    if !overview_add_box(root, move divider, pal.hairline, pal.hairline, 0.0f64, false, null_obj()) {
+        return insights_discard(root)
+    }
+    let day_ok = insights_add_text(root, TRENDS_CMP_LEFT_X, TRENDS_CMP_TOP + TRENDS_CMP_CAPTION_TOP, TRENDS_CMP_LEFT_W, TRENDS_CMP_CAPTION_H, "LAST COMPLETE DAY", "", font_caption, secondary, OVERVIEW_ALIGN_LEFT, day_tip)
+        && insights_add_text(root, TRENDS_CMP_LEFT_X, TRENDS_CMP_TOP + TRENDS_CMP_VALUE_TOP, TRENDS_CMP_LEFT_W, TRENDS_CMP_VALUE_H, day_headline, day_tip, font_stat_small, pal.text_primary, OVERVIEW_ALIGN_LEFT, day_tip)
+        && insights_add_text(root, TRENDS_CMP_LEFT_X, TRENDS_CMP_TOP + TRENDS_CMP_DETAIL_TOP, TRENDS_CMP_LEFT_W, TRENDS_CMP_DETAIL_H, day_detail, "", font_small, secondary, OVERVIEW_ALIGN_LEFT, day_tip)
+    if !day_ok { return insights_discard(root) }
+    let week_ok = insights_add_text(root, TRENDS_CMP_RIGHT_X, TRENDS_CMP_TOP + TRENDS_CMP_CAPTION_TOP, TRENDS_CMP_RIGHT_W, TRENDS_CMP_CAPTION_H, "LAST 7 COMPLETE DAYS", "", font_caption, secondary, OVERVIEW_ALIGN_LEFT, week_tip)
+        && insights_add_text(root, TRENDS_CMP_RIGHT_X, TRENDS_CMP_TOP + TRENDS_CMP_VALUE_TOP, TRENDS_CMP_RIGHT_W, TRENDS_CMP_VALUE_H, week_headline, week_tip, font_stat_small, pal.text_primary, OVERVIEW_ALIGN_LEFT, week_tip)
+        && insights_add_text(root, TRENDS_CMP_RIGHT_X, TRENDS_CMP_TOP + TRENDS_CMP_DETAIL_TOP, TRENDS_CMP_RIGHT_W, TRENDS_CMP_DETAIL_H, week_detail, "", font_small, secondary, OVERVIEW_ALIGN_LEFT, week_tip)
+    if !week_ok { return insights_discard(root) }
+
+    // --- Card 3: Full Capacity Trend ----------------------------------------------------
+    let cap_card = overview_rect(TRENDS_MARGIN, TRENDS_CAP_TOP, TRENDS_INNER, TRENDS_CAP_H, TRENDS_HEIGHT)
+    let cap_a11y_obj = nsstr(cap_tip)
+    if cap_a11y_obj.raw == 0u64 { return insights_discard(root) }
+    if !overview_add_box(root, move cap_card, pal.card, pal.card_border, TRENDS_CARD_RADIUS, true, cap_a11y_obj) {
+        return insights_discard(root)
+    }
+    let cap_title_ok = insights_add_text(root, TRENDS_TEXT_X, TRENDS_CAP_TOP + TRENDS_CARD_TITLE_TOP, TRENDS_CAP_TITLE_W, TRENDS_CARD_TITLE_H, "Full Capacity Trend", "", font_card, pal.text_primary, OVERVIEW_ALIGN_LEFT, cap_tip)
+        && insights_add_text(root, TRENDS_CAP_CAPTION_X, TRENDS_CAP_TOP + TRENDS_CARD_CAPTION_TOP, TRENDS_CAP_CAPTION_W, TRENDS_CARD_CAPTION_H, cap_caption, "", font_caption, secondary, OVERVIEW_ALIGN_RIGHT, cap_tip)
+    if !cap_title_ok { return insights_discard(root) }
+    let cap_body_ok = insights_add_text(root, TRENDS_TEXT_X, TRENDS_CAP_TOP + TRENDS_CAP_HEADLINE_TOP, TRENDS_TEXT_W, TRENDS_CAP_HEADLINE_H, cap_headline, cap_tip, font_stat_small, pal.text_primary, OVERVIEW_ALIGN_LEFT, cap_tip)
+        && insights_add_text(root, TRENDS_TEXT_X, TRENDS_CAP_TOP + TRENDS_CAP_DETAIL_TOP, TRENDS_TEXT_W, TRENDS_CAP_DETAIL_H, cap_detail, "", font_body_small, secondary, OVERVIEW_ALIGN_LEFT, cap_tip)
+        && insights_add_text(root, TRENDS_TEXT_X, TRENDS_CAP_TOP + TRENDS_CAP_NOTE_TOP, TRENDS_TEXT_W, TRENDS_CAP_NOTE_H, cap_note, "", font_small, secondary, OVERVIEW_ALIGN_LEFT, cap_tip)
+    if !cap_body_ok { return insights_discard(root) }
+
+    // --- Card 4: Contextual Battery Care ------------------------------------------------
+    let care_card = overview_rect(TRENDS_MARGIN, TRENDS_CARE_TOP, TRENDS_INNER, TRENDS_CARE_H, TRENDS_HEIGHT)
+    let care_a11y_obj = nsstr(care_card_a11y)
+    if care_a11y_obj.raw == 0u64 { return insights_discard(root) }
+    if !overview_add_box(root, move care_card, pal.card, pal.card_border, TRENDS_CARD_RADIUS, true, care_a11y_obj) {
+        return insights_discard(root)
+    }
+    let care_title_ok = insights_add_text(root, TRENDS_TEXT_X, TRENDS_CARE_TOP + TRENDS_CARD_TITLE_TOP, TRENDS_CARE_TITLE_W, TRENDS_CARD_TITLE_H, "Battery Care", "", font_card, pal.text_primary, OVERVIEW_ALIGN_LEFT, care_tip)
+        && insights_add_text(root, TRENDS_CARE_CAPTION_X, TRENDS_CARE_TOP + TRENDS_CARD_CAPTION_TOP, TRENDS_CARE_CAPTION_W, TRENDS_CARD_CAPTION_H, "FROM RECORDED OBSERVATIONS", "", font_caption, secondary, OVERVIEW_ALIGN_RIGHT, care_tip)
+    if !care_title_ok { return insights_discard(root) }
+    let care_obs_color = if care.tone == .Empty || care.tone == .Sparse { secondary } else { pal.text_primary }
+    let care_body_ok = insights_add_text(root, TRENDS_TEXT_X, TRENDS_CARE_TOP + TRENDS_CARE_OBS_TOP, TRENDS_TEXT_W, TRENDS_CARE_OBS_H, care_obs, care_tip, font_body, care_obs_color, OVERVIEW_ALIGN_LEFT, care_tip)
+        && insights_add_text(root, TRENDS_TEXT_X, TRENDS_CARE_TOP + TRENDS_CARE_ADVICE_TOP, TRENDS_TEXT_W, TRENDS_CARE_ADVICE_H, care_advice, "", font_small, secondary, OVERVIEW_ALIGN_LEFT, care_tip)
+        && insights_add_text(root, TRENDS_TEXT_X, TRENDS_CARE_TOP + TRENDS_CARE_COVER_TOP, TRENDS_TEXT_W, TRENDS_CARE_COVER_H, care_cover, "", font_small, secondary, OVERVIEW_ALIGN_LEFT, care_tip)
+    if !care_body_ok { return insights_discard(root) }
+
+    // --- Footer: existing estimates/recovery note, Export CSV… and Done -----------------
+    let footer_rule = overview_rect(TRENDS_MARGIN, TRENDS_FOOTER_RULE_TOP, TRENDS_INNER, 1.0f64, TRENDS_HEIGHT)
+    if !overview_add_box(root, move footer_rule, pal.hairline, pal.hairline, 0.0f64, false, null_obj()) {
+        return insights_discard(root)
+    }
+    let footer_tip = insights_footer_tip(history_state, history_save_failed)
+    let footer_text = insights_footer_text(history_state, history_save_failed)
+    if !insights_add_text(root, TRENDS_MARGIN, TRENDS_FOOTER_NOTE_TOP, TRENDS_INNER, TRENDS_FOOTER_NOTE_H, footer_text, "", font_small, secondary, OVERVIEW_ALIGN_LEFT, footer_tip) {
+        return insights_discard(root)
+    }
+    let done_frame = overview_rect(done_x, done_top, done_w, done_h, TRENDS_HEIGHT)
+    OverviewSys.set_frame(done_button, move done_frame)
+    OverviewSys.add_subview(root, done_button)
+    let export_frame = overview_rect(export_x, export_top, export_w, export_h, TRENDS_HEIGHT)
+    OverviewSys.set_frame(export_button, move export_frame)
+    OverviewSys.add_subview(root, export_button)
+
+    .Some(root)
+}

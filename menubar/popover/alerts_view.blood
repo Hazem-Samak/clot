@@ -7,7 +7,7 @@ namespace clot
 // --- Geometry -------------------------------------------------------------------------------
 
 priv const ALERTS_WIDTH: f64 = 440.0f64
-priv const ALERTS_HEIGHT: f64 = 586.0f64
+priv const ALERTS_HEIGHT: f64 = 672.0f64
 priv const ALERTS_CARD_X: f64 = 24.0f64
 priv const ALERTS_CARD_W: f64 = 392.0f64
 priv const ALERTS_CARD_RADIUS: f64 = 12.0f64
@@ -49,6 +49,16 @@ priv const ALERTS_THRESHOLD_SEGMENT_W: f64 = 70.0f64
 priv const ALERTS_THRESHOLD_FALLBACK_W: f64 = 350.0f64
 priv const ALERTS_THRESHOLD_FALLBACK_H: f64 = 24.0f64
 
+/// Charging-only quiet hours and cooldown card: two compact 38 pt rows.
+priv const ALERTS_PACING_H: f64 = 76.0f64
+priv const ALERTS_PACING_ROW_H: f64 = 38.0f64
+priv const ALERTS_PACING_TITLE_OFFSET: f64 = 2.0f64
+priv const ALERTS_PACING_DESC_OFFSET: f64 = 20.0f64
+priv const ALERTS_PACING_PICKER_GAP: f64 = 8.0f64
+priv const ALERTS_PACING_SEGMENT_W: f64 = 52.0f64
+priv const ALERTS_PACING_FALLBACK_W: f64 = 156.0f64
+priv const ALERTS_PACING_FALLBACK_H: f64 = 24.0f64
+
 /// Footer: quiet System Settings button on the left, crimson Done on the right.
 priv const ALERTS_FOOTER_BOTTOM: f64 = 18.0f64
 priv const ALERTS_SYSTEM_MIN_W: f64 = 150.0f64
@@ -85,6 +95,13 @@ priv const ALERTS_THRESHOLD_DESC: str = "Choose when to get a low battery alert.
 priv const ALERTS_THRESHOLD_HELP: str = "Choose the battery level that triggers the Low Battery alert."
 priv const DAILY_TITLE: str = "Daily Limit Reminder"
 priv const DAILY_HELP: str = "Ask macOS for a daily reminder to review your charge limit. Clot never changes it automatically."
+
+priv const ALERTS_QUIET_TITLE: str = "Quiet hours"
+priv const ALERTS_QUIET_DESC: str = "Charging start/stop only."
+priv const ALERTS_QUIET_HELP: str = "Pause Charging Started and Charging Stopped alerts during local quiet hours. Low battery, charge limit and daily reminders are unaffected."
+priv const ALERTS_COOLDOWN_TITLE: str = "Cooldown"
+priv const ALERTS_COOLDOWN_DESC: str = "Repeat start/stop alerts."
+priv const ALERTS_COOLDOWN_HELP: str = "Limit repeated Charging Started or Charging Stopped alerts of the same kind. The opposite transition and other alerts are unaffected."
 
 priv const ALERTS_SYSTEM_TITLE: str = "System Settings…"
 priv const ALERTS_SYSTEM_A11Y: str = "Open System Settings Notifications"
@@ -161,6 +178,7 @@ priv fn alert_discard(root: Obj) -> Option<Obj> needs { ClotSys } {
 /// Builds the owned (+1) notifications content NSView, or None when any step fails.
 ///
 /// prefs supplies the four independent alert switches and the low battery threshold.
+/// quiet_mode is 0 off, 1 22-07, 2 23-08; cooldown_minutes is 0 off, 5 or 15.
 /// status is the short permission/availability line supplied by the controller.
 ///
 /// Caller holds an autorelease pool. This function never reads or writes preferences.
@@ -186,6 +204,15 @@ priv fn alerts_view(target: Obj, prefs: AlertPrefs, status: str, daily: Reminder
     let picker_w = pref_at_least(pref_measure_width(threshold_picker, ALERTS_THRESHOLD_FALLBACK_W), ALERTS_THRESHOLD_FALLBACK_W)
     let picker_h = pref_at_least(pref_measure_height(threshold_picker, ALERTS_THRESHOLD_FALLBACK_H), ALERTS_THRESHOLD_FALLBACK_H)
 
+    let quiet_selected = alert_quiet_index(prefs.quiet_mode)
+    let cooldown_selected = alert_cooldown_index(prefs.cooldown_minutes)
+    let .Some(quiet_picker) = pref_segmented_picker(target, ClotSys.sel_register_name(c"clotAlertQuiet:"), quiet_selected, ALERTS_QUIET_TITLE, ALERTS_QUIET_HELP, ["Off", "22–07", "23–08"], ALERTS_PACING_SEGMENT_W, font_label, pal.accent) else { return .None }
+    let quiet_w = pref_at_least(pref_measure_width(quiet_picker, ALERTS_PACING_FALLBACK_W), ALERTS_PACING_FALLBACK_W)
+    let quiet_h = pref_at_least(pref_measure_height(quiet_picker, ALERTS_PACING_FALLBACK_H), ALERTS_PACING_FALLBACK_H)
+    let .Some(cooldown_picker) = pref_segmented_picker(target, ClotSys.sel_register_name(c"clotAlertCooldown:"), cooldown_selected, ALERTS_COOLDOWN_TITLE, ALERTS_COOLDOWN_HELP, ["Off", "5 min", "15 min"], ALERTS_PACING_SEGMENT_W, font_label, pal.accent) else { return .None }
+    let cooldown_w = pref_at_least(pref_measure_width(cooldown_picker, ALERTS_PACING_FALLBACK_W), ALERTS_PACING_FALLBACK_W)
+    let cooldown_h = pref_at_least(pref_measure_height(cooldown_picker, ALERTS_PACING_FALLBACK_H), ALERTS_PACING_FALLBACK_H)
+
     let .Some(system_button) = pop_footer_button(ALERTS_SYSTEM_TITLE, "gearshape", target, ClotSys.sel_register_name(c"clotAlertSystem:"), font_button, pal.text_primary, "", ALERTS_SYSTEM_A11Y, ALERTS_SYSTEM_HELP) else { return .None }
     let system_w = pref_at_least(pref_measure_width(system_button, ALERTS_SYSTEM_MIN_W), ALERTS_SYSTEM_MIN_W)
     let system_h = pref_at_least(pref_measure_height(system_button, ALERTS_SYSTEM_MIN_H), ALERTS_SYSTEM_MIN_H)
@@ -210,7 +237,9 @@ priv fn alerts_view(target: Obj, prefs: AlertPrefs, status: str, daily: Reminder
     let cluster_h = rows_bottom - ALERTS_CLUSTER_TOP
     let threshold_top = rows_bottom + ALERTS_CARD_GAP
     let threshold_h = ALERTS_THRESHOLD_PICKER_OFFSET + picker_h + ALERTS_THRESHOLD_BOTTOM_PAD
-    let daily_top = threshold_top + threshold_h + ALERTS_CARD_GAP
+    let pacing_top = threshold_top + threshold_h + ALERTS_CARD_GAP
+    let pacing_h = ALERTS_PACING_H
+    let daily_top = pacing_top + pacing_h + ALERTS_CARD_GAP
     let centered_x = ALERTS_TEXT_X + (ALERTS_TEXT_W - picker_w) / 2.0f64
     let picker_x = if centered_x > ALERTS_TEXT_X { centered_x } else { ALERTS_TEXT_X }
     let footer_h = if done_h > system_h { done_h } else { system_h }
@@ -274,6 +303,35 @@ priv fn alerts_view(target: Obj, prefs: AlertPrefs, status: str, daily: Reminder
     let picker_frame = overview_rect(picker_x, threshold_top + ALERTS_THRESHOLD_PICKER_OFFSET, picker_w, picker_h, ALERTS_HEIGHT)
     OverviewSys.set_frame(threshold_picker, move picker_frame)
     OverviewSys.add_subview(root, threshold_picker)
+
+    // --- Charging alert quiet hours and cooldown card ----------------------------------------
+    let pacing_a11y = nsstr("Charging alert settings")
+    if pacing_a11y.raw == 0u64 { return alert_discard(root) }
+    let pacing_frame = overview_rect(ALERTS_CARD_X, pacing_top, ALERTS_CARD_W, pacing_h, ALERTS_HEIGHT)
+    if !overview_add_box(root, move pacing_frame, pal.card_fill, pal.card_border, ALERTS_CARD_RADIUS, true, pacing_a11y) { return alert_discard(root) }
+    let pacing_row2_top = pacing_top + ALERTS_PACING_ROW_H
+    let pacing_sep_frame = overview_rect(ALERTS_TEXT_X, pacing_row2_top, ALERTS_TEXT_W, ALERTS_SEPARATOR_H, ALERTS_HEIGHT)
+    if !overview_add_box(root, move pacing_sep_frame, pal.separator, pal.separator, 0.0f64, false, null_obj()) { return alert_discard(root) }
+
+    let pacing_usable_w = ALERTS_TEXT_RIGHT - ALERTS_TEXT_X - ALERTS_PACING_PICKER_GAP
+    let quiet_label_w = pacing_usable_w - quiet_w
+    let cooldown_label_w = pacing_usable_w - cooldown_w
+    if quiet_label_w <= 0.0f64 || cooldown_label_w <= 0.0f64 { return alert_discard(root) }
+    if !alert_add_label(root, ALERTS_TEXT_X, pacing_top + ALERTS_PACING_TITLE_OFFSET, quiet_label_w, ALERTS_ROW_TITLE_H, ALERTS_QUIET_TITLE, font_label, pal.text_primary, ALERTS_ALIGN_LEFT, ALERTS_QUIET_HELP) ||
+        !alert_add_label(root, ALERTS_TEXT_X, pacing_top + ALERTS_PACING_DESC_OFFSET, quiet_label_w, ALERTS_ROW_DESC_H, ALERTS_QUIET_DESC, font_body, pal.text_secondary, ALERTS_ALIGN_LEFT, "") ||
+        !alert_add_label(root, ALERTS_TEXT_X, pacing_row2_top + ALERTS_PACING_TITLE_OFFSET, cooldown_label_w, ALERTS_ROW_TITLE_H, ALERTS_COOLDOWN_TITLE, font_label, pal.text_primary, ALERTS_ALIGN_LEFT, ALERTS_COOLDOWN_HELP) ||
+        !alert_add_label(root, ALERTS_TEXT_X, pacing_row2_top + ALERTS_PACING_DESC_OFFSET, cooldown_label_w, ALERTS_ROW_DESC_H, ALERTS_COOLDOWN_DESC, font_body, pal.text_secondary, ALERTS_ALIGN_LEFT, "") { return alert_discard(root) }
+
+    let quiet_x = ALERTS_TEXT_RIGHT - quiet_w
+    let quiet_top = pacing_top + (ALERTS_PACING_ROW_H - quiet_h) / 2.0f64
+    let quiet_frame = overview_rect(quiet_x, quiet_top, quiet_w, quiet_h, ALERTS_HEIGHT)
+    OverviewSys.set_frame(quiet_picker, move quiet_frame)
+    OverviewSys.add_subview(root, quiet_picker)
+    let cooldown_x = ALERTS_TEXT_RIGHT - cooldown_w
+    let cooldown_top = pacing_row2_top + (ALERTS_PACING_ROW_H - cooldown_h) / 2.0f64
+    let cooldown_frame = overview_rect(cooldown_x, cooldown_top, cooldown_w, cooldown_h, ALERTS_HEIGHT)
+    OverviewSys.set_frame(cooldown_picker, move cooldown_frame)
+    OverviewSys.add_subview(root, cooldown_picker)
 
     // Keep both time menus available so choosing a time never requires permission.
     let daily_frame = overview_rect(ALERTS_CARD_X, daily_top, ALERTS_CARD_W, 96.0f64, ALERTS_HEIGHT)

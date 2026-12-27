@@ -1,7 +1,7 @@
 # Offline native layout smoke check
 
 Standalone, opt-in check for the real Blood view factories behind Settings,
-onboarding, History and Battery Info. It constructs the production AppKit
+Notifications, onboarding, History and both Battery Info pages. It constructs the production AppKit
 views offscreen with deterministic synthetic History data, in light and dark
 appearances, and checks layout, rendered controls, state copy and navigation
 wiring without launching Clot.
@@ -20,8 +20,8 @@ from the production sources below (never `build/`), and removes it on exit.
 
 ## What it checks
 
-- **Factories:** `preferences_view`, `onboarding_view`, `history_view` and
-  `insights_view` from the working tree, plus their pure models and shared
+- **Factories:** `preferences_view`, `alerts_view`, `onboarding_view`, `history_view`,
+  `insights_view` and `trends_view` from the working tree, plus their pure models and shared
   layout helpers.
 - **Geometry and clipping:** root canvas size, every direct subview frame stays
   inside the canvas, single-line labels fit their frames, wrapping labels fit
@@ -30,6 +30,8 @@ from the production sources below (never `build/`), and removes it on exit.
   Launch at Login switches, Welcome…/Notifications…/Battery Info…/Done and
   conditional Open Login Items… buttons, action selectors, Return shortcut,
   guidance copy and disabled Login states, light/dark palettes.
+- **Notifications:** synthetic permission states, thresholds, charging alert
+  controls, daily reminder and time pickers. No permission request or delivery.
 - **Onboarding:** all five pages in light and dark: page title, wrapped body,
   step counter, primary button (Continue / Get Started), Skip, Back only after
   page one, action selectors and Return/Escape shortcuts.
@@ -40,11 +42,14 @@ from the production sources below (never `build/`), and removes it on exit.
 - **Battery Info:** populated, empty and UTC-fallback states; health, capacity,
   charging sessions, daily energy, high-charge and runtime estimates; Export CSV…
   and Done actions; saved, unsaved and damaged-History copy and details.
+- **Trends:** Overview/Trends navigation, calendar with sparse and missing
+  days, maximum energy totals, comparisons, UTC fallback, export and disk
+  conflict guidance.
 
 ## Optional private snapshots
 
 `--output DIR` must name an existing directory **outside the repository**; the
-script refuses paths inside it so generated PNGs are never committed. The 31
+script refuses paths inside it so generated PNGs are never committed. The 40
 cases include disk conflicts in History and Battery Info. Each case renders to
 `<case>.png` for private inspection. Existing images are never replaced.
 Without `--output`, no snapshots are written.

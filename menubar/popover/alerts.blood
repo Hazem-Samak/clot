@@ -5,6 +5,8 @@ priv const ALERT_LIMIT_KEY: str = "ClotAlertLimit"
 priv const ALERT_START_KEY: str = "ClotAlertStart"
 priv const ALERT_STOP_KEY: str = "ClotAlertStop"
 priv const ALERT_THRESHOLD_KEY: str = "ClotAlertThreshold"
+priv const ALERT_QUIET_KEY: str = "ClotAlertQuiet"
+priv const ALERT_COOLDOWN_KEY: str = "ClotAlertCooldown"
 
 priv fn stored_threshold() -> Option<u64> needs { ClotSys, PopSys, SettingsSys, std.mem.Arena } {
     let .Some(value) = stored_choice(ALERT_THRESHOLD_KEY) else { return .None }
@@ -21,12 +23,48 @@ priv fn save_threshold(index: i64) -> bool needs { ClotSys, PopSys, SettingsSys,
     save_choice(ALERT_THRESHOLD_KEY, level)
 }
 
+/// Stored quiet-hours preset: 0 off, 1 22-07, 2 23-08. Missing or unknown values are off.
+priv fn stored_quiet_mode() -> i64 needs { ClotSys, PopSys, SettingsSys, std.mem.Arena } {
+    let .Some(value) = stored_choice(ALERT_QUIET_KEY) else { return 0i64 }
+    for i in 0..3 {
+        if ClotSys.same_text(value, nsstr("${i}")) { return i.to_i64() }
+    }
+    0i64
+}
+
+priv fn save_quiet_mode(index: i64) -> bool needs { ClotSys, PopSys, SettingsSys, std.mem.Arena } {
+    let .Some(code) = alert_quiet_store_code(index) else { return false }
+    save_choice(ALERT_QUIET_KEY, code)
+}
+
+/// Stored charging cooldown in minutes: 0 off, 5, or 15. Unknown values are off.
+priv fn stored_cooldown_minutes() -> u64 needs { ClotSys, PopSys, SettingsSys, std.mem.Arena } {
+    let .Some(value) = stored_choice(ALERT_COOLDOWN_KEY) else { return 0u64 }
+    if ClotSys.same_text(value, nsstr("5")) { return 5u64 }
+    if ClotSys.same_text(value, nsstr("15")) { return 15u64 }
+    0u64
+}
+
+priv fn save_cooldown_minutes(index: i64) -> bool needs { ClotSys, PopSys, SettingsSys, std.mem.Arena } {
+    let .Some(minutes) = alert_cooldown_option(index) else { return false }
+    save_choice(ALERT_COOLDOWN_KEY, minutes)
+}
+
+/// Local minute of day for quiet hours. Unavailable or unusual calendar values return None.
+priv fn alert_local_minute() -> Option<u64> needs { ClotSys } {
+    let .Some((hour, minute)) = current_hhmm() else { return .None }
+    if hour < 0i64 || hour > 23i64 || minute < 0i64 || minute > 59i64 { return .None }
+    .Some(hour.to_u64() * 60u64 + minute.to_u64())
+}
+
 priv fn read_alert_prefs() -> AlertPrefs needs { ClotSys, PopSys, SettingsSys, std.mem.Arena } {
     let prefs = default_alerts()
     prefs.low = read_setting(ALERT_LOW_KEY) == .Some(true)
     prefs.limit = read_setting(ALERT_LIMIT_KEY) == .Some(true)
     prefs.start = read_setting(ALERT_START_KEY) == .Some(true)
     prefs.stop = read_setting(ALERT_STOP_KEY) == .Some(true)
+    prefs.quiet_mode = stored_quiet_mode()
+    prefs.cooldown_minutes = stored_cooldown_minutes()
     if stored_threshold() is .Some(level) { prefs.threshold = level }
     prefs
 }
@@ -57,7 +95,14 @@ priv fn record_alerts(mut s: Surface, reading: BatteryReading, stale: bool) need
         return
     }
     let target = alert_target(s)
-    let events = observe_alerts(mut s.alert_session, reading, s.alert_prefs, target)
+    // Read clocks only for an enabled transition with a filter configured.
+    let prefs = s.alert_prefs
+    let charging = reading.charging == ChargeState.Charging
+    let transition = charging != s.alert_session.last_charging &&
+        ((charging && prefs.start) || (!charging && prefs.stop))
+    let minute: Option<u64> = if transition && prefs.quiet_mode != 0 { alert_local_minute() } else { .None }
+    let stamp = if transition && prefs.cooldown_minutes != 0 { ClotSys.clock_monotonic_ns(CLOCK_MONOTONIC_ID) } else { 0u64 }
+    let events = observe_alerts_at(mut s.alert_session, reading, prefs, target, minute, stamp)
     if events == 0 { return }
     let .Some(level) = reading.percentage else { return }
     // One banner per observation, including a simultaneous stop at a target.
@@ -149,6 +194,10 @@ priv fn alert_action(ptr: std.ffi.Ptr<u8>, cmd: Sel, sender: Obj) needs { PopSys
     let enable = false
     let saved = if cmd.raw == ClotSys.sel_register_name(c"clotThreshold:").raw {
         save_threshold(PopSys.choice_index(sender))
+    } else if cmd.raw == ClotSys.sel_register_name(c"clotAlertQuiet:").raw {
+        save_quiet_mode(PopSys.choice_index(sender))
+    } else if cmd.raw == ClotSys.sel_register_name(c"clotAlertCooldown:").raw {
+        save_cooldown_minutes(PopSys.choice_index(sender))
     } else {
         let key = if cmd.raw == ClotSys.sel_register_name(c"clotLowAlert:").raw { ALERT_LOW_KEY }
             else if cmd.raw == ClotSys.sel_register_name(c"clotLimitAlert:").raw { ALERT_LIMIT_KEY }

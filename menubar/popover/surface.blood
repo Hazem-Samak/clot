@@ -8,6 +8,7 @@ priv struct Surface {
     settings: Obj,
     alerts: Obj,
     insights: Obj,
+    insights_trends: bool,
     onboarding: Obj,
     onboarding_step: u64,
     alert_prefs: AlertPrefs,
@@ -39,7 +40,7 @@ priv fn empty_surface() -> Surface {
         chart: null_obj(), hours: 6, show_load: false, samples: std.ffi.Ptr.null<u8>(),
         cycles: empty_cycles(), power: no_power_snapshot(), power_time: .None, live_load: .None,
         settings: null_obj(), pop: null_obj(), reader: null_obj(),
-        alerts: null_obj(), insights: null_obj(), onboarding: null_obj(), onboarding_step: 0u64, alert_prefs: default_alerts(), alert_session: empty_alert_session(),
+        alerts: null_obj(), insights: null_obj(), insights_trends: false, onboarding: null_obj(), onboarding_step: 0u64, alert_prefs: default_alerts(), alert_session: empty_alert_session(),
         opened: 0, current: 0, choice: 0, guide: false, blocked: false, history_state: .Missing, history_v1_crc: 0u32, history_save_failed: false, history_inspect: -1i64,
     }
 }
@@ -93,10 +94,11 @@ priv fn install_surface(cls: Obj) -> bool needs { PopSys, ClotSys } {
         c"clotPowerInterval:", c"clotPowerTick:", c"clotPowerStop:",
         c"clotAlerts:", c"clotAlertKey:", c"clotAlertStatus:", c"clotLowAlert:", c"clotLimitAlert:",
         c"clotReminder:", c"clotReminderHour:", c"clotReminderMinute:", c"clotReminderStatus:",
-        c"clotStartAlert:", c"clotStopAlert:", c"clotThreshold:", c"clotAlertSystem:", c"clotAlertsDone:",
+        c"clotStartAlert:", c"clotStopAlert:", c"clotThreshold:", c"clotAlertQuiet:", c"clotAlertCooldown:",
+        c"clotAlertSystem:", c"clotAlertsDone:",
         c"clotHistory:", c"clotHistoryRange:", c"clotHistoryMetric:", c"clotHistoryRefresh:", c"clotHistoryDone:", c"clotHistoryClear:", c"clotHistoryInspect:",
         c"clotHistoryPrevious:", c"clotHistoryNext:",
-        c"clotBatteryInfo:", c"clotInsightsDone:", c"clotInsightsExport:", c"clotInsightsExpire:",
+        c"clotBatteryInfo:", c"clotInsightsToggle:", c"clotInsightsDone:", c"clotInsightsExport:", c"clotInsightsExpire:",
         c"clotOnboardingNext:", c"clotOnboardingBack:", c"clotOnboardingSkip:", c"clotShowWelcome:"] {
         if ClotSys.class_add_method(cls, ClotSys.sel_register_name(name), PopSys.surface_imp().raw(), METHOD_TYPES_VOID_ID) == 0u8 { return false }
     }
@@ -396,6 +398,8 @@ fn surface_action_imp(this: std.ffi.Ptr<u8>, cmd: Sel, sender: Obj) {
                 cmd.raw == ClotSys.sel_register_name(c"clotStartAlert:").raw ||
                 cmd.raw == ClotSys.sel_register_name(c"clotStopAlert:").raw ||
                 cmd.raw == ClotSys.sel_register_name(c"clotThreshold:").raw ||
+                cmd.raw == ClotSys.sel_register_name(c"clotAlertQuiet:").raw ||
+                cmd.raw == ClotSys.sel_register_name(c"clotAlertCooldown:").raw ||
                 cmd.raw == ClotSys.sel_register_name(c"clotAlertSystem:").raw ||
                 cmd.raw == ClotSys.sel_register_name(c"clotAlertsDone:").raw {
             alert_action(ptr, cmd, sender)
@@ -412,6 +416,7 @@ fn surface_action_imp(this: std.ffi.Ptr<u8>, cmd: Sel, sender: Obj) {
                 cmd.raw == ClotSys.sel_register_name(c"clotHistoryNext:").raw {
             history_action(this, ptr, cmd, sender)
         } else if cmd.raw == ClotSys.sel_register_name(c"clotInsightsDone:").raw ||
+                cmd.raw == ClotSys.sel_register_name(c"clotInsightsToggle:").raw ||
                 cmd.raw == ClotSys.sel_register_name(c"clotInsightsExport:").raw {
             insights_action(this, ptr, cmd, sender)
         } else if cmd.raw == ClotSys.sel_register_name(c"clotInsightsExpire:").raw {

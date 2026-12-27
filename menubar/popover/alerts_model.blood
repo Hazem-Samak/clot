@@ -10,6 +10,10 @@ namespace clot
 //
 // Bit 2 reports only that the configured limit was reached. It does not claim that
 // macOS enforced the limit, stopped charging, or persisted the setting.
+// Optional quiet hours and per-kind charging cooldowns mute only bits 4 and 8.
+// Quiet hours use local minute-of-day with an inclusive start and exclusive end;
+// cooldowns use monotonic nanoseconds with elapsed < window suppressed (elapsed ==
+// window allowed). Missing or invalid clocks fail open for the affected feature.
 // This model performs no I/O and does not send notifications.
 
 /// Notification preferences. All four alerts are opt-in; threshold is a percentage.
@@ -20,6 +24,8 @@ priv struct AlertPrefs {
     start: bool,
     stop: bool,
     threshold: u64,
+    quiet_mode: i64,
+    cooldown_minutes: u64,
 }
 
 /// Session state for threshold crossings, limit tracking, and charging transitions.
@@ -27,13 +33,16 @@ priv struct AlertPrefs {
 @derive(Copy)
 priv struct AlertSession {
     initialized: bool,
-    last_percent: u64,
+    // Only validated percentages (0...100) and supported limits enter the session.
+    last_percent: u8,
     last_charging: bool,
     low_armed: bool,
     limit_armed: bool,
-    previous_limit: u64,
-    latched_limit: u64,
+    previous_limit: u8,
+    latched_limit: u8,
     prefs: AlertPrefs,
+    last_start_ns: u64,
+    last_stop_ns: u64,
 }
 
 /// Default preferences: every notification off, low threshold 20%.
@@ -44,7 +53,75 @@ priv fn default_alerts() -> AlertPrefs {
         start: false,
         stop: false,
         threshold: 20u64,
+        quiet_mode: 0i64,
+        cooldown_minutes: 0u64,
     }
+}
+
+priv const ALERT_MINUTES_PER_DAY: u64 = 1440u64
+
+/// True only for the three quiet-hours presets: off, 22-07 and 23-08.
+priv fn alert_quiet_mode_valid(mode: i64) -> bool {
+    mode == 0i64 || mode == 1i64 || mode == 2i64
+}
+
+/// Picker index for a quiet-hours preset; unknown values fall back to off.
+priv fn alert_quiet_index(mode: i64) -> i64 {
+    if alert_quiet_mode_valid(mode) { mode } else { 0i64 }
+}
+
+/// Persisted code for a quiet-hours picker index, or None when out of range.
+priv fn alert_quiet_store_code(index: i64) -> Option<u64> {
+    if !alert_quiet_mode_valid(index) { return .None }
+    .Some(index.to_u64())
+}
+
+/// Inclusive local start minute and exclusive end minute for a quiet preset.
+/// Presets crossing midnight are represented by start > end.
+priv fn alert_quiet_span(mode: i64) -> Option<(u64, u64)> {
+    if mode == 1i64 { return .Some((22u64 * 60u64, 7u64 * 60u64)) }
+    if mode == 2i64 { return .Some((23u64 * 60u64, 8u64 * 60u64)) }
+    .None
+}
+
+/// Quiet hours are active on [start, end) local time, wrapping midnight when needed.
+/// Off, invalid presets, missing clocks and out-of-range minutes never suppress alerts.
+priv fn alert_quiet_active(mode: i64, local_minute: Option<u64>) -> bool {
+    let .Some(minute) = local_minute else { return false }
+    if minute >= ALERT_MINUTES_PER_DAY { return false }
+    let .Some((start, end)) = alert_quiet_span(mode) else { return false }
+    if start < end { minute >= start && minute < end }
+    else { minute >= start || minute < end }
+}
+
+/// Cooldown minutes for picker index 0/1/2 (off, 5 min, 15 min), else None.
+priv fn alert_cooldown_option(index: i64) -> Option<u64> {
+    if index == 0i64 { return .Some(0u64) }
+    if index == 1i64 { return .Some(5u64) }
+    if index == 2i64 { return .Some(15u64) }
+    .None
+}
+
+/// Picker index for stored cooldown minutes; unknown values fall back to off.
+priv fn alert_cooldown_index(minutes: u64) -> i64 {
+    if minutes == 5u64 { return 1i64 }
+    if minutes == 15u64 { return 2i64 }
+    0i64
+}
+
+/// Nanosecond cooldown window for known presets; unknown values disable cooldown.
+priv fn alert_cooldown_ns(minutes: u64) -> u64 {
+    if minutes == 5u64 { return 300_000_000_000u64 }
+    if minutes == 15u64 { return 900_000_000_000u64 }
+    0u64
+}
+
+/// Per-kind cooldown: suppressed while elapsed is in [0, window).
+/// Off, invalid presets, missing clocks and non-monotonic timestamps fail open.
+priv fn alert_cooldown_active(last_ns: u64, now_ns: u64, minutes: u64) -> bool {
+    // Zero denotes an unavailable monotonic clock or no previous notification.
+    if last_ns == 0u64 || now_ns < last_ns { return false }
+    now_ns - last_ns < alert_cooldown_ns(minutes)
 }
 
 /// Low-battery threshold for picker index 0..=4 (10, 15, 20, 25, 30), else None.
@@ -63,13 +140,15 @@ priv fn threshold_index(value: u64) -> i64 {
 priv fn empty_alert_session() -> AlertSession {
     AlertSession {
         initialized: false,
-        last_percent: 0u64,
+        last_percent: 0u8,
         last_charging: false,
         low_armed: false,
         limit_armed: false,
         previous_limit: 0,
         latched_limit: 0,
         prefs: default_alerts(),
+        last_start_ns: 0u64,
+        last_stop_ns: 0u64,
     }
 }
 
@@ -125,6 +204,21 @@ priv fn observe_alerts(
     prefs: AlertPrefs,
     limit: Option<u64>,
 ) -> u64 {
+    observe_alerts_at(mut session, reading, prefs, limit, .None, 0u64)
+}
+
+/// Same policy as observe_alerts plus optional quiet hours and per-kind cooldowns.
+/// Only Charging Started (bit 4) and Charging Stopped (bit 8) can be muted; low and
+/// limit bits are unchanged. Muted transitions are consumed and never replayed, and
+/// only transitions selected for notification arm their same-kind cooldown timestamp.
+priv fn observe_alerts_at(
+    mut session: AlertSession,
+    reading: BatteryReading,
+    prefs: AlertPrefs,
+    limit: Option<u64>,
+    local_minute: Option<u64>,
+    mono_ns: u64,
+) -> u64 {
     let .Some(percent) = alerts_valid_percent(reading) else {
         session = empty_alert_session()
         return 0u64
@@ -136,12 +230,12 @@ priv fn observe_alerts(
 
     if !session.initialized {
         session.initialized = true
-        session.last_percent = percent
+        session.last_percent = percent.to_u8()
         session.last_charging = charging
         session.low_armed = connected || percent > prefs.threshold
         session.limit_armed = true
-        session.previous_limit = current_limit
-        session.latched_limit = current_limit
+        session.previous_limit = current_limit.to_u8()
+        session.latched_limit = current_limit.to_u8()
         session.prefs = prefs
         return 0u64
     }
@@ -156,7 +250,7 @@ priv fn observe_alerts(
     // Low battery: only a downward crossing while discharging on battery, once per
     // descent. The crossing consumes the armed state even if the preference is off so
     // enabling it later cannot replay the crossing.
-    let low_crossing = session.last_percent > threshold
+    let low_crossing = session.last_percent.to_u64() > threshold
         && percent <= threshold
         && alert_threshold(threshold_index(threshold)) == .Some(threshold)
         && discharging
@@ -176,14 +270,14 @@ priv fn observe_alerts(
     // samples, charging observed on the earlier sample, connected on the current one.
     // Reaching while charging still counts as reached; enforcement is never inferred.
     if current_limit != 0 {
-        if session.latched_limit != current_limit {
+        if session.latched_limit.to_u64() != current_limit {
             // A different configured limit starts with its own fresh latch.
-            session.latched_limit = current_limit
+            session.latched_limit = current_limit.to_u8()
             session.limit_armed = true
         }
-        let same_limit = session.previous_limit == current_limit
+        let same_limit = session.previous_limit.to_u64() == current_limit
         let limit_crossing = same_limit
-            && session.last_percent < current_limit
+            && session.last_percent.to_u64() < current_limit
             && percent >= current_limit
             && connected
             && session.last_charging
@@ -195,30 +289,39 @@ priv fn observe_alerts(
         } else if !connected || alerts_limit_below_rearmed(percent, current_limit) {
             session.limit_armed = true
         }
-        session.previous_limit = current_limit
+        session.previous_limit = current_limit.to_u8()
     } else {
         // Without a verified supported limit the latch is preserved, but disconnect
         // (or falling 2 below the last latched limit) still rearms it.
         session.previous_limit = 0
-        if !connected || alerts_limit_below_rearmed(percent, session.latched_limit) {
+        if !connected || alerts_limit_below_rearmed(percent, session.latched_limit.to_u64()) {
             session.limit_armed = true
         }
     }
 
     // Charging transitions require two known coherent readings. Unplugging a charging
     // battery produces a coherent Discharging/Disconnected reading, so it counts as stopped.
+    // Quiet hours and same-kind cooldowns mute only these two transition bits. The opposite
+    // transition has its own cooldown timestamp and is never masked by the other kind.
+    if prefs.cooldown_minutes != session.prefs.cooldown_minutes || start_pref_changed { session.last_start_ns = 0u64 }
+    if prefs.cooldown_minutes != session.prefs.cooldown_minutes || stop_pref_changed { session.last_stop_ns = 0u64 }
+    let quiet = alert_quiet_active(prefs.quiet_mode, local_minute)
     if charging && !session.last_charging {
-        if prefs.start && !start_pref_changed {
+        if prefs.start && !start_pref_changed && !quiet &&
+                !alert_cooldown_active(session.last_start_ns, mono_ns, prefs.cooldown_minutes) {
             bits += 4u64
+            session.last_start_ns = mono_ns
         }
     } else if !charging && session.last_charging {
-        if prefs.stop && !stop_pref_changed {
+        if prefs.stop && !stop_pref_changed && !quiet &&
+                !alert_cooldown_active(session.last_stop_ns, mono_ns, prefs.cooldown_minutes) {
             bits += 8u64
+            session.last_stop_ns = mono_ns
         }
     }
 
     session.prefs = prefs
-    session.last_percent = percent
+    session.last_percent = percent.to_u8()
     session.last_charging = charging
     bits
 }
