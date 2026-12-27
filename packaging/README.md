@@ -175,11 +175,20 @@ so newer pushes do not cancel earlier checks.
 The workflow keeps top-level `permissions: contents: read`,
 `persist-credentials: false` on both checkouts, no secrets and no write,
 release, upload or deployment step. `actions/checkout` is pinned to full commit
-SHA `3d3c42e5aac5ba805825da76410c181273ba90b1` (`v7.0.1`, `node24`). Jobs: `offline` (`macos-15`) runs
-`./packaging/test-build-local.sh` then `./packaging/build-local.sh --ci`
-(offline suite, four local builds, bundle verification); `site`
-(`ubuntu-24.04`) runs the stdlib validator `python3 site/check.py` and fails if
-it is missing or failing. Neither job deploys or launches the app.
+SHA `3d3c42e5aac5ba805825da76410c181273ba90b1` (`v7.0.1`, `node24`).
+The `offline` job checks synthetic idle wakeups and charge registrations,
+runs `./packaging/test-build-local.sh`, then runs `./packaging/build-local.sh --ci`
+for the offline suite, four local builds and bundle verification. The `site`
+job runs `python3 site/check.py` on `ubuntu-24.04`. Neither job deploys or
+launches the app.
+
+The workflow requests a standard Apple silicon runner: `macos-26` for
+the first attempt and `macos-15` when `github.run_attempt` exceeds one.
+Both images can face the same capacity limits. If GitHub reports that
+`offline` could not acquire a hosted runner and no steps ran, use
+**Re-run failed jobs** to preserve a successful site check. Verify the
+requested label in the jobs API (`labels`) and the image that actually ran
+under **Set up job → Runner Image**. A retry may reuse the original label.
 
 ## `build-dmg.sh` (parked optional binary path; not the current release plan)
 
