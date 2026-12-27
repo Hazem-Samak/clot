@@ -5,7 +5,7 @@ namespace clot
 test "decline across the saved limit on AC cannot produce battery runtime, draw or a limit alert" {
     let runtime = empty_runtime()
     let alerts = empty_alert_session()
-    let prefs = AlertPrefs { low: true, limit: true, start: true, stop: true, threshold: 20, quiet_mode: 0, cooldown_minutes: 0 }
+    let prefs = AlertPrefs { low: true, limit: true, start: true, stop: true, threshold: 20, quiet_mode: 0, cooldown_minutes: 0, range: default_range() }
     let minute = 60_000_000_000u64
     let now = 0u64
     for level in [84u64, 82u64, 80u64, 78u64, 74u64] {
@@ -30,4 +30,35 @@ test "decline across the saved limit on AC cannot produce battery runtime, draw 
     assert runtime_minutes(runtime, now) == .None
     assert flow_watts(unplugged, .Some(12000), .Some(-700), .Some(false), .Some(false)) == .Some(-84)
     assert observe_alerts(mut alerts, unplugged, prefs, .Some(80)) == 0
+}
+
+// The manual Charge Range lower reminder also requires discharging on battery.
+test "decline on AC cannot trigger the manual charge range plug-in reminder" {
+    let prefs = default_alerts()
+    prefs.range = ChargeRange { enabled: true, lower: 30u64, upper: 80u64 }
+    let alerts = empty_alert_session()
+    for level in [84u64, 82u64, 80u64, 78u64, 74u64, 34u64, 30u64, 20u64] {
+        let reading = BatteryReading {
+            percentage: .Some(level), charging: ChargeState.NotCharging,
+            external_power: ExternalPower.Connected,
+        }
+        assert observe_alerts(mut alerts, reading, prefs, .None) == 0
+    }
+
+    // Unplugging starts a fresh baseline; a later battery-powered crossing alerts once.
+    let unplugged = BatteryReading {
+        percentage: .Some(20u64), charging: ChargeState.Discharging,
+        external_power: ExternalPower.Disconnected,
+    }
+    assert observe_alerts(mut alerts, unplugged, prefs, .None) == 0
+    let back_above = BatteryReading {
+        percentage: .Some(32u64), charging: ChargeState.Discharging,
+        external_power: ExternalPower.Disconnected,
+    }
+    assert observe_alerts(mut alerts, back_above, prefs, .None) == 0
+    let lower = BatteryReading {
+        percentage: .Some(30u64), charging: ChargeState.Discharging,
+        external_power: ExternalPower.Disconnected,
+    }
+    assert observe_alerts(mut alerts, lower, prefs, .None) == 16
 }

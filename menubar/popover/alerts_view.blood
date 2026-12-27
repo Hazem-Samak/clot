@@ -39,15 +39,17 @@ priv const ALERTS_ROW_DESC_OFFSET: f64 = 31.0f64
 priv const ALERTS_ROW_DESC_H: f64 = 15.0f64
 priv const ALERTS_SEPARATOR_H: f64 = 1.0f64
 
-/// Low battery threshold card: title and description above a full-width segmented picker.
+/// Popups and cards: the compact low-threshold menu sits beside the Low Battery switch,
+/// and the Charge Range card holds a switch row plus Plug in / Unplug popups.
 priv const ALERTS_CARD_GAP: f64 = 10.0f64
-priv const ALERTS_THRESHOLD_TITLE_OFFSET: f64 = 12.0f64
-priv const ALERTS_THRESHOLD_DESC_OFFSET: f64 = 30.0f64
-priv const ALERTS_THRESHOLD_PICKER_OFFSET: f64 = 50.0f64
-priv const ALERTS_THRESHOLD_BOTTOM_PAD: f64 = 12.0f64
-priv const ALERTS_THRESHOLD_SEGMENT_W: f64 = 70.0f64
-priv const ALERTS_THRESHOLD_FALLBACK_W: f64 = 350.0f64
-priv const ALERTS_THRESHOLD_FALLBACK_H: f64 = 24.0f64
+priv const ALERTS_POPUP_W: f64 = 68.0f64
+priv const ALERTS_POPUP_H: f64 = 26.0f64
+priv const ALERTS_POPUP_GAP: f64 = 8.0f64
+priv const ALERTS_LOW_POPUP_X: f64 = 264.0f64
+priv const ALERTS_LOW_TEXT_W: f64 = 214.0f64
+priv const ALERTS_RANGE_PICKER_OFFSET: f64 = 52.0f64
+priv const ALERTS_RANGE_BOTTOM_PAD: f64 = 12.0f64
+priv const ALERTS_RANGE_COL_GAP: f64 = 12.0f64
 
 /// Charging-only quiet hours and cooldown card: two compact 38 pt rows.
 priv const ALERTS_PACING_H: f64 = 76.0f64
@@ -75,8 +77,8 @@ priv const ALERTS_ALIGN_LEFT: i64 = 0i64
 priv const ALERTS_TITLE: str = "Notifications"
 
 priv const ALERTS_LOW_TITLE: str = "Low Battery"
-priv const ALERTS_LOW_DESC: str = "When the level falls to your threshold."
-priv const ALERTS_LOW_HELP: str = "Alert when battery power drops to or below your selected percentage while unplugged."
+priv const ALERTS_LOW_DESC: str = "At or below your threshold."
+priv const ALERTS_LOW_HELP: str = "Alert when battery power drops to or below the percentage chosen in the Low Battery Threshold menu while unplugged."
 
 priv const ALERTS_LIMIT_TITLE: str = "Charge Limit Reached"
 priv const ALERTS_LIMIT_DESC: str = "Uses the last limit Clot checked."
@@ -91,8 +93,19 @@ priv const ALERTS_STOP_DESC: str = "Includes stops while plugged in."
 priv const ALERTS_STOP_HELP: str = "Alert when charging ends, even while your Mac is still plugged in."
 
 priv const ALERTS_THRESHOLD_TITLE: str = "Low Battery Threshold"
-priv const ALERTS_THRESHOLD_DESC: str = "Choose when to get a low battery alert."
-priv const ALERTS_THRESHOLD_HELP: str = "Choose the battery level that triggers the Low Battery alert."
+priv const ALERTS_THRESHOLD_HELP: str = "Choose the battery level that triggers the Low Battery alert. Use the Low Battery switch to turn it on or off."
+
+priv const ALERTS_RANGE_TITLE: str = "Charge Range"
+priv const ALERTS_RANGE_DESC: str = "Alerts only; no automatic changes."
+priv const ALERTS_RANGE_HELP: str = "Alert when the battery reaches your chosen range: Plug in at the lower percentage and Unplug at the upper percentage. Alerts only: Clot makes no automatic power changes."
+priv const ALERTS_RANGE_A11Y: str = "Charge range alerts"
+priv const ALERTS_RANGE_LOW_TITLE: str = "Plug in"
+priv const ALERTS_RANGE_HIGH_TITLE: str = "Unplug"
+priv const ALERTS_RANGE_LOW_A11Y: str = "Plug in alert percentage"
+priv const ALERTS_RANGE_HIGH_A11Y: str = "Unplug alert percentage"
+priv const ALERTS_RANGE_LOW_HELP: str = "Lower percentage for the Plug in alert. Alerts only: Clot makes no automatic power changes."
+priv const ALERTS_RANGE_HIGH_HELP: str = "Upper percentage for the Unplug alert. Alerts only: Clot makes no automatic power changes."
+
 priv const DAILY_TITLE: str = "Daily Limit Reminder"
 priv const DAILY_HELP: str = "Turn on a daily reminder to review your charge limit, or turn it off to cancel. The reminder never changes the limit."
 priv const ALERTS_TIME_HELP: str = "Choose a local time in five-minute steps. Use the Daily Limit Reminder switch to turn reminders on or off."
@@ -103,7 +116,7 @@ priv const ALERTS_QUIET_HELP: str = "Mute Charging Started and Charging Stopped 
 priv const ALERTS_COOLDOWN_TITLE: str = "Cooldown"
 priv const ALERTS_COOLDOWN_DESC: str = "Repeat start/stop alerts."
 priv const ALERTS_COOLDOWN_HELP: str = "Wait 5 or 15 minutes between repeat alerts. Charging Started and Charging Stopped have separate cooldowns. Other alerts and reminders are unaffected."
-priv const ALERTS_ROOT_HELP: str = "Choose battery alerts, quiet hours and a daily reminder. Return closes Notifications."
+priv const ALERTS_ROOT_HELP: str = "Choose battery alerts, charge range alerts, quiet hours and a daily reminder. Return closes Notifications."
 
 priv const ALERTS_SYSTEM_TITLE: str = "System Settings…"
 priv const ALERTS_SYSTEM_A11Y: str = "Open System Settings Notifications"
@@ -163,10 +176,55 @@ priv fn alert_add_badge(root: Obj, pal: PrefPalette) -> bool needs { ClotSys, Ov
 }
 
 /// Adds one alert row: title, muted description and right-aligned switch.
-priv fn alert_row(root: Obj, top: f64, title: str, subtitle: str, help: str, font_label: Obj, font_body: Obj, pal: PrefPalette, on: bool, target: Obj, action: Sel) -> bool needs { ClotSys, PopSys, OverviewSys, SettingsSys, std.mem.Arena } {
-    alert_add_label(root, ALERTS_TEXT_X, top + ALERTS_ROW_TITLE_OFFSET, ALERTS_ROW_TEXT_W, ALERTS_ROW_TITLE_H, title, font_label, pal.text_primary, ALERTS_ALIGN_LEFT, help) &&
-        alert_add_label(root, ALERTS_TEXT_X, top + ALERTS_ROW_DESC_OFFSET, ALERTS_ROW_TEXT_W, ALERTS_ROW_DESC_H, subtitle, font_body, pal.text_secondary, ALERTS_ALIGN_LEFT, "") &&
+priv fn alert_row(root: Obj, top: f64, text_w: f64, title: str, subtitle: str, help: str, font_label: Obj, font_body: Obj, pal: PrefPalette, on: bool, target: Obj, action: Sel) -> bool needs { ClotSys, PopSys, OverviewSys, SettingsSys, std.mem.Arena } {
+    alert_add_label(root, ALERTS_TEXT_X, top + ALERTS_ROW_TITLE_OFFSET, text_w, ALERTS_ROW_TITLE_H, title, font_label, pal.text_primary, ALERTS_ALIGN_LEFT, help) &&
+        alert_add_label(root, ALERTS_TEXT_X, top + ALERTS_ROW_DESC_OFFSET, text_w, ALERTS_ROW_DESC_H, subtitle, font_body, pal.text_secondary, ALERTS_ALIGN_LEFT, "") &&
         pref_add_switch(root, ALERTS_TEXT_RIGHT, top, ALERTS_ROW_H, on, true, target, action, title, help)
+}
+
+/// Use the same native menu and selected index for display and edits. A
+/// missing range denotes the independent five-choice Low Battery threshold.
+priv fn alert_percentage_popup(root: Obj, target: Obj, x: f64, top: f64, range: Option<ChargeRange>, lower: bool, selected_level: u64, action: Sel, a11y_text: str, help_text: str, font: Obj) -> bool needs { PopSys, ClotSys, OverviewSys, std.mem.Arena } {
+    let frame = overview_rect(x, top, ALERTS_POPUP_W, ALERTS_POPUP_H, ALERTS_HEIGHT)
+    let .Some(raw) = ClotSys.alloc(PopSys.popup_cls()) else { return false }
+    let .Some(picker) = PopSys.init_popup(raw, move frame, false) else { return false }
+    defer ClotSys.objc_release(picker)
+    let .Some(menu) = PopSys.popup_menu(picker) else { return false }
+    ClotSys.set_font(menu, font)
+    ClotSys.set_font(picker, font)
+    let selected: i64 = -1i64
+    for i in 0..19u64 {
+        let index = i.to_i64()
+        let choice = match range {
+            .Some(value) => range_choice(value, lower, index),
+            .None => alert_threshold(index),
+        }
+        let .Some(percent) = choice else { break }
+        let title = nsstr("${percent}%")
+        if title.raw == 0u64 { return false }
+        PopSys.popup_add(picker, title)
+        if percent == selected_level { selected = index }
+    }
+    if selected < 0i64 { return false }
+    PopSys.popup_select(picker, selected)
+    if PopSys.popup_index(picker) != selected { return false }
+    let label_obj = nsstr(a11y_text)
+    let help_obj = nsstr(help_text)
+    if label_obj.raw == 0u64 || help_obj.raw == 0u64 { return false }
+    ClotSys.set_accessibility_label(picker, label_obj)
+    PopSys.popui_set_accessibility_help(picker, help_obj)
+    ClotSys.set_tooltip(picker, help_obj)
+    ClotSys.set_target(picker, target)
+    PopSys.surface_action(picker, action.raw)
+    OverviewSys.add_subview(root, picker)
+    true
+}
+
+priv fn alert_range_popup(root: Obj, target: Obj, x: f64, top: f64, value: ChargeRange, lower: bool, font: Obj) -> bool needs { ClotSys, PopSys, OverviewSys, std.mem.Arena } {
+    let action = if lower { ClotSys.sel_register_name(c"clotRangeLow:") } else { ClotSys.sel_register_name(c"clotRangeHigh:") }
+    let label = if lower { ALERTS_RANGE_LOW_A11Y } else { ALERTS_RANGE_HIGH_A11Y }
+    let help = if lower { ALERTS_RANGE_LOW_HELP } else { ALERTS_RANGE_HIGH_HELP }
+    alert_percentage_popup(root, target, x, top, .Some(value), lower, if lower { value.lower } else { value.upper }, action, label, help, font)
 }
 
 /// Releases a partially built owned root before reporting failure.
@@ -179,7 +237,8 @@ priv fn alert_discard(root: Obj) -> Option<Obj> needs { ClotSys } {
 
 /// Builds the owned (+1) notifications content NSView, or None when any step fails.
 ///
-/// prefs supplies the four independent alert switches and the low battery threshold.
+/// prefs supplies the four independent alert switches, the low battery threshold and the
+/// opt-in Charge Range (lower Plug in and upper Unplug percentages).
 /// quiet_mode is 0 off, 1 22-07, 2 23-08; cooldown_minutes is 0 off, 5 or 15.
 /// status is the short permission/availability line supplied by the controller.
 ///
@@ -201,10 +260,7 @@ priv fn alerts_view(target: Obj, prefs: AlertPrefs, status: str, daily: Reminder
 
     // Convenience-constructed controls are autoreleased; build and measure them before the root
     // so a failed control leaves no partial view behind.
-    let threshold_selected = threshold_index(prefs.threshold)
-    let .Some(threshold_picker) = pref_segmented_picker(target, ClotSys.sel_register_name(c"clotThreshold:"), threshold_selected, ALERTS_THRESHOLD_TITLE, ALERTS_THRESHOLD_HELP, ["10%", "15%", "20%", "25%", "30%"], ALERTS_THRESHOLD_SEGMENT_W, font_label, pal.accent) else { return .None }
-    let picker_w = pref_at_least(pref_measure_width(threshold_picker, ALERTS_THRESHOLD_FALLBACK_W), ALERTS_THRESHOLD_FALLBACK_W)
-    let picker_h = pref_at_least(pref_measure_height(threshold_picker, ALERTS_THRESHOLD_FALLBACK_H), ALERTS_THRESHOLD_FALLBACK_H)
+    let threshold = alert_threshold(threshold_index(prefs.threshold)) ?? 20u64
 
     let quiet_selected = alert_quiet_index(prefs.quiet_mode)
     let cooldown_selected = alert_cooldown_index(prefs.cooldown_minutes)
@@ -230,20 +286,19 @@ priv fn alerts_view(target: Obj, prefs: AlertPrefs, status: str, daily: Reminder
     let done_w = pref_at_least(pref_measure_width(done_button, ALERTS_DONE_MIN_W), ALERTS_DONE_MIN_W)
     let done_h = pref_at_least(pref_measure_height(done_button, ALERTS_DONE_MIN_H), ALERTS_DONE_MIN_H)
 
-    // Vertical layout: header, event alerts, threshold, daily reminder and footer.
+    // Vertical layout: header, event alerts, charge range, daily reminder and footer.
     let row1_top = ALERTS_CLUSTER_TOP
     let row2_top = ALERTS_CLUSTER_TOP + ALERTS_ROW_H
     let row3_top = ALERTS_CLUSTER_TOP + 2.0f64 * ALERTS_ROW_H
     let row4_top = ALERTS_CLUSTER_TOP + 3.0f64 * ALERTS_ROW_H
     let rows_bottom = ALERTS_CLUSTER_TOP + 4.0f64 * ALERTS_ROW_H
     let cluster_h = rows_bottom - ALERTS_CLUSTER_TOP
-    let threshold_top = rows_bottom + ALERTS_CARD_GAP
-    let threshold_h = ALERTS_THRESHOLD_PICKER_OFFSET + picker_h + ALERTS_THRESHOLD_BOTTOM_PAD
-    let pacing_top = threshold_top + threshold_h + ALERTS_CARD_GAP
+    let range_top = rows_bottom + ALERTS_CARD_GAP
+    let range_h = ALERTS_RANGE_PICKER_OFFSET + ALERTS_POPUP_H + ALERTS_RANGE_BOTTOM_PAD
+    let pacing_top = range_top + range_h + ALERTS_CARD_GAP
     let pacing_h = ALERTS_PACING_H
     let daily_top = pacing_top + pacing_h + ALERTS_CARD_GAP
-    let centered_x = ALERTS_TEXT_X + (ALERTS_TEXT_W - picker_w) / 2.0f64
-    let picker_x = if centered_x > ALERTS_TEXT_X { centered_x } else { ALERTS_TEXT_X }
+    let low_popup_top = row1_top + (ALERTS_ROW_H - ALERTS_POPUP_H) / 2.0f64
     let footer_h = if done_h > system_h { done_h } else { system_h }
     let footer_top = ALERTS_HEIGHT - ALERTS_FOOTER_BOTTOM - footer_h
     let done_top = footer_top + (footer_h - done_h) / 2.0f64
@@ -291,23 +346,33 @@ priv fn alerts_view(target: Obj, prefs: AlertPrefs, status: str, daily: Reminder
     let sep3_frame = overview_rect(ALERTS_TEXT_X, row4_top, ALERTS_TEXT_W, ALERTS_SEPARATOR_H, ALERTS_HEIGHT)
     if !overview_add_box(root, move sep3_frame, pal.separator, pal.separator, 0.0f64, false, null_obj()) { return alert_discard(root) }
 
-    if !alert_row(root, row1_top, ALERTS_LOW_TITLE, ALERTS_LOW_DESC, ALERTS_LOW_HELP, font_label, font_body, pal, prefs.low, target, ClotSys.sel_register_name(c"clotLowAlert:")) ||
-        !alert_row(root, row2_top, ALERTS_LIMIT_TITLE, ALERTS_LIMIT_DESC, ALERTS_LIMIT_HELP, font_label, font_body, pal, prefs.limit, target, ClotSys.sel_register_name(c"clotLimitAlert:")) ||
-        !alert_row(root, row3_top, ALERTS_START_TITLE, ALERTS_START_DESC, ALERTS_START_HELP, font_label, font_body, pal, prefs.start, target, ClotSys.sel_register_name(c"clotStartAlert:")) ||
-        !alert_row(root, row4_top, ALERTS_STOP_TITLE, ALERTS_STOP_DESC, ALERTS_STOP_HELP, font_label, font_body, pal, prefs.stop, target, ClotSys.sel_register_name(c"clotStopAlert:")) {
+    if !alert_row(root, row1_top, ALERTS_LOW_TEXT_W, ALERTS_LOW_TITLE, ALERTS_LOW_DESC, ALERTS_LOW_HELP, font_label, font_body, pal, prefs.low, target, ClotSys.sel_register_name(c"clotLowAlert:")) ||
+        !alert_row(root, row2_top, ALERTS_ROW_TEXT_W, ALERTS_LIMIT_TITLE, ALERTS_LIMIT_DESC, ALERTS_LIMIT_HELP, font_label, font_body, pal, prefs.limit, target, ClotSys.sel_register_name(c"clotLimitAlert:")) ||
+        !alert_row(root, row3_top, ALERTS_ROW_TEXT_W, ALERTS_START_TITLE, ALERTS_START_DESC, ALERTS_START_HELP, font_label, font_body, pal, prefs.start, target, ClotSys.sel_register_name(c"clotStartAlert:")) ||
+        !alert_row(root, row4_top, ALERTS_ROW_TEXT_W, ALERTS_STOP_TITLE, ALERTS_STOP_DESC, ALERTS_STOP_HELP, font_label, font_body, pal, prefs.stop, target, ClotSys.sel_register_name(c"clotStopAlert:")) ||
+        !alert_percentage_popup(root, target, ALERTS_LOW_POPUP_X, low_popup_top, .None, false, threshold, ClotSys.sel_register_name(c"clotThreshold:"), ALERTS_THRESHOLD_TITLE, ALERTS_THRESHOLD_HELP, font_label) {
         return alert_discard(root)
     }
 
-    // --- Low battery threshold card ----------------------------------------------------------
-    let threshold_a11y = nsstr("Low battery threshold")
-    if threshold_a11y.raw == 0u64 { return alert_discard(root) }
-    let threshold_frame = overview_rect(ALERTS_CARD_X, threshold_top, ALERTS_CARD_W, threshold_h, ALERTS_HEIGHT)
-    if !overview_add_box(root, move threshold_frame, pal.card_fill, pal.card_border, ALERTS_CARD_RADIUS, true, threshold_a11y) { return alert_discard(root) }
-    if !alert_add_label(root, ALERTS_TEXT_X, threshold_top + ALERTS_THRESHOLD_TITLE_OFFSET, ALERTS_TEXT_W, ALERTS_ROW_TITLE_H, ALERTS_THRESHOLD_TITLE, font_label, pal.text_primary, ALERTS_ALIGN_LEFT, ALERTS_THRESHOLD_HELP) { return alert_discard(root) }
-    if !alert_add_label(root, ALERTS_TEXT_X, threshold_top + ALERTS_THRESHOLD_DESC_OFFSET, ALERTS_TEXT_W, ALERTS_ROW_DESC_H, ALERTS_THRESHOLD_DESC, font_body, pal.text_secondary, ALERTS_ALIGN_LEFT, "") { return alert_discard(root) }
-    let picker_frame = overview_rect(picker_x, threshold_top + ALERTS_THRESHOLD_PICKER_OFFSET, picker_w, picker_h, ALERTS_HEIGHT)
-    OverviewSys.set_frame(threshold_picker, move picker_frame)
-    OverviewSys.add_subview(root, threshold_picker)
+    // --- Charge range card -------------------------------------------------------------------
+    let range_a11y = nsstr(ALERTS_RANGE_A11Y)
+    if range_a11y.raw == 0u64 { return alert_discard(root) }
+    let range_frame = overview_rect(ALERTS_CARD_X, range_top, ALERTS_CARD_W, range_h, ALERTS_HEIGHT)
+    if !overview_add_box(root, move range_frame, pal.card_fill, pal.card_border, ALERTS_CARD_RADIUS, true, range_a11y) { return alert_discard(root) }
+    if !alert_row(root, range_top, ALERTS_ROW_TEXT_W, ALERTS_RANGE_TITLE, ALERTS_RANGE_DESC, ALERTS_RANGE_HELP, font_label, font_body, pal, prefs.range.enabled, target, ClotSys.sel_register_name(c"clotRangeAlert:")) { return alert_discard(root) }
+    let range_picker_top = range_top + ALERTS_RANGE_PICKER_OFFSET
+    let range_col_w = (ALERTS_TEXT_W - ALERTS_RANGE_COL_GAP) / 2.0f64
+    let range_label_w = range_col_w - ALERTS_POPUP_W - ALERTS_POPUP_GAP
+    let range_col2_x = ALERTS_TEXT_X + range_col_w + ALERTS_RANGE_COL_GAP
+    let range_low_x = ALERTS_TEXT_X + range_col_w - ALERTS_POPUP_W
+    let range_high_x = range_col2_x + range_col_w - ALERTS_POPUP_W
+    if range_label_w <= 0.0f64 { return alert_discard(root) }
+    if !alert_add_label(root, ALERTS_TEXT_X, range_picker_top + 4.0f64, range_label_w, ALERTS_ROW_TITLE_H, ALERTS_RANGE_LOW_TITLE, font_label, pal.text_primary, ALERTS_ALIGN_LEFT, ALERTS_RANGE_LOW_HELP) ||
+        !alert_add_label(root, range_col2_x, range_picker_top + 4.0f64, range_label_w, ALERTS_ROW_TITLE_H, ALERTS_RANGE_HIGH_TITLE, font_label, pal.text_primary, ALERTS_ALIGN_LEFT, ALERTS_RANGE_HIGH_HELP) ||
+        !alert_range_popup(root, target, range_low_x, range_picker_top, prefs.range, true, font_label) ||
+        !alert_range_popup(root, target, range_high_x, range_picker_top, prefs.range, false, font_label) {
+        return alert_discard(root)
+    }
 
     // --- Charging alert quiet hours and cooldown card ----------------------------------------
     let pacing_a11y = nsstr("Charging alert settings")
@@ -341,7 +406,7 @@ priv fn alerts_view(target: Obj, prefs: AlertPrefs, status: str, daily: Reminder
     // Keep both time menus available so choosing a time never requires permission.
     let daily_frame = overview_rect(ALERTS_CARD_X, daily_top, ALERTS_CARD_W, 96.0f64, ALERTS_HEIGHT)
     if !overview_add_box(root, move daily_frame, pal.card_fill, pal.card_border, ALERTS_CARD_RADIUS, true, null_obj()) { return alert_discard(root) }
-    if !alert_row(root, daily_top, DAILY_TITLE, detail, DAILY_HELP, font_label, font_body, pal, daily.enabled, target, ClotSys.sel_register_name(c"clotReminder:")) { return alert_discard(root) }
+    if !alert_row(root, daily_top, ALERTS_ROW_TEXT_W, DAILY_TITLE, detail, DAILY_HELP, font_label, font_body, pal, daily.enabled, target, ClotSys.sel_register_name(c"clotReminder:")) { return alert_discard(root) }
     let time_top = daily_top + 57.0f64
     if !alert_add_label(root, ALERTS_TEXT_X, time_top + 4.0f64, 196.0f64, 18.0f64, "Local time (24h)", font_label, pal.text_primary, ALERTS_ALIGN_LEFT, ALERTS_TIME_HELP) ||
         !reminder_picker(root, target, time_top, true, daily, font_label) ||

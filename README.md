@@ -69,7 +69,9 @@ The [build script](packaging/README.md) reuses Blood 0.0.22 or downloads a tempo
 
 **Settings → Battery Info…** shows capacity, charging sessions, estimated energy use and time at or above 80%. A runtime estimate appears when recent on-battery readings support it. Open **Trends** to compare days and weeks, see gaps in the energy calendar and check how reported full-charge capacity has changed. **Export CSV…** writes 13 aggregate columns to Downloads only on click.
 
-In **Settings → Notifications**, you can set quiet hours and a repeat delay for charging started and stopped. Low-battery alerts, charge-limit alerts and daily reminders keep their own settings.
+In **Settings → Notifications → Charge Range**, choose when to get a plug-in or unplug reminder (default 30% and 80%, off until enabled). These are manual reminders. Quiet hours and repeat delays apply only to charging started and stopped.
+
+On the tested M4 Air, the preview can show battery pack temperature and open **Battery Settings** while connected to power. Choose **Charging** there to edit the native limit. Reopen Clot to check the result. See [charging features and verification](docs/charge-management.md).
 
 ## Choose your build
 
@@ -86,7 +88,7 @@ Preview **0.12.1** adds **Welcome…** in Settings, **Previous** and **Next** fo
 
 On 26 December 2026, we [tested the 0.12.0 preview](docs/phase-20-verification.md) on Mac16,12 with macOS 27.3 (26C62). After fixing a first-launch crash, we verified onboarding, display settings, Battery Info, History upgrade and backup, CSV export, relaunch and Clear History using disposable data. A [follow-up test](docs/phase-20-verification.md#follow-up-damaged-and-unsupported-history) confirmed that Clot left damaged and unsupported History files intact while monitoring continued. The [earlier 0.11.9 session](docs/phase-13-verification.md) also covered sleep/wake and a daily reminder. Other models and older macOS versions remain unverified. There is no Intel build.
 
-- **[Offline tests](CONTRIBUTING.md#development-and-verification):** 470 tests pass in each build mode. The 24-hour stability and energy assessment and external review remain open.
+- **[Offline tests](CONTRIBUTING.md#development-and-verification):** 488 tests pass in each build mode. The 24-hour stability and energy assessment and external review remain open.
 - **[Charge limits](docs/standalone-charge-control.md):** Charge changes require that exact model and build. Unplugged trials confirmed settings from 80–95%. Only the 80% cutoff was observed physically. The 100% option has only been tested in simulation. A saved limit can persist after quitting; verify uncertain changes in System Settings → Battery → Charging.
 
 ## Privacy and where data lives

@@ -12,14 +12,14 @@ is an explicit opt-in.
   on one Mac. A [follow-up](phase-20-verification.md#follow-up-damaged-and-unsupported-history) covered damaged and
   unknown-format History files. [Phase 13](phase-13-verification.md) covered
   sleep/wake and a daily reminder on 0.11.9.
-- **Verified offline:** 0.12.1 (121) passes 470 tests per mode (42 menu/state,
-  23 CLI policy, 39 panel, 354 preview and 12 policy), both bridges, 38
+- **Verified offline:** 0.12.1 (121) passes 488 tests per mode (42 menu/state,
+  23 CLI policy, 39 panel, 372 preview and 12 policy), both bridges, 38
   charge-status cases, 62 PowerUI guards and the presentation and History
   I/O fixtures. All four ad-hoc builds passed. The [overnight review](overnight-review.md)
   records the earlier 0.12.0 results.
   See the [History v2 report](history-v2.md) before trying a different version.
-- **Next:** a 24-hour stability and energy run, other recovery faults,
-  more Mac and OS combinations, and external security review.
+- **Next:** prioritize [standalone charging controls](charge-management.md)
+  while continuing stability measurements, compatibility and security review.
   Live tests require separate approval.
 
 The checklists track planned work. For features available in the 0.12.1
@@ -495,6 +495,22 @@ preferences. The Phase 25 stability baseline is still `1460073`.
   in a separate supervised run. Actual energy use remains unmeasured.
 - [ ] Record the Phase 25 passive results separately from any supervised
   sleep, wake, adapter, interval or notification delivery checks.
+
+## Phase 33 — Standalone charge management
+
+- [x] Offer manual **Charge Range** reminders and a Battery Settings shortcut
+  on AC. Check their models and native controls offline.
+- [x] Observe charge registrations and battery pack temperature on the test
+  Mac. Add a read-only registration check and a display-only temperature fallback.
+- [ ] Verify the shortcut, notification delivery and temperature display in
+  the live preview. Keep this separate from the older Phase 25 run.
+- [ ] Verify [plugged-in changes](plugged-in-charge-limit.md) and one-time
+  full charging with an unchanged saved limit. Require evidence for each
+  transition, cancellation and recovery.
+- [ ] Determine which [advanced controls](advanced-charging-research.md)
+  have a reversible implementation on this OS. Prioritize independent
+  start/stop thresholds, then thermal protection, discharge, schedules
+  and calibration. Test recovery across sleep, exit and restart.
 
 ## Verification and approvals
 

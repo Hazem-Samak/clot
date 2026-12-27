@@ -1,0 +1,76 @@
+# Charge management on the M4 MacBook Air
+
+Clot's goal is a free, local alternative to AlDente Pro. The standard monitor
+remains read-only. The [popover preview](../menubar/README.md#phase-10-popover)
+adds optional controls. These results apply to Mac16,12, arm64, macOS 27.3
+(26C62). A different OS build needs its own checks.
+
+| Goal | What works today | What needs verification |
+| --- | --- | --- |
+| Hold a limit after quitting | macOS retains the native setting. An earlier trial observed charging stop at 80%. | Physical cutoffs at other settings; sleep and restart behavior. |
+| Change a limit | Clot confirms edits on battery. On AC, **Open Battery Settings…** opens the macOS pane for manual edits under **Charging**. | Live navigation and safe direct edits on AC. |
+| Pick two thresholds | Optional local reminders for plugging in and unplugging. They work independently of the native limit. | Automatic pause/resume, including below 80%. |
+| Charge to full once | Use the macOS battery menu's **Charge to Full Now** when offered. | An in-app override with verified expiration. Choosing 100% in the picker changes the saved target and has only been simulated. |
+| Watch heat | Battery temperature in the popover when available. | Reliable pause and recovery under thermal pressure. |
+| Plan charging | Optional daily reminder. | Scheduled changes, controlled discharge and calibration. |
+
+## Checking a registration
+
+For a supervised observation, inspect the saved limit in **System Settings →
+Battery → Charging**. If it is 80%, run this from the repository root:
+
+```sh
+./docs/fixtures/check-charge-registration.sh 80
+```
+
+Pass the observed setting (80, 85, 90 or 95). The script calls
+`/usr/bin/pmset -g battlimit` once. It prints only the manual percentage,
+entry count and comparison, or a generic error. Exit codes: `0` match,
+`1` mismatch, `2` unknown. The parser rejects missing, conflicting or
+unrecognized entries. Owners can differ and are omitted from the report.
+The app never runs this script. CI checks synthetic inputs only.
+
+On 27 December 2026, `pmset -g batt` reported AC attached at 80% with
+charging stopped. The registration check found two manual entries at 80%
+with different owner fields. This observation did not identify the owners
+or compare with a simultaneous System Settings or PowerUI read. Registration
+alone cannot establish enforcement, freshness, or what will happen after
+changing a setting. If the readings disagree, stop and check the system
+setting and any other charge managers before proceeding.
+
+## Battery temperature
+
+Three unprivileged observations several minutes apart found one installed
+battery and one `AppleSmartBatteryPack`. IOPS omitted `Temperature`. Both
+root keys on `AppleSmartBattery` were absent. The direct pack dictionary
+`BatteryData.Temperature` contained integers 2239, 2279 and 2329. The
+corresponding pack `VirtualTemperature` values agreed but may share a sensor.
+Clot reads only `Temperature` from the pack. Under the [fixed units for this
+path](battery-temperature.md#fixed-per-source-rules-for-the-conditional-fallback),
+those are 22.39, 22.79 and 23.29 °C. An isolated build of the Blood reader
+returned 23 °C on the third sample. No deliberate heating or charging change
+was involved. There was no independently calibrated thermometer.
+
+The preview uses the documented IOPS reading first. Only a genuine omission
+on a single present internal battery permits the fallback. The popover checks
+the host and build, verifies `BatteryInstalled`, requires an integer in
+−4000…10000 hundredths of a degree and rounds to the nearest degree. A stale
+reading, missing service, wrong type or invalid value leaves a dash. The
+single-pack count was checked separately on this Mac; the app uses the first
+matching pack and cannot distinguish multiple packs. No temperature is
+saved, sent or used for automatic decisions.
+
+## Before enabling more control
+
+The [plugged-in trial plan](plugged-in-charge-limit.md) separates the saved
+target, registration and observed charging state. The first candidate is a
+single small raise from an existing hold, with a known manual recovery path.
+Lowering a target below the present level can make macOS use battery power
+on AC. It needs a separate test. Neither case enables a background writer.
+
+For [advanced features](advanced-charging-research.md), first establish a
+supported way to request and cancel each action. A privileged helper would
+add installation, update and authorization risks. Elevated access alone
+cannot establish that hardware controls are available, reversible, or safe
+when the process dies. Keep the simulated policy isolated until those
+questions are answered.

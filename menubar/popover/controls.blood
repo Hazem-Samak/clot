@@ -4,6 +4,10 @@ namespace clot
 /// Shared Foundation/runtime helpers (nsstr, symbol_image, set_font, set_enabled, set_target,
 /// set_tooltip, set_accessibility_label, set_image, set_key_modifiers) stay in ClotSys.
 priv extern service PopSys {
+    @objc_class("NSURL") fn url_cls() -> Obj
+    @objc("URLWithString:") fn settings_url(cls: Obj, text: Obj) -> Option<Obj>
+    @objc("openURL:") fn open_settings_url(workspace: Obj, url: Obj) -> bool
+
     fn alert_check(request: bool) = "clot_alert_check";
     fn alert_status() -> i64 = "clot_alert_status";
     fn alert_send(identifier: Obj, title: Obj, body: Obj) = "clot_alert_send";

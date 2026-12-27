@@ -1,5 +1,9 @@
 # Plugged-in charge-limit changes — Phase 13 investigation
 
+> **27 December update:** [Phase 33](charge-management.md#checking-a-registration)
+> confirmed that this host reports two manual registrations at 80% on AC.
+> Direct changes from Clot still require battery power.
+
 **Status · 25 December 2026.** This note covers the Phase 13 item "Investigate whether confirmed charge-limit changes can be made safely while plugged in. Keep the current unplugged requirement until verified." ([roadmap.md:48](roadmap.md#L48)). **Decision: not verified; keep the unplugged requirement.**
 
 **Method.** Desk and code investigation only. **No live read, write, PowerUI client, SMC request, root command, app launch, build or test run was performed for this note.** This investigation added only this note; other docs now link to it from the roadmap, research notes and compatibility/security review. Evidence is the existing Clot source, tests and trial records, plus public documentation and third-party project reports. Third-party reports are labelled and are not verified on this Mac. The only host accepted by the preview is Mac16,12 on macOS 27.3 (26C62) ([safety.blood:141-152](../menubar/experimental/panel/safety.blood#L141-L152)).

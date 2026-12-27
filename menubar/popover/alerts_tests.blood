@@ -42,7 +42,22 @@ priv fn alerts_t_prefs(
         threshold: threshold,
         quiet_mode: 0i64,
         cooldown_minutes: 0u64,
+        range: default_range(),
     }
+}
+
+priv fn alerts_t_range(enabled: bool, lower: u64, upper: u64) -> ChargeRange {
+    ChargeRange {
+        enabled: enabled,
+        lower: lower,
+        upper: upper,
+    }
+}
+
+priv fn alerts_t_range_prefs(range: ChargeRange) -> AlertPrefs {
+    let p = default_alerts()
+    p.range = range
+    p
 }
 
 test "alerts default preferences and threshold mapping" {
@@ -883,4 +898,506 @@ test "changing cooldown clears previous start and stop times without replay" {
     assert observe_alerts(mut s, alerts_t_not_charging(52u64), prefs, .None) == 0u64
     assert observe_alerts_at(mut s, alerts_t_charge(53u64), prefs, .None, .None, 4u64) == 4u64
     assert observe_alerts_at(mut s, alerts_t_not_charging(54u64), prefs, .None, .None, 5u64) == 8u64
+}
+
+// --- Manual Charge Range reminders ------------------------------------------------
+
+test "charge range default preferences and encode decode roundtrip every valid pair" {
+    let d = default_range()
+    assert !d.enabled
+    assert d.lower == 30u64 && d.upper == 80u64
+    assert d == alerts_t_range(false, 30u64, 80u64)
+    assert default_alerts().range == d
+    assert range_encode(d) == .Some(75u64)
+    assert range_decode(75i64) == .Some(d)
+    assert range_encode(alerts_t_range(true, 30u64, 80u64)) == .Some(246u64)
+    assert range_decode(246i64) == .Some(alerts_t_range(true, 30u64, 80u64))
+
+    let lower: u64 = 10u64
+    let pairs: u64 = 0u64
+    while lower <= 95u64 {
+        let upper: u64 = lower + 5u64
+        while upper <= 100u64 {
+            let off = alerts_t_range(false, lower, upper)
+            let on = alerts_t_range(true, lower, upper)
+            let .Some(off_code) = range_encode(off) else {
+                assert false
+                return
+            }
+            let .Some(on_code) = range_encode(on) else {
+                assert false
+                return
+            }
+            assert off_code < 171u64
+            assert on_code == off_code + 171u64
+            assert range_decode(off_code.to_i64()) == .Some(off)
+            assert range_decode(on_code.to_i64()) == .Some(on)
+            let .Some(decoded_off) = range_decode(off_code.to_i64()) else {
+                assert false
+                return
+            }
+            let .Some(decoded_on) = range_decode(on_code.to_i64()) else {
+                assert false
+                return
+            }
+            assert range_encode(decoded_off) == .Some(off_code)
+            assert range_encode(decoded_on) == .Some(on_code)
+            pairs += 1u64
+            upper += 5u64
+        }
+        lower += 5u64
+    }
+    assert pairs == 171u64
+}
+
+test "charge range decode accepts every canonical code and rejects anything else" {
+    let accepted: u64 = 0u64
+    let code: i64 = -400i64
+    while code <= 800i64 {
+        let valid = code >= 0i64 && code <= 341i64
+        let decoded = range_decode(code)
+        assert decoded.is_some() == valid
+        if valid {
+            let .Some(value) = decoded else {
+                assert false
+                return
+            }
+            assert range_encode(value) == .Some(code.to_u64())
+            accepted += 1u64
+        }
+        code += 1i64
+    }
+    assert accepted == 342u64
+    for bad in [std.i64.MIN, -342i64, -171i64, -1i64, 342i64, 1000i64, std.i64.MAX] {
+        assert range_decode(bad) is .None
+    }
+}
+
+test "charge range encode rejects invalid bounds and accepts the edges" {
+    for bad_lower in [0u64, 5u64, 9u64, 11u64, 12u64, 31u64, 80u64, 85u64, 96u64, 100u64, std.u64.MAX] {
+        assert range_encode(alerts_t_range(false, bad_lower, 80u64)) is .None
+        assert range_encode(alerts_t_range(true, bad_lower, 80u64)) is .None
+    }
+    for bad_upper in [0u64, 5u64, 10u64, 14u64, 16u64, 17u64, 29u64, 30u64, 31u64, 82u64, 105u64, std.u64.MAX] {
+        assert range_encode(alerts_t_range(false, 30u64, bad_upper)) is .None
+        assert range_encode(alerts_t_range(true, 30u64, bad_upper)) is .None
+    }
+    assert range_encode(alerts_t_range(false, 10u64, 15u64)) == .Some(0u64)
+    assert range_encode(alerts_t_range(true, 10u64, 15u64)) == .Some(171u64)
+    assert range_encode(alerts_t_range(false, 10u64, 100u64)) == .Some(17u64)
+    assert range_encode(alerts_t_range(true, 10u64, 100u64)) == .Some(188u64)
+    assert range_encode(alerts_t_range(false, 95u64, 100u64)) == .Some(170u64)
+    assert range_encode(alerts_t_range(true, 95u64, 100u64)) == .Some(341u64)
+}
+
+test "charge range choices follow lower 10..upper-5 and upper lower+5..100" {
+    let lower: u64 = 10u64
+    let checked: u64 = 0u64
+    while lower <= 95u64 {
+        let upper: u64 = lower + 5u64
+        while upper <= 100u64 {
+            for enabled in [false, true] {
+                let value = alerts_t_range(enabled, lower, upper)
+                let lower_max = ((upper - 5u64 - 10u64) / 5u64).to_i64()
+                let upper_max = ((100u64 - (lower + 5u64)) / 5u64).to_i64()
+                let index: i64 = -2i64
+                while index <= 20i64 {
+                    let low_choice = range_choice(value, true, index)
+                    if index >= 0i64 && index <= lower_max {
+                        assert low_choice == .Some(10u64 + index.to_u64() * 5u64)
+                    } else {
+                        assert low_choice is .None
+                    }
+                    let high_choice = range_choice(value, false, index)
+                    if index >= 0i64 && index <= upper_max {
+                        assert high_choice == .Some(lower + 5u64 + index.to_u64() * 5u64)
+                    } else {
+                        assert high_choice is .None
+                    }
+                    index += 1i64
+                    checked += 1u64
+                }
+            }
+            upper += 5u64
+        }
+        lower += 5u64
+    }
+    assert checked == 171u64 * 2u64 * 23u64
+}
+
+test "charge range choices handle default bounds, tight pairs and invalid values" {
+    let d = default_range()
+    assert range_choice(d, true, 0i64) == .Some(10u64)
+    assert range_choice(d, true, 4i64) == .Some(30u64)
+    assert range_choice(d, true, 13i64) == .Some(75u64)
+    assert range_choice(d, true, 14i64) is .None
+    assert range_choice(d, false, 0i64) == .Some(35u64)
+    assert range_choice(d, false, 9i64) == .Some(80u64)
+    assert range_choice(d, false, 13i64) == .Some(100u64)
+    assert range_choice(d, false, 14i64) is .None
+    for bad_index in [-1i64, -100i64, std.i64.MIN] {
+        assert range_choice(d, true, bad_index) is .None
+        assert range_choice(d, false, bad_index) is .None
+    }
+    for bad_index in [14i64, 15i64, 18i64, 100i64, std.i64.MAX] {
+        assert range_choice(d, true, bad_index) is .None
+        assert range_choice(d, false, bad_index) is .None
+    }
+
+    let tight_low = alerts_t_range(false, 10u64, 15u64)
+    assert range_choice(tight_low, true, 0i64) == .Some(10u64)
+    assert range_choice(tight_low, true, 1i64) is .None
+    assert range_choice(tight_low, false, 0i64) == .Some(15u64)
+    assert range_choice(tight_low, false, 17i64) == .Some(100u64)
+    assert range_choice(tight_low, false, 18i64) is .None
+
+    let tight_high = alerts_t_range(true, 95u64, 100u64)
+    assert range_choice(tight_high, true, 0i64) == .Some(10u64)
+    assert range_choice(tight_high, true, 17i64) == .Some(95u64)
+    assert range_choice(tight_high, true, 18i64) is .None
+    assert range_choice(tight_high, false, 0i64) == .Some(100u64)
+    assert range_choice(tight_high, false, 1i64) is .None
+
+    for bad in [
+        alerts_t_range(false, 30u64, 30u64), alerts_t_range(true, 35u64, 30u64),
+        alerts_t_range(true, 31u64, 80u64), alerts_t_range(true, 30u64, 82u64),
+        alerts_t_range(true, 5u64, 80u64), alerts_t_range(true, 30u64, 105u64),
+        alerts_t_range(false, std.u64.MAX, 80u64), alerts_t_range(false, 30u64, std.u64.MAX),
+    ] {
+        for index in [0i64, 4i64, 13i64, 18i64, std.i64.MAX, std.i64.MIN] {
+            assert range_choice(bad, true, index) is .None
+            assert range_choice(bad, false, index) is .None
+        }
+    }
+}
+
+test "charge range lower triggers once while discharging and rearms at lower plus two or AC" {
+    let p = alerts_t_range_prefs(alerts_t_range(true, 30u64, 80u64))
+    let s = empty_alert_session()
+    assert observe_alerts(mut s, alerts_t_discharge(35u64), p, .None) == 0u64
+    assert observe_alerts(mut s, alerts_t_discharge(30u64), p, .None) == 16u64
+    assert observe_alerts(mut s, alerts_t_discharge(29u64), p, .None) == 0u64
+    assert observe_alerts(mut s, alerts_t_discharge(28u64), p, .None) == 0u64
+    assert observe_alerts(mut s, alerts_t_discharge(31u64), p, .None) == 0u64
+    assert observe_alerts(mut s, alerts_t_discharge(29u64), p, .None) == 0u64
+    assert observe_alerts(mut s, alerts_t_discharge(32u64), p, .None) == 0u64
+    assert observe_alerts(mut s, alerts_t_discharge(30u64), p, .None) == 16u64
+    assert observe_alerts(mut s, alerts_t_discharge(30u64), p, .None) == 0u64
+
+    // AC connection rearms below lower + 2; unplugging and dropping to the new lower alerts.
+    let ac = empty_alert_session()
+    assert observe_alerts(mut ac, alerts_t_discharge(35u64), p, .None) == 0u64
+    assert observe_alerts(mut ac, alerts_t_discharge(29u64), p, .None) == 16u64
+    assert observe_alerts(mut ac, alerts_t_not_charging(29u64), p, .None) == 0u64
+    assert observe_alerts(mut ac, alerts_t_discharge(29u64), p, .None) == 0u64
+    assert observe_alerts(mut ac, alerts_t_discharge(31u64), p, .None) == 0u64
+    assert observe_alerts(mut ac, alerts_t_discharge(30u64), p, .None) == 16u64
+
+    // A below-lower baseline is not armed; an armed crossing after 32 still alerts.
+    let idle = empty_alert_session()
+    assert observe_alerts(mut idle, alerts_t_discharge(25u64), p, .None) == 0u64
+    assert observe_alerts(mut idle, alerts_t_discharge(29u64), p, .None) == 0u64
+    assert observe_alerts(mut idle, alerts_t_discharge(20u64), p, .None) == 0u64
+    assert observe_alerts(mut idle, alerts_t_discharge(32u64), p, .None) == 0u64
+    assert observe_alerts(mut idle, alerts_t_discharge(29u64), p, .None) == 16u64
+
+    // Connected drops never count; unplugging below lower needs a later real crossing.
+    let connected_drop = empty_alert_session()
+    assert observe_alerts(mut connected_drop, alerts_t_not_charging(35u64), p, .None) == 0u64
+    assert observe_alerts(mut connected_drop, alerts_t_not_charging(29u64), p, .None) == 0u64
+    assert observe_alerts(mut connected_drop, alerts_t_charge(29u64), p, .None) == 0u64
+    assert observe_alerts(mut connected_drop, alerts_t_charged(28u64), p, .None) == 0u64
+    assert observe_alerts(mut connected_drop, alerts_t_discharge(28u64), p, .None) == 0u64
+    assert observe_alerts(mut connected_drop, alerts_t_discharge(25u64), p, .None) == 0u64
+    assert observe_alerts(mut connected_drop, alerts_t_discharge(31u64), p, .None) == 0u64
+    assert observe_alerts(mut connected_drop, alerts_t_discharge(29u64), p, .None) == 16u64
+}
+
+test "charge range upper triggers once on charging upward crossings and rearms at two below or disconnect" {
+    let p = alerts_t_range_prefs(alerts_t_range(true, 30u64, 80u64))
+    let s = empty_alert_session()
+    assert observe_alerts(mut s, alerts_t_charge(78u64), p, .None) == 0u64
+    assert observe_alerts(mut s, alerts_t_charge(80u64), p, .None) == 32u64
+    assert observe_alerts(mut s, alerts_t_charge(81u64), p, .None) == 0u64
+    assert observe_alerts(mut s, alerts_t_charge(79u64), p, .None) == 0u64
+    assert observe_alerts(mut s, alerts_t_charge(80u64), p, .None) == 0u64
+    assert observe_alerts(mut s, alerts_t_charge(78u64), p, .None) == 0u64
+    assert observe_alerts(mut s, alerts_t_charge(80u64), p, .None) == 32u64
+    assert observe_alerts(mut s, alerts_t_discharge(90u64), p, .None) == 0u64
+    assert observe_alerts(mut s, alerts_t_charge(79u64), p, .None) == 0u64
+    assert observe_alerts(mut s, alerts_t_charge(80u64), p, .None) == 32u64
+
+    // Jumps, NotCharging and Charged while connected still count when earlier charging was seen.
+    let jump = empty_alert_session()
+    assert observe_alerts(mut jump, alerts_t_charge(70u64), p, .None) == 0u64
+    assert observe_alerts(mut jump, alerts_t_charge(88u64), p, .None) == 32u64
+    let idle = empty_alert_session()
+    assert observe_alerts(mut idle, alerts_t_charge(79u64), p, .None) == 0u64
+    assert observe_alerts(mut idle, alerts_t_not_charging(80u64), p, .None) == 32u64
+    let charged_at = empty_alert_session()
+    assert observe_alerts(mut charged_at, alerts_t_charge(79u64), p, .None) == 0u64
+    assert observe_alerts(mut charged_at, alerts_t_charged(80u64), p, .None) == 32u64
+
+    // Earlier sample must have observed charging and current must be connected.
+    for next in [alerts_t_not_charging(80u64), alerts_t_charged(80u64), alerts_t_discharge(80u64)] {
+        let no_prev = empty_alert_session()
+        assert observe_alerts(mut no_prev, alerts_t_not_charging(79u64), p, .None) == 0u64
+        assert observe_alerts(mut no_prev, next, p, .None) == 0u64
+        let no_prev_charged = empty_alert_session()
+        assert observe_alerts(mut no_prev_charged, alerts_t_charged(79u64), p, .None) == 0u64
+        assert observe_alerts(mut no_prev_charged, next, p, .None) == 0u64
+        let no_prev_discharged = empty_alert_session()
+        assert observe_alerts(mut no_prev_discharged, alerts_t_discharge(79u64), p, .None) == 0u64
+        assert observe_alerts(mut no_prev_discharged, next, p, .None) == 0u64
+    }
+    let unplugged = empty_alert_session()
+    assert observe_alerts(mut unplugged, alerts_t_charge(79u64), p, .None) == 0u64
+    assert observe_alerts(mut unplugged, alerts_t_discharge(80u64), p, .None) == 0u64
+    // Flat and downward movement never alerts on its own.
+    let flat = empty_alert_session()
+    assert observe_alerts(mut flat, alerts_t_charge(80u64), p, .None) == 0u64
+    assert observe_alerts(mut flat, alerts_t_charge(80u64), p, .None) == 0u64
+    let down = empty_alert_session()
+    assert observe_alerts(mut down, alerts_t_charge(85u64), p, .None) == 0u64
+    assert observe_alerts(mut down, alerts_t_charge(79u64), p, .None) == 0u64
+    assert observe_alerts(mut down, alerts_t_charge(80u64), p, .None) == 32u64
+}
+
+test "charge range latches stay independent across lower and upper bounds" {
+    let p = alerts_t_range_prefs(alerts_t_range(true, 30u64, 80u64))
+    let s = empty_alert_session()
+    assert observe_alerts(mut s, alerts_t_charge(79u64), p, .None) == 0u64
+    assert observe_alerts(mut s, alerts_t_charge(80u64), p, .None) == 32u64
+    // Disconnect rearms the upper latch as the opposite source and arms lower.
+    assert observe_alerts(mut s, alerts_t_discharge(79u64), p, .None) == 0u64
+    assert observe_alerts(mut s, alerts_t_discharge(29u64), p, .None) == 16u64
+    // Upper was rearmed by disconnect, so 79 -> 80 alerts again without 78.
+    assert observe_alerts(mut s, alerts_t_charge(79u64), p, .None) == 0u64
+    assert observe_alerts(mut s, alerts_t_charge(80u64), p, .None) == 32u64
+
+    // An upper alert consumes only the upper latch; the lower crossing still alerts later.
+    let t = empty_alert_session()
+    assert observe_alerts(mut t, alerts_t_discharge(35u64), p, .None) == 0u64
+    assert observe_alerts(mut t, alerts_t_charge(79u64), p, .None) == 0u64
+    assert observe_alerts(mut t, alerts_t_charge(80u64), p, .None) == 32u64
+    assert observe_alerts(mut t, alerts_t_charge(79u64), p, .None) == 0u64
+    assert observe_alerts(mut t, alerts_t_discharge(79u64), p, .None) == 0u64
+    assert observe_alerts(mut t, alerts_t_discharge(29u64), p, .None) == 16u64
+    assert observe_alerts(mut t, alerts_t_discharge(29u64), p, .None) == 0u64
+}
+
+test "charge range bits combine with low, limit and transition bits" {
+    let p = alerts_t_prefs(true, false, false, true, 20u64)
+    p.range = alerts_t_range(true, 30u64, 80u64)
+    let s = empty_alert_session()
+    assert observe_alerts(mut s, alerts_t_charge(35u64), p, .None) == 0u64
+    assert observe_alerts(mut s, alerts_t_discharge(19u64), p, .None) == 25u64
+    assert observe_alerts(mut s, alerts_t_discharge(19u64), p, .None) == 0u64
+
+    let q = alerts_t_prefs(false, true, false, true, 20u64)
+    q.range = alerts_t_range(true, 30u64, 80u64)
+    let t = empty_alert_session()
+    assert observe_alerts(mut t, alerts_t_charge(79u64), q, .Some(80u64)) == 0u64
+    assert observe_alerts(mut t, alerts_t_not_charging(80u64), q, .Some(80u64)) == 42u64
+    assert observe_alerts(mut t, alerts_t_not_charging(80u64), q, .Some(80u64)) == 0u64
+
+    let r = alerts_t_prefs(false, true, false, false, 20u64)
+    r.range = alerts_t_range(true, 30u64, 80u64)
+    let u = empty_alert_session()
+    assert observe_alerts(mut u, alerts_t_charge(79u64), r, .Some(80u64)) == 0u64
+    assert observe_alerts(mut u, alerts_t_charge(80u64), r, .Some(80u64)) == 34u64
+}
+
+priv fn alerts_t_check_range_gap(r: BatteryReading, p: AlertPrefs) {
+    let s = empty_alert_session()
+    assert observe_alerts(mut s, alerts_t_discharge(35u64), p, .None) == 0u64
+    assert observe_alerts(mut s, alerts_t_discharge(29u64), p, .None) == 16u64
+    assert observe_alerts(mut s, r, p, .None) == 0u64
+    assert observe_alerts(mut s, alerts_t_discharge(29u64), p, .None) == 0u64
+    assert observe_alerts(mut s, alerts_t_discharge(29u64), p, .None) == 0u64
+    assert observe_alerts(mut s, alerts_t_discharge(32u64), p, .None) == 0u64
+    assert observe_alerts(mut s, alerts_t_discharge(29u64), p, .None) == 16u64
+
+    let u = empty_alert_session()
+    assert observe_alerts(mut u, alerts_t_charge(79u64), p, .None) == 0u64
+    assert observe_alerts(mut u, alerts_t_charge(80u64), p, .None) == 32u64
+    assert observe_alerts(mut u, r, p, .None) == 0u64
+    assert observe_alerts(mut u, alerts_t_charge(80u64), p, .None) == 0u64
+    assert observe_alerts(mut u, alerts_t_charge(80u64), p, .None) == 0u64
+    assert observe_alerts(mut u, alerts_t_charge(79u64), p, .None) == 0u64
+    assert observe_alerts(mut u, alerts_t_charge(80u64), p, .None) == 32u64
+}
+
+test "charge range never fires on init, missing or incoherent data, or first valid after gap" {
+    let p = alerts_t_range_prefs(alerts_t_range(true, 30u64, 80u64))
+    let a = empty_alert_session()
+    assert observe_alerts(mut a, alerts_t_discharge(30u64), p, .None) == 0u64
+    assert observe_alerts(mut a, alerts_t_discharge(28u64), p, .None) == 0u64
+    let b = empty_alert_session()
+    assert observe_alerts(mut b, alerts_t_charge(80u64), p, .None) == 0u64
+    assert observe_alerts(mut b, alerts_t_charge(82u64), p, .None) == 0u64
+
+    alerts_t_check_range_gap(alerts_t_reading(.None, ChargeState.Charging, ExternalPower.Connected), p)
+    alerts_t_check_range_gap(alerts_t_reading(.None, ChargeState.Discharging, ExternalPower.Disconnected), p)
+    alerts_t_check_range_gap(alerts_t_reading(.Some(101u64), ChargeState.Charging, ExternalPower.Connected), p)
+    alerts_t_check_range_gap(alerts_t_reading(.Some(std.u64.MAX), ChargeState.Discharging, ExternalPower.Disconnected), p)
+    alerts_t_check_range_gap(alerts_t_reading(.Some(50u64), ChargeState.Unknown, ExternalPower.Unknown), p)
+    alerts_t_check_range_gap(alerts_t_reading(.Some(50u64), ChargeState.Charging, ExternalPower.Unknown), p)
+    alerts_t_check_range_gap(alerts_t_reading(.Some(50u64), ChargeState.Discharging, ExternalPower.Unknown), p)
+    alerts_t_check_range_gap(alerts_t_reading(.Some(50u64), ChargeState.Charging, ExternalPower.Disconnected), p)
+    alerts_t_check_range_gap(alerts_t_reading(.Some(50u64), ChargeState.Discharging, ExternalPower.Connected), p)
+    alerts_t_check_range_gap(alerts_t_reading(.Some(50u64), ChargeState.NotCharging, ExternalPower.Disconnected), p)
+    alerts_t_check_range_gap(alerts_t_reading(.Some(50u64), ChargeState.Charged, ExternalPower.Disconnected), p)
+}
+
+test "charge range preference edits never synthesize alerts and off crossings are consumed" {
+    let off = default_alerts()
+    let on = alerts_t_range_prefs(alerts_t_range(true, 30u64, 80u64))
+
+    // Lower crossing while off is consumed; enabling below lower does not replay it.
+    let s = empty_alert_session()
+    assert observe_alerts(mut s, alerts_t_discharge(35u64), off, .None) == 0u64
+    assert observe_alerts(mut s, alerts_t_discharge(29u64), off, .None) == 0u64
+    assert observe_alerts(mut s, alerts_t_discharge(29u64), on, .None) == 0u64
+    assert observe_alerts(mut s, alerts_t_discharge(31u64), on, .None) == 0u64
+    assert observe_alerts(mut s, alerts_t_discharge(29u64), on, .None) == 0u64
+    assert observe_alerts(mut s, alerts_t_discharge(32u64), on, .None) == 0u64
+    assert observe_alerts(mut s, alerts_t_discharge(29u64), on, .None) == 16u64
+
+    // Enabling on the exact lower crossing call suppresses and consumes the crossing.
+    let e = empty_alert_session()
+    assert observe_alerts(mut e, alerts_t_discharge(35u64), off, .None) == 0u64
+    assert observe_alerts(mut e, alerts_t_discharge(29u64), on, .None) == 0u64
+    assert observe_alerts(mut e, alerts_t_discharge(29u64), on, .None) == 0u64
+    assert observe_alerts(mut e, alerts_t_discharge(31u64), on, .None) == 0u64
+    assert observe_alerts(mut e, alerts_t_discharge(29u64), on, .None) == 0u64
+    assert observe_alerts(mut e, alerts_t_discharge(32u64), on, .None) == 0u64
+    assert observe_alerts(mut e, alerts_t_discharge(29u64), on, .None) == 16u64
+
+    // Upper crossing while off is consumed; enabling at upper does not replay it.
+    let l = empty_alert_session()
+    assert observe_alerts(mut l, alerts_t_charge(79u64), off, .None) == 0u64
+    assert observe_alerts(mut l, alerts_t_charge(80u64), off, .None) == 0u64
+    assert observe_alerts(mut l, alerts_t_charge(80u64), on, .None) == 0u64
+    assert observe_alerts(mut l, alerts_t_charge(81u64), on, .None) == 0u64
+    assert observe_alerts(mut l, alerts_t_charge(79u64), on, .None) == 0u64
+    assert observe_alerts(mut l, alerts_t_charge(80u64), on, .None) == 0u64
+    assert observe_alerts(mut l, alerts_t_charge(78u64), on, .None) == 0u64
+    assert observe_alerts(mut l, alerts_t_charge(80u64), on, .None) == 32u64
+
+    // Enabling on the exact upper crossing call suppresses and consumes it.
+    let u = empty_alert_session()
+    assert observe_alerts(mut u, alerts_t_charge(79u64), off, .None) == 0u64
+    assert observe_alerts(mut u, alerts_t_charge(80u64), on, .None) == 0u64
+    assert observe_alerts(mut u, alerts_t_charge(80u64), on, .None) == 0u64
+    assert observe_alerts(mut u, alerts_t_charge(79u64), on, .None) == 0u64
+    assert observe_alerts(mut u, alerts_t_charge(80u64), on, .None) == 0u64
+    assert observe_alerts(mut u, alerts_t_discharge(80u64), on, .None) == 0u64
+    assert observe_alerts(mut u, alerts_t_charge(79u64), on, .None) == 0u64
+    assert observe_alerts(mut u, alerts_t_charge(80u64), on, .None) == 32u64
+
+    // Editing the upper bound on a lower crossing call suppresses that call; next real crossing alerts.
+    let lower_edit = alerts_t_range_prefs(alerts_t_range(true, 30u64, 80u64))
+    let mixed = alerts_t_range_prefs(alerts_t_range(true, 30u64, 85u64))
+    let f = empty_alert_session()
+    assert observe_alerts(mut f, alerts_t_discharge(35u64), lower_edit, .None) == 0u64
+    assert observe_alerts(mut f, alerts_t_discharge(29u64), mixed, .None) == 0u64
+    assert observe_alerts(mut f, alerts_t_discharge(29u64), mixed, .None) == 0u64
+    assert observe_alerts(mut f, alerts_t_discharge(32u64), mixed, .None) == 0u64
+    assert observe_alerts(mut f, alerts_t_discharge(29u64), mixed, .None) == 16u64
+
+    // Editing the lower bound never alerts on the edit call; a later crossing alerts.
+    let lower_new = alerts_t_range_prefs(alerts_t_range(true, 25u64, 80u64))
+    let b = empty_alert_session()
+    assert observe_alerts(mut b, alerts_t_discharge(35u64), lower_edit, .None) == 0u64
+    assert observe_alerts(mut b, alerts_t_discharge(24u64), lower_new, .None) == 0u64
+    assert observe_alerts(mut b, alerts_t_discharge(26u64), lower_new, .None) == 0u64
+    assert observe_alerts(mut b, alerts_t_discharge(27u64), lower_new, .None) == 0u64
+    assert observe_alerts(mut b, alerts_t_discharge(24u64), lower_new, .None) == 16u64
+
+    // Editing the upper bound never alerts on the edit call; a later crossing alerts.
+    let upper_new = alerts_t_range_prefs(alerts_t_range(true, 30u64, 85u64))
+    let c = empty_alert_session()
+    assert observe_alerts(mut c, alerts_t_charge(79u64), lower_edit, .None) == 0u64
+    assert observe_alerts(mut c, alerts_t_charge(85u64), upper_new, .None) == 0u64
+    assert observe_alerts(mut c, alerts_t_charge(85u64), upper_new, .None) == 0u64
+    assert observe_alerts(mut c, alerts_t_charge(84u64), upper_new, .None) == 0u64
+    assert observe_alerts(mut c, alerts_t_charge(85u64), upper_new, .None) == 32u64
+
+    // An unrelated preference change does not mask a genuine range crossing.
+    let low_on = alerts_t_prefs(true, false, false, false, 20u64)
+    low_on.range = alerts_t_range(true, 30u64, 80u64)
+    let d = empty_alert_session()
+    assert observe_alerts(mut d, alerts_t_discharge(35u64), lower_edit, .None) == 0u64
+    assert observe_alerts(mut d, alerts_t_discharge(29u64), low_on, .None) == 16u64
+
+    // Invalid range bounds fail closed without overflow.
+    let bad = alerts_t_range_prefs(alerts_t_range(true, 30u64, 30u64))
+    let g = empty_alert_session()
+    assert observe_alerts(mut g, alerts_t_discharge(35u64), bad, .None) == 0u64
+    assert observe_alerts(mut g, alerts_t_discharge(29u64), bad, .None) == 0u64
+    assert observe_alerts(mut g, alerts_t_charge(79u64), bad, .None) == 0u64
+    assert observe_alerts(mut g, alerts_t_charge(80u64), bad, .None) == 0u64
+    let bad_max = alerts_t_range_prefs(alerts_t_range(true, std.u64.MAX, std.u64.MAX))
+    assert observe_alerts(mut g, alerts_t_discharge(29u64), bad_max, .None) == 0u64
+    assert observe_alerts(mut g, alerts_t_discharge(35u64), bad_max, .None) == 0u64
+}
+
+test "charge range hours and cooldowns affect only charging transitions" {
+    let upper = alerts_t_range_prefs(alerts_t_range(true, 30u64, 80u64))
+    let quiet = alerts_t_options(2i64, 5u64, .Some(1380u64), .Some(5u64))
+    let u = empty_alert_session()
+    assert observe_alerts_with(mut u, alerts_t_charge(79u64), upper, .None, quiet) == 0u64
+    assert observe_alerts_with(mut u, alerts_t_charge(80u64), upper, .None, quiet) == 32u64
+    assert observe_alerts_with(mut u, alerts_t_charge(80u64), upper, .None, quiet) == 0u64
+
+    // Quiet hours mute the stop bit only; the range lower bit still fires.
+    let both = alerts_t_range_prefs(alerts_t_range(true, 30u64, 80u64))
+    both.start = true
+    both.stop = true
+    let q = empty_alert_session()
+    assert observe_alerts_with(mut q, alerts_t_charge(35u64), both, .None, quiet) == 0u64
+    assert observe_alerts_with(mut q, alerts_t_discharge(29u64), both, .None, quiet) == 16u64
+    assert observe_alerts_with(mut q, alerts_t_discharge(29u64), both, .None, quiet) == 0u64
+
+    // An active stop cooldown mutes stop but never the range lower reminder, and the
+    // range reminder does not arm or refresh transition cooldowns.
+    let cd = alerts_t_options(0i64, 5u64, .None, .Some(1_000u64))
+    let cd2 = alerts_t_options(0i64, 5u64, .None, .Some(2_000u64))
+    let cd3 = alerts_t_options(0i64, 5u64, .None, .Some(3_000u64))
+    let c = empty_alert_session()
+    assert observe_alerts_with(mut c, alerts_t_charge(35u64), both, .None, cd) == 0u64
+    assert observe_alerts_with(mut c, alerts_t_discharge(29u64), both, .None, cd) == 24u64
+    assert observe_alerts_with(mut c, alerts_t_charge(35u64), both, .None, cd2) == 4u64
+    assert observe_alerts_with(mut c, alerts_t_discharge(29u64), both, .None, cd3) == 16u64
+    assert observe_alerts_with(mut c, alerts_t_discharge(29u64), both, .None, cd3) == 0u64
+}
+
+test "charge range percent jumps trigger at most one crossing and honor hysteresis" {
+    let p = alerts_t_range_prefs(alerts_t_range(true, 30u64, 80u64))
+    let d = empty_alert_session()
+    assert observe_alerts(mut d, alerts_t_discharge(95u64), p, .None) == 0u64
+    assert observe_alerts(mut d, alerts_t_discharge(10u64), p, .None) == 16u64
+    assert observe_alerts(mut d, alerts_t_discharge(0u64), p, .None) == 0u64
+    assert observe_alerts(mut d, alerts_t_discharge(31u64), p, .None) == 0u64
+    assert observe_alerts(mut d, alerts_t_discharge(5u64), p, .None) == 0u64
+    assert observe_alerts(mut d, alerts_t_discharge(32u64), p, .None) == 0u64
+    assert observe_alerts(mut d, alerts_t_discharge(5u64), p, .None) == 16u64
+
+    // Both samples below lower are not a crossing, nor does AC at 20 manufacture one.
+    let below = empty_alert_session()
+    assert observe_alerts(mut below, alerts_t_discharge(25u64), p, .None) == 0u64
+    assert observe_alerts(mut below, alerts_t_discharge(10u64), p, .None) == 0u64
+    assert observe_alerts(mut below, alerts_t_discharge(0u64), p, .None) == 0u64
+    assert observe_alerts(mut below, alerts_t_not_charging(20u64), p, .None) == 0u64
+    assert observe_alerts(mut below, alerts_t_discharge(10u64), p, .None) == 0u64
+
+    let u = empty_alert_session()
+    assert observe_alerts(mut u, alerts_t_charge(10u64), p, .None) == 0u64
+    assert observe_alerts(mut u, alerts_t_charge(95u64), p, .None) == 32u64
+    assert observe_alerts(mut u, alerts_t_charge(100u64), p, .None) == 0u64
+    let past = empty_alert_session()
+    assert observe_alerts(mut past, alerts_t_charge(85u64), p, .None) == 0u64
+    assert observe_alerts(mut past, alerts_t_charge(95u64), p, .None) == 0u64
+    assert observe_alerts(mut past, alerts_t_charge(100u64), p, .None) == 0u64
 }
