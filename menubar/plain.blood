@@ -2,6 +2,8 @@ namespace clot
 
 // Classic menus need no custom surface or state.
 priv extern service PopSys { fn unused(o: Obj) = "objc_release"; }
+// Classic menus do not check the pack model or OS build.
+priv extern service HostCheckSys { fn unused(o: Obj) = "objc_release"; }
 // Classic builds never persist History; this placeholder reuses objc_release.
 priv extern service StoreSys { fn unused(o: Obj) = "objc_release"; }
 @derive(Copy)

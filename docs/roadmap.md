@@ -12,10 +12,12 @@ is an explicit opt-in.
   on one Mac. A [follow-up](phase-20-verification.md#follow-up-damaged-and-unsupported-history) covered damaged and
   unknown-format History files. [Phase 13](phase-13-verification.md) covered
   sleep/wake and a daily reminder on 0.11.9.
-- **Verified offline:** 0.12.1 (121) passes 488 tests per mode (42 menu/state,
-  23 CLI policy, 39 panel, 372 preview and 12 policy), both bridges, 38
+- **Verified offline:** 0.12.1 (121) passes 499 tests per mode (42 menu/state,
+  23 CLI policy, 39 panel, 383 preview and 12 policy), both bridges, 38
   charge-status cases, 62 PowerUI guards and the presentation and History
-  I/O fixtures. All four ad-hoc builds passed. The [overnight review](overnight-review.md)
+  I/O fixtures. All four ad-hoc builds passed. Six `large_copy_struct`
+  advisories remain: `AlertSession` since Phase 33 and the five listed in
+  Phase 19. The [overnight review](overnight-review.md)
   records the earlier 0.12.0 results.
   See the [History v2 report](history-v2.md) before trying a different version.
 - **Next:** prioritize [standalone charging controls](charge-management.md)
@@ -511,6 +513,21 @@ preferences. The Phase 25 stability baseline is still `1460073`.
   have a reversible implementation on this OS. Prioritize independent
   start/stop thresholds, then thermal protection, discharge, schedules
   and calibration. Test recovery across sleep, exit and restart.
+
+## Phase 34 — Plugged-in trial preparation
+
+- [x] Simulate a single 80% → 85% request in an isolated experiment.
+  Check cancellation, stale requests and loss of AC. Keep the trial out of
+  distributed source and the preview’s unplugged guard in place.
+- [ ] After Phase 25, verify a supervised change, independent readback and
+  manual recovery with the owner present.
+
+## Phase 35 — Charging temperature alerts
+
+- [x] Add optional 35–45 °C reminders on the tested host. Check exact
+  threshold comparisons, rearming, invalid readings and native controls.
+- [ ] Verify delivery during ordinary charging without inducing heat.
+  Automatic thermal intervention still requires reversible pause and resume.
 
 ## Verification and approvals
 

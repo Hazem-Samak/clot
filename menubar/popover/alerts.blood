@@ -7,7 +7,15 @@ priv const ALERT_STOP_KEY: str = "ClotAlertStop"
 priv const ALERT_THRESHOLD_KEY: str = "ClotAlertThreshold"
 priv const ALERT_QUIET_KEY: str = "ClotAlertQuiet"
 priv const ALERT_COOLDOWN_KEY: str = "ClotAlertCooldown"
+priv const ALERT_HEAT_KEY: str = "ClotChargingTemperature"
 priv const ALERT_RANGE_KEY: str = "ClotChargeRange"
+
+priv fn stored_heat() -> HeatPrefs needs { ClotSys, PopSys, SettingsSys, std.mem.Arena } {
+    let .Some(text) = stored_choice(ALERT_HEAT_KEY) else { return default_heat() }
+    let code = PopSys.integer_value(text)
+    let .Some(value) = heat_decode(code) else { return default_heat() }
+    if ClotSys.same_text(text, nsstr("${code}")) { value } else { default_heat() }
+}
 
 priv fn stored_threshold() -> Option<u64> needs { ClotSys, PopSys, SettingsSys, std.mem.Arena } {
     let .Some(value) = stored_choice(ALERT_THRESHOLD_KEY) else { return .None }
@@ -105,8 +113,12 @@ priv fn prime_alerts(mut s: Surface, state: MenuState) {
     let _ = observe_alerts(mut s.alert_session, state.reading, s.alert_prefs, target)
 }
 
-priv fn record_alerts(mut s: Surface, reading: BatteryReading, stale: bool) needs { ClotSys, PopSys, std.mem.Arena } {
-    if stale || !alerts_enabled(s.alert_prefs) {
+priv fn record_alerts(mut s: Surface, reading: BatteryReading, stale: bool) needs { ClotSys, PopSys, PowerSourcesSys, DetailSys, std.mem.Arena } {
+    let temperature: Option<i64> = if heat_requested(s.heat, s.pack_supported, reading, stale) {
+        charging_temperature(reading)
+    } else { .None }
+    let hot = observe_heat(mut s.heat_session, s.heat, temperature)
+    if stale || (!hot && !alerts_enabled(s.alert_prefs)) {
         s.alert_session = empty_alert_session()
         return
     }
@@ -119,10 +131,16 @@ priv fn record_alerts(mut s: Surface, reading: BatteryReading, stale: bool) need
     let minute: Option<u64> = if transition && prefs.quiet_mode != 0 { alert_local_minute() } else { .None }
     let stamp = if transition && prefs.cooldown_minutes != 0 { ClotSys.clock_monotonic_ns(CLOCK_MONOTONIC_ID) } else { 0u64 }
     let events = observe_alerts_at(mut s.alert_session, reading, prefs, target, minute, stamp)
-    if events == 0 { return }
+    if events == 0 && !hot { return }
     let .Some(level) = reading.percentage else { return }
     // One banner per observation, including a simultaneous stop at a target.
-    if (events & 1) != 0 {
+    if hot {
+        let detail = if (events & 34) == 34 { "Charge limit reached. Unplug reminder at ${level}%." }
+            else if (events & 32) != 0 { "Unplug reminder at ${level}%." }
+            else if (events & 2) != 0 { "Charge limit reached at ${level}%." }
+            else { "Clot hasn’t paused charging." }
+        PopSys.alert_send(nsstr("clot.heat"), nsstr("Battery at or above ${s.heat.threshold}°C"), nsstr("Charging at ${level}%. ${detail}"))
+    } else if (events & 1) != 0 {
         let detail = if (events & 8) != 0 { "Charging stopped." } else { "Connect your Mac to power." }
         PopSys.alert_send(nsstr("clot.low"), nsstr("Low battery"), nsstr("${level}% remaining. ${detail}"))
     } else if (events & 2) != 0 {
@@ -159,7 +177,7 @@ priv fn alert_status_text() -> str needs { PopSys } {
 
 priv fn paint_alerts(p: Platform) -> bool needs { PopSys, ClotSys, SettingsSys, OverviewSys, std.mem.Arena } {
     let daily = read_reminder()
-    let .Some(root) = alerts_view(p.observer, p.surface.alert_prefs, alert_status_text(), daily, reminder_detail(daily)) else { return false }
+    let .Some(root) = alerts_view(p.observer, p.surface.alert_prefs, alert_status_text(), daily, reminder_detail(daily), p.surface.heat, p.surface.pack_supported) else { return false }
     defer ClotSys.objc_release(root)
     PopSys.window_content(p.surface.alerts, root)
     true
@@ -216,7 +234,26 @@ priv fn alert_action(ptr: std.ffi.Ptr<u8>, cmd: Sel, sender: Obj) needs { PopSys
         return
     }
     let enable = false
-    let saved = if cmd.raw == ClotSys.sel_register_name(c"clotThreshold:").raw {
+    let saved = if cmd.raw == ClotSys.sel_register_name(c"clotHeatAlert:").raw ||
+            cmd.raw == ClotSys.sel_register_name(c"clotHeatThreshold:").raw {
+        if !p.surface.pack_supported { return }
+        let value = p.surface.heat
+        if cmd.raw == ClotSys.sel_register_name(c"clotHeatAlert:").raw {
+            let state = SettingsSys.item_state(sender)
+            if state != 0 && state != 1 { return }
+            value.enabled = state == 1
+            enable = value.enabled
+        } else {
+            let .Some(chosen) = heat_choice(PopSys.popup_index(sender)) else { return }
+            value.threshold = chosen
+        }
+        let .Some(code) = heat_encode(value) else { return }
+        let ok = save_choice(ALERT_HEAT_KEY, code)
+        let stored = stored_heat()
+        if stored != p.surface.heat { p.surface.heat_session = empty_heat() }
+        p.surface.heat = stored
+        ok && stored == value
+    } else if cmd.raw == ClotSys.sel_register_name(c"clotThreshold:").raw {
         save_threshold(PopSys.popup_index(sender))
     } else if cmd.raw == ClotSys.sel_register_name(c"clotAlertQuiet:").raw {
         save_quiet_mode(PopSys.choice_index(sender))

@@ -1048,7 +1048,7 @@ priv fn register_source(p_ptr: std.ffi.Ptr<u8>) -> bool needs { ClotSys, std.Uns
     true
 }
 
-priv fn run_menu_bar_inner() -> u8 needs { PopSys, OverviewSys, DetailSys, SettingsSys, ClotSys, StoreSys, std.Unsafe, PowerSourcesSys, ClotLauncherSys } {
+priv fn run_menu_bar_inner() -> u8 needs { HostCheckSys, PopSys, OverviewSys, DetailSys, SettingsSys, ClotSys, StoreSys, std.Unsafe, PowerSourcesSys, ClotLauncherSys } {
     if ClotSys.is_main_thread() == 0i32 { return 3u8 }
     let tok = ClotSys.pool_push()
     defer pop_pool_opt(tok)
@@ -1155,6 +1155,6 @@ priv fn run_menu_bar_inner() -> u8 needs { PopSys, OverviewSys, DetailSys, Setti
 
 /// Runs the Clot menu-bar application on the calling (main) thread until Quit. The shell calls
 /// the package's `menu_sample()` only on the main thread, when the reducer returns read-now.
-pub fn run_menu_bar() -> u8 needs { PopSys, OverviewSys, DetailSys, SettingsSys, ClotSys, StoreSys, std.Unsafe, PowerSourcesSys, ClotLauncherSys } {
+pub fn run_menu_bar() -> u8 needs { HostCheckSys, PopSys, OverviewSys, DetailSys, SettingsSys, ClotSys, StoreSys, std.Unsafe, PowerSourcesSys, ClotLauncherSys } {
     run_menu_bar_inner()
 }

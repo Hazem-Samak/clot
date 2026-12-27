@@ -91,6 +91,7 @@ for source in \
     menubar/popover/trends_model.blood \
     menubar/popover/trends_view.blood \
     menubar/popover/alerts_model.blood \
+    menubar/popover/heat_model.blood \
     menubar/popover/alerts_view.blood \
     menubar/popover/reminder_model.blood \
     menubar/popover/reminder_view.blood \

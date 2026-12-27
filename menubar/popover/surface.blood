@@ -14,6 +14,8 @@ priv struct Surface {
     onboarding_step: u64,
     alert_prefs: AlertPrefs,
     alert_session: AlertSession,
+    heat: HeatPrefs,
+    heat_session: HeatSession,
     chart: Obj,
     hours: u64,
     show_load: bool,
@@ -44,6 +46,7 @@ priv fn empty_surface() -> Surface {
         settings: null_obj(), pop: null_obj(), reader: null_obj(),
         alerts: null_obj(), insights: null_obj(), insights_trends: false, trends_day: .None,
         onboarding: null_obj(), onboarding_step: 0u64, alert_prefs: default_alerts(), alert_session: empty_alert_session(),
+        heat: default_heat(), heat_session: empty_heat(),
         opened: 0, current: 0, choice: 0, guide: false, pack_supported: false, blocked: false, history_state: .Missing, history_v1_crc: 0u32, history_save_failed: false, history_inspect: -1i64,
     }
 }
@@ -97,6 +100,7 @@ priv fn install_surface(cls: Obj) -> bool needs { PopSys, ClotSys } {
         c"clotPowerInterval:", c"clotPowerTick:", c"clotPowerStop:",
         c"clotAlerts:", c"clotAlertKey:", c"clotAlertStatus:", c"clotLowAlert:", c"clotLimitAlert:",
         c"clotReminder:", c"clotReminderHour:", c"clotReminderMinute:", c"clotReminderStatus:",
+        c"clotHeatAlert:", c"clotHeatThreshold:",
         c"clotBatterySettings:", c"clotRangeAlert:", c"clotRangeLow:", c"clotRangeHigh:",
         c"clotStartAlert:", c"clotStopAlert:", c"clotThreshold:", c"clotAlertQuiet:", c"clotAlertCooldown:",
         c"clotAlertSystem:", c"clotAlertsDone:",
@@ -287,7 +291,7 @@ priv fn surface_open(ptr: std.ffi.Ptr<u8>, button: Obj, refresh: bool) needs { C
         p.surface.current = 0
         p.surface.choice = 0
         // The pack format has been observed only on this model and OS build.
-        // Cache this for rendering only; Review always repeats the host check.
+        // Use this for temperature readings only; Review always repeats the host check.
         let supported = popover_host_supported()
         p.surface.pack_supported = supported
         if !supported {
@@ -421,6 +425,8 @@ fn surface_action_imp(this: std.ffi.Ptr<u8>, cmd: Sel, sender: Obj) {
         } else if cmd.raw == ClotSys.sel_register_name(c"clotAlertKey:").raw {
             PopSys.alert_check(false)
         } else if cmd.raw == ClotSys.sel_register_name(c"clotLowAlert:").raw ||
+                cmd.raw == ClotSys.sel_register_name(c"clotHeatAlert:").raw ||
+                cmd.raw == ClotSys.sel_register_name(c"clotHeatThreshold:").raw ||
                 cmd.raw == ClotSys.sel_register_name(c"clotRangeAlert:").raw ||
                 cmd.raw == ClotSys.sel_register_name(c"clotRangeLow:").raw ||
                 cmd.raw == ClotSys.sel_register_name(c"clotRangeHigh:").raw ||

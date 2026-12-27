@@ -1,0 +1,148 @@
+namespace clot
+
+// Preferences persist as one canonical integer code:
+//   disabled  35..=45    threshold in degrees Celsius
+//   enabled   135..=145  100 + threshold in degrees Celsius
+// Every other threshold or code fails closed to None.
+
+/// Inclusive valid threshold bounds in whole degrees Celsius.
+priv const HEAT_MIN_THRESHOLD: i64 = 35i64
+priv const HEAT_MAX_THRESHOLD: i64 = 45i64
+
+/// Offset between the disabled and enabled persisted code for one threshold.
+priv const HEAT_ENABLED_OFFSET: i64 = 100i64
+
+/// Accepted raw battery-temperature bounds in centi-Celsius.
+priv const HEAT_MIN_RAW_CENTI: i64 = -4000i64
+priv const HEAT_MAX_RAW_CENTI: i64 = 10000i64
+
+/// Exact centi-Celsius conversion and the two-degree rearm hysteresis.
+priv const HEAT_CENTI_PER_C: i64 = 100i64
+priv const HEAT_REARM_DROP_CENTI: i64 = 200i64
+
+/// Opt-in charging temperature notification preferences.
+@derive(Copy, Eq)
+priv struct HeatPrefs {
+    enabled: bool,
+    threshold: i64,
+}
+
+/// Opaque session state for baseline seeding, one alert per excursion and rearming.
+/// Callers obtain it from empty_heat.
+@derive(Copy)
+priv struct HeatSession {
+    prefs: HeatPrefs,
+    initialized: bool,
+    alerted: bool,
+}
+
+/// Default preferences: disabled at 35 C.
+priv fn default_heat() -> HeatPrefs {
+    HeatPrefs {
+        enabled: false,
+        threshold: HEAT_MIN_THRESHOLD,
+    }
+}
+
+/// True only for the eleven whole-degree thresholds 35..=45 C.
+priv fn heat_threshold_valid(threshold: i64) -> bool {
+    threshold >= HEAT_MIN_THRESHOLD && threshold <= HEAT_MAX_THRESHOLD
+}
+
+/// Popup threshold choice for index 0..=10 (35..=45 C by ones), else None.
+priv fn heat_choice(index: i64) -> Option<i64> {
+    if index < 0i64 || index > HEAT_MAX_THRESHOLD - HEAT_MIN_THRESHOLD { return .None }
+    .Some(HEAT_MIN_THRESHOLD + index)
+}
+
+/// Encodes valid preferences as one canonical persisted code: disabled threshold 35..=45
+/// or enabled 100 + threshold 135..=145. An invalid threshold returns None.
+priv fn heat_encode(value: HeatPrefs) -> Option<u64> {
+    if !heat_threshold_valid(value.threshold) { return .None }
+    if value.enabled { return .Some((value.threshold + HEAT_ENABLED_OFFSET).to_u64()) }
+    .Some(value.threshold.to_u64())
+}
+
+/// Decodes one canonical persisted code into preferences. Negative, malformed,
+/// off-grid and out-of-range codes return None, so malformed storage never guesses.
+/// Inverse of heat_encode.
+priv fn heat_decode(code: i64) -> Option<HeatPrefs> {
+    if code >= HEAT_MIN_THRESHOLD + HEAT_ENABLED_OFFSET
+        && code <= HEAT_MAX_THRESHOLD + HEAT_ENABLED_OFFSET {
+        return .Some(HeatPrefs {
+            enabled: true,
+            threshold: code - HEAT_ENABLED_OFFSET,
+        })
+    }
+    if heat_threshold_valid(code) {
+        return .Some(HeatPrefs {
+            enabled: false,
+            threshold: code,
+        })
+    }
+    .None
+}
+
+/// Fresh session with no baseline and no fired alert.
+priv fn empty_heat() -> HeatSession {
+    HeatSession {
+        prefs: default_heat(),
+        initialized: false,
+        alerted: false,
+    }
+}
+
+/// Start silently after each gap or edit. Compare before display rounding.
+/// After a warning, require a 2°C drop below the threshold to rearm.
+priv fn observe_heat(
+    mut session: HeatSession,
+    prefs: HeatPrefs,
+    centi: Option<i64>,
+) -> bool {
+    if !prefs.enabled || !heat_threshold_valid(prefs.threshold) {
+        session = empty_heat()
+        return false
+    }
+    let .Some(raw) = centi else {
+        session = empty_heat()
+        return false
+    }
+    if raw < HEAT_MIN_RAW_CENTI || raw > HEAT_MAX_RAW_CENTI {
+        session = empty_heat()
+        return false
+    }
+    if !session.initialized || session.prefs != prefs {
+        session.prefs = prefs
+        session.initialized = true
+        session.alerted = false
+        return false
+    }
+    let threshold_centi = prefs.threshold * HEAT_CENTI_PER_C
+    if raw >= threshold_centi {
+        if !session.alerted {
+            session.alerted = true
+            return true
+        }
+        return false
+    }
+    if raw <= threshold_centi - HEAT_REARM_DROP_CENTI {
+        session.alerted = false
+    }
+    false
+}
+
+// The host check is cached at startup, before the first battery event.
+priv fn heat_requested(prefs: HeatPrefs, supported: bool, reading: BatteryReading, stale: bool) -> bool {
+    !stale && supported && prefs.enabled && heat_threshold_valid(prefs.threshold) &&
+        reading.charging == .Charging && alerts_valid_percent(reading).is_some()
+}
+
+// A connected UPS also maps to ExternalPower.Connected. Require actual AC
+// from both sources and the same reading as the event that triggered the check.
+priv fn heat_source_matches(reading: BatteryReading, sample: BatterySample) -> bool {
+    sample.present == .Some(true) && sample.power_source == .AcPower &&
+        sample.power_source_provenance == .DirectAgrees &&
+        (sample.charged_key == .Bool || sample.charged_key == .Omitted) &&
+        reading.charging == .Charging && reading.percentage.is_some() &&
+        BatteryReading.from_sample(sample) == reading
+}
