@@ -1,6 +1,6 @@
 #!/bin/sh
 # Offline tests for packaging/build-local.sh (no network, no app build/launch).
-# Uses fake curl/tar/blood/codesign/lipo shims in a temporary directory; touches no user files.
+# Uses fake curl/tar/blood/codesign/lipo/otool shims in a temporary directory; touches no user files.
 set -eu
 umask 022
 
@@ -64,8 +64,19 @@ case $1 in
 esac
 exit 97
 EOF
+cat > "$WORK/fakebin/otool" <<'EOF'
+#!/bin/sh
+[ "$#" -eq 2 ] && [ "$1" = -l ] || exit 97
+case ${2##*/} in
+    Clot) file=${FIXTURE_MAIN_OTOOL_FILE:-}; rc=${FIXTURE_MAIN_OTOOL_EXIT:-0} ;;
+    ClotLimit) file=${FIXTURE_LIMIT_OTOOL_FILE:-}; rc=${FIXTURE_LIMIT_OTOOL_EXIT:-0} ;;
+    *) exit 96 ;;
+esac
+cat "${file:-${0%/*}/valid}" || exit 96
+exit "$rc"
+EOF
 chmod +x "$WORK/fakebin/curl" "$WORK/fakebin/tar" "$WORK/fakebin/blood" \
-    "$WORK/fakebin/lipo" "$WORK/fakebin/codesign"
+    "$WORK/fakebin/lipo" "$WORK/fakebin/codesign" "$WORK/fakebin/otool"
 
 # No blood installed + --offline: must fail before any curl call.
 mkdir -p "$WORK/noblood"
@@ -140,6 +151,11 @@ plutil -insert CFBundleIdentifier -string "$id" "$plist" >/dev/null
 plutil -insert CFBundleShortVersionString -string "$ver" "$plist" >/dev/null
 plutil -insert CFBundleVersion -string "$bld" "$plist" >/dev/null
 plutil -insert CFBundleExecutable -string Clot "$plist" >/dev/null
+case "${FIXTURE_MIN_OS_TYPE-string}" in
+    missing) ;;
+    float) plutil -insert LSMinimumSystemVersion -float "${FIXTURE_MIN_OS-13.0}" "$plist" >/dev/null ;;
+    *) plutil -insert LSMinimumSystemVersion -string "${FIXTURE_MIN_OS-13.0}" "$plist" >/dev/null ;;
+esac
 printf '#!/bin/sh\nexit 0\n' > "$app/Contents/MacOS/Clot"
 chmod 755 "$app/Contents/MacOS/Clot"
 printf '%s\n' "${FIXTURE_MAIN_ARCH-arm64}" > "$app/Contents/MacOS/Clot.arch"
@@ -169,6 +185,19 @@ chmod +x "$REPO2/menubar/build.sh"
 mkdir -p "$WORK/verifybin"
 ln -s "$WORK/fakebin/lipo" "$WORK/verifybin/lipo"
 ln -s "$WORK/fakebin/codesign" "$WORK/verifybin/codesign"
+ln -s "$WORK/fakebin/otool" "$WORK/verifybin/otool"
+
+cat > "$WORK/verifybin/valid" <<'EOF'
+Load command 0
+      cmd LC_BUILD_VERSION
+  cmdsize 32
+ platform 1
+    minos 13.0
+      sdk 27.3
+   ntools 1
+     tool 3
+  version 1161.4
+EOF
 
 fixture_env() {
     env -i HOME="${HOME:-/tmp}" PATH="$TOOLS_REAL:$WORK/verifybin:/usr/bin:/bin:/usr/sbin:/sbin" \
@@ -216,5 +245,55 @@ verify_fail "non-ad-hoc signature" "expected Clot to be ad-hoc signed" standard 
 verify_fail "panel signature" "expected ClotLimit to be ad-hoc signed" popover \
     FIXTURE_LIMIT_SIG="Signature=adhoc-extra"
 pass "exact identifiers, arm64-only architecture and ad-hoc signature enforced"
+
+# Use the same complete command as the numeric positive fixture; vary one
+# property at a time, including output from a tool that exits unsuccessfully.
+cases="$WORK/otool-cases"
+mkdir "$cases"
+cp "$WORK/verifybin/valid" "$cases/valid"
+sed -e 's/platform 1/platform MACOS/' -e 's/sdk 27.3/sdk 15.2/' "$cases/valid" > "$cases/main"
+sed -e 's/platform 1/platform macos/' -e 's/sdk 27.3/sdk 14.0/' "$cases/valid" > "$cases/limit"
+if ! fixture_env FIXTURE_MAIN_OTOOL_FILE="$cases/main" FIXTURE_LIMIT_OTOOL_FILE="$cases/limit" \
+    "$REPO2/packaging/build-local.sh" --offline --popover >"$WORK/symbolic.log" 2>&1; then
+    cat "$WORK/symbolic.log" >&2
+    fail "symbolic macOS platforms should verify"
+fi
+pass "numeric and symbolic macOS platforms with differing SDKs accepted"
+
+verify_fail "plist minimum" "LSMinimumSystemVersion is '12.0'" standard FIXTURE_MIN_OS=12.0
+verify_fail "missing plist minimum" "missing or non-string LSMinimumSystemVersion" standard FIXTURE_MIN_OS_TYPE=missing
+verify_fail "numeric plist minimum" "missing or non-string LSMinimumSystemVersion" standard FIXTURE_MIN_OS_TYPE=float
+pass "LSMinimumSystemVersion must be the string 13.0"
+
+: > "$cases/empty"
+sed 's/LC_BUILD_VERSION/LC_VERSION_MIN_MACOSX/' "$cases/valid" > "$cases/missing"
+cat "$cases/valid" "$cases/valid" > "$cases/duplicate"
+sed '/platform/d' "$cases/valid" > "$cases/no-platform"
+sed '/platform/p' "$cases/valid" > "$cases/two-platforms"
+sed 's/platform 1/platform 2/' "$cases/valid" > "$cases/ios"
+sed 's/platform 1/platform IOS/' "$cases/valid" > "$cases/named-ios"
+sed '/minos/d' "$cases/valid" > "$cases/no-minos"
+sed '/minos/p' "$cases/valid" > "$cases/two-minos"
+sed 's/minos 13.0/minos 13.00/' "$cases/valid" > "$cases/noncanonical"
+sed 's/minos 13.0/minos 14.0/' "$cases/valid" > "$cases/newer"
+sed 's/minos 13.0/minos 13.0 extra/' "$cases/valid" > "$cases/malformed"
+sed 's/cmd LC_BUILD_VERSION/cmd LC_BUILD_VERSION extra/' "$cases/valid" > "$cases/bad-cmd"
+cp "$cases/no-minos" "$cases/split"
+printf 'Load command 1\n  cmd LC_SEGMENT_64\n  minos 13.0\n' >> "$cases/split"
+
+for name in empty missing duplicate no-platform two-platforms ios named-ios \
+    no-minos two-minos noncanonical newer malformed bad-cmd split; do
+    verify_fail "Clot $name" "Clot requires one macOS LC_BUILD_VERSION" standard \
+        FIXTURE_MAIN_OTOOL_FILE="$cases/$name"
+done
+for name in missing duplicate ios newer split; do
+    verify_fail "ClotLimit $name" "ClotLimit requires one macOS LC_BUILD_VERSION" popover \
+        FIXTURE_LIMIT_OTOOL_FILE="$cases/$name"
+done
+verify_fail "invalid Clot with valid ClotLimit" "Clot requires one macOS LC_BUILD_VERSION" popover \
+    FIXTURE_MAIN_OTOOL_FILE="$cases/newer"
+verify_fail "Clot otool exit" "otool -l failed for Clot" standard FIXTURE_MAIN_OTOOL_EXIT=7
+verify_fail "ClotLimit otool exit" "otool -l failed for ClotLimit" popover FIXTURE_LIMIT_OTOOL_EXIT=9
+pass "Clot and ClotLimit require independent macOS 13.0 deployment targets"
 
 printf 'all build-local offline checks passed\n'

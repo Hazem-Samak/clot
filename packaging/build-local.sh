@@ -21,6 +21,8 @@ BLOOD=0.0.22
 BLOOD_ARCHIVE=blood-0.0.22-macos-arm64.tar.gz
 BLOOD_URL="https://github.com/anomalyco/blood/releases/download/v0.0.22/$BLOOD_ARCHIVE"
 BLOOD_SHA=c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4
+# Must match menubar/build.sh MACOS and the bundled Info.plist policy.
+MACOS_TARGET=13.0
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 REPO=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd -P)
@@ -66,7 +68,7 @@ done
 [ "$(uname -m)" = arm64 ] || die "Apple silicon (arm64) is required; current builds are arm64-only"
 xcode-select -p >/dev/null 2>&1 || die "Apple Command Line Tools required (run: xcode-select --install)"
 command -v xcrun >/dev/null 2>&1 && xcrun --find clang >/dev/null 2>&1 || die "Apple Command Line Tools (clang via xcrun) required"
-for tool in codesign plutil nm lipo shasum tar mktemp; do
+for tool in codesign plutil nm lipo otool shasum tar mktemp; do
     command -v "$tool" >/dev/null 2>&1 || die "$tool not found (run on macOS with Command Line Tools)"
 done
 if [ "$CI" = 1 ] || [ "$POPOVER" = 1 ]; then
@@ -134,6 +136,35 @@ verify_signature() {
     has_line "$info" "Identifier=$3" || die "$label: unexpected $2 signature identifier"
 }
 
+# Check the linked deployment target independently of the plist. Scope the
+# fields to one load command. SDK and linker versions vary by toolchain.
+verify_build_version() {
+    otool -l "$1" > "$WORK/load-commands" || die "$label: otool -l failed for $2"
+    if ! LC_ALL=C awk -v target="$MACOS_TARGET" '
+        $1 == "Load" && $2 == "command" { active = 0; next }
+        $1 == "cmd" {
+            active = ($2 == "LC_BUILD_VERSION")
+            if (active) {
+                commands++
+                if (NF != 2) bad = 1
+            }
+            next
+        }
+        active && $1 == "platform" {
+            platforms++
+            if (NF != 2 || $2 !~ /^(1|MACOS|macos)$/) bad = 1
+        }
+        active && $1 == "minos" {
+            minimums++
+            # Force a string comparison, even for numeric-looking versions.
+            if (NF != 2 || ("v" $2) != ("v" target)) bad = 1
+        }
+        END { exit (bad || commands != 1 || platforms != 1 || minimums != 1) }
+    ' "$WORK/load-commands"; then
+        die "$label: $2 requires one macOS LC_BUILD_VERSION with minos $MACOS_TARGET"
+    fi
+}
+
 verify_bundle() {
     app=$1 label=$2 want_id=$3 want_version=$4 want_build=$5 expect_limit=$6 expect_icon=$7
     [ -d "$app" ] && [ ! -L "$app" ] || die "$label: bundle missing or symlinked: $app"
@@ -145,12 +176,16 @@ verify_bundle() {
     got_version=$(plutil -extract CFBundleShortVersionString raw -o - "$plist" 2>/dev/null) || die "$label: missing CFBundleShortVersionString"
     got_build=$(plutil -extract CFBundleVersion raw -o - "$plist" 2>/dev/null) || die "$label: missing CFBundleVersion"
     got_exec=$(plutil -extract CFBundleExecutable raw -o - "$plist" 2>/dev/null) || die "$label: missing CFBundleExecutable"
+    got_min=$(plutil -extract LSMinimumSystemVersion raw -expect string -o - "$plist" 2>/dev/null) \
+        || die "$label: missing or non-string LSMinimumSystemVersion"
     [ "$got_exec" = Clot ] || die "$label: unexpected CFBundleExecutable: $got_exec"
     [ "$got_id" = "$want_id" ] || die "$label: bundle id is '$got_id' (want '$want_id')"
     [ "$got_version" = "$want_version" ] || die "$label: version is '$got_version' (want '$want_version')"
     [ "$got_build" = "$want_build" ] || die "$label: build is '$got_build' (want '$want_build')"
+    [ "$got_min" = "$MACOS_TARGET" ] || die "$label: LSMinimumSystemVersion is '$got_min' (want string '$MACOS_TARGET')"
     archs=$(lipo -archs "$exe" 2>/dev/null) || die "$label: cannot read executable architecture"
     [ "$archs" = arm64 ] || die "$label: executable is not arm64-only ($archs)"
+    verify_build_version "$exe" Clot
     codesign --verify --deep --strict "$app" >/dev/null 2>&1 || die "$label: strict codesign verification failed"
     verify_signature "$app" Clot "$want_id"
 
@@ -159,6 +194,7 @@ verify_bundle() {
         [ -f "$limit" ] && [ ! -L "$limit" ] && [ -x "$limit" ] || die "$label: missing executable ClotLimit"
         limit_archs=$(lipo -archs "$limit" 2>/dev/null) || die "$label: cannot read ClotLimit architecture"
         [ "$limit_archs" = arm64 ] || die "$label: ClotLimit is not arm64-only ($limit_archs)"
+        verify_build_version "$limit" ClotLimit
         codesign --verify --strict "$limit" >/dev/null 2>&1 || die "$label: strict codesign verification failed for ClotLimit"
         verify_signature "$limit" ClotLimit "$want_id.limit"
     else

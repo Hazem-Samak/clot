@@ -112,6 +112,11 @@ not install, launch, register at login or publish anything.
   variants must contain an executable arm64 `ClotLimit` with strict
   verification, an ad-hoc signature, no Developer ID authority and identifier
   `<bundle-id>.limit`.
+- **Deployment target:** the final `Info.plist` must declare macOS 13.0.
+  The script uses `otool -l` to verify that `Clot` and any `ClotLimit`
+  executable each have one macOS `LC_BUILD_VERSION` with `minos 13.0`.
+  A newer SDK is fine. These checks catch mismatched build settings.
+  Running on older macOS releases still needs separate validation.
 - **Finder icon:** the standard read-only app and `--popover` preview copy
   `assets/Clot.icns` unchanged into `Contents/Resources/Clot.icns` and set
   `CFBundleIconFile=Clot.icns`, so Finder shows the Clot icon. The verification
@@ -142,8 +147,9 @@ not install, launch, register at login or publish anything.
   `--offline` refusal without Blood, rejection of a different Blood version,
   download limits, SHA-256 failure before extraction, temporary-directory
   cleanup, relative paths with spaces, and rejection of incorrect signing
-  identifiers, signatures and extra architectures. It makes
-  no network request, builds or launches no app, and touches no user files.
+  identifiers, signatures, extra architectures and mismatched deployment
+  targets. It makes no network request, builds or launches no app, and
+  touches no user files.
   CI runs it before `build-local.sh --ci`.
 
 ## GitHub Actions CI (`macos.yml`)
