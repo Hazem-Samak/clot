@@ -227,6 +227,8 @@ priv fn alert_action(ptr: std.ffi.Ptr<u8>, cmd: Sel, sender: Obj) needs { PopSys
         return
     }
     if cmd.raw == ClotSys.sel_register_name(c"clotReminder:").raw ||
+            cmd.raw == ClotSys.sel_register_name(c"clotReminderDay:").raw ||
+            cmd.raw == ClotSys.sel_register_name(c"clotReminderTarget:").raw ||
             cmd.raw == ClotSys.sel_register_name(c"clotReminderHour:").raw ||
             cmd.raw == ClotSys.sel_register_name(c"clotReminderMinute:").raw {
         reminder_action(cmd, sender)

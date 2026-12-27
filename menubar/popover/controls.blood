@@ -12,7 +12,7 @@ priv extern service PopSys {
     fn alert_status() -> i64 = "clot_alert_status";
     fn alert_send(identifier: Obj, title: Obj, body: Obj) = "clot_alert_send";
     fn alert_settings() -> bool = "clot_alert_settings";
-    fn reminder_set(minutes: i64) = "clot_reminder_set";
+    fn reminder_set(minutes: i64, weekday: i64, target: i64) = "clot_reminder_set";
     fn reminder_status() -> i64 = "clot_reminder_status";
 
     @objc("integerValue") fn integer_value(text: Obj) -> i64

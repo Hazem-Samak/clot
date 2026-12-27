@@ -1,6 +1,6 @@
 namespace clot
 
-// A single preference keeps the opt-in and time together. Require a canonical
+// A single preference keeps the opt-in, schedule and review target together. Require a canonical
 // decimal string: NSString.integerValue alone also accepts partial numbers.
 priv const REMINDER_KEY: str = "ClotDailyReminder"
 
@@ -16,9 +16,9 @@ priv fn read_reminder() -> Reminder needs { ClotSys, SettingsSys, PopSys, std.me
 priv fn sync_reminder(value: Reminder) needs { PopSys } {
     let status = PopSys.alert_status()
     if !value.enabled || status == 0 || status == 1 || status == -2 {
-        PopSys.reminder_set(-1)
+        PopSys.reminder_set(-1, 0, 0)
     } else if status == 2 || status == 3 {
-        PopSys.reminder_set(value.minutes.to_i64())
+        PopSys.reminder_set(value.minutes.to_i64(), value.weekday.to_i64(), value.target.to_i64())
     }
 }
 
@@ -29,6 +29,12 @@ priv fn reminder_action(cmd: Sel, sender: Obj) needs { PopSys, ClotSys, Settings
         let state = SettingsSys.item_state(sender)
         if state != 0 && state != 1 { return }
         value.enabled = state == 1
+    } else if cmd.raw == ClotSys.sel_register_name(c"clotReminderDay:").raw {
+        let .Some(edited) = reminder_day_edit(value, PopSys.popup_index(sender)) else { return }
+        value = edited
+    } else if cmd.raw == ClotSys.sel_register_name(c"clotReminderTarget:").raw {
+        let .Some(edited) = reminder_target_edit(value, PopSys.popup_index(sender)) else { return }
+        value = edited
     } else {
         let hour = cmd.raw == ClotSys.sel_register_name(c"clotReminderHour:").raw
         if !hour && cmd.raw != ClotSys.sel_register_name(c"clotReminderMinute:").raw { return }
@@ -37,7 +43,7 @@ priv fn reminder_action(cmd: Sel, sender: Obj) needs { PopSys, ClotSys, Settings
     }
     let .Some(code) = reminder_encode(value) else { return }
     if !save_choice(REMINDER_KEY, code) {
-        show_alert("Could not save reminder", "Check the reminder time and switch in Notifications.")
+        show_alert("Could not save reminder", "Check the schedule and switch in Notifications.")
         return
     }
     let status = PopSys.alert_status()
@@ -49,7 +55,7 @@ priv fn reminder_action(cmd: Sel, sender: Obj) needs { PopSys, ClotSys, Settings
 }
 
 priv fn reminder_detail(value: Reminder) -> str needs { PopSys } {
-    if !value.enabled { return "A daily prompt to check your charge limit." }
+    if !value.enabled { return "Review a planned limit. No auto changes." }
     let permission = PopSys.alert_status()
     if permission == 1 { return "Allow Clot in System Settings." }
     if permission == 0 { return "Turn off and on to request access." }

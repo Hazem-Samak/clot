@@ -600,22 +600,29 @@ If you choose a limit below the current battery level, macOS may use
 battery power even while plugged in. Clot cannot force or stop that
 discharge. See the [evidence and limitations](../docs/standalone-charge-control.md#phase-125-controlled-discharge).
 
-### Daily limit reminder (0.11.6)
+### Charge Reminder
 
-In **Settings → Notifications**, set **Local time** and turn on **Daily
-Limit Reminder**. The switch starts off. Choose any time from 00:00 to
-23:55 in five-minute steps. The initial time is 09:00. Editing the time
-alone never requests permission.
+In **Settings → Notifications**, choose **Daily** or a day of the week,
+then **Review** or a planned limit of 80%, 85%, 90% or 95%. Set the local
+time (24-hour clock, five-minute steps) and turn on **Charge Reminder**.
+For example, choose **Mon · 85% · 08:30** to review your plan every Monday
+morning. The notification shows your planned percentage. **Review** leaves
+the percentage out.
 
-Clot asks macOS to show **Review your charge limit** once a day. The
-reminder can appear while Clot is closed. Changing the time replaces the
-schedule. Turning the switch off cancels future reminders and keeps your
-chosen time. If you block notifications in System Settings, turn the
-switch off too if you want the reminder to stay off when access returns.
+The switch starts off, with Daily, Review and 09:00 selected. Existing
+daily reminders keep their time and switch setting. Editing a menu never
+requests permission. Clot supports one recurring reminder. Changing a
+selection replaces that schedule; turning it off cancels future reminders
+and remembers your choices. Turn it off before moving to an older preview
+that cannot read a weekly schedule or planned percentage.
 
-The reminder never reads or changes your charge limit. Open Clot from the
-menu bar for a fresh reading. Any change still requires review and confirmation.
-Delivery timing depends on macOS, sleep and Focus settings.
+macOS can deliver the reminder while Clot is closed. Delivery timing depends
+on sleep, Focus and notification settings. If you block notifications in
+System Settings, also turn off the switch to prevent rescheduling when
+access returns.
+
+The reminder never reads or changes your charge limit. Open Clot for a
+fresh reading. Make any changes manually after reviewing the current limit.
 
 ### One-time full charge (0.11.5)
 
@@ -669,7 +676,7 @@ battery threshold, range and temperature without granting permission. If macOS b
 open **System Settings → Notifications** and find Clot. Focus and banner
 settings can also affect delivery.
 
-<img src="../docs/notifications-light.png" width="325" alt="Battery notifications with default settings"> <img src="../docs/notifications-dark.png" width="325" alt="Battery notifications with a 25–85% charge range in Dark mode">
+<img src="../docs/notifications-light.png" width="325" alt="Battery notifications with default settings"> <img src="../docs/notifications-dark.png" width="325" alt="Battery notifications with a 25–85% charge range and a Monday reminder for 85% in Dark mode">
 
 - **Low battery** follows a downward crossing on battery power. Choose 10%,
   15%, 20% (default), 25% or 30%.
@@ -697,8 +704,8 @@ settings can also affect delivery.
 
 **Quiet hours** and **Cooldown** apply only to **Charging Started** and
 **Charging Stopped**. Both default to Off. Changing either setting leaves
-notification permission, Low Battery, Charge Range, Charge Limit Reached and the daily
-reminder alone.
+notification permission, Low Battery, Charge Range, Charge Limit Reached and Charge
+Reminder alone.
 
 - Quiet hours mute transitions from 22:00 to 07:00 or 23:00 to 08:00
   local time. Alerts resume at the end time. Muted events are discarded.
@@ -923,7 +930,7 @@ automatic updates.
   the menu, tooltip and status item. Both can be tested without AppKit.
 - `platform.blood` owns AppKit, the run-loop source, one-shot timers, and the
   notification observers. Quit cancels local timers and detaches callbacks before
-  freeing their shared context. macOS retains an enabled daily reminder.
+  freeing their shared context. macOS retains an enabled recurring reminder.
 - `package.blood` declares the native calls used by the menu-bar process.
   The build script checks the five public IOPowerSources imports before signing.
 - `preview/` contains the shared palette, drawing helpers, Phase 9 overview, extra reads, settings, models and
@@ -958,12 +965,12 @@ automatic updates.
 ## Verification scope
 
 `./menubar/build.sh --test` runs **42 menu/state and presentation, 23 isolated
-CLI policy, 39 panel, 383 preview and 12 isolated
+CLI policy, 39 panel, 391 preview and 12 isolated
 [policy](../policy/README.md)** tests in development and release modes. The CLI
 stage copies only `battery.blood`, `report.blood` and `battery_tests.blood`,
 with no `power_sources.blood`, `PowerSourcesSys` or FFI manifest. They use
 synthetic values and do not open a power source or touch the network. The
-0.12.1 run passed 42/23/39/383/12 in development
+0.12.1 run passed 42/23/39/391/12 in development
 and release with zero skips, plus both bridges, 38 charge-status cases and 62
 fake PowerUI cases. The presentation and History I/O fixtures passed
 in both modes. The optional [layout check](popover/fixtures/layout/README.md)

@@ -107,7 +107,7 @@ identifiers, terminal logs, screenshots of private data and History files.
 
 ## Remove Clot
 
-- If you enabled **Daily Limit Reminder**, turn it off in **Settings →
+- If you enabled **Charge Reminder** (formerly **Daily Limit Reminder**), turn it off in **Settings →
   Notifications…** before quitting. macOS can deliver it while Clot is
   closed. A saved charge limit can also persist. Check **System Settings →
   Battery → Charging** if you previously changed it.

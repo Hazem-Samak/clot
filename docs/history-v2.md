@@ -39,8 +39,8 @@ covering restore-state classification, save gating, v1 backup intent and
 truthful recovery/clear copy, alongside expanded `history_file_test.m` bridge
 cases. Phase 21 adds two protection tests and a [temporary-file fixture](../menubar/popover/fixtures/history-io/test.sh)
 that restores v1, verifies backup and v2 bytes, simulates replacement and
-deletion, and checks recovery after Clear. The scoped suite passes 383
-preview tests (499 total per mode).
+deletion, and checks recovery after Clear. The scoped suite passes 391
+preview tests (507 total per mode).
 
 Run the scoped offline suite with `./menubar/build.sh --test` (development and
 release). Never run unfiltered `blood test` at the repository root.

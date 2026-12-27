@@ -113,11 +113,12 @@ Please don't repeat a real write to reproduce a bug.
   History does not remove exported CSV files, and backups of Application
   Support or Downloads can include them. To avoid backup exposure, exclude
   these locations from backups and delete exports you no longer need.
-- The popover preview stores four alert choices, a low-battery threshold
-  and an optional daily reminder time and switch locally. Only enabling a
-  notification may request permission. macOS can deliver a scheduled reminder
-  after Clot quits. Its text contains no battery reading or saved limit.
-  macOS may retain delivered alerts, including the battery percentage,
+- The popover preview stores alert choices, thresholds, pacing settings
+  and an optional recurring schedule with a planned percentage locally.
+  Only enabling a notification may request permission. macOS can deliver a scheduled reminder
+  after Clot quits. It can show your planned percentage. It does not read
+  the saved limit. macOS may retain delivered alerts, including temperature
+  thresholds, planned percentages and actual battery levels,
   in Notification Center and show them on the lock screen. Leave battery alerts
   and reminders off, or turn them off and clear delivered notifications in
   Notification Center/System Settings, if you want to avoid that exposure.

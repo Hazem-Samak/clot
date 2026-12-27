@@ -12,8 +12,8 @@ is an explicit opt-in.
   on one Mac. A [follow-up](phase-20-verification.md#follow-up-damaged-and-unsupported-history) covered damaged and
   unknown-format History files. [Phase 13](phase-13-verification.md) covered
   sleep/wake and a daily reminder on 0.11.9.
-- **Verified offline:** 0.12.1 (121) passes 499 tests per mode (42 menu/state,
-  23 CLI policy, 39 panel, 383 preview and 12 policy), both bridges, 38
+- **Verified offline:** 0.12.1 (121) passes 507 tests per mode (42 menu/state,
+  23 CLI policy, 39 panel, 391 preview and 12 policy), both bridges, 38
   charge-status cases, 62 PowerUI guards and the presentation and History
   I/O fixtures. All four ad-hoc builds passed. Six `large_copy_struct`
   advisories remain: `AlertSession` since Phase 33 and the five listed in
@@ -528,6 +528,14 @@ preferences. The Phase 25 stability baseline is still `1460073`.
   threshold comparisons, rearming, invalid readings and native controls.
 - [ ] Verify delivery during ordinary charging without inducing heat.
   Automatic thermal intervention still requires reversible pause and resume.
+
+## Phase 38 — Charge Reminder
+
+- [x] Support one recurring local reminder, daily or on a selected weekday,
+  with an optional 80–95% plan. Preserve existing daily times and switches.
+- [x] Check scheduling, editing, cancellation and notification text against
+  an in-memory notification center. Keep charging changes manual.
+- [ ] Verify weekly delivery and time-zone behavior in a supervised session.
 
 ## Verification and approvals
 

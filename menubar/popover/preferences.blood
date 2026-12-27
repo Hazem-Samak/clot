@@ -42,7 +42,7 @@ priv fn start_surface(ptr: std.ffi.Ptr<u8>) needs { HostCheckSys, PopSys, ClotSy
         // Reconcile a saved off or malformed preference after an interrupted
         // edit. Leave the notification service alone on a fresh install.
         if settings_defaults() is .Some(defaults) {
-            if SettingsSys.object_for_key(defaults, nsstr(REMINDER_KEY)).is_some() { PopSys.reminder_set(-1) }
+            if SettingsSys.object_for_key(defaults, nsstr(REMINDER_KEY)).is_some() { PopSys.reminder_set(-1, 0, 0) }
         }
     }
     if reminder.enabled || alerts_enabled(p.surface.alert_prefs) || (p.surface.pack_supported && p.surface.heat.enabled) {

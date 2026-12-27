@@ -76,10 +76,14 @@ void clot_alert_send(NSString *identifier, NSString *title, NSString *body) {
         }];
 }
 
-// One repeating local notification. Keep at most one add in flight: an old
-// completion must never bring back a reminder the user just turned off.
+// One repeating local notification, daily or weekly. Keep at most one add in
+// flight: an old completion must never bring back a reminder the user just
+// turned off. The identifier stays clot.daily so older apps can still replace
+// or cancel it.
 static NSString *const dailyID = @"clot.daily";
 static int64_t desiredMinute = -1;
+static int64_t desiredWeekday;
+static int64_t desiredTarget;
 static int64_t dailyStatus; // 0 off, 1 submitting, 2 accepted, -1 failed
 static BOOL submitting;
 static BOOL cancelledDuringAdd;
@@ -91,16 +95,37 @@ static void removeDaily(void) {
         removePendingNotificationRequestsWithIdentifiers:@[dailyID]];
 }
 
+static BOOL validReminder(int64_t minute, int64_t weekday, int64_t target) {
+    if (minute == -1) return weekday == 0 && target == 0;
+    if (minute < 0 || minute >= 1440 || minute % 5) return NO;
+    if (weekday < 0 || weekday > 7) return NO;
+    return target == 0 || target == 80 || target == 85 || target == 90 || target == 95;
+}
+
+static BOOL sameReminder(int64_t minute, int64_t weekday, int64_t target) {
+    return minute == desiredMinute && weekday == desiredWeekday && target == desiredTarget;
+}
+
 static void submitDaily(void) {
     int64_t minute = desiredMinute;
+    int64_t weekday = desiredWeekday;
+    int64_t target = desiredTarget;
     NSDateComponents *time = [NSDateComponents new];
     time.hour = minute / 60;
     time.minute = minute % 60;
+    if (weekday) time.weekday = weekday;
+    // Weekday 0 is a daily trigger: weekday stays undefined.
     UNCalendarNotificationTrigger *trigger =
         [UNCalendarNotificationTrigger triggerWithDateMatchingComponents:time repeats:YES];
     UNMutableNotificationContent *content = [UNMutableNotificationContent new];
     content.title = @"Review your charge limit";
-    content.body = @"Open Clot to check your saved limit and decide whether to change it.";
+    if (target) {
+        content.body = [NSString stringWithFormat:
+            @"Planned limit: %lld%%. Open Clot to review it. No limit was changed.",
+            (long long)target];
+    } else {
+        content.body = @"Open Clot to check your saved limit and decide whether to change it.";
+    }
     UNNotificationRequest *request = [UNNotificationRequest requestWithIdentifier:dailyID
         content:content trigger:trigger];
     submitting = YES;
@@ -112,11 +137,11 @@ static void submitDaily(void) {
                 if (desiredMinute < 0 || (status != 2 && status != 3)) {
                     removeDaily();
                     dailyStatus = 0;
-                } else if (cancelledDuringAdd || minute != desiredMinute) {
+                } else if (cancelledDuringAdd || !sameReminder(minute, weekday, target)) {
                     submitDaily();
                     return;
                 } else {
-                    // A failed replacement may leave the old time pending.
+                    // A failed replacement may leave the old request pending.
                     if (error) removeDaily();
                     dailyStatus = error ? -1 : 2;
                 }
@@ -125,17 +150,22 @@ static void submitDaily(void) {
         }];
 }
 
-void clot_reminder_set(int64_t minute) {
+void clot_reminder_set(int64_t minute, int64_t weekday, int64_t target) {
+    if (!validReminder(minute, weekday, target)) return;
     if (minute == -1) {
         if (submitting) cancelledDuringAdd = YES;
         desiredMinute = -1;
+        desiredWeekday = 0;
+        desiredTarget = 0;
         dailyStatus = 0;
         removeDaily();
         return;
     }
-    if (minute < 0 || minute >= 1440 || minute % 5 || (status != 2 && status != 3)) return;
-    if (minute == desiredMinute && dailyStatus > 0) return;
+    if (status != 2 && status != 3) return;
+    if (sameReminder(minute, weekday, target) && dailyStatus > 0) return;
     desiredMinute = minute;
+    desiredWeekday = weekday;
+    desiredTarget = target;
     dailyStatus = 1;
     if (!submitting) submitDaily();
 }
