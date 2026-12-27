@@ -94,14 +94,16 @@ priv const ALERTS_THRESHOLD_TITLE: str = "Low Battery Threshold"
 priv const ALERTS_THRESHOLD_DESC: str = "Choose when to get a low battery alert."
 priv const ALERTS_THRESHOLD_HELP: str = "Choose the battery level that triggers the Low Battery alert."
 priv const DAILY_TITLE: str = "Daily Limit Reminder"
-priv const DAILY_HELP: str = "Ask macOS for a daily reminder to review your charge limit. Clot never changes it automatically."
+priv const DAILY_HELP: str = "Turn on a daily reminder to review your charge limit, or turn it off to cancel. The reminder never changes the limit."
+priv const ALERTS_TIME_HELP: str = "Choose a local time in five-minute steps. Use the Daily Limit Reminder switch to turn reminders on or off."
 
 priv const ALERTS_QUIET_TITLE: str = "Quiet hours"
 priv const ALERTS_QUIET_DESC: str = "Charging start/stop only."
-priv const ALERTS_QUIET_HELP: str = "Pause Charging Started and Charging Stopped alerts during local quiet hours. Low battery, charge limit and daily reminders are unaffected."
+priv const ALERTS_QUIET_HELP: str = "Mute Charging Started and Charging Stopped from 10 PM to 7 AM or 11 PM to 8 AM local time. Muted alerts are skipped. Other alerts and reminders are unaffected."
 priv const ALERTS_COOLDOWN_TITLE: str = "Cooldown"
 priv const ALERTS_COOLDOWN_DESC: str = "Repeat start/stop alerts."
-priv const ALERTS_COOLDOWN_HELP: str = "Limit repeated Charging Started or Charging Stopped alerts of the same kind. The opposite transition and other alerts are unaffected."
+priv const ALERTS_COOLDOWN_HELP: str = "Wait 5 or 15 minutes between repeat alerts. Charging Started and Charging Stopped have separate cooldowns. Other alerts and reminders are unaffected."
+priv const ALERTS_ROOT_HELP: str = "Choose battery alerts, quiet hours and a daily reminder. Return closes Notifications."
 
 priv const ALERTS_SYSTEM_TITLE: str = "System Settings…"
 priv const ALERTS_SYSTEM_A11Y: str = "Open System Settings Notifications"
@@ -260,6 +262,9 @@ priv fn alerts_view(target: Obj, prefs: AlertPrefs, status: str, daily: Reminder
     let root_a11y = nsstr("Clot notifications")
     if root_a11y.raw == 0u64 { return alert_discard(root) }
     ClotSys.set_accessibility_label(root, root_a11y)
+    let root_help = nsstr(ALERTS_ROOT_HELP)
+    if root_help.raw == 0u64 { return alert_discard(root) }
+    PopSys.popui_set_accessibility_help(root, root_help)
 
     // Pin AppKit controls to the appearance the palette was resolved for.
     style_surface(root, dark)
@@ -338,7 +343,7 @@ priv fn alerts_view(target: Obj, prefs: AlertPrefs, status: str, daily: Reminder
     if !overview_add_box(root, move daily_frame, pal.card_fill, pal.card_border, ALERTS_CARD_RADIUS, true, null_obj()) { return alert_discard(root) }
     if !alert_row(root, daily_top, DAILY_TITLE, detail, DAILY_HELP, font_label, font_body, pal, daily.enabled, target, ClotSys.sel_register_name(c"clotReminder:")) { return alert_discard(root) }
     let time_top = daily_top + 57.0f64
-    if !alert_add_label(root, ALERTS_TEXT_X, time_top + 4.0f64, 196.0f64, 18.0f64, "Local time (24h)", font_label, pal.text_primary, ALERTS_ALIGN_LEFT, DAILY_HELP) ||
+    if !alert_add_label(root, ALERTS_TEXT_X, time_top + 4.0f64, 196.0f64, 18.0f64, "Local time (24h)", font_label, pal.text_primary, ALERTS_ALIGN_LEFT, ALERTS_TIME_HELP) ||
         !reminder_picker(root, target, time_top, true, daily, font_label) ||
         !alert_add_label(root, 320.0f64, time_top + 4.0f64, 14.0f64, 18.0f64, ":", font_label, pal.text_secondary, ALERTS_ALIGN_LEFT, "") ||
         !reminder_picker(root, target, time_top, false, daily, font_label) { return alert_discard(root) }

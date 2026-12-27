@@ -1,6 +1,11 @@
 namespace clot
 
 // Native time pickers shared by Notifications and the offscreen layout checks.
+priv const REMINDER_HOUR_A11Y: str = "Reminder hour, 24-hour clock"
+priv const REMINDER_HOUR_HELP: str = "Local hour, 00 through 23. Use the Daily Limit Reminder switch to turn the reminder on or off."
+priv const REMINDER_MINUTE_A11Y: str = "Reminder minute, five-minute steps"
+priv const REMINDER_MINUTE_HELP: str = "Minutes in five-minute steps, 00 through 55. Changing the time leaves the reminder switch unchanged."
+
 priv fn reminder_picker(root: Obj, target: Obj, top: f64, hour: bool, value: Reminder, font: Obj) -> bool needs { PopSys, ClotSys, OverviewSys, std.mem.Arena } {
     let x = if hour { 254.0f64 } else { 334.0f64 }
     let frame = overview_rect(x, top, 64.0f64, 26.0f64, ALERTS_HEIGHT)
@@ -19,9 +24,12 @@ priv fn reminder_picker(root: Obj, target: Obj, top: f64, hour: bool, value: Rem
     PopSys.popup_select(picker, index.to_i64())
     if PopSys.popup_index(picker) != index.to_i64() { return false }
     let action = if hour { ClotSys.sel_register_name(c"clotReminderHour:") } else { ClotSys.sel_register_name(c"clotReminderMinute:") }
-    let label = if hour { "Reminder hour, 24-hour clock" } else { "Reminder minute, five-minute steps" }
-    ClotSys.set_accessibility_label(picker, nsstr(label))
-    ClotSys.set_tooltip(picker, nsstr(label))
+    let label_obj = nsstr(if hour { REMINDER_HOUR_A11Y } else { REMINDER_MINUTE_A11Y })
+    let help_obj = nsstr(if hour { REMINDER_HOUR_HELP } else { REMINDER_MINUTE_HELP })
+    if label_obj.raw == 0u64 || help_obj.raw == 0u64 { return false }
+    ClotSys.set_accessibility_label(picker, label_obj)
+    PopSys.popui_set_accessibility_help(picker, help_obj)
+    ClotSys.set_tooltip(picker, help_obj)
     ClotSys.set_target(picker, target)
     PopSys.surface_action(picker, action.raw)
     OverviewSys.add_subview(root, picker)

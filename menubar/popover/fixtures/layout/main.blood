@@ -89,7 +89,11 @@ priv fn check_settings(
     let guidance_expected = !guidance.is_empty()
     if !InspectSys.check_tree(view, 440.0f64, 590.0f64) { return false }
     if !InspectSys.expect_appearance(view, appearance_dark) { return false }
-    if !InspectSys.expect_a11y(view, c"Clot settings") { return false }
+    if !InspectSys.expect_a11y(view, c"Clot settings") ||
+        !InspectSys.expect_help(view, c"", c"⌘B") ||
+        !InspectSys.expect_help(view, c"clotShowWelcome:", c"⇧⌘H") ||
+        !InspectSys.expect_help(view, c"clotAlerts:", c"⌘N") ||
+        !InspectSys.expect_help(view, c"clotBatteryInfo:", c"⌘B") { return false }
     if !InspectSys.expect_text_at_least(view, c"Clot") ||
         !InspectSys.expect_text_at_least(view, c"Appearance & power") ||
         !InspectSys.expect_text_at_least(view, c"Appearance") ||
@@ -109,9 +113,9 @@ priv fn check_settings(
     } else {
         if !InspectSys.expect_button_count(view, c"Open Login Items…", c"clotOpenLoginItems:", 0i64) { return false }
     }
-    if !InspectSys.expect_button(view, c"Welcome…", c"clotShowWelcome:", 1i64, c"", -1i64) ||
-        !InspectSys.expect_button(view, c"Notifications…", c"clotAlerts:", 1i64, c"", -1i64) ||
-        !InspectSys.expect_button(view, c"Battery Info…", c"clotBatteryInfo:", 1i64, c"", -1i64) ||
+    if !InspectSys.expect_button(view, c"Welcome…", c"clotShowWelcome:", 1i64, c"H", 0x0012_0000i64) ||
+        !InspectSys.expect_button(view, c"Notifications…", c"clotAlerts:", 1i64, c"n", FIXTURE_CMD_MASK) ||
+        !InspectSys.expect_button(view, c"Battery Info…", c"clotBatteryInfo:", 1i64, c"b", FIXTURE_CMD_MASK) ||
         !InspectSys.expect_button(view, c"Done", c"clotDone:", 1i64, c"return", 0i64) {
         return false
     }
@@ -222,7 +226,7 @@ priv fn check_history(
         return false
     }
     if !InspectSys.expect_action_count(view, c"clotHistoryInspect:", 72i64) ||
-        !InspectSys.expect_tag_range(view, c"clotHistoryInspect:", 72i64) {
+        !InspectSys.expect_tag_range(view, c"clotHistoryInspect:", 0i64, 72i64) {
         return false
     }
     if expect_empty {
@@ -314,7 +318,9 @@ priv fn check_insights(
     defer ClotSys.objc_release(view)
     if !InspectSys.check_tree(view, 504.0f64, 672.0f64) { return false }
     if !InspectSys.expect_appearance(view, dark) { return false }
-    if !InspectSys.expect_a11y(view, c"Battery Info") { return false }
+    if !InspectSys.expect_a11y(view, c"Battery Info") ||
+        !InspectSys.expect_help(view, c"", c"⌘T") ||
+        !InspectSys.expect_help(view, c"clotInsightsToggle:", c"⌘T") { return false }
     if !InspectSys.expect_text_at_least(view, c"Battery Info") ||
         !InspectSys.expect_text_at_least(view, c"Battery Health") ||
         !InspectSys.expect_text_at_least(view, c"Charging Sessions") ||
@@ -322,7 +328,7 @@ priv fn check_insights(
         !InspectSys.expect_text_at_least(view, c"High Charge") {
         return false
     }
-    if !InspectSys.expect_button(view, c"Trends", c"clotInsightsToggle:", 1i64, c"", -1i64) ||
+    if !InspectSys.expect_button(view, c"Trends", c"clotInsightsToggle:", 1i64, c"t", FIXTURE_CMD_MASK) ||
         !InspectSys.expect_button(view, c"Export CSV…", c"clotInsightsExport:", 1i64, c"", -1i64) ||
         !InspectSys.expect_button(view, c"Done", c"clotInsightsDone:", 1i64, c"return", 0i64) {
         return false
@@ -423,15 +429,16 @@ priv fn check_trends(
     offset: Option<i64>,
     state: HistoryState,
     save_failed: bool,
+    selected: Option<i64>,
 ) -> bool needs { ClotSys, PopSys, OverviewSys, InspectSys, std.mem.Arena } {
     InspectSys.begin_case(name)
     if !InspectSys.set_appearance(dark) { return false }
-    let .Some(view) = trends_view(target, data, FIXTURE_NOW_NS, offset, state, save_failed) else { return false }
+    let .Some(view) = trends_view(target, data, FIXTURE_NOW_NS, offset, state, save_failed, selected) else { return false }
     defer ClotSys.objc_release(view)
     if !InspectSys.check_tree(view, 504.0f64, 672.0f64) ||
         !InspectSys.expect_appearance(view, dark) ||
         !InspectSys.expect_text_at_least(view, c"Trends") ||
-        !InspectSys.expect_button(view, c"Overview", c"clotInsightsToggle:", 1i64, c"", -1i64) ||
+        !InspectSys.expect_button(view, c"Overview", c"clotInsightsToggle:", 1i64, c"t", FIXTURE_CMD_MASK) ||
         !InspectSys.expect_button(view, c"Export CSV…", c"clotInsightsExport:", 1i64, c"", -1i64) ||
         !InspectSys.expect_button(view, c"Done", c"clotInsightsDone:", 1i64, c"return", 0i64) {
         return false
@@ -450,8 +457,16 @@ priv fn check_trends(
             return false
         }
     }
+    if !InspectSys.expect_tag_range(view, c"clotTrendsDay:", 20787i64, 27i64) ||
+        !InspectSys.expect_button(view, c"", c"clotTrendsPrevious:", if selected == .Some(20787i64) { 0i64 } else { 1i64 }, c"[", FIXTURE_CMD_MASK) ||
+        !InspectSys.expect_button(view, c"", c"clotTrendsNext:", if selected.is_none() || selected == .Some(20813i64) { 0i64 } else { 1i64 }, c"]", FIXTURE_CMD_MASK) {
+        return false
+    }
     if !InspectSys.expect_a11y(view, c"Battery Info Trends") ||
-        !InspectSys.expect_a11y_contains(view, c"Today, Sat, Dec 26, 2026", 1i64) {
+        !InspectSys.expect_help(view, c"", c"Command+T") ||
+        !InspectSys.expect_help(view, c"", c"Command+[ or Command+]") ||
+        !InspectSys.expect_help(view, c"clotInsightsToggle:", c"⌘T") ||
+        !InspectSys.expect_day(view, 20813i64, c"Today, Sat, Dec 26, 2026", selected.is_none() || selected == .Some(20813i64)) {
         return false
     }
     if offset.is_none() {
@@ -466,9 +481,15 @@ priv fn check_trends(
             !InspectSys.expect_text_at_least(view, c"+14.4 Wh · +10%") ||
             !InspectSys.expect_text_at_least(view, c"+117.6 Wh · +16%") ||
             !InspectSys.expect_text_count(view, c"Coverage 100% vs 100%", 2i64) ||
-            !InspectSys.expect_detail(view, c"0.01", c"1 of 288 intervals") ||
-            !InspectSys.expect_detail(view, c"–", c"no System Load readings") ||
+            !InspectSys.expect_day(view, 20793i64, c"1 of 288 intervals recorded", false) ||
+            !InspectSys.expect_day(view, 20794i64, c"no System Load readings recorded", selected == .Some(20794i64)) ||
+            !InspectSys.expect_day(view, 20787i64, c"Mon, Nov 30, 2026", selected == .Some(20787i64)) ||
             !InspectSys.expect_text_at_least(view, c"No clear change over 27 days") { return false }
+        if selected == .Some(20787i64) {
+            if !InspectSys.expect_text_at_least(view, c"Selected Mon, Nov 30 · est. 57.6 Wh · 100% coverage") { return false }
+        } else if selected == .Some(20794i64) {
+            if !InspectSys.expect_text_at_least(view, c"Selected Mon, Dec 7 · gap, no readings · 0% coverage") { return false }
+        } else if !InspectSys.expect_text_at_least(view, c"Selected Today, Sat, Dec 26 · est. 1.7 Wh · 1% coverage · partial") { return false }
     } else {
         if !InspectSys.expect_text_at_least(view, c"5% lower over 19 days") ||
             !InspectSys.expect_text_at_least(view, c"Only 1h 10m of battery levels observed in 30 days.") { return false }
@@ -504,6 +525,12 @@ priv fn check_notifications(
     if !InspectSys.check_tree(view, ALERTS_WIDTH, ALERTS_HEIGHT) ||
         !InspectSys.expect_appearance(view, dark) ||
         !InspectSys.expect_a11y(view, c"Clot notifications") ||
+        !InspectSys.expect_help(view, c"", c"Return") ||
+        !InspectSys.expect_help(view, c"clotAlertQuiet:", c"10 PM to 7 AM") ||
+        !InspectSys.expect_help(view, c"clotAlertCooldown:", c"separate cooldowns") ||
+        !InspectSys.expect_help(view, c"clotReminder:", c"never changes the limit") ||
+        !InspectSys.expect_help(view, c"clotReminderHour:", c"00 through 23") ||
+        !InspectSys.expect_help(view, c"clotReminderMinute:", c"five-minute steps") ||
         !InspectSys.expect_text_at_least(view, cstr(status)) ||
         !InspectSys.expect_text_at_least(view, cstr(detail)) ||
         !InspectSys.expect_switch(view, c"Low Battery", 0i64, 1i64, c"clotLowAlert:") ||
@@ -576,17 +603,22 @@ priv fn run_checks() -> bool needs { ClotSys, PopSys, OverviewSys, SettingsSys, 
     if !check_insights(c"insights-unsaved-light", c"insights-unsaved-light.png", target, false, full, .Some(0i64), .Ready, true, false) { return false }
 
     // Reuse a snapshot after the other checks to keep the fixture's stack bounded.
-    if !check_trends(c"trends-empty-utc", c"trends-empty-utc.png", target, false, empty, .None, .Missing, false) { return false }
-    if !check_trends(c"trends-sparse", c"trends-sparse.png", target, true, full, .Some(19800i64), .Ready, false) { return false }
-    if !check_trends(c"trends-conflict", c"trends-conflict.png", target, false, full, .Some(0i64), .ChangedOnDisk, false) { return false }
-    if !check_trends(c"trends-unsaved", c"trends-unsaved.png", target, true, full, .Some(0i64), .Ready, true) { return false }
+    if !check_trends(c"trends-empty-utc", c"trends-empty-utc.png", target, false, empty, .None, .Missing, false, .None) { return false }
+    if !check_trends(c"trends-sparse", c"trends-sparse.png", target, true, full, .Some(19800i64), .Ready, false, .None) { return false }
+    if !check_trends(c"trends-conflict", c"trends-conflict.png", target, false, full, .Some(0i64), .ChangedOnDisk, false, .None) { return false }
+    if !check_trends(c"trends-unsaved", c"trends-unsaved.png", target, true, full, .Some(0i64), .Ready, true, .None) { return false }
     populate_calendar(mut empty, false)
-    if !check_trends(c"trends-calendar-light", c"trends-calendar-light.png", target, false, empty, .Some(0i64), .Ready, false) { return false }
-    if !check_trends(c"trends-calendar-dark", c"trends-calendar-dark.png", target, true, empty, .Some(0i64), .Ready, false) { return false }
+    if !check_trends(c"trends-calendar-light", c"trends-calendar-light.png", target, false, empty, .Some(0i64), .Ready, false, .None) { return false }
+    if !check_trends(c"trends-calendar-dark", c"trends-calendar-dark.png", target, true, empty, .Some(0i64), .Ready, false, .None) { return false }
+
+    // Fixed Saturday, 26 Dec 2026: all dates from Monday, 30 Nov through today.
+    if !check_trends(c"trends-first", c"trends-first.png", target, false, empty, .Some(0i64), .Ready, false, .Some(20787i64)) { return false }
+    if !check_trends(c"trends-gap", c"trends-gap.png", target, true, empty, .Some(0i64), .Ready, false, .Some(20794i64)) { return false }
+    if !check_trends(c"trends-today", c"trends-today.png", target, true, empty, .Some(0i64), .Ready, false, .Some(20813i64)) { return false }
 
     // Exercise the widest energy totals and a blocked save on the same page.
     populate_calendar(mut recent, true)
-    if !check_trends(c"trends-maximum", c"trends-maximum.png", target, false, recent, .Some(0i64), .Malformed, false) { return false }
+    if !check_trends(c"trends-maximum", c"trends-maximum.png", target, false, recent, .Some(0i64), .Malformed, false, .None) { return false }
     true
 }
 

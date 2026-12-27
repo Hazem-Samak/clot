@@ -100,6 +100,8 @@ priv const PREFS_IMAGE_LEADING: i64 = 7i64
 priv const PREFS_IMAGE_FIT: u64 = 3u64
 priv const PREFS_STATE_ON: i64 = 1i64
 priv const PREFS_STATE_OFF: i64 = 0i64
+/// NSEventModifierFlagCommand | NSEventModifierFlagShift for ⇧⌘H.
+priv const PREFS_MODIFIER_COMMAND_SHIFT: u64 = 0x0012_0000u64
 priv const PREFS_ALIGN_LEFT: i64 = 0i64
 priv const PREFS_LINE_WRAP: u64 = 0u64
 
@@ -129,12 +131,16 @@ priv const PREFS_OPEN_A11Y: str = "Open Login Items in System Settings"
 priv const PREFS_OPEN_HELP: str = "Open Login Items in System Settings to manage Clot."
 priv const PREFS_DONE_TITLE: str = "Done"
 priv const PREFS_DONE_HELP: str = "Close settings (Return)."
+priv const PREFS_ALERTS_TITLE: str = "Notifications…"
+priv const PREFS_ALERTS_A11Y: str = "Notifications"
+priv const PREFS_ALERTS_HELP: str = "Choose which battery notifications to receive (⌘N)."
 priv const PREFS_BATTERY_TITLE: str = "Battery Info…"
 priv const PREFS_BATTERY_A11Y: str = "Battery Info"
-priv const PREFS_BATTERY_HELP: str = "Open battery health, charging sessions, energy estimates and History export."
+priv const PREFS_BATTERY_HELP: str = "Open battery health, charging sessions, energy estimates and History export (⌘B)."
 priv const PREFS_WELCOME_TITLE: str = "Welcome…"
 priv const PREFS_WELCOME_A11Y: str = "Welcome tour"
-priv const PREFS_WELCOME_HELP: str = "Open the Welcome tour again without changing your settings."
+priv const PREFS_WELCOME_HELP: str = "Open the Welcome tour again without changing your settings (⇧⌘H)."
+priv const PREFS_ROOT_HELP: str = "Adjust Clot settings. Keyboard shortcuts: ⌘B Battery Info, ⌘N Notifications, ⇧⌘H Welcome tour; Return closes settings."
 
 // --- Palette --------------------------------------------------------------------------------
 
@@ -533,12 +539,14 @@ priv fn preferences_view(target: Obj, theme: i64, menu_display: MenuBarDisplay, 
     let done_h = pref_at_least(pref_measure_height(done_button, PREFS_DONE_MIN_H), PREFS_DONE_MIN_H)
     let done_top = PREFS_HEIGHT - PREFS_FOOTER_BOTTOM - done_h
     let done_x = PREFS_CARD_X + PREFS_CARD_W - done_w
-    let .Some(alerts) = pop_footer_button("Notifications…", "bell", target, ClotSys.sel_register_name(c"clotAlerts:"), font_button, pal.text_primary, "", "Notifications", "Choose which battery notifications to receive.") else { return .None }
+    let .Some(alerts) = pop_footer_button(PREFS_ALERTS_TITLE, "bell", target, ClotSys.sel_register_name(c"clotAlerts:"), font_button, pal.text_primary, "n", PREFS_ALERTS_A11Y, PREFS_ALERTS_HELP) else { return .None }
     let alerts_w = pref_at_least(pref_measure_width(alerts, PREFS_ALERTS_FALLBACK_W), PREFS_ALERTS_FALLBACK_W)
-    let .Some(battery_info) = pop_footer_button(PREFS_BATTERY_TITLE, "", target, ClotSys.sel_register_name(c"clotBatteryInfo:"), font_button, pal.text_primary, "", PREFS_BATTERY_A11Y, PREFS_BATTERY_HELP) else { return .None }
+    let .Some(battery_info) = pop_footer_button(PREFS_BATTERY_TITLE, "", target, ClotSys.sel_register_name(c"clotBatteryInfo:"), font_button, pal.text_primary, "b", PREFS_BATTERY_A11Y, PREFS_BATTERY_HELP) else { return .None }
     let battery_w = pref_at_least(pref_measure_width(battery_info, PREFS_BATTERY_FALLBACK_W), PREFS_BATTERY_FALLBACK_W)
     let battery_x = PREFS_CARD_X + alerts_w + PREFS_FOOTER_GAP
-    let .Some(welcome_button) = pop_footer_button(PREFS_WELCOME_TITLE, PREFS_WELCOME_ICON, target, ClotSys.sel_register_name(c"clotShowWelcome:"), font_button, pal.text_primary, "", PREFS_WELCOME_A11Y, PREFS_WELCOME_HELP) else { return .None }
+    let .Some(welcome_button) = pop_footer_button(PREFS_WELCOME_TITLE, PREFS_WELCOME_ICON, target, ClotSys.sel_register_name(c"clotShowWelcome:"), font_button, pal.text_primary, "H", PREFS_WELCOME_A11Y, PREFS_WELCOME_HELP) else { return .None }
+    // AppKit compares the shifted character for ⇧⌘H. Keep the uppercase H above.
+    ClotSys.set_key_modifiers(welcome_button, PREFS_MODIFIER_COMMAND_SHIFT)
     let welcome_w = pref_at_least(pref_measure_width(welcome_button, PREFS_WELCOME_MIN_W), PREFS_WELCOME_MIN_W)
     let welcome_h = pref_at_least(pref_measure_height(welcome_button, PREFS_WELCOME_MIN_H), PREFS_WELCOME_MIN_H)
     let welcome_x = PREFS_CARD_X + PREFS_CARD_W - welcome_w
@@ -559,6 +567,12 @@ priv fn preferences_view(target: Obj, theme: i64, menu_display: MenuBarDisplay, 
         return .None
     }
     ClotSys.set_accessibility_label(root, root_a11y)
+    let root_help = nsstr(PREFS_ROOT_HELP)
+    if root_help.raw == 0u64 {
+        ClotSys.objc_release(root)
+        return .None
+    }
+    PopSys.popui_set_accessibility_help(root, root_help)
 
     // Pin AppKit controls to the appearance the palette was resolved for.
     style_surface(root, dark)

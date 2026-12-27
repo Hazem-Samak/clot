@@ -275,7 +275,7 @@ test_mode() {
     cp "$REPO/menubar/popover/guide.blood" "$REPO/menubar/popover/guide_tests.blood" "$STAGE/"
     cp "$REPO/menubar/popover/connected_tests.blood" "$STAGE/"
     cp "$WORK/src/package.blood" "$REPO/battery.blood" "$STAGE/"
-    test_suite 345
+    test_suite 350
     # Keep the simulated policy in its own package, outside all app and CLI builds.
     STAGE="$WORK/policy-tests"; mkdir "$STAGE"
     for f in package policy policy_tests; do

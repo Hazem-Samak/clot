@@ -360,6 +360,7 @@ Package {
             "sizeToFit",
             "frame",
             "setAccessibilityHelp:",
+            "setAccessibilityElement:",
             "setMaximumNumberOfLines:",
             "segmentedControlWithLabels:trackingMode:target:action:",
             "setSelectedSegment:",

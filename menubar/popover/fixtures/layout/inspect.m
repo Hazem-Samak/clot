@@ -8,7 +8,7 @@
 #include <string.h>
 
 // Offscreen inspection helper for the native layout fixture. It only creates
-// in-process AppKit views and reads their properties; it never opens windows,
+// in-process AppKit views and tests them with synthetic keys; it never opens windows,
 // prompts, preferences, History files, hardware or network connections. PNG
 // output is written only when CLOT_LAYOUT_OUTPUT names an existing directory.
 
@@ -164,6 +164,7 @@ bool clot_layout_check_tree(id object, double width, double height) {
             return false;
         }
         int problems = 0;
+        NSMutableSet<NSString *> *shortcuts = [NSMutableSet set];
         NSArray<NSView *> *views = root.subviews;
         for (NSView *view in views) {
             if (view == root) { continue; }
@@ -222,6 +223,19 @@ bool clot_layout_check_tree(id object, double width, double height) {
                 if (problems >= 25) { return false; }
             } else if ([view isKindOfClass:[NSButton class]] && ![(NSSwitch *)view isKindOfClass:[NSSwitch class]]) {
                 NSButton *button = (NSButton *)view;
+                if (button.keyEquivalent.length > 0) {
+                    NSString *key = [NSString stringWithFormat:@"%lu:%@",
+                        (unsigned long)button.keyEquivalentModifierMask, button.keyEquivalent.lowercaseString];
+                    if ([shortcuts containsObject:key]) {
+                        failf("duplicate shortcut on %s", action_name(button).UTF8String);
+                        problems += 1;
+                    }
+                    [shortcuts addObject:key];
+                    if (a11y_label(button).length == 0 || button.accessibilityHelp.length == 0) {
+                        failf("shortcut on %s needs a label and accessibility help", action_name(button).UTF8String);
+                        problems += 1;
+                    }
+                }
                 NSString *title = button.title;
                 if (title.length > 0) {
                     NSSize text_size = button.attributedTitle.size;
@@ -276,6 +290,41 @@ bool clot_layout_expect_a11y(id object, const char *expected) {
             return false;
         }
         return true;
+    }
+}
+
+// Verify the actual accessible control, independently of its tooltip.
+bool clot_layout_expect_day(id object, long tag, const char *needle, bool selected) {
+    @autoreleasepool {
+        NSView *root = (NSView *)object;
+        for (NSView *view in all_views(root)) {
+            if (![view isKindOfClass:NSButton.class] || view.tag != tag ||
+                ![action_name(view) isEqualToString:@"clotTrendsDay:"]) { continue; }
+            NSString *label = a11y_label(view);
+            if (!view.isAccessibilityElement || ![(NSButton *)view isEnabled] ||
+                ![label containsString:ns_from_c(needle)] ||
+                [label containsString:@" Selected."] != selected) {
+                failf("unexpected calendar button %ld: %s", tag, label.UTF8String);
+                return false;
+            }
+            return true;
+        }
+        failf("calendar button %ld missing", tag);
+        return false;
+    }
+}
+
+bool clot_layout_expect_help(id object, const char *action, const char *needle) {
+    @autoreleasepool {
+        NSView *root = (NSView *)object;
+        NSString *selector = ns_from_c(action);
+        NSString *text = ns_from_c(needle);
+        for (NSView *view in all_views(root)) {
+            if (selector.length ? ![action_name(view) isEqualToString:selector] : view != root) { continue; }
+            if ([view.accessibilityHelp containsString:text]) { return true; }
+        }
+        failf("accessibility help for %s missing \"%s\"", selector.length ? action : "root", needle);
+        return false;
     }
 }
 
@@ -541,7 +590,7 @@ bool clot_layout_expect_segmented(id object, const char *labels, long selected, 
     }
 }
 
-bool clot_layout_expect_tag_range(id object, const char *action, long count) {
+bool clot_layout_expect_tag_range(id object, const char *action, long first, long count) {
     @autoreleasepool {
         NSView *root = (NSView *)object;
         NSString *want_action = ns_from_c(action);
@@ -556,6 +605,30 @@ bool clot_layout_expect_tag_range(id object, const char *action, long count) {
                 failf("tagged button action \"%s\" has no target", want_action.UTF8String);
                 return false;
             }
+            if (a11y_label(button).length == 0 || button.accessibilityHelp.length == 0) {
+                failf("tagged button %s (%ld) missing label or help", want_action.UTF8String, (long)button.tag);
+                return false;
+            }
+            if (!button.isAccessibilityElement || !button.isEnabled) {
+                failf("inaccessible or disabled button %s (%ld)", action, (long)button.tag);
+                return false;
+            }
+            if ([want_action isEqualToString:@"clotTrendsDay:"]) {
+                NSUInteger labels = 0;
+                for (NSView *sibling in button.superview.subviews) {
+                    if (![sibling isKindOfClass:NSTextField.class] ||
+                        !NSIntersectsRect(button.frame, sibling.frame)) { continue; }
+                    if (sibling.isAccessibilityElement) {
+                        failf("decorative calendar label exposed for day %ld", (long)button.tag);
+                        return false;
+                    }
+                    labels++;
+                }
+                if (labels != 2) {
+                    failf("calendar day %ld: %lu decorative labels, expected 2", (long)button.tag, (unsigned long)labels);
+                    return false;
+                }
+            }
             [seen addObject:@(button.tag)];
         }
         if (total != count || (long)seen.count != count) {
@@ -564,8 +637,8 @@ bool clot_layout_expect_tag_range(id object, const char *action, long count) {
             return false;
         }
         for (long i = 0; i < count; i += 1) {
-            if (![seen containsObject:@(i)]) {
-                failf("action \"%s\" missing tag %ld", want_action.UTF8String, i);
+            if (![seen containsObject:@(first + i)]) {
+                failf("action \"%s\" missing tag %ld", want_action.UTF8String, first + i);
                 return false;
             }
         }
@@ -573,10 +646,67 @@ bool clot_layout_expect_tag_range(id object, const char *action, long count) {
     }
 }
 
+// Synthetic key equivalents go directly to an offscreen view tree. Replace
+// every shortcut target with a local counter prior to sending the event.
+@interface ClotKeyProbe : NSObject
+@property (nonatomic, weak) id sender;
+@property (nonatomic) NSUInteger count;
+@end
+@implementation ClotKeyProbe
+- (void)takeKey:(id)sender { self.sender = sender; self.count += 1; }
+@end
+
+// Run last: this fixture releases the tree immediately after checking it.
+// No event is posted to NSApplication or the system event queue.
+static bool check_command_keys(NSView *root) {
+    NSMutableArray<NSButton *> *keys = [NSMutableArray array];
+    for (NSView *view in all_views(root)) {
+        if ([view isKindOfClass:NSButton.class] && ((NSButton *)view).keyEquivalent.length > 0) {
+            [keys addObject:(NSButton *)view];
+        }
+    }
+    ClotKeyProbe *probe = [ClotKeyProbe new];
+    for (NSButton *b in keys) {
+        b.target = probe;
+        b.action = @selector(takeKey:);
+    }
+    for (NSButton *b in keys) {
+        if ((b.keyEquivalentModifierMask & NSEventModifierFlagCommand) == 0) { continue; }
+        NSString *key = b.keyEquivalent;
+        NSString *ch = (b.keyEquivalentModifierMask & NSEventModifierFlagShift) ? key.uppercaseString : key;
+        NSEvent *event = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+            modifierFlags:b.keyEquivalentModifierMask timestamp:1 windowNumber:0 context:nil
+            characters:ch charactersIgnoringModifiers:ch isARepeat:NO keyCode:0];
+        probe.count = 0;
+        probe.sender = nil;
+        BOOL handled = [root performKeyEquivalent:event];
+        if (handled != b.isEnabled || probe.count != (NSUInteger)b.isEnabled ||
+            (b.isEnabled && probe.sender != b)) {
+            failf("shortcut dispatch mismatch for %s (enabled %d, handled %d, count %lu)", key.UTF8String,
+                b.isEnabled, handled, (unsigned long)probe.count);
+            return false;
+        }
+        if (b.keyEquivalentModifierMask & NSEventModifierFlagShift) {
+            // A shifted shortcut must never intercept the unshifted command.
+            NSEvent *plain = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+                modifierFlags:NSEventModifierFlagCommand timestamp:1 windowNumber:0 context:nil
+                characters:key.lowercaseString charactersIgnoringModifiers:key.lowercaseString
+                isARepeat:NO keyCode:0];
+            probe.count = 0;
+            [root performKeyEquivalent:plain];
+            if (probe.count && probe.sender == b) {
+                failf("shortcut %s responded without Shift", key.UTF8String);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 bool clot_layout_render(id object, const char *filename) {
-    if (!g_have_output) { return true; }
     @autoreleasepool {
         NSView *view = (NSView *)object;
+        if (!g_have_output) { return check_command_keys(view); }
         NSString *name = ns_from_c(filename);
         if (name.length == 0 || [name rangeOfString:@"/"].location != NSNotFound) {
             failf("invalid snapshot filename");
@@ -604,6 +734,6 @@ bool clot_layout_render(id object, const char *filename) {
                   error ? error.localizedDescription.UTF8String : "unknown error");
             return false;
         }
-        return true;
+        return check_command_keys(view);
     }
 }

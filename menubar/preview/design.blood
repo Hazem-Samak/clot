@@ -159,21 +159,25 @@ priv fn overview_palette(dark: bool) -> Option<OverviewPalette> needs { Overview
     }
 }
 
-/// Creates one non-editable, non-selectable label, configures it, and adds it to parent.
-/// The label is autoreleased; the parent view retains it. Returns false on any failure.
-priv fn overview_add_label(parent: Obj, move frame: OverviewRect, text: Obj, font: Obj, color: Obj, alignment: i64, a11y: Obj, tip: Option<Obj>) -> bool needs { ClotSys, OverviewSys } {
-    if text.raw == 0u64 || font.raw == 0u64 || color.raw == 0u64 { return false }
+/// Creates an autoreleased label. Its parent retains it when added.
+priv fn overview_make_label(text: Obj, font: Obj, color: Obj, alignment: i64) -> Option<Obj> needs { OverviewSys } {
+    if text.raw == 0u64 || font.raw == 0u64 || color.raw == 0u64 { return .None }
     let cls = OverviewSys.nstextfield_cls()
-    if cls.raw == 0u64 { return false }
+    if cls.raw == 0u64 { return .None }
     let label = match OverviewSys.label_with_string(cls, text) {
         .Some(found) => found,
-        .None => return false,
+        .None => return .None,
     }
-    if label.raw == 0u64 { return false }
+    if label.raw == 0u64 { return .None }
     OverviewSys.set_font(label, font)
     OverviewSys.set_text_color(label, color)
     OverviewSys.set_alignment(label, alignment)
     OverviewSys.set_line_break_mode(label, OVERVIEW_TRUNCATE_TAIL)
+    .Some(label)
+}
+
+priv fn overview_add_label(parent: Obj, move frame: OverviewRect, text: Obj, font: Obj, color: Obj, alignment: i64, a11y: Obj, tip: Option<Obj>) -> bool needs { ClotSys, OverviewSys } {
+    let .Some(label) = overview_make_label(text, font, color, alignment) else { return false }
     if a11y.raw != 0u64 { ClotSys.set_accessibility_label(label, a11y) }
     if tip is .Some(tip_text) {
         if tip_text.raw != 0u64 { OverviewSys.set_tool_tip(label, tip_text) }

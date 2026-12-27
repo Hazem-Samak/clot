@@ -26,6 +26,12 @@ from the production sources below (never `build/`), and removes it on exit.
 - **Geometry and clipping:** root canvas size, every direct subview frame stays
   inside the canvas, single-line labels fit their frames, wrapping labels fit
   their measured height/width, and button/segment titles fit their controls.
+- **Keyboard and accessibility:** check for duplicate button shortcuts on
+  the same view, missing labels/help on shortcut and tagged buttons, and
+  the expected keys and modifiers on the Settings and Battery Info actions.
+  Send synthetic Command shortcuts to each offscreen view after substituting
+  a local counter for all shortcut targets. Verify enabled buttons respond
+  once and disabled buttons stay silent.
 - **Settings:** appearance and power pickers, menu-bar picker, Details and
   Launch at Login switches, Welcome…/Notifications…/Battery Info…/Done and
   conditional Open Login Items… buttons, action selectors, Return shortcut,
@@ -44,12 +50,15 @@ from the production sources below (never `build/`), and removes it on exit.
   and Done actions; saved, unsaved and damaged-History copy and details.
 - **Trends:** Overview/Trends navigation, calendar with sparse and missing
   days, maximum energy totals, comparisons, UTC fallback, export and disk
-  conflict guidance.
+  conflict guidance. Verify date tags, previous/next keyboard controls and
+  selected states for the first date, a gap and today. Require accessible,
+  enabled buttons for every chart column and visible date, and exclude
+  decorative calendar text from the accessibility tree.
 
 ## Optional private snapshots
 
 `--output DIR` must name an existing directory **outside the repository**; the
-script refuses paths inside it so generated PNGs are never committed. The 40
+script refuses paths inside it so generated PNGs are never committed. The 43
 cases include disk conflicts in History and Battery Info. Each case renders to
 `<case>.png` for private inspection. Existing images are never replaced.
 Without `--output`, no snapshots are written.
@@ -60,7 +69,8 @@ Without `--output`, no snapshots are written.
   layout helpers and fixture support; no app entry point, live power reader,
   PowerUI/SMC code, notifications bridge, History file bridge or preferences
   controller.
-- `inspect.m` only constructs in-process AppKit views and reads their properties.
+- `inspect.m` checks in-process views and calls their key-equivalent handler
+  directly. It never posts system events or invokes Clot actions.
   It sets the process's `NSApplication` appearance in memory, registers
   `OpenMono` fonts for the process only (CoreText, no installation), and writes
   PNGs only to the explicit outside-repo output directory.
@@ -74,8 +84,9 @@ Without `--output`, no snapshots are written.
 
 ## Limits
 
-This is a smoke check of view construction and static wiring, not a UI click or
-end-to-end test. It does not invoke button actions, controllers, window
+The fixture checks view construction, wiring and offscreen key handling.
+It cannot verify live focus, keyboard layouts or VoiceOver speech. It omits
+real button actions, controllers, window
 presentation, confirmation alerts, preferences or History persistence, CSV
 export, notifications, or live hardware behavior. Layout checks use the host's
 AppKit text metrics; snapshots are for private inspection only.

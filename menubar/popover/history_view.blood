@@ -278,23 +278,22 @@ priv fn history_nav_button(target: Obj, symbol: str, action: Sel, font: Obj, tin
     .Some(button)
 }
 
-/// Builds one transparent, borderless button covering a chart column's 5.5 x 144 pt plot slot.
-/// The column index (0..71) is stored as the NSControl tag and read back by history_action via
-/// clotHistoryInspect:; the button draws nothing, but keeps a tooltip, VoiceOver label and help
-/// so mouse, keyboard and VoiceOver users can inspect the reading under every column. The caller
-/// sets the frame and adds it after the bars. Returns an autoreleased button.
-priv fn history_inspect_button(target: Obj, col: u64, tip: Obj, a11y: Obj, help: Obj) -> Option<Obj> needs { ClotSys, PopSys, std.mem.Arena } {
+/// Transparent inspection control shared by History columns and Trends days.
+/// Empty borderless buttons need explicit accessibility exposure in AppKit.
+/// Tags carry a column index or signed civil day, depending on the action.
+priv fn history_inspect_button(target: Obj, selector: Sel, tag: i64, tip: Obj, a11y: Obj, help: Obj) -> Option<Obj> needs { ClotSys, PopSys, std.mem.Arena } {
     let cls = PopSys.popui_button_cls()
     if cls.raw == 0u64 { return .None }
     let title = nsstr("")
     if title.raw == 0u64 { return .None }
-    let action = ClotSys.sel_register_name(c"clotHistoryInspect:").raw
+    let action = selector.raw
     let .Some(button) = PopSys.popui_button_with_title(cls, title, target, action) else { return .None }
     if button.raw == 0u64 { return .None }
     PopSys.popui_set_bezel_style(button, HISTORY_BEZEL_ACCESSORY_ACTION)
     PopSys.set_bordered(button, false)
     PopSys.popui_set_control_size(button, HISTORY_CONTROL_SMALL)
-    PopSys.tag_control(button, col.to_i64())
+    PopSys.tag_control(button, tag)
+    PopSys.popui_set_accessibility_element(button, true)
     ClotSys.set_tooltip(button, tip)
     ClotSys.set_accessibility_label(button, a11y)
     PopSys.popui_set_accessibility_help(button, help)
@@ -726,7 +725,7 @@ priv fn history_view(target: Obj, data: HistoryData, now: u64, hours: u64, load:
             return .None
         }
         let help = if selected { inspect_help_selected } else { inspect_help }
-        let .Some(button) = history_inspect_button(target, col, tip, a11y, help) else {
+        let .Some(button) = history_inspect_button(target, ClotSys.sel_register_name(c"clotHistoryInspect:"), col.to_i64(), tip, a11y, help) else {
             ClotSys.objc_release(root)
             return .None
         }

@@ -189,6 +189,7 @@ priv const INSIGHTS_ALIGN_CENTER: i64 = 1i64
 priv const INSIGHTS_BEZEL_PUSH: u64 = 1u64
 priv const INSIGHTS_BEZEL_ACCESSORY_ACTION: u64 = 12u64
 priv const INSIGHTS_CONTROL_SMALL: u64 = 1u64
+priv const INSIGHTS_ROOT_HELP: str = "Battery Info overview: estimates from recorded History. Keyboard shortcuts: ⌘T switches between Overview and Trends; Return closes Battery Info."
 
 // --- Formatting helpers (pure) ---------------------------------------------------------------
 
@@ -416,8 +417,12 @@ priv fn insights_page_button(target: Obj, font: Obj, tint: Obj, trends: bool) ->
     PopSys.popui_set_control_size(button, INSIGHTS_CONTROL_SMALL)
     ClotSys.set_font(button, font)
     PopSys.popui_set_content_tint(button, tint)
+    let page_key = nsstr("t")
+    if page_key.raw == 0u64 { return .None }
+    PopSys.popui_set_key_equivalent(button, page_key)
+    ClotSys.set_key_modifiers(button, POP_MODIFIER_COMMAND)
     let a11y = nsstr(if trends { "Show Overview" } else { "Show Trends" })
-    let help = nsstr(if trends { "Switch Battery Info to the Overview page." } else { "Switch Battery Info to the Trends page." })
+    let help = nsstr(if trends { "Switch Battery Info to the Overview page (⌘T)." } else { "Switch Battery Info to the Trends page (⌘T)." })
     if a11y.raw == 0u64 || help.raw == 0u64 { return .None }
     ClotSys.set_accessibility_label(button, a11y)
     PopSys.popui_set_accessibility_help(button, help)
@@ -729,6 +734,9 @@ priv fn insights_view(target: Obj, data: HistoryData, wall_now: u64, offset_seco
     let root_a11y = nsstr("Battery Info")
     if root_a11y.raw == 0u64 { return insights_discard(root) }
     ClotSys.set_accessibility_label(root, root_a11y)
+    let root_help = nsstr(INSIGHTS_ROOT_HELP)
+    if root_help.raw == 0u64 { return insights_discard(root) }
+    PopSys.popui_set_accessibility_help(root, root_help)
     style_surface(root, dark)
     let background = overview_rect(0.0f64, 0.0f64, INSIGHTS_WIDTH, INSIGHTS_HEIGHT, INSIGHTS_HEIGHT)
     if !overview_add_box(root, move background, pal.canvas, pal.canvas, 0.0f64, false, null_obj()) {
@@ -869,11 +877,16 @@ priv fn insights_view(target: Obj, data: HistoryData, wall_now: u64, offset_seco
                 .None => "",
             };
             let speed_a11y = match speed.tenths_pph {
-                .Some(tenths) => "Estimated net charging speed ${insights_charging_speed_a11y_text(tenths)}",
+                .Some(tenths) => "Estimated net charging speed ${insights_charging_speed_a11y_text(tenths)}. Charging can slow as the battery fills.",
                 .None => "",
             };
-            let row_tip = "Grouped from recorded charging intervals; gaps of up to two missing five-minute intervals may be bridged. ${bucket_count} charging intervals, ${gap_buckets} missing intervals bridged total. Start and end are the latest charging readings in the session. Net change ${change_text} points. Started ${start_ago}. ${speed.note}"
-            let row_a11y_left = "Charging session from ${s.start_level}% to ${s.end_level}%, net change ${change_text} percentage points. ${speed.note}"
+            let speed_note_spoken = if speed_a11y.is_empty() { speed.note } else { speed_a11y };
+            let row_tip = "Grouped from recorded charging intervals; gaps of up to two missing five-minute intervals may be bridged. ${bucket_count} charging intervals, ${gap_buckets} missing intervals bridged total. Start and end are the latest charging readings in the session. Net change ${change_text} percentage points. Started ${start_ago}. ${speed_note_spoken}"
+            let row_a11y_left = if speed_a11y.is_empty() {
+                "Charging session from ${s.start_level}% to ${s.end_level}%, net change ${change_text} percentage points. ${speed.note}"
+            } else {
+                "Charging session from ${s.start_level}% to ${s.end_level}%, net change ${change_text} percentage points."
+            };
             let row_a11y_right = "Duration ${duration} between latest charging readings, started ${start_ago}"
             let row_right_text = "${duration} · ${start_ago}"
             let row_ok = insights_add_text(root, INSIGHTS_TEXT_X, row_top + INSIGHTS_SESSIONS_ROW_TEXT_TOP, INSIGHTS_SESSIONS_LEVEL_W, 15.0f64, level_text, row_a11y_left, font_row, pal.text_primary, OVERVIEW_ALIGN_LEFT, row_tip)

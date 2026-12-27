@@ -1,6 +1,6 @@
 namespace clot
 
-// Phase 27 Battery Info Trends model (pure, Blood 0.0.22).
+// Phase 27/28 Battery Info Trends model (pure, Blood 0.0.22).
 //
 // Everything here is derived from recorded five-minute History aggregates
 // (System Load, battery level and capacity readings) and the caller-supplied
@@ -39,6 +39,74 @@ priv const TRENDS_HIGH_CHARGE_PERCENT: u64 = 80u64
 priv fn trends_weekday_monday0(day_index: i64) -> u64 {
     let r = (day_index + 3i64) % 7i64
     if r < 0i64 { (r + 7i64).to_u64() } else { r.to_u64() }
+}
+
+priv fn trends_month_name(month: u64) -> str {
+    match month {
+        1u64 => "Jan",
+        2u64 => "Feb",
+        3u64 => "Mar",
+        4u64 => "Apr",
+        5u64 => "May",
+        6u64 => "Jun",
+        7u64 => "Jul",
+        8u64 => "Aug",
+        9u64 => "Sep",
+        10u64 => "Oct",
+        11u64 => "Nov",
+        12u64 => "Dec",
+        _ => "",
+    }
+}
+
+priv fn trends_weekday_short(index: u64) -> str {
+    match index {
+        0u64 => "Mon",
+        1u64 => "Tue",
+        2u64 => "Wed",
+        3u64 => "Thu",
+        4u64 => "Fri",
+        5u64 => "Sat",
+        6u64 => "Sun",
+        _ => "",
+    }
+}
+
+priv fn trends_weekday_header(index: u64) -> str {
+    match index {
+        0u64 => "MON",
+        1u64 => "TUE",
+        2u64 => "WED",
+        3u64 => "THU",
+        4u64 => "FRI",
+        5u64 => "SAT",
+        6u64 => "SUN",
+        _ => "",
+    }
+}
+
+/// Civil date with weekday for tooltips and VoiceOver, e.g. "Fri, Dec 25, 2026".
+priv fn trends_date_label(day_index: i64) -> str {
+    let (year, month, day) = insights_civil_from_days(day_index)
+    let weekday = trends_weekday_short(trends_weekday_monday0(day_index))
+    let month_name = trends_month_name(month)
+    "${weekday}, ${month_name} ${day}, ${year}"
+}
+
+/// Compact civil date for the visible selected-day line, e.g. "Fri, Dec 25".
+priv fn trends_date_detail_label(day_index: i64) -> str {
+    let (_, month, day) = insights_civil_from_days(day_index)
+    let weekday = trends_weekday_short(trends_weekday_monday0(day_index))
+    let month_name = trends_month_name(month)
+    "${weekday}, ${month_name} ${day}"
+}
+
+priv fn trends_zone_note(local_available: bool) -> str {
+    if local_available {
+        "Local days use the current UTC offset; a clock change may shift a day boundary by an hour."
+    } else {
+        "Using UTC because local time is unavailable."
+    }
 }
 
 priv fn trends_wh_text(wh_hundredths: u64) -> str {
@@ -112,6 +180,171 @@ priv fn trends_heat_level(wh_hundredths: u64, max_wh: u64) -> u64 {
     (wh_hundredths * 4u64 - 1u64) / max_wh + 1u64
 }
 
+// --- Shared Monday-first day mapping (model, selection and view) -------------
+
+@derive(Copy, Eq, Show)
+priv struct TrendsGrid {
+    pub today_index: i64,
+    pub weekday: u64,
+    pub today_slot: u64,
+    pub start_day: i64,
+}
+
+/// Maps a civil day index to the same Monday-first 4-week grid used by the
+/// calendar, selection controls and rendered view. Future slots after
+/// today_slot remain present in the grid but are not selectable days.
+priv fn trends_grid_from_today(today_index: i64) -> Option<TrendsGrid> {
+    let weekday = trends_weekday_monday0(today_index)
+    if weekday >= TRENDS_DAY_CELLS { return .None }
+    let today_slot = 21u64 + weekday
+    let start_day = today_index - weekday.to_i64() - 21i64
+    .Some(TrendsGrid {
+        today_index: today_index,
+        weekday: weekday,
+        today_slot: today_slot,
+        start_day: start_day,
+    })
+}
+
+/// Local civil day index for a wall-clock instant using the same UTC offset
+/// bounds, second truncation and floor division as daily_energy. This is a
+/// pure boundary calculation: it scans no History and reads no host clock.
+priv fn trends_today_index(wall_now: u64, offset_seconds: Option<i64>) -> Option<i64> {
+    insights_local_day(wall_now, offset_seconds ?? 0i64)
+}
+
+/// Absolute civil day index at a slot in the grid.
+priv fn trends_grid_day(grid: TrendsGrid, slot: u64) -> i64 {
+    grid.start_day + slot.to_i64()
+}
+
+/// Slot for an absolute civil day index when it is visible and not after today.
+priv fn trends_grid_slot_of(grid: TrendsGrid, day_index: i64) -> Option<u64> {
+    if day_index < grid.start_day || day_index > grid.today_index { return .None }
+    let delta = day_index - grid.start_day
+    if delta < 0i64 || delta > grid.today_slot.to_i64() { return .None }
+    .Some(delta.to_u64())
+}
+
+/// Resolves a stored selection to a visible slot. None, future, out-of-grid
+/// and stale selections fall back to today.
+priv fn trends_grid_selected_slot(grid: TrendsGrid, selected_day: Option<i64>) -> u64 {
+    match selected_day {
+        .Some(day) => match trends_grid_slot_of(grid, day) {
+            .Some(slot) => slot,
+            .None => grid.today_slot,
+        },
+        .None => grid.today_slot,
+    }
+}
+
+/// Resolves a stored selection against the calendar's own today mapping.
+priv fn trends_selected_slot(calendar: TrendsCalendar, selected_day: Option<i64>) -> u64 {
+    match trends_grid_from_today(calendar.today_index) {
+        .Some(grid) => trends_grid_selected_slot(grid, selected_day),
+        .None => calendar.today_slot,
+    }
+}
+
+/// Selects one absolute civil day for the Trends calendar without touching
+/// History, clocks or persisted state. action 0 validates that clicked (an
+/// absolute day_index from the button tag) is in the current grid up through
+/// today. action -1/+1 moves one grid day earlier/later from selected_day and
+/// ignores clicked; None or an invalid/stale selection starts at today. Gap
+/// days are ordinary grid days and are never skipped. Other actions, invalid
+/// clicks and movements past the earliest day or today return None.
+priv fn trends_select_day(
+    wall_now: u64,
+    offset_seconds: Option<i64>,
+    selected_day: Option<i64>,
+    action: i64,
+    clicked: i64,
+) -> Option<i64> {
+    let today_index = match trends_today_index(wall_now, offset_seconds) {
+        .Some(day) => day,
+        .None => return .None,
+    }
+    let .Some(grid) = trends_grid_from_today(today_index) else { return .None }
+    if action == 0i64 {
+        match trends_grid_slot_of(grid, clicked) {
+            .Some(_) => .Some(clicked),
+            .None => .None,
+        }
+    } else if action == -1i64 {
+        let slot = trends_grid_selected_slot(grid, selected_day)
+        if slot == 0u64 { return .None }
+        .Some(trends_grid_day(grid, slot - 1u64))
+    } else if action == 1i64 {
+        let slot = trends_grid_selected_slot(grid, selected_day)
+        if slot >= grid.today_slot { return .None }
+        .Some(trends_grid_day(grid, slot + 1u64))
+    } else {
+        .None
+    }
+}
+
+// --- Calendar day copy (pure) -----------------------------------------------
+
+/// Full tooltip and VoiceOver text for one calendar cell, including date,
+/// estimate, coverage, partial-today state, selection and local/UTC note.
+priv fn trends_day_a11y_text(day: TrendsDay, is_today: bool, local_available: bool, is_selected: bool) -> str {
+    let date = trends_date_label(day.day_index)
+    let phrase = if is_today { "Today, ${date}" } else { date }
+    let zone = trends_zone_note(local_available)
+    let pct = insights_percent_text(day.occupied_buckets, day.expected_buckets)
+    let selected = if is_selected { " Selected." } else { "" }
+    match day.kind {
+        .Future => "",
+        .Gap => {
+            if is_today {
+                "${phrase}: no System Load readings recorded yet (partial day, gap, not zero; 0 of ${day.expected_buckets} five-minute intervals recorded, 0% coverage).${selected} ${zone}"
+            } else {
+                "${phrase}: no System Load readings recorded (gap, not zero; 0 of ${day.expected_buckets} five-minute intervals recorded, 0% coverage).${selected} ${zone}"
+            }
+        }
+        .Zero => {
+            let partial = if is_today { " Today is partial." } else { "" };
+            "${phrase}: 0.00 Wh estimated from recorded System Load (not battery drain); ${day.occupied_buckets} of ${day.expected_buckets} intervals recorded (${pct} coverage). Recorded zero, distinct from a gap.${partial}${selected} ${zone}"
+        }
+        .Measured => {
+            let partial = if is_today { " Today is partial." } else { "" };
+            "${phrase}: ${trends_wh_text(day.wh_hundredths)} estimated from recorded System Load (not battery drain); ${day.occupied_buckets} of ${day.expected_buckets} intervals recorded (${pct} coverage).${partial}${selected} ${zone}"
+        }
+    }
+}
+
+/// Hover tooltip for one calendar cell; the same facts as the AX label without
+/// repeating the selected state on every non-selected cell.
+priv fn trends_day_tooltip(day: TrendsDay, is_today: bool, local_available: bool) -> str {
+    trends_day_a11y_text(day, is_today, local_available, false)
+}
+
+/// Visible selected-day line shown in place of the old legend: date, estimated
+/// energy (or gap), coverage and partial state for the resolved selection.
+priv fn trends_selected_detail_text(day: TrendsDay, is_today: bool) -> str {
+    let date = trends_date_detail_label(day.day_index)
+    let phrase = if is_today { "Today, ${date}" } else { date }
+    let pct = insights_percent_text(day.occupied_buckets, day.expected_buckets)
+    match day.kind {
+        .Future => "",
+        .Gap => {
+            if is_today {
+                "Selected ${phrase} · no readings yet · 0% coverage · partial"
+            } else {
+                "Selected ${phrase} · gap, no readings · 0% coverage"
+            }
+        }
+        .Zero => {
+            let partial = if is_today { " · partial" } else { "" };
+            "Selected ${phrase} · est. 0.00 Wh · ${pct} coverage${partial}"
+        }
+        .Measured => {
+            let partial = if is_today { " · partial" } else { "" };
+            "Selected ${phrase} · est. ${trends_wh_text(day.wh_hundredths)} · ${pct} coverage${partial}"
+        }
+    }
+}
+
 // Builds a Monday-first 4-week grid ending in the week of today_index. Days
 // after today stay Future and outside the data; leading days before the 28-day
 // daily_energy window would only appear if today_index were not the last day,
@@ -125,10 +358,9 @@ priv fn trends_calendar_from_days(day_list: [EnergyDay], today_index: i64) -> Op
         if day_list[check].day_index != first_day + check.to_i64() { return .None }
         check += 1u64
     }
-    let weekday = trends_weekday_monday0(today_index)
-    if weekday >= TRENDS_DAY_CELLS { return .None }
-    let today_slot = 21u64 + weekday
-    let start_day = today_index - weekday.to_i64() - 21i64
+    let .Some(grid) = trends_grid_from_today(today_index) else { return .None }
+    let weekday = grid.weekday
+    let today_slot = grid.today_slot
 
     // Heat scale uses complete days in the 28-day window; if only today has
     // positive energy, today supplies the scale so its cells stay visible.
@@ -171,7 +403,7 @@ priv fn trends_calendar_from_days(day_list: [EnergyDay], today_index: i64) -> Op
             }
         } else {
             out[slot] = TrendsDay {
-                day_index: start_day + slot.to_i64(),
+                day_index: trends_grid_day(grid, slot),
                 kind: .Future,
                 wh_hundredths: 0u64,
                 occupied_buckets: 0u64,

@@ -383,6 +383,18 @@ Choose **Trends** at the top right to see the energy calendar, comparisons
 and capacity changes. **Overview** returns to the original summary. Both
 pages offer **Export CSV…** and **Done**.
 
+**Keyboard shortcuts** apply to the active window. In Settings, press
+**⌘B** for Battery Info, **⌘N** for Notifications or **⇧⌘H** for Welcome.
+In Battery Info, press **⌘T** to switch between Overview and Trends.
+Return closes Battery Info. Export CSV requires an explicit button action.
+
+In Trends, choose a date to inspect its estimated energy and interval
+coverage. **⌘[** and **⌘]** move one calendar day at a time, including
+days without readings. The underline starts on today. Click an earlier
+date again to return to today. The selected date stays in view across
+refreshes and page switches while it’s still in the calendar. Reopening
+Battery Info from Settings or clearing History returns to today.
+
 - **Battery Health**: estimated health (full-charge capacity ÷ design
   capacity, capped at 100%) for the latest recorded capacity reading, its age
   (`just now`, `N min ago`, `Nh Nm ago`, `Nd Nh ago`), a 30-day health trend
@@ -918,16 +930,16 @@ automatic updates.
 ## Verification scope
 
 `./menubar/build.sh --test` runs **42 menu/state and presentation, 23 isolated
-CLI policy, 39 panel, 345 preview and 12 isolated
+CLI policy, 39 panel, 350 preview and 12 isolated
 [policy](../policy/README.md)** tests in development and release modes. The CLI
 stage copies only `battery.blood`, `report.blood` and `battery_tests.blood`,
 with no `power_sources.blood`, `PowerSourcesSys` or FFI manifest. They use
 synthetic values and do not open a power source or touch the network. The
-0.12.1 run passed 42/23/39/345/12 in development
+0.12.1 run passed 42/23/39/350/12 in development
 and release with zero skips, plus both bridges, 38 charge-status cases and 62
 fake PowerUI cases. The presentation and History I/O fixtures passed
 in both modes. The optional [layout check](popover/fixtures/layout/README.md)
-also passed all 40 cases. **Recorded overnight run (26 December 2026,
+also passed all 43 cases. **Recorded overnight run (26 December 2026,
 [overnight review](../docs/overnight-review.md)): exit 0** — 39/39/283/12 in
 development and release; notification and History file bridges passed; 38
 charge-status cases passed (including separate AddressSanitizer and

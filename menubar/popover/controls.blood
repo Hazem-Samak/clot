@@ -78,6 +78,7 @@ priv extern service PopSys {
     // Layout measurement and accessibility help.
     @objc("sizeToFit") fn popui_size_to_fit(control: Obj)
     @objc("frame") fn popui_frame(view: Obj) -> OverviewRect
+    @objc("setAccessibilityElement:") fn popui_set_accessibility_element(obj: Obj, flag: bool)
     @objc("setAccessibilityHelp:") fn popui_set_accessibility_help(obj: Obj, help: Obj)
     @objc("setMaximumNumberOfLines:") fn popui_set_max_lines(label: Obj, lines: i64)
 
