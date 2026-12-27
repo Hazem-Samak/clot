@@ -464,6 +464,8 @@ code {
   color: var(--ink);
 }
 
+#bi-overview:checked ~ .pv-bar label[for="bi-overview"],
+#bi-trends:checked ~ .pv-bar label[for="bi-trends"],
 #pv-auto:checked ~ .pv-bar label[for="pv-auto"],
 #pv-light:checked ~ .pv-bar label[for="pv-light"],
 #pv-dark:checked ~ .pv-bar label[for="pv-dark"] {
@@ -472,6 +474,8 @@ code {
   font-weight: 600;
 }
 
+#bi-overview:focus-visible ~ .pv-bar label[for="bi-overview"],
+#bi-trends:focus-visible ~ .pv-bar label[for="bi-trends"],
 #pv-auto:focus-visible ~ .pv-bar label[for="pv-auto"],
 #pv-light:focus-visible ~ .pv-bar label[for="pv-light"],
 #pv-dark:focus-visible ~ .pv-bar label[for="pv-dark"] {
@@ -777,6 +781,11 @@ code {
   display: block;
   width: 100%;
   height: auto;
+}
+
+#bi-overview:checked ~ .bi-frame .bi-trends,
+#bi-trends:checked ~ .bi-frame .bi-overview {
+  display: none;
 }
 
 .bi-shot figcaption {

@@ -17,7 +17,7 @@ on 26 December 2026 HTML, CSS and all site assets byte-matched over HTTP 200 wit
 in-page anchors resolved. Current local site edits (source-only copy, offline-render
 captions, accessibility/touch-target CSS, canonical/Open Graph/Twitter metadata, CSP and
 no-referrer meta tags, `sitemap.xml`, build/footer doc links and `check.py`; plus the
-earlier History backup/recovery/privacy wording, counts and the scoped-test warning) are
+History recovery notes, setup guide and Overview/Trends switcher) are
 **not deployed**; they remain pending owner approval and a fresh `gh-pages` deployment
 and check.
 
@@ -29,10 +29,10 @@ and check.
   script-free preview stage with an Auto / Light / Dark control (caption: Clot 0.12.0
   preview, rendered offline in AppKit with synthetic readings — not a live capture).
 - **Facts strip**: read-only, 30 days, no network, GPL-3.0-only.
-- **Battery Info** (`#battery-info`): prominent second section; `<picture>` swaps
-  `assets/battery-info-light.png` / `battery-info-dark.png` with `prefers-color-scheme`.
-  Caption: Clot 0.12.0 Battery Info, rendered offline in AppKit with synthetic readings
-  — not a live capture.
+- **Battery Info** (`#battery-info`): native radio buttons switch between
+  Overview and Trends with arrow keys or clicks. Each page uses separate
+  synthetic readings. The visible `<picture>` follows `prefers-color-scheme`.
+  The other page is hidden from the accessibility tree with `display: none`.
 - **What Clot does** (`#features`): four rows (At a glance, System Load,
   History, Charge limit).
 - **Choose your build** (`#preview`): short source/shared-build intro, then a four-row
@@ -40,7 +40,7 @@ and check.
   at ≤760 px; each `td[data-label]` matches its column header.
 - **Build from source** (`#build`, alias `#download`, heading id `download-title`):
   terminal block, three notes, callout on manual login items, charge-limit recovery and
-  the off-limit `blood test` warning, then plain links to `packaging/README.md`,
+  the off-limit `blood test` warning, then links to `docs/getting-started.md`, `packaging/README.md`,
   `CONTRIBUTING.md`, `menubar/README.md` and the History upgrade warning in
   `docs/history-v2.md#upgrade-and-downgrade-release-warning`.
 - **Tested on one Mac** (`#hardware`), **Local by default** (`#privacy`, `#security`),
@@ -104,7 +104,7 @@ and check.
 | `check.py` | Stdlib-only offline structural validator (`python3 site/check.py`). Checks required files, duplicate/missing IDs, fragments, label and ARIA references, image alt/width/height, local and CSS URL resources, blocked scripts/embeds/inline handlers/external loads, repository blob link paths, and canonical/sitemap agreement. Deliberately ignores copy, versions, test counts and CSS appearance values. |
 | `assets/clot-icon.png` | Copy of `assets/clot-icon-1024.png` (GPL-3.0-only). |
 | `assets/popover-light.png`, `popover-dark.png` | Native 0.12.0 popover views (708×826) rendered offscreen with synthetic readings. The website and GitHub README share these files. |
-| `assets/battery-info-light.png`, `battery-info-dark.png` | Native NSView Retina renders of 0.12.0 Battery Info (1008×1344, 504×672 layout, synthetic readings; offline render, not a live capture). Used by the showcase `<picture>` and root README via `site/assets/`. |
+| `assets/battery-info-{light,dark}.png`, `assets/trends-{light,dark}.png` | Native 0.12.1 AppKit renders (1008×1344). Use `insights-populated` and `trends-calendar` from the [layout fixture](../menubar/popover/fixtures/layout/README.md). Shared with the root README. |
 | `assets/fonts/` | Unmodified OpenMono v1.002 Regular/SemiBold + `OFL.txt` (SIL OFL 1.1); hashes match `menubar/fonts/README.md`. |
 
 `docs/design-dropdown-mock-*.png`, `docs/history-*.png`, `docs/power-*.png` and older
@@ -115,6 +115,7 @@ Settings/Notifications/guide renders are not used.
 ```sh
 git clone https://github.com/Hazem-Samak/clot.git
 cd clot
+./packaging/build-local.sh --doctor    # offline setup check; add --popover to check the preview
 ./packaging/build-local.sh              # read-only monitor → build/Clot.app
 ./packaging/build-local.sh --popover    # opt-in 0.12.1 preview → build/Phase-10/Clot.app
 ```
