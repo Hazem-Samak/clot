@@ -20,9 +20,12 @@ priv fn save_choice(name: str, number: u64) -> bool needs { ClotSys, SettingsSys
 
 // Startup reads preferences and reconciles a saved reminder. It never asks
 // for notification permission or changes the login item.
-priv fn start_surface(ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, ClotLauncherSys, OverviewSys, SettingsSys, StoreSys, std.Unsafe, std.mem.Arena } {
+priv fn start_surface(ptr: std.ffi.Ptr<u8>) needs { HostCheckSys, PopSys, ClotSys, ClotLauncherSys, OverviewSys, SettingsSys, StoreSys, std.Unsafe, std.mem.Arena } {
     let p = read_platform(ptr)
     p.surface.alert_prefs = read_alert_prefs()
+    // Alerts can arrive before the first popover open. This never starts the limit reader.
+    p.surface.pack_supported = popover_host_supported()
+    p.surface.heat = stored_heat()
     write_platform(ptr, p)
     let _ = apply_theme(p.app, read_theme())
     if p.default_center.raw != 0 {
@@ -42,7 +45,9 @@ priv fn start_surface(ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, ClotLaunche
             if SettingsSys.object_for_key(defaults, nsstr(REMINDER_KEY)).is_some() { PopSys.reminder_set(-1) }
         }
     }
-    if reminder.enabled || alerts_enabled(p.surface.alert_prefs) { PopSys.alert_check(false) }
+    if reminder.enabled || alerts_enabled(p.surface.alert_prefs) || (p.surface.pack_supported && p.surface.heat.enabled) {
+        PopSys.alert_check(false)
+    }
     // First-launch welcome runs once, after preferences and History are restored.
     maybe_open_onboarding(ptr)
 }

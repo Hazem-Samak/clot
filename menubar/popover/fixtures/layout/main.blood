@@ -503,6 +503,8 @@ priv fn check_notifications(
     target: Obj,
     dark: bool,
     configured: bool,
+    heat: HeatPrefs,
+    heat_available: bool,
 ) -> bool needs { ClotSys, PopSys, OverviewSys, SettingsSys, InspectSys, std.mem.Arena } {
     InspectSys.begin_case(name)
     if !InspectSys.set_appearance(dark) { return false }
@@ -521,9 +523,13 @@ priv fn check_notifications(
     }
     let status = if configured { "Notifications allowed by macOS." } else { "Turn on an alert to request permission." }
     let detail = if configured { "Scheduled, even when Clot is closed." } else { "A daily prompt to check your charge limit." }
-    let .Some(view) = alerts_view(target, prefs, status, daily, detail) else { return false }
+    let .Some(view) = alerts_view(target, prefs, status, daily, detail, heat, heat_available) else { return false }
     defer ClotSys.objc_release(view)
     let on = if configured { 1i64 } else { 0i64 }
+    let heat_on = if heat_available && heat.enabled { 1i64 } else { 0i64 }
+    let heat_enabled = if heat_available { 1i64 } else { 0i64 }
+    let heat_title: std.ffi.CStr = if heat.threshold == 40i64 { c"40°C" } else { c"35°C" }
+    let heat_desc: std.ffi.CStr = if heat_available { c"Warn me while charging." } else { c"Not supported on this Mac." }
     if !InspectSys.check_tree(view, ALERTS_WIDTH, ALERTS_HEIGHT) ||
         !InspectSys.expect_appearance(view, dark) ||
         !InspectSys.expect_a11y(view, c"Clot notifications") ||
@@ -563,6 +569,31 @@ priv fn check_notifications(
         !InspectSys.expect_button(view, if configured { c"55" } else { c"00" }, c"clotReminderMinute:", 1i64, c"", -1i64) ||
         !InspectSys.expect_button(view, c"Done", c"clotAlertsDone:", 1i64, c"return", 0i64) {
         return false
+    }
+    if !InspectSys.expect_help(view, c"clotHeatAlert:", c"automatic charging changes") ||
+        !InspectSys.expect_help(view, c"clotHeatThreshold:", c"automatic charging changes") ||
+        !InspectSys.expect_text_at_least(view, c"Battery Temperature") ||
+        !InspectSys.expect_text_at_least(view, heat_desc) ||
+        !InspectSys.expect_a11y_contains(view, c"Battery Temperature Threshold", 1i64) ||
+        !InspectSys.expect_switch(view, c"Battery Temperature", heat_on, heat_enabled, c"clotHeatAlert:") ||
+        !InspectSys.expect_button(view, heat_title, c"clotHeatThreshold:", heat_enabled, c"", -1i64) {
+        return false
+    }
+    if heat_available {
+        if !InspectSys.expect_help(view, c"clotHeatAlert:", c"while charging") ||
+            !InspectSys.expect_help(view, c"clotHeatAlert:", c"Alerts only") ||
+            !InspectSys.expect_help(view, c"clotHeatAlert:", c"may miss changes") ||
+            !InspectSys.expect_help(view, c"clotHeatThreshold:", c"35°C to 45°C") ||
+            !InspectSys.expect_help(view, c"clotHeatThreshold:", c"Only active while charging") ||
+            !InspectSys.expect_help(view, c"clotHeatThreshold:", c"Alerts only") ||
+            !InspectSys.expect_help(view, c"clotHeatThreshold:", c"may miss changes") {
+            return false
+        }
+    } else {
+        if !InspectSys.expect_help(view, c"clotHeatAlert:", c"not supported on this Mac") ||
+            !InspectSys.expect_help(view, c"clotHeatThreshold:", c"not supported on this Mac") {
+            return false
+        }
     }
     InspectSys.render(view, png)
 }
@@ -612,10 +643,13 @@ priv fn run_checks() -> bool needs { ClotSys, PopSys, OverviewSys, SettingsSys, 
     if !check_settings(c"settings-light-unknown", c"settings-light-unknown.png", target, 1i64, false, MenuBarDisplay.IconOnly, true, LoginStatus.Unknown(9i64), 2i64, 1i64, 1i64, 2i64, 1i64, 0i64, 0i64, "Check the status in Login Items.") { return false }
 
     // Notification preferences use synthetic inputs only, including the permission label.
-    // Default-light exercises the default disabled 30/80 Charge Range; configured-dark
-    // exercises a custom enabled 25/85 range, low threshold 30%, quiet hours and cooldown.
-    if !check_notifications(c"notifications-default-light", c"notifications-default-light.png", target, false, false) { return false }
-    if !check_notifications(c"notifications-configured-dark", c"notifications-configured-dark.png", target, true, true) { return false }
+    // Default-light exercises the default disabled 30/80 Charge Range and disabled 35°C
+    // Battery Temperature on a supported host; configured-dark exercises a custom enabled
+    // 25/85 range, low threshold 30%, quiet hours, cooldown and enabled 40°C temperature.
+    // Unavailable-light verifies a stored enabled temperature alert shows off and disabled.
+    if !check_notifications(c"notifications-default-light", c"notifications-default-light.png", target, false, false, default_heat(), true) { return false }
+    if !check_notifications(c"notifications-configured-dark", c"notifications-configured-dark.png", target, true, true, HeatPrefs { enabled: true, threshold: 40i64 }, true) { return false }
+    if !check_notifications(c"notifications-unavailable-light", c"notifications-unavailable-light.png", target, false, false, HeatPrefs { enabled: true, threshold: 40i64 }, false) { return false }
 
     // Onboarding: all five pages in light and dark; hiding Back on page 1.
     if !check_onboarding(c"onboarding-welcome-light", c"onboarding-welcome-light.png", target, false, OnboardingPage.Welcome) { return false }

@@ -312,6 +312,8 @@ Package {
             "clotAlertStatus:",
             "clotAlertKey:",
             "clotThreshold:",
+            "clotHeatAlert:",
+            "clotHeatThreshold:",
             "clotRangeAlert:",
             "clotRangeLow:",
             "clotRangeHigh:",

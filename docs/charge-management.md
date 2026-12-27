@@ -11,7 +11,7 @@ adds optional controls. These results apply to Mac16,12, arm64, macOS 27.3
 | Change a limit | Clot confirms edits on battery. On AC, **Open Battery Settings…** opens the macOS pane for manual edits under **Charging**. | Live navigation and safe direct edits on AC. |
 | Pick two thresholds | Optional local reminders for plugging in and unplugging. They work independently of the native limit. | Automatic pause/resume, including below 80%. |
 | Charge to full once | Use the macOS battery menu's **Charge to Full Now** when offered. | An in-app override with verified expiration. Choosing 100% in the picker changes the saved target and has only been simulated. |
-| Watch heat | Battery temperature in the popover when available. | Reliable pause and recovery under thermal pressure. |
+| Watch heat | Temperature display and optional charging alerts on the tested host. | Reliable pause and recovery under thermal pressure. |
 | Plan charging | Optional daily reminder. | Scheduled changes, controlled discharge and calibration. |
 
 ## Checking a registration
@@ -57,8 +57,26 @@ the host and build, verifies `BatteryInstalled`, requires an integer in
 −4000…10000 hundredths of a degree and rounds to the nearest degree. A stale
 reading, missing service, wrong type or invalid value leaves a dash. The
 single-pack count was checked separately on this Mac; the app uses the first
-matching pack and cannot distinguish multiple packs. No temperature is
-saved, sent or used for automatic decisions.
+matching pack and cannot distinguish multiple packs. Clot does not add temperature
+samples to History or export them.
+
+### Charging temperature alerts
+
+On the tested Mac, enable **Battery Temperature** in Notifications to choose
+a reminder threshold from 35 to 45 °C. The alert starts off. Each fresh,
+actively charging update triggers a read-only check for a single present
+internal battery. Both power sources (the provider and the battery’s state)
+must indicate AC, and the level and charging state must still match. The
+alert compares hundredths of a degree before rounding for display: 34.99 °C
+can display as 35 °C without triggering a 35 °C reminder.
+
+The first valid sample establishes a baseline. A later sample at or above
+the threshold can warn once, then the reading must fall at least 2 °C below
+the threshold to rearm. A missing sample, interrupted charge or sleep
+starts a new baseline. An alert can include a simultaneous limit or unplug
+reminder. Notification Center may retain the chosen threshold and level.
+No extra timer runs. Events can miss temperature changes, and delivery
+depends on macOS. This feature cannot suspend or resume charging.
 
 ## Before enabling more control
 

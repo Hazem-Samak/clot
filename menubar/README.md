@@ -663,9 +663,9 @@ The dropdown uses macOS’s own estimate, so the two can differ.
 
 ### Battery notifications (0.11.3)
 
-Open **Settings → Notifications**. All six switches start off. Enabling the
+Open **Settings → Notifications**. All seven switches start off. Enabling the
 first alert requests macOS notification permission. You can change the low
-battery threshold and range without granting permission. If macOS blocks notifications,
+battery threshold, range and temperature without granting permission. If macOS blocks notifications,
 open **System Settings → Notifications** and find Clot. Focus and banner
 settings can also affect delivery.
 
@@ -686,6 +686,14 @@ settings can also affect delivery.
   any two distinct values from 10% through 100% in five-point steps.
   These alerts never change a limit, pause charging or initiate discharge.
   For example, a Mac holding at 80% may never reach an 85% reminder.
+- **Battery Temperature** checks for active charging on AC on the tested
+  Mac16,12 / 26C62 / arm64 configuration. Choose 35–45 °C in 1 °C steps.
+  The default is 35 °C, off. The first reading is silent. A later reading
+  at or above your threshold sends an alert, even if the first was already
+  warm. Within a charging session, another alert requires a drop of at
+  least 2 °C below the threshold first. Stopping charge, missing readings,
+  sleep or a threshold edit resets the baseline. This does not pause charging.
+  The threshold is a personal reminder, not a hardware safety rating.
 
 **Quiet hours** and **Cooldown** apply only to **Charging Started** and
 **Charging Stopped**. Both default to Off. Changing either setting leaves
@@ -700,12 +708,15 @@ reminder alone.
   Changing the delay, losing readings or restarting resets the cooldown.
 - Each filter lets alerts through when its clock is unavailable.
 
-Battery alerts use the readings Clot already receives. Launch, wake and recovery
+Battery alerts run on battery events and refreshes. Enabling the
+temperature alert adds a read-only check on charging updates, even if
+battery details are hidden. No polling timer is added. Changes between
+readings can be missed. Launch, wake and recovery
 from missing readings establish a baseline silently. A single reading can
 produce at most one notification. Preferences stay in local defaults. The
 notification window uses a small Objective-C bridge to the macOS
 UserNotifications framework for asynchronous permission checks and delivery.
-Delivered alerts (including a battery percentage) may be retained in
+Delivered alerts (including a battery percentage or temperature threshold) may be retained in
 Notification Center and shown on the lock screen; to avoid that exposure,
 leave battery alerts and reminders off, or turn them off and clear delivered
 notifications.
@@ -821,7 +832,7 @@ still shows the percentage if you hide it in the menu bar.
   means the reading is unavailable. Stale data clears the gauge and details.
 - **Settings → Show Percentage** and **Show Battery Details** default to on.
   The preview remembers them independently. Hiding the details also skips
-  the extra battery queries.
+  the queries for that display. Enabled temperature alerts work independently.
 - **Settings → Launch at Login** uses macOS Service Management. Keep the app
   at a stable path before enabling it. If macOS requires approval, follow the
   link to Login Items in System Settings. Clot checks the resulting status
@@ -947,16 +958,16 @@ automatic updates.
 ## Verification scope
 
 `./menubar/build.sh --test` runs **42 menu/state and presentation, 23 isolated
-CLI policy, 39 panel, 372 preview and 12 isolated
+CLI policy, 39 panel, 383 preview and 12 isolated
 [policy](../policy/README.md)** tests in development and release modes. The CLI
 stage copies only `battery.blood`, `report.blood` and `battery_tests.blood`,
 with no `power_sources.blood`, `PowerSourcesSys` or FFI manifest. They use
 synthetic values and do not open a power source or touch the network. The
-0.12.1 run passed 42/23/39/372/12 in development
+0.12.1 run passed 42/23/39/383/12 in development
 and release with zero skips, plus both bridges, 38 charge-status cases and 62
 fake PowerUI cases. The presentation and History I/O fixtures passed
 in both modes. The optional [layout check](popover/fixtures/layout/README.md)
-also passed all 45 cases. **Recorded overnight run (26 December 2026,
+also passed all 46 cases. **Recorded overnight run (26 December 2026,
 [overnight review](../docs/overnight-review.md)): exit 0** — 39/39/283/12 in
 development and release; notification and History file bridges passed; 38
 charge-status cases passed (including separate AddressSanitizer and
