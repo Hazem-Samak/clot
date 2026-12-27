@@ -487,6 +487,15 @@ preferences. The Phase 25 stability baseline is still `1460073`.
   synthetic AppKit readings in both appearances.
 - [ ] Publish the website changes after owner approval and check the live site.
 
+## Phase 32 — Real-world resource use
+
+- [x] Add an optional [idle wakeup check](idle-wakeups.md) and verify the
+  measurement method with synthetic processes.
+- [ ] Collect comparable idle and active samples on the current preview
+  in a separate supervised run. Actual energy use remains unmeasured.
+- [ ] Record the Phase 25 passive results separately from any supervised
+  sleep, wake, adapter, interval or notification delivery checks.
+
 ## Verification and approvals
 
 Use the [scoped offline suite](../CONTRIBUTING.md#development-and-verification)
