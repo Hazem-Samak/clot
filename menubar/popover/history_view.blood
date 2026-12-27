@@ -350,8 +350,26 @@ priv fn history_view(target: Obj, data: HistoryData, now: u64, hours: u64, load:
     }
     let inspect_valid = inspect >= 0i64 && inspect < HISTORY_COLUMN_COUNT.to_i64()
     let inspect_col = if inspect_valid { inspect.to_u64() } else { 0u64 }
-    // One scan feeds the visible count, latest column and both navigation targets.
-    let nav = history_nav_summary(data, now, window_hours, load, inspect)
+    // Cache each column once per repaint for the bars, their inspection buttons and
+    // navigation presence. An empty active ring needs no column or summary scans.
+    let battery_columns: [Option<HistoryBucket>; 72] = [.None; 72]
+    let load_columns: [Option<LoadStats>; 72] = [.None; 72]
+    let present: [bool; 72] = [false; 72]
+    let has_samples = if load { data.loads.newest_ns != 0u64 } else { data.levels.newest_ns != 0u64 }
+    if has_samples {
+        if load {
+            for col in 0..HISTORY_COLUMN_COUNT {
+                load_columns[col] = load_column(data.loads, now, window_hours, col)
+                present[col] = load_columns[col].is_some()
+            }
+        } else {
+            for col in 0..HISTORY_COLUMN_COUNT {
+                battery_columns[col] = history_column_sample(data.levels, now, window_hours, col)
+                present[col] = battery_columns[col].is_some()
+            }
+        }
+    }
+    let nav = history_nav_summary_from_presence(present, inspect)
     let nav_previous = nav.previous
     let nav_next = nav.next
     let nav_has_data = nav.latest.is_some()
@@ -447,13 +465,21 @@ priv fn history_view(target: Obj, data: HistoryData, now: u64, hours: u64, load:
     }
 
     // Snapshot stats come only from the recorded window; empty history shows em dashes.
-    let (count, low, high, latest) = match history_summary(data.levels, now, window_hours) {
-        .Some(s) => (s.count, s.low, s.high, s.latest),
-        .None => (0u64, 0u64, 0u64, 0u64),
+    let (count, low, high, latest) = if load || !has_samples {
+        (0u64, 0u64, 0u64, 0u64)
+    } else {
+        match history_summary(data.levels, now, window_hours) {
+            .Some(s) => (s.count, s.low, s.high, s.latest),
+            .None => (0u64, 0u64, 0u64, 0u64),
+        }
     }
-    let (samples, avg, peak) = match load_summary(data.loads, now, window_hours) {
-        .Some(s) => (s.count, s.average, s.peak),
-        .None => (0u64, 0i64, 0i64),
+    let (samples, avg, peak) = if !load || !has_samples {
+        (0u64, 0i64, 0i64)
+    } else {
+        match load_summary(data.loads, now, window_hours) {
+            .Some(s) => (s.count, s.average, s.peak),
+            .None => (0u64, 0i64, 0i64),
+        }
     }
     let has_data = if load { samples > 0 } else { count > 0 }
     let scale = if peak <= 100 { 100i64 } else { (peak + 99) / 100 * 100 }
@@ -625,15 +651,18 @@ priv fn history_view(target: Obj, data: HistoryData, now: u64, hours: u64, load:
     // gap; charging samples use healthy green, all others Clot Crimson.
     for col in 0..HISTORY_COLUMN_COUNT {
         if load {
-            if load_column(data.loads, now, window_hours, col) is .Some(point) {
-                if !load_bar(root, pal, col, point, scale, now) {
-                    ClotSys.objc_release(root)
-                    return .None
+            match load_columns[col] {
+                .Some(point) => {
+                    if !load_bar(root, pal, col, point, scale, now) {
+                        ClotSys.objc_release(root)
+                        return .None
+                    }
                 }
+                .None => {}
             }
             continue
         }
-        match history_column_sample(data.levels, now, window_hours, col) {
+        match battery_columns[col] {
             .Some(point) => {
                 let level = point.level.to_u64()
                 let raw_h = HISTORY_PLOT_H * level.to_f64() / 100.0f64
@@ -670,7 +699,7 @@ priv fn history_view(target: Obj, data: HistoryData, now: u64, hours: u64, load:
         let position = "Column ${col + 1u64} of ${HISTORY_COLUMN_COUNT}, oldest to newest."
         let state = if selected { " Selected. Activate again to clear." } else { "" }
         let (tip_text, a11y_text) = if load {
-            match load_column(data.loads, now, window_hours, col) {
+            match load_columns[col] {
                 .Some(point) => {
                     let avg = flow_text(.Some(point.average))
                     let peak = flow_text(.Some(point.peak))
@@ -680,7 +709,7 @@ priv fn history_view(target: Obj, data: HistoryData, now: u64, hours: u64, load:
                 .None => ("No reading in this interval. Select to inspect.", "${position} No reading in this interval.${state}")
             }
         } else {
-            match history_column_sample(data.levels, now, window_hours, col) {
+            match battery_columns[col] {
                 .Some(point) => {
                     let level = point.level.to_u64()
                     let ago = history_ago_text((now - point.last_ns) / 60_000_000_000u64)

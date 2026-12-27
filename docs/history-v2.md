@@ -39,8 +39,8 @@ covering restore-state classification, save gating, v1 backup intent and
 truthful recovery/clear copy, alongside expanded `history_file_test.m` bridge
 cases. Phase 21 adds two protection tests and a [temporary-file fixture](../menubar/popover/fixtures/history-io/test.sh)
 that restores v1, verifies backup and v2 bytes, simulates replacement and
-deletion, and checks recovery after Clear. The scoped suite passes 316
-preview tests (432 total per mode).
+deletion, and checks recovery after Clear. The scoped suite passes 317
+preview tests (433 total per mode).
 
 Run the scoped offline suite with `./menubar/build.sh --test` (development and
 release). Never run unfiltered `blood test` at the repository root.
@@ -171,6 +171,32 @@ Sparse encoding (72 buckets) varied from 13.1 to 13.4 µs/call in this
 comparison. Timing varies by machine and load. These measurements exclude
 disk I/O, UI rendering and energy use. The file format and immediate save
 policy are unchanged.
+
+## Preview 0.12.1 chart queries
+
+The Phase 26 History window computes each active column once per repaint
+for its bar, inspection button and navigation state. Only the visible
+metric needs a summary. Previous and Next use the same snapshot and clock
+reading to choose and paint a column, including at a five-minute boundary.
+Each navigation action avoids a second 484,392-byte snapshot read.
+
+Median microseconds per set of chart queries in a synthetic 30-day view:
+
+| Occupied five-minute buckets | Battery before | Battery after | Power before | Power after |
+| --- | ---: | ---: | ---: | ---: |
+| 8,640 | 16.89 | 7.70 | 42.39 | 19.13 |
+| 36 | 17.79 | 8.26 | 21.51 | 8.88 |
+| 0 | 20.37 | 0.16 | 17.46 | 0.16 |
+
+This comparison used a temporary Blood 0.0.22 release harness on Mac16,12,
+macOS 27.3 (26C62), with the same synthetic data generator as the
+[hot-path benchmark](../menubar/benchmarks/history_hotpaths_bench.blood).
+The sparse case used every 240th bucket. After a warm-up, five runs per
+version each queried the summary, navigation, bars and inspection data
+1,500 times per case, varying time and selection. Output hashes matched
+`1460073` in all six cases. These timings exclude AppKit, disk I/O and
+snapshot transfer. The standard benchmark script measures individual
+queries separately.
 
 ## Changes to History while Clot is open (0.12.1)
 

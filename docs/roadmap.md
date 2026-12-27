@@ -12,8 +12,8 @@ is an explicit opt-in.
   on one Mac. A [follow-up](phase-20-verification.md#follow-up-damaged-and-unsupported-history) covered damaged and
   unknown-format History files. [Phase 13](phase-13-verification.md) covered
   sleep/wake and a daily reminder on 0.11.9.
-- **Verified offline:** 0.12.1 (121) passes 432 tests per mode (42 menu/state,
-  23 CLI policy, 39 panel, 316 preview and 12 policy), both bridges, 38
+- **Verified offline:** 0.12.1 (121) passes 433 tests per mode (42 menu/state,
+  23 CLI policy, 39 panel, 317 preview and 12 policy), both bridges, 38
   charge-status cases, 62 PowerUI guards and the presentation and History
   I/O fixtures. All four ad-hoc builds passed. The [overnight review](overnight-review.md)
   records the earlier 0.12.0 results.
@@ -389,7 +389,8 @@ separate approval. Only items with recorded evidence are checked.
 - [x] Check linked symbols, validate the static site in CI and avoid duplicate
   builds when a PR branch is pushed. Pages deployment still needs approval.
 
-Only offline evidence covers this revision. Five large-copy advisories
+Phase 21 used offline checks. [Phase 25](phase-25-verification.md) later
+covered selected features on one Mac. Five large-copy advisories
 remain: Blood 0.0.22 pointer reads and writes require `Copy` for the History
 snapshot and its fields. Replacing that storage needs a separate design
 and measurements. Live keyboard and VoiceOver checks, other disk faults,
@@ -404,6 +405,16 @@ the extended stability run and additional Macs remain open.
   and run the 62-case PowerUI fixture in both modes. No private framework
   or hardware is needed. Live behavior on other systems remains unverified.
 
+## Phase 23 — Local build verification
+
+- [x] Keep compiler paths stable across build stages, bound HTTPS downloads
+  and verify arm64 and exact signing identifiers in [local builds](../packaging/README.md).
+
+## Phase 24 — Recovery after a missed dispatch
+
+- [x] Discard late readings when dispatch fails. Keep manual recovery
+  available and cover the failed scheduling path in the state tests.
+
 ## Phase 25 — Daily use on macOS
 
 - [x] [Verify conflict recovery](phase-25-verification.md), five relaunches,
@@ -416,6 +427,9 @@ the extended stability run and additional Macs remain open.
 - [x] Derive the displayed runtime and its expiry from one History snapshot
   and trend calculation. If the deadline passes while the view is being built,
   schedule a repaint on the next run-loop turn.
+- [x] [Reuse chart columns](history-v2.md#preview-0121-chart-queries) for
+  navigation, bars and inspection buttons. Reuse the navigation snapshot
+  and timestamp when displaying a selection.
 
 In a synthetic release benchmark on Mac16,12 with Blood 0.0.22, 500,000
 calculations of both minutes and deadline took a median 158.9 ms on
