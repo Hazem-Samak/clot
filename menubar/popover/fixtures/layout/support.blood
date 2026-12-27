@@ -82,6 +82,7 @@ priv extern service PopSys {
     @objc("setImageHugsTitle:") fn popui_set_image_hugs_title(button: Obj, flag: bool)
     @objc("sizeToFit") fn popui_size_to_fit(control: Obj)
     @objc("frame") fn popui_frame(view: Obj) -> OverviewRect
+    @objc("setAccessibilityElement:") fn popui_set_accessibility_element(obj: Obj, flag: bool)
     @objc("setAccessibilityHelp:") fn popui_set_accessibility_help(obj: Obj, help: Obj)
     @objc("setMaximumNumberOfLines:") fn popui_set_max_lines(label: Obj, lines: i64)
     @objc("array") fn popui_array(cls: Obj) -> Option<Obj>
@@ -193,6 +194,8 @@ priv extern service InspectSys {
     fn expect_appearance(view: Obj, dark: bool) -> bool = "clot_layout_expect_appearance";
     fn check_tree(view: Obj, width: f64, height: f64) -> bool = "clot_layout_check_tree";
     fn expect_a11y(view: Obj, expected: std.ffi.CStr) -> bool = "clot_layout_expect_a11y";
+    fn expect_day(view: Obj, tag: i64, needle: std.ffi.CStr, selected: bool) -> bool = "clot_layout_expect_day";
+    fn expect_help(view: Obj, action: std.ffi.CStr, needle: std.ffi.CStr) -> bool = "clot_layout_expect_help";
     fn expect_a11y_contains(view: Obj, needle: std.ffi.CStr, min_count: i64) -> bool = "clot_layout_expect_a11y_contains";
     fn expect_text_count(view: Obj, text: std.ffi.CStr, count: i64) -> bool = "clot_layout_expect_text_count";
     fn expect_text_at_least(view: Obj, text: std.ffi.CStr) -> bool = "clot_layout_expect_text_count_at_least";
@@ -202,6 +205,6 @@ priv extern service InspectSys {
     fn expect_action_count(view: Obj, action: std.ffi.CStr, count: i64) -> bool = "clot_layout_expect_action_count";
     fn expect_switch(view: Obj, a11y: std.ffi.CStr, state: i64, enabled: i64, action: std.ffi.CStr) -> bool = "clot_layout_expect_switch";
     fn expect_segmented(view: Obj, labels: std.ffi.CStr, selected: i64, enabled: i64, action: std.ffi.CStr) -> bool = "clot_layout_expect_segmented";
-    fn expect_tag_range(view: Obj, action: std.ffi.CStr, count: i64) -> bool = "clot_layout_expect_tag_range";
+    fn expect_tag_range(view: Obj, action: std.ffi.CStr, first: i64, count: i64) -> bool = "clot_layout_expect_tag_range";
     fn render(view: Obj, filename: std.ffi.CStr) -> bool = "clot_layout_render";
 }

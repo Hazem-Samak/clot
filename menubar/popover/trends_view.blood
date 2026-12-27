@@ -1,6 +1,6 @@
 namespace clot
 
-// Phase 27 Battery Info Trends window content (Blood 0.0.22, AppKit).
+// Phase 27/28 Battery Info Trends window content (Blood 0.0.22, AppKit).
 //
 // trends_view builds only the owned (+1) 504 x 672 pt content NSView placed
 // under the caller's "Battery Info" utility window when Trends is selected.
@@ -8,12 +8,18 @@ namespace clot
 // nothing here reads hardware, files, clocks, preferences or the network, and
 // nothing is exported on open. The caller owns page switching, repainting and
 // Export CSV / Done actions through clotInsightsToggle:, clotInsightsDone:
-// and clotInsightsExport:.
+// and clotInsightsExport:. Day inspection targets clotTrendsDay: with the
+// clicked absolute civil day_index stored as the NSControl tag; the small
+// Previous/Next day buttons target clotTrendsPrevious: / clotTrendsNext:
+// (Command+[ / Command+]) and the caller resolves them with trends_select_day.
 //
 // Layout (top-based, converted through overview_rect with TRENDS_HEIGHT):
 //   Header 18..62: "Trends", existing subtitle helper (saved/unsaved/restore
 //     state), and the retained top-right "Overview" page button at 350,18 130x26.
-//   Card 1 72..286: 4-week Monday-first System Load Wh calendar.
+//   Card 1 72..286: 4-week Monday-first System Load Wh calendar with native
+//     day buttons, Previous/Next day controls, range + Wh + LOCAL/UTC caption,
+//     distinct ring (today) and underline (selected) markers, and a selected
+//     day detail line in place of the old legend.
 //   Card 2 294..386: last complete day vs prior, last 7 complete days vs prior 7.
 //   Card 3 394..480: multi-day full-capacity trend on stable design capacity.
 //   Card 4 488..574: contextual battery care from observed time at high charge.
@@ -22,8 +28,10 @@ namespace clot
 // Honesty rules live in trends_model.blood; this file renders them. Estimated
 // daily System Load Wh is not battery drain. Gaps (outlined cells with –) are
 // distinct from recorded zero estimates (filled neutral cells with 0.0), today
-// is partial and ringed, and every cell carries its full date, estimate,
-// coverage and local/UTC note in its tooltip and VoiceOver label. Comparisons
+// is partial and ringed, and the selected day is underlined. Each visible day
+// has one transparent button carrying its full date, estimate/gap, coverage,
+// partial state and selection in its accessibility label; visual
+// cells/labels are decorative and do not repeat the announcement. Comparisons
 // withheld by the model render "Not enough data" or "Not comparable" with the
 // coverage reason instead of a misleading delta. The capacity card shows only
 // stable-design readings separated by at least three days and never calls a
@@ -52,13 +60,14 @@ priv const TRENDS_CARD_TITLE_H: f64 = 15.0f64
 priv const TRENDS_CARD_CAPTION_TOP: f64 = 14.0f64
 priv const TRENDS_CARD_CAPTION_H: f64 = 12.0f64
 
-/// Calendar card: title row, weekday initials, 4 x 7 grid of 55.43 x 34 pt
-/// cells (6 pt column gutters, 4 pt row gutters) and a legend line.
+/// Calendar card: title row with Previous/Next day controls before the range
+/// and offset caption, weekday initials, 4 x 7 grid of 55.43 x 34 pt cells
+/// (6 pt column gutters, 4 pt row gutters) and a selected-day detail line.
 priv const TRENDS_CAL_TOP: f64 = 72.0f64
 priv const TRENDS_CAL_H: f64 = 214.0f64
-priv const TRENDS_CAL_TITLE_W: f64 = 210.0f64
-priv const TRENDS_CAL_CAPTION_X: f64 = 250.0f64
-priv const TRENDS_CAL_CAPTION_W: f64 = 214.0f64
+priv const TRENDS_CAL_TITLE_W: f64 = 132.0f64
+priv const TRENDS_CAL_CAPTION_X: f64 = 270.0f64
+priv const TRENDS_CAL_CAPTION_W: f64 = 194.0f64
 priv const TRENDS_CAL_WEEKDAY_TOP: f64 = 31.0f64
 priv const TRENDS_CAL_WEEKDAY_H: f64 = 11.0f64
 priv const TRENDS_CAL_GRID_TOP: f64 = 45.0f64
@@ -79,6 +88,14 @@ priv const TRENDS_RING_PAD_X: f64 = 2.0f64
 priv const TRENDS_RING_PAD_Y: f64 = 2.0f64
 priv const TRENDS_RING_RADIUS: f64 = 8.0f64
 priv const TRENDS_RING_WIDTH: f64 = 1.5f64
+priv const TRENDS_SELECT_BAR_INSET: f64 = 11.0f64
+priv const TRENDS_SELECT_BAR_TOP: f64 = 30.5f64
+priv const TRENDS_SELECT_BAR_H: f64 = 2.0f64
+priv const TRENDS_SELECT_BAR_RADIUS: f64 = 1.0f64
+priv const TRENDS_NAV_MIN_W: f64 = 28.0f64
+priv const TRENDS_NAV_MIN_H: f64 = 24.0f64
+priv const TRENDS_NAV_GAP: f64 = 4.0f64
+priv const TRENDS_NAV_CAPTION_GAP: f64 = 12.0f64
 
 /// Comparisons card: two columns split by a hairline.
 priv const TRENDS_CMP_TOP: f64 = 294.0f64
@@ -138,77 +155,6 @@ priv const TRENDS_EXPORT_FALLBACK_W: f64 = 114.0f64
 priv const TRENDS_EXPORT_FALLBACK_H: f64 = 24.0f64
 priv const TRENDS_ALIGN_CENTER: i64 = 1i64
 
-// --- Small date and copy helpers -------------------------------------------------
-
-priv fn trends_weekday_short(index: u64) -> str {
-    match index {
-        0u64 => "Mon",
-        1u64 => "Tue",
-        2u64 => "Wed",
-        3u64 => "Thu",
-        4u64 => "Fri",
-        5u64 => "Sat",
-        6u64 => "Sun",
-        _ => "",
-    }
-}
-
-priv fn trends_weekday_header(index: u64) -> str {
-    match index {
-        0u64 => "MON",
-        1u64 => "TUE",
-        2u64 => "WED",
-        3u64 => "THU",
-        4u64 => "FRI",
-        5u64 => "SAT",
-        6u64 => "SUN",
-        _ => "",
-    }
-}
-
-/// Civil date with weekday for tooltips and VoiceOver, e.g. "Fri, Dec 25, 2026".
-priv fn trends_date_label(day_index: i64) -> str {
-    let (year, month, day) = insights_civil_from_days(day_index)
-    let weekday = trends_weekday_short(trends_weekday_monday0(day_index))
-    let month_name = insights_month_name(month)
-    "${weekday}, ${month_name} ${day}, ${year}"
-}
-
-priv fn trends_zone_note(local_available: bool) -> str {
-    if local_available {
-        "Local days use the current UTC offset; a clock change may shift a day boundary by an hour."
-    } else {
-        "Using UTC because local time is unavailable."
-    }
-}
-
-/// Full tooltip and VoiceOver text for one calendar cell, including date,
-/// estimate, coverage, partial-today state and local/UTC note.
-priv fn trends_day_tooltip(day: TrendsDay, is_today: bool, local_available: bool) -> str {
-    let date = trends_date_label(day.day_index)
-    let phrase = if is_today { "Today, ${date}" } else { date }
-    let zone = trends_zone_note(local_available)
-    let pct = insights_percent_text(day.occupied_buckets, day.expected_buckets)
-    match day.kind {
-        .Future => "",
-        .Gap => {
-            if is_today {
-                "${phrase}: no System Load readings recorded yet (partial day, 0 of ${day.expected_buckets} five-minute intervals). ${zone}"
-            } else {
-                "${phrase}: no System Load readings recorded (gap, 0 of ${day.expected_buckets} five-minute intervals). ${zone}"
-            }
-        }
-        .Zero => {
-            let partial = if is_today { " Today is partial." } else { "" };
-            "${phrase}: 0.00 Wh estimated from recorded System Load (not battery drain); ${day.occupied_buckets} of ${day.expected_buckets} intervals recorded (${pct} coverage). Recorded zero, distinct from a gap.${partial} ${zone}"
-        }
-        .Measured => {
-            let partial = if is_today { " Today is partial." } else { "" };
-            "${phrase}: ${trends_wh_text(day.wh_hundredths)} estimated from recorded System Load (not battery drain); ${day.occupied_buckets} of ${day.expected_buckets} intervals recorded (${pct} coverage).${partial} ${zone}"
-        }
-    }
-}
-
 // --- Trends-only colors (History and Battery Info palettes stay untouched) --------
 
 /// Quartile heat fill for measured calendar days, with sufficient text contrast.
@@ -242,7 +188,9 @@ priv fn trends_zero_fill(dark: bool) -> Option<Obj> needs { OverviewSys } {
     if dark { history_rgba(59u64, 62u64, 67u64, 1.0f64) } else { history_rgba(233u64, 228u64, 230u64, 1.0f64) }
 }
 
-/// Adds one rounded cell box with optional border, tooltip and VoiceOver label.
+/// Adds one decorative rounded cell box with optional border. Calendar cells are
+/// announced only by their transparent day button, so the visual box carries no
+/// accessibility label or tooltip of its own.
 priv fn trends_add_cell(
     parent: Obj,
     move frame: OverviewRect,
@@ -250,7 +198,6 @@ priv fn trends_add_cell(
     border: Obj,
     border_width: f64,
     radius: f64,
-    tip: Obj,
 ) -> bool needs { ClotSys, OverviewSys } {
     if fill.raw == 0u64 { return false }
     let cls = OverviewSys.nsbox_cls()
@@ -275,12 +222,30 @@ priv fn trends_add_cell(
         OverviewSys.set_border_type(box, OVERVIEW_BORDER_NONE)
         OverviewSys.set_border_width(box, 0.0f64)
     }
-    if tip.raw != 0u64 {
-        ClotSys.set_accessibility_label(box, tip)
-        OverviewSys.set_tool_tip(box, tip)
-    }
     OverviewSys.add_subview(parent, box)
     ClotSys.objc_release(box)
+    true
+}
+
+/// The day button provides the full description for both visual labels.
+priv fn trends_add_cell_text(
+    parent: Obj,
+    x: f64,
+    top: f64,
+    width: f64,
+    height: f64,
+    text: str,
+    font: Obj,
+    color: Obj,
+    alignment: i64,
+) -> bool needs { ClotSys, OverviewSys, PopSys, std.mem.Arena } {
+    let text_obj = nsstr(text)
+    if text_obj.raw == 0u64 { return false }
+    let frame = overview_rect(x, top, width, height, TRENDS_HEIGHT)
+    let .Some(label) = overview_make_label(text_obj, font, color, alignment) else { return false }
+    PopSys.popui_set_accessibility_element(label, false)
+    OverviewSys.set_frame(label, move frame)
+    OverviewSys.add_subview(parent, label)
     true
 }
 
@@ -291,6 +256,11 @@ priv fn trends_add_cell(
 /// epoch nanoseconds, `offset_seconds` is the local UTC offset (None uses UTC
 /// day boundaries and labels them as UTC), `history_state` and
 /// `history_save_failed` drive the existing subtitle/footer recovery copy.
+/// `selected_day` is the caller's stored absolute civil day_index (None,
+/// future, out-of-grid or stale values resolve to today through the shared
+/// calendar mapping; never a History scan). Day buttons carry their absolute
+/// day_index tag and target clotTrendsDay:; Previous/Next day buttons target
+/// clotTrendsPrevious: / clotTrendsNext: (Command+[ / Command+]).
 /// Caller holds an autorelease pool.
 priv fn trends_view(
     target: Obj,
@@ -299,6 +269,7 @@ priv fn trends_view(
     offset_seconds: Option<i64>,
     history_state: HistoryState,
     history_save_failed: bool,
+    selected_day: Option<i64>,
 ) -> Option<Obj> needs { ClotSys, PopSys, OverviewSys, std.mem.Arena } {
     if target.raw == 0u64 { return .None }
     let tok = ClotSys.pool_push()
@@ -357,7 +328,7 @@ priv fn trends_view(
         .None => {}
     }
     let zone_a11y = if local_available { "" } else { " (UTC days; local time is unavailable)" }
-    let cal_energy_tip = "Estimated daily System Load energy in watt-hours for the last 4 weeks, not battery drain. Wall power can differ. Missing intervals are gaps and are never interpolated. Darker color indicates more recorded energy in light mode; brighter color indicates more in dark mode. Today is ringed and partial. ${zone_note}"
+    let cal_energy_tip = "Estimated daily System Load energy in watt-hours for the last 4 weeks, not battery drain. Wall power can differ. Missing intervals are gaps and are never interpolated. Darker color indicates more recorded energy in light mode; brighter color indicates more in dark mode. An outlined – cell is a gap; a filled 0.0 cell is a recorded zero. Today is ringed and partial; the selected day is underlined. Select any visible day, or use Previous and Next day (Command+[ and Command+]). ${zone_note}"
     let zone = if local_available { "LOCAL" } else { "UTC" }
     let cal_caption = match calendar_opt {
         .Some(cal) => {
@@ -370,9 +341,8 @@ priv fn trends_view(
     let cal_card_a11y = if !has_calendar {
         "Daily system load calendar for the last 4 weeks${zone_a11y}: unavailable for the current clock or timezone"
     } else {
-        "Daily system load calendar for the last 4 weeks${zone_a11y}: estimated System Load energy, not battery drain. ${read_days} days with readings and ${gap_days} days without readings; today is partial."
+        "Daily system load calendar for the last 4 weeks${zone_a11y}: estimated System Load energy, not battery drain. ${read_days} days with readings and ${gap_days} days without readings; today is partial and ringed; the selected day is underlined. Select a day to show its date, estimate and coverage below the calendar."
     }
-    let cal_has_data = read_days > 0u64
 
     // Comparisons copy and labels.
     let day_headline = trends_compare_headline(day_cmp)
@@ -426,6 +396,39 @@ priv fn trends_view(
     let care_tip = trends_care_tooltip(care)
     let care_card_a11y = "${care_obs} ${care_advice} ${care_cover}"
 
+    // Resolve the stored absolute day selection through the same calendar mapping
+    // used by trends_select_day: None, stale, future or out-of-grid falls back to
+    // today. Calendar unavailable means both day controls are disabled.
+    let selected_slot_opt: Option<u64> = match calendar_opt {
+        .Some(cal) => .Some(trends_selected_slot(cal, selected_day)),
+        .None => .None,
+    }
+    let prev_enabled = match selected_slot_opt {
+        .Some(slot) => slot > 0u64,
+        .None => false,
+    }
+    let next_enabled = match calendar_opt {
+        .Some(cal) => match selected_slot_opt {
+            .Some(slot) => slot < cal.today_slot,
+            .None => false,
+        },
+        .None => false,
+    }
+    let prev_help = if !has_calendar {
+        "Calendar unavailable; no previous day is available (Command+[)."
+    } else if prev_enabled {
+        "Show the previous day in the calendar (Command+[)."
+    } else {
+        "Already at the earliest day shown, so no previous day is shown (Command+[)."
+    };
+    let next_help = if !has_calendar {
+        "Calendar unavailable; no next day is available (Command+])."
+    } else if next_enabled {
+        "Show the next day in the calendar (Command+])."
+    } else {
+        "Today is the latest day, so no next day is shown; future days are not shown (Command+])."
+    };
+
     // Convenience-constructed buttons are autoreleased; build and measure before the root.
     let .Some(done_button) = insights_done_button(target, font_button, pal.text_primary) else { return .None }
     let done_measured = PopSys.popui_frame(done_button)
@@ -444,6 +447,24 @@ priv fn trends_view(
     let .Some(page_button) = insights_page_button(target, font_button, pal.text_primary, true) else { return .None }
     defer ClotSys.objc_release(page_button)
 
+    // Small Previous/Next day buttons reuse history_nav_button (Command+[ / Command+])
+    // in the calendar title row before the range + offset caption. They are always
+    // present; endpoints and the unavailable-calendar state disable them with an
+    // explicit help reason, while trends_select_day re-validates every movement.
+    let .Some(prev_button) = history_nav_button(target, "chevron.left", ClotSys.sel_register_name(c"clotTrendsPrevious:"), font_button, pal.text_secondary, "[", "Previous day", prev_help, prev_enabled) else { return .None }
+    let prev_measured = PopSys.popui_frame(prev_button)
+    let prev_w = if prev_measured.size.width > TRENDS_NAV_MIN_W { prev_measured.size.width } else { TRENDS_NAV_MIN_W }
+    let prev_h = if prev_measured.size.height > TRENDS_NAV_MIN_H { prev_measured.size.height } else { TRENDS_NAV_MIN_H }
+    let .Some(next_button) = history_nav_button(target, "chevron.right", ClotSys.sel_register_name(c"clotTrendsNext:"), font_button, pal.text_secondary, "]", "Next day", next_help, next_enabled) else { return .None }
+    let next_measured = PopSys.popui_frame(next_button)
+    let next_w = if next_measured.size.width > TRENDS_NAV_MIN_W { next_measured.size.width } else { TRENDS_NAV_MIN_W }
+    let next_h = if next_measured.size.height > TRENDS_NAV_MIN_H { next_measured.size.height } else { TRENDS_NAV_MIN_H }
+    let nav_right = TRENDS_CAL_CAPTION_X - TRENDS_NAV_CAPTION_GAP
+    let next_x = nav_right - next_w
+    let prev_x = next_x - TRENDS_NAV_GAP - prev_w
+    let next_top = TRENDS_CAL_TOP + TRENDS_CAL_WEEKDAY_TOP - next_h
+    let prev_top = TRENDS_CAL_TOP + TRENDS_CAL_WEEKDAY_TOP - prev_h
+
     // --- Owned (+1) root view ----------------------------------------------------------
     let view_cls = OverviewSys.nsview_cls()
     if view_cls.raw == 0u64 { return .None }
@@ -453,8 +474,10 @@ priv fn trends_view(
     let .Some(root) = OverviewSys.init_with_frame(allocated, move root_frame) else { return .None }
     if root.raw == 0u64 { return .None }
     let root_a11y = nsstr("Battery Info Trends")
-    if root_a11y.raw == 0u64 { return insights_discard(root) }
+    let root_help = nsstr("Press Command+T to open Overview. Press Command+[ or Command+] to move the selected day. Press Return to choose Done.")
+    if root_a11y.raw == 0u64 || root_help.raw == 0u64 { return insights_discard(root) }
     ClotSys.set_accessibility_label(root, root_a11y)
+    PopSys.popui_set_accessibility_help(root, root_help)
     style_surface(root, dark)
     let background = overview_rect(0.0f64, 0.0f64, TRENDS_WIDTH, TRENDS_HEIGHT, TRENDS_HEIGHT)
     if !overview_add_box(root, move background, pal.canvas, pal.canvas, 0.0f64, false, null_obj()) {
@@ -482,6 +505,12 @@ priv fn trends_view(
     let cal_title_ok = insights_add_text(root, TRENDS_TEXT_X, TRENDS_CAL_TOP + TRENDS_CARD_TITLE_TOP, TRENDS_CAL_TITLE_W, TRENDS_CARD_TITLE_H, "Daily System Load", "", font_card, pal.text_primary, OVERVIEW_ALIGN_LEFT, cal_energy_tip)
         && insights_add_text(root, TRENDS_CAL_CAPTION_X, TRENDS_CAL_TOP + TRENDS_CARD_CAPTION_TOP, TRENDS_CAL_CAPTION_W, TRENDS_CARD_CAPTION_H, cal_caption, "", font_caption, secondary, OVERVIEW_ALIGN_RIGHT, cal_energy_tip)
     if !cal_title_ok { return insights_discard(root) }
+    let prev_frame = overview_rect(prev_x, prev_top, prev_w, prev_h, TRENDS_HEIGHT)
+    OverviewSys.set_frame(prev_button, move prev_frame)
+    OverviewSys.add_subview(root, prev_button)
+    let next_frame = overview_rect(next_x, next_top, next_w, next_h, TRENDS_HEIGHT)
+    OverviewSys.set_frame(next_button, move next_frame)
+    OverviewSys.add_subview(root, next_button)
 
     if !has_calendar {
         if !insights_add_text(root, TRENDS_TEXT_X, TRENDS_CAL_TOP + TRENDS_CAL_PLACEHOLDER_TOP, TRENDS_TEXT_W, TRENDS_CAL_PLACEHOLDER_H, "Daily system load is unavailable for the current clock or timezone.", "", font_body, secondary, OVERVIEW_ALIGN_LEFT, "Daily system load is unavailable for the current clock or timezone, so no calendar estimate can be shown. No readings are invented.") {
@@ -489,6 +518,7 @@ priv fn trends_view(
         }
     } else {
         let .Some(cal) = calendar_opt else { return insights_discard(root) }
+        let .Some(selected_slot) = selected_slot_opt else { return insights_discard(root) }
         // Weekday headers.
         let col: u64 = 0u64
         while col < 7u64 {
@@ -498,7 +528,12 @@ priv fn trends_view(
             }
             col += 1u64
         }
-        // Cells: outlined – is a gap; neutral filled 0.0 is a recorded zero.
+        let day_help = nsstr("Show this day’s estimated System Load energy and coverage below the calendar.")
+        let day_help_selected = nsstr("Selected day. Select again to return to today.")
+        if day_help.raw == 0u64 || day_help_selected.raw == 0u64 { return insights_discard(root) }
+        // Cells: outlined – is a gap; neutral filled 0.0 is a recorded zero;
+        // today is ringed; the selected day is underlined. Each visible day has
+        // one transparent button with its absolute day_index tag and full AX label.
         let slot: u64 = 0u64
         while slot < TRENDS_CALENDAR_DAYS {
             let d = cal.days[slot]
@@ -508,12 +543,10 @@ priv fn trends_view(
                 let cx = TRENDS_TEXT_X + c.to_f64() * TRENDS_CAL_COL_STEP
                 let cy = TRENDS_CAL_TOP + TRENDS_CAL_GRID_TOP + row.to_f64() * TRENDS_CAL_ROW_STEP
                 let is_today = slot == cal.today_slot
-                let tip_str = trends_day_tooltip(d, is_today, local_available)
-                let tip_obj = nsstr(tip_str)
-                if tip_obj.raw == 0u64 { return insights_discard(root) }
+                let is_selected = slot == selected_slot
                 if is_today {
                     let ring = overview_rect(cx - TRENDS_RING_PAD_X, cy - TRENDS_RING_PAD_Y, TRENDS_CAL_CELL_W + 2.0f64 * TRENDS_RING_PAD_X, TRENDS_CAL_CELL_H + 2.0f64 * TRENDS_RING_PAD_Y, TRENDS_HEIGHT)
-                    if !trends_add_cell(root, move ring, pal.card, accent_fill, TRENDS_RING_WIDTH, TRENDS_RING_RADIUS, null_obj()) {
+                    if !trends_add_cell(root, move ring, pal.card, accent_fill, TRENDS_RING_WIDTH, TRENDS_RING_RADIUS) {
                         return insights_discard(root)
                     }
                 }
@@ -525,12 +558,12 @@ priv fn trends_view(
                     .Future => "",
                 }
                 let cell_ok = match d.kind {
-                    .Gap => trends_add_cell(root, move cell_frame, pal.card, secondary, 1.0f64, TRENDS_CAL_CELL_RADIUS, tip_obj),
-                    .Zero => trends_add_cell(root, move cell_frame, zero_fill, pal.card, 0.0f64, TRENDS_CAL_CELL_RADIUS, tip_obj),
+                    .Gap => trends_add_cell(root, move cell_frame, pal.card, secondary, 1.0f64, TRENDS_CAL_CELL_RADIUS),
+                    .Zero => trends_add_cell(root, move cell_frame, zero_fill, pal.card, 0.0f64, TRENDS_CAL_CELL_RADIUS),
                     .Measured => {
                         let lvl = if d.heat_level == 0u64 { 1u64 } else { d.heat_level }
                         let .Some(fill) = trends_heat_color(dark, lvl, accent_fill) else { return insights_discard(root) }
-                        trends_add_cell(root, move cell_frame, fill, pal.card, 0.0f64, TRENDS_CAL_CELL_RADIUS, tip_obj)
+                        trends_add_cell(root, move cell_frame, fill, pal.card, 0.0f64, TRENDS_CAL_CELL_RADIUS)
                     }
                     .Future => false,
                 }
@@ -547,25 +580,35 @@ priv fn trends_view(
                     }
                     .Future => secondary,
                 }
+                // Non-color selection marker: a short underline inside the cell,
+                // distinct from today's surrounding ring and readable on every fill.
+                if is_selected {
+                    let bar_frame = overview_rect(cx + TRENDS_SELECT_BAR_INSET, cy + TRENDS_SELECT_BAR_TOP, TRENDS_CAL_CELL_W - 2.0f64 * TRENDS_SELECT_BAR_INSET, TRENDS_SELECT_BAR_H, TRENDS_HEIGHT)
+                    if !overview_add_box(root, move bar_frame, label_color, label_color, TRENDS_SELECT_BAR_RADIUS, false, null_obj()) {
+                        return insights_discard(root)
+                    }
+                }
                 let (_, _, dom) = insights_civil_from_days(d.day_index)
                 let dom_text = "${dom}"
-                let date_ok = insights_add_text(root, cx, cy + TRENDS_CAL_DATE_TOP, TRENDS_CAL_CELL_W, TRENDS_CAL_DATE_H, dom_text, "", font_axis, label_color, TRENDS_ALIGN_CENTER, tip_str)
-                let value_ok = insights_add_text(root, cx, cy + TRENDS_CAL_VALUE_TOP, TRENDS_CAL_CELL_W, TRENDS_CAL_VALUE_H, value_text, "", font_cell, label_color, TRENDS_ALIGN_CENTER, tip_str)
+                let date_ok = trends_add_cell_text(root, cx, cy + TRENDS_CAL_DATE_TOP, TRENDS_CAL_CELL_W, TRENDS_CAL_DATE_H, dom_text, font_axis, label_color, TRENDS_ALIGN_CENTER)
+                let value_ok = trends_add_cell_text(root, cx, cy + TRENDS_CAL_VALUE_TOP, TRENDS_CAL_CELL_W, TRENDS_CAL_VALUE_H, value_text, font_cell, label_color, TRENDS_ALIGN_CENTER)
                 if !date_ok || !value_ok { return insights_discard(root) }
+                let tip_obj = nsstr(trends_day_tooltip(d, is_today, local_available))
+                let a11y_obj = if is_selected { nsstr(trends_day_a11y_text(d, is_today, local_available, true)) } else { tip_obj }
+                if tip_obj.raw == 0u64 || a11y_obj.raw == 0u64 { return insights_discard(root) }
+                let .Some(day_button) = history_inspect_button(target, ClotSys.sel_register_name(c"clotTrendsDay:"), d.day_index, tip_obj, a11y_obj, if is_selected { day_help_selected } else { day_help }) else { return insights_discard(root) }
+                let day_frame = overview_rect(cx, cy, TRENDS_CAL_CELL_W, TRENDS_CAL_CELL_H, TRENDS_HEIGHT)
+                OverviewSys.set_frame(day_button, move day_frame)
+                OverviewSys.add_subview(root, day_button)
             }
             slot += 1u64
         }
-        let legend = if cal_has_data {
-            "Estimated Wh · – = no readings · ring = today (partial)"
-        } else {
-            "No readings yet · – = gap · ring = today (partial)"
-        };
-        let legend_tip = if cal_has_data {
-            "Cell color shows estimated daily System Load Wh relative to the largest day shown. An outlined cell with – is a gap with no readings, distinct from a filled 0.0 cell for a recorded day whose estimate rounds to zero. The ring marks today, which is partial. Full dates, estimates and coverage are in each cell's tooltip and VoiceOver label."
-        } else {
-            "No System Load readings were recorded in the displayed weeks. Empty outlined cells are gaps, not zero estimates; dates and coverage are in each cell's tooltip and VoiceOver label."
-        };
-        if !insights_add_text(root, TRENDS_TEXT_X, TRENDS_CAL_TOP + TRENDS_CAL_LEGEND_TOP, TRENDS_TEXT_W, TRENDS_CAL_LEGEND_H, legend, "", font_small, secondary, OVERVIEW_ALIGN_LEFT, legend_tip) {
+        // The selected day's date, estimated energy and coverage replace the legend;
+        // marker meaning stays in the card/detail tooltips and every day button label.
+        let selected_cell = cal.days[selected_slot]
+        let selected_detail = trends_selected_detail_text(selected_cell, selected_slot == cal.today_slot)
+        let selected_detail_tip = "The underline marks the selected day. Select it again to return to today. The outer ring marks today, which is partial. An outlined – cell is a gap with no readings; a filled 0.0 cell is a recorded zero. Estimated System Load Wh is not battery drain; missing intervals are never interpolated. Select any visible day or use Previous/Next day (Command+[ / Command+])."
+        if !insights_add_text(root, TRENDS_TEXT_X, TRENDS_CAL_TOP + TRENDS_CAL_LEGEND_TOP, TRENDS_TEXT_W, TRENDS_CAL_LEGEND_H, selected_detail, "", font_small, secondary, OVERVIEW_ALIGN_LEFT, selected_detail_tip) {
             return insights_discard(root)
         }
     }

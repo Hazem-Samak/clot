@@ -82,15 +82,13 @@ priv struct InsightsPageRender {
     deadline_ns: Option<u64>,
 }
 
-priv fn render_insights_page(p: Platform, trends: bool) -> InsightsPageRender needs { ClotSys, PopSys, OverviewSys, std.Unsafe, std.mem.Arena } {
+priv fn render_insights_page(p: Platform, wall_now: u64, offset_seconds: Option<i64>) -> InsightsPageRender needs { ClotSys, PopSys, OverviewSys, std.Unsafe, std.mem.Arena } {
     let target = p.observer
     let data = history_data(p.surface)
-    let wall_now = ClotSys.clock_monotonic_ns(CLOCK_REALTIME_ID)
-    let offset_seconds = local_offset_seconds()
     let history_state = p.surface.history_state
     let history_save_failed = p.surface.history_save_failed
-    if trends {
-        let view = trends_view(target, data, wall_now, offset_seconds, history_state, history_save_failed)
+    if p.surface.insights_trends {
+        let view = trends_view(target, data, wall_now, offset_seconds, history_state, history_save_failed, p.surface.trends_day)
         return InsightsPageRender { view: view, deadline_ns: .None }
     }
     let runtime = history_runtime_recent_estimate(data.levels, wall_now, 24u64, INSIGHTS_RUNTIME_MAX_AGE_NS)
@@ -108,7 +106,8 @@ priv fn render_insights_page(p: Platform, trends: bool) -> InsightsPageRender ne
 /// and the next expiry deadline, so scheduling needs no second snapshot read or trend scan.
 /// The stored page survives History refreshes and Clear History.
 priv fn paint_insights(p: Platform) -> InsightsPaint needs { PopSys, ClotSys, OverviewSys, std.Unsafe, std.mem.Arena } {
-    let rendered = render_insights_page(p, p.surface.insights_trends)
+    let wall_now = ClotSys.clock_monotonic_ns(CLOCK_REALTIME_ID)
+    let rendered = render_insights_page(p, wall_now, local_offset_seconds())
     let deadline = rendered.deadline_ns
     let .Some(view) = rendered.view else {
         return InsightsPaint { painted: false, deadline_ns: .None }
@@ -195,8 +194,9 @@ priv fn surface_insights(ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, ClotLaun
         p.surface.insights = window
         write_platform(ptr, p)
     }
-    let switching = p.surface.insights_trends
+    let switching = p.surface.insights_trends || p.surface.trends_day.is_some()
     p.surface.insights_trends = false
+    p.surface.trends_day = .None
     let painted = paint_insights(p)
     if !painted.painted {
         show_alert("Battery Info unavailable", "Clot could not display battery information.")
@@ -225,21 +225,37 @@ priv fn insights_action(this: std.ffi.Ptr<u8>, ptr: std.ffi.Ptr<u8>, cmd: Sel, s
         PopSys.close_settings(window, sender)
         return
     }
-    if cmd.raw == ClotSys.sel_register_name(c"clotInsightsToggle:").raw {
-        // Build the candidate page from one History snapshot before touching stored page state,
-        // the window content or the timer. A failed switch changes nothing and writes nothing.
-        let next = !p.surface.insights_trends
-        let rendered = render_insights_page(p, next)
+    let toggle = cmd.raw == ClotSys.sel_register_name(c"clotInsightsToggle:").raw
+    let day = cmd.raw == ClotSys.sel_register_name(c"clotTrendsDay:").raw
+    let previous = cmd.raw == ClotSys.sel_register_name(c"clotTrendsPrevious:").raw
+    let next = cmd.raw == ClotSys.sel_register_name(c"clotTrendsNext:").raw
+    if toggle || day || previous || next {
+        if !toggle && !p.surface.insights_trends { return }
+        // Validate against the same local day as the new page, even across midnight.
+        // A tag identifies the displayed date, not a position in a moving calendar.
+        let wall_now = ClotSys.clock_monotonic_ns(CLOCK_REALTIME_ID)
+        let offset = local_offset_seconds()
+        if toggle {
+            p.surface.insights_trends = !p.surface.insights_trends
+        } else {
+            let action = if previous { -1i64 } else if next { 1i64 } else { 0i64 }
+            let clicked = if day { PopSys.tag_value(sender) } else { 0i64 }
+            let current = p.surface.trends_day
+            let .Some(date) = trends_select_day(wall_now, offset, current, action, clicked) else { return }
+            p.surface.trends_day = if day && current == .Some(date) { .None } else { .Some(date) }
+        }
+
+        // Commit the selection only after rendering succeeds. Retain the previous
+        // content and timer if the view fails or the owning window has closed.
+        let rendered = render_insights_page(p, wall_now, offset)
         let .Some(view) = rendered.view else { return }
         defer ClotSys.objc_release(view)
-        // The retained observer/sender guard the window across view construction; recover the
-        // live Platform and commit only if the same visible window is still owned.
         let live = read_platform(ptr)
         if !live.alive || live.surface.insights.raw != window.raw || !PopSys.window_visible(window) { return }
-        live.surface.insights_trends = next
+        live.surface.insights_trends = p.surface.insights_trends
+        live.surface.trends_day = p.surface.trends_day
         write_platform(ptr, live)
         PopSys.window_content(window, view)
-        // Scheduling with no deadline cancels any previous expiry on Trends.
         schedule_insights_expiry(live, rendered.deadline_ns)
         return
     }

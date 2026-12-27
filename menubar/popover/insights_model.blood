@@ -368,6 +368,18 @@ priv fn insights_floor_div(a: i64, b: i64) -> i64 {
     if r != 0i64 && a < 0i64 { q - 1i64 } else { q }
 }
 
+/// Shared civil day for bucket aggregation and calendar navigation.
+priv fn insights_local_day(now: u64, offset_seconds: i64) -> Option<i64> {
+    if now == 0u64 { return .None }
+    if offset_seconds < ENERGY_OFFSET_MIN_SECONDS || offset_seconds > ENERGY_OFFSET_MAX_SECONDS {
+        return .None
+    }
+    let now_seconds = now / INSIGHTS_NS_PER_SECOND
+    if now_seconds > INSIGHTS_I64_MAX_U64 - ENERGY_OFFSET_MAX_ABS_SECONDS { return .None }
+    let local_now_seconds = now_seconds.to_i64() + offset_seconds
+    .Some(insights_floor_div(local_now_seconds, ENERGY_SECONDS_PER_DAY))
+}
+
 /// Estimated energy per local calendar day from stored System Load samples.
 ///
 /// Scans the trailing 30-day load window and assigns each occupied bucket to
@@ -394,15 +406,8 @@ priv fn daily_energy(
     days: u64,
     offset_seconds: i64,
 ) -> Option<Vec<EnergyDay>> {
-    if now == 0u64 { return .None }
     if days < ENERGY_DAYS_MIN || days > ENERGY_DAYS_MAX { return .None }
-    if offset_seconds < ENERGY_OFFSET_MIN_SECONDS || offset_seconds > ENERGY_OFFSET_MAX_SECONDS {
-        return .None
-    }
-    let now_seconds = now / INSIGHTS_NS_PER_SECOND
-    if now_seconds > INSIGHTS_I64_MAX_U64 - ENERGY_OFFSET_MAX_ABS_SECONDS { return .None }
-    let local_now_seconds = now_seconds.to_i64() + offset_seconds
-    let current_day = insights_floor_div(local_now_seconds, ENERGY_SECONDS_PER_DAY)
+    let .Some(current_day) = insights_local_day(now, offset_seconds) else { return .None }
     let span_days = (days - 1u64).to_i64()
     let first_day = current_day - span_days
     let current = now / HISTORY_BUCKET_NS

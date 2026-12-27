@@ -12,8 +12,8 @@ is an explicit opt-in.
   on one Mac. A [follow-up](phase-20-verification.md#follow-up-damaged-and-unsupported-history) covered damaged and
   unknown-format History files. [Phase 13](phase-13-verification.md) covered
   sleep/wake and a daily reminder on 0.11.9.
-- **Verified offline:** 0.12.1 (121) passes 461 tests per mode (42 menu/state,
-  23 CLI policy, 39 panel, 345 preview and 12 policy), both bridges, 38
+- **Verified offline:** 0.12.1 (121) passes 466 tests per mode (42 menu/state,
+  23 CLI policy, 39 panel, 350 preview and 12 policy), both bridges, 38
   charge-status cases, 62 PowerUI guards and the presentation and History
   I/O fixtures. All four ad-hoc builds passed. The [overnight review](overnight-review.md)
   records the earlier 0.12.0 results.
@@ -452,6 +452,17 @@ drawing and power use.
 
 These preview changes use the existing 30-day History v2 data and local
 preferences. The Phase 25 stability baseline is still `1460073`.
+
+## Phase 28 — Keyboard access and day inspection
+
+- [x] Add Settings shortcuts for Battery Info, Notifications and Welcome.
+  Use ⌘T to switch Battery Info pages.
+- [x] Inspect a calendar day with the mouse or keyboard. Show estimated
+  energy and coverage, keep gaps accessible and exclude future dates.
+- [x] Check native button shortcuts, help, date tags and selection states
+  in the [offscreen fixture](../menubar/popover/fixtures/layout/README.md).
+- [ ] Confirm actual key delivery, focus order after refresh and VoiceOver
+  announcements in a supervised session.
 
 ## Verification and approvals
 

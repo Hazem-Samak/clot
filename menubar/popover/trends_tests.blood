@@ -1,6 +1,6 @@
 namespace clot
 
-// Focused offline tests for the Phase 27 Battery Info Trends model. No clocks,
+// Focused offline tests for the Phase 27/28 Battery Info Trends model. No clocks,
 // power APIs, FFI, files, permissions, hardware or network are touched. Every
 // timestamp, load, level and capacity value is synthetic.
 
@@ -544,4 +544,224 @@ test "trends formatting helpers stay bounded and compact for calendar cells" {
     assert trends_cell_value_text(10000u64) == "100.0"
     assert trends_cell_value_text(100_000u64) == "1.0k"
     assert trends_cell_value_text(1_200_000u64) == "12k"
+}
+
+test "trends selection uses absolute day tags across Sunday to Monday rollover" {
+    // 2026-12-27 Sunday noon UTC, then 2026-12-28 Monday noon UTC.
+    let sun_now = TRENDS_TEST_DAY_START + 2u64 * TRENDS_TEST_DAY + 12u64 * TRENDS_TEST_HOUR
+    let mon_now = TRENDS_TEST_DAY_START + 3u64 * TRENDS_TEST_DAY + 12u64 * TRENDS_TEST_HOUR
+    let sun_day = TRENDS_TEST_DAY_INDEX + 2i64
+    let mon_day = TRENDS_TEST_DAY_INDEX + 3i64
+    assert trends_today_index(sun_now, .Some(0i64)) == .Some(sun_day)
+    assert trends_today_index(mon_now, .Some(0i64)) == .Some(mon_day)
+
+    let .Some(sun_grid) = trends_grid_from_today(sun_day) else { assert false; return }
+    let .Some(mon_grid) = trends_grid_from_today(mon_day) else { assert false; return }
+    assert sun_grid.today_slot == 27u64 && sun_grid.start_day == 20_787i64
+    assert trends_grid_slot_of(sun_grid, sun_day) == .Some(27u64)
+    assert mon_grid.today_slot == 21u64 && mon_grid.start_day == 20_794i64
+    // The same absolute Sunday tag moves from Sunday's slot 27 to Monday's
+    // yesterday slot 20, never to Monday's slot 27 (2027-01-03).
+    assert trends_grid_slot_of(mon_grid, sun_day) == .Some(20u64)
+    assert trends_grid_day(mon_grid, 27u64) == 20_821i64
+
+    // A click on the visible Sunday stays that same Sunday before and after midnight.
+    assert trends_select_day(sun_now, .Some(0i64), .None, 0i64, sun_day) == .Some(sun_day)
+    assert trends_select_day(mon_now, .Some(0i64), .None, 0i64, sun_day) == .Some(sun_day)
+
+    // Old buttons that fell out of the rolled-over grid do nothing.
+    assert trends_select_day(sun_now, .Some(0i64), .None, 0i64, 20_787i64) == .Some(20_787i64)
+    assert trends_select_day(mon_now, .Some(0i64), .None, 0i64, 20_787i64) == .None
+    assert trends_select_day(mon_now, .Some(0i64), .None, 0i64, 20_793i64) == .None
+    assert trends_select_day(mon_now, .Some(0i64), .None, 0i64, 20_794i64) == .Some(20_794i64)
+    assert trends_select_day(mon_now, .Some(0i64), .None, 0i64, mon_day) == .Some(mon_day)
+    assert trends_select_day(mon_now, .Some(0i64), .None, 0i64, mon_day + 1i64) == .None
+
+    // A stale selection from the old grid is treated as today.
+    assert trends_select_day(mon_now, .Some(0i64), .Some(20_787i64), -1i64, 0i64) == .Some(sun_day)
+    assert trends_select_day(mon_now, .Some(0i64), .Some(20_787i64), 1i64, 0i64) == .None
+    // Moving across the rollover from Sunday reaches Monday today.
+    assert trends_select_day(mon_now, .Some(0i64), .Some(sun_day), 1i64, 0i64) == .Some(mon_day)
+    assert trends_select_day(mon_now, .Some(0i64), .Some(sun_day), -1i64, 0i64) == .Some(TRENDS_TEST_DAY_INDEX + 1i64)
+}
+
+test "trends selection shares UTC fallback and local offset day boundaries" {
+    // 2026-12-25 00:30 UTC: UTC is Friday, UTC-1 is still Thursday Dec 24.
+    let late = TRENDS_TEST_DAY_START + 30u64 * TRENDS_TEST_MIN
+    let late_day = TRENDS_TEST_DAY_INDEX
+    assert trends_today_index(late, .None) == .Some(late_day)
+    assert trends_select_day(late, .None, .None, 0i64, late_day) == .Some(late_day)
+    assert trends_select_day(late, .None, .None, 0i64, late_day + 1i64) == .None
+    assert trends_select_day(late, .None, .None, 1i64, 0i64) == .None
+    assert trends_select_day(late, .None, .None, -1i64, 0i64) == .Some(late_day - 1i64)
+
+    assert trends_today_index(late, .Some(-3600i64)) == .Some(late_day - 1i64)
+    assert trends_select_day(late, .Some(-3600i64), .None, 0i64, late_day) == .None
+    assert trends_select_day(late, .Some(-3600i64), .None, 0i64, late_day - 1i64) == .Some(late_day - 1i64)
+    assert trends_select_day(late, .Some(-3600i64), .None, -1i64, 0i64) == .Some(late_day - 2i64)
+    assert trends_select_day(late, .Some(-3600i64), .None, 1i64, 0i64) == .None
+
+    // 2026-12-25 23:30 UTC with UTC+1 rolls into Saturday Dec 26.
+    let before_midnight = TRENDS_TEST_DAY_START + 23u64 * TRENDS_TEST_HOUR + 30u64 * TRENDS_TEST_MIN
+    assert trends_today_index(before_midnight, .Some(3600i64)) == .Some(late_day + 1i64)
+    assert trends_select_day(before_midnight, .Some(3600i64), .None, 0i64, late_day + 1i64) == .Some(late_day + 1i64)
+    assert trends_select_day(before_midnight, .Some(3600i64), .None, 0i64, late_day + 2i64) == .None
+    assert trends_select_day(before_midnight, .Some(3600i64), .None, -1i64, 0i64) == .Some(late_day)
+
+    // Offset limits match daily_energy; zero wall clock and bad offsets fail closed.
+    assert trends_today_index(TRENDS_TEST_DAY_START, .Some(50_400i64)) == .Some(late_day)
+    assert trends_today_index(TRENDS_TEST_DAY_START, .Some(-50_400i64)) == .Some(late_day - 1i64)
+    assert trends_today_index(TRENDS_TEST_NOON, .Some(50_401i64)) == .None
+    assert trends_today_index(TRENDS_TEST_NOON, .Some(-50_401i64)) == .None
+    assert trends_select_day(0u64, .Some(0i64), .None, 0i64, 0i64) == .None
+    assert trends_select_day(TRENDS_TEST_NOON, .Some(50_401i64), .None, 0i64, late_day) == .None
+    assert trends_select_day(TRENDS_TEST_NOON, .Some(-50_401i64), .None, 0i64, late_day) == .None
+}
+
+test "trends selection handles early epoch, endpoints and invalid actions" {
+    // 1 ns after the Unix epoch is day 0 in UTC and day -1 at UTC-14.
+    let first_ns = 1u64
+    assert trends_today_index(first_ns, .None) == .Some(0i64)
+    assert trends_today_index(first_ns, .Some(-50_400i64)) == .Some(-1i64)
+    let .Some(epoch_grid) = trends_grid_from_today(0i64) else { assert false; return }
+    assert epoch_grid.today_slot == 24u64 && epoch_grid.start_day == -24i64
+    assert trends_grid_day(epoch_grid, 0u64) == -24i64
+    assert trends_grid_day(epoch_grid, 24u64) == 0i64
+    let .Some(west_grid) = trends_grid_from_today(-1i64) else { assert false; return }
+    assert west_grid.today_slot == 23u64 && west_grid.start_day == -24i64
+
+    // Calendar model and selection agree on early epoch days.
+    let empty_loads = empty_load_history()
+    let .Some(early_utc) = trends_calendar(empty_loads, first_ns, .None) else { assert false; return }
+    assert early_utc.today_index == 0i64 && early_utc.today_slot == 24u64
+    assert trends_selected_slot(early_utc, .None) == 24u64
+    let .Some(early_west) = trends_calendar(empty_loads, first_ns, .Some(-50_400i64)) else { assert false; return }
+    assert early_west.today_index == -1i64 && early_west.today_slot == 23u64
+    assert early_west.days[0u64].day_index == -24i64
+    assert early_west.days[23u64].day_index == -1i64
+    assert early_west.days[24u64].kind == .Future
+
+    // Dec 25 2026 grid: earliest day 20787, today 20812, future 20813/20814.
+    assert trends_select_day(TRENDS_TEST_NOON, .Some(0i64), .None, 0i64, 20_787i64) == .Some(20_787i64)
+    assert trends_select_day(TRENDS_TEST_NOON, .Some(0i64), .Some(20_787i64), -1i64, 0i64) == .None
+    assert trends_select_day(TRENDS_TEST_NOON, .Some(0i64), .Some(20_788i64), -1i64, 0i64) == .Some(20_787i64)
+    assert trends_select_day(TRENDS_TEST_NOON, .Some(0i64), .Some(TRENDS_TEST_DAY_INDEX), 1i64, 0i64) == .None
+    assert trends_select_day(TRENDS_TEST_NOON, .Some(0i64), .Some(TRENDS_TEST_DAY_INDEX - 1i64), 1i64, 0i64) == .Some(TRENDS_TEST_DAY_INDEX)
+    // Previous/next ignore clicked, even when a stale nonzero value is supplied.
+    assert trends_select_day(TRENDS_TEST_NOON, .Some(0i64), .Some(20_787i64), 1i64, 999i64) == .Some(20_788i64)
+
+    assert trends_select_day(first_ns, .None, .None, -1i64, 0i64) == .Some(-1i64)
+    assert trends_select_day(first_ns, .None, .None, 1i64, 0i64) == .None
+    assert trends_select_day(first_ns, .None, .Some(-24i64), -1i64, 0i64) == .None
+    assert trends_select_day(first_ns, .None, .Some(-24i64), 1i64, 0i64) == .Some(-23i64)
+    assert trends_select_day(first_ns, .None, .None, 0i64, -24i64) == .Some(-24i64)
+    assert trends_select_day(first_ns, .None, .None, 0i64, 1i64) == .None
+    assert trends_select_day(first_ns, .Some(-50_400i64), .None, 0i64, -1i64) == .Some(-1i64)
+    assert trends_select_day(first_ns, .Some(-50_400i64), .None, 0i64, 0i64) == .None
+    assert trends_select_day(first_ns, .Some(-50_400i64), .None, -1i64, 0i64) == .Some(-2i64)
+
+    assert trends_select_day(TRENDS_TEST_NOON, .Some(0i64), .None, 2i64, 20_812i64) == .None
+    assert trends_select_day(TRENDS_TEST_NOON, .Some(0i64), .None, -2i64, 20_812i64) == .None
+    assert trends_select_day(TRENDS_TEST_NOON, .Some(0i64), .None, 0i64, 20_911i64) == .None
+}
+
+test "trends selection rejects missing/future slots and moves through gaps" {
+    let empty_loads = empty_load_history()
+    let .Some(empty_cal) = trends_calendar(empty_loads, TRENDS_TEST_NOON, .Some(0i64)) else { assert false; return }
+    assert empty_cal.today_slot == 25u64
+    assert empty_cal.days[25u64].kind == .Gap
+    assert empty_cal.days[26u64].kind == .Future
+    assert empty_cal.days[27u64].kind == .Future
+    // Future slots have no clickable day.
+    assert trends_select_day(TRENDS_TEST_NOON, .Some(0i64), .None, 0i64, empty_cal.days[26u64].day_index) == .None
+    assert trends_select_day(TRENDS_TEST_NOON, .Some(0i64), .None, 0i64, empty_cal.days[27u64].day_index) == .None
+    // Missing days before the grid and after today are rejected.
+    assert trends_select_day(TRENDS_TEST_NOON, .Some(0i64), .None, 0i64, 20_786i64) == .None
+    assert trends_select_day(TRENDS_TEST_NOON, .Some(0i64), .None, 0i64, 20_813i64) == .None
+    // Gap days accept clicks and Previous/Next moves do not skip them.
+    assert trends_select_day(TRENDS_TEST_NOON, .Some(0i64), .None, 0i64, empty_cal.days[24u64].day_index) == .Some(empty_cal.days[24u64].day_index)
+    assert trends_select_day(TRENDS_TEST_NOON, .Some(0i64), .Some(empty_cal.days[24u64].day_index), 1i64, 0i64) == .Some(empty_cal.days[25u64].day_index)
+    assert trends_select_day(TRENDS_TEST_NOON, .Some(0i64), .Some(empty_cal.days[25u64].day_index), -1i64, 0i64) == .Some(empty_cal.days[24u64].day_index)
+    // A future/stale selection is treated as today for both directions.
+    assert trends_select_day(TRENDS_TEST_NOON, .Some(0i64), .Some(empty_cal.days[26u64].day_index), -1i64, 0i64) == .Some(empty_cal.days[24u64].day_index)
+    assert trends_select_day(TRENDS_TEST_NOON, .Some(0i64), .Some(empty_cal.days[26u64].day_index), 1i64, 0i64) == .None
+
+    // Mixed calendar with a measured day, a gap day and measured day next to it.
+    let days = Vec.new<EnergyDay>()
+    let i: u64 = 0u64
+    while i < 28u64 {
+        let idx = TRENDS_TEST_DAY_INDEX - 27i64 + i.to_i64()
+        let occupied = if idx == 20_810i64 { 0u64 } else { 12u64 }
+        let wh = if idx == 20_810i64 { 0u64 } else { 100u64 }
+        days.push(trends_test_energy_day(idx, wh, occupied))
+        i += 1u64
+    }
+    let .Some(mixed) = trends_calendar_from_days(days, TRENDS_TEST_DAY_INDEX) else { assert false; return }
+    let .Some(dec_grid) = trends_grid_from_today(TRENDS_TEST_DAY_INDEX) else { assert false; return }
+    let .Some(gap_slot) = trends_grid_slot_of(dec_grid, 20_810i64) else { assert false; return }
+    assert gap_slot == 23u64
+    assert mixed.days[23u64].kind == .Gap
+    assert trends_selected_slot(mixed, .Some(20_810i64)) == 23u64
+    assert trends_select_day(TRENDS_TEST_NOON, .Some(0i64), .Some(20_809i64), 1i64, 0i64) == .Some(20_810i64)
+    assert trends_select_day(TRENDS_TEST_NOON, .Some(0i64), .Some(20_810i64), 1i64, 0i64) == .Some(20_811i64)
+    assert trends_select_day(TRENDS_TEST_NOON, .Some(0i64), .Some(20_810i64), -1i64, 0i64) == .Some(20_809i64)
+    // Selected-day resolution: valid day maps to its slot; None/future/stale maps to today.
+    assert trends_selected_slot(mixed, .None) == mixed.today_slot
+    assert trends_selected_slot(mixed, .Some(TRENDS_TEST_DAY_INDEX)) == mixed.today_slot
+    assert trends_selected_slot(mixed, .Some(TRENDS_TEST_DAY_INDEX - 1i64)) == mixed.today_slot - 1u64
+    assert trends_selected_slot(mixed, .Some(TRENDS_TEST_DAY_INDEX + 1i64)) == mixed.today_slot
+    assert trends_selected_slot(mixed, .Some(20_786i64)) == mixed.today_slot
+}
+
+test "trends selected day details cover measured, zero, gap, partial and selected copy" {
+    let measured = TrendsDay { day_index: TRENDS_TEST_DAY_INDEX - 1i64, kind: .Measured, wh_hundredths: 2880u64, occupied_buckets: 288u64, expected_buckets: 288u64, heat_level: 4u64 }
+    let today_measured = TrendsDay { day_index: TRENDS_TEST_DAY_INDEX, kind: .Measured, wh_hundredths: 720u64, occupied_buckets: 72u64, expected_buckets: 288u64, heat_level: 1u64 }
+    let gap_day = TrendsDay { day_index: TRENDS_TEST_DAY_INDEX - 2i64, kind: .Gap, wh_hundredths: 0u64, occupied_buckets: 0u64, expected_buckets: 288u64, heat_level: 0u64 }
+    let gap_today = TrendsDay { day_index: TRENDS_TEST_DAY_INDEX, kind: .Gap, wh_hundredths: 0u64, occupied_buckets: 0u64, expected_buckets: 288u64, heat_level: 0u64 }
+    let zero_day = TrendsDay { day_index: TRENDS_TEST_DAY_INDEX - 3i64, kind: .Zero, wh_hundredths: 0u64, occupied_buckets: 12u64, expected_buckets: 288u64, heat_level: 0u64 }
+    let future_slot = TrendsDay { day_index: TRENDS_TEST_DAY_INDEX + 1i64, kind: .Future, wh_hundredths: 0u64, occupied_buckets: 0u64, expected_buckets: 0u64, heat_level: 0u64 }
+
+    assert trends_date_label(TRENDS_TEST_DAY_INDEX) == "Fri, Dec 25, 2026"
+    assert trends_selected_detail_text(measured, false) == "Selected Thu, Dec 24 · est. 28.8 Wh · 100% coverage"
+    assert trends_selected_detail_text(today_measured, true) == "Selected Today, Fri, Dec 25 · est. 7.2 Wh · 25% coverage · partial"
+    assert trends_selected_detail_text(gap_day, false) == "Selected Wed, Dec 23 · gap, no readings · 0% coverage"
+    assert trends_selected_detail_text(gap_today, true) == "Selected Today, Fri, Dec 25 · no readings yet · 0% coverage · partial"
+    assert trends_selected_detail_text(zero_day, false) == "Selected Tue, Dec 22 · est. 0.00 Wh · 4% coverage"
+    assert trends_selected_detail_text(future_slot, false).is_empty()
+    assert trends_selected_detail_text(future_slot, true).is_empty()
+
+    let ax_past = trends_day_a11y_text(measured, false, true, true)
+    assert ax_past.contains("Thu, Dec 24, 2026")
+    assert ax_past.contains("28.8 Wh estimated from recorded System Load (not battery drain)")
+    assert ax_past.contains("288 of 288 intervals recorded (100% coverage)")
+    assert ax_past.contains("Selected.")
+    assert !ax_past.contains("Today is partial.")
+    let ax_plain = trends_day_a11y_text(measured, false, true, false)
+    assert !ax_plain.contains("Selected.")
+    assert trends_day_tooltip(measured, false, true) == ax_plain
+    let ax_today = trends_day_a11y_text(today_measured, true, false, true)
+    assert ax_today.contains("Today, Fri, Dec 25, 2026")
+    assert ax_today.contains("7.2 Wh estimated from recorded System Load (not battery drain)")
+    assert ax_today.contains("72 of 288 intervals recorded (25% coverage)")
+    assert ax_today.contains("Today is partial.")
+    assert ax_today.contains("Selected.")
+    assert ax_today.contains("Using UTC because local time is unavailable.")
+    let ax_zero = trends_day_a11y_text(zero_day, false, true, false)
+    assert ax_zero.contains("0.00 Wh")
+    assert ax_zero.contains("12 of 288 intervals recorded (4% coverage)")
+    assert ax_zero.contains("Recorded zero, distinct from a gap.")
+    assert !ax_zero.contains("Selected.")
+    let ax_gap = trends_day_a11y_text(gap_day, false, true, true)
+    assert ax_gap.contains("Wed, Dec 23, 2026")
+    assert ax_gap.contains("no System Load readings recorded (gap, not zero")
+    assert ax_gap.contains("0% coverage")
+    assert ax_gap.contains("Selected.")
+    let ax_gap_today = trends_day_a11y_text(gap_today, true, true, false)
+    assert ax_gap_today.contains("Today, Fri, Dec 25, 2026")
+    assert ax_gap_today.contains("partial day")
+    assert ax_gap_today.contains("gap")
+    assert ax_gap_today.contains("0% coverage")
+    assert !ax_gap_today.contains("Selected.")
+    assert trends_day_a11y_text(future_slot, false, true, false).is_empty()
+    assert trends_day_a11y_text(future_slot, true, true, true).is_empty()
 }

@@ -237,6 +237,7 @@ priv fn history_action(this: std.ffi.Ptr<u8>, ptr: std.ffi.Ptr<u8>, cmd: Sel, se
         live.surface.history_v1_crc = 0u32
         live.surface.history_save_failed = false
         live.surface.history_inspect = -1i64
+        live.surface.trends_day = .None
         write_platform(live_ptr, live)
         // Clear also empties the in-memory snapshot shown by Battery Info. Repaint it if
         // visible (or cancel its expiry timer when hidden) so it cannot show cleared data.
