@@ -1,5 +1,67 @@
 namespace clot
 
+priv fn guide_ac_reading(level: Option<u64>, charging: ChargeState, power: ExternalPower) -> BatteryReading {
+    BatteryReading { percentage: level, charging, external_power: power }
+}
+
+test "ac limit hint describes observed charging against the last checked limit" {
+    assert ac_limit_hint(guide_ac_reading(.Some(73u64), .Charging, .Connected), 80u64) == "Charging · 7 points below 80%"
+    assert ac_limit_hint(guide_ac_reading(.Some(79u64), .Charging, .Connected), 80u64) == "Charging · 1 point below 80%"
+    assert ac_limit_hint(guide_ac_reading(.Some(81u64), .Charging, .Connected), 80u64) == "Charging · 1 point above 80%"
+    assert ac_limit_hint(guide_ac_reading(.Some(96u64), .NotCharging, .Connected), 95u64) == "Not charging · 1 point above 95%"
+    assert ac_limit_hint(guide_ac_reading(.Some(94u64), .NotCharging, .Connected), 95u64) == "Not charging · 1 point below 95%"
+    assert ac_limit_hint(guide_ac_reading(.Some(80u64), .Charging, .Connected), 80u64) == "Charging · At 80% limit"
+    assert ac_limit_hint(guide_ac_reading(.Some(80u64), .NotCharging, .Connected), 80u64) == "Not charging · At 80% limit"
+    assert ac_limit_hint(guide_ac_reading(.Some(100u64), .Charged, .Connected), 100u64) == "Fully charged · At 100% limit"
+    assert ac_limit_hint(guide_ac_reading(.Some(100u64), .Charged, .Connected), 80u64) == "Fully charged · 20 points above 80%"
+    assert ac_limit_hint(guide_ac_reading(.Some(100u64), .Charged, .Connected), 95u64) == "Fully charged · 5 points above 95%"
+}
+
+test "ac limit hint covers every offered limit and percentage extremes" {
+    for current in [80u64, 85u64, 90u64, 95u64, 100u64] {
+        assert ac_limit_hint(guide_ac_reading(.Some(0u64), .NotCharging, .Connected), current) == "Not charging · ${current} points below ${current}%"
+        assert ac_limit_hint(guide_ac_reading(.Some(current), .Charging, .Connected), current) == "Charging · At ${current}% limit"
+        let charging_high = if current == 100u64 { "Charging · At 100% limit" } else { "Charging · ${100u64 - current} points above ${current}%" }
+        let charged_high = if current == 100u64 { "Fully charged · At 100% limit" } else { "Fully charged · ${100u64 - current} points above ${current}%" }
+        assert ac_limit_hint(guide_ac_reading(.Some(100u64), .Charging, .Connected), current) == charging_high
+        assert ac_limit_hint(guide_ac_reading(.Some(100u64), .Charged, .Connected), current) == charged_high
+    }
+    assert ac_limit_hint(guide_ac_reading(.Some(0u64), .Charging, .Connected), 100u64) == "Charging · 100 points below 100%"
+    assert ac_limit_hint(guide_ac_reading(.Some(99u64), .NotCharging, .Connected), 100u64) == "Not charging · 1 point below 100%"
+}
+
+test "ac limit hint falls back outside known AC charging states" {
+    assert ac_limit_hint(guide_ac_reading(.Some(80u64), .Charging, .Disconnected), 80u64) == AC_LIMIT_HINT
+    assert ac_limit_hint(guide_ac_reading(.Some(80u64), .Charging, .Unknown), 80u64) == AC_LIMIT_HINT
+    assert ac_limit_hint(guide_ac_reading(.Some(80u64), .Discharging, .Connected), 80u64) == AC_LIMIT_HINT
+    assert ac_limit_hint(guide_ac_reading(.Some(80u64), .Unknown, .Connected), 80u64) == AC_LIMIT_HINT
+    for charged_level in [0u64, 1u64, 80u64, 95u64, 99u64] {
+        assert ac_limit_hint(guide_ac_reading(.Some(charged_level), .Charged, .Connected), charged_level) == AC_LIMIT_HINT
+        assert ac_limit_hint(guide_ac_reading(.Some(charged_level), .Charged, .Connected), 100u64) == AC_LIMIT_HINT
+    }
+    assert ac_limit_hint(guide_ac_reading(.Some(100u64), .Charged, .Disconnected), 80u64) == AC_LIMIT_HINT
+    assert ac_limit_hint(guide_ac_reading(.None, .Charging, .Connected), 80u64) == AC_LIMIT_HINT
+    assert ac_limit_hint(guide_ac_reading(.None, .Charged, .Connected), 100u64) == AC_LIMIT_HINT
+}
+
+test "ac limit hint falls back for invalid current and percentage boundaries" {
+    let valid = guide_ac_reading(.Some(80u64), .Charging, .Connected)
+    for current in [0u64, 1u64, 2u64, 79u64, 81u64, 99u64, 101u64, 105u64, std.u64.MAX] {
+        assert ac_limit_hint(valid, current) == AC_LIMIT_HINT
+    }
+    let charged = guide_ac_reading(.Some(100u64), .Charged, .Connected)
+    assert ac_limit_hint(charged, 0u64) == AC_LIMIT_HINT
+    assert ac_limit_hint(charged, 99u64) == AC_LIMIT_HINT
+    assert ac_limit_hint(charged, 101u64) == AC_LIMIT_HINT
+    for level in [101u64, 105u64, std.u64.MAX] {
+        assert ac_limit_hint(guide_ac_reading(.Some(level), .Charging, .Connected), 80u64) == AC_LIMIT_HINT
+        assert ac_limit_hint(guide_ac_reading(.Some(level), .NotCharging, .Connected), 100u64) == AC_LIMIT_HINT
+        assert ac_limit_hint(guide_ac_reading(.Some(level), .Charged, .Connected), 100u64) == AC_LIMIT_HINT
+    }
+    assert ac_limit_hint(guide_ac_reading(.Some(0u64), .Charging, .Connected), 5u64) == AC_LIMIT_HINT
+    assert ac_limit_hint(guide_ac_reading(.Some(80u64), .Charging, .Connected), std.u64.MAX) == AC_LIMIT_HINT
+}
+
 test "every offered pair gets exact contextual guidance" {
     for i in 0..5 {
         for j in 0..5 {

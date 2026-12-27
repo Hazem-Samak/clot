@@ -74,6 +74,10 @@ The battery icon uses a bolt during charging and a drop during discharge.
   the limit. The button sends no percentage or charging command. Clot clears
   the cached limit and selection; reopen the popover for a fresh check.
   If the shortcut fails, open **System Settings → Battery** manually.
+- On AC, the status line compares the battery level with the last checked
+  limit. At 73% with an 80% limit you might see **Charging · 7 points below
+  80%**. Reaching or passing the limit doesn't tell Clot why charging
+  continued or stopped. Use the charging guide (⌘I) for macOS behavior.
 - The preview can display [battery pack temperature](../docs/charge-management.md)
   on Mac16,12 / 26C62 when macOS omits the usual reading. It never controls
   charging based on temperature.
@@ -965,16 +969,16 @@ automatic updates.
 ## Verification scope
 
 `./menubar/build.sh --test` runs **42 menu/state and presentation, 23 isolated
-CLI policy, 39 panel, 391 preview and 12 isolated
+CLI policy, 39 panel, 395 preview and 12 isolated
 [policy](../policy/README.md)** tests in development and release modes. The CLI
 stage copies only `battery.blood`, `report.blood` and `battery_tests.blood`,
 with no `power_sources.blood`, `PowerSourcesSys` or FFI manifest. They use
 synthetic values and do not open a power source or touch the network. The
-0.12.1 run passed 42/23/39/391/12 in development
+0.12.1 run passed 42/23/39/395/12 in development
 and release with zero skips, plus both bridges, 38 charge-status cases and 62
 fake PowerUI cases. The presentation and History I/O fixtures passed
 in both modes. The optional [layout check](popover/fixtures/layout/README.md)
-also passed all 46 cases. **Recorded overnight run (26 December 2026,
+also passed all 48 cases. **Recorded overnight run (26 December 2026,
 [overnight review](../docs/overnight-review.md)): exit 0** — 39/39/283/12 in
 development and release; notification and History file bridges passed; 38
 charge-status cases passed (including separate AddressSanitizer and

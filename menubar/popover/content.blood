@@ -283,7 +283,7 @@ priv fn pop_content(header: Obj, target: Obj, current: u64, selection: u64, hint
     ClotSys.set_enabled(picker, picker_enabled)
     let .Some(picker_label) = pop_nsstr("Charge limit") else { return .None }
     ClotSys.set_accessibility_label(picker, picker_label)
-    let picker_help = pop_picker_help(picker_enabled, has_hint, current, status_text)
+    let picker_help = if settings { AC_LIMIT_HINT } else { pop_picker_help(picker_enabled, has_hint, current, status_text) }
     let .Some(picker_help_obj) = pop_nsstr(picker_help) else { return .None }
     PopSys.popui_set_accessibility_help(picker, picker_help_obj)
     ClotSys.set_tooltip(picker, picker_help_obj)
