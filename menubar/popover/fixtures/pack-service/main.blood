@@ -1,0 +1,38 @@
+namespace clot
+
+priv const K_IO_MAIN_PORT_DEFAULT: u32 = 0u32
+
+priv extern service PopSys {
+    fn io_service_get_matching_services(main_port: u32, matching: std.ffi.Ptr<u8>, mut iterator: u32) -> i32 = "IOServiceGetMatchingServices";
+    fn io_iterator_next(iterator: u32) -> u32 = "IOIteratorNext";
+    fn io_iterator_is_valid(iterator: u32) -> i32 = "IOIteratorIsValid";
+}
+
+priv extern service DetailSys {
+    fn io_service_matching(name: std.ffi.CStr) -> Option<std.ffi.Ptr<u8>> = "fixture_match";
+    fn release(object: u32) = "fixture_release";
+    fn reset(scenario: u32) = "fixture_reset";
+    fn done() = "fixture_done";
+}
+
+priv fn release_io_object(object: u32) needs { DetailSys } {
+    DetailSys.release(object)
+}
+
+pub fn main() -> u8 {
+    provide { DetailSys, PopSys } {
+        for scenario in 0..8 {
+            DetailSys.reset(scenario.to_u32())
+            let result = unique_service(c"AppleSmartBatteryPack")
+            if scenario == 0 {
+                let .Some(object) = result else { return 1u8 }
+                if object != 2u32 { return 2u8 }
+                release_io_object(object)
+            } else if result.is_some() {
+                return (scenario + 2).to_u8()
+            }
+            DetailSys.done()
+        }
+        0u8
+    }
+}

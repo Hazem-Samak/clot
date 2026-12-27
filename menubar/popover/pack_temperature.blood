@@ -2,17 +2,12 @@ namespace clot
 
 // Read-only. The caller verifies the model/build and the omission of
 // Temperature on a single present internal source in the same IOPS snapshot.
-priv fn pack_temperature_centi() -> Option<i64> needs { PowerSourcesSys, DetailSys } {
-    let .Some(battery) = power_service() else { return .None }
+priv fn pack_temperature_centi() -> Option<i64> needs { PowerSourcesSys, DetailSys, PopSys } {
+    let .Some(battery) = unique_service(c"AppleSmartBattery") else { return .None }
     defer release_io_object(battery)
+    if !registry_battery_installed(battery) { return .None }
 
-    let matching = match DetailSys.io_service_matching(c"AppleSmartBatteryPack") {
-        .Some(value) => value,
-        .None => return .None,
-    }
-    // IOServiceGetMatchingService consumes the matching dictionary reference.
-    let pack = DetailSys.io_service_get_matching_service(K_IO_MAIN_PORT_DEFAULT, matching)
-    if pack == 0u32 { return .None }
+    let .Some(pack) = unique_service(c"AppleSmartBatteryPack") else { return .None }
     defer release_io_object(pack)
 
     let data = match copy_registry_property(pack, c"BatteryData") {
@@ -32,14 +27,14 @@ priv fn pack_temperature_centi() -> Option<i64> needs { PowerSourcesSys, DetailS
     .Some(raw)
 }
 
-priv fn pack_temperature() -> Option<i64> needs { PowerSourcesSys, DetailSys } {
+priv fn pack_temperature() -> Option<i64> needs { PowerSourcesSys, DetailSys, PopSys } {
     let .Some(raw) = pack_temperature_centi() else { return .None }
     pack_celsius(raw)
 }
 
 // Only requested for an enabled alert on a fresh charging event. Recheck power
 // against the temperature source; a conflicting snapshot breaks the baseline.
-priv fn charging_temperature(reading: BatteryReading) -> Option<i64> needs { PowerSourcesSys, DetailSys } {
+priv fn charging_temperature(reading: BatteryReading) -> Option<i64> needs { PowerSourcesSys, DetailSys, PopSys } {
     let .Some(blob) = PowerSourcesSys.copy_info() else { return .None }
     defer PowerSourcesSys.cf_release(blob)
     let .Some(list) = PowerSourcesSys.copy_list(blob) else { return .None }
