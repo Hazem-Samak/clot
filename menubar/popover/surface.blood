@@ -169,7 +169,7 @@ priv fn surface_hint(p: Platform, now: u64) -> str {
     if !offered(p.surface.current) { return "Couldn’t read charge limit · Try Refresh" }
     if !current_session(p.surface.opened, now) { return "Refresh to review a new limit" }
     if p.state.stale { return "Refresh to check battery status" }
-    if p.state.reading.external_power == .Connected { return AC_LIMIT_HINT }
+    if p.state.reading.external_power == .Connected { return ac_limit_hint(p.state.reading, p.surface.current) }
     if !surface_ready(p) { return "Power source unavailable" }
     ""
 }
