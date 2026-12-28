@@ -235,14 +235,14 @@ pub fn menu_transition(mut state: MenuState, event: u32, reading: BatteryReading
         if state.in_flight { return menu_defer_refresh(mut state) }
         if state.pending { return 0u32 }
         state.pending = true
-        if state.dispatch_queued { return 0u32 }
-        state.dispatch_queued = true
-        let flags: u32 = MENU_FLAG_ENQUEUE_DISPATCH
+        let flags: u32 = 0u32
         if state.retrying {
             state.retrying = false
-            flags = flags | MENU_FLAG_CANCEL_RETRY
+            flags = MENU_FLAG_CANCEL_RETRY
         }
-        return flags
+        if state.dispatch_queued { return flags }
+        state.dispatch_queued = true
+        return flags | MENU_FLAG_ENQUEUE_DISPATCH
     }
 
     if event == MENU_EVENT_MANUAL_REFRESH {

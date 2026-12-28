@@ -281,6 +281,41 @@ test "source event and manual refresh cancel a pending retry and recover" {
     assert !state.retrying
 }
 
+test "source after failed manual read cancels retry while reusing queued dispatch" {
+    let state = menu_initial()
+    assert menu_transition(mut state, T_EVT_START_AUTO, t_good_80()) == (T_F_READ | T_F_RENDER)
+    assert menu_transition(mut state, T_EVT_DONE, t_good_80()) == T_F_RENDER
+    assert !state.stale
+    assert !state.retrying
+
+    // A source queues the one dispatch; a manual read consumes pending but leaves that
+    // dispatch queued. Its failure arms the 5 s retry.
+    assert menu_transition(mut state, T_EVT_SOURCE, t_good_80()) == T_F_ENQUEUE
+    assert menu_transition(mut state, T_EVT_MANUAL, t_good_80()) == T_F_READ
+    assert menu_transition(mut state, T_EVT_DONE, t_unavailable_ac()) == (T_F_RENDER | T_F_RETRY5)
+    assert state.stale
+    assert state.retrying
+    assert state.automatic
+
+    // The next accepted source reuses the queued dispatch and still cancels the retry.
+    assert menu_transition(mut state, T_EVT_SOURCE, t_good_80()) == T_F_CANCEL
+    assert !state.retrying
+    assert state.pending
+    assert state.automatic
+
+    // The stale retry callback is ignored; the queued dispatch starts exactly one read.
+    assert menu_transition(mut state, T_EVT_RETRY, t_good_80()) == 0u32
+    assert !state.retrying
+    assert menu_transition(mut state, T_EVT_DISPATCH, t_good_80()) == T_F_READ
+    assert menu_transition(mut state, T_EVT_DISPATCH, t_good_80()) == 0u32
+    assert menu_transition(mut state, T_EVT_DONE, t_good_80()) == T_F_RENDER
+    assert !state.stale
+    assert !state.retrying
+    assert state.reading == t_good_80()
+    assert menu_transition(mut state, T_EVT_RETRY, t_discharging_45()) == 0u32
+    assert state.reading == t_good_80()
+}
+
 test "sleep cancels retry timer, marks data stale, and duplicate wake does not duplicate reads" {
     let state = menu_initial()
     assert menu_transition(mut state, T_EVT_START_AUTO, t_unavailable_ac()) == (T_F_READ | T_F_RENDER)
