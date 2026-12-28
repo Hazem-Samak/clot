@@ -1,0 +1,31 @@
+namespace policy
+
+test "replayed thermal samples across supported thresholds and extremes stay bounded" {
+    let decisions = 0u64
+    for trip in 35..46 {
+        let config = ThermalConfig { hot_trip_centi_c: trip.to_i64() * 100, cool_margin_centi_c: 200, dwell_s: 60 }
+        let first = ThermalInput { now_s: 10, temperature_centi_c: .Some(config.hot_trip_centi_c), freshness: .Fresh }
+        let tripped = thermal_step(ThermalGuardState.initial(), config, first)
+        assert tripped.status == .ThermalHold
+        for offset in 0..14003 {
+            let t = offset.to_i64() - 4001
+            let at = ThermalInput { now_s: 70, temperature_centi_c: .Some(t), freshness: .Fresh }
+            let early = at
+            early.now_s = 69
+            let before = thermal_step(tripped.state, config, early)
+            let after = thermal_step(tripped.state, config, at)
+            let initial = thermal_step(ThermalGuardState.initial(), config, at)
+            if t < -4000 || t > 10000 {
+                assert before.status == .Unknown
+                assert after.status == .Unknown
+                assert initial.status == .Unknown
+            } else {
+                assert before.status == .ThermalHold
+                assert (after.status == .Normal) == (t <= config.hot_trip_centi_c - 200)
+                assert (initial.status == .ThermalHold) == (t >= config.hot_trip_centi_c)
+            }
+            decisions += 3
+        }
+    }
+    assert decisions == 462099
+}

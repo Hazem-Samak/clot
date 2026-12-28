@@ -1,0 +1,149 @@
+namespace policy
+
+/// Fixed Clot temperature unit is hundredths of a degree Celsius (centi-°C).
+/// The accepted plausibility range is -40.00..=100.00 °C. These are simulated
+/// integers only: no sensor, unit conversion or live read is performed here.
+pub const THERMAL_MIN_CENTI_C: i64 = -4000
+pub const THERMAL_MAX_CENTI_C: i64 = 10000
+
+/// Configurable thermal hysteresis in hundredths of a degree Celsius.
+/// hot_trip_centi_c: temperature at/above which thermal protection trips.
+/// cool_margin_centi_c: positive margin below the trip; cooling release needs
+///   temperature at/below (hot_trip_centi_c - cool_margin_centi_c).
+/// dwell_s: minimum simulated seconds since the last observed Hot trip before
+///   cooling release is allowed (inclusive boundary).
+@derive(Copy, Eq, Show)
+pub struct ThermalConfig {
+    pub hot_trip_centi_c: i64,
+    pub cool_margin_centi_c: i64,
+    pub dwell_s: u64,
+}
+
+/// Thermal advisory status. Unknown is fail-closed and preserves protection.
+@derive(Copy, Eq, Show)
+pub enum ThermalStatus {
+    Normal,
+    ThermalHold,
+    Unknown,
+}
+
+/// Explicit simulated thermal observation. Freshness applies only to the
+/// temperature sample; an absent, stale, unknown or out-of-range sample is
+/// Unknown and can never release a thermal hold.
+@derive(Copy, Eq, Show)
+pub struct ThermalInput {
+    pub now_s: u64,
+    pub temperature_centi_c: Option<i64>,
+    pub freshness: Freshness,
+}
+
+/// Internal thermal guard history. Private so hold history cannot be edited.
+@derive(Copy, Eq, Show)
+pub struct ThermalGuardState {
+    mode: ThermalMode,
+    last_hot_s: Option<u64>,
+    last_time_s: Option<u64>,
+}
+
+@derive(Copy, Eq, Show)
+priv enum ThermalMode {
+    Normal,
+    Tripped,
+    Cooling,
+}
+
+/// New thermal state plus this step's thermal status.
+@derive(Copy, Eq, Show)
+pub struct ThermalDecision {
+    pub state: ThermalGuardState,
+    pub status: ThermalStatus,
+}
+
+/// Valid when trip is in the accepted range, cool margin is positive, and the
+/// resulting cool threshold is still within the accepted range.
+pub fn ThermalConfig.is_valid(config: ThermalConfig) -> bool {
+    if config.hot_trip_centi_c < THERMAL_MIN_CENTI_C || config.hot_trip_centi_c > THERMAL_MAX_CENTI_C {
+        return false
+    }
+    if config.cool_margin_centi_c <= 0i64 {
+        return false
+    }
+    config.cool_margin_centi_c <= config.hot_trip_centi_c - THERMAL_MIN_CENTI_C
+}
+
+/// Fresh thermal state with no valid history.
+pub fn ThermalGuardState.initial() -> ThermalGuardState {
+    ThermalGuardState {
+        mode: ThermalMode.Normal,
+        last_hot_s: .None,
+        last_time_s: .None,
+    }
+}
+
+priv fn thermal_elapsed_at_least(now_s: u64, since_s: u64, dwell_s: u64) -> bool {
+    if now_s < since_s { return false }
+    now_s - since_s >= dwell_s
+}
+
+/// One deterministic simulated thermal step.
+///
+/// Precedence: invalid config -> Unknown without changing state; clock
+/// regression -> Unknown without changing state; otherwise last_time advances
+/// even on unusable samples so history cannot be rewound.
+///
+/// A fresh valid sample in range at/above hot_trip trips (or renews) ThermalHold
+/// and records last_hot_s. A fresh valid sample at/below trip - cool margin can
+/// release to Normal only when now - last_hot_s >= dwell_s (inclusive). Samples
+/// inside the hysteresis band stay ThermalHold. Repeated Hot samples renew the
+/// dwell from that Hot time; cooling does not extend it. Missing, stale,
+/// invalid or out-of-range temperature returns Unknown and preserves the guard.
+pub fn thermal_step(
+    state: ThermalGuardState,
+    config: ThermalConfig,
+    input: ThermalInput,
+) -> ThermalDecision {
+    if !ThermalConfig.is_valid(config) {
+        return ThermalDecision { state, status: ThermalStatus.Unknown }
+    }
+    if state.last_time_s is .Some(previous) && input.now_s < previous {
+        return ThermalDecision { state, status: ThermalStatus.Unknown }
+    }
+    let next = state
+    next.last_time_s = .Some(input.now_s)
+
+    let valid_sample = match input.temperature_centi_c {
+        .Some(value) => input.freshness == Freshness.Fresh
+            && value >= THERMAL_MIN_CENTI_C
+            && value <= THERMAL_MAX_CENTI_C,
+        .None => false,
+    }
+    if !valid_sample {
+        return ThermalDecision { state: next, status: ThermalStatus.Unknown }
+    }
+    let .Some(temperature) = input.temperature_centi_c else {
+        return ThermalDecision { state: next, status: ThermalStatus.Unknown }
+    }
+
+    if temperature >= config.hot_trip_centi_c {
+        next.mode = ThermalMode.Tripped
+        next.last_hot_s = .Some(input.now_s)
+        return ThermalDecision { state: next, status: ThermalStatus.ThermalHold }
+    }
+
+    if next.mode != ThermalMode.Normal {
+        let cool_threshold = config.hot_trip_centi_c - config.cool_margin_centi_c
+        let hot_at = match next.last_hot_s {
+            .Some(value) => value,
+            .None => input.now_s,
+        }
+        if temperature <= cool_threshold && thermal_elapsed_at_least(input.now_s, hot_at, config.dwell_s) {
+            next.mode = ThermalMode.Normal
+            next.last_hot_s = .None
+            return ThermalDecision { state: next, status: ThermalStatus.Normal }
+        }
+        next.mode = ThermalMode.Cooling
+        return ThermalDecision { state: next, status: ThermalStatus.ThermalHold }
+    }
+
+    ThermalDecision { state: next, status: ThermalStatus.Normal }
+}

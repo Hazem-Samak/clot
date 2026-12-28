@@ -1,0 +1,542 @@
+namespace policy
+
+priv fn top_up_test_capability(limit: u64, expires_at_s: u64) -> TopUpCapability {
+    TopUpCapability {
+        verified_os_expiry: true, safe_cancellation: true,
+        token_id: 42u64, baseline_limit: limit, expires_at_s,
+    }
+}
+
+priv fn top_up_test_request(limit: u64, expires_at_s: u64) -> TopUpRequest {
+    TopUpRequest { consent: true, capability: top_up_test_capability(limit, expires_at_s) }
+}
+
+priv fn top_up_test_input(now_s: u64, level: u64) -> TopUpInput {
+    TopUpInput {
+        hold_confirmed: true, now_s, level: .Some(level), freshness: Freshness.Fresh,
+        power: PowerState.Connected, thermal: ThermalState.Normal,
+        active: TopUpOwnerReadback.None, os_event: TopUpOsEvent.None,
+        os_freshness: Freshness.Fresh,
+        saved_limit: 80u64, native_offered: true, enabled: true,
+        registration_matches: true, settings_match: true,
+        settings_freshness: Freshness.Fresh,
+        override_readback: TopUpOverrideReadback.Clear,
+    }
+}
+
+priv fn top_up_test_hold(now_s: u64, limit: u64) -> TopUpInput {
+    let input = top_up_test_input(now_s, limit)
+    input.saved_limit = limit
+    input
+}
+
+priv fn top_up_test_review_is(state: TopUpState, reason: TopUpReviewReason) -> bool {
+    match state { .Review(found) => found == reason, _ => false }
+}
+
+priv fn top_up_test_done_is(state: TopUpState, reason: TopUpDoneReason) -> bool {
+    match state { .Done(found) => found == reason, _ => false }
+}
+
+priv fn top_up_test_cancelling_is(state: TopUpState, reason: TopUpDoneReason) -> bool {
+    match state { .Cancelling(_, _, found) => found == reason, _ => false }
+}
+
+priv fn top_up_test_refused(decision: TopUpDecision, refusal: TopUpStartRefusal) {
+    assert decision.refusal == .Some(refusal)
+    assert decision.state == TopUpState.Idle
+    assert decision.intent == TopUpIntent.None
+}
+
+priv fn top_up_test_started(limit: u64, expires_at_s: u64) -> TopUpState {
+    let decision = top_up_start(
+        TopUpState.Idle, top_up_test_request(limit, expires_at_s), top_up_test_hold(0u64, limit))
+    assert decision.state is .Proposed(_)
+    assert decision.intent == TopUpIntent.Propose(42u64, limit, expires_at_s)
+    assert decision.refusal == .None
+    decision.state
+}
+
+priv fn top_up_test_active(limit: u64, expires_at_s: u64) -> TopUpState {
+    let started = top_up_test_started(limit, expires_at_s)
+    let input = top_up_test_hold(1u64, limit)
+    input.active = TopUpOwnerReadback.Owner(42u64)
+    let decision = top_up_step(started, input)
+    assert decision.state is .Active(_)
+    assert decision.intent == TopUpIntent.None
+    decision.state
+}
+
+priv fn top_up_test_expect_safety_cancel(state: TopUpState, input: TopUpInput) {
+    let cancelling = top_up_step(state, input)
+    assert top_up_test_cancelling_is(cancelling.state, .SafetyCancelled)
+    assert cancelling.intent == TopUpIntent.Cancel(42u64)
+    let inactive = top_up_test_input(input.now_s + 1u64, 80u64)
+    let done = top_up_step(cancelling.state, inactive)
+    assert top_up_test_done_is(done.state, .SafetyCancelled)
+    assert done.intent == TopUpIntent.None
+}
+
+test "start gates: consent, verified capability, baseline/settings, fresh AC hold, safety and ownership" {
+    for limit in [80u64, 85u64, 90u64, 95u64] {
+        let decision = top_up_start(
+            TopUpState.Idle, top_up_test_request(limit, 1000u64), top_up_test_hold(0u64, limit))
+        assert decision.state is .Proposed(_)
+        assert decision.intent == TopUpIntent.Propose(42u64, limit, 1000u64)
+        assert decision.refusal == .None
+    }
+
+    let no_consent = TopUpRequest { consent: false, capability: top_up_test_capability(80u64, 1000u64) }
+    top_up_test_refused(
+        top_up_start(TopUpState.Idle, no_consent, top_up_test_hold(0u64, 80u64)), .NoConsent)
+
+    let no_expiry = top_up_test_capability(80u64, 1000u64)
+    no_expiry.verified_os_expiry = false
+    top_up_test_refused(
+        top_up_start(TopUpState.Idle, TopUpRequest { consent: true, capability: no_expiry }, top_up_test_hold(0u64, 80u64)),
+        .UnverifiedCapability)
+
+    let unsafe_cancel = top_up_test_capability(80u64, 1000u64)
+    unsafe_cancel.safe_cancellation = false
+    top_up_test_refused(
+        top_up_start(TopUpState.Idle, TopUpRequest { consent: true, capability: unsafe_cancel }, top_up_test_hold(0u64, 80u64)),
+        .UnverifiedCapability)
+
+    let zero_token = top_up_test_capability(80u64, 1000u64)
+    zero_token.token_id = 0u64
+    top_up_test_refused(
+        top_up_start(TopUpState.Idle, TopUpRequest { consent: true, capability: zero_token }, top_up_test_hold(0u64, 80u64)),
+        .InvalidToken)
+
+    let expired = top_up_test_input(10u64, 80u64)
+    top_up_test_refused(
+        top_up_start(TopUpState.Idle, top_up_test_request(80u64, 10u64), expired), .InvalidDeadline)
+
+    let tight_expiry = top_up_test_input(0u64, 80u64)
+    top_up_test_refused(
+        top_up_start(TopUpState.Idle, top_up_test_request(80u64, 4u64), tight_expiry), .InvalidDeadline)
+
+    let overflow = top_up_test_input(std.u64.MAX - 4u64, 80u64)
+    top_up_test_refused(
+        top_up_start(TopUpState.Idle, top_up_test_request(80u64, std.u64.MAX), overflow), .Overflow)
+
+    let wrong_baseline = top_up_test_input(0u64, 80u64)
+    top_up_test_refused(
+        top_up_start(TopUpState.Idle, top_up_test_request(85u64, 1000u64), wrong_baseline), .IneligibleSettings)
+
+    let bad_saved = top_up_test_input(0u64, 100u64)
+    bad_saved.saved_limit = 75u64
+    top_up_test_refused(
+        top_up_start(TopUpState.Idle, top_up_test_request(80u64, 1000u64), bad_saved), .IneligibleSettings)
+
+    let not_offered = top_up_test_hold(0u64, 80u64)
+    not_offered.native_offered = false
+    top_up_test_refused(
+        top_up_start(TopUpState.Idle, top_up_test_request(80u64, 1000u64), not_offered), .IneligibleSettings)
+
+    let disabled = top_up_test_hold(0u64, 80u64)
+    disabled.enabled = false
+    top_up_test_refused(
+        top_up_start(TopUpState.Idle, top_up_test_request(80u64, 1000u64), disabled), .IneligibleSettings)
+
+    let bad_registration = top_up_test_hold(0u64, 80u64)
+    bad_registration.registration_matches = false
+    top_up_test_refused(
+        top_up_start(TopUpState.Idle, top_up_test_request(80u64, 1000u64), bad_registration), .IneligibleSettings)
+
+    let bad_settings = top_up_test_hold(0u64, 80u64)
+    bad_settings.settings_match = false
+    top_up_test_refused(
+        top_up_start(TopUpState.Idle, top_up_test_request(80u64, 1000u64), bad_settings), .IneligibleSettings)
+
+    let stale_settings = top_up_test_hold(0u64, 80u64)
+    stale_settings.settings_freshness = Freshness.Stale
+    top_up_test_refused(
+        top_up_start(TopUpState.Idle, top_up_test_request(80u64, 1000u64), stale_settings), .StaleEvidence)
+
+    let stale_os = top_up_test_hold(0u64, 80u64)
+    stale_os.os_freshness = Freshness.Stale
+    top_up_test_refused(
+        top_up_start(TopUpState.Idle, top_up_test_request(80u64, 1000u64), stale_os), .StaleEvidence)
+
+    let busy = top_up_test_hold(0u64, 80u64)
+    busy.active = TopUpOwnerReadback.Owner(42u64)
+    top_up_test_refused(
+        top_up_start(TopUpState.Idle, top_up_test_request(80u64, 1000u64), busy), .OwnershipConflict)
+
+    let unknown_os = top_up_test_hold(0u64, 80u64)
+    unknown_os.os_event = TopUpOsEvent.Unknown
+    top_up_test_refused(
+        top_up_start(TopUpState.Idle, top_up_test_request(80u64, 1000u64), unknown_os), .OwnershipConflict)
+
+    let not_at_limit = top_up_test_input(0u64, 79u64)
+    top_up_test_refused(
+        top_up_start(TopUpState.Idle, top_up_test_request(80u64, 1000u64), not_at_limit), .UnsafeEnvironment)
+
+    let unplugged = top_up_test_hold(0u64, 80u64)
+    unplugged.power = PowerState.Disconnected
+    top_up_test_refused(
+        top_up_start(TopUpState.Idle, top_up_test_request(80u64, 1000u64), unplugged), .UnsafeEnvironment)
+
+    let stale_battery = top_up_test_hold(0u64, 80u64)
+    stale_battery.freshness = Freshness.Stale
+    top_up_test_refused(
+        top_up_start(TopUpState.Idle, top_up_test_request(80u64, 1000u64), stale_battery), .UnsafeEnvironment)
+
+    let hot = top_up_test_hold(0u64, 80u64)
+    hot.thermal = ThermalState.Hot
+    top_up_test_refused(
+        top_up_start(TopUpState.Idle, top_up_test_request(80u64, 1000u64), hot), .UnsafeEnvironment)
+
+    let conflict = top_up_test_hold(0u64, 80u64)
+    conflict.conflict_present = true
+    top_up_test_refused(
+        top_up_start(TopUpState.Idle, top_up_test_request(80u64, 1000u64), conflict), .UnsafeEnvironment)
+
+    let override = top_up_test_hold(0u64, 80u64)
+    override.override_readback = TopUpOverrideReadback.Unknown
+    top_up_test_refused(
+        top_up_start(TopUpState.Idle, top_up_test_request(80u64, 1000u64), override), .UnsafeEnvironment)
+
+    let accepted = top_up_start(
+        TopUpState.Idle, top_up_test_request(80u64, 1000u64), top_up_test_hold(0u64, 80u64))
+    let again = top_up_start(
+        accepted.state, top_up_test_request(80u64, 1000u64), top_up_test_hold(1u64, 80u64))
+    assert again.refusal == .Some(TopUpStartRefusal.AlreadySpent)
+    assert again.intent == TopUpIntent.None
+}
+
+test "acknowledgment needs fresh independent OS active token, never battery/override inference, one proposal" {
+    let started = top_up_test_started(80u64, 1000u64)
+    let battery_only = top_up_test_hold(1u64, 80u64)
+    let waiting = top_up_step(started, battery_only)
+    assert waiting.state is .Proposed(_)
+    assert waiting.intent == TopUpIntent.None
+
+    let foreign = top_up_test_hold(1u64, 80u64)
+    foreign.active = TopUpOwnerReadback.Owner(99u64)
+    let foreign_result = top_up_step(started, foreign)
+    assert top_up_test_review_is(foreign_result.state, .OwnershipChanged)
+    assert foreign_result.intent == TopUpIntent.None
+
+    let unknown = top_up_test_hold(1u64, 80u64)
+    unknown.active = TopUpOwnerReadback.Unknown
+    let unknown_result = top_up_step(started, unknown)
+    assert top_up_test_review_is(unknown_result.state, .EvidenceUncertain)
+    assert unknown_result.intent == TopUpIntent.None
+
+    let stale_os = top_up_test_hold(1u64, 80u64)
+    stale_os.active = TopUpOwnerReadback.Owner(42u64)
+    stale_os.os_freshness = Freshness.Stale
+    let stale_result = top_up_step(started, stale_os)
+    assert top_up_test_review_is(stale_result.state, .StaleEvidence)
+    assert stale_result.intent == TopUpIntent.None
+
+    let repeated = top_up_step(started, top_up_test_hold(0u64, 80u64))
+    assert top_up_test_review_is(repeated.state, .TimeUncertain)
+
+    let acknowledged = top_up_step(started, {
+        let input = top_up_test_hold(1u64, 80u64)
+        input.active = TopUpOwnerReadback.Owner(42u64)
+        input
+    })
+    assert acknowledged.state is .Active(_)
+    assert acknowledged.intent == TopUpIntent.None
+    let held = top_up_step(acknowledged.state, {
+        let input = top_up_test_input(2u64, 82u64)
+        input.active = TopUpOwnerReadback.Owner(42u64)
+        input
+    })
+    assert held.state is .Active(_)
+    assert held.intent == TopUpIntent.None
+
+    let timed_out = top_up_step(started, top_up_test_hold(5u64, 80u64))
+    assert top_up_test_review_is(timed_out.state, .AckTimeout)
+    assert timed_out.intent == TopUpIntent.None
+
+    let late_ack = top_up_step(started, {
+        let input = top_up_test_hold(5u64, 80u64)
+        input.active = TopUpOwnerReadback.Owner(42u64)
+        input
+    })
+    assert top_up_test_review_is(late_ack.state, .AckTimeout)
+    assert late_ack.intent == TopUpIntent.None
+}
+
+test "explicit OS final events conclude safely only with fresh saved baseline and inactive token" {
+    let events: [TopUpOsEvent; 3] = [TopUpOsEvent.Expired, TopUpOsEvent.OwnerDisconnected, TopUpOsEvent.NormalReturn]
+    let reasons: [TopUpDoneReason; 3] = [TopUpDoneReason.Expired, TopUpDoneReason.OwnerDisconnected, TopUpDoneReason.NormalReturn]
+    let limits: [u64; 3] = [80u64, 85u64, 90u64]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let active = top_up_test_active(limits[i], 1000u64)
+        let input = top_up_test_hold(2u64, limits[i])
+        input.os_event = events[i]
+        input.event_token = .Some(42)
+        if events[i] == .Expired { input.now_s = 1000 }
+        let done = top_up_step(active, input)
+        assert top_up_test_done_is(done.state, reasons[i])
+        assert done.intent == TopUpIntent.None
+        let terminal = top_up_step(done.state, top_up_test_input(3u64, limits[i]))
+        assert top_up_test_done_is(terminal.state, reasons[i])
+        assert terminal.intent == TopUpIntent.None
+        i += 1u64
+    }
+
+    let active = top_up_test_active(80u64, 1000u64)
+    let still_active = top_up_test_hold(2u64, 80u64)
+    still_active.os_event = TopUpOsEvent.NormalReturn
+    still_active.active = TopUpOwnerReadback.Owner(42u64)
+    let conflict = top_up_step(active, still_active)
+    assert top_up_test_review_is(conflict.state, .EvidenceUncertain)
+    assert conflict.intent == TopUpIntent.None
+
+    let stale_saved = top_up_test_hold(2u64, 80u64)
+    stale_saved.os_event = TopUpOsEvent.OwnerDisconnected
+    stale_saved.settings_freshness = Freshness.Stale
+    let stale_result = top_up_step(active, stale_saved)
+    assert top_up_test_review_is(stale_result.state, .StaleEvidence)
+
+    let changed_saved = top_up_test_hold(2u64, 80u64)
+    changed_saved.os_event = TopUpOsEvent.Expired
+    changed_saved.saved_limit = 85u64
+    let changed_result = top_up_step(active, changed_saved)
+    assert top_up_test_review_is(changed_result.state, .SettingsChanged)
+
+    let unknown_event = top_up_test_hold(2u64, 80u64)
+    unknown_event.os_event = TopUpOsEvent.Unknown
+    let unknown_result = top_up_step(active, unknown_event)
+    assert top_up_test_review_is(unknown_result.state, .EvidenceUncertain)
+
+    let inactive_without_event = top_up_step(active, top_up_test_hold(2u64, 80u64))
+    assert top_up_test_review_is(inactive_without_event.state, .OwnershipChanged)
+
+    let expiry_active = top_up_test_active(80u64, 10u64)
+    let at_expiry = top_up_test_hold(10u64, 80u64)
+    at_expiry.active = TopUpOwnerReadback.Owner(42u64)
+    let expired_missed = top_up_step(expiry_active, at_expiry)
+    assert top_up_test_review_is(expired_missed.state, .ExpiryMissed)
+    assert expired_missed.intent == TopUpIntent.None
+
+    let expiry_event = top_up_test_active(80u64, 10u64)
+    let expired_event = top_up_test_hold(10u64, 80u64)
+    expired_event.os_event = TopUpOsEvent.Expired
+    expired_event.event_token = .Some(42)
+    let concluded = top_up_step(expiry_event, expired_event)
+    assert top_up_test_done_is(concluded.state, .Expired)
+
+    let restart = top_up_start(
+        concluded.state, top_up_test_request(80u64, 1000u64), top_up_test_hold(11u64, 80u64))
+    assert restart.refusal == .Some(TopUpStartRefusal.AlreadySpent)
+    assert restart.intent == TopUpIntent.None
+}
+
+test "user and safety cancellation emit one token-scoped cancel and await fresh inactive evidence" {
+    let active = top_up_test_active(80u64, 1000u64)
+    let user_cancel = top_up_test_hold(2u64, 80u64)
+    user_cancel.active = TopUpOwnerReadback.Owner(42u64)
+    user_cancel.cancelled = true
+    let cancelling = top_up_step(active, user_cancel)
+    assert top_up_test_cancelling_is(cancelling.state, .UserCancelled)
+    assert cancelling.intent == TopUpIntent.Cancel(42u64)
+    let no_retry = top_up_step(cancelling.state, {
+        let input = top_up_test_input(3u64, 81u64)
+        input.active = TopUpOwnerReadback.Owner(42u64)
+        input
+    })
+    assert top_up_test_cancelling_is(no_retry.state, .UserCancelled)
+    assert no_retry.intent == TopUpIntent.None
+    let done = top_up_step(no_retry.state, top_up_test_hold(4u64, 80u64))
+    assert top_up_test_done_is(done.state, .UserCancelled)
+    assert done.intent == TopUpIntent.None
+
+    let conflict_active = top_up_test_active(80u64, 1000u64)
+    let conflict = top_up_test_hold(2u64, 80u64)
+    conflict.active = TopUpOwnerReadback.Owner(42u64)
+    conflict.conflict_present = true
+    top_up_test_expect_safety_cancel(conflict_active, conflict)
+
+    let heat_active = top_up_test_active(80u64, 1000u64)
+    let heat = top_up_test_hold(2u64, 80u64)
+    heat.active = TopUpOwnerReadback.Owner(42u64)
+    heat.thermal = ThermalState.Hot
+    top_up_test_expect_safety_cancel(heat_active, heat)
+
+    let override_active = top_up_test_active(80u64, 1000u64)
+    let override = top_up_test_hold(2u64, 80u64)
+    override.active = TopUpOwnerReadback.Owner(42u64)
+    override.override_readback = TopUpOverrideReadback.Unknown
+    top_up_test_expect_safety_cancel(override_active, override)
+
+    let power_active = top_up_test_active(80u64, 1000u64)
+    let power = top_up_test_hold(2u64, 80u64)
+    power.active = TopUpOwnerReadback.Owner(42u64)
+    power.power = PowerState.Disconnected
+    top_up_test_expect_safety_cancel(power_active, power)
+
+    let stale_active = top_up_test_active(80u64, 1000u64)
+    let stale_battery = top_up_test_hold(2u64, 80u64)
+    stale_battery.active = TopUpOwnerReadback.Owner(42u64)
+    stale_battery.freshness = Freshness.Stale
+    top_up_test_expect_safety_cancel(stale_active, stale_battery)
+
+    let invalid_active = top_up_test_active(80u64, 1000u64)
+    let invalid_battery = top_up_test_input(2u64, 101u64)
+    invalid_battery.active = TopUpOwnerReadback.Owner(42u64)
+    top_up_test_expect_safety_cancel(invalid_active, invalid_battery)
+
+    let unowned = top_up_test_active(80u64, 1000u64)
+    let unowned_cancel = top_up_test_hold(2u64, 80u64)
+    unowned_cancel.cancelled = true
+    let unowned_result = top_up_step(unowned, unowned_cancel)
+    assert top_up_test_review_is(unowned_result.state, .OwnershipChanged)
+    assert unowned_result.intent == TopUpIntent.None
+
+    let proposed = top_up_test_started(80u64, 1000u64)
+    let proposed_cancel = top_up_test_hold(1u64, 80u64)
+    proposed_cancel.cancelled = true
+    let proposed_result = top_up_step(proposed, proposed_cancel)
+    assert top_up_test_review_is(proposed_result.state, .CancellationUnconfirmed)
+    assert proposed_result.intent == TopUpIntent.None
+
+    let timeout_active = top_up_test_active(80u64, 1000u64)
+    let timeout_cancel = top_up_test_hold(2u64, 80u64)
+    timeout_cancel.active = TopUpOwnerReadback.Owner(42u64)
+    timeout_cancel.cancelled = true
+    let timeout_stopping = top_up_step(timeout_active, timeout_cancel)
+    let still_owned = top_up_test_hold(12u64, 80u64)
+    still_owned.active = TopUpOwnerReadback.Owner(42u64)
+    let timeout_result = top_up_step(timeout_stopping.state, still_owned)
+    assert top_up_test_review_is(timeout_result.state, .CancelTimeout)
+    assert timeout_result.intent == TopUpIntent.None
+
+    let capped_active = top_up_test_active(80u64, 6u64)
+    let capped_cancel = top_up_test_hold(2u64, 80u64)
+    capped_cancel.active = TopUpOwnerReadback.Owner(42u64)
+    capped_cancel.cancelled = true
+    let capped_stopping = top_up_step(capped_active, capped_cancel)
+    let capped_owned = top_up_test_hold(6u64, 80u64)
+    capped_owned.active = TopUpOwnerReadback.Owner(42u64)
+    let capped_result = top_up_step(capped_stopping.state, capped_owned)
+    assert top_up_test_review_is(capped_result.state, .CancelTimeout)
+}
+
+test "external edits, stale or repeated evidence, ownership changes and overflow fail closed" {
+    let active = top_up_test_active(80u64, 1000u64)
+    let edited = top_up_test_hold(2u64, 80u64)
+    edited.active = TopUpOwnerReadback.Owner(42u64)
+    edited.saved_limit = 85u64
+    let edited_result = top_up_step(active, edited)
+    assert top_up_test_review_is(edited_result.state, .SettingsChanged)
+    assert edited_result.intent == TopUpIntent.None
+    let review_terminal = top_up_step(edited_result.state, top_up_test_hold(3u64, 80u64))
+    assert top_up_test_review_is(review_terminal.state, .SettingsChanged)
+    assert review_terminal.intent == TopUpIntent.None
+    let review_restart = top_up_start(
+        edited_result.state, top_up_test_request(80u64, 1000u64), top_up_test_hold(3u64, 80u64))
+    assert review_restart.refusal == .Some(TopUpStartRefusal.AlreadySpent)
+    assert review_restart.intent == TopUpIntent.None
+
+    let disabled = top_up_test_hold(2u64, 80u64)
+    disabled.active = TopUpOwnerReadback.Owner(42u64)
+    disabled.enabled = false
+    assert top_up_test_review_is(top_up_step(active, disabled).state, .SettingsChanged)
+
+    let stale_os = top_up_test_hold(2u64, 80u64)
+    stale_os.active = TopUpOwnerReadback.Owner(42u64)
+    stale_os.os_freshness = Freshness.Stale
+    assert top_up_test_review_is(top_up_step(active, stale_os).state, .StaleEvidence)
+
+    let stale_settings = top_up_test_hold(2u64, 80u64)
+    stale_settings.active = TopUpOwnerReadback.Owner(42u64)
+    stale_settings.settings_freshness = Freshness.Unknown
+    assert top_up_test_review_is(top_up_step(active, stale_settings).state, .StaleEvidence)
+
+    let repeated = top_up_test_hold(1u64, 80u64)
+    repeated.active = TopUpOwnerReadback.Owner(42u64)
+    assert top_up_test_review_is(top_up_step(active, repeated).state, .TimeUncertain)
+
+    let regressed = top_up_test_hold(0u64, 80u64)
+    regressed.active = TopUpOwnerReadback.Owner(42u64)
+    assert top_up_test_review_is(top_up_step(active, regressed).state, .TimeUncertain)
+
+    let foreign = top_up_test_hold(2u64, 80u64)
+    foreign.active = TopUpOwnerReadback.Owner(99u64)
+    let foreign_result = top_up_step(active, foreign)
+    assert top_up_test_review_is(foreign_result.state, .OwnershipChanged)
+    assert foreign_result.intent == TopUpIntent.None
+
+    let unknown = top_up_test_hold(2u64, 80u64)
+    unknown.active = TopUpOwnerReadback.Unknown
+    assert top_up_test_review_is(top_up_step(active, unknown).state, .EvidenceUncertain)
+
+    let overflow_start = top_up_start(
+        TopUpState.Idle, top_up_test_request(80u64, std.u64.MAX),
+        top_up_test_hold(std.u64.MAX - 4u64, 80u64))
+    assert overflow_start.refusal == .Some(TopUpStartRefusal.Overflow)
+    assert overflow_start.intent == TopUpIntent.None
+
+    let near_max = top_up_start(
+        TopUpState.Idle, top_up_test_request(80u64, std.u64.MAX),
+        top_up_test_hold(std.u64.MAX - 10u64, 80u64))
+    assert near_max.state is .Proposed(_)
+    let ack_near_max = top_up_test_hold(std.u64.MAX - 9u64, 80u64)
+    ack_near_max.active = TopUpOwnerReadback.Owner(42u64)
+    let active_near_max = top_up_step(near_max.state, ack_near_max)
+    assert active_near_max.state is .Active(_)
+    let around_max = top_up_test_hold(std.u64.MAX - 4u64, 80u64)
+    around_max.active = TopUpOwnerReadback.Owner(42u64)
+    around_max.cancelled = true
+    let overflow_cancel = top_up_step(active_near_max.state, around_max)
+    assert top_up_test_review_is(overflow_cancel.state, .Overflow)
+    assert overflow_cancel.intent == TopUpIntent.None
+
+    let cancelling_stale = top_up_test_active(80u64, 1000u64)
+    let cancel = top_up_test_hold(2u64, 80u64)
+    cancel.active = TopUpOwnerReadback.Owner(42u64)
+    cancel.cancelled = true
+    let cancelling = top_up_step(cancelling_stale, cancel)
+    let stale_inactive = top_up_test_hold(3u64, 80u64)
+    stale_inactive.os_freshness = Freshness.Stale
+    let stale_stop = top_up_step(cancelling.state, stale_inactive)
+    assert top_up_test_review_is(stale_stop.state, .StaleEvidence)
+    assert stale_stop.intent == TopUpIntent.None
+}
+
+test "cancelled requests and level alone cannot establish an AC hold" {
+    let request = top_up_test_request(80, 1000)
+    let reading = top_up_test_hold(0, 80)
+    reading.hold_confirmed = false
+    top_up_test_refused(top_up_start(.Idle, request, reading), .UnsafeEnvironment)
+    reading.hold_confirmed = true
+    reading.cancelled = true
+    top_up_test_refused(top_up_start(.Idle, request, reading), .UnsafeEnvironment)
+    reading.cancelled = false
+    top_up_test_refused(top_up_start(.Idle, top_up_test_request(80, std.u64.MAX), reading), .InvalidDeadline)
+}
+
+test "unowned, premature and overdue end events cannot confirm a successful return" {
+    let pending = top_up_test_started(80, 100)
+    let active = top_up_test_active(80, 100)
+    let cancel = top_up_test_hold(2, 80)
+    cancel.active = .Owner(42)
+    cancel.cancelled = true
+    let waiting = top_up_step(active, cancel)
+    for event in [TopUpOsEvent.NormalReturn, .OwnerDisconnected, .Expired] {
+        let reading = top_up_test_hold(3, 80)
+        reading.os_event = event
+        assert top_up_step(active, reading).state is .Review(_)
+        reading.event_token = .Some(41)
+        assert top_up_step(active, reading).state is .Review(_)
+        reading.event_token = .Some(42)
+        assert top_up_step(pending, reading).state is .Review(_)
+        if event == .Expired { assert top_up_step(active, reading).state is .Review(_) }
+        reading.now_s = 12
+        assert top_up_step(waiting.state, reading).state is .Review(_)
+        reading.now_s = 101
+        assert top_up_step(active, reading).state is .Review(_)
+    }
+    let conflict = top_up_test_hold(3, 80)
+    conflict.override_readback = .Unknown
+    assert top_up_step(waiting.state, conflict).state is .Review(_)
+}

@@ -1,0 +1,228 @@
+namespace policy
+
+/// Resolution of a supplied pre-resolved local minute. No clock or calendar is consulted.
+@derive(Copy, Eq, Show)
+pub enum LocalResolution {
+    Unique,
+    Missing,
+    Ambiguous,
+}
+
+/// Explicit supplied local minute. Zone is an opaque equality token, not a live timezone.
+@derive(Copy, Eq, Show)
+pub struct LocalMinute {
+    pub minute: u64,
+    pub zone_id: u64,
+    pub resolution: LocalResolution,
+}
+
+/// Immutable snapshot for one local departure. Target, baseline and any
+/// proposed limit use only the native stepped values 80, 85, 90 and 95 percent.
+@derive(Eq, Show)
+pub struct ScheduleConfig {
+    pub occurrence_id: u64,
+    pub departure: LocalMinute,
+    pub target_pct: u64,
+    pub baseline_limit_pct: u64,
+    pub initial_level_pct: u64,
+    pub rate_pct_per_hour: u64,
+    pub buffer_min: u64,
+}
+
+/// Explicit synthetic observation. No sensor, clock, power or settings access.
+@derive(Copy, Eq, Show)
+pub struct ScheduleObservation {
+    pub now: LocalMinute,
+    pub freshness: Freshness,
+    pub power: PowerState,
+    pub thermal: ThermalState,
+    pub battery_pct: Option<u64>,
+    pub saved_limit_pct: u64,
+    pub override_active: bool,
+    pub cancelled: bool,
+    pub slept: bool,
+    pub clock_jumped: bool,
+}
+
+/// Descriptive outcomes only. None is a command or actuator request.
+@derive(Copy, Eq, Show)
+pub enum ScheduleOutcome {
+    Pending,
+    Proposed,
+    TargetReached,
+    CoveredByLimit,
+    SkippedMissing,
+    SkippedAmbiguous,
+    SkippedZone,
+    CancelledStale,
+    CancelledThermal,
+    CancelledNoAC,
+    CancelledExplicit,
+    CancelledSleep,
+    CancelledClockJump,
+    CancelledBaseline,
+    CancelledOverride,
+    CancelledConfigChanged,
+    CancelledLate,
+    CancelledData,
+    Duplicate,
+    Superseded,
+    Invalid,
+}
+
+/// Non-executable review proposal. It expires after the planned minute.
+@derive(Copy, Eq, Show)
+pub struct ScheduleProposal {
+    pub occurrence_id: u64,
+    pub target_pct: u64,
+    pub issued_at_minute: u64,
+    pub expires_at_minute: u64,
+}
+
+/// Keep the complete snapshot only while pending. A finished occurrence
+/// retains its ID so repeated or older events cannot revive it.
+@derive(Eq, Show)
+pub struct ScheduleState {
+    occurrence_id: u64,
+    pending: Option<ScheduleConfig>,
+    last_minute: u64,
+}
+
+/// Next state plus descriptive outcome and, at most once, a review proposal.
+@derive(Eq, Show)
+pub struct ScheduleDecision {
+    pub state: ScheduleState,
+    pub outcome: ScheduleOutcome,
+    pub proposal: Option<ScheduleProposal>,
+}
+
+priv fn schedule_closed(id: u64) -> ScheduleState {
+    ScheduleState { occurrence_id: id, pending: .None, last_minute: 0 }
+}
+
+pub fn ScheduleState.initial() -> ScheduleState {
+    schedule_closed(0)
+}
+
+priv fn schedule_native_limit(value: u64) -> bool {
+    value == 80u64 || value == 85u64 || value == 90u64 || value == 95u64
+}
+
+priv fn schedule_rate_valid(rate_pct_per_hour: u64) -> bool {
+    rate_pct_per_hour >= 1u64 && rate_pct_per_hour <= 100u64
+}
+
+/// Conservative lead from the supplied initial level: ceiling(deficit * 60 / rate)
+/// plus buffer. Already-met targets use zero charging minutes. Invalid target, level,
+/// bounded rate (1..=100 percent/hour) or u64 overflow returns None.
+pub fn schedule_lead_minutes(
+    target_pct: u64,
+    initial_level_pct: u64,
+    rate_pct_per_hour: u64,
+    buffer_min: u64,
+) -> Option<u64> {
+    if !schedule_native_limit(target_pct) || initial_level_pct > 100u64 ||
+        !schedule_rate_valid(rate_pct_per_hour) {
+        return .None
+    }
+    let minutes = 0u64
+    if initial_level_pct < target_pct {
+        let deficit = target_pct - initial_level_pct
+        let numerator = deficit * 60u64
+        minutes = numerator / rate_pct_per_hour
+        if numerator % rate_pct_per_hour != 0u64 {
+            minutes += 1u64
+        }
+    }
+    if buffer_min > std.u64.MAX - minutes {
+        return .None
+    }
+    .Some(minutes + buffer_min)
+}
+
+/// A review proposal is active only in [issued_at_minute, expires_at_minute).
+pub fn ScheduleProposal.is_active_at(proposal: ScheduleProposal, minute: u64) -> bool {
+    minute >= proposal.issued_at_minute && minute < proposal.expires_at_minute
+}
+
+priv fn schedule_plain_decision(
+    state: ScheduleState,
+    outcome: ScheduleOutcome,
+) -> ScheduleDecision {
+    ScheduleDecision { state: state.clone(), outcome, proposal: .None }
+}
+
+/// One pure deterministic simulated event at a supplied local minute.
+///
+/// A new or newer nonzero occurrence id starts a fresh plan and supersedes older
+/// occurrences. Reusing a pending occurrence id with any changed config field cancels
+/// permanently. Same config advances; replaying a finished occurrence returns Duplicate.
+/// An older occurrence id returns Superseded. Missing or ambiguous minutes, changed zone,
+/// stale data, lost AC, explicit cancellation, sleep, clock jump/regression, saved-limit
+/// edit, concurrent override or unusable battery data cancels before any Pending result.
+/// Only an event exactly at the planned minute can produce one proposal.
+/// Late events never catch up.
+pub fn schedule_step(
+    state: ScheduleState,
+    config: ScheduleConfig,
+    observation: ScheduleObservation,
+) -> ScheduleDecision {
+    let id = config.occurrence_id
+    if id == 0 { return schedule_plain_decision(state, .Invalid) }
+    if id < state.occurrence_id { return schedule_plain_decision(state, .Superseded) }
+
+    let closed = schedule_closed(id)
+    if id == state.occurrence_id {
+        let .Some(snapshot) = state.pending else { return schedule_plain_decision(state, .Duplicate) }
+        if snapshot != config { return schedule_plain_decision(closed, .CancelledConfigChanged) }
+    }
+    if !schedule_native_limit(config.baseline_limit_pct) {
+        return schedule_plain_decision(closed, .Invalid)
+    }
+    let .Some(lead) = schedule_lead_minutes(
+        config.target_pct, config.initial_level_pct, config.rate_pct_per_hour, config.buffer_min,
+    ) else { return schedule_plain_decision(closed, .Invalid) }
+    let departure = config.departure
+    if observation.now.zone_id != departure.zone_id { return schedule_plain_decision(closed, .SkippedZone) }
+    for resolution in [departure.resolution, observation.now.resolution] {
+        if resolution == .Missing { return schedule_plain_decision(closed, .SkippedMissing) }
+        if resolution == .Ambiguous { return schedule_plain_decision(closed, .SkippedAmbiguous) }
+    }
+    let now = observation.now.minute
+    if observation.cancelled { return schedule_plain_decision(closed, .CancelledExplicit) }
+    if observation.slept { return schedule_plain_decision(closed, .CancelledSleep) }
+    if observation.clock_jumped || (id == state.occurrence_id && now < state.last_minute) {
+        return schedule_plain_decision(closed, .CancelledClockJump)
+    }
+    if observation.freshness != .Fresh { return schedule_plain_decision(closed, .CancelledStale) }
+    if observation.power != .Connected { return schedule_plain_decision(closed, .CancelledNoAC) }
+    if observation.thermal != .Normal { return schedule_plain_decision(closed, .CancelledThermal) }
+    if observation.saved_limit_pct != config.baseline_limit_pct {
+        return schedule_plain_decision(closed, .CancelledBaseline)
+    }
+    if observation.override_active { return schedule_plain_decision(closed, .CancelledOverride) }
+    let .Some(level) = observation.battery_pct else { return schedule_plain_decision(closed, .CancelledData) }
+    if level > 100 { return schedule_plain_decision(closed, .CancelledData) }
+    if config.initial_level_pct >= config.target_pct {
+        return schedule_plain_decision(closed, .TargetReached)
+    }
+    if lead > departure.minute { return schedule_plain_decision(closed, .Invalid) }
+    // A positive deficit always costs at least one minute, so planned + 1 fits.
+    let planned = departure.minute - lead
+    if now > planned { return schedule_plain_decision(closed, .CancelledLate) }
+    if level >= config.target_pct { return schedule_plain_decision(closed, .TargetReached) }
+    // Never propose a lower or redundant ceiling for a departure.
+    if config.baseline_limit_pct >= config.target_pct {
+        return schedule_plain_decision(closed, .CoveredByLimit)
+    }
+    if now < planned {
+        let next = ScheduleState { occurrence_id: id, pending: .Some(config.clone()), last_minute: now }
+        return schedule_plain_decision(next, .Pending)
+    }
+
+    let proposal = ScheduleProposal {
+        occurrence_id: id, target_pct: config.target_pct,
+        issued_at_minute: planned, expires_at_minute: planned + 1,
+    }
+    ScheduleDecision { state: closed, outcome: .Proposed, proposal: .Some(proposal) }
+}
