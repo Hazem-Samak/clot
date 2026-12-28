@@ -119,9 +119,11 @@ depends on macOS. This feature cannot suspend or resume charging.
 
 ## Before enabling more control
 
-The [plugged-in trial plan](plugged-in-charge-limit.md) separates the saved
-target, registration and observed charging state. The first candidate is a
-single small raise from an existing hold, with a known manual recovery path.
+In [one supervised trial](plugged-in-charge-limit.md#phase-41-one-supervised-raise-on-ac),
+an isolated build raised the saved limit from 80% to 85% on AC. Both manual
+registrations followed the change. We did not observe the battery charge
+toward 85% or stop there. The owner restored 80% while unplugged. Direct
+edits in the regular preview still require battery power.
 Lowering a target below the present level can make macOS use battery power
 on AC. It needs a separate test. Neither case enables a background writer.
 

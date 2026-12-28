@@ -11,6 +11,28 @@
 > confirmed that this host reports two manual registrations at 80% on AC.
 > Direct changes from Clot still require battery power.
 
+## Phase 41: one supervised raise on AC
+
+On 28 December 2026 an isolated preview based on `b969565` completed one
+user-confirmed change on the host described below. The **saved limit and
+manual registrations changed**. Whether the charger would enforce the
+higher target remains open.
+
+| Step | Observations |
+| --- | --- |
+| Before | On AC at 80%, charging stopped. Battery Settings, the saved-limit reader and two manual registrations agreed on 80%. |
+| Raise | The owner confirmed 80% → 85% once and reported the success notice. A fresh `--saved-only` process returned 85% from two clients. Both manual registrations and Battery Settings showed 85%. |
+| Observation | The battery still showed 80% on AC at the last sample. The five-minute window started at launch. Only a short interval remained after confirmation. |
+| Recovery | With the trial closed and the Mac unplugged, the reader still showed 85%. The owner restored 80% in Battery Settings. The reader confirmed 80% before and after reconnection. |
+| Reconnected | Both manual registrations and Battery Settings showed 80%. macOS initially reported charging at 80%, then reported AC power with charging stopped at 80%. |
+
+The observation did not establish a rise toward 85%, an 85% cutoff or the
+absence of a temporary override. It did not test lowering a limit on AC.
+The standard monitor stays read-only. The regular preview still requires
+battery power for direct changes. Any further trial requires fresh approval.
+
+## Original Phase 13 investigation
+
 **Status · 25 December 2026.** This note covers the Phase 13 item "Investigate whether confirmed charge-limit changes can be made safely while plugged in. Keep the current unplugged requirement until verified." ([roadmap.md:48](roadmap.md#L48)). **Decision: not verified; keep the unplugged requirement.**
 
 **Method.** Desk and code investigation only. **No live read, write, PowerUI client, SMC request, root command, app launch, build or test run was performed for this note.** This investigation added only this note; other docs now link to it from the roadmap, research notes and compatibility/security review. Evidence is the existing Clot source, tests and trial records, plus public documentation and third-party project reports. Third-party reports are labelled and are not verified on this Mac. The only host accepted by the preview is Mac16,12 on macOS 27.3 (26C62) ([safety.blood:141-152](../menubar/experimental/panel/safety.blood#L141-L152)).
@@ -233,7 +255,7 @@ The reasons are cumulative:
 
 ## 6. Conditional supervised live-trial protocol
 
-**Status: not approved, not scheduled, not run.** This section exists only to define what a future verification would require if the owner chooses to pursue it. Every live charging change and every PowerUI diagnostic needs fresh explicit approval ([roadmap.md:205-209](roadmap.md#L205-L209), [CONTRIBUTING.md:60-65](../CONTRIBUTING.md#L60-L65), [standalone:65](standalone-charge-control.md#L65), [standalone:454](standalone-charge-control.md#L454)). Nothing here is routine verification, and this note does not authorize execution.
+**Status:** The [first trial](#phase-41-one-supervised-raise-on-ac) is closed. Its approval applied to one attempt only. Every live charging change and every PowerUI diagnostic needs fresh explicit approval ([roadmap.md:205-209](roadmap.md#L205-L209), [CONTRIBUTING.md:60-65](../CONTRIBUTING.md#L60-L65), [standalone:65](standalone-charge-control.md#L65), [standalone:454](standalone-charge-control.md#L454)). Nothing here is routine verification, and this note does not authorize execution.
 
 ### 6.1 Approval, scope and preconditions
 
