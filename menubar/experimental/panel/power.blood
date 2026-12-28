@@ -3,12 +3,66 @@ namespace limitpanel
 /// Only the supervised, unplugged configuration is supported in this build.
 priv extern service PowerCheckSys {
     fn copy_info() -> Option<std.ffi.Ptr<u8>> = "IOPSCopyPowerSourcesInfo";
+    fn copy_list(info: std.ffi.Ptr<u8>) -> Option<std.ffi.Ptr<u8>> = "IOPSCopyPowerSourcesList";
+    fn description(info: std.ffi.Ptr<u8>, source: std.ffi.Ptr<u8>) -> Option<std.ffi.Ptr<u8>> = "IOPSGetPowerSourceDescription";
     fn providing(info: std.ffi.Ptr<u8>) -> Option<std.ffi.Ptr<u8>> = "IOPSGetProvidingPowerSourceType";
     fn type_id(value: std.ffi.Ptr<u8>) -> u64 = "CFGetTypeID";
+    fn array_id() -> u64 = "CFArrayGetTypeID";
+    fn dictionary_id() -> u64 = "CFDictionaryGetTypeID";
+    fn boolean_id() -> u64 = "CFBooleanGetTypeID";
     fn string_id() -> u64 = "CFStringGetTypeID";
+    fn array_count(array: std.ffi.Ptr<u8>) -> i64 = "CFArrayGetCount";
+    fn array_value(array: std.ffi.Ptr<u8>, index: i64) -> Option<std.ffi.Ptr<u8>> = "CFArrayGetValueAtIndex";
+    fn dictionary_value(dictionary: std.ffi.Ptr<u8>, key: std.ffi.Ptr<u8>) -> Option<std.ffi.Ptr<u8>> = "CFDictionaryGetValue";
+    fn boolean_value(value: std.ffi.Ptr<u8>) -> u8 = "CFBooleanGetValue";
     fn create(allocator: Option<std.ffi.Ptr<u8>>, text: std.ffi.CStr, encoding: u32) -> Option<std.ffi.Ptr<u8>> = "CFStringCreateWithCString";
     fn compare(a: std.ffi.Ptr<u8>, b: std.ffi.Ptr<u8>, flags: u64) -> i64 = "CFStringCompare";
     fn release(value: std.ffi.Ptr<u8>) = "CFRelease";
+}
+
+priv const CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100u32
+
+priv fn cf_string_equals(value: std.ffi.Ptr<u8>, expected: std.ffi.CStr) -> bool needs { PowerCheckSys } {
+    let expected_ref = match PowerCheckSys.create(.None, expected, CF_STRING_ENCODING_UTF8) {
+        .Some(p) => p,
+        .None => return false,
+    }
+    defer { PowerCheckSys.release(expected_ref) }
+    PowerCheckSys.compare(value, expected_ref, 0u64) == 0i64
+}
+
+// The dictionary owns the returned value for the lifetime of this snapshot.
+priv fn power_field(
+    description: std.ffi.Ptr<u8>,
+    key: std.ffi.CStr,
+) -> Option<std.ffi.Ptr<u8>> needs { PowerCheckSys } {
+    let key_ref = match PowerCheckSys.create(.None, key, CF_STRING_ENCODING_UTF8) {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    defer { PowerCheckSys.release(key_ref) }
+    PowerCheckSys.dictionary_value(description, key_ref)
+}
+
+priv fn string_field_equals(
+    description: std.ffi.Ptr<u8>,
+    key: std.ffi.CStr,
+    expected: std.ffi.CStr,
+) -> bool needs { PowerCheckSys } {
+    let .Some(value) = power_field(description, key) else { return false }
+    if PowerCheckSys.type_id(value) != PowerCheckSys.string_id() { return false }
+    cf_string_equals(value, expected)
+}
+
+priv fn boolean_field_is(
+    description: std.ffi.Ptr<u8>,
+    key: std.ffi.CStr,
+    expected: bool,
+) -> bool needs { PowerCheckSys } {
+    let .Some(value) = power_field(description, key) else { return false }
+    if PowerCheckSys.type_id(value) != PowerCheckSys.boolean_id() { return false }
+    let flag = PowerCheckSys.boolean_value(value)
+    if expected { flag == 1u8 } else { flag == 0u8 }
 }
 
 priv fn on_battery() -> bool needs { PowerCheckSys } {
@@ -17,15 +71,34 @@ priv fn on_battery() -> bool needs { PowerCheckSys } {
         .None => return false,
     }
     defer { PowerCheckSys.release(info) }
-    let source = match PowerCheckSys.providing(info) {
+
+    let provider = match PowerCheckSys.providing(info) {
         .Some(p) => p,
         .None => return false,
     }
-    if PowerCheckSys.type_id(source) != PowerCheckSys.string_id() { return false }
-    let battery = match PowerCheckSys.create(.None, c"Battery Power", 0x0800_0100u32) {
+    if PowerCheckSys.type_id(provider) != PowerCheckSys.string_id() { return false }
+    if !cf_string_equals(provider, c"Battery Power") { return false }
+
+    let list = match PowerCheckSys.copy_list(info) {
         .Some(p) => p,
         .None => return false,
     }
-    defer { PowerCheckSys.release(battery) }
-    PowerCheckSys.compare(source, battery, 0u64) == 0i64
+    defer { PowerCheckSys.release(list) }
+    if PowerCheckSys.type_id(list) != PowerCheckSys.array_id() { return false }
+    if PowerCheckSys.array_count(list) != 1i64 { return false }
+    let source = match PowerCheckSys.array_value(list, 0i64) {
+        .Some(p) => p,
+        .None => return false,
+    }
+    // IOPS source handles are opaque. Only interpret the returned description.
+    let description = match PowerCheckSys.description(info, source) {
+        .Some(p) => p,
+        .None => return false,
+    }
+    if PowerCheckSys.type_id(description) != PowerCheckSys.dictionary_id() { return false }
+
+    string_field_equals(description, c"Type", c"InternalBattery")
+        && string_field_equals(description, c"Power Source State", c"Battery Power")
+        && boolean_field_is(description, c"Is Present", true)
+        && boolean_field_is(description, c"Is Charging", false)
 }

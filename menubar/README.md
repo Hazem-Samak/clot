@@ -612,6 +612,13 @@ than a minute old for this guidance. An expired battery sample also blocks
 Review, even if the picker was opened more recently. Use **Refresh** (⌘R)
 to check again.
 
+If **Check your power source** appears, disconnect the charger and any
+powered dock. Clot needs one present internal battery, charging stopped,
+and matching battery-power reports from macOS and the battery. Extra
+power sources, missing details or disagreement can block a change even
+when the menu shows battery power. You can still use **System Settings →
+Battery → Charging**.
+
 While plugged in, charging can resume after a drop of more than five
 percentage points. macOS can also charge to 100% occasionally to keep
 battery estimates accurate. Clot cannot set a separate restart percentage.
