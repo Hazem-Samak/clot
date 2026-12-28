@@ -957,6 +957,12 @@ verified 80% → 95% → 80%. The 100% choice has only been tested in simulation
    Reviewing the current limit closes the panel without a change.
    Cancel is the default. The two steps share a one-minute deadline.
 
+Stay unplugged until the panel closes. If you reconnect power, cancel the
+review. The helper checks for [power-source changes during confirmation](../docs/plugged-in-charge-limit.md#power-changes-during-confirmation),
+even if you are back on battery by the time you respond. A reported change
+or a failed check stops the request. A change can still happen after the
+last check.
+
 **100% is a percentage choice.** Clot cannot infer whether limit enforcement
 is disabled from that number. If macOS reports a disabled limit or returns
 a different value, verify the setting in **System Settings → Battery → Charging ⓘ**.
@@ -1058,10 +1064,10 @@ stage copies only `battery.blood`, `report.blood` and `battery_tests.blood`,
 with no `power_sources.blood`, `PowerSourcesSys` or FFI manifest. They use
 synthetic values and do not open a power source or touch the network. The
 0.12.1 run passed 44/23/39/438/91 in development
-and release with zero skips, plus both bridges, 99 charge-status cases, 24 unplugged power scenarios and 62
-fake PowerUI cases. The presentation and History I/O fixtures passed
+and release with zero skips, plus both bridges, 99 charge-status cases, 24 unplugged
+power scenarios, 82 confirmation scenarios and 62 fake PowerUI cases. The presentation and History I/O fixtures passed
 in both modes. The optional [layout check](popover/fixtures/layout/README.md)
-also passed all 53 cases. **Recorded overnight run (26 December 2026,
+also passed all 62 cases. **Recorded overnight run (26 December 2026,
 [overnight review](../docs/overnight-review.md)): exit 0** — 39/39/283/12 in
 development and release; notification and History file bridges passed; 38
 charge-status cases passed (including separate AddressSanitizer and

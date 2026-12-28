@@ -1,0 +1,41 @@
+Package {
+    name: "limitpanel"
+    version: "0.0.0"
+    entry: "limitpanel.main"
+    ffi: Ffi {
+        symbols: [
+            "fixture_load", "alarm",
+            "objc_getClass",
+            "sel_registerName",
+            "class_getClassMethod",
+            "class_getInstanceMethod",
+            "method_getTypeEncoding",
+            "method_getNumberOfArguments",
+            "method_getReturnType",
+            "method_getArgumentType",
+            "objc_msgSend",
+            "objc_autoreleasePoolPush",
+            "objc_autoreleasePoolPop",
+            "objc_release",
+            "CFStringCreateWithCString",
+            "CFRelease",
+            "CFGetTypeID",
+            "CFArrayGetTypeID",
+            "CFArrayGetCount",
+            "CFArrayGetValueAtIndex",
+            "CFNumberGetTypeID",
+            "CFNumberIsFloatType",
+            "CFNumberGetType",
+            "CFNumberGetValue",
+            "fixture_clock", "fixture_register", "fixture_check", "fixture_cancel",
+            "fixture_begin", "fixture_parent", "fixture_battery", "fixture_pick",
+            "fixture_confirm", "fixture_finish"
+        ]
+        macos: Link {
+            c_sources: ["fake.m"]
+            c_flags: ["-fobjc-arc", "-Wall", "-Wextra", "-Werror"]
+            frameworks: ["Foundation", "CoreFoundation"]
+        }
+    }
+    toolchain: "0.0.22"
+}

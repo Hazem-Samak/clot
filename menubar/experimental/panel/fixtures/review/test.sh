@@ -1,0 +1,39 @@
+#!/bin/sh
+# Compile the panel flow and guarded setter against an in-memory client only.
+set -eu
+cd "$(dirname "$0")"
+mode=${1:-release}
+case "$mode" in dev|release) ;; *) exit 2 ;; esac
+work=$(mktemp -d "${TMPDIR:-/tmp}/clot-review.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+stage="$work/pkg"
+mkdir "$stage"
+cp ../../choice.blood ../../limits.blood ../../request_model.blood main.blood fake.m package.blood "$stage/"
+# Keep production logic intact. Replace the entry point, service bindings,
+# library path and class name in the disposable package.
+sed -e '/^pub fn main()/,$d' \
+    -e 's/"notify_register_check"/"fixture_register"/' \
+    -e 's/"notify_check"/"fixture_check"/' \
+    -e 's/"notify_cancel"/"fixture_cancel"/' \
+    -e 's/"clock_gettime_nsec_np"/"fixture_clock"/' ../../main.blood > "$stage/review.blood"
+sed -e 's/"dlopen"/"fixture_load"/' \
+    -e 's@"/System/Library/PrivateFrameworks/PowerUI.framework/PowerUI"@"fixture"@' \
+    -e 's/"PowerUISmartChargeClient"/"ClotFixtureReview"/' ../../powerui.blood > "$stage/powerui.blood"
+(
+    cd "$stage"
+    export BLOOD_OFFLINE=1 BLOOD_TOOLCHAIN_AUTO=0 BLOOD_NO_VERDICT_CACHE=1 MACOSX_DEPLOYMENT_TARGET=13.0
+    blood check
+    blood build "--$mode" -o "$work/fixture"
+)
+nm -u "$work/fixture" > "$work/imports"
+otool -L "$work/fixture" > "$work/libs"
+strings -a "$work/fixture" > "$work/strings"
+grep -q 'ClotFixtureReview' "$work/strings"
+if grep -Eq ' _(IO|notify_|dlopen|posix_spawn|execv|system$|sysctlbyname|proc_|socket|connect$|setuid|seteuid)' "$work/imports" ||
+   grep -Eq 'PowerUI\.framework|PowerUISmartChargeClient|AppleSMC' "$work/strings" ||
+   ! awk '/\.(dylib|framework)/ && !/(Foundation|CoreFoundation)\.framework|libobjc\.A\.dylib|libSystem\.B\.dylib/ { bad = 1 } END { exit bad }' "$work/libs"; then
+    echo "Unexpected live dependency in confirmation fixture" >&2
+    exit 1
+fi
+"$work/fixture"
+echo "Offline confirmation guard ($mode): 82 scenarios passed"

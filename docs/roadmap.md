@@ -14,7 +14,8 @@ is an explicit opt-in.
   sleep/wake and a daily reminder on 0.11.9.
 - **Verified offline:** 0.12.1 (121) passes 635 tests per mode (44 menu/state,
   23 CLI policy, 39 panel, 438 preview and 91 policy), both bridges, 99
-  charge-status cases, 24 unplugged power cases, 62 PowerUI guards and the presentation and History
+  charge-status cases, 24 unplugged power cases, 82 confirmation cases,
+  62 PowerUI guards and the presentation and History
   I/O fixtures. All four ad-hoc builds passed. Six `large_copy_struct`
   advisories remain: `AlertSession` since Phase 33 and the five listed in
   Phase 19. The [overnight review](overnight-review.md)

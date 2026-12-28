@@ -6,7 +6,13 @@ priv extern service PanelSys {
     fn pool_pop(token: std.ffi.Ptr<u8>) = "objc_autoreleasePoolPop";
     fn alarm(seconds: u32) -> u32 = "alarm";
     fn clock_ns(id: i32) -> u64 = "clock_gettime_nsec_np";
+    fn notify_register_check(name: std.ffi.CStr, mut out_token: i32) -> u32 = "notify_register_check";
+    fn notify_check(token: i32, mut out_check: i32) -> u32 = "notify_check";
+    fn notify_cancel(token: i32) -> u32 = "notify_cancel";
 }
+
+/// kIOPSNotifyPowerSource from IOKit's IOPowerSources.h.
+priv const POWER_SOURCE_NOTIFY_KEY: std.ffi.CStr = c"com.apple.system.powersources.source"
 
 priv fn bounded_read() -> Option<u8> needs { PanelSys, ProbeSys, std.Unsafe } {
     let _ = PanelSys.alarm(8u32)
@@ -14,14 +20,23 @@ priv fn bounded_read() -> Option<u8> needs { PanelSys, ProbeSys, std.Unsafe } {
     read_limit()
 }
 
-priv fn consent_still_valid(parent: i32, opened: u64) -> bool needs { PanelSys, SafetySys, PowerCheckSys, std.Unsafe } {
-    session_safe(parent) && host_supported() && on_battery() && fresh_consent(opened, PanelSys.clock_ns(6i32))
+/// Every later consent check requires status 0 and an explicit clear result (0).
+/// The out slot starts invalid so an unwritten result fails closed.
+priv fn source_change_check_clear(token: i32) -> bool needs { PanelSys } {
+    if token < 0i32 { return false }
+    let changed: i32 = -1i32
+    PanelSys.notify_check(token, mut changed) == 0u32 && changed == 0i32
 }
 
-priv fn bounded_change(expected: u8, target: u8, parent: i32, opened: u64) -> LimitResult needs { PanelSys, SafetySys, PowerCheckSys, ProbeSys, std.Unsafe } {
+priv fn consent_still_valid(parent: i32, opened: u64, token: i32) -> bool needs { PanelSys, SafetySys, PowerCheckSys, std.Unsafe } {
+    session_safe(parent) && host_supported() && on_battery() && source_change_check_clear(token)
+        && fresh_consent(opened, PanelSys.clock_ns(6i32))
+}
+
+priv fn bounded_change(expected: u8, target: u8, parent: i32, opened: u64, token: i32) -> LimitResult needs { PanelSys, SafetySys, PowerCheckSys, ProbeSys, std.Unsafe } {
     let _ = PanelSys.alarm(8u32)
     defer { let _ = PanelSys.alarm(0u32) }
-    change_limit(expected, target, parent, opened)
+    change_limit(expected, target, parent, opened, token)
 }
 
 priv fn report_result(result: LimitResult, target: u8) needs { DialogSys, std.Unsafe } {
@@ -41,6 +56,10 @@ priv fn expired_notice() needs { DialogSys, std.Unsafe } {
     show_notice("Limit unchanged", "The session expired or conditions changed. Check your power source and reopen Charge Limit.")
 }
 
+priv fn monitor_unavailable() needs { DialogSys, std.Unsafe } {
+    show_notice("Power source monitoring unavailable", "Clot could not monitor power source changes. No change was requested. Keep the charger disconnected and reopen Charge Limit.")
+}
+
 priv fn run_panel(inline_request: Option<ReviewRequest>) -> u8 needs { PanelSys, SafetySys, PowerCheckSys, ProbeSys, DialogSys, std.Unsafe } {
     let parent = match launch_parent() {
         .Some(pid) => pid,
@@ -55,12 +74,25 @@ priv fn run_panel(inline_request: Option<ReviewRequest>) -> u8 needs { PanelSys,
         show_notice("Check for other battery apps", "Quit any other charge managers and extra copies of Clot before changing the limit.")
         return 0u8
     }
+    // Register after host/session checks and before the first battery snapshot.
+    let token: i32 = -1i32
+    if PanelSys.notify_register_check(POWER_SOURCE_NOTIFY_KEY, mut token) != 0u32 || token < 0i32 {
+        monitor_unavailable()
+        return 0u8
+    }
+    // Cancellation is attempted once on every exit; its status cannot alter the result.
+    defer { let _ = PanelSys.notify_cancel(token) }
+    let initial: i32 = -1i32
+    if PanelSys.notify_check(token, mut initial) != 0u32 || initial != 1i32 {
+        monitor_unavailable()
+        return 0u8
+    }
     if !on_battery() {
         show_notice("Check your power source", "Clot could not verify battery-only power. Disconnect the charger and any powered dock. If this continues, use System Settings → Battery → Charging.")
         return 0u8
     }
     if inline_request is .Some(request) {
-        return review_change(parent, request.baseline, request.target, request.opened)
+        return review_change(parent, request.baseline, request.target, request.opened, token)
     }
     let current = match bounded_read() {
         .Some(n) => n,
@@ -75,13 +107,13 @@ priv fn run_panel(inline_request: Option<ReviewRequest>) -> u8 needs { PanelSys,
         .Some(n) => n,
         .None => return 0u8,
     }
-    review_change(parent, current, target, opened)
+    review_change(parent, current, target, opened, token)
 }
 
 // Both pickers enter the same path. Never start a fresh clock on review.
-priv fn review_change(parent: i32, current: u8, target: u8, opened: u64) -> u8 needs { PanelSys, SafetySys, PowerCheckSys, ProbeSys, DialogSys, std.Unsafe } {
+priv fn review_change(parent: i32, current: u8, target: u8, opened: u64, token: i32) -> u8 needs { PanelSys, SafetySys, PowerCheckSys, ProbeSys, DialogSys, std.Unsafe } {
     if limit_change_plan(current, target) != .Transition { return 0u8 }
-    if !consent_still_valid(parent, opened) {
+    if !consent_still_valid(parent, opened, token) {
         expired_notice()
         return 0u8
     }
@@ -98,16 +130,16 @@ priv fn review_change(parent: i32, current: u8, target: u8, opened: u64) -> u8 n
             return 0u8
         }
     }
-    if !consent_still_valid(parent, opened) {
+    if !consent_still_valid(parent, opened, token) {
         expired_notice()
         return 0u8
     }
     if !confirm_limit(current, target) { return 0u8 }
-    if !consent_still_valid(parent, opened) {
+    if !consent_still_valid(parent, opened, token) {
         expired_notice()
         return 0u8
     }
-    let result = bounded_change(current, target, parent, opened)
+    let result = bounded_change(current, target, parent, opened, token)
     report_result(result, target)
     review_exit_code(result)
 }
