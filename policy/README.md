@@ -1,6 +1,6 @@
 # Charging policy simulations
 
-This directory is a separate, isolated Blood package (`name: "policy"`, Blood 0.0.22). It has no entry point, no FFI, no dependencies and no executable. It does not call the reader, CLI, monitor, IOKit, CoreFoundation, SMC or any helper, and it has no hardware or command effects. The CLI and menu-bar apps exclude it. `./menubar/build.sh --test` runs all 107 tests in a separate temporary package.
+This directory is a separate, isolated Blood package (`name: "policy"`, Blood 0.0.22). It has no entry point, no FFI, no dependencies and no executable. It does not call the reader, CLI, monitor, IOKit, CoreFoundation, SMC or any helper, and it has no hardware or command effects. The CLI and menu-bar apps exclude it. `./menubar/build.sh --test` runs all 111 tests in a separate temporary package.
 
 ```sh
 cd policy
@@ -150,9 +150,11 @@ The session keeps its original configuration. Pending requests time out
 at the deadline, even if a matching response arrives at that instant.
 An interruption during a pending request, a clock reversal or a gap over
 five simulated minutes locks the session. A confirmed pause must be
-verified again after waking or reconnecting before a later sample can
-propose resuming. A fresh observation that claims a competing owner during
-a pending pause locks the session, even if a later token matches. A lock blocks further requests. It cannot undo an action.
+verified again on AC after waking, disconnecting or losing power information.
+Only a later sample can propose resuming. Unknown power interrupts pending
+requests. Fresh evidence of another owner locks the session even during
+sleep or while disconnected. A later matching token cannot clear the lock.
+A lock blocks further requests. It cannot undo an action.
 
 Use hundredths of a degree for the temperature input. With a trip at 3500
 and margin 200, 3499 is below the trip, 3500 trips, and cooling to 3301
@@ -193,7 +195,9 @@ possible proposal is at 08:10. It expires at 08:11. A late event cannot
 replay it. This linear estimate cannot predict charge taper or thermal holds.
 
 If the existing ceiling already covers the target, there is no proposal.
-A changed plan needs a new occurrence ID. A changed saved limit, concurrent
+A changed plan needs a new occurrence ID. Supply minutes on a continuous
+local timeline across days. A new ID cannot move time back, even after a
+plan closes. A changed saved limit, concurrent
 override, stale or unsafe reading, lost power, sleep, clock jump, ambiguous
 or missing local minute, or changed zone cancels the occurrence. The test
 supplies resolution and clock-change evidence. There is no calendar service,

@@ -327,7 +327,7 @@ test_mode() {
             coordinator coordinator_tests coordination_tests completion_tests; do
         cp "$REPO/policy/$f.blood" "$STAGE/"
     done
-    test_suite 107
+    test_suite 111
     xcrun clang -fobjc-arc -mmacosx-version-min="$MACOS" -framework AppKit -framework UserNotifications \
         "$REPO/menubar/popover/notifications_test.m" -o "$WORK/test-notifications"
     nm -u "$WORK/test-notifications" > "$WORK/notification-imports"

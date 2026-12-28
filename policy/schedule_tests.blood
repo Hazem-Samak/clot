@@ -620,3 +620,27 @@ test "every supported level and rate gives the smallest whole-minute departure l
         }
     }
 }
+
+test "a newer occurrence cannot backdate a plan or erase a clock regression" {
+    let old = schedule_test_config()
+    old.departure = schedule_test_local(1000)
+    let plan = schedule_step(ScheduleState.initial(), old, schedule_test_observation(901, 50))
+    assert plan.outcome == .Pending
+    let newer = schedule_test_config()
+    newer.occurrence_id = 43
+    let earlier = schedule_test_observation(900, 50)
+    let rejected = schedule_step(plan.state, newer, earlier)
+    assert rejected.outcome == .CancelledClockJump && rejected.proposal.is_none()
+    assert schedule_step(rejected.state, newer, earlier).outcome == .Duplicate
+    newer.occurrence_id = 44
+    let retry = schedule_step(rejected.state, newer, earlier)
+    assert retry.outcome == .CancelledClockJump && retry.proposal.is_none()
+    newer.occurrence_id = 45
+    newer.departure = schedule_test_local(952)
+    let next = schedule_step(retry.state, newer, schedule_test_observation(902, 50))
+    assert next.outcome == .Proposed
+    newer.occurrence_id = 46
+    newer.departure = schedule_test_local(951)
+    let late = schedule_step(next.state, newer, schedule_test_observation(901, 50))
+    assert late.outcome == .CancelledClockJump && late.proposal.is_none()
+}

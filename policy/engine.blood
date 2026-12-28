@@ -385,42 +385,21 @@ priv fn handshake_step(
         let .Some(owned) = next.owned_pause else {
             return HandshakeUpdate { state: latch_lock(next, LockReason.Mismatch), request: .None }
         }
+        let verified = context.readback_freshness == .Fresh
+            && context.readback == .Paused
+            && token_matches(context.readback_token, owned)
+            && context.advanced
         if next.reconfirm {
-            let verified = context.readback_freshness == Freshness.Fresh
-                && context.readback == ChargeReadback.Paused
-                && token_matches(context.readback_token, owned)
-                && context.advanced
             if !verified {
-                return HandshakeUpdate { state: latch_lock(next, LockReason.Mismatch), request: .None }
+                return HandshakeUpdate { state: latch_lock(next, .Mismatch), request: .None }
             }
             next.reconfirm = false
-            return HandshakeUpdate { state: next, request: .None }
-        }
-        if context.readback_freshness == Freshness.Fresh {
-            if context.readback == .Charging || (context.readback == .Unknown && context.readback_token.is_some()) {
-                return HandshakeUpdate { state: latch_lock(next, LockReason.Mismatch), request: .None }
-            }
-            if context.readback == ChargeReadback.Paused {
-                if !token_matches(context.readback_token, owned) {
-                    return HandshakeUpdate { state: latch_lock(next, LockReason.Mismatch), request: .None }
-                }
-                if context.advice == PolicyAdvice.BelowLimit
-                    && context.advanced
-                {
-                    return issue_request(next, context, RequestKind.Resume, HandshakePhase.ResumePending)
-                }
-            }
+        } else if verified && context.advice == .BelowLimit {
+            return issue_request(next, context, .Resume, .ResumePending)
         }
         return HandshakeUpdate { state: next, request: .None }
     }
 
-    // Idle: fresh Paused without ownership is an external conflict, never resume.
-    if context.readback_freshness == Freshness.Fresh && context.readback == ChargeReadback.Paused {
-        return HandshakeUpdate { state: latch_lock(next, LockReason.Mismatch), request: .None }
-    }
-    if context.readback_freshness == .Fresh && context.readback_token.is_some() {
-        return HandshakeUpdate { state: latch_lock(next, .Mismatch), request: .None }
-    }
     if !context.no_request
         && (context.advice == PolicyAdvice.Holding || context.advice == PolicyAdvice.ThermalHold)
         && context.readback_freshness == Freshness.Fresh
@@ -506,18 +485,32 @@ pub fn engine_step(
     if next.session_id is .None { next.session_id = .Some(input.session_id) }
     if next.session_config is .None { next.session_config = .Some(config) }
 
-    if input.lifecycle == Lifecycle.Asleep {
-        next.handshake.asleep = true
-        if pending_phase(next.handshake.phase) {
-            next.handshake = latch_lock(next.handshake, LockReason.Interrupted)
-        } else if next.handshake.phase == HandshakePhase.OwnedPause {
-            next.handshake.reconfirm = true
+    // Sleep or uncertain power can supply negative evidence, never an
+    // acknowledgement. Check idle and owned conflicts before returning early.
+    // Pending requests have their own token rules and lock on interruption.
+    if input.readback_freshness == .Fresh {
+        if next.handshake.phase == .Idle {
+            if input.readback == .Paused || input.readback_token.is_some() {
+                next.handshake = latch_lock(next.handshake, .Mismatch)
+            }
+        } else if next.handshake.phase == .OwnedPause {
+            let conflict = match input.readback {
+                .Charging => true,
+                .Unknown => input.readback_token.is_some(),
+                .Paused => match next.handshake.owned_pause {
+                    .Some(owner) => !token_matches(input.readback_token, owner),
+                    .None => true,
+                },
+            }
+            if conflict { next.handshake = latch_lock(next.handshake, .Mismatch) }
         }
-    } else if wake_step {
-        next.handshake.asleep = false
+    }
+
+    next.handshake.asleep = input.lifecycle == .Asleep
+    if next.handshake.asleep || wake_step || input.power != .Connected {
         if pending_phase(next.handshake.phase) {
-            next.handshake = latch_lock(next.handshake, LockReason.Interrupted)
-        } else if next.handshake.phase == HandshakePhase.OwnedPause {
+            next.handshake = latch_lock(next.handshake, .Interrupted)
+        } else if next.handshake.phase == .OwnedPause {
             next.handshake.reconfirm = true
         }
     }
@@ -541,13 +534,11 @@ pub fn engine_step(
         freshness: input.temperature_freshness,
     }, observing)
     next.thermal = thermal_decision.state
-    if input.power == PowerState.Disconnected {
-        if pending_phase(next.handshake.phase) {
-            next.handshake = latch_lock(next.handshake, LockReason.Interrupted)
-        } else if next.handshake.phase == HandshakePhase.OwnedPause {
-            next.handshake.reconfirm = true
-        }
-        return engine_decision(next, PolicyAdvice.Inactive, .None)
+    if input.power == .Disconnected {
+        return engine_decision(next, .Inactive, .None)
+    }
+    if input.power == .Unknown {
+        return engine_decision(next, .Unavailable, .None)
     }
 
     let policy_thermal = match thermal_decision.status {
