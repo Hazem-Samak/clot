@@ -17,9 +17,12 @@ priv fn null_obj() -> Obj { Obj { raw: 0u64 } }
 
 // Shared preview layout constants used by design.blood and content.blood.
 priv const OVERVIEW_WIDTH: f64 = 330.0f64
+priv const OVERVIEW_PAD: f64 = 18.0f64
+priv const OVERVIEW_INNER: f64 = 294.0f64
 priv const OVERVIEW_CARD_BORDER: f64 = 1.0f64
 
 priv extern service ClotSys {
+    @objc("setStringValue:") fn set_label_text(label: Obj, value: Obj)
     @objc_class("NSString") fn nsstring_cls() -> Obj
     @objc_class("NSApplication") fn nsapplication_cls() -> Obj
     @objc_class("NSImage") fn nsimage_cls() -> Obj
@@ -53,6 +56,7 @@ priv extern service ClotSys {
 }
 
 priv extern service PopSys {
+    @objc("viewWithTag:") fn find_tag(view: Obj, tag: i64) -> Option<Obj>
     @objc_class("NSPopUpButton") fn popup_cls() -> Obj
     @objc("initWithFrame:pullsDown:") fn init_popup(obj: Obj, move frame: OverviewRect, pulls_down: bool) -> Option<Obj>
     @objc("addItemWithTitle:") fn popup_add(popup: Obj, title: Obj)

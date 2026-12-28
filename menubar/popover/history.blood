@@ -7,7 +7,7 @@ priv const NS_ALERT_SECOND_BUTTON_RETURN: i64 = 1001i64
 // The power reading can be newer than the level shown when the popover opened.
 // Keep its timestamp independent of the chart and the limit review deadline.
 priv fn capture_power(mut s: Surface, reading: BatteryReading, visible: bool) needs { ClotSys, DetailSys, PowerSourcesSys } {
-    s.power = power_snapshot(reading, visible)
+    s.power = power_snapshot(reading, visible, true)
     s.power_time = current_hhmm()
     observe_cycles(mut s.cycles, s.power.cycles)
 }
@@ -28,16 +28,24 @@ priv fn record_surface(mut s: Surface, observed: u64, wall_ns: u64, reading: Bat
     observe_charge(mut s.charge_trend, observed, reading)
     if observed == 0 || reading.percentage.is_none() {
         s.live_load = .None
+        s.live_battery = .None
         if s.samples.is_null() { return }
     } else {
         // Share the snapshot on startup and while visible. Otherwise read
         // only System Load, once per accepted battery event, never on a timer.
-        let visible = s.chart.raw != 0 && PopSys.window_visible(s.chart)
-        if visible || s.samples.is_null() {
-            capture_power(mut s, reading, visible)
+        let chart_visible = s.chart.raw != 0 && PopSys.window_visible(s.chart)
+        let pop_visible = s.opening || (s.pop.raw != 0 && PopSys.shown(s.pop))
+        if chart_visible || s.samples.is_null() {
+            capture_power(mut s, reading, chart_visible || pop_visible)
             s.live_load = s.power.system
+            s.live_battery = s.power.battery
+        } else if pop_visible {
+            let snapshot = power_snapshot(reading, true, false)
+            s.live_load = snapshot.system
+            s.live_battery = snapshot.battery
         } else {
             s.live_load = read_system_load()
+            s.live_battery = .None
         }
     }
     let data = history_data(s)

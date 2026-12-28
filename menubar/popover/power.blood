@@ -40,12 +40,13 @@ priv fn read_system_load() -> Option<i64> needs { PowerSourcesSys, DetailSys } {
     system_power(service)
 }
 
-priv fn power_snapshot(reading: BatteryReading, include_power: bool) -> PowerSnapshot needs { PowerSourcesSys, DetailSys } {
-    if reading.percentage.is_none() { return no_power_snapshot() }
+priv fn power_snapshot(reading: BatteryReading, include_power: bool, include_cycles: bool) -> PowerSnapshot needs { PowerSourcesSys, DetailSys } {
+    // A timer tick can refresh System Load even with no valid battery reading.
+    if include_cycles && reading.percentage.is_none() { return no_power_snapshot() }
     let .Some(service) = power_service() else { return no_power_snapshot() }
     defer release_io_object(service)
     let result = no_power_snapshot()
-    result.cycles = registry_cycle_count(service)
+    if include_cycles { result.cycles = registry_cycle_count(service) }
     result.system = system_power(service)
     if include_power {
         result.battery = flow_watts(reading, power_integer(service, c"Voltage"),

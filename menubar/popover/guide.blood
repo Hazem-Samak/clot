@@ -44,7 +44,7 @@ priv fn guide_page(open: bool, reliable: bool, reading: BatteryReading, current:
     .General
 }
 
-priv const GUIDE_AT_BODY: str = "Open the macOS battery menu. Choose\n“Charge to Full Now” if available.\nLeave your saved limit as it is."
+priv const GUIDE_AT_BODY: str = "Open the macOS battery menu. Choose\n“Charge to Full Now” if available.\nCheck your saved limit afterward."
 priv const GUIDE_CHARGING_TITLE: str = "Still charging at the limit?"
 priv const GUIDE_CHARGING_BODY: str = "macOS can still show “Charging” when\nthe battery reaches your limit.\nRefresh to see if charging has stopped."
 priv const GUIDE_ABOVE_TITLE: str = "Why can the level go higher?"

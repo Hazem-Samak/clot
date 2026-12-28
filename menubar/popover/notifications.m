@@ -170,6 +170,88 @@ void clot_reminder_set(int64_t minute, int64_t weekday, int64_t target) {
     if (!submitting) submitDaily();
 }
 
+// Read-only countdown for an already accepted target-specific reminder. It
+// never contacts the notification center, requests permission or alters state.
+// Returns full floor minutes in 1..10080, or -1 when the tuple is not an
+// accepted target-specific reminder, its next local occurrence is ambiguous,
+// nonexistent or unavailable, the interval crosses a time-zone transition, or
+// less than one full minute remains.
+static int64_t reminderMinutesLeft(int64_t minute, int64_t weekday, int64_t target,
+                                   NSDate *now, NSTimeZone *zone) {
+    if (!validReminder(minute, weekday, target) || target == 0) return -1;
+    if (status != 2 && status != 3) return -1;
+    if (submitting || dailyStatus != 2) return -1;
+    if (!sameReminder(minute, weekday, target)) return -1;
+
+    if (!now || !zone) return -1;
+    NSCalendar *calendar = [[NSCalendar alloc] initWithCalendarIdentifier:NSCalendarIdentifierGregorian];
+    if (!calendar) return -1;
+    calendar.timeZone = zone;
+    calendar.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+
+    NSDateComponents *nowParts = [calendar components:
+        NSCalendarUnitYear | NSCalendarUnitMonth | NSCalendarUnitDay |
+        NSCalendarUnitWeekday | NSCalendarUnitHour | NSCalendarUnitMinute |
+        NSCalendarUnitSecond fromDate:now];
+    if (!nowParts || nowParts.weekday < 1 || nowParts.weekday > 7) return -1;
+
+    int64_t hour = minute / 60;
+    int64_t targetMinute = minute % 60;
+    int64_t nowMinuteOfDay = (int64_t)nowParts.hour * 60 + nowParts.minute;
+    // A due or current scheduled minute has no countdown.
+    if ((weekday == 0 || weekday == nowParts.weekday) && nowMinuteOfDay == minute) return -1;
+
+    NSInteger daysAhead = weekday ? (weekday + 7 - nowParts.weekday) % 7 : 0;
+    if (!daysAhead && nowMinuteOfDay > minute) daysAhead = weekday ? 7 : 1;
+
+    NSDate *dayStart = [calendar startOfDayForDate:now];
+    if (!dayStart) return -1;
+    NSDate *candidateDay = [calendar dateByAddingUnit:NSCalendarUnitDay value:daysAhead
+        toDate:dayStart options:0];
+    if (!candidateDay) return -1;
+    NSDateComponents *dayParts = [calendar components:
+        NSCalendarUnitYear | NSCalendarUnitMonth | NSCalendarUnitDay |
+        NSCalendarUnitWeekday fromDate:candidateDay];
+    if (!dayParts) return -1;
+    if (weekday != 0 && (int64_t)dayParts.weekday != weekday) return -1;
+
+    NSDateComponents *parts = [NSDateComponents new];
+    parts.year = dayParts.year;
+    parts.month = dayParts.month;
+    parts.day = dayParts.day;
+    parts.hour = hour;
+    parts.minute = targetMinute;
+    parts.second = 0;
+    if (weekday != 0) parts.weekday = (NSInteger)weekday;
+
+    // Strict matching returns nil for a nonexistent local time; first versus
+    // last detects an ambiguous repeated wall time.
+    NSDate *searchStart = [candidateDay dateByAddingTimeInterval:-1.0];
+    NSCalendarOptions firstOptions = NSCalendarMatchStrictly | NSCalendarMatchFirst;
+    NSCalendarOptions lastOptions = NSCalendarMatchStrictly | NSCalendarMatchLast;
+    NSDate *first = [calendar nextDateAfterDate:searchStart matchingComponents:parts options:firstOptions];
+    NSDate *last = [calendar nextDateAfterDate:searchStart matchingComponents:parts options:lastOptions];
+    if (!first || !last) return -1;
+    if (![first isEqualToDate:last]) return -1;
+    if (![calendar date:first matchesComponents:parts]) return -1;
+    NSDate *candidate = first;
+    if ([candidate timeIntervalSinceDate:now] <= 0.0) return -1;
+
+    // Fail closed when the interval crosses a clock transition; compare
+    // offsets and inspect the system's next transition without scanning.
+    if ([zone secondsFromGMTForDate:now] != [zone secondsFromGMTForDate:candidate]) return -1;
+    NSDate *transition = [zone nextDaylightSavingTimeTransitionAfterDate:now];
+    if (transition && [transition timeIntervalSinceDate:candidate] <= 0.0) return -1;
+
+    NSTimeInterval remaining = [candidate timeIntervalSinceDate:now];
+    if (!(remaining >= 60.0 && remaining <= (weekday ? 7 : 1) * 86400.0)) return -1;
+    return (int64_t)(remaining / 60.0);
+}
+
+int64_t clot_reminder_minutes_left(int64_t minute, int64_t weekday, int64_t target) {
+    return reminderMinutesLeft(minute, weekday, target, [NSDate date], [NSTimeZone localTimeZone]);
+}
+
 bool clot_alert_settings(void) {
     NSURL *url = [NSURL URLWithString:@"x-apple.systempreferences:com.apple.Notifications-Settings.extension"];
     return [NSWorkspace.sharedWorkspace openURL:url];

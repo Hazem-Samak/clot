@@ -36,6 +36,10 @@ from the production sources below (never `build/`), and removes it on exit.
   Launch at Login switches, Welcome…/Notifications…/Battery Info…/Done and
   conditional Open Login Items… buttons, action selectors, Return shortcut,
   guidance copy and disabled Login states, light/dark palettes.
+- **Power and reminder:** render the live fields with synthetic values,
+  change the battery direction in place, check the accessible values and
+  verify that System Load stays separate. Include reminder comparisons
+  for charging ahead of or behind plan and a lower saved limit.
 - **Charge controls:** an inert header above the real picker and buttons.
   Check the charging state below, at and above the last checked limit,
   a session estimate while charging toward 80%,
@@ -68,7 +72,7 @@ from the production sources below (never `build/`), and removes it on exit.
 ## Optional private snapshots
 
 `--output DIR` must name an existing directory **outside the repository**; the
-script refuses paths inside it so generated PNGs are never committed. The 54
+script refuses paths inside it so generated PNGs are never committed. The 58
 cases include disk conflicts in History and Battery Info. Each case renders to
 `<case>.png` for private inspection. Existing images are never replaced.
 Without `--output`, no snapshots are written.

@@ -290,6 +290,7 @@ Package {
             "clot_alert_settings",
             "clot_reminder_set",
             "clot_reminder_status",
+            "clot_reminder_minutes_left",
             "clot_history_path",
             "clot_history_export_path",
             "clot_history_export",
