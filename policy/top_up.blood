@@ -1,0 +1,254 @@
+namespace policy
+
+/// Synthetic time bounds; no actual OS capability is assumed available.
+pub const TOP_UP_WINDOW_MAX_S: u64 = 86400u64
+pub const TOP_UP_ACK_MAX_S: u64 = 5u64
+pub const TOP_UP_CANCEL_MAX_S: u64 = 10u64
+
+@derive(Copy, Eq, Show)
+pub struct TopUpCapability {
+    pub verified_os_expiry: bool,
+    pub safe_cancellation: bool,
+    pub token_id: u64,
+    pub baseline_limit: u64,
+    pub expires_at_s: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum TopUpOverrideReadback { Clear, Active, Unknown }
+
+@derive(Copy, Eq, Show)
+pub enum TopUpOwnerReadback { None, Owner(u64), Unknown }
+
+@derive(Copy, Eq, Show)
+pub enum TopUpOsEvent { None, Expired, OwnerDisconnected, NormalReturn, Unknown }
+
+/// override_readback describes a competing override, separate from active.
+@derive(Eq, Show)
+pub struct TopUpInput {
+    pub hold_confirmed: bool,
+    pub event_token: Option<u64> = .None,
+    pub now_s: u64,
+    pub level: Option<u64>,
+    pub freshness: Freshness,
+    pub power: PowerState,
+    pub thermal: ThermalState,
+    pub active: TopUpOwnerReadback,
+    pub os_event: TopUpOsEvent,
+    pub os_freshness: Freshness,
+    pub saved_limit: u64,
+    pub native_offered: bool,
+    pub enabled: bool,
+    pub registration_matches: bool,
+    pub settings_match: bool,
+    pub settings_freshness: Freshness,
+    pub override_readback: TopUpOverrideReadback,
+    pub conflict_present: bool = false,
+    pub cancelled: bool = false,
+}
+
+@derive(Copy, Eq, Show)
+pub struct TopUpRequest {
+    pub consent: bool,
+    pub capability: TopUpCapability,
+}
+
+@derive(Copy, Eq, Show)
+pub enum TopUpIntent { None, Propose(u64, u64, u64), Cancel(u64) }
+
+@derive(Copy, Eq, Show)
+pub enum TopUpDoneReason { UserCancelled, SafetyCancelled, Expired, OwnerDisconnected, NormalReturn }
+
+@derive(Copy, Eq, Show)
+pub enum TopUpReviewReason {
+    TimeUncertain,
+    StaleEvidence,
+    SettingsChanged,
+    OwnershipChanged,
+    EvidenceUncertain,
+    AckTimeout,
+    ExpiryMissed,
+    CancelTimeout,
+    Overflow,
+    CancellationUnconfirmed,
+}
+
+@derive(Copy, Eq, Show)
+pub enum TopUpStartRefusal {
+    AlreadySpent,
+    NoConsent,
+    UnverifiedCapability,
+    InvalidToken,
+    IneligibleSettings,
+    InvalidDeadline,
+    Overflow,
+    UnsafeEnvironment,
+    OwnershipConflict,
+    StaleEvidence,
+}
+
+@derive(Copy, Eq, Show)
+pub struct TopUpRun {
+    token_id: u64,
+    baseline_limit: u64,
+    ack_deadline_s: u64,
+    expiry_at_s: u64,
+    last_time_s: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum TopUpState {
+    Idle,
+    Proposed(TopUpRun),
+    Active(TopUpRun),
+    Cancelling(TopUpRun, u64, TopUpDoneReason),
+    Done(TopUpDoneReason),
+    Review(TopUpReviewReason),
+}
+
+@derive(Eq, Show)
+pub struct TopUpDecision {
+    pub state: TopUpState,
+    pub intent: TopUpIntent,
+    pub refusal: Option<TopUpStartRefusal>,
+}
+
+pub fn top_up_settings_eligible(input: TopUpInput) -> bool {
+    let limit = input.saved_limit
+    let allowed = limit == 80u64 || limit == 85u64 || limit == 90u64 || limit == 95u64
+    allowed && input.native_offered && input.enabled && input.registration_matches && input.settings_match
+}
+
+priv fn top_up_decision(state: TopUpState, intent: TopUpIntent) -> TopUpDecision { TopUpDecision { state, intent, refusal: .None } }
+priv fn top_up_refused(state: TopUpState, refusal: TopUpStartRefusal) -> TopUpDecision { TopUpDecision { state, intent: .None, refusal: .Some(refusal) } }
+priv fn top_up_review(reason: TopUpReviewReason) -> TopUpDecision { top_up_decision(.Review(reason), .None) }
+priv fn top_up_done(reason: TopUpDoneReason) -> TopUpDecision { top_up_decision(.Done(reason), .None) }
+
+priv fn top_up_safety_issue(input: TopUpInput) -> bool {
+    let level_ok = match input.level { .Some(level) => level <= 100u64, .None => false }
+    input.conflict_present || input.override_readback != TopUpOverrideReadback.Clear
+        || input.thermal != ThermalState.Normal || input.power != PowerState.Connected
+        || input.freshness != Freshness.Fresh || !level_ok
+}
+
+/// An OS event can finish only an acknowledged run. Stale, unrelated or
+/// contradictory observations cannot certify the return to the saved limit.
+priv fn top_up_gate(run: TopUpRun, input: TopUpInput) -> Option<TopUpDecision> {
+    if input.now_s <= run.last_time_s { return .Some(top_up_review(.TimeUncertain)) }
+    if input.os_freshness != .Fresh || input.settings_freshness != .Fresh {
+        return .Some(top_up_review(.StaleEvidence))
+    }
+    if input.saved_limit != run.baseline_limit || !top_up_settings_eligible(input) {
+        return .Some(top_up_review(.SettingsChanged))
+    }
+    if input.now_s > run.expiry_at_s { return .Some(top_up_review(.ExpiryMissed)) }
+    if input.active == .None && (input.conflict_present || input.override_readback != .Clear) {
+        return .Some(top_up_review(.EvidenceUncertain))
+    }
+    if input.os_event == .None {
+        if input.event_token.is_some() { return .Some(top_up_review(.EvidenceUncertain)) }
+        return .None
+    }
+    if input.active != .None || input.event_token != .Some(run.token_id) {
+        return .Some(top_up_review(.EvidenceUncertain))
+    }
+    let result = match input.os_event {
+        .Expired => if input.now_s == run.expiry_at_s {
+            top_up_done(.Expired)
+        } else {
+            top_up_review(.EvidenceUncertain)
+        },
+        .OwnerDisconnected => top_up_done(.OwnerDisconnected),
+        .NormalReturn => top_up_done(.NormalReturn),
+        _ => top_up_review(.EvidenceUncertain),
+    }
+    .Some(result)
+}
+
+priv fn top_up_cancel(run: TopUpRun, reason: TopUpDoneReason) -> TopUpDecision {
+    if run.last_time_s > std.u64.MAX - TOP_UP_CANCEL_MAX_S { return top_up_review(.Overflow) }
+    let raw = run.last_time_s + TOP_UP_CANCEL_MAX_S
+    let deadline = if raw < run.expiry_at_s { raw } else { run.expiry_at_s }
+    top_up_decision(.Cancelling(run, deadline, reason), TopUpIntent.Cancel(run.token_id))
+}
+
+/// Explicit consent, verified capability, native baseline/settings, fresh AC hold, safe environment, free ownership.
+pub fn top_up_start(state: TopUpState, request: TopUpRequest, input: TopUpInput) -> TopUpDecision {
+    if state != TopUpState.Idle { return top_up_refused(state, .AlreadySpent) }
+    let cap = request.capability
+    if !request.consent { return top_up_refused(state, .NoConsent) }
+    if !cap.verified_os_expiry || !cap.safe_cancellation { return top_up_refused(state, .UnverifiedCapability) }
+    if cap.token_id == 0u64 { return top_up_refused(state, .InvalidToken) }
+    if input.now_s > std.u64.MAX - TOP_UP_ACK_MAX_S { return top_up_refused(state, .Overflow) }
+    let ack = input.now_s + TOP_UP_ACK_MAX_S
+    if ack > cap.expires_at_s || cap.expires_at_s - input.now_s > TOP_UP_WINDOW_MAX_S {
+        return top_up_refused(state, .InvalidDeadline)
+    }
+    if !top_up_settings_eligible(input) || cap.baseline_limit != input.saved_limit { return top_up_refused(state, .IneligibleSettings) }
+    if input.settings_freshness != Freshness.Fresh || input.os_freshness != Freshness.Fresh { return top_up_refused(state, .StaleEvidence) }
+    if input.active != TopUpOwnerReadback.None || input.os_event != TopUpOsEvent.None || input.event_token.is_some() { return top_up_refused(state, .OwnershipConflict) }
+    if top_up_safety_issue(input) { return top_up_refused(state, .UnsafeEnvironment) }
+    let .Some(level) = input.level else { return top_up_refused(state, .UnsafeEnvironment) }
+    if input.cancelled || !input.hold_confirmed || level != cap.baseline_limit { return top_up_refused(state, .UnsafeEnvironment) }
+    let run = TopUpRun {
+        token_id: cap.token_id, baseline_limit: cap.baseline_limit,
+        ack_deadline_s: ack, expiry_at_s: cap.expires_at_s, last_time_s: input.now_s,
+    }
+    top_up_decision(TopUpState.Proposed(run), TopUpIntent.Propose(cap.token_id, cap.baseline_limit, cap.expires_at_s))
+}
+
+pub fn top_up_step(state: TopUpState, input: TopUpInput) -> TopUpDecision {
+    match state {
+        .Idle => top_up_decision(state, .None),
+        .Proposed(run) => top_up_proposed(run, input),
+        .Active(run) => top_up_active(run, input),
+        .Cancelling(run, deadline, reason) => top_up_cancelling(run, deadline, reason, input),
+        .Done(_) => top_up_decision(state, .None),
+        .Review(_) => top_up_decision(state, .None),
+    }
+}
+
+priv fn top_up_proposed(run: TopUpRun, input: TopUpInput) -> TopUpDecision {
+    if input.os_event != .None { return top_up_review(.EvidenceUncertain) }
+    let blocked = top_up_gate(run, input)
+    if blocked is .Some(decision) { return decision }
+    if input.now_s >= run.ack_deadline_s { return top_up_review(.AckTimeout) }
+    match input.active {
+        .Owner(token_id) => if token_id == run.token_id { top_up_active(run, input) } else { top_up_review(.OwnershipChanged) },
+        .Unknown => top_up_review(.EvidenceUncertain),
+        .None => {
+            if input.cancelled || top_up_safety_issue(input) { return top_up_review(.CancellationUnconfirmed) }
+            let next = TopUpRun { last_time_s: input.now_s, ..run }
+            top_up_decision(TopUpState.Proposed(next), .None)
+        }
+    }
+}
+
+priv fn top_up_active(run: TopUpRun, input: TopUpInput) -> TopUpDecision {
+    let blocked = top_up_gate(run, input)
+    if blocked is .Some(decision) { return decision }
+    if input.active == TopUpOwnerReadback.None { return top_up_review(.OwnershipChanged) }
+    if input.active == TopUpOwnerReadback.Unknown { return top_up_review(.EvidenceUncertain) }
+    let .Owner(token_id) = input.active else { return top_up_review(.OwnershipChanged) }
+    if token_id != run.token_id { return top_up_review(.OwnershipChanged) }
+    if input.now_s >= run.expiry_at_s { return top_up_review(.ExpiryMissed) }
+    let next = TopUpRun { last_time_s: input.now_s, ..run }
+    if input.cancelled { return top_up_cancel(next, .UserCancelled) }
+    if top_up_safety_issue(input) { return top_up_cancel(next, .SafetyCancelled) }
+    top_up_decision(TopUpState.Active(next), .None)
+}
+
+priv fn top_up_cancelling(run: TopUpRun, deadline: u64, reason: TopUpDoneReason, input: TopUpInput) -> TopUpDecision {
+    if input.now_s >= deadline { return top_up_review(.CancelTimeout) }
+    let blocked = top_up_gate(run, input)
+    if blocked is .Some(decision) { return decision }
+    match input.active {
+        .None => top_up_done(reason),
+        .Unknown => top_up_review(.EvidenceUncertain),
+        .Owner(token_id) => {
+            if token_id != run.token_id { return top_up_review(.OwnershipChanged) }
+            let next = TopUpRun { last_time_s: input.now_s, ..run }
+            top_up_decision(.Cancelling(next, deadline, reason), .None)
+        }
+    }
+}
