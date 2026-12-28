@@ -13,7 +13,7 @@ is an explicit opt-in.
   unknown-format History files. [Phase 13](phase-13-verification.md) covered
   sleep/wake and a daily reminder on 0.11.9.
 - **Verified offline:** 0.12.1 (121) passes 511 tests per mode (42 menu/state,
-  23 CLI policy, 39 panel, 395 preview and 12 policy), both bridges, 38
+  23 CLI policy, 39 panel, 395 preview and 12 policy), both bridges, 99
   charge-status cases, 62 PowerUI guards and the presentation and History
   I/O fixtures. All four ad-hoc builds passed. Six `large_copy_struct`
   advisories remain: `AlertSession` since Phase 33 and the five listed in
@@ -538,6 +538,20 @@ preferences. The Phase 25 stability baseline is still `1460073`.
 - [x] Check scheduling, editing, cancellation and notification text against
   an in-memory notification center. Keep charging changes manual.
 - [ ] Verify weekly delivery and time-zone behavior in a supervised session.
+
+## Phases 41–42 — Plugged-in changes and one-time charging
+
+- [x] Add a [standalone saved-limit check](../menubar/experimental/charge-status/README.md#modes).
+  Exercise two sequential client reads, changed settings, missing support
+  and invalid results using fakes. Keep the extended comparison separate.
+- [ ] With fresh approval, compare the enabled saved limit, Battery Settings,
+  active registration and observed charging before and after a single
+  [supervised AC change](plugged-in-charge-limit.md#6-conditional-supervised-live-trial-protocol).
+  Verify manual recovery separately. Direct AC changes remain unavailable.
+- [ ] In a separate session, observe an owner-initiated **Charge to Full Now**
+  across disconnect, relaunch and a later normal hold. Establish who owns
+  expiry and cancellation before implementing a temporary request. A saved
+  100% limit cannot substitute for a one-time charge.
 
 ## Verification and approvals
 
