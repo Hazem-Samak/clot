@@ -1,6 +1,6 @@
 # Charging policy simulations
 
-This directory is a separate, isolated Blood package (`name: "policy"`, Blood 0.0.22). It has no entry point, no FFI, no dependencies and no executable. It does not call the reader, CLI, monitor, IOKit, CoreFoundation, SMC or any helper, and it has no hardware or command effects. The CLI and menu-bar apps exclude it. `./menubar/build.sh --test` runs all 91 tests in a separate temporary package.
+This directory is a separate, isolated Blood package (`name: "policy"`, Blood 0.0.22). It has no entry point, no FFI, no dependencies and no executable. It does not call the reader, CLI, monitor, IOKit, CoreFoundation, SMC or any helper, and it has no hardware or command effects. The CLI and menu-bar apps exclude it. `./menubar/build.sh --test` runs all 107 tests in a separate temporary package.
 
 ```sh
 cd policy
@@ -105,11 +105,17 @@ a stop, a fresh clear observation and a separate step must precede new work.
 
 Each policy remains responsible for its own consent, plan, sensor inputs and
 deadlines. A caller must pass interruptions and conflicts through, including
-a policy entering review. The coordinator cannot infer a completed Top Up
-from a missing owner: a natural return without a matching cancellation
-leaves it in review. Review prevents forwarding further proposals. It does
-not cancel an operation. The [integration tests](coordination_tests.blood)
-exercise these boundaries with decisions from the individual policies.
+a policy entering review. An absent owner alone requires review. To end a
+Top Up naturally, `top_up_end_proof` must establish an explicit OS event,
+fresh settings and the original limit for the active token. Pass that proof
+to `coordinator_complete_top_up` on the same tick, with independent evidence
+of no remaining owner. Both policies must agree on the previous active
+time, baseline and expiry. A second fresh clear observation must follow.
+A reappearing owner or another stop request triggers review.
+
+Review blocks further requests. It cannot cancel an operation. The
+[integration tests](coordination_tests.blood) and [Top Up completion
+tests](completion_tests.blood) exercise these boundaries.
 
 These checks are local to one simulation. Nothing here identifies a real
 macOS session, proves that a request took effect or recovers control after a
@@ -150,7 +156,17 @@ a pending pause locks the session, even if a later token matches. A lock blocks 
 
 Use hundredths of a degree for the temperature input. With a trip at 3500
 and margin 200, 3499 is below the trip, 3500 trips, and cooling to 3301
-does not release the hold. Release also requires the configured dwell.
+does not release the hold. With a 60-second dwell, the first fresh reading
+at or below 3300 starts the clock. A reading at 3300 after 60 more seconds
+can release the hold. A single cool reading after an hour without evidence
+cannot do so. Zero dwell permits release on the first later cool sample.
+
+The temperature guard restarts that clock after invalid or missing readings,
+a warmer sample, a gap longer than the dwell or five minutes, or a break
+in connected, awake observation. A duplicate timestamp cannot advance
+cooling. A fresh hot reading can still trip protection while disconnected.
+These rules describe the simulated engine. The separate percentage example
+above has no temperature sensor.
 The sensor range is a data validation bound. It says nothing about a
 safe operating temperature.
 

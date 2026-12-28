@@ -113,6 +113,25 @@ pub struct TopUpDecision {
     pub refusal: Option<TopUpStartRefusal>,
 }
 
+/// Explicit terminal OS events that may end a Top Up without a cancel.
+/// Missing and unknown events are deliberately not representable here.
+@derive(Copy, Eq, Show)
+pub enum TopUpEndEvent { Expired, OwnerDisconnected, NormalReturn }
+
+/// Fresh, explicit OS end proof for one Top Up run. It carries the token,
+/// start baseline/expiry, saved value and OS freshness without any missing
+/// owner fallback. The coordinator checks these against its own state.
+@derive(Copy, Eq, Show)
+pub struct TopUpEndProof {
+    event: TopUpEndEvent,
+    token_id: u64,
+    baseline_limit: u64,
+    expires_at_s: u64,
+    saved_limit: u64,
+    observed_at_s: u64,
+    previous_active_s: u64,
+}
+
 priv fn top_up_baseline(limit: u64) -> bool {
     limit == 80u64 || limit == 85u64 || limit == 90u64 || limit == 95u64
 }
@@ -208,6 +227,32 @@ pub fn top_up_step(state: TopUpState, input: TopUpInput) -> TopUpDecision {
         .Done(_) => top_up_decision(state, .None),
         .Review(_) => top_up_decision(state, .None),
     }
+}
+
+/// Produce a handoff proof only when an established Active run's exact fresh,
+/// token-matching OS end step finishes as Done(Expired/NormalReturn/
+/// OwnerDisconnected). Missing owner, unknown events, stale evidence, changed
+/// saved value, premature expiry and every other state return None.
+pub fn top_up_end_proof(state: TopUpState, input: TopUpInput) -> Option<TopUpEndProof> {
+    let .Active(run) = state else { return .None }
+    if input.cancelled || input.conflict_present { return .None }
+    let decision = top_up_step(state, input)
+    let .Done(reason) = decision.state else { return .None }
+    let event = match reason {
+        .Expired => TopUpEndEvent.Expired,
+        .OwnerDisconnected => TopUpEndEvent.OwnerDisconnected,
+        .NormalReturn => TopUpEndEvent.NormalReturn,
+        _ => return .None,
+    }
+    .Some(TopUpEndProof {
+        event,
+        token_id: run.token_id,
+        baseline_limit: run.baseline_limit,
+        expires_at_s: run.expiry_at_s,
+        saved_limit: input.saved_limit,
+        observed_at_s: input.now_s,
+        previous_active_s: run.last_time_s,
+    })
 }
 
 priv fn top_up_proposed(run: TopUpRun, input: TopUpInput) -> TopUpDecision {

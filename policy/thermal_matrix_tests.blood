@@ -1,5 +1,21 @@
 namespace policy
 
+priv fn thermal_matrix_config(dwell_s: u64) -> ThermalConfig {
+    ThermalConfig { hot_trip_centi_c: 3500i64, cool_margin_centi_c: 200i64, dwell_s }
+}
+
+priv fn thermal_matrix_fresh(now_s: u64, temperature: i64) -> ThermalInput {
+    ThermalInput { now_s, temperature_centi_c: .Some(temperature), freshness: Freshness.Fresh }
+}
+
+priv fn thermal_matrix_missing(now_s: u64) -> ThermalInput {
+    ThermalInput { now_s, temperature_centi_c: .None, freshness: Freshness.Fresh }
+}
+
+priv fn thermal_matrix_stale(now_s: u64, temperature: i64) -> ThermalInput {
+    ThermalInput { now_s, temperature_centi_c: .Some(temperature), freshness: Freshness.Stale }
+}
+
 test "replayed thermal samples across supported thresholds and extremes stay bounded" {
     let decisions = 0u64
     for trip in 35..46 {
@@ -21,11 +37,172 @@ test "replayed thermal samples across supported thresholds and extremes stay bou
                 assert initial.status == .Unknown
             } else {
                 assert before.status == .ThermalHold
-                assert (after.status == .Normal) == (t <= config.hot_trip_centi_c - 200)
+                assert after.status == .ThermalHold
                 assert (initial.status == .ThermalHold) == (t >= config.hot_trip_centi_c)
+                assert (initial.status == .Normal) == (t < config.hot_trip_centi_c)
             }
             decisions += 3
         }
     }
     assert decisions == 462099
+}
+
+test "thermal release requires a new uninterrupted cooling dwell from first cool sample" {
+    let config = thermal_matrix_config(60)
+    let hot = thermal_step(ThermalGuardState.initial(), config, thermal_matrix_fresh(0, 3500))
+    assert hot.status == .ThermalHold
+    let first_cool = thermal_step(hot.state, config, thermal_matrix_fresh(60, 3300))
+    assert first_cool.status == .ThermalHold
+    let early = thermal_step(first_cool.state, config, thermal_matrix_fresh(119, 3300))
+    assert early.status == .ThermalHold
+    let released = thermal_step(early.state, config, thermal_matrix_fresh(120, 3300))
+    assert released.status == .Normal
+}
+
+test "thermal thresholds keep inclusive hot trip and exact cool boundary" {
+    let config = thermal_matrix_config(60)
+    let below_hot = thermal_step(ThermalGuardState.initial(), config, thermal_matrix_fresh(0, 3499))
+    assert below_hot.status == .Normal
+    let trip = thermal_step(ThermalGuardState.initial(), config, thermal_matrix_fresh(0, 3500))
+    assert trip.status == .ThermalHold
+    let band = thermal_step(trip.state, config, thermal_matrix_fresh(1, 3301))
+    assert band.status == .ThermalHold
+    let cool = thermal_step(band.state, config, thermal_matrix_fresh(2, 3300))
+    assert cool.status == .ThermalHold
+    let release = thermal_step(cool.state, config, thermal_matrix_fresh(62, 3300))
+    assert release.status == .Normal
+}
+
+test "middle hot missing stale and invalid samples reset continuous cooling" {
+    let config = thermal_matrix_config(60)
+    let hot = thermal_step(ThermalGuardState.initial(), config, thermal_matrix_fresh(0, 3500))
+    assert hot.status == .ThermalHold
+    for kind in 0..5 {
+        let started = thermal_step(hot.state, config, thermal_matrix_fresh(10, 3000))
+        assert started.status == .ThermalHold
+        let interrupt = thermal_matrix_fresh(20, 3000)
+        if kind == 0 { interrupt.temperature_centi_c = .None }
+        if kind == 1 { interrupt.freshness = Freshness.Stale }
+        if kind == 2 { interrupt.temperature_centi_c = .Some(10001) }
+        if kind == 3 { interrupt.temperature_centi_c = .Some(3301) }
+        if kind == 4 { interrupt.temperature_centi_c = .Some(3500) }
+        let broken = thermal_step(started.state, config, interrupt)
+        if kind <= 2 {
+            assert broken.status == .Unknown
+        } else {
+            assert broken.status == .ThermalHold
+        }
+        let after = thermal_step(broken.state, config, thermal_matrix_fresh(70, 3000))
+        assert after.status == .ThermalHold
+        let almost = thermal_step(after.state, config, thermal_matrix_fresh(129, 3000))
+        assert almost.status == .ThermalHold
+        let done = thermal_step(almost.state, config, thermal_matrix_fresh(130, 3000))
+        assert done.status == .Normal
+    }
+    let stale = thermal_step(hot.state, config, thermal_matrix_stale(20, 3000))
+    assert stale.status == .Unknown
+    let missing = thermal_step(hot.state, config, thermal_matrix_missing(20))
+    assert missing.status == .Unknown
+}
+
+test "large sample gaps break cooling continuity including a capped long dwell" {
+    let config = thermal_matrix_config(60)
+    let hot = thermal_step(ThermalGuardState.initial(), config, thermal_matrix_fresh(0, 3500))
+    let first = thermal_step(hot.state, config, thermal_matrix_fresh(10, 3300))
+    assert first.status == .ThermalHold
+    let after_gap = thermal_step(first.state, config, thermal_matrix_fresh(71, 3300))
+    assert after_gap.status == .ThermalHold
+    let still_early = thermal_step(after_gap.state, config, thermal_matrix_fresh(130, 3300))
+    assert still_early.status == .ThermalHold
+    let released = thermal_step(still_early.state, config, thermal_matrix_fresh(131, 3300))
+    assert released.status == .Normal
+
+    let long_config = thermal_matrix_config(1000)
+    let hot_long = thermal_step(ThermalGuardState.initial(), long_config, thermal_matrix_fresh(0, 3500))
+    let first_long = thermal_step(hot_long.state, long_config, thermal_matrix_fresh(10, 3000))
+    assert first_long.status == .ThermalHold
+    let step_311 = thermal_step(first_long.state, long_config, thermal_matrix_fresh(311, 3000))
+    assert step_311.status == .ThermalHold
+    let step_611 = thermal_step(step_311.state, long_config, thermal_matrix_fresh(611, 3000))
+    assert step_611.status == .ThermalHold
+    let step_911 = thermal_step(step_611.state, long_config, thermal_matrix_fresh(911, 3000))
+    assert step_911.status == .ThermalHold
+    let step_1211 = thermal_step(step_911.state, long_config, thermal_matrix_fresh(1211, 3000))
+    assert step_1211.status == .ThermalHold
+    let step_1511 = thermal_step(step_1211.state, long_config, thermal_matrix_fresh(1511, 3000))
+    assert step_1511.status == .Normal
+}
+
+test "time regression equality and near-max overflow are guarded" {
+    let config = thermal_matrix_config(60)
+    let hot = thermal_step(ThermalGuardState.initial(), config, thermal_matrix_fresh(100, 3500))
+    let cool = thermal_step(hot.state, config, thermal_matrix_fresh(110, 3000))
+    assert cool.status == .ThermalHold
+    let regress = thermal_step(cool.state, config, thermal_matrix_fresh(109, 3000))
+    assert regress.status == .Unknown
+    assert regress.state == interrupt_cooling(cool.state)
+    let released = thermal_step(regress.state, config, thermal_matrix_fresh(170, 3000))
+    assert released.status == .ThermalHold
+
+    let hot_zero = thermal_step(ThermalGuardState.initial(), config, thermal_matrix_fresh(0, 3500))
+    let cool_zero = thermal_step(hot_zero.state, config, thermal_matrix_fresh(0, 3300))
+    assert cool_zero.status == .ThermalHold
+    let cool_sixty = thermal_step(cool_zero.state, config, thermal_matrix_fresh(60, 3300))
+    assert cool_sixty.status == .ThermalHold
+
+    let hot_edge = thermal_step(ThermalGuardState.initial(), config, thermal_matrix_fresh(std.u64.MAX - 61u64, 3500))
+    let first_edge = thermal_step(hot_edge.state, config, thermal_matrix_fresh(std.u64.MAX - 60u64, 3000))
+    assert first_edge.status == .ThermalHold
+    let almost_edge = thermal_step(first_edge.state, config, thermal_matrix_fresh(std.u64.MAX - 1u64, 3000))
+    assert almost_edge.status == .ThermalHold
+    let release_edge = thermal_step(almost_edge.state, config, thermal_matrix_fresh(std.u64.MAX, 3000))
+    assert release_edge.status == .Normal
+
+    let huge = ThermalConfig { hot_trip_centi_c: 3500i64, cool_margin_centi_c: 200i64, dwell_s: std.u64.MAX }
+    assert ThermalConfig.is_valid(huge)
+    let huge_hot = thermal_step(ThermalGuardState.initial(), huge, thermal_matrix_fresh(std.u64.MAX - 5u64, 3500))
+    let huge_first = thermal_step(huge_hot.state, huge, thermal_matrix_fresh(std.u64.MAX - 4u64, 3000))
+    assert huge_first.status == .ThermalHold
+    let huge_next = thermal_step(huge_first.state, huge, thermal_matrix_fresh(std.u64.MAX, 3000))
+    assert huge_next.status == .ThermalHold
+}
+
+test "zero dwell and normal cold startup preserve immediate release and startup behavior" {
+    let zero = ThermalConfig { hot_trip_centi_c: 3500i64, cool_margin_centi_c: 200i64, dwell_s: 0u64 }
+    assert ThermalConfig.is_valid(zero)
+    let cold = thermal_step(ThermalGuardState.initial(), zero, thermal_matrix_fresh(0, 3000))
+    assert cold.status == .Normal
+    let middle_start = thermal_step(ThermalGuardState.initial(), zero, thermal_matrix_fresh(0, 3400))
+    assert middle_start.status == .Normal
+    let hot = thermal_step(ThermalGuardState.initial(), zero, thermal_matrix_fresh(1, 3500))
+    assert hot.status == .ThermalHold
+    let cool = thermal_step(hot.state, zero, thermal_matrix_fresh(2, 3300))
+    assert cool.status == .Normal
+
+    let hot_two = thermal_step(ThermalGuardState.initial(), zero, thermal_matrix_fresh(10, 3600))
+    let band = thermal_step(hot_two.state, zero, thermal_matrix_fresh(11, 3301))
+    assert band.status == .ThermalHold
+    let cool_two = thermal_step(band.state, zero, thermal_matrix_fresh(12, 3300))
+    assert cool_two.status == .Normal
+
+    let hot_three = thermal_step(ThermalGuardState.initial(), zero, thermal_matrix_fresh(20, 3600))
+    let missing = thermal_step(hot_three.state, zero, thermal_matrix_missing(21))
+    assert missing.status == .Unknown
+    let cool_three = thermal_step(missing.state, zero, thermal_matrix_fresh(22, 3300))
+    assert cool_three.status == .Normal
+}
+
+test "hot renewal discards an existing cooling streak" {
+    let config = thermal_matrix_config(60)
+    let trip = thermal_step(ThermalGuardState.initial(), config, thermal_matrix_fresh(0, 3500))
+    let cool = thermal_step(trip.state, config, thermal_matrix_fresh(30, 3000))
+    assert cool.status == .ThermalHold
+    let renew = thermal_step(cool.state, config, thermal_matrix_fresh(40, 3600))
+    assert renew.status == .ThermalHold
+    let after = thermal_step(renew.state, config, thermal_matrix_fresh(70, 3000))
+    assert after.status == .ThermalHold
+    let early = thermal_step(after.state, config, thermal_matrix_fresh(129, 3000))
+    assert early.status == .ThermalHold
+    let done = thermal_step(early.state, config, thermal_matrix_fresh(130, 3000))
+    assert done.status == .Normal
 }

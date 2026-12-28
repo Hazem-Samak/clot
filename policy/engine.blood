@@ -478,6 +478,7 @@ pub fn engine_step(
     }
 
     if input.session_id == 0u64 {
+        next.thermal = interrupt_cooling(next.thermal)
         if active_handshake(next.handshake.phase) {
             next.handshake = latch_lock(next.handshake, LockReason.InvalidSession)
         }
@@ -531,6 +532,15 @@ pub fn engine_step(
     }
     let advanced = later_than(input.now_s, next.last_time_s)
     next.last_time_s = .Some(input.now_s)
+    // A hot sample always trips. Sleep, wake and uncertain power cannot
+    // establish cooling, even when a temperature was supplied.
+    let observing = input.lifecycle == .Awake && !wake_step && input.power == .Connected
+    let thermal_decision = thermal_observation(next.thermal, config.thermal, ThermalInput {
+        now_s: input.now_s,
+        temperature_centi_c: input.temperature_centi_c,
+        freshness: input.temperature_freshness,
+    }, observing)
+    next.thermal = thermal_decision.state
     if input.power == PowerState.Disconnected {
         if pending_phase(next.handshake.phase) {
             next.handshake = latch_lock(next.handshake, LockReason.Interrupted)
@@ -539,14 +549,6 @@ pub fn engine_step(
         }
         return engine_decision(next, PolicyAdvice.Inactive, .None)
     }
-
-
-    let thermal_decision = thermal_step(next.thermal, config.thermal, ThermalInput {
-        now_s: input.now_s,
-        temperature_centi_c: input.temperature_centi_c,
-        freshness: input.temperature_freshness,
-    })
-    if advanced || thermal_decision.status == .ThermalHold { next.thermal = thermal_decision.state }
 
     let policy_thermal = match thermal_decision.status {
         ThermalStatus.Unknown => ThermalState.Unknown,
