@@ -34,7 +34,9 @@ setting in macOS. A new launch starts with no memory of the interruption.
 Clot does not yet cover all AlDente Pro charging features. The
 [offline models](../policy/README.md#simulated-control-sessions) exercise
 temporary charging, pause and resume, temperature, discharge and departure
-windows using supplied values. No app consumes their proposals. For example,
+windows using supplied values. The [coordinator](../policy/README.md#one-controller-at-a-time)
+checks for competing requests and requires separate ownership evidence.
+No app consumes these proposals. For example,
 a simulation can distinguish a 70/80 plan from 75/80, while a native 80%
 limit leaves the restart threshold to macOS.
 
@@ -124,7 +126,9 @@ Lowering a target below the present level can make macOS use battery power
 on AC. It needs a separate test. Neither case enables a background writer.
 
 For [advanced features](advanced-charging-research.md), first establish a
-supported way to request and cancel each action. A privileged helper would
+supported way to request and cancel each action. The
+[assertion review](reversible-charging.md) covers the limits of the available
+evidence. A privileged helper would
 add installation, update and authorization risks. Elevated access alone
 cannot establish that hardware controls are available, reversible, or safe
 when the process dies. Keep the simulated policy isolated until those

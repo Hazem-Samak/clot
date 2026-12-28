@@ -925,3 +925,25 @@ test "the same timestamp cannot be reused after in-band, stale or idle observati
     let replay = engine_step(waiting.state, config, eng_paused_input(1, 80))
     assert replay.phase == .PausePending && replay.request.is_none()
 }
+
+test "fresh conflicting ownership during a handshake cannot be erased by a later match" {
+    let cfg = eng_config(70, 80)
+    let pause = engine_step(EngineState.initial(), cfg, eng_input(0))
+    let held = engine_step(pause.state, cfg, eng_paused_input(1, 80))
+    let resume = engine_step(held.state, cfg, eng_paused_input(2, 65))
+    for token in [eng_token(2, 1), eng_token(1, 9), eng_token(0, 0)] {
+        // The battery is still charging, but a different request has appeared.
+        let conflict = engine_step(pause.state, cfg, eng_observed(1, 80, .Charging, token))
+        assert conflict.lock == .Mismatch && conflict.request.is_none()
+        let late = engine_step(conflict.state, cfg, eng_paused_input(2, 80))
+        assert late.phase == .Locked
+        assert engine_step(late.state, cfg, eng_paused_input(3, 65)).request.is_none()
+
+        // Unknown charge state does not make a claimed owner safe to ignore.
+        for state in [pause.state.clone(), held.state.clone(), resume.state.clone()] {
+            let invalid = engine_step(state, cfg, eng_observed(3, 65, .Unknown, token))
+            assert invalid.lock == .Mismatch && invalid.request.is_none()
+            assert engine_step(invalid.state, cfg, eng_paused_input(4, 65)).phase == .Locked
+        }
+    }
+}

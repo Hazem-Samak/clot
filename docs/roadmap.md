@@ -12,8 +12,8 @@ is an explicit opt-in.
   on one Mac. A [follow-up](phase-20-verification.md#follow-up-damaged-and-unsupported-history) covered damaged and
   unknown-format History files. [Phase 13](phase-13-verification.md) covered
   sleep/wake and a daily reminder on 0.11.9.
-- **Verified offline:** 0.12.1 (121) passes 592 tests per mode (44 menu/state,
-  23 CLI policy, 39 panel, 417 preview and 69 policy), both bridges, 99
+- **Verified offline:** 0.12.1 (121) passes 614 tests per mode (44 menu/state,
+  23 CLI policy, 39 panel, 417 preview and 91 policy), both bridges, 99
   charge-status cases, 24 unplugged power cases, 62 PowerUI guards and the presentation and History
   I/O fixtures. All four ad-hoc builds passed. Six `large_copy_struct`
   advisories remain: `AlertSession` since Phase 33 and the five listed in
@@ -568,6 +568,9 @@ No macOS capability follows from a passing simulation.
   for cancellation and a separate observation that the session ended.
 - [x] Calculate one departure plan with a charge-rate estimate and buffer.
   Reject missed times, ambiguous local times and changes to the plan.
+- [x] Test [one controller at a time](../policy/README.md#one-controller-at-a-time)
+  across simulated Top Up, discharge and pause requests. Review
+  [macOS power assertions](reversible-charging.md) for ownership and recovery.
 - [ ] Verify a reversible system control with independent readback,
   safe cancellation and OS-enforced expiry. Test each operation separately
   with consent. Prove recovery across interruptions and outside edits

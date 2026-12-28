@@ -337,6 +337,13 @@ priv fn handshake_step(
             return HandshakeUpdate { state: latch_lock(next, LockReason.Timeout), request: .None }
         }
         if context.readback_freshness == Freshness.Fresh {
+            // Only a Paused result can carry a pause token. A competing
+            // owner during the wait cannot be erased by a later match.
+            if context.readback_token.is_some() &&
+                (context.readback == .Unknown ||
+                    (next.phase == .PausePending && context.readback == .Charging)) {
+                return HandshakeUpdate { state: latch_lock(next, .Mismatch), request: .None }
+            }
             if next.phase == HandshakePhase.PausePending && context.readback == ChargeReadback.Paused {
                 if !token_matches(context.readback_token, pending.token) {
                     return HandshakeUpdate { state: latch_lock(next, LockReason.Mismatch), request: .None }
@@ -390,7 +397,7 @@ priv fn handshake_step(
             return HandshakeUpdate { state: next, request: .None }
         }
         if context.readback_freshness == Freshness.Fresh {
-            if context.readback == ChargeReadback.Charging {
+            if context.readback == .Charging || (context.readback == .Unknown && context.readback_token.is_some()) {
                 return HandshakeUpdate { state: latch_lock(next, LockReason.Mismatch), request: .None }
             }
             if context.readback == ChargeReadback.Paused {

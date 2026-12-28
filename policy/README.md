@@ -1,6 +1,6 @@
 # Charging policy simulations
 
-This directory is a separate, isolated Blood package (`name: "policy"`, Blood 0.0.22). It has no entry point, no FFI, no dependencies and no executable. It does not call the reader, CLI, monitor, IOKit, CoreFoundation, SMC or any helper, and it has no hardware or command effects. The CLI and menu-bar apps exclude it. `./menubar/build.sh --test` runs all 69 tests in a separate temporary package.
+This directory is a separate, isolated Blood package (`name: "policy"`, Blood 0.0.22). It has no entry point, no FFI, no dependencies and no executable. It does not call the reader, CLI, monitor, IOKit, CoreFoundation, SMC or any helper, and it has no hardware or command effects. The CLI and menu-bar apps exclude it. `./menubar/build.sh --test` runs all 91 tests in a separate temporary package.
 
 ```sh
 cd policy
@@ -79,9 +79,41 @@ Each scenario starts with a new state and passes the previous result to the
 next step. All time values, readings, tokens and capabilities come from the
 test. A request is a description that a test can inspect. There is no code
 to deliver it. Creating another initial state discards all evidence, including
-whether the previous session ended. The caller must supply conflicts between
-sessions. No simulation discovers another session on its own. These examples cannot recover ownership
-after a process exits.
+whether the previous session ended. The caller supplies conflict and ownership evidence. The
+individual policies can run alone or submit proposals to the coordinator
+in the same simulated step.
+
+### One controller at a time
+
+The [coordinator](coordinator.blood) compares simultaneous proposals with a
+separate observation of who controls charging. For example, at a simulated
+80% hold, Top Up might propose charging to full while a Sailing plan asks for
+a pause. Neither proposal wins. The caller must resolve the conflict.
+
+A number alone cannot identify the owner. A Top Up token, discharge owner
+and session, and pause session and request belong to different operations.
+Only the matching operation can propose cancellation, stop or resume. A
+fresh observation must confirm the result before a new session can start.
+A departure plan supplies timing advice only.
+
+The coordinator binds its deadline on the first step. A pause reserves the
+next request ID for resume. It keeps up to 64 IDs, then requires review
+instead of discarding old IDs. The first matching ownership observation may
+carry a thermal stop or Top Up cancellation. Resume needs a previously
+confirmed pause. A stop takes priority over one competing start. Even after
+a stop, a fresh clear observation and a separate step must precede new work.
+
+Each policy remains responsible for its own consent, plan, sensor inputs and
+deadlines. A caller must pass interruptions and conflicts through, including
+a policy entering review. The coordinator cannot infer a completed Top Up
+from a missing owner: a natural return without a matching cancellation
+leaves it in review. Review prevents forwarding further proposals. It does
+not cancel an operation. The [integration tests](coordination_tests.blood)
+exercise these boundaries with decisions from the individual policies.
+
+These checks are local to one simulation. Nothing here identifies a real
+macOS session, proves that a request took effect or recovers control after a
+crash. See the [macOS assertion review](../docs/reversible-charging.md).
 
 ### Temporary Top Up
 
@@ -113,7 +145,8 @@ at the deadline, even if a matching response arrives at that instant.
 An interruption during a pending request, a clock reversal or a gap over
 five simulated minutes locks the session. A confirmed pause must be
 verified again after waking or reconnecting before a later sample can
-propose resuming. A lock blocks further requests. It cannot undo an action.
+propose resuming. A fresh observation that claims a competing owner during
+a pending pause locks the session, even if a later token matches. A lock blocks further requests. It cannot undo an action.
 
 Use hundredths of a degree for the temperature input. With a trip at 3500
 and margin 200, 3499 is below the trip, 3500 trips, and cooling to 3301
