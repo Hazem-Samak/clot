@@ -65,21 +65,46 @@ priv fn add_power_row(header: Obj, load: Option<i64>, battery: Option<i64>) -> b
     update_battery_labels(battery_title, battery_value, battery)
 }
 
-// Keep the plan separate from the limit status, selection and review.
-priv const PLAN_ROW_HEIGHT: f64 = 22.0f64
-
-priv fn power_header_height(plan: str) -> f64 {
-    if plan.is_empty() { POWER_ROW_HEIGHT } else { POWER_ROW_HEIGHT + PLAN_ROW_HEIGHT }
+// These display-only rows leave the charge picker, its review deadline and
+// the recovery path independent of notification and reminder preferences.
+priv struct ChargeNotes {
+    heat: str,
+    limit: str,
+    plan: str,
 }
 
-priv fn add_plan_row(header: Obj, plan: str) -> bool needs { ClotSys, PopSys, OverviewSys, std.mem.Arena } {
-    if plan.is_empty() { return true }
-    let height = PopSys.surface_bounds(header).size.height
-    let top = height - 30.0f64 - POWER_ROW_HEIGHT - PLAN_ROW_HEIGHT
-    let .Some(pal) = overview_palette(overview_is_dark()) else { return false }
-    let .Some(font) = overview_font(false, 11.0f64, 0.0f64) else { return false }
-    let .Some(text) = pop_nsstr(plan) else { return false }
-    let .Some(help) = pop_nsstr("Compared with your next Charge Reminder. Estimates can change. Clot won’t change charging automatically.") else { return false }
+priv const NOTE_HEIGHT: f64 = 22.0f64
+
+priv fn power_header_height(notes: ChargeNotes) -> f64 {
+    let height = POWER_ROW_HEIGHT
+    if !notes.heat.is_empty() { height += NOTE_HEIGHT }
+    if !notes.limit.is_empty() { height += NOTE_HEIGHT }
+    if !notes.plan.is_empty() { height += NOTE_HEIGHT }
+    height
+}
+
+priv fn add_charge_note(header: Obj, height: f64, mut top: f64, font: Obj, color: Obj, line: str, tip: str) -> bool needs { ClotSys, OverviewSys, std.mem.Arena } {
+    if line.is_empty() { return true }
+    let .Some(text) = pop_nsstr(line) else { return false }
+    let .Some(help) = pop_nsstr(tip) else { return false }
     let frame = overview_rect(OVERVIEW_PAD, top, OVERVIEW_INNER, 18.0f64, height)
-    overview_add_label(header, move frame, text, font, pal.text_primary, OVERVIEW_ALIGN_LEFT, text, .Some(help))
+    top += NOTE_HEIGHT
+    overview_add_label(header, move frame, text, font, color, OVERVIEW_ALIGN_LEFT, text, .Some(help))
+}
+
+priv fn add_charge_notes(header: Obj, notes: ChargeNotes) -> bool needs { ClotSys, PopSys, OverviewSys, std.mem.Arena } {
+    let extra = power_header_height(notes)
+    if extra == POWER_ROW_HEIGHT { return true }
+    let height = PopSys.surface_bounds(header).size.height
+    let top = height - 30.0f64 - extra
+    let dark = overview_is_dark()
+    let .Some(pal) = overview_palette(dark) else { return false }
+    let .Some(font) = overview_font(false, 11.0f64, 0.0f64) else { return false }
+    let warning = if dark { pal.glow_red } else { pal.clot_crimson }
+    add_charge_note(header, height, mut top, font, warning, notes.heat,
+        "Last charging temperature reached your alert threshold. Clot hasn’t paused charging.") &&
+        add_charge_note(header, height, mut top, font, pal.text_primary, notes.limit,
+            "Saved limit checked in this session. Verify the setting in Battery Settings → Charging.") &&
+        add_charge_note(header, height, mut top, font, pal.text_primary, notes.plan,
+            "Compared with your next Charge Reminder. Estimates can change. Clot won’t change charging automatically.")
 }

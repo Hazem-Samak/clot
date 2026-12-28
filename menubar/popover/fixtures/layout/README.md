@@ -40,6 +40,9 @@ from the production sources below (never `build/`), and removes it on exit.
   change the battery direction in place, check the accessible values and
   verify that System Load stays separate. Include reminder comparisons
   for charging ahead of or behind plan and a lower saved limit.
+- **Charging notices:** check temperature and changed limits alongside a
+  reminder, a 100% limit, an unplugged proposal and blocked recovery.
+  Verify that the correct action and keyboard shortcut remain available.
 - **Charge controls:** an inert header above the real picker and buttons.
   Check the charging state below, at and above the last checked limit,
   a session estimate while charging toward 80%,
@@ -72,7 +75,7 @@ from the production sources below (never `build/`), and removes it on exit.
 ## Optional private snapshots
 
 `--output DIR` must name an existing directory **outside the repository**; the
-script refuses paths inside it so generated PNGs are never committed. The 58
+script refuses paths inside it so generated PNGs are never committed. The 62
 cases include disk conflicts in History and Battery Info. Each case renders to
 `<case>.png` for private inspection. Existing images are never replaced.
 Without `--output`, no snapshots are written.

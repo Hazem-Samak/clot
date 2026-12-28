@@ -704,16 +704,17 @@ priv fn check_power(name: std.ffi.CStr, png: std.ffi.CStr, dark: bool, plan: str
     InspectSys.begin_case(name)
     if !InspectSys.set_appearance(dark) { return false }
     let .Some(raw) = ClotSys.alloc(OverviewSys.nsview_cls()) else { return false }
-    let height = 30.0f64 + power_header_height(plan)
+    let notes = ChargeNotes { plan: plan.clone(), limit: "", heat: "" }
+    let height = 30.0f64 + power_header_height(notes)
     let frame = overview_rect(0.0f64, 0.0f64, OVERVIEW_WIDTH, height, height)
     let .Some(header) = OverviewSys.init_with_frame(raw, move frame) else { return false }
     defer ClotSys.objc_release(header)
-    if !add_plan_row(header, plan) || !add_power_row(header, .Some(1234i64), .Some(99i64)) { return false }
+    if !add_charge_notes(header, notes) || !add_power_row(header, .Some(1234i64), .Some(99i64)) { return false }
     if !InspectSys.expect_detail(header, c"9.9 W", c"Battery in: 9.9 W") { return false }
     let .Some(label) = PopSys.find_tag(header, POWER_BATTERY_LABEL_TAG) else { return false }
     let .Some(value) = PopSys.find_tag(header, POWER_BATTERY_VALUE_TAG) else { return false }
     if !update_battery_labels(label, value, battery) { return false }
-    if !plan.is_empty() && !InspectSys.expect_detail(header, cstr(plan), c"Charge Reminder") { return false }
+    if !notes.plan.is_empty() && !InspectSys.expect_detail(header, cstr(notes.plan), c"Charge Reminder") { return false }
     InspectSys.check_tree(header, OVERVIEW_WIDTH, height) &&
         InspectSys.expect_text_count(header, c"System Load", 1i64) &&
         InspectSys.expect_detail(header, c"123.4 W", c"power used by your Mac") &&
@@ -721,6 +722,35 @@ priv fn check_power(name: std.ffi.CStr, png: std.ffi.CStr, dark: bool, plan: str
         InspectSys.expect_detail(header, amount, detail) &&
         InspectSys.expect_text_count(header, c"9.9 W", 0i64) &&
         InspectSys.render(header, png)
+}
+
+// Show advisory text and the real picker together. A warning must not
+// enable a plugged-in review, change an unplugged proposal or mask recovery.
+priv fn check_charge_notes(target: Obj, name: std.ffi.CStr, png: std.ffi.CStr,
+    dark: bool, connected: bool, blocked: bool, current: u64, notes: ChargeNotes,
+) -> bool needs { ClotSys, PopSys, OverviewSys, InspectSys, std.mem.Arena } {
+    InspectSys.begin_case(name)
+    if !InspectSys.set_appearance(dark) { return false }
+    let .Some(raw) = ClotSys.alloc(OverviewSys.nsview_cls()) else { return false }
+    let height = 30.0f64 + power_header_height(notes)
+    let frame = overview_rect(0.0f64, 0.0f64, OVERVIEW_WIDTH, height, height)
+    let .Some(header) = OverviewSys.init_with_frame(raw, move frame) else { return false }
+    defer ClotSys.objc_release(header)
+    let watts = if connected { 231i64 } else { -82i64 }
+    if !add_charge_notes(header, notes) || !add_power_row(header, .Some(82i64), .Some(watts)) { return false }
+    let hint = if connected { ac_limit_hint(reading(73, true), current) } else { "" }
+    let .Some(view) = pop_content(header, target, current, 90, hint, .Closed, connected, blocked) else { return false }
+    defer ClotSys.objc_release(view)
+    if !InspectSys.check_tree(view, POP_WIDTH, PopSys.surface_bounds(view).size.height) { return false }
+    if !notes.heat.is_empty() && !InspectSys.expect_detail(view, cstr(notes.heat), c"hasn’t paused") { return false }
+    if !notes.plan.is_empty() && !InspectSys.expect_detail(view, cstr(notes.plan), c"Charge Reminder") { return false }
+    if !notes.limit.is_empty() && !InspectSys.expect_detail(view, cstr(notes.limit), c"Battery Settings") { return false }
+    if connected || blocked {
+        if !InspectSys.expect_action_count(view, c"clotReview:", 0i64) ||
+            !InspectSys.expect_button(view, c"Open Battery Settings…", c"clotBatterySettings:", 1i64, c"", -1i64) { return false }
+    } else if !InspectSys.expect_button(view, c"Review 85% → 90%…", c"clotReview:", 1i64, c"return", 0i64) { return false }
+    if blocked && !InspectSys.expect_text_at_least(view, cstr(LIMIT_BLOCKED_STATUS)) { return false }
+    InspectSys.render(view, png)
 }
 
 priv fn run_checks() -> bool needs { ClotSys, PopSys, OverviewSys, SettingsSys, InspectSys, std.mem.Arena } {
@@ -742,6 +772,25 @@ priv fn run_checks() -> bool needs { ClotSys, PopSys, OverviewSys, SettingsSys, 
         !check_power(c"power-out", c"power-out.png", true, lower, .Some(-2000i64), c"Battery out", c"200.0 W", c"Battery out: 200.0 W") ||
         !check_power(c"power-idle", c"power-idle.png", false, "", .Some(0i64), c"Battery idle", c"0.0 W", c"Battery idle: 0.0 W") ||
         !check_power(c"power-unknown", c"power-unknown.png", true, short, .None, c"Battery", c"—", c"Battery power unavailable") { return false }
+
+    let watch = empty_limit_watch()
+    observe_limit(mut watch, 80, true)
+    observe_limit(mut watch, 85, true)
+    let changed = limit_watch_text(watch, 85, true)
+    let hot = heat_warning(HeatPrefs { enabled: true, threshold: 45 }, true, reading(73, true), true, .Some(4500i64))
+    if changed.is_empty() || hot.is_empty() { return false }
+    if !check_charge_notes(target, c"notes-charging", c"notes-charging.png", true, true, false, 85,
+            ChargeNotes { heat: hot.clone(), limit: changed.clone(), plan: pace }) ||
+        !check_charge_notes(target, c"notes-review", c"notes-review.png", false, false, false, 85,
+            ChargeNotes { heat: "", limit: changed, plan: "" }) { return false }
+    observe_limit(mut watch, 100, true)
+    observe_limit(mut watch, 100, true)
+    let full_limit = limit_watch_text(watch, 100, true)
+    if full_limit.is_empty() || !limit_watch_text(watch, 100, false).is_empty() { return false }
+    if !check_charge_notes(target, c"notes-full", c"notes-full.png", false, true, false, 100,
+            ChargeNotes { heat: "", limit: full_limit, plan: "" }) ||
+        !check_charge_notes(target, c"notes-recovery", c"notes-recovery.png", true, true, true, 0,
+            ChargeNotes { heat: hot, limit: "", plan: "" }) { return false }
 
     let paused = BatteryReading { percentage: .Some(80u64), charging: .NotCharging, external_power: .Connected }
     if !check_charge_controls(true, target, paused, "Not charging · At 80% limit", c"guide-at", c"guide-at.png") ||

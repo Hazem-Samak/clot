@@ -103,3 +103,29 @@ test "abnormal review exits block stickily and relaunch resets" {
     // A fresh process (relaunch) starts with prior=false and a clean normal exit.
     assert !review_blocked(false, 0, 1)
 }
+
+test "saved reads require an original clock and less than ten seconds" {
+    assert !limit_reader_current(0, 0)
+    assert !limit_reader_current(0, 1)
+    assert !limit_reader_current(10, 9)
+    assert limit_reader_current(10, 10)
+    assert limit_reader_current(10, 10_000_000_009)
+    assert !limit_reader_current(10, 10_000_000_010)
+    assert !limit_reader_current(10, std.u64.MAX)
+    assert limit_reader_current(std.u64.MAX, std.u64.MAX)
+}
+
+test "one-shot expiry selects the earlier live deadline without renewing it" {
+    let minute = 60_000_000_000u64
+    assert next_surface_expiry(0, 0, 1).is_none()
+    assert next_surface_expiry(3, 2, 1).is_none()
+    assert next_surface_expiry(0, 1, 1) == .Some(minute)
+    assert next_surface_expiry(1, 0, 1) == .Some(minute)
+    assert next_surface_expiry(10, 1, minute) == .Some(1u64)
+    assert next_surface_expiry(1, 10, minute) == .Some(1u64)
+    assert next_surface_expiry(10, 1, minute + 1) == .Some(9u64)
+    assert next_surface_expiry(1, 10, minute + 1) == .Some(9u64)
+    assert next_surface_expiry(1, 10, minute + 10).is_none()
+    assert next_surface_expiry(1, 1, minute + 1).is_none()
+    assert next_surface_expiry(std.u64.MAX, 1, std.u64.MAX) == .Some(minute)
+}

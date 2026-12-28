@@ -69,3 +69,19 @@ priv fn current_session(start: u64, now: u64) -> bool {
 priv fn allow_review(current: u64, choice: u64, opened: u64, now: u64, ready: bool) -> bool {
     ready && offered(current) && offered(choice) && current != choice && current_session(opened, now)
 }
+
+// A late callback must not arm a picker, an alert target or a comparison,
+// even when the task finished before the callback ran.
+priv fn limit_reader_current(opened: u64, now: u64) -> bool {
+    opened != 0 && now >= opened && now - opened < 10_000_000_000u64
+}
+
+// A single one-shot redraw can expire an observation and the review at
+// different times. Redrawing never gives either a new starting timestamp.
+priv fn next_surface_expiry(opened: u64, observed: u64, now: u64) -> Option<u64> {
+    let limit = current_session(opened, now)
+    let battery = current_session(observed, now)
+    if !limit && !battery { return .None }
+    let first = if battery && (!limit || observed < opened) { observed } else { opened }
+    .Some(60_000_000_000u64 - (now - first))
+}

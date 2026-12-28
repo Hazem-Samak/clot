@@ -117,6 +117,7 @@ priv fn record_alerts(mut s: Surface, reading: BatteryReading, stale: bool) need
     let temperature: Option<i64> = if heat_requested(s.heat, s.pack_supported, reading, stale) {
         charging_temperature(reading)
     } else { .None }
+    s.heat_centi = temperature
     let hot = observe_heat(mut s.heat_session, s.heat, temperature)
     if stale || (!hot && !alerts_enabled(s.alert_prefs)) {
         s.alert_session = empty_alert_session()
@@ -252,7 +253,10 @@ priv fn alert_action(ptr: std.ffi.Ptr<u8>, cmd: Sel, sender: Obj) needs { PopSys
         let .Some(code) = heat_encode(value) else { return }
         let ok = save_choice(ALERT_HEAT_KEY, code)
         let stored = stored_heat()
-        if stored != p.surface.heat { p.surface.heat_session = empty_heat() }
+        if stored != p.surface.heat {
+            p.surface.heat_session = empty_heat()
+            p.surface.heat_centi = .None
+        }
         p.surface.heat = stored
         ok && stored == value
     } else if cmd.raw == ClotSys.sel_register_name(c"clotThreshold:").raw {
