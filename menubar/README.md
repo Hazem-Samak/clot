@@ -1058,12 +1058,12 @@ automatic updates.
 ## Verification scope
 
 `./menubar/build.sh --test` runs **44 menu/state and presentation, 23 isolated
-CLI policy, 39 panel, 438 preview and 91 isolated
+CLI policy, 39 panel, 438 preview and 107 isolated
 [policy](../policy/README.md)** tests in development and release modes. The CLI
 stage copies only `battery.blood`, `report.blood` and `battery_tests.blood`,
 with no `power_sources.blood`, `PowerSourcesSys` or FFI manifest. They use
 synthetic values and do not open a power source or touch the network. The
-0.12.1 run passed 44/23/39/438/91 in development
+0.12.1 run passed 44/23/39/438/107 in development
 and release with zero skips, plus both bridges, 99 charge-status cases, 24 unplugged
 power scenarios, 82 confirmation scenarios and 62 fake PowerUI cases. The presentation and History I/O fixtures passed
 in both modes. The optional [layout check](popover/fixtures/layout/README.md)

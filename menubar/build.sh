@@ -324,10 +324,10 @@ test_mode() {
     STAGE="$WORK/policy-tests"; mkdir "$STAGE"
     for f in package policy policy_tests engine engine_tests thermal thermal_matrix_tests \
             top_up top_up_tests discharge discharge_tests ownership_tests schedule schedule_tests session_tests \
-            coordinator coordinator_tests coordination_tests; do
+            coordinator coordinator_tests coordination_tests completion_tests; do
         cp "$REPO/policy/$f.blood" "$STAGE/"
     done
-    test_suite 91
+    test_suite 107
     xcrun clang -fobjc-arc -mmacosx-version-min="$MACOS" -framework AppKit -framework UserNotifications \
         "$REPO/menubar/popover/notifications_test.m" -o "$WORK/test-notifications"
     nm -u "$WORK/test-notifications" > "$WORK/notification-imports"

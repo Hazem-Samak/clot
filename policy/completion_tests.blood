@@ -1,0 +1,199 @@
+namespace policy
+
+// Targeted offline tests for the narrow Top Up natural-end handoff.
+priv fn comp_active(token: u64, limit: u64, expiry: u64) -> CoordinatorDecision {
+    let start = coord_clear_input(0u64)
+    start.top_up = TopUpIntent.Propose(token, limit, expiry)
+    let pending = coordinator_step(CoordinatorState.initial(), coord_config(), start)
+    let active = coordinator_step(
+        pending.state, coord_config(), coord_owner_input(1u64, coord_owner_top_up(token)))
+    assert active.phase == CoordinatorPhase.Active(CoordinatorOwner.TopUp(token))
+    active
+}
+
+priv fn comp_end(now_s: u64, limit: u64, event: TopUpOsEvent) -> TopUpInput {
+    let input = top_up_test_hold(now_s, limit)
+    input.os_event = event
+    input.event_token = .Some(42u64)
+    input
+}
+
+priv fn comp_proof_opt(limit: u64, expiry: u64, now_s: u64, event: TopUpOsEvent) -> Option<TopUpEndProof> {
+    top_up_end_proof(top_up_test_active(limit, expiry), comp_end(now_s, limit, event))
+}
+
+priv fn comp_reject(input: CoordinatorInput, proof: TopUpEndProof, reason: CoordinatorReviewReason) {
+    let coord = comp_active(42u64, 80u64, 100u64)
+    let decision = coordinator_complete_top_up(coord.state, coord_config(), input, proof)
+    assert decision.phase == CoordinatorPhase.Review(reason)
+    coord_assert_sticky(decision, reason)
+}
+
+priv fn comp_review(state: CoordinatorState, input: CoordinatorInput, proof: TopUpEndProof, reason: CoordinatorReviewReason) {
+    let decision = coordinator_complete_top_up(state, coord_config(), input, proof)
+    assert decision.phase == CoordinatorPhase.Review(reason)
+}
+
+test "natural expiry requires a distinct fresh clear and separate start; replay is denied" {
+    let .Some(proof) = comp_proof_opt(80u64, 100u64, 100u64, TopUpOsEvent.Expired) else { assert false; return }
+    let coord = comp_active(42u64, 80u64, 100u64)
+    let done = coordinator_complete_top_up(
+        coord.state, coord_config(), coord_clear_input(100u64), proof)
+    assert done.phase == CoordinatorPhase.Clearing(coord_owner_top_up(42u64), 100u64)
+    assert done.forward.is_none() && done.refusal.is_none()
+    let handoff = coord_clear_input(101u64)
+    handoff.top_up = TopUpIntent.Propose(43u64, 80u64, 1000u64)
+    let refused = coordinator_step(done.state, coord_config(), handoff)
+    assert refused.phase == CoordinatorPhase.Idle
+    assert refused.forward.is_none() && refused.refusal == .Some(.HandoffRefused)
+    let start = coord_clear_input(102u64)
+    start.top_up = TopUpIntent.Propose(43u64, 80u64, 1000u64)
+    let next = coordinator_step(refused.state, coord_config(), start)
+    assert next.phase == CoordinatorPhase.Pending(coord_owner_top_up(43u64), 102u64)
+    assert next.forward.is_some()
+    let coord2 = comp_active(42u64, 80u64, 100u64)
+    let done2 = coordinator_complete_top_up(
+        coord2.state, coord_config(), coord_clear_input(100u64), proof)
+    let clear = coordinator_step(done2.state, coord_config(), coord_clear_input(101u64))
+    assert clear.phase == CoordinatorPhase.Idle
+    let replay = coord_clear_input(102u64)
+    replay.top_up = TopUpIntent.Propose(42u64, 80u64, 1000u64)
+    let denied = coordinator_step(clear.state, coord_config(), replay)
+    assert denied.phase == CoordinatorPhase.Idle
+    assert denied.refusal == .Some(.CompletedSession) && denied.forward.is_none()
+}
+
+test "proof constructor and old API stay strict on missing owner, unknown, stale, saved and cancelled/conflict" {
+    let active = top_up_test_active(80u64, 100u64)
+    let missing = top_up_test_hold(2u64, 80u64)
+    assert top_up_end_proof(active, missing).is_none()
+    assert top_up_test_review_is(top_up_step(active, missing).state, .OwnershipChanged)
+    assert top_up_end_proof(active, comp_end(2u64, 80u64, TopUpOsEvent.Unknown)).is_none()
+    let cancelled = comp_end(100u64, 80u64, TopUpOsEvent.Expired)
+    cancelled.cancelled = true
+    assert top_up_end_proof(active, cancelled).is_none()
+    let conflict = comp_end(100u64, 80u64, TopUpOsEvent.Expired)
+    conflict.conflict_present = true
+    assert top_up_end_proof(active, conflict).is_none()
+    let saved = comp_end(100u64, 80u64, TopUpOsEvent.Expired)
+    saved.saved_limit = 85u64
+    assert top_up_end_proof(active, saved).is_none()
+    let stale = comp_end(100u64, 80u64, TopUpOsEvent.Expired)
+    stale.os_freshness = Freshness.Stale
+    assert top_up_end_proof(active, stale).is_none()
+    let wrong_token = comp_end(100u64, 80u64, TopUpOsEvent.Expired)
+    wrong_token.event_token = .Some(41u64)
+    assert top_up_end_proof(active, wrong_token).is_none()
+    assert top_up_end_proof(active, comp_end(99u64, 80u64, TopUpOsEvent.Expired)).is_none()
+    assert top_up_end_proof(active, comp_end(101u64, 80u64, TopUpOsEvent.Expired)).is_none()
+    let started = top_up_start(
+        TopUpState.Idle, top_up_test_request(80u64, 100u64), top_up_test_hold(0u64, 80u64))
+    assert top_up_end_proof(started.state, comp_end(100u64, 80u64, TopUpOsEvent.Expired)).is_none()
+    let done = top_up_step(active, comp_end(100u64, 80u64, TopUpOsEvent.Expired)).state
+    assert top_up_test_done_is(done, .Expired)
+    assert top_up_end_proof(done, comp_end(100u64, 80u64, TopUpOsEvent.Expired)).is_none()
+    let coord = comp_active(42u64, 80u64, 100u64)
+    let lost = coordinator_step(coord.state, coord_config(), coord_clear_input(2u64))
+    assert lost.phase == CoordinatorPhase.Review(.OwnershipLost)
+    let coord2 = comp_active(42u64, 80u64, 100u64)
+    let old = coordinator_step(coord2.state, coord_config(), coord_clear_input(100u64))
+    assert old.phase == CoordinatorPhase.Review(.Timeout)
+}
+
+test "handoff checks active fields, exact observation/previous time, competing proposals, flags and idle/stale" {
+    let .Some(proof) = comp_proof_opt(80u64, 100u64, 100u64, TopUpOsEvent.Expired) else { assert false; return }
+    let wrong_token = comp_active(43u64, 80u64, 100u64)
+    comp_review(
+        wrong_token.state, coord_clear_input(100u64), proof, .ForeignOwner)
+    let .Some(proof85) = comp_proof_opt(85u64, 100u64, 100u64, TopUpOsEvent.Expired) else { assert false; return }
+    let wrong_baseline = comp_active(42u64, 80u64, 100u64)
+    comp_review(
+        wrong_baseline.state, coord_clear_input(100u64), proof85, .CompletionUnverified)
+    let wrong_expiry = comp_active(42u64, 80u64, 200u64)
+    comp_review(
+        wrong_expiry.state, coord_clear_input(100u64), proof, .CompletionUnverified)
+    let start = coord_clear_input(0u64)
+    start.top_up = TopUpIntent.Propose(42u64, 80u64, 100u64)
+    let pending = coordinator_step(CoordinatorState.initial(), coord_config(), start)
+    comp_review(
+        pending.state, coord_clear_input(100u64), proof, .CompletionUnverified)
+    comp_review(
+        CoordinatorState.initial(), coord_clear_input(100u64), proof, .CompletionUnverified)
+    let asleep = coord_clear_input(100)
+    asleep.lifecycle = .Asleep
+    comp_review(CoordinatorState.initial(), asleep, proof, .Interrupted)
+    let early = comp_active(42u64, 80u64, 100u64)
+    comp_review(early.state, coord_clear_input(99u64), proof, .CompletionUnverified)
+    let late = comp_active(42u64, 80u64, 100u64)
+    comp_review(late.state, coord_clear_input(101u64), proof, .Timeout)
+    let .Some(return_proof) = comp_proof_opt(80u64, 100u64, 2u64, TopUpOsEvent.NormalReturn) else { assert false; return }
+    let obs = comp_active(42u64, 80u64, 100u64)
+    comp_review(
+        obs.state, coord_clear_input(3u64), return_proof, .CompletionUnverified)
+    let advanced = coordinator_step(
+        obs.state, coord_config(), coord_owner_input(3u64, coord_owner_top_up(42u64)))
+    let .Some(prev_proof) = comp_proof_opt(80u64, 100u64, 4u64, TopUpOsEvent.NormalReturn) else { assert false; return }
+    comp_review(
+        advanced.state, coord_clear_input(4u64), prev_proof, .CompletionUnverified)
+    let competing = coord_clear_input(100u64)
+    competing.top_up = TopUpIntent.Propose(43u64, 80u64, 1000u64)
+    comp_reject(competing, proof, .AmbiguousProposals)
+    let competing2 = coord_clear_input(100u64)
+    competing2.discharge = DischargeIntent.StartSession(coord_discharge_owner(1u64, 2u64))
+    comp_reject(competing2, proof, .AmbiguousProposals)
+    let competing3 = coord_clear_input(100u64)
+    competing3.charge = .Some(coord_pause(1u64, 2u64))
+    comp_reject(competing3, proof, .AmbiguousProposals)
+    let cancelled = coord_clear_input(100u64)
+    cancelled.cancelled = true
+    comp_reject(cancelled, proof, .Cancelled)
+    let conflict = coord_clear_input(100u64)
+    conflict.conflict = true
+    comp_reject(conflict, proof, .Conflict)
+    let owner = coord_owner_input(100u64, coord_owner_top_up(42u64))
+    comp_reject(owner, proof, .CompletionUnverified)
+    let stale = coord_clear_input(100u64)
+    stale.evidence_freshness = Freshness.Stale
+    comp_reject(stale, proof, .EvidenceStale)
+    comp_review(CoordinatorState.initial(), stale, proof, .EvidenceStale)
+}
+
+test "proven end clearing rejects reappearing Owner and another stop, then keeps timeout and clear rules" {
+    let .Some(proof) = comp_proof_opt(80u64, 100u64, 100u64, TopUpOsEvent.Expired) else { assert false; return }
+    let coord = comp_active(42u64, 80u64, 100u64)
+    let done = coordinator_complete_top_up(
+        coord.state, coord_config(), coord_clear_input(100u64), proof)
+    let owner_back = coordinator_step(
+        done.state, coord_config(), coord_owner_input(101u64, coord_owner_top_up(42u64)))
+    assert owner_back.phase == CoordinatorPhase.Review(.ForeignOwner)
+    coord_assert_sticky(owner_back, .ForeignOwner)
+    let coord2 = comp_active(42u64, 80u64, 100u64)
+    let done2 = coordinator_complete_top_up(
+        coord2.state, coord_config(), coord_clear_input(100u64), proof)
+    let stop = coord_owner_input(101u64, coord_owner_top_up(42u64))
+    stop.top_up = TopUpIntent.Cancel(42u64)
+    let another_stop = coordinator_step(done2.state, coord_config(), stop)
+    assert another_stop.phase == CoordinatorPhase.Review(.ForeignCleanup)
+    coord_assert_sticky(another_stop, .ForeignCleanup)
+    let coord3 = comp_active(42u64, 80u64, 100u64)
+    let done3 = coordinator_complete_top_up(
+        coord3.state, coord_config(), coord_clear_input(100u64), proof)
+    let late = coordinator_step(done3.state, coord_config(), coord_clear_input(110u64))
+    assert late.phase == CoordinatorPhase.Review(.Timeout)
+    let coord4 = comp_active(42u64, 80u64, 100u64)
+    let done4 = coordinator_complete_top_up(
+        coord4.state, coord_config(), coord_clear_input(100u64), proof)
+    let clear = coordinator_step(done4.state, coord_config(), coord_clear_input(109u64))
+    assert clear.phase == CoordinatorPhase.Idle
+}
+
+test "explicit NormalReturn and OwnerDisconnected proofs also hand off with matching fields" {
+    let .Some(returned_proof) = comp_proof_opt(85u64, 100u64, 2u64, TopUpOsEvent.NormalReturn) else { assert false; return }
+    let returned = coordinator_complete_top_up(
+        comp_active(42u64, 85u64, 100u64).state, coord_config(), coord_clear_input(2u64), returned_proof)
+    assert returned.phase == CoordinatorPhase.Clearing(coord_owner_top_up(42u64), 2u64)
+    let .Some(disconnected_proof) = comp_proof_opt(90u64, 100u64, 50u64, TopUpOsEvent.OwnerDisconnected) else { assert false; return }
+    let disconnected = coordinator_complete_top_up(
+        comp_active(42u64, 90u64, 100u64).state, coord_config(), coord_clear_input(50u64), disconnected_proof)
+    assert disconnected.phase == CoordinatorPhase.Clearing(coord_owner_top_up(42u64), 50u64)
+}

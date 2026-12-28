@@ -191,3 +191,74 @@ test "time gaps, expired Top Up and exhausted replay history block new activity"
     let full = coordinator_step(state, coord_config(), next)
     assert full.phase == .Review(.HistoryFull) && full.forward.is_none()
 }
+
+test "a first discharge acknowledgment can require an immediate stop" {
+    let owner = discharge_test_owner()
+    let plan = DischargeConfig { floor: 94, target: 95, duration_s: 4 }
+    let start = discharge_start(.Idle, discharge_test_request(owner, plan, 60), discharge_test_sample(1, 97))
+    let begin = coord_clear_input(1)
+    begin.discharge = start.intent
+    let pending = coordinator_step(CoordinatorState.initial(), coord_config(), begin)
+    assert pending.forward == .Some(.Discharge(.StartSession(owner)))
+
+    for reason in [DischargeStopReason.TargetReached, .FloorReached, .DurationElapsed, .Cancelled] {
+        let t = if reason == .DurationElapsed { 5u64 } else { 2u64 }
+        let level = if reason == .FloorReached { 94u64 } else if reason == .TargetReached { 95u64 } else { 96u64 }
+        let sample = discharge_test_own_sample(owner, t, level)
+        sample.cancelled = reason == .Cancelled
+        let stop = discharge_step(start.state, sample)
+        assert discharge_test_stopping_for(stop.state, reason)
+        let read = coord_owner_input(t, .Discharge(owner))
+        read.discharge = stop.intent
+        let clearing = coordinator_step(pending.state, coord_config(), read)
+        assert clearing.forward == .Some(.Discharge(.StopSession(owner)))
+        let retained = discharge_step(stop.state, discharge_test_own_sample(owner, t + 1, level))
+        assert retained.state == .Review(.StopStillActive) && retained.intent == .None
+        let stale = coord_clear_input(t + 1)
+        stale.evidence_freshness = .Stale
+        assert coordinator_step(clearing.state, coord_config(), stale).phase == .Review(.EvidenceStale)
+        let released = discharge_step(stop.state, discharge_test_sample(t + 1, level))
+        assert released.state == .Stopped(reason) && released.intent == .None
+        let done = coordinator_step(clearing.state, coord_config(), coord_clear_input(t + 1))
+        assert done.phase == .Idle && done.forward.is_none()
+    }
+}
+
+test "Sailing resumes the owned pause at the independent lower bound after dwell" {
+    for lower in [70u64, 75u64] {
+        let config = eng_config(lower, 80)
+        config.sailing.min_dwell_s = 30
+        let start = engine_step(EngineState.initial(), config, eng_input(0))
+        let begin = coord_clear_input(0)
+        begin.charge = start.request
+        let pending = coordinator_step(CoordinatorState.initial(), coord_config(), begin)
+        assert pending.forward == .Some(.Charge(eng_req(start.request)))
+        let owner = coord_owner_charge(1, 1)
+        let proven = coordinator_step(pending.state, coord_config(), coord_owner_input(1, owner))
+        let confirmed = engine_step(start.state, config, eng_paused_input(1, 80))
+        assert proven.phase == .Active(owner) && confirmed.phase == .OwnedPause
+
+        let early = engine_step(confirmed.state, config, eng_paused_input(10, 75))
+        assert early.advice == .Holding && early.request.is_none()
+        let split = engine_step(early.state, config, eng_paused_input(40, 75))
+        let t = 40u64
+        if lower == 70 {
+            assert split.advice == .Holding && split.request.is_none()
+            t = 70
+            split = engine_step(split.state, config, eng_paused_input(t, lower))
+        }
+        assert split.request == .Some(ChargeRequest { session_id: 1, request_id: 2, kind: .Resume })
+        let resume = coord_owner_input(t, owner)
+        resume.charge = split.request
+        let clearing = coordinator_step(proven.state, coord_config(), resume)
+        assert clearing.phase == .Clearing(owner, t)
+        assert clearing.forward == .Some(.Charge(eng_req(split.request)))
+        let ack = eng_observed(t + 1, lower, .Charging, eng_token(1, 2))
+        assert engine_step(split.state, config, ack).phase == .Idle
+        let clear = coordinator_step(clearing.state, coord_config(), coord_clear_input(t + 1))
+        assert clear.phase == .Idle && clear.forward.is_none()
+        begin.now_s = t + 2
+        let replay = coordinator_step(clear.state, coord_config(), begin)
+        assert replay.forward.is_none() && replay.refusal == .Some(.CompletedSession)
+    }
+}

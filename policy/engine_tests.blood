@@ -133,7 +133,7 @@ test "thermal hysteresis uses hundredths hot trip cool margin dwell and blocks r
     let early = engine_step(band.state, config, mut_early)
     assert early.advice == PolicyAdvice.ThermalHold && early.request.is_none()
 
-    let mut_released = eng_paused_input(62u64, 60u64)
+    let mut_released = eng_paused_input(121u64, 60u64)
     mut_released.temperature_centi_c = .Some(3300i64)
     let released = engine_step(early.state, config, mut_released)
     assert released.advice == PolicyAdvice.BelowLimit
@@ -173,8 +173,13 @@ test "thermal hysteresis uses hundredths hot trip cool margin dwell and blocks r
     let mut_after = eng_paused_input(73u64, 60u64)
     mut_after.temperature_centi_c = .Some(3300i64)
     let after = engine_step(invalid_temp.state, config, mut_after)
-    assert after.advice == PolicyAdvice.BelowLimit
-    assert eng_req(after.request) == ChargeRequest { session_id: 1u64, request_id: 2u64, kind: RequestKind.Resume }
+    assert after.advice == PolicyAdvice.ThermalHold && after.request.is_none()
+
+    let mut_released = eng_paused_input(133u64, 60u64)
+    mut_released.temperature_centi_c = .Some(3300i64)
+    let released = engine_step(after.state, config, mut_released)
+    assert released.advice == PolicyAdvice.BelowLimit
+    assert eng_req(released.request) == ChargeRequest { session_id: 1u64, request_id: 2u64, kind: RequestKind.Resume }
 }
 
 test "engine thermal bounds require hot trip 35 to 45 C and cool margin at least 2 C" {
@@ -224,7 +229,7 @@ test "thermal standalone guards invalid config regression renewal and near-max t
     let cool = ThermalInput { now_s: 64u64, temperature_centi_c: .Some(3300i64), freshness: Freshness.Fresh }
     let d = thermal_step(d.state, eng_thermal(), cool)
     assert d.status == ThermalStatus.ThermalHold
-    let cool = ThermalInput { now_s: 65u64, temperature_centi_c: .Some(3300i64), freshness: Freshness.Fresh }
+    let cool = ThermalInput { now_s: 124u64, temperature_centi_c: .Some(3300i64), freshness: Freshness.Fresh }
     let d = thermal_step(d.state, eng_thermal(), cool)
     assert d.status == ThermalStatus.Normal
 
@@ -280,6 +285,10 @@ test "hot observation with unusable level records protection while that step sta
     let mut_t70 = eng_normal(70u64, 60u64)
     mut_t70.readback_freshness = Freshness.Stale
     let d = engine_step(d.state, config, mut_t70)
+    assert d.advice == PolicyAdvice.ThermalHold && d.request.is_none()
+    let mut_t71 = eng_normal(71u64, 60u64)
+    mut_t71.readback_freshness = Freshness.Stale
+    let d = engine_step(d.state, config, mut_t71)
     assert d.advice == PolicyAdvice.BelowLimit && d.request.is_none()
 }
 
@@ -946,4 +955,60 @@ test "fresh conflicting ownership during a handshake cannot be erased by a later
             assert engine_step(invalid.state, cfg, eng_paused_input(4, 65)).phase == .Locked
         }
     }
+}
+
+// A confirmed thermal pause below either Sailing threshold must survive gaps
+// in observed cooling. Sleep and reconnect also require a fresh owner check.
+test "interrupted cooling cannot contribute to an owned resume" {
+    let config = eng_config(70, 80)
+    let hot = eng_normal(1, 65)
+    hot.temperature_centi_c = .Some(3500)
+    let pause = engine_step(EngineState.initial(), config, hot)
+    assert eng_req(pause.request).kind == .Pause
+    let owned = engine_step(pause.state, config, eng_paused_input(2, 65))
+    assert owned.phase == .OwnedPause
+    for fault in 0..7 {
+        let gap = eng_paused_input(50, 65)
+        match fault {
+            0 => { gap.lifecycle = .Asleep }
+            1 => { gap.lifecycle = .Woke }
+            2 => { gap.power = .Disconnected }
+            3 => { gap.power = .Unknown }
+            4 => { gap.temperature_freshness = .Stale }
+            5 => { gap.temperature_centi_c = .None }
+            _ => { gap.temperature_centi_c = .Some(3301) }
+        }
+        let interrupted = engine_step(owned.state.clone(), config, gap)
+        assert interrupted.request.is_none()
+        let next = engine_step(interrupted.state, config, eng_paused_input(62, 65))
+        assert next.request.is_none()
+        let first = engine_step(next.state, config, eng_paused_input(63, 65))
+        assert first.request.is_none()
+        let early = engine_step(first.state, config, eng_paused_input(121, 65))
+        assert early.request.is_none()
+        let ready = engine_step(early.state, config, eng_paused_input(123, 65))
+        assert ready.phase == .ResumePending
+        assert eng_req(ready.request).kind == .Resume
+    }
+}
+
+test "a duplicate stale temperature breaks cooling and a hot disconnected sample trips" {
+    let config = eng_config(70, 80)
+    let owned = eng_owned_pause(config)
+    let unplugged = eng_paused_input(2, 65)
+    unplugged.power = .Disconnected
+    unplugged.temperature_centi_c = .Some(3500)
+    let away = engine_step(owned.state, config, unplugged)
+    assert away.advice == .Inactive && away.request.is_none()
+    let reconnected = engine_step(away.state, config, eng_paused_input(3, 65))
+    assert reconnected.advice == .ThermalHold && reconnected.request.is_none()
+    let duplicate = eng_paused_input(3, 65)
+    duplicate.temperature_freshness = .Unknown
+    let stale = engine_step(reconnected.state, config, duplicate)
+    assert stale.advice == .Unavailable && stale.request.is_none()
+    let first = engine_step(stale.state, config, eng_paused_input(63, 65))
+    assert first.advice == .ThermalHold && first.request.is_none()
+    let released = engine_step(first.state, config, eng_paused_input(123, 65))
+    assert released.phase == .ResumePending
+    assert eng_req(released.request) == ChargeRequest { session_id: 1, request_id: 2, kind: .Resume }
 }

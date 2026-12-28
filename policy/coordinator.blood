@@ -102,6 +102,7 @@ pub enum CoordinatorReviewReason {
     ForeignCleanup,
     AmbiguousProposals,
     InvalidProposal,
+    CompletionUnverified,
     Timeout,
 }
 
@@ -123,6 +124,7 @@ pub struct CoordinatorState {
     last_time_s: Option<u64>,
     deadline_s: u64,
     top_expiry: Option<u64>,
+    top_baseline: Option<u64>,
     spent: Vec<CoordinatorOwner>,
 }
 
@@ -140,6 +142,7 @@ pub fn CoordinatorState.initial() -> CoordinatorState {
         last_time_s: .None,
         deadline_s: 0,
         top_expiry: .None,
+        top_baseline: .None,
         spent: [],
     }
 }
@@ -239,7 +242,10 @@ priv fn admit(state: CoordinatorState, input: CoordinatorInput, proposals: Propo
     let next = state.clone()
     next.spent.push(owner)
     if release != owner { next.spent.push(release) }
-    if input.top_up is .Propose(_, _, expiry) { next.top_expiry = .Some(expiry) }
+    if input.top_up is .Propose(_, limit, expiry) {
+        next.top_expiry = .Some(expiry)
+        next.top_baseline = .Some(limit)
+    }
     next.phase = .Pending(owner, input.now_s)
     coordinator_decision(next, .Some(forward), .None)
 }
@@ -283,17 +289,45 @@ priv fn owned_step(
     coordinator_decision(next, .Some(forward), refusal)
 }
 
-/// Strictly increasing times, immutable deadlines, no retries. Evidence
-/// alone never creates a proposal. Terminal review blocks all further work.
-pub fn coordinator_step(
+/// Complete an Active Top Up only when the narrow proof matches the stored
+/// start fields, exact observation time and previous active timestamp.
+priv fn complete_active_top_up(
+    state: CoordinatorState, input: CoordinatorInput, owner: CoordinatorOwner,
+    proof: TopUpEndProof, previous_time: Option<u64>,
+) -> CoordinatorDecision {
+    let .TopUp(token_id) = owner else { return review_decision(state, .ForeignOwner) }
+    if token_id != proof.token_id { return review_decision(state, .ForeignOwner) }
+    if input.evidence != .Clear { return review_decision(state, .CompletionUnverified) }
+    if proof.observed_at_s != input.now_s { return review_decision(state, .CompletionUnverified) }
+    let .Some(previous) = previous_time else { return review_decision(state, .CompletionUnverified) }
+    if proof.previous_active_s != previous { return review_decision(state, .CompletionUnverified) }
+    let .Some(baseline) = state.top_baseline else { return review_decision(state, .CompletionUnverified) }
+    if proof.baseline_limit != baseline || proof.saved_limit != baseline {
+        return review_decision(state, .CompletionUnverified)
+    }
+    let .Some(expiry) = state.top_expiry else { return review_decision(state, .CompletionUnverified) }
+    if proof.expires_at_s != expiry { return review_decision(state, .CompletionUnverified) }
+    if proof.event == TopUpEndEvent.Expired && input.now_s != expiry {
+        return review_decision(state, .CompletionUnverified)
+    }
+    let next = state.clone()
+    next.phase = .Clearing(owner, input.now_s)
+    next.top_expiry = .None
+    coordinator_decision(next, .None, .None)
+}
+
+/// Shared strict validation for proposals and the optional narrow completion.
+priv fn coordinator_step_inner(
     state: CoordinatorState, config: CoordinatorConfig, input: CoordinatorInput,
+    completion: Option<TopUpEndProof>,
 ) -> CoordinatorDecision {
     if state.phase is .Review(_) { return coordinator_decision(state, .None, .None) }
     if !CoordinatorConfig.is_valid(config) ||
         (state.deadline_s != 0 && state.deadline_s != config.pending_deadline_s) {
         return review_decision(state, .InvalidConfig)
     }
-    if state.last_time_s is .Some(previous) {
+    let previous_time = state.last_time_s
+    if previous_time is .Some(previous) {
         if input.now_s <= previous { return review_decision(state, .TimeUncertain) }
         if discharge_gap_exceeded(state.phase, input.now_s - previous) {
             return review_decision(state, .TimeUncertain)
@@ -312,18 +346,26 @@ pub fn coordinator_step(
     if proposals.invalid { return review_decision(next, .InvalidProposal) }
     if proposals.ambiguous { return review_decision(next, .AmbiguousProposals) }
     let busy = proposals.start.is_some() || proposals.stop.is_some()
+    if completion is .Some(_) && busy { return review_decision(next, .AmbiguousProposals) }
     if input.lifecycle != .Awake {
-        if next.phase != .Idle { return review_decision(next, .Interrupted) }
+        if next.phase != .Idle || completion.is_some() { return review_decision(next, .Interrupted) }
         return coordinator_decision(next, .None, if busy { .Some(.NotAwake) } else { .None })
     }
     if input.evidence_freshness != .Fresh {
         let stale = input.evidence_freshness == .Stale
-        if next.phase == .Idle && !busy {
+        if next.phase == .Idle && !busy && completion is .None {
             return coordinator_decision(next, .None, .Some(if stale { .StaleEvidence } else { .UnknownEvidence }))
         }
         return review_decision(next, if stale { .EvidenceStale } else { .EvidenceUnknown })
     }
     if input.evidence == .Unknown { return review_decision(next, .OwnershipUnknown) }
+    if completion is .Some(proof) {
+        if next.top_expiry is .Some(expiry) {
+            if input.now_s > expiry { return review_decision(next, .Timeout) }
+        }
+        let .Active(owner) = next.phase else { return review_decision(next, .CompletionUnverified) }
+        return complete_active_top_up(next, input, owner, proof, previous_time)
+    }
     if next.top_expiry is .Some(expiry) {
         if input.now_s >= expiry { return review_decision(next, .Timeout) }
     }
@@ -346,17 +388,38 @@ pub fn coordinator_step(
                 (owner is .TopUp(_) && overdue(input.now_s, issued, TOP_UP_CANCEL_MAX_S)) {
                 return review_decision(next, .Timeout)
             }
+            let proven_end = owner is .TopUp(_) && next.top_expiry is .None
             if proposals.stop is .Some((target, _)) {
-                if release_identity(owner) != .Some(target) { return review_decision(next, .ForeignCleanup) }
+                if proven_end || release_identity(owner) != .Some(target) {
+                    return review_decision(next, .ForeignCleanup)
+                }
             }
             if input.evidence == .Clear {
                 next.phase = .Idle
                 next.top_expiry = .None
+                next.top_baseline = .None
                 return coordinator_decision(next, .None, if busy { .Some(.HandoffRefused) } else { .None })
             }
             if input.evidence != .Owner(owner) { return review_decision(next, .ForeignOwner) }
+            if proven_end { return review_decision(next, .ForeignOwner) }
             coordinator_decision(next, .None, if busy { .Some(.Busy) } else { .None })
         }
         .Review(_) => coordinator_decision(next, .None, .None)
     }
+}
+
+/// Strictly increasing times, immutable deadlines, no retries. Evidence
+/// alone never creates a proposal. Terminal review blocks all further work.
+pub fn coordinator_step(
+    state: CoordinatorState, config: CoordinatorConfig, input: CoordinatorInput,
+) -> CoordinatorDecision {
+    coordinator_step_inner(state, config, input, .None)
+}
+
+/// Narrow handoff for a Top Up ended by a fresh explicit OS end proof.
+pub fn coordinator_complete_top_up(
+    state: CoordinatorState, config: CoordinatorConfig, input: CoordinatorInput,
+    proof: TopUpEndProof,
+) -> CoordinatorDecision {
+    coordinator_step_inner(state, config, input, .Some(proof))
 }
