@@ -67,6 +67,32 @@ For `policy/` changes, use only its isolated synthetic checks described in `poli
 - Never run SMC diagnostics as root, with `sudo`, or by seeking elevated privileges.
 - Do not treat a simulated result or one machine's trial as proof of cutoff behavior. The 100% choice has only been tested in simulation.
 
+## Merge checks
+
+Before merging, review the changes, including scripts and fixtures. A temporary
+archive protects the checkout, but scripts run with your local permissions.
+Never run code from an untrusted pull request on your personal Mac.
+
+Use a clean checkout with the reviewed commits available locally. On Apple
+silicon with Command Line Tools and Blood 0.0.22 installed, check the proposed
+merge tree using the full base and head commit IDs:
+
+```sh
+tree=$(git merge-tree --write-tree "$base" "$head") &&
+  ./packaging/verify-local.sh "$tree"
+```
+
+Require both the local success line for that tree and a successful
+**Validate site (Python stdlib)** check from [Site](.github/workflows/site.yml)
+on the same PR revision. Record the IDs and results without local paths or
+machine data. Recheck the base and head before merging. If either moves,
+review and verify again. A site check alone covers only the website.
+
+After merging, confirm the parents and tree, run
+`./packaging/verify-local.sh "$merge_commit"` and check the site run on
+`main`. [Hosted macOS](.github/workflows/macos.yml) is available manually
+for another environment. No GitHub runner needs to be installed locally.
+
 ## Review expectations
 
 Clot-specific review looks for:

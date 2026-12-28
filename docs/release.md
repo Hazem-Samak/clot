@@ -63,7 +63,7 @@ the 26 December 2026 publication, and the source-only release plan):
 | Public surfaces | **Published:** source repository [Hazem-Samak/clot](https://github.com/Hazem-Samak/clot) (`main`; first/code commit `fca9fbf` "Clot 0.12.0: battery intelligence, premium UI, and release preparation", 186 tracked files at that commit; docs/verification/publication update `2dbd002`; documentation, site and packaging follow-ups through `9ee8a9a`; `build/`, `dist/`, `.blood/`, `hello/`, `/clot`, design-dropdown mocks and `.DS_Store` excluded via `.gitignore`, with `/dist/` added), issue templates under `.github/ISSUE_TEMPLATE/` (`bug_report.yml`, `feature_request.yml`, `config.yml` linking private vulnerability reporting and `CONTRIBUTING.md`), private vulnerability reporting enabled, no Discussions, topics `battery`, `macos`, `menu-bar`, `swift-alternative`; website [https://hazem-samak.github.io/clot/](https://hazem-samak.github.io/clot/) served by GitHub Pages from the orphan `gh-pages` branch (root, built from `site/` via `git subtree split`), also set as the repository homepage; a read-only curl check on 26 December 2026 returned HTTP 200. **Not published:** GitHub release/tag, binary/DMG, Homebrew tap, custom domain, donation URL. |
 | Review baseline | `main` at `9ee8a9a` passed [macOS CI](https://github.com/Hazem-Samak/clot/actions/runs/51905239079). Check the PR’s own run before merging. |
 | Notary tooling | `xcrun notarytool` and `xcrun stapler` are present via Command Line Tools; no keychain profile or credentials exist. |
-| CI | The revised `.github/workflows/macos.yml` runs `./packaging/build-local.sh --ci` on [standard Apple silicon runners](../packaging/README.md#github-actions-ci-macosyml): one pinned Blood 0.0.22 bootstrap (official URL + SHA-256), the offline test suite, and all four local builds (standard, Phase 10 popover, Phase 9 preview, Phase 8.6 experimental), verifying each ad-hoc bundle. It has no release, publishing or upload job and no secrets. |
+| CI | The [site workflow](../.github/workflows/site.yml) runs automatically on PRs targeting `main` and pushes to `main`. The [merge checks](../CONTRIBUTING.md#merge-checks) also require local macOS verification of the reviewed tree. The [hosted macOS workflow](../.github/workflows/macos.yml) is manual. |
 | Review build | [Phase 21](roadmap.md#phase-21--preview-0121-121) covers all four bundles, 430 tests per mode and [History performance](history-v2.md#preview-0121-benchmark). Extended stability and energy checks remain open. |
 
 ### Phase 18 roadmap mapping
@@ -96,12 +96,12 @@ mocks and `.DS_Store` are excluded via `.gitignore` (`/dist/` was added).
   - Isolated research packages: `policy/` (simulated only) and `smc/` (disabled diagnostics).
   - Documentation: `README.md`, `CONTRIBUTING.md`, `SECURITY.md`, `THIRD_PARTY_NOTICES.md`, `LICENSE`, `docs/`.
   - Assets: `assets/` (icon artwork), `docs/*.png` (simulated renders), `site/` (website source), `packaging/` (release tooling).
-  - CI: `.github/workflows/macos.yml`; issue templates: `.github/ISSUE_TEMPLATE/` (`bug_report.yml`, `feature_request.yml`, `config.yml`).
+  - CI: `.github/workflows/site.yml` and `.github/workflows/macos.yml`; issue templates: `.github/ISSUE_TEMPLATE/` (`bug_report.yml`, `feature_request.yml`, `config.yml`).
 - **README.md** covers the repository/website links, release and download status, build commands, the preview's features, the experimental charge-control caveat, the roadmap, contributing and licensing. It links `CONTRIBUTING.md`, `SECURITY.md`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `menubar/fonts/OFL.txt` and the architecture/evidence docs.
 - **SECURITY.md** explains private vulnerability reporting, local storage, notification visibility and charging safeguards.
 - **Issue templates and reporting:** `.github/ISSUE_TEMPLATE/bug_report.yml` and `feature_request.yml` ask for synthetic values only; `config.yml` links to private vulnerability reporting and `CONTRIBUTING.md`. Discussions are not enabled.
 - **CONTRIBUTING.md** states GPL-3.0-only, font obligations, the read-only boundary, privacy rules, the scoped offline test command, the disabled `battery_live_tests.blood.in` live-test template and the prohibition on running unfiltered `blood test` at the root.
-- **CI** is read-only (`permissions: contents: read`), pins `actions/checkout` to a commit SHA, and runs `./packaging/build-local.sh --ci` on standard arm64 runners (`macos-26` initially, `macos-15` requested on reruns). That script is the single toolchain bootstrap (installed exact Blood 0.0.22 or official pinned archive with SHA-256 verification in a cleaned temp directory), runs the offline suite (`./menubar/build.sh --test`) and builds and verifies all four local ad-hoc bundles (standard, Phase 10 popover, Phase 9 preview, Phase 8.6 experimental). It has no publishing job, no secrets and no release upload.
+- **CI** uses read-only permissions and pins `actions/checkout` to a commit. GitHub checks the site on Ubuntu. The maintainer verifies the proposed tree on a local Mac with `packaging/verify-local.sh` before merging and repeats the checks on the merged commit. The optional hosted Mac workflow runs only when requested. Neither workflow publishes a release or uploads builds.
 - **`.gitignore`** excludes `.DS_Store`, `.blood/`, `build/`, `dist/`, `/clot`, `/hello/`, `*.dSYM/`, `*.xcuserstate`, `*.p12`, `*.p8`, `*.mobileprovision`, `.env`, `.env.*` and the local-only design references `/docs/design-dropdown-mock-*.png`.
 - **Screenshots and examples** in `README.md`, `menubar/README.md` and `docs/` are simulated and use synthetic values. Do not replace them with real serial numbers, hardware identifiers, usernames, hostnames or device logs.
 
@@ -423,7 +423,7 @@ launches the app, and never publishes anything.
   `CFBundleIconFile=Clot.icns` (verified with `cmp`); the older Phase 9 and
   Phase 8.6 previews are unchanged without it, and menu-bar template icons
   remain popover-only.
-- **CI:** `.github/workflows/macos.yml` runs `./packaging/test-build-local.sh`
+- **Manual macOS CI:** `.github/workflows/macos.yml` runs `./packaging/test-build-local.sh`
   (offline shim checks) and `./packaging/build-local.sh --ci`, which
   bootstraps Blood once and runs the offline suite plus all four local builds
   (standard, Phase 10 popover, Phase 9 preview, Phase 8.6 experimental) and
@@ -1202,7 +1202,7 @@ future signed binary release only.
       **System Settings → General → Login Items & Extensions** (Login Items on
       macOS 13), with no account or registration; the build script never
       installs or registers it.
-- [x] CI workflow `.github/workflows/macos.yml` runs
+- [x] Manual CI workflow `.github/workflows/macos.yml` runs
       `./packaging/test-build-local.sh` and
       `./packaging/build-local.sh --ci` on Apple silicon: one pinned
       Blood bootstrap, the offline test suite, and all four local builds with

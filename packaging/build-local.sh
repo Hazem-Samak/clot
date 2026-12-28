@@ -44,7 +44,7 @@ usage: $0 [--popover] [--offline]
   --popover     build the Phase 10 preview (explicit opt-in) -> build/Phase-10/Clot.app
   --offline     never download Blood; require an installed Blood $BLOOD
   --doctor      read-only setup check; no build, download, install or temp files
-  --ci          CI only: run the offline suite and all four local builds with one toolchain
+  --ci          run the offline suite and all four local builds with one toolchain
   --help        show this help
 EOF
     exit "${1:-2}"
