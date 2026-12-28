@@ -803,7 +803,8 @@ Battery alerts run on battery events and refreshes. Enabling the
 temperature alert adds a read-only check on charging updates, even if
 battery details are hidden. No polling timer is added. Changes between
 readings can be missed. Launch, wake and recovery
-from missing readings establish a baseline silently. A single reading can
+from missing readings establish a baseline silently. A wake clears old
+readings for alerts even if Clot missed the sleep notification. A single reading can
 produce at most one notification. Preferences stay in local defaults. The
 notification window uses a small Objective-C bridge to the macOS
 UserNotifications framework for asynchronous permission checks and delivery.
@@ -1062,12 +1063,12 @@ automatic updates.
 ## Verification scope
 
 `./menubar/build.sh --test` runs **44 menu/state and presentation, 23 isolated
-CLI policy, 39 panel, 439 preview and 111 isolated
+CLI policy, 39 panel, 440 preview and 111 isolated
 [policy](../policy/README.md)** tests in development and release modes. The CLI
 stage copies only `battery.blood`, `report.blood` and `battery_tests.blood`,
 with no `power_sources.blood`, `PowerSourcesSys` or FFI manifest. They use
 synthetic values and do not open a power source or touch the network. The
-0.12.1 run passed 44/23/39/439/111 in development
+0.12.1 run passed 44/23/39/440/111 in development
 and release with zero skips, plus both bridges, 99 charge-status cases, 24 unplugged
 power scenarios, 82 confirmation scenarios and 62 fake PowerUI cases. The presentation and History I/O fixtures passed
 in both modes. The optional [layout check](popover/fixtures/layout/README.md)

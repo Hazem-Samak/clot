@@ -92,6 +92,14 @@ priv fn empty_heat() -> HeatSession {
     }
 }
 
+/// A wake can arrive without a preceding sleep event. Discard the old
+/// reading and both notification baselines before sampling again.
+priv fn reset_alert_baselines(mut alerts: AlertSession, mut heat: HeatSession, mut centi: Option<i64>) {
+    alerts = empty_alert_session()
+    heat = empty_heat()
+    centi = .None
+}
+
 /// Start silently after each gap or edit. Compare before display rounding.
 /// After a warning, require a 2°C drop below the threshold to rearm.
 priv fn observe_heat(
