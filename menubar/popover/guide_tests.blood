@@ -106,7 +106,33 @@ test "100 percent target has its own copy" {
     assert limit_guidance(80u64, 85u64, "") == "You’ll confirm before anything changes."
 }
 
-test "guide keeps the one-time full charge instructions and explains limits" {
+test "guide requires current AC evidence and explains limits without assuming an override" {
+    assert battery_current(false, 1, 60_000_000_000)
+    assert !battery_current(false, 1, 60_000_000_001)
+    assert !battery_current(true, 1, 2)
+    assert !battery_current(false, 0, 2)
+    assert !battery_current(false, 3, 2)
+    for current in [80u64, 85u64, 90u64, 95u64] {
+        let held = guide_ac_reading(.Some(current), .NotCharging, .Connected)
+        assert guide_page(true, true, held, current) == .AtLimit
+        assert guide_page(false, true, held, current) == .Closed
+        assert guide_page(true, false, held, current) == .General
+        let above = guide_ac_reading(.Some(current + 1), .Charging, .Connected)
+        assert guide_page(true, true, above, current) == .AboveLimit
+        assert guide_page(true, false, above, current) == .General
+        assert guide_page(true, true, above, current + 1) == .General
+        assert guide_page(true, true, guide_ac_reading(.Some(100), .Charged, .Connected), current) == .AboveLimit
+        assert guide_page(true, true, guide_ac_reading(.Some(99), .Charged, .Connected), current) == .General
+        for power in [ExternalPower.Disconnected, ExternalPower.Unknown] {
+            assert guide_page(true, true, guide_ac_reading(.Some(100), .Charging, power), current) == .General
+        }
+        for status in [ChargeState.Discharging, ChargeState.Unknown] {
+            assert guide_page(true, true, guide_ac_reading(.Some(98), status, .Connected), current) == .General
+        }
+    }
+    assert guide_page(true, true, guide_ac_reading(.Some(100), .NotCharging, .Connected), 100) == .General
+    assert guide_page(true, true, guide_ac_reading(.Some(101), .Charging, .Connected), 80) == .General
+    assert guide_page(true, true, guide_ac_reading(.None, .Charging, .Connected), 80) == .General
     assert GUIDE_CHARGE_TITLE == "Charge to full once"
     assert GUIDE_CHARGE_BODY == "Plug in and wait for your charge limit.\nOpen the macOS battery menu and choose\n“Charge to Full Now” if available."
     assert GUIDE_LIMITS_TITLE == "How limits work"

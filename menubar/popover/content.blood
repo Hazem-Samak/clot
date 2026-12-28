@@ -77,7 +77,7 @@ priv const POP_GUIDE_BODY_GAP: f64 = 3.0f64
 priv const POP_GUIDE_BODY_HEIGHT: f64 = 44.0f64
 priv const POP_GUIDE_SECTION_GAP: f64 = 10.0f64
 priv const POP_GUIDE_LINES: i64 = 3i64
-priv const POP_GUIDE_HELP: str = "How charge limits work and how to charge to full once (⌘I)."
+priv const POP_GUIDE_HELP: str = "Show or hide guidance for your current charge level (⌘I)."
 
 /// Creates an NSString or fails, so no null object reaches AppKit.
 priv fn pop_nsstr(text: str) -> Option<Obj> needs { ClotSys, std.mem.Arena } {
@@ -207,7 +207,7 @@ priv fn add_guide_section(root: Obj, top: f64, height: f64, title: str, detail: 
 }
 
 // This is an explanation of Apple's menu, never an indication of eligibility.
-priv fn add_limit_guide(root: Obj, top: f64, height: f64, dark: bool) -> bool needs { ClotSys, PopSys, OverviewSys, std.mem.Arena } {
+priv fn add_limit_guide(page: GuidePage, root: Obj, top: f64, height: f64, dark: bool) -> bool needs { ClotSys, PopSys, OverviewSys, std.mem.Arena } {
     let .Some(pal) = overview_palette(dark) else { return false }
     let .Some(head) = overview_font(true, 12.0f64, 0.3f64) else { return false }
     let .Some(body) = overview_font(false, 11.0f64, 0.0f64) else { return false }
@@ -215,7 +215,12 @@ priv fn add_limit_guide(root: Obj, top: f64, height: f64, dark: bool) -> bool ne
     if !overview_add_box(root, move card, pal.card_fill, pal.card_border, 10.0f64, true, null_obj()) { return false }
     let charge_top = top + POP_GUIDE_TOP_PAD
     let limits_top = charge_top + POP_GUIDE_HEAD_HEIGHT + POP_GUIDE_BODY_GAP + POP_GUIDE_BODY_HEIGHT + POP_GUIDE_SECTION_GAP
-    add_guide_section(root, charge_top, height, GUIDE_CHARGE_TITLE, GUIDE_CHARGE_BODY, head, body, pal) &&
+    if page == .AboveLimit {
+        return add_guide_section(root, charge_top, height, GUIDE_ABOVE_TITLE, GUIDE_ABOVE_BODY, head, body, pal) &&
+            add_guide_section(root, limits_top, height, GUIDE_CHECK_TITLE, GUIDE_CHECK_BODY, head, body, pal)
+    }
+    let detail = if page == .AtLimit { GUIDE_AT_BODY } else { GUIDE_CHARGE_BODY }
+    add_guide_section(root, charge_top, height, GUIDE_CHARGE_TITLE, detail, head, body, pal) &&
         add_guide_section(root, limits_top, height, GUIDE_LIMITS_TITLE, GUIDE_LIMITS_BODY, head, body, pal)
 }
 
@@ -226,7 +231,7 @@ priv fn add_limit_guide(root: Obj, top: f64, height: f64, dark: bool) -> bool ne
 /// selection: selected percentage; anything outside POP_LIMITS leaves Review… disabled.
 /// hint: nonempty caller hint (for example an AC-power explanation); it is shown verbatim in
 /// the status line and disables the picker and Review… while present.
-priv fn pop_content(header: Obj, target: Obj, current: u64, selection: u64, hint: str, guide: bool, plugged: bool) -> Option<Obj> needs { ClotSys, OverviewSys, PopSys, std.mem.Arena } {
+priv fn pop_content(header: Obj, target: Obj, current: u64, selection: u64, hint: str, page: GuidePage, plugged: bool) -> Option<Obj> needs { ClotSys, OverviewSys, PopSys, std.mem.Arena } {
     if header.raw == 0u64 || target.raw == 0u64 { return .None }
     let tok = ClotSys.pool_push()
     defer pop_pool_opt(tok)
@@ -344,6 +349,7 @@ priv fn pop_content(header: Obj, target: Obj, current: u64, selection: u64, hint
 
     // --- Charge-limit row text -------------------------------------------------------------
     let .Some(row_title) = pop_nsstr("Charge Limit") else { return .None }
+    let guide = page != .Closed
     let icon = if guide { "info.circle.fill" } else { "info.circle" }
     let info_label = if guide { "Hide charging guide" } else { "Show charging guide" }
     let .Some(info) = pop_footer_button("", icon, target, ClotSys.sel_register_name(c"clotLimitGuide:"), font_label, secondary_color, "i", info_label, POP_GUIDE_HELP) else { return .None }
@@ -446,7 +452,7 @@ priv fn pop_content(header: Obj, target: Obj, current: u64, selection: u64, hint
     let status_frame = overview_rect(POP_MARGIN, status_top, POP_CONTENT_WIDTH, POP_STATUS_HEIGHT, total_h)
     OverviewSys.set_frame(status, move status_frame)
     OverviewSys.add_subview(root, status)
-    if guide && !add_limit_guide(root, guide_top, total_h, dark) {
+    if guide && !add_limit_guide(page, root, guide_top, total_h, dark) {
         ClotSys.objc_release(root)
         return .None
     }

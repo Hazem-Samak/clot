@@ -598,6 +598,15 @@ build/staging checks.
 
 Click **ⓘ** beside **Charge Limit** or press **⌘I**. The guide explains
 when charging can resume and how to request a single full charge.
+On AC, when charging has stopped at the saved limit, it points to the
+macOS battery menu. Above the limit it explains possible causes and how
+to check the saved setting without draining the battery. Clot cannot
+detect calibration or confirm an active override.
+
+The guide needs both the battery sample and the limit session to be less
+than a minute old for this guidance. An expired battery sample also blocks
+Review, even if the picker was opened more recently. Use **Refresh** (⌘R)
+to check again.
 
 While plugged in, charging can resume after a drop of more than five
 percentage points. macOS can also charge to 100% occasionally to keep
