@@ -163,7 +163,7 @@ priv fn popover_host_supported() -> bool needs { HostCheckSys, std.Unsafe } {
 }
 
 priv fn surface_hint(p: Platform, now: u64) -> str {
-    if p.surface.blocked { return "Check charge limit in System Settings" }
+    if p.surface.blocked { return LIMIT_BLOCKED_STATUS }
     if p.surface.current == CURRENT_UNSUPPORTED {
         return "Limits unavailable on this Mac or OS"
     }
@@ -204,8 +204,8 @@ priv fn surface_render(ptr: std.ffi.Ptr<u8>) -> bool needs { PopSys, ClotSys, Ov
     defer ClotSys.objc_release(header)
     if !add_power_row(header, p.surface.live_load) { return false }
     let plugged = !state.stale && state.reading.external_power == .Connected
-    let page = guide_page(p.surface.guide, reliable, state.reading, p.surface.current)
-    let .Some(view) = pop_content(header, p.observer, p.surface.current, p.surface.choice, hint, page, plugged) else { return false }
+    let page = guide_page(p.surface.guide, reliable, state.reading, p.surface.current, p.surface.blocked)
+    let .Some(view) = pop_content(header, p.observer, p.surface.current, p.surface.choice, hint, page, plugged, p.surface.blocked) else { return false }
     defer ClotSys.objc_release(view)
     let .Some(vc) = surface_new(PopSys.controller_class()) else { return false }
     defer ClotSys.objc_release(vc)
@@ -294,22 +294,24 @@ priv fn surface_open(ptr: std.ffi.Ptr<u8>, button: Obj, refresh: bool) needs { C
         ClotSys.objc_release(p.extension_task)
         p.extension_task = null_obj()
     }
+    // Keep temperature support independent of the limit reader. After an
+    // uncertain review, even a manual refresh must leave the limit blank.
     if p.surface.reader.raw == 0 {
-        p.surface.opened = ClotSys.clock_monotonic_ns(CLOCK_MONOTONIC_ID)
         p.surface.current = 0
         p.surface.choice = 0
-        // The pack format has been observed only on this model and OS build.
-        // Use this for temperature readings only; Review always repeats the host check.
-        let supported = popover_host_supported()
-        p.surface.pack_supported = supported
-        if !supported {
-            p.surface.current = CURRENT_UNSUPPORTED
-        } else if surface_arguments(false, p.surface) is .Some(args) {
-            defer ClotSys.objc_release(args)
-            if limit_launch_child(.Some(args)) is .Some(reader) {
-                p.surface.reader = reader
-                p.surface.current = 1
-                schedule_result(p.observer, reader)
+        p.surface.opened = 0
+        p.surface.pack_supported = popover_host_supported()
+        if !p.surface.blocked {
+            p.surface.opened = ClotSys.clock_monotonic_ns(CLOCK_MONOTONIC_ID)
+            if !p.surface.pack_supported {
+                p.surface.current = CURRENT_UNSUPPORTED
+            } else if surface_arguments(false, p.surface) is .Some(args) {
+                defer ClotSys.objc_release(args)
+                if limit_launch_child(.Some(args)) is .Some(reader) {
+                    p.surface.reader = reader
+                    p.surface.current = 1
+                    schedule_result(p.observer, reader)
+                }
             }
         }
     }

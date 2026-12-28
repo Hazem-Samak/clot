@@ -1,5 +1,12 @@
 # Plugged-in charge-limit changes — Phase 13 investigation
 
+> **28 December update:** The popover now offers **Open Battery Settings…**
+> on AC after a successful limit read. Following an unconfirmed or abnormal
+> review exit, it offers [manual verification](charge-management.md#if-a-change-is-unconfirmed)
+> on either power source. The running process skips further limit reads and
+> reviews. Only quitting clears the block. The Phase 13 descriptions of
+> the UI and exit handling below refer to the earlier implementation.
+>
 > **27 December update:** [Phase 33](charge-management.md#checking-a-registration)
 > confirmed that this host reports two manual registrations at 80% on AC.
 > Direct changes from Clot still require battery power.

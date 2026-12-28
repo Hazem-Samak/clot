@@ -8,8 +8,10 @@ namespace clot
 //
 // Layout is 354 pt wide with 12 pt side margins. The supplied overview header sits at the top
 // with a live power row, followed by the charge-limit row, an inline
-// single-select 80/85/90/95/100 picker, a Review… or Battery Settings button, a short hint
-// line, a hairline divider and a footer with Refresh, History, Settings and Quit.
+// single-select 80/85/90/95/100 picker, a Review… or Open Battery Settings… button, a short
+// hint line, a hairline divider and a footer with Refresh, History, Settings and Quit. A
+// blocked review replaces the picker/review offer with the recovery status and explicit
+// Battery Settings path, with no Return shortcut.
 //
 // Foreground text uses AppKit's semantic label colors so the native popover material handles
 // light/dark and vibrancy. The picker and Review… button use the palette's Clot Crimson.
@@ -25,9 +27,10 @@ namespace clot
 //
 // The single-line status/hint font is OpenMono Regular 11.5 (6.9 pt per character). The longest
 // strings are "Confirming 100% can change your saved limit." and "macOS may use battery power
-// when plugged in." at 44 characters = 303.6 pt, and "Couldn’t read charge limit · Try Refresh"
-// at 40 characters = 276.0 pt, all inside the 330 pt content width, so the 22 pt, one-line
-// status frame never truncates or overlaps the guide card, divider or footer below it.
+// when plugged in." at 44 characters = 303.6 pt, "Limit unconfirmed · Check Battery Settings"
+// at 42 characters = 289.8 pt, and "Couldn’t read charge limit · Try Refresh" at 40
+// characters = 276.0 pt, all inside the 330 pt content width, so the 22 pt, one-line status
+// frame never truncates or overlaps the guide card, divider or footer below it.
 
 /// Popover content width and 12 pt horizontal margins (330 pt inner content).
 priv const POP_WIDTH: f64 = 354.0f64
@@ -215,6 +218,10 @@ priv fn add_limit_guide(page: GuidePage, root: Obj, top: f64, height: f64, dark:
     if !overview_add_box(root, move card, pal.card_fill, pal.card_border, 10.0f64, true, null_obj()) { return false }
     let charge_top = top + POP_GUIDE_TOP_PAD
     let limits_top = charge_top + POP_GUIDE_HEAD_HEIGHT + POP_GUIDE_BODY_GAP + POP_GUIDE_BODY_HEIGHT + POP_GUIDE_SECTION_GAP
+    if page == .Recovery {
+        return add_guide_section(root, charge_top, height, GUIDE_RECOVERY_TITLE, GUIDE_RECOVERY_BODY, head, body, pal) &&
+            add_guide_section(root, limits_top, height, GUIDE_RECOVERY_RETRY_TITLE, GUIDE_RECOVERY_RETRY_BODY, head, body, pal)
+    }
     if page == .AboveLimit {
         return add_guide_section(root, charge_top, height, GUIDE_ABOVE_TITLE, GUIDE_ABOVE_BODY, head, body, pal) &&
             add_guide_section(root, limits_top, height, GUIDE_CHECK_TITLE, GUIDE_CHECK_BODY, head, body, pal)
@@ -231,20 +238,28 @@ priv fn add_limit_guide(page: GuidePage, root: Obj, top: f64, height: f64, dark:
 /// selection: selected percentage; anything outside POP_LIMITS leaves Review… disabled.
 /// hint: nonempty caller hint (for example an AC-power explanation); it is shown verbatim in
 /// the status line and disables the picker and Review… while present.
-priv fn pop_content(header: Obj, target: Obj, current: u64, selection: u64, hint: str, page: GuidePage, plugged: bool) -> Option<Obj> needs { ClotSys, OverviewSys, PopSys, std.mem.Arena } {
+/// blocked: sticky unconfirmed-review recovery; ignores stale current, selection, hint and
+/// power values, offers no choice or Return shortcut, and shows the Battery Settings button.
+priv fn pop_content(header: Obj, target: Obj, current: u64, selection: u64, hint: str, page: GuidePage, plugged: bool, blocked: bool) -> Option<Obj> needs { ClotSys, OverviewSys, PopSys, std.mem.Arena } {
     if header.raw == 0u64 || target.raw == 0u64 { return .None }
     let tok = ClotSys.pool_push()
     defer pop_pool_opt(tok)
 
-    let current_ready = offered(current)
+    // Blocked recovery never trusts stale saved-limit, selection or power values:
+    // it offers no choice, shows no estimate, and routes to Battery Settings.
+    let shown_current = if blocked { 0u64 } else { current }
+    let shown_selection = if blocked { 0u64 } else { selection }
+    let current_ready = offered(shown_current)
     let has_hint = !hint.is_empty()
     // A provisional selection cannot be passed to System Settings.
-    let selection_index = pop_selection_index(if plugged { current } else { selection })
+    let selection_index = pop_selection_index(if plugged { shown_current } else { shown_selection })
     let selection_valid = selection_index >= 0i64
-    let settings = plugged && current_ready
+    let settings = blocked || (plugged && current_ready)
     let picker_enabled = current_ready && !has_hint && !plugged
-    let review_enabled = picker_enabled && selection_valid && selection != current
-    let status_text = limit_guidance(current, selection, hint)
+    let review_enabled = picker_enabled && selection_valid && shown_selection != shown_current
+    let status_text = limit_status(shown_current, shown_selection, hint, blocked)
+    // An open guide in recovery always shows dedicated recovery copy, never top-up copy.
+    let shown_page = if blocked && page != .Closed { GuidePage.Recovery } else { page }
 
     // OpenMono faces (SF fallback) resolved before any control is sized.
     let .Some(font_label) = overview_font(false, 13.0f64, 0.3f64) else { return .None }
@@ -262,9 +277,9 @@ priv fn pop_content(header: Obj, target: Obj, current: u64, selection: u64, hint
     let dark = overview_is_dark()
     let .Some(palette) = overview_palette(dark) else { return .None }
     if palette.clot_crimson.raw == 0u64 { return .None }
-    // A caller hint explains why the picker and Review… are disabled, so it uses the primary
-    // label color; ordinary guidance ("You’ll confirm…", loading) stays quiet in secondary.
-    let status_color = if has_hint { label_color } else { secondary_color }
+    // A caller hint or blocked recovery explains why controls are unavailable, so it uses the
+    // primary label color; ordinary guidance ("You’ll confirm…", loading) stays quiet.
+    let status_color = if blocked || has_hint { label_color } else { secondary_color }
 
     // --- Inline single-select charge-limit picker: 80 85 90 95 100 -------------------------
     let array_cls = PopSys.popui_mutable_array_cls()
@@ -288,7 +303,7 @@ priv fn pop_content(header: Obj, target: Obj, current: u64, selection: u64, hint
     ClotSys.set_enabled(picker, picker_enabled)
     let .Some(picker_label) = pop_nsstr("Charge limit") else { return .None }
     ClotSys.set_accessibility_label(picker, picker_label)
-    let picker_help = if settings { AC_LIMIT_HINT } else { pop_picker_help(picker_enabled, has_hint, current, status_text) }
+    let picker_help = if blocked { BLOCKED_PICKER_HELP } else if settings { AC_LIMIT_HINT } else { pop_picker_help(picker_enabled, has_hint, shown_current, status_text) }
     let .Some(picker_help_obj) = pop_nsstr(picker_help) else { return .None }
     PopSys.popui_set_accessibility_help(picker, picker_help_obj)
     ClotSys.set_tooltip(picker, picker_help_obj)
@@ -307,7 +322,7 @@ priv fn pop_content(header: Obj, target: Obj, current: u64, selection: u64, hint
     let button_cls = PopSys.popui_button_cls()
     if button_cls.raw == 0u64 { return .None }
     let review_action = if settings { ClotSys.sel_register_name(c"clotBatterySettings:").raw } else { ClotSys.sel_register_name(c"clotReview:").raw }
-    let label = if settings { "Open Battery Settings…" } else if review_enabled { "Review ${current}% → ${selection}%…" } else { "Review…" }
+    let label = if settings { "Open Battery Settings…" } else if review_enabled { "Review ${shown_current}% → ${shown_selection}%…" } else { "Review…" }
     let .Some(review_title) = pop_nsstr(label) else { return .None }
     let .Some(review) = PopSys.popui_button_with_title(button_cls, review_title, target, review_action) else { return .None }
     if review.raw == 0u64 { return .None }
@@ -322,10 +337,10 @@ priv fn pop_content(header: Obj, target: Obj, current: u64, selection: u64, hint
     }
     ClotSys.set_enabled(review, review_enabled || settings)
     // When enabled, VoiceOver hears the same from → to change as the visible title.
-    let review_a11y_text = if settings { "Open Battery Settings" } else if review_enabled { "Review charge limit change from ${current}% to ${selection}%" } else { "Review charge limit change" }
+    let review_a11y_text = if settings { "Open Battery Settings" } else if review_enabled { "Review charge limit change from ${shown_current}% to ${shown_selection}%" } else { "Review charge limit change" }
     let .Some(review_a11y) = pop_nsstr(review_a11y_text) else { return .None }
     ClotSys.set_accessibility_label(review, review_a11y)
-    let review_help = if settings { AC_LIMIT_HELP } else { pop_review_help(review_enabled, has_hint, status_text, current_ready, current, selection_valid, selection == current) }
+    let review_help = if blocked { BLOCKED_SETTINGS_HELP } else if settings { AC_LIMIT_HELP } else { pop_review_help(review_enabled, has_hint, status_text, current_ready, shown_current, selection_valid, shown_selection == shown_current) }
     let .Some(review_help_obj) = pop_nsstr(review_help) else { return .None }
     PopSys.popui_set_accessibility_help(review, review_help_obj)
     ClotSys.set_tooltip(review, review_help_obj)
@@ -349,13 +364,14 @@ priv fn pop_content(header: Obj, target: Obj, current: u64, selection: u64, hint
 
     // --- Charge-limit row text -------------------------------------------------------------
     let .Some(row_title) = pop_nsstr("Charge Limit") else { return .None }
-    let guide = page != .Closed
+    let guide = shown_page != .Closed
     let icon = if guide { "info.circle.fill" } else { "info.circle" }
     let info_label = if guide { "Hide charging guide" } else { "Show charging guide" }
-    let .Some(info) = pop_footer_button("", icon, target, ClotSys.sel_register_name(c"clotLimitGuide:"), font_label, secondary_color, "i", info_label, POP_GUIDE_HELP) else { return .None }
+    let guide_help = if blocked { "Show or hide steps to verify the saved limit (⌘I)." } else { POP_GUIDE_HELP }
+    let .Some(info) = pop_footer_button("", icon, target, ClotSys.sel_register_name(c"clotLimitGuide:"), font_label, secondary_color, "i", info_label, guide_help) else { return .None }
     PopSys.set_bordered(info, false)
-    let current_text = pop_current_text(current)
-    let current_a11y_text = pop_current_a11y(current)
+    let current_text = pop_current_text(shown_current)
+    let current_a11y_text = pop_current_a11y(shown_current)
     let .Some(current_obj) = pop_nsstr(current_text) else { return .None }
     let .Some(current_a11y) = pop_nsstr(current_a11y_text) else { return .None }
     let current_color = if current_ready { if dark { palette.glow_red } else { palette.clot_crimson } } else { secondary_color }
@@ -452,7 +468,7 @@ priv fn pop_content(header: Obj, target: Obj, current: u64, selection: u64, hint
     let status_frame = overview_rect(POP_MARGIN, status_top, POP_CONTENT_WIDTH, POP_STATUS_HEIGHT, total_h)
     OverviewSys.set_frame(status, move status_frame)
     OverviewSys.add_subview(root, status)
-    if guide && !add_limit_guide(page, root, guide_top, total_h, dark) {
+    if guide && !add_limit_guide(shown_page, root, guide_top, total_h, dark) {
         ClotSys.objc_release(root)
         return .None
     }

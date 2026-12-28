@@ -421,11 +421,11 @@ for fresh manual; `Reading unavailable — retrying automatically` for stale
 automatic with `retrying`; `Reading unavailable — refresh to retry` for stale
 automatic without `retrying` (including while a fired retry read is in
 flight); and `Manual refresh only — reading unavailable` for stale manual. The
-tooltip appends the hint. In the popover, `surface_hint` now reads
-`Check charge limit in System Settings` after an abnormal blocked review exit
-and `Couldn’t read charge limit · Try Refresh` for an unreadable limit; all
-other hints are unchanged. The copy is compile-verified and reviewed; no
-offline harness stages `surface_hint`.
+tooltip appends the hint. In the popover, an unreadable limit offers Refresh.
+An unconfirmed or abnormal review exit instead puts the popover into
+[recovery](charge-management.md#if-a-change-is-unconfirmed). The running process
+discards the choice and deadline, skips further limit reads and offers the
+Battery pane on either power source. Monitoring continues.
 
 Offline state and presentation tests (39 combined: 17 state and 22
 presentation) cover fresh silent wake, duplicate coalescing, the

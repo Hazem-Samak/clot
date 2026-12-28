@@ -114,25 +114,25 @@ test "guide requires current AC evidence and explains limits without assuming an
     assert !battery_current(false, 3, 2)
     for current in [80u64, 85u64, 90u64, 95u64] {
         let held = guide_ac_reading(.Some(current), .NotCharging, .Connected)
-        assert guide_page(true, true, held, current) == .AtLimit
-        assert guide_page(false, true, held, current) == .Closed
-        assert guide_page(true, false, held, current) == .General
+        assert guide_page(true, true, held, current, false) == .AtLimit
+        assert guide_page(false, true, held, current, false) == .Closed
+        assert guide_page(true, false, held, current, false) == .General
         let above = guide_ac_reading(.Some(current + 1), .Charging, .Connected)
-        assert guide_page(true, true, above, current) == .AboveLimit
-        assert guide_page(true, false, above, current) == .General
-        assert guide_page(true, true, above, current + 1) == .General
-        assert guide_page(true, true, guide_ac_reading(.Some(100), .Charged, .Connected), current) == .AboveLimit
-        assert guide_page(true, true, guide_ac_reading(.Some(99), .Charged, .Connected), current) == .General
+        assert guide_page(true, true, above, current, false) == .AboveLimit
+        assert guide_page(true, false, above, current, false) == .General
+        assert guide_page(true, true, above, current + 1, false) == .General
+        assert guide_page(true, true, guide_ac_reading(.Some(100), .Charged, .Connected), current, false) == .AboveLimit
+        assert guide_page(true, true, guide_ac_reading(.Some(99), .Charged, .Connected), current, false) == .General
         for power in [ExternalPower.Disconnected, ExternalPower.Unknown] {
-            assert guide_page(true, true, guide_ac_reading(.Some(100), .Charging, power), current) == .General
+            assert guide_page(true, true, guide_ac_reading(.Some(100), .Charging, power), current, false) == .General
         }
         for status in [ChargeState.Discharging, ChargeState.Unknown] {
-            assert guide_page(true, true, guide_ac_reading(.Some(98), status, .Connected), current) == .General
+            assert guide_page(true, true, guide_ac_reading(.Some(98), status, .Connected), current, false) == .General
         }
     }
-    assert guide_page(true, true, guide_ac_reading(.Some(100), .NotCharging, .Connected), 100) == .General
-    assert guide_page(true, true, guide_ac_reading(.Some(101), .Charging, .Connected), 80) == .General
-    assert guide_page(true, true, guide_ac_reading(.None, .Charging, .Connected), 80) == .General
+    assert guide_page(true, true, guide_ac_reading(.Some(100), .NotCharging, .Connected), 100, false) == .General
+    assert guide_page(true, true, guide_ac_reading(.Some(101), .Charging, .Connected), 80, false) == .General
+    assert guide_page(true, true, guide_ac_reading(.None, .Charging, .Connected), 80, false) == .General
     assert GUIDE_CHARGE_TITLE == "Charge to full once"
     assert GUIDE_CHARGE_BODY == "Plug in and wait for your charge limit.\nOpen the macOS battery menu and choose\n“Charge to Full Now” if available."
     assert GUIDE_LIMITS_TITLE == "How limits work"
@@ -162,5 +162,72 @@ test "nonempty caller hints win verbatim in every state" {
                 assert limit_guidance(current, selection, hint) == hint
             }
         }
+    }
+}
+
+test "blocked guide always opens recovery guidance regardless of power or saved limit" {
+    let readings = [
+        guide_ac_reading(.Some(80u64), .NotCharging, .Connected),
+        guide_ac_reading(.Some(100u64), .Charged, .Connected),
+        guide_ac_reading(.Some(80u64), .Charging, .Disconnected),
+        guide_ac_reading(.Some(80u64), .Unknown, .Unknown),
+        guide_ac_reading(.None, .Discharging, .Disconnected),
+    ]
+    for reading in readings {
+        for current in [0u64, 1u64, 2u64, 80u64, 95u64, 100u64, 105u64, std.u64.MAX] {
+            for reliable in [false, true] {
+                assert guide_page(true, reliable, reading, current, true) == .Recovery
+                assert guide_page(false, reliable, reading, current, true) == .Closed
+            }
+        }
+    }
+    let held = guide_ac_reading(.Some(80u64), .NotCharging, .Connected)
+    assert guide_page(true, true, held, 80u64, false) == .AtLimit
+    assert guide_page(true, true, held, 80u64, true) == .Recovery
+}
+
+test "blocked status owns the line and suppresses normal guidance and estimates" {
+    assert LIMIT_BLOCKED_STATUS == "Limit unconfirmed · Check Battery Settings"
+    assert LIMIT_BLOCKED_STATUS.len() <= 44u64
+    let hints = [
+        "",
+        AC_LIMIT_HINT,
+        "Refresh to check battery status",
+        "Charging · ≈2 hr 5 min to 80% at this rate",
+        "Check charge limit in System Settings",
+        "Power source unavailable",
+    ]
+    let currents = [0u64, 1u64, 2u64, 80u64, 85u64, 90u64, 95u64, 100u64, 105u64, std.u64.MAX]
+    let selections = [0u64, 1u64, 80u64, 85u64, 90u64, 95u64, 100u64, 105u64, std.u64.MAX]
+    for hint in hints {
+        for current in currents {
+            for selection in selections {
+                assert limit_status(current, selection, hint, true) == LIMIT_BLOCKED_STATUS
+            }
+        }
+    }
+    assert limit_status(80u64, 85u64, "", false) == "You’ll confirm before anything changes."
+    assert limit_status(80u64, 80u64, "Custom hint", false) == "Custom hint"
+    assert limit_status(1u64, 85u64, "", false) == "Checking the configured limit…"
+    assert limit_status(0u64, 85u64, "", false) == "Charge limit unavailable."
+}
+
+test "blocked picker and settings help explain verification and reopening" {
+    for help in [BLOCKED_PICKER_HELP, BLOCKED_SETTINGS_HELP] {
+        assert help.contains("System Settings")
+        assert help.contains("Battery → Charging")
+        assert help.contains("quit and reopen Clot")
+    }
+}
+
+test "blocked guide gives dedicated recovery steps instead of top up copy" {
+    assert GUIDE_RECOVERY_BODY.contains("change may have taken effect")
+    assert GUIDE_RECOVERY_BODY.contains("Battery")
+    assert GUIDE_RECOVERY_BODY.contains("Charging")
+    assert GUIDE_RECOVERY_RETRY_BODY.contains("quit and reopen Clot")
+    for text in [GUIDE_RECOVERY_BODY, GUIDE_RECOVERY_RETRY_BODY] {
+        let lines = text.split("\n")
+        assert lines.len() <= 3u64
+        for line in lines { assert line.len() <= 40u64 }
     }
 }

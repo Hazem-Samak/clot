@@ -2,6 +2,9 @@ namespace clot
 
 priv const AC_LIMIT_HINT: str = "Edit in Charging, or unplug to use Clot."
 priv const AC_LIMIT_HELP: str = "Open Battery in System Settings, then choose Charging. Clot won’t apply a change. Reopen Clot to check the limit."
+priv const LIMIT_BLOCKED_STATUS: str = "Limit unconfirmed · Check Battery Settings"
+priv const BLOCKED_PICKER_HELP: str = "The last charge limit change is unconfirmed. Verify it in System Settings → Battery → Charging, then quit and reopen Clot."
+priv const BLOCKED_SETTINGS_HELP: str = "Open System Settings → Battery → Charging to verify the saved limit. After checking, quit and reopen Clot."
 
 /// Copy for the two sections of the charging guide card.
 priv const GUIDE_CHARGE_TITLE: str = "Charge to full once"
@@ -14,18 +17,21 @@ priv fn battery_current(stale: bool, observed: u64, now: u64) -> bool {
     !stale && current_session(observed, now)
 }
 
-/// Context for the optional guide. Only a current, unblocked AC reading
-/// can explain a difference. The cause and override eligibility are unknown.
+/// Context for the optional guide. A blocked review always opens dedicated
+/// recovery guidance. Otherwise only a current, unblocked AC reading can
+/// explain a difference. The cause and override eligibility are unknown.
 @derive(Copy, Eq)
 priv enum GuidePage {
     Closed,
     General,
     AtLimit,
     AboveLimit,
+    Recovery,
 }
 
-priv fn guide_page(open: bool, reliable: bool, reading: BatteryReading, current: u64) -> GuidePage {
+priv fn guide_page(open: bool, reliable: bool, reading: BatteryReading, current: u64, blocked: bool) -> GuidePage {
     if !open { return .Closed }
+    if blocked { return .Recovery }
     if !reliable || !offered(current) || current == 100 || reading.external_power != .Connected { return .General }
     let .Some(level) = reading.percentage else { return .General }
     if level == current && reading.charging == .NotCharging { return .AtLimit }
@@ -41,6 +47,10 @@ priv const GUIDE_ABOVE_TITLE: str = "Why can the level go higher?"
 priv const GUIDE_ABOVE_BODY: str = "macOS may charge past a limit for\ncalibration or a one-time top-up.\nClot can’t tell which, if either."
 priv const GUIDE_CHECK_TITLE: str = "Check your saved limit"
 priv const GUIDE_CHECK_BODY: str = "Open Battery Settings, then Charging.\nRefresh Clot to compare the limit.\nNo need to drain the battery."
+priv const GUIDE_RECOVERY_TITLE: str = "Did the limit change?"
+priv const GUIDE_RECOVERY_BODY: str = "The change may have taken effect.\nOpen Battery Settings and choose\nCharging to check the saved limit."
+priv const GUIDE_RECOVERY_RETRY_TITLE: str = "After checking"
+priv const GUIDE_RECOVERY_RETRY_BODY: str = "Clot won’t retry the change.\nTo use the picker again,\nquit and reopen Clot."
 
 /// One line comparing the observed AC charging state with the last checked limit.
 /// Returns AC_LIMIT_HINT unless the reading is connected, has a known charging state
@@ -76,4 +86,11 @@ priv fn limit_guidance(current: u64, selection: u64, hint: str) -> str {
     if selection == 100u64 { return "Confirming 100% can change your saved limit." }
     if selection < current { return "macOS may use battery power when plugged in." }
     "You’ll confirm before anything changes."
+}
+
+/// Blocked recovery owns the status line, regardless of any stale values or hint.
+/// Unblocked states keep the existing caller-hint and picker guidance.
+priv fn limit_status(current: u64, selection: u64, hint: str, blocked: bool) -> str {
+    if blocked { return LIMIT_BLOCKED_STATUS }
+    limit_guidance(current, selection, hint)
 }
