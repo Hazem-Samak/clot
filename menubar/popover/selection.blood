@@ -70,6 +70,11 @@ priv fn allow_review(current: u64, choice: u64, opened: u64, now: u64, ready: bo
     ready && offered(current) && offered(choice) && current != choice && current_session(opened, now)
 }
 
+// A review must still match the current enabled picker's visible selection.
+priv fn visible_review_selection(choice: u64, picker_index: i64, picker_enabled: bool) -> bool {
+    picker_enabled && offered(choice) && picked_limit(picker_index) == choice
+}
+
 // A late callback must not arm a picker, an alert target or a comparison,
 // even when the task finished before the callback ran.
 priv fn limit_reader_current(opened: u64, now: u64) -> bool {

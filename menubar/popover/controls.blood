@@ -52,6 +52,7 @@ priv extern service PopSys {
     @objc("setTag:") fn tag_control(control: Obj, tag: i64)
     @objc("tag") fn tag_value(control: Obj) -> i64
     @objc("viewWithTag:") fn find_tag(view: Obj, tag: i64) -> Option<Obj>
+    @objc("isEnabled") fn is_enabled(control: Obj) -> bool
     @objc("object") fn notification_object(notification: Obj) -> Obj
     @objc("setView:") fn controller_view(controller: Obj, root: Obj)
     @objc("showRelativeToRect:ofView:preferredEdge:") fn present(pop: Obj, move rect: OverviewRect, button: Obj, edge: u64)

@@ -643,6 +643,11 @@ priv fn check_charge_controls(show_guide: bool, target: Obj, sample: BatteryRead
     let page = guide_page(show_guide, true, sample, 80, false)
     let .Some(view) = pop_content(header, target, 80u64, 85u64, hint, page, plugged, false) else { return false }
     defer ClotSys.objc_release(view)
+    let .Some(picker) = PopSys.find_tag(view, POP_PICKER_TAG) else { return false }
+    if PopSys.choice_index(picker) != (if plugged { 0i64 } else { 1i64 }) { return false }
+    if plugged {
+        if PopSys.find_tag(view, POP_REVIEW_TAG).is_some() { return false }
+    } else if !InspectSys.expect_tag_range(view, c"clotReview:", POP_REVIEW_TAG, 1i64) { return false }
     if show_guide {
         if !InspectSys.expect_button(view, c"", c"clotLimitGuide:", 1i64, c"i", FIXTURE_CMD_MASK) { return false }
         if sample.percentage == .Some(81u64) {
