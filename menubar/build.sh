@@ -90,6 +90,7 @@ stage_panel() {
     run blood lint
     run blood build --release -o "$WORK/out/ClotLimit"
     check_local_only "$WORK/out/ClotLimit" 0
+    check_charge_boundary panel "$WORK/out/ClotLimit"
     nm -u "$WORK/out/ClotLimit" > "$WORK/panel-imports" || die "cannot inspect panel"
     if grep -Eq '_(IOService|IOConnect|AppleSMC|SMC|Authorization|setuid|seteuid|system$|execv|posix_spawn)' "$WORK/panel-imports"; then
         die "forbidden panel import"
@@ -148,6 +149,14 @@ check_local_only() {
         }
     ' "$WORK/symbols") || die "cannot scan symbols: $1"
     [ -z "$bad" ] || die "unexpected network or History symbols in $1: $bad"
+}
+charge_verdict() {
+    LC_ALL=C /usr/bin/awk -v role="$1" -f "$SCRIPT_DIR/charge-boundary.awk" "$2"
+}
+check_charge_boundary() {
+    charge_file="$WORK/charge-$1.strings"
+    LC_ALL=C /usr/bin/strings -a "$2" > "$charge_file" || die "cannot inspect $1 charging markers"
+    charge_verdict "$1" "$charge_file" || die "unexpected or missing $1 charging markers"
 }
 check_imports() {
     nm -u "$1" > "$WORK/nm" 2>"$WORK/nm.err" || die "nm -u failed: $(cat "$WORK/nm.err" 2>/dev/null)"
@@ -245,9 +254,36 @@ test_suite() {
     done
     printf 'offline tests passed: dev and release (%s each)\n' "$expected"
 }
+charge_expect() {
+    charge_status=0
+    printf '%s\n' "$3" > "$WORK/charge-fixture"
+    charge_verdict "$2" "$WORK/charge-fixture" || charge_status=$?
+    [ "$charge_status" = "$1" ] || die "unexpected $2 charge check result for fixture: $3"
+}
+test_charge_guard() {
+    charge_panel='PowerUISmartChargeClient setMCLLimit:error:'
+    charge_expect 0 parent 'Clot NSApplication'
+    charge_expect 0 panel "$charge_panel"
+    charge_expect 2 invalid 'Clot'
+    charge_expect 1 parent ''
+    charge_expect 1 panel 'PowerUISmartChargeClient'
+    charge_expect 1 panel 'setMCLLimit:error:'
+    for marker in PowerUI.framework PowerUISmartChargeClient getMCLLimitWithError: \
+            isMCLSupported isMCLCurrentlyEnabled: setMCLLimit:error: availableChargeLimitsWithError:; do
+        charge_expect 1 parent "Clot $marker"
+    done
+    for marker in temporarilyOverrideMCLTargetSoC:error: temporarilyDisableMCL: disableMCL enableMCL \
+            ClotFixturePowerUIClient ClotTestChargeClient ClotTestSavedOnlyClient ClotStatusProbe \
+            --saved-only AppleSMC; do
+        charge_expect 1 panel "$charge_panel $marker"
+        charge_expect 1 parent "Clot $marker"
+    done
+    printf 'Offline charging marker checks passed\n'
+}
 test_mode() {
     make_work; check_blood; stage_test
-    test_suite 42
+    test_charge_guard
+    test_suite 44
     stage_cli_tests
     test_suite 23
     STAGE="$WORK/panel-tests"; mkdir "$STAGE"
@@ -322,6 +358,7 @@ build_mode() {
     run blood build --release -o "$WORK/out/Clot"
     check_imports "$WORK/out/Clot"
     check_local_only "$WORK/out/Clot" "$POPOVER"
+    check_charge_boundary parent "$WORK/out/Clot"
     if [ "$EXPERIMENT" = 1 ]; then stage_panel; fi
     install "$WORK/out/Clot"
     printf 'built: %s\n' "$OUT"
