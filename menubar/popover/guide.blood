@@ -25,6 +25,7 @@ priv enum GuidePage {
     Closed,
     General,
     AtLimit,
+    ChargingAtLimit,
     AboveLimit,
     Recovery,
 }
@@ -35,6 +36,7 @@ priv fn guide_page(open: bool, reliable: bool, reading: BatteryReading, current:
     if !reliable || !offered(current) || current == 100 || reading.external_power != .Connected { return .General }
     let .Some(level) = reading.percentage else { return .General }
     if level == current && reading.charging == .NotCharging { return .AtLimit }
+    if level == current && reading.charging == .Charging { return .ChargingAtLimit }
     if level > current && level <= 100 &&
         (reading.charging == .Charging || reading.charging == .NotCharging || (reading.charging == .Charged && level == 100)) {
         return .AboveLimit
@@ -43,6 +45,8 @@ priv fn guide_page(open: bool, reliable: bool, reading: BatteryReading, current:
 }
 
 priv const GUIDE_AT_BODY: str = "Open the macOS battery menu. Choose\n“Charge to Full Now” if available.\nLeave your saved limit as it is."
+priv const GUIDE_CHARGING_TITLE: str = "Still charging at the limit?"
+priv const GUIDE_CHARGING_BODY: str = "macOS can still show “Charging” when\nthe battery reaches your limit.\nRefresh to see if charging has stopped."
 priv const GUIDE_ABOVE_TITLE: str = "Why can the level go higher?"
 priv const GUIDE_ABOVE_BODY: str = "macOS may charge past a limit for\ncalibration or a one-time top-up.\nClot can’t tell which, if either."
 priv const GUIDE_CHECK_TITLE: str = "Check your saved limit"

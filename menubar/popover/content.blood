@@ -209,7 +209,7 @@ priv fn add_guide_section(root: Obj, top: f64, height: f64, title: str, detail: 
     true
 }
 
-// This is an explanation of Apple's menu, never an indication of eligibility.
+// Explain the observed state or Apple’s menu without inferring override eligibility.
 priv fn add_limit_guide(page: GuidePage, root: Obj, top: f64, height: f64, dark: bool) -> bool needs { ClotSys, PopSys, OverviewSys, std.mem.Arena } {
     let .Some(pal) = overview_palette(dark) else { return false }
     let .Some(head) = overview_font(true, 12.0f64, 0.3f64) else { return false }
@@ -221,6 +221,10 @@ priv fn add_limit_guide(page: GuidePage, root: Obj, top: f64, height: f64, dark:
     if page == .Recovery {
         return add_guide_section(root, charge_top, height, GUIDE_RECOVERY_TITLE, GUIDE_RECOVERY_BODY, head, body, pal) &&
             add_guide_section(root, limits_top, height, GUIDE_RECOVERY_RETRY_TITLE, GUIDE_RECOVERY_RETRY_BODY, head, body, pal)
+    }
+    if page == .ChargingAtLimit {
+        return add_guide_section(root, charge_top, height, GUIDE_CHARGING_TITLE, GUIDE_CHARGING_BODY, head, body, pal) &&
+            add_guide_section(root, limits_top, height, GUIDE_CHECK_TITLE, GUIDE_CHECK_BODY, head, body, pal)
     }
     if page == .AboveLimit {
         return add_guide_section(root, charge_top, height, GUIDE_ABOVE_TITLE, GUIDE_ABOVE_BODY, head, body, pal) &&

@@ -40,7 +40,8 @@ from the production sources below (never `build/`), and removes it on exit.
   Check the charging state below, at and above the last checked limit,
   a session estimate while charging toward 80%,
   that a pending selection gives way to the saved limit on AC, that the
-  guide covers both a stopped battery at the limit and a reading above it,
+  guide distinguishes charging at the limit, a stopped battery at the
+  limit and a reading above it,
   that the Settings shortcut has no Return key and that only the eligible
   unplugged view offers Review. In recovery, verify that a prior selection
   disappears and that the button opens Battery Settings on either power
@@ -67,7 +68,7 @@ from the production sources below (never `build/`), and removes it on exit.
 ## Optional private snapshots
 
 `--output DIR` must name an existing directory **outside the repository**; the
-script refuses paths inside it so generated PNGs are never committed. The 53
+script refuses paths inside it so generated PNGs are never committed. The 54
 cases include disk conflicts in History and Battery Info. Each case renders to
 `<case>.png` for private inspection. Existing images are never replaced.
 Without `--output`, no snapshots are written.
