@@ -43,7 +43,9 @@ static Class readerClass(void) {
 #else
 #include "fake.m"
 static Class readerClass(void) {
-    return IsCase(@"missing-methods") ? NSObject.class : ClotTestChargeClient.class;
+    if (IsCase(@"missing-methods")) return NSObject.class;
+    if (IsCase(@"saved-subset")) return ClotTestSavedOnlyClient.class;
+    return ClotTestChargeClient.class;
 }
 #endif
 
@@ -52,7 +54,19 @@ static BOOL signature(Method method, const char *encoding) {
     return actual && !strcmp(actual, encoding);
 }
 
-static BOOL supportedABI(Class cls) {
+static BOOL supportedStatusABI(Class cls) {
+    struct { SEL name; const char *encoding; } reads[] = {
+        {@selector(currentChargeLimit:), "Q24@0:8^@16"},
+        {@selector(smartChargingUIState:chargeLimit:chargingOverrideAllowed:withError:), "B48@0:8^Q16^Q24^B32^@40"},
+        {@selector(isOBCEngaged:isMaxChargeLimited:chargingOverrideAllowed:withError:), "B48@0:8^B16^B24^B32^@40"},
+    };
+    for (size_t i = 0; i < sizeof reads / sizeof *reads; i++) {
+        if (!signature(class_getInstanceMethod(cls, reads[i].name), reads[i].encoding)) return NO;
+    }
+    return YES;
+}
+
+static BOOL supportedSavedABI(Class cls) {
     if (!cls || ![cls isSubclassOfClass:NSObject.class] ||
         !signature(class_getClassMethod(cls, @selector(alloc)), "@16@0:8")) return NO;
     struct { SEL name; const char *encoding; } reads[] = {
@@ -61,9 +75,6 @@ static BOOL supportedABI(Class cls) {
         {@selector(availableChargeLimitsWithError:), "@24@0:8^@16"},
         {@selector(isMCLCurrentlyEnabled:), "Q24@0:8^@16"},
         {@selector(getMCLLimitWithError:), "C24@0:8^@16"},
-        {@selector(currentChargeLimit:), "Q24@0:8^@16"},
-        {@selector(smartChargingUIState:chargeLimit:chargingOverrideAllowed:withError:), "B48@0:8^Q16^Q24^B32^@40"},
-        {@selector(isOBCEngaged:isMaxChargeLimited:chargingOverrideAllowed:withError:), "B48@0:8^B16^B24^B32^@40"},
     };
     for (size_t i = 0; i < sizeof reads / sizeof *reads; i++) {
         if (!signature(class_getInstanceMethod(cls, reads[i].name), reads[i].encoding)) return NO;
@@ -131,13 +142,36 @@ static int snapshot(id<ChargeReader> reader) {
     return 0;
 }
 
+static int savedOnlyCheck(Class cls) {
+    unsigned previous = 0;
+    for (unsigned pass = 0; pass < 2; pass++) {
+        @autoreleasepool {
+            id<ChargeReader> reader = [[cls alloc] initWithClientName:@"ClotStatusProbe"];
+            @try {
+                if (!reader || object_getClass(reader) != cls) return 4;
+                unsigned value = configured(reader);
+                if (!value || (pass && value != previous)) return pass ? 15 : 10;
+                previous = value;
+            } @finally {
+                [reader release];
+            }
+        }
+    }
+    printf("configured=%u\n", previous);
+    return 0;
+}
+
 int main(int argc, char **argv) {
-    if (argc != 2 || strcmp(argv[1], "--read-once")) return 2;
+    if (argc != 2) return 2;
+    BOOL savedOnly = !strcmp(argv[1], "--saved-only");
+    if (!savedOnly && strcmp(argv[1], "--read-once")) return 2;
     alarm(8);
     @autoreleasepool {
         @try {
             Class cls = readerClass();
-            if (!supportedABI(cls)) return 3;
+            if (!supportedSavedABI(cls)) return 3;
+            if (savedOnly) return savedOnlyCheck(cls);
+            if (!supportedStatusABI(cls)) return 3;
             id<ChargeReader> reader = [[cls alloc] initWithClientName:@"ClotStatusProbe"];
             @try {
                 if (!reader || object_getClass(reader) != cls) return 4;
