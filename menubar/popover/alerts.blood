@@ -113,13 +113,26 @@ priv fn prime_alerts(mut s: Surface, state: MenuState) {
     let _ = observe_alerts(mut s.alert_session, state.reading, s.alert_prefs, target)
 }
 
+priv fn reset_alerts(mut s: Surface) {
+    reset_alert_baselines(mut s.alert_session, mut s.heat_session, mut s.heat_centi)
+}
+
+priv fn reset_after_wake(mut s: Surface) {
+    reset_charge_trend(mut s)
+    reset_alerts(mut s)
+}
+
 priv fn record_alerts(mut s: Surface, reading: BatteryReading, stale: bool) needs { ClotSys, PopSys, PowerSourcesSys, DetailSys, std.mem.Arena } {
+    if stale {
+        reset_alerts(mut s)
+        return
+    }
     let temperature: Option<i64> = if heat_requested(s.heat, s.pack_supported, reading, stale) {
         charging_temperature(reading)
     } else { .None }
     s.heat_centi = temperature
     let hot = observe_heat(mut s.heat_session, s.heat, temperature)
-    if stale || (!hot && !alerts_enabled(s.alert_prefs)) {
+    if !hot && !alerts_enabled(s.alert_prefs) {
         s.alert_session = empty_alert_session()
         return
     }

@@ -126,8 +126,9 @@ can display as 35 °C without triggering a 35 °C reminder.
 
 The first valid sample establishes a baseline. A later sample at or above
 the threshold can warn once, then the reading must fall at least 2 °C below
-the threshold to rearm. A missing sample, interrupted charge or sleep
-starts a new baseline. An alert can include a simultaneous limit or unplug
+the threshold to rearm. A missing sample or interrupted charge starts a
+new baseline. On wake, Clot clears the previous temperature and starts
+again silently, even if macOS didn't send a sleep notification. An alert can include a simultaneous limit or unplug
 reminder. Notification Center may retain the chosen threshold and level.
 The open popover can show the warning on the very first qualifying sample.
 It reuses the alert reading and schedules a redraw when the reading expires

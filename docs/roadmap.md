@@ -12,8 +12,8 @@ is an explicit opt-in.
   on one Mac. A [follow-up](phase-20-verification.md#follow-up-damaged-and-unsupported-history) covered damaged and
   unknown-format History files. [Phase 13](phase-13-verification.md) covered
   sleep/wake and a daily reminder on 0.11.9.
-- **Verified offline:** 0.12.1 (121) passes 656 tests per mode (44 menu/state,
-  23 CLI policy, 39 panel, 439 preview and 111 policy), both bridges, 99
+- **Verified offline:** 0.12.1 (121) passes 657 tests per mode (44 menu/state,
+  23 CLI policy, 39 panel, 440 preview and 111 policy), both bridges, 99
   charge-status cases, 24 unplugged power cases, 82 confirmation cases,
   62 PowerUI guards and the presentation and History
   I/O fixtures. All four ad-hoc builds passed. Six `large_copy_struct`

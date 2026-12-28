@@ -374,3 +374,30 @@ test "heat warning remains visible on first hot sample and while hysteresis mute
     assert observe_heat(mut s, p, rearmed)
     assert heat_warning(p, true, reading, true, rearmed) == warning
 }
+
+test "wake forgets old charging and temperature readings even after a missed sleep" {
+    let prefs = heat_t_prefs(true, 35)
+    let notify = default_alerts()
+    notify.start = true
+    notify.stop = true
+    notify.limit = true
+    let before = BatteryReading { percentage: .Some(79), charging: .Charging, external_power: .Connected }
+    let after = BatteryReading { percentage: .Some(80), charging: .Charging, external_power: .Connected }
+    let stopped = BatteryReading { percentage: .Some(80), charging: .NotCharging, external_power: .Connected }
+    for warned in [false, true] {
+        let heat = empty_heat()
+        let session = empty_alert_session()
+        let centi: Option<i64> = .Some(3600)
+        assert !observe_heat(mut heat, prefs, centi)
+        if warned { assert observe_heat(mut heat, prefs, centi) }
+        assert observe_alerts(mut session, before, notify, .Some(80)) == 0
+
+        reset_alert_baselines(mut session, mut heat, mut centi)
+        assert centi.is_none()
+        assert !observe_heat(mut heat, prefs, .Some(3600))
+        assert observe_alerts(mut session, after, notify, .Some(80)) == 0
+        assert observe_heat(mut heat, prefs, .Some(3600))
+        assert !observe_heat(mut heat, prefs, .Some(3600))
+        assert observe_alerts(mut session, stopped, notify, .Some(80)) == 8
+    }
+}
