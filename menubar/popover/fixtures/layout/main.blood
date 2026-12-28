@@ -625,7 +625,7 @@ priv fn check_notifications(
 }
 
 // Exercise the actual popover controls with an inert header and no reader.
-priv fn check_charge_controls(target: Obj, sample: BatteryReading, expected: str, name: std.ffi.CStr, png: std.ffi.CStr) -> bool needs { ClotSys, PopSys, OverviewSys, InspectSys, std.mem.Arena } {
+priv fn check_charge_controls(show_guide: bool, target: Obj, sample: BatteryReading, expected: str, name: std.ffi.CStr, png: std.ffi.CStr) -> bool needs { ClotSys, PopSys, OverviewSys, InspectSys, std.mem.Arena } {
     let plugged = sample.external_power == .Connected
     InspectSys.begin_case(name)
     if !InspectSys.set_appearance(plugged) { return false }
@@ -634,8 +634,16 @@ priv fn check_charge_controls(target: Obj, sample: BatteryReading, expected: str
     let .Some(header) = OverviewSys.init_with_frame(raw, move frame) else { return false }
     defer ClotSys.objc_release(header)
     let hint = if plugged { ac_limit_hint(sample, 80u64) } else { "" }
-    let .Some(view) = pop_content(header, target, 80u64, 85u64, hint, false, plugged) else { return false }
+    let page = guide_page(show_guide, true, sample, 80)
+    let .Some(view) = pop_content(header, target, 80u64, 85u64, hint, page, plugged) else { return false }
     defer ClotSys.objc_release(view)
+    if show_guide {
+        if !InspectSys.expect_button(view, c"", c"clotLimitGuide:", 1i64, c"i", FIXTURE_CMD_MASK) { return false }
+        if sample.percentage == .Some(81u64) {
+            if !InspectSys.expect_text_at_least(view, cstr(GUIDE_ABOVE_BODY)) ||
+                !InspectSys.expect_text_at_least(view, cstr(GUIDE_CHECK_BODY)) { return false }
+        } else if !InspectSys.expect_text_at_least(view, cstr(GUIDE_AT_BODY)) { return false }
+    }
     if !InspectSys.check_tree(view, POP_WIDTH, PopSys.surface_bounds(view).size.height) ||
         !InspectSys.expect_segmented(view, c"80%|85%|90%|95%|100%", if plugged { 0i64 } else { 1i64 }, if plugged { 0i64 } else { 1i64 }, c"clotPick:") { return false }
     if plugged {
@@ -662,10 +670,12 @@ priv fn run_checks() -> bool needs { ClotSys, PopSys, OverviewSys, SettingsSys, 
     let empty = empty_history_data()
 
     let paused = BatteryReading { percentage: .Some(80u64), charging: .NotCharging, external_power: .Connected }
-    if !check_charge_controls(target, paused, "Not charging · At 80% limit", c"charge-connected", c"charge-connected.png") ||
-        !check_charge_controls(target, reading(73, true), "Charging · 7 points below 80%", c"charge-below", c"charge-below.png") ||
-        !check_charge_controls(target, reading(81, true), "Charging · 1 point above 80%", c"charge-above", c"charge-above.png") ||
-        !check_charge_controls(target, reading(73, false), "", c"charge-review", c"charge-review.png") { return false }
+    if !check_charge_controls(true, target, paused, "Not charging · At 80% limit", c"guide-at", c"guide-at.png") ||
+        !check_charge_controls(true, target, reading(81, true), "Charging · 1 point above 80%", c"guide-above", c"guide-above.png") ||
+        !check_charge_controls(false, target, paused, "Not charging · At 80% limit", c"charge-connected", c"charge-connected.png") ||
+        !check_charge_controls(false, target, reading(73, true), "Charging · 7 points below 80%", c"charge-below", c"charge-below.png") ||
+        !check_charge_controls(false, target, reading(81, true), "Charging · 1 point above 80%", c"charge-above", c"charge-above.png") ||
+        !check_charge_controls(false, target, reading(73, false), "", c"charge-review", c"charge-review.png") { return false }
 
     // Settings: all Launch at Login states, both appearances, guidance and switches.
     if !check_settings(c"settings-light-normal", c"settings-light-normal.png", target, 1i64, false, MenuBarDisplay.IconAndPercentage, true, LoginStatus.NotRegistered, 2i64, 1i64, 0i64, 2i64, 1i64, 0i64, 1i64, "") { return false }

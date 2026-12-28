@@ -126,8 +126,8 @@ priv fn surface_new(cls: Obj) -> Option<Obj> needs { ClotSys } {
     ClotSys.init(obj)
 }
 
-priv fn surface_ready(p: Platform) -> bool {
-    !p.state.stale && p.state.reading.external_power == .Disconnected &&
+priv fn surface_ready(p: Platform, now: u64) -> bool {
+    battery_current(p.state.stale, p.observed_ns, now) && p.state.reading.external_power == .Disconnected &&
         p.state.reading.percentage.is_some() && !p.surface.blocked
 }
 
@@ -168,9 +168,9 @@ priv fn surface_hint(p: Platform, now: u64) -> str {
     if p.surface.current == 1 { return "" }
     if !offered(p.surface.current) { return "Couldn’t read charge limit · Try Refresh" }
     if !current_session(p.surface.opened, now) { return "Refresh to review a new limit" }
-    if p.state.stale { return "Refresh to check battery status" }
+    if !battery_current(p.state.stale, p.observed_ns, now) { return "Refresh to check battery status" }
     if p.state.reading.external_power == .Connected { return ac_limit_hint(p.state.reading, p.surface.current) }
-    if !surface_ready(p) { return "Power source unavailable" }
+    if !surface_ready(p, now) { return "Power source unavailable" }
     ""
 }
 
@@ -197,7 +197,10 @@ priv fn surface_render(ptr: std.ffi.Ptr<u8>) -> bool needs { PopSys, ClotSys, Ov
     defer ClotSys.objc_release(header)
     if !add_power_row(header, p.surface.live_load) { return false }
     let plugged = !state.stale && state.reading.external_power == .Connected
-    let .Some(view) = pop_content(header, p.observer, p.surface.current, p.surface.choice, surface_hint(p, now), p.surface.guide, plugged) else { return false }
+    let reliable = !p.surface.blocked && current_session(p.surface.opened, now) &&
+        battery_current(state.stale, p.observed_ns, now)
+    let page = guide_page(p.surface.guide, reliable, state.reading, p.surface.current)
+    let .Some(view) = pop_content(header, p.observer, p.surface.current, p.surface.choice, surface_hint(p, now), page, plugged) else { return false }
     defer ClotSys.objc_release(view)
     let .Some(vc) = surface_new(PopSys.controller_class()) else { return false }
     defer ClotSys.objc_release(vc)
@@ -346,7 +349,7 @@ priv fn surface_review(ptr: std.ffi.Ptr<u8>) needs { ClotSys, PopSys, ClotLaunch
     let s = p.surface
     if p.extension_busy || p.extension_task.raw != 0 || s.reader.raw != 0 { return }
     let now = ClotSys.clock_monotonic_ns(CLOCK_MONOTONIC_ID)
-    if !allow_review(s.current, s.choice, s.opened, now, surface_ready(p)) {
+    if !allow_review(s.current, s.choice, s.opened, now, surface_ready(p, now)) {
         update_surface(ptr)
         return
     }

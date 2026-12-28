@@ -9,6 +9,39 @@ priv const GUIDE_CHARGE_BODY: str = "Plug in and wait for your charge limit.\nOp
 priv const GUIDE_LIMITS_TITLE: str = "How limits work"
 priv const GUIDE_LIMITS_BODY: str = "When plugged in, charging can resume after\na drop of more than 5 percentage points.\nmacOS may charge to 100% for calibration."
 
+/// A fresh limit read cannot make an old power observation current.
+priv fn battery_current(stale: bool, observed: u64, now: u64) -> bool {
+    !stale && current_session(observed, now)
+}
+
+/// Context for the optional guide. Only a current, unblocked AC reading
+/// can explain a difference. The cause and override eligibility are unknown.
+@derive(Copy, Eq)
+priv enum GuidePage {
+    Closed,
+    General,
+    AtLimit,
+    AboveLimit,
+}
+
+priv fn guide_page(open: bool, reliable: bool, reading: BatteryReading, current: u64) -> GuidePage {
+    if !open { return .Closed }
+    if !reliable || !offered(current) || current == 100 || reading.external_power != .Connected { return .General }
+    let .Some(level) = reading.percentage else { return .General }
+    if level == current && reading.charging == .NotCharging { return .AtLimit }
+    if level > current && level <= 100 &&
+        (reading.charging == .Charging || reading.charging == .NotCharging || (reading.charging == .Charged && level == 100)) {
+        return .AboveLimit
+    }
+    .General
+}
+
+priv const GUIDE_AT_BODY: str = "Open the macOS battery menu. Choose\n“Charge to Full Now” if available.\nLeave your saved limit as it is."
+priv const GUIDE_ABOVE_TITLE: str = "Why can the level go higher?"
+priv const GUIDE_ABOVE_BODY: str = "macOS may charge past a limit for\ncalibration or a one-time top-up.\nClot can’t tell which, if either."
+priv const GUIDE_CHECK_TITLE: str = "Check your saved limit"
+priv const GUIDE_CHECK_BODY: str = "Open Battery Settings, then Charging.\nRefresh Clot to compare the limit.\nNo need to drain the battery."
+
 /// One line comparing the observed AC charging state with the last checked limit.
 /// Returns AC_LIMIT_HINT unless the reading is connected, has a known charging state
 /// with a valid percentage, and `current` is an offered limit.

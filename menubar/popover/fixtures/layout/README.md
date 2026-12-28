@@ -39,7 +39,8 @@ from the production sources below (never `build/`), and removes it on exit.
 - **Charge controls:** an inert header above the real picker and buttons.
   Check the charging state below, at and above the last checked limit,
   that a pending selection gives way to the saved limit on AC, that the
-  Settings shortcut has no Return key and that only the unplugged view offers Review.
+  guide covers both a stopped battery at the limit and a reading above it,
+  that the Settings shortcut has no Return key and that only the unplugged view offers Review.
 - **Notifications:** synthetic permission states, thresholds, charge range, supported and unavailable temperature alerts, charging alert
   controls, daily and weekly reminders, planned limits and time pickers. No permission request or delivery.
 - **Onboarding:** all five pages in light and dark: page title, wrapped body,
@@ -62,7 +63,7 @@ from the production sources below (never `build/`), and removes it on exit.
 ## Optional private snapshots
 
 `--output DIR` must name an existing directory **outside the repository**; the
-script refuses paths inside it so generated PNGs are never committed. The 48
+script refuses paths inside it so generated PNGs are never committed. The 50
 cases include disk conflicts in History and Battery Info. Each case renders to
 `<case>.png` for private inspection. Existing images are never replaced.
 Without `--output`, no snapshots are written.
