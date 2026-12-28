@@ -133,12 +133,15 @@ not install, launch, register at login or publish anything.
   step checks the copy with `cmp`. The older Phase 9 and Phase 8.6 previews are
   unchanged (no bundled `Clot.icns` or `CFBundleIconFile`), and the menu-bar
   template icons (`ClotDrop`, `ClotBolt`, `ClotIdle`) remain popover-only.
-- **CI mode:** `--ci` is for the GitHub Actions workflow. It bootstraps the
-  toolchain once and then runs the offline suite (`./menubar/build.sh --test`)
-  plus all four local builds (standard, Phase 10 popover, Phase 9 preview and
-  Phase 8.6 experimental) and verifies each bundle. It still makes no release,
-  upload or publish step. See [GitHub Actions CI](#github-actions-ci-macosyml)
-  for triggers, concurrency, permissions and the site validation job.
+- **CI mode:** `--ci` is for the local tree verifier and the optional hosted
+  macOS workflow. It bootstraps the toolchain once and then runs the offline
+  suite (`./menubar/build.sh --test`) plus all four local builds (standard,
+  Phase 10 popover, Phase 9 preview and Phase 8.6 experimental) and verifies
+  each bundle. It still makes no release, upload or publish step. Add
+  `--offline` to require an already installed Blood 0.0.22. See
+  [GitHub Actions CI](#github-actions-ci-macosyml) for the workflows and
+  [Verify a reviewed tree locally](#verify-a-reviewed-tree-locally) for the
+  full local check.
 - **Local-only result:** bundles are ad-hoc signed for this Mac only, not
   Developer ID signed or notarized, and not distributable. Do not upload them
   or tell others to bypass Gatekeeper; a downloaded copy may be blocked. The
@@ -160,35 +163,76 @@ not install, launch, register at login or publish anything.
   identifiers, signatures, extra architectures and mismatched deployment
   targets. It makes no network request, builds or launches no app, and
   touches no user files.
-  CI runs it before `build-local.sh --ci`.
+  The local verifier and manual macOS workflow run it before
+  `build-local.sh --ci`.
+
+### Verify a reviewed tree locally
+
+Review the changes first: the verifier extracts the requested tree and runs
+project scripts with your local permissions. Never run it on unreviewed or
+untrusted code.
+
+```sh
+./packaging/verify-local.sh "$(git rev-parse HEAD)"
+```
+
+The single argument must be a full 40-character lowercase hex commit or tree
+object ID present in this repository (for example a reviewed merge tree from
+`git merge-tree --write-tree` or a merge commit). Short names, refs and invalid
+IDs are rejected. The script resolves the full tree SHA, exports
+`BLOOD_OFFLINE=1`, `BLOOD_TOOLCHAIN_AUTO=0` and
+`BLOOD_NO_VERDICT_CACHE=1`, then uses a disposable temporary directory
+(removed on exit) and a clean `git archive` of that tree, so the tests run on
+committed files and leave existing builds alone. Any archive, extraction
+or test failure fails the run.
+
+From the extracted tree it runs, in order:
+`./docs/fixtures/test-idle-wakeups.sh`,
+`sh ./docs/fixtures/test-charge-registration.sh`,
+`python3 site/check.py`,
+`./packaging/test-build-local.sh`,
+`./packaging/build-local.sh --ci --offline`,
+`sh menubar/popover/fixtures/layout/test.sh dev`, and
+`sh menubar/popover/fixtures/layout/test.sh release`.
+It needs macOS arm64 with Command Line Tools and Blood 0.0.22 already on
+`PATH` (the offline build never downloads a toolchain). Only after all checks
+pass does it print `Verified local macOS tree <full-tree-sha>`.
 
 ## GitHub Actions CI (`macos.yml`)
 
-`.github/workflows/macos.yml` runs on pushes to `main`, pull requests targeting
-`main`, and manual `workflow_dispatch`; feature-branch pushes alone do not run,
-so same-repo PRs build once while post-merge `main` pushes still run. Concurrency
-groups PRs by workflow and ref, so newer commits cancel obsolete runs of the same
-PR. `main` pushes and manual runs use a unique group per `run_id` (GitHub can
-replace pending runs within a shared group even with `cancel-in-progress: false`)
-so newer pushes do not cancel earlier checks.
+`.github/workflows/macos.yml` is manual-only (`workflow_dispatch`): it does
+not run on pushes or pull requests. It keeps the optional hosted Apple silicon
+`offline` job, which checks synthetic idle wakeups and charge registrations,
+runs `./packaging/test-build-local.sh`, then runs
+`./packaging/build-local.sh --ci` for the offline suite, four local builds and
+bundle verification.
 
-The workflow keeps top-level `permissions: contents: read`,
-`persist-credentials: false` on both checkouts, no secrets and no write,
-release, upload or deployment step. `actions/checkout` is pinned to full commit
-SHA `3d3c42e5aac5ba805825da76410c181273ba90b1` (`v7.0.1`, `node24`).
-The `offline` job checks synthetic idle wakeups and charge registrations,
-runs `./packaging/test-build-local.sh`, then runs `./packaging/build-local.sh --ci`
-for the offline suite, four local builds and bundle verification. The `site`
-job runs `python3 site/check.py` on `ubuntu-24.04`. Neither job deploys or
-launches the app.
+`.github/workflows/site.yml` (`Site`) runs automatically for pull requests
+targeting `main` and pushes to `main`, and manually with
+`workflow_dispatch`. Its single `site` job, **Validate site (Python stdlib)**,
+runs `python3 site/check.py` on `ubuntu-24.04`. Feature-branch pushes alone do
+not run. Both workflows keep top-level `permissions: contents: read`,
+`persist-credentials: false` on checkout, no secrets and no write, release,
+upload or deployment step. `actions/checkout` is pinned to full commit SHA
+`3d3c42e5aac5ba805825da76410c181273ba90b1` (`v7.0.1`, `node24`). Neither
+job deploys or launches the app.
 
-The workflow requests a standard Apple silicon runner: `macos-26` for
-the first attempt and `macos-15` when `github.run_attempt` exceeds one.
+Concurrency groups PRs by workflow and ref, so newer commits cancel obsolete
+runs of the same PR (`cancel-in-progress` is true only for `pull_request`
+events). Site pushes and manual Site runs use a unique group per `run_id`
+(GitHub can replace pending runs within a shared group even with
+`cancel-in-progress: false`) so newer pushes do not cancel earlier checks.
+The site check covers only the website; review and verify the full macOS tree
+locally with [`packaging/verify-local.sh`](#verify-a-reviewed-tree-locally)
+before merging and again on the merged commit. See the [merge checks](../CONTRIBUTING.md#merge-checks).
+
+The manual macOS workflow requests a standard Apple silicon runner: `macos-26`
+for the first attempt and `macos-15` when `github.run_attempt` exceeds one.
 Both images can face the same capacity limits. If GitHub reports that
 `offline` could not acquire a hosted runner and no steps ran, use
-**Re-run failed jobs** to preserve a successful site check. Verify the
-requested label in the jobs API (`labels`) and the image that actually ran
-under **Set up job → Runner Image**. A retry may reuse the original label.
+**Re-run failed jobs** or dispatch the workflow again. Verify the requested
+label in the jobs API (`labels`) and the image that actually ran under
+**Set up job → Runner Image**. A retry may reuse the original label.
 
 ## `build-dmg.sh` (parked optional binary path; not the current release plan)
 

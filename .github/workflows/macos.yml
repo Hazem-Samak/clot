@@ -1,18 +1,10 @@
 name: macOS
 
 on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
-
-concurrency:
-  group: ${{ github.event_name == 'pull_request' && format('{0}-pull_request-{1}', github.workflow, github.ref) || format('{0}-{1}-{2}', github.workflow, github.event_name, github.run_id) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   offline:
@@ -30,14 +22,3 @@ jobs:
         run: ./packaging/test-build-local.sh
       - name: Run offline suite and all local builds via build-local.sh
         run: ./packaging/build-local.sh --ci
-
-  site:
-    name: Validate site (Python stdlib)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Run site validator
-        run: python3 site/check.py
