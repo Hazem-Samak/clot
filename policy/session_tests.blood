@@ -1,0 +1,49 @@
+namespace policy
+
+// The caller supplies conflict evidence to each independent simulation.
+// None of the modules can discover another active session on its own.
+test "a competing override prevents all four proposals" {
+    let setting = top_up_test_hold(0, 80)
+    setting.override_readback = .Active
+    let top = top_up_start(.Idle, top_up_test_request(80, 600), setting)
+    assert top.intent == .None && top.refusal == .Some(.UnsafeEnvironment)
+
+    let schedule = schedule_test_observation(900, 80)
+    schedule.override_active = true
+    let plan = schedule_step(ScheduleState.initial(), schedule_test_config(), schedule)
+    assert plan.outcome == .CancelledOverride && plan.proposal.is_none()
+
+    let sample = discharge_test_sample(0, 80)
+    sample.override_present = true
+    let discharge = discharge_start(.Idle, discharge_test_request(
+        discharge_test_owner(), discharge_test_config(), 600,
+    ), sample)
+    assert discharge.intent == .None && discharge.refusal == .Some(.OverridePresent)
+
+    let engine = eng_input(0)
+    engine.external_edit = true
+    let pause = engine_step(EngineState.initial(), eng_config(70, 80), engine)
+    assert pause.lock == .ExternalEdit && pause.request.is_none()
+}
+
+test "one simulated temperature trip stops an owned discharge and cancels an owned top up separately" {
+    let heat = thermal_step(ThermalGuardState.initial(), eng_thermal(), ThermalInput {
+        now_s: 2, temperature_centi_c: .Some(3500), freshness: .Fresh,
+    })
+    assert heat.status == .ThermalHold
+    let thermal = if heat.status == .ThermalHold { ThermalState.Hot } else { ThermalState.Unknown }
+    let hot = top_up_test_hold(2, 80)
+    hot.active = .Owner(42)
+    hot.thermal = thermal
+    let cancel = top_up_step(top_up_test_active(80, 600), hot)
+    assert cancel.intent == .Cancel(42)
+    assert cancel.state is .Cancelling(_, _, _)
+
+    let owner = discharge_test_owner()
+    let sample = discharge_test_own_sample(owner, 2, 90)
+    sample.thermal = thermal
+    let run = discharge_test_ready_state(owner, discharge_test_config(), 600, 95)
+    let stop = discharge_step(run, sample)
+    assert stop.intent == .StopSession(owner)
+    assert stop.state is .Stopping(_, _)
+}

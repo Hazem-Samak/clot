@@ -1,6 +1,6 @@
-# Clot Phase 5 — pure simulated advisory policy
+# Charging policy simulations
 
-This directory is a separate, isolated Blood package (`name: "policy"`, Blood 0.0.22). It has no entry point, no FFI, no dependencies and no executable. It does not call the reader, CLI, monitor, IOKit, CoreFoundation, SMC or any helper, and it has no hardware or command effects. The CLI and menu-bar apps exclude it. `./menubar/build.sh --test` runs all 12 tests in a separate temporary package.
+This directory is a separate, isolated Blood package (`name: "policy"`, Blood 0.0.22). It has no entry point, no FFI, no dependencies and no executable. It does not call the reader, CLI, monitor, IOKit, CoreFoundation, SMC or any helper, and it has no hardware or command effects. The CLI and menu-bar apps exclude it. `./menubar/build.sh --test` runs all 69 tests in a separate temporary package.
 
 ```sh
 cd policy
@@ -9,7 +9,7 @@ BLOOD_OFFLINE=1 BLOOD_TOOLCHAIN_AUTO=0 blood test --dev --engine native
 BLOOD_OFFLINE=1 BLOOD_TOOLCHAIN_AUTO=0 blood test --release --engine native
 ```
 
-## Model
+## Percentage model
 
 All inputs are explicit synthetic values. The model is deterministic and returns a new state plus an advisory enum name. Advice names are descriptions only; none is a command, actuator request or write path.
 
@@ -66,9 +66,86 @@ repeat the comparison at five ceilings. See [what macOS can control](../docs/sta
 - **Uncertainty and history.** Stale/unknown freshness, absent or >100 level, unknown power, and unknown thermal return `Unavailable`. They advance `last_time_s` when time is non-regressing and preserve ordinary hold mode, hold-entry time and existing thermal protection. The exception is an observed Hot with valid config/time, which records or renews thermal protection even on an otherwise unusable sample; explicit opt-out, explicit disconnect, invalid config and time regression change nothing. Thus temporary bad data cannot erase a hold or release a guard/dwell early.
 - **Time safety.** Time is simulated `u64` seconds. A decrease versus `last_time_s` returns `Unavailable` and preserves the stored state without rewinding. Dwell subtraction checks `now >= since` before subtracting, preventing unsigned wrap even near `std.u64.MAX`.
 
-## Limits
+## Limits of the percentage model
 
 - Advisory simulation only: no executable, UI, persistence, scheduling, actuator, setter, battery hardware, SMC, helper or privilege path.
 - Not imported by the CLI or menu-bar packages. Nothing in production consumes `PolicyAdvice`; it never emits a command or write.
 - Discrete integer simulated seconds and fixed per-run configuration; no sensor/provider integration or claim about real charging controllers, charge limits, battery health or Apple firmware.
-- `ThermalHold` uses the same `min_dwell_s` as the thermal cooldown for simplicity; no separate cooling curve, temperature sensor or hysteresis model is modeled.
+- `ThermalHold` uses the same `min_dwell_s` as the thermal cooldown for simplicity; `policy_step` has no sensor input or separate temperature margin.
+
+## Simulated control sessions
+
+Each scenario starts with a new state and passes the previous result to the
+next step. All time values, readings, tokens and capabilities come from the
+test. A request is a description that a test can inspect. There is no code
+to deliver it. Creating another initial state discards all evidence, including
+whether the previous session ended. The caller must supply conflicts between
+sessions. No simulation discovers another session on its own. These examples cannot recover ownership
+after a process exits.
+
+### Temporary Top Up
+
+`top_up_start` assumes macOS can expire and cancel a one-time charge.
+Neither capability is verified on hardware. A proposal needs explicit consent,
+a confirmed AC hold at an enabled 80/85/90/95% limit, and agreement between
+the saved value, registration and settings. Only fresh OS evidence for the
+same token can establish that the session became active. A competing
+override is a separate input.
+
+A user request or unsafe reading can produce one cancellation for the owned
+token. An inactive readback and unchanged saved limit must follow before the
+deadline. Normal return, disconnect and expiry require a matching OS event.
+The simulated deadlines (five seconds for acknowledgment, ten seconds for
+cancellation, at most one day for expiry) are test bounds. There is no
+persistent 100% setting, timed restore or retry.
+
+### Sailing and temperature
+
+`engine_step` combines the existing percentage policy with a temperature
+guard and a simulated pause/resume exchange. For example, with zero
+percentage dwell, a confirmed pause at 80% stays in effect at 75% for a
+70/80 plan; a 75/80 plan can propose resuming at that point. The battery
+percentage alone cannot establish who paused charging.
+
+Both the session ID and request ID must match an independent observation.
+The session keeps its original configuration. Pending requests time out
+at the deadline, even if a matching response arrives at that instant.
+An interruption during a pending request, a clock reversal or a gap over
+five simulated minutes locks the session. A confirmed pause must be
+verified again after waking or reconnecting before a later sample can
+propose resuming. A lock blocks further requests. It cannot undo an action.
+
+Use hundredths of a degree for the temperature input. With a trip at 3500
+and margin 200, 3499 is below the trip, 3500 trips, and cooling to 3301
+does not release the hold. Release also requires the configured dwell.
+The sensor range is a data validation bound. It says nothing about a
+safe operating temperature.
+
+### Controlled discharge
+
+`discharge_start` requires explicit consent, an assumed verified capability
+bound to a nonzero owner and session, an unoccupied controller, and a
+level above the target. `discharge_step` requires independent ownership
+evidence. For a simulated run with a 70% target, the first confirmed sample
+at or below 70% requests a stop for that session. Only a later authoritative
+observation can confirm it stopped. Unknown ownership, missed observations,
+conflicts and ambiguous results require review. A review state cannot stop
+a physical battery. A real system would need to enforce the floor and
+expiry even if Clot were gone. The fixture bounds are synthetic.
+
+### Departure schedule
+
+`schedule_step` accepts a single immutable plan with an increasing occurrence
+ID and a pre-resolved local departure minute. Estimate the lead by rounding
+the percentage deficit divided by the supplied rate up to whole minutes and
+adding the buffer. For example, 50% to 90% at 60 percentage points per hour
+with a ten-minute buffer gives 50 minutes. For a 09:00 departure the only
+possible proposal is at 08:10. It expires at 08:11. A late event cannot
+replay it. This linear estimate cannot predict charge taper or thermal holds.
+
+If the existing ceiling already covers the target, there is no proposal.
+A changed plan needs a new occurrence ID. A changed saved limit, concurrent
+override, stale or unsafe reading, lost power, sleep, clock jump, ambiguous
+or missing local minute, or changed zone cancels the occurrence. The test
+supplies resolution and clock-change evidence. There is no calendar service,
+persistent replay protection or connection to the preview’s Charge Reminder.
