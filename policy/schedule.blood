@@ -8,7 +8,7 @@ pub enum LocalResolution {
     Ambiguous,
 }
 
-/// Explicit supplied local minute. Zone is an opaque equality token, not a live timezone.
+/// Local minute on a continuous timeline across days. Zone is an opaque equality token.
 @derive(Copy, Eq, Show)
 pub struct LocalMinute {
     pub minute: u64,
@@ -80,7 +80,7 @@ pub struct ScheduleProposal {
 }
 
 /// Keep the complete snapshot only while pending. A finished occurrence
-/// retains its ID so repeated or older events cannot revive it.
+/// retains its ID and latest trusted minute to prevent replay and backdating.
 @derive(Eq, Show)
 pub struct ScheduleState {
     occurrence_id: u64,
@@ -171,7 +171,14 @@ pub fn schedule_step(
     if id == 0 { return schedule_plain_decision(state, .Invalid) }
     if id < state.occurrence_id { return schedule_plain_decision(state, .Superseded) }
 
+    // Closing or replacing a plan must not erase the latest trusted minute.
     let closed = schedule_closed(id)
+    closed.last_minute = state.last_minute
+    if observation.freshness == .Fresh && observation.now.resolution == .Unique &&
+        observation.now.zone_id == config.departure.zone_id && !observation.clock_jumped &&
+        observation.now.minute > state.last_minute {
+        closed.last_minute = observation.now.minute
+    }
     if id == state.occurrence_id {
         let .Some(snapshot) = state.pending else { return schedule_plain_decision(state, .Duplicate) }
         if snapshot != config { return schedule_plain_decision(closed, .CancelledConfigChanged) }
@@ -191,7 +198,7 @@ pub fn schedule_step(
     let now = observation.now.minute
     if observation.cancelled { return schedule_plain_decision(closed, .CancelledExplicit) }
     if observation.slept { return schedule_plain_decision(closed, .CancelledSleep) }
-    if observation.clock_jumped || (id == state.occurrence_id && now < state.last_minute) {
+    if observation.clock_jumped || now < state.last_minute {
         return schedule_plain_decision(closed, .CancelledClockJump)
     }
     if observation.freshness != .Fresh { return schedule_plain_decision(closed, .CancelledStale) }

@@ -1012,3 +1012,62 @@ test "a duplicate stale temperature breaks cooling and a hot disconnected sample
     assert released.phase == .ResumePending
     assert eng_req(released.request) == ChargeRequest { session_id: 1, request_id: 2, kind: .Resume }
 }
+
+test "fresh conflicting ownership survives sleep and loss of power" {
+    let cfg = eng_config(70, 80)
+    let held = eng_owned_pause(cfg)
+    for power in [PowerState.Connected, .Disconnected, .Unknown] {
+        for lifecycle in [Lifecycle.Awake, .Asleep, .Woke] {
+            for token in [eng_token(2, 1), eng_token(1, 9), .None] {
+                let conflict = eng_observed(2, 65, .Paused, token)
+                conflict.power = power
+                conflict.lifecycle = lifecycle
+                let idle = engine_step(EngineState.initial(), cfg, conflict)
+                assert idle.lock == .Mismatch && idle.request.is_none()
+                let later = engine_step(idle.state, cfg, eng_input(3))
+                assert later.phase == .Locked && later.request.is_none()
+                let away = engine_step(held.state, cfg, conflict)
+                assert away.lock == .Mismatch && away.request.is_none()
+                let back = engine_step(away.state, cfg, eng_paused_input(3, 65))
+                let retry = engine_step(back.state, cfg, eng_paused_input(4, 65))
+                assert back.request.is_none() && retry.request.is_none()
+                assert retry.lock == .Mismatch
+            }
+        }
+    }
+}
+
+test "unknown power cannot verify a pause before the first connected observation" {
+    let cfg = eng_config(70, 80)
+    let held = eng_owned_pause(cfg)
+    for gap in 0..3 {
+        let away = eng_paused_input(2, 65)
+        if gap == 0 { away.power = .Disconnected }
+        if gap == 1 { away.lifecycle = .Asleep }
+        if gap == 2 { away.power = .Unknown }
+        let interrupted = engine_step(held.state, cfg, away)
+        let unknown = eng_paused_input(3, 65)
+        unknown.power = .Unknown
+        let uncertain = engine_step(interrupted.state, cfg, unknown)
+        assert uncertain.phase == .OwnedPause && uncertain.request.is_none()
+        let back = engine_step(uncertain.state, cfg, eng_paused_input(4, 65))
+        assert back.phase == .OwnedPause && back.request.is_none()
+        let later = engine_step(back.state, cfg, eng_paused_input(5, 65))
+        assert eng_req(later.request).kind == .Resume
+    }
+}
+
+test "unknown power interrupts both pending requests even with exact acknowledgement" {
+    let cfg = eng_config(70, 80)
+    let pause = engine_step(EngineState.initial(), cfg, eng_input(0))
+    let held = eng_owned_pause(cfg)
+    let resume = engine_step(held.state, cfg, eng_paused_input(2, 65))
+    let paused = eng_paused_input(1, 80)
+    paused.power = .Unknown
+    let charging = eng_observed(3, 65, .Charging, eng_token(1, 2))
+    charging.power = .Unknown
+    let first = engine_step(pause.state, cfg, paused)
+    let second = engine_step(resume.state, cfg, charging)
+    assert first.lock == .Interrupted && first.request.is_none()
+    assert second.lock == .Interrupted && second.request.is_none()
+}
