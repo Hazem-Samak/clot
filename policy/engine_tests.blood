@@ -1,0 +1,927 @@
+namespace policy
+
+// Pure synthetic tests for the revised phases 43-45 engine simulator.
+// No hardware, FFI, helper, transport or live command is touched.
+
+priv fn eng_sailing(lower: u64, upper: u64) -> PolicyConfig {
+    PolicyConfig { lower, upper, min_dwell_s: 0u64 }
+}
+
+priv fn eng_thermal() -> ThermalConfig {
+    ThermalConfig { hot_trip_centi_c: 3500i64, cool_margin_centi_c: 200i64, dwell_s: 60u64 }
+}
+
+priv fn eng_handshake() -> HandshakeConfig {
+    HandshakeConfig { pending_deadline_s: 10u64 }
+}
+
+priv fn eng_config(lower: u64, upper: u64) -> EngineConfig {
+    EngineConfig { sailing: eng_sailing(lower, upper), thermal: eng_thermal(), handshake: eng_handshake() }
+}
+
+priv fn eng_token(session_id: u64, request_id: u64) -> Option<OwnershipToken> {
+    .Some(OwnershipToken { session_id, request_id })
+}
+
+priv fn eng_input(now_s: u64) -> EngineInput {
+    EngineInput {
+        now_s,
+        level: .Some(80u64),
+        freshness: Freshness.Fresh,
+        power: PowerState.Connected,
+        temperature_centi_c: .Some(3000i64),
+        temperature_freshness: Freshness.Fresh,
+        capability: ControlCapability.Simulated,
+        session_id: 1u64,
+        lifecycle: Lifecycle.Awake,
+        readback: ChargeReadback.Charging,
+        readback_freshness: Freshness.Fresh,
+        readback_token: .None,
+    }
+}
+
+priv fn eng_normal(now_s: u64, level: u64) -> EngineInput {
+    let input = eng_input(now_s)
+    input.level = .Some(level)
+    input
+}
+
+priv fn eng_observed(
+    now_s: u64,
+    level: u64,
+    readback: ChargeReadback,
+    token: Option<OwnershipToken>,
+) -> EngineInput {
+    let input = eng_normal(now_s, level)
+    input.readback = readback
+    input.readback_token = token
+    input
+}
+
+// Fresh Paused readback carrying the confirmed pause token session 1 / request 1.
+priv fn eng_paused_input(now_s: u64, level: u64) -> EngineInput {
+    eng_observed(now_s, level, ChargeReadback.Paused, eng_token(1u64, 1u64))
+}
+
+// Pause request id 1 at t=0, confirmed by matching provenance at t=1.
+priv fn eng_owned_pause(config: EngineConfig) -> EngineDecision {
+    let start = engine_step(EngineState.initial(), config, eng_input(0u64))
+    engine_step(start.state, config, eng_observed(1u64, 80u64, ChargeReadback.Paused, eng_token(1u64, 1u64)))
+}
+
+priv fn eng_req(request: Option<ChargeRequest>) -> ChargeRequest {
+    match request {
+        .Some(value) => value,
+        .None => ChargeRequest { session_id: 0u64, request_id: 0u64, kind: RequestKind.Pause },
+    }
+}
+
+test "sailing thresholds 70/80 and 75/80 diverge through the wrapped policy engine" {
+    let wide = eng_config(70u64, 80u64)
+    let narrow = eng_config(75u64, 80u64)
+
+    let a = engine_step(EngineState.initial(), wide, eng_normal(0u64, 80u64))
+    let b = engine_step(EngineState.initial(), narrow, eng_normal(0u64, 80u64))
+    assert a.advice == PolicyAdvice.Holding && b.advice == PolicyAdvice.Holding
+    assert eng_req(a.request) == ChargeRequest { session_id: 1u64, request_id: 1u64, kind: RequestKind.Pause }
+    assert eng_req(b.request) == ChargeRequest { session_id: 1u64, request_id: 1u64, kind: RequestKind.Pause }
+
+    let a = engine_step(a.state, wide, eng_observed(1u64, 80u64, ChargeReadback.Paused, eng_token(1u64, 1u64)))
+    let b = engine_step(b.state, narrow, eng_observed(1u64, 80u64, ChargeReadback.Paused, eng_token(1u64, 1u64)))
+    assert a.phase == HandshakePhase.OwnedPause && a.request.is_none()
+    assert b.phase == HandshakePhase.OwnedPause && b.request.is_none()
+
+    let a = engine_step(a.state, wide, eng_paused_input(40u64, 75u64))
+    let b = engine_step(b.state, narrow, eng_paused_input(40u64, 75u64))
+    assert a.advice == PolicyAdvice.Holding
+    assert a.phase == HandshakePhase.OwnedPause && a.request.is_none()
+    assert b.advice == PolicyAdvice.BelowLimit
+    assert eng_req(b.request) == ChargeRequest { session_id: 1u64, request_id: 2u64, kind: RequestKind.Resume }
+    assert b.phase == HandshakePhase.ResumePending
+
+    let a = engine_step(a.state, wide, eng_paused_input(50u64, 78u64))
+    assert a.advice == PolicyAdvice.Holding && a.request.is_none()
+    let b_ack = engine_step(b.state, narrow, eng_observed(41u64, 78u64, ChargeReadback.Charging, eng_token(1u64, 2u64)))
+    assert b_ack.advice == PolicyAdvice.BelowLimit && b_ack.phase == HandshakePhase.Idle
+    assert b_ack.request.is_none()
+}
+
+test "thermal hysteresis uses hundredths hot trip cool margin dwell and blocks resume while unknown" {
+    let config = eng_config(70u64, 80u64)
+    let owned = eng_owned_pause(config)
+    assert owned.phase == HandshakePhase.OwnedPause
+
+    let mut_cool = eng_paused_input(2u64, 60u64)
+    mut_cool.temperature_centi_c = .Some(3499i64)
+    let cool = engine_step(owned.state, config, mut_cool)
+    assert cool.advice == PolicyAdvice.BelowLimit
+    assert eng_req(cool.request) == ChargeRequest { session_id: 1u64, request_id: 2u64, kind: RequestKind.Resume }
+
+    let mut_hot = eng_paused_input(2u64, 60u64)
+    mut_hot.temperature_centi_c = .Some(3500i64)
+    let hot = engine_step(owned.state, config, mut_hot)
+    assert hot.advice == PolicyAdvice.ThermalHold
+    assert hot.phase == HandshakePhase.OwnedPause && hot.request.is_none()
+
+    let mut_band = eng_paused_input(3u64, 60u64)
+    mut_band.temperature_centi_c = .Some(3301i64)
+    let band = engine_step(hot.state, config, mut_band)
+    assert band.advice == PolicyAdvice.ThermalHold && band.request.is_none()
+
+    let mut_early = eng_paused_input(61u64, 60u64)
+    mut_early.temperature_centi_c = .Some(3300i64)
+    let early = engine_step(band.state, config, mut_early)
+    assert early.advice == PolicyAdvice.ThermalHold && early.request.is_none()
+
+    let mut_released = eng_paused_input(62u64, 60u64)
+    mut_released.temperature_centi_c = .Some(3300i64)
+    let released = engine_step(early.state, config, mut_released)
+    assert released.advice == PolicyAdvice.BelowLimit
+    assert eng_req(released.request) == ChargeRequest { session_id: 1u64, request_id: 2u64, kind: RequestKind.Resume }
+
+    // Hot at startup in the ordinary band overrides startup uncertainty.
+    let mut_start = eng_input(0u64)
+    mut_start.level = .Some(78u64)
+    mut_start.temperature_centi_c = .Some(3800i64)
+    let start_hot = engine_step(EngineState.initial(), config, mut_start)
+    assert start_hot.advice == PolicyAdvice.ThermalHold
+    assert eng_req(start_hot.request) == ChargeRequest { session_id: 1u64, request_id: 1u64, kind: RequestKind.Pause }
+
+    // Unknown/missing/stale/out-of-range temperature blocks resume and preserves protection.
+    let mut_c = eng_paused_input(2u64, 60u64)
+    mut_c.temperature_centi_c = .Some(3600i64)
+    let c = engine_step(owned.state, config, mut_c)
+    assert c.advice == PolicyAdvice.ThermalHold
+
+    let mut_missing_temp = eng_paused_input(70u64, 60u64)
+    mut_missing_temp.temperature_centi_c = .None
+    let missing_temp = engine_step(c.state, config, mut_missing_temp)
+    assert missing_temp.advice == PolicyAdvice.Unavailable && missing_temp.request.is_none()
+    assert missing_temp.phase == HandshakePhase.OwnedPause
+
+    let mut_stale_temp = eng_paused_input(71u64, 60u64)
+    mut_stale_temp.temperature_centi_c = .Some(3300i64)
+    mut_stale_temp.temperature_freshness = Freshness.Stale
+    let stale_temp = engine_step(missing_temp.state, config, mut_stale_temp)
+    assert stale_temp.advice == PolicyAdvice.Unavailable && stale_temp.request.is_none()
+
+    let mut_invalid_temp = eng_paused_input(72u64, 60u64)
+    mut_invalid_temp.temperature_centi_c = .Some(10001i64)
+    let invalid_temp = engine_step(stale_temp.state, config, mut_invalid_temp)
+    assert invalid_temp.advice == PolicyAdvice.Unavailable && invalid_temp.request.is_none()
+
+    let mut_after = eng_paused_input(73u64, 60u64)
+    mut_after.temperature_centi_c = .Some(3300i64)
+    let after = engine_step(invalid_temp.state, config, mut_after)
+    assert after.advice == PolicyAdvice.BelowLimit
+    assert eng_req(after.request) == ChargeRequest { session_id: 1u64, request_id: 2u64, kind: RequestKind.Resume }
+}
+
+test "engine thermal bounds require hot trip 35 to 45 C and cool margin at least 2 C" {
+    assert ThermalConfig.is_valid(eng_thermal())
+    let ok_low = EngineConfig {
+        sailing: eng_sailing(70u64, 80u64),
+        thermal: ThermalConfig { hot_trip_centi_c: 3500i64, cool_margin_centi_c: 200i64, dwell_s: 60u64 },
+        handshake: eng_handshake(),
+    }
+    let ok_high = EngineConfig {
+        sailing: eng_sailing(70u64, 80u64),
+        thermal: ThermalConfig { hot_trip_centi_c: 4500i64, cool_margin_centi_c: 200i64, dwell_s: 60u64 },
+        handshake: eng_handshake(),
+    }
+    let bad_low_trip = EngineConfig {
+        sailing: eng_sailing(70u64, 80u64),
+        thermal: ThermalConfig { hot_trip_centi_c: 3499i64, cool_margin_centi_c: 200i64, dwell_s: 60u64 },
+        handshake: eng_handshake(),
+    }
+    let bad_high_trip = EngineConfig {
+        sailing: eng_sailing(70u64, 80u64),
+        thermal: ThermalConfig { hot_trip_centi_c: 4501i64, cool_margin_centi_c: 200i64, dwell_s: 60u64 },
+        handshake: eng_handshake(),
+    }
+    let bad_margin = EngineConfig {
+        sailing: eng_sailing(70u64, 80u64),
+        thermal: ThermalConfig { hot_trip_centi_c: 3500i64, cool_margin_centi_c: 199i64, dwell_s: 60u64 },
+        handshake: eng_handshake(),
+    }
+    assert EngineConfig.is_valid(ok_low)
+    assert EngineConfig.is_valid(ok_high)
+    assert !EngineConfig.is_valid(bad_low_trip)
+    assert !EngineConfig.is_valid(bad_high_trip)
+    assert !EngineConfig.is_valid(bad_margin)
+    let rejected = engine_step(EngineState.initial(), bad_low_trip, eng_input(0u64))
+    assert rejected.advice == PolicyAdvice.Unavailable && rejected.request.is_none()
+    assert rejected.state == EngineState.initial()
+}
+
+test "thermal standalone guards invalid config regression renewal and near-max time" {
+    let trip = ThermalInput { now_s: 0u64, temperature_centi_c: .Some(4000i64), freshness: Freshness.Fresh }
+    let d = thermal_step(ThermalGuardState.initial(), eng_thermal(), trip)
+    assert d.status == ThermalStatus.ThermalHold
+    let renew = ThermalInput { now_s: 5u64, temperature_centi_c: .Some(3500i64), freshness: Freshness.Fresh }
+    let d = thermal_step(d.state, eng_thermal(), renew)
+    assert d.status == ThermalStatus.ThermalHold
+    let cool = ThermalInput { now_s: 64u64, temperature_centi_c: .Some(3300i64), freshness: Freshness.Fresh }
+    let d = thermal_step(d.state, eng_thermal(), cool)
+    assert d.status == ThermalStatus.ThermalHold
+    let cool = ThermalInput { now_s: 65u64, temperature_centi_c: .Some(3300i64), freshness: Freshness.Fresh }
+    let d = thermal_step(d.state, eng_thermal(), cool)
+    assert d.status == ThermalStatus.Normal
+
+    let bad = ThermalConfig { hot_trip_centi_c: 3500i64, cool_margin_centi_c: 0i64, dwell_s: 60u64 }
+    assert !ThermalConfig.is_valid(bad)
+    let bad_high = ThermalConfig { hot_trip_centi_c: 10001i64, cool_margin_centi_c: 200i64, dwell_s: 60u64 }
+    assert !ThermalConfig.is_valid(bad_high)
+    let bad_low = ThermalConfig { hot_trip_centi_c: -3900i64, cool_margin_centi_c: 200i64, dwell_s: 60u64 }
+    assert !ThermalConfig.is_valid(bad_low)
+    let rejected = thermal_step(ThermalGuardState.initial(), bad, trip)
+    assert rejected.status == ThermalStatus.Unknown
+    assert rejected.state == ThermalGuardState.initial()
+
+    let out = thermal_step(ThermalGuardState.initial(), eng_thermal(), ThermalInput {
+        now_s: 0u64, temperature_centi_c: .Some(10001i64), freshness: Freshness.Fresh,
+    })
+    assert out.status == ThermalStatus.Unknown
+    let out_next = thermal_step(out.state, eng_thermal(), ThermalInput {
+        now_s: 1u64, temperature_centi_c: .Some(3000i64), freshness: Freshness.Fresh,
+    })
+    assert out_next.status == ThermalStatus.Normal
+
+    let near = ThermalInput { now_s: std.u64.MAX - 5u64, temperature_centi_c: .Some(3700i64), freshness: Freshness.Fresh }
+    let d = thermal_step(ThermalGuardState.initial(), eng_thermal(), near)
+    assert d.status == ThermalStatus.ThermalHold
+    let regress = ThermalInput { now_s: 0u64, temperature_centi_c: .Some(3300i64), freshness: Freshness.Fresh }
+    let regressed = thermal_step(d.state, eng_thermal(), regress)
+    assert regressed.status == ThermalStatus.Unknown
+    assert regressed.state == d.state
+    let max_cool = ThermalInput { now_s: std.u64.MAX, temperature_centi_c: .Some(3300i64), freshness: Freshness.Fresh }
+    let cool_max = thermal_step(d.state, eng_thermal(), max_cool)
+    assert cool_max.status == ThermalStatus.ThermalHold
+}
+
+test "hot observation with unusable level records protection while that step stays unavailable" {
+    let config = eng_config(70u64, 80u64)
+    let mut_bad = eng_input(10u64)
+    mut_bad.level = .None
+    mut_bad.freshness = Freshness.Stale
+    mut_bad.temperature_centi_c = .Some(3800i64)
+    let d = engine_step(EngineState.initial(), config, mut_bad)
+    assert d.advice == PolicyAdvice.Unavailable
+    assert d.request.is_none()
+
+    let mut_t11 = eng_normal(11u64, 60u64)
+    mut_t11.readback_freshness = Freshness.Stale
+    let d = engine_step(d.state, config, mut_t11)
+    assert d.advice == PolicyAdvice.ThermalHold && d.request.is_none()
+    let mut_t69 = eng_normal(69u64, 60u64)
+    mut_t69.readback_freshness = Freshness.Stale
+    let d = engine_step(d.state, config, mut_t69)
+    assert d.advice == PolicyAdvice.ThermalHold && d.request.is_none()
+    let mut_t70 = eng_normal(70u64, 60u64)
+    mut_t70.readback_freshness = Freshness.Stale
+    let d = engine_step(d.state, config, mut_t70)
+    assert d.advice == PolicyAdvice.BelowLimit && d.request.is_none()
+}
+
+test "bounded pause deadline times out at inclusive boundary and never retries or resumes" {
+    let config = eng_config(70u64, 80u64)
+    let start = engine_step(EngineState.initial(), config, eng_input(0u64))
+    assert eng_req(start.request) == ChargeRequest { session_id: 1u64, request_id: 1u64, kind: RequestKind.Pause }
+    assert start.phase == HandshakePhase.PausePending
+
+    let repeat = engine_step(start.state, config, eng_input(4u64))
+    assert repeat.request.is_none() && repeat.phase == HandshakePhase.PausePending
+
+    let expire_input = eng_observed(10u64, 80u64, ChargeReadback.Paused, eng_token(1u64, 1u64))
+    let expired = engine_step(repeat.state, config, expire_input)
+    assert expired.phase == HandshakePhase.Locked
+    assert expired.lock == LockReason.Timeout
+    assert expired.request.is_none()
+
+    let after_input = eng_observed(11u64, 60u64, ChargeReadback.Paused, eng_token(1u64, 1u64))
+    let after = engine_step(expired.state, config, after_input)
+    assert after.phase == HandshakePhase.Locked && after.request.is_none()
+    assert after.lock == LockReason.Timeout
+}
+
+test "provenance must match both nonzero session and request ID on every owned readback" {
+    let config = eng_config(70u64, 80u64)
+    let pending = engine_step(EngineState.initial(), config, eng_input(0u64))
+
+    let wrong_request = engine_step(pending.state, config, eng_observed(1u64, 80u64, ChargeReadback.Paused, eng_token(1u64, 2u64)))
+    assert wrong_request.phase == HandshakePhase.Locked && wrong_request.lock == LockReason.Mismatch
+    assert wrong_request.request.is_none()
+    let wrong_request_later = engine_step(wrong_request.state, config, eng_observed(2u64, 80u64, ChargeReadback.Paused, eng_token(1u64, 1u64)))
+    assert wrong_request_later.phase == HandshakePhase.Locked && wrong_request_later.request.is_none()
+
+    let absent = engine_step(pending.state, config, eng_observed(1u64, 80u64, ChargeReadback.Paused, .None))
+    assert absent.phase == HandshakePhase.Locked && absent.lock == LockReason.Mismatch && absent.request.is_none()
+
+    let zero_session = engine_step(pending.state, config, eng_observed(1u64, 80u64, ChargeReadback.Paused, eng_token(0u64, 1u64)))
+    assert zero_session.phase == HandshakePhase.Locked && zero_session.lock == LockReason.Mismatch
+
+    let zero_request = engine_step(pending.state, config, eng_observed(1u64, 80u64, ChargeReadback.Paused, eng_token(1u64, 0u64)))
+    assert zero_request.phase == HandshakePhase.Locked && zero_request.lock == LockReason.Mismatch
+
+    let wrong_session = engine_step(pending.state, config, eng_observed(1u64, 80u64, ChargeReadback.Paused, eng_token(2u64, 1u64)))
+    assert wrong_session.phase == HandshakePhase.Locked && wrong_session.lock == LockReason.Mismatch
+
+    let owned = eng_owned_pause(config)
+    let owned_absent = engine_step(owned.state, config, eng_observed(2u64, 60u64, ChargeReadback.Paused, .None))
+    assert owned_absent.phase == HandshakePhase.Locked && owned_absent.lock == LockReason.Mismatch
+    assert owned_absent.request.is_none()
+    let owned_wrong_request = engine_step(owned.state, config, eng_observed(2u64, 60u64, ChargeReadback.Paused, eng_token(1u64, 2u64)))
+    assert owned_wrong_request.phase == HandshakePhase.Locked && owned_wrong_request.request.is_none()
+    let owned_wrong_session = engine_step(owned.state, config, eng_observed(2u64, 60u64, ChargeReadback.Paused, eng_token(2u64, 1u64)))
+    assert owned_wrong_session.phase == HandshakePhase.Locked && owned_wrong_session.request.is_none()
+
+    let resume_pending = engine_step(owned.state, config, eng_paused_input(2u64, 60u64))
+    assert resume_pending.phase == HandshakePhase.ResumePending
+    assert eng_req(resume_pending.request) == ChargeRequest { session_id: 1u64, request_id: 2u64, kind: RequestKind.Resume }
+
+    let ack_absent = engine_step(resume_pending.state, config, eng_observed(3u64, 60u64, ChargeReadback.Charging, .None))
+    assert ack_absent.phase == HandshakePhase.Locked && ack_absent.lock == LockReason.Mismatch
+    let ack_pause_token = engine_step(resume_pending.state, config, eng_observed(3u64, 60u64, ChargeReadback.Charging, eng_token(1u64, 1u64)))
+    assert ack_pause_token.phase == HandshakePhase.Locked && ack_pause_token.request.is_none()
+    let ack_wrong_session = engine_step(resume_pending.state, config, eng_observed(3u64, 60u64, ChargeReadback.Charging, eng_token(2u64, 2u64)))
+    assert ack_wrong_session.phase == HandshakePhase.Locked && ack_wrong_session.request.is_none()
+    let ack_wrong_request = engine_step(resume_pending.state, config, eng_observed(3u64, 60u64, ChargeReadback.Charging, eng_token(1u64, 3u64)))
+    assert ack_wrong_request.phase == HandshakePhase.Locked && ack_wrong_request.request.is_none()
+    let still_wrong = engine_step(resume_pending.state, config, eng_observed(3u64, 60u64, ChargeReadback.Paused, .None))
+    assert still_wrong.phase == HandshakePhase.Locked && still_wrong.request.is_none()
+    let still_ok = engine_step(resume_pending.state, config, eng_observed(3u64, 60u64, ChargeReadback.Paused, eng_token(1u64, 1u64)))
+    assert still_ok.phase == HandshakePhase.ResumePending && still_ok.request.is_none()
+    let ack_ok = engine_step(resume_pending.state, config, eng_observed(3u64, 60u64, ChargeReadback.Charging, eng_token(1u64, 2u64)))
+    assert ack_ok.phase == HandshakePhase.Idle && ack_ok.request.is_none()
+}
+
+test "strict later timestamps prevent equal-time acknowledgment and duplicate transitions" {
+    let config = eng_config(70u64, 80u64)
+    let start = engine_step(EngineState.initial(), config, eng_input(0u64))
+    let same_t0 = engine_step(start.state, config, eng_observed(0u64, 80u64, ChargeReadback.Paused, eng_token(1u64, 1u64)))
+    assert same_t0.phase == HandshakePhase.PausePending && same_t0.request.is_none()
+
+    let confirm = engine_step(start.state, config, eng_observed(1u64, 80u64, ChargeReadback.Paused, eng_token(1u64, 1u64)))
+    assert confirm.phase == HandshakePhase.OwnedPause
+
+    let same_t1 = engine_step(confirm.state, config, eng_observed(1u64, 60u64, ChargeReadback.Paused, eng_token(1u64, 1u64)))
+    assert same_t1.advice == PolicyAdvice.BelowLimit
+    assert same_t1.phase == HandshakePhase.OwnedPause && same_t1.request.is_none()
+
+    let resume = engine_step(confirm.state, config, eng_paused_input(2u64, 60u64))
+    assert resume.phase == HandshakePhase.ResumePending
+    let ack_same_t2 = engine_step(resume.state, config, eng_observed(2u64, 60u64, ChargeReadback.Charging, eng_token(1u64, 2u64)))
+    assert ack_same_t2.phase == HandshakePhase.ResumePending && ack_same_t2.request.is_none()
+
+    let ack = engine_step(resume.state, config, eng_observed(3u64, 60u64, ChargeReadback.Charging, eng_token(1u64, 2u64)))
+    assert ack.phase == HandshakePhase.Idle
+
+    let pause_same_t3 = engine_step(ack.state, config, eng_normal(3u64, 80u64))
+    assert pause_same_t3.advice == PolicyAdvice.Holding
+    assert pause_same_t3.phase == HandshakePhase.Idle && pause_same_t3.request.is_none()
+    let pause_t4 = engine_step(ack.state, config, eng_normal(4u64, 80u64))
+    assert pause_t4.phase == HandshakePhase.PausePending
+    assert eng_req(pause_t4.request) == ChargeRequest { session_id: 1u64, request_id: 3u64, kind: RequestKind.Pause }
+}
+
+test "requests carry session and request identity and never duplicate while pending" {
+    let config = eng_config(70u64, 80u64)
+    let first = engine_step(EngineState.initial(), config, eng_input(0u64))
+    assert eng_req(first.request) == ChargeRequest { session_id: 1u64, request_id: 1u64, kind: RequestKind.Pause }
+    let still_pending = engine_step(first.state, config, eng_input(1u64))
+    assert still_pending.phase == HandshakePhase.PausePending && still_pending.request.is_none()
+    let confirmed = engine_step(still_pending.state, config, eng_observed(2u64, 80u64, ChargeReadback.Paused, eng_token(1u64, 1u64)))
+    assert confirmed.phase == HandshakePhase.OwnedPause && confirmed.request.is_none()
+    let still_owned = engine_step(confirmed.state, config, eng_paused_input(3u64, 80u64))
+    assert still_owned.phase == HandshakePhase.OwnedPause && still_owned.request.is_none()
+    let resume = engine_step(still_owned.state, config, eng_paused_input(4u64, 60u64))
+    assert eng_req(resume.request) == ChargeRequest { session_id: 1u64, request_id: 2u64, kind: RequestKind.Resume }
+    let resume_wait = engine_step(resume.state, config, eng_paused_input(5u64, 60u64))
+    assert resume_wait.phase == HandshakePhase.ResumePending && resume_wait.request.is_none()
+    let acked = engine_step(resume_wait.state, config, eng_observed(6u64, 60u64, ChargeReadback.Charging, eng_token(1u64, 2u64)))
+    assert acked.phase == HandshakePhase.Idle && acked.request.is_none()
+    let next_hold = engine_step(acked.state, config, eng_normal(7u64, 80u64))
+    assert eng_req(next_hold.request) == ChargeRequest { session_id: 1u64, request_id: 3u64, kind: RequestKind.Pause }
+}
+
+test "zero session is rejected and cannot create or retain ownership" {
+    let config = eng_config(70u64, 80u64)
+    let mut_zero = eng_input(0u64)
+    mut_zero.session_id = 0u64
+    let zero = engine_step(EngineState.initial(), config, mut_zero)
+    assert zero.advice == PolicyAdvice.Unavailable && zero.phase == HandshakePhase.Idle
+    assert zero.lock == LockReason.None && zero.request.is_none()
+    assert zero.state == EngineState.initial()
+
+    let owned = eng_owned_pause(config)
+    let mut_zero_owned = eng_paused_input(2u64, 60u64)
+    mut_zero_owned.session_id = 0u64
+    let zero_owned = engine_step(owned.state, config, mut_zero_owned)
+    assert zero_owned.advice == PolicyAdvice.Unavailable
+    assert zero_owned.phase == HandshakePhase.Locked && zero_owned.lock == LockReason.InvalidSession
+    assert zero_owned.request.is_none()
+    let later = engine_step(zero_owned.state, config, eng_paused_input(3u64, 60u64))
+    assert later.phase == HandshakePhase.Locked && later.request.is_none()
+
+    let resume_pending = engine_step(owned.state, config, eng_paused_input(2u64, 60u64))
+    let mut_zero_ack = eng_observed(3u64, 60u64, ChargeReadback.Charging, eng_token(1u64, 2u64))
+    mut_zero_ack.session_id = 0u64
+    let zero_ack = engine_step(resume_pending.state, config, mut_zero_ack)
+    assert zero_ack.advice == PolicyAdvice.Unavailable
+    assert zero_ack.phase == HandshakePhase.Locked && zero_ack.lock == LockReason.InvalidSession
+    assert zero_ack.request.is_none()
+    let later_ack = engine_step(zero_ack.state, config, eng_observed(4u64, 60u64, ChargeReadback.Charging, eng_token(1u64, 2u64)))
+    assert later_ack.phase == HandshakePhase.Locked && later_ack.request.is_none()
+}
+
+test "configuration is immutable through a session including target dwell thermal and deadline" {
+    let base = eng_config(70u64, 80u64)
+    let started_t0 = engine_step(EngineState.initial(), base, eng_input(0u64))
+    let changed_target = EngineConfig { sailing: eng_sailing(70u64, 85u64), thermal: eng_thermal(), handshake: eng_handshake() }
+    let changed_dwell = EngineConfig {
+        sailing: PolicyConfig { lower: 70u64, upper: 80u64, min_dwell_s: 5u64 },
+        thermal: eng_thermal(),
+        handshake: eng_handshake(),
+    }
+    let changed_thermal_dwell = EngineConfig {
+        sailing: eng_sailing(70u64, 80u64),
+        thermal: ThermalConfig { hot_trip_centi_c: 3500i64, cool_margin_centi_c: 200i64, dwell_s: 61u64 },
+        handshake: eng_handshake(),
+    }
+    let changed_deadline = EngineConfig {
+        sailing: eng_sailing(70u64, 80u64),
+        thermal: eng_thermal(),
+        handshake: HandshakeConfig { pending_deadline_s: 11u64 },
+    }
+
+    let target = engine_step(started_t0.state, changed_target, eng_input(1u64))
+    assert target.advice == PolicyAdvice.Unavailable
+    assert target.phase == HandshakePhase.Locked && target.lock == LockReason.ConfigChanged
+    assert target.request.is_none()
+    let dwell = engine_step(started_t0.state, changed_dwell, eng_input(1u64))
+    assert dwell.phase == HandshakePhase.Locked && dwell.lock == LockReason.ConfigChanged
+    assert dwell.request.is_none()
+    let thermal_dwell = engine_step(started_t0.state, changed_thermal_dwell, eng_input(1u64))
+    assert thermal_dwell.phase == HandshakePhase.Locked && thermal_dwell.lock == LockReason.ConfigChanged
+    let deadline = engine_step(started_t0.state, changed_deadline, eng_input(1u64))
+    assert deadline.phase == HandshakePhase.Locked && deadline.lock == LockReason.ConfigChanged
+
+    let disc = eng_input(1u64)
+    disc.power = PowerState.Disconnected
+    let changed_disc = engine_step(started_t0.state, changed_target, disc)
+    assert changed_disc.advice == PolicyAdvice.Unavailable
+    assert changed_disc.phase == HandshakePhase.Locked && changed_disc.lock == LockReason.ConfigChanged
+
+    let stale = eng_input(1u64)
+    stale.freshness = Freshness.Stale
+    let changed_stale = engine_step(started_t0.state, changed_dwell, stale)
+    assert changed_stale.phase == HandshakePhase.Locked && changed_stale.lock == LockReason.ConfigChanged
+
+    let started_t10 = engine_step(EngineState.initial(), base, eng_normal(10u64, 80u64))
+    let regressed = engine_step(started_t10.state, changed_dwell, eng_input(5u64))
+    assert regressed.advice == PolicyAdvice.Unavailable
+    assert regressed.phase == HandshakePhase.Locked && regressed.lock == LockReason.ConfigChanged
+
+    // Same configuration remains accepted within the session.
+    let ok_next = engine_step(started_t0.state, base, eng_observed(1u64, 80u64, ChargeReadback.Paused, eng_token(1u64, 1u64)))
+    assert ok_next.phase == HandshakePhase.OwnedPause && ok_next.request.is_none()
+
+    // A config bound during a disconnected first step is still immutable.
+    let disc0 = eng_input(0u64)
+    disc0.power = PowerState.Disconnected
+    let disconnected_first = engine_step(EngineState.initial(), base, disc0)
+    assert disconnected_first.advice == PolicyAdvice.Inactive
+    let later_target = engine_step(disconnected_first.state, changed_target, eng_input(1u64))
+    assert later_target.phase == HandshakePhase.Locked && later_target.lock == LockReason.ConfigChanged
+}
+
+test "external edits interruption capability loss and session change latch while disconnected stale or regressing" {
+    let config = eng_config(70u64, 80u64)
+    let owned = eng_owned_pause(config)
+
+    let edit_disc = eng_paused_input(2u64, 60u64)
+    edit_disc.power = PowerState.Disconnected
+    edit_disc.external_edit = true
+    let d = engine_step(owned.state, config, edit_disc)
+    assert d.advice == PolicyAdvice.Inactive
+    assert d.phase == HandshakePhase.Locked && d.lock == LockReason.ExternalEdit && d.request.is_none()
+    let later = engine_step(d.state, config, eng_paused_input(40u64, 60u64))
+    assert later.phase == HandshakePhase.Locked && later.request.is_none()
+
+    let interrupt_disc = eng_paused_input(2u64, 60u64)
+    interrupt_disc.power = PowerState.Disconnected
+    interrupt_disc.interrupted = true
+    let d = engine_step(owned.state, config, interrupt_disc)
+    assert d.advice == PolicyAdvice.Inactive
+    assert d.phase == HandshakePhase.Locked && d.lock == LockReason.Interrupted && d.request.is_none()
+
+    let cap_disc = eng_paused_input(2u64, 60u64)
+    cap_disc.power = PowerState.Disconnected
+    cap_disc.capability = ControlCapability.Missing
+    let d = engine_step(owned.state, config, cap_disc)
+    assert d.advice == PolicyAdvice.Inactive
+    assert d.phase == HandshakePhase.Locked && d.lock == LockReason.CapabilityMissing && d.request.is_none()
+
+    let session_disc = eng_paused_input(2u64, 60u64)
+    session_disc.power = PowerState.Disconnected
+    session_disc.session_id = 2u64
+    let d = engine_step(owned.state, config, session_disc)
+    assert d.advice == PolicyAdvice.Unavailable
+    assert d.phase == HandshakePhase.Locked && d.lock == LockReason.SessionChanged && d.request.is_none()
+
+    let edit_stale = eng_paused_input(2u64, 60u64)
+    edit_stale.freshness = Freshness.Stale
+    edit_stale.external_edit = true
+    let d = engine_step(owned.state, config, edit_stale)
+    assert d.advice == PolicyAdvice.Unavailable
+    assert d.phase == HandshakePhase.Locked && d.lock == LockReason.ExternalEdit && d.request.is_none()
+
+    let interrupt_stale = eng_paused_input(2u64, 60u64)
+    interrupt_stale.freshness = Freshness.Stale
+    interrupt_stale.interrupted = true
+    let d = engine_step(owned.state, config, interrupt_stale)
+    assert d.advice == PolicyAdvice.Unavailable
+    assert d.phase == HandshakePhase.Locked && d.lock == LockReason.Interrupted && d.request.is_none()
+
+    let cap_stale = eng_paused_input(2u64, 60u64)
+    cap_stale.temperature_freshness = Freshness.Stale
+    cap_stale.capability = ControlCapability.Missing
+    let d = engine_step(owned.state, config, cap_stale)
+    assert d.advice == PolicyAdvice.Unavailable
+    assert d.phase == HandshakePhase.Locked && d.lock == LockReason.CapabilityMissing && d.request.is_none()
+
+    let edit_regress = eng_paused_input(0u64, 60u64)
+    edit_regress.external_edit = true
+    let d = engine_step(owned.state, config, edit_regress)
+    assert d.advice == PolicyAdvice.Unavailable
+    assert d.phase == HandshakePhase.Locked && d.lock == LockReason.ExternalEdit && d.request.is_none()
+
+    let interrupt_regress = eng_paused_input(0u64, 60u64)
+    interrupt_regress.interrupted = true
+    let d = engine_step(owned.state, config, interrupt_regress)
+    assert d.advice == PolicyAdvice.Unavailable
+    assert d.phase == HandshakePhase.Locked && d.lock == LockReason.Interrupted && d.request.is_none()
+
+    let cap_regress = eng_paused_input(0u64, 60u64)
+    cap_regress.capability = ControlCapability.Missing
+    let d = engine_step(owned.state, config, cap_regress)
+    assert d.advice == PolicyAdvice.Unavailable
+    assert d.phase == HandshakePhase.Locked && d.lock == LockReason.CapabilityMissing && d.request.is_none()
+
+    let session_regress = eng_paused_input(0u64, 60u64)
+    session_regress.session_id = 2u64
+    let d = engine_step(owned.state, config, session_regress)
+    assert d.advice == PolicyAdvice.Unavailable
+    assert d.phase == HandshakePhase.Locked && d.lock == LockReason.SessionChanged && d.request.is_none()
+
+    let pending = engine_step(EngineState.initial(), config, eng_input(0u64))
+    let pending_edit_disc = eng_input(1u64)
+    pending_edit_disc.power = PowerState.Disconnected
+    pending_edit_disc.external_edit = true
+    let d = engine_step(pending.state, config, pending_edit_disc)
+    assert d.advice == PolicyAdvice.Inactive
+    assert d.phase == HandshakePhase.Locked && d.lock == LockReason.ExternalEdit && d.request.is_none()
+}
+
+test "external edits interruption capability loss and session change latch while asleep" {
+    let config = eng_config(70u64, 80u64)
+    let owned = eng_owned_pause(config)
+
+    let edit = eng_paused_input(2u64, 60u64)
+    edit.lifecycle = Lifecycle.Asleep
+    edit.external_edit = true
+    let d = engine_step(owned.state, config, edit)
+    assert d.phase == HandshakePhase.Locked && d.lock == LockReason.ExternalEdit
+    assert d.request.is_none()
+
+    let interrupt = eng_paused_input(2u64, 60u64)
+    interrupt.lifecycle = Lifecycle.Asleep
+    interrupt.interrupted = true
+    let d = engine_step(owned.state, config, interrupt)
+    assert d.phase == HandshakePhase.Locked && d.lock == LockReason.Interrupted
+    assert d.request.is_none()
+
+    let cap = eng_paused_input(2u64, 60u64)
+    cap.lifecycle = Lifecycle.Asleep
+    cap.capability = ControlCapability.Missing
+    let d = engine_step(owned.state, config, cap)
+    assert d.phase == HandshakePhase.Locked && d.lock == LockReason.CapabilityMissing
+    assert d.request.is_none()
+
+    let session = eng_paused_input(2u64, 60u64)
+    session.lifecycle = Lifecycle.Asleep
+    session.session_id = 2u64
+    let d = engine_step(owned.state, config, session)
+    assert d.advice == PolicyAdvice.Unavailable
+    assert d.phase == HandshakePhase.Locked && d.lock == LockReason.SessionChanged
+    assert d.request.is_none()
+}
+
+test "wake locks pending conservatively verifies owned pause without a request and never resurrects ownership" {
+    let config = eng_config(70u64, 80u64)
+    let pending = engine_step(EngineState.initial(), config, eng_input(0u64))
+    let wake_pending = eng_observed(1u64, 80u64, ChargeReadback.Paused, eng_token(1u64, 1u64))
+    wake_pending.lifecycle = Lifecycle.Woke
+    let d = engine_step(pending.state, config, wake_pending)
+    assert d.phase == HandshakePhase.Locked && d.lock == LockReason.Interrupted && d.request.is_none()
+    let later = engine_step(d.state, config, eng_observed(2u64, 60u64, ChargeReadback.Paused, eng_token(1u64, 1u64)))
+    assert later.phase == HandshakePhase.Locked && later.request.is_none()
+
+    let owned = eng_owned_pause(config)
+    let resume_pending = engine_step(owned.state, config, eng_paused_input(2u64, 60u64))
+    let wake_resume = eng_observed(3u64, 60u64, ChargeReadback.Charging, eng_token(1u64, 2u64))
+    wake_resume.lifecycle = Lifecycle.Woke
+    let d = engine_step(resume_pending.state, config, wake_resume)
+    assert d.phase == HandshakePhase.Locked && d.lock == LockReason.Interrupted && d.request.is_none()
+
+    let asleep_input = eng_paused_input(2u64, 60u64)
+    asleep_input.lifecycle = Lifecycle.Asleep
+    let asleep = engine_step(owned.state, config, asleep_input)
+    assert asleep.phase == HandshakePhase.OwnedPause && asleep.request.is_none()
+
+    let wake_stale = eng_paused_input(30u64, 60u64)
+    wake_stale.lifecycle = Lifecycle.Woke
+    wake_stale.readback_freshness = Freshness.Stale
+    let stale = engine_step(asleep.state, config, wake_stale)
+    assert stale.phase == HandshakePhase.Locked && stale.lock == LockReason.Mismatch
+    assert stale.request.is_none()
+
+    let wake_wrong = eng_observed(30u64, 60u64, ChargeReadback.Paused, eng_token(1u64, 2u64))
+    wake_wrong.lifecycle = Lifecycle.Woke
+    let wrong = engine_step(asleep.state, config, wake_wrong)
+    assert wrong.phase == HandshakePhase.Locked && wrong.lock == LockReason.Mismatch
+
+    let wake_absent = eng_observed(30u64, 60u64, ChargeReadback.Paused, .None)
+    wake_absent.lifecycle = Lifecycle.Woke
+    let absent = engine_step(asleep.state, config, wake_absent)
+    assert absent.phase == HandshakePhase.Locked && absent.lock == LockReason.Mismatch
+
+    let wake_charging = eng_observed(30u64, 60u64, ChargeReadback.Charging, .None)
+    wake_charging.lifecycle = Lifecycle.Woke
+    let charging = engine_step(asleep.state, config, wake_charging)
+    assert charging.phase == HandshakePhase.Locked && charging.lock == LockReason.Mismatch
+
+    let asleep_same_input = eng_paused_input(1u64, 60u64)
+    asleep_same_input.lifecycle = Lifecycle.Asleep
+    let asleep_same = engine_step(owned.state, config, asleep_same_input)
+    assert asleep_same.phase == HandshakePhase.OwnedPause
+    let wake_same_time = eng_observed(1u64, 60u64, ChargeReadback.Paused, eng_token(1u64, 1u64))
+    wake_same_time.lifecycle = Lifecycle.Woke
+    let same_time = engine_step(asleep_same.state, config, wake_same_time)
+    assert same_time.phase == HandshakePhase.Locked && same_time.lock == LockReason.Mismatch
+
+    let wake_ok_input = eng_paused_input(30u64, 60u64)
+    wake_ok_input.lifecycle = Lifecycle.Woke
+    let woke = engine_step(asleep.state, config, wake_ok_input)
+    assert woke.phase == HandshakePhase.OwnedPause && woke.request.is_none()
+    assert woke.advice == PolicyAdvice.BelowLimit
+    let resumed = engine_step(woke.state, config, eng_paused_input(31u64, 60u64))
+    assert resumed.phase == HandshakePhase.ResumePending
+    assert eng_req(resumed.request) == ChargeRequest { session_id: 1u64, request_id: 2u64, kind: RequestKind.Resume }
+}
+
+test "no active request on wake or stale data and pause is never inferred from level or charging" {
+    let config = eng_config(70u64, 80u64)
+    let wake = eng_input(0u64)
+    wake.lifecycle = Lifecycle.Woke
+    let d = engine_step(EngineState.initial(), config, wake)
+    assert d.advice == PolicyAdvice.Holding && d.phase == HandshakePhase.Idle
+    assert d.request.is_none()
+    let after_wake = engine_step(d.state, config, eng_input(1u64))
+    assert eng_req(after_wake.request) == ChargeRequest { session_id: 1u64, request_id: 1u64, kind: RequestKind.Pause }
+
+    let stale_readback = eng_input(0u64)
+    stale_readback.readback_freshness = Freshness.Stale
+    let d = engine_step(EngineState.initial(), config, stale_readback)
+    assert d.advice == PolicyAdvice.Holding && d.phase == HandshakePhase.Idle
+    assert d.request.is_none()
+    let after_stale_readback = engine_step(d.state, config, eng_input(1u64))
+    assert eng_req(after_stale_readback.request) == ChargeRequest { session_id: 1u64, request_id: 1u64, kind: RequestKind.Pause }
+
+    let stale_level = eng_input(0u64)
+    stale_level.freshness = Freshness.Stale
+    let d = engine_step(EngineState.initial(), config, stale_level)
+    assert d.advice == PolicyAdvice.Unavailable && d.phase == HandshakePhase.Idle && d.request.is_none()
+
+    let low = eng_input(0u64)
+    low.level = .Some(60u64)
+    let d = engine_step(EngineState.initial(), config, low)
+    assert d.advice == PolicyAdvice.BelowLimit && d.phase == HandshakePhase.Idle && d.request.is_none()
+
+    let first = engine_step(EngineState.initial(), config, eng_normal(0u64, 80u64))
+    assert first.phase == HandshakePhase.PausePending
+    assert first.request.is_some()
+}
+
+test "unplug and reconnect require fresh matching provenance without same-step resume" {
+    let config = eng_config(70u64, 80u64)
+    let owned = eng_owned_pause(config)
+    let unplug = eng_paused_input(2u64, 60u64)
+    unplug.power = PowerState.Disconnected
+    let unplugged = engine_step(owned.state, config, unplug)
+    assert unplugged.advice == PolicyAdvice.Inactive
+    assert unplugged.phase == HandshakePhase.OwnedPause && unplugged.request.is_none()
+
+    let reconnect = engine_step(unplugged.state, config, eng_paused_input(40u64, 60u64))
+    assert reconnect.phase == HandshakePhase.OwnedPause && reconnect.request.is_none()
+    assert reconnect.advice == PolicyAdvice.BelowLimit
+    let resumed = engine_step(reconnect.state, config, eng_paused_input(41u64, 60u64))
+    assert resumed.phase == HandshakePhase.ResumePending
+    assert eng_req(resumed.request) == ChargeRequest { session_id: 1u64, request_id: 2u64, kind: RequestKind.Resume }
+
+    let reconnect_stale = eng_paused_input(40u64, 60u64)
+    reconnect_stale.readback_freshness = Freshness.Stale
+    let stale = engine_step(unplugged.state, config, reconnect_stale)
+    assert stale.phase == HandshakePhase.Locked && stale.lock == LockReason.Mismatch && stale.request.is_none()
+
+    let reconnect_absent = eng_step_absent(unplugged.state, config, 40u64, 60u64)
+    assert reconnect_absent.phase == HandshakePhase.Locked && reconnect_absent.request.is_none()
+
+    let reconnect_charging = engine_step(unplugged.state, config, eng_observed(40u64, 60u64, ChargeReadback.Charging, .None))
+    assert reconnect_charging.phase == HandshakePhase.Locked && reconnect_charging.request.is_none()
+
+    let reconnect_same_time = engine_step(unplugged.state, config, eng_paused_input(1u64, 60u64))
+    assert reconnect_same_time.phase == HandshakePhase.Locked && reconnect_same_time.request.is_none()
+
+    let pending = engine_step(EngineState.initial(), config, eng_input(0u64))
+    let pending_unplug = eng_input(1u64)
+    pending_unplug.power = PowerState.Disconnected
+    let pending_unplugged = engine_step(pending.state, config, pending_unplug)
+    assert pending_unplugged.advice == PolicyAdvice.Inactive
+    assert pending_unplugged.phase == HandshakePhase.Locked
+    assert pending_unplugged.lock == LockReason.Interrupted && pending_unplugged.request.is_none()
+}
+
+priv fn eng_step_absent(state: EngineState, config: EngineConfig, now_s: u64, level: u64) -> EngineDecision {
+    engine_step(state, config, eng_observed(now_s, level, ChargeReadback.Paused, .None))
+}
+
+test "opt-out cancel capability missing and invalid data fail closed" {
+    let config = eng_config(70u64, 80u64)
+    let owned = eng_owned_pause(config)
+
+    let off = eng_paused_input(2u64, 60u64)
+    off.opted_out = true
+    let d = engine_step(owned.state, config, off)
+    assert d.advice == PolicyAdvice.Disabled
+    assert d.phase == HandshakePhase.Locked && d.lock == LockReason.Cancelled && d.request.is_none()
+    let on = engine_step(d.state, config, eng_paused_input(3u64, 60u64))
+    assert on.phase == HandshakePhase.Locked && on.request.is_none()
+
+    let pending = engine_step(EngineState.initial(), config, eng_input(0u64))
+    let cancel = eng_input(1u64)
+    cancel.cancelled = true
+    let cancelled = engine_step(pending.state, config, cancel)
+    assert cancelled.advice == PolicyAdvice.Disabled
+    assert cancelled.phase == HandshakePhase.Locked && cancelled.lock == LockReason.Cancelled
+    assert cancelled.request.is_none()
+
+    let off_idle = eng_input(0u64)
+    off_idle.opted_out = true
+    let idle_off = engine_step(EngineState.initial(), config, off_idle)
+    assert idle_off.advice == PolicyAdvice.Disabled
+    assert idle_off.phase == .Locked && idle_off.lock == .Cancelled
+
+    let missing = eng_input(0u64)
+    missing.capability = ControlCapability.Missing
+    let d = engine_step(EngineState.initial(), config, missing)
+    assert d.advice == PolicyAdvice.Unavailable
+    assert d.phase == HandshakePhase.Locked && d.lock == LockReason.CapabilityMissing
+    assert d.request.is_none()
+    let missing_disc = eng_input(0u64)
+    missing_disc.power = PowerState.Disconnected
+    missing_disc.capability = ControlCapability.Missing
+    let d = engine_step(EngineState.initial(), config, missing_disc)
+    assert d.advice == PolicyAdvice.Inactive
+    assert d.phase == HandshakePhase.Locked && d.lock == LockReason.CapabilityMissing
+    assert d.request.is_none()
+
+    let missing_owned = eng_paused_input(2u64, 60u64)
+    missing_owned.capability = ControlCapability.Missing
+    let d = engine_step(owned.state, config, missing_owned)
+    assert d.advice == PolicyAdvice.Unavailable
+    assert d.phase == HandshakePhase.Locked && d.lock == LockReason.CapabilityMissing
+    assert d.request.is_none()
+
+    let stale = eng_input(0u64)
+    stale.freshness = Freshness.Stale
+    let d = engine_step(EngineState.initial(), config, stale)
+    assert d.advice == PolicyAdvice.Unavailable && d.request.is_none()
+    let absent = eng_input(0u64)
+    absent.level = .None
+    let d = engine_step(EngineState.initial(), config, absent)
+    assert d.advice == PolicyAdvice.Unavailable && d.request.is_none()
+    let unknown_power = eng_input(0u64)
+    unknown_power.power = PowerState.Unknown
+    let d = engine_step(EngineState.initial(), config, unknown_power)
+    assert d.advice == PolicyAdvice.Unavailable && d.request.is_none()
+}
+
+test "invalid engine configs clock regression and near-max time fail closed" {
+    let valid = eng_config(70u64, 80u64)
+    let bad_sailing = EngineConfig {
+        sailing: PolicyConfig { lower: 80u64, upper: 80u64, min_dwell_s: 0u64 },
+        thermal: eng_thermal(),
+        handshake: eng_handshake(),
+    }
+    let bad_thermal = EngineConfig {
+        sailing: eng_sailing(70u64, 80u64),
+        thermal: ThermalConfig { hot_trip_centi_c: 3500i64, cool_margin_centi_c: -1i64, dwell_s: 60u64 },
+        handshake: eng_handshake(),
+    }
+    let bad_handshake = EngineConfig {
+        sailing: eng_sailing(70u64, 80u64),
+        thermal: eng_thermal(),
+        handshake: HandshakeConfig { pending_deadline_s: 0u64 },
+    }
+    let bad_handshake_long = EngineConfig {
+        sailing: eng_sailing(70u64, 80u64),
+        thermal: eng_thermal(),
+        handshake: HandshakeConfig { pending_deadline_s: HANDSHAKE_MAX_DEADLINE_S + 1u64 },
+    }
+    assert !EngineConfig.is_valid(bad_sailing)
+    assert !EngineConfig.is_valid(bad_thermal)
+    assert !EngineConfig.is_valid(bad_handshake)
+    assert !EngineConfig.is_valid(bad_handshake_long)
+    let rejected = engine_step(EngineState.initial(), bad_sailing, eng_input(0u64))
+    assert rejected.advice == PolicyAdvice.Unavailable && rejected.request.is_none()
+    assert rejected.state == EngineState.initial()
+    let off = eng_input(0u64)
+    off.opted_out = true
+    let off_decision = engine_step(EngineState.initial(), bad_sailing, off)
+    assert off_decision.advice == PolicyAdvice.Disabled && off_decision.request.is_none()
+
+    let start = engine_step(EngineState.initial(), valid, eng_normal(10u64, 80u64))
+    let regress = engine_step(start.state, valid, eng_input(9u64))
+    assert regress.advice == PolicyAdvice.Unavailable
+    assert regress.lock == .TimeUncertain && regress.request.is_none()
+
+    let near = std.u64.MAX - 10u64
+    let near_start = engine_step(EngineState.initial(), valid, eng_normal(near, 80u64))
+    assert near_start.phase == HandshakePhase.PausePending
+    let near_regress = engine_step(near_start.state, valid, eng_input(0u64))
+    assert near_regress.advice == PolicyAdvice.Unavailable
+    assert near_regress.lock == .TimeUncertain
+    let near_expire_input = eng_observed(std.u64.MAX, 80u64, ChargeReadback.Paused, eng_token(1u64, 1u64))
+    let near_expire = engine_step(near_start.state, valid, near_expire_input)
+    assert near_expire.phase == HandshakePhase.Locked && near_expire.lock == LockReason.Timeout
+}
+
+test "resume pending does not issue duplicates on unknown or still paused readback" {
+    let config = eng_config(70u64, 80u64)
+    let owned = eng_owned_pause(config)
+    let d = engine_step(owned.state, config, eng_paused_input(2u64, 60u64))
+    assert eng_req(d.request) == ChargeRequest { session_id: 1u64, request_id: 2u64, kind: RequestKind.Resume }
+
+    let unknown = eng_paused_input(3u64, 60u64)
+    unknown.readback = ChargeReadback.Unknown
+    unknown.readback_token = .None
+    let d = engine_step(d.state, config, unknown)
+    assert d.phase == HandshakePhase.ResumePending && d.request.is_none()
+
+    let d = engine_step(d.state, config, eng_paused_input(4u64, 60u64))
+    assert d.phase == HandshakePhase.ResumePending && d.request.is_none()
+
+    let d = engine_step(d.state, config, eng_observed(5u64, 60u64, ChargeReadback.Charging, eng_token(1u64, 2u64)))
+    assert d.phase == HandshakePhase.Idle && d.request.is_none()
+}
+
+test "time uncertainty, cancellation and foreign sessions block future requests" {
+    let config = eng_config(70, 80)
+    let owned = eng_owned_pause(config)
+    for now in [0u64, 302u64, std.u64.MAX] {
+        let uncertain = engine_step(owned.state, config, eng_paused_input(now, 60))
+        assert uncertain.lock == .TimeUncertain && uncertain.request.is_none()
+        let retry = engine_step(uncertain.state, config, eng_paused_input(2, 60))
+        assert retry.phase == .Locked && retry.request.is_none()
+    }
+    let late = engine_step(EngineState.initial(), config, eng_input(std.u64.MAX))
+    assert late.phase == .Locked && late.request.is_none()
+    let other = eng_observed(4, 80, .Charging, eng_token(2, 1))
+    let foreign = engine_step(EngineState.initial(), config, other)
+    assert foreign.phase == .Locked && foreign.request.is_none()
+    let cancelled = eng_input(1)
+    cancelled.cancelled = true
+    let stopped = engine_step(EngineState.initial(), config, cancelled)
+    assert stopped.phase == .Locked && stopped.request.is_none()
+    assert engine_step(stopped.state, config, eng_input(2)).request.is_none()
+}
+
+test "the same timestamp cannot be reused after in-band, stale or idle observations" {
+    let config = eng_config(70, 80)
+    let idle = engine_step(EngineState.initial(), config, eng_normal(1, 60))
+    let repeat_idle = engine_step(idle.state, config, eng_input(1))
+    assert repeat_idle.phase == .Idle && repeat_idle.request.is_none()
+    let owned = eng_owned_pause(config)
+    let hold = engine_step(owned.state, config, eng_paused_input(2, 77))
+    let repeat_hold = engine_step(hold.state, config, eng_paused_input(2, 60))
+    assert repeat_hold.phase == .OwnedPause && repeat_hold.request.is_none()
+    let later = engine_step(repeat_hold.state, config, eng_paused_input(3, 77))
+    assert later.advice == .Holding && later.request.is_none()
+    let start = engine_step(EngineState.initial(), config, eng_input(0))
+    let stale = eng_paused_input(1, 80)
+    stale.readback_freshness = .Stale
+    let waiting = engine_step(start.state, config, stale)
+    let replay = engine_step(waiting.state, config, eng_paused_input(1, 80))
+    assert replay.phase == .PausePending && replay.request.is_none()
+}
