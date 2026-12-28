@@ -544,10 +544,12 @@ preferences. The Phase 25 stability baseline is still `1460073`.
 - [x] Add a [standalone saved-limit check](../menubar/experimental/charge-status/README.md#modes).
   Exercise two sequential client reads, changed settings, missing support
   and invalid results using fakes. Keep the extended comparison separate.
-- [ ] With fresh approval, compare the enabled saved limit, Battery Settings,
-  active registration and observed charging before and after a single
-  [supervised AC change](plugged-in-charge-limit.md#6-conditional-supervised-live-trial-protocol).
-  Verify manual recovery separately. Direct AC changes remain unavailable.
+- [x] Compare the saved limit, Battery Settings, manual registrations and
+  battery state in [one supervised AC raise](plugged-in-charge-limit.md#phase-41-one-supervised-raise-on-ac).
+  Verify manual recovery while unplugged and recheck after reconnection.
+- [ ] Establish whether charging starts toward the higher target and where
+  it stops. The short observation confirmed the saved change and both
+  registrations. Direct AC changes remain unavailable in normal builds.
 - [x] Simulate one consented Top Up with a session token, OS expiry and
   a separate cancellation check. Keep the saved limit unchanged.
 - [ ] In a separate session, observe an owner-initiated **Charge to Full Now**
