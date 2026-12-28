@@ -12,7 +12,7 @@ is an explicit opt-in.
   on one Mac. A [follow-up](phase-20-verification.md#follow-up-damaged-and-unsupported-history) covered damaged and
   unknown-format History files. [Phase 13](phase-13-verification.md) covered
   sleep/wake and a daily reminder on 0.11.9.
-- **Verified offline:** 0.12.1 (121) passes 568 tests per mode (42 menu/state,
+- **Verified offline:** 0.12.1 (121) passes 570 tests per mode (44 menu/state,
   23 CLI policy, 39 panel, 395 preview and 69 policy), both bridges, 99
   charge-status cases, 62 PowerUI guards and the presentation and History
   I/O fixtures. All four ad-hoc builds passed. Six `large_copy_struct`
@@ -578,6 +578,9 @@ No macOS capability follows from a passing simulation.
 - [x] Explain above-limit readings in the preview guide without diagnosing
   a calibration cycle. Leave calibration to macOS. No forced discharge
   or full cycle is scheduled.
+- [x] Cancel a redundant retry when a power update reuses an existing
+  dispatch after a failed manual refresh. Check two million synthetic
+  event sequences in automatic and manual mode.
 - [ ] Run a separately approved 24-hour stability session on current code.
   Include sleep/wake, adapter transitions, actual idle wakeups and energy,
   notification delivery and accessibility. The accepted [12-hour baseline](phase-25-verification.md#12-hour-passive-baseline)

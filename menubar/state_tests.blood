@@ -921,3 +921,60 @@ test "dispatch timer failure invalidates prior reading and preserves manual and 
     assert menu_transition(mut manual_wait, T_EVT_MANUAL, t_good_80()) == T_F_READ
     assert menu_transition(mut manual_wait, T_EVT_MANUAL, t_good_80()) == T_F_ENQUEUE
 }
+
+// Each decimal digit selects one event. Cover all six-event sequences in
+// both modes, including duplicate callbacks and failed timer creation.
+test "reordered callbacks preserve a single read, bounded retry and sleep invalidation" {
+    let good = t_good_80()
+    let bad = t_unavailable_ac()
+    let events = [T_EVT_SOURCE, T_EVT_MANUAL, T_EVT_SLEEP, T_EVT_WAKE, T_EVT_DISPATCH, T_EVT_RETRY, T_EVT_DONE]
+    let traces = 0u64
+    for start in [T_EVT_START_AUTO, T_EVT_START_MANUAL] {
+        for code in 0..1000000 {
+            let state = menu_initial()
+            assert menu_transition(mut state, start, bad) == (T_F_READ | T_F_RENDER)
+            let digits = code
+            for _ in 0..6 {
+                let before = state
+                let pick = digits % 10
+                digits /= 10
+                let flags = if pick == 9 {
+                    menu_retry_timer_failed(mut state)
+                } else if pick == 8 {
+                    menu_dispatch_timer_failed(mut state)
+                } else if pick == 7 {
+                    menu_transition(mut state, T_EVT_DONE, bad)
+                } else {
+                    menu_transition(mut state, events[pick], good)
+                }
+                let retry = T_F_RETRY5 | T_F_RETRY30
+                assert state.retries <= 2u8
+                assert (flags & retry) != retry
+                if flags & T_F_READ != 0u32 {
+                    assert !before.in_flight || pick == 6 || pick == 7
+                    assert state.in_flight && !state.sleeping && !state.retrying
+                }
+                if flags & retry != 0u32 {
+                    assert pick == 7 && state.retrying && state.stale
+                }
+                if state.retrying {
+                    assert state.stale && !state.in_flight && !state.sleeping && !state.pending
+                }
+                if state.sleeping {
+                    assert state.stale && state.reading.percentage.is_none()
+                    assert flags & (retry | T_F_READ | T_F_ENQUEUE) == 0u32
+                }
+                if before.stale && !state.stale {
+                    assert pick == 6 && before.in_flight && !before.sleeping
+                    assert before.read_generation == before.generation
+                }
+            }
+            assert menu_transition(mut state, T_EVT_QUIT, bad) & T_F_TEARDOWN != 0u32
+            assert !state.retrying && !state.automatic
+            assert menu_transition(mut state, T_EVT_DONE, good) == 0u32
+            assert menu_transition(mut state, T_EVT_WAKE, good) == 0u32
+            traces += 1
+        }
+    }
+    assert traces == 2000000
+}

@@ -247,7 +247,7 @@ test_suite() {
 }
 test_mode() {
     make_work; check_blood; stage_test
-    test_suite 42
+    test_suite 44
     stage_cli_tests
     test_suite 23
     STAGE="$WORK/panel-tests"; mkdir "$STAGE"
