@@ -19,6 +19,7 @@ priv extern service PopSys {
     fn alert_settings() -> bool = "clot_alert_settings";
     fn reminder_set(minutes: i64, weekday: i64, target: i64) = "clot_reminder_set";
     fn reminder_status() -> i64 = "clot_reminder_status";
+    fn reminder_minutes_left(minutes: i64, weekday: i64, target: i64) -> i64 = "clot_reminder_minutes_left";
 
     @objc("integerValue") fn integer_value(text: Obj) -> i64
     @objc_class("NSPopUpButton") fn popup_cls() -> Obj

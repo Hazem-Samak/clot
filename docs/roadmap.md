@@ -12,8 +12,8 @@ is an explicit opt-in.
   on one Mac. A [follow-up](phase-20-verification.md#follow-up-damaged-and-unsupported-history) covered damaged and
   unknown-format History files. [Phase 13](phase-13-verification.md) covered
   sleep/wake and a daily reminder on 0.11.9.
-- **Verified offline:** 0.12.1 (121) passes 615 tests per mode (44 menu/state,
-  23 CLI policy, 39 panel, 418 preview and 91 policy), both bridges, 99
+- **Verified offline:** 0.12.1 (121) passes 626 tests per mode (44 menu/state,
+  23 CLI policy, 39 panel, 429 preview and 91 policy), both bridges, 99
   charge-status cases, 24 unplugged power cases, 62 PowerUI guards and the presentation and History
   I/O fixtures. All four ad-hoc builds passed. Six `large_copy_struct`
   advisories remain: `AlertSession` since Phase 33 and the five listed in
@@ -146,6 +146,8 @@ over time. Label estimates and show when the available data is incomplete.
 - [x] Estimate daily energy consumption in watt-hours.
 - [x] Show time spent at high charge levels.
 - [x] Improve runtime estimates using observed usage patterns.
+- [x] Show battery power in watts and direction alongside System Load
+  while the popover is open. Reuse its refresh interval.
 - [x] Let users export their history to a local CSV file.
 
 **Status (0.12.0; offline-verified and exercised in the short [Phase 20 live session](phase-20-verification.md)).** All eight items are
@@ -537,6 +539,8 @@ preferences. The Phase 25 stability baseline is still `1460073`.
   with an optional 80–95% plan. Preserve existing daily times and switches.
 - [x] Check scheduling, editing, cancellation and notification text against
   an in-memory notification center. Keep charging changes manual.
+- [x] Compare the next reminder with the battery level, saved limit and
+  available charge estimate. Keep the comparison local and read-only.
 - [ ] Verify weekly delivery and time-zone behavior in a supervised session.
 
 ## Phases 41–42 — Plugged-in changes and one-time charging

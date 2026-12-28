@@ -129,6 +129,234 @@ static void acceptReminder(int64_t minute, int64_t weekday, int64_t target) {
     assert(fakeDailyCompletions.count == 0);
 }
 
+static NSDate *countdownDate(NSTimeZone *zone, NSInteger year, NSInteger month, NSInteger day,
+                             NSInteger hour, NSInteger minute, NSInteger second) {
+    NSCalendar *calendar = [[NSCalendar alloc] initWithCalendarIdentifier:NSCalendarIdentifierGregorian];
+    calendar.timeZone = zone;
+    NSDateComponents *parts = [NSDateComponents new];
+    parts.year = year;
+    parts.month = month;
+    parts.day = day;
+    parts.hour = hour;
+    parts.minute = minute;
+    parts.second = second;
+    NSDate *date = [calendar dateFromComponents:parts];
+    assert(date != nil);
+    return date;
+}
+
+// Every countdown query must leave notification-center calls and reminder
+// state untouched.
+static void expectMinutesLeft(NSTimeZone *zone, NSDate *now,
+                              int64_t minute, int64_t weekday, int64_t target,
+                              int64_t expected) {
+    NSUInteger adds = fakeDailyRequests.count;
+    NSUInteger pending = fakeDailyCompletions.count;
+    NSUInteger removes = fakeRemoveCalls;
+    NSUInteger oldPrompts = prompts;
+    NSUInteger oldDeliveries = deliveries;
+    int64_t oldStatus = clot_reminder_status();
+    int64_t oldMinute = desiredMinute;
+    int64_t oldWeekday = desiredWeekday;
+    int64_t oldTarget = desiredTarget;
+    BOOL oldSubmitting = submitting;
+    BOOL oldCancelled = cancelledDuringAdd;
+    NSInteger oldAuthorization = status;
+    int64_t got = reminderMinutesLeft(minute, weekday, target, now, zone);
+    assert(got == expected);
+    assert(fakeDailyRequests.count == adds);
+    assert(fakeDailyCompletions.count == pending);
+    assert(fakeRemoveCalls == removes);
+    assert(prompts == oldPrompts && deliveries == oldDeliveries);
+    assert(clot_reminder_status() == oldStatus && dailyStatus == oldStatus);
+    assert(desiredMinute == oldMinute && desiredWeekday == oldWeekday && desiredTarget == oldTarget);
+    assert(submitting == oldSubmitting && cancelledDuringAdd == oldCancelled);
+    assert(status == oldAuthorization);
+}
+
+static void countdownTests(void) {
+    NSTimeZone *utc = [NSTimeZone timeZoneForSecondsFromGMT:0];
+    NSTimeZone *ny = [NSTimeZone timeZoneWithName:@"America/New_York"];
+    NSTimeZone *tokyo = [NSTimeZone timeZoneWithName:@"Asia/Tokyo"];
+    TestNotificationCenter *fake = TestNotificationCenter.currentNotificationCenter;
+    assert(utc != nil && ny != nil && tokyo != nil);
+
+    fake.authorizationStatus = UNAuthorizationStatusAuthorized;
+    fake.alertSetting = UNNotificationSettingEnabled;
+    clot_alert_check(false);
+    settingsReply((id)fake);
+    drain();
+    assert(clot_alert_status() == 2);
+    NSUInteger baselinePrompts = prompts;
+    NSUInteger baselineDeliveries = deliveries;
+
+    NSDate *monNine = countdownDate(utc, 2026, 12, 28, 9, 0, 0);
+    acceptReminder(600, 2, 85);
+
+    // Valid tuple and read-only rejection of invalid or mismatched inputs.
+    expectMinutesLeft(utc, monNine, 600, 2, 85, 60);
+    expectMinutesLeft(utc, monNine, 600, 2, 80, -1);
+    expectMinutesLeft(utc, monNine, 600, 3, 85, -1);
+    expectMinutesLeft(utc, monNine, 605, 2, 85, -1);
+    expectMinutesLeft(utc, monNine, 600, 2, 0, -1);
+    for (NSNumber *bad in @[@(-2), @(-1), @1, @4, @1436, @1439, @1440, @2000])
+        expectMinutesLeft(utc, monNine, bad.longLongValue, 2, 85, -1);
+    for (NSNumber *bad in @[@(-2), @(-1), @8, @9, @100])
+        expectMinutesLeft(utc, monNine, 600, bad.longLongValue, 85, -1);
+    for (NSNumber *bad in @[@(-95), @(-1), @1, @75, @79, @84, @86, @89, @91, @94, @96, @100, @160])
+        expectMinutesLeft(utc, monNine, 600, 2, bad.longLongValue, -1);
+
+    // Accepted generic reminders and disabled reminders never have a countdown.
+    acceptReminder(600, 2, 0);
+    expectMinutesLeft(utc, monNine, 600, 2, 0, -1);
+    expectMinutesLeft(utc, monNine, 600, 2, 85, -1);
+    clot_reminder_set(-1, 0, 0);
+    assert(clot_reminder_status() == 0);
+    expectMinutesLeft(utc, monNine, -1, 0, 0, -1);
+    expectMinutesLeft(utc, monNine, 600, 2, 85, -1);
+
+    // Authorization status 3 (provisional/alerts off) is accepted; others are not.
+    acceptReminder(600, 2, 85);
+    fake.alertSetting = UNNotificationSettingDisabled;
+    clot_alert_check(false);
+    settingsReply((id)fake);
+    drain();
+    assert(clot_alert_status() == 3);
+    expectMinutesLeft(utc, monNine, 600, 2, 85, 60);
+    fake.authorizationStatus = UNAuthorizationStatusDenied;
+    clot_alert_check(false);
+    settingsReply((id)fake);
+    drain();
+    assert(clot_alert_status() == 1);
+    expectMinutesLeft(utc, monNine, 600, 2, 85, -1);
+    fake.authorizationStatus = UNAuthorizationStatusNotDetermined;
+    clot_alert_check(false);
+    settingsReply((id)fake);
+    drain();
+    assert(clot_alert_status() == 0);
+    expectMinutesLeft(utc, monNine, 600, 2, 85, -1);
+    fake.authorizationStatus = (UNAuthorizationStatus)99;
+    clot_alert_check(false);
+    settingsReply((id)fake);
+    drain();
+    assert(clot_alert_status() == -2);
+    expectMinutesLeft(utc, monNine, 600, 2, 85, -1);
+    fake.authorizationStatus = UNAuthorizationStatusAuthorized;
+    fake.alertSetting = UNNotificationSettingEnabled;
+    clot_alert_check(false);
+    settingsReply((id)fake);
+    drain();
+    assert(clot_alert_status() == 2);
+
+    // In-flight and failed submissions return -1 without extra center calls.
+    acceptReminder(600, 0, 85);
+    NSUInteger addsBefore = fakeDailyRequests.count;
+    NSUInteger removesBefore = fakeRemoveCalls;
+    clot_reminder_set(605, 0, 85);
+    assert(clot_reminder_status() == 1 && submitting);
+    assert(fakeDailyRequests.count == addsBefore + 1);
+    fakeExpectDaily(605, 0, 85, addsBefore + 1);
+    expectMinutesLeft(utc, monNine, 605, 0, 85, -1);
+    expectMinutesLeft(utc, monNine, 600, 0, 85, -1);
+    assert(fakeRemoveCalls == removesBefore && fakeDailyCompletions.count == 1);
+    fakeReleaseDaily(nil);
+    drain();
+    assert(clot_reminder_status() == 2);
+    expectMinutesLeft(utc, monNine, 605, 0, 85, 65);
+    clot_reminder_set(610, 0, 85);
+    assert(clot_reminder_status() == 1 && submitting);
+    fakeExpectDaily(610, 0, 85, addsBefore + 2);
+    fakeReleaseDaily([NSError errorWithDomain:@"clot.test" code:1 userInfo:nil]);
+    drain();
+    assert(clot_reminder_status() == -1);
+    expectMinutesLeft(utc, monNine, 610, 0, 85, -1);
+    acceptReminder(600, 0, 85);
+    expectMinutesLeft(utc, monNine, 600, 0, 85, 60);
+
+    // Daily floor, sub-minute, current-minute and next-day behavior.
+    expectMinutesLeft(utc, countdownDate(utc, 2026, 12, 28, 9, 59, 0), 600, 0, 85, 1);
+    expectMinutesLeft(utc, [countdownDate(utc, 2026, 12, 28, 9, 59, 0)
+        dateByAddingTimeInterval:0.5], 600, 0, 85, -1);
+    expectMinutesLeft(utc, [countdownDate(utc, 2026, 12, 28, 9, 58, 59)
+        dateByAddingTimeInterval:0.5], 600, 0, 85, 1);
+    expectMinutesLeft(utc, countdownDate(utc, 2026, 12, 28, 9, 59, 59), 600, 0, 85, -1);
+    expectMinutesLeft(utc, countdownDate(utc, 2026, 12, 28, 10, 0, 0), 600, 0, 85, -1);
+    expectMinutesLeft(utc, countdownDate(utc, 2026, 12, 28, 10, 0, 45), 600, 0, 85, -1);
+    expectMinutesLeft(utc, countdownDate(utc, 2026, 12, 28, 10, 1, 0), 600, 0, 85, 1439);
+    expectMinutesLeft(utc, countdownDate(utc, 2026, 12, 28, 10, 1, 30), 600, 0, 85, 1438);
+
+    // Weekly weekday matching, current minute only on the scheduled day.
+    acceptReminder(600, 2, 85);
+    expectMinutesLeft(utc, monNine, 600, 2, 85, 60);
+    expectMinutesLeft(utc, countdownDate(utc, 2026, 12, 28, 9, 59, 0), 600, 2, 85, 1);
+    expectMinutesLeft(utc, countdownDate(utc, 2026, 12, 28, 9, 59, 30), 600, 2, 85, -1);
+    expectMinutesLeft(utc, countdownDate(utc, 2026, 12, 28, 10, 0, 0), 600, 2, 85, -1);
+    expectMinutesLeft(utc, countdownDate(utc, 2026, 12, 28, 10, 0, 30), 600, 2, 85, -1);
+    expectMinutesLeft(utc, countdownDate(utc, 2026, 12, 28, 10, 1, 0), 600, 2, 85, 10079);
+    expectMinutesLeft(utc, countdownDate(utc, 2026, 12, 29, 10, 0, 0), 600, 2, 85, 8640);
+
+    // Date boundaries: year, leap day and non-leap day.
+    acceptReminder(0, 0, 80);
+    expectMinutesLeft(utc, countdownDate(utc, 2026, 12, 31, 23, 30, 0), 0, 0, 80, 30);
+    expectMinutesLeft(utc, countdownDate(utc, 2026, 12, 31, 23, 59, 0), 0, 0, 80, 1);
+    expectMinutesLeft(utc, countdownDate(utc, 2026, 12, 31, 23, 59, 30), 0, 0, 80, -1);
+    expectMinutesLeft(utc, countdownDate(utc, 2027, 1, 1, 0, 0, 0), 0, 0, 80, -1);
+    expectMinutesLeft(utc, countdownDate(utc, 2027, 1, 1, 0, 1, 0), 0, 0, 80, 1439);
+    expectMinutesLeft(utc, countdownDate(utc, 2028, 2, 28, 23, 0, 0), 0, 0, 80, 60);
+    expectMinutesLeft(utc, countdownDate(utc, 2028, 2, 29, 23, 59, 0), 0, 0, 80, 1);
+    expectMinutesLeft(utc, countdownDate(utc, 2027, 2, 28, 23, 0, 0), 0, 0, 80, 60);
+    acceptReminder(0, 1, 95);
+    expectMinutesLeft(utc, countdownDate(utc, 2026, 12, 26, 23, 45, 0), 0, 1, 95, 15);
+    expectMinutesLeft(utc, countdownDate(utc, 2026, 12, 26, 23, 59, 0), 0, 1, 95, 1);
+    expectMinutesLeft(utc, countdownDate(utc, 2026, 12, 27, 0, 0, 0), 0, 1, 95, -1);
+    expectMinutesLeft(utc, countdownDate(utc, 2026, 12, 27, 0, 1, 0), 0, 1, 95, 10079);
+    expectMinutesLeft(utc, countdownDate(utc, 2022, 12, 31, 23, 30, 0), 0, 1, 95, 30);
+
+    // Injected zone changes local interpretation of the same instant.
+    acceptReminder(540, 0, 85);
+    expectMinutesLeft(utc, countdownDate(utc, 2026, 12, 28, 0, 0, 0), 540, 0, 85, 540);
+    expectMinutesLeft(tokyo, countdownDate(utc, 2026, 12, 28, 0, 0, 0), 540, 0, 85, -1);
+    expectMinutesLeft(tokyo, countdownDate(utc, 2026, 12, 27, 23, 0, 0), 540, 0, 85, 60);
+
+    // Spring forward: nonexistent times, transition crossing and post-DST.
+    acceptReminder(150, 1, 90);
+    expectMinutesLeft(ny, countdownDate(ny, 2026, 3, 7, 12, 0, 0), 150, 1, 90, -1);
+    expectMinutesLeft(ny, countdownDate(ny, 2026, 3, 8, 1, 0, 0), 150, 1, 90, -1);
+    expectMinutesLeft(ny, countdownDate(ny, 2026, 3, 8, 3, 0, 0), 150, 1, 90, 10050);
+    acceptReminder(540, 1, 85);
+    expectMinutesLeft(ny, countdownDate(ny, 2026, 3, 7, 12, 0, 0), 540, 1, 85, -1);
+    expectMinutesLeft(ny, countdownDate(ny, 2026, 3, 8, 8, 30, 0), 540, 1, 85, 30);
+    expectMinutesLeft(ny, countdownDate(ny, 2026, 3, 8, 10, 0, 0), 540, 1, 85, 10020);
+    acceptReminder(90, 1, 80);
+    expectMinutesLeft(ny, countdownDate(ny, 2026, 3, 7, 23, 30, 0), 90, 1, 80, 120);
+
+    // Fall back: ambiguous times, transition crossing, post-DST and a valid
+    // occurrence just before the transition.
+    acceptReminder(90, 1, 95);
+    expectMinutesLeft(ny, countdownDate(ny, 2026, 10, 31, 12, 0, 0), 90, 1, 95, -1);
+    expectMinutesLeft(ny, countdownDate(ny, 2026, 11, 1, 0, 30, 0), 90, 1, 95, -1);
+    expectMinutesLeft(ny, countdownDate(utc, 2026, 11, 1, 6, 30, 0), 90, 1, 95, -1);
+    expectMinutesLeft(ny, countdownDate(utc, 2026, 11, 1, 6, 45, 0), 90, 1, 95, 10065);
+    acceptReminder(150, 0, 80);
+    expectMinutesLeft(ny, countdownDate(ny, 2026, 11, 1, 0, 30, 0), 150, 0, 80, -1);
+    expectMinutesLeft(ny, countdownDate(ny, 2026, 11, 1, 3, 0, 0), 150, 0, 80, 1410);
+    acceptReminder(30, 1, 80);
+    expectMinutesLeft(ny, countdownDate(ny, 2026, 10, 31, 23, 30, 0), 30, 1, 80, 60);
+    acceptReminder(540, 0, 85);
+    expectMinutesLeft(ny, countdownDate(ny, 2026, 10, 31, 12, 0, 0), 540, 0, 85, -1);
+    expectMinutesLeft(ny, countdownDate(ny, 2026, 11, 1, 10, 0, 0), 540, 0, 85, 1380);
+    expectMinutesLeft(ny, countdownDate(ny, 2026, 3, 7, 12, 0, 0), 540, 0, 85, -1);
+    expectMinutesLeft(ny, countdownDate(ny, 2026, 3, 8, 10, 0, 0), 540, 0, 85, 1380);
+
+    expectMinutesLeft(utc, nil, 540, 0, 85, -1);
+    expectMinutesLeft(nil, monNine, 540, 0, 85, -1);
+    assert(clot_reminder_minutes_left(-1, 0, 0) == -1);
+    assert(prompts == baselinePrompts && deliveries == baselineDeliveries);
+    assert(fakeDailyCompletions.count == 0);
+    clot_reminder_set(-1, 0, 0);
+    assert(clot_reminder_status() == 0);
+}
+
 int main(void) {
     @autoreleasepool {
         TestNotificationCenter *fake = TestNotificationCenter.currentNotificationCenter;
@@ -459,6 +687,7 @@ int main(void) {
 
         assert(prompts == basePrompts && deliveries == baseDeliveries);
         assert(fakeDailyCompletions.count == 0);
+        countdownTests();
         puts("offline notification bridge passed");
     }
 }

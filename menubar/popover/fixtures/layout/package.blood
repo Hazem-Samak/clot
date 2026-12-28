@@ -72,6 +72,8 @@ Package {
             "secondaryLabelColor"
             "separatorColor"
             "setTag:"
+            "setStringValue:"
+            "viewWithTag:"
             "initWithFrame:"
             "setFrame:"
             "addSubview:"

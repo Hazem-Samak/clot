@@ -672,14 +672,27 @@ on sleep, Focus and notification settings. If you block notifications in
 System Settings, also turn off the switch to prevent rescheduling when
 access returns.
 
-The reminder never reads or changes your charge limit. Open Clot for a
-fresh reading. Make any changes manually after reviewing the current limit.
+The reminder never reads or changes your charge limit. With **Show Battery
+Details** on, opening the popover compares the next accepted reminder with
+your current level and saved limit. If you're charging toward that same
+target, Clot compares its [time estimate](#time-to-your-saved-limit) with the time
+left. **On pace** allows at least ten minutes to spare. **Tight** means
+less than ten minutes to spare. **Likely short** means the estimate runs
+past the reminder. Charging speed can change.
+
+Use **Refresh** to check again. Clot omits the comparison when the limit,
+battery reading or next occurrence is uncertain. A new picker selection
+doesn't change the estimate. You decide whether to change the limit.
 
 ### One-time full charge (0.11.5)
 
 For a single full charge, plug in and wait for the battery to reach its limit.
 Open the **macOS battery menu** and choose **Charge to Full Now** if available.
-Clot cannot verify when macOS will offer that action.
+Clot cannot verify when macOS will offer that action. Afterward, check
+**System Settings → Battery → Charging** to confirm the saved limit.
+[Status Trio reported](https://github.com/lingyired/status-trio/blob/477973fb3688cb023f8ce3be7541a321c4967ea2/docs/charge-to-full-now-poc.md#L13-L18)
+that a test on macOS 27.2 left the setting at 100% after reconnecting.
+Clot hasn't verified this behavior on macOS 27.3.
 
 Click the info button beside **Charge Limit** or press **⌘I** to show or
 hide these instructions, even while plugged in. Selecting a new **100%**
@@ -779,7 +792,7 @@ Notification Center and shown on the lock screen; to avoid that exposure,
 leave battery alerts and reminders off, or turn them off and clear delivered
 notifications.
 
-### Live system load (0.11.2)
+### Live system load and battery power
 
 **System Load** shows estimated Mac power use in watts, including when
 **Show Battery Details** is off. Clot reads it when you open the popover
@@ -788,7 +801,14 @@ Choose **Settings → Power refresh** to change the interval. Clot remembers
 your choice locally and defaults to 5 seconds. macOS may return the same
 sample across several refreshes.
 
-Only the wattage field updates on this schedule. The **Updated** time refers
+**Battery in** shows estimated power going into the battery. **Battery out**
+shows power drawn from it. **Battery idle** means the measured current is
+zero while plugged in and macOS reports no charging. These readings come
+from battery voltage and current. They do not measure the charger’s output.
+A dash means the data is missing, inconsistent, or the battery reading is
+at least a minute old. Use **Refresh** for a new battery reading.
+
+Only the power fields update on this schedule. The **Updated** time refers
 to the battery reading. A power refresh leaves History, the charge-limit
 selection and the one-minute review window alone. Closing the popover
 cancels the scheduled refresh.
@@ -950,7 +970,7 @@ update time. A new partial reading can still show the power source. The shared
 reader cannot distinguish a missing internal battery from some temporary
 failures. Either case can cause two more reads, after 5 seconds and then 30
 seconds. After that, the battery reader waits for a change, a user refresh,
-or wake. The popover refreshes System Load independently while open.
+or wake. The popover refreshes the power fields independently while open.
 
 Since 0.11.9, a wake notification received while Clot is already awake also
 recovers a missed sleep notification or an armed retry: when no read or
@@ -1016,12 +1036,12 @@ automatic updates.
 ## Verification scope
 
 `./menubar/build.sh --test` runs **44 menu/state and presentation, 23 isolated
-CLI policy, 39 panel, 418 preview and 91 isolated
+CLI policy, 39 panel, 429 preview and 91 isolated
 [policy](../policy/README.md)** tests in development and release modes. The CLI
 stage copies only `battery.blood`, `report.blood` and `battery_tests.blood`,
 with no `power_sources.blood`, `PowerSourcesSys` or FFI manifest. They use
 synthetic values and do not open a power source or touch the network. The
-0.12.1 run passed 44/23/39/418/91 in development
+0.12.1 run passed 44/23/39/429/91 in development
 and release with zero skips, plus both bridges, 99 charge-status cases, 24 unplugged power scenarios and 62
 fake PowerUI cases. The presentation and History I/O fixtures passed
 in both modes. The optional [layout check](popover/fixtures/layout/README.md)

@@ -107,3 +107,29 @@ priv fn flow_label(watts: Option<i64>) -> str {
     if value < 0i64 { return "BATTERY DRAW" }
     "BATTERY POWER"
 }
+
+/// Live battery power label with direction. Positive is validated charging flow into the
+/// battery, negative is validated draw out of it, and idle is shown only for a validated zero.
+/// Unknown or rejected flow shows "Battery" and never implies idle, AC power or charging.
+priv fn flow_battery_label(watts: Option<i64>) -> str {
+    let .Some(value) = watts else { return "Battery" }
+    if value > 0i64 { return "Battery in" }
+    if value < 0i64 { return "Battery out" }
+    "Battery idle"
+}
+
+/// Complete accessibility description for the battery power value. Unknown reads only as
+/// unavailable; it never guesses a direction or power source.
+priv fn flow_battery_a11y(watts: Option<i64>) -> str needs { std.mem.Arena } {
+    if watts is .None { return "Battery power unavailable" }
+    "${flow_battery_label(watts)}: ${flow_text(watts)}"
+}
+
+/// State-specific battery power tooltip. Unknown and idle copy never mention AC adapter power,
+/// and unknown never implies idle or charging.
+priv fn flow_battery_tip(watts: Option<i64>) -> str {
+    let .Some(value) = watts else { return "Battery power is unavailable for the current reading." }
+    if value > 0i64 { return "Estimated power flowing into the battery while charging." }
+    if value < 0i64 { return "Estimated power flowing out of the battery to run your Mac." }
+    "Estimated battery power is zero: no measured flow into or out of the battery."
+}

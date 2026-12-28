@@ -222,3 +222,96 @@ test "flow label distinguishes charging, draw and idle or unknown power" {
     let watts = flow_test_watts(charging, 12000i64, 700i64, true, true)
     assert flow_label(watts) == "CHARGING"
 }
+
+test "flow battery label names direction and unknown without guessing" {
+    assert flow_battery_label(.Some(1i64)) == "Battery in"
+    assert flow_battery_label(.Some(84i64)) == "Battery in"
+    assert flow_battery_label(.Some(2000i64)) == "Battery in"
+    assert flow_battery_label(.Some(-1i64)) == "Battery out"
+    assert flow_battery_label(.Some(-84i64)) == "Battery out"
+    assert flow_battery_label(.Some(-2000i64)) == "Battery out"
+    assert flow_battery_label(.Some(0i64)) == "Battery idle"
+    assert flow_battery_label(.None) == "Battery"
+    provide { std.mem.Arena } {
+        // Visible label and magnitude stay separate and clear when read together.
+        assert "${flow_battery_label(.Some(84i64))} ${flow_text(.Some(84i64))}" == "Battery in 8.4 W"
+        assert "${flow_battery_label(.Some(-84i64))} ${flow_text(.Some(-84i64))}" == "Battery out 8.4 W"
+        assert "${flow_battery_label(.Some(0i64))} ${flow_text(.Some(0i64))}" == "Battery idle 0.0 W"
+        assert "${flow_battery_label(.None)} ${flow_text(.None)}" == "Battery —"
+    }
+}
+
+test "flow battery accessibility and tooltip describe only the validated state" {
+    provide { std.mem.Arena } {
+        assert flow_battery_a11y(.Some(84i64)) == "Battery in: 8.4 W"
+        assert flow_battery_a11y(.Some(1i64)) == "Battery in: 0.1 W"
+        assert flow_battery_a11y(.Some(2000i64)) == "Battery in: 200.0 W"
+        assert flow_battery_a11y(.Some(-84i64)) == "Battery out: 8.4 W"
+        assert flow_battery_a11y(.Some(-1i64)) == "Battery out: 0.1 W"
+        assert flow_battery_a11y(.Some(-2000i64)) == "Battery out: 200.0 W"
+        assert flow_battery_a11y(.Some(0i64)) == "Battery idle: 0.0 W"
+        assert flow_battery_a11y(.None) == "Battery power unavailable"
+        let most_negative = 0i64 - std.i64.MAX - 1i64
+        assert flow_battery_a11y(.Some(most_negative)) == "Battery out: 922337203685477580.8 W"
+        assert flow_battery_a11y(.Some(std.i64.MAX)) == "Battery in: 922337203685477580.7 W"
+        // Unknown accessibility copy never names idle, AC adapter power or charging.
+        let unknown_a11y = flow_battery_a11y(.None)
+        assert !unknown_a11y.contains("idle")
+        assert !unknown_a11y.contains("AC")
+        assert !unknown_a11y.contains("charging")
+    }
+    assert flow_battery_tip(.Some(84i64)) == "Estimated power flowing into the battery while charging."
+    assert flow_battery_tip(.Some(-84i64)) == "Estimated power flowing out of the battery to run your Mac."
+    assert flow_battery_tip(.Some(0i64)) == "Estimated battery power is zero: no measured flow into or out of the battery."
+    assert flow_battery_tip(.None) == "Battery power is unavailable for the current reading."
+    // Unknown tooltip never names idle, AC adapter power or charging.
+    let unknown_tip = flow_battery_tip(.None)
+    assert !unknown_tip.contains("idle")
+    assert !unknown_tip.contains("AC")
+    assert !unknown_tip.contains("charging")
+}
+
+test "flow battery display never implies idle for rejected or contradictory signals" {
+    let charging = flow_charging_reading(50u64)
+    let not_charging = flow_idle_reading(80u64, false)
+    let discharging = flow_discharging_reading(50u64)
+    let rejected = [
+        // Charging state with zero current or contradictory charging/connected flags.
+        flow_test_watts(charging, 12000i64, 0i64, true, false),
+        flow_test_watts(charging, 12000i64, 0i64, true, true),
+        flow_test_watts(charging, 12000i64, 700i64, false, true),
+        // Connected not-charging state with nonzero current or a missing/false connection flag.
+        flow_test_watts(not_charging, 12000i64, 1i64, true, false),
+        flow_test_watts(not_charging, 12000i64, -1i64, true, false),
+        flow_test_watts(not_charging, 12000i64, 0i64, false, false),
+        // Discharging state with zero current or contradictory flags.
+        flow_test_watts(discharging, 12000i64, 0i64, false, false),
+        flow_test_watts(discharging, 12000i64, -700i64, true, false),
+        // Unknown/absent reading states.
+        flow_test_watts(flow_test_reading(.None, ChargeState.Charging, ExternalPower.Connected), 12000i64, 700i64, true, true),
+        flow_test_watts(flow_test_reading(.Some(50u64), ChargeState.Unknown, ExternalPower.Unknown), 12000i64, 0i64, true, false),
+    ]
+    provide { std.mem.Arena } {
+        for watts in rejected {
+            assert watts == .None
+            assert flow_battery_label(watts) == "Battery"
+            assert flow_text(watts) == "—"
+            assert flow_battery_a11y(watts) == "Battery power unavailable"
+            assert flow_battery_tip(watts) == "Battery power is unavailable for the current reading."
+        }
+        // Only a coherent connected, not-charging zero is idle; stale clearing also passes None.
+        let idle_not_charging = flow_test_watts(not_charging, 12000i64, 0i64, true, false)
+        let idle_charged = flow_test_watts(flow_idle_reading(100u64, true), 12000i64, 0i64, true, false)
+        let stale: Option<i64> = .None
+        assert idle_not_charging == .Some(0i64)
+        assert flow_battery_label(idle_not_charging) == "Battery idle"
+        assert flow_text(idle_not_charging) == "0.0 W"
+        assert flow_battery_a11y(idle_not_charging) == "Battery idle: 0.0 W"
+        assert idle_charged == .Some(0i64)
+        assert flow_battery_label(idle_charged) == "Battery idle"
+        assert flow_text(idle_charged) == "0.0 W"
+        assert flow_battery_label(stale) == "Battery"
+        assert flow_text(stale) == "—"
+        assert flow_battery_a11y(stale) == "Battery power unavailable"
+    }
+}

@@ -25,6 +25,8 @@ priv struct Surface {
     power: PowerSnapshot,
     power_time: Option<(i64, i64)>,
     live_load: Option<i64>,
+    live_battery: Option<i64>,
+    opening: bool,
     reader: Obj,
     opened: u64,
     current: u64,
@@ -45,6 +47,7 @@ priv fn empty_surface() -> Surface {
         chart: null_obj(), hours: 6, show_load: false, samples: std.ffi.Ptr.null<u8>(),
         charge_trend: empty_charge_trend(),
         cycles: empty_cycles(), power: no_power_snapshot(), power_time: .None, live_load: .None,
+        live_battery: .None, opening: false,
         settings: null_obj(), pop: null_obj(), reader: null_obj(),
         alerts: null_obj(), insights: null_obj(), insights_trends: false, trends_day: .None,
         onboarding: null_obj(), onboarding_step: 0u64, alert_prefs: default_alerts(), alert_session: empty_alert_session(),
@@ -176,6 +179,17 @@ priv fn surface_hint(p: Platform, now: u64) -> str {
     ""
 }
 
+// Compare against an accepted reminder without changing it or extending a review.
+priv fn plan_status(p: Platform, reliable: bool) -> str needs { ClotSys, PopSys, SettingsSys, std.mem.Arena } {
+    if !reliable || !offered(p.surface.current) || PopSys.reminder_status() != 2 { return "" }
+    let plan = read_reminder()
+    if !plan.enabled || plan.target == 0 { return "" }
+    let left = PopSys.reminder_minutes_left(plan.minutes.to_i64(), plan.weekday.to_i64(), plan.target.to_i64())
+    if left <= 0 || left > 10080 { return "" }
+    let estimate = minutes_to_limit(p.surface.charge_trend, p.observed_ns, p.state.reading, p.surface.current)
+    departure_hint(plan, p.state.reading, p.surface.current, .Some(left.to_u64()), estimate, reliable)
+}
+
 priv fn surface_render(ptr: std.ffi.Ptr<u8>) -> bool needs { PopSys, ClotSys, OverviewSys, SettingsSys, DetailSys, PowerSourcesSys, std.Unsafe, std.mem.Arena } {
     let p = read_platform(ptr)
     let state = p.state
@@ -200,9 +214,11 @@ priv fn surface_render(ptr: std.ffi.Ptr<u8>) -> bool needs { PopSys, ClotSys, Ov
     let estimate = if time_hint.is_empty() { estimate_text(state.reading, minutes) } else { "" }
     let hint = if time_hint.is_empty() { surface_hint(p, now) } else { time_hint }
     let (health, cycles, temp) = details_text(data)
-    let .Some(header) = overview_view(text, level, updated, OverviewDetails { health, cycles, temp, estimate }, show, POWER_ROW_HEIGHT) else { return false }
+    let plan = plan_status(p, show && reliable)
+    let .Some(header) = overview_view(text, level, updated, OverviewDetails { health, cycles, temp, estimate }, show, power_header_height(plan)) else { return false }
     defer ClotSys.objc_release(header)
-    if !add_power_row(header, p.surface.live_load) { return false }
+    let flow: Option<i64> = if battery_current(state.stale, p.observed_ns, now) { p.surface.live_battery } else { .None }
+    if !add_plan_row(header, plan) || !add_power_row(header, p.surface.live_load, flow) { return false }
     let plugged = !state.stale && state.reading.external_power == .Connected
     let page = guide_page(p.surface.guide, reliable, state.reading, p.surface.current, p.surface.blocked)
     let .Some(view) = pop_content(header, p.observer, p.surface.current, p.surface.choice, hint, page, plugged, p.surface.blocked) else { return false }
@@ -270,8 +286,12 @@ priv fn surface_open(ptr: std.ffi.Ptr<u8>, button: Obj, refresh: bool) needs { C
         return
     }
     if refresh && initial.surface.reader.raw != 0 { return }
+    // The first accepted snapshot arrives before AppKit presents the popover.
+    initial.surface.opening = true
+    write_platform(ptr, initial)
     dispatch_event(ptr, EV_MANUAL_REFRESH)
     let p = read_platform(ptr)
+    p.surface.opening = false
     p.surface.guide = false
     if p.surface.pop.raw == 0 {
         let .Some(pop) = surface_new(PopSys.surface_class()) else {
@@ -316,7 +336,10 @@ priv fn surface_open(ptr: std.ffi.Ptr<u8>, button: Obj, refresh: bool) needs { C
         }
     }
     // A successful manual refresh already collected System Load for History.
-    if p.state.stale { p.surface.live_load = read_system_load() }
+    if p.state.stale {
+        p.surface.live_load = read_system_load()
+        p.surface.live_battery = .None
+    }
     write_platform(ptr, p)
     if !surface_render(ptr) {
         surface_fallback(p)

@@ -77,6 +77,8 @@ for source in \
     menubar/popover/preferences_view.blood \
     menubar/popover/onboarding_view.blood \
     menubar/popover/power_model.blood \
+    menubar/popover/power_view.blood \
+    menubar/popover/departure_model.blood \
     menubar/popover/health_model.blood \
     menubar/popover/load_model.blood \
     menubar/popover/runtime_model.blood \

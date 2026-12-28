@@ -1,0 +1,43 @@
+namespace clot
+
+priv const DEPARTURE_BUFFER_MINUTES: u64 = 10u64
+
+// The next scheduled occurrence is supplied by the calendar bridge. Never
+// use an estimate for another destination or change the saved setting.
+priv fn departure_hint(
+    plan: Reminder,
+    reading: BatteryReading,
+    saved: u64,
+    minutes_left: Option<u64>,
+    estimate: Option<u64>,
+    reliable: bool,
+) -> str {
+    if !reliable || !plan.enabled || plan.target == 0 || !offered(saved) { return "" }
+    let day = reminder_day_index(plan)
+    if day < 0 { return "" }
+    let .Some(left) = minutes_left else { return "" }
+    if left == 0 || left > 10_080 || (day == 0 && left > 1440) { return "" }
+    let .Some(level) = reading.percentage else { return "" }
+    if level > 100 || reading.charging == .Unknown { return "" }
+    if reading.charging == .Charged && level != 100 { return "" }
+    let unplugged = reading.charging == .Discharging
+    let expected = if unplugged { ExternalPower.Disconnected } else { ExternalPower.Connected }
+    if reading.external_power != expected { return "" }
+
+    let target = plan.target
+    if saved < target { return "Saved ${saved}% limit is below ${target}% plan" }
+    if level >= target { return "${target}% plan reached" }
+    if unplugged { return "Plug in to reach ${target}%" }
+    if saved != target { return "${target}% plan - saved limit is ${saved}%" }
+    if reading.charging != .Charging { return "${target}% plan - not charging" }
+
+    let pending = "${target}% plan - no estimate yet"
+    let .Some(need) = estimate else { return pending }
+    if need == 0 || need > CHARGE_TREND_MAX_RAW_MINUTES || need % 5 != 0 { return pending }
+    let days = ["", "Mon ", "Tue ", "Wed ", "Thu ", "Fri ", "Sat ", "Sun "]
+    let time = "${days[day.to_u64()]}${reminder_digits(plan.minutes / 60)}:${reminder_digits(plan.minutes % 60)}"
+    let pace = if need > left { "Likely short" }
+        else if left - need >= DEPARTURE_BUFFER_MINUTES { "On pace" }
+        else { "Tight" }
+    "${target}% by ${time} - ${pace}"
+}
