@@ -60,7 +60,7 @@ previous previews remain separate targets. Later previews keep the Phase 10
 path and bundle identity to preserve your preferences.
 
 Click the menu-bar battery to open the popover. **Refresh** (⌘R) updates the
-battery and requests a fresh configured limit. **Settings** (⌘,) opens the
+battery and, outside recovery, requests a fresh configured limit. **Settings** (⌘,) opens the
 native settings window. **Quit** (⌘Q) stops the monitor.
 The battery icon uses a bolt during charging and a drop during discharge.
 
@@ -86,15 +86,17 @@ The battery icon uses a bolt during charging and a drop during discharge.
   architecture the charge-limit preview is not offered: selection and Review
   stay disabled with non-retry copy saying “Limits unavailable on this Mac or OS” while monitoring continues. Host support is rechecked
   immediately before a confirmed write.
-- Opening or refreshing starts a single one-minute window. When it expires,
+- Outside recovery, opening or refreshing starts a single one-minute window. When it expires,
   refresh and select again. The picker is disabled while plugged in, while a
   reading is missing or stale, when the host/build/architecture is unsupported,
   and after an unconfirmed or abnormal review exit.
-- If a review result is unconfirmed or the review process stops unexpectedly,
-  check **System Settings → Battery → Charging**. Further reviews stay blocked
-  for the rest of the running Clot process; quit and reopen the preview after
-  checking. Clot does not attempt an automatic retry or restore an earlier
-  limit.
+- If Clot cannot confirm a change, the change may still have taken effect.
+  Choose **Open Battery Settings…** even if you're on battery, then check
+  **Charging**. Press ⌘I in the popover for instructions. The picker stays
+  blank and disabled. **Refresh** still updates battery readings, but Clot
+  stops checking the limit and blocks further reviews until you quit.
+  After checking the setting, quit and reopen Clot. Clot never retries the
+  change or restores an earlier limit automatically.
 
 The [Phase 8.6 safety constraints](#charge-limit-preview-phase-86) still apply.
 Phase 10's control flow has been exercised with simulated power and a fake
@@ -135,11 +137,9 @@ Once a retry timer fires, the read is in flight and the hint changes to
 standard dropdown shows the hint as a row; the popover and status item include
 it in the tooltip and accessibility label.
 
-Two charge-limit hints changed in the popover: after an abnormal blocked review
-exit the hint reads **Check charge limit in System Settings** (previously
-“Check Battery in System Settings”), and an unreadable limit reads **Couldn’t
-read charge limit · Try Refresh** (previously “Limit unavailable · Try
-Refresh”). Other hints are unchanged.
+If an ordinary read fails, **Couldn’t read charge limit · Try Refresh**
+invites another read. An interrupted review instead offers
+[manual verification](../docs/charge-management.md#if-a-change-is-unconfirmed).
 
 Normal physical sleep/wake was exercised live on 25 December 2026 (see
 [Phase 13 live verification](../docs/phase-13-verification.md)); the awake-wake
@@ -1014,16 +1014,16 @@ automatic updates.
 ## Verification scope
 
 `./menubar/build.sh --test` runs **44 menu/state and presentation, 23 isolated
-CLI policy, 39 panel, 413 preview and 69 isolated
+CLI policy, 39 panel, 417 preview and 69 isolated
 [policy](../policy/README.md)** tests in development and release modes. The CLI
 stage copies only `battery.blood`, `report.blood` and `battery_tests.blood`,
 with no `power_sources.blood`, `PowerSourcesSys` or FFI manifest. They use
 synthetic values and do not open a power source or touch the network. The
-0.12.1 run passed 44/23/39/413/69 in development
+0.12.1 run passed 44/23/39/417/69 in development
 and release with zero skips, plus both bridges, 99 charge-status cases, 24 unplugged power scenarios and 62
 fake PowerUI cases. The presentation and History I/O fixtures passed
 in both modes. The optional [layout check](popover/fixtures/layout/README.md)
-also passed all 51 cases. **Recorded overnight run (26 December 2026,
+also passed all 53 cases. **Recorded overnight run (26 December 2026,
 [overnight review](../docs/overnight-review.md)): exit 0** — 39/39/283/12 in
 development and release; notification and History file bridges passed; 38
 charge-status cases passed (including separate AddressSanitizer and

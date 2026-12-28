@@ -17,6 +17,18 @@ adds optional controls. These results apply to Mac16,12, arm64, macOS 27.3
 | Discharge while plugged in | No discharge command. Lowering the saved limit can affect how macOS uses battery power. | A separately owned session with a safe floor, expiry and confirmed stop. |
 | Explain charging above the limit | The preview guide (⌘I) explains possible causes and how to check the saved setting. | Clot cannot identify a calibration cycle or initiate one. |
 
+### If a change is unconfirmed
+
+The saved limit may have changed. In the popover, choose **Open Battery
+Settings…**, then **Charging**. Check the setting before you quit and reopen
+Clot. The button is available on battery and AC. If it can't open the pane,
+choose **System Settings → Battery** directly.
+
+During recovery, the popover hides the selected percentage and offers no
+Review action. Refresh still updates the battery reading. Clot skips further
+limit reads and changes for this run. It cannot tell whether you checked the
+setting in macOS. A new launch starts with no memory of the interruption.
+
 ## Readiness for automatic control
 
 Clot does not yet cover all AlDente Pro charging features. The
