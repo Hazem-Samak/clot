@@ -12,8 +12,8 @@ is an explicit opt-in.
   on one Mac. A [follow-up](phase-20-verification.md#follow-up-damaged-and-unsupported-history) covered damaged and
   unknown-format History files. [Phase 13](phase-13-verification.md) covered
   sleep/wake and a daily reminder on 0.11.9.
-- **Verified offline:** 0.12.1 (121) passes 511 tests per mode (42 menu/state,
-  23 CLI policy, 39 panel, 395 preview and 12 policy), both bridges, 99
+- **Verified offline:** 0.12.1 (121) passes 568 tests per mode (42 menu/state,
+  23 CLI policy, 39 panel, 395 preview and 69 policy), both bridges, 99
   charge-status cases, 62 PowerUI guards and the presentation and History
   I/O fixtures. All four ad-hoc builds passed. Six `large_copy_struct`
   advisories remain: `AlertSession` since Phase 33 and the five listed in
@@ -548,10 +548,46 @@ preferences. The Phase 25 stability baseline is still `1460073`.
   active registration and observed charging before and after a single
   [supervised AC change](plugged-in-charge-limit.md#6-conditional-supervised-live-trial-protocol).
   Verify manual recovery separately. Direct AC changes remain unavailable.
+- [x] Simulate one consented Top Up with a session token, OS expiry and
+  a separate cancellation check. Keep the saved limit unchanged.
 - [ ] In a separate session, observe an owner-initiated **Charge to Full Now**
   across disconnect, relaunch and a later normal hold. Establish who owns
   expiry and cancellation before implementing a temporary request. A saved
   100% limit cannot substitute for a one-time charge.
+
+## Phases 43–47 — Automation simulations
+
+The [policy package](../policy/README.md) has no connection to a battery,
+clock, helper or app. These checks model decisions under stated assumptions.
+No macOS capability follows from a passing simulation.
+
+- [x] Model a reversible pause with independent ownership evidence, a
+  bounded response window and no automatic retry. Compare 70/80 and 75/80
+  Sailing thresholds. Exercise heat, cooling and invalid temperatures.
+- [x] Model one bounded discharge session. Require a fresh session match
+  for cancellation and a separate observation that the session ended.
+- [x] Calculate one departure plan with a charge-rate estimate and buffer.
+  Reject missed times, ambiguous local times and changes to the plan.
+- [ ] Verify a reversible system control with independent readback,
+  safe cancellation and OS-enforced expiry. Test each operation separately
+  with consent. Prove recovery across interruptions and outside edits
+  before considering integration. No background charging service is enabled.
+
+## Phases 48–50 — Calibration, reliability and release
+
+- [x] Explain above-limit readings in the preview guide without diagnosing
+  a calibration cycle. Leave calibration to macOS. No forced discharge
+  or full cycle is scheduled.
+- [ ] Run a separately approved 24-hour stability session on current code.
+  Include sleep/wake, adapter transitions, actual idle wakeups and energy,
+  notification delivery and accessibility. The accepted [12-hour baseline](phase-25-verification.md#12-hour-passive-baseline)
+  consists of four one-minute samples on an earlier revision; it cannot
+  establish uninterrupted operation or current energy use.
+- [ ] Verify additional hardware and OS builds, complete an independent
+  security review and compare real behavior with the [charge management goals](charge-management.md).
+  Clot still lacks direct control on AC, a verified one-time override,
+  independent automatic pause/resume, thermal intervention, controlled
+  discharge and scheduled charging. Keep the stable release open.
 
 ## Verification and approvals
 

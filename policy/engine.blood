@@ -1,0 +1,599 @@
+namespace policy
+
+// Phase 43-45 pure offline simulator. No FFI, executable, helper, transport,
+// hardware read or write. Requests, ownership tokens and readbacks are symbolic
+// values only.
+
+/// Largest accepted pending-handshake deadline in simulated seconds. Expiry is
+/// inclusive at now_s - issued_s >= pending_deadline_s and wins over readback.
+pub const HANDSHAKE_MAX_DEADLINE_S: u64 = 3600u64
+
+/// Maximum gap between simulated observations in a single run.
+pub const ENGINE_MAX_GAP_S: u64 = 300u64
+
+/// Engine thermal bounds: hot trip 35.00..=45.00 C and cool margin >= 2.00 C.
+pub const ENGINE_THERMAL_MIN_TRIP_CENTI_C: i64 = 3500i64
+pub const ENGINE_THERMAL_MAX_TRIP_CENTI_C: i64 = 4500i64
+pub const ENGINE_THERMAL_MIN_COOL_MARGIN_CENTI_C: i64 = 200i64
+
+/// Restricted simulated pause/resume handshake configuration.
+@derive(Copy, Eq, Show)
+pub struct HandshakeConfig {
+    pub pending_deadline_s: u64,
+}
+
+/// Simulated transport capability. Missing means no requests are emitted and
+/// an active pending/owned handshake fails closed.
+@derive(Copy, Eq, Show)
+pub enum ControlCapability {
+    Simulated,
+    Missing,
+}
+
+/// Simulated sleep/wake lifecycle. Asleep blocks requests; waking conservatively
+/// locks pending requests and requires fresh matching proof for owned pause.
+@derive(Copy, Eq, Show)
+pub enum Lifecycle {
+    Awake,
+    Asleep,
+    Woke,
+}
+
+/// Independent simulated readback state. A state alone never proves ownership.
+@derive(Copy, Eq, Show)
+pub enum ChargeReadback {
+    Unknown,
+    Charging,
+    Paused,
+}
+
+/// Explicit ownership identity carried by requests and readback provenance.
+/// Both fields must be nonzero and match the expected owner.
+@derive(Copy, Eq, Show)
+pub struct OwnershipToken {
+    pub session_id: u64,
+    pub request_id: u64,
+}
+
+/// Symbolic request kind. Nothing is sent, written or actuated.
+@derive(Copy, Eq, Show)
+pub enum RequestKind {
+    Pause,
+    Resume,
+}
+
+/// One symbolic request with nonzero session and request identity. It appears
+/// in EngineDecision.request only on the step that issues it, never twice while
+/// pending and never after lock/expiry.
+@derive(Copy, Eq, Show)
+pub struct ChargeRequest {
+    pub session_id: u64,
+    pub request_id: u64,
+    pub kind: RequestKind,
+}
+
+/// Engine configuration: Sailing thresholds wrap PolicyConfig, thermal uses
+/// hundredths of a degree Celsius with engine bounds, handshake uses a bounded
+/// pending deadline. Example 70/80 and 35.00 C are synthetic. Configuration is
+/// immutable for the lifetime of a session.
+@derive(Copy, Eq, Show)
+pub struct EngineConfig {
+    pub sailing: PolicyConfig,
+    pub thermal: ThermalConfig,
+    pub handshake: HandshakeConfig,
+}
+
+/// Explicit simulated engine input. Level, temperature and independent readback
+/// each carry their own freshness; readback_token is explicit ownership proof.
+/// Session IDs must be nonzero and flags are synthetic events, not live reads.
+@derive(Eq, Show)
+pub struct EngineInput {
+    pub now_s: u64,
+    pub level: Option<u64>,
+    pub freshness: Freshness,
+    pub power: PowerState,
+    pub temperature_centi_c: Option<i64>,
+    pub temperature_freshness: Freshness,
+    pub capability: ControlCapability,
+    pub session_id: u64,
+    pub lifecycle: Lifecycle,
+    pub readback: ChargeReadback,
+    pub readback_freshness: Freshness,
+    pub readback_token: Option<OwnershipToken>,
+    pub opted_out: bool = false,
+    pub cancelled: bool = false,
+    pub interrupted: bool = false,
+    pub external_edit: bool = false,
+}
+
+/// Handshake phase exposed on each decision.
+@derive(Copy, Eq, Show)
+pub enum HandshakePhase {
+    Idle,
+    PausePending,
+    OwnedPause,
+    ResumePending,
+    Locked,
+}
+
+/// Terminal handshake lock reason. None when not locked; first reason is kept.
+@derive(Copy, Eq, Show)
+pub enum LockReason {
+    None,
+    Timeout,
+    TimeUncertain,
+    Mismatch,
+    ExternalEdit,
+    SessionChanged,
+    ConfigChanged,
+    InvalidSession,
+    Interrupted,
+    Cancelled,
+    CapabilityMissing,
+}
+
+@derive(Copy, Eq, Show)
+priv struct PendingRequest {
+    token: OwnershipToken,
+    issued_s: u64,
+}
+
+/// Internal handshake history. Private so ownership cannot be forged.
+@derive(Eq, Show)
+pub struct HandshakeState {
+    phase: HandshakePhase,
+    lock_reason: LockReason,
+    next_request_id: u64,
+    pending: Option<PendingRequest>,
+    owned_pause: Option<OwnershipToken>,
+    asleep: bool,
+    reconfirm: bool,
+}
+
+/// Whole simulated engine state: wrapped sailing policy, thermal hysteresis
+/// guard, handshake and session-bound configuration. Fields stay private.
+@derive(Eq, Show)
+pub struct EngineState {
+    sailing: PolicyState,
+    thermal: ThermalGuardState,
+    handshake: HandshakeState,
+    last_time_s: Option<u64>,
+    session_id: Option<u64>,
+    session_config: Option<EngineConfig>,
+}
+
+/// New state with no history. No pause ownership or pending request exists.
+pub fn EngineState.initial() -> EngineState {
+    EngineState {
+        sailing: PolicyState.initial(),
+        thermal: ThermalGuardState.initial(),
+        handshake: HandshakeState {
+            phase: HandshakePhase.Idle,
+            lock_reason: LockReason.None,
+            next_request_id: 1u64,
+            pending: .None,
+            owned_pause: .None,
+            asleep: false,
+            reconfirm: false,
+        },
+        last_time_s: .None,
+        session_id: .None,
+        session_config: .None,
+    }
+}
+
+/// New state plus advisory name, handshake phase/lock reason and symbolic
+/// request for this step only (None when no request is issued).
+@derive(Eq, Show)
+pub struct EngineDecision {
+    pub state: EngineState,
+    pub advice: PolicyAdvice,
+    pub phase: HandshakePhase,
+    pub lock: LockReason,
+    pub request: Option<ChargeRequest>,
+}
+
+/// Valid sailing config, valid engine thermal bounds (trip 35..45 C, cool
+/// margin >= 2 C) and bounded handshake deadline.
+pub fn EngineConfig.is_valid(config: EngineConfig) -> bool {
+    if !PolicyConfig.is_valid(config.sailing) { return false }
+    if !ThermalConfig.is_valid(config.thermal) { return false }
+    if config.thermal.hot_trip_centi_c < ENGINE_THERMAL_MIN_TRIP_CENTI_C
+        || config.thermal.hot_trip_centi_c > ENGINE_THERMAL_MAX_TRIP_CENTI_C
+    {
+        return false
+    }
+    if config.thermal.cool_margin_centi_c < ENGINE_THERMAL_MIN_COOL_MARGIN_CENTI_C {
+        return false
+    }
+    HandshakeConfig.is_valid(config.handshake)
+}
+
+/// A pending deadline must be positive and no larger than the explicit bound.
+pub fn HandshakeConfig.is_valid(config: HandshakeConfig) -> bool {
+    config.pending_deadline_s > 0u64 && config.pending_deadline_s <= HANDSHAKE_MAX_DEADLINE_S
+}
+
+priv fn active_handshake(phase: HandshakePhase) -> bool {
+    phase == HandshakePhase.PausePending
+        || phase == HandshakePhase.OwnedPause
+        || phase == HandshakePhase.ResumePending
+}
+
+priv fn pending_phase(phase: HandshakePhase) -> bool {
+    phase == HandshakePhase.PausePending || phase == HandshakePhase.ResumePending
+}
+
+priv fn latch_lock(state: HandshakeState, reason: LockReason) -> HandshakeState {
+    if state.phase == HandshakePhase.Locked { return state.clone() }
+    let next = state.clone()
+    next.phase = HandshakePhase.Locked
+    next.lock_reason = reason
+    next.pending = .None
+    next.owned_pause = .None
+    next.reconfirm = false
+    next
+}
+
+priv fn later_than(now_s: u64, previous: Option<u64>) -> bool {
+    match previous {
+        .Some(value) => now_s > value,
+        .None => true,
+    }
+}
+
+priv fn token_matches(candidate: Option<OwnershipToken>, expected: OwnershipToken) -> bool {
+    if expected.session_id == 0u64 || expected.request_id == 0u64 { return false }
+    match candidate {
+        .Some(token) => token.session_id != 0u64
+            && token.request_id != 0u64
+            && token == expected,
+        .None => false,
+    }
+}
+
+priv fn engine_decision(
+    state: EngineState,
+    advice: PolicyAdvice,
+    request: Option<ChargeRequest>,
+) -> EngineDecision {
+    EngineDecision {
+        state: state.clone(),
+        advice,
+        phase: state.handshake.phase,
+        lock: state.handshake.lock_reason,
+        request,
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct HandshakeContext {
+    now_s: u64,
+    session_id: u64,
+    advice: PolicyAdvice,
+    deadline_s: u64,
+    lifecycle: Lifecycle,
+    advanced: bool,
+    no_request: bool,
+    readback: ChargeReadback,
+    readback_freshness: Freshness,
+    readback_token: Option<OwnershipToken>,
+}
+
+priv struct HandshakeUpdate {
+    state: HandshakeState,
+    request: Option<ChargeRequest>,
+}
+
+priv fn issue_request(
+    state: HandshakeState,
+    context: HandshakeContext,
+    kind: RequestKind,
+    next_phase: HandshakePhase,
+) -> HandshakeUpdate {
+    let next = state.clone()
+    let id = next.next_request_id
+    if id == std.u64.MAX || context.now_s > std.u64.MAX - context.deadline_s {
+        return HandshakeUpdate { state: latch_lock(next, .TimeUncertain), request: .None }
+    }
+    next.next_request_id = id + 1u64
+    let token = OwnershipToken { session_id: context.session_id, request_id: id }
+    next.phase = next_phase
+    next.pending = .Some(PendingRequest { token, issued_s: context.now_s })
+    HandshakeUpdate {
+        state: next,
+        request: .Some(ChargeRequest {
+            session_id: token.session_id,
+            request_id: token.request_id,
+            kind,
+        }),
+    }
+}
+
+/// Restricted pure handshake step. Guards and lifecycle transitions are
+/// applied by engine_step before early branches; this function only emits or
+/// resolves requests with provenance and strict transition timestamps.
+priv fn handshake_step(
+    state: HandshakeState,
+    context: HandshakeContext,
+) -> HandshakeUpdate {
+    if state.phase == HandshakePhase.Locked {
+        return HandshakeUpdate { state: state.clone(), request: .None }
+    }
+    if context.lifecycle == Lifecycle.Asleep {
+        return HandshakeUpdate { state: state.clone(), request: .None }
+    }
+
+    let next = state.clone()
+
+    if pending_phase(next.phase) {
+        let .Some(pending) = next.pending else {
+            return HandshakeUpdate { state: latch_lock(next, LockReason.Mismatch), request: .None }
+        }
+        // Inclusive deadline expiry wins over matching readback.
+        if context.now_s < pending.issued_s
+            || context.now_s - pending.issued_s >= context.deadline_s
+        {
+            return HandshakeUpdate { state: latch_lock(next, LockReason.Timeout), request: .None }
+        }
+        if context.readback_freshness == Freshness.Fresh {
+            if next.phase == HandshakePhase.PausePending && context.readback == ChargeReadback.Paused {
+                if !token_matches(context.readback_token, pending.token) {
+                    return HandshakeUpdate { state: latch_lock(next, LockReason.Mismatch), request: .None }
+                }
+                if !context.advanced {
+                    return HandshakeUpdate { state: next, request: .None }
+                }
+                next.phase = HandshakePhase.OwnedPause
+                next.owned_pause = .Some(pending.token)
+                next.pending = .None
+                return HandshakeUpdate { state: next, request: .None }
+            }
+            if next.phase == HandshakePhase.ResumePending && context.readback == ChargeReadback.Charging {
+                if !token_matches(context.readback_token, pending.token) {
+                    return HandshakeUpdate { state: latch_lock(next, LockReason.Mismatch), request: .None }
+                }
+                if !context.advanced {
+                    return HandshakeUpdate { state: next, request: .None }
+                }
+                next.phase = HandshakePhase.Idle
+                next.owned_pause = .None
+                next.pending = .None
+                return HandshakeUpdate { state: next, request: .None }
+            }
+            if next.phase == HandshakePhase.ResumePending && context.readback == ChargeReadback.Paused {
+                let owned = match next.owned_pause {
+                    .Some(token) => token,
+                    .None => OwnershipToken { session_id: 0u64, request_id: 0u64 },
+                }
+                if !token_matches(context.readback_token, owned) {
+                    return HandshakeUpdate { state: latch_lock(next, LockReason.Mismatch), request: .None }
+                }
+            }
+        }
+        return HandshakeUpdate { state: next, request: .None }
+    }
+
+    if next.phase == HandshakePhase.OwnedPause {
+        let .Some(owned) = next.owned_pause else {
+            return HandshakeUpdate { state: latch_lock(next, LockReason.Mismatch), request: .None }
+        }
+        if next.reconfirm {
+            let verified = context.readback_freshness == Freshness.Fresh
+                && context.readback == ChargeReadback.Paused
+                && token_matches(context.readback_token, owned)
+                && context.advanced
+            if !verified {
+                return HandshakeUpdate { state: latch_lock(next, LockReason.Mismatch), request: .None }
+            }
+            next.reconfirm = false
+            return HandshakeUpdate { state: next, request: .None }
+        }
+        if context.readback_freshness == Freshness.Fresh {
+            if context.readback == ChargeReadback.Charging {
+                return HandshakeUpdate { state: latch_lock(next, LockReason.Mismatch), request: .None }
+            }
+            if context.readback == ChargeReadback.Paused {
+                if !token_matches(context.readback_token, owned) {
+                    return HandshakeUpdate { state: latch_lock(next, LockReason.Mismatch), request: .None }
+                }
+                if context.advice == PolicyAdvice.BelowLimit
+                    && context.advanced
+                {
+                    return issue_request(next, context, RequestKind.Resume, HandshakePhase.ResumePending)
+                }
+            }
+        }
+        return HandshakeUpdate { state: next, request: .None }
+    }
+
+    // Idle: fresh Paused without ownership is an external conflict, never resume.
+    if context.readback_freshness == Freshness.Fresh && context.readback == ChargeReadback.Paused {
+        return HandshakeUpdate { state: latch_lock(next, LockReason.Mismatch), request: .None }
+    }
+    if context.readback_freshness == .Fresh && context.readback_token.is_some() {
+        return HandshakeUpdate { state: latch_lock(next, .Mismatch), request: .None }
+    }
+    if !context.no_request
+        && (context.advice == PolicyAdvice.Holding || context.advice == PolicyAdvice.ThermalHold)
+        && context.readback_freshness == Freshness.Fresh
+        && context.readback == ChargeReadback.Charging
+        && context.advanced
+    {
+        return issue_request(next, context, RequestKind.Pause, HandshakePhase.PausePending)
+    }
+    HandshakeUpdate { state: next, request: .None }
+}
+
+/// One pure deterministic simulated engine step.
+///
+/// Precedence: opt-out/cancel -> Disabled locks the session;
+/// terminal conflict guards (external edit, interruption, active capability
+/// loss, zero session, session change, config change) are applied
+/// before disconnected, stale, regressing, asleep and wake branches so they are
+/// never swallowed. Disconnect returns Inactive; invalid config, zero session,
+/// session/config change or clock regression return Unavailable without
+/// rewinding. Config is bound on the first valid session step and compared for
+/// exact equality on every later step of that session.
+///
+/// Ownership requires explicit readback provenance matching session and request
+/// IDs: pause confirmation matches pending pause, every owned observation
+/// leading to Resume matches the confirmed pause token, and resume ack matches
+/// the pending resume token. All acknowledgements and new requests require a
+/// strictly later timestamp than the previous sample. Wake locks any
+/// pending request conservatively, verifies owned pause from fresh matching
+/// provenance without issuing a request, and never resurrects lost ownership.
+/// Stale/absent/wrong provenance, mismatched readback, wake or stale data never
+/// emits a new active request; level/charging alone never proves ownership.
+pub fn engine_step(
+    state: EngineState,
+    config: EngineConfig,
+    input: EngineInput,
+) -> EngineDecision {
+    if input.opted_out || input.cancelled {
+        let next = state.clone()
+        next.handshake = latch_lock(next.handshake, LockReason.Cancelled)
+        return engine_decision(next, PolicyAdvice.Disabled, .None)
+    }
+
+    let next = state.clone()
+    let wake_from_asleep = next.handshake.asleep && input.lifecycle != Lifecycle.Asleep
+    let wake_step = input.lifecycle == Lifecycle.Woke || wake_from_asleep
+
+    if input.external_edit {
+        next.handshake = latch_lock(next.handshake, LockReason.ExternalEdit)
+    }
+    if input.interrupted {
+        next.handshake = latch_lock(next.handshake, LockReason.Interrupted)
+    }
+    if input.capability == ControlCapability.Missing {
+        next.handshake = latch_lock(next.handshake, LockReason.CapabilityMissing)
+    }
+
+    if input.session_id == 0u64 {
+        if active_handshake(next.handshake.phase) {
+            next.handshake = latch_lock(next.handshake, LockReason.InvalidSession)
+        }
+        return engine_decision(next, PolicyAdvice.Unavailable, .None)
+    }
+
+    if next.session_id is .Some(previous_session) {
+        if input.session_id != previous_session {
+            next.session_id = .Some(input.session_id)
+            next.handshake = latch_lock(next.handshake, LockReason.SessionChanged)
+            return engine_decision(next, PolicyAdvice.Unavailable, .None)
+        }
+    }
+
+    if next.session_config is .Some(stored_config) {
+        if config != stored_config {
+            next.handshake = latch_lock(next.handshake, LockReason.ConfigChanged)
+            return engine_decision(next, PolicyAdvice.Unavailable, .None)
+        }
+    }
+    if !EngineConfig.is_valid(config) {
+        return engine_decision(next, PolicyAdvice.Unavailable, .None)
+    }
+
+    if next.session_id is .None { next.session_id = .Some(input.session_id) }
+    if next.session_config is .None { next.session_config = .Some(config) }
+
+    if input.lifecycle == Lifecycle.Asleep {
+        next.handshake.asleep = true
+        if pending_phase(next.handshake.phase) {
+            next.handshake = latch_lock(next.handshake, LockReason.Interrupted)
+        } else if next.handshake.phase == HandshakePhase.OwnedPause {
+            next.handshake.reconfirm = true
+        }
+    } else if wake_step {
+        next.handshake.asleep = false
+        if pending_phase(next.handshake.phase) {
+            next.handshake = latch_lock(next.handshake, LockReason.Interrupted)
+        } else if next.handshake.phase == HandshakePhase.OwnedPause {
+            next.handshake.reconfirm = true
+        }
+    }
+
+    // A sample used to verify or issue a request must advance beyond every
+    // preceding observation, including stale data and unplug/sleep events.
+    if next.last_time_s is .Some(previous) {
+        if input.now_s < previous || input.now_s - previous > ENGINE_MAX_GAP_S {
+            next.handshake = latch_lock(next.handshake, .TimeUncertain)
+            return engine_decision(next, .Unavailable, .None)
+        }
+    }
+    let advanced = later_than(input.now_s, next.last_time_s)
+    next.last_time_s = .Some(input.now_s)
+    if input.power == PowerState.Disconnected {
+        if pending_phase(next.handshake.phase) {
+            next.handshake = latch_lock(next.handshake, LockReason.Interrupted)
+        } else if next.handshake.phase == HandshakePhase.OwnedPause {
+            next.handshake.reconfirm = true
+        }
+        return engine_decision(next, PolicyAdvice.Inactive, .None)
+    }
+
+
+    let thermal_decision = thermal_step(next.thermal, config.thermal, ThermalInput {
+        now_s: input.now_s,
+        temperature_centi_c: input.temperature_centi_c,
+        freshness: input.temperature_freshness,
+    })
+    if advanced || thermal_decision.status == .ThermalHold { next.thermal = thermal_decision.state }
+
+    let policy_thermal = match thermal_decision.status {
+        ThermalStatus.Unknown => ThermalState.Unknown,
+        ThermalStatus.Normal => ThermalState.Normal,
+        ThermalStatus.ThermalHold => ThermalState.Normal,
+    }
+    let policy_decision = policy_step(next.sailing, config.sailing, PolicyInput {
+        now_s: input.now_s,
+        level: input.level,
+        freshness: input.freshness,
+        power: input.power,
+        thermal: policy_thermal,
+        opted_out: false,
+    })
+    // A duplicate can report advice but must not change a later in-band decision.
+    if advanced && input.lifecycle != .Asleep { next.sailing = policy_decision.state }
+
+    let level_data_valid = match input.level {
+        .Some(value) => input.freshness == Freshness.Fresh
+            && input.power == PowerState.Connected
+            && value <= 100u64,
+        .None => false,
+    }
+    let advice = if policy_decision.advice == PolicyAdvice.Unavailable {
+        if level_data_valid && thermal_decision.status == ThermalStatus.ThermalHold {
+            PolicyAdvice.ThermalHold
+        } else {
+            PolicyAdvice.Unavailable
+        }
+    } else if thermal_decision.status == ThermalStatus.Unknown {
+        PolicyAdvice.Unavailable
+    } else if thermal_decision.status == ThermalStatus.ThermalHold {
+        PolicyAdvice.ThermalHold
+    } else {
+        policy_decision.advice
+    }
+
+    let capability_missing = input.capability == ControlCapability.Missing
+    if capability_missing {
+        advice = PolicyAdvice.Unavailable
+    }
+
+    let handshake_result = handshake_step(next.handshake, HandshakeContext {
+        now_s: input.now_s,
+        session_id: input.session_id,
+        advice,
+        deadline_s: config.handshake.pending_deadline_s,
+        advanced,
+        lifecycle: input.lifecycle,
+        no_request: wake_step,
+        readback: input.readback,
+        readback_freshness: input.readback_freshness,
+        readback_token: input.readback_token,
+    })
+    next.handshake = handshake_result.state
+    engine_decision(next, advice, handshake_result.request)
+}

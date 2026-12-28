@@ -279,10 +279,11 @@ test_mode() {
     test_suite 395
     # Keep the simulated policy in its own package, outside all app and CLI builds.
     STAGE="$WORK/policy-tests"; mkdir "$STAGE"
-    for f in package policy policy_tests; do
+    for f in package policy policy_tests engine engine_tests thermal thermal_matrix_tests \
+            top_up top_up_tests discharge discharge_tests ownership_tests schedule schedule_tests session_tests; do
         cp "$REPO/policy/$f.blood" "$STAGE/"
     done
-    test_suite 12
+    test_suite 69
     xcrun clang -fobjc-arc -mmacosx-version-min="$MACOS" -framework AppKit -framework UserNotifications \
         "$REPO/menubar/popover/notifications_test.m" -o "$WORK/test-notifications"
     nm -u "$WORK/test-notifications" > "$WORK/notification-imports"
