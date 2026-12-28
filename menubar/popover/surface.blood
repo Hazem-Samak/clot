@@ -21,6 +21,7 @@ priv struct Surface {
     show_load: bool,
     samples: std.ffi.Ptr<u8>,
     cycles: CycleSession,
+    charge_trend: ChargeTrend,
     power: PowerSnapshot,
     power_time: Option<(i64, i64)>,
     live_load: Option<i64>,
@@ -42,6 +43,7 @@ priv struct Surface {
 priv fn empty_surface() -> Surface {
     Surface {
         chart: null_obj(), hours: 6, show_load: false, samples: std.ffi.Ptr.null<u8>(),
+        charge_trend: empty_charge_trend(),
         cycles: empty_cycles(), power: no_power_snapshot(), power_time: .None, live_load: .None,
         settings: null_obj(), pop: null_obj(), reader: null_obj(),
         alerts: null_obj(), insights: null_obj(), insights_trends: false, trends_day: .None,
@@ -191,16 +193,19 @@ priv fn surface_render(ptr: std.ffi.Ptr<u8>) -> bool needs { PopSys, ClotSys, Ov
     if omitted && !state.stale && p.surface.pack_supported {
         data.temperature = pack_temperature()
     }
-    let estimate = estimate_text(state.reading, minutes)
+    let reliable = limit_context_current(state.stale, p.observed_ns, p.surface.blocked, p.surface.opened, now)
+    let time_hint = charge_time_hint(p.surface.charge_trend, state.reading, p.surface.current,
+        p.observed_ns, show, reliable)
+    // Avoid displaying two different charging destinations in the same view.
+    let estimate = if time_hint.is_empty() { estimate_text(state.reading, minutes) } else { "" }
+    let hint = if time_hint.is_empty() { surface_hint(p, now) } else { time_hint }
     let (health, cycles, temp) = details_text(data)
     let .Some(header) = overview_view(text, level, updated, OverviewDetails { health, cycles, temp, estimate }, show, POWER_ROW_HEIGHT) else { return false }
     defer ClotSys.objc_release(header)
     if !add_power_row(header, p.surface.live_load) { return false }
     let plugged = !state.stale && state.reading.external_power == .Connected
-    let reliable = !p.surface.blocked && current_session(p.surface.opened, now) &&
-        battery_current(state.stale, p.observed_ns, now)
     let page = guide_page(p.surface.guide, reliable, state.reading, p.surface.current)
-    let .Some(view) = pop_content(header, p.observer, p.surface.current, p.surface.choice, surface_hint(p, now), page, plugged) else { return false }
+    let .Some(view) = pop_content(header, p.observer, p.surface.current, p.surface.choice, hint, page, plugged) else { return false }
     defer ClotSys.objc_release(view)
     let .Some(vc) = surface_new(PopSys.controller_class()) else { return false }
     defer ClotSys.objc_release(vc)

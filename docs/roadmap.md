@@ -12,9 +12,9 @@ is an explicit opt-in.
   on one Mac. A [follow-up](phase-20-verification.md#follow-up-damaged-and-unsupported-history) covered damaged and
   unknown-format History files. [Phase 13](phase-13-verification.md) covered
   sleep/wake and a daily reminder on 0.11.9.
-- **Verified offline:** 0.12.1 (121) passes 570 tests per mode (44 menu/state,
-  23 CLI policy, 39 panel, 395 preview and 69 policy), both bridges, 99
-  charge-status cases, 62 PowerUI guards and the presentation and History
+- **Verified offline:** 0.12.1 (121) passes 588 tests per mode (44 menu/state,
+  23 CLI policy, 39 panel, 413 preview and 69 policy), both bridges, 99
+  charge-status cases, 24 unplugged power cases, 62 PowerUI guards and the presentation and History
   I/O fixtures. All four ad-hoc builds passed. Six `large_copy_struct`
   advisories remain: `AlertSession` since Phase 33 and the five listed in
   Phase 19. The [overnight review](overnight-review.md)

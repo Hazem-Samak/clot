@@ -474,6 +474,8 @@ priv fn handle_event(p_ptr: std.ffi.Ptr<u8>, start_event: u32, start_reading: Ba
         steps += 1u64
         let p = read_platform(p_ptr)
         if !p.alive { return true }
+        // A wake can arrive even if we missed the sleep notification.
+        if event == EV_WAKE { reset_charge_trend(mut p.surface) }
         let action = menu_transition(mut p.state, event, reading)
         // Record only completions accepted by the reducer. Sleep invalidates
         // an in-flight reading; late callbacks must leave a gap in history.
