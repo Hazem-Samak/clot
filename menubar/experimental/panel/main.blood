@@ -56,7 +56,7 @@ priv fn run_panel(inline_request: Option<ReviewRequest>) -> u8 needs { PanelSys,
         return 0u8
     }
     if !on_battery() {
-        show_notice("Unplug to change the limit", "This preview changes limits on battery power only. Disconnect your charger and any powered dock.")
+        show_notice("Check your power source", "Clot could not verify battery-only power. Disconnect the charger and any powered dock. If this continues, use System Settings → Battery → Charging.")
         return 0u8
     }
     if inline_request is .Some(request) {

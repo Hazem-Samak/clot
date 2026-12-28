@@ -331,6 +331,7 @@ test_mode() {
     sh "$REPO/menubar/experimental/charge-status/test.sh"
     for mode in dev release; do
         sh "$REPO/menubar/experimental/panel/fixtures/test.sh" "$mode"
+        sh "$REPO/menubar/experimental/panel/fixtures/unplugged/test.sh" "$mode"
         sh "$REPO/menubar/popover/fixtures/pack-service/test.sh" "$mode"
         sh "$REPO/menubar/popover/fixtures/window-presentation/test.sh" "$mode"
         sh "$REPO/menubar/popover/fixtures/history-io/test.sh" "$mode"

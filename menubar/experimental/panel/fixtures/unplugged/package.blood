@@ -1,0 +1,23 @@
+Package {
+    name: "limitpanel"
+    version: "0.0.0"
+    entry: "limitpanel.main"
+    ffi: Ffi {
+        symbols: [
+            "fixture_count", "fixture_start", "fixture_finish",
+            "IOPSCopyPowerSourcesInfo", "IOPSGetProvidingPowerSourceType",
+            "IOPSCopyPowerSourcesList", "IOPSGetPowerSourceDescription",
+            "CFArrayGetTypeID", "CFArrayGetCount", "CFArrayGetValueAtIndex",
+            "CFDictionaryGetTypeID", "CFDictionaryGetValue",
+            "CFBooleanGetTypeID", "CFBooleanGetValue",
+            "CFGetTypeID", "CFStringGetTypeID", "CFStringCreateWithCString",
+            "CFStringCompare", "CFRelease"
+        ]
+        macos: Link {
+            c_sources: ["fake.c"]
+            c_flags: ["-UNDEBUG", "-Wall", "-Wextra", "-Werror"]
+            frameworks: ["CoreFoundation"]
+        }
+    }
+    toolchain: "0.0.22"
+}

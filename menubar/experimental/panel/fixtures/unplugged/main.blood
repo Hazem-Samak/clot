@@ -1,0 +1,24 @@
+namespace limitpanel
+
+priv extern service FixtureSys {
+    fn count() -> u32 = "fixture_count";
+    fn start(scenario: u32) = "fixture_start";
+    fn finish() = "fixture_finish";
+}
+
+pub fn main() -> u8 {
+    provide { FixtureSys, PowerCheckSys } {
+        let count = FixtureSys.count().to_u64()
+        if count != 24 { return 255u8 }
+        // Switch back to a known good snapshot after every refusal.
+        for i in 0..count {
+            for scenario in [i, 0u64] {
+                FixtureSys.start(scenario.to_u32())
+                let accepted = on_battery()
+                FixtureSys.finish()
+                if accepted != (scenario == 0) { return (scenario + 1).to_u8() }
+            }
+        }
+        0u8
+    }
+}
