@@ -12,8 +12,8 @@ is an explicit opt-in.
   on one Mac. A [follow-up](phase-20-verification.md#follow-up-damaged-and-unsupported-history) covered damaged and
   unknown-format History files. [Phase 13](phase-13-verification.md) covered
   sleep/wake and a daily reminder on 0.11.9.
-- **Verified offline:** 0.12.1 (121) passes 614 tests per mode (44 menu/state,
-  23 CLI policy, 39 panel, 417 preview and 91 policy), both bridges, 99
+- **Verified offline:** 0.12.1 (121) passes 615 tests per mode (44 menu/state,
+  23 CLI policy, 39 panel, 418 preview and 91 policy), both bridges, 99
   charge-status cases, 24 unplugged power cases, 62 PowerUI guards and the presentation and History
   I/O fixtures. All four ad-hoc builds passed. Six `large_copy_struct`
   advisories remain: `AlertSession` since Phase 33 and the five listed in
@@ -550,6 +550,8 @@ preferences. The Phase 25 stability baseline is still `1460073`.
 - [x] Observe [charging toward 85%](plugged-in-charge-limit.md#phase-41-follow-up-charging-toward-85)
   after a second supervised raise from 80%. Charging stopped at a reported
   85% with the isolated app closed and AC still connected.
+- [x] Show how to check charging status when the battery reaches the saved
+  limit while macOS still reports charging. Test the guide offline.
 - [ ] Check repeatability, interruptions and override behavior before
   considering direct AC edits in the preview. Other transitions need
   separate verification.

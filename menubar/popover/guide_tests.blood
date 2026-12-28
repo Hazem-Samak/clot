@@ -139,6 +139,44 @@ test "guide requires current AC evidence and explains limits without assuming an
     assert GUIDE_LIMITS_BODY == "When plugged in, charging can resume after\na drop of more than 5 percentage points.\nmacOS may charge to 100% for calibration."
 }
 
+test "charging at the saved limit has its own open guide and no false positives" {
+    for current in [80u64, 85u64, 90u64, 95u64] {
+        let charging = guide_ac_reading(.Some(current), .Charging, .Connected)
+        assert guide_page(true, true, charging, current, false) == .ChargingAtLimit
+        assert guide_page(false, true, charging, current, false) == .Closed
+        assert guide_page(false, true, charging, current, true) == .Closed
+        assert guide_page(true, false, charging, current, false) == .General
+        assert guide_page(true, true, charging, current, true) == .Recovery
+        assert guide_page(true, true, charging, current + 1u64, false) == .General
+        let not_charging = guide_ac_reading(.Some(current), .NotCharging, .Connected)
+        assert guide_page(true, true, not_charging, current, false) == .AtLimit
+        assert guide_page(true, true, not_charging, current, true) == .Recovery
+        for state in [ChargeState.Charged, ChargeState.Discharging, ChargeState.Unknown] {
+            assert guide_page(true, true, guide_ac_reading(.Some(current), state, .Connected), current, false) == .General
+        }
+        for power in [ExternalPower.Disconnected, ExternalPower.Unknown] {
+            assert guide_page(true, true, guide_ac_reading(.Some(current), .Charging, power), current, false) == .General
+        }
+        for level in [current - 1u64, current + 1u64, 0u64, 100u64] {
+            let reading = guide_ac_reading(.Some(level), .Charging, .Connected)
+            let expected = if level > current && level <= 100u64 { GuidePage.AboveLimit } else { GuidePage.General }
+            assert guide_page(true, true, reading, current, false) == expected
+        }
+        assert guide_page(true, true, guide_ac_reading(.None, .Charging, .Connected), current, false) == .General
+        assert guide_page(true, true, guide_ac_reading(.Some(101u64), .Charging, .Connected), current, false) == .General
+    }
+    let at_full = guide_ac_reading(.Some(100u64), .Charging, .Connected)
+    assert guide_page(true, true, at_full, 100u64, false) == .General
+    assert guide_page(true, true, at_full, 100u64, true) == .Recovery
+    for current in [0u64, 1u64, 2u64, 79u64, 81u64, 99u64, 101u64, 105u64, std.u64.MAX] {
+        assert guide_page(true, true, guide_ac_reading(.Some(current), .Charging, .Connected), current, false) == .General
+    }
+    assert guide_page(true, true, at_full, 80u64, false) == .AboveLimit
+    assert GUIDE_CHARGING_TITLE == "Still charging at the limit?"
+    assert GUIDE_CHARGING_BODY.contains("Refresh to see if charging has stopped.")
+    assert !GUIDE_CHARGING_BODY.contains("Charge to Full Now")
+}
+
 test "lowering hint is no wider than the 100 percent hint" {
     let lowering = limit_guidance(100u64, 95u64, "")
     let hundred = limit_guidance(80u64, 100u64, "")
