@@ -1,0 +1,93 @@
+namespace policy
+
+// Independent cross-product over the mock ownership boundary.
+// At every state the only possible stop belongs to the current run.
+test "discharge cancellation can address only a fresh, matching session" {
+    let id = DischargeOwner { owner_id: 9, session_id: 2 }
+    let other = DischargeOwner { owner_id: 9, session_id: 3 }
+    let different = DischargeOwner { owner_id: 7, session_id: 2 }
+    let cap = DischargeCapability {
+        owner: id, config: DischargeConfig { floor: 30, target: 70, duration_s: 20 },
+        assumed_verified: true, expires_at_s: 200,
+    }
+    let request = DischargeRequest { capability: cap, consent: true }
+    let input = DischargeInput {
+        now_s: 100, awake: true, level: .Some(82), freshness: .Fresh,
+        power: .Connected, thermal: .Normal, active: .None, owner_freshness: .Fresh,
+    }
+    let pending = discharge_start(.Idle, request, input)
+    assert pending.intent == .StartSession(id)
+    input.now_s = 101
+    input.active = .Owner(id)
+    let running = discharge_step(pending.state, input)
+    assert running.state is .Active(_)
+    let seen = 0u64
+    let emitted = 0u64
+    for state in [pending.state, running.state] {
+        for readback in [DischargeOwnerReadback.None, .Unknown, .Owner(id), .Owner(other), .Owner(different)] {
+            for age in [Freshness.Fresh, .Unknown, .Stale] {
+                for now in [99u64,100u64,101u64,102u64,105u64,106u64,107u64,std.u64.MAX] {
+                    for conflict in [true,false] {
+                        input.now_s = now
+                        input.override_present = conflict
+                        input.owner_freshness = age
+                        input.active = readback
+                        input.cancelled = true
+                        let result = discharge_step(state, input)
+                        let last = if state == pending.state { 100u64 } else { 101u64 }
+                        let allowed = !conflict && age == .Fresh && readback == .Owner(id) &&
+                            now > last && now <= last + 5
+                        if allowed {
+                            assert result.intent == .StopSession(id)
+                            emitted += 1
+                        } else {
+                            assert result.intent == .None
+                            assert result.state is .Review(_)
+                        }
+                        assert discharge_step(result.state, input).intent == .None
+                        assert discharge_start(result.state, request, input).intent == .None
+                        seen += 1
+                    }
+                }
+            }
+        }
+    }
+    assert seen == 480
+    assert emitted == 6
+}
+
+test "a long session ends at the earlier deadline and cannot restart on late samples" {
+    let id = DischargeOwner { owner_id: 1, session_id: 1 }
+    for expiry in [900u64, 1800u64, 2700u64] {
+        let cap = DischargeCapability {
+            owner: id, config: DischargeConfig { floor: 25, target: 70, duration_s: 1800 },
+            assumed_verified: true, expires_at_s: expiry,
+        }
+        let request = DischargeRequest { capability: cap, consent: true }
+        let input = DischargeInput {
+            now_s: 0, awake: true, level: .Some(81), freshness: .Fresh,
+            power: .Connected, thermal: .Normal, active: .None, owner_freshness: .Fresh,
+        }
+        let start = discharge_start(.Idle, request, input)
+        assert start.intent == .StartSession(id)
+        let state = start.state
+        let deadline = if expiry < 1800 { expiry } else { 1800u64 }
+        for t in 1..=3600 {
+            input.now_s = t
+            input.active = if t <= deadline { DischargeOwnerReadback.Owner(id) } else { DischargeOwnerReadback.None }
+            let step = discharge_step(state, input)
+            if t < deadline {
+                assert step.state is .Active(_)
+                assert step.intent == .None
+            } else if t == deadline {
+                assert step.state is .Stopping(_, _)
+                assert step.intent == .StopSession(id)
+            } else {
+                assert step.state is .Stopped(_)
+                assert step.intent == .None
+                assert discharge_start(step.state, request, input).intent == .None
+            }
+            state = step.state
+        }
+    }
+}

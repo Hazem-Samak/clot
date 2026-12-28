@@ -1,0 +1,461 @@
+namespace policy
+
+priv fn discharge_test_owner() -> DischargeOwner {
+    DischargeOwner { owner_id: 7u64, session_id: 41u64 }
+}
+
+priv fn discharge_test_config() -> DischargeConfig {
+    DischargeConfig { floor: 20u64, target: 80u64, duration_s: 30u64 }
+}
+
+priv fn discharge_test_request(
+    owner: DischargeOwner,
+    config: DischargeConfig,
+    expires_at_s: u64,
+) -> DischargeRequest {
+    DischargeRequest {
+        capability: DischargeCapability {
+            assumed_verified: true,
+            owner,
+            config,
+            expires_at_s,
+        },
+        consent: true,
+    }
+}
+
+priv fn discharge_test_sample(now_s: u64, level: u64) -> DischargeInput {
+    DischargeInput {
+        now_s,
+        awake: true,
+        level: .Some(level),
+        freshness: Freshness.Fresh,
+        owner_freshness: Freshness.Fresh,
+        power: PowerState.Connected,
+        thermal: ThermalState.Normal,
+        active: DischargeOwnerReadback.None,
+    }
+}
+
+priv fn discharge_test_own_sample(
+    owner: DischargeOwner,
+    now_s: u64,
+    level: u64,
+) -> DischargeInput {
+    let input = discharge_test_sample(now_s, level)
+    input.active = DischargeOwnerReadback.Owner(owner)
+    input
+}
+
+priv fn discharge_test_ready_state(
+    owner: DischargeOwner,
+    config: DischargeConfig,
+    expires_at_s: u64,
+    start_level: u64,
+) -> DischargeState {
+    let request = discharge_test_request(owner, config, expires_at_s)
+    let started = discharge_start(DischargeState.Idle, request, discharge_test_sample(0u64, start_level))
+    assert started.state is .Starting(_)
+    assert started.intent == DischargeIntent.StartSession(owner)
+    let active = discharge_step(started.state, discharge_test_own_sample(owner, 1u64, start_level - 1u64))
+    assert active.state is .Active(_)
+    active.state
+}
+
+priv fn discharge_test_stopping_for(state: DischargeState, reason: DischargeStopReason) -> bool {
+    match state {
+        .Stopping(_, found) => found == reason,
+        _ => false,
+    }
+}
+
+priv fn discharge_test_stopped_for(state: DischargeState, reason: DischargeStopReason) -> bool {
+    match state {
+        .Stopped(found) => found == reason,
+        _ => false,
+    }
+}
+
+priv fn discharge_test_review_is(state: DischargeState, reason: DischargeReviewReason) -> bool {
+    match state {
+        .Review(found) => found == reason,
+        _ => false,
+    }
+}
+
+priv fn discharge_test_refused(
+    decision: DischargeDecision,
+    refusal: DischargeStartRefusal,
+) {
+    assert decision.refusal == .Some(refusal)
+    assert decision.state == DischargeState.Idle
+    assert decision.intent == DischargeIntent.None
+}
+
+priv fn discharge_test_expect_stop_then_verified(
+    state: DischargeState,
+    input: DischargeInput,
+    owner: DischargeOwner,
+    reason: DischargeStopReason,
+) {
+    let stopping = discharge_step(state, input)
+    assert discharge_test_stopping_for(stopping.state, reason)
+    assert stopping.intent == DischargeIntent.StopSession(owner)
+    let verification = discharge_test_sample(input.now_s + 1u64, 85u64)
+    let stopped = discharge_step(stopping.state, verification)
+    assert discharge_test_stopped_for(stopped.state, reason)
+    assert stopped.intent == DischargeIntent.None
+}
+
+test "start gates reject unchecked capability, override, unsafe data and ownership without change" {
+    let owner = discharge_test_owner()
+    let config = discharge_test_config()
+    let good_request = discharge_test_request(owner, config, 1000u64)
+    let good_input = discharge_test_sample(10u64, 90u64)
+
+    assert DischargeConfig.is_valid(config)
+    assert !DischargeConfig { floor: 19u64, target: 80u64, duration_s: 10u64 }.is_valid()
+    assert !DischargeConfig { floor: 80u64, target: 80u64, duration_s: 10u64 }.is_valid()
+    assert !DischargeConfig { floor: 20u64, target: 96u64, duration_s: 10u64 }.is_valid()
+    assert !DischargeConfig { floor: 20u64, target: 80u64, duration_s: 0u64 }.is_valid()
+    assert !DischargeConfig { floor: 20u64, target: 80u64, duration_s: 1801u64 }.is_valid()
+    assert DischargeConfig { floor: 20u64, target: 95u64, duration_s: 1800u64 }.is_valid()
+
+    let no_consent = good_request
+    no_consent.consent = false
+    discharge_test_refused(
+        discharge_start(DischargeState.Idle, no_consent, good_input),
+        .NoConsent,
+    )
+
+    let bad_config = discharge_test_request(
+        owner, DischargeConfig { floor: 10u64, target: 80u64, duration_s: 10u64 }, 1000u64)
+    discharge_test_refused(
+        discharge_start(DischargeState.Idle, bad_config, good_input), .InvalidConfig)
+
+    let unverified = good_request
+    unverified.capability.assumed_verified = false
+    discharge_test_refused(
+        discharge_start(DischargeState.Idle, unverified, good_input), .InvalidCapability)
+
+    let zero_id = discharge_test_request(
+        DischargeOwner { owner_id: 0u64, session_id: 41u64 }, config, 1000u64)
+    discharge_test_refused(
+        discharge_start(DischargeState.Idle, zero_id, good_input), .InvalidCapability)
+
+    let expired = discharge_test_request(owner, config, 10u64)
+    discharge_test_refused(
+        discharge_start(DischargeState.Idle, expired, good_input), .CapabilityExpired)
+
+    let overflow = discharge_test_request(owner, config, std.u64.MAX)
+    discharge_test_refused(
+        discharge_start(DischargeState.Idle, overflow, discharge_test_sample(std.u64.MAX - 5u64, 90u64)),
+        .TimeOutOfRange)
+
+    let overridden = good_input
+    overridden.override_present = true
+    discharge_test_refused(
+        discharge_start(DischargeState.Idle, good_request, overridden), .OverridePresent)
+
+    let asleep = good_input
+    asleep.awake = false
+    discharge_test_refused(
+        discharge_start(DischargeState.Idle, good_request, asleep), .Asleep)
+
+    let cancelled = good_input
+    cancelled.cancelled = true
+    discharge_test_refused(
+        discharge_start(DischargeState.Idle, good_request, cancelled), .Cancelled)
+
+    let unplugged = good_input
+    unplugged.power = PowerState.Disconnected
+    discharge_test_refused(
+        discharge_start(DischargeState.Idle, good_request, unplugged), .UnsafeConditions)
+
+    let hot = good_input
+    hot.thermal = ThermalState.Hot
+    discharge_test_refused(
+        discharge_start(DischargeState.Idle, good_request, hot), .UnsafeConditions)
+
+    let stale_battery = good_input
+    stale_battery.freshness = Freshness.Stale
+    discharge_test_refused(
+        discharge_start(DischargeState.Idle, good_request, stale_battery), .BatteryUnavailable)
+
+    let missing_level = good_input
+    missing_level.level = .None
+    discharge_test_refused(
+        discharge_start(DischargeState.Idle, good_request, missing_level), .BatteryUnavailable)
+
+    let stale_owner = good_input
+    stale_owner.owner_freshness = Freshness.Stale
+    discharge_test_refused(
+        discharge_start(DischargeState.Idle, good_request, stale_owner), .OwnerStale)
+
+    let unknown_owner = good_input
+    unknown_owner.active = DischargeOwnerReadback.Unknown
+    discharge_test_refused(
+        discharge_start(DischargeState.Idle, good_request, unknown_owner), .OwnershipUnknown)
+
+    let concurrent = good_input
+    concurrent.active = DischargeOwnerReadback.Owner(
+        DischargeOwner { owner_id: 9u64, session_id: 2u64 })
+    discharge_test_refused(
+        discharge_start(DischargeState.Idle, good_request, concurrent), .ConcurrentOwner)
+
+    discharge_test_refused(
+        discharge_start(DischargeState.Idle, good_request, discharge_test_sample(10u64, 20u64)),
+        .LevelAtOrBelowFloor)
+    discharge_test_refused(
+        discharge_start(DischargeState.Idle, good_request, discharge_test_sample(10u64, 80u64)),
+        .TargetReached)
+
+    let accepted = discharge_start(DischargeState.Idle, good_request, good_input)
+    assert accepted.state is .Starting(_)
+    assert accepted.intent == DischargeIntent.StartSession(owner)
+    assert accepted.refusal == .None
+
+    let again = discharge_start(accepted.state, good_request, discharge_test_sample(11u64, 90u64))
+    assert again.refusal == .Some(DischargeStartRefusal.AlreadySpent)
+    assert again.state == accepted.state
+    assert again.intent == DischargeIntent.None
+}
+
+test "pending start and active run never claim stop without confirmed ownership" {
+    let owner = discharge_test_owner()
+    let config = discharge_test_config()
+    let initial = DischargeState.Idle
+    let idle = discharge_step(initial, discharge_test_own_sample(owner, 0u64, 90u64))
+    assert idle.state == initial
+    assert idle.intent == DischargeIntent.None
+
+    let started = discharge_start(
+        initial, discharge_test_request(owner, config, 1000u64), discharge_test_sample(0u64, 90u64))
+    assert started.state is .Starting(_)
+    assert started.intent == DischargeIntent.StartSession(owner)
+
+    // Pending start + no owner is uncertainty (late-completion risk), never Stopped.
+    let pending_absent = discharge_step(started.state, discharge_test_sample(1u64, 89u64))
+    assert discharge_test_review_is(pending_absent.state, .OwnershipAbsent)
+    assert pending_absent.intent == DischargeIntent.None
+
+    let pending_unknown = discharge_test_sample(1u64, 89u64)
+    pending_unknown.active = DischargeOwnerReadback.Unknown
+    let pending_unknown_result = discharge_step(started.state, pending_unknown)
+    assert discharge_test_review_is(pending_unknown_result.state, .OwnershipUnknown)
+    assert pending_unknown_result.intent == DischargeIntent.None
+
+    let pending_foreign = discharge_test_sample(1u64, 89u64)
+    pending_foreign.active = DischargeOwnerReadback.Owner(
+        DischargeOwner { owner_id: 7u64, session_id: 99u64 })
+    let pending_foreign_result = discharge_step(started.state, pending_foreign)
+    assert discharge_test_review_is(pending_foreign_result.state, .ForeignOwner)
+    assert pending_foreign_result.intent == DischargeIntent.None
+
+    let active = discharge_step(started.state, discharge_test_own_sample(owner, 1u64, 89u64))
+    assert active.state is .Active(_)
+    assert active.intent == DischargeIntent.None
+
+    let absent = discharge_step(active.state, discharge_test_sample(2u64, 88u64))
+    assert discharge_test_review_is(absent.state, .OwnershipAbsent)
+    assert absent.intent == DischargeIntent.None
+
+    let unknown = discharge_test_own_sample(owner, 2u64, 88u64)
+    unknown.active = DischargeOwnerReadback.Unknown
+    let unknown_result = discharge_step(active.state, unknown)
+    assert discharge_test_review_is(unknown_result.state, .OwnershipUnknown)
+    assert unknown_result.intent == DischargeIntent.None
+
+    let foreign = discharge_test_own_sample(owner, 2u64, 88u64)
+    foreign.active = DischargeOwnerReadback.Owner(
+        DischargeOwner { owner_id: 9u64, session_id: 41u64 })
+    let foreign_result = discharge_step(active.state, foreign)
+    assert discharge_test_review_is(foreign_result.state, .ForeignOwner)
+    assert foreign_result.intent == DischargeIntent.None
+
+    let stale_owner = discharge_test_own_sample(owner, 2u64, 88u64)
+    stale_owner.owner_freshness = Freshness.Stale
+    let stale_result = discharge_step(active.state, stale_owner)
+    assert discharge_test_review_is(stale_result.state, .OwnershipStale)
+    assert stale_result.intent == DischargeIntent.None
+
+    let override_later = discharge_test_own_sample(owner, 2u64, 88u64)
+    override_later.override_present = true
+    let override_result = discharge_step(active.state, override_later)
+    assert discharge_test_review_is(override_result.state, .OverridePresent)
+    assert override_result.intent == DischargeIntent.None
+
+    // Cancellation/heat/invalid battery still cannot emit a stop without ownership.
+    let cancelling_unknown = discharge_test_own_sample(owner, 2u64, 88u64)
+    cancelling_unknown.active = DischargeOwnerReadback.Unknown
+    cancelling_unknown.cancelled = true
+    let cancelling_unknown_result = discharge_step(active.state, cancelling_unknown)
+    assert discharge_test_review_is(cancelling_unknown_result.state, .OwnershipUnknown)
+    assert cancelling_unknown_result.intent == DischargeIntent.None
+
+    let hot_foreign = discharge_test_own_sample(owner, 2u64, 88u64)
+    hot_foreign.active = DischargeOwnerReadback.Owner(
+        DischargeOwner { owner_id: 9u64, session_id: 2u64 })
+    hot_foreign.thermal = ThermalState.Hot
+    let hot_foreign_result = discharge_step(active.state, hot_foreign)
+    assert discharge_test_review_is(hot_foreign_result.state, .ForeignOwner)
+    assert hot_foreign_result.intent == DischargeIntent.None
+
+    let refused = discharge_start(
+        active.state, discharge_test_request(owner, config, 1000u64), discharge_test_sample(2u64, 90u64))
+    assert refused.refusal == .Some(DischargeStartRefusal.AlreadySpent)
+    assert refused.intent == DischargeIntent.None
+}
+
+test "confirmed ownership allows only session-specific stops and verified finish" {
+    let owner = discharge_test_owner()
+    let config = discharge_test_config()
+    let state = discharge_test_ready_state(owner, config, 1000u64, 90u64)
+
+    let asleep = discharge_test_own_sample(owner, 2u64, 88u64)
+    asleep.awake = false
+    discharge_test_expect_stop_then_verified(state, asleep, owner, .Asleep)
+
+    let hot = discharge_test_own_sample(owner, 2u64, 88u64)
+    hot.thermal = ThermalState.Hot
+    discharge_test_expect_stop_then_verified(state, hot, owner, .Thermal)
+
+    let stale = discharge_test_own_sample(owner, 2u64, 88u64)
+    stale.freshness = Freshness.Stale
+    discharge_test_expect_stop_then_verified(state, stale, owner, .StaleData)
+
+    let unknown = discharge_test_own_sample(owner, 2u64, 88u64)
+    unknown.freshness = Freshness.Unknown
+    discharge_test_expect_stop_then_verified(state, unknown, owner, .UnknownData)
+
+    let no_level = discharge_test_own_sample(owner, 2u64, 88u64)
+    no_level.level = .None
+    discharge_test_expect_stop_then_verified(state, no_level, owner, .UnknownData)
+
+    discharge_test_expect_stop_then_verified(
+        state, discharge_test_own_sample(owner, 2u64, 80u64), owner, .TargetReached)
+
+    discharge_test_expect_stop_then_verified(
+        state, discharge_test_own_sample(owner, 2u64, 20u64), owner, .FloorReached)
+
+    let unplugged = discharge_test_own_sample(owner, 2u64, 88u64)
+    unplugged.power = PowerState.Disconnected
+    discharge_test_expect_stop_then_verified(state, unplugged, owner, .PowerLost)
+
+    let power_unknown = discharge_test_own_sample(owner, 2u64, 88u64)
+    power_unknown.power = PowerState.Unknown
+    discharge_test_expect_stop_then_verified(state, power_unknown, owner, .UnknownData)
+
+    let cancelled = discharge_test_own_sample(owner, 2u64, 88u64)
+    cancelled.cancelled = true
+    let stopping = discharge_step(state, cancelled)
+    assert discharge_test_stopping_for(stopping.state, .Cancelled)
+    assert stopping.intent == DischargeIntent.StopSession(owner)
+
+    let short = DischargeConfig { floor: 20u64, target: 80u64, duration_s: 4u64 }
+    let short_state = discharge_test_ready_state(owner, short, 1000u64, 90u64)
+    discharge_test_expect_stop_then_verified(
+        short_state, discharge_test_own_sample(owner, 4u64, 85u64), owner, .DurationElapsed)
+
+    // A time gap dominates the deadline: uncertainty -> Review, never Stopped/stop.
+    let jumped = discharge_step(short_state, discharge_test_own_sample(owner, 10u64, 85u64))
+    assert discharge_test_review_is(jumped.state, .TimeUncertain)
+    assert jumped.intent == DischargeIntent.None
+
+    let cap_state = discharge_test_ready_state(owner, config, 4u64, 90u64)
+    discharge_test_expect_stop_then_verified(
+        cap_state, discharge_test_own_sample(owner, 4u64, 85u64), owner, .CapabilityExpired)
+}
+
+test "time and ownership freshness failures during a run fail closed to review" {
+    let owner = discharge_test_owner()
+    let state = discharge_test_ready_state(owner, discharge_test_config(), 1000u64, 90u64)
+
+    let equal = discharge_step(state, discharge_test_own_sample(owner, 1u64, 89u64))
+    assert discharge_test_review_is(equal.state, .TimeUncertain)
+    assert equal.intent == DischargeIntent.None
+
+    let regressed = discharge_step(state, discharge_test_own_sample(owner, 0u64, 89u64))
+    assert discharge_test_review_is(regressed.state, .TimeUncertain)
+    assert regressed.intent == DischargeIntent.None
+
+    let gap = discharge_step(state, discharge_test_own_sample(owner, 9u64, 89u64))
+    assert discharge_test_review_is(gap.state, .TimeUncertain)
+    assert gap.intent == DischargeIntent.None
+}
+
+test "stop verification needs fresh awake bounded authoritative None and stays one-shot" {
+    let owner = discharge_test_owner()
+    let config = discharge_test_config()
+    let state = discharge_test_ready_state(owner, config, 1000u64, 90u64)
+
+    let cancelled = discharge_test_own_sample(owner, 2u64, 88u64)
+    cancelled.cancelled = true
+    let stopping = discharge_step(state, cancelled)
+    assert discharge_test_stopping_for(stopping.state, .Cancelled)
+    assert stopping.intent == DischargeIntent.StopSession(owner)
+
+    let asleep = discharge_test_sample(3u64, 87u64)
+    asleep.awake = false
+    let asleep_result = discharge_step(stopping.state, asleep)
+    assert discharge_test_review_is(asleep_result.state, .NotAwake)
+    assert asleep_result.intent == DischargeIntent.None
+
+    let stale_owner = discharge_test_sample(3u64, 87u64)
+    stale_owner.owner_freshness = Freshness.Stale
+    let stale_owner_result = discharge_step(stopping.state, stale_owner)
+    assert discharge_test_review_is(stale_owner_result.state, .OwnershipStale)
+    assert stale_owner_result.intent == DischargeIntent.None
+
+    let unknown = discharge_test_sample(3u64, 87u64)
+    unknown.active = DischargeOwnerReadback.Unknown
+    let unknown_result = discharge_step(stopping.state, unknown)
+    assert discharge_test_review_is(unknown_result.state, .StopUnverified)
+    assert unknown_result.intent == DischargeIntent.None
+
+    let still_ours = discharge_step(stopping.state, discharge_test_own_sample(owner, 3u64, 87u64))
+    assert discharge_test_review_is(still_ours.state, .StopStillActive)
+    assert still_ours.intent == DischargeIntent.None
+    let after_review = discharge_step(still_ours.state, discharge_test_sample(4u64, 86u64))
+    assert discharge_test_review_is(after_review.state, .StopStillActive)
+    assert after_review.intent == DischargeIntent.None
+
+    let foreign = discharge_test_sample(3u64, 87u64)
+    foreign.active = DischargeOwnerReadback.Owner(
+        DischargeOwner { owner_id: 1u64, session_id: 2u64 })
+    let foreign_result = discharge_step(stopping.state, foreign)
+    assert discharge_test_review_is(foreign_result.state, .ForeignOwner)
+    assert foreign_result.intent == DischargeIntent.None
+
+    let overridden = discharge_test_sample(3u64, 87u64)
+    overridden.override_present = true
+    let overridden_result = discharge_step(stopping.state, overridden)
+    assert discharge_test_review_is(overridden_result.state, .OverridePresent)
+    assert overridden_result.intent == DischargeIntent.None
+
+    let equal_time = discharge_step(stopping.state, discharge_test_sample(2u64, 87u64))
+    assert discharge_test_review_is(equal_time.state, .TimeUncertain)
+    assert equal_time.intent == DischargeIntent.None
+
+    let gap = discharge_step(stopping.state, discharge_test_sample(9u64, 87u64))
+    assert discharge_test_review_is(gap.state, .TimeUncertain)
+    assert gap.intent == DischargeIntent.None
+
+    let verified = discharge_step(stopping.state, discharge_test_sample(3u64, 87u64))
+    assert discharge_test_stopped_for(verified.state, .Cancelled)
+    assert verified.intent == DischargeIntent.None
+
+    let stale_battery = discharge_test_sample(3u64, 87u64)
+    stale_battery.freshness = Freshness.Stale
+    let verified_despite_battery = discharge_step(stopping.state, stale_battery)
+    assert discharge_test_stopped_for(verified_despite_battery.state, .Cancelled)
+
+    let terminal = discharge_step(verified.state, discharge_test_own_sample(owner, 4u64, 86u64))
+    assert discharge_test_stopped_for(terminal.state, .Cancelled)
+    assert terminal.intent == DischargeIntent.None
+
+    let restart = discharge_start(
+        verified.state, discharge_test_request(owner, config, 1000u64), discharge_test_sample(4u64, 90u64))
+    assert restart.refusal == .Some(DischargeStartRefusal.AlreadySpent)
+    assert restart.intent == DischargeIntent.None
+}

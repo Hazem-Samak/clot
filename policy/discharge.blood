@@ -1,0 +1,237 @@
+namespace policy
+
+/// Synthetic offline bounds only; not a hardware or safety recommendation.
+pub const DISCHARGE_FLOOR_MIN: u64 = 20u64
+pub const DISCHARGE_TARGET_MAX: u64 = 95u64
+pub const DISCHARGE_DURATION_MAX_S: u64 = 1800u64
+pub const DISCHARGE_MAX_GAP_S: u64 = 5u64
+
+/// Bounded immutable plan copied into the controller at start.
+@derive(Copy, Eq, Show)
+pub struct DischargeConfig { pub floor: u64, pub target: u64, pub duration_s: u64 }
+
+/// Synthetic external owner/session identity; both ids must be nonzero.
+@derive(Copy, Eq, Show)
+pub struct DischargeOwner { pub owner_id: u64, pub session_id: u64 }
+
+/// Explicitly assumed-verified capability: boolean, owner/config binding and expiry.
+@derive(Copy, Eq, Show)
+pub struct DischargeCapability {
+    pub assumed_verified: bool, pub owner: DischargeOwner,
+    pub config: DischargeConfig, pub expires_at_s: u64,
+}
+
+/// Independent ownership readback from the simulated external discharge owner.
+@derive(Copy, Eq, Show)
+pub enum DischargeOwnerReadback { None, Owner(DischargeOwner), Unknown }
+
+/// Explicit synthetic readbacks. Battery freshness and ownership freshness differ.
+@derive(Copy, Eq, Show)
+pub struct DischargeInput {
+    pub now_s: u64, pub awake: bool, pub level: Option<u64>,
+    pub freshness: Freshness, pub owner_freshness: Freshness,
+    pub power: PowerState, pub thermal: ThermalState,
+    pub active: DischargeOwnerReadback,
+    pub override_present: bool = false, pub cancelled: bool = false,
+}
+
+/// One-shot request carrying explicit start consent.
+@derive(Copy, Eq, Show)
+pub struct DischargeRequest { pub capability: DischargeCapability, pub consent: bool }
+
+/// Pure session-scoped mock labels. No actuator consumes them.
+@derive(Copy, Eq, Show)
+pub enum DischargeIntent { None, StartSession(DischargeOwner), StopSession(DischargeOwner) }
+
+@derive(Copy, Eq, Show)
+pub enum DischargeStopReason {
+    Cancelled, Asleep, Thermal, StaleData, UnknownData,
+    TargetReached, FloorReached, PowerLost, DurationElapsed, CapabilityExpired,
+}
+
+@derive(Copy, Eq, Show)
+pub enum DischargeReviewReason {
+    OverridePresent, TimeUncertain, OwnershipStale, OwnershipUnknown,
+    OwnershipAbsent, ForeignOwner, StopStillActive, StopUnverified, NotAwake,
+}
+
+@derive(Copy, Eq, Show)
+pub enum DischargeStartRefusal {
+    AlreadySpent, NoConsent, InvalidConfig, InvalidCapability,
+    CapabilityExpired, TimeOutOfRange, OverridePresent, Asleep, Cancelled,
+    UnsafeConditions, BatteryUnavailable, OwnerStale, OwnershipUnknown,
+    ConcurrentOwner, LevelAtOrBelowFloor, TargetReached,
+}
+
+@derive(Copy, Eq, Show)
+pub struct DischargePlan {
+    owner: DischargeOwner, config: DischargeConfig,
+    session_deadline_s: u64, capability_deadline_s: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct DischargeRun { plan: DischargePlan, last_time_s: u64 }
+
+/// Single state encoding phase, immutable run data and terminal reason.
+@derive(Copy, Eq, Show)
+pub enum DischargeState {
+    Idle, Starting(DischargeRun), Active(DischargeRun),
+    Stopping(DischargeRun, DischargeStopReason),
+    Stopped(DischargeStopReason), Review(DischargeReviewReason),
+}
+
+@derive(Eq, Show)
+pub struct DischargeDecision {
+    pub state: DischargeState,
+    pub intent: DischargeIntent,
+    pub refusal: Option<DischargeStartRefusal>,
+}
+
+pub fn DischargeConfig.is_valid(config: DischargeConfig) -> bool {
+    config.floor >= DISCHARGE_FLOOR_MIN && config.floor < config.target
+        && config.target <= DISCHARGE_TARGET_MAX
+        && config.duration_s > 0u64 && config.duration_s <= DISCHARGE_DURATION_MAX_S
+}
+
+priv fn discharge_owner_valid(owner: DischargeOwner) -> bool {
+    owner.owner_id != 0u64 && owner.session_id != 0u64
+}
+
+priv fn discharge_result(state: DischargeState, intent: DischargeIntent) -> DischargeDecision {
+    DischargeDecision { state, intent, refusal: .None }
+}
+
+priv fn discharge_refused(state: DischargeState, refusal: DischargeStartRefusal) -> DischargeDecision {
+    DischargeDecision { state, intent: .None, refusal: .Some(refusal) }
+}
+
+priv fn discharge_review(reason: DischargeReviewReason) -> DischargeDecision {
+    discharge_result(.Review(reason), .None)
+}
+
+priv fn discharge_stop(run: DischargeRun, reason: DischargeStopReason) -> DischargeDecision {
+    discharge_result(DischargeState.Stopping(run, reason), DischargeIntent.StopSession(run.plan.owner))
+}
+
+priv fn discharge_deadline_reason(plan: DischargePlan, now_s: u64) -> Option<DischargeStopReason> {
+    let cap = plan.capability_deadline_s
+    let session = plan.session_deadline_s
+    if now_s < (if cap < session { cap } else { session }) { return .None }
+    if cap <= session { .Some(.CapabilityExpired) } else { .Some(.DurationElapsed) }
+}
+
+/// Explicit one-shot start. No side effects; refusals keep the input state.
+pub fn discharge_start(
+    state: DischargeState,
+    request: DischargeRequest,
+    input: DischargeInput,
+) -> DischargeDecision {
+    if state != DischargeState.Idle { return discharge_refused(state, .AlreadySpent) }
+    let cap = request.capability
+    if !request.consent { return discharge_refused(state, .NoConsent) }
+    if !cap.config.is_valid() { return discharge_refused(state, .InvalidConfig) }
+    if !cap.assumed_verified || !discharge_owner_valid(cap.owner) {
+        return discharge_refused(state, .InvalidCapability)
+    }
+    if input.now_s >= cap.expires_at_s { return discharge_refused(state, .CapabilityExpired) }
+    if input.now_s > std.u64.MAX - cap.config.duration_s {
+        return discharge_refused(state, .TimeOutOfRange)
+    }
+    if input.override_present { return discharge_refused(state, .OverridePresent) }
+    if !input.awake { return discharge_refused(state, .Asleep) }
+    if input.cancelled { return discharge_refused(state, .Cancelled) }
+    if input.power != PowerState.Connected || input.thermal != ThermalState.Normal {
+        return discharge_refused(state, .UnsafeConditions)
+    }
+    if input.freshness != Freshness.Fresh {
+        return discharge_refused(state, .BatteryUnavailable)
+    }
+    let .Some(level) = input.level else {
+        return discharge_refused(state, .BatteryUnavailable)
+    }
+    if level > 100u64 { return discharge_refused(state, .BatteryUnavailable) }
+    if input.owner_freshness != Freshness.Fresh { return discharge_refused(state, .OwnerStale) }
+    if input.active == DischargeOwnerReadback.Unknown {
+        return discharge_refused(state, .OwnershipUnknown)
+    }
+    if input.active != DischargeOwnerReadback.None {
+        return discharge_refused(state, .ConcurrentOwner)
+    }
+    if level <= cap.config.floor { return discharge_refused(state, .LevelAtOrBelowFloor) }
+    if level <= cap.config.target { return discharge_refused(state, .TargetReached) }
+    let plan = DischargePlan {
+        owner: cap.owner, config: cap.config,
+        session_deadline_s: input.now_s + cap.config.duration_s,
+        capability_deadline_s: cap.expires_at_s,
+    }
+    let run = DischargeRun { plan, last_time_s: input.now_s }
+    discharge_result(DischargeState.Starting(run), DischargeIntent.StartSession(cap.owner))
+}
+
+/// One pure step. Time gaps/regressions, override and uncertain ownership fail closed.
+pub fn discharge_step(state: DischargeState, input: DischargeInput) -> DischargeDecision {
+    match state {
+        .Idle => discharge_result(state, .None),
+        .Starting(run) => discharge_running(run, input),
+        .Active(run) => discharge_running(run, input),
+        .Stopping(run, reason) => discharge_stopping(run, reason, input),
+        .Stopped(_) => discharge_result(state, .None),
+        .Review(_) => discharge_result(state, .None),
+    }
+}
+
+priv fn discharge_running(run: DischargeRun, input: DischargeInput) -> DischargeDecision {
+    let plan = run.plan
+    if input.now_s <= run.last_time_s
+        || input.now_s - run.last_time_s > DISCHARGE_MAX_GAP_S
+    {
+        return discharge_review(.TimeUncertain)
+    }
+    if input.override_present { return discharge_review(.OverridePresent) }
+    if input.owner_freshness != Freshness.Fresh { return discharge_review(.OwnershipStale) }
+    let owner = match input.active {
+        .Unknown => return discharge_review(.OwnershipUnknown),
+        .None => return discharge_review(.OwnershipAbsent),
+        .Owner(found) => found,
+    }
+    if owner != plan.owner { return discharge_review(.ForeignOwner) }
+    let next = DischargeRun { plan, last_time_s: input.now_s }
+    if input.cancelled { return discharge_stop(next, .Cancelled) }
+    let deadline = discharge_deadline_reason(plan, input.now_s)
+    if deadline is .Some(reason) { return discharge_stop(next, reason) }
+    if !input.awake { return discharge_stop(next, .Asleep) }
+    if input.freshness == Freshness.Stale { return discharge_stop(next, .StaleData) }
+    if input.freshness != Freshness.Fresh { return discharge_stop(next, .UnknownData) }
+    let .Some(level) = input.level else { return discharge_stop(next, .UnknownData) }
+    if level > 100u64 { return discharge_stop(next, .UnknownData) }
+    if input.power == PowerState.Disconnected { return discharge_stop(next, .PowerLost) }
+    if input.power != PowerState.Connected { return discharge_stop(next, .UnknownData) }
+    if input.thermal == ThermalState.Hot { return discharge_stop(next, .Thermal) }
+    if input.thermal != ThermalState.Normal { return discharge_stop(next, .UnknownData) }
+    if level <= plan.config.floor { return discharge_stop(next, .FloorReached) }
+    if level <= plan.config.target { return discharge_stop(next, .TargetReached) }
+    discharge_result(DischargeState.Active(next), .None)
+}
+
+priv fn discharge_stopping(
+    run: DischargeRun,
+    reason: DischargeStopReason,
+    input: DischargeInput,
+) -> DischargeDecision {
+    if input.now_s <= run.last_time_s
+        || input.now_s - run.last_time_s > DISCHARGE_MAX_GAP_S
+    {
+        return discharge_review(.TimeUncertain)
+    }
+    if input.override_present { return discharge_review(.OverridePresent) }
+    if !input.awake { return discharge_review(.NotAwake) }
+    if input.owner_freshness != Freshness.Fresh { return discharge_review(.OwnershipStale) }
+    match input.active {
+        .None => discharge_result(DischargeState.Stopped(reason), .None),
+        .Unknown => discharge_review(.StopUnverified),
+        .Owner(found) => {
+            if found == run.plan.owner { discharge_review(.StopStillActive) }
+            else { discharge_review(.ForeignOwner) }
+        }
+    }
+}
