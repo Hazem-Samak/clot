@@ -131,6 +131,23 @@ priv fn observe_heat(
     false
 }
 
+// Popover warning from the same opt-in charging sample shared with notifications.
+// It stays visible while hot even before the first banner or after hysteresis
+// mutes later ones; it never claims prevention, pause, safety or banner success.
+priv fn heat_warning(
+    prefs: HeatPrefs,
+    supported: bool,
+    reading: BatteryReading,
+    fresh: bool,
+    centi: Option<i64>,
+) -> str {
+    if !heat_requested(prefs, supported, reading, !fresh) { return "" }
+    let .Some(raw) = centi else { return "" }
+    if raw < HEAT_MIN_RAW_CENTI || raw > HEAT_MAX_RAW_CENTI { return "" }
+    if raw < prefs.threshold * HEAT_CENTI_PER_C { return "" }
+    "Charging · At or above ${prefs.threshold}°C"
+}
+
 // The host check is cached at startup, before the first battery event.
 priv fn heat_requested(prefs: HeatPrefs, supported: bool, reading: BatteryReading, stale: bool) -> bool {
     !stale && supported && prefs.enabled && heat_threshold_valid(prefs.threshold) &&

@@ -288,3 +288,89 @@ test "temperature snapshot requires matching AC, present battery and consistent 
     sample.present = .None
     assert !heat_source_matches(reading, sample)
 }
+
+test "heat warning requires opt-in, support, freshness and coherent charging" {
+    let p = heat_t_prefs(true, 35i64)
+    let reading = BatteryReading { percentage: .Some(77u64), charging: .Charging, external_power: .Connected }
+    assert heat_warning(p, true, reading, true, .Some(3500i64)) == "Charging · At or above 35°C"
+    assert heat_warning(heat_t_prefs(true, 45i64), true, reading, true, .Some(4500i64)) == "Charging · At or above 45°C"
+    assert heat_warning(default_heat(), true, reading, true, .Some(3500i64)).is_empty()
+    assert heat_warning(p, false, reading, true, .Some(3500i64)).is_empty()
+    assert heat_warning(p, true, reading, false, .Some(3500i64)).is_empty()
+    assert heat_warning(p, true, reading, true, .None).is_empty()
+    for bad in [std.i64.MIN, -1i64, 0i64, 34i64, 46i64, 100i64, std.i64.MAX] {
+        assert heat_warning(heat_t_prefs(true, bad), true, reading, true, .Some(10000i64)).is_empty()
+    }
+    let saved = reading
+    for state in [ChargeState.NotCharging, ChargeState.Charged, ChargeState.Discharging, ChargeState.Unknown] {
+        reading.charging = state
+        assert heat_warning(p, true, reading, true, .Some(4000i64)).is_empty()
+    }
+    reading.charging = .Charging
+    reading.external_power = .Disconnected
+    assert heat_warning(p, true, reading, true, .Some(3500i64)).is_empty()
+    reading = saved
+    reading.percentage = .Some(101u64)
+    assert heat_warning(p, true, reading, true, .Some(3500i64)).is_empty()
+    reading.percentage = .None
+    assert heat_warning(p, true, reading, true, .Some(3500i64)).is_empty()
+}
+
+test "heat warning compares exact valid raw centi and uses the configured threshold" {
+    let reading = BatteryReading { percentage: .Some(77u64), charging: .Charging, external_power: .Connected }
+    let index: i64 = 0i64
+    while index <= 10i64 {
+        let .Some(threshold) = heat_choice(index) else {
+            assert false
+            return
+        }
+        let p = heat_t_prefs(true, threshold)
+        let exact = threshold * 100i64
+        assert heat_warning(p, true, reading, true, .Some(exact)) == "Charging · At or above ${threshold}°C"
+        assert heat_warning(p, true, reading, true, .Some(exact - 1i64)).is_empty()
+        index += 1i64
+    }
+    let p = heat_t_prefs(true, 35i64)
+    assert heat_warning(p, true, reading, true, .Some(-4000i64)).is_empty()
+    for bad in [std.i64.MIN, -4001i64, 10001i64, std.i64.MAX] {
+        assert heat_warning(p, true, reading, true, .Some(bad)).is_empty()
+    }
+    let upper = heat_t_prefs(true, 45i64)
+    assert heat_warning(upper, true, reading, true, .Some(10000i64)) == "Charging · At or above 45°C"
+}
+
+test "heat warning remains visible on first hot sample and while hysteresis mutes banners" {
+    let p = heat_t_prefs(true, 35i64)
+    let reading = BatteryReading { percentage: .Some(77u64), charging: .Charging, external_power: .Connected }
+    let warning = "Charging · At or above 35°C"
+    let s = empty_heat()
+
+    // First hot charging sample seeds the baseline without a banner, but warns.
+    let first: Option<i64> = .Some(3500i64)
+    assert !observe_heat(mut s, p, first)
+    assert heat_warning(p, true, reading, true, first) == warning
+
+    // The alert banner fires once; the warning stays visible.
+    let firing: Option<i64> = .Some(3500i64)
+    assert observe_heat(mut s, p, firing)
+    assert heat_warning(p, true, reading, true, firing) == warning
+
+    // Later hot samples are muted by the latch yet still warn.
+    let latched: Option<i64> = .Some(3600i64)
+    assert !observe_heat(mut s, p, latched)
+    assert heat_warning(p, true, reading, true, latched) == warning
+    let shallow: Option<i64> = .Some(3400i64)
+    assert !observe_heat(mut s, p, shallow)
+    assert heat_warning(p, true, reading, true, shallow).is_empty()
+    let hot_again: Option<i64> = .Some(3500i64)
+    assert !observe_heat(mut s, p, hot_again)
+    assert heat_warning(p, true, reading, true, hot_again) == warning
+
+    // Reaching the 2°C rearm boundary clears the hot warning; the next hot sample warns.
+    let cool: Option<i64> = .Some(3300i64)
+    assert !observe_heat(mut s, p, cool)
+    assert heat_warning(p, true, reading, true, cool).is_empty()
+    let rearmed: Option<i64> = .Some(3500i64)
+    assert observe_heat(mut s, p, rearmed)
+    assert heat_warning(p, true, reading, true, rearmed) == warning
+}

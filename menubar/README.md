@@ -694,6 +694,18 @@ Clot cannot verify when macOS will offer that action. Afterward, check
 that a test on macOS 27.2 left the setting at 100% after reconnecting.
 Clot hasn't verified this behavior on macOS 27.3.
 
+**Check the saved limit.** Open the popover before charging to full, then
+reopen it or press **⌘R** afterward. If the saved limit differs, Clot shows
+both readings, for example **Saved limit: 85% → 100%**. An unchanged check
+clears the comparison, except at 100%, where Clot keeps a reminder to check
+the setting. A first reading of 100% asks whether you intended it.
+
+The comparison uses fresh, visible checks during this launch. Results arriving
+ten seconds or more after the read started are discarded. The notice expires
+with the battery reading or limit review, each valid for under a minute.
+Clot cannot tell who changed a setting or whether it will revert. It never
+restores a previous value automatically.
+
 Click the info button beside **Charge Limit** or press **⌘I** to show or
 hide these instructions, even while plugged in. Selecting a new **100%**
 limit also shows the guide. Confirming that selection requests a change
@@ -765,6 +777,10 @@ settings can also affect delivery.
   least 2 °C below the threshold first. Stopping charge, missing readings,
   sleep or a threshold edit resets the baseline. This does not pause charging.
   The threshold is a personal reminder, not a hardware safety rating.
+  The popover shows a warning from the first qualifying sample, even if
+  macOS displays no banner or **Show Battery Details** is off. The warning
+  shows your threshold. It clears on a cooler or missing reading, when
+  charging stops, or when the sample is a minute old.
 
 **Quiet hours** and **Cooldown** apply only to **Charging Started** and
 **Charging Stopped**. Both default to Off. Changing either setting leaves
@@ -1036,12 +1052,12 @@ automatic updates.
 ## Verification scope
 
 `./menubar/build.sh --test` runs **44 menu/state and presentation, 23 isolated
-CLI policy, 39 panel, 429 preview and 91 isolated
+CLI policy, 39 panel, 438 preview and 91 isolated
 [policy](../policy/README.md)** tests in development and release modes. The CLI
 stage copies only `battery.blood`, `report.blood` and `battery_tests.blood`,
 with no `power_sources.blood`, `PowerSourcesSys` or FFI manifest. They use
 synthetic values and do not open a power source or touch the network. The
-0.12.1 run passed 44/23/39/429/91 in development
+0.12.1 run passed 44/23/39/438/91 in development
 and release with zero skips, plus both bridges, 99 charge-status cases, 24 unplugged power scenarios and 62
 fake PowerUI cases. The presentation and History I/O fixtures passed
 in both modes. The optional [layout check](popover/fixtures/layout/README.md)

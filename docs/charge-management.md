@@ -11,11 +11,19 @@ adds optional controls. These results apply to Mac16,12, arm64, macOS 27.3
 | Change a limit | Clot confirms edits on battery. On AC, **Open Battery Settings…** opens the macOS pane for manual edits under **Charging**. | Live navigation and safe direct edits on AC. |
 | Pick two thresholds | Optional local reminders for plugging in and unplugging. They work independently of the native limit. | Automatic pause/resume, including below 80%. |
 | Charge to full once | Use the macOS battery menu's **Charge to Full Now** when offered. | An in-app override with verified expiration. Choosing 100% in the picker changes the saved target and has only been simulated. |
-| Watch heat | Temperature display and optional charging alerts on the tested host. | Reliable pause and recovery under thermal pressure. |
+| Watch heat | Temperature display, optional charging alerts and a warning in the open popover. | Reliable pause and recovery under thermal pressure. |
 | Estimate time to the limit | The preview projects the recent charging rate to a freshly read 80–95% setting. See [time to your saved limit](../menubar/README.md#time-to-your-saved-limit). | Accuracy across adapters, changing loads and charging slowdowns. |
 | Plan charging | One [daily or weekly reminder](../menubar/README.md#charge-reminder) with an optional planned percentage. | Scheduled changes, including how missed times are handled. |
 | Discharge while plugged in | No discharge command. Lowering the saved limit can affect how macOS uses battery power. | A separately owned session with a safe floor, expiry and confirmed stop. |
 | Explain charging above the limit | The preview guide (⌘I) explains possible causes and how to check the saved setting. | Clot cannot identify a calibration cycle or initiate one. |
+
+### Check the limit after charging to full
+
+Open the preview before and after **Charge to Full Now** during the same
+launch. If the saved limit changed, the popover shows both values. At 100%,
+it keeps a reminder to verify the setting on each fresh check. Confirm your
+preferred value in **System Settings → Battery → Charging**. The comparison
+is kept in memory and cannot determine whether a change is temporary.
 
 ### If a change is unconfirmed
 
@@ -114,8 +122,11 @@ the threshold can warn once, then the reading must fall at least 2 °C below
 the threshold to rearm. A missing sample, interrupted charge or sleep
 starts a new baseline. An alert can include a simultaneous limit or unplug
 reminder. Notification Center may retain the chosen threshold and level.
-No extra timer runs. Events can miss temperature changes, and delivery
-depends on macOS. This feature cannot suspend or resume charging.
+The open popover can show the warning on the very first qualifying sample.
+It reuses the alert reading and schedules a redraw when the reading expires
+after one minute. No background temperature polling is added. Events can
+miss temperature changes, and delivery depends on macOS. This feature
+cannot suspend or resume charging.
 
 ## Before enabling more control
 

@@ -16,6 +16,8 @@ priv struct Surface {
     alert_session: AlertSession,
     heat: HeatPrefs,
     heat_session: HeatSession,
+    heat_centi: Option<i64>,
+    limit_watch: LimitWatch,
     chart: Obj,
     hours: u64,
     show_load: bool,
@@ -51,7 +53,8 @@ priv fn empty_surface() -> Surface {
         settings: null_obj(), pop: null_obj(), reader: null_obj(),
         alerts: null_obj(), insights: null_obj(), insights_trends: false, trends_day: .None,
         onboarding: null_obj(), onboarding_step: 0u64, alert_prefs: default_alerts(), alert_session: empty_alert_session(),
-        heat: default_heat(), heat_session: empty_heat(),
+        heat: default_heat(), heat_session: empty_heat(), heat_centi: .None,
+        limit_watch: empty_limit_watch(),
         opened: 0, current: 0, choice: 0, guide: false, pack_supported: false, blocked: false, history_state: .Missing, history_v1_crc: 0u32, history_save_failed: false, history_inspect: -1i64,
     }
 }
@@ -214,11 +217,14 @@ priv fn surface_render(ptr: std.ffi.Ptr<u8>) -> bool needs { PopSys, ClotSys, Ov
     let estimate = if time_hint.is_empty() { estimate_text(state.reading, minutes) } else { "" }
     let hint = if time_hint.is_empty() { surface_hint(p, now) } else { time_hint }
     let (health, cycles, temp) = details_text(data)
-    let plan = plan_status(p, show && reliable)
-    let .Some(header) = overview_view(text, level, updated, OverviewDetails { health, cycles, temp, estimate }, show, power_header_height(plan)) else { return false }
+    let heat = heat_warning(p.surface.heat, p.surface.pack_supported, state.reading,
+        battery_current(state.stale, p.observed_ns, now), p.surface.heat_centi)
+    let limit = limit_watch_text(p.surface.limit_watch, p.surface.current, reliable)
+    let notes = ChargeNotes { heat, limit, plan: plan_status(p, show && reliable) }
+    let .Some(header) = overview_view(text, level, updated, OverviewDetails { health, cycles, temp, estimate }, show, power_header_height(notes)) else { return false }
     defer ClotSys.objc_release(header)
     let flow: Option<i64> = if battery_current(state.stale, p.observed_ns, now) { p.surface.live_battery } else { .None }
-    if !add_plan_row(header, plan) || !add_power_row(header, p.surface.live_load, flow) { return false }
+    if !add_charge_notes(header, notes) || !add_power_row(header, p.surface.live_load, flow) { return false }
     let plugged = !state.stale && state.reading.external_power == .Connected
     let page = guide_page(p.surface.guide, reliable, state.reading, p.surface.current, p.surface.blocked)
     let .Some(view) = pop_content(header, p.observer, p.surface.current, p.surface.choice, hint, page, plugged, p.surface.blocked) else { return false }
@@ -227,6 +233,19 @@ priv fn surface_render(ptr: std.ffi.Ptr<u8>) -> bool needs { PopSys, ClotSys, Ov
     defer ClotSys.objc_release(vc)
     PopSys.controller_view(vc, view)
     PopSys.set_controller(p.surface.pop, vc)
+    // Redraw at the original deadline even when no limit reader is available.
+    // Expiring a heat warning must never postpone the review timeout.
+    let expiry = ClotSys.sel_register_name(c"clotExpire:").raw
+    PopSys.cancel_timer(PopSys.base_class(), p.observer, expiry, p.surface.pop)
+    let opened = if offered(p.surface.current) { p.surface.opened } else { 0u64 }
+    let tracks_battery = !notes.heat.is_empty() || !notes.limit.is_empty() || !notes.plan.is_empty()
+    let observed = if tracks_battery { p.observed_ns } else { 0u64 }
+    if next_surface_expiry(opened, observed, now) is .Some(remaining) {
+        let finished = ClotSys.clock_monotonic_ns(CLOCK_MONOTONIC_ID)
+        let elapsed = if finished >= now { finished - now } else { remaining }
+        let delay = if elapsed < remaining { remaining - elapsed } else { 0u64 }
+        PopSys.schedule(p.observer, expiry, p.surface.pop, delay.to_f64() / 1_000_000_000.0f64)
+    }
     true
 }
 
@@ -262,16 +281,21 @@ priv fn surface_result(ptr: std.ffi.Ptr<u8>, task: Obj) needs { ClotSys, PopSys,
     if task.raw == 0 || task.raw != p.surface.reader.raw { return }
     let now = ClotSys.clock_monotonic_ns(CLOCK_MONOTONIC_ID)
     let running = ClotLauncherSys.is_running(task)
-    if running && now >= p.surface.opened && now - p.surface.opened < 10_000_000_000u64 {
+    let timely = limit_reader_current(p.surface.opened, now)
+    if running && timely {
         schedule_result(p.observer, task)
         return
     }
-    let value = if running { 0u64 } else {
+    let value = if running || !timely || p.surface.blocked { 0u64 } else {
         read_result(ClotLauncherSys.termination_status(task), PopSys.exit_reason(task))
     }
     p.surface.reader = null_obj()
     p.surface.current = value
     p.surface.choice = value
+    // A result arriving after dismissal should not consume the next visible comparison.
+    let visible = p.surface.pop.raw != 0 && PopSys.shown(p.surface.pop)
+    let reliable = limit_context_current(p.state.stale, p.observed_ns, p.surface.blocked, p.surface.opened, now)
+    observe_limit(mut p.surface.limit_watch, value, visible && timely && reliable)
     prime_alerts(mut p.surface, p.state)
     write_platform(ptr, p)
     ClotSys.objc_release(task)
@@ -344,15 +368,6 @@ priv fn surface_open(ptr: std.ffi.Ptr<u8>, button: Obj, refresh: bool) needs { C
     if !surface_render(ptr) {
         surface_fallback(p)
         return
-    }
-    let expiry = ClotSys.sel_register_name(c"clotExpire:").raw
-    PopSys.cancel_timer(PopSys.base_class(), p.observer, expiry, p.surface.pop)
-    if p.surface.reader.raw != 0 {
-        let now = ClotSys.clock_monotonic_ns(CLOCK_MONOTONIC_ID)
-        if current_session(p.surface.opened, now) {
-            let remaining = 60_000_000_000u64 - (now - p.surface.opened)
-            PopSys.schedule(p.observer, expiry, p.surface.pop, remaining.to_f64() / 1_000_000_000.0f64)
-        }
     }
     if !refresh {
         PopSys.animate(p.surface.pop, motion_enabled())
@@ -438,11 +453,16 @@ fn surface_action_imp(this: std.ffi.Ptr<u8>, cmd: Sel, sender: Obj) {
         } else if cmd.raw == ClotSys.sel_register_name(c"clotPowerTick:").raw {
             power_tick(ptr, sender)
         } else if cmd.raw == ClotSys.sel_register_name(c"clotPowerStop:").raw {
-            if PopSys.notification_object(sender).raw == p.surface.pop.raw { stop_power(p.observer, p.surface.pop) }
+            if PopSys.notification_object(sender).raw == p.surface.pop.raw {
+                stop_power(p.observer, p.surface.pop)
+                PopSys.cancel_timer(PopSys.base_class(), p.observer, ClotSys.sel_register_name(c"clotExpire:").raw, p.surface.pop)
+            }
         } else if cmd.raw == ClotSys.sel_register_name(c"clotReadFinished:").raw {
             surface_result(ptr, sender)
         } else if cmd.raw == ClotSys.sel_register_name(c"clotExpire:").raw {
-            if offered(p.surface.current) { update_surface(ptr) }
+            if sender.raw == p.surface.pop.raw && sender.raw != 0 && PopSys.shown(sender) {
+                if !surface_render(ptr) { surface_fallback(p) }
+            }
         } else if cmd.raw == ClotSys.sel_register_name(c"clotPalette:").raw {
             if read_theme() == 0 {
                 if p.surface.settings.raw != 0 && PopSys.window_visible(p.surface.settings) { let _ = paint_settings(p) }
