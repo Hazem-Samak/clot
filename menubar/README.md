@@ -115,6 +115,10 @@ returns a valid percentage. An invalid result starts the 5-second and then
 30-second retry again. Recovery depends on macOS delivering a wake
 notification; Clot cannot guarantee that every missed sample is recovered.
 
+When a power update arrives after a failed manual refresh, Clot cancels the
+retry timer even if it can reuse an earlier queued refresh. A delayed retry
+callback cannot start an extra read while that refresh is pending.
+
 The menu-bar hint, tooltip and accessibility label report the current state
 rather than promising recovery:
 
