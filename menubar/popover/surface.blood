@@ -139,6 +139,24 @@ priv fn surface_ready(p: Platform, now: u64) -> bool {
         p.state.reading.percentage.is_some() && !p.surface.blocked
 }
 
+// Resolve a uniquely tagged control in the current visible popover content, never a stale view.
+priv fn surface_control(pop: Obj, tag: i64) -> Option<Obj> needs { PopSys } {
+    if pop.raw == 0u64 || !PopSys.shown(pop) { return .None }
+    let .Some(controller) = PopSys.current_controller(pop) else { return .None }
+    let .Some(view) = PopSys.current_view(controller) else { return .None }
+    let .Some(control) = PopSys.find_tag(view, tag) else { return .None }
+    if control.raw == 0u64 { return .None }
+    .Some(control)
+}
+
+// The sender must be the exact current tagged control and still enabled.
+priv fn surface_bound_control(pop: Obj, tag: i64, sender: Obj) -> Option<Obj> needs { PopSys } {
+    if sender.raw == 0u64 { return .None }
+    let .Some(control) = surface_control(pop, tag) else { return .None }
+    if control.raw != sender.raw || !PopSys.is_enabled(control) { return .None }
+    .Some(control)
+}
+
 // The Phase 10 fallback menu is monitoring-only for charge changes; the popover owns read/review.
 priv fn legacy_limit_menu() -> bool { false }
 
@@ -238,7 +256,8 @@ priv fn surface_render(ptr: std.ffi.Ptr<u8>) -> bool needs { PopSys, ClotSys, Ov
     let expiry = ClotSys.sel_register_name(c"clotExpire:").raw
     PopSys.cancel_timer(PopSys.base_class(), p.observer, expiry, p.surface.pop)
     let opened = if offered(p.surface.current) { p.surface.opened } else { 0u64 }
-    let tracks_battery = !notes.heat.is_empty() || !notes.limit.is_empty() || !notes.plan.is_empty()
+    // The battery observation may expire before the picker, even without a notice.
+    let tracks_battery = !notes.heat.is_empty() || (offered(p.surface.current) && reliable)
     let observed = if tracks_battery { p.observed_ns } else { 0u64 }
     if next_surface_expiry(opened, observed, now) is .Some(remaining) {
         let finished = ClotSys.clock_monotonic_ns(CLOCK_MONOTONIC_ID)
@@ -305,6 +324,7 @@ priv fn surface_result(ptr: std.ffi.Ptr<u8>, task: Obj) needs { ClotSys, PopSys,
 // Never poll the battery limit while idle. Only a user open or refresh starts a reader.
 priv fn surface_open(ptr: std.ffi.Ptr<u8>, button: Obj, refresh: bool) needs { ClotSys, PopSys, ClotLauncherSys, HostCheckSys, StoreSys, OverviewSys, SettingsSys, DetailSys, PowerSourcesSys, std.Unsafe, std.mem.Arena } {
     let initial = read_platform(ptr)
+    if initial.extension_busy { return }
     if !refresh && initial.surface.pop.raw != 0 && PopSys.shown(initial.surface.pop) {
         PopSys.dismiss(initial.surface.pop)
         return
@@ -389,38 +409,73 @@ priv fn surface_arguments(review: bool, s: Surface) -> Option<Obj> needs { ClotS
     .Some(arr)
 }
 
-priv fn surface_review(ptr: std.ffi.Ptr<u8>) needs { ClotSys, PopSys, ClotLauncherSys, HostCheckSys, OverviewSys, SettingsSys, DetailSys, PowerSourcesSys, std.Unsafe, std.mem.Arena } {
+priv fn surface_review(this: std.ffi.Ptr<u8>, sender: Obj) needs { ClotSys, PopSys, ClotLauncherSys, HostCheckSys, OverviewSys, SettingsSys, DetailSys, PowerSourcesSys, std.Unsafe, std.mem.Arena } {
+    let .Some(ptr) = platform_from_self(this) else { return }
     let p = read_platform(ptr)
     let s = p.surface
-    if p.extension_busy || p.extension_task.raw != 0 || s.reader.raw != 0 { return }
+    if !p.alive || p.extension_busy || p.extension_task.raw != 0 || s.reader.raw != 0 { return }
+    if surface_bound_control(s.pop, POP_REVIEW_TAG, sender) is .None { return }
     let now = ClotSys.clock_monotonic_ns(CLOCK_MONOTONIC_ID)
     if !allow_review(s.current, s.choice, s.opened, now, surface_ready(p, now)) {
         update_surface(ptr)
         return
     }
-    if !popover_host_supported() {
-        p.surface.current = CURRENT_UNSUPPORTED
-        p.surface.choice = 0
-        p.surface.opened = 0
-        write_platform(ptr, p)
-        update_surface(ptr)
-        return
-    }
+    // Keep the observer, whose context is cleared at teardown, across AppKit callbacks.
+    let owner = ClotSys.objc_retain(p.observer)
+    defer ClotSys.objc_release(owner)
     let .Some(args) = surface_arguments(true, s) else { return }
     defer ClotSys.objc_release(args)
+    let .Some(active) = platform_from_self(this) else { return }
+    let live = read_platform(active)
+    if !live.alive || live.extension_busy || live.extension_task.raw != 0 || live.surface.reader.raw != 0 { return }
+    if live.surface.pop.raw != s.pop.raw || live.surface.current != s.current ||
+        live.surface.choice != s.choice || live.surface.opened != s.opened { return }
+    if surface_bound_control(s.pop, POP_REVIEW_TAG, sender) is .None { return }
+    let .Some(picker) = surface_control(s.pop, POP_PICKER_TAG) else { return }
+    if !visible_review_selection(s.choice, PopSys.choice_index(picker), PopSys.is_enabled(picker)) { return }
+    if !popover_host_supported() {
+        live.surface.current = CURRENT_UNSUPPORTED
+        live.surface.choice = 0
+        live.surface.opened = 0
+        write_platform(active, live)
+        update_surface(active)
+        return
+    }
+    let checked = ClotSys.clock_monotonic_ns(CLOCK_MONOTONIC_ID)
+    if checked < now || !allow_review(s.current, s.choice, s.opened, checked, surface_ready(live, checked)) {
+        update_surface(active)
+        return
+    }
+    // Dismissal may deliver another action before launch returns.
+    live.surface.current = 0
+    live.surface.choice = 0
+    live.surface.opened = 0
+    live.extension_busy = true
+    write_platform(active, live)
     PopSys.animate(s.pop, false)
     PopSys.dismiss(s.pop)
-    p.surface.current = 0
-    p.surface.choice = 0
-    p.surface.opened = 0
-    p.extension_task = match limit_launch_child(.Some(args)) {
-        .Some(task) => task,
+    let .Some(before) = platform_from_self(this) else { return }
+    let next = read_platform(before)
+    let launch_time = ClotSys.clock_monotonic_ns(CLOCK_MONOTONIC_ID)
+    if !next.alive || !next.extension_busy || next.extension_task.raw != 0 || next.surface.reader.raw != 0 ||
+        launch_time < checked || !allow_review(s.current, s.choice, s.opened, launch_time, surface_ready(next, launch_time)) {
+        next.extension_busy = false
+        write_platform(before, next)
+        return
+    }
+    let task = match limit_launch_child(.Some(args)) {
+        .Some(child) => child,
         .None => null_obj(),
     }
-    write_platform(ptr, p)
-    if p.extension_task.raw == 0 {
-        limit_show_failure(LIMIT_MESSAGE_TITLE, LIMIT_MESSAGE_DETAIL)
+    let .Some(after) = platform_from_self(this) else {
+        if task.raw != 0 { ClotSys.objc_release(task) }
+        return
     }
+    let result = read_platform(after)
+    result.extension_task = task
+    result.extension_busy = false
+    write_platform(after, result)
+    if task.raw == 0 { limit_show_failure(LIMIT_MESSAGE_TITLE, LIMIT_MESSAGE_DETAIL) }
 }
 
 // Open only the Battery pane. Discard the cached limit before handing off:
@@ -543,14 +598,17 @@ fn surface_action_imp(this: std.ffi.Ptr<u8>, cmd: Sel, sender: Obj) {
                 write_platform(ptr, p)
                 update_surface(ptr)
             } else if cmd.raw == ClotSys.sel_register_name(c"clotPick:").raw {
-                p.surface.choice = picked_limit(PopSys.choice_index(sender))
-                p.surface.guide = p.surface.choice == 100 && p.surface.current != 100
-                write_platform(ptr, p)
+                let live = read_platform(ptr)
+                if !live.alive || live.extension_busy || live.extension_task.raw != 0 { return }
+                let .Some(picker) = surface_bound_control(live.surface.pop, POP_PICKER_TAG, sender) else { return }
+                live.surface.choice = picked_limit(PopSys.choice_index(picker))
+                live.surface.guide = live.surface.choice == 100 && live.surface.current != 100
+                write_platform(ptr, live)
                 update_surface(ptr)
             } else if cmd.raw == ClotSys.sel_register_name(c"clotBatterySettings:").raw {
                 surface_battery_settings(ptr)
             } else if cmd.raw == ClotSys.sel_register_name(c"clotReview:").raw {
-                surface_review(ptr)
+                surface_review(this, sender)
             } else if cmd.raw == ClotSys.sel_register_name(c"clotRefreshPop:").raw {
                 let .Some(button) = ClotSys.button(p.status_item) else { return }
                 surface_open(ptr, button, true)

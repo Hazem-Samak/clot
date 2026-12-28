@@ -34,6 +34,22 @@ test "review needs an authorized fresh and distinct pair" {
     assert !allow_review(80, 85, 1, 60_000_000_001u64, true)
 }
 
+test "review needs the enabled visible picker to show the exact choice" {
+    for i in 0..5 {
+        let choice = picked_limit(i.to_i64())
+        assert visible_review_selection(choice, i.to_i64(), true)
+        assert !visible_review_selection(choice, i.to_i64(), false)
+        for j in 0..5 {
+            assert visible_review_selection(choice, j.to_i64(), true) == (i == j)
+        }
+    }
+    assert !visible_review_selection(0, 0, true)
+    assert !visible_review_selection(1, 0, true)
+    assert !visible_review_selection(80, -1, true)
+    assert !visible_review_selection(85, 5, true)
+    assert !visible_review_selection(0, -1, true)
+}
+
 test "parent host preflight is exact and fails closed on sysctl failure or malformed values" {
     assert pop_sysctl_value_ok("Mac16,12", 8, "Mac16,12")
     assert pop_sysctl_value_ok("Mac16,12\0", 9, "Mac16,12")

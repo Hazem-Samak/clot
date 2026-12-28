@@ -53,6 +53,9 @@ priv const POP_BOTTOM_MARGIN: f64 = 12.0f64
 
 /// The only offered limits, in the canonical macOS order.
 priv const POP_LIMITS: [u64; 5] = [80u64, 85u64, 90u64, 95u64, 100u64]
+/// Unique native tags binding the current picker and Review control to actions.
+priv const POP_PICKER_TAG: i64 = 11211i64
+priv const POP_REVIEW_TAG: i64 = 11212i64
 /// NSSegmentSwitchTrackingSelectOne.
 priv const POP_TRACKING_SELECT_ONE: u64 = 0u64
 /// NSBezelStylePush (crimson Review…) and NSBezelStyleAccessoryBarAction (quiet footer).
@@ -299,6 +302,7 @@ priv fn pop_content(header: Obj, target: Obj, current: u64, selection: u64, hint
     let pick_action = ClotSys.sel_register_name(c"clotPick:").raw
     let .Some(picker) = PopSys.popui_segmented_with_labels(picker_cls, labels, POP_TRACKING_SELECT_ONE, .Some(target), pick_action) else { return .None }
     if picker.raw == 0u64 { return .None }
+    PopSys.tag_control(picker, POP_PICKER_TAG)
     // OpenMono must be applied before sizeToFit so the segments measure and fit with it.
     ClotSys.set_font(picker, font_label)
     PopSys.segment_color(picker, palette.clot_crimson)
@@ -330,6 +334,7 @@ priv fn pop_content(header: Obj, target: Obj, current: u64, selection: u64, hint
     let .Some(review_title) = pop_nsstr(label) else { return .None }
     let .Some(review) = PopSys.popui_button_with_title(button_cls, review_title, target, review_action) else { return .None }
     if review.raw == 0u64 { return .None }
+    if !settings { PopSys.tag_control(review, POP_REVIEW_TAG) }
     PopSys.popui_set_bezel_style(review, POP_BEZEL_PUSH)
     if review_enabled { PopSys.popui_set_bezel_color(review, palette.clot_crimson) }
     ClotSys.set_font(review, font_label)
@@ -343,6 +348,7 @@ priv fn pop_content(header: Obj, target: Obj, current: u64, selection: u64, hint
     // When enabled, VoiceOver hears the same from → to change as the visible title.
     let review_a11y_text = if settings { "Open Battery Settings" } else if review_enabled { "Review charge limit change from ${shown_current}% to ${shown_selection}%" } else { "Review charge limit change" }
     let .Some(review_a11y) = pop_nsstr(review_a11y_text) else { return .None }
+    PopSys.popui_set_accessibility_element(review, true)
     ClotSys.set_accessibility_label(review, review_a11y)
     let review_help = if blocked { BLOCKED_SETTINGS_HELP } else if settings { AC_LIMIT_HELP } else { pop_review_help(review_enabled, has_hint, status_text, current_ready, shown_current, selection_valid, shown_selection == shown_current) }
     let .Some(review_help_obj) = pop_nsstr(review_help) else { return .None }
