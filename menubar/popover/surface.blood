@@ -606,7 +606,9 @@ fn surface_action_imp(this: std.ffi.Ptr<u8>, cmd: Sel, sender: Obj) {
                 write_platform(ptr, live)
                 update_surface(ptr)
             } else if cmd.raw == ClotSys.sel_register_name(c"clotBatterySettings:").raw {
-                surface_battery_settings(ptr)
+                if surface_bound_control(p.surface.pop, POP_BATTERY_SETTINGS_TAG, sender).is_some() {
+                    surface_battery_settings(ptr)
+                }
             } else if cmd.raw == ClotSys.sel_register_name(c"clotReview:").raw {
                 surface_review(this, sender)
             } else if cmd.raw == ClotSys.sel_register_name(c"clotRefreshPop:").raw {

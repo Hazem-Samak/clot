@@ -56,6 +56,7 @@ priv const POP_LIMITS: [u64; 5] = [80u64, 85u64, 90u64, 95u64, 100u64]
 /// Unique native tags binding the current picker and Review control to actions.
 priv const POP_PICKER_TAG: i64 = 11211i64
 priv const POP_REVIEW_TAG: i64 = 11212i64
+priv const POP_BATTERY_SETTINGS_TAG: i64 = 11213i64
 /// NSSegmentSwitchTrackingSelectOne.
 priv const POP_TRACKING_SELECT_ONE: u64 = 0u64
 /// NSBezelStylePush (crimson Review…) and NSBezelStyleAccessoryBarAction (quiet footer).
@@ -241,7 +242,7 @@ priv fn add_limit_guide(page: GuidePage, root: Obj, top: f64, height: f64, dark:
 /// Builds the owned (+1) popover content NSView. The returned root retains `header` through
 /// addSubview, so the caller may release its own header reference after this returns.
 ///
-/// current: 1 = loading ("Reading…"), 0 = unavailable, otherwise the actual current limit.
+/// current: 0 = failed read, 1 = loading, 2 = unsupported, otherwise the saved limit.
 /// selection: selected percentage; anything outside POP_LIMITS leaves Review… disabled.
 /// hint: nonempty caller hint (for example an AC-power explanation); it is shown verbatim in
 /// the status line and disables the picker and Review… while present.
@@ -255,13 +256,14 @@ priv fn pop_content(header: Obj, target: Obj, current: u64, selection: u64, hint
     // Blocked recovery never trusts stale saved-limit, selection or power values:
     // it offers no choice, shows no estimate, and routes to Battery Settings.
     let shown_current = if blocked { 0u64 } else { current }
-    let shown_selection = if blocked { 0u64 } else { selection }
+    let unreadable = !blocked && current == 0
+    let shown_selection = if blocked || unreadable { 0u64 } else { selection }
     let current_ready = offered(shown_current)
     let has_hint = !hint.is_empty()
     // A provisional selection cannot be passed to System Settings.
     let selection_index = pop_selection_index(if plugged { shown_current } else { shown_selection })
     let selection_valid = selection_index >= 0i64
-    let settings = blocked || (plugged && current_ready)
+    let settings = blocked || unreadable || (plugged && current_ready)
     let picker_enabled = current_ready && !has_hint && !plugged
     let review_enabled = picker_enabled && selection_valid && shown_selection != shown_current
     let status_text = limit_status(shown_current, shown_selection, hint, blocked)
@@ -311,7 +313,10 @@ priv fn pop_content(header: Obj, target: Obj, current: u64, selection: u64, hint
     ClotSys.set_enabled(picker, picker_enabled)
     let .Some(picker_label) = pop_nsstr("Charge limit") else { return .None }
     ClotSys.set_accessibility_label(picker, picker_label)
-    let picker_help = if blocked { BLOCKED_PICKER_HELP } else if settings { AC_LIMIT_HINT } else { pop_picker_help(picker_enabled, has_hint, shown_current, status_text) }
+    let picker_help = if blocked { BLOCKED_PICKER_HELP }
+        else if unreadable { "Refresh to try again or check the limit in Battery Settings." }
+        else if settings { AC_LIMIT_HINT }
+        else { pop_picker_help(picker_enabled, has_hint, shown_current, status_text) }
     let .Some(picker_help_obj) = pop_nsstr(picker_help) else { return .None }
     PopSys.popui_set_accessibility_help(picker, picker_help_obj)
     ClotSys.set_tooltip(picker, picker_help_obj)
@@ -334,7 +339,7 @@ priv fn pop_content(header: Obj, target: Obj, current: u64, selection: u64, hint
     let .Some(review_title) = pop_nsstr(label) else { return .None }
     let .Some(review) = PopSys.popui_button_with_title(button_cls, review_title, target, review_action) else { return .None }
     if review.raw == 0u64 { return .None }
-    if !settings { PopSys.tag_control(review, POP_REVIEW_TAG) }
+    PopSys.tag_control(review, if settings { POP_BATTERY_SETTINGS_TAG } else { POP_REVIEW_TAG })
     PopSys.popui_set_bezel_style(review, POP_BEZEL_PUSH)
     if review_enabled { PopSys.popui_set_bezel_color(review, palette.clot_crimson) }
     ClotSys.set_font(review, font_label)
