@@ -113,10 +113,12 @@ pub struct TopUpDecision {
     pub refusal: Option<TopUpStartRefusal>,
 }
 
+priv fn top_up_baseline(limit: u64) -> bool {
+    limit == 80u64 || limit == 85u64 || limit == 90u64 || limit == 95u64
+}
+
 pub fn top_up_settings_eligible(input: TopUpInput) -> bool {
-    let limit = input.saved_limit
-    let allowed = limit == 80u64 || limit == 85u64 || limit == 90u64 || limit == 95u64
-    allowed && input.native_offered && input.enabled && input.registration_matches && input.settings_match
+    top_up_baseline(input.saved_limit) && input.native_offered && input.enabled && input.registration_matches && input.settings_match
 }
 
 priv fn top_up_decision(state: TopUpState, intent: TopUpIntent) -> TopUpDecision { TopUpDecision { state, intent, refusal: .None } }

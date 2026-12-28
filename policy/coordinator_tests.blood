@@ -1,0 +1,1105 @@
+namespace policy
+
+// Pure synthetic tests for the single-owner coordinator. No hardware, FFI,
+// helper, transport, persistence or live command is touched. Proposals,
+// evidence, time and lifecycle are explicit test values.
+
+priv fn coord_config() -> CoordinatorConfig {
+    CoordinatorConfig { pending_deadline_s: 10u64 }
+}
+
+priv fn coord_config_for(deadline_s: u64) -> CoordinatorConfig {
+    CoordinatorConfig { pending_deadline_s: deadline_s }
+}
+
+priv fn coord_clear_input(now_s: u64) -> CoordinatorInput {
+    CoordinatorInput {
+        now_s,
+        top_up: TopUpIntent.None,
+        discharge: DischargeIntent.None,
+        charge: .None,
+        evidence: ControllerEvidence.Clear,
+        evidence_freshness: Freshness.Fresh,
+        lifecycle: Lifecycle.Awake,
+    }
+}
+
+priv fn coord_owner_input(now_s: u64, owner: CoordinatorOwner) -> CoordinatorInput {
+    let input = coord_clear_input(now_s)
+    input.evidence = ControllerEvidence.Owner(owner)
+    input
+}
+
+priv fn coord_discharge_owner(owner_id: u64, session_id: u64) -> DischargeOwner {
+    DischargeOwner { owner_id, session_id }
+}
+
+priv fn coord_charge_token(session_id: u64, request_id: u64) -> OwnershipToken {
+    OwnershipToken { session_id, request_id }
+}
+
+priv fn coord_pause(session_id: u64, request_id: u64) -> ChargeRequest {
+    ChargeRequest { session_id, request_id, kind: RequestKind.Pause }
+}
+
+priv fn coord_resume(session_id: u64, request_id: u64) -> ChargeRequest {
+    ChargeRequest { session_id, request_id, kind: RequestKind.Resume }
+}
+
+priv fn coord_owner_top_up(token_id: u64) -> CoordinatorOwner {
+    CoordinatorOwner.TopUp(token_id)
+}
+
+priv fn coord_owner_discharge(owner_id: u64, session_id: u64) -> CoordinatorOwner {
+    CoordinatorOwner.Discharge(coord_discharge_owner(owner_id, session_id))
+}
+
+priv fn coord_owner_charge(session_id: u64, request_id: u64) -> CoordinatorOwner {
+    CoordinatorOwner.Charge(coord_charge_token(session_id, request_id))
+}
+
+priv fn coord_start_top_up(now_s: u64, token_id: u64) -> CoordinatorDecision {
+    let input = coord_clear_input(now_s)
+    input.top_up = TopUpIntent.Propose(token_id, 80u64, 1000u64)
+    coordinator_step(CoordinatorState.initial(), coord_config(), input)
+}
+
+priv fn coord_active_top_up(now_start: u64, token_id: u64) -> CoordinatorDecision {
+    let started = coord_start_top_up(now_start, token_id)
+    assert started.phase == CoordinatorPhase.Pending(coord_owner_top_up(token_id), now_start)
+    let input = coord_owner_input(now_start + 1u64, coord_owner_top_up(token_id))
+    coordinator_step(started.state, coord_config(), input)
+}
+
+priv fn coord_start_discharge(now_s: u64, owner_id: u64, session_id: u64) -> CoordinatorDecision {
+    let input = coord_clear_input(now_s)
+    input.discharge = DischargeIntent.StartSession(coord_discharge_owner(owner_id, session_id))
+    coordinator_step(CoordinatorState.initial(), coord_config(), input)
+}
+
+priv fn coord_active_discharge(now_start: u64, owner_id: u64, session_id: u64) -> CoordinatorDecision {
+    let started = coord_start_discharge(now_start, owner_id, session_id)
+    let owner = coord_owner_discharge(owner_id, session_id)
+    assert started.phase == CoordinatorPhase.Pending(owner, now_start)
+    let input = coord_owner_input(now_start + 1u64, owner)
+    coordinator_step(started.state, coord_config(), input)
+}
+
+priv fn coord_start_pause(now_s: u64, session_id: u64, request_id: u64) -> CoordinatorDecision {
+    let input = coord_clear_input(now_s)
+    input.charge = .Some(coord_pause(session_id, request_id))
+    coordinator_step(CoordinatorState.initial(), coord_config(), input)
+}
+
+priv fn coord_active_pause(now_start: u64, session_id: u64, request_id: u64) -> CoordinatorDecision {
+    let started = coord_start_pause(now_start, session_id, request_id)
+    let owner = coord_owner_charge(session_id, request_id)
+    assert started.phase == CoordinatorPhase.Pending(owner, now_start)
+    let input = coord_owner_input(now_start + 1u64, owner)
+    coordinator_step(started.state, coord_config(), input)
+}
+
+priv fn coord_clearing_top_up(now_start: u64, token_id: u64) -> CoordinatorDecision {
+    let active = coord_active_top_up(now_start, token_id)
+    let input = coord_owner_input(now_start + 2u64, coord_owner_top_up(token_id))
+    input.top_up = TopUpIntent.Cancel(token_id)
+    coordinator_step(active.state, coord_config(), input)
+}
+
+priv fn coord_assert_sticky(decision: CoordinatorDecision, reason: CoordinatorReviewReason) {
+    assert decision.phase == CoordinatorPhase.Review(reason)
+    assert decision.forward.is_none()
+    assert decision.refusal.is_none()
+    let input = coord_clear_input(500u64)
+    input.top_up = TopUpIntent.Propose(777u64, 80u64, 1000u64)
+    let later = coordinator_step(decision.state, coord_config(), input)
+    assert later.phase == CoordinatorPhase.Review(reason)
+    assert later.forward.is_none()
+    assert later.refusal.is_none()
+    let again = coordinator_step(later.state, coord_config(), input)
+    assert again.phase == CoordinatorPhase.Review(reason)
+    assert again.forward.is_none()
+    assert again.refusal.is_none()
+}
+
+priv fn coord_expect_invalid(input: CoordinatorInput) {
+    let decision = coordinator_step(CoordinatorState.initial(), coord_config(), input)
+    assert decision.phase == CoordinatorPhase.Review(.InvalidProposal)
+    assert decision.forward.is_none()
+    assert decision.refusal.is_none()
+    coord_assert_sticky(decision, .InvalidProposal)
+}
+
+test "coordinator admits one start per mode with later exact owner proof" {
+    let top_up = coord_start_top_up(0u64, 42u64)
+    assert top_up.phase == CoordinatorPhase.Pending(coord_owner_top_up(42u64), 0u64)
+    assert top_up.forward == .Some(CoordinatorForward.TopUp(
+        TopUpIntent.Propose(42u64, 80u64, 1000u64)))
+    assert top_up.refusal.is_none()
+
+    let retry = coord_clear_input(1u64)
+    retry.top_up = TopUpIntent.Propose(42u64, 80u64, 1000u64)
+    let busy = coordinator_step(top_up.state, coord_config(), retry)
+    assert busy.phase == CoordinatorPhase.Pending(coord_owner_top_up(42u64), 0u64)
+    assert busy.forward.is_none() && busy.refusal == .Some(.Busy)
+
+    let quiet = coordinator_step(busy.state, coord_config(), coord_clear_input(2u64))
+    assert quiet.phase == CoordinatorPhase.Pending(coord_owner_top_up(42u64), 0u64)
+    assert quiet.forward.is_none() && quiet.refusal.is_none()
+
+    let proof = coord_owner_input(3u64, coord_owner_top_up(42u64))
+    let active = coordinator_step(quiet.state, coord_config(), proof)
+    assert active.phase == CoordinatorPhase.Active(coord_owner_top_up(42u64))
+    assert active.forward.is_none() && active.refusal.is_none()
+
+    let steady = coordinator_step(
+        active.state, coord_config(), coord_owner_input(4u64, coord_owner_top_up(42u64)))
+    assert steady.phase == CoordinatorPhase.Active(coord_owner_top_up(42u64))
+    assert steady.forward.is_none()
+
+    let owner = coord_discharge_owner(1u64, 2u64)
+    let discharge = coord_start_discharge(0u64, 1u64, 2u64)
+    assert discharge.phase == CoordinatorPhase.Pending(CoordinatorOwner.Discharge(owner), 0u64)
+    assert discharge.forward == .Some(CoordinatorForward.Discharge(DischargeIntent.StartSession(owner)))
+    let discharge_active = coordinator_step(
+        discharge.state, coord_config(), coord_owner_input(1u64, CoordinatorOwner.Discharge(owner)))
+    assert discharge_active.phase == CoordinatorPhase.Active(CoordinatorOwner.Discharge(owner))
+    assert discharge_active.forward.is_none()
+
+    let pause = coord_start_pause(0u64, 3u64, 4u64)
+    let pause_owner = coord_owner_charge(3u64, 4u64)
+    assert pause.phase == CoordinatorPhase.Pending(pause_owner, 0u64)
+    assert pause.forward == .Some(CoordinatorForward.Charge(coord_pause(3u64, 4u64)))
+    let pause_active = coordinator_step(
+        pause.state, coord_config(), coord_owner_input(1u64, pause_owner))
+    assert pause_active.phase == CoordinatorPhase.Active(pause_owner)
+    assert pause_active.forward.is_none()
+}
+
+test "coordinator denies simultaneous starts and new work while pending or active" {
+    let all = coord_clear_input(0u64)
+    all.top_up = TopUpIntent.Propose(1u64, 80u64, 1000u64)
+    all.discharge = DischargeIntent.StartSession(coord_discharge_owner(1u64, 1u64))
+    all.charge = .Some(coord_pause(1u64, 1u64))
+    let conflict = coordinator_step(CoordinatorState.initial(), coord_config(), all)
+    assert conflict.phase == CoordinatorPhase.Review(.AmbiguousProposals)
+    assert conflict.forward.is_none() && conflict.refusal.is_none()
+    coord_assert_sticky(conflict, .AmbiguousProposals)
+
+    let pair = coord_clear_input(0u64)
+    pair.top_up = TopUpIntent.Propose(1u64, 80u64, 1000u64)
+    pair.discharge = DischargeIntent.StartSession(coord_discharge_owner(1u64, 1u64))
+    let td = coordinator_step(CoordinatorState.initial(), coord_config(), pair)
+    assert td.phase == CoordinatorPhase.Review(.AmbiguousProposals)
+    assert td.forward.is_none()
+
+    let pair2 = coord_clear_input(0u64)
+    pair2.top_up = TopUpIntent.Propose(1u64, 80u64, 1000u64)
+    pair2.charge = .Some(coord_pause(1u64, 1u64))
+    let tc = coordinator_step(CoordinatorState.initial(), coord_config(), pair2)
+    assert tc.phase == CoordinatorPhase.Review(.AmbiguousProposals)
+    assert tc.forward.is_none()
+
+    let pair3 = coord_clear_input(0u64)
+    pair3.discharge = DischargeIntent.StartSession(coord_discharge_owner(1u64, 1u64))
+    pair3.charge = .Some(coord_pause(1u64, 1u64))
+    let dc = coordinator_step(CoordinatorState.initial(), coord_config(), pair3)
+    assert dc.phase == CoordinatorPhase.Review(.AmbiguousProposals)
+    assert dc.forward.is_none()
+
+    let started = coord_start_top_up(0u64, 42u64)
+    let pending_new = coord_clear_input(1u64)
+    pending_new.discharge = DischargeIntent.StartSession(coord_discharge_owner(7u64, 8u64))
+    let pending_busy = coordinator_step(started.state, coord_config(), pending_new)
+    assert pending_busy.phase == CoordinatorPhase.Pending(coord_owner_top_up(42u64), 0u64)
+    assert pending_busy.forward.is_none() && pending_busy.refusal == .Some(.Busy)
+
+    let pending_pause = coord_clear_input(2u64)
+    pending_pause.charge = .Some(coord_pause(9u64, 1u64))
+    let pending_pause_busy = coordinator_step(pending_busy.state, coord_config(), pending_pause)
+    assert pending_pause_busy.forward.is_none()
+    assert pending_pause_busy.refusal == .Some(.Busy)
+
+    let active = coord_active_top_up(0u64, 42u64)
+    let active_new = coord_owner_input(2u64, coord_owner_top_up(42u64))
+    active_new.discharge = DischargeIntent.StartSession(coord_discharge_owner(7u64, 8u64))
+    let active_busy = coordinator_step(active.state, coord_config(), active_new)
+    assert active_busy.phase == CoordinatorPhase.Active(coord_owner_top_up(42u64))
+    assert active_busy.forward.is_none() && active_busy.refusal == .Some(.Busy)
+
+    let active_pause = coord_owner_input(3u64, coord_owner_top_up(42u64))
+    active_pause.charge = .Some(coord_pause(9u64, 1u64))
+    let active_pause_busy = coordinator_step(active_busy.state, coord_config(), active_pause)
+    assert active_pause_busy.phase == CoordinatorPhase.Active(coord_owner_top_up(42u64))
+    assert active_pause_busy.forward.is_none() && active_pause_busy.refusal == .Some(.Busy)
+
+    let active_restart = coord_owner_input(4u64, coord_owner_top_up(42u64))
+    active_restart.top_up = TopUpIntent.Propose(42u64, 80u64, 1000u64)
+    let active_restart_busy = coordinator_step(active_pause_busy.state, coord_config(), active_restart)
+    assert active_restart_busy.phase == CoordinatorPhase.Active(coord_owner_top_up(42u64))
+    assert active_restart_busy.forward.is_none() && active_restart_busy.refusal == .Some(.Busy)
+
+    let active_two = coord_owner_input(5u64, coord_owner_top_up(42u64))
+    active_two.discharge = DischargeIntent.StartSession(coord_discharge_owner(1u64, 1u64))
+    active_two.charge = .Some(coord_pause(2u64, 2u64))
+    let active_ambiguous = coordinator_step(active_restart_busy.state, coord_config(), active_two)
+    assert active_ambiguous.phase == CoordinatorPhase.Review(.AmbiguousProposals)
+    assert active_ambiguous.forward.is_none()
+    coord_assert_sticky(active_ambiguous, .AmbiguousProposals)
+}
+
+test "coordinator preserves mode and full identity across numeric collisions" {
+    assert CoordinatorOwner.is_valid(coord_owner_top_up(1u64))
+    assert CoordinatorOwner.is_valid(coord_owner_discharge(1u64, 2u64))
+    assert CoordinatorOwner.is_valid(coord_owner_charge(1u64, 2u64))
+    assert !CoordinatorOwner.is_valid(coord_owner_top_up(0u64))
+    assert !CoordinatorOwner.is_valid(coord_owner_discharge(0u64, 2u64))
+    assert !CoordinatorOwner.is_valid(coord_owner_discharge(1u64, 0u64))
+    assert !CoordinatorOwner.is_valid(coord_owner_charge(0u64, 2u64))
+    assert !CoordinatorOwner.is_valid(coord_owner_charge(1u64, 0u64))
+
+    let top_up = coord_active_top_up(0u64, 7u64)
+    let left = coordinator_step(
+        top_up.state, coord_config(), coord_owner_input(2u64, coord_owner_discharge(7u64, 7u64)))
+    assert left.phase == CoordinatorPhase.Review(.ForeignOwner)
+    assert left.forward.is_none()
+    coord_assert_sticky(left, .ForeignOwner)
+
+    let top_up2 = coord_active_top_up(0u64, 7u64)
+    let right = coordinator_step(
+        top_up2.state, coord_config(), coord_owner_input(2u64, coord_owner_charge(7u64, 7u64)))
+    assert right.phase == CoordinatorPhase.Review(.ForeignOwner)
+    coord_assert_sticky(right, .ForeignOwner)
+
+    let discharge = coord_active_discharge(0u64, 3u64, 4u64)
+    let wrong_mode = coordinator_step(
+        discharge.state, coord_config(), coord_owner_input(2u64, coord_owner_charge(3u64, 4u64)))
+    assert wrong_mode.phase == CoordinatorPhase.Review(.ForeignOwner)
+    coord_assert_sticky(wrong_mode, .ForeignOwner)
+
+    let discharge2 = coord_active_discharge(0u64, 3u64, 4u64)
+    let swapped = coordinator_step(
+        discharge2.state, coord_config(), coord_owner_input(2u64, coord_owner_discharge(4u64, 3u64)))
+    assert swapped.phase == CoordinatorPhase.Review(.ForeignOwner)
+    coord_assert_sticky(swapped, .ForeignOwner)
+
+    let pause = coord_active_pause(0u64, 5u64, 6u64)
+    let wrong_top = coordinator_step(
+        pause.state, coord_config(), coord_owner_input(2u64, coord_owner_top_up(5u64)))
+    assert wrong_top.phase == CoordinatorPhase.Review(.ForeignOwner)
+    coord_assert_sticky(wrong_top, .ForeignOwner)
+
+    let pause2 = coord_active_pause(0u64, 5u64, 6u64)
+    let wrong_discharge = coordinator_step(
+        pause2.state, coord_config(), coord_owner_input(2u64, coord_owner_discharge(5u64, 6u64)))
+    assert wrong_discharge.phase == CoordinatorPhase.Review(.ForeignOwner)
+    coord_assert_sticky(wrong_discharge, .ForeignOwner)
+
+    let pause3 = coord_active_pause(0u64, 5u64, 6u64)
+    let swapped_token = coordinator_step(
+        pause3.state, coord_config(), coord_owner_input(2u64, coord_owner_charge(6u64, 5u64)))
+    assert swapped_token.phase == CoordinatorPhase.Review(.ForeignOwner)
+    coord_assert_sticky(swapped_token, .ForeignOwner)
+
+    let bad_top = coord_clear_input(0u64)
+    bad_top.top_up = TopUpIntent.Propose(0u64, 80u64, 1000u64)
+    coord_expect_invalid(bad_top)
+
+    let bad_cancel = coord_clear_input(0u64)
+    bad_cancel.top_up = TopUpIntent.Cancel(0u64)
+    coord_expect_invalid(bad_cancel)
+
+    let bad_discharge_start = coord_clear_input(0u64)
+    bad_discharge_start.discharge = DischargeIntent.StartSession(coord_discharge_owner(0u64, 1u64))
+    coord_expect_invalid(bad_discharge_start)
+
+    let bad_discharge_stop = coord_clear_input(0u64)
+    bad_discharge_stop.discharge = DischargeIntent.StopSession(coord_discharge_owner(1u64, 0u64))
+    coord_expect_invalid(bad_discharge_stop)
+
+    let bad_pause = coord_clear_input(0u64)
+    bad_pause.charge = .Some(coord_pause(0u64, 1u64))
+    coord_expect_invalid(bad_pause)
+
+    let bad_pause_request = coord_clear_input(0u64)
+    bad_pause_request.charge = .Some(coord_pause(1u64, 0u64))
+    coord_expect_invalid(bad_pause_request)
+
+    let bad_resume = coord_clear_input(0u64)
+    bad_resume.charge = .Some(coord_resume(0u64, 1u64))
+    coord_expect_invalid(bad_resume)
+
+    let bad_resume_request = coord_clear_input(0u64)
+    bad_resume_request.charge = .Some(coord_resume(1u64, 0u64))
+    coord_expect_invalid(bad_resume_request)
+}
+
+test "coordinator honors only exact active cleanup and rejects foreign or forged cleanup" {
+    let top_up = coord_active_top_up(0u64, 42u64)
+    let cancel = coord_owner_input(2u64, coord_owner_top_up(42u64))
+    cancel.top_up = TopUpIntent.Cancel(42u64)
+    let cleaned = coordinator_step(top_up.state, coord_config(), cancel)
+    assert cleaned.phase == CoordinatorPhase.Clearing(coord_owner_top_up(42u64), 2u64)
+    assert cleaned.forward == .Some(CoordinatorForward.TopUp(TopUpIntent.Cancel(42u64)))
+    assert cleaned.refusal.is_none()
+
+    let top_up2 = coord_active_top_up(0u64, 42u64)
+    let foreign_cancel = coord_owner_input(2u64, coord_owner_top_up(42u64))
+    foreign_cancel.top_up = TopUpIntent.Cancel(43u64)
+    let wrong_cancel = coordinator_step(top_up2.state, coord_config(), foreign_cancel)
+    assert wrong_cancel.phase == CoordinatorPhase.Review(.ForeignCleanup)
+    assert wrong_cancel.forward.is_none()
+    coord_assert_sticky(wrong_cancel, .ForeignCleanup)
+
+    let top_up3 = coord_active_top_up(0u64, 42u64)
+    let colliding_stop = coord_owner_input(2u64, coord_owner_top_up(42u64))
+    colliding_stop.discharge = DischargeIntent.StopSession(coord_discharge_owner(42u64, 42u64))
+    let refuse_stop = coordinator_step(top_up3.state, coord_config(), colliding_stop)
+    assert refuse_stop.phase == CoordinatorPhase.Review(.ForeignCleanup)
+    assert refuse_stop.forward.is_none()
+    coord_assert_sticky(refuse_stop, .ForeignCleanup)
+
+    let top_up4 = coord_active_top_up(0u64, 42u64)
+    let colliding_resume = coord_owner_input(2u64, coord_owner_top_up(42u64))
+    colliding_resume.charge = .Some(coord_resume(42u64, 43u64))
+    let refuse_resume = coordinator_step(top_up4.state, coord_config(), colliding_resume)
+    assert refuse_resume.phase == CoordinatorPhase.Review(.ForeignCleanup)
+    assert refuse_resume.forward.is_none()
+    coord_assert_sticky(refuse_resume, .ForeignCleanup)
+
+    let discharge_owner = coord_discharge_owner(7u64, 8u64)
+    let discharge = coord_active_discharge(0u64, 7u64, 8u64)
+    let stop = coord_owner_input(2u64, CoordinatorOwner.Discharge(discharge_owner))
+    stop.discharge = DischargeIntent.StopSession(discharge_owner)
+    let stopped = coordinator_step(discharge.state, coord_config(), stop)
+    assert stopped.phase == CoordinatorPhase.Clearing(
+        CoordinatorOwner.Discharge(discharge_owner), 2u64)
+    assert stopped.forward == .Some(CoordinatorForward.Discharge(
+        DischargeIntent.StopSession(discharge_owner)))
+
+    let discharge2 = coord_active_discharge(0u64, 7u64, 8u64)
+    let wrong_session = coord_owner_input(
+        2u64, CoordinatorOwner.Discharge(coord_discharge_owner(7u64, 8u64)))
+    wrong_session.discharge = DischargeIntent.StopSession(coord_discharge_owner(7u64, 9u64))
+    let bad_session = coordinator_step(discharge2.state, coord_config(), wrong_session)
+    assert bad_session.phase == CoordinatorPhase.Review(.ForeignCleanup)
+    assert bad_session.forward.is_none()
+    coord_assert_sticky(bad_session, .ForeignCleanup)
+
+    let discharge3 = coord_active_discharge(0u64, 7u64, 8u64)
+    let wrong_owner = coord_owner_input(
+        2u64, CoordinatorOwner.Discharge(coord_discharge_owner(7u64, 8u64)))
+    wrong_owner.discharge = DischargeIntent.StopSession(coord_discharge_owner(6u64, 8u64))
+    let bad_owner = coordinator_step(discharge3.state, coord_config(), wrong_owner)
+    assert bad_owner.phase == CoordinatorPhase.Review(.ForeignCleanup)
+    coord_assert_sticky(bad_owner, .ForeignCleanup)
+
+    let discharge4 = coord_active_discharge(0u64, 7u64, 8u64)
+    let cross_cancel = coord_owner_input(
+        2u64, CoordinatorOwner.Discharge(coord_discharge_owner(7u64, 8u64)))
+    cross_cancel.top_up = TopUpIntent.Cancel(7u64)
+    let bad_cancel = coordinator_step(discharge4.state, coord_config(), cross_cancel)
+    assert bad_cancel.phase == CoordinatorPhase.Review(.ForeignCleanup)
+    coord_assert_sticky(bad_cancel, .ForeignCleanup)
+
+    let pause_owner = coord_owner_charge(1u64, 1u64)
+    let pause = coord_active_pause(0u64, 1u64, 1u64)
+    let foreign_resume = coord_owner_input(2u64, pause_owner)
+    foreign_resume.charge = .Some(coord_resume(2u64, 2u64))
+    let bad_resume = coordinator_step(pause.state, coord_config(), foreign_resume)
+    assert bad_resume.phase == CoordinatorPhase.Review(.ForeignCleanup)
+    assert bad_resume.forward.is_none()
+    coord_assert_sticky(bad_resume, .ForeignCleanup)
+
+    let pause2 = coord_active_pause(0u64, 1u64, 1u64)
+    let same_resume = coord_owner_input(2u64, pause_owner)
+    same_resume.charge = .Some(coord_resume(1u64, 1u64))
+    let repeated_id = coordinator_step(pause2.state, coord_config(), same_resume)
+    assert repeated_id.phase == CoordinatorPhase.Review(.ForeignCleanup)
+    coord_assert_sticky(repeated_id, .ForeignCleanup)
+
+    let pause3 = coord_active_pause(0u64, 1u64, 1u64)
+    let skipped_resume = coord_owner_input(2u64, pause_owner)
+    skipped_resume.charge = .Some(coord_resume(1u64, 3u64))
+    let skipped = coordinator_step(pause3.state, coord_config(), skipped_resume)
+    assert skipped.phase == CoordinatorPhase.Review(.ForeignCleanup)
+    coord_assert_sticky(skipped, .ForeignCleanup)
+
+    let pause4 = coord_active_pause(0u64, 1u64, 1u64)
+    let pause_cancel = coord_owner_input(2u64, pause_owner)
+    pause_cancel.top_up = TopUpIntent.Cancel(1u64)
+    let cross_pause_cancel = coordinator_step(pause4.state, coord_config(), pause_cancel)
+    assert cross_pause_cancel.phase == CoordinatorPhase.Review(.ForeignCleanup)
+    coord_assert_sticky(cross_pause_cancel, .ForeignCleanup)
+
+    let pause5 = coord_active_pause(0u64, 1u64, 1u64)
+    let pause_stop = coord_owner_input(2u64, pause_owner)
+    pause_stop.discharge = DischargeIntent.StopSession(coord_discharge_owner(1u64, 1u64))
+    let cross_pause_stop = coordinator_step(pause5.state, coord_config(), pause_stop)
+    assert cross_pause_stop.phase == CoordinatorPhase.Review(.ForeignCleanup)
+    coord_assert_sticky(cross_pause_stop, .ForeignCleanup)
+
+    let idle_cancel = coord_clear_input(0u64)
+    idle_cancel.top_up = TopUpIntent.Cancel(1u64)
+    let forged_cancel = coordinator_step(CoordinatorState.initial(), coord_config(), idle_cancel)
+    assert forged_cancel.phase == CoordinatorPhase.Review(.ForeignCleanup)
+    assert forged_cancel.forward.is_none()
+    coord_assert_sticky(forged_cancel, .ForeignCleanup)
+
+    let idle_stop = coord_clear_input(0u64)
+    idle_stop.discharge = DischargeIntent.StopSession(coord_discharge_owner(1u64, 1u64))
+    let forged_stop = coordinator_step(CoordinatorState.initial(), coord_config(), idle_stop)
+    assert forged_stop.phase == CoordinatorPhase.Review(.ForeignCleanup)
+    coord_assert_sticky(forged_stop, .ForeignCleanup)
+
+    let idle_resume = coord_clear_input(0u64)
+    idle_resume.charge = .Some(coord_resume(1u64, 2u64))
+    let forged_resume = coordinator_step(CoordinatorState.initial(), coord_config(), idle_resume)
+    assert forged_resume.phase == CoordinatorPhase.Review(.ForeignCleanup)
+    coord_assert_sticky(forged_resume, .ForeignCleanup)
+
+    let pending = coord_start_top_up(0u64, 42u64)
+    let early_cancel = coord_clear_input(1u64)
+    early_cancel.top_up = TopUpIntent.Cancel(42u64)
+    let pending_cleanup = coordinator_step(pending.state, coord_config(), early_cancel)
+    assert pending_cleanup.phase == CoordinatorPhase.Review(.ForeignCleanup)
+    assert pending_cleanup.forward.is_none()
+    coord_assert_sticky(pending_cleanup, .ForeignCleanup)
+}
+
+test "coordinator verifies pause resume with matching owned pause evidence and next request" {
+    let pause_owner = coord_owner_charge(9u64, 10u64)
+    let active = coord_active_pause(0u64, 9u64, 10u64)
+    let resume = coord_resume(9u64, 11u64)
+    let input = coord_owner_input(2u64, pause_owner)
+    input.charge = .Some(resume)
+    let cleared = coordinator_step(active.state, coord_config(), input)
+    assert cleared.phase == CoordinatorPhase.Clearing(pause_owner, 2u64)
+    assert cleared.forward == .Some(CoordinatorForward.Charge(resume))
+    assert cleared.refusal.is_none()
+    let done = coordinator_step(cleared.state, coord_config(), coord_clear_input(3u64))
+    assert done.phase == CoordinatorPhase.Idle
+    assert done.forward.is_none() && done.refusal.is_none()
+
+    let stale_active = coord_active_pause(0u64, 9u64, 10u64)
+    let stale_resume = coord_owner_input(2u64, pause_owner)
+    stale_resume.charge = .Some(resume)
+    stale_resume.evidence_freshness = Freshness.Stale
+    let stale = coordinator_step(stale_active.state, coord_config(), stale_resume)
+    assert stale.phase == CoordinatorPhase.Review(.EvidenceStale)
+    assert stale.forward.is_none()
+    coord_assert_sticky(stale, .EvidenceStale)
+
+    let unknown_active = coord_active_pause(0u64, 9u64, 10u64)
+    let unknown_resume = coord_owner_input(2u64, pause_owner)
+    unknown_resume.charge = .Some(resume)
+    unknown_resume.evidence_freshness = Freshness.Unknown
+    let unknown_fresh = coordinator_step(unknown_active.state, coord_config(), unknown_resume)
+    assert unknown_fresh.phase == CoordinatorPhase.Review(.EvidenceUnknown)
+    coord_assert_sticky(unknown_fresh, .EvidenceUnknown)
+
+    let value_unknown_active = coord_active_pause(0u64, 9u64, 10u64)
+    let value_unknown = coord_clear_input(2u64)
+    value_unknown.charge = .Some(resume)
+    value_unknown.evidence = ControllerEvidence.Unknown
+    let unknown_owner = coordinator_step(value_unknown_active.state, coord_config(), value_unknown)
+    assert unknown_owner.phase == CoordinatorPhase.Review(.OwnershipUnknown)
+    assert unknown_owner.forward.is_none()
+    coord_assert_sticky(unknown_owner, .OwnershipUnknown)
+
+    let resume_token_active = coord_active_pause(0u64, 9u64, 10u64)
+    let resume_evidence = coord_owner_input(2u64, coord_owner_charge(9u64, 11u64))
+    resume_evidence.charge = .Some(resume)
+    let wrong_evidence = coordinator_step(resume_token_active.state, coord_config(), resume_evidence)
+    assert wrong_evidence.phase == CoordinatorPhase.Review(.ForeignOwner)
+    assert wrong_evidence.forward.is_none()
+    coord_assert_sticky(wrong_evidence, .ForeignOwner)
+
+    let swapped_active = coord_active_pause(0u64, 9u64, 10u64)
+    let swapped_input = coord_owner_input(2u64, coord_owner_charge(10u64, 9u64))
+    swapped_input.charge = .Some(resume)
+    let swapped = coordinator_step(swapped_active.state, coord_config(), swapped_input)
+    assert swapped.phase == CoordinatorPhase.Review(.ForeignOwner)
+    coord_assert_sticky(swapped, .ForeignOwner)
+
+    let max_pause = coord_start_pause(0u64, 9u64, std.u64.MAX)
+    assert max_pause.phase == .Review(.InvalidProposal) && max_pause.forward.is_none()
+}
+
+test "coordinator requires later fresh clear proof and refuses same-step handoff" {
+    let clearing = coord_clearing_top_up(0u64, 42u64)
+    assert clearing.phase == CoordinatorPhase.Clearing(coord_owner_top_up(42u64), 2u64)
+    assert clearing.forward == .Some(CoordinatorForward.TopUp(TopUpIntent.Cancel(42u64)))
+
+    let handoff_input = coord_clear_input(3u64)
+    handoff_input.top_up = TopUpIntent.Propose(99u64, 80u64, 1000u64)
+    let handoff = coordinator_step(clearing.state, coord_config(), handoff_input)
+    assert handoff.phase == CoordinatorPhase.Idle
+    assert handoff.forward.is_none() && handoff.refusal == .Some(.HandoffRefused)
+
+    let next_input = coord_clear_input(4u64)
+    next_input.top_up = TopUpIntent.Propose(99u64, 80u64, 1000u64)
+    let next_start = coordinator_step(handoff.state, coord_config(), next_input)
+    assert next_start.phase == CoordinatorPhase.Pending(coord_owner_top_up(99u64), 4u64)
+    assert next_start.forward == .Some(CoordinatorForward.TopUp(
+        TopUpIntent.Propose(99u64, 80u64, 1000u64)))
+
+    let clearing2 = coord_clearing_top_up(0u64, 55u64)
+    let reassert = coord_owner_input(3u64, coord_owner_top_up(55u64))
+    let still = coordinator_step(clearing2.state, coord_config(), reassert)
+    assert still.phase == CoordinatorPhase.Clearing(coord_owner_top_up(55u64), 2u64)
+    assert still.forward.is_none() && still.refusal.is_none()
+    let clear = coordinator_step(still.state, coord_config(), coord_clear_input(4u64))
+    assert clear.phase == CoordinatorPhase.Idle
+    assert clear.forward.is_none() && clear.refusal.is_none()
+    let new_input = coord_clear_input(5u64)
+    new_input.top_up = TopUpIntent.Propose(56u64, 80u64, 1000u64)
+    let fresh_start = coordinator_step(clear.state, coord_config(), new_input)
+    assert fresh_start.phase == CoordinatorPhase.Pending(coord_owner_top_up(56u64), 5u64)
+    assert fresh_start.forward.is_some()
+
+    let stale_clear = coord_clearing_top_up(0u64, 42u64)
+    let stale_input = coord_clear_input(3u64)
+    stale_input.evidence_freshness = Freshness.Stale
+    let stale = coordinator_step(stale_clear.state, coord_config(), stale_input)
+    assert stale.phase == CoordinatorPhase.Review(.EvidenceStale)
+    assert stale.forward.is_none()
+    coord_assert_sticky(stale, .EvidenceStale)
+
+    let unknown_clear = coord_clearing_top_up(0u64, 42u64)
+    let unknown_input = coord_clear_input(3u64)
+    unknown_input.evidence_freshness = Freshness.Unknown
+    let unknown = coordinator_step(unknown_clear.state, coord_config(), unknown_input)
+    assert unknown.phase == CoordinatorPhase.Review(.EvidenceUnknown)
+    coord_assert_sticky(unknown, .EvidenceUnknown)
+
+    let value_unknown = coord_clearing_top_up(0u64, 42u64)
+    let unknown_value_input = coord_clear_input(3u64)
+    unknown_value_input.evidence = ControllerEvidence.Unknown
+    let unknown_value = coordinator_step(value_unknown.state, coord_config(), unknown_value_input)
+    assert unknown_value.phase == CoordinatorPhase.Review(.OwnershipUnknown)
+    coord_assert_sticky(unknown_value, .OwnershipUnknown)
+
+    let foreign_clear = coord_clearing_top_up(0u64, 42u64)
+    let foreign_input = coord_owner_input(3u64, coord_owner_top_up(43u64))
+    let foreign = coordinator_step(foreign_clear.state, coord_config(), foreign_input)
+    assert foreign.phase == CoordinatorPhase.Review(.ForeignOwner)
+    assert foreign.forward.is_none()
+    coord_assert_sticky(foreign, .ForeignOwner)
+
+    let live = coord_active_top_up(0u64, 42u64)
+    let lost = coordinator_step(live.state, coord_config(), coord_clear_input(2u64))
+    assert lost.phase == CoordinatorPhase.Review(.OwnershipLost)
+    assert lost.forward.is_none()
+    coord_assert_sticky(lost, .OwnershipLost)
+
+    let live2 = coord_active_top_up(0u64, 42u64)
+    let lost_with_cancel = coord_clear_input(2u64)
+    lost_with_cancel.top_up = TopUpIntent.Cancel(42u64)
+    let lost2 = coordinator_step(live2.state, coord_config(), lost_with_cancel)
+    assert lost2.phase == CoordinatorPhase.Review(.OwnershipLost)
+    assert lost2.forward.is_none()
+    coord_assert_sticky(lost2, .OwnershipLost)
+}
+
+test "coordinator latches sticky review for stale unknown foreign and ambiguous evidence" {
+    let stale_pending = coord_start_top_up(0u64, 42u64)
+    let stale_input = coord_clear_input(1u64)
+    stale_input.evidence_freshness = Freshness.Stale
+    let pending_stale = coordinator_step(stale_pending.state, coord_config(), stale_input)
+    assert pending_stale.phase == CoordinatorPhase.Review(.EvidenceStale)
+    coord_assert_sticky(pending_stale, .EvidenceStale)
+
+    let unknown_pending = coord_start_top_up(0u64, 42u64)
+    let unknown_fresh_input = coord_clear_input(1u64)
+    unknown_fresh_input.evidence_freshness = Freshness.Unknown
+    let pending_unknown = coordinator_step(unknown_pending.state, coord_config(), unknown_fresh_input)
+    assert pending_unknown.phase == CoordinatorPhase.Review(.EvidenceUnknown)
+    coord_assert_sticky(pending_unknown, .EvidenceUnknown)
+
+    let value_unknown_pending = coord_start_top_up(0u64, 42u64)
+    let unknown_value_input = coord_clear_input(1u64)
+    unknown_value_input.evidence = ControllerEvidence.Unknown
+    let pending_value_unknown = coordinator_step(
+        value_unknown_pending.state, coord_config(), unknown_value_input)
+    assert pending_value_unknown.phase == CoordinatorPhase.Review(.OwnershipUnknown)
+    coord_assert_sticky(pending_value_unknown, .OwnershipUnknown)
+
+    let foreign_pending = coord_start_top_up(0u64, 42u64)
+    let foreign_pending_input = coord_owner_input(1u64, coord_owner_top_up(43u64))
+    let pending_foreign = coordinator_step(foreign_pending.state, coord_config(), foreign_pending_input)
+    assert pending_foreign.phase == CoordinatorPhase.Review(.ForeignOwner)
+    assert pending_foreign.forward.is_none()
+    coord_assert_sticky(pending_foreign, .ForeignOwner)
+
+    let idle_stale = coord_clear_input(0u64)
+    idle_stale.top_up = TopUpIntent.Propose(42u64, 80u64, 1000u64)
+    idle_stale.evidence_freshness = Freshness.Stale
+    let idle_stale_decision = coordinator_step(CoordinatorState.initial(), coord_config(), idle_stale)
+    assert idle_stale_decision.phase == CoordinatorPhase.Review(.EvidenceStale)
+    assert idle_stale_decision.forward.is_none()
+    coord_assert_sticky(idle_stale_decision, .EvidenceStale)
+
+    let idle_unknown = coord_clear_input(0u64)
+    idle_unknown.top_up = TopUpIntent.Propose(42u64, 80u64, 1000u64)
+    idle_unknown.evidence_freshness = Freshness.Unknown
+    let idle_unknown_decision = coordinator_step(CoordinatorState.initial(), coord_config(), idle_unknown)
+    assert idle_unknown_decision.phase == CoordinatorPhase.Review(.EvidenceUnknown)
+    coord_assert_sticky(idle_unknown_decision, .EvidenceUnknown)
+
+    let quiet_stale = coord_clear_input(0u64)
+    quiet_stale.evidence_freshness = Freshness.Stale
+    let quiet = coordinator_step(CoordinatorState.initial(), coord_config(), quiet_stale)
+    assert quiet.phase == CoordinatorPhase.Idle
+    assert quiet.forward.is_none() && quiet.refusal == .Some(.StaleEvidence)
+
+    let quiet_unknown = coord_clear_input(0u64)
+    quiet_unknown.evidence_freshness = Freshness.Unknown
+    let quiet_u = coordinator_step(CoordinatorState.initial(), coord_config(), quiet_unknown)
+    assert quiet_u.phase == CoordinatorPhase.Idle
+    assert quiet_u.forward.is_none() && quiet_u.refusal == .Some(.UnknownEvidence)
+
+    let after_quiet = coord_clear_input(1u64)
+    after_quiet.top_up = TopUpIntent.Propose(42u64, 80u64, 1000u64)
+    let admitted = coordinator_step(quiet.state, coord_config(), after_quiet)
+    assert admitted.phase == CoordinatorPhase.Pending(coord_owner_top_up(42u64), 1u64)
+    assert admitted.forward.is_some()
+
+    let idle_value_unknown = coord_clear_input(0u64)
+    idle_value_unknown.evidence = ControllerEvidence.Unknown
+    let idle_unknown_owner = coordinator_step(
+        CoordinatorState.initial(), coord_config(), idle_value_unknown)
+    assert idle_unknown_owner.phase == CoordinatorPhase.Review(.OwnershipUnknown)
+    assert idle_unknown_owner.forward.is_none()
+    coord_assert_sticky(idle_unknown_owner, .OwnershipUnknown)
+
+    let idle_foreign = coord_owner_input(0u64, coord_owner_top_up(42u64))
+    let idle_foreign_decision = coordinator_step(
+        CoordinatorState.initial(), coord_config(), idle_foreign)
+    assert idle_foreign_decision.phase == CoordinatorPhase.Review(.ForeignOwner)
+    assert idle_foreign_decision.forward.is_none()
+    coord_assert_sticky(idle_foreign_decision, .ForeignOwner)
+}
+
+test "coordinator rejects clock reversal and same-time changes without rewinding" {
+    let pending = coord_start_top_up(10u64, 42u64)
+    let same_time = coord_owner_input(10u64, coord_owner_top_up(42u64))
+    let same = coordinator_step(pending.state, coord_config(), same_time)
+    assert same.phase == CoordinatorPhase.Review(.TimeUncertain)
+    assert same.forward.is_none()
+    coord_assert_sticky(same, .TimeUncertain)
+
+    let pending2 = coord_start_top_up(10u64, 42u64)
+    let reversed = coord_owner_input(9u64, coord_owner_top_up(42u64))
+    let back = coordinator_step(pending2.state, coord_config(), reversed)
+    assert back.phase == CoordinatorPhase.Review(.TimeUncertain)
+    assert back.forward.is_none()
+    coord_assert_sticky(back, .TimeUncertain)
+
+    let active = coord_active_top_up(0u64, 42u64)
+    let same_cancel = coord_owner_input(1u64, coord_owner_top_up(42u64))
+    same_cancel.top_up = TopUpIntent.Cancel(42u64)
+    let same_cleanup = coordinator_step(active.state, coord_config(), same_cancel)
+    assert same_cleanup.phase == CoordinatorPhase.Review(.TimeUncertain)
+    assert same_cleanup.forward.is_none()
+    coord_assert_sticky(same_cleanup, .TimeUncertain)
+
+    let active2 = coord_active_top_up(5u64, 42u64)
+    let reverse_cancel = coord_owner_input(4u64, coord_owner_top_up(42u64))
+    reverse_cancel.top_up = TopUpIntent.Cancel(42u64)
+    let reverse_cleanup = coordinator_step(active2.state, coord_config(), reverse_cancel)
+    assert reverse_cleanup.phase == CoordinatorPhase.Review(.TimeUncertain)
+    assert reverse_cleanup.forward.is_none()
+    coord_assert_sticky(reverse_cleanup, .TimeUncertain)
+
+    let clearing = coord_clearing_top_up(0u64, 42u64)
+    let same_clear = coordinator_step(clearing.state, coord_config(), coord_clear_input(2u64))
+    assert same_clear.phase == CoordinatorPhase.Review(.TimeUncertain)
+    assert same_clear.forward.is_none()
+    coord_assert_sticky(same_clear, .TimeUncertain)
+
+    let quiet = coordinator_step(CoordinatorState.initial(), coord_config(), coord_clear_input(5u64))
+    assert quiet.phase == CoordinatorPhase.Idle
+    let same_idle = coord_clear_input(5u64)
+    same_idle.top_up = TopUpIntent.Propose(42u64, 80u64, 1000u64)
+    let idle_same = coordinator_step(quiet.state, coord_config(), same_idle)
+    assert idle_same.phase == CoordinatorPhase.Review(.TimeUncertain)
+    assert idle_same.forward.is_none()
+    coord_assert_sticky(idle_same, .TimeUncertain)
+
+    let asleep = coord_clear_input(2u64)
+    asleep.lifecycle = Lifecycle.Asleep
+    asleep.top_up = TopUpIntent.Propose(42u64, 80u64, 1000u64)
+    let denied = coordinator_step(CoordinatorState.initial(), coord_config(), asleep)
+    assert denied.phase == CoordinatorPhase.Idle
+    assert denied.forward.is_none() && denied.refusal == .Some(.NotAwake)
+    let same_awake = coord_clear_input(2u64)
+    same_awake.top_up = TopUpIntent.Propose(42u64, 80u64, 1000u64)
+    let no_same_time = coordinator_step(denied.state, coord_config(), same_awake)
+    assert no_same_time.phase == CoordinatorPhase.Review(.TimeUncertain)
+    assert no_same_time.forward.is_none()
+}
+
+test "coordinator bounds pending and clearing deadlines inclusively and validates config" {
+    assert !CoordinatorConfig.is_valid(coord_config_for(1u64))
+    assert CoordinatorConfig.is_valid(coord_config_for(COORDINATOR_MAX_DEADLINE_S))
+    assert !CoordinatorConfig.is_valid(coord_config_for(0u64))
+    assert !CoordinatorConfig.is_valid(coord_config_for(COORDINATOR_MAX_DEADLINE_S + 1u64))
+    assert !CoordinatorConfig.is_valid(coord_config_for(std.u64.MAX))
+
+    let pending = coord_start_top_up(0u64, 42u64)
+    let before = coordinator_step(pending.state, coord_config(), coord_clear_input(4u64))
+    assert before.phase == CoordinatorPhase.Pending(coord_owner_top_up(42u64), 0u64)
+    assert before.forward.is_none()
+    let at_boundary = coordinator_step(
+        before.state, coord_config(), coord_owner_input(5u64, coord_owner_top_up(42u64)))
+    assert at_boundary.phase == CoordinatorPhase.Review(.Timeout)
+    assert at_boundary.forward.is_none()
+    coord_assert_sticky(at_boundary, .Timeout)
+
+    let pending_clear = coord_start_top_up(0u64, 42u64)
+    let at_clear_boundary = coordinator_step(
+        pending_clear.state, coord_config(), coord_clear_input(10u64))
+    assert at_clear_boundary.phase == CoordinatorPhase.Review(.Timeout)
+    coord_assert_sticky(at_clear_boundary, .Timeout)
+
+    let begin = coord_clear_input(0)
+    begin.top_up = .Propose(42, 80, 1000)
+    let pending_one = coordinator_step(CoordinatorState.initial(), coord_config_for(1), begin)
+    let one = coordinator_step(
+        pending_one.state, coord_config_for(1u64),
+        coord_owner_input(1u64, coord_owner_top_up(42u64)))
+    assert one.phase == CoordinatorPhase.Review(.InvalidConfig)
+    assert one.forward.is_none()
+    coord_assert_sticky(one, .InvalidConfig)
+
+    let clearing = coord_clearing_top_up(0u64, 42u64)
+    let before_clear = coordinator_step(
+        clearing.state, coord_config(), coord_owner_input(11u64, coord_owner_top_up(42u64)))
+    assert before_clear.phase == CoordinatorPhase.Clearing(coord_owner_top_up(42u64), 2u64)
+    assert before_clear.forward.is_none()
+    let clear_timeout = coordinator_step(
+        before_clear.state, coord_config(), coord_clear_input(12u64))
+    assert clear_timeout.phase == CoordinatorPhase.Review(.Timeout)
+    assert clear_timeout.forward.is_none()
+    coord_assert_sticky(clear_timeout, .Timeout)
+
+    let bad_zero = coord_clear_input(0u64)
+    bad_zero.top_up = TopUpIntent.Propose(42u64, 80u64, 1000u64)
+    let invalid_zero = coordinator_step(
+        CoordinatorState.initial(), coord_config_for(0u64), bad_zero)
+    assert invalid_zero.phase == CoordinatorPhase.Review(.InvalidConfig)
+    assert invalid_zero.forward.is_none()
+    coord_assert_sticky(invalid_zero, .InvalidConfig)
+
+    let invalid_large = coordinator_step(
+        CoordinatorState.initial(),
+        coord_config_for(COORDINATOR_MAX_DEADLINE_S + 1u64),
+        bad_zero,
+    )
+    assert invalid_large.phase == CoordinatorPhase.Review(.InvalidConfig)
+    assert invalid_large.forward.is_none()
+    coord_assert_sticky(invalid_large, .InvalidConfig)
+}
+
+test "coordinator fails closed on cancellation conflict interruption and sleep without synthesizing cleanup" {
+    let active = coord_active_top_up(0u64, 42u64)
+    let cancelled = coord_owner_input(2u64, coord_owner_top_up(42u64))
+    cancelled.top_up = TopUpIntent.Cancel(42u64)
+    cancelled.cancelled = true
+    let cancel_decision = coordinator_step(active.state, coord_config(), cancelled)
+    assert cancel_decision.phase == CoordinatorPhase.Review(.Cancelled)
+    assert cancel_decision.forward.is_none()
+    coord_assert_sticky(cancel_decision, .Cancelled)
+
+    let active2 = coord_active_top_up(0u64, 42u64)
+    let conflicted = coord_owner_input(2u64, coord_owner_top_up(42u64))
+    conflicted.top_up = TopUpIntent.Cancel(42u64)
+    conflicted.conflict = true
+    let conflict_decision = coordinator_step(active2.state, coord_config(), conflicted)
+    assert conflict_decision.phase == CoordinatorPhase.Review(.Conflict)
+    assert conflict_decision.forward.is_none()
+    coord_assert_sticky(conflict_decision, .Conflict)
+
+    let active3 = coord_active_top_up(0u64, 42u64)
+    let interrupted = coord_owner_input(2u64, coord_owner_top_up(42u64))
+    interrupted.top_up = TopUpIntent.Cancel(42u64)
+    interrupted.interrupted = true
+    let interrupted_decision = coordinator_step(active3.state, coord_config(), interrupted)
+    assert interrupted_decision.phase == CoordinatorPhase.Review(.Interrupted)
+    assert interrupted_decision.forward.is_none()
+    coord_assert_sticky(interrupted_decision, .Interrupted)
+
+    let active4 = coord_active_top_up(0u64, 42u64)
+    let asleep_active = coord_owner_input(2u64, coord_owner_top_up(42u64))
+    asleep_active.top_up = TopUpIntent.Cancel(42u64)
+    asleep_active.lifecycle = Lifecycle.Asleep
+    let asleep_decision = coordinator_step(active4.state, coord_config(), asleep_active)
+    assert asleep_decision.phase == CoordinatorPhase.Review(.Interrupted)
+    assert asleep_decision.forward.is_none()
+    coord_assert_sticky(asleep_decision, .Interrupted)
+
+    let active5 = coord_active_top_up(0u64, 42u64)
+    let woke_active = coord_owner_input(2u64, coord_owner_top_up(42u64))
+    woke_active.top_up = TopUpIntent.Cancel(42u64)
+    woke_active.lifecycle = Lifecycle.Woke
+    let woke_decision = coordinator_step(active5.state, coord_config(), woke_active)
+    assert woke_decision.phase == CoordinatorPhase.Review(.Interrupted)
+    assert woke_decision.forward.is_none()
+    coord_assert_sticky(woke_decision, .Interrupted)
+
+    let discharge = coord_active_discharge(0u64, 1u64, 2u64)
+    let stop = coord_owner_input(2u64, coord_owner_discharge(1u64, 2u64))
+    stop.discharge = DischargeIntent.StopSession(coord_discharge_owner(1u64, 2u64))
+    stop.conflict = true
+    let stop_decision = coordinator_step(discharge.state, coord_config(), stop)
+    assert stop_decision.phase == CoordinatorPhase.Review(.Conflict)
+    assert stop_decision.forward.is_none()
+    coord_assert_sticky(stop_decision, .Conflict)
+
+    let pause = coord_active_pause(0u64, 1u64, 1u64)
+    let resume = coord_owner_input(2u64, coord_owner_charge(1u64, 1u64))
+    resume.charge = .Some(coord_resume(1u64, 2u64))
+    resume.lifecycle = Lifecycle.Asleep
+    let resume_decision = coordinator_step(pause.state, coord_config(), resume)
+    assert resume_decision.phase == CoordinatorPhase.Review(.Interrupted)
+    assert resume_decision.forward.is_none()
+    coord_assert_sticky(resume_decision, .Interrupted)
+
+    let pending = coord_start_top_up(0u64, 42u64)
+    let pending_cancel = coord_clear_input(1u64)
+    pending_cancel.cancelled = true
+    let pending_cancelled = coordinator_step(pending.state, coord_config(), pending_cancel)
+    assert pending_cancelled.phase == CoordinatorPhase.Review(.Cancelled)
+    assert pending_cancelled.forward.is_none()
+    coord_assert_sticky(pending_cancelled, .Cancelled)
+
+    let clearing = coord_clearing_top_up(0u64, 42u64)
+    let clearing_conflict = coord_clear_input(3u64)
+    clearing_conflict.conflict = true
+    let clearing_decision = coordinator_step(clearing.state, coord_config(), clearing_conflict)
+    assert clearing_decision.phase == CoordinatorPhase.Review(.Conflict)
+    assert clearing_decision.forward.is_none()
+    coord_assert_sticky(clearing_decision, .Conflict)
+
+    let idle_cancelled = coord_clear_input(0u64)
+    idle_cancelled.top_up = TopUpIntent.Propose(42u64, 80u64, 1000u64)
+    idle_cancelled.cancelled = true
+    let idle_cancel_decision = coordinator_step(
+        CoordinatorState.initial(), coord_config(), idle_cancelled)
+    assert idle_cancel_decision.phase == CoordinatorPhase.Review(.Cancelled)
+    assert idle_cancel_decision.forward.is_none()
+    coord_assert_sticky(idle_cancel_decision, .Cancelled)
+
+    let idle_conflict = coord_clear_input(0u64)
+    idle_conflict.top_up = TopUpIntent.Propose(42u64, 80u64, 1000u64)
+    idle_conflict.conflict = true
+    let idle_conflict_decision = coordinator_step(
+        CoordinatorState.initial(), coord_config(), idle_conflict)
+    assert idle_conflict_decision.phase == CoordinatorPhase.Review(.Conflict)
+    coord_assert_sticky(idle_conflict_decision, .Conflict)
+
+    let idle_interrupt = coord_clear_input(0u64)
+    idle_interrupt.top_up = TopUpIntent.Propose(42u64, 80u64, 1000u64)
+    idle_interrupt.interrupted = true
+    let idle_interrupt_decision = coordinator_step(
+        CoordinatorState.initial(), coord_config(), idle_interrupt)
+    assert idle_interrupt_decision.phase == CoordinatorPhase.Review(.Interrupted)
+    coord_assert_sticky(idle_interrupt_decision, .Interrupted)
+
+    for life in [Lifecycle.Asleep, Lifecycle.Woke] {
+        let idle_life = coord_clear_input(0u64)
+        idle_life.top_up = TopUpIntent.Propose(42u64, 80u64, 1000u64)
+        idle_life.lifecycle = life
+        let denied = coordinator_step(CoordinatorState.initial(), coord_config(), idle_life)
+        assert denied.phase == CoordinatorPhase.Idle
+        assert denied.forward.is_none() && denied.refusal == .Some(.NotAwake)
+        let awake = coord_clear_input(1u64)
+        awake.top_up = TopUpIntent.Propose(42u64, 80u64, 1000u64)
+        let accepted = coordinator_step(denied.state, coord_config(), awake)
+        assert accepted.phase == CoordinatorPhase.Pending(coord_owner_top_up(42u64), 1u64)
+        assert accepted.forward.is_some()
+    }
+}
+
+test "coordinator prevents replay of completed sessions while distinct identities remain usable" {
+    let top = coord_start_top_up(0u64, 42u64)
+    let active_top = coordinator_step(
+        top.state, coord_config(), coord_owner_input(1u64, coord_owner_top_up(42u64)))
+    let cancel = coord_owner_input(2u64, coord_owner_top_up(42u64))
+    cancel.top_up = TopUpIntent.Cancel(42u64)
+    let clearing = coordinator_step(active_top.state, coord_config(), cancel)
+    let clean = coordinator_step(clearing.state, coord_config(), coord_clear_input(3u64))
+    assert clean.phase == CoordinatorPhase.Idle
+    assert clean.forward.is_none()
+
+    let replay = coord_clear_input(4u64)
+    replay.top_up = TopUpIntent.Propose(42u64, 80u64, 1000u64)
+    let rejected = coordinator_step(clean.state, coord_config(), replay)
+    assert rejected.phase == CoordinatorPhase.Idle
+    assert rejected.forward.is_none()
+    assert rejected.refusal == .Some(.CompletedSession)
+    let replay_again = coord_clear_input(5u64)
+    replay_again.top_up = TopUpIntent.Propose(42u64, 95u64, 2000u64)
+    let rejected_again = coordinator_step(rejected.state, coord_config(), replay_again)
+    assert rejected_again.phase == CoordinatorPhase.Idle
+    assert rejected_again.forward.is_none()
+    assert rejected_again.refusal == .Some(.CompletedSession)
+
+    let fresh = coord_clear_input(6u64)
+    fresh.top_up = TopUpIntent.Propose(43u64, 80u64, 1000u64)
+    let fresh_ok = coordinator_step(rejected_again.state, coord_config(), fresh)
+    assert fresh_ok.phase == CoordinatorPhase.Pending(coord_owner_top_up(43u64), 6u64)
+    assert fresh_ok.forward.is_some()
+
+    let discharge = coord_start_discharge(0u64, 1u64, 2u64)
+    let active_discharge = coordinator_step(
+        discharge.state, coord_config(),
+        coord_owner_input(1u64, coord_owner_discharge(1u64, 2u64)))
+    let stop = coord_owner_input(2u64, coord_owner_discharge(1u64, 2u64))
+    stop.discharge = DischargeIntent.StopSession(coord_discharge_owner(1u64, 2u64))
+    let stopping = coordinator_step(active_discharge.state, coord_config(), stop)
+    let stopped = coordinator_step(stopping.state, coord_config(), coord_clear_input(3u64))
+    assert stopped.phase == CoordinatorPhase.Idle
+    let replay_discharge = coord_clear_input(4u64)
+    replay_discharge.discharge = DischargeIntent.StartSession(coord_discharge_owner(1u64, 2u64))
+    let discharge_replay = coordinator_step(stopped.state, coord_config(), replay_discharge)
+    assert discharge_replay.phase == CoordinatorPhase.Idle
+    assert discharge_replay.forward.is_none()
+    assert discharge_replay.refusal == .Some(.CompletedSession)
+    let distinct_owner = coord_clear_input(5u64)
+    distinct_owner.discharge = DischargeIntent.StartSession(coord_discharge_owner(2u64, 1u64))
+    let distinct_ok = coordinator_step(
+        discharge_replay.state, coord_config(), distinct_owner)
+    assert distinct_ok.phase == CoordinatorPhase.Pending(
+        coord_owner_discharge(2u64, 1u64), 5u64)
+    assert distinct_ok.forward.is_some()
+
+    let pause = coord_start_pause(0u64, 1u64, 1u64)
+    let pause_owner = coord_owner_charge(1u64, 1u64)
+    let active_pause = coordinator_step(
+        pause.state, coord_config(), coord_owner_input(1u64, pause_owner))
+    let resume_input = coord_owner_input(2u64, pause_owner)
+    resume_input.charge = .Some(coord_resume(1u64, 2u64))
+    let resuming = coordinator_step(active_pause.state, coord_config(), resume_input)
+    let resumed = coordinator_step(resuming.state, coord_config(), coord_clear_input(3u64))
+    assert resumed.phase == CoordinatorPhase.Idle
+
+    let replay_pause = coord_clear_input(4u64)
+    replay_pause.charge = .Some(coord_pause(1u64, 1u64))
+    let pause_replay = coordinator_step(resumed.state, coord_config(), replay_pause)
+    assert pause_replay.phase == CoordinatorPhase.Idle
+    assert pause_replay.forward.is_none()
+    assert pause_replay.refusal == .Some(.CompletedSession)
+
+    let replay_resume_token = coord_clear_input(5u64)
+    replay_resume_token.charge = .Some(coord_pause(1u64, 2u64))
+    let token_replay = coordinator_step(
+        pause_replay.state, coord_config(), replay_resume_token)
+    assert token_replay.phase == CoordinatorPhase.Idle
+    assert token_replay.forward.is_none()
+    assert token_replay.refusal == .Some(.CompletedSession)
+
+    let next_cycle = coord_clear_input(6u64)
+    next_cycle.charge = .Some(coord_pause(1u64, 3u64))
+    let cycle_ok = coordinator_step(token_replay.state, coord_config(), next_cycle)
+    assert cycle_ok.phase == CoordinatorPhase.Pending(coord_owner_charge(1u64, 3u64), 6u64)
+    assert cycle_ok.forward == .Some(CoordinatorForward.Charge(coord_pause(1u64, 3u64)))
+
+    let mode_top = coord_clear_input(0u64)
+    mode_top.top_up = TopUpIntent.Propose(1u64, 80u64, 1000u64)
+    let mode_started = coordinator_step(CoordinatorState.initial(), coord_config(), mode_top)
+    let mode_active = coordinator_step(
+        mode_started.state, coord_config(), coord_owner_input(1u64, coord_owner_top_up(1u64)))
+    let mode_cancel = coord_owner_input(2u64, coord_owner_top_up(1u64))
+    mode_cancel.top_up = TopUpIntent.Cancel(1u64)
+    let mode_clearing = coordinator_step(mode_active.state, coord_config(), mode_cancel)
+    let mode_clean = coordinator_step(mode_clearing.state, coord_config(), coord_clear_input(3u64))
+    let cross_mode = coord_clear_input(4u64)
+    cross_mode.discharge = DischargeIntent.StartSession(coord_discharge_owner(1u64, 1u64))
+    let cross_ok = coordinator_step(mode_clean.state, coord_config(), cross_mode)
+    assert cross_ok.phase == CoordinatorPhase.Pending(
+        coord_owner_discharge(1u64, 1u64), 4u64)
+    assert cross_ok.forward.is_some()
+}
+
+test "coordinator never derives proposals from evidence and forwards at most one per step" {
+    let idle = coordinator_step(CoordinatorState.initial(), coord_config(), coord_clear_input(0u64))
+    assert idle.phase == CoordinatorPhase.Idle && idle.forward.is_none()
+    let idle2 = coordinator_step(idle.state, coord_config(), coord_clear_input(1u64))
+    assert idle2.phase == CoordinatorPhase.Idle && idle2.forward.is_none()
+    let idle_owner = coordinator_step(
+        idle2.state, coord_config(), coord_owner_input(2u64, coord_owner_top_up(9u64)))
+    assert idle_owner.phase == CoordinatorPhase.Review(.ForeignOwner)
+    assert idle_owner.forward.is_none()
+
+    let pending = coord_start_top_up(0u64, 42u64)
+    let confirmed = coordinator_step(
+        pending.state, coord_config(), coord_owner_input(1u64, coord_owner_top_up(42u64)))
+    assert confirmed.phase == CoordinatorPhase.Active(coord_owner_top_up(42u64))
+    assert confirmed.forward.is_none()
+
+    let steady = coordinator_step(
+        confirmed.state, coord_config(), coord_owner_input(2u64, coord_owner_top_up(42u64)))
+    assert steady.phase == CoordinatorPhase.Active(coord_owner_top_up(42u64))
+    assert steady.forward.is_none()
+
+    let mixed = coord_owner_input(3u64, coord_owner_top_up(42u64))
+    mixed.top_up = TopUpIntent.Cancel(42u64)
+    mixed.charge = .Some(coord_pause(9u64, 1u64))
+    let cleanup_with_new = coordinator_step(steady.state, coord_config(), mixed)
+    assert cleanup_with_new.phase == CoordinatorPhase.Clearing(coord_owner_top_up(42u64), 3u64)
+    assert cleanup_with_new.forward == .Some(CoordinatorForward.TopUp(TopUpIntent.Cancel(42u64)))
+    assert cleanup_with_new.refusal == .Some(.Busy)
+
+    let duplicate_cleanup = coord_owner_input(4u64, coord_owner_top_up(42u64))
+    duplicate_cleanup.top_up = TopUpIntent.Cancel(42u64)
+    let no_retry = coordinator_step(cleanup_with_new.state, coord_config(), duplicate_cleanup)
+    assert no_retry.phase == CoordinatorPhase.Clearing(coord_owner_top_up(42u64), 3u64)
+    assert no_retry.forward.is_none() && no_retry.refusal == .Some(.Busy)
+
+    let new_work_while_clearing = coord_owner_input(5u64, coord_owner_top_up(42u64))
+    new_work_while_clearing.top_up = TopUpIntent.Propose(99u64, 80u64, 1000u64)
+    let busy_clearing = coordinator_step(
+        no_retry.state, coord_config(), new_work_while_clearing)
+    assert busy_clearing.phase == CoordinatorPhase.Clearing(coord_owner_top_up(42u64), 3u64)
+    assert busy_clearing.forward.is_none() && busy_clearing.refusal == .Some(.Busy)
+
+    let clear_and_request = coord_clear_input(6u64)
+    clear_and_request.top_up = TopUpIntent.Propose(99u64, 80u64, 1000u64)
+    let cleared = coordinator_step(busy_clearing.state, coord_config(), clear_and_request)
+    assert cleared.phase == CoordinatorPhase.Idle
+    assert cleared.forward.is_none() && cleared.refusal == .Some(.HandoffRefused)
+
+    let clear_duplicate = coord_clear_input(6u64)
+    let duplicate_at_clear = coordinator_step(
+        busy_clearing.state, coord_config(), clear_duplicate)
+    assert duplicate_at_clear.phase == CoordinatorPhase.Idle
+    assert duplicate_at_clear.forward.is_none()
+}
+
+test "coordinator clearing rejects foreign cleanup and accepts only the later fresh clear" {
+    let clearing = coord_clearing_top_up(0u64, 42u64)
+    let foreign = coord_owner_input(3u64, coord_owner_top_up(42u64))
+    foreign.top_up = TopUpIntent.Cancel(43u64)
+    let foreign_cleanup = coordinator_step(clearing.state, coord_config(), foreign)
+    assert foreign_cleanup.phase == CoordinatorPhase.Review(.ForeignCleanup)
+    assert foreign_cleanup.forward.is_none()
+    coord_assert_sticky(foreign_cleanup, .ForeignCleanup)
+
+    let clearing2 = coord_clearing_top_up(0u64, 42u64)
+    let cross = coord_owner_input(3u64, coord_owner_top_up(42u64))
+    cross.discharge = DischargeIntent.StopSession(coord_discharge_owner(42u64, 42u64))
+    let cross_cleanup = coordinator_step(clearing2.state, coord_config(), cross)
+    assert cross_cleanup.phase == CoordinatorPhase.Review(.ForeignCleanup)
+    coord_assert_sticky(cross_cleanup, .ForeignCleanup)
+
+    let clearing3 = coord_clearing_top_up(0u64, 42u64)
+    let still = coordinator_step(
+        clearing3.state, coord_config(), coord_owner_input(3u64, coord_owner_top_up(42u64)))
+    assert still.phase == CoordinatorPhase.Clearing(coord_owner_top_up(42u64), 2u64)
+    assert still.forward.is_none()
+    let clear = coordinator_step(still.state, coord_config(), coord_clear_input(4u64))
+    assert clear.phase == CoordinatorPhase.Idle
+    assert clear.forward.is_none() && clear.refusal.is_none()
+}

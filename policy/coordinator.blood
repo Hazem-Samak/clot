@@ -1,0 +1,362 @@
+namespace policy
+
+// Pure offline single-owner coordinator. No FFI, executable, helper, transport,
+// persistence, hardware read or write. Proposals are symbolic values produced
+// elsewhere; evidence, time and lifecycle are explicit synthetic inputs. Nothing
+// here sends a request or changes a real controller.
+
+/// Largest accepted pending-start / clearing deadline in simulated seconds.
+pub const COORDINATOR_MAX_DEADLINE_S: u64 = 3600u64
+
+/// Per-run bounded deadline for a forwarded start to be confirmed or a forwarded
+/// cleanup/resume to be proven clear. Invalid config latches sticky review.
+@derive(Copy, Eq, Show)
+pub struct CoordinatorConfig {
+    pub pending_deadline_s: u64,
+}
+
+pub fn CoordinatorConfig.is_valid(config: CoordinatorConfig) -> bool {
+    // A later sample must fit strictly before the deadline.
+    config.pending_deadline_s > 1u64
+        && config.pending_deadline_s <= COORDINATOR_MAX_DEADLINE_S
+}
+
+/// Single controller owner identity: mode plus the complete field set from the
+/// proposal. TopUp uses its token; Discharge keeps both owner_id and session_id;
+/// Charge keeps both pause session_id and request_id. Equality is exact.
+@derive(Copy, Eq, Show)
+pub enum CoordinatorOwner {
+    TopUp(u64),
+    Discharge(DischargeOwner),
+    Charge(OwnershipToken),
+}
+
+pub fn CoordinatorOwner.is_valid(owner: CoordinatorOwner) -> bool {
+    match owner {
+        .TopUp(token_id) => token_id != 0u64,
+        .Discharge(discharge_owner) => discharge_owner.owner_id != 0u64
+            && discharge_owner.session_id != 0u64,
+        .Charge(token) => token.session_id != 0u64 && token.request_id != 0u64,
+    }
+}
+
+/// Explicit independent controller evidence. Clear means no owner; Owner carries
+/// the exact mode+identity claimed by the controller; Unknown proves neither.
+@derive(Copy, Eq, Show)
+pub enum ControllerEvidence {
+    Clear,
+    Owner(CoordinatorOwner),
+    Unknown,
+}
+
+/// Simultaneous advisory proposals from the three existing pure simulations.
+/// The coordinator does not derive proposals from evidence or run any module.
+/// cancelled/conflict/interrupted are explicit synthetic safety events.
+@derive(Eq, Show)
+pub struct CoordinatorInput {
+    pub now_s: u64,
+    pub top_up: TopUpIntent,
+    pub discharge: DischargeIntent,
+    pub charge: Option<ChargeRequest>,
+    pub evidence: ControllerEvidence,
+    pub evidence_freshness: Freshness,
+    pub lifecycle: Lifecycle,
+    pub cancelled: bool = false,
+    pub conflict: bool = false,
+    pub interrupted: bool = false,
+}
+
+/// At most one input proposal is forwarded verbatim per step; none is created.
+@derive(Copy, Eq, Show)
+pub enum CoordinatorForward {
+    TopUp(TopUpIntent),
+    Discharge(DischargeIntent),
+    Charge(ChargeRequest),
+}
+
+/// Deterministic denials that do not latch review (busy, replay, quiet stale tick).
+@derive(Copy, Eq, Show)
+pub enum CoordinatorRefusal {
+    Busy,
+    StaleEvidence,
+    UnknownEvidence,
+    NotAwake,
+    CompletedSession,
+    HandoffRefused,
+}
+
+/// Sticky fail-closed reasons. Once Review is entered no later input clears it.
+@derive(Copy, Eq, Show)
+pub enum CoordinatorReviewReason {
+    InvalidConfig,
+    HistoryFull,
+    TimeUncertain,
+    Interrupted,
+    Cancelled,
+    Conflict,
+    EvidenceStale,
+    EvidenceUnknown,
+    OwnershipUnknown,
+    ForeignOwner,
+    OwnershipLost,
+    ForeignCleanup,
+    AmbiguousProposals,
+    InvalidProposal,
+    Timeout,
+}
+
+/// Externally visible phase and owner. Timestamps are simulated issued times.
+@derive(Copy, Eq, Show)
+pub enum CoordinatorPhase {
+    Idle,
+    Pending(CoordinatorOwner, u64),
+    Active(CoordinatorOwner),
+    Clearing(CoordinatorOwner, u64),
+    Review(CoordinatorReviewReason),
+}
+
+/// Private coordinator state. spent retains every admitted owner identity (and
+/// every reserved charge resume token) so completed sessions cannot replay.
+@derive(Eq, Show)
+pub struct CoordinatorState {
+    phase: CoordinatorPhase,
+    last_time_s: Option<u64>,
+    deadline_s: u64,
+    top_expiry: Option<u64>,
+    spent: Vec<CoordinatorOwner>,
+}
+
+@derive(Eq, Show)
+pub struct CoordinatorDecision {
+    pub state: CoordinatorState,
+    pub phase: CoordinatorPhase,
+    pub forward: Option<CoordinatorForward>,
+    pub refusal: Option<CoordinatorRefusal>,
+}
+
+pub fn CoordinatorState.initial() -> CoordinatorState {
+    CoordinatorState {
+        phase: CoordinatorPhase.Idle,
+        last_time_s: .None,
+        deadline_s: 0,
+        top_expiry: .None,
+        spent: [],
+    }
+}
+
+/// One start and one stop may compete. A verified stop has priority.
+/// Two starts or two stops are ambiguous even if their numbers coincide.
+priv struct Proposals {
+    start: Option<(CoordinatorOwner, CoordinatorForward)>,
+    stop: Option<(CoordinatorOwner, CoordinatorForward)>,
+    ambiguous: bool,
+    invalid: bool,
+}
+
+priv fn collect_proposal(mut p: Proposals, owner: CoordinatorOwner, forward: CoordinatorForward, start: bool) {
+    if !CoordinatorOwner.is_valid(owner) { p.invalid = true }
+    if start {
+        if p.start.is_some() { p.ambiguous = true }
+        p.start = .Some((owner, forward))
+    } else {
+        if p.stop.is_some() { p.ambiguous = true }
+        p.stop = .Some((owner, forward))
+    }
+}
+
+priv fn parse_proposals(input: CoordinatorInput) -> Proposals {
+    let p = Proposals { start: .None, stop: .None, ambiguous: false, invalid: false }
+    match input.top_up {
+        .None => {}
+        .Propose(token, limit, expiry) => {
+            if !top_up_baseline(limit) || expiry <= input.now_s ||
+                expiry - input.now_s < TOP_UP_ACK_MAX_S || expiry - input.now_s > TOP_UP_WINDOW_MAX_S {
+                p.invalid = true
+            }
+            collect_proposal(mut p, .TopUp(token), .TopUp(input.top_up), true)
+        }
+        .Cancel(token) => collect_proposal(mut p, .TopUp(token), .TopUp(input.top_up), false)
+    }
+    match input.discharge {
+        .None => {}
+        .StartSession(id) => collect_proposal(mut p, .Discharge(id), .Discharge(input.discharge), true)
+        .StopSession(id) => collect_proposal(mut p, .Discharge(id), .Discharge(input.discharge), false)
+    }
+    if input.charge is .Some(req) {
+        let token = OwnershipToken { session_id: req.session_id, request_id: req.request_id }
+        collect_proposal(mut p, .Charge(token), .Charge(req), req.kind == .Pause)
+    }
+    p
+}
+
+/// Reserve both IDs at admission. A pause without a distinct unused resume
+/// ID would have no valid release. No arithmetic can wrap at the upper bound.
+priv fn release_identity(owner: CoordinatorOwner) -> Option<CoordinatorOwner> {
+    if owner is .Charge(token) {
+        if token.request_id >= std.u64.MAX - 1 { return .None }
+        return .Some(.Charge(OwnershipToken { session_id: token.session_id, request_id: token.request_id + 1 }))
+    }
+    .Some(owner)
+}
+
+/// The finite simulation retains up to 64 identities and never evicts a
+/// spent ID to make space. A charge cycle uses two slots.
+priv const COORDINATOR_MAX_IDS: u64 = 64u64
+
+priv fn coordinator_decision(
+    state: CoordinatorState,
+    forward: Option<CoordinatorForward>,
+    refusal: Option<CoordinatorRefusal>,
+) -> CoordinatorDecision {
+    CoordinatorDecision { state: state.clone(), phase: state.phase, forward, refusal }
+}
+
+priv fn review_decision(state: CoordinatorState, reason: CoordinatorReviewReason) -> CoordinatorDecision {
+    let next = state.clone()
+    next.phase = .Review(reason)
+    coordinator_decision(next, .None, .None)
+}
+
+priv fn admit(state: CoordinatorState, input: CoordinatorInput, proposals: Proposals) -> CoordinatorDecision {
+    if input.evidence != .Clear { return review_decision(state, .ForeignOwner) }
+    if proposals.stop.is_some() { return review_decision(state, .ForeignCleanup) }
+    let .Some((owner, forward)) = proposals.start else {
+        return coordinator_decision(state, .None, .None)
+    }
+    let .Some(release) = release_identity(owner) else {
+        return review_decision(state, .InvalidProposal)
+    }
+    if state.spent.contains(owner) || state.spent.contains(release) {
+        return coordinator_decision(state, .None, .Some(.CompletedSession))
+    }
+    if input.now_s > std.u64.MAX - state.deadline_s {
+        return review_decision(state, .TimeUncertain)
+    }
+    let slots = if release == owner { 1u64 } else { 2u64 }
+    if state.spent.len() + slots > COORDINATOR_MAX_IDS {
+        return review_decision(state, .HistoryFull)
+    }
+    let next = state.clone()
+    next.spent.push(owner)
+    if release != owner { next.spent.push(release) }
+    if input.top_up is .Propose(_, _, expiry) { next.top_expiry = .Some(expiry) }
+    next.phase = .Pending(owner, input.now_s)
+    coordinator_decision(next, .Some(forward), .None)
+}
+
+priv fn discharge_gap_exceeded(phase: CoordinatorPhase, elapsed: u64) -> bool {
+    if elapsed <= DISCHARGE_MAX_GAP_S { return false }
+    match phase {
+        .Pending(.Discharge(_), _) => true
+        .Active(.Discharge(_)) => true
+        .Clearing(.Discharge(_), _) => true
+        _ => false
+    }
+}
+
+priv fn overdue(now: u64, issued: u64, deadline: u64) -> bool {
+    now < issued || now - issued >= deadline
+}
+
+/// Only an explicit matching proposal can end a confirmed operation.
+/// An immediate thermal stop or cancellation can accompany the first
+/// independent ownership observation. Resume needs a previously held pause.
+priv fn owned_step(
+    state: CoordinatorState, input: CoordinatorInput, proposals: Proposals,
+    owner: CoordinatorOwner, just_confirmed: bool,
+) -> CoordinatorDecision {
+    if input.evidence == .Clear { return review_decision(state, .OwnershipLost) }
+    if input.evidence != .Owner(owner) { return review_decision(state, .ForeignOwner) }
+    let refusal: Option<CoordinatorRefusal> = if proposals.start.is_some() { .Some(.Busy) } else { .None }
+    let next = state.clone()
+    next.phase = .Active(owner)
+    let .Some((target, forward)) = proposals.stop else {
+        return coordinator_decision(next, .None, refusal)
+    }
+    if release_identity(owner) != .Some(target) || (just_confirmed && owner is .Charge(_)) {
+        return review_decision(state, .ForeignCleanup)
+    }
+    if input.now_s > std.u64.MAX - state.deadline_s {
+        return review_decision(state, .TimeUncertain)
+    }
+    next.phase = .Clearing(owner, input.now_s)
+    coordinator_decision(next, .Some(forward), refusal)
+}
+
+/// Strictly increasing times, immutable deadlines, no retries. Evidence
+/// alone never creates a proposal. Terminal review blocks all further work.
+pub fn coordinator_step(
+    state: CoordinatorState, config: CoordinatorConfig, input: CoordinatorInput,
+) -> CoordinatorDecision {
+    if state.phase is .Review(_) { return coordinator_decision(state, .None, .None) }
+    if !CoordinatorConfig.is_valid(config) ||
+        (state.deadline_s != 0 && state.deadline_s != config.pending_deadline_s) {
+        return review_decision(state, .InvalidConfig)
+    }
+    if state.last_time_s is .Some(previous) {
+        if input.now_s <= previous { return review_decision(state, .TimeUncertain) }
+        if discharge_gap_exceeded(state.phase, input.now_s - previous) {
+            return review_decision(state, .TimeUncertain)
+        }
+        if state.phase != .Idle && input.now_s - previous > ENGINE_MAX_GAP_S {
+            return review_decision(state, .TimeUncertain)
+        }
+    }
+    let next = state.clone()
+    next.last_time_s = .Some(input.now_s)
+    next.deadline_s = config.pending_deadline_s
+    if input.cancelled { return review_decision(next, .Cancelled) }
+    if input.conflict { return review_decision(next, .Conflict) }
+    if input.interrupted { return review_decision(next, .Interrupted) }
+    let proposals = parse_proposals(input)
+    if proposals.invalid { return review_decision(next, .InvalidProposal) }
+    if proposals.ambiguous { return review_decision(next, .AmbiguousProposals) }
+    let busy = proposals.start.is_some() || proposals.stop.is_some()
+    if input.lifecycle != .Awake {
+        if next.phase != .Idle { return review_decision(next, .Interrupted) }
+        return coordinator_decision(next, .None, if busy { .Some(.NotAwake) } else { .None })
+    }
+    if input.evidence_freshness != .Fresh {
+        let stale = input.evidence_freshness == .Stale
+        if next.phase == .Idle && !busy {
+            return coordinator_decision(next, .None, .Some(if stale { .StaleEvidence } else { .UnknownEvidence }))
+        }
+        return review_decision(next, if stale { .EvidenceStale } else { .EvidenceUnknown })
+    }
+    if input.evidence == .Unknown { return review_decision(next, .OwnershipUnknown) }
+    if next.top_expiry is .Some(expiry) {
+        if input.now_s >= expiry { return review_decision(next, .Timeout) }
+    }
+    match next.phase {
+        .Idle => admit(next, input, proposals)
+        .Pending(owner, issued) => {
+            if overdue(input.now_s, issued, next.deadline_s) ||
+                (owner is .TopUp(_) && overdue(input.now_s, issued, TOP_UP_ACK_MAX_S)) {
+                return review_decision(next, .Timeout)
+            }
+            if input.evidence == .Clear {
+                if proposals.stop.is_some() { return review_decision(next, .ForeignCleanup) }
+                return coordinator_decision(next, .None, if busy { .Some(.Busy) } else { .None })
+            }
+            owned_step(next, input, proposals, owner, true)
+        }
+        .Active(owner) => owned_step(next, input, proposals, owner, false)
+        .Clearing(owner, issued) => {
+            if overdue(input.now_s, issued, next.deadline_s) ||
+                (owner is .TopUp(_) && overdue(input.now_s, issued, TOP_UP_CANCEL_MAX_S)) {
+                return review_decision(next, .Timeout)
+            }
+            if proposals.stop is .Some((target, _)) {
+                if release_identity(owner) != .Some(target) { return review_decision(next, .ForeignCleanup) }
+            }
+            if input.evidence == .Clear {
+                next.phase = .Idle
+                next.top_expiry = .None
+                return coordinator_decision(next, .None, if busy { .Some(.HandoffRefused) } else { .None })
+            }
+            if input.evidence != .Owner(owner) { return review_decision(next, .ForeignOwner) }
+            coordinator_decision(next, .None, if busy { .Some(.Busy) } else { .None })
+        }
+        .Review(_) => coordinator_decision(next, .None, .None)
+    }
+}
