@@ -94,6 +94,8 @@ The battery icon uses a bolt during charging and a drop during discharge.
   refresh and select again. The picker is disabled while plugged in, while a
   reading is missing or stale, when the host/build/architecture is unsupported,
   and after an unconfirmed or abnormal review exit.
+- If Clot cannot read the limit, use **Refresh** (⌘R) or choose **Open Battery
+  Settings…** to check it under **Charging**. This works on battery and AC.
 - If Clot cannot confirm a change, the change may still have taken effect.
   Choose **Open Battery Settings…** even if you're on battery, then check
   **Charging**. Press ⌘I in the popover for instructions. The picker stays
@@ -1069,7 +1071,7 @@ synthetic values and do not open a power source or touch the network. The
 and release with zero skips, plus both bridges, 99 charge-status cases, 24 unplugged
 power scenarios, 82 confirmation scenarios and 62 fake PowerUI cases. The presentation and History I/O fixtures passed
 in both modes. The optional [layout check](popover/fixtures/layout/README.md)
-also passed all 62 cases. **Recorded overnight run (26 December 2026,
+also passed all 64 cases. **Recorded overnight run (26 December 2026,
 [overnight review](../docs/overnight-review.md)): exit 0** — 39/39/283/12 in
 development and release; notification and History file bridges passed; 38
 charge-status cases passed (including separate AddressSanitizer and

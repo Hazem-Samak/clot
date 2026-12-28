@@ -25,6 +25,13 @@ it keeps a reminder to verify the setting on each fresh check. Confirm your
 preferred value in **System Settings → Battery → Charging**. The comparison
 is kept in memory and cannot determine whether a change is temporary.
 
+### When Clot can’t read the limit
+
+Choose **Open Battery Settings… → Charging** to check the setting on battery
+or AC. The picker remains disabled and no percentage is selected. You can
+also try **Refresh** (⌘R). A failed read alone does not tell Clot whether
+a temporary override is active or the limit is off.
+
 ### If a change is unconfirmed
 
 The saved limit may have changed. In the popover, choose **Open Battery
