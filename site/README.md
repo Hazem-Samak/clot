@@ -176,7 +176,10 @@ including the keyboard controls, table semantics and narrow layouts.
   onboarding, the popover, Settings, Battery Info, History upgrade, backup,
   relaunch, export and clearing. A follow-up [live check](../docs/phase-20-verification.md#follow-up-damaged-and-unsupported-history)
   covered damaged and unknown-format History files. The [0.12.1 live check](../docs/phase-25-verification.md)
-  covered a replacement file conflict, chart navigation, Welcome replay and five restarts. Keep the 0.11.9 sleep/wake and reminder evidence separate. See
+  covered a replacement file conflict, chart navigation, Welcome replay and five restarts.
+  The [passive baseline](../docs/phase-25-verification.md#12-hour-passive-baseline)
+  covers four one-minute samples through hour 12. The 24-hour test remains incomplete.
+  Keep the 0.11.9 sleep/wake and reminder evidence separate. See
   [the verification guide](../CONTRIBUTING.md#development-and-verification)
   for current offline coverage. Built-in Launch at Login failed on the tested ad-hoc build. History storage claims: 30-day active
   `history.bin` (max 656,672 bytes) plus one private fixed `history.v1.bin` v1-upgrade
