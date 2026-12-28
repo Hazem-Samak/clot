@@ -42,6 +42,11 @@ reject() {
     shift
     for scenario do verify "$scenario" "$code" '' --read-once; done
 }
+reject_saved() {
+    code=$1
+    shift
+    for scenario do verify "$scenario" "$code" '' --saved-only; done
+}
 
 verify default 2 ''
 verify default 2 '' --read
@@ -68,4 +73,27 @@ verify denied 0 'configured=80 current=80 uiLimit=80 uiState=7 obc=0 limited=1 u
 verify unknown 0 'configured=80 current=80 uiLimit=80 uiState=77 obc=0 limited=1 uiOverride=1 flagsOverride=1' --read-once
 verify different 0 'configured=80 current=100 uiLimit=100 uiState=7 obc=0 limited=1 uiOverride=1 flagsOverride=1' --read-once
 verify full 0 'configured=100 current=100 uiLimit=100 uiState=7 obc=0 limited=1 uiOverride=1 flagsOverride=1' --read-once
+diagnostic=''
+verify default 2 '' --saved
+verify default 2 '' --saved-only extra
+verify default 2 '' --saved-only --read-once
+verify default 2 '' --read-once --saved-only
+verify default 2 '' ''
+verify missing-methods 3 '' --saved-only
+verify saved-subset 3 '' --read-once
+verify saved-subset 0 'configured=80' --saved-only
+reject_saved 10 options-error out-of-range unsupported options disabled malformed configured-error enabled-error float short wrong-type
+reject_saved 4 no-client second-no-client
+reject_saved 5 exception second-exception
+reject_saved 15 second-options-error second-out-of-range changed second-changed second-disabled second-malformed second-configured-error second-enabled-error second-options second-float second-unsupported
+for scenario in current-error zero ui-error ui-failed ui-missing ui-state-missing ui-allowed-missing ui-late-error flags-error flags-failed flags-missing engaged-missing limited-missing flags-late-error conflict ui-denies-full limit-conflict both different denied unknown; do
+    verify "$scenario" 0 'configured=80' --saved-only
+done
+verify default 0 'configured=80' --saved-only
+for target in 85 90 95; do
+    verify "saved-$target" 0 "configured=$target" --saved-only
+done
+verify full 0 'configured=100' --saved-only
+verify saved-proof 0 'configured=80' --saved-only
+[ "$count" = 99 ] || { echo "Missing charge-status cases" >&2; exit 1; }
 echo "Offline charge status: $count cases passed"
