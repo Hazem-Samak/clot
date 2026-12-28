@@ -1,4 +1,4 @@
-# Phase 25: History conflict recovery on macOS
+# Phase 25: History conflict recovery and passive monitoring on macOS
 
 On 27 December 2026, the 0.12.1 (121) preview at `1460073` detected a
 replacement History file while it was running. Two refreshes left the
@@ -55,6 +55,54 @@ windows visited, so their difference cannot establish a memory trend.
 No helper was present at the sample points. Sampling can miss short-lived
 processes and intermediate writes. CPU readings are rounded. Energy use
 and wakeups were not measured.
+
+## 12-hour passive baseline
+
+**Accepted on 28 December 2026 for preview 0.12.1 (121) at `1460073`.**
+The isolated process returned four one-minute samples with Clot’s windows
+closed. The last sample ended at 22:12:42 EET on 27 December. This baseline
+covers the sampled windows on one Mac. It does not establish continuous
+uptime, leak freedom or the performance of later revisions.
+
+The passive run began at 10:11 EET on 27 December, after the final relaunch.
+The table uses the saved checkpoint summaries. Each CPU time pair shows
+the process’s cumulative counter at the start and end of that window.
+RSS is resident memory.
+
+| Checkpoint | Window (EET) | Sampled CPU | CPU time (s) | RSS (KiB) | Threads | History size (bytes) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 h | 11:11:42–11:12:42 | 0.0% | 1.02 → 1.03 | 90,032 | 6 | 344 |
+| 4 h | 14:11:42–14:12:42 | 0.0% | 2.95 → 2.95 | 84,560–84,576 | 5 | 496 |
+| 8 h | 18:11:42–18:12:42 | 0.0% | 3.98 → 3.98 | 39,008–39,136 | 5 | 572 |
+| 12 h | 22:11:42–22:12:42 | 0.0% | 6.25 → 6.25 | 53,072–57,184 | 4 | 1,028 |
+
+All sampled CPU percentages rounded to 0.0%. The final 6.25 seconds include
+startup. Every window completed without an interruption, observed helper
+process or observed History file replacement. History grew between windows.
+Sampling can miss brief processes, writes and activity between observations.
+The checkpoints did not measure energy, idle wakeups or battery temperature.
+
+### Separate battery observations
+
+On the same Mac that evening, a read-only sensor check at 21:20 EET
+returned 25 °C. At 21:25 the manual limit registrations agreed at 80%,
+and the battery reading showed 80% on AC with charging stopped. These
+were separate spot checks. They do not establish battery conditions at
+22:12 or throughout the run.
+
+### Why the record ends at 12 hours
+
+The owner reported closing the lid. The 16- and 20-hour checks, scheduled
+for 02:11 and 06:11 EET on 28 December, both ran late at 08:57 and returned
+no measurements. At 08:58 the isolated process was absent and its temporary
+directory, including the sampler and local log, was missing. The saved
+checkpoint summaries survived separately. We paused the remaining 24-hour
+check because the original session could no longer be sampled.
+
+The evidence cannot establish when or why the process ended, whether it
+crashed or why the directory disappeared. Lid closure alone does not
+explain those findings. **The 24-hour test remains incomplete.** No
+supervised sleep/wake or adapter cycle was verified in this run.
 
 The [extended stability plan](compatibility-security.md#73-extended-supervised-stability-test-plan-proposal-requires-fresh-approval)
 remains open. It includes owner-assisted sleep/wake and adapter cycles

@@ -1,6 +1,6 @@
 # Clot roadmap
 
-**Updated 27 December 2026.** Clot is a free, native macOS battery monitor.
+**Updated 28 December 2026.** Clot is a free, native macOS battery monitor.
 Distribute GPL-3.0-only source for Apple silicon. Keep the standard app
 read-only, local and usable without an account. The [0.12.1 preview](../menubar/README.md#phase-10-popover)
 is an explicit opt-in.
@@ -421,7 +421,9 @@ the extended stability run and additional Macs remain open.
 
 - [x] [Verify conflict recovery](phase-25-verification.md), five relaunches,
   chart navigation, Welcome replay and short resource samples on 0.12.1.
-- [ ] Complete the extended run, including power transitions and longer
+- [x] Accept the [12-hour passive baseline](phase-25-verification.md#12-hour-passive-baseline)
+  at `1460073`. Four one-minute samples succeeded. Later checkpoints are missing.
+- [ ] Complete the 24-hour run, including power transitions and longer
   interval checks. Record energy separately from process CPU and memory.
 
 ## Phase 26 — History and Battery Info performance
@@ -495,7 +497,7 @@ preferences. The Phase 25 stability baseline is still `1460073`.
   measurement method with synthetic processes.
 - [ ] Collect comparable idle and active samples on the current preview
   in a separate supervised run. Actual energy use remains unmeasured.
-- [ ] Record the Phase 25 passive results separately from any supervised
+- [x] Record the [Phase 25 passive results](phase-25-verification.md#12-hour-passive-baseline) separately from any supervised
   sleep, wake, adapter, interval or notification delivery checks.
 
 ## Phase 33 — Standalone charge management
