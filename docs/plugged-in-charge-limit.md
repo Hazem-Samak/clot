@@ -58,6 +58,33 @@ They cannot establish the exact cutoff time or prove how macOS will act
 on a different adapter, after sleep or under a temporary override. Direct
 edits in the regular preview still require battery power.
 
+## Power changes during confirmation
+
+Stay unplugged until the review ends. If you connect power and then
+disconnect it while the confirmation is open, the next snapshot may again
+show battery power. The preview now also checks for a reported change to
+the active power source during the review. If a change is reported, or
+the helper cannot check, the review stops without sending the change.
+A dialog may stay open until you respond. Cancel it if power changes.
+
+The helper registers for Apple's `kIOPSNotifyPowerSource` before its first
+battery check. It requires the initial indication from `notify_check`, then
+a clear result at each consent check, including after the last saved-limit
+read. It cancels the registration on return. The separate `--read` path
+does not register. No background watcher runs.
+
+This additional check can veto an otherwise valid request. macOS can group
+events or report a false positive. A quiet token cannot establish continuous
+battery power. A transition before registration or after the last check can
+still go undetected. Clot retains the independent battery checks, the
+original one-minute deadline and fresh saved-limit readback.
+
+See the macOS SDK's `IOPowerSources.h` (`kIOPSNotifyPowerSource`) and
+`notify.h` (`notify_register_check`, `notify_check`, `notify_cancel`).
+The [offline fixture](../menubar/experimental/panel/fixtures/review/test.sh)
+uses synthetic notifications and a local fake client. Physical delivery
+during a real confirmation remains unverified.
+
 ## Original Phase 13 investigation
 
 **Status · 25 December 2026.** This note covers the Phase 13 item "Investigate whether confirmed charge-limit changes can be made safely while plugged in. Keep the current unplugged requirement until verified." ([roadmap.md:48](roadmap.md#L48)). **Decision: not verified; keep the unplugged requirement.**

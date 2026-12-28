@@ -95,6 +95,12 @@ stage_panel() {
     if grep -Eq '_(IOService|IOConnect|AppleSMC|SMC|Authorization|setuid|seteuid|system$|execv|posix_spawn)' "$WORK/panel-imports"; then
         die "forbidden panel import"
     fi
+    # Confirmation can only register, check and cancel. No posting, state
+    # changes, delivery callbacks or background notification services.
+    actual=$(awk '$NF ~ /^_notify_/ {print $NF}' "$WORK/panel-imports" | LC_ALL=C sort)
+    [ "$actual" = "_notify_cancel
+_notify_check
+_notify_register_check" ] || die "unexpected panel notification imports"
 }
 stage_test() {
     STAGE="$WORK/src"; mkdir "$STAGE"
@@ -334,6 +340,7 @@ test_mode() {
     for mode in dev release; do
         sh "$REPO/menubar/experimental/panel/fixtures/test.sh" "$mode"
         sh "$REPO/menubar/experimental/panel/fixtures/unplugged/test.sh" "$mode"
+        sh "$REPO/menubar/experimental/panel/fixtures/review/test.sh" "$mode"
         sh "$REPO/menubar/popover/fixtures/pack-service/test.sh" "$mode"
         sh "$REPO/menubar/popover/fixtures/window-presentation/test.sh" "$mode"
         sh "$REPO/menubar/popover/fixtures/history-io/test.sh" "$mode"

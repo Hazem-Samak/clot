@@ -1,0 +1,47 @@
+namespace limitpanel
+
+// Exercise both real review routes. Supply only local substitutes for the
+// picker, confirmation, power snapshots, process checks and host preflight.
+priv extern service DialogSys {
+    fn begin(scenario: i32, inline_review: i32) = "fixture_begin";
+    fn pick() -> i32 = "fixture_pick";
+    fn confirm() -> i32 = "fixture_confirm";
+    fn finish(code: u8) = "fixture_finish";
+}
+priv extern service PowerCheckSys {
+    fn battery() -> i32 = "fixture_battery";
+}
+priv extern service SafetySys {
+    fn parent() -> i32 = "fixture_parent";
+}
+priv fn launch_parent() -> Option<i32> needs { SafetySys } { .Some(SafetySys.parent()) }
+priv fn session_safe(parent: i32) -> bool { parent == 7 }
+priv fn host_supported() -> bool { true }
+priv fn on_battery() -> bool needs { PowerCheckSys } { PowerCheckSys.battery() == 1 }
+priv fn start_dialog() -> bool { true }
+priv fn show_notice(title: str, detail: str) {}
+
+priv fn choose_limit(value: u8) -> Option<u8> needs { DialogSys } {
+    if value == 80 && DialogSys.pick() == 1 { .Some(85u8) } else { .None }
+}
+
+priv fn confirm_limit(value: u8, target: u8) -> bool needs { DialogSys } {
+    value == 80 && target == 85 && DialogSys.confirm() == 1
+}
+
+pub fn main() -> u8 {
+    provide { DialogSys, SafetySys, PowerCheckSys, ProbeSys, PanelSys, std.Unsafe } {
+        let .Some(pool) = PanelSys.pool_push() else { return 2u8 }
+        defer { PanelSys.pool_pop(pool) }
+        for inline_review in [0i32, 1i32] {
+            let request: Option<ReviewRequest> = if inline_review == 1 {
+                .Some(ReviewRequest { baseline: 80, target: 85, opened: 1 })
+            } else { .None }
+            for scenario in 0..41 {
+                DialogSys.begin(scenario.to_i32(), inline_review)
+                DialogSys.finish(run_panel(request))
+            }
+        }
+        0u8
+    }
+}
