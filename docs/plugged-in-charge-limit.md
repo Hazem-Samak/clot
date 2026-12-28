@@ -15,8 +15,8 @@
 
 On 28 December 2026 an isolated preview based on `b969565` completed one
 user-confirmed change on the host described below. The **saved limit and
-manual registrations changed**. Whether the charger would enforce the
-higher target remains open.
+manual registrations changed**. The first trial ended before a rise was
+observed. See the [follow-up](#phase-41-follow-up-charging-toward-85).
 
 | Step | Observations |
 | --- | --- |
@@ -30,6 +30,33 @@ The observation did not establish a rise toward 85%, an 85% cutoff or the
 absence of a temporary override. It did not test lowering a limit on AC.
 The standard monitor stays read-only. The regular preview still requires
 battery power for direct changes. Any further trial requires fresh approval.
+
+## Phase 41 follow-up: charging toward 85%
+
+A separate supervised trial on 28 December used an isolated preview based
+on `08ecb0a`. The Mac started on AC at 80% with charging stopped. Battery
+Settings, two saved-limit reads and both manual registrations showed 80%.
+After one user-confirmed raise, the owner reported the success notice.
+Battery Settings, both reads from a new process and both registrations
+agreed on 85%. The battery was already charging at 81% during that check.
+
+The public power-source observer recorded 31 samples on AC, at most 16
+seconds apart. It first saw charging at 80%, then every integer percentage
+through 85%. The first charging sample and the first 85% sample were
+6 minutes 16 seconds apart. That interval describes this run only.
+
+The first 85% sample still reported **charging**. The trial app closed
+at that point. A separate read-only observer saw charging at 85% through
+51 seconds after that first sample, then **not charging** at 71 and 91
+seconds. A final public check at 112 seconds also showed 85% on AC with
+charging stopped. No higher percentage appeared in the samples. The saved
+limit was left at 85%.
+
+These observations show why a battery percentage alone cannot establish
+a cutoff. The samples bracket the reported change in charging state.
+They cannot establish the exact cutoff time or prove how macOS will act
+on a different adapter, after sleep or under a temporary override. Direct
+edits in the regular preview still require battery power.
 
 ## Original Phase 13 investigation
 

@@ -7,7 +7,7 @@ adds optional controls. These results apply to Mac16,12, arm64, macOS 27.3
 
 | Goal | What works today | What needs verification |
 | --- | --- | --- |
-| Hold a limit after quitting | macOS retains the native setting. An earlier trial observed charging stop at 80%. | Physical cutoffs at other settings; sleep and restart behavior. |
+| Hold a limit after quitting | macOS retains the native setting. Charging was observed to stop at 80% and, in a separate trial, 85%. | Repeatability, other settings, sleep and restart behavior. |
 | Change a limit | Clot confirms edits on battery. On AC, **Open Battery Settings…** opens the macOS pane for manual edits under **Charging**. | Live navigation and safe direct edits on AC. |
 | Pick two thresholds | Optional local reminders for plugging in and unplugging. They work independently of the native limit. | Automatic pause/resume, including below 80%. |
 | Charge to full once | Use the macOS battery menu's **Charge to Full Now** when offered. | An in-app override with verified expiration. Choosing 100% in the picker changes the saved target and has only been simulated. |
@@ -119,11 +119,13 @@ depends on macOS. This feature cannot suspend or resume charging.
 
 ## Before enabling more control
 
-In [one supervised trial](plugged-in-charge-limit.md#phase-41-one-supervised-raise-on-ac),
-an isolated build raised the saved limit from 80% to 85% on AC. Both manual
-registrations followed the change. We did not observe the battery charge
-toward 85% or stop there. The owner restored 80% while unplugged. Direct
-edits in the regular preview still require battery power.
+In the [first supervised raise](plugged-in-charge-limit.md#phase-41-one-supervised-raise-on-ac),
+an isolated build changed the saved limit from 80% to 85% on AC. The owner
+restored 80% while unplugged. In a [second trial](plugged-in-charge-limit.md#phase-41-follow-up-charging-toward-85),
+the battery rose to 85%. macOS still reported charging at the first 85%
+sample, then reported charging stopped with the Mac plugged in and Clot
+closed. Direct edits in the regular preview still require battery power.
+
 Lowering a target below the present level can make macOS use battery power
 on AC. It needs a separate test. Neither case enables a background writer.
 
