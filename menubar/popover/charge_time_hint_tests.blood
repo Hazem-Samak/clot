@@ -1,0 +1,38 @@
+namespace clot
+
+test "charge time uses the saved limit and expires with either snapshot" {
+    let trend = empty_charge_trend()
+    let minute = 60_000_000_000u64
+    let now = 21 * minute
+    for i in 0..11 {
+        observe_charge(mut trend, now - (10 - i) * minute, guide_ac_reading(.Some(50 + i), .Charging, .Connected))
+    }
+    let sample = guide_ac_reading(.Some(60), .Charging, .Connected)
+    assert charge_time_hint(trend, sample, 80, now, true, true) == "Charging · ≈20 min to 80% at this rate"
+    assert limit_context_current(false, now, false, now, now + minute - 1)
+    assert charge_time_hint(trend, sample, 95, now, true, true) == "Charging · ≈35 min to 95% at this rate"
+    for opened in [0u64, now - minute, now + 1] {
+        assert !limit_context_current(false, now, false, opened, now)
+    }
+    assert !limit_context_current(false, now, false, now + minute, now + minute)
+    assert charge_time_hint(trend, sample, 80, now, false, true) == ""
+    assert charge_time_hint(trend, sample, 80, now, true, false) == ""
+    assert !limit_context_current(true, now, false, now, now)
+    assert !limit_context_current(false, now, true, now, now)
+    for current in [0u64, 1, CURRENT_UNSUPPORTED, 79, 81, 100, std.u64.MAX] {
+        assert charge_time_hint(trend, sample, current, now, true, true) == ""
+    }
+}
+
+test "charge time labels fit the status line for long estimates" {
+    let minute = 60_000_000_000u64
+    let trend = empty_charge_trend()
+    for i in 0..11 {
+        observe_charge(mut trend, (i + 1) * minute, guide_ac_reading(.Some(12 + i / 2), .Charging, .Connected))
+    }
+    let now = 11 * minute
+    let sample = guide_ac_reading(.Some(17), .Charging, .Connected)
+    let hint = charge_time_hint(trend, sample, 95, now, true, true)
+    assert hint == "Charging · ≈2 hr 35 min to 95% at this rate"
+    assert limit_guidance(95, 100, hint) == hint
+}

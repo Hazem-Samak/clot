@@ -12,6 +12,7 @@ adds optional controls. These results apply to Mac16,12, arm64, macOS 27.3
 | Pick two thresholds | Optional local reminders for plugging in and unplugging. They work independently of the native limit. | Automatic pause/resume, including below 80%. |
 | Charge to full once | Use the macOS battery menu's **Charge to Full Now** when offered. | An in-app override with verified expiration. Choosing 100% in the picker changes the saved target and has only been simulated. |
 | Watch heat | Temperature display and optional charging alerts on the tested host. | Reliable pause and recovery under thermal pressure. |
+| Estimate time to the limit | The preview projects the recent charging rate to a freshly read 80–95% setting. See [time to your saved limit](../menubar/README.md#time-to-your-saved-limit). | Accuracy across adapters, changing loads and charging slowdowns. |
 | Plan charging | One [daily or weekly reminder](../menubar/README.md#charge-reminder) with an optional planned percentage. | Scheduled changes, including how missed times are handled. |
 | Discharge while plugged in | No discharge command. Lowering the saved limit can affect how macOS uses battery power. | A separately owned session with a safe floor, expiry and confirmed stop. |
 | Explain charging above the limit | The preview guide (⌘I) explains possible causes and how to check the saved setting. | Clot cannot identify a calibration cycle or initiate one. |

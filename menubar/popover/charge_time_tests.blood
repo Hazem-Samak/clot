@@ -1,0 +1,425 @@
+namespace clot
+
+// Pure offline tests for the charging time estimate model. No clocks, power
+// APIs, FFI, files or other host capabilities are touched.
+
+priv const CT_MIN: u64 = 60_000_000_000u64
+priv const CT_SEC: u64 = 1_000_000_000u64
+
+priv fn ct_reading(
+    percent: Option<u64>,
+    charging: ChargeState,
+    external: ExternalPower,
+) -> BatteryReading {
+    BatteryReading { percentage: percent, charging: charging, external_power: external }
+}
+
+priv fn ct_charging(level: u64) -> BatteryReading {
+    ct_reading(.Some(level), ChargeState.Charging, ExternalPower.Connected)
+}
+
+test "charge time empty and requires exact latest sample and reading" {
+    let minute = CT_MIN
+    let empty = empty_charge_trend()
+    assert minutes_to_limit(empty, 10u64 * minute, ct_charging(60u64), 80u64) == .None
+
+    let trend = empty_charge_trend()
+    observe_charge(mut trend, 10u64 * minute, ct_charging(50u64))
+    observe_charge(mut trend, 15u64 * minute, ct_charging(53u64))
+    observe_charge(mut trend, 20u64 * minute, ct_charging(56u64))
+    let now = 20u64 * minute
+    let sample = ct_charging(56u64)
+    assert minutes_to_limit(trend, now, sample, 80u64) == .Some(40u64)
+
+    assert minutes_to_limit(trend, now - 1u64, sample, 80u64) == .None
+    assert minutes_to_limit(trend, now + 1u64, sample, 80u64) == .None
+    assert minutes_to_limit(trend, 0u64, sample, 80u64) == .None
+    assert minutes_to_limit(trend, now, ct_charging(55u64), 80u64) == .None
+    assert minutes_to_limit(trend, now, ct_charging(57u64), 80u64) == .None
+    assert minutes_to_limit(trend, now, ct_reading(.None, ChargeState.Charging, ExternalPower.Connected), 80u64) == .None
+    assert minutes_to_limit(trend, now, ct_reading(.Some(56u64), ChargeState.Charging, ExternalPower.Disconnected), 80u64) == .None
+    assert minutes_to_limit(trend, now, ct_reading(.Some(56u64), ChargeState.Charged, ExternalPower.Connected), 80u64) == .None
+    assert minutes_to_limit(trend, now, ct_charging(100u64), 80u64) == .None
+}
+
+test "charge time matches steady and fractional rate estimates" {
+    let minute = CT_MIN
+    let steady = empty_charge_trend()
+    for i in 0..11 {
+        observe_charge(mut steady, (11u64 + i) * minute, ct_charging(50u64 + i))
+    }
+    let steady_now = 21u64 * minute
+    let steady_sample = ct_charging(60u64)
+    assert minutes_to_limit(steady, steady_now, steady_sample, 80u64) == .Some(20u64)
+    assert minutes_to_limit(steady, steady_now, steady_sample, 85u64) == .Some(25u64)
+    assert minutes_to_limit(steady, steady_now, steady_sample, 90u64) == .Some(30u64)
+    assert minutes_to_limit(steady, steady_now, steady_sample, 95u64) == .Some(35u64)
+
+    let slow = empty_charge_trend()
+    for i in 0..11 {
+        observe_charge(mut slow, (i + 1u64) * minute, ct_charging(12u64 + i / 2u64))
+    }
+    let slow_now = 11u64 * minute
+    let slow_sample = ct_charging(17u64)
+    assert minutes_to_limit(slow, slow_now, slow_sample, 80u64) == .Some(125u64)
+    assert minutes_to_limit(slow, slow_now, slow_sample, 85u64) == .Some(135u64)
+    assert minutes_to_limit(slow, slow_now, slow_sample, 95u64) == .Some(155u64)
+}
+
+test "charge time target is offered in 80 to 95 and strictly above" {
+    let minute = CT_MIN
+    let trend = empty_charge_trend()
+    observe_charge(mut trend, 10u64 * minute, ct_charging(50u64))
+    observe_charge(mut trend, 15u64 * minute, ct_charging(55u64))
+    observe_charge(mut trend, 20u64 * minute, ct_charging(60u64))
+    let now = 20u64 * minute
+    let sample = ct_charging(60u64)
+    for target in [80u64, 85u64, 90u64, 95u64] {
+        assert minutes_to_limit(trend, now, sample, target).is_some()
+    }
+    for target in [0u64, 60u64, 79u64, 81u64, 84u64, 96u64, 100u64, std.u64.MAX] {
+        assert minutes_to_limit(trend, now, sample, target) == .None
+    }
+
+    let below = empty_charge_trend()
+    observe_charge(mut below, 10u64 * minute, ct_charging(75u64))
+    observe_charge(mut below, 15u64 * minute, ct_charging(77u64))
+    observe_charge(mut below, 20u64 * minute, ct_charging(79u64))
+    assert minutes_to_limit(below, now, ct_charging(79u64), 80u64) == .Some(5u64)
+
+    let at = empty_charge_trend()
+    observe_charge(mut at, 10u64 * minute, ct_charging(76u64))
+    observe_charge(mut at, 15u64 * minute, ct_charging(78u64))
+    observe_charge(mut at, 20u64 * minute, ct_charging(80u64))
+    assert minutes_to_limit(at, now, ct_charging(80u64), 80u64) == .None
+    assert minutes_to_limit(at, now, ct_charging(80u64), 85u64) == .Some(15u64)
+    assert minutes_to_limit(at, now, ct_charging(80u64), 95u64) == .Some(40u64)
+}
+
+test "charge time needs ten minutes and three points net gain" {
+    let minute = CT_MIN
+    let short = empty_charge_trend()
+    observe_charge(mut short, 10u64 * minute, ct_charging(50u64))
+    observe_charge(mut short, 15u64 * minute, ct_charging(55u64))
+    observe_charge(mut short, 19u64 * minute, ct_charging(59u64))
+    assert minutes_to_limit(short, 19u64 * minute, ct_charging(59u64), 80u64) == .None
+    observe_charge(mut short, 20u64 * minute, ct_charging(60u64))
+    assert minutes_to_limit(short, 20u64 * minute, ct_charging(60u64), 80u64) == .Some(20u64)
+
+    let low = empty_charge_trend()
+    observe_charge(mut low, 10u64 * minute, ct_charging(50u64))
+    observe_charge(mut low, 15u64 * minute, ct_charging(51u64))
+    observe_charge(mut low, 20u64 * minute, ct_charging(52u64))
+    assert minutes_to_limit(low, 20u64 * minute, ct_charging(52u64), 80u64) == .None
+    observe_charge(mut low, 25u64 * minute, ct_charging(53u64))
+    assert minutes_to_limit(low, 25u64 * minute, ct_charging(53u64), 80u64) == .Some(135u64)
+
+    let exactly = empty_charge_trend()
+    observe_charge(mut exactly, 10u64 * minute, ct_charging(50u64))
+    observe_charge(mut exactly, 15u64 * minute, ct_charging(51u64))
+    observe_charge(mut exactly, 20u64 * minute, ct_charging(53u64))
+    assert minutes_to_limit(exactly, 20u64 * minute, ct_charging(53u64), 80u64) == .Some(90u64)
+}
+
+test "charge time last gain is within five minutes and duplicates are inert" {
+    let minute = CT_MIN
+    let trend = empty_charge_trend()
+    observe_charge(mut trend, 10u64 * minute, ct_charging(50u64))
+    observe_charge(mut trend, 15u64 * minute, ct_charging(55u64))
+    observe_charge(mut trend, 20u64 * minute, ct_charging(55u64))
+    let now = 20u64 * minute
+    let sample = ct_charging(55u64)
+    assert minutes_to_limit(trend, now, sample, 80u64) == .Some(50u64)
+
+    observe_charge(mut trend, now, sample)
+    observe_charge(mut trend, now, sample)
+    assert minutes_to_limit(trend, now, sample, 80u64) == .Some(50u64)
+
+    // A later same-level observation is not a duplicate: it advances the latest
+    // sample time and makes the last gain older than five minutes.
+    observe_charge(mut trend, now + 1u64, sample)
+    assert minutes_to_limit(trend, now + 1u64, sample, 80u64) == .None
+}
+
+test "charge time level fall restarts history" {
+    let minute = CT_MIN
+    let trend = empty_charge_trend()
+    observe_charge(mut trend, 10u64 * minute, ct_charging(50u64))
+    observe_charge(mut trend, 15u64 * minute, ct_charging(55u64))
+    observe_charge(mut trend, 20u64 * minute, ct_charging(60u64))
+    assert minutes_to_limit(trend, 20u64 * minute, ct_charging(60u64), 80u64) == .Some(20u64)
+
+    observe_charge(mut trend, 21u64 * minute, ct_charging(59u64))
+    assert minutes_to_limit(trend, 21u64 * minute, ct_charging(59u64), 80u64) == .None
+    observe_charge(mut trend, 26u64 * minute, ct_charging(60u64))
+    observe_charge(mut trend, 31u64 * minute, ct_charging(62u64))
+    assert minutes_to_limit(trend, 31u64 * minute, ct_charging(62u64), 80u64) == .Some(60u64)
+}
+
+test "charge time clock regression restarts history" {
+    let minute = CT_MIN
+    let trend = empty_charge_trend()
+    observe_charge(mut trend, 10u64 * minute, ct_charging(50u64))
+    observe_charge(mut trend, 15u64 * minute, ct_charging(55u64))
+    observe_charge(mut trend, 20u64 * minute, ct_charging(60u64))
+    assert minutes_to_limit(trend, 20u64 * minute, ct_charging(60u64), 80u64) == .Some(20u64)
+
+    observe_charge(mut trend, 15u64 * minute, ct_charging(60u64))
+    assert minutes_to_limit(trend, 15u64 * minute, ct_charging(60u64), 80u64) == .None
+    observe_charge(mut trend, 20u64 * minute, ct_charging(61u64))
+    observe_charge(mut trend, 25u64 * minute, ct_charging(63u64))
+    assert minutes_to_limit(trend, 25u64 * minute, ct_charging(63u64), 80u64) == .Some(55u64)
+}
+
+test "charge time same timestamp different level restarts history" {
+    let minute = CT_MIN
+    let up = empty_charge_trend()
+    observe_charge(mut up, 10u64 * minute, ct_charging(50u64))
+    observe_charge(mut up, 15u64 * minute, ct_charging(55u64))
+    observe_charge(mut up, 20u64 * minute, ct_charging(60u64))
+    assert minutes_to_limit(up, 20u64 * minute, ct_charging(60u64), 80u64) == .Some(20u64)
+
+    observe_charge(mut up, 20u64 * minute, ct_charging(70u64))
+    assert minutes_to_limit(up, 20u64 * minute, ct_charging(70u64), 95u64) == .None
+    observe_charge(mut up, 25u64 * minute, ct_charging(73u64))
+    observe_charge(mut up, 30u64 * minute, ct_charging(76u64))
+    assert minutes_to_limit(up, 30u64 * minute, ct_charging(76u64), 95u64) == .Some(30u64)
+
+    let down = empty_charge_trend()
+    observe_charge(mut down, 10u64 * minute, ct_charging(50u64))
+    observe_charge(mut down, 15u64 * minute, ct_charging(55u64))
+    observe_charge(mut down, 20u64 * minute, ct_charging(60u64))
+    observe_charge(mut down, 20u64 * minute, ct_charging(59u64))
+    assert minutes_to_limit(down, 20u64 * minute, ct_charging(59u64), 80u64) == .None
+    observe_charge(mut down, 20u64 * minute, ct_charging(59u64))
+    assert minutes_to_limit(down, 20u64 * minute, ct_charging(59u64), 80u64) == .None
+    observe_charge(mut down, 25u64 * minute, ct_charging(60u64))
+    observe_charge(mut down, 30u64 * minute, ct_charging(62u64))
+    assert minutes_to_limit(down, 30u64 * minute, ct_charging(62u64), 80u64) == .Some(60u64)
+}
+
+test "charge time gaps over five minutes restart but five minutes is allowed" {
+    let minute = CT_MIN
+    let trend = empty_charge_trend()
+    observe_charge(mut trend, 10u64 * minute, ct_charging(50u64))
+    observe_charge(mut trend, 15u64 * minute, ct_charging(55u64))
+    assert minutes_to_limit(trend, 15u64 * minute, ct_charging(55u64), 80u64) == .None
+    observe_charge(mut trend, 20u64 * minute, ct_charging(60u64))
+    assert minutes_to_limit(trend, 20u64 * minute, ct_charging(60u64), 80u64) == .Some(20u64)
+
+    observe_charge(mut trend, 26u64 * minute, ct_charging(65u64))
+    assert minutes_to_limit(trend, 26u64 * minute, ct_charging(65u64), 80u64) == .None
+    observe_charge(mut trend, 31u64 * minute, ct_charging(66u64))
+    observe_charge(mut trend, 36u64 * minute, ct_charging(68u64))
+    assert minutes_to_limit(trend, 36u64 * minute, ct_charging(68u64), 80u64) == .Some(40u64)
+
+    let edge = empty_charge_trend()
+    let t0 = 10u64 * minute
+    let t1 = t0 + 300_000_000_001u64
+    observe_charge(mut edge, t0, ct_charging(50u64))
+    observe_charge(mut edge, t1, ct_charging(55u64))
+    assert minutes_to_limit(edge, t1, ct_charging(55u64), 80u64) == .None
+    let t2 = t1 + 5u64 * minute
+    let t3 = t2 + 5u64 * minute
+    observe_charge(mut edge, t2, ct_charging(56u64))
+    observe_charge(mut edge, t3, ct_charging(58u64))
+    assert minutes_to_limit(edge, t3, ct_charging(58u64), 80u64) == .Some(75u64)
+}
+
+test "charge time implausible jump restarts and fast averages are suppressed" {
+    let minute = CT_MIN
+    let trend = empty_charge_trend()
+    observe_charge(mut trend, 10u64 * minute, ct_charging(50u64))
+    observe_charge(mut trend, 15u64 * minute, ct_charging(55u64))
+    observe_charge(mut trend, 20u64 * minute, ct_charging(60u64))
+    assert minutes_to_limit(trend, 20u64 * minute, ct_charging(60u64), 80u64) == .Some(20u64)
+
+    observe_charge(mut trend, 21u64 * minute, ct_charging(80u64))
+    assert minutes_to_limit(trend, 21u64 * minute, ct_charging(80u64), 95u64) == .None
+    observe_charge(mut trend, 26u64 * minute, ct_charging(83u64))
+    observe_charge(mut trend, 31u64 * minute, ct_charging(86u64))
+    assert minutes_to_limit(trend, 31u64 * minute, ct_charging(86u64), 95u64) == .Some(15u64)
+
+    // A plateau cannot justify a multi-point jump one second after a fresh reading.
+    let plateau = empty_charge_trend()
+    observe_charge(mut plateau, 10 * minute, ct_charging(50))
+    observe_charge(mut plateau, 15 * minute, ct_charging(55))
+    observe_charge(mut plateau, 20 * minute, ct_charging(55))
+    observe_charge(mut plateau, 20 * minute + CT_SEC, ct_charging(65))
+    assert minutes_to_limit(plateau, 20 * minute + CT_SEC, ct_charging(65), 80) == .None
+
+    // Exactly three points per minute is allowed over the ten-minute window.
+    let max_rate = empty_charge_trend()
+    observe_charge(mut max_rate, 10u64 * minute, ct_charging(50u64))
+    observe_charge(mut max_rate, 15u64 * minute, ct_charging(65u64))
+    observe_charge(mut max_rate, 20u64 * minute, ct_charging(80u64))
+    assert minutes_to_limit(max_rate, 20u64 * minute, ct_charging(80u64), 95u64) == .Some(5u64)
+
+    // Faster than three points per minute is rejected and restarts the trend.
+    let too_fast = empty_charge_trend()
+    observe_charge(mut too_fast, 10u64 * minute, ct_charging(50u64))
+    observe_charge(mut too_fast, 15u64 * minute, ct_charging(65u64))
+    observe_charge(mut too_fast, 20u64 * minute, ct_charging(81u64))
+    assert minutes_to_limit(too_fast, 20u64 * minute, ct_charging(81u64), 95u64) == .None
+}
+
+test "charge time bad samples and zero timestamps clear history" {
+    let minute = CT_MIN
+    let bad_readings: [BatteryReading; 13] = [
+        ct_reading(.None, ChargeState.Charging, ExternalPower.Connected),
+        ct_charging(100u64),
+        ct_charging(101u64),
+        ct_charging(std.u64.MAX),
+        ct_reading(.Some(60u64), ChargeState.Discharging, ExternalPower.Disconnected),
+        ct_reading(.Some(60u64), ChargeState.Discharging, ExternalPower.Connected),
+        ct_reading(.Some(60u64), ChargeState.Charged, ExternalPower.Connected),
+        ct_reading(.Some(60u64), ChargeState.NotCharging, ExternalPower.Connected),
+        ct_reading(.Some(60u64), ChargeState.Unknown, ExternalPower.Connected),
+        ct_reading(.Some(60u64), ChargeState.Unknown, ExternalPower.Unknown),
+        ct_reading(.Some(60u64), ChargeState.Charging, ExternalPower.Disconnected),
+        ct_reading(.Some(60u64), ChargeState.Charging, ExternalPower.Unknown),
+        ct_reading(.Some(60u64), ChargeState.Discharging, ExternalPower.Unknown),
+    ]
+    for bad in bad_readings {
+        let trend = empty_charge_trend()
+        observe_charge(mut trend, 10u64 * minute, ct_charging(50u64))
+        observe_charge(mut trend, 15u64 * minute, ct_charging(55u64))
+        observe_charge(mut trend, 20u64 * minute, ct_charging(60u64))
+        assert minutes_to_limit(trend, 20u64 * minute, ct_charging(60u64), 80u64) == .Some(20u64)
+        observe_charge(mut trend, 21u64 * minute, bad)
+        assert minutes_to_limit(trend, 20u64 * minute, ct_charging(60u64), 80u64) == .None
+        assert minutes_to_limit(trend, 21u64 * minute, ct_charging(60u64), 80u64) == .None
+    }
+
+    let zero = empty_charge_trend()
+    observe_charge(mut zero, 10u64 * minute, ct_charging(50u64))
+    observe_charge(mut zero, 15u64 * minute, ct_charging(55u64))
+    observe_charge(mut zero, 20u64 * minute, ct_charging(60u64))
+    observe_charge(mut zero, 0u64, ct_charging(60u64))
+    assert minutes_to_limit(zero, 20u64 * minute, ct_charging(60u64), 80u64) == .None
+    assert minutes_to_limit(zero, 0u64, ct_charging(60u64), 80u64) == .None
+
+    let clean = empty_charge_trend()
+    observe_charge(mut clean, 10u64 * minute, ct_charging(50u64))
+    observe_charge(mut clean, 15u64 * minute, ct_charging(55u64))
+    observe_charge(mut clean, 20u64 * minute, ct_charging(60u64))
+    observe_charge(mut clean, 21u64 * minute, ct_reading(.None, ChargeState.Unknown, ExternalPower.Unknown))
+    observe_charge(mut clean, 22u64 * minute, ct_charging(50u64))
+    observe_charge(mut clean, 27u64 * minute, ct_charging(51u64))
+    observe_charge(mut clean, 32u64 * minute, ct_charging(53u64))
+    assert minutes_to_limit(clean, 32u64 * minute, ct_charging(53u64), 80u64) == .Some(90u64)
+}
+
+test "charge time accepts level zero observations" {
+    let minute = CT_MIN
+    let trend = empty_charge_trend()
+    observe_charge(mut trend, 10u64 * minute, ct_charging(0u64))
+    observe_charge(mut trend, 15u64 * minute, ct_charging(1u64))
+    observe_charge(mut trend, 20u64 * minute, ct_charging(3u64))
+    assert minutes_to_limit(trend, 20u64 * minute, ct_charging(3u64), 80u64) == .Some(255u64)
+}
+
+test "charge time bounds the recent window during sustained charging" {
+    let minute = CT_MIN
+    let fast = empty_charge_trend()
+    let base = 10u64 * minute
+    observe_charge(mut fast, base, ct_charging(50u64))
+    observe_charge(mut fast, base + 5u64 * minute, ct_charging(65u64))
+    observe_charge(mut fast, base + 10u64 * minute, ct_charging(66u64))
+    observe_charge(mut fast, base + 15u64 * minute, ct_charging(67u64))
+    observe_charge(mut fast, base + 20u64 * minute, ct_charging(68u64))
+    observe_charge(mut fast, base + 25u64 * minute, ct_charging(69u64))
+    observe_charge(mut fast, base + 30u64 * minute, ct_charging(70u64))
+    // The early fast rise has aged out of the bounded window; the recent
+    // 3 points over 15 minutes give 10 * 15 / 3 = 50 minutes to 80%.
+    assert minutes_to_limit(fast, base + 30u64 * minute, ct_charging(70u64), 80u64) == .Some(50u64)
+
+    let steady = empty_charge_trend()
+    let start = 10u64 * minute
+    for i in 0..31 {
+        observe_charge(mut steady, start + i * minute, ct_charging(50u64 + i))
+    }
+    assert minutes_to_limit(steady, start + 30u64 * minute, ct_charging(80u64), 95u64) == .Some(15u64)
+}
+
+test "charge time accepts frequent same-level polls during sustained charging" {
+    let trend = empty_charge_trend()
+    let t: u64 = 1u64
+    while t <= 601u64 {
+        observe_charge(mut trend, t * CT_SEC, ct_charging(50u64 + t / 60u64))
+        t += 1u64
+    }
+    let now = 601u64 * CT_SEC
+    assert minutes_to_limit(trend, now, ct_charging(60u64), 80u64) == .Some(20u64)
+}
+
+test "charge time rounds to nearest five minutes and rejects zero and over six hours" {
+    let minute = CT_MIN
+    let base = 10u64 * minute
+
+    let tie = empty_charge_trend()
+    observe_charge(mut tie, base, ct_charging(62u64))
+    observe_charge(mut tie, base + 5u64 * minute, ct_charging(66u64))
+    observe_charge(mut tie, base + 10u64 * minute, ct_charging(70u64))
+    assert minutes_to_limit(tie, base + 10u64 * minute, ct_charging(70u64), 80u64) == .Some(15u64)
+
+    let half = empty_charge_trend()
+    observe_charge(mut half, base, ct_charging(66u64))
+    observe_charge(mut half, base + 5u64 * minute, ct_charging(70u64))
+    observe_charge(mut half, base + 10u64 * minute, ct_charging(74u64))
+    assert minutes_to_limit(half, base + 10u64 * minute, ct_charging(74u64), 80u64) == .Some(10u64)
+
+    let floor_five = empty_charge_trend()
+    observe_charge(mut floor_five, base, ct_charging(75u64))
+    observe_charge(mut floor_five, base + 5u64 * minute, ct_charging(77u64))
+    observe_charge(mut floor_five, base + 10u64 * minute, ct_charging(79u64))
+    assert minutes_to_limit(floor_five, base + 10u64 * minute, ct_charging(79u64), 80u64) == .Some(5u64)
+
+    let zero_round = empty_charge_trend()
+    observe_charge(mut zero_round, base, ct_charging(74u64))
+    observe_charge(mut zero_round, base + 5u64 * minute, ct_charging(76u64))
+    observe_charge(mut zero_round, base + 10u64 * minute, ct_charging(79u64))
+    assert minutes_to_limit(zero_round, base + 10u64 * minute, ct_charging(79u64), 80u64) == .None
+
+    let six_hours = empty_charge_trend()
+    observe_charge(mut six_hours, base, ct_charging(19u64))
+    observe_charge(mut six_hours, base + 5u64 * minute, ct_charging(20u64))
+    observe_charge(mut six_hours, base + 10u64 * minute, ct_charging(21u64))
+    observe_charge(mut six_hours, base + 15u64 * minute, ct_charging(22u64))
+    observe_charge(mut six_hours, base + 20u64 * minute, ct_charging(23u64))
+    assert minutes_to_limit(six_hours, base + 20u64 * minute, ct_charging(23u64), 95u64) == .Some(360u64)
+
+    let over_six_hours = empty_charge_trend()
+    observe_charge(mut over_six_hours, base, ct_charging(15u64))
+    observe_charge(mut over_six_hours, base + 4u64 * minute, ct_charging(16u64))
+    observe_charge(mut over_six_hours, base + 8u64 * minute, ct_charging(17u64))
+    observe_charge(mut over_six_hours, base + 12u64 * minute, ct_charging(18u64))
+    observe_charge(mut over_six_hours, base + 16u64 * minute, ct_charging(19u64))
+    observe_charge(mut over_six_hours, base + 19u64 * minute, ct_charging(19u64))
+    // Raw 361 minutes is over six hours and must be rejected before rounding.
+    assert minutes_to_limit(over_six_hours, base + 19u64 * minute, ct_charging(19u64), 95u64) == .None
+}
+
+test "charge time is safe near u64.MAX timestamps" {
+    let minute = CT_MIN
+    let end = std.u64.MAX
+    let trend = empty_charge_trend()
+    for i in 0..11 {
+        observe_charge(mut trend, end - (10u64 - i) * minute, ct_charging(50u64 + i))
+    }
+    assert minutes_to_limit(trend, end, ct_charging(60u64), 80u64) == .Some(20u64)
+    assert minutes_to_limit(trend, end, ct_charging(60u64), 95u64) == .Some(35u64)
+    observe_charge(mut trend, end, ct_charging(60u64))
+    assert minutes_to_limit(trend, end, ct_charging(60u64), 80u64) == .Some(20u64)
+
+    let back = empty_charge_trend()
+    for i in 0..11 {
+        observe_charge(mut back, end - (10u64 - i) * minute, ct_charging(50u64 + i))
+    }
+    observe_charge(mut back, end - minute, ct_charging(60u64))
+    assert minutes_to_limit(back, end - minute, ct_charging(60u64), 80u64) == .None
+    assert minutes_to_limit(back, end, ct_charging(60u64), 80u64) == .None
+
+    observe_charge(mut trend, 0u64, ct_charging(60u64))
+    assert minutes_to_limit(trend, end, ct_charging(60u64), 80u64) == .None
+}

@@ -95,6 +95,8 @@ for source in \
     menubar/popover/alerts_view.blood \
     menubar/popover/reminder_model.blood \
     menubar/popover/reminder_view.blood \
+    menubar/popover/charge_time_model.blood \
+    menubar/popover/charge_time.blood \
     menubar/popover/guide.blood \
     menubar/popover/selection.blood \
     menubar/popover/content.blood

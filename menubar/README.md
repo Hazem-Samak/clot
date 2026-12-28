@@ -598,6 +598,28 @@ button logic, seen-flag semantics, failure handling and layout contract remain
 covered by 10 offline model tests in `preview/onboarding_model_tests.blood` and
 build/staging checks.
 
+### Time to your saved limit
+
+While charging, open the popover with **Show Battery Details** enabled.
+For example, if the battery rose from 55% to 65% over ten minutes and
+your saved limit is 80%, you may see **Charging · ≈15 min to 80% at this
+rate**. This replaces the usual comparison and hides the macOS time to
+full while the estimate is visible. Changing the picker selection has
+no effect on the estimate.
+
+Clot uses recent charging readings from this session. It needs at least
+ten minutes, three percentage points of gain and a rise in the last
+five minutes. Sleep, an interrupted charge, a failed reading or a gap
+longer than five minutes breaks the trend. The battery reading and
+saved limit must each be less than a minute old when displayed.
+Refresh (⌘R) to check again.
+
+Estimates use the recent average, rounded to five minutes. Charging can
+slow down or stop early, so the actual time can differ. Clot hides
+estimates that round to zero, exceed six hours or lack a verified
+80–95% setting above the current level. This adds no polling. The
+trend stays in memory and clears with History or on quit.
+
 ### How limits work (0.11.7)
 
 Click **ⓘ** beside **Charge Limit** or press **⌘I**. The guide explains
@@ -991,17 +1013,17 @@ automatic updates.
 
 ## Verification scope
 
-`./menubar/build.sh --test` runs **42 menu/state and presentation, 23 isolated
-CLI policy, 39 panel, 395 preview and 12 isolated
+`./menubar/build.sh --test` runs **44 menu/state and presentation, 23 isolated
+CLI policy, 39 panel, 413 preview and 69 isolated
 [policy](../policy/README.md)** tests in development and release modes. The CLI
 stage copies only `battery.blood`, `report.blood` and `battery_tests.blood`,
 with no `power_sources.blood`, `PowerSourcesSys` or FFI manifest. They use
 synthetic values and do not open a power source or touch the network. The
-0.12.1 run passed 42/23/39/395/12 in development
-and release with zero skips, plus both bridges, 38 charge-status cases and 62
+0.12.1 run passed 44/23/39/413/69 in development
+and release with zero skips, plus both bridges, 99 charge-status cases, 24 unplugged power scenarios and 62
 fake PowerUI cases. The presentation and History I/O fixtures passed
 in both modes. The optional [layout check](popover/fixtures/layout/README.md)
-also passed all 48 cases. **Recorded overnight run (26 December 2026,
+also passed all 51 cases. **Recorded overnight run (26 December 2026,
 [overnight review](../docs/overnight-review.md)): exit 0** — 39/39/283/12 in
 development and release; notification and History file bridges passed; 38
 charge-status cases passed (including separate AddressSanitizer and
