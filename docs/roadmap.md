@@ -521,8 +521,8 @@ preferences. The Phase 25 stability baseline is still `1460073`.
 - [x] Simulate a single 80% → 85% request in an isolated experiment.
   Check cancellation, stale requests and loss of AC. Keep the trial out of
   distributed source and the preview’s unplugged guard in place.
-- [ ] After Phase 25, verify a supervised change, independent readback and
-  manual recovery with the owner present.
+- [x] Verify the [supervised 80% → 85% change](plugged-in-charge-limit.md#phase-41-one-supervised-raise-on-ac),
+  independent readback and manual recovery with the owner present.
 
 ## Phase 35 — Charging temperature alerts
 
@@ -547,9 +547,12 @@ preferences. The Phase 25 stability baseline is still `1460073`.
 - [x] Compare the saved limit, Battery Settings, manual registrations and
   battery state in [one supervised AC raise](plugged-in-charge-limit.md#phase-41-one-supervised-raise-on-ac).
   Verify manual recovery while unplugged and recheck after reconnection.
-- [ ] Establish whether charging starts toward the higher target and where
-  it stops. The short observation confirmed the saved change and both
-  registrations. Direct AC changes remain unavailable in normal builds.
+- [x] Observe [charging toward 85%](plugged-in-charge-limit.md#phase-41-follow-up-charging-toward-85)
+  after a second supervised raise from 80%. Charging stopped at a reported
+  85% with the isolated app closed and AC still connected.
+- [ ] Check repeatability, interruptions and override behavior before
+  considering direct AC edits in the preview. Other transitions need
+  separate verification.
 - [x] Simulate one consented Top Up with a session token, OS expiry and
   a separate cancellation check. Keep the saved limit unchanged.
 - [ ] In a separate session, observe an owner-initiated **Charge to Full Now**
