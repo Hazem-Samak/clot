@@ -14,10 +14,20 @@ priv fn departure_hint(
     reliable: bool,
 ) -> str {
     if !reliable || !plan.enabled || plan.target == 0 || !offered(saved) { return "" }
-    let day = reminder_day_index(plan)
-    if day < 0 { return "" }
+    if reminder_encode(plan).is_none() { return "" }
+    let day_label = if plan.weekday == 0u64 { "" }
+        else if plan.weekday == 1u64 { "Sun " }
+        else if plan.weekday == 2u64 { "Mon " }
+        else if plan.weekday == 3u64 { "Tue " }
+        else if plan.weekday == 4u64 { "Wed " }
+        else if plan.weekday == 5u64 { "Thu " }
+        else if plan.weekday == 6u64 { "Fri " }
+        else if plan.weekday == 7u64 { "Sat " }
+        else if plan.weekday == REMINDER_WEEKDAYS_GROUP { "Weekdays " }
+        else if plan.weekday == REMINDER_WEEKENDS_GROUP { "Weekends " }
+        else { return "" }
     let .Some(left) = minutes_left else { return "" }
-    if left == 0 || left > 10_080 || (day == 0 && left > 1440) { return "" }
+    if left == 0 || left > 10_080 || (plan.weekday == 0u64 && left > 1440) { return "" }
     let .Some(level) = reading.percentage else { return "" }
     if level > 100 || reading.charging == .Unknown { return "" }
     if reading.charging == .Charged && level != 100 { return "" }
@@ -38,8 +48,7 @@ priv fn departure_hint(
         else { "${target}% plan - saved limit is ${saved}%" }
     let .Some(need) = estimate else { return pending }
     if need == 0 || need > CHARGE_TREND_MAX_RAW_MINUTES || need % 5 != 0 { return pending }
-    let days = ["", "Mon ", "Tue ", "Wed ", "Thu ", "Fri ", "Sat ", "Sun "]
-    let time = "${days[day.to_u64()]}${reminder_digits(plan.minutes / 60)}:${reminder_digits(plan.minutes % 60)}"
+    let time = "${day_label}${reminder_digits(plan.minutes / 60)}:${reminder_digits(plan.minutes % 60)}"
     let pace = if need > left { "Likely short" }
         else if left - need >= DEPARTURE_BUFFER_MINUTES { "On pace" }
         else { "Tight" }

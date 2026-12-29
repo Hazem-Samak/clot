@@ -31,7 +31,14 @@ nm -u "$work/fixture" > "$work/imports"
 otool -L "$work/fixture" > "$work/libs"
 strings -a "$work/fixture" > "$work/strings"
 grep -q 'ClotFixtureReview' "$work/strings"
-if grep -Eq ' _(IO|notify_|dlopen|posix_spawn|execv|system$|sysctlbyname|proc_|socket|connect$|setuid|seteuid)' "$work/imports" ||
+# Blood's debug runtime also links generic POSIX helpers. Check the
+# production binary against the full denylist as well as both builds for
+# direct power, notification and dynamic loader bindings.
+if [ "$mode" = release ] && grep -Eq '(^|[[:space:]])_(posix_spawn|execv|system$|sysctlbyname|socket|connect$)' "$work/imports"; then
+    echo "Unexpected production import in confirmation fixture" >&2
+    exit 1
+fi
+if grep -Eq '(^|[[:space:]])_(IO|notify_|dlopen|proc_|setuid|seteuid)' "$work/imports" ||
    grep -Eq 'PowerUI\.framework|PowerUISmartChargeClient|AppleSMC' "$work/strings" ||
    ! awk '/\.(dylib|framework)/ && !/(Foundation|CoreFoundation)\.framework|libobjc\.A\.dylib|libSystem\.B\.dylib/ { bad = 1 } END { exit bad }' "$work/libs"; then
     echo "Unexpected live dependency in confirmation fixture" >&2

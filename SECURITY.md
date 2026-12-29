@@ -115,7 +115,12 @@ Please don't repeat a real write to reproduce a bug.
   these locations from backups and delete exports you no longer need.
 - The popover preview stores alert choices, thresholds, pacing settings
   and an optional recurring schedule with a planned percentage locally.
-  Only enabling a notification may request permission. macOS can deliver a scheduled reminder
+  The separate three-event planner stores times, actions and repeat days
+  under `ClotChargePlanner`. Session settings stay in memory. While a guide
+  is active, Clot refreshes once a minute and may read charging temperature
+  and lid state. The visible preview also reads adapter wattage and Battery
+  Info can read raw capacities. These values stay out of History and CSV.
+  Only enabling notifications or choosing **Enable alerts** may request permission. macOS can deliver a scheduled reminder
   after Clot quits. It can show your planned percentage. It does not read
   the saved limit. macOS may retain delivered alerts, including temperature
   thresholds, planned percentages and actual battery levels,

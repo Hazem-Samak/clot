@@ -120,6 +120,7 @@ priv fn reset_alerts(mut s: Surface) {
 priv fn reset_after_wake(mut s: Surface) {
     // Make late pre-sleep reader callbacks stale without dropping the task
     // reference they must release. Never clear an uncertain review.
+    interrupt_coach(mut s.coaching)
     s.opened = 0
     s.current = 0
     s.choice = 0
@@ -129,14 +130,18 @@ priv fn reset_after_wake(mut s: Surface) {
 
 priv fn record_alerts(mut s: Surface, reading: BatteryReading, stale: bool) needs { ClotSys, PopSys, PowerSourcesSys, DetailSys, std.mem.Arena } {
     if stale {
+        interrupt_coach(mut s.coaching)
         reset_alerts(mut s)
         return
     }
-    let temperature: Option<i64> = if heat_requested(s.heat, s.pack_supported, reading, stale) {
+    let guided = coach_running(s.coaching) && s.pack_supported && reading.charging == .Charging
+    let temperature: Option<i64> = if guided || heat_requested(s.heat, s.pack_supported, reading, stale) {
         charging_temperature(reading)
     } else { .None }
     s.heat_centi = temperature
     let hot = observe_heat(mut s.heat_session, s.heat, temperature)
+    let cue = observe_coach(mut s.coaching, reading, temperature)
+    if cue && !hot { PopSys.alert_send(nsstr("clot.session"), nsstr("Charging Sessions"), nsstr(coach_caption(s.coaching))) }
     if !hot && !alerts_enabled(s.alert_prefs) {
         s.alert_session = empty_alert_session()
         return
@@ -150,7 +155,7 @@ priv fn record_alerts(mut s: Surface, reading: BatteryReading, stale: bool) need
     let minute: Option<u64> = if transition && prefs.quiet_mode != 0 { alert_local_minute() } else { .None }
     let stamp = if transition && prefs.cooldown_minutes != 0 { ClotSys.clock_monotonic_ns(CLOCK_MONOTONIC_ID) } else { 0u64 }
     let events = observe_alerts_at(mut s.alert_session, reading, prefs, target, minute, stamp)
-    if events == 0 && !hot { return }
+    if !hot && (events == 0 || cue) { return }
     let .Some(level) = reading.percentage else { return }
     // One banner per observation, including a simultaneous stop at a target.
     if hot {

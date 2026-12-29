@@ -1,0 +1,68 @@
+namespace controller
+
+priv fn meta_fixture(mode: u16, uid: u32, nlink: u64, size: i64) -> Meta {
+    Meta { mode, uid, dev: 1u64, ino: 2u64, nlink, size }
+}
+
+test "directory metadata requires root-owned exact 0700 directory" {
+    assert dir_trusted(meta_fixture(0o040700u16, 0u32, 2u64, 64i64))
+    assert !dir_trusted(meta_fixture(0o040755u16, 0u32, 2u64, 64i64))
+    assert !dir_trusted(meta_fixture(0o041700u16, 0u32, 2u64, 64i64))
+    assert !dir_trusted(meta_fixture(0o040500u16, 0u32, 2u64, 64i64))
+    assert !dir_trusted(meta_fixture(0o040700u16, 501u32, 2u64, 64i64))
+    assert !dir_trusted(meta_fixture(0o100700u16, 0u32, 2u64, 64i64))
+    assert !dir_trusted(meta_fixture(0o120700u16, 0u32, 2u64, 64i64))
+    assert !dir_trusted(meta_fixture(0o040700u16, 0u32, 0u64, 64i64))
+}
+
+test "record metadata requires root regular 0600 one link exact length" {
+    assert record_fault(meta_fixture(0o100600u16, 0u32, 1u64, 36i64)) == .None
+    assert record_fault(meta_fixture(0o120600u16, 0u32, 1u64, 36i64)) == .Some(.Symlink)
+    assert record_fault(meta_fixture(0o040600u16, 0u32, 1u64, 36i64)) == .Some(.Type)
+    assert record_fault(meta_fixture(0o010600u16, 0u32, 1u64, 36i64)) == .Some(.Type)
+    assert record_fault(meta_fixture(0o100600u16, 501u32, 1u64, 36i64)) == .Some(.Owner)
+    assert record_fault(meta_fixture(0o100644u16, 0u32, 1u64, 36i64)) == .Some(.Mode)
+    assert record_fault(meta_fixture(0o104600u16, 0u32, 1u64, 36i64)) == .Some(.Mode)
+    assert record_fault(meta_fixture(0o100600u16, 0u32, 2u64, 36i64)) == .Some(.Links)
+    assert record_fault(meta_fixture(0o100600u16, 0u32, 1u64, 35i64)) == .Some(.Size)
+    assert record_fault(meta_fixture(0o100600u16, 0u32, 1u64, 37i64)) == .Some(.Size)
+    assert record_fault(meta_fixture(0o100600u16, 0u32, 1u64, -1i64)) == .Some(.Size)
+}
+
+test "fresh record uses the same policy and must still be empty" {
+    assert fresh_fault(meta_fixture(0o100600u16, 0u32, 1u64, 0i64)) == .None
+    assert fresh_fault(meta_fixture(0o100600u16, 0u32, 1u64, 36i64)) == .Some(.Size)
+    assert fresh_fault(meta_fixture(0o100644u16, 0u32, 1u64, 0i64)) == .Some(.Mode)
+    assert fresh_fault(meta_fixture(0o100600u16, 501u32, 1u64, 0i64)) == .Some(.Owner)
+    assert fresh_fault(meta_fixture(0o100600u16, 0u32, 2u64, 0i64)) == .Some(.Links)
+    assert fresh_fault(meta_fixture(0o120600u16, 0u32, 1u64, 0i64)) == .Some(.Symlink)
+}
+
+test "metadata identity compares every field checked during read" {
+    let a = meta_fixture(0o100600u16, 0u32, 1u64, 36i64)
+    let b = Meta { mode: 0o100600u16, uid: 0u32, dev: 1u64, ino: 3u64, nlink: 1u64, size: 36i64 }
+    assert same_meta(a, a)
+    assert !same_meta(a, b)
+    assert !same_meta(a, Meta { mode: 0o100600u16, uid: 0u32, dev: 2u64, ino: 2u64, nlink: 1u64, size: 36i64 })
+    assert !same_meta(a, Meta { mode: 0o100600u16, uid: 0u32, dev: 1u64, ino: 2u64, nlink: 2u64, size: 36i64 })
+    assert !same_meta(a, Meta { mode: 0o100600u16, uid: 0u32, dev: 1u64, ino: 2u64, nlink: 1u64, size: 35i64 })
+    assert !same_meta(a, Meta { mode: 0o100644u16, uid: 0u32, dev: 1u64, ino: 2u64, nlink: 1u64, size: 36i64 })
+    assert !same_meta(a, Meta { mode: 0o100600u16, uid: 501u32, dev: 1u64, ino: 2u64, nlink: 1u64, size: 36i64 })
+}
+
+test "fixed relative leaf and Darwin flags stay narrow" {
+    assert RECORD_NAME.to_str()? == "recovery.journal"
+    assert BLOB_LEN == 36u64
+    assert OPEN_READ == 0x0100_0104i32
+    assert OPEN_CREATE == 0x0100_0B01i32
+    assert (OPEN_READ & 0x0000_0200i32) == 0
+    assert (OPEN_READ & 0x0000_0800i32) == 0
+    assert (OPEN_READ & 0x0000_0400i32) == 0
+    assert (OPEN_CREATE & 0x0000_0200i32) != 0
+    assert (OPEN_CREATE & 0x0000_0800i32) != 0
+    assert (OPEN_CREATE & 0x0000_0400i32) == 0
+    assert (OPEN_CREATE & 0x0000_0100i32) != 0
+    assert (OPEN_CREATE & 0x0100_0000i32) != 0
+    assert AT_NOFOLLOW == 0x0020i32
+    assert F_FULLFSYNC == 51i32
+}

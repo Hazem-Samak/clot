@@ -1,9 +1,11 @@
 namespace clot
 
-priv const POWER_ROW_HEIGHT: f64 = 60.0f64
+priv const POWER_ROW_HEIGHT: f64 = 84.0f64
 priv const POWER_VALUE_TAG: i64 = 11201
 priv const POWER_BATTERY_LABEL_TAG: i64 = 11202
 priv const POWER_BATTERY_VALUE_TAG: i64 = 11203
+priv const POWER_ADAPTER_LABEL_TAG: i64 = 11204
+priv const POWER_ADAPTER_VALUE_TAG: i64 = 11205
 
 // Apply the battery direction, magnitude, accessibility phrase and tooltip together so a
 // redraw or tick can never show a mixed state. Unknown never becomes Battery idle.
@@ -21,7 +23,32 @@ priv fn update_battery_labels(title: Obj, value: Obj, battery: Option<i64>) -> b
     true
 }
 
+// Apply the adapter status label, rated wattage, accessibility phrase and help text
+// together so a redraw or tick can never show a mixed state. Rating None renders a dash.
+priv fn update_adapter_labels(title: Obj, value: Obj, adapter: AdapterDisplay) -> bool needs { ClotSys, PopSys, OverviewSys, std.mem.Arena } {
+    let caption = nsstr(adapter_status_label(adapter.status))
+    let magnitude = nsstr(adapter_text(adapter.rating))
+    let a11y = nsstr(adapter_a11y(adapter))
+    let tip = nsstr(adapter_help(adapter))
+    if caption.raw == 0u64 || magnitude.raw == 0u64 || a11y.raw == 0u64 || tip.raw == 0u64 { return false }
+    ClotSys.set_label_text(title, caption)
+    ClotSys.set_label_text(value, magnitude)
+    ClotSys.set_accessibility_label(title, caption)
+    ClotSys.set_accessibility_label(value, a11y)
+    OverviewSys.set_tool_tip(title, tip)
+    OverviewSys.set_tool_tip(value, tip)
+    PopSys.popui_set_accessibility_help(title, tip)
+    PopSys.popui_set_accessibility_help(value, tip)
+    true
+}
+
+// Existing three-argument callers (including the offline layout fixture) get an
+// unavailable adapter row without reading live hardware.
 priv fn add_power_row(header: Obj, load: Option<i64>, battery: Option<i64>) -> bool needs { ClotSys, PopSys, OverviewSys, std.mem.Arena } {
+    add_power_row_with_adapter(header, load, battery, unavailable_adapter_display())
+}
+
+priv fn add_power_row_with_adapter(header: Obj, load: Option<i64>, battery: Option<i64>, adapter: AdapterDisplay) -> bool needs { ClotSys, PopSys, OverviewSys, std.mem.Arena } {
     let height = PopSys.surface_bounds(header).size.height
     let top = height - 30.0f64 - POWER_ROW_HEIGHT
     let .Some(pal) = overview_palette(overview_is_dark()) else { return false }
@@ -62,12 +89,33 @@ priv fn add_power_row(header: Obj, load: Option<i64>, battery: Option<i64>) -> b
     let battery_value_frame = overview_rect(212.0f64, top + 32.0f64, 100.0f64, 20.0f64, height)
     OverviewSys.set_frame(battery_value, move battery_value_frame)
     OverviewSys.add_subview(header, battery_value)
-    update_battery_labels(battery_title, battery_value, battery)
+
+    // Third line reports the rated adapter separately from net power and battery flow.
+    let .Some(adapter_title) = OverviewSys.label_with_string(OverviewSys.nstextfield_cls(), nsstr(adapter_status_label(adapter.status))) else { return false }
+    PopSys.tag_control(adapter_title, POWER_ADAPTER_LABEL_TAG)
+    OverviewSys.set_font(adapter_title, caption)
+    OverviewSys.set_text_color(adapter_title, pal.text_secondary)
+    OverviewSys.set_alignment(adapter_title, OVERVIEW_ALIGN_LEFT)
+    let adapter_title_frame = overview_rect(OVERVIEW_PAD, top + 58.0f64, 175.0f64, 16.0f64, height)
+    OverviewSys.set_frame(adapter_title, move adapter_title_frame)
+    OverviewSys.add_subview(header, adapter_title)
+
+    let .Some(adapter_value) = OverviewSys.label_with_string(OverviewSys.nstextfield_cls(), nsstr(adapter_text(adapter.rating))) else { return false }
+    PopSys.tag_control(adapter_value, POWER_ADAPTER_VALUE_TAG)
+    OverviewSys.set_font(adapter_value, font)
+    OverviewSys.set_text_color(adapter_value, pal.text_primary)
+    OverviewSys.set_alignment(adapter_value, OVERVIEW_ALIGN_RIGHT)
+    let adapter_value_frame = overview_rect(212.0f64, top + 56.0f64, 100.0f64, 20.0f64, height)
+    OverviewSys.set_frame(adapter_value, move adapter_value_frame)
+    OverviewSys.add_subview(header, adapter_value)
+    if !update_battery_labels(battery_title, battery_value, battery) { return false }
+    update_adapter_labels(adapter_title, adapter_value, adapter)
 }
 
 // These display-only rows leave the charge picker, its review deadline and
 // the recovery path independent of notification and reminder preferences.
 priv struct ChargeNotes {
+    session: str,
     heat: str,
     limit: str,
     plan: str,
@@ -77,6 +125,7 @@ priv const NOTE_HEIGHT: f64 = 22.0f64
 
 priv fn power_header_height(notes: ChargeNotes) -> f64 {
     let height = POWER_ROW_HEIGHT
+    if !notes.session.is_empty() { height += NOTE_HEIGHT }
     if !notes.heat.is_empty() { height += NOTE_HEIGHT }
     if !notes.limit.is_empty() { height += NOTE_HEIGHT }
     if !notes.plan.is_empty() { height += NOTE_HEIGHT }
@@ -103,6 +152,8 @@ priv fn add_charge_notes(header: Obj, notes: ChargeNotes) -> bool needs { ClotSy
     let warning = if dark { pal.glow_red } else { pal.clot_crimson }
     add_charge_note(header, height, mut top, font, warning, notes.heat,
         "Last charging temperature reached your alert threshold. Clot hasn’t paused charging.") &&
+        add_charge_note(header, height, mut top, font, pal.text_primary, notes.session,
+            "Guided session · Open Settings → Charging Sessions for details or to stop. You control charging.") &&
         add_charge_note(header, height, mut top, font, pal.text_primary, notes.limit,
             "Saved limit checked in this session. Verify the setting in Battery Settings → Charging.") &&
         add_charge_note(header, height, mut top, font, pal.text_primary, notes.plan,

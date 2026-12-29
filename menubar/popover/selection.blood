@@ -75,6 +75,35 @@ priv fn picked_limit(index: i64) -> u64 {
     80 + index.to_u64() * 5
 }
 
+// App-local Command+1..5 picker shortcuts. Five non-focusable shortcut
+// carriers carry unique tags; only the current visible enabled picker may
+// accept the mapped segment. Disabled pickers (AC, stale, reported, blocked)
+// and stale or mismatched tags never select anything.
+priv const PICKER_SHORTCUT_TAG_BASE: i64 = 11220i64
+priv const PICKER_SHORTCUT_COUNT: u64 = 5u64
+
+priv fn picker_shortcut_index(tag: i64) -> Option<i64> {
+    if tag < PICKER_SHORTCUT_TAG_BASE { return .None }
+    let offset = (tag - PICKER_SHORTCUT_TAG_BASE).to_u64()
+    if offset >= PICKER_SHORTCUT_COUNT { return .None }
+    .Some(offset.to_i64())
+}
+
+priv fn picker_shortcut_limit(tag: i64) -> u64 {
+    if picker_shortcut_index(tag) is .Some(index) { picked_limit(index) } else { 0u64 }
+}
+
+priv fn picker_shortcut_allowed(current_ready: bool, has_hint: bool, plugged: bool) -> bool {
+    current_ready && !has_hint && !plugged
+}
+
+priv fn picker_shortcut_choice(picker_enabled: bool, shortcut_tag: i64, picker_index: i64) -> u64 {
+    if !picker_enabled { return 0u64 }
+    let .Some(index) = picker_shortcut_index(shortcut_tag) else { return 0u64 }
+    if picker_index != index { return 0u64 }
+    picked_limit(index)
+}
+
 priv fn read_result(code: i32, reason: i64) -> u64 {
     if reason != 1 || code < 0 { return 0 }
     if code == READ_UNSUPPORTED_CODE { return CURRENT_UNSUPPORTED }

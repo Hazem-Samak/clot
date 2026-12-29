@@ -1,0 +1,682 @@
+namespace clot
+
+// Pure offline tests for the supervised coaching model. No live battery, clock,
+// notifications, settings, hardware, FFI, files or user data are touched.
+
+priv const COACH_T_SEC: u64 = 1_000_000_000u64
+
+priv fn coach_t_reading(level: u64, charging: ChargeState, power: ExternalPower) -> BatteryReading {
+    BatteryReading {
+        percentage: .Some(level),
+        charging: charging,
+        external_power: power,
+    }
+}
+
+priv fn coach_t_ac(level: u64, charging: ChargeState) -> BatteryReading {
+    coach_t_reading(level, charging, ExternalPower.Connected)
+}
+
+priv fn coach_t_battery(level: u64) -> BatteryReading {
+    coach_t_reading(level, ChargeState.Discharging, ExternalPower.Disconnected)
+}
+
+priv fn coach_t_check(session: Coach) {
+    let text = coach_text(session)
+    assert !text.is_empty()
+    assert text.len() <= 43u64
+    assert !text.contains("paused")
+    assert !text.contains("guaranteed")
+    assert !text.contains("Calibrated")
+    assert !text.contains(" safe")
+    assert !text.contains("set limit")
+}
+
+test "coach start validates shared bounds and keeps every valid combination alive" {
+    let checked: u64 = 0u64
+    let lower: u64 = 20u64
+    while lower <= 90u64 {
+        let upper: u64 = 50u64
+        while upper <= 100u64 {
+            let valid = upper >= lower + 5u64
+            for mode in [CoachMode.Sailing, CoachMode.TopUp, CoachMode.Discharge, CoachMode.Calibration] {
+                let started = coach_start(mode, lower, upper, 35u64, 0u64)
+                assert started.is_some() == valid
+                if started is .Some(session) {
+                    assert !coach_done(session)
+                    coach_t_check(session)
+                    checked += 1u64
+                }
+            }
+            let heat = coach_start(CoachMode.Heat, lower, upper, 35u64, 0u64)
+            assert heat.is_some() == valid
+            if heat is .Some(session) {
+                assert !coach_done(session)
+                coach_t_check(session)
+                checked += 1u64
+            }
+            upper += 5u64
+        }
+        lower += 5u64
+    }
+    assert checked == 600u64
+
+    for bad_lower in [0u64, 15u64, 19u64, 21u64, 22u64, 91u64, 95u64, 100u64, std.u64.MAX] {
+        assert coach_start(CoachMode.Sailing, bad_lower, 100u64, 35u64, 0u64) is .None
+    }
+    for bad_upper in [0u64, 49u64, 51u64, 52u64, 99u64, 101u64, 105u64, std.u64.MAX] {
+        assert coach_start(CoachMode.Sailing, 20u64, bad_upper, 35u64, 0u64) is .None
+    }
+    for bad_gap in [50u64, 55u64, 60u64, 80u64, 90u64] {
+        assert coach_start(CoachMode.Sailing, bad_gap, bad_gap, 35u64, 0u64) is .None
+    }
+    assert coach_start(CoachMode.Sailing, 45u64, 50u64, 35u64, 0u64).is_some()
+    assert coach_start(CoachMode.Sailing, 90u64, 100u64, 35u64, 0u64).is_some()
+    for bad_hot in [0u64, 29u64, 46u64, 100u64, std.u64.MAX] {
+        assert coach_start(CoachMode.Heat, 40u64, 80u64, bad_hot, 0u64) is .None
+    }
+    let hot: u64 = 30u64
+    while hot <= 45u64 {
+        let started = coach_start(CoachMode.Heat, 40u64, 80u64, hot, 0u64)
+        assert started is .Some(_)
+        if started is .Some(session) { coach_t_check(session) }
+        hot += 1u64
+    }
+    assert coach_start(CoachMode.Heat, 40u64, 80u64, 35u64, std.u64.MAX).is_some()
+}
+
+test "sailing crosses upper and lower with hysteresis and only cues action changes" {
+    let .Some(s) = coach_start(CoachMode.Sailing, 40u64, 80u64, 45u64, 1_000u64) else {
+        assert false
+        return
+    }
+    assert !coach_done(s)
+    assert coach_text(s) == "Sailing 40-80% · Waiting"
+    coach_t_check(s)
+    assert !coach_step(mut s, coach_t_battery(60u64), .None, 1_001u64)
+    assert coach_text(s) == "Sailing 40-80% · Waiting"
+    assert coach_step(mut s, coach_t_ac(80u64, ChargeState.Charging), .None, 1_002u64)
+    assert !coach_done(s)
+    assert coach_text(s) == "Unplug · 80% reached"
+    coach_t_check(s)
+    assert !coach_step(mut s, coach_t_ac(80u64, ChargeState.Charging), .None, 1_002u64)
+    assert !coach_step(mut s, coach_t_ac(80u64, ChargeState.Charging), .None, 1_003u64)
+    assert !coach_step(mut s, coach_t_ac(75u64, ChargeState.NotCharging), .None, 1_004u64)
+    assert coach_text(s) == "Unplug · 80% reached"
+    assert !coach_step(mut s, coach_t_battery(75u64), .None, 1_005u64)
+    assert coach_text(s) == "Unplugged · Wait for 40%"
+    coach_t_check(s)
+    assert !coach_step(mut s, coach_t_battery(60u64), .None, 1_006u64)
+    assert coach_text(s) == "Unplugged · Wait for 40%"
+    assert coach_step(mut s, coach_t_battery(40u64), .None, 1_007u64)
+    assert coach_text(s) == "Plug in · 40% reached"
+    coach_t_check(s)
+    assert !coach_step(mut s, coach_t_battery(40u64), .None, 1_007u64)
+    assert !coach_step(mut s, coach_t_battery(40u64), .None, 1_008u64)
+    assert !coach_step(mut s, coach_t_ac(40u64, ChargeState.Charging), .None, 1_009u64)
+    assert coach_text(s) == "Plugged · Wait for 80%"
+    assert !coach_step(mut s, coach_t_ac(60u64, ChargeState.Charging), .None, 1_010u64)
+    assert coach_text(s) == "Plugged · Wait for 80%"
+    assert coach_step(mut s, coach_t_ac(80u64, ChargeState.Charging), .None, 1_011u64)
+    assert coach_text(s) == "Unplug · 80% reached"
+    assert !coach_done(s)
+}
+
+test "sailing latches crossings already satisfied by current power" {
+    let .Some(a) = coach_start(CoachMode.Sailing, 40u64, 80u64, 45u64, 2_000u64) else {
+        assert false
+        return
+    }
+    assert !coach_step(mut a, coach_t_battery(90u64), .None, 2_001u64)
+    assert coach_text(a) == "Unplugged · Wait for 40%"
+    assert !coach_step(mut a, coach_t_battery(50u64), .None, 2_002u64)
+    assert !coach_done(a)
+    assert coach_step(mut a, coach_t_battery(40u64), .None, 2_003u64)
+    assert coach_text(a) == "Plug in · 40% reached"
+
+    let .Some(b) = coach_start(CoachMode.Sailing, 40u64, 80u64, 45u64, 3_000u64) else {
+        assert false
+        return
+    }
+    assert !coach_step(mut b, coach_t_ac(40u64, ChargeState.NotCharging), .None, 3_001u64)
+    assert coach_text(b) == "Plugged · Wait for 80%"
+    assert coach_step(mut b, coach_t_ac(80u64, ChargeState.Charging), .None, 3_002u64)
+    assert coach_text(b) == "Unplug · 80% reached"
+}
+
+test "top up guides macOS menu then ends with verify saved limit" {
+    let .Some(s) = coach_start(CoachMode.TopUp, 40u64, 80u64, 45u64, 4_000u64) else {
+        assert false
+        return
+    }
+    assert !coach_done(s)
+    assert coach_text(s) == "Use macOS menu: Charge to Full Now"
+    coach_t_check(s)
+    assert !coach_step(mut s, coach_t_ac(80u64, ChargeState.NotCharging), .None, 4_000u64)
+    assert !coach_step(mut s, coach_t_ac(80u64, ChargeState.NotCharging), .None, 4_001u64)
+    assert coach_text(s) == "Use macOS menu: Charge to Full Now"
+    assert !coach_step(mut s, coach_t_ac(81u64, ChargeState.Charging), .None, 4_002u64)
+    assert coach_text(s) == "Charging · Then verify saved limit"
+    coach_t_check(s)
+    assert coach_step(mut s, coach_t_battery(90u64), .None, 4_003u64)
+    assert coach_text(s) == "Use macOS menu: Charge to Full Now"
+    assert !coach_step(mut s, coach_t_ac(90u64, ChargeState.Charging), .None, 4_004u64)
+    assert coach_text(s) == "Charging · Then verify saved limit"
+    assert coach_step(mut s, coach_t_ac(100u64, ChargeState.Charged), .None, 4_005u64)
+    assert coach_done(s)
+    assert coach_text(s) == "Full · Verify saved limit"
+    coach_t_check(s)
+    assert !coach_step(mut s, coach_t_ac(100u64, ChargeState.Charged), .None, 4_006u64)
+    assert coach_text(s) == "Full · Verify saved limit"
+
+    let .Some(already) = coach_start(CoachMode.TopUp, 40u64, 80u64, 45u64, 5_000u64) else {
+        assert false
+        return
+    }
+    assert coach_step(mut already, coach_t_ac(100u64, ChargeState.Charged), .None, 5_001u64)
+    assert coach_done(already)
+    assert coach_text(already) == "Full · Verify saved limit"
+
+    let .Some(at100) = coach_start(CoachMode.TopUp, 40u64, 80u64, 45u64, 6_000u64) else {
+        assert false
+        return
+    }
+    assert coach_step(mut at100, coach_t_ac(100u64, ChargeState.NotCharging), .None, 6_001u64)
+    assert coach_done(at100)
+}
+
+test "discharge manually unplugs to reserve and reconnects at or below it" {
+    let .Some(s) = coach_start(CoachMode.Discharge, 40u64, 80u64, 45u64, 7_000u64) else {
+        assert false
+        return
+    }
+    assert !coach_done(s)
+    assert coach_text(s) == "Unplug to discharge to 40%"
+    coach_t_check(s)
+    assert !coach_step(mut s, coach_t_ac(70u64, ChargeState.NotCharging), .None, 7_001u64)
+    assert coach_text(s) == "Unplug to discharge to 40%"
+    assert !coach_step(mut s, coach_t_battery(70u64), .None, 7_002u64)
+    assert coach_text(s) == "Discharging · Reconnect at 40%"
+    coach_t_check(s)
+    assert !coach_step(mut s, coach_t_battery(50u64), .None, 7_003u64)
+    assert coach_step(mut s, coach_t_battery(40u64), .None, 7_004u64)
+    assert coach_done(s)
+    assert coach_text(s) == "Reconnect power · 40% reached"
+    coach_t_check(s)
+    assert !coach_step(mut s, coach_t_battery(39u64), .None, 7_005u64)
+    assert coach_text(s) == "Reconnect power · 40% reached"
+
+    let .Some(early) = coach_start(CoachMode.Discharge, 40u64, 80u64, 45u64, 8_000u64) else {
+        assert false
+        return
+    }
+    assert !coach_step(mut early, coach_t_battery(70u64), .None, 8_001u64)
+    assert coach_text(early) == "Discharging · Reconnect at 40%"
+    assert coach_step(mut early, coach_t_ac(70u64, ChargeState.Charging), .None, 8_002u64)
+    assert !coach_done(early)
+    assert coach_text(early) == "Unplug to discharge to 40%"
+    assert !coach_step(mut early, coach_t_battery(70u64), .None, 8_003u64)
+    assert coach_step(mut early, coach_t_battery(39u64), .None, 8_004u64)
+    assert coach_done(early)
+    assert coach_text(early) == "Reconnect power · 40% reached"
+
+    let .Some(plugged) = coach_start(CoachMode.Discharge, 40u64, 80u64, 45u64, 9_000u64) else {
+        assert false
+        return
+    }
+    assert coach_step(mut plugged, coach_t_ac(40u64, ChargeState.NotCharging), .None, 9_001u64)
+    assert coach_done(plugged)
+    assert coach_text(plugged) == "Reserve reached · Keep power on"
+    coach_t_check(plugged)
+}
+
+test "calibration walks full reserve full again then prompts verify original" {
+    let .Some(s) = coach_start(CoachMode.Calibration, 30u64, 80u64, 45u64, 10_000u64) else {
+        assert false
+        return
+    }
+    assert !coach_done(s)
+    assert coach_text(s) == "Calibration 1/4 · Charge to full"
+    coach_t_check(s)
+    assert !coach_step(mut s, coach_t_ac(99u64, ChargeState.Charging), .None, 10_001u64)
+    assert coach_step(mut s, coach_t_ac(100u64, ChargeState.Charging), .None, 10_002u64)
+    assert !coach_done(s)
+    assert coach_text(s) == "Calibration 2/4 · Unplug to 30%"
+    assert !coach_step(mut s, coach_t_battery(30u64), .None, 10_002u64)
+    assert coach_text(s) == "Calibration 2/4 · Unplug to 30%"
+    assert !coach_step(mut s, coach_t_battery(70u64), .None, 10_003u64)
+    assert !coach_step(mut s, coach_t_battery(31u64), .None, 10_004u64)
+    assert coach_step(mut s, coach_t_battery(30u64), .None, 10_005u64)
+    assert !coach_done(s)
+    assert coach_text(s) == "Calibration 3/4 · Charge to full"
+    coach_t_check(s)
+    assert !coach_step(mut s, coach_t_ac(100u64, ChargeState.Charged), .None, 10_005u64)
+    assert coach_step(mut s, coach_t_ac(100u64, ChargeState.Charged), .None, 10_006u64)
+    assert coach_done(s)
+    assert coach_text(s) == "Verify your original saved limit"
+    coach_t_check(s)
+    assert !coach_step(mut s, coach_t_ac(100u64, ChargeState.Charged), .None, 10_007u64)
+
+    let .Some(offline_full) = coach_start(CoachMode.Calibration, 30u64, 80u64, 45u64, 11_000u64) else {
+        assert false
+        return
+    }
+    assert !coach_step(mut offline_full, coach_t_battery(100u64), .None, 11_001u64)
+    assert coach_text(offline_full) == "Calibration 1/4 · Charge to full"
+    assert coach_step(mut offline_full, coach_t_ac(100u64, ChargeState.Charged), .None, 11_002u64)
+    assert coach_text(offline_full) == "Calibration 2/4 · Unplug to 30%"
+
+    let .Some(floor) = coach_start(CoachMode.Calibration, 20u64, 50u64, 45u64, 12_000u64) else {
+        assert false
+        return
+    }
+    assert coach_step(mut floor, coach_t_ac(100u64, ChargeState.Charged), .None, 12_001u64)
+    assert coach_text(floor) == "Calibration 2/4 · Unplug to 20%"
+    assert coach_step(mut floor, coach_t_battery(15u64), .None, 12_002u64)
+    assert coach_text(floor) == "Calibration 3/4 · Charge to full"
+    assert coach_step(mut floor, coach_t_ac(100u64, ChargeState.Charged), .None, 12_003u64)
+    assert coach_done(floor)
+    assert coach_text(floor) == "Verify your original saved limit"
+    coach_t_check(floor)
+}
+
+test "heat alerts at threshold and rearms only after a two degree drop" {
+    let reading = coach_t_ac(50u64, ChargeState.NotCharging)
+    let .Some(s) = coach_start(CoachMode.Heat, 40u64, 80u64, 35u64, 13_000u64) else {
+        assert false
+        return
+    }
+    assert !coach_done(s)
+    assert coach_text(s) == "Heat watch · Alert at 35°C"
+    coach_t_check(s)
+    assert !coach_step(mut s, reading, .Some(3499i64), 13_001u64)
+    assert coach_text(s) == "Heat watch · Alert at 35°C"
+    assert coach_step(mut s, reading, .Some(3500i64), 13_002u64)
+    assert !coach_done(s)
+    assert coach_text(s) == "Battery hot · Let it cool"
+    coach_t_check(s)
+    assert !coach_step(mut s, reading, .Some(4000i64), 13_002u64)
+    assert coach_text(s) == "Battery hot · Let it cool"
+    assert !coach_step(mut s, reading, .Some(4000i64), 13_003u64)
+    assert coach_text(s) == "Battery hot · Let it cool"
+    assert !coach_step(mut s, reading, .Some(3400i64), 13_004u64)
+    assert coach_text(s) == "Heat watch · Cooling down"
+    coach_t_check(s)
+    assert !coach_step(mut s, reading, .Some(3500i64), 13_005u64)
+    assert coach_text(s) == "Battery hot · Let it cool"
+    assert !coach_step(mut s, reading, .Some(3301i64), 13_006u64)
+    assert coach_text(s) == "Heat watch · Cooling down"
+    assert !coach_step(mut s, reading, .Some(3500i64), 13_007u64)
+    assert coach_text(s) == "Battery hot · Let it cool"
+    assert !coach_step(mut s, reading, .Some(3300i64), 13_008u64)
+    assert coach_text(s) == "Heat watch · Alert at 35°C"
+    assert !coach_step(mut s, reading, .Some(3499i64), 13_009u64)
+    assert coach_text(s) == "Heat watch · Alert at 35°C"
+    assert coach_step(mut s, reading, .Some(3500i64), 13_010u64)
+    assert coach_text(s) == "Battery hot · Let it cool"
+    assert !coach_step(mut s, reading, .None, 13_011u64)
+    assert coach_text(s) == "Battery hot · Let it cool"
+    assert !coach_step(mut s, reading, .Some(10001i64), 13_012u64)
+    assert coach_text(s) == "Battery hot · Let it cool"
+    assert !coach_step(mut s, reading, .Some(-4001i64), 13_013u64)
+    assert coach_text(s) == "Battery hot · Let it cool"
+    assert !coach_step(mut s, reading, .Some(4000i64), 13_014u64)
+    assert coach_text(s) == "Battery hot · Let it cool"
+    assert !coach_step(mut s, reading, .Some(3300i64), 13_015u64)
+    assert coach_text(s) == "Heat watch · Alert at 35°C"
+    assert coach_step(mut s, reading, .Some(3500i64), 13_016u64)
+    assert coach_text(s) == "Battery hot · Let it cool"
+
+    let .Some(odd) = coach_start(CoachMode.Heat, 40u64, 80u64, 35u64, 14_000u64) else {
+        assert false
+        return
+    }
+    let unknown = coach_t_reading(50u64, ChargeState.Unknown, ExternalPower.Unknown)
+    let missing = BatteryReading { percentage: .None, charging: ChargeState.Unknown, external_power: ExternalPower.Unknown }
+    assert coach_step(mut odd, missing, .Some(3600i64), 14_001u64)
+    assert coach_text(odd) == "Battery hot · Let it cool"
+    assert !coach_step(mut odd, unknown, .Some(4500i64), 14_002u64)
+    assert coach_text(odd) == "Battery hot · Let it cool"
+}
+
+test "overheat ends supervising modes once while heat keeps hysteresis" {
+    for mode in [CoachMode.Sailing, CoachMode.TopUp, CoachMode.Discharge, CoachMode.Calibration] {
+        let .Some(s) = coach_start(mode, 40u64, 80u64, 40u64, 15_000u64) else {
+            assert false
+            return
+        }
+        assert coach_step(mut s, coach_t_ac(50u64, ChargeState.NotCharging), .Some(4000i64), 15_001u64)
+        assert coach_done(s)
+        assert coach_text(s) == "Battery hot · Stop and let cool"
+        coach_t_check(s)
+        assert !coach_step(mut s, coach_t_ac(50u64, ChargeState.NotCharging), .None, 15_002u64)
+        assert coach_text(s) == "Battery hot · Stop and let cool"
+
+        let .Some(cool) = coach_start(mode, 40u64, 80u64, 40u64, 16_000u64) else {
+            assert false
+            return
+        }
+        assert !coach_step(mut cool, coach_t_ac(50u64, ChargeState.NotCharging), .Some(3999i64), 16_001u64)
+        assert !coach_done(cool)
+        assert !coach_step(mut cool, coach_t_ac(50u64, ChargeState.NotCharging), .None, 16_002u64)
+        assert !coach_done(cool)
+
+        let .Some(bad_read) = coach_start(mode, 40u64, 80u64, 40u64, 17_000u64) else {
+            assert false
+            return
+        }
+        let missing = BatteryReading { percentage: .None, charging: ChargeState.Unknown, external_power: ExternalPower.Unknown }
+        assert coach_step(mut bad_read, missing, .Some(4000i64), 17_001u64)
+        assert coach_done(bad_read)
+        assert coach_text(bad_read) == "Battery hot · Stop and let cool"
+    }
+
+    let .Some(heat) = coach_start(CoachMode.Heat, 40u64, 80u64, 40u64, 18_000u64) else {
+        assert false
+        return
+    }
+    let reading = coach_t_ac(50u64, ChargeState.NotCharging)
+    assert coach_step(mut heat, reading, .Some(4000i64), 18_001u64)
+    assert !coach_done(heat)
+    assert coach_text(heat) == "Battery hot · Let it cool"
+    assert !coach_step(mut heat, reading, .Some(4000i64), 18_002u64)
+    assert !coach_done(heat)
+}
+
+test "duplicate stale timestamps are inert and missed wake becomes stale once" {
+    let .Some(s) = coach_start(CoachMode.Sailing, 40u64, 80u64, 45u64, 19_000u64) else {
+        assert false
+        return
+    }
+    assert !coach_step(mut s, coach_t_ac(80u64, ChargeState.Charging), .None, 19_000u64)
+    assert !coach_step(mut s, coach_t_ac(80u64, ChargeState.Charging), .None, 18_999u64)
+    assert coach_text(s) == "Sailing 40-80% · Waiting"
+    assert coach_step(mut s, coach_t_ac(80u64, ChargeState.Charging), .None, 19_001u64)
+    assert coach_text(s) == "Unplug · 80% reached"
+    assert !coach_step(mut s, coach_t_battery(40u64), .None, 19_001u64)
+    assert coach_text(s) == "Unplug · 80% reached"
+    assert !coach_step(mut s, coach_t_battery(40u64), .None, 19_000u64)
+    assert coach_text(s) == "Unplug · 80% reached"
+    assert coach_step(mut s, coach_t_battery(40u64), .None, 19_002u64)
+    assert coach_text(s) == "Plug in · 40% reached"
+
+    let .Some(late) = coach_start(CoachMode.Sailing, 40u64, 80u64, 45u64, 20_000u64) else {
+        assert false
+        return
+    }
+    assert coach_step(mut late, coach_t_battery(60u64), .None, 20_000u64 + COACH_MAX_GAP_NS + 1u64)
+    assert coach_done(late)
+    assert coach_text(late) == "Session stale · Restart"
+    coach_t_check(late)
+    assert !coach_step(mut late, coach_t_battery(60u64), .None, 20_000u64 + COACH_MAX_GAP_NS + 2u64)
+
+    let .Some(edge) = coach_start(CoachMode.Sailing, 40u64, 80u64, 45u64, 21_000u64) else {
+        assert false
+        return
+    }
+    assert !coach_step(mut edge, coach_t_battery(60u64), .None, 21_000u64 + COACH_MAX_GAP_NS)
+    assert !coach_done(edge)
+    assert !coach_step(mut edge, coach_t_battery(60u64), .None, 21_000u64 + COACH_MAX_GAP_NS + 1u64)
+    assert !coach_done(edge)
+}
+
+test "session timeout ends each mode at its inclusive deadline without overflow" {
+    for mode in [CoachMode.Sailing, CoachMode.TopUp, CoachMode.Discharge, CoachMode.Calibration, CoachMode.Heat] {
+        let .Some(s) = coach_start(mode, 40u64, 80u64, 45u64, 22_000u64) else {
+            assert false
+            return
+        }
+        let deadline = 22_000u64 + coach_mode_timeout_ns(mode)
+        assert coach_step(mut s, coach_t_ac(60u64, ChargeState.NotCharging), .None, deadline)
+        assert coach_done(s)
+        assert coach_text(s) == "Session timed out · Restart"
+        coach_t_check(s)
+        assert !coach_step(mut s, coach_t_ac(60u64, ChargeState.NotCharging), .None, deadline + 1u64)
+        assert coach_text(s) == "Session timed out · Restart"
+    }
+
+    let .Some(top) = coach_start(CoachMode.TopUp, 40u64, 80u64, 45u64, 30_000u64) else {
+        assert false
+        return
+    }
+    let lo = coach_t_ac(80u64, ChargeState.NotCharging)
+    assert !coach_step(mut top, lo, .None, 30_000u64 + 1u64)
+    assert !coach_step(mut top, lo, .None, 30_000u64 + 1_800u64 * COACH_T_SEC)
+    assert !coach_step(mut top, lo, .None, 30_000u64 + 3_600u64 * COACH_T_SEC)
+    assert !coach_step(mut top, lo, .None, 30_000u64 + 5_400u64 * COACH_T_SEC)
+    assert !coach_step(mut top, lo, .None, 30_000u64 + 7_199u64 * COACH_T_SEC)
+    assert !coach_done(top)
+    assert coach_text(top) == "Use macOS menu: Charge to Full Now"
+    assert coach_step(mut top, lo, .None, 30_000u64 + 7_200u64 * COACH_T_SEC)
+    assert coach_done(top)
+    assert coach_text(top) == "Session timed out · Restart"
+
+    let .Some(near_max) = coach_start(CoachMode.Heat, 40u64, 80u64, 35u64, std.u64.MAX - 10u64 * COACH_T_SEC) else {
+        assert false
+        return
+    }
+    let quiet = coach_t_ac(50u64, ChargeState.NotCharging)
+    assert !coach_step(mut near_max, quiet, .Some(3000i64), std.u64.MAX - 5u64 * COACH_T_SEC)
+    assert !coach_step(mut near_max, quiet, .Some(3200i64), std.u64.MAX)
+    assert !coach_done(near_max)
+    coach_t_check(near_max)
+}
+
+test "unknown readings preserve phases and latches until fresh data resumes" {
+    let .Some(sail) = coach_start(CoachMode.Sailing, 40u64, 80u64, 45u64, 40_000u64) else {
+        assert false
+        return
+    }
+    assert coach_step(mut sail, coach_t_ac(80u64, ChargeState.Charging), .None, 40_001u64)
+    assert !coach_step(mut sail, BatteryReading { percentage: .None, charging: ChargeState.NotCharging, external_power: ExternalPower.Connected }, .None, 40_002u64)
+    assert coach_text(sail) == "Unplug · 80% reached"
+    assert !coach_step(mut sail, coach_t_reading(101u64, ChargeState.Charging, ExternalPower.Connected), .None, 40_003u64)
+    assert !coach_step(mut sail, coach_t_reading(70u64, ChargeState.Unknown, ExternalPower.Connected), .None, 40_004u64)
+    assert !coach_step(mut sail, coach_t_reading(70u64, ChargeState.Charging, ExternalPower.Disconnected), .None, 40_005u64)
+    assert !coach_step(mut sail, coach_t_reading(70u64, ChargeState.NotCharging, ExternalPower.Disconnected), .None, 40_006u64)
+    assert !coach_step(mut sail, coach_t_reading(70u64, ChargeState.Discharging, ExternalPower.Connected), .None, 40_007u64)
+    assert !coach_step(mut sail, coach_t_reading(70u64, ChargeState.Charged, ExternalPower.Unknown), .None, 40_008u64)
+    assert coach_text(sail) == "Unplug · 80% reached"
+    assert !coach_step(mut sail, coach_t_battery(70u64), .None, 40_009u64)
+    assert coach_text(sail) == "Unplugged · Wait for 40%"
+    assert !coach_step(mut sail, BatteryReading { percentage: .None, charging: ChargeState.Unknown, external_power: ExternalPower.Unknown }, .None, 40_010u64)
+    assert coach_text(sail) == "Unplugged · Wait for 40%"
+    assert coach_step(mut sail, coach_t_battery(40u64), .None, 40_011u64)
+    assert coach_text(sail) == "Plug in · 40% reached"
+
+    let .Some(top) = coach_start(CoachMode.TopUp, 40u64, 80u64, 45u64, 41_000u64) else {
+        assert false
+        return
+    }
+    assert !coach_step(mut top, coach_t_ac(81u64, ChargeState.Charging), .None, 41_001u64)
+    assert !coach_step(mut top, BatteryReading { percentage: .None, charging: ChargeState.Charging, external_power: ExternalPower.Connected }, .None, 41_002u64)
+    assert coach_text(top) == "Charging · Then verify saved limit"
+    assert coach_step(mut top, coach_t_ac(100u64, ChargeState.Charged), .None, 41_003u64)
+    assert coach_text(top) == "Full · Verify saved limit"
+
+    let .Some(dis) = coach_start(CoachMode.Discharge, 40u64, 80u64, 45u64, 42_000u64) else {
+        assert false
+        return
+    }
+    assert !coach_step(mut dis, coach_t_battery(70u64), .None, 42_001u64)
+    assert !coach_step(mut dis, coach_t_reading(70u64, ChargeState.Discharging, ExternalPower.Connected), .None, 42_002u64)
+    assert coach_text(dis) == "Discharging · Reconnect at 40%"
+    assert coach_step(mut dis, coach_t_battery(40u64), .None, 42_003u64)
+    assert coach_text(dis) == "Reconnect power · 40% reached"
+
+    let .Some(cal) = coach_start(CoachMode.Calibration, 30u64, 80u64, 45u64, 43_000u64) else {
+        assert false
+        return
+    }
+    assert coach_step(mut cal, coach_t_ac(100u64, ChargeState.Charged), .None, 43_001u64)
+    assert !coach_step(mut cal, coach_t_reading(70u64, ChargeState.Charging, ExternalPower.Unknown), .None, 43_002u64)
+    assert coach_text(cal) == "Calibration 2/4 · Unplug to 30%"
+    assert coach_step(mut cal, coach_t_battery(30u64), .None, 43_003u64)
+    assert coach_text(cal) == "Calibration 3/4 · Charge to full"
+}
+
+test "cancel and wake clear state while a fresh copied session is independent" {
+    let .Some(old) = coach_start(CoachMode.TopUp, 40u64, 80u64, 45u64, 50_000u64) else {
+        assert false
+        return
+    }
+    assert !coach_step(mut old, coach_t_ac(81u64, ChargeState.Charging), .None, 50_001u64)
+    assert coach_text(old) == "Charging · Then verify saved limit"
+    // Manual cancel is the caller dropping the session; a new start is clean and
+    // the old copy keeps its value without any shared state.
+    let .Some(fresh) = coach_start(CoachMode.TopUp, 40u64, 80u64, 45u64, 51_000u64) else {
+        assert false
+        return
+    }
+    assert !coach_done(fresh)
+    assert coach_text(fresh) == "Use macOS menu: Charge to Full Now"
+    assert coach_text(old) == "Charging · Then verify saved limit"
+    assert !coach_step(mut fresh, coach_t_ac(80u64, ChargeState.NotCharging), .None, 51_001u64)
+    assert coach_text(fresh) == "Use macOS menu: Charge to Full Now"
+    assert coach_text(old) == "Charging · Then verify saved limit"
+
+    // Wake clears the old session; a missed sleep ends stale and a fresh start
+    // at the new monotonic time works without leftovers.
+    let .Some(slept) = coach_start(CoachMode.Sailing, 40u64, 80u64, 45u64, 52_000u64) else {
+        assert false
+        return
+    }
+    assert coach_step(mut slept, coach_t_ac(80u64, ChargeState.Charging), .None, 52_001u64)
+    let woken_at = 52_001u64 + COACH_MAX_GAP_NS + 1u64
+    assert coach_step(mut slept, coach_t_battery(70u64), .None, woken_at)
+    assert coach_done(slept)
+    assert coach_text(slept) == "Session stale · Restart"
+    let .Some(woken) = coach_start(CoachMode.Sailing, 40u64, 80u64, 45u64, woken_at) else {
+        assert false
+        return
+    }
+    assert !coach_done(woken)
+    assert !coach_step(mut woken, coach_t_battery(60u64), .None, woken_at + 1u64)
+    assert coach_text(woken) == "Sailing 40-80% · Waiting"
+}
+
+test "safety floor is twenty percent for discharge and calibration" {
+    for mode in [CoachMode.Sailing, CoachMode.TopUp, CoachMode.Discharge, CoachMode.Calibration, CoachMode.Heat] {
+        assert coach_start(mode, 19u64, 50u64, 35u64, 60_000u64) is .None
+        assert coach_start(mode, 10u64, 50u64, 35u64, 60_000u64) is .None
+        assert coach_start(mode, 0u64, 50u64, 35u64, 60_000u64) is .None
+    }
+    let .Some(dis) = coach_start(CoachMode.Discharge, 20u64, 50u64, 45u64, 61_000u64) else {
+        assert false
+        return
+    }
+    assert coach_text(dis) == "Unplug to discharge to 20%"
+    assert coach_step(mut dis, coach_t_battery(20u64), .None, 61_001u64)
+    assert coach_done(dis)
+    assert coach_text(dis) == "Reconnect power · 20% reached"
+    let .Some(dis_low) = coach_start(CoachMode.Discharge, 20u64, 50u64, 45u64, 62_000u64) else {
+        assert false
+        return
+    }
+    assert coach_step(mut dis_low, coach_t_battery(15u64), .None, 62_001u64)
+    assert coach_done(dis_low)
+    assert coach_text(dis_low) == "Reconnect power · 20% reached"
+
+    let .Some(cal) = coach_start(CoachMode.Calibration, 20u64, 50u64, 45u64, 63_000u64) else {
+        assert false
+        return
+    }
+    assert coach_step(mut cal, coach_t_ac(100u64, ChargeState.Charged), .None, 63_001u64)
+    assert coach_step(mut cal, coach_t_battery(15u64), .None, 63_002u64)
+    assert coach_text(cal) == "Calibration 3/4 · Charge to full"
+    assert coach_step(mut cal, coach_t_ac(100u64, ChargeState.Charged), .None, 63_003u64)
+    assert coach_done(cal)
+    assert coach_text(cal) == "Verify your original saved limit"
+    coach_t_check(cal)
+}
+
+test "all rendered cues stay within 43 bytes and keep supported wording" {
+    let .Some(top) = coach_start(CoachMode.TopUp, 20u64, 50u64, 30u64, 70_000u64) else {
+        assert false
+        return
+    }
+    assert coach_text(top).contains("Charge to Full Now")
+    assert coach_step(mut top, coach_t_ac(100u64, ChargeState.Charged), .None, 70_001u64)
+    assert coach_text(top).contains("Verify saved limit")
+    coach_t_check(top)
+
+    let .Some(cal) = coach_start(CoachMode.Calibration, 90u64, 100u64, 45u64, 71_000u64) else {
+        assert false
+        return
+    }
+    coach_t_check(cal)
+    assert coach_step(mut cal, coach_t_ac(100u64, ChargeState.Charged), .None, 71_001u64)
+    assert coach_text(cal) == "Calibration 2/4 · Unplug to 90%"
+    coach_t_check(cal)
+    assert coach_step(mut cal, coach_t_battery(90u64), .None, 71_002u64)
+    coach_t_check(cal)
+    assert coach_step(mut cal, coach_t_ac(100u64, ChargeState.Charged), .None, 71_003u64)
+    assert coach_text(cal) == "Verify your original saved limit"
+    coach_t_check(cal)
+
+    let .Some(heat) = coach_start(CoachMode.Heat, 20u64, 100u64, 45u64, 72_000u64) else {
+        assert false
+        return
+    }
+    assert coach_text(heat) == "Heat watch · Alert at 45°C"
+    coach_t_check(heat)
+    let quiet = coach_t_ac(50u64, ChargeState.NotCharging)
+    assert coach_step(mut heat, quiet, .Some(4500i64), 72_001u64)
+    coach_t_check(heat)
+    assert !coach_step(mut heat, quiet, .Some(4400i64), 72_002u64)
+    coach_t_check(heat)
+    assert !coach_step(mut heat, quiet, .Some(4300i64), 72_003u64)
+    coach_t_check(heat)
+
+    let .Some(sail) = coach_start(CoachMode.Sailing, 90u64, 100u64, 30u64, 73_000u64) else {
+        assert false
+        return
+    }
+    coach_t_check(sail)
+    assert coach_step(mut sail, coach_t_ac(100u64, ChargeState.Charging), .None, 73_001u64)
+    assert coach_text(sail) == "Unplug · 100% reached"
+    coach_t_check(sail)
+    assert !coach_step(mut sail, coach_t_battery(95u64), .None, 73_002u64)
+    coach_t_check(sail)
+    assert coach_step(mut sail, coach_t_battery(90u64), .None, 73_003u64)
+    assert coach_text(sail) == "Plug in · 90% reached"
+    coach_t_check(sail)
+
+    let .Some(dis) = coach_start(CoachMode.Discharge, 20u64, 100u64, 30u64, 74_000u64) else {
+        assert false
+        return
+    }
+    coach_t_check(dis)
+    assert !coach_step(mut dis, coach_t_battery(50u64), .None, 74_001u64)
+    assert coach_text(dis) == "Discharging · Reconnect at 20%"
+    coach_t_check(dis)
+    assert coach_step(mut dis, coach_t_battery(20u64), .None, 74_002u64)
+    assert coach_text(dis) == "Reconnect power · 20% reached"
+    coach_t_check(dis)
+}
+
+test "Charged below 100 cannot finish Top Up or start calibration discharge" {
+    for mode in [CoachMode.TopUp, CoachMode.Calibration] {
+        let .Some(s) = coach_start(mode, 20, 85, 38, 1) else { assert false; return }
+        for i in 0..100 {
+            assert !coach_step(mut s, coach_t_ac(i, .Charged), .None, 2+i)
+            assert !coach_done(s)
+            assert !coach_unplug_cue(s)
+        }
+        assert coach_step(mut s, coach_t_ac(100, .Charged), .None, 102)
+        assert coach_done(s) == (mode == .TopUp)
+        assert coach_unplug_cue(s) == (mode == .Calibration)
+    }
+}
+
+test "a closed or unreadable lid blocks every unplug prompt" {
+    for mode in [CoachMode.Sailing, CoachMode.Discharge, CoachMode.Calibration] {
+        let .Some(s) = coach_start(mode, 25, 85, 38, 1) else { assert false; return }
+        let _ = coach_step(mut s, coach_t_ac(100, .Charged), .None, 2)
+        assert !coach_can_continue(s, .None)
+        assert !coach_can_continue(s, .Some(true))
+        assert coach_can_continue(s, .Some(false))
+        let _ = coach_step(mut s, coach_t_ac(20, .NotCharging), .None, 3)
+        assert coach_can_continue(s, .Some(true))
+    }
+}

@@ -50,6 +50,66 @@ test "review needs the enabled visible picker to show the exact choice" {
     assert !visible_review_selection(0, -1, true)
 }
 
+test "picker shortcuts map exactly the five offered limits and reject other tags" {
+    assert PICKER_SHORTCUT_TAG_BASE == 11220i64
+    assert PICKER_SHORTCUT_COUNT == 5u64
+    for i in 0..5 {
+        let tag = PICKER_SHORTCUT_TAG_BASE + i.to_i64()
+        let expected = 80u64 + i * 5u64
+        assert picker_shortcut_index(tag) == .Some(i.to_i64())
+        assert picker_shortcut_limit(tag) == expected
+        assert picker_shortcut_choice(true, tag, i.to_i64()) == expected
+        for j in 0..5 {
+            if j != i {
+                assert picker_shortcut_choice(true, tag, j.to_i64()) == 0u64
+            }
+        }
+        assert picker_shortcut_choice(false, tag, i.to_i64()) == 0u64
+    }
+    for tag in [PICKER_SHORTCUT_TAG_BASE - 1i64, PICKER_SHORTCUT_TAG_BASE + 5i64,
+            PICKER_SHORTCUT_TAG_BASE + 6i64, 0i64, -1i64, std.i64.MAX, std.i64.MIN] {
+        assert picker_shortcut_index(tag).is_none()
+        assert picker_shortcut_limit(tag) == 0u64
+        for j in 0..5 {
+            assert picker_shortcut_choice(true, tag, j.to_i64()) == 0u64
+        }
+    }
+    assert picker_shortcut_choice(true, PICKER_SHORTCUT_TAG_BASE, -1i64) == 0u64
+    assert picker_shortcut_choice(true, PICKER_SHORTCUT_TAG_BASE, 5i64) == 0u64
+}
+
+test "picker shortcuts stay disabled on AC, stale, reported and blocked states" {
+    assert picker_shortcut_allowed(true, false, false)
+    for current_ready in [false, true] {
+        for has_hint in [false, true] {
+            for plugged in [false, true] {
+                let allowed = current_ready && !has_hint && !plugged
+                assert picker_shortcut_allowed(current_ready, has_hint, plugged) == allowed
+            }
+        }
+    }
+    let tag = PICKER_SHORTCUT_TAG_BASE + 1i64
+    // AC: disconnected battery ready but plugged in.
+    assert picker_shortcut_choice(picker_shortcut_allowed(true, false, true), tag, 1i64) == 0u64
+    // Stale, expired or hinted picker: a non-empty hint disables selection.
+    assert picker_shortcut_choice(picker_shortcut_allowed(true, true, false), tag, 1i64) == 0u64
+    // Reported non-picker value: the reading is never offered, so current is not ready.
+    let reported = read_result(195, 1)
+    assert reported_limit(reported) == .Some(75u64)
+    assert !offered(reported)
+    assert picker_shortcut_choice(picker_shortcut_allowed(offered(reported), false, false), tag, 1i64) == 0u64
+    // Loading, unsupported and unreadable current values are not offered either.
+    for not_ready in [0u64, 1u64, CURRENT_UNSUPPORTED, reported] {
+        assert !offered(not_ready)
+        assert picker_shortcut_choice(picker_shortcut_allowed(offered(not_ready), false, false), tag, 1i64) == 0u64
+    }
+    // Blocked recovery passes shown_current=0, so no shortcut can arm a choice.
+    let blocked_shown = 0u64
+    assert picker_shortcut_choice(picker_shortcut_allowed(offered(blocked_shown), false, false), tag, 1i64) == 0u64
+    // Only a ready, unplugged, hint-free picker accepts the mapped segment.
+    assert picker_shortcut_choice(picker_shortcut_allowed(true, false, false), tag, 1i64) == 85u64
+}
+
 test "parent host preflight is exact and fails closed on sysctl failure or malformed values" {
     assert pop_sysctl_value_ok("Mac16,12", 8, "Mac16,12")
     assert pop_sysctl_value_ok("Mac16,12\0", 9, "Mac16,12")

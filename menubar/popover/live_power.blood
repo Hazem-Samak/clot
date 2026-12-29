@@ -29,7 +29,7 @@ priv fn schedule_power(p: Platform) needs { ClotSys, PopSys, SettingsSys, std.me
 
 // Look up the current field each time: a normal battery update can replace the
 // entire controller. A tick never launches a child or refreshes the review deadline.
-priv fn power_tick(ptr: std.ffi.Ptr<u8>, pop: Obj) needs { ClotSys, PopSys, OverviewSys, SettingsSys, DetailSys, PowerSourcesSys, std.Unsafe, std.mem.Arena } {
+priv fn power_tick(ptr: std.ffi.Ptr<u8>, pop: Obj) needs { ClotSys, PopSys, OverviewSys, SettingsSys, DetailSys, PowerSourcesSys, AdapterSys, std.Unsafe, std.mem.Arena } {
     let p = read_platform(ptr)
     if pop.raw == 0 || pop.raw != p.surface.pop.raw || !PopSys.shown(pop) { return }
     let .Some(controller) = PopSys.current_controller(pop) else { return }
@@ -37,19 +37,28 @@ priv fn power_tick(ptr: std.ffi.Ptr<u8>, pop: Obj) needs { ClotSys, PopSys, Over
     let .Some(label) = PopSys.find_tag(root, POWER_VALUE_TAG) else { return }
     let .Some(battery_label) = PopSys.find_tag(root, POWER_BATTERY_LABEL_TAG) else { return }
     let .Some(battery_value) = PopSys.find_tag(root, POWER_BATTERY_VALUE_TAG) else { return }
+    let .Some(adapter_label) = PopSys.find_tag(root, POWER_ADAPTER_LABEL_TAG) else { return }
+    let .Some(adapter_value) = PopSys.find_tag(root, POWER_ADAPTER_VALUE_TAG) else { return }
     // One shared registry service supplies both fields; History is not touched.
-    let fresh = battery_current(p.state.stale, p.observed_ns, ClotSys.clock_monotonic_ns(CLOCK_MONOTONIC_ID))
+    let now = ClotSys.clock_monotonic_ns(CLOCK_MONOTONIC_ID)
+    let fresh = battery_current(p.state.stale, p.observed_ns, now)
     let snapshot = power_snapshot(p.state.reading, fresh, false)
     let next = snapshot.system
-    let now = ClotSys.clock_monotonic_ns(CLOCK_MONOTONIC_ID)
     // Only battery flow needs a fresh accepted observation; stale clears it to unknown.
-    let next_battery: Option<i64> = if battery_current(p.state.stale, p.observed_ns, now) { snapshot.battery } else { .None }
+    let next_battery: Option<i64> = if fresh { snapshot.battery } else { .None }
+    // Adapter detail is re-read on this same tick cadence, never by a new timer.
+    let adapter_snapshot = if fresh { read_adapter_snapshot(p.state.reading) } else { no_adapter_snapshot() }
+    let adapter = adapter_display(p.state.reading, fresh, adapter_snapshot)
     let load_changed = next != p.surface.live_load
     let battery_changed = next_battery != p.surface.live_battery &&
         update_battery_labels(battery_label, battery_value, next_battery)
-    if load_changed || battery_changed {
+    // The source or freshness may have changed since the prior paint.
+    let adapter_labels_ok = update_adapter_labels(adapter_label, adapter_value, adapter)
+    let store_adapter = adapter_labels_ok && adapter_snapshot != p.surface.live_adapter
+    if load_changed || battery_changed || store_adapter {
         if load_changed { p.surface.live_load = next }
         if battery_changed { p.surface.live_battery = next_battery }
+        if store_adapter { p.surface.live_adapter = adapter_snapshot }
         write_platform(ptr, p)
     }
     if load_changed {

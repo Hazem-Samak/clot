@@ -38,6 +38,12 @@ namespace clot
 //   evidence-based quality label ("well supported", "moderate evidence", "limited evidence")
 //   is visible beside the row and the tooltip/accessibility text names the recorded duration,
 //   drop, interval coverage and missing intervals behind it; no unsupported certainty is claimed.
+// - The header's Current reading labels show one fresh observation supplied by the controller:
+//   the macOS display percentage and, only when derived from trustworthy AppleSmartBattery
+//   BatteryData integers with range, battery identity, capacity scale and display-consistency
+//   checks, an approximate raw-capacity percentage marked ≈. Missing, stale, offline or
+//   contradictory readings show an em dash with explanatory help. These labels are read-only,
+//   never included in History or CSV export and never have charging control authority.
 //
 // All layout numbers are top-based and converted to AppKit bottom-left frames through
 // overview_rect(..., INSIGHTS_HEIGHT). Palette colors come from history_palette so Battery Info
@@ -189,7 +195,17 @@ priv const INSIGHTS_ALIGN_CENTER: i64 = 1i64
 priv const INSIGHTS_BEZEL_PUSH: u64 = 1u64
 priv const INSIGHTS_BEZEL_ACCESSORY_ACTION: u64 = 12u64
 priv const INSIGHTS_CONTROL_SMALL: u64 = 1u64
-priv const INSIGHTS_ROOT_HELP: str = "Battery Info overview: estimates from recorded History. Keyboard shortcuts: ⌘T switches between Overview and Trends; Return closes Battery Info."
+/// Fixed header status frames for the current observation, between the title and the page
+/// toggle. Worst-case 9 pt OpenMono strings "macOS 100%" (54 pt) and "Hardware ≈100%"
+/// (75.6 pt) fit their 74 pt and 92 pt frames; values never resize or move surrounding labels.
+priv const INSIGHTS_CURRENT_TOP: f64 = 27.0f64
+priv const INSIGHTS_CURRENT_H: f64 = 12.0f64
+priv const INSIGHTS_MACOS_X: f64 = 176.0f64
+priv const INSIGHTS_MACOS_W: f64 = 74.0f64
+priv const INSIGHTS_HARDWARE_X: f64 = 254.0f64
+priv const INSIGHTS_HARDWARE_W: f64 = 92.0f64
+
+priv const INSIGHTS_ROOT_HELP: str = "Battery Info overview: Current labels are one fresh observation (macOS display percentage and optional approximate raw-capacity percentage); other estimates come from recorded History. Keyboard shortcuts: ⌘T switches between Overview and Trends; Return closes Battery Info."
 
 // --- Formatting helpers (pure) ---------------------------------------------------------------
 
@@ -310,6 +326,25 @@ priv fn insights_add_text(parent: Obj, x: f64, top: f64, width: f64, height: f64
     let tip: Option<Obj> = if tip_obj.raw == 0u64 { .None } else { .Some(tip_obj) }
     let frame = overview_rect(x, top, width, height, INSIGHTS_HEIGHT)
     overview_add_label(parent, move frame, text_obj, font, color, alignment, a11y_obj, tip)
+}
+
+/// Adds one fixed-frame current-reading label with its own accessible label, accessibility help
+/// and tooltip. All three texts are retained by the created label; the parent retains the label.
+priv fn insights_add_current_label(parent: Obj, x: f64, top: f64, width: f64, height: f64, text: str, a11y_text: str, font: Obj, color: Obj, alignment: i64, help_text: str) -> bool needs { ClotSys, PopSys, OverviewSys, std.mem.Arena } {
+    let text_obj = nsstr(text)
+    if text_obj.raw == 0u64 { return false }
+    let a11y_obj = if a11y_text.is_empty() { text_obj } else { nsstr(a11y_text) }
+    if a11y_obj.raw == 0u64 { return false }
+    let help_obj = nsstr(help_text)
+    if help_obj.raw == 0u64 { return false }
+    let .Some(label) = overview_make_label(text_obj, font, color, alignment) else { return false }
+    ClotSys.set_accessibility_label(label, a11y_obj)
+    PopSys.popui_set_accessibility_help(label, help_obj)
+    OverviewSys.set_tool_tip(label, help_obj)
+    let frame = overview_rect(x, top, width, height, INSIGHTS_HEIGHT)
+    OverviewSys.set_frame(label, move frame)
+    OverviewSys.add_subview(parent, label)
+    true
 }
 
 /// Adds one rounded bar with both a VoiceOver label and a tooltip. The parent retains the box;
@@ -449,8 +484,9 @@ priv fn insights_page_button(target: Obj, font: Obj, tint: Obj, trends: bool) ->
 /// quality label and accessible evidence tooltip; the same estimate supplies the expiry
 /// deadline, so the view and timer come from one snapshot, clock and trend scan. Caller holds
 /// an autorelease pool. This function never reads or writes preferences, files, hardware or
-/// the network.
-priv fn insights_view(target: Obj, data: HistoryData, wall_now: u64, offset_seconds: Option<i64>, history_state: HistoryState, history_save_failed: bool, runtime: Option<RecentRuntimeEstimate>) -> Option<Obj> needs { ClotSys, PopSys, OverviewSys, std.mem.Arena } {
+/// the network. `current` is the controller's one fresh observation for the header's macOS
+/// and approximate raw-capacity percentage labels; it is never derived here from History.
+priv fn insights_view(target: Obj, data: HistoryData, wall_now: u64, offset_seconds: Option<i64>, history_state: HistoryState, history_save_failed: bool, runtime: Option<RecentRuntimeEstimate>, current: CurrentBatteryLevels) -> Option<Obj> needs { ClotSys, PopSys, OverviewSys, std.mem.Arena } {
     if target.raw == 0u64 { return .None }
     let tok = ClotSys.pool_push()
     defer pop_pool_opt(tok)
@@ -750,6 +786,9 @@ priv fn insights_view(target: Obj, data: HistoryData, wall_now: u64, offset_seco
     let header_ok = insights_add_text(root, INSIGHTS_MARGIN, INSIGHTS_TITLE_TOP, INSIGHTS_TITLE_W, INSIGHTS_TITLE_H, "Battery Info", "", font_title, pal.text_primary, OVERVIEW_ALIGN_LEFT, "")
         && insights_add_text(root, INSIGHTS_MARGIN, INSIGHTS_SUBTITLE_TOP, INSIGHTS_INNER, INSIGHTS_SUBTITLE_H, subtitle_text, subtitle_a11y, font_subtitle, secondary, OVERVIEW_ALIGN_LEFT, subtitle_tip)
     if !header_ok { return insights_discard(root) }
+    let current_ok = insights_add_current_label(root, INSIGHTS_MACOS_X, INSIGHTS_CURRENT_TOP, INSIGHTS_MACOS_W, INSIGHTS_CURRENT_H, raw_level_macos_text(current), raw_level_macos_a11y(current), font_caption, secondary, OVERVIEW_ALIGN_LEFT, raw_level_macos_help(current))
+        && insights_add_current_label(root, INSIGHTS_HARDWARE_X, INSIGHTS_CURRENT_TOP, INSIGHTS_HARDWARE_W, INSIGHTS_CURRENT_H, raw_level_hardware_text(current), raw_level_hardware_a11y(current), font_caption, secondary, OVERVIEW_ALIGN_LEFT, raw_level_hardware_help(current))
+    if !current_ok { return insights_discard(root) }
     let page_frame = overview_rect(INSIGHTS_PAGE_X, INSIGHTS_PAGE_TOP, INSIGHTS_PAGE_W, INSIGHTS_PAGE_H, INSIGHTS_HEIGHT)
     OverviewSys.set_frame(page_button, move page_frame)
     OverviewSys.add_subview(root, page_button)

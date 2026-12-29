@@ -2294,8 +2294,8 @@ test "insights history runtime recent: one estimate shares minutes and deadline"
 
 test "insights history runtime recent: crossed expiry deadline schedules immediate repaint" {
     let deadline = 10_000_000_000_000u64
-    assert insights_expiry_delay_seconds(deadline, deadline - INSIGHTS_RUNTIME_MAX_AGE_NS) == 1_801.0f64
-    assert insights_expiry_delay_seconds(deadline, deadline) == 1.0f64
+    assert insights_expiry_delay_seconds(deadline, deadline - INSIGHTS_RUNTIME_MAX_AGE_NS) == 1_800.0f64
+    assert insights_expiry_delay_seconds(deadline, deadline) == 0.0f64
     // Once the inclusive boundary crossed between paint and scheduling, the
     // timer runs on the next run-loop turn instead of being skipped.
     assert insights_expiry_delay_seconds(deadline, deadline + 1u64) == 0.0f64

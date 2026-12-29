@@ -1,0 +1,19 @@
+Package {
+    name: "controller"
+    version: "0.0.0"
+    entry: "controller.main"
+    ffi: Ffi {
+        symbols: [
+            "fixture_select", "fixture_open_cwd", "fixture_open_plain",
+            "fixture_close_dir",
+            "fixture_openat", "fixture_close", "fixture_read",
+            "fixture_write", "fixture_fstat", "fixture_fstatat",
+            "fixture_fsync", "fixture_fcntl",
+        ]
+        macos: Link {
+            c_sources: ["fake.c"]
+            c_flags: ["-UNDEBUG", "-Wall", "-Wextra", "-Werror"]
+        }
+    }
+    toolchain: "0.0.22"
+}

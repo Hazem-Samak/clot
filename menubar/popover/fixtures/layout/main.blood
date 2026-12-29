@@ -87,7 +87,7 @@ priv fn check_settings(
     let .Some(view) = preferences_view(target, theme, display, details, login, interval) else { return false }
     defer ClotSys.objc_release(view)
     let guidance_expected = !guidance.is_empty()
-    if !InspectSys.check_tree(view, 440.0f64, 590.0f64) { return false }
+    if !InspectSys.check_tree(view, 440.0f64, 630.0f64) { return false }
     if !InspectSys.expect_appearance(view, appearance_dark) { return false }
     if !InspectSys.expect_a11y(view, c"Clot settings") ||
         !InspectSys.expect_help(view, c"", c"⌘B") ||
@@ -114,6 +114,8 @@ priv fn check_settings(
         if !InspectSys.expect_button_count(view, c"Open Login Items…", c"clotOpenLoginItems:", 0i64) { return false }
     }
     if !InspectSys.expect_button(view, c"Welcome…", c"clotShowWelcome:", 1i64, c"H", 0x0012_0000i64) ||
+        !InspectSys.expect_button(view, c"Charging Sessions…", c"clotCoachOpen:", 1i64, c"g", FIXTURE_CMD_MASK) ||
+        !InspectSys.expect_button(view, c"Schedules…", c"clotPlanOpen:", 1i64, c"j", FIXTURE_CMD_MASK) ||
         !InspectSys.expect_button(view, c"Notifications…", c"clotAlerts:", 1i64, c"n", FIXTURE_CMD_MASK) ||
         !InspectSys.expect_button(view, c"Battery Info…", c"clotBatteryInfo:", 1i64, c"b", FIXTURE_CMD_MASK) ||
         !InspectSys.expect_button(view, c"Done", c"clotDone:", 1i64, c"return", 0i64) {
@@ -314,11 +316,13 @@ priv fn check_insights(
     InspectSys.begin_case(name)
     if !InspectSys.set_appearance(dark) { return false }
     let estimate = history_runtime_recent_estimate(data.levels, FIXTURE_NOW_NS, 24u64, INSIGHTS_RUNTIME_MAX_AGE_NS)
-    let .Some(view) = insights_view(target, data, FIXTURE_NOW_NS, offset, state, save_failed, estimate) else { return false }
+    let .Some(view) = insights_view(target, data, FIXTURE_NOW_NS, offset, state, save_failed, estimate, current_battery_levels(true, .Some(75u64), .Some(77u64))) else { return false }
     defer ClotSys.objc_release(view)
     if !InspectSys.check_tree(view, 504.0f64, 672.0f64) { return false }
     if !InspectSys.expect_appearance(view, dark) { return false }
-    if !InspectSys.expect_a11y(view, c"Battery Info") ||
+    if !InspectSys.expect_detail(view, c"macOS 75%", c"power-source") ||
+        !InspectSys.expect_detail(view, c"Hardware ≈77%", c"AppleRawCurrentCapacity") ||
+        !InspectSys.expect_a11y(view, c"Battery Info") ||
         !InspectSys.expect_help(view, c"", c"⌘T") ||
         !InspectSys.expect_help(view, c"clotInsightsToggle:", c"⌘T") { return false }
     if !InspectSys.expect_text_at_least(view, c"Battery Info") ||
@@ -625,6 +629,52 @@ priv fn check_notifications(
 }
 
 // Exercise the actual popover controls with an inert header and no reader.
+priv fn check_planner(name: std.ffi.CStr, png: std.ffi.CStr, target: Obj, dark: bool, plan: Planner, permission: i64, statuses: [i64; 3]) -> bool needs { ClotSys, PopSys, OverviewSys, SettingsSys, InspectSys, std.mem.Arena } {
+    InspectSys.begin_case(name)
+    if !InspectSys.set_appearance(dark) { return false }
+    let .Some(view) = planner_view(target, plan, permission, statuses) else { return false }
+    defer ClotSys.objc_release(view)
+    if !InspectSys.check_tree(view, 440.0f64, 592.0f64) { return false }
+    if !InspectSys.expect_appearance(view, dark) { return false }
+    if !InspectSys.expect_a11y(view, c"Clot charging planner") ||
+        !InspectSys.expect_help(view, c"", c"never connects power") ||
+        !InspectSys.expect_help(view, c"clotPlanDone:", c"Return") ||
+        !InspectSys.expect_help(view, c"clotPlanSystem:", c"Notifications") { return false }
+    let summary = planner_summary(plan, permission, statuses)
+    if !InspectSys.expect_text_at_least(view, c"Charging Planner") ||
+        !InspectSys.expect_text_at_least(view, c"Manual reminders only") ||
+        !InspectSys.expect_text_at_least(view, c"Choose when to get a reminder. You control the charger and any limit changes.") ||
+        !InspectSys.expect_text_at_least(view, c"These events repeat in local time, even when Clot is closed.") ||
+        !InspectSys.expect_text_at_least(view, cstr(summary)) { return false }
+    if !InspectSys.expect_a11y_contains(view, c"manual", 12i64) ||
+        !InspectSys.expect_a11y_contains(view, c"manual reminder", 8i64) { return false }
+    if !InspectSys.expect_button(view, c"System Settings…", c"clotPlanSystem:", 1i64, c"", -1i64) ||
+        !InspectSys.expect_button(view, c"Done", c"clotPlanDone:", 1i64, c"return", 0i64) { return false }
+    let off_count = 0i64
+    for slot in 0..PLANNER_SLOTS {
+        let event = plan.events[slot]
+        let number = "${slot + 1u64}"
+        let title = "Event ${number}"
+        let status = planner_slot_status_text(event, statuses[slot], permission)
+        if !InspectSys.expect_text_at_least(view, cstr(title)) ||
+            !InspectSys.expect_text_at_least(view, cstr(status)) { return false }
+        if !event.enabled { off_count += 1i64 }
+        let switch_a11y = "Event ${number} manual reminder"
+        let day_a11y = "Event ${number} repeat day"
+        let action_a11y = "Event ${number} manual action"
+        let hour_a11y = "Event ${number} hour, 24-hour clock"
+        let minute_a11y = "Event ${number} minute"
+        let slot_i = slot.to_i64()
+        if !InspectSys.expect_switch_tag(view, cstr(switch_a11y), slot_i, if event.enabled { 1i64 } else { 0i64 }, 1i64, c"clotPlanToggle:") ||
+            !InspectSys.expect_plan_popup(view, c"clotPlanDay:", slot_i, cstr(day_a11y), planner_day_index(event)) ||
+            !InspectSys.expect_plan_popup(view, c"clotPlanAction:", slot_i, cstr(action_a11y), event.action.to_i64()) ||
+            !InspectSys.expect_plan_popup(view, c"clotPlanHour:", slot_i, cstr(hour_a11y), event.hour.to_i64()) ||
+            !InspectSys.expect_plan_popup(view, c"clotPlanMinute:", slot_i, cstr(minute_a11y), event.minute.to_i64()) { return false }
+    }
+    if !InspectSys.expect_text_count(view, c"Off", off_count) { return false }
+    InspectSys.render(view, png)
+}
+
 priv fn check_charge_controls(show_guide: bool, target: Obj, sample: BatteryReading, expected: str, name: std.ffi.CStr, png: std.ffi.CStr) -> bool needs { ClotSys, PopSys, OverviewSys, InspectSys, std.mem.Arena } {
     let plugged = sample.external_power == .Connected
     InspectSys.begin_case(name)
@@ -664,6 +714,24 @@ priv fn check_charge_controls(show_guide: bool, target: Obj, sample: BatteryRead
     }
     if !InspectSys.check_tree(view, POP_WIDTH, PopSys.surface_bounds(view).size.height) ||
         !InspectSys.expect_segmented(view, c"80%|85%|90%|95%|100%", if plugged { 0i64 } else { 1i64 }, if plugged { 0i64 } else { 1i64 }, c"clotPick:") { return false }
+    // Five keyboard-only Command+1..5 carriers mirror the real picker. Their
+    // labels and help name each choice and keep explicit confirmation clear;
+    // inspect.m verifies synthetic dispatch, accessibility hiding and enabled
+    // parity with the picker for every rendered popover case. The production
+    // surface also makes them transparent and non-focusable.
+    let shortcut_i: u64 = 0u64
+    while shortcut_i < 5u64 {
+        let .Some(shortcut) = PopSys.find_tag(view, PICKER_SHORTCUT_TAG_BASE + shortcut_i.to_i64()) else { return false }
+        if !InspectSys.expect_a11y(shortcut, cstr("Select ${80u64 + shortcut_i * 5u64}% limit")) ||
+            !InspectSys.expect_help(shortcut, c"clotPickShortcut:", cstr("⌘${shortcut_i + 1u64}")) ||
+            !InspectSys.expect_help(shortcut, c"clotPickShortcut:", c"explicit confirmation") { return false }
+        shortcut_i += 1u64
+    }
+    if !plugged {
+        if !InspectSys.expect_help(view, c"clotPick:", c"⌘1–⌘5") ||
+            !InspectSys.expect_help(view, c"", c"⌘1–⌘5") ||
+            !InspectSys.expect_help(view, c"clotReview:", c"Return") { return false }
+    }
     if plugged && ac_offer {
         if !InspectSys.expect_button(view, c"Check 80% → 85%…", c"clotReview:", 1i64, c"", -1i64) ||
             !InspectSys.expect_tag_range(view, c"clotReview:", POP_AC_REVIEW_TAG, 1i64) ||
@@ -706,6 +774,8 @@ priv fn check_settings_fallback(target: Obj, blocked: bool, connected: bool, nam
         !InspectSys.expect_button(view, c"Open Battery Settings…", c"clotBatterySettings:", 1i64, c"", -1i64) ||
         !InspectSys.expect_action_count(view, c"clotReview:", 0i64) ||
         !InspectSys.expect_segmented(view, c"80%|85%|90%|95%|100%", -1i64, 0i64, c"clotPick:") ||
+        !InspectSys.expect_action_count(view, c"clotPickShortcut:", 5i64) ||
+        !InspectSys.expect_help(view, c"clotPickShortcut:", c"explicit confirmation") ||
         !InspectSys.expect_help(view, c"clotBatterySettings:", c"Charging") ||
         !InspectSys.expect_help(view, c"clotPick:", c"Settings") ||
         !InspectSys.expect_tag_range(view, c"clotBatterySettings:", POP_BATTERY_SETTINGS_TAG, 1i64) ||
@@ -750,6 +820,8 @@ priv fn check_reported_limit(
     defer ClotSys.objc_release(view)
     if !InspectSys.check_tree(view, POP_WIDTH, PopSys.surface_bounds(view).size.height) ||
         !InspectSys.expect_segmented(view, c"80%|85%|90%|95%|100%", -1i64, 0i64, c"clotPick:") ||
+        !InspectSys.expect_action_count(view, c"clotPickShortcut:", 5i64) ||
+        !InspectSys.expect_help(view, c"clotPickShortcut:", c"explicit confirmation") ||
         !InspectSys.expect_button(view, c"Open Battery Settings…", c"clotBatterySettings:", 1i64, c"", -1i64) ||
         !InspectSys.expect_action_count(view, c"clotReview:", 0i64) ||
         !InspectSys.expect_tag_range(view, c"clotBatterySettings:", POP_BATTERY_SETTINGS_TAG, 1i64) ||
@@ -805,7 +877,7 @@ priv fn check_power(name: std.ffi.CStr, png: std.ffi.CStr, dark: bool, plan: str
     InspectSys.begin_case(name)
     if !InspectSys.set_appearance(dark) { return false }
     let .Some(raw) = ClotSys.alloc(OverviewSys.nsview_cls()) else { return false }
-    let notes = ChargeNotes { plan: plan.clone(), limit: "", heat: "" }
+    let notes = ChargeNotes { session: "", plan: plan.clone(), limit: "", heat: "" }
     let height = 30.0f64 + power_header_height(notes)
     let frame = overview_rect(0.0f64, 0.0f64, OVERVIEW_WIDTH, height, height)
     let .Some(header) = OverviewSys.init_with_frame(raw, move frame) else { return false }
@@ -838,11 +910,14 @@ priv fn check_charge_notes(target: Obj, name: std.ffi.CStr, png: std.ffi.CStr,
     let .Some(header) = OverviewSys.init_with_frame(raw, move frame) else { return false }
     defer ClotSys.objc_release(header)
     let watts = if connected { 231i64 } else { -82i64 }
-    if !add_charge_notes(header, notes) || !add_power_row(header, .Some(82i64), .Some(watts)) { return false }
+    let display = if connected { AdapterDisplay { status: .Connected, rating: .Some(30) } } else { AdapterDisplay { status: .Disconnected, rating: .None } }
+    if !add_charge_notes(header, notes) || !add_power_row_with_adapter(header, .Some(82i64), .Some(watts), display) { return false }
     let hint = if connected { ac_limit_hint(reading(73, true), current) } else { "" }
     let .Some(view) = pop_content(header, target, current, 90, hint, .Closed, connected, blocked, false) else { return false }
     defer ClotSys.objc_release(view)
     if !InspectSys.check_tree(view, POP_WIDTH, PopSys.surface_bounds(view).size.height) { return false }
+    if connected && (!InspectSys.expect_text_at_least(view, c"Adapter connected") || !InspectSys.expect_text_at_least(view, c"30 W")) { return false }
+    if !notes.session.is_empty() && !InspectSys.expect_detail(view, cstr(notes.session), c"Charging Sessions") { return false }
     if !notes.heat.is_empty() && !InspectSys.expect_detail(view, cstr(notes.heat), c"hasn’t paused") { return false }
     if !notes.plan.is_empty() && !InspectSys.expect_detail(view, cstr(notes.plan), c"Charge Reminder") { return false }
     if !notes.limit.is_empty() && !InspectSys.expect_detail(view, cstr(notes.limit), c"Battery Settings") { return false }
@@ -851,6 +926,151 @@ priv fn check_charge_notes(target: Obj, name: std.ffi.CStr, png: std.ffi.CStr,
             !InspectSys.expect_button(view, c"Open Battery Settings…", c"clotBatterySettings:", 1i64, c"", -1i64) { return false }
     } else if !InspectSys.expect_button(view, c"Review 85% → 90%…", c"clotReview:", 1i64, c"return", 0i64) { return false }
     if blocked && !InspectSys.expect_text_at_least(view, cstr(LIMIT_BLOCKED_STATUS)) { return false }
+    InspectSys.render(view, png)
+}
+
+priv fn coach_test_lower_sel(value: u64) -> i64 {
+    let v = if value < 20u64 { 20u64 } else if value > 90u64 { 90u64 } else { value }
+    ((v - 20u64) / 5u64).to_i64()
+}
+
+priv fn coach_test_upper_sel(value: u64) -> i64 {
+    let v = if value < 50u64 { 50u64 } else if value > 100u64 { 100u64 } else { value }
+    ((v - 50u64) / 5u64).to_i64()
+}
+
+priv fn coach_test_hot_sel(value: u64) -> i64 {
+    let v = if value < 30u64 { 30u64 } else if value > 45u64 { 45u64 } else { value }
+    (v - 30u64).to_i64()
+}
+
+// Guided charging session view: light/dark, every mode, visible and hidden threshold
+// rows, value choices, labels, selectors, shortcuts and the active lock state.
+priv fn check_coach(
+    name: std.ffi.CStr,
+    png: std.ffi.CStr,
+    target: Obj,
+    dark: bool,
+    mode: i64,
+    lower: u64,
+    upper: u64,
+    hot: u64,
+    status: str,
+    active: bool,
+) -> bool needs { ClotSys, PopSys, OverviewSys, InspectSys, std.mem.Arena } {
+    InspectSys.begin_case(name)
+    if !InspectSys.set_appearance(dark) { return false }
+    let ask = mode == 4 && !active
+    let alerts_title: std.ffi.CStr = if ask { c"Enable alerts…" } else { c"Notifications…" }
+    let alerts_action: std.ffi.CStr = if ask { c"clotCoachEnable:" } else { c"clotCoachAlerts:" }
+    let .Some(view) = coach_view(target, mode, lower, upper, hot, status, active, ask) else { return false }
+    defer ClotSys.objc_release(view)
+
+    let enabled: i64 = if active { 0i64 } else { 1i64 }
+    let mode_name = match mode {
+        0i64 => "Sailing",
+        1i64 => "Top Up",
+        2i64 => "Discharge",
+        3i64 => "Calibration",
+        4i64 => "Heat Monitor",
+        _ => "",
+    }
+    let instruction = match mode {
+        0i64 => "Plug in at your lower limit and unplug at your upper limit. macOS decides when charging resumes.",
+        1i64 => "Open the macOS battery menu and choose “Charge to Full Now” if available. This guide leaves your limit alone.",
+        2i64 => "Unplug to run on battery, then plug back in at your lower limit. Clot never switches power for you.",
+        3i64 => "Charge to 100%, unplug to your reserve, then charge to 100% again. Use only when needed.",
+        4i64 => "Get a warning when the battery reaches your threshold while charging. Let it cool before continuing.",
+        _ => "",
+    }
+    let lower_label = match mode {
+        0i64 => "Plug in at",
+        2i64 => "Reconnect at",
+        3i64 => "Reserve at",
+        _ => "",
+    }
+    let lower_a11y = match mode {
+        0i64 => "Sailing plug in percentage",
+        2i64 => "Discharge reconnect percentage",
+        3i64 => "Calibration reserve percentage",
+        _ => "",
+    }
+    let lower_shown = mode == 0i64 || mode == 2i64 || mode == 3i64
+    let upper_shown = mode == 0i64
+    let display_status = if status.is_empty() { "Ready — you control power." } else { status }
+    let disclaimer = "You control power. Heat alerts work only while charging. Sleep ends the guide."
+
+    if !InspectSys.check_tree(view, 440.0f64, 520.0f64) { return false }
+    if !InspectSys.expect_appearance(view, dark) { return false }
+    if !InspectSys.expect_a11y(view, c"Guided Charging") ||
+        !InspectSys.expect_help(view, c"", c"you control power") ||
+        !InspectSys.expect_text_count(view, c"Guided Charging", 1i64) ||
+        !InspectSys.expect_text_count(view, c"Manual guide", 1i64) ||
+        !InspectSys.expect_text_count(view, cstr(mode_name), 1i64) ||
+        !InspectSys.expect_text_count(view, cstr(instruction), 1i64) ||
+        !InspectSys.expect_detail(view, cstr(instruction), cstr(instruction)) ||
+        !InspectSys.expect_text_count(view, cstr(display_status), 1i64) ||
+        !InspectSys.expect_detail(view, cstr(display_status), cstr(display_status)) ||
+        !InspectSys.expect_text_count(view, cstr(disclaimer), 1i64) ||
+        !InspectSys.expect_detail(view, cstr(disclaimer), c"You control power") ||
+        !InspectSys.expect_text_count(view, c"Heat alert", 1i64) ||
+        !InspectSys.expect_detail(view, c"Heat alert", c"never stops charging") {
+        return false
+    }
+    if mode == 1i64 && !InspectSys.expect_detail(view, cstr(instruction), c"Charge to Full Now") { return false }
+
+    if active {
+        if !InspectSys.expect_text_count(view, c"Active", 1i64) ||
+            !InspectSys.expect_a11y_contains(view, c"Session active", 1i64) { return false }
+    } else {
+        if !InspectSys.expect_text_count(view, c"Active", 0i64) { return false }
+    }
+
+    let mode_help: std.ffi.CStr = if active { c"Stop" } else { c"only guides" }
+    if !InspectSys.expect_popup(view, c"clotCoachMode:", c"Sailing|Top Up|Discharge|Calibration|Heat Monitor", mode, enabled, c"Mode") ||
+        !InspectSys.expect_help(view, c"clotCoachMode:", mode_help) { return false }
+
+    if lower_shown {
+        if !InspectSys.expect_popup(view, c"clotCoachLow:", c"20%|25%|30%|35%|40%|45%|50%|55%|60%|65%|70%|75%|80%|85%|90%", coach_test_lower_sel(lower), enabled, cstr(lower_a11y)) ||
+            !InspectSys.expect_text_count(view, cstr(lower_label), 1i64) ||
+            !InspectSys.expect_detail(view, cstr(lower_label), c"never controls power") ||
+            !InspectSys.expect_help(view, c"clotCoachLow:", mode_help) { return false }
+        if mode == 0i64 && (!InspectSys.expect_text_count(view, c"Reconnect at", 0i64) || !InspectSys.expect_text_count(view, c"Reserve at", 0i64)) { return false }
+        if mode == 2i64 && (!InspectSys.expect_text_count(view, c"Plug in at", 0i64) || !InspectSys.expect_text_count(view, c"Reserve at", 0i64)) { return false }
+        if mode == 3i64 && (!InspectSys.expect_text_count(view, c"Plug in at", 0i64) || !InspectSys.expect_text_count(view, c"Reconnect at", 0i64)) { return false }
+    } else {
+        if !InspectSys.expect_action_count(view, c"clotCoachLow:", 0i64) ||
+            !InspectSys.expect_text_count(view, c"Plug in at", 0i64) ||
+            !InspectSys.expect_text_count(view, c"Reconnect at", 0i64) ||
+            !InspectSys.expect_text_count(view, c"Reserve at", 0i64) { return false }
+    }
+
+    if upper_shown {
+        if !InspectSys.expect_popup(view, c"clotCoachHigh:", c"50%|55%|60%|65%|70%|75%|80%|85%|90%|95%|100%", coach_test_upper_sel(upper), enabled, c"Sailing unplug percentage") ||
+            !InspectSys.expect_text_count(view, c"Unplug at", 1i64) ||
+            !InspectSys.expect_detail(view, c"Unplug at", c"never controls power") ||
+            !InspectSys.expect_help(view, c"clotCoachHigh:", mode_help) { return false }
+    } else {
+        if !InspectSys.expect_action_count(view, c"clotCoachHigh:", 0i64) ||
+            !InspectSys.expect_text_count(view, c"Unplug at", 0i64) { return false }
+    }
+
+    let hot_help: std.ffi.CStr = if active { c"Stop" } else { c"never stops charging" }
+    if !InspectSys.expect_popup(view, c"clotCoachHot:", c"30°C|31°C|32°C|33°C|34°C|35°C|36°C|37°C|38°C|39°C|40°C|41°C|42°C|43°C|44°C|45°C", coach_test_hot_sel(hot), enabled, c"Charging temperature alert threshold") ||
+        !InspectSys.expect_help(view, c"clotCoachHot:", hot_help) { return false }
+
+    let toggle_title: std.ffi.CStr = if active { c"Stop" } else { c"Start" }
+    let toggle_absent: std.ffi.CStr = if active { c"Start" } else { c"Stop" }
+    let toggle_help: std.ffi.CStr = if active { c"Stop the active" } else { c"Start the guided" }
+    if !InspectSys.expect_button(view, c"Done", c"clotCoachDone:", 1i64, c"return", 0i64) ||
+        !InspectSys.expect_help(view, c"clotCoachDone:", c"Return") ||
+        !InspectSys.expect_button(view, alerts_title, alerts_action, 1i64, c"n", FIXTURE_CMD_MASK) ||
+        !InspectSys.expect_help(view, alerts_action, c"Notifications") ||
+        !InspectSys.expect_button(view, toggle_title, c"clotCoachToggle:", 1i64, c"", -1i64) ||
+        !InspectSys.expect_button_count(view, toggle_absent, c"clotCoachToggle:", 0i64) ||
+        !InspectSys.expect_action_count(view, c"clotCoachToggle:", 1i64) ||
+        !InspectSys.expect_help(view, c"clotCoachToggle:", toggle_help) { return false }
+
     InspectSys.render(view, png)
 }
 
@@ -881,17 +1101,17 @@ priv fn run_checks() -> bool needs { ClotSys, PopSys, OverviewSys, SettingsSys, 
     let hot = heat_warning(HeatPrefs { enabled: true, threshold: 45 }, true, reading(73, true), true, .Some(4500i64))
     if changed.is_empty() || hot.is_empty() { return false }
     if !check_charge_notes(target, c"notes-charging", c"notes-charging.png", true, true, false, 85,
-            ChargeNotes { heat: hot.clone(), limit: changed.clone(), plan: pace }) ||
+            ChargeNotes { session: "Unplug to discharge to 75%", heat: hot.clone(), limit: changed.clone(), plan: pace }) ||
         !check_charge_notes(target, c"notes-review", c"notes-review.png", false, false, false, 85,
-            ChargeNotes { heat: "", limit: changed, plan: "" }) { return false }
+            ChargeNotes { session: "", heat: "", limit: changed, plan: "" }) { return false }
     observe_limit(mut watch, 100, true)
     observe_limit(mut watch, 100, true)
     let full_limit = limit_watch_text(watch, 100, true)
     if full_limit.is_empty() || !limit_watch_text(watch, 100, false).is_empty() { return false }
     if !check_charge_notes(target, c"notes-full", c"notes-full.png", false, true, false, 100,
-            ChargeNotes { heat: "", limit: full_limit, plan: "" }) ||
+            ChargeNotes { session: "", heat: "", limit: full_limit, plan: "" }) ||
         !check_charge_notes(target, c"notes-recovery", c"notes-recovery.png", true, true, true, 0,
-            ChargeNotes { heat: hot, limit: "", plan: "" }) { return false }
+            ChargeNotes { session: "", heat: hot, limit: "", plan: "" }) { return false }
 
     let paused = BatteryReading { percentage: .Some(80u64), charging: .NotCharging, external_power: .Connected }
     if !check_charge_controls(true, target, paused, AC_CHECK_STATUS, c"guide-at", c"guide-at.png") ||
@@ -943,6 +1163,28 @@ priv fn run_checks() -> bool needs { ClotSys, PopSys, OverviewSys, SettingsSys, 
     if !check_notifications(c"notifications-configured-dark", c"notifications-configured-dark.png", target, true, true, HeatPrefs { enabled: true, threshold: 40i64 }, true) { return false }
     if !check_notifications(c"notifications-unavailable-light", c"notifications-unavailable-light.png", target, false, false, HeatPrefs { enabled: true, threshold: 40i64 }, false) { return false }
 
+    // Charging Planner: separate manual-only window with three tagged slots in light and dark.
+    let planner_empty = default_planner()
+    let planner_active = Planner { events: [
+        PlannerEvent { enabled: true, weekday: 2u8, hour: 7u8, minute: 5u8, action: 0u8 },
+        PlannerEvent { enabled: true, weekday: 0u8, hour: 12u8, minute: 30u8, action: 2u8 },
+        PlannerEvent { enabled: true, weekday: 1u8, hour: 22u8, minute: 55u8, action: 3u8 },
+    ] }
+    let planner_blocked = Planner { events: [
+        PlannerEvent { enabled: true, weekday: 6u8, hour: 18u8, minute: 40u8, action: 1u8 },
+        PlannerEvent { enabled: false, weekday: 3u8, hour: 13u8, minute: 0u8, action: 3u8 },
+        PlannerEvent { enabled: true, weekday: 0u8, hour: 6u8, minute: 0u8, action: 2u8 },
+    ] }
+    let planner_banners = Planner { events: [
+        PlannerEvent { enabled: true, weekday: 7u8, hour: 23u8, minute: 59u8, action: 2u8 },
+        PlannerEvent { enabled: true, weekday: 0u8, hour: 0u8, minute: 0u8, action: 0u8 },
+        PlannerEvent { enabled: false, weekday: 1u8, hour: 22u8, minute: 0u8, action: 1u8 },
+    ] }
+    if !check_planner(c"planner-empty-light", c"planner-empty-light.png", target, false, planner_empty, 0i64, [0i64, 0i64, 0i64]) { return false }
+    if !check_planner(c"planner-active-dark", c"planner-active-dark.png", target, true, planner_active, 2i64, [2i64, 1i64, -1i64]) { return false }
+    if !check_planner(c"planner-blocked-light", c"planner-blocked-light.png", target, false, planner_blocked, 1i64, [0i64, 0i64, 0i64]) { return false }
+    if !check_planner(c"planner-banners-dark", c"planner-banners-dark.png", target, true, planner_banners, 3i64, [2i64, 2i64, 0i64]) { return false }
+
     // Onboarding: all five pages in light and dark; hiding Back on page 1.
     if !check_onboarding(c"onboarding-welcome-light", c"onboarding-welcome-light.png", target, false, OnboardingPage.Welcome) { return false }
     if !check_onboarding(c"onboarding-welcome-dark", c"onboarding-welcome-dark.png", target, true, OnboardingPage.Welcome) { return false }
@@ -992,6 +1234,25 @@ priv fn run_checks() -> bool needs { ClotSys, PopSys, OverviewSys, SettingsSys, 
     // Exercise the widest energy totals and a blocked save on the same page.
     populate_calendar(mut recent, true)
     if !check_trends(c"trends-maximum", c"trends-maximum.png", target, false, recent, .Some(0i64), .Malformed, false, .None) { return false }
+
+    // Guided charging: all five modes in light and dark, threshold boundaries, hidden
+    // rows, status line including the 43-character limit and the active lock state.
+    if !check_coach(c"coach-sailing-light", c"coach-sailing-light.png", target, false, 0i64, 75u64, 80u64, 40u64, "Unplug at 80%, plug in at 75%", false) { return false }
+    if !check_coach(c"coach-sailing-dark", c"coach-sailing-dark.png", target, true, 0i64, 70u64, 85u64, 42u64, "Unplug at 85%, plug in at 70%", false) { return false }
+    if !check_coach(c"coach-topup-light", c"coach-topup-light.png", target, false, 1i64, 75u64, 80u64, 35u64, "Use Charge to Full Now in the battery menu", false) { return false }
+    if !check_coach(c"coach-topup-dark", c"coach-topup-dark.png", target, true, 1i64, 50u64, 100u64, 45u64, "Use Charge to Full Now in the battery menu", false) { return false }
+    if !check_coach(c"coach-discharge-light", c"coach-discharge-light.png", target, false, 2i64, 75u64, 80u64, 38u64, "Unplug to discharge to 75%", false) { return false }
+    if !check_coach(c"coach-discharge-dark", c"coach-discharge-dark.png", target, true, 2i64, 65u64, 70u64, 41u64, "Unplug to discharge to 65%", false) { return false }
+    if !check_coach(c"coach-calibration-light", c"coach-calibration-light.png", target, false, 3i64, 20u64, 100u64, 30u64, "Run down to 20%, then charge to 100%", false) { return false }
+    if !check_coach(c"coach-calibration-dark", c"coach-calibration-dark.png", target, true, 3i64, 40u64, 85u64, 39u64, "Run down to 40%, then charge to 100%", false) { return false }
+    if !check_coach(c"coach-heat-light", c"coach-heat-light.png", target, false, 4i64, 80u64, 90u64, 45u64, "Unplug if battery reaches 45°C", false) { return false }
+    if !check_coach(c"coach-heat-dark", c"coach-heat-dark.png", target, true, 4i64, 60u64, 70u64, 30u64, "", false) { return false }
+    if !check_coach(c"coach-sailing-active-light", c"coach-sailing-active-light.png", target, false, 0i64, 75u64, 80u64, 40u64, "Unplug at 80%, plug in at 75%", true) { return false }
+    if !check_coach(c"coach-sailing-active-dark", c"coach-sailing-active-dark.png", target, true, 0i64, 75u64, 80u64, 40u64, "Unplug at 80%, plug in at 75%", true) { return false }
+    if !check_coach(c"coach-discharge-active-dark", c"coach-discharge-active-dark.png", target, true, 2i64, 75u64, 80u64, 40u64, "Unplug to discharge to 75% · Plug in at 80%", true) { return false }
+    if !check_coach(c"coach-heat-active-light", c"coach-heat-active-light.png", target, false, 4i64, 80u64, 90u64, 40u64, "Unplug if battery reaches 40°C", true) { return false }
+    if !check_coach(c"coach-heat-active-dark", c"coach-heat-active-dark.png", target, true, 4i64, 80u64, 90u64, 40u64, "Unplug if battery reaches 40°C", true) { return false }
+
     true
 }
 

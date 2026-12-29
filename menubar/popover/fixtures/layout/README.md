@@ -1,7 +1,7 @@
 # Offline native layout smoke check
 
 Standalone, opt-in check for the real Blood view factories behind Settings,
-Notifications, onboarding, History and both Battery Info pages. It constructs the production AppKit
+Notifications, Charging Sessions, Schedules, onboarding, History and both Battery Info pages. It constructs the production AppKit
 views offscreen with deterministic synthetic History data, in light and dark
 appearances, and checks layout, rendered controls, state copy and navigation
 wiring without launching Clot.
@@ -75,8 +75,9 @@ from the production sources below (never `build/`), and removes it on exit.
 ## Optional private snapshots
 
 `--output DIR` must name an existing directory **outside the repository**; the
-script refuses paths inside it so generated PNGs are never committed. The 70
-cases include view-only limits (1%, 75%, 99%, expiry and recovery),
+script refuses paths inside it so generated PNGs are never committed. The 89
+cases cover the five guides, planner permissions, adapter rating, raw and macOS levels,
+keyboard selection and view-only limits (1%, 75%, 99%, expiry and recovery),
 failed limit reads on battery and AC and disk conflicts in History and Battery Info. Each case renders to
 `<case>.png` for private inspection. Existing images are never replaced.
 Without `--output`, no snapshots are written.

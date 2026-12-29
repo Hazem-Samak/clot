@@ -88,6 +88,7 @@ for source in \
     menubar/popover/flow_model.blood \
     menubar/popover/history_view.blood \
     menubar/popover/history_navigation.blood \
+    menubar/popover/raw_level_model.blood \
     menubar/popover/insights_model.blood \
     menubar/popover/insights_view.blood \
     menubar/popover/trends_model.blood \
@@ -97,12 +98,15 @@ for source in \
     menubar/popover/alerts_view.blood \
     menubar/popover/reminder_model.blood \
     menubar/popover/reminder_view.blood \
+    menubar/popover/planner_model.blood \
+    menubar/popover/planner_view.blood \
     menubar/popover/charge_time_model.blood \
     menubar/popover/charge_time.blood \
     menubar/popover/guide.blood \
     menubar/popover/selection.blood \
     menubar/popover/limit_watch_model.blood \
-    menubar/popover/content.blood
+    menubar/popover/content.blood \
+    menubar/popover/coach_view.blood
 do
     cp "$repo/$source" "$stage/" || { printf 'error: missing source: %s\n' "$source" >&2; exit 1; }
 done
@@ -135,7 +139,7 @@ if ! awk '/\.(dylib|framework)/ && !/(AppKit|Foundation|CoreFoundation|CoreText)
 fi
 
 awk 'NF { s=$NF; sub(/^_+/, "", s); print s }' "$work/imports" | LC_ALL=C sort -u >"$work/imports-clean"
-if grep -Eq '^(IOPSCopyPowerSourcesInfo|IOPSCopyPowerSourcesList|IOPSGetPowerSourceDescription|IOPSGetProvidingPowerSourceType|IOPSNotificationCreateRunLoopSource|IOServiceMatching|IOServiceGetMatchingService|IOServiceGetMatchingServices|IOIteratorNext|IOIteratorIsValid|IORegistryEntryCreateCFProperty|IOObjectRelease|IOConnect|AppleSMC|Authorization|SMJob|sysctlbyname|posix_spawn|execv|execve|system|setuid|seteuid|geteuid|getuid|dlopen|clot_history_.*|clot_alert_.*|clot_reminder_.*|clot_surface_action)$' "$work/imports-clean"; then
+if grep -Eq '^(IOPSCopyExternalPowerAdapterDetails|clot_plan_.*|IOPSCopyPowerSourcesInfo|IOPSCopyPowerSourcesList|IOPSGetPowerSourceDescription|IOPSGetProvidingPowerSourceType|IOPSNotificationCreateRunLoopSource|IOServiceMatching|IOServiceGetMatchingService|IOServiceGetMatchingServices|IOIteratorNext|IOIteratorIsValid|IORegistryEntryCreateCFProperty|IOObjectRelease|IOConnect|AppleSMC|Authorization|SMJob|sysctlbyname|posix_spawn|execv|execve|system|setuid|seteuid|geteuid|getuid|dlopen|clot_history_.*|clot_alert_.*|clot_reminder_.*|clot_surface_action)$' "$work/imports-clean"; then
     printf 'error: forbidden live/hardware/History import in layout fixture\n' >&2
     exit 1
 fi

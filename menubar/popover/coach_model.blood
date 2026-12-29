@@ -1,0 +1,411 @@
+namespace clot
+
+// Pure, session-only supervised charge coaching for the Clot popover (Blood 0.0.22).
+//
+// This model performs no I/O, FFI, setting writes, hardware commands or live tests.
+// Every cue is manual guidance rendered from synthetic BatteryReading/optional
+// temperature inputs and monotonic nanosecond timestamps. The caller owns the
+// session, clears it on sleep/stale/manual cancel, renders coach_text and forwards
+// new notification-worthy cues (coach_step == true) to the notification layer.
+//
+// Validation is shared by every mode: lower is on the 5% grid in 20..=90, upper is
+// on the 5% grid in 50..=100, upper - lower >= 5, and hot is a whole 30..=45 C.
+// lower is the recharge/reserve target, upper the unplug/verify target, hot the
+// overheat safety threshold (and Heat alert threshold), except TopUp which always
+// guides the macOS Charge to Full Now action and ends asking to verify the saved
+// limit. No mode writes settings or claims that macOS/Clot changed a limit.
+//
+// Timestamps are absolute monotonic nanoseconds. Equal timestamps are duplicates
+// and earlier timestamps are stale regressions; both leave state unchanged and
+// return false. A gap over 30 minutes ends a session as stale; each mode also has
+// a bounded session timeout. Missing/invalid temperature preserves Heat's alert
+// latch; a valid temperature at/above hot ends non-Heat coaching once as an
+// overheat safety stop. Discharge and Calibration never target below the 20%
+// safety floor, and reaching their reserve cues reconnect/charge-to-full guidance.
+
+priv const COACH_STEP_PERCENT: u64 = 5u64
+priv const COACH_SAFETY_FLOOR: u64 = 20u64
+priv const COACH_LOWER_MAX: u64 = 90u64
+priv const COACH_UPPER_MIN: u64 = 50u64
+priv const COACH_UPPER_MAX: u64 = 100u64
+priv const COACH_HOT_MIN: u64 = 30u64
+priv const COACH_HOT_MAX: u64 = 45u64
+priv const COACH_MIN_TEMP_CENTI: i64 = -4000i64
+priv const COACH_MAX_TEMP_CENTI: i64 = 10000i64
+priv const COACH_CENTI_PER_DEGREE: i64 = 100i64
+priv const COACH_HEAT_REARM_DROP_CENTI: i64 = 200i64
+priv const COACH_NS_PER_SECOND: u64 = 1_000_000_000u64
+priv const COACH_MAX_GAP_NS: u64 = 1_800_000_000_000u64
+priv const COACH_SAILING_TIMEOUT_NS: u64 = 86_400_000_000_000u64
+priv const COACH_TOP_UP_TIMEOUT_NS: u64 = 7_200_000_000_000u64
+priv const COACH_DISCHARGE_TIMEOUT_NS: u64 = 21_600_000_000_000u64
+priv const COACH_CALIBRATION_TIMEOUT_NS: u64 = 259_200_000_000_000u64
+priv const COACH_HEAT_TIMEOUT_NS: u64 = 86_400_000_000_000u64
+
+priv const SAIL_NEUTRAL: u8 = 0u8
+priv const SAIL_NEED_UNPLUG: u8 = 1u8
+priv const SAIL_NEED_PLUG: u8 = 2u8
+priv const SAIL_UNPLUGGED: u8 = 3u8
+priv const SAIL_PLUGGED: u8 = 4u8
+
+priv const TOPUP_PROMPT: u8 = 1u8
+priv const TOPUP_CHARGING: u8 = 2u8
+priv const TOPUP_VERIFY: u8 = 3u8
+
+priv const DISCHARGE_UNPLUG: u8 = 1u8
+priv const DISCHARGE_DISCHARGING: u8 = 2u8
+priv const DISCHARGE_RECONNECT: u8 = 3u8
+priv const DISCHARGE_RESERVE_ON: u8 = 4u8
+
+priv const CAL_TO_FULL: u8 = 1u8
+priv const CAL_TO_RESERVE: u8 = 2u8
+priv const CAL_TO_FULL_AGAIN: u8 = 3u8
+priv const CAL_VERIFY: u8 = 4u8
+
+priv const END_NONE: u8 = 0u8
+priv const END_GOAL: u8 = 1u8
+priv const END_TIMEOUT: u8 = 2u8
+priv const END_STALE: u8 = 3u8
+priv const END_OVERHEAT: u8 = 4u8
+
+/// The five supervised coaching flows. Sailing: lower/upper hysteresis. TopUp:
+/// macOS Charge to Full Now guidance then verify saved limit. Discharge: unplug to
+/// lower reserve then reconnect. Calibration: full, lower reserve, full, verify
+/// original saved limit. Heat: alert at hot with a 2 C rearm hysteresis.
+@derive(Copy, Eq)
+priv enum CoachMode {
+    Sailing,
+    TopUp,
+    Discharge,
+    Calibration,
+    Heat,
+}
+
+/// Opaque copyable session state. Callers obtain it from coach_start and pass it
+/// back to coach_step/coach_text/coach_done; they never construct or edit fields.
+@derive(Copy, Eq)
+priv struct Coach {
+    mode: CoachMode,
+    lower: u64,
+    upper: u64,
+    hot: u64,
+    phase: u8,
+    ended: u8,
+    started_ns: u64,
+    last_ns: u64,
+    latched: bool,
+    hot_now: bool,
+}
+
+/// True only for valid shared bounds and thresholds. No mode relaxes these.
+priv fn coach_bounds_valid(lower: u64, upper: u64, hot: u64) -> bool {
+    if lower < COACH_SAFETY_FLOOR || lower > COACH_LOWER_MAX { return false }
+    if upper < COACH_UPPER_MIN || upper > COACH_UPPER_MAX { return false }
+    if lower % COACH_STEP_PERCENT != 0u64 || upper % COACH_STEP_PERCENT != 0u64 { return false }
+    if upper < lower + COACH_STEP_PERCENT { return false }
+    hot >= COACH_HOT_MIN && hot <= COACH_HOT_MAX
+}
+
+priv fn coach_mode_timeout_ns(mode: CoachMode) -> u64 {
+    match mode {
+        CoachMode.Sailing => COACH_SAILING_TIMEOUT_NS,
+        CoachMode.TopUp => COACH_TOP_UP_TIMEOUT_NS,
+        CoachMode.Discharge => COACH_DISCHARGE_TIMEOUT_NS,
+        CoachMode.Calibration => COACH_CALIBRATION_TIMEOUT_NS,
+        CoachMode.Heat => COACH_HEAT_TIMEOUT_NS,
+    }
+}
+
+priv fn coach_initial_phase(mode: CoachMode) -> u8 {
+    match mode {
+        CoachMode.Sailing => SAIL_NEUTRAL,
+        CoachMode.TopUp => TOPUP_PROMPT,
+        CoachMode.Discharge => DISCHARGE_UNPLUG,
+        CoachMode.Calibration => CAL_TO_FULL,
+        CoachMode.Heat => 0u8,
+    }
+}
+
+/// Starts one bounded coaching session. Invalid bounds/thresholds return None.
+/// Starting is the caller's explicit action; no state is written anywhere.
+priv fn coach_start(
+    mode: CoachMode,
+    lower: u64,
+    upper: u64,
+    hot: u64,
+    now: u64,
+) -> Option<Coach> {
+    if !coach_bounds_valid(lower, upper, hot) { return .None }
+    .Some(Coach {
+        mode: mode,
+        lower: lower,
+        upper: upper,
+        hot: hot,
+        phase: coach_initial_phase(mode),
+        ended: END_NONE,
+        started_ns: now,
+        last_ns: now,
+        latched: false,
+        hot_now: false,
+    })
+}
+
+// Accept only coherent, complete battery readings. Unknown power/charging and
+// out-of-range percentages are unusable and never advance a phase or cue.
+priv fn coach_reading_valid(reading: BatteryReading) -> bool {
+    let .Some(level) = reading.percentage else { return false }
+    if level > 100u64 { return false }
+    match reading.charging {
+        ChargeState.Charging => reading.external_power == ExternalPower.Connected,
+        ChargeState.Charged => reading.external_power == ExternalPower.Connected,
+        ChargeState.NotCharging => reading.external_power == ExternalPower.Connected,
+        ChargeState.Discharging => reading.external_power == ExternalPower.Disconnected,
+        ChargeState.Unknown => false,
+    }
+}
+
+// At a lower charge limit macOS can also report Charged. Require AC and 100%.
+priv fn coach_full(reading: BatteryReading) -> bool {
+    if reading.external_power != ExternalPower.Connected { return false }
+    reading.percentage == .Some(100u64)
+}
+
+priv fn coach_heat_update(mut session: Coach, temp: Option<i64>) {
+    let .Some(raw) = temp else { return }
+    if raw < COACH_MIN_TEMP_CENTI || raw > COACH_MAX_TEMP_CENTI { return }
+    let threshold = session.hot.to_i64() * COACH_CENTI_PER_DEGREE
+    if raw >= threshold {
+        session.latched = true
+        session.hot_now = true
+        return
+    }
+    session.hot_now = false
+    if raw <= threshold - COACH_HEAT_REARM_DROP_CENTI {
+        session.latched = false
+    }
+}
+
+priv fn coach_overheat(temp: Option<i64>, hot: u64) -> bool {
+    let .Some(raw) = temp else { return false }
+    if raw < COACH_MIN_TEMP_CENTI || raw > COACH_MAX_TEMP_CENTI { return false }
+    raw >= hot.to_i64() * COACH_CENTI_PER_DEGREE
+}
+
+// Nonzero cue ids identify notification-worthy action states. A cue id of 0
+// always means no notification-worthy action. Transitions 0 -> cue or between different
+// nonzero cues are the only calls where coach_step returns true.
+priv fn coach_cue(session: Coach) -> u8 {
+    if session.ended != END_NONE {
+        if session.ended == END_OVERHEAT { return 21u8 }
+        if session.ended == END_TIMEOUT { return 22u8 }
+        if session.ended == END_STALE { return 23u8 }
+        if session.ended == END_GOAL {
+            if session.mode == CoachMode.TopUp { return 4u8 }
+            if session.mode == CoachMode.Discharge { return 6u8 }
+            if session.mode == CoachMode.Calibration { return 10u8 }
+        }
+        return 0u8
+    }
+    if session.mode == CoachMode.Sailing {
+        if session.phase == SAIL_NEED_UNPLUG { return 1u8 }
+        if session.phase == SAIL_NEED_PLUG { return 2u8 }
+        return 0u8
+    }
+    if session.mode == CoachMode.TopUp {
+        if session.phase == TOPUP_PROMPT { return 3u8 }
+        if session.phase == TOPUP_VERIFY { return 4u8 }
+        return 0u8
+    }
+    if session.mode == CoachMode.Discharge {
+        if session.phase == DISCHARGE_UNPLUG { return 5u8 }
+        if session.phase == DISCHARGE_RECONNECT || session.phase == DISCHARGE_RESERVE_ON { return 6u8 }
+        return 0u8
+    }
+    if session.mode == CoachMode.Calibration {
+        if session.phase == CAL_TO_FULL { return 7u8 }
+        if session.phase == CAL_TO_RESERVE { return 8u8 }
+        if session.phase == CAL_TO_FULL_AGAIN { return 9u8 }
+        if session.phase == CAL_VERIFY { return 10u8 }
+        return 0u8
+    }
+    if session.latched { return 12u8 }
+    0u8
+}
+
+/// One pure observation step. Returns true exactly when a new notification-worthy
+/// cue becomes active (a new manual action or a terminal safety/stale/timeout
+/// notice). Duplicates, stale regressions, unknown readings and unchanged cues
+/// return false. The caller clears the session on sleep/stale/manual cancel.
+priv fn coach_step(
+    mut session: Coach,
+    reading: BatteryReading,
+    temp: Option<i64>,
+    now: u64,
+) -> bool {
+    if session.ended != END_NONE { return false }
+    if now <= session.last_ns { return false }
+    let before = coach_cue(session)
+    let gap = now - session.last_ns
+    let elapsed = now - session.started_ns
+    session.last_ns = now
+    if elapsed >= coach_mode_timeout_ns(session.mode) {
+        session.ended = END_TIMEOUT
+        let after_timeout = coach_cue(session)
+        return after_timeout != 0u8 && after_timeout != before
+    }
+    if gap > COACH_MAX_GAP_NS {
+        session.ended = END_STALE
+        let after_stale = coach_cue(session)
+        return after_stale != 0u8 && after_stale != before
+    }
+    if session.mode == CoachMode.Heat {
+        coach_heat_update(mut session, temp)
+    } else if coach_overheat(temp, session.hot) {
+        session.ended = END_OVERHEAT
+        let after_hot = coach_cue(session)
+        return after_hot != 0u8 && after_hot != before
+    }
+    if !coach_reading_valid(reading) {
+        let after_bad = coach_cue(session)
+        return after_bad != 0u8 && after_bad != before
+    }
+    let .Some(level) = reading.percentage else { return false }
+    if session.mode == CoachMode.Sailing {
+        let side: u8 = if session.phase == SAIL_NEED_UNPLUG || session.phase == SAIL_UNPLUGGED {
+            1u8
+        } else if session.phase == SAIL_NEED_PLUG || session.phase == SAIL_PLUGGED {
+            2u8
+        } else {
+            0u8
+        }
+        let new_side: u8 = if level >= session.upper {
+            1u8
+        } else if level <= session.lower {
+            2u8
+        } else {
+            side
+        }
+        let connected = reading.external_power == ExternalPower.Connected
+        if new_side == 1u8 {
+            session.phase = if connected { SAIL_NEED_UNPLUG } else { SAIL_UNPLUGGED }
+        } else if new_side == 2u8 {
+            session.phase = if connected { SAIL_PLUGGED } else { SAIL_NEED_PLUG }
+        } else {
+            session.phase = SAIL_NEUTRAL
+        }
+    } else if session.mode == CoachMode.TopUp {
+        if coach_full(reading) {
+            session.phase = TOPUP_VERIFY
+            session.ended = END_GOAL
+        } else if reading.charging == ChargeState.Charging {
+            session.phase = TOPUP_CHARGING
+        } else {
+            session.phase = TOPUP_PROMPT
+        }
+    } else if session.mode == CoachMode.Discharge {
+        if level <= session.lower {
+            session.ended = END_GOAL
+            if reading.external_power == ExternalPower.Disconnected {
+                session.phase = DISCHARGE_RECONNECT
+            } else {
+                session.phase = DISCHARGE_RESERVE_ON
+            }
+        } else if reading.external_power == ExternalPower.Disconnected {
+            session.phase = DISCHARGE_DISCHARGING
+        } else {
+            session.phase = DISCHARGE_UNPLUG
+        }
+    } else if session.mode == CoachMode.Calibration {
+        if session.phase == CAL_TO_FULL {
+            if coach_full(reading) { session.phase = CAL_TO_RESERVE }
+        } else if session.phase == CAL_TO_RESERVE {
+            if level <= session.lower { session.phase = CAL_TO_FULL_AGAIN }
+        } else if session.phase == CAL_TO_FULL_AGAIN {
+            if coach_full(reading) {
+                session.phase = CAL_VERIFY
+                session.ended = END_GOAL
+            }
+        }
+    }
+    let after = coach_cue(session)
+    after != 0u8 && after != before
+}
+
+priv fn coach_sailing_text(session: Coach) -> str {
+    if session.phase == SAIL_NEED_UNPLUG { return "Unplug · ${session.upper}% reached" }
+    if session.phase == SAIL_NEED_PLUG { return "Plug in · ${session.lower}% reached" }
+    if session.phase == SAIL_UNPLUGGED { return "Unplugged · Wait for ${session.lower}%" }
+    if session.phase == SAIL_PLUGGED { return "Plugged · Wait for ${session.upper}%" }
+    "Sailing ${session.lower}-${session.upper}% · Waiting"
+}
+
+priv fn coach_topup_text(session: Coach) -> str {
+    if session.phase == TOPUP_CHARGING { return "Charging · Then verify saved limit" }
+    if session.phase == TOPUP_VERIFY { return "Full · Verify saved limit" }
+    "Use macOS menu: Charge to Full Now"
+}
+
+priv fn coach_discharge_text(session: Coach) -> str {
+    if session.phase == DISCHARGE_DISCHARGING { return "Discharging · Reconnect at ${session.lower}%" }
+    if session.phase == DISCHARGE_RECONNECT { return "Reconnect power · ${session.lower}% reached" }
+    if session.phase == DISCHARGE_RESERVE_ON { return "Reserve reached · Keep power on" }
+    "Unplug to discharge to ${session.lower}%"
+}
+
+priv fn coach_calibration_text(session: Coach) -> str {
+    if session.phase == CAL_TO_RESERVE { return "Calibration 2/4 · Unplug to ${session.lower}%" }
+    if session.phase == CAL_TO_FULL_AGAIN { return "Calibration 3/4 · Charge to full" }
+    if session.phase == CAL_VERIFY { return "Verify your original saved limit" }
+    "Calibration 1/4 · Charge to full"
+}
+
+priv fn coach_heat_text(session: Coach) -> str {
+    if session.hot_now { return "Battery hot · Let it cool" }
+    if session.latched { return "Heat watch · Cooling down" }
+    "Heat watch · Alert at ${session.hot}°C"
+}
+
+/// Short status or ended cue text, always non-empty and at most 43 bytes.
+/// Wording is instructional and never claims Clot/macOS changed settings,
+/// paused charging, completed calibration or guaranteed safety.
+priv fn coach_text(session: Coach) -> str {
+    if session.ended == END_OVERHEAT { return "Battery hot · Stop and let cool" }
+    if session.ended == END_TIMEOUT { return "Session timed out · Restart" }
+    if session.ended == END_STALE { return "Session stale · Restart" }
+    if session.ended == END_GOAL {
+        if session.mode == CoachMode.TopUp { return "Full · Verify saved limit" }
+        if session.mode == CoachMode.Discharge {
+            if session.phase == DISCHARGE_RESERVE_ON { return "Reserve reached · Keep power on" }
+            return "Reconnect power · ${session.lower}% reached"
+        }
+        if session.mode == CoachMode.Calibration {
+            return "Verify your original saved limit"
+        }
+    }
+    if session.mode == CoachMode.Sailing { return coach_sailing_text(session) }
+    if session.mode == CoachMode.TopUp { return coach_topup_text(session) }
+    if session.mode == CoachMode.Discharge { return coach_discharge_text(session) }
+    if session.mode == CoachMode.Calibration { return coach_calibration_text(session) }
+    coach_heat_text(session)
+}
+
+/// True after a goal, timeout, stale gap or overheat stop has ended the session.
+priv fn coach_done(session: Coach) -> bool {
+    session.ended != END_NONE
+}
+
+// A closed display can put a docked Mac to sleep on disconnect.
+// Never tell someone to pull power until the lid is known open.
+priv fn coach_unplug_cue(run: Coach) -> bool {
+    if coach_done(run) { return false }
+    match run.mode {
+        .Sailing => run.phase == SAIL_NEED_UNPLUG,
+        .Discharge => run.phase == DISCHARGE_UNPLUG,
+        .Calibration => run.phase == CAL_TO_RESERVE,
+        _ => false,
+    }
+}
+
+priv fn coach_can_continue(run: Coach, lid_closed: Option<bool>) -> bool {
+    !coach_unplug_cue(run) || lid_closed == .Some(false)
+}

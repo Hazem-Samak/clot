@@ -547,6 +547,71 @@ bool clot_layout_expect_switch(id object, const char *a11y, int state, int enabl
     }
 }
 
+bool clot_layout_expect_plan_popup(id object, const char *action, long tag, const char *a11y, long selected) {
+    @autoreleasepool {
+        NSView *root = (NSView *)object;
+        NSString *want_action = ns_from_c(action);
+        NSString *want_a11y = ns_from_c(a11y);
+        long matches = 0;
+        for (NSView *view in all_views(root)) {
+            if (![view isKindOfClass:[NSPopUpButton class]]) { continue; }
+            NSPopUpButton *picker = (NSPopUpButton *)view;
+            if (![action_name(picker) isEqualToString:want_action]) { continue; }
+            if (picker.tag != tag) { continue; }
+            if (![a11y_label(picker) isEqualToString:want_a11y]) { continue; }
+            matches += 1;
+            if (picker.target == nil || !picker.isEnabled) {
+                failf("popup \"%s\" has no target or is disabled", want_a11y.UTF8String);
+                return false;
+            }
+            if (picker.indexOfSelectedItem != selected) {
+                failf("popup \"%s\" selected %ld, expected %ld", want_a11y.UTF8String,
+                      (long)picker.indexOfSelectedItem, selected);
+                return false;
+            }
+        }
+        if (matches != 1) {
+            failf("popup action \"%s\" tag %ld \"%s\" matched %ld times, expected 1",
+                  want_action.UTF8String, tag, want_a11y.UTF8String, matches);
+            return false;
+        }
+        return true;
+    }
+}
+
+bool clot_layout_expect_switch_tag(id object, const char *a11y, long tag, int state, int enabled, const char *action) {
+    @autoreleasepool {
+        NSView *root = (NSView *)object;
+        NSString *want_a11y = ns_from_c(a11y);
+        NSString *want_action = ns_from_c(action);
+        long matches = 0;
+        for (NSView *view in all_views(root)) {
+            if (![view isKindOfClass:[NSSwitch class]]) { continue; }
+            NSSwitch *toggle = (NSSwitch *)view;
+            if (![a11y_label(toggle) isEqualToString:want_a11y]) { continue; }
+            matches += 1;
+            if (toggle.tag != tag) {
+                failf("switch \"%s\" tag is %ld, expected %ld", want_a11y.UTF8String, (long)toggle.tag, tag);
+                return false;
+            }
+            if ((NSInteger)toggle.state != state || ((toggle.isEnabled ? 1 : 0) != enabled)) {
+                failf("switch \"%s\" state/enabled mismatch", want_a11y.UTF8String);
+                return false;
+            }
+            if (![action_name(toggle) isEqualToString:want_action] ||
+                toggle.target == nil || toggle.action == NULL) {
+                failf("switch \"%s\" action \"%s\" mismatch", want_a11y.UTF8String, action_name(toggle).UTF8String);
+                return false;
+            }
+        }
+        if (matches != 1) {
+            failf("tagged switch \"%s\" matched %ld times, expected 1", want_a11y.UTF8String, matches);
+            return false;
+        }
+        return true;
+    }
+}
+
 bool clot_layout_expect_segmented(id object, const char *labels, long selected, int enabled, const char *action) {
     @autoreleasepool {
         NSView *root = (NSView *)object;
@@ -584,6 +649,59 @@ bool clot_layout_expect_segmented(id object, const char *labels, long selected, 
         }
         if (matches != 1) {
             failf("segmented control \"%s\" matched %ld times, expected 1", want_labels.UTF8String, matches);
+            return false;
+        }
+        return true;
+    }
+}
+
+bool clot_layout_expect_popup(id object, const char *action, const char *items, long selected, long enabled, const char *a11y) {
+    @autoreleasepool {
+        NSView *root = (NSView *)object;
+        NSString *want_action = ns_from_c(action);
+        NSString *want_items = ns_from_c(items);
+        NSString *want_a11y = ns_from_c(a11y);
+        long matches = 0;
+        for (NSView *view in all_views(root)) {
+            if (![view isKindOfClass:[NSPopUpButton class]]) { continue; }
+            NSPopUpButton *popup = (NSPopUpButton *)view;
+            if (![action_name(popup) isEqualToString:want_action]) { continue; }
+            matches += 1;
+            if (popup.target == nil) {
+                failf("popup %s has no target", action);
+                return false;
+            }
+            if (enabled >= 0 && (popup.isEnabled ? 1 : 0) != enabled) {
+                failf("popup %s enabled=%d, expected %ld", action, popup.isEnabled ? 1 : 0, enabled);
+                return false;
+            }
+            NSArray<NSString *> *titles = [popup itemTitles] ?: @[];
+            NSString *joined = [titles componentsJoinedByString:@"|"];
+            if (![joined isEqualToString:want_items]) {
+                failf("popup %s items are \"%s\", expected \"%s\"", action, joined.UTF8String, want_items.UTF8String);
+                return false;
+            }
+            if (selected < 0 || selected >= (long)titles.count || popup.indexOfSelectedItem != selected) {
+                failf("popup %s selected index is %ld, expected %ld", action, (long)popup.indexOfSelectedItem, selected);
+                return false;
+            }
+            if (![popup.title isEqualToString:titles[(NSUInteger)selected]]) {
+                failf("popup %s title \"%s\" differs from selected item \"%s\"",
+                      action, popup.title.UTF8String, titles[(NSUInteger)selected].UTF8String);
+                return false;
+            }
+            NSString *label = a11y_label(popup);
+            if (![label isEqualToString:want_a11y]) {
+                failf("popup %s accessibility label is \"%s\", expected \"%s\"", action, label.UTF8String, want_a11y.UTF8String);
+                return false;
+            }
+            if (popup.accessibilityHelp.length == 0 || popup.toolTip.length == 0) {
+                failf("popup %s is missing accessibility help or tooltip", action);
+                return false;
+            }
+        }
+        if (matches != 1) {
+            failf("popup action \"%s\" matched %ld times, expected 1", action, matches);
             return false;
         }
         return true;
@@ -656,19 +774,123 @@ bool clot_layout_expect_tag_range(id object, const char *action, long first, lon
 - (void)takeKey:(id)sender { self.sender = sender; self.count += 1; }
 @end
 
+static bool is_picker_shortcut(id object) {
+    return [object isKindOfClass:NSButton.class] &&
+        [action_name(object) isEqualToString:@"clotPickShortcut:"];
+}
+
 // Run last: this fixture releases the tree immediately after checking it.
 // No event is posted to NSApplication or the system event queue.
 static bool check_command_keys(NSView *root) {
     NSMutableArray<NSButton *> *keys = [NSMutableArray array];
+    NSMutableArray<NSButton *> *pick_shortcuts = [NSMutableArray array];
+    NSSegmentedControl *picker = nil;
     for (NSView *view in all_views(root)) {
         if ([view isKindOfClass:NSButton.class] && ((NSButton *)view).keyEquivalent.length > 0) {
             [keys addObject:(NSButton *)view];
         }
+        if (is_picker_shortcut(view)) {
+            [pick_shortcuts addObject:(NSButton *)view];
+        }
+        if ([view isKindOfClass:NSSegmentedControl.class] &&
+            [action_name(view) isEqualToString:@"clotPick:"]) {
+            picker = (NSSegmentedControl *)view;
+        }
     }
+    // Every popover content tree has the real picker and five 1x1
+    // accessibility-hidden Command+1..5 carriers that mirror its enabled state.
+    if (picker != nil) {
+        if (pick_shortcuts.count != 5) {
+            failf("picker has %lu picker shortcut carriers, expected 5",
+                  (unsigned long)pick_shortcuts.count);
+            return false;
+        }
+        if (picker.isEnabled && !picker.acceptsFirstResponder) {
+            failf("enabled picker does not accept first responder");
+            return false;
+        }
+        bool shortcut_hint = picker.isEnabled;
+        if ([picker.accessibilityHelp containsString:@"⌘1–⌘5"] != shortcut_hint) {
+            failf("picker help shortcut hint mismatch (enabled %d)", picker.isEnabled ? 1 : 0);
+            return false;
+        }
+        if ([root.accessibilityHelp containsString:@"⌘1–⌘5"] != shortcut_hint) {
+            failf("root help shortcut hint mismatch (enabled %d)", picker.isEnabled ? 1 : 0);
+            return false;
+        }
+        NSMutableSet<NSNumber *> *seen_tags = [NSMutableSet set];
+        for (NSButton *b in pick_shortcuts) {
+            long index = (long)b.tag - 11220;
+            if (index < 0 || index >= 5) {
+                failf("picker shortcut has out-of-range tag %ld", (long)b.tag);
+                return false;
+            }
+            if ([seen_tags containsObject:@(b.tag)]) {
+                failf("duplicate picker shortcut tag %ld", (long)b.tag);
+                return false;
+            }
+            [seen_tags addObject:@(b.tag)];
+            NSString *want_key = [NSString stringWithFormat:@"%ld", index + 1];
+            if (![b.keyEquivalent isEqualToString:want_key]) {
+                failf("picker shortcut tag %ld key is \"%s\", expected \"%s\"",
+                      (long)b.tag, b.keyEquivalent.UTF8String, want_key.UTF8String);
+                return false;
+            }
+            if (b.keyEquivalentModifierMask != NSEventModifierFlagCommand) {
+                failf("picker shortcut %s modifier mask is %lu, expected Command only",
+                      want_key.UTF8String, (unsigned long)b.keyEquivalentModifierMask);
+                return false;
+            }
+            if (b.isEnabled != picker.isEnabled) {
+                failf("picker shortcut %s enabled=%d but picker enabled=%d",
+                      want_key.UTF8String, b.isEnabled ? 1 : 0, picker.isEnabled ? 1 : 0);
+                return false;
+            }
+            if (b.alphaValue != 0 || !b.refusesFirstResponder || b.isAccessibilityElement) {
+                failf("picker shortcut %s must be hidden from accessibility", want_key.UTF8String);
+                return false;
+            }
+            long value = 80 + index * 5;
+            NSString *want_label = [NSString stringWithFormat:@"Select %ld%% limit", value];
+            if (![a11y_label(b) isEqualToString:want_label]) {
+                failf("picker shortcut %s label is \"%s\", expected \"%s\"",
+                      want_key.UTF8String, a11y_label(b).UTF8String, want_label.UTF8String);
+                return false;
+            }
+            if (![b.accessibilityHelp containsString:[NSString stringWithFormat:@"⌘%ld", index + 1]] ||
+                ![b.accessibilityHelp containsString:@"explicit confirmation"]) {
+                failf("picker shortcut %s needs shortcut and explicit-confirmation help",
+                      want_key.UTF8String);
+                return false;
+            }
+            if (![b.toolTip containsString:@"explicit confirmation"]) {
+                failf("picker shortcut %s needs explicit-confirmation tooltip", want_key.UTF8String);
+                return false;
+            }
+        }
+    } else if (pick_shortcuts.count != 0) {
+        failf("picker shortcut carriers exist without an actual picker");
+        return false;
+    }
+
     ClotKeyProbe *probe = [ClotKeyProbe new];
     for (NSButton *b in keys) {
         b.target = probe;
         b.action = @selector(takeKey:);
+    }
+    for (NSButton *b in pick_shortcuts) {
+        // An unmodified number must never select a limit.
+        NSString *key = b.keyEquivalent ?: @"";
+        NSEvent *unmodified = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+            modifierFlags:0 timestamp:1 windowNumber:0 context:nil
+            characters:key charactersIgnoringModifiers:key isARepeat:NO keyCode:0];
+        probe.count = 0;
+        probe.sender = nil;
+        BOOL handled_unmodified = [root performKeyEquivalent:unmodified];
+        if (handled_unmodified || probe.count != 0) {
+            failf("picker shortcut %s responded without Command", key.UTF8String);
+            return false;
+        }
     }
     for (NSButton *b in keys) {
         if ((b.keyEquivalentModifierMask & NSEventModifierFlagCommand) == 0) { continue; }

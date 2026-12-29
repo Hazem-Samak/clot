@@ -23,3 +23,24 @@ priv fn unique_service(class_name: std.ffi.CStr) -> Option<u32> needs { DetailSy
     }
     .Some(first)
 }
+
+/// Reads the approximate raw-capacity percentage from one verified, unique, current
+/// AppleSmartBattery service's BatteryData registry dictionary. The whole pair and its
+/// corroborating mAh capacities come from the same dictionary copy. Read-only: no writes,
+/// no SMC and no fallback to another source. Any missing, mistyped, out-of-range,
+/// scale-mismatched or contradictory value returns None.
+priv fn raw_battery_level() -> Option<u64> needs { PowerSourcesSys, DetailSys, PopSys } {
+    let .Some(battery) = unique_service(c"AppleSmartBattery") else { return .None }
+    defer release_io_object(battery)
+    if !registry_battery_installed(battery) { return .None }
+    let .Some(data) = copy_registry_property(battery, c"BatteryData") else { return .None }
+    defer PowerSourcesSys.cf_release(data)
+    if PowerSourcesSys.cf_get_type_id(data) != PowerSourcesSys.cf_dictionary_get_type_id() {
+        return .None
+    }
+    let raw_current = read_integer_key(data, c"AppleRawCurrentCapacity")
+    let raw_max = read_integer_key(data, c"AppleRawMaxCapacity")
+    let full_charge = read_integer_key(data, c"FullChargeCapacity")
+    let design_capacity = read_integer_key(data, c"DesignCapacity")
+    raw_level_percent(raw_current, raw_max, full_charge, design_capacity)
+}

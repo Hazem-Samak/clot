@@ -1,6 +1,6 @@
 # Charging policy simulations
 
-This directory is a separate, isolated Blood package (`name: "policy"`, Blood 0.0.22). It has no entry point, no FFI, no dependencies and no executable. It does not call the reader, CLI, monitor, IOKit, CoreFoundation, SMC or any helper, and it has no hardware or command effects. The CLI and menu-bar apps exclude it. `./menubar/build.sh --test` runs all 128 tests in a separate temporary package.
+This directory is a separate, isolated Blood package (`name: "policy"`, Blood 0.0.22). It has no entry point, no FFI, no dependencies and no executable. It does not call the reader, CLI, monitor, IOKit, CoreFoundation, SMC or any helper, and it has no hardware or command effects. The CLI and menu-bar apps exclude it. `./menubar/build.sh --test` runs all 147 tests in a separate temporary package.
 
 ```sh
 cd policy
@@ -8,6 +8,21 @@ BLOOD_OFFLINE=1 BLOOD_TOOLCHAIN_AUTO=0 blood check
 BLOOD_OFFLINE=1 BLOOD_TOOLCHAIN_AUTO=0 blood test --dev --engine native
 BLOOD_OFFLINE=1 BLOOD_TOOLCHAIN_AUTO=0 blood test --release --engine native
 ```
+
+## Controller verification
+
+`driver.blood` accepts typed requests and per-operation grants. One step can
+ask the injected service to execute once or read back a pending operation.
+Only a fresh matching generation, target and owner can confirm a controller
+state. The confirmation says nothing about measured current or enforcement.
+`supervised_step` also checks an independent registration, heartbeat, lid,
+source continuity and a separate expiry guarantee. Discharge carries its
+target, floor and duration. A conflict or timeout requires review and cannot
+trigger an automatic rewrite. A real actuator would still have to stop itself
+safely through crashes, sleep, disconnects and missed heartbeats.
+
+The only service implementation is the in-memory test layer. No live grant
+issuer, timer or administrator transport exists in this package.
 
 ## Weekly departures and calibration
 

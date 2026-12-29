@@ -20,6 +20,9 @@ priv extern service PopSys {
     fn reminder_set(minutes: i64, weekday: i64, target: i64) = "clot_reminder_set";
     fn reminder_status() -> i64 = "clot_reminder_status";
     fn reminder_minutes_left(minutes: i64, weekday: i64, target: i64) -> i64 = "clot_reminder_minutes_left";
+    // Separate three-slot charging planner bridge (legacy reminder stays independent).
+    fn plan_set(slot: i64, enabled: bool, weekday: i64, hour: i64, minute: i64, title: Obj, body: Obj) = "clot_plan_set";
+    fn plan_status(slot: i64) -> i64 = "clot_plan_status";
 
     @objc("integerValue") fn integer_value(text: Obj) -> i64
     @objc_class("NSPopUpButton") fn popup_cls() -> Obj
@@ -90,6 +93,8 @@ priv extern service PopSys {
     @objc("sizeToFit") fn popui_size_to_fit(control: Obj)
     @objc("frame") fn popui_frame(view: Obj) -> OverviewRect
     @objc("setAccessibilityElement:") fn popui_set_accessibility_element(obj: Obj, flag: bool)
+    @objc("setAlphaValue:") fn popui_set_alpha(obj: Obj, value: f64)
+    @objc("setRefusesFirstResponder:") fn popui_refuse_first_responder(control: Obj, flag: bool)
     @objc("setAccessibilityHelp:") fn popui_set_accessibility_help(obj: Obj, help: Obj)
     @objc("setMaximumNumberOfLines:") fn popui_set_max_lines(label: Obj, lines: i64)
 
@@ -116,6 +121,8 @@ priv extern service PopSys {
     @objc("makeKeyAndOrderFront:") fn raise_window(window: Obj, sender: Obj)
     @objc("isVisible") fn window_visible(window: Obj) -> bool
     @objc("window") fn owner_window(control: Obj) -> Option<Obj>
+    @objc("firstResponder") fn first_responder(window: Obj) -> Obj
+    @objc("makeFirstResponder:") fn make_first_responder(window: Obj, responder: Obj) -> bool
     @objc("performClose:") fn close_settings(window: Obj, sender: Obj)
     @objc("accessibilityDisplayShouldReduceMotion") fn reduce_motion(workspace: Obj) -> bool
     @objc("setAnimationBehavior:") fn window_animation(window: Obj, behavior: i64)

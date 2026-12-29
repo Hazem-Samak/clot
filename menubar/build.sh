@@ -57,7 +57,7 @@ stage_build() {
         if [ "$POPOVER" = 1 ]; then
             cp "$REPO/menubar/popover/notifications.m" "$REPO/menubar/popover/history_file.m" "$STAGE/"
             variant="$variant menubar/preview/onboarding_model.blood"
-            for unit in package content surface selection limit_watch_model guide controls preferences preferences_view window_presentation appearance appearance_model history history_model health_model insights_model history_store history_io history_protection history_navigation history_view insights insights_view trends_model trends_view load_model runtime_model charge_time_model charge_time power power_model pack_service pack_temperature pack_temperature_model capacity_reader live_power power_view departure_model cycles_model flow_model alerts alerts_model heat_model alerts_view reminder reminder_view reminder_model onboarding_view onboarding; do
+            for unit in package content surface coach coach_model coach_view planner_model planner planner_view raw_level_model selection limit_watch_model guide controls preferences preferences_view window_presentation appearance appearance_model history history_model health_model insights_model history_store history_io history_protection history_navigation history_view insights insights_view trends_model trends_view load_model runtime_model charge_time_model charge_time power power_model pack_service pack_temperature pack_temperature_model capacity_reader live_power power_view departure_model cycles_model flow_model alerts alerts_model heat_model alerts_view reminder reminder_view reminder_model onboarding_view onboarding; do
                 variant="$variant menubar/popover/$unit.blood"
             done
         else
@@ -175,7 +175,7 @@ check_imports() {
     bad=$(awk -v preview="$PREVIEW" -v popover="$POPOVER" '
         BEGIN { ok = "^(IOPSCopyPowerSourcesInfo|IOPSCopyPowerSourcesList|IOPSGetPowerSourceDescription|IOPSGetProvidingPowerSourceType|IOPSNotificationCreateRunLoopSource)$" }
         preview && /^(IOServiceMatching|IOServiceGetMatchingService|IORegistryEntryCreateCFProperty|IOObjectRelease)$/ { next }
-        popover && /^(IOServiceGetMatchingServices|IOIteratorNext|IOIteratorIsValid)$/ { next }
+        popover && /^(IOPSCopyExternalPowerAdapterDetails|IOServiceGetMatchingServices|IOIteratorNext|IOIteratorIsValid)$/ { next }
         $0 ~ /^IO/ && $0 !~ ok { print; next }
         !preview && /OBJC_CLASS_\$_(SMAppService|NSUserDefaults)$/ { print; next }
         !popover && /OBJC_CLASS_\$_UN(UserNotificationCenter|NotificationRequest|MutableNotificationContent|CalendarNotificationTrigger)$/ { print; next }
@@ -312,7 +312,7 @@ test_mode() {
     cp "$REPO/menubar/popover/history_store.blood" "$REPO/menubar/popover/history_store_tests.blood" "$STAGE/"
     cp "$REPO/menubar/popover/history_protection.blood" "$REPO/menubar/popover/history_protection_tests.blood" "$STAGE/"
     cp "$REPO/menubar/preview/estimate_model.blood" "$REPO/menubar/preview/estimate_tests.blood" "$STAGE/"
-    for f in cycles flow power alerts load runtime charge_time reminder departure limit_watch trends pack_temperature heat; do
+    for f in coach planner raw_level cycles flow power alerts load runtime charge_time reminder departure limit_watch trends pack_temperature heat; do
         cp "$REPO/menubar/popover/${f}_model.blood" "$REPO/menubar/popover/${f}_tests.blood" "$STAGE/"
     done
     cp "$REPO/menubar/popover/selection.blood" "$REPO/menubar/popover/selection_tests.blood" "$STAGE/"
@@ -320,16 +320,16 @@ test_mode() {
     cp "$REPO/menubar/popover/connected_tests.blood" "$STAGE/"
     cp "$WORK/src/package.blood" "$REPO/battery.blood" "$STAGE/"
     cp "$REPO/menubar/popover/charge_time.blood" "$REPO/menubar/popover/charge_time_hint_tests.blood" "$STAGE/"
-    test_suite 454
+    test_suite 498
     # Keep the simulated policy in its own package, outside all app and CLI builds.
     STAGE="$WORK/policy-tests"; mkdir "$STAGE"
     for f in package policy policy_tests engine engine_tests thermal thermal_matrix_tests \
             top_up top_up_tests discharge discharge_tests ownership_tests schedule schedule_tests session_tests \
             coordinator coordinator_tests coordination_tests completion_tests \
-            weekly weekly_tests calibration calibration_tests; do
+            weekly weekly_tests calibration calibration_tests driver driver_tests; do
         cp "$REPO/policy/$f.blood" "$STAGE/"
     done
-    test_suite 128
+    test_suite 147
     # The standalone administrator diagnostic is never installed or run here.
     STAGE="$WORK/controller"; mkdir "$STAGE"
     for f in package main reader reader_tests recovery recovery_tests; do
@@ -337,6 +337,7 @@ test_mode() {
     done
     test_suite 20
     sh "$REPO/controller/fixtures/test.sh"
+    sh "$REPO/controller/fixtures/record-store/test.sh"
     run blood build --release -o "$WORK/ClotInspect"
     nm -u "$WORK/ClotInspect" > "$WORK/inspect-imports"
     grep -q '_CFPreferencesCopyMultiple$' "$WORK/inspect-imports" || die "missing diagnostic reader"
@@ -356,6 +357,7 @@ test_mode() {
         sh "$REPO/menubar/experimental/panel/fixtures/test.sh" "$mode"
         sh "$REPO/menubar/experimental/panel/fixtures/unplugged/test.sh" "$mode"
         sh "$REPO/menubar/experimental/panel/fixtures/review/test.sh" "$mode"
+        sh "$REPO/menubar/popover/fixtures/adapter/test.sh" "$mode"
         sh "$REPO/menubar/popover/fixtures/pack-service/test.sh" "$mode"
         sh "$REPO/menubar/popover/fixtures/window-presentation/test.sh" "$mode"
         sh "$REPO/menubar/popover/fixtures/history-io/test.sh" "$mode"

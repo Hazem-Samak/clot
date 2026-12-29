@@ -1,0 +1,1015 @@
+namespace policy
+
+// Offline tests for the driver boundary. No live capability, FFI, hardware or
+// real filesystem access is used. The fake service uses only the in-memory
+// MemFs provider and records every execute/verify call in order.
+
+priv fn drv_config() -> DriverConfig {
+    DriverConfig { pending_deadline_s: 10u64 }
+}
+
+priv fn drv_config_for(deadline_s: u64) -> DriverConfig {
+    DriverConfig { pending_deadline_s: deadline_s }
+}
+
+priv fn drv_input(now_s: u64) -> DriverInput {
+    DriverInput { now_s, request: .None, capability: .None }
+}
+
+priv fn drv_request(
+    now_s: u64,
+    request: DriverRequest,
+    capability: DriverCapability,
+) -> DriverInput {
+    let input = drv_input(now_s)
+    input.request = .Some(request)
+    input.capability = .Some(capability)
+    input
+}
+
+priv fn drv_step(state: DriverState, input: DriverInput) -> DriverDecision needs { DriverService } {
+    driver_step(state, drv_config(), input)
+}
+
+priv fn drv_limit_cap(limit_pct: u64, expires_at_s: u64) -> DriverCapability {
+    DriverCapability.SetSavedLimit { limit_pct, expires_at_s }
+}
+
+priv fn drv_hold_cap(token: OwnershipToken, expires_at_s: u64) -> DriverCapability {
+    DriverCapability.HoldCharging { token, expires_at_s }
+}
+
+priv fn drv_resume_cap(token: OwnershipToken, expires_at_s: u64) -> DriverCapability {
+    DriverCapability.ResumeCharging { token, expires_at_s }
+}
+
+priv fn drv_top_up_cap(token_id: u64, baseline_limit: u64, expires_at_s: u64) -> DriverCapability {
+    DriverCapability.BeginTemporaryFull(TopUpCapability {
+        verified_os_expiry: true,
+        safe_cancellation: true,
+        token_id,
+        baseline_limit,
+        expires_at_s,
+    })
+}
+
+priv fn drv_cancel_top_up_cap(token_id: u64, expires_at_s: u64) -> DriverCapability {
+    DriverCapability.CancelTemporaryFull { token_id, expires_at_s }
+}
+
+priv fn drv_discharge_cap(
+    owner: DischargeOwner,
+    config: DischargeConfig,
+    expires_at_s: u64,
+) -> DriverCapability {
+    DriverCapability.BeginDischarge(DischargeCapability {
+        assumed_verified: true,
+        owner,
+        config,
+        expires_at_s,
+    })
+}
+
+priv fn drv_end_discharge_cap(owner: DischargeOwner, expires_at_s: u64) -> DriverCapability {
+    DriverCapability.EndDischarge { owner, expires_at_s }
+}
+
+priv fn drv_take_forward(decision: CoordinatorDecision) -> CoordinatorForward {
+    match decision.forward {
+        .Some(value) => value,
+        .None => CoordinatorForward.TopUp(TopUpIntent.None),
+    }
+}
+
+priv fn drv_take_setpoint(decision: DriverDecision) -> ExecutableSetpoint {
+    match decision.setpoint {
+        .Some(value) => value.clone(),
+        .None => ExecutableSetpoint {
+            capability: drv_limit_cap(0, 0),
+            generation: 0u64,
+            operation: DriverOperation.SetSavedLimit(0u64),
+            deadline_s: 0u64,
+        },
+    }
+}
+
+priv fn drv_begin_hold() -> DriverDecision needs { DriverService } {
+    let pause = coord_start_pause(0u64, 1u64, 1u64)
+    let forward = drv_take_forward(pause)
+    let capability = drv_hold_cap(OwnershipToken { session_id: 1u64, request_id: 1u64 }, 100u64)
+    drv_step(DriverState.initial(80u64), drv_request(
+        0u64, DriverRequest.Coordinated(forward), capability,
+    ))
+}
+
+// ----- Deterministic recording fake over in-memory MemFs -----
+
+@derive(Copy, Eq, Show)
+priv struct DrvFakeHw {
+    saved_limit: u64,
+    controller_kind: u64,
+    id1: u64,
+    id2: u64,
+    generation: u64,
+}
+
+priv fn drv_fake_write_hw(
+    saved_limit: u64,
+    controller_kind: u64,
+    id1: u64,
+    id2: u64,
+    generation: u64,
+) needs { std.sys.Fs } {
+    let out: Vec<u8> = Vec.with_capacity(40u64)
+    out.push_u64_le(saved_limit)
+    out.push_u64_le(controller_kind)
+    out.push_u64_le(id1)
+    out.push_u64_le(id2)
+    out.push_u64_le(generation)
+    std.sys.Fs.write("driver_hw", out) ?? ()
+}
+
+priv fn drv_fake_hw() -> DrvFakeHw needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read("driver_hw") ?? Vec.new<u8>()
+    if raw.len() != 40u64 {
+        return DrvFakeHw { saved_limit: 0u64, controller_kind: 0u64, id1: 0u64, id2: 0u64, generation: 0u64 }
+    }
+    DrvFakeHw {
+        saved_limit: std.bytes.load_u64_le(raw, 0u64),
+        controller_kind: std.bytes.load_u64_le(raw, 8u64),
+        id1: std.bytes.load_u64_le(raw, 16u64),
+        id2: std.bytes.load_u64_le(raw, 24u64),
+        generation: std.bytes.load_u64_le(raw, 32u64),
+    }
+}
+
+priv fn drv_fake_reset(saved_limit: u64) needs { std.sys.Fs } {
+    drv_fake_write_hw(saved_limit, 0u64, 0u64, 0u64, 0u64)
+    std.sys.Fs.write("driver_ack", std.bytes.of_str("accepted")) ?? ()
+    std.sys.Fs.write("driver_fresh", std.bytes.of_str("fresh")) ?? ()
+    std.sys.Fs.write("driver_log", std.bytes.of_str("")) ?? ()
+}
+
+priv fn drv_fake_set_ack(mode: str) needs { std.sys.Fs } {
+    std.sys.Fs.write("driver_ack", std.bytes.of_str(mode)) ?? ()
+}
+
+priv fn drv_fake_set_freshness(mode: str) needs { std.sys.Fs } {
+    std.sys.Fs.write("driver_fresh", std.bytes.of_str(mode)) ?? ()
+}
+
+priv fn drv_fake_log_read() -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text("driver_log") ?? ""
+}
+
+priv fn drv_fake_log(entry: str) needs { std.sys.Fs } {
+    let log = drv_fake_log_read()
+    std.sys.Fs.write("driver_log", std.bytes.of_str("$log$entry")) ?? ()
+}
+
+priv fn drv_operation_label(operation: DriverOperation) -> str {
+    match operation {
+        .SetSavedLimit(_) => "set_limit",
+        .HoldCharging(_) => "hold",
+        .ResumeCharging(_) => "resume",
+        .BeginTemporaryFull { .. } => "temp_full",
+        .CancelTemporaryFull(_) => "cancel_top_up",
+        .BeginDischarge(_) => "discharge",
+        .EndDischarge(_) => "stop_discharge",
+    }
+}
+
+// Records calls in order, then models the accepted controller state for the
+// next verify readback. Tests may overwrite the model to simulate external edits.
+layer DriverService.Fake: DriverService needs { std.sys.Fs } {
+    fn execute(setpoint: ExecutableSetpoint) -> DriverServiceAck {
+        let label = drv_operation_label(setpoint.operation)
+        drv_fake_log("execute $label g${setpoint.generation};")
+        let ack = std.sys.Fs.read_text("driver_ack") ?? "accepted"
+        if ack == "refused" { return DriverServiceAck.Refused }
+        if ack == "ambiguous" { return DriverServiceAck.Ambiguous }
+        let hw = drv_fake_hw()
+        match setpoint.operation {
+            .SetSavedLimit(limit_pct) => {
+                drv_fake_write_hw(limit_pct, 0u64, 0u64, 0u64, setpoint.generation)
+            }
+            .HoldCharging(token) => {
+                drv_fake_write_hw(
+                    hw.saved_limit, 1u64, token.session_id, token.request_id, setpoint.generation,
+                )
+            }
+            .ResumeCharging(_) => {
+                drv_fake_write_hw(hw.saved_limit, 0u64, 0u64, 0u64, setpoint.generation)
+            }
+            .BeginTemporaryFull { token_id, .. } => {
+                drv_fake_write_hw(hw.saved_limit, 2u64, token_id, 0u64, setpoint.generation)
+            }
+            .CancelTemporaryFull(_) => {
+                drv_fake_write_hw(hw.saved_limit, 0u64, 0u64, 0u64, setpoint.generation)
+            }
+            .BeginDischarge(owner) => {
+                drv_fake_write_hw(
+                    hw.saved_limit, 3u64, owner.owner_id, owner.session_id, setpoint.generation,
+                )
+            }
+            .EndDischarge(_) => {
+                drv_fake_write_hw(hw.saved_limit, 0u64, 0u64, 0u64, setpoint.generation)
+            }
+        }
+        DriverServiceAck.Accepted
+    }
+
+    fn verify(query: DriverVerifyQuery) -> DriverReadback {
+        let label = drv_operation_label(query.operation)
+        drv_fake_log("verify $label g${query.generation};")
+        let hw = drv_fake_hw()
+        let controller = match hw.controller_kind {
+            0u64 => DriverControllerReadback.Clear,
+            1u64 => DriverControllerReadback.ChargeHeld(
+                OwnershipToken { session_id: hw.id1, request_id: hw.id2 },
+            ),
+            2u64 => DriverControllerReadback.TemporaryFull(hw.id1),
+            3u64 => DriverControllerReadback.Discharging(
+                DischargeOwner { owner_id: hw.id1, session_id: hw.id2 },
+            ),
+            _ => DriverControllerReadback.Unknown,
+        }
+        let freshness_mode = std.sys.Fs.read_text("driver_fresh") ?? "fresh"
+        let freshness = if freshness_mode == "stale" {
+            Freshness.Stale
+        } else if freshness_mode == "unknown" {
+            Freshness.Unknown
+        } else {
+            Freshness.Fresh
+        }
+        DriverReadback {
+            freshness,
+            generation: hw.generation,
+            saved_limit: .Some(hw.saved_limit),
+            controller,
+        }
+    }
+}
+
+// ----- Typed registry and policy-output mapping -----
+
+test "driver capability registry is exact per operation and default denies mismatches" {
+    let owner = DischargeOwner { owner_id: 7u64, session_id: 41u64 }
+    let config = DischargeConfig { floor: 20u64, target: 80u64, duration_s: 30u64 }
+    let token = OwnershipToken { session_id: 1u64, request_id: 1u64 }
+    let limit_op = DriverOperation.SetSavedLimit(85u64)
+    let limit_cap = drv_limit_cap(85u64, 100u64)
+    assert driver_operation_kind(limit_op) == DriverCapabilityKind.SetSavedLimit
+    assert driver_capability_kind(limit_cap) == DriverCapabilityKind.SetSavedLimit
+    assert driver_capability_matches(limit_cap, limit_op)
+    assert !driver_capability_matches(drv_limit_cap(80u64, 100u64), limit_op)
+    assert driver_check_capability(0u64, 80u64, limit_cap, limit_op).is_none()
+
+    let hold_op = DriverOperation.HoldCharging(token)
+    let hold_cap = drv_hold_cap(token, 100u64)
+    assert driver_capability_kind(hold_cap) == .HoldCharging
+    assert driver_capability_matches(hold_cap, hold_op)
+    assert !driver_capability_matches(drv_hold_cap(
+        OwnershipToken { session_id: 1u64, request_id: 2u64 }, 100u64,
+    ), hold_op)
+    let resume_op = DriverOperation.ResumeCharging(
+        OwnershipToken { session_id: 1u64, request_id: 2u64 },
+    )
+    let resume_cap = drv_resume_cap(OwnershipToken { session_id: 1u64, request_id: 2u64 }, 100u64)
+    assert driver_capability_kind(resume_cap) == .ResumeCharging
+    assert driver_capability_matches(resume_cap, resume_op)
+    assert !driver_capability_matches(hold_cap, resume_op)
+
+    let top_op = DriverOperation.BeginTemporaryFull {
+        token_id: 42u64, baseline_limit: 80u64, expires_at_s: 600u64,
+    }
+    let top_cap = drv_top_up_cap(42u64, 80u64, 600u64)
+    assert driver_operation_kind(top_op) == .BeginTemporaryFull
+    assert driver_capability_kind(top_cap) == .BeginTemporaryFull
+    assert driver_capability_matches(top_cap, top_op)
+    assert !driver_capability_matches(drv_top_up_cap(42u64, 80u64, 601u64), top_op)
+    assert driver_check_capability(0u64, 80u64, top_cap, top_op).is_none()
+    assert driver_check_capability(0u64, 85u64, top_cap, top_op) == .Some(.BaselineMismatch)
+    assert driver_check_capability(596u64, 80u64, top_cap, top_op) == .Some(.InvalidCapability)
+    assert driver_check_capability(600u64, 80u64, top_cap, top_op) == .Some(.CapabilityExpired)
+
+    let cancel_op = DriverOperation.CancelTemporaryFull(42u64)
+    let cancel_cap = drv_cancel_top_up_cap(42u64, 600u64)
+    assert driver_capability_kind(cancel_cap) == .CancelTemporaryFull
+    assert driver_capability_matches(cancel_cap, cancel_op)
+    assert !driver_capability_matches(drv_cancel_top_up_cap(41u64, 600u64), cancel_op)
+
+    let start_op = DriverOperation.BeginDischarge(owner)
+    let start_cap = drv_discharge_cap(owner, config, 60u64)
+    assert driver_operation_kind(start_op) == .BeginDischarge
+    assert driver_capability_kind(start_cap) == .BeginDischarge
+    assert driver_capability_matches(start_cap, start_op)
+    assert driver_check_capability(0u64, 80u64, start_cap, start_op).is_none()
+    assert driver_check_capability(60u64, 80u64, start_cap, start_op) == .Some(.CapabilityExpired)
+    let end_op = DriverOperation.EndDischarge(owner)
+    let end_cap = drv_end_discharge_cap(owner, 60u64)
+    assert driver_capability_kind(end_cap) == .EndDischarge
+    assert driver_capability_matches(end_cap, end_op)
+    assert !driver_capability_matches(end_cap, start_op)
+
+    assert !driver_capability_matches(limit_cap, DriverOperation.BeginDischarge(owner))
+    assert !driver_capability_matches(start_cap, DriverOperation.SetSavedLimit(80u64))
+    assert !driver_capability_matches(top_cap, DriverOperation.SetSavedLimit(100u64))
+    assert driver_check_capability(0u64, 80u64, limit_cap, DriverOperation.BeginDischarge(owner))
+        == .Some(.CapabilityMismatch)
+
+    let unverified = DriverCapability.BeginTemporaryFull(TopUpCapability {
+        verified_os_expiry: false,
+        safe_cancellation: true,
+        token_id: 42u64,
+        baseline_limit: 80u64,
+        expires_at_s: 600u64,
+    })
+    assert driver_check_capability(0u64, 80u64, unverified, top_op) == .Some(.InvalidCapability)
+    let bad_owner = DischargeOwner { owner_id: 0u64, session_id: 41u64 }
+    let bad_cap = drv_discharge_cap(bad_owner, config, 60u64)
+    assert driver_capability_matches(bad_cap, DriverOperation.BeginDischarge(bad_owner))
+    assert driver_check_capability(0u64, 80u64, bad_cap, DriverOperation.BeginDischarge(bad_owner))
+        == .Some(.InvalidCapability)
+}
+
+test "driver maps coordinator and session outputs without inventing policy" {
+    let token = OwnershipToken { session_id: 1u64, request_id: 1u64 }
+    let pause = driver_operation_from_forward(CoordinatorForward.Charge(ChargeRequest {
+        session_id: 1u64, request_id: 1u64, kind: RequestKind.Pause,
+    }))
+    assert pause == .Some(DriverOperation.HoldCharging(token))
+    let resume = driver_operation_from_request(DriverRequest.Charge(ChargeRequest {
+        session_id: 1u64, request_id: 2u64, kind: RequestKind.Resume,
+    }))
+    assert resume == .Some(DriverOperation.ResumeCharging(
+        OwnershipToken { session_id: 1u64, request_id: 2u64 },
+    ))
+
+    let top = driver_operation_from_forward(CoordinatorForward.TopUp(
+        TopUpIntent.Propose(42u64, 80u64, 600u64),
+    ))
+    assert top == .Some(DriverOperation.BeginTemporaryFull {
+        token_id: 42u64, baseline_limit: 80u64, expires_at_s: 600u64,
+    })
+    assert top != .Some(DriverOperation.SetSavedLimit(100u64))
+    let cancel = driver_operation_from_request(DriverRequest.TopUp(TopUpIntent.Cancel(42u64)))
+    assert cancel == .Some(DriverOperation.CancelTemporaryFull(42u64))
+    assert driver_operation_from_request(DriverRequest.TopUp(TopUpIntent.None)).is_none()
+
+    let owner = discharge_test_owner()
+    let start = driver_operation_from_forward(CoordinatorForward.Discharge(
+        DischargeIntent.StartSession(owner),
+    ))
+    assert start == .Some(DriverOperation.BeginDischarge(owner))
+    let stop = driver_operation_from_request(DriverRequest.Discharge(
+        DischargeIntent.StopSession(owner),
+    ))
+    assert stop == .Some(DriverOperation.EndDischarge(owner))
+    assert driver_operation_from_request(DriverRequest.Discharge(DischargeIntent.None)).is_none()
+
+    assert driver_operation_from_request(DriverRequest.SetSavedLimit(70u64))
+        == .Some(DriverOperation.SetSavedLimit(70u64))
+    assert driver_operation_from_request(DriverRequest.SetSavedLimit(70u64))
+        != .Some(DriverOperation.BeginDischarge(owner))
+}
+
+// ----- Held/resumed sailing charge, temporary full, discharge and setpoint -----
+
+test "hold then resume follow coordinator outputs with execute before verify" {
+    provide { std.sys.MemFs } {
+        provide { DriverService.Fake } {
+            drv_fake_reset(80u64)
+            let pause = coord_start_pause(0u64, 1u64, 1u64)
+            assert pause.forward is .Some(_)
+            let token = OwnershipToken { session_id: 1u64, request_id: 1u64 }
+            let hold_input = drv_request(
+                0u64,
+                DriverRequest.Coordinated(drv_take_forward(pause)),
+                drv_hold_cap(token, 100u64),
+            )
+            let issued = drv_step(DriverState.initial(80u64), hold_input)
+            assert issued.phase is .Pending(_)
+            assert issued.refusal.is_none()
+            assert issued.confirmation.is_none()
+            assert issued.setpoint is .Some(_)
+            let setpoint = drv_take_setpoint(issued)
+            assert setpoint.generation == 1u64
+            assert setpoint.operation == DriverOperation.HoldCharging(token)
+            assert drv_fake_log_read() == "execute hold g1;"
+            // Acceptance alone proves no actual hardware confirmation yet.
+            let held = drv_step(issued.state, drv_input(1u64))
+            assert held.setpoint.is_none()
+            assert held.confirmation == .Some(DriverConfirmation.ChargingHeld(token))
+            assert held.phase == DriverPhase.Active(DriverActive.ChargeHeld(token))
+            assert drv_fake_log_read() == "execute hold g1;verify hold g1;"
+
+            let active = coord_active_pause(0u64, 1u64, 1u64)
+            let resume_input = coord_owner_input(2u64, coord_owner_charge(1u64, 1u64))
+            resume_input.charge = .Some(coord_resume(1u64, 2u64))
+            let policy_resume = coordinator_step(active.state, coord_config(), resume_input)
+            assert policy_resume.forward is .Some(_)
+            let resume_token = OwnershipToken { session_id: 1u64, request_id: 2u64 }
+            let resume_request = drv_request(
+                2u64,
+                DriverRequest.Coordinated(drv_take_forward(policy_resume)),
+                drv_resume_cap(resume_token, 100u64),
+            )
+            let resume_issued = drv_step(held.state, resume_request)
+            assert resume_issued.phase is .Pending(_)
+            assert resume_issued.confirmation.is_none()
+            assert drv_take_setpoint(resume_issued).generation == 2u64
+            assert drv_fake_log_read()
+                == "execute hold g1;verify hold g1;execute resume g2;"
+            let resumed = drv_step(resume_issued.state, drv_input(3u64))
+            assert resumed.phase == DriverPhase.Idle
+            assert resumed.confirmation == .Some(DriverConfirmation.ChargingResumed)
+            assert drv_fake_log_read()
+                == "execute hold g1;verify hold g1;execute resume g2;verify resume g2;"
+            assert drv_fake_hw().saved_limit == 80u64
+        }
+    }
+}
+
+test "temporary full starts and cancels as temporary, never persistent 100 or set_limit" {
+    provide { std.sys.MemFs } {
+        provide { DriverService.Fake } {
+            drv_fake_reset(80u64)
+            let start = coord_start_top_up(0u64, 42u64)
+            assert start.forward is .Some(_)
+            let start_request = drv_request(
+                0u64,
+                DriverRequest.Coordinated(drv_take_forward(start)),
+                drv_top_up_cap(42u64, 80u64, 1000u64),
+            )
+            let issued = drv_step(DriverState.initial(80u64), start_request)
+            assert issued.phase is .Pending(_)
+            assert issued.confirmation.is_none()
+            let setpoint = drv_take_setpoint(issued)
+            assert setpoint.operation == DriverOperation.BeginTemporaryFull {
+                token_id: 42u64, baseline_limit: 80u64, expires_at_s: 1000u64,
+            }
+            assert setpoint.operation != DriverOperation.SetSavedLimit(100u64)
+            assert drv_fake_log_read() == "execute temp_full g1;"
+
+            let active = drv_step(issued.state, drv_input(1u64))
+            assert active.phase == DriverPhase.Active(DriverActive.TemporaryFull(42u64))
+            assert active.confirmation == .Some(DriverConfirmation.TemporaryFullActive {
+                token_id: 42u64, baseline_limit: 80u64,
+            })
+            assert drv_fake_hw().saved_limit == 80u64
+            assert drv_fake_log_read() == "execute temp_full g1;verify temp_full g1;"
+
+            let clearing = coord_clearing_top_up(0u64, 42u64)
+            assert clearing.forward is .Some(_)
+            let cancel_request = drv_request(
+                2u64,
+                DriverRequest.Coordinated(drv_take_forward(clearing)),
+                drv_cancel_top_up_cap(42u64, 1000u64),
+            )
+            let cancel_issued = drv_step(active.state, cancel_request)
+            assert cancel_issued.phase is .Pending(_)
+            assert cancel_issued.confirmation.is_none()
+            let cancel_setpoint = drv_take_setpoint(cancel_issued)
+            assert cancel_setpoint.operation == DriverOperation.CancelTemporaryFull(42u64)
+            assert cancel_setpoint.generation == 2u64
+            let released = drv_step(cancel_issued.state, drv_input(3u64))
+            assert released.phase == DriverPhase.Idle
+            assert released.confirmation == .Some(DriverConfirmation.TemporaryFullReleased {
+                token_id: 42u64, baseline_limit: 80u64,
+            })
+            assert drv_fake_hw().saved_limit == 80u64
+            assert drv_fake_log_read()
+                == "execute temp_full g1;verify temp_full g1;execute cancel_top_up g2;verify cancel_top_up g2;"
+            assert !drv_fake_log_read().contains("set_limit")
+        }
+    }
+}
+
+test "discharge start and stop keep saved limit unchanged and verify in order" {
+    provide { std.sys.MemFs } {
+        provide { DriverService.Fake } {
+            drv_fake_reset(80u64)
+            let owner = discharge_test_owner()
+            let config = discharge_test_config()
+            let request = discharge_test_request(owner, config, 60u64)
+            let started = discharge_start(
+                DischargeState.Idle, request, discharge_test_sample(0u64, 90u64))
+            assert started.intent == DischargeIntent.StartSession(owner)
+            let start_input = drv_request(
+                0u64,
+                DriverRequest.Discharge(started.intent),
+                drv_discharge_cap(owner, config, 60u64),
+            )
+            let issued = drv_step(DriverState.initial(80u64), start_input)
+            assert issued.phase is .Pending(_)
+            assert issued.confirmation.is_none()
+            let setpoint = drv_take_setpoint(issued)
+            assert setpoint.operation == DriverOperation.BeginDischarge(owner)
+            assert drv_fake_log_read() == "execute discharge g1;"
+            let active = drv_step(issued.state, drv_input(1u64))
+            assert active.phase == DriverPhase.Active(DriverActive.Discharge(owner))
+            assert active.confirmation == .Some(DriverConfirmation.DischargeActive(owner))
+            assert drv_fake_hw().saved_limit == 80u64
+            assert drv_fake_log_read() == "execute discharge g1;verify discharge g1;"
+
+            let running = discharge_step(started.state, discharge_test_own_sample(owner, 1u64, 89u64))
+            assert running.state is .Active(_)
+            let stopping = discharge_step(running.state, discharge_test_own_sample(owner, 2u64, 79u64))
+            assert stopping.intent == DischargeIntent.StopSession(owner)
+            let stop_input = drv_request(
+                2u64,
+                DriverRequest.Discharge(stopping.intent),
+                drv_end_discharge_cap(owner, 70u64),
+            )
+            let stop_issued = drv_step(active.state, stop_input)
+            assert stop_issued.phase is .Pending(_)
+            assert stop_issued.confirmation.is_none()
+            assert drv_take_setpoint(stop_issued).operation == DriverOperation.EndDischarge(owner)
+            let stopped = drv_step(stop_issued.state, drv_input(3u64))
+            assert stopped.phase == DriverPhase.Idle
+            assert stopped.confirmation == .Some(DriverConfirmation.DischargeInactive(owner))
+            assert drv_fake_hw().saved_limit == 80u64
+            assert drv_fake_hw().controller_kind == 0u64
+            assert drv_fake_log_read()
+                == "execute discharge g1;verify discharge g1;execute stop_discharge g2;verify stop_discharge g2;"
+        }
+    }
+}
+
+test "lower saved setpoint issues only set_limit, never active discharge" {
+    provide { std.sys.MemFs } {
+        provide { DriverService.Fake } {
+            drv_fake_reset(80u64)
+            let input = drv_request(
+                0u64,
+                DriverRequest.SetSavedLimit(70u64),
+                drv_limit_cap(70u64, 100u64),
+            )
+            let issued = drv_step(DriverState.initial(80u64), input)
+            assert issued.phase is .Pending(_)
+            assert issued.confirmation.is_none()
+            assert drv_take_setpoint(issued).operation == DriverOperation.SetSavedLimit(70u64)
+            let applied = drv_step(issued.state, drv_input(1u64))
+            assert applied.phase == DriverPhase.Idle
+            assert applied.confirmation == .Some(DriverConfirmation.SavedLimitObserved(70u64))
+            assert DriverState.saved_limit(applied.state) == 70u64
+            assert drv_fake_hw().saved_limit == 70u64
+            assert drv_fake_hw().controller_kind == 0u64
+            assert drv_fake_log_read() == "execute set_limit g1;verify set_limit g1;"
+            assert !drv_fake_log_read().contains("discharge")
+        }
+    }
+}
+
+// ----- Default denial and no blind retry/restore -----
+
+test "missing, mismatched, expired, invalid and Top Up-as-limit capabilities never call the service" {
+    provide { std.sys.MemFs } {
+        provide { DriverService.Fake } {
+            drv_fake_reset(80u64)
+            let state = DriverState.initial(80u64)
+            let request = DriverRequest.SetSavedLimit(70u64)
+            let no_cap = drv_step(state, DriverInput {
+                now_s: 0u64, request: .Some(request), capability: .None,
+            })
+            assert no_cap.refusal == .Some(.NoCapability)
+            assert no_cap.phase == DriverPhase.Idle
+            assert no_cap.setpoint.is_none()
+
+            let wrong = drv_step(state, drv_request(
+                0u64, request, drv_hold_cap(OwnershipToken { session_id: 1u64, request_id: 1u64 }, 100u64),
+            ))
+            assert wrong.refusal == .Some(.CapabilityMismatch)
+            assert wrong.phase == DriverPhase.Idle
+
+            let expired = drv_step(state, drv_request(0u64, request, drv_limit_cap(70u64, 0u64)))
+            assert expired.refusal == .Some(.CapabilityExpired)
+
+            let zero = drv_step(state, drv_request(
+                0u64, DriverRequest.SetSavedLimit(0u64), drv_limit_cap(0u64, 100u64),
+            ))
+            assert zero.refusal == .Some(.InvalidCapability)
+
+            let top_up_as_limit = drv_step(state, drv_request(
+                0u64,
+                DriverRequest.TopUp(TopUpIntent.Propose(42u64, 80u64, 600u64)),
+                drv_limit_cap(100u64, 1000u64),
+            ))
+            assert top_up_as_limit.refusal == .Some(.CapabilityMismatch)
+
+            let limit_as_discharge = drv_step(state, drv_request(
+                0u64,
+                DriverRequest.SetSavedLimit(70u64),
+                drv_discharge_cap(discharge_test_owner(), discharge_test_config(), 60u64),
+            ))
+            assert limit_as_discharge.refusal == .Some(.CapabilityMismatch)
+
+            let baseline = drv_step(state, drv_request(
+                0u64,
+                DriverRequest.TopUp(TopUpIntent.Propose(42u64, 85u64, 600u64)),
+                drv_top_up_cap(42u64, 85u64, 600u64),
+            ))
+            assert baseline.refusal == .Some(.BaselineMismatch)
+
+            let none_intent = drv_step(state, drv_request(
+                0u64,
+                DriverRequest.TopUp(TopUpIntent.None),
+                drv_top_up_cap(42u64, 80u64, 600u64),
+            ))
+            assert none_intent.refusal == .Some(.InvalidRequest)
+
+            assert drv_fake_log_read() == ""
+            assert drv_fake_hw().saved_limit == 80u64
+        }
+    }
+}
+
+test "emergency conflict and explicit external edit latch review without restore" {
+    provide { std.sys.MemFs } {
+        provide { DriverService.Fake } {
+            drv_fake_reset(80u64)
+            let issued = drv_begin_hold()
+            assert issued.phase is .Pending(_)
+            let conflict = drv_input(1u64)
+            conflict.emergency_conflict = true
+            let reviewed = drv_step(issued.state, conflict)
+            assert reviewed.phase == DriverPhase.Review(.EmergencyConflict)
+            assert reviewed.setpoint.is_none() && reviewed.confirmation.is_none()
+            assert drv_fake_log_read() == "execute hold g1;"
+            let later = drv_step(reviewed.state, drv_request(
+                2u64,
+                DriverRequest.SetSavedLimit(70u64),
+                drv_limit_cap(70u64, 100u64),
+            ))
+            assert later.phase == DriverPhase.Review(.EmergencyConflict)
+            assert drv_fake_log_read() == "execute hold g1;"
+            assert drv_fake_hw().saved_limit == 80u64
+
+            drv_fake_reset(80u64)
+            let issued_edit = drv_begin_hold()
+            let edit = drv_input(1u64)
+            edit.external_edit = true
+            let edited = drv_step(issued_edit.state, edit)
+            assert edited.phase == DriverPhase.Review(.ExternalEdit)
+            assert edited.confirmation.is_none()
+            assert drv_fake_log_read() == "execute hold g1;"
+            let again = drv_step(edited.state, drv_input(2u64))
+            assert again.phase == DriverPhase.Review(.ExternalEdit)
+            assert drv_fake_log_read() == "execute hold g1;"
+        }
+    }
+}
+
+test "cancellation and interruption flags latch review without service calls" {
+    provide { std.sys.MemFs } {
+        provide { DriverService.Fake } {
+            drv_fake_reset(80u64)
+            let issued = drv_begin_hold()
+            let cancel = drv_input(1u64)
+            cancel.cancelled = true
+            let cancelled = drv_step(issued.state, cancel)
+            assert cancelled.phase == DriverPhase.Review(.Cancelled)
+            assert cancelled.setpoint.is_none() && cancelled.confirmation.is_none()
+            assert drv_fake_log_read() == "execute hold g1;"
+            let later = drv_step(cancelled.state, drv_input(2u64))
+            assert later.phase == DriverPhase.Review(.Cancelled)
+            assert drv_fake_log_read() == "execute hold g1;"
+
+            drv_fake_reset(80u64)
+            let second = drv_begin_hold()
+            let interrupt = drv_input(1u64)
+            interrupt.interrupted = true
+            let interrupted = drv_step(second.state, interrupt)
+            assert interrupted.phase == DriverPhase.Review(.Interrupted)
+            assert interrupted.confirmation.is_none()
+            assert drv_fake_log_read() == "execute hold g1;"
+            let after = drv_step(interrupted.state, drv_input(2u64))
+            assert after.phase == DriverPhase.Review(.Interrupted)
+            assert drv_fake_log_read() == "execute hold g1;"
+        }
+    }
+}
+
+test "readback external edit leaves the external limit untouched and never retries" {
+    provide { std.sys.MemFs } {
+        provide { DriverService.Fake } {
+            drv_fake_reset(80u64)
+            let issued = drv_begin_hold()
+            assert drv_fake_log_read() == "execute hold g1;"
+            // Another actor changes the persistent limit; controller stays clear.
+            drv_fake_write_hw(75u64, 0u64, 0u64, 0u64, 1u64)
+            let verified = drv_step(issued.state, drv_input(1u64))
+            assert verified.phase == DriverPhase.Review(.ExternalEdit)
+            assert verified.setpoint.is_none() && verified.confirmation.is_none()
+            assert verified.refusal.is_none()
+            assert drv_fake_hw().saved_limit == 75u64
+            assert drv_fake_log_read() == "execute hold g1;verify hold g1;"
+            let later = drv_step(verified.state, drv_request(
+                2u64, DriverRequest.SetSavedLimit(80u64), drv_limit_cap(80u64, 100u64),
+            ))
+            assert later.phase == DriverPhase.Review(.ExternalEdit)
+            assert drv_fake_hw().saved_limit == 75u64
+            assert drv_fake_log_read() == "execute hold g1;verify hold g1;"
+        }
+    }
+}
+
+test "stale generation, stale readback and foreign owner fail closed without retry" {
+    provide { std.sys.MemFs } {
+        provide { DriverService.Fake } {
+            drv_fake_reset(80u64)
+            let issued = drv_begin_hold()
+            drv_fake_write_hw(80u64, 1u64, 1u64, 1u64, 99u64)
+            let stale_gen = drv_step(issued.state, drv_input(1u64))
+            assert stale_gen.phase == DriverPhase.Review(.StaleGeneration)
+            assert stale_gen.confirmation.is_none()
+            assert drv_fake_log_read() == "execute hold g1;verify hold g1;"
+            let later = drv_step(stale_gen.state, drv_input(2u64))
+            assert later.phase == DriverPhase.Review(.StaleGeneration)
+            assert drv_fake_log_read() == "execute hold g1;verify hold g1;"
+
+            drv_fake_reset(80u64)
+            let second = drv_begin_hold()
+            drv_fake_set_freshness("stale")
+            let stale = drv_step(second.state, drv_input(1u64))
+            assert stale.phase == DriverPhase.Review(.VerificationFailed)
+            assert stale.confirmation.is_none()
+            assert drv_fake_log_read() == "execute hold g1;verify hold g1;"
+            let after = drv_step(stale.state, drv_input(2u64))
+            assert after.phase == DriverPhase.Review(.VerificationFailed)
+            assert drv_fake_log_read() == "execute hold g1;verify hold g1;"
+
+            drv_fake_reset(80u64)
+            let third = drv_begin_hold()
+            // Generation matches but a different owner holds the pause.
+            drv_fake_write_hw(80u64, 1u64, 2u64, 1u64, 1u64)
+            let foreign = drv_step(third.state, drv_input(1u64))
+            assert foreign.phase == DriverPhase.Review(.ForeignOwner)
+            assert foreign.confirmation.is_none()
+            assert drv_fake_log_read() == "execute hold g1;verify hold g1;"
+        }
+    }
+}
+
+test "service refusal and ambiguity never retry or restore" {
+    provide { std.sys.MemFs } {
+        provide { DriverService.Fake } {
+            drv_fake_reset(80u64)
+            drv_fake_set_ack("refused")
+            let refused = drv_step(DriverState.initial(80u64), drv_request(
+                0u64, DriverRequest.SetSavedLimit(85u64), drv_limit_cap(85u64, 100u64),
+            ))
+            assert refused.phase == DriverPhase.Review(.ServiceRefused)
+            assert refused.setpoint is .Some(_)
+            assert refused.confirmation.is_none()
+            assert drv_fake_hw().saved_limit == 80u64
+            assert drv_fake_log_read() == "execute set_limit g1;"
+            let after_refused = drv_step(refused.state, drv_input(1u64))
+            assert after_refused.phase == DriverPhase.Review(.ServiceRefused)
+            assert drv_fake_log_read() == "execute set_limit g1;"
+
+            drv_fake_reset(80u64)
+            drv_fake_set_ack("ambiguous")
+            let ambiguous = drv_step(DriverState.initial(80u64), drv_request(
+                0u64, DriverRequest.SetSavedLimit(85u64), drv_limit_cap(85u64, 100u64),
+            ))
+            assert ambiguous.phase == DriverPhase.Review(.ServiceAmbiguous)
+            assert ambiguous.confirmation.is_none()
+            assert drv_fake_hw().saved_limit == 80u64
+            assert drv_fake_log_read() == "execute set_limit g1;"
+            let after_ambiguous = drv_step(ambiguous.state, drv_input(1u64))
+            assert after_ambiguous.phase == DriverPhase.Review(.ServiceAmbiguous)
+            assert drv_fake_log_read() == "execute set_limit g1;"
+        }
+    }
+}
+
+test "duplicate pending request and competing request never reach the service again" {
+    provide { std.sys.MemFs } {
+        provide { DriverService.Fake } {
+            drv_fake_reset(80u64)
+            let issued = drv_begin_hold()
+            assert drv_fake_log_read() == "execute hold g1;"
+            let pause = coord_start_pause(0u64, 1u64, 1u64)
+            let repeat = drv_request(
+                1u64,
+                DriverRequest.Coordinated(drv_take_forward(pause)),
+                drv_hold_cap(OwnershipToken { session_id: 1u64, request_id: 1u64 }, 100u64),
+            )
+            let duplicate = drv_step(issued.state, repeat)
+            assert duplicate.phase == DriverPhase.Review(.DuplicateRequest)
+            assert duplicate.setpoint.is_none() && duplicate.confirmation.is_none()
+            assert drv_fake_log_read() == "execute hold g1;"
+            let later = drv_step(duplicate.state, drv_input(2u64))
+            assert later.phase == DriverPhase.Review(.DuplicateRequest)
+            assert drv_fake_log_read() == "execute hold g1;"
+
+            drv_fake_reset(80u64)
+            let second = drv_begin_hold()
+            let competing = drv_request(
+                1u64, DriverRequest.SetSavedLimit(70u64), drv_limit_cap(70u64, 100u64),
+            )
+            let overlap = drv_step(second.state, competing)
+            assert overlap.phase == DriverPhase.Review(.OwnershipConflict)
+            assert overlap.confirmation.is_none()
+            assert drv_fake_log_read() == "execute hold g1;"
+        }
+    }
+}
+
+test "missed deadline, changed deadline and non-increasing time fail closed" {
+    provide { std.sys.MemFs } {
+        provide { DriverService.Fake } {
+            drv_fake_reset(80u64)
+            let issued = drv_begin_hold()
+            let missed = drv_step(issued.state, drv_input(10u64))
+            assert missed.phase == DriverPhase.Review(.DeadlineMissed)
+            assert missed.setpoint.is_none() && missed.confirmation.is_none()
+            assert drv_fake_log_read() == "execute hold g1;"
+            let later = drv_step(missed.state, drv_input(11u64))
+            assert later.phase == DriverPhase.Review(.DeadlineMissed)
+            assert drv_fake_log_read() == "execute hold g1;"
+
+            drv_fake_reset(80u64)
+            let second = drv_begin_hold()
+            let changed = driver_step(
+                second.state, drv_config_for(20u64), drv_input(1u64))
+            assert changed.phase == DriverPhase.Review(.InvalidConfig)
+            assert changed.confirmation.is_none()
+            assert drv_fake_log_read() == "execute hold g1;"
+
+            drv_fake_reset(80u64)
+            let third = drv_begin_hold()
+            let regressed = drv_step(third.state, drv_input(0u64))
+            assert regressed.phase == DriverPhase.Review(.TimeUncertain)
+            assert regressed.confirmation.is_none()
+            assert drv_fake_log_read() == "execute hold g1;"
+
+            drv_fake_reset(80u64)
+            let fourth = drv_begin_hold()
+            let duplicate_time = drv_step(fourth.state, drv_input(0u64))
+            assert duplicate_time.phase == DriverPhase.Review(.TimeUncertain)
+            assert drv_fake_log_read() == "execute hold g1;"
+        }
+    }
+}
+
+test "cancel and stop need verified matching active ownership" {
+    provide { std.sys.MemFs } {
+        provide { DriverService.Fake } {
+            drv_fake_reset(80u64)
+            let cancel_idle = drv_step(DriverState.initial(80u64), drv_request(
+                0u64,
+                DriverRequest.TopUp(TopUpIntent.Cancel(42u64)),
+                drv_cancel_top_up_cap(42u64, 100u64),
+            ))
+            assert cancel_idle.phase == DriverPhase.Review(.OwnershipConflict)
+            assert cancel_idle.setpoint.is_none()
+            let resume_idle = drv_step(DriverState.initial(80u64), drv_request(
+                0u64,
+                DriverRequest.Charge(ChargeRequest {
+                    session_id: 1u64, request_id: 2u64, kind: RequestKind.Resume,
+                }),
+                drv_resume_cap(OwnershipToken { session_id: 1u64, request_id: 2u64 }, 100u64),
+            ))
+            assert resume_idle.phase == DriverPhase.Review(.OwnershipConflict)
+            assert drv_fake_log_read() == ""
+
+            // Start a verified Top Up, then reject a mismatched cancel token.
+            let start = coord_start_top_up(0u64, 42u64)
+            let issued = drv_step(DriverState.initial(80u64), drv_request(
+                0u64,
+                DriverRequest.Coordinated(drv_take_forward(start)),
+                drv_top_up_cap(42u64, 80u64, 1000u64),
+            ))
+            let active = drv_step(issued.state, drv_input(1u64))
+            assert active.phase == DriverPhase.Active(DriverActive.TemporaryFull(42u64))
+            let wrong_cancel = drv_step(active.state, drv_request(
+                2u64,
+                DriverRequest.TopUp(TopUpIntent.Cancel(43u64)),
+                drv_cancel_top_up_cap(43u64, 1000u64),
+            ))
+            assert wrong_cancel.phase == DriverPhase.Review(.ForeignOwner)
+            assert wrong_cancel.confirmation.is_none()
+            assert drv_fake_log_read() == "execute temp_full g1;verify temp_full g1;"
+            assert drv_fake_hw().controller_kind == 2u64
+
+            // A resume token older than the verified hold token is stale.
+            drv_fake_reset(80u64)
+            let hold_token = OwnershipToken { session_id: 1u64, request_id: 2u64 }
+            let hold = drv_step(DriverState.initial(80u64), drv_request(
+                0u64,
+                DriverRequest.Charge(ChargeRequest {
+                    session_id: 1u64, request_id: 2u64, kind: RequestKind.Pause,
+                }),
+                drv_hold_cap(hold_token, 100u64),
+            ))
+            let held = drv_step(hold.state, drv_input(1u64))
+            assert held.phase == DriverPhase.Active(DriverActive.ChargeHeld(hold_token))
+            let stale = drv_step(held.state, drv_request(
+                2u64,
+                DriverRequest.Charge(ChargeRequest {
+                    session_id: 1u64, request_id: 1u64, kind: RequestKind.Resume,
+                }),
+                drv_resume_cap(OwnershipToken { session_id: 1u64, request_id: 1u64 }, 100u64),
+            ))
+            assert stale.phase == DriverPhase.Review(.OwnershipConflict)
+            assert stale.setpoint.is_none()
+            assert drv_fake_log_read() == "execute hold g1;verify hold g1;"
+        }
+    }
+}
+
+priv fn drv_observe(now: u64) -> DriverObservation {
+    DriverObservation { at_s: now, heartbeat_s: now, saved: .Some(80), registered: .Some(80),
+        owner: .Clear, level: .Some(85), lid_open: true, stable_power: true, awake: true, independent_expiry: true }
+}
+
+test "supervised driver blocks interrupted, stale, conflicting and incomplete inputs before execution" {
+    provide { std.sys.MemFs } {
+        provide { DriverService.Fake } {
+            drv_fake_reset(80)
+            let input = drv_request(10, .SetSavedLimit(85), drv_limit_cap(85, 100))
+            for i in 0..12 {
+                let s = drv_observe(10)
+                match i {
+                    0 => { s.at_s = 9 }
+                    1 => { s.lid_open = false }
+                    2 => { s.heartbeat_s = 4 }
+                    3 => { s.heartbeat_s = 11 }
+                    4 => { s.owner = .Unknown }
+                    5 => { s.registered = .Some(90) }
+                    6 => { s.saved = .None }
+                    7 => { s.stable_power = false }
+                    8 => { s.awake = false }
+                    9 => { s.level = .None }
+                    10 => { s.level = .Some(101) }
+                    _ => { s.independent_expiry = false }
+                }
+                let stopped = supervised_step(DriverState.initial(80), drv_config(), input, s)
+                assert stopped.phase is .Review(_)
+                assert supervised_step(stopped.state, drv_config(), input, drv_observe(10)).phase == stopped.phase
+            }
+            assert drv_fake_log_read() == ""
+        }
+    }
+}
+
+test "supervised driver requires independent registration before readback" {
+    provide { std.sys.MemFs } {
+        provide { DriverService.Fake } {
+            drv_fake_reset(80)
+            let input = drv_request(10, .SetSavedLimit(85), drv_limit_cap(85, 100))
+            let issued = supervised_step(DriverState.initial(80), drv_config(), input, drv_observe(10))
+            assert issued.phase is .Pending(_)
+            let reading = drv_observe(11)
+            reading.saved = .Some(85)
+            let conflict = supervised_step(issued.state, drv_config(), drv_input(11), reading)
+            assert conflict.phase == .Review(.ExternalEdit)
+            assert drv_fake_log_read() == "execute set_limit g1;"
+            reading.registered = .Some(85)
+            let verified = supervised_step(issued.state, drv_config(), drv_input(11), reading)
+            assert verified.phase == .Idle
+            assert verified.confirmation == .Some(.SavedLimitObserved(85))
+        }
+    }
+}
+
+test "active ownership cannot outlive its grant or a missed heartbeat" {
+    provide { std.sys.MemFs } {
+        provide { DriverService.Fake } {
+            drv_fake_reset(80)
+            let held = drv_step(drv_begin_hold().state, drv_input(1))
+            let sample = drv_observe(7)
+            sample.owner = .ChargeHeld(OwnershipToken { session_id: 1, request_id: 1 })
+            assert supervised_step(held.state, drv_config(), drv_input(7), sample).phase == .Review(.TimeUncertain)
+            assert drv_step(held.state, drv_input(100)).phase == .Review(.DeadlineMissed)
+            assert drv_fake_log_read() == "execute hold g1;verify hold g1;"
+        }
+    }
+}
+
+test "discharge binds its safety configuration and blocks entry at reserve" {
+    provide { std.sys.MemFs } {
+        provide { DriverService.Fake } {
+            drv_fake_reset(80)
+            let owner = discharge_test_owner()
+            let config = discharge_test_config()
+            let grant = drv_discharge_cap(owner, config, 60)
+            let input = drv_request(0, .Discharge(.StartSession(owner)), grant)
+            let s = drv_observe(0)
+            s.level = .Some(config.target)
+            assert supervised_step(DriverState.initial(80), drv_config(), input, s).phase == .Review(.EmergencyConflict)
+            assert drv_fake_log_read() == ""
+            s.level = .Some(99)
+            let issued = supervised_step(DriverState.initial(80), drv_config(), input, s)
+            assert drv_take_setpoint(issued).capability == grant
+            let low = drv_observe(1)
+            low.owner = .Discharging(owner)
+            low.level = .Some(config.target)
+            assert supervised_step(issued.state, drv_config(), drv_input(1), low).phase == .Review(.EmergencyConflict)
+            assert drv_fake_log_read() == "execute discharge g1;"
+        }
+    }
+}

@@ -46,3 +46,14 @@ cannot trigger a retry or restoration. There is no recovery daemon.
 imports and exercises real CoreFoundation values against an in-memory
 fixture. It never opens the live store. The complete offline test command
 is `./menubar/build.sh --test` from the repository root.
+
+### Recovery storage fixture
+
+`record_store.blood.in` is deliberately excluded from ClotInspect. The
+offline `fixtures/record-store/test.sh` stages it with test bindings for
+an ordinary user's temporary directories. The fixture simulates privileged
+ownership and faults around real Darwin file operations. It checks a fixed
+leaf, exclusive creation, file and directory sync, identity and checksum,
+including partial files, links, incompatible permissions and failed reads.
+A matching journal cannot prove that a controller owns a setting or that a
+physical operation succeeded. No installed recovery service uses these files.

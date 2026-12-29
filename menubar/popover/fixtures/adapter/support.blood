@@ -1,0 +1,37 @@
+namespace clot
+
+// Offline fixture support: only the declarations and unused registry helpers
+// needed to compile production power.blood without live IOKit or IOPowerSources.
+priv const K_IO_MAIN_PORT_DEFAULT: u32 = 0u32
+
+priv extern service DetailSys {
+    fn cf_number_is_float_type(number: std.ffi.Ptr<u8>) -> u8 = "CFNumberIsFloatType";
+    fn io_service_matching(class_name: std.ffi.CStr) -> Option<std.ffi.Ptr<u8>> = "fixture_io_service_matching";
+    fn io_service_get_matching_service(main_port: u32, matching: std.ffi.Ptr<u8>) -> u32 = "fixture_io_service_get_matching_service";
+    fn io_registry_entry_create_cf_property(entry: u32, key: std.ffi.Ptr<u8>, allocator: Option<std.ffi.Ptr<u8>>, options: u32) -> Option<std.ffi.Ptr<u8>> = "fixture_io_registry_entry_create_cf_property";
+    fn io_object_release(object: u32) -> i32 = "fixture_io_object_release";
+}
+
+priv fn read_integer_value(value: std.ffi.Ptr<u8>) -> Option<i64> needs { PowerSourcesSys, DetailSys } {
+    .None
+}
+
+priv fn read_integer_key(dictionary: std.ffi.Ptr<u8>, key: std.ffi.CStr) -> Option<i64> needs { PowerSourcesSys, DetailSys } {
+    .None
+}
+
+priv fn copy_registry_property(service: u32, key: std.ffi.CStr) -> Option<std.ffi.Ptr<u8>> needs { PowerSourcesSys, DetailSys } {
+    .None
+}
+
+priv fn registry_battery_installed(service: u32) -> bool needs { PowerSourcesSys, DetailSys } {
+    false
+}
+
+priv fn release_io_object(object: u32) needs { DetailSys } {
+    let _ = DetailSys.io_object_release(object)
+}
+
+priv fn registry_cycle_count(service: u32) -> Option<i64> needs { PowerSourcesSys, DetailSys } {
+    .None
+}
