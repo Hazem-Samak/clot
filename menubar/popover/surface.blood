@@ -33,6 +33,7 @@ priv struct Surface {
     live_adapter: AdapterSnapshot,
     opening: bool,
     reader: Obj,
+    comparison: LimitComparison,
     opened: u64,
     current: u64,
     choice: u64,
@@ -54,7 +55,7 @@ priv fn empty_surface() -> Surface {
         charge_trend: empty_charge_trend(),
         cycles: empty_cycles(), power: no_power_snapshot(), power_time: .None, live_load: .None,
         live_battery: .None, live_adapter: no_adapter_snapshot(), opening: false,
-        settings: null_obj(), pop: null_obj(), reader: null_obj(),
+        settings: null_obj(), pop: null_obj(), reader: null_obj(), comparison: no_comparison(),
         alerts: null_obj(), planner: null_obj(), insights: null_obj(), insights_trends: false, trends_day: .None,
         onboarding: null_obj(), onboarding_step: 0u64, alert_prefs: default_alerts(), alert_session: empty_alert_session(),
         heat: default_heat(), heat_session: empty_heat(), heat_centi: .None,
@@ -237,13 +238,14 @@ priv fn surface_hint(p: Platform, now: u64) -> str {
     if p.surface.current == CURRENT_UNSUPPORTED {
         return "Limits unavailable on this Mac or OS"
     }
+    if p.surface.reader.raw != 0 && p.surface.opened == 0 { return "Waiting for previous check to finish" }
     if p.surface.current == 1 { return "" }
     if reported_limit(p.surface.current) is .Some(_) {
         if !reported_limit_fresh(p.surface.current, p.state.stale, p.observed_ns, p.surface.blocked, p.surface.opened, now) {
             if !current_session(p.surface.opened, now) { return "Refresh to review a new limit" }
             return "Refresh to check battery status"
         }
-        return REPORTED_LIMIT_STATUS
+        return registration_hint(p.surface.current, p.state.reading.external_power, p.surface.comparison)
     }
     if !offered(p.surface.current) { return "Couldn’t read charge limit · Try Refresh" }
     if !current_session(p.surface.opened, now) { return "Refresh to review a new limit" }
@@ -386,26 +388,59 @@ priv fn schedule_result(observer: Obj, task: Obj) needs { ClotSys, PopSys } {
     PopSys.schedule(observer, ClotSys.sel_register_name(c"clotReadFinished:").raw, task, 0.08f64)
 }
 
-priv fn surface_result(ptr: std.ffi.Ptr<u8>, task: Obj) needs { ClotSys, PopSys, ClotLauncherSys, OverviewSys, SettingsSys, DetailSys, PowerSourcesSys, std.Unsafe } {
+priv fn surface_result(ptr: std.ffi.Ptr<u8>, task: Obj) needs { ClotSys, PopSys, ClotLauncherSys, OverviewSys, SettingsSys, DetailSys, PowerSourcesSys, std.Unsafe, std.mem.Arena } {
     let p = read_platform(ptr)
     if task.raw == 0 || task.raw != p.surface.reader.raw { return }
     let now = ClotSys.clock_monotonic_ns(CLOCK_MONOTONIC_ID)
     let running = ClotLauncherSys.is_running(task)
     let timely = limit_reader_current(p.surface.opened, now)
-    if running && timely {
-        schedule_result(p.observer, task)
+    if running {
+        if timely {
+            schedule_result(p.observer, task)
+        } else {
+            // Leave the read-only task retained for NSTaskDidTerminateNotification.
+            // No further timer, overlapping reader or late result is allowed.
+            invalidate_limit(mut p.surface)
+            write_platform(ptr, p)
+            update_surface(ptr)
+        }
         return
     }
-    let value = if running || !timely || p.surface.blocked { 0u64 } else {
-        read_result(ClotLauncherSys.termination_status(task), PopSys.exit_reason(task))
-    }
-    p.surface.reader = null_obj()
-    p.surface.current = value
-    p.surface.choice = if offered(value) { value } else { 0u64 }
-    // A result arriving after dismissal should not consume the next visible comparison.
+    let allowed = timely && !p.surface.blocked && p.alive
+    let code = if allowed { ClotLauncherSys.termination_status(task) } else { 2i32 }
+    let reason = if allowed { PopSys.exit_reason(task) } else { 0i64 }
     let visible = p.surface.pop.raw != 0 && PopSys.shown(p.surface.pop)
     let reliable = limit_context_current(p.state.stale, p.observed_ns, p.surface.blocked, p.surface.opened, now)
-    observe_limit(mut p.surface.limit_watch, value, visible && timely && reliable)
+    let prior = p.surface.comparison
+    let valid = reader_can_publish(prior.power, p.state.reading.external_power, visible, reliable, allowed)
+    let next = next_comparison(prior, code, reason, p.state.reading.external_power, valid)
+    p.surface.reader = null_obj()
+    p.surface.comparison = next
+
+    // Only the first PowerUI result can enter the normal picker path. A
+    // registration child can never supply a saved or selectable value.
+    let value = if valid && prior.step == .Idle { read_result(code, reason) } else { 0u64 }
+    if next.step == .Registration || next.step == .Confirm {
+        let registration = next.step == .Registration
+        if surface_read_arguments(registration) is .Some(args) {
+            defer ClotSys.objc_release(args)
+            if limit_launch_sibling(.Some(args), registration) is .Some(reader) {
+                p.surface.reader = reader
+                write_platform(ptr, p)
+                ClotSys.objc_release(task)
+                schedule_result(p.observer, reader)
+                return
+            }
+        }
+        // A missing helper cannot attest to a registration. If the second
+        // PowerUI launch failed, also discard the initial observation.
+        p.surface.comparison = no_comparison()
+    } else if next.step == .Finished {
+        value = next.saved
+    }
+    p.surface.current = value
+    p.surface.choice = if offered(value) { value } else { 0u64 }
+    observe_limit(mut p.surface.limit_watch, value, valid)
     prime_alerts(mut p.surface, p.state)
     write_platform(ptr, p)
     ClotSys.objc_release(task)
@@ -469,9 +504,7 @@ priv fn acknowledge_limit(this: std.ffi.Ptr<u8>, sender: Obj) needs { ClotSys, C
     if !valid { return }
     live.extension_busy = false
     live.surface.blocked = !cleared
-    live.surface.opened = 0
-    live.surface.current = 0
-    live.surface.choice = 0
+    invalidate_limit(mut live.surface)
     write_platform(active, live)
     if approved && !cleared {
         show_alert("Warning still active", "Clot couldn’t verify the review file. Check Battery Settings and close any other copies of Clot.")
@@ -486,7 +519,20 @@ priv fn surface_open(ptr: std.ffi.Ptr<u8>, button: Obj, refresh: bool) needs { C
         PopSys.dismiss(initial.surface.pop)
         return
     }
-    if refresh && initial.surface.reader.raw != 0 { return }
+    // On rapid reopen, never adopt an earlier window's reading. A previous
+    // child may have exited before its delayed callback or notification.
+    let previous = initial.surface.reader
+    if previous.raw != 0 {
+        if refresh && initial.surface.opened != 0 { return }
+        if ClotLauncherSys.is_running(previous) {
+            if refresh { return }
+        } else {
+            PopSys.cancel_timer(PopSys.base_class(), initial.observer, ClotSys.sel_register_name(c"clotReadFinished:").raw, previous)
+            initial.surface.reader = null_obj()
+            ClotSys.objc_release(previous)
+        }
+        invalidate_limit(mut initial.surface)
+    }
     // The first accepted snapshot arrives before AppKit presents the popover.
     initial.surface.opening = true
     write_platform(ptr, initial)
@@ -513,18 +559,17 @@ priv fn surface_open(ptr: std.ffi.Ptr<u8>, button: Obj, refresh: bool) needs { C
     // Keep temperature support independent of the limit reader. After an
     // uncertain review, even a manual refresh must leave the limit blank.
     if p.surface.reader.raw == 0 {
-        p.surface.current = 0
-        p.surface.choice = 0
-        p.surface.opened = 0
+        invalidate_limit(mut p.surface)
         p.surface.pack_supported = popover_host_supported()
         if !p.surface.blocked {
             p.surface.opened = ClotSys.clock_monotonic_ns(CLOCK_MONOTONIC_ID)
             if !p.surface.pack_supported {
                 p.surface.current = CURRENT_UNSUPPORTED
-            } else if surface_arguments(false, p.surface) is .Some(args) {
+            } else if surface_read_arguments(false) is .Some(args) {
                 defer ClotSys.objc_release(args)
                 if limit_launch_child(.Some(args)) is .Some(reader) {
                     p.surface.reader = reader
+                    p.surface.comparison.power = p.state.reading.external_power
                     p.surface.current = 1
                     schedule_result(p.observer, reader)
                 }
@@ -551,14 +596,17 @@ priv fn surface_open(ptr: std.ffi.Ptr<u8>, button: Obj, refresh: bool) needs { C
     schedule_power(p)
 }
 
-priv fn surface_arguments(review: bool, s: Surface) -> Option<Obj> needs { ClotSys, OverviewSys, std.mem.Arena } {
+priv fn surface_read_arguments(registration: bool) -> Option<Obj> needs { ClotSys, OverviewSys, std.mem.Arena } {
     let .Some(arr) = surface_new(OverviewSys.ns_mutable_array_cls()) else { return .None }
-    if review {
-        for arg in ["--review", "${s.current}", "${s.choice}", "${s.opened}"] {
-            OverviewSys.add_object(arr, nsstr(arg))
-        }
-    } else {
-        OverviewSys.add_object(arr, nsstr("--read"))
+    let flag = if registration { "--registration" } else { "--read" }
+    OverviewSys.add_object(arr, nsstr(flag))
+    .Some(arr)
+}
+
+priv fn surface_review_arguments(s: Surface) -> Option<Obj> needs { ClotSys, OverviewSys, std.mem.Arena } {
+    let .Some(arr) = surface_new(OverviewSys.ns_mutable_array_cls()) else { return .None }
+    for arg in ["--review", "${s.current}", "${s.choice}", "${s.opened}"] {
+        OverviewSys.add_object(arr, nsstr(arg))
     }
     .Some(arr)
 }
@@ -592,7 +640,7 @@ priv fn surface_review(this: std.ffi.Ptr<u8>, sender: Obj) needs { ClotSys, PopS
     // Keep the observer, whose context is cleared at teardown, across AppKit callbacks.
     let owner = ClotSys.objc_retain(p.observer)
     defer ClotSys.objc_release(owner)
-    let arguments = if ac { surface_check_ac_arguments(s) } else { surface_arguments(true, s) }
+    let arguments = if ac { surface_check_ac_arguments(s) } else { surface_review_arguments(s) }
     let .Some(args) = arguments else { return }
     defer ClotSys.objc_release(args)
     let .Some(active) = platform_from_self(this) else { return }
@@ -608,9 +656,8 @@ priv fn surface_review(this: std.ffi.Ptr<u8>, sender: Obj) needs { ClotSys, PopS
         if !ac_picker_matches(PopSys.choice_index(picker), PopSys.is_enabled(picker)) { return }
     } else if !visible_review_selection(s.choice, PopSys.choice_index(picker), PopSys.is_enabled(picker)) { return }
     if !popover_host_supported() {
+        invalidate_limit(mut live.surface)
         live.surface.current = CURRENT_UNSUPPORTED
-        live.surface.choice = 0
-        live.surface.opened = 0
         write_platform(active, live)
         update_surface(active)
         return
@@ -621,9 +668,7 @@ priv fn surface_review(this: std.ffi.Ptr<u8>, sender: Obj) needs { ClotSys, PopS
         return
     }
     // Dismissal may deliver another action before launch returns.
-    live.surface.current = 0
-    live.surface.choice = 0
-    live.surface.opened = 0
+    invalidate_limit(mut live.surface)
     live.extension_busy = true
     write_platform(active, live)
     PopSys.animate(s.pop, false)
@@ -679,10 +724,8 @@ priv fn surface_review(this: std.ffi.Ptr<u8>, sender: Obj) needs { ClotSys, PopS
 // a change outside Clot must not leave the previous alert target armed.
 priv fn surface_battery_settings(ptr: std.ffi.Ptr<u8>) needs { ClotSys, PopSys, SettingsSys, std.Unsafe, std.mem.Arena } {
     let p = read_platform(ptr)
-    if p.surface.reader.raw != 0 || p.extension_busy || p.extension_task.raw != 0 { return }
-    p.surface.current = 0
-    p.surface.choice = 0
-    p.surface.opened = 0
+    if p.extension_busy || p.extension_task.raw != 0 { return }
+    invalidate_limit(mut p.surface)
     write_platform(ptr, p)
     PopSys.dismiss(p.surface.pop)
     let link = nsstr("x-apple.systempreferences:com.apple.Battery-Settings.extension")
@@ -724,6 +767,18 @@ fn surface_action_imp(this: std.ffi.Ptr<u8>, cmd: Sel, sender: Obj) {
                 PopSys.cancel_timer(PopSys.base_class(), p.observer, ClotSys.sel_register_name(c"clotExpire:").raw, p.surface.pop)
             }
         } else if cmd.raw == ClotSys.sel_register_name(c"clotReviewFinished:").raw {
+            // For an invalidated read, collect the retained task without
+            // inspecting its result. Active readers use their scheduled callback.
+            let reader = p.surface.reader
+            if reader.raw != 0 && p.surface.opened == 0 && PopSys.notification_object(sender).raw == reader.raw &&
+                !ClotLauncherSys.is_running(reader) {
+                PopSys.cancel_timer(PopSys.base_class(), p.observer, ClotSys.sel_register_name(c"clotReadFinished:").raw, reader)
+                p.surface.reader = null_obj()
+                write_platform(ptr, p)
+                ClotSys.objc_release(reader)
+                update_surface(ptr)
+                return
+            }
             if !p.extension_busy && p.extension_task.raw != 0 && PopSys.notification_object(sender).raw == p.extension_task.raw &&
                 !ClotLauncherSys.is_running(p.extension_task) {
                 collect_review(mut p)

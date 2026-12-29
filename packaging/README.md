@@ -121,10 +121,15 @@ not install, launch, register at login or publish anything.
   `Contents/MacOS/ClotLimit`; `--popover` and the CI preview/experimental
   variants must contain an executable arm64 `ClotLimit` with strict
   verification, an ad-hoc signature, no Developer ID authority and identifier
-  `<bundle-id>.limit`.
+  `<bundle-id>.limit`. The `--popover` Phase 10 preview must also contain an
+  executable arm64 `Contents/MacOS/ClotRegistration` with the same strict
+  verification, an ad-hoc signature, no Developer ID authority and identifier
+  `<bundle-id>.registration`; standard, Phase 9 preview and Phase 8.6
+  experimental bundles must not contain `ClotRegistration`.
 - **Deployment target:** the final `Info.plist` must declare macOS 13.0.
-  The script uses `otool -l` to verify that `Clot` and any `ClotLimit`
-  executable each have one macOS `LC_BUILD_VERSION` with `minos 13.0`.
+  The script uses `otool -l` to verify that `Clot`, any `ClotLimit` and any
+  `ClotRegistration` executable each have one macOS `LC_BUILD_VERSION` with
+  `minos 13.0`.
   A newer SDK is fine. These checks catch mismatched build settings.
   Running on older macOS releases still needs separate validation.
 - **Finder icon:** the standard read-only app and `--popover` preview copy
@@ -259,7 +264,7 @@ packaging/build-dmg.sh [--app PATH/Clot.app] [--output DIR] [--version VERSION]
 | `--output DIR` | `dist/` | Output directory. Its parent must already exist; the directory is created if missing. |
 | `--version VERSION` | app's `CFBundleShortVersionString` | Version label for `Clot-<version>.dmg`. Allowed characters: letters, digits, `. _ + -`. |
 | `--sign IDENTITY` | none | Sign the finished DMG with `codesign --timestamp`. Does not re-sign the app. |
-| `--notarize` | off | Submit the DMG with `notarytool --wait`, staple, validate and run a Gatekeeper assessment. Requires `--sign "Developer ID Application: …"`, an app (and nested `ClotLimit`, if present) signed with a Developer ID Application identity, hardened runtime and a secure timestamp, plus notary credentials. |
+| `--notarize` | off | Submit the DMG with `notarytool --wait`, staple, validate and run a Gatekeeper assessment. Requires `--sign "Developer ID Application: …"`, an app (and nested `ClotLimit` and `ClotRegistration`, if present) signed with a Developer ID Application identity, hardened runtime and a secure timestamp, plus notary credentials. |
 | `--keychain-profile N` | `clot-notary` | `notarytool` keychain profile used with `--notarize`. |
 
 What it does:
@@ -287,9 +292,9 @@ What it does:
      mismatched checksums are refused without modifying either file.
    - A missing/foreign app bundle or symlinked app/output/checksum.
    `--notarize` additionally requires `--sign` to name a Developer ID
-   Application identity and requires the app and `ClotLimit` (if present) to
-   carry a Developer ID Application authority, the hardened runtime flag
-   (`(runtime)`) and a secure timestamp.
+   Application identity and requires the app and `ClotLimit` and
+   `ClotRegistration` (if present) to carry a Developer ID Application
+   authority, the hardened runtime flag (`(runtime)`) and a secure timestamp.
 3. Copies the app with `ditto` into a temporary staging directory next to an
    `Applications` symlink, then runs
    `hdiutil create -volname Clot -srcfolder <staging> -ov -format UDZO` into the
@@ -382,8 +387,9 @@ packaging/build-dmg.sh \
 This path has **not** been exercised here: no Developer ID identity or notary
 credentials exist in this workspace. It requires network access to Apple's
 notary service, a `--sign` value beginning with `Developer ID Application:`,
-and an app (and nested `ClotLimit`, if present) signed with a Developer ID
-Application authority, hardened runtime and a secure timestamp. The script
+and an app (and nested `ClotLimit` and `ClotRegistration`, if present) signed
+with a Developer ID Application authority, hardened runtime and a secure
+timestamp. The script
 refuses `--notarize` otherwise. With `--notarize`, the checksum is computed and
 written only after notarization, stapling and Gatekeeper assessment, so the
 published `.sha256` matches the stapled DMG. In a manual workflow where
@@ -450,7 +456,7 @@ resolve to a downloadable release.
 
 | Item | State |
 | --- | --- |
-| `build-local.sh` reviewed-source local build | **Current release path (free, no Apple account):** builds standard (`build/Clot.app`, with Finder icon `Clot.icns`) or `--popover` Phase 10 (`build/Phase-10/Clot.app`, icon plus popover menu-bar templates) with `menubar/build.sh`, reuses exact Blood 0.0.22 or downloads the official pinned toolchain with SHA-256 verification into a cleaned temporary directory, supports `--offline`, verifies the local ad-hoc arm64 bundle (including `ClotLimit` presence/absence, `cmp` of notices/fonts/icon) and never installs/launches/publishes. CI runs `test-build-local.sh` and `--ci` for the offline suite and all four local builds. |
+| `build-local.sh` reviewed-source local build | **Current release path (free, no Apple account):** builds standard (`build/Clot.app`, with Finder icon `Clot.icns`) or `--popover` Phase 10 (`build/Phase-10/Clot.app`, icon plus popover menu-bar templates) with `menubar/build.sh`, reuses exact Blood 0.0.22 or downloads the official pinned toolchain with SHA-256 verification into a cleaned temporary directory, supports `--offline`, verifies the local ad-hoc arm64 bundle (including `ClotLimit` presence/absence, popover-only `ClotRegistration`, `cmp` of notices/fonts/icon) and never installs/launches/publishes. CI runs `test-build-local.sh` and `--ci` for the offline suite and all four local builds. |
 | `build-dmg.sh` local ad-hoc DMG | Parked optional packaging check, not the release plan. Tested locally with the 0.11.9 preview and a removed ad-hoc 0.12.0 smoke test (2,419,518 bytes, 26 December 2026). Refuses output inside the input app, existing DMGs with unexpected files/wrong layout, and wrong/multi-line checksum files. No release DMG exists; ad-hoc images are not distributable or published. |
 | `test-dmg.sh` DMG regression tests | Optional manual offline tests in isolated temp directories; requires mounting temporary disk images with `hdiutil`, so not run in CI by default. |
 | `test-build-local.sh` local-build offline checks | Run in CI before `build-local.sh --ci`; fake shims, no network, no app build or launch. |

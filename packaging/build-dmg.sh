@@ -12,9 +12,10 @@
 #
 # Without --sign/--notarize the script makes a local test image only: the
 # ad-hoc preview app is not notarized and Gatekeeper blocks it on other Macs.
-# --notarize requires the app (and its nested ClotLimit, if present) to be
-# signed with a Developer ID Application identity, hardened runtime and a
-# secure timestamp. See docs/release.md for the signing and notarization runbook.
+# --notarize requires the app (and its nested ClotLimit and ClotRegistration, if
+# present) to be signed with a Developer ID Application identity, hardened
+# runtime and a secure timestamp. See docs/release.md for the signing and
+# notarization runbook.
 set -eu
 umask 022
 
@@ -199,6 +200,11 @@ if [ "$NOTARIZE" = 1 ]; then
         [ -f "$APP/Contents/MacOS/ClotLimit" ] && [ ! -L "$APP/Contents/MacOS/ClotLimit" ] \
             || die "ClotLimit is not a regular executable file: $APP/Contents/MacOS/ClotLimit"
         require_developer_id "ClotLimit" "$APP/Contents/MacOS/ClotLimit"
+    fi
+    if [ -e "$APP/Contents/MacOS/ClotRegistration" ] || [ -L "$APP/Contents/MacOS/ClotRegistration" ]; then
+        [ -f "$APP/Contents/MacOS/ClotRegistration" ] && [ ! -L "$APP/Contents/MacOS/ClotRegistration" ] \
+            || die "ClotRegistration is not a regular executable file: $APP/Contents/MacOS/ClotRegistration"
+        require_developer_id "ClotRegistration" "$APP/Contents/MacOS/ClotRegistration"
     fi
     xcrun --find notarytool >/dev/null 2>&1 || die "xcrun notarytool not found"
     xcrun --find stapler >/dev/null 2>&1 || die "xcrun stapler not found"

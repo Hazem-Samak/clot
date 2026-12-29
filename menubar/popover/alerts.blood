@@ -117,18 +117,31 @@ priv fn reset_alerts(mut s: Surface) {
     reset_alert_baselines(mut s.alert_session, mut s.heat_session, mut s.heat_centi)
 }
 
+// Invalidate even the role of a pending child. A zero session timestamp
+// rejects its result before any exit code can be interpreted.
+priv fn invalidate_limit(mut s: Surface) {
+    s.opened = 0
+    s.current = 0
+    s.choice = 0
+    s.comparison = no_comparison()
+}
+
 priv fn reset_after_wake(mut s: Surface) {
     // Make late pre-sleep reader callbacks stale without dropping the task
     // reference they must release. Never clear an uncertain review.
     interrupt_coach(mut s.coaching)
-    s.opened = 0
-    s.current = 0
-    s.choice = 0
+    invalidate_limit(mut s)
     reset_charge_trend(mut s)
     reset_alerts(mut s)
 }
 
 priv fn record_alerts(mut s: Surface, reading: BatteryReading, stale: bool) needs { ClotSys, PopSys, PowerSourcesSys, DetailSys, std.mem.Arena } {
+    // Invalidate the comparison on every observed power edge, even if the
+    // next sample returns to the same source before the task exits.
+    if (s.reader.raw != 0 || s.comparison.step == .Finished) &&
+        (stale || reading.external_power != s.comparison.power) {
+        invalidate_limit(mut s)
+    }
     if stale {
         interrupt_coach(mut s.coaching)
         reset_alerts(mut s)

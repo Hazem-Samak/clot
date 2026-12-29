@@ -68,8 +68,9 @@ The battery icon uses a bolt during charging and a drop during discharge.
   of the gauge. Clot does not poll for edits made in System Settings. Refresh
   after changing a setting elsewhere.
 - **Reported limit** means macOS returned a percentage outside the picker
-  choices on two reads. The picker stays empty. Use **Open Battery Settings…**
-  to check it. See [view-only limits and interrupted reviews](../docs/charge-management.md#when-a-limit-is-view-only).
+  choices. The picker stays empty. The status line compares the reported value
+  with the limit registered by macOS. Battery Settings can show 0% for a value
+  outside its slider range. See [view-only limits and interrupted reviews](../docs/charge-management.md#when-a-limit-is-view-only).
 - A selection is provisional. **Review…** opens a separate confirmation where
   **Cancel** is the default. Only **Set to …** can request a change.
   If the popover refreshes while you click, Clot ignores clicks from replaced

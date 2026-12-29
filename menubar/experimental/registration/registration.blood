@@ -1,0 +1,204 @@
+namespace registration
+
+// Production parser and two-snapshot policy for ClotRegistration.
+//
+// The only accepted outputs are:
+//   1. the exact no-registration line "No battery level limits set\n"; or
+//   2. two complete strict manual registration rows with canonical owner
+//      fields (validated only; never stored, returned or echoed), the exact
+//      manual flags/reason, and the same exact target percentage in 1..99.
+//
+// Exit 4 only for TWO exact no-limits snapshots. Exit 120+p (121..219) only
+// for TWO matching strict manual snapshots. Every other case exits 2.
+
+priv const NO_LIMITS_LINE: str = "No battery level limits set\n"
+pub const REG_CAP: u64 = 4096u64
+pub const REG_MAX_BYTES: u64 = 4095u64
+pub const CLOCK_MONOTONIC: i32 = 6i32
+/// C transport hard snapshot deadline. Keep in sync with registration.c.
+pub const SNAPSHOT_DEADLINE_NS: u64 = 1_500_000_000u64
+/// Wrapper guard on an observed single snapshot (C deadline plus scheduling).
+pub const SNAPSHOT_OBSERVED_MAX_NS: u64 = 1_750_000_000u64
+/// Bounded two-snapshot lifetime from first start through second return.
+pub const TOTAL_LIFETIME_NS: u64 = 3_000_000_000u64
+
+priv extern service RegistrationSys {
+    fn copy(mut buffer: [u8]) -> i64 = "registration_copy"
+    fn now_ns(clock: i32) -> u64 = "clock_gettime_nsec_np"
+}
+
+@derive(Copy, Eq)
+pub enum Snapshot {
+    Invalid,
+    NoLimits,
+    Manual(u8),
+}
+
+// Canonical unsigned decimal owner: 1..18 digits, no sign, no space, no
+// leading zero except "0". The owner value is never stored or returned.
+pub fn canonical_owner(s: str) -> bool {
+    if s.is_empty() || s.len() > 18u64 || (s.len() > 1u64 && s.byte(0u64) == 48u8) { return false }
+    loop (i: u64 = 0u64) {
+        if i >= s.len() { break true }
+        let c = s.byte(i)
+        if c < 48u8 || c > 57u8 { break false }
+        continue(i + 1u64)
+    }
+}
+
+// Exact canonical percentage: 1..99 only ("1".."99"), no leading zero,
+// sign, decimal point, whitespace or extra characters.
+pub fn percentage_value(s: str) -> Option<u8> {
+    let n = s.len()
+    if n == 0u64 || n > 2u64 { return .None }
+    if n == 2u64 && s.byte(0u64) == 48u8 { return .None }
+    let value = loop (i: u64 = 0u64, acc: u64 = 0u64) {
+        if i >= n { break Option.Some(acc) }
+        let c = s.byte(i)
+        if c < 48u8 || c > 57u8 { break Option.None }
+        continue(i + 1u64, acc * 10u64 + (c - 48u8).to_u64())
+    }
+    let .Some(v) = value else { return .None }
+    if v == 0u64 || v > 99u64 { return .None }
+    .Some(v.to_u8())
+}
+
+// One strict 7-field row. Field order is free; each key appears exactly once,
+// unknown/malformed/duplicate fields fail. Owner is checked and immediately
+// discarded. Returns the exact manual target only after all seven fields match.
+pub fn parse_manual_row(lines: [str], start: u64, last: str) -> Option<u8> {
+    if start >= lines.len() || lines.len() - start < 9u64 { return .None }
+    if lines[start].trim() != "{" || lines[start + 8u64].trim() != last { return .None }
+    let mask = 0u64
+    let soc: Option<u8> = .None
+    loop (j: u64 = 1u64) {
+        if j >= 8u64 { break }
+        let row = lines[start + j].trim()
+        if row.len() == 0u64 || row.len() > 128u64 || !row.ends_with(";") { return .None }
+        let body = row[0..row.len() - 1u64].clone()
+        let fields = body.split("=")
+        if fields.len() != 2u64 { return .None }
+        let key = fields[0u64].trim()
+        let value = fields[1u64].trim()
+        let bit = if key == "Terminated" {
+            if value != "0" { return .None }
+            1u64
+        } else if key == "chargeSocLimitDrain" {
+            if value != "1" { return .None }
+            2u64
+        } else if key == "chargeSocLimitIsEOC" {
+            if value != "1" { return .None }
+            4u64
+        } else if key == "chargeSocLimitNoChargeToFull" {
+            if value != "0" { return .None }
+            8u64
+        } else if key == "chargeSocLimitOwner" {
+            if !canonical_owner(value) { return .None }
+            16u64
+        } else if key == "chargeSocLimitReason" {
+            if value != "manualChargeLimit" { return .None }
+            32u64
+        } else if key == "chargeSocLimitSoc" {
+            let .Some(p) = percentage_value(value) else { return .None }
+            soc = Option.Some(p)
+            64u64
+        } else {
+            return .None
+        }
+        if (mask & bit) != 0u64 { return .None }
+        mask = mask | bit
+        continue(j + 1u64)
+    }
+    if mask != 127u64 { return .None }
+    soc
+}
+
+// Known shapes only: exact no-limits line, or the exact 21-line battery-limit
+// list with two complete strict manual rows and the same target in both.
+// Owner values are parsed for syntax only and never retained in the result.
+pub fn parse_snapshot(text: str) -> Snapshot {
+    if text == NO_LIMITS_LINE { return Snapshot.NoLimits }
+    if text.len() == 0u64 || text.len() > REG_MAX_BYTES || !text.ends_with("\n") { return Snapshot.Invalid }
+    loop (i: u64 = 0u64) {
+        if i >= text.len() { break }
+        let b = text.byte(i)
+        if (b < 32u8 && b != 9u8 && b != 10u8) || b >= 127u8 { return Snapshot.Invalid }
+        continue(i + 1u64)
+    }
+    let lines = text.lines()
+    if lines.len() != 21u64 || lines[0u64] != "Battery level limits:" ||
+        lines[1u64].trim() != "(" || lines[20u64].trim() != ")" {
+        return Snapshot.Invalid
+    }
+    let .Some(first) = parse_manual_row(lines, 2u64, "},") else { return Snapshot.Invalid }
+    let .Some(second) = parse_manual_row(lines, 11u64, "}") else { return Snapshot.Invalid }
+    if first != second { return Snapshot.Invalid }
+    Snapshot.Manual(first)
+}
+
+priv fn now_ns() -> u64 needs { RegistrationSys } {
+    RegistrationSys.now_ns(CLOCK_MONOTONIC)
+}
+
+priv fn read_snapshot() -> Snapshot needs { RegistrationSys } {
+    let buf = std.bytes.Bytes.zeroed(REG_CAP)
+    let n = RegistrationSys.copy(mut buf.slice_mut(0u64, REG_CAP))
+    if n <= 0i64 || n >= REG_CAP.to_i64() { return Snapshot.Invalid }
+    let count = n.to_u64()
+    let text = std.text.from_utf8_slice(buf.view_of()[0..count]) catch { std.Malformed { .. } => return Snapshot.Invalid }
+    parse_snapshot(text)
+}
+
+// Pure decision table for two snapshot results and observed timings. Snapshots
+// are never trusted if either observed window exceeds SNAPSHOT_OBSERVED_MAX_NS,
+// the remaining budget before snapshot 2 is below one C snapshot deadline, or
+// the total exceeds TOTAL_LIFETIME_NS.
+pub fn decide_two_snapshots(first: Snapshot, second: Snapshot, first_ns: u64, second_ns: u64,
+                            before_second_ns: u64, total_ns: u64) -> u8 {
+    if first_ns > SNAPSHOT_OBSERVED_MAX_NS || second_ns > SNAPSHOT_OBSERVED_MAX_NS { return 2u8 }
+    if before_second_ns > TOTAL_LIFETIME_NS - SNAPSHOT_DEADLINE_NS { return 2u8 }
+    if total_ns > TOTAL_LIFETIME_NS { return 2u8 }
+    if first_ns > before_second_ns || before_second_ns > total_ns { return 2u8 }
+    if first == Snapshot.NoLimits && second == Snapshot.NoLimits { return 4u8 }
+    match first {
+        Snapshot.Manual(p) => {
+            match second {
+                Snapshot.Manual(q) => if p == q && p >= 1u8 && p <= 99u8 { 120u8 + p } else { 2u8 },
+                _ => 2u8,
+            }
+        },
+        _ => 2u8,
+    }
+}
+
+// Runs at most two bounded fixed snapshots. A first invalid/malformed result
+// ends early with 2; otherwise both snapshots must succeed with the same
+// accepted outcome and satisfy strict per-snapshot and total timing bounds.
+pub fn confirm_registration() -> u8 needs { RegistrationSys } {
+    let t0 = now_ns()
+    if t0 == 0u64 { return 2u8 }
+    let first = read_snapshot()
+    let t1 = now_ns()
+    if t1 == 0u64 || t1 < t0 { return 2u8 }
+    let first_ns = t1 - t0
+    if first_ns > SNAPSHOT_OBSERVED_MAX_NS { return 2u8 }
+    if first == Snapshot.Invalid { return 2u8 }
+    if first_ns > TOTAL_LIFETIME_NS - SNAPSHOT_DEADLINE_NS { return 2u8 }
+
+    let t2 = now_ns()
+    if t2 == 0u64 || t2 < t1 { return 2u8 }
+    let before_second_ns = t2 - t0
+    if before_second_ns > TOTAL_LIFETIME_NS - SNAPSHOT_DEADLINE_NS { return 2u8 }
+    let second = read_snapshot()
+    let t3 = now_ns()
+    if t3 == 0u64 || t3 < t2 { return 2u8 }
+    let second_ns = t3 - t2
+    let total_ns = t3 - t0
+    decide_two_snapshots(first, second, first_ns, second_ns, before_second_ns, total_ns)
+}
+
+// Read-only observable registration exit for ClotRegistration. No output and
+// no owner value escapes this module: only 2, 4 or 121..219.
+pub fn registration_exit_code() -> u8 needs { RegistrationSys } {
+    confirm_registration()
+}
