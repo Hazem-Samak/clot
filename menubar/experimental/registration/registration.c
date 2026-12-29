@@ -3,10 +3,13 @@
 // No caller arguments, environment, files, paths, command name or injected
 // stdin/stdout/stderr are used. The command is fixed, its environment is an
 // explicit two-entry vector, its cwd is /, stdin/stderr are /dev/null and its
-// stdout is a private bounded pipe. This file produces no output to the
-// caller's stdout/stderr. On success it returns 1..4095 captured bytes; on
-// timeout, overflow, spawn failure, read failure, nonzero exit or signal it
-// returns -1. The child is ALWAYS reaped, with EINTR handled throughout.
+// stdout is a private bounded pipe. The query runs in its own process group
+// with default signal dispositions and an empty signal mask. This file
+// produces no output to the caller's stdout/stderr. On success it returns
+// 1..4095 captured bytes; on timeout, overflow, spawn failure, read failure,
+// nonzero exit or signal it returns -1. Cleanup kills the owned query process
+// group and reaps the direct child within a bounded grace period, with EINTR
+// handled throughout.
 //
 // Blood performs all content parsing, owner validation/discarding (owner is
 // never returned or retained), two-snapshot confirmation and exit-code policy.
@@ -30,7 +33,10 @@
 
 #define REG_CAP 4096u
 #define REG_MAX_OUTPUT (REG_CAP - 1u)
-#define REG_DEADLINE_NS 1500000000ULL /* 1.5 s hard snapshot deadline */
+#define REG_DEADLINE_NS 1500000000ULL /* 1.5 s snapshot deadline before cleanup */
+#define REG_REAP_GRACE_NS 250000000ULL /* bounded cleanup reap grace */
+#define REG_REAP_POLLS 128             /* fallback bound if the clock fails */
+#define REG_REAP_POLL_NS 2000000L
 
 _Static_assert(REG_CAP == 4096u, "buffer cap is fixed");
 
@@ -44,18 +50,68 @@ static int set_cloexec(int fd) {
     return fcntl(fd, F_SETFD, flags | FD_CLOEXEC) == 0 ? 0 : -1;
 }
 
-// SIGKILL + EINTR-safe blocking reap. Only ever called for the child returned
-// by our own posix_spawn; timeout, overflow, I/O error and partial wait paths
-// all funnel here with child > 1. Once reaped the caller sets child = 0.
-static void reg_reap_killed(pid_t child) {
-    if (child <= 1) return;
-    (void)kill(child, SIGKILL);
-    for (;;) {
-        int status = 0;
-        pid_t w = waitpid(child, &status, 0);
-        if (w < 0 && errno == EINTR) continue;
-        break;
+// Kill only our own unreaped query and, when its verified isolated process
+// group is still attached, that group. A matching pgid is required before the
+// negative kill so a failed group setup cannot target an unrelated group.
+static int reg_kill_owned(pid_t child, int group_owned, int exited) {
+    if (child <= 1) return 0;
+    int ok = 1;
+    if (group_owned && child != getpgrp()) {
+        // POSIX_SPAWN_SETSID created an isolated session. The leader may
+        // already be a zombie, but we still own its PID until waitpid.
+        pid_t pg = getpgid(child);
+        if (pg == child || (pg < 0 && errno == ESRCH)) {
+            // Darwin can return EPERM for a group containing just the
+            // already-exited leader. Only the leader's status is observable;
+            // signalling any remaining members is best effort in this case.
+            if (kill(-child, SIGKILL) < 0 && errno != ESRCH &&
+                !(exited && pg < 0 && errno == EPERM)) ok = 0;
+        } else {
+            ok = 0;
+        }
+    } else {
+        ok = 0;
     }
+    if (!exited && kill(child, SIGKILL) < 0 && errno != ESRCH) ok = 0;
+    return ok;
+}
+
+// Reap the direct child within a fixed bound. SIGKILL should make this
+// immediate; the bound protects the caller if the kernel delays the exit.
+static int reg_reap_bounded(pid_t child, int *status_out) {
+    uint64_t start = reg_now_ns();
+    uint64_t deadline = 0;
+    int have_deadline = 0;
+    if (start != 0 && start <= UINT64_MAX - REG_REAP_GRACE_NS) {
+        deadline = start + REG_REAP_GRACE_NS;
+        have_deadline = 1;
+    }
+    for (int attempt = 0; attempt < REG_REAP_POLLS; attempt++) {
+        int status = 0;
+        pid_t w = waitpid(child, &status, WNOHANG);
+        if (w == child) {
+            if (status_out) *status_out = status;
+            return 1;
+        }
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return 0;
+        }
+        long sleep_ns = REG_REAP_POLL_NS;
+        if (have_deadline) {
+            uint64_t now = reg_now_ns();
+            if (now != 0 && now >= start) {
+                if (now >= deadline) return 0;
+                uint64_t remain = deadline - now;
+                if (remain < (uint64_t)sleep_ns) sleep_ns = (long)remain;
+            }
+        }
+        struct timespec ts;
+        ts.tv_sec = 0;
+        ts.tv_nsec = sleep_ns;
+        (void)nanosleep(&ts, NULL);
+    }
+    return 0;
 }
 
 int64_t registration_copy(uint8_t *bytes, uint64_t cap) {
@@ -78,9 +134,19 @@ int64_t registration_copy(uint8_t *bytes, uint64_t cap) {
     int actions_ready = 0;
     int attr_ready = 0;
     pid_t child = 0;
+    int child_group_owned = 0;
+    int child_reaped = 0;
+    int child_status = 0;
+    int cleanup_ok = 1;
     int64_t result = -1;
     uint64_t start = 0;
     uint64_t deadline = 0;
+    uint64_t end = 0;
+    size_t total = 0;
+    int overflow = 0;
+    int io_ok = 1;
+    int saw_eof = 0;
+    int exited = 0;
 
     if (pipe(pipes) != 0) return -1;
     if (pipes[0] < 3 || pipes[1] < 3) goto cleanup;
@@ -94,7 +160,16 @@ int64_t registration_copy(uint8_t *bytes, uint64_t cap) {
     actions_ready = 1;
     if (posix_spawnattr_init(&attr) != 0) goto cleanup;
     attr_ready = 1;
-    if (posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT) != 0) goto cleanup;
+
+    sigset_t sig_defaults;
+    sigset_t sig_empty;
+    if (sigfillset(&sig_defaults) != 0 || sigemptyset(&sig_empty) != 0) goto cleanup;
+    if (sigdelset(&sig_defaults, SIGKILL) != 0 || sigdelset(&sig_defaults, SIGSTOP) != 0) goto cleanup;
+    if (posix_spawnattr_setsigdefault(&attr, &sig_defaults) != 0) goto cleanup;
+    if (posix_spawnattr_setsigmask(&attr, &sig_empty) != 0) goto cleanup;
+    // A new session also prevents unrelated processes joining this group.
+    if (posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSID |
+                                       POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK) != 0) goto cleanup;
 
     // Fixed child execution context: cwd /, stdin /dev/null, stderr /dev/null,
     // stdout the pipe write end; only the write end is inherited (dup2 clears
@@ -112,14 +187,14 @@ int64_t registration_copy(uint8_t *bytes, uint64_t cap) {
         child = 0;
         goto cleanup;
     }
+    // Verify the isolated group before using a group kill later. The child is
+    // unreaped until cleanup, so its PID/PGID cannot be reused by an unrelated
+    // process group while we own it.
+    if (getpgid(child) != child || getsid(child) != child || child == getpgrp()) goto cleanup;
+    child_group_owned = 1;
 
     (void)close(pipes[1]);
     pipes[1] = -1;
-
-    size_t total = 0;
-    int overflow = 0;
-    int io_ok = 1;
-    int saw_eof = 0;
 
     // Read stdout through the bounded pipe until EOF, overflow, error or the
     // monotonic deadline. Never retain more than REG_MAX_OUTPUT bytes.
@@ -177,50 +252,64 @@ int64_t registration_copy(uint8_t *bytes, uint64_t cap) {
 
     if (overflow) io_ok = 0;
 
+    // Wait for the direct child to exit without reaping it yet, so any
+    // descendants still in its group remain attributable to this spawn and
+    // can be killed before the leader's PID/PGID is released.
     if (io_ok && saw_eof) {
-        int reaped = 0;
-        int exit_ok = 0;
         for (;;) {
-            int status = 0;
-            pid_t waited = waitpid(child, &status, WNOHANG);
-            if (waited == child) {
-                child = 0;
-                reaped = 1;
-                if (WIFEXITED(status) && WEXITSTATUS(status) == 0) exit_ok = 1;
-                break;
-            }
-            if (waited < 0) {
-                if (errno == EINTR) continue;
+            uint64_t t = reg_now_ns();
+            if (t == 0 || t < start || t >= deadline) break;
+            siginfo_t info;
+            memset(&info, 0, sizeof info);
+            int wr = waitid(P_PID, (id_t)child, &info, WEXITED | WNOHANG | WNOWAIT);
+            if (wr == 0) {
+                if (info.si_pid == child) {
+                    exited = 1;
+                    break;
+                }
+            } else if (errno != EINTR) {
                 if (errno == ECHILD) child = 0;
                 break;
             }
-            // Still running: wait in short slices up to the same deadline.
-            uint64_t t = reg_now_ns();
-            if (t == 0 || t < start || t >= deadline) break;
-            uint64_t remain = deadline - t;
-            long sleep_ns = remain < 2000000ULL ? (long)remain : 2000000L;
+            uint64_t after = reg_now_ns();
+            if (after == 0 || after < start || after >= deadline) break;
+            uint64_t remain = deadline - after;
+            long sleep_ns = remain < REG_REAP_POLL_NS ? (long)remain : REG_REAP_POLL_NS;
             struct timespec ts;
             ts.tv_sec = 0;
             ts.tv_nsec = sleep_ns;
             (void)nanosleep(&ts, NULL);
         }
-        uint64_t end = reg_now_ns();
-        if (reaped && exit_ok && total > 0 && total <= REG_MAX_OUTPUT && end >= start && end < deadline) {
-            result = (int64_t)total;
-            memcpy(bytes, captured, total);
-        }
+        end = reg_now_ns();
     }
 
 cleanup:
+    if (pipes[1] >= 0) {
+        if (close(pipes[1]) != 0) cleanup_ok = 0;
+        pipes[1] = -1;
+    }
     if (child > 1) {
-        reg_reap_killed(child);
+        if (!reg_kill_owned(child, child_group_owned, exited)) cleanup_ok = 0;
+        // Close the read end before waiting so a blocked writer can observe
+        // EPIPE/SIGPIPE if it is somehow still running.
+        if (pipes[0] >= 0) {
+            if (close(pipes[0]) != 0) cleanup_ok = 0;
+            pipes[0] = -1;
+        }
+        child_reaped = reg_reap_bounded(child, &child_status);
         child = 0;
     }
-    if (pipes[1] >= 0) (void)close(pipes[1]);
+    if (pipes[0] >= 0) {
+        if (close(pipes[0]) != 0) cleanup_ok = 0;
+        pipes[0] = -1;
+    }
     if (attr_ready) (void)posix_spawnattr_destroy(&attr);
     if (actions_ready) (void)posix_spawn_file_actions_destroy(&actions);
-    if (pipes[0] >= 0) {
-        if (close(pipes[0]) != 0 && result >= 0) result = -1;
+    if (cleanup_ok && child_reaped && io_ok && saw_eof && exited && total > 0u &&
+        total <= REG_MAX_OUTPUT && end >= start && end < deadline &&
+        WIFEXITED(child_status) && WEXITSTATUS(child_status) == 0) {
+        result = (int64_t)total;
+        memcpy(bytes, captured, total);
     }
     return result;
 }

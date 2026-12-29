@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -25,6 +26,7 @@ static const char *scenario_path(void) { return FAKE_LOG_DIR "/scenario"; }
 static const char *count_path(void) { return FAKE_LOG_DIR "/count"; }
 static const char *invocations_path(void) { return FAKE_LOG_DIR "/invocations.log"; }
 static const char *hang_pid_path(void) { return FAKE_LOG_DIR "/hang.pid"; }
+static const char *grandchild_pid_path(void) { return FAKE_LOG_DIR "/grandchild.pid"; }
 
 static void read_scenario(char *out, size_t cap) {
     int fd = open(scenario_path(), O_RDONLY | O_CLOEXEC);
@@ -74,6 +76,37 @@ static void write_hang_pid(void) {
     (void)close(fd);
 }
 
+static void append_grandchild_pid(pid_t pid) {
+    int fd = open(grandchild_pid_path(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    char line[64];
+    int n = snprintf(line, sizeof line, "%ld\n", (long)pid);
+    if (n > 0) {
+        ssize_t w = write(fd, line, (size_t)n);
+        (void)w;
+    }
+    (void)close(fd);
+}
+
+static void isolation_flags(int *pgid_ok, int *sigdefault_ok, int *sigmask_ok) {
+    *pgid_ok = (getpgrp() == getpid() && getsid(0) == getpid()) ? 1 : 0;
+    struct sigaction pipe_action, usr_action;
+    *sigdefault_ok = (sigaction(SIGPIPE, NULL, &pipe_action) == 0 &&
+                      pipe_action.sa_handler == SIG_DFL &&
+                      sigaction(SIGUSR1, NULL, &usr_action) == 0 &&
+                      usr_action.sa_handler == SIG_DFL) ? 1 : 0;
+    sigset_t mask;
+    int mask_ok = 0;
+    if (sigprocmask(SIG_SETMASK, NULL, &mask) == 0) {
+        mask_ok = 1;
+        for (int sig = 1; sig < NSIG; sig++) {
+            if (sig == SIGKILL || sig == SIGSTOP) continue;
+            if (sigismember(&mask, sig) == 1) { mask_ok = 0; break; }
+        }
+    }
+    *sigmask_ok = mask_ok;
+}
+
 static void sleep_ms(long ms) {
     struct timespec req;
     req.tv_sec = ms / 1000;
@@ -84,6 +117,13 @@ static void sleep_ms(long ms) {
 static void hang_forever(void) {
     write_hang_pid();
     for (int i = 0; i < 300; i++) sleep_ms(100); // 30 s; transport must kill sooner
+}
+
+static void hold_grandchild(int keep_stdout) {
+    append_grandchild_pid(getpid());
+    if (!keep_stdout) (void)close(STDOUT_FILENO);
+    for (int i = 0; i < 300; i++) sleep_ms(100); // 30 s; cleanup must kill sooner
+    _exit(0);
 }
 
 static void write_all(int fd, const char *text, size_t len) {
@@ -159,17 +199,23 @@ int main(int argc, char **argv) {
             if (strcmp(*e, "PATH=/usr/bin:/bin") == 0) path_ok = 1;
             if (strcmp(*e, "LC_ALL=C") == 0) lc_ok = 1;
         }
+        int pgid_ok = 0, sigdefault_ok = 0, sigmask_ok = 0;
+        isolation_flags(&pgid_ok, &sigdefault_ok, &sigmask_ok);
         char stdin_byte = 0;
         ssize_t stdin_read = read(STDIN_FILENO, &stdin_byte, 1);
         int fd = open(invocations_path(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
         if (fd >= 0) {
             char line[1024];
             int n = snprintf(line, sizeof line,
-                "pid=%ld scenario=%s count=%d argc=%d cwd=%s stdin_read=%zd env_count=%d env_inject=%d env_path_ok=%d env_lc_ok=%d args=%s\n",
+                "pid=%ld scenario=%s count=%d argc=%d cwd=%s stdin_read=%zd env_count=%d env_inject=%d env_path_ok=%d env_lc_ok=%d pgid_ok=%d sigdefault_ok=%d sigmask_ok=%d args=%s\n",
                 (long)getpid(), scenario, count, argc, cwd, stdin_read, env_count,
-                env_inject, path_ok, lc_ok, args);
+                env_inject, path_ok, lc_ok, pgid_ok, sigdefault_ok, sigmask_ok, args);
             if (n > 0) write_all(fd, line, (size_t)n);
             (void)close(fd);
+        }
+        if (!pgid_ok || !sigdefault_ok || !sigmask_ok) {
+            write_all(STDERR_FILENO, "isolation-failed\n", 17);
+            return 97;
         }
     }
     // Reject wrong fixed argument vector if the transport ever changed it.
@@ -252,6 +298,20 @@ int main(int argc, char **argv) {
     }
     if (strcmp(scenario, "close-hang") == 0) {
         (void)close(STDOUT_FILENO);
+        hang_forever();
+        return 0;
+    }
+    if (strcmp(scenario, "grandchild-close") == 0) {
+        pid_t g = fork();
+        if (g < 0) return 95;
+        if (g == 0) hold_grandchild(0);
+        out_ok85();
+        return 0;
+    }
+    if (strcmp(scenario, "grandchild-hold") == 0) {
+        pid_t g = fork();
+        if (g < 0) return 95;
+        if (g == 0) hold_grandchild(1);
         hang_forever();
         return 0;
     }

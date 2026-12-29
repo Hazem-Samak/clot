@@ -118,10 +118,7 @@ stage_registration() {
     check_local_only "$reader" 0
     check_charge_boundary registration "$reader"
     nm -u "$reader" > "$WORK/registration-imports" || die "cannot inspect registration reader"
-    if grep -Eq '_(IO[A-Z]|CFPreferences|SMJob|Authorization|notify_|setuid|seteuid|setgid|setegid|system$|popen|exec[vle]|posix_spawnp|fork|dlopen|objc_msgSend|NSTask)' "$WORK/registration-imports"; then
-        die "unexpected registration reader import"
-    fi
-    grep -Eq '(^|[[:space:]])_posix_spawn$' "$WORK/registration-imports" || die "missing fixed registration query"
+    sh "$source_dir/audit.sh" "$WORK/registration-imports" "$WORK/charge-registration.strings" || die "registration executable failed safety checks"
 }
 stage_test() {
     STAGE="$WORK/src"; mkdir "$STAGE"

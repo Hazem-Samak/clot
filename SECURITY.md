@@ -140,6 +140,12 @@ Please don't repeat a real write to reproduce a bug.
   It never passes owner identifiers or raw command output to the app. Its
   exit status supplies display information only. No registration outcome
   can populate the picker, authorize an edit or trigger a retry.
+  Each query runs in a separate session. Its 1.5-second deadline allows
+  another 250 ms for cleanup on failure. The reader signals only the
+  isolated query group and its own unreaped child. It does not enumerate
+  processes. A descendant that creates its own session falls outside this
+  cleanup mechanism. The preview discards late results and never waits
+  synchronously for a child on the main thread.
   The popover creates an empty `review.pending` file (0600) beside History
   before launching a review. It contains no readings or identifiers. File
   metadata can reveal when a review started. An interrupted or ambiguous
