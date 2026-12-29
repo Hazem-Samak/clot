@@ -256,3 +256,82 @@ test "AC observations require bounded elapsed and awake time without sleep" {
     assert !hold_current(first, HoldStart { elapsed: 0, awake: 1 })
     assert !hold_current(first, HoldStart { elapsed: 100, awake: 0 })
 }
+
+test "external diagnostic exit codes are 120 + target only for valid non-offered targets" {
+    assert EXTERNAL_READ_EXIT_BASE == 120u8
+    assert external_read_exit_code(.None) == 2u8
+    assert external_read_exit_code(.Some(1u8)) == 121u8
+    assert external_read_exit_code(.Some(50u8)) == 170u8
+    assert external_read_exit_code(.Some(75u8)) == 195u8
+    assert external_read_exit_code(.Some(99u8)) == 219u8
+    assert external_read_exit_code(.Some(0u8)) == 2u8
+    assert external_read_exit_code(.Some(80u8)) == 2u8
+    assert external_read_exit_code(.Some(85u8)) == 2u8
+    assert external_read_exit_code(.Some(90u8)) == 2u8
+    assert external_read_exit_code(.Some(95u8)) == 2u8
+    assert external_read_exit_code(.Some(100u8)) == 2u8
+    assert external_read_exit_code(.Some(101u8)) == 2u8
+    assert external_read_exit_code(.Some(255u8)) == 2u8
+
+    let i: u64 = 0u64
+    while i < 256u64 {
+        let v = i.to_u8()
+        let got = external_read_exit_code(.Some(v))
+        if limit_external_target(v) {
+            assert got == 120u8 + v
+            assert got >= 121u8 && got <= 219u8
+            assert got - 120u8 == v
+        } else {
+            assert got == 2u8
+        }
+        i += 1u64
+    }
+}
+
+test "diagnostic read exit code keeps offered mapping, encodes external and fails closed" {
+    assert diagnostic_read_exit_code(.None) == 2u8
+    assert diagnostic_read_exit_code(.Some(80u8)) == 80u8
+    assert diagnostic_read_exit_code(.Some(85u8)) == 85u8
+    assert diagnostic_read_exit_code(.Some(90u8)) == 90u8
+    assert diagnostic_read_exit_code(.Some(95u8)) == 95u8
+    assert diagnostic_read_exit_code(.Some(100u8)) == 100u8
+    assert diagnostic_read_exit_code(.Some(1u8)) == 121u8
+    assert diagnostic_read_exit_code(.Some(75u8)) == 195u8
+    assert diagnostic_read_exit_code(.Some(99u8)) == 219u8
+    assert diagnostic_read_exit_code(.Some(0u8)) == 2u8
+    assert diagnostic_read_exit_code(.Some(101u8)) == 2u8
+    assert diagnostic_read_exit_code(.Some(120u8)) == 2u8
+    assert diagnostic_read_exit_code(.Some(121u8)) == 2u8
+    assert diagnostic_read_exit_code(.Some(255u8)) == 2u8
+
+    let i: u64 = 0u64
+    while i < 256u64 {
+        let v = i.to_u8()
+        let got = diagnostic_read_exit_code(.Some(v))
+        let offered = i == 80u64 || i == 85u64 || i == 90u64 || i == 95u64 || i == 100u64
+        if offered {
+            assert got == v
+            assert got == read_exit_code(.Some(v))
+        } else if limit_external_target(v) {
+            assert got == 120u8 + v
+            assert got >= 121u8 && got <= 219u8
+        } else {
+            assert got == 2u8
+        }
+        i += 1u64
+    }
+}
+
+test "neither clock may jump, reset or outlive the original minute" {
+    let first = HoldStart { elapsed: 100, awake: 200 }
+    assert uninterrupted(first, first)
+    assert uninterrupted(first, HoldStart { elapsed: 50_000_099, awake: 200 })
+    assert !uninterrupted(first, HoldStart { elapsed: 50_000_100, awake: 200 })
+    assert !uninterrupted(first, HoldStart { elapsed: 100, awake: 50_000_200 })
+    assert !uninterrupted(first, HoldStart { elapsed: 99, awake: 200 })
+    assert !uninterrupted(first, HoldStart { elapsed: 100, awake: 199 })
+    assert !uninterrupted(first, HoldStart { elapsed: std.u64.MAX, awake: 200 })
+    assert !uninterrupted(first, HoldStart { elapsed: 100, awake: std.u64.MAX })
+    assert uninterrupted(first, HoldStart { elapsed: 60_000_000_099, awake: 60_000_000_199 })
+    assert !uninterrupted(first, HoldStart { elapsed: 60_000_000_100, awake: 60_000_000_200 })
+}

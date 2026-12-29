@@ -48,6 +48,16 @@ pub fn main() -> u8 {
                 DialogSys.begin(scenario.to_i32(), inline_review)
                 DialogSys.finish(run_panel(request, inline_review == 2))
             }
+            for scenario in 68..89 {
+                DialogSys.begin(scenario.to_i32(), inline_review)
+                DialogSys.finish(run_panel(request, inline_review == 2))
+            }
+            if inline_review != 2 {
+                for scenario in 62..68 {
+                    DialogSys.begin(scenario.to_i32(), inline_review)
+                    DialogSys.finish(run_panel(request, false))
+                }
+            }
         }
         0u8
     }

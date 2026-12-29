@@ -4,6 +4,12 @@
 
 This note evaluates the seven Phase 15 items in [roadmap.md:176-204](roadmap.md#L176-L204): one-click full charge, limits below 80%, independent Sailing Mode thresholds, controlled discharge, automatic charging schedules, temperature-based protection, and calibration assistance.
 
+**29 December follow-up:** A separate read-only probe returned zero for the
+full-charge notification on battery and AC. No active override was tested.
+The panel now treats an event, nonzero state or error as grounds to stop
+a review. See [interrupted reviews](charge-management.md#interrupted-reviews).
+The conclusions below describe the original investigation.
+
 **Method.** Desk, code, documentation and public-source investigation only. **No live battery read, charge-limit read or write, PowerUI client, SMC request, root command, live diagnostic, app launch, build or test run was performed for this note.** No live hardware or OS state was changed. The only file added is this note. Existing Clot trials are cited as evidence and were not rerun. Clot-specific observations come from the one tested host accepted by the preview, Mac16,12 on macOS 27.3 (26C62) ([safety.blood:141-152](../menubar/experimental/panel/safety.blood#L141-L152)); nothing here generalizes them to other models or macOS builds. Public pages listed under [References](#references) were fetched directly by URL on 25 December 2026.
 
 **Evidence labels used below**

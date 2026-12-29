@@ -14,6 +14,7 @@ cp ../../choice.blood ../../limits.blood ../../request_model.blood main.blood fa
 sed -e '/^pub fn main()/,$d' \
     -e 's/"sleep"/"fixture_wait"/' \
     -e 's/"notify_register_check"/"fixture_register"/' \
+    -e 's/"notify_get_state"/"fixture_state"/' \
     -e 's/"notify_check"/"fixture_check"/' \
     -e 's/"notify_cancel"/"fixture_cancel"/' \
     -e 's/"clock_gettime_nsec_np"/"fixture_clock"/' ../../main.blood > "$stage/review.blood"
@@ -37,4 +38,4 @@ if grep -Eq ' _(IO|notify_|dlopen|posix_spawn|execv|system$|sysctlbyname|proc_|s
     exit 1
 fi
 "$work/fixture"
-echo "Offline confirmation guard ($mode): 144 scenarios passed"
+echo "Offline confirmation guard ($mode): 219 scenarios passed"

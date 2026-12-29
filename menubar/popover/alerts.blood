@@ -118,6 +118,11 @@ priv fn reset_alerts(mut s: Surface) {
 }
 
 priv fn reset_after_wake(mut s: Surface) {
+    // Make late pre-sleep reader callbacks stale without dropping the task
+    // reference they must release. Never clear an uncertain review.
+    s.opened = 0
+    s.current = 0
+    s.choice = 0
     reset_charge_trend(mut s)
     reset_alerts(mut s)
 }

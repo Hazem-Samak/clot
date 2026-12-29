@@ -471,3 +471,133 @@ test "setter failure, disabled after setter, errors and flag drift are Unconfirm
     }
 }
 
+test "external target predicate accepts only 1..99 excluding the five picker choices" {
+    let accepted: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 256u64 {
+        let v = i.to_u8()
+        let expected = i >= 1u64 && i <= 99u64 && i != 80u64 && i != 85u64 && i != 90u64 && i != 95u64
+        assert limit_external_target(v) == expected
+        if expected {
+            assert !selectable_limit(v)
+            assert v != 100u8
+            accepted += 1u64
+        }
+        i += 1u64
+    }
+    assert accepted == 95u64
+    assert limit_external_target(1u8)
+    assert limit_external_target(75u8)
+    assert limit_external_target(79u8)
+    assert limit_external_target(81u8)
+    assert limit_external_target(99u8)
+    assert !limit_external_target(0u8)
+    assert !limit_external_target(80u8)
+    assert !limit_external_target(85u8)
+    assert !limit_external_target(90u8)
+    assert !limit_external_target(95u8)
+    assert !limit_external_target(100u8)
+    assert !limit_external_target(101u8)
+    assert !limit_external_target(255u8)
+}
+
+test "external read guard requires strict flags, errors, options and a non-offered target" {
+    let opts = [80i64, 85i64, 90i64, 95i64, 100i64]
+    assert limit_external_read_value(1u8, opts, 0u64, 1u64, 0u64, 1u8) == .Some(1u8)
+    assert limit_external_read_value(1u8, opts, 0u64, 1u64, 0u64, 75u8) == .Some(75u8)
+    assert limit_external_read_value(1u8, opts, 0u64, 1u64, 0u64, 79u8) == .Some(79u8)
+    assert limit_external_read_value(1u8, opts, 0u64, 1u64, 0u64, 81u8) == .Some(81u8)
+    assert limit_external_read_value(1u8, opts, 0u64, 1u64, 0u64, 99u8) == .Some(99u8)
+
+    assert limit_external_read_value(1u8, opts, 0u64, 1u64, 0u64, 0u8).is_none()
+    assert limit_external_read_value(1u8, opts, 0u64, 1u64, 0u64, 80u8).is_none()
+    assert limit_external_read_value(1u8, opts, 0u64, 1u64, 0u64, 85u8).is_none()
+    assert limit_external_read_value(1u8, opts, 0u64, 1u64, 0u64, 90u8).is_none()
+    assert limit_external_read_value(1u8, opts, 0u64, 1u64, 0u64, 95u8).is_none()
+    assert limit_external_read_value(1u8, opts, 0u64, 1u64, 0u64, 100u8).is_none()
+    assert limit_external_read_value(1u8, opts, 0u64, 1u64, 0u64, 101u8).is_none()
+    assert limit_external_read_value(1u8, opts, 0u64, 1u64, 0u64, 255u8).is_none()
+
+    assert limit_external_read_value(0u8, opts, 0u64, 1u64, 0u64, 75u8).is_none()
+    assert limit_external_read_value(2u8, opts, 0u64, 1u64, 0u64, 75u8).is_none()
+    assert limit_external_read_value(255u8, opts, 0u64, 1u64, 0u64, 75u8).is_none()
+    assert limit_external_read_value(1u8, opts, 0u64, 0u64, 0u64, 75u8).is_none()
+    assert limit_external_read_value(1u8, opts, 0u64, 2u64, 0u64, 75u8).is_none()
+    assert limit_external_read_value(1u8, opts, 0u64, 255u64, 0u64, 75u8).is_none()
+    assert limit_external_read_value(1u8, opts, 1u64, 1u64, 0u64, 75u8).is_none()
+    assert limit_external_read_value(1u8, opts, 0u64, 1u64, 1u64, 75u8).is_none()
+    assert limit_external_read_value(1u8, opts, 9u64, 1u64, 9u64, 75u8).is_none()
+
+    assert limit_external_read_value(1u8, [], 0u64, 1u64, 0u64, 75u8).is_none()
+    assert limit_external_read_value(1u8, [80i64, 85i64, 90i64, 95i64], 0u64, 1u64, 0u64, 75u8).is_none()
+    assert limit_external_read_value(1u8, [85i64, 80i64, 90i64, 95i64, 100i64], 0u64, 1u64, 0u64, 75u8).is_none()
+    assert limit_external_read_value(1u8, [80i64, 85i64, 90i64, 95i64, 99i64], 0u64, 1u64, 0u64, 75u8).is_none()
+    assert limit_external_read_value(1u8, [80i64, 85i64, 90i64, 95i64, 100i64, 50i64], 0u64, 1u64, 0u64, 75u8).is_none()
+    assert limit_external_read_value(1u8, [80i64, 85i64, 90i64, 95i64, 100i64, 100i64], 0u64, 1u64, 0u64, 75u8).is_none()
+
+    let i: u64 = 0u64
+    while i < 256u64 {
+        let v = i.to_u8()
+        let got = limit_external_read_value(1u8, opts, 0u64, 1u64, 0u64, v)
+        if limit_external_target(v) {
+            assert got == .Some(v)
+        } else {
+            assert got.is_none()
+        }
+        i += 1u64
+    }
+}
+
+test "diagnostic pair requires two agreeing clients and a known offered or external target" {
+    assert limit_diagnostic_pair(.Some(1u8), .Some(1u8)) == .Some(1u8)
+    assert limit_diagnostic_pair(.Some(75u8), .Some(75u8)) == .Some(75u8)
+    assert limit_diagnostic_pair(.Some(79u8), .Some(79u8)) == .Some(79u8)
+    assert limit_diagnostic_pair(.Some(99u8), .Some(99u8)) == .Some(99u8)
+    assert limit_diagnostic_pair(.Some(80u8), .Some(80u8)) == .Some(80u8)
+    assert limit_diagnostic_pair(.Some(100u8), .Some(100u8)) == .Some(100u8)
+
+    assert limit_diagnostic_pair(.None, .Some(75u8)).is_none()
+    assert limit_diagnostic_pair(.Some(75u8), .None).is_none()
+    assert limit_diagnostic_pair(.None, .None).is_none()
+    assert limit_diagnostic_pair(.Some(75u8), .Some(76u8)).is_none()
+    assert limit_diagnostic_pair(.Some(75u8), .Some(80u8)).is_none()
+    assert limit_diagnostic_pair(.Some(80u8), .Some(75u8)).is_none()
+    assert limit_diagnostic_pair(.Some(80u8), .Some(85u8)).is_none()
+    assert limit_diagnostic_pair(.Some(0u8), .Some(0u8)).is_none()
+    assert limit_diagnostic_pair(.Some(101u8), .Some(101u8)).is_none()
+    assert limit_diagnostic_pair(.Some(255u8), .Some(255u8)).is_none()
+}
+
+test "external targets stay rejected by offered read, change plan, guard and verify" {
+    let opts = [80i64, 85i64, 90i64, 95i64, 100i64]
+    assert limit_external_target(75u8)
+    assert limit_read_value(1u8, opts, 0u64, 1u64, 0u64, 75u8).is_none()
+    assert limit_change_plan(80u8, 75u8) == .Invalid
+    assert limit_change_plan(75u8, 80u8) == .Invalid
+    assert limit_change_plan(75u8, 75u8) == .Invalid
+    assert limit_guard_change(80u8, 75u8, .Some(80u8)) == .Unavailable
+    assert limit_guard_change(75u8, 80u8, .Some(75u8)) == .Unavailable
+    assert limit_guard_change(80u8, 85u8, .Some(75u8)) == .Unavailable
+    assert limit_verify_change(1u8, 0u64, 1u8, opts, 0u64, 1u64, 0u64, 75u8, 75u8) == LimitResult.Unconfirmed
+    assert limit_verify_change(1u8, 0u64, 1u8, opts, 0u64, 1u64, 0u64, 75u8, 80u8) == LimitResult.Unconfirmed
+    let checked: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 256u64 {
+        let v = i.to_u8()
+        if limit_external_target(v) {
+            checked += 1u64
+            assert limit_read_value(1u8, opts, 0u64, 1u64, 0u64, v).is_none()
+            assert limit_change_plan(80u8, v) == .Invalid
+            assert limit_change_plan(v, 80u8) == .Invalid
+            assert limit_change_plan(v, v) == .Invalid
+            assert limit_guard_change(80u8, v, .Some(80u8)) == .Unavailable
+            assert limit_guard_change(v, 80u8, .Some(v)) == .Unavailable
+            assert limit_guard_change(80u8, 85u8, .Some(v)) == .Unavailable
+            assert limit_verify_change(1u8, 0u64, 1u8, opts, 0u64, 1u64, 0u64, v, v) == LimitResult.Unconfirmed
+            assert limit_verify_change(1u8, 0u64, 1u8, opts, 0u64, 1u64, 0u64, v, 80u8) == LimitResult.Unconfirmed
+        }
+        i += 1u64
+    }
+    assert checked == 95u64
+}
+

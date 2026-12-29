@@ -96,11 +96,123 @@ test "unsupported read exit is distinct from malformed values and signals" {
     let i: u64 = 0u64
     while i < 256u64 {
         let code = i.to_i32()
-        let expected = if offered(i) { i } else if code == READ_UNSUPPORTED_CODE { CURRENT_UNSUPPORTED } else { 0u64 }
+        let reported = read_reported_limit(code)
+        let expected = if offered(i) { i } else if code == READ_UNSUPPORTED_CODE { CURRENT_UNSUPPORTED }
+            else if reported is .Some(v) { v } else { 0u64 }
         assert read_result(code, 1) == expected
         if i != 0u64 { assert read_result(code, 2) == 0 }
         i += 1u64
     }
+}
+
+test "reserved non-picker read exits decode only reserved normal exits" {
+    assert REPORTED_LIMIT_BASE == 1000u64
+    assert READ_REPORTED_OFFSET == 120i32
+    assert READ_REPORTED_MIN_CODE == 121i32
+    assert READ_REPORTED_MAX_CODE == 219i32
+    assert read_result(120, 1) == 0
+    assert read_result(220, 1) == 0
+    assert read_result(121, 1) == 1001u64
+    assert read_result(122, 1) == 1002u64
+    assert read_result(123, 1) == 1003u64
+    assert read_result(194, 1) == 1074u64
+    assert read_result(195, 1) == 1075u64
+    assert read_result(196, 1) == 1076u64
+    assert read_result(199, 1) == 1079u64
+    assert read_result(201, 1) == 1081u64
+    assert read_result(219, 1) == 1099u64
+    for excluded in [200i32, 205i32, 210i32, 215i32] {
+        assert read_result(excluded, 1) == 0
+        assert read_reported_limit(excluded).is_none()
+    }
+    for code in [121i32, 122, 123, 195, 219] {
+        assert read_result(code, 2) == 0
+        assert read_result(code, 0) == 0
+        assert read_result(code, -1) == 0
+        assert read_result(-code, 1) == 0
+    }
+    let p: u64 = 1u64
+    let checked: u64 = 0u64
+    while p < 100u64 {
+        if !offered(p) {
+            let code = (120u64 + p).to_i32()
+            let decoded = read_result(code, 1)
+            assert decoded == REPORTED_LIMIT_BASE + p
+            assert !offered(decoded)
+            assert reported_limit(decoded) == .Some(p)
+            assert read_result(code, 2) == 0
+            checked += 1u64
+        }
+        p += 1u64
+    }
+    assert checked == 95u64
+    assert reported_limit(REPORTED_LIMIT_BASE).is_none()
+    assert reported_limit(REPORTED_LIMIT_BASE + 1u64) == .Some(1u64)
+    assert reported_limit(REPORTED_LIMIT_BASE + 2u64) == .Some(2u64)
+    assert reported_limit(REPORTED_LIMIT_BASE + 75u64) == .Some(75u64)
+    assert reported_limit(REPORTED_LIMIT_BASE + 99u64) == .Some(99u64)
+    for picker in [80u64, 85u64, 90u64, 95u64, 100u64] {
+        assert reported_limit(REPORTED_LIMIT_BASE + picker).is_none()
+    }
+    assert reported_limit(REPORTED_LIMIT_BASE + 0u64).is_none()
+    assert reported_limit(REPORTED_LIMIT_BASE + 1000u64).is_none()
+    for current in [0u64, 1u64, 2u64, 3u64, 79u64, 80u64, 85u64, 90u64, 95u64, 100u64,
+            101u64, 120u64, 121u64, 219u64, 255u64, 256u64, std.u64.MAX] {
+        assert reported_limit(current).is_none()
+    }
+    // Reported 1% and 2% must not alias loading (1) or unsupported (2).
+    assert read_result(121, 1) != 1u64
+    assert read_result(122, 1) != CURRENT_UNSUPPORTED
+    assert read_result(123, 1) != READ_UNSUPPORTED_CODE.to_u64()
+}
+
+test "reported non-picker values are never offered or reviewable" {
+    let r1 = read_result(121, 1)
+    let r75 = read_result(195, 1)
+    let r99 = read_result(219, 1)
+    for reported in [r1, r75, r99] {
+        assert !offered(reported)
+        assert !allow_review(reported, 85u64, 1u64, 2u64, true)
+        assert !allow_review(reported, 90u64, 1u64, 2u64, true)
+        assert !allow_review(80u64, reported, 1u64, 2u64, true)
+        assert !visible_review_selection(reported, 0i64, true)
+        assert !visible_review_selection(reported, 1i64, true)
+        assert !ac_review_eligible(reported, false, 1u64, false, 1u64, 2u64,
+            ac_reading(.Some(75u64), .NotCharging, .Connected))
+        assert !ac_review_eligible(reported, false, 1u64, false, 1u64, 2u64,
+            ac_reading(.Some(1u64), .NotCharging, .Connected))
+        assert !ac_picker_matches(0i64, true)
+    }
+}
+
+test "reported non-picker display requires fresh session and hides expired or blocked values" {
+    let now = 100_000_000_000u64
+    let opened = now - 10_000_000_000u64
+    let observed = now - 5_000_000_000u64
+    let r1 = read_result(121, 1)
+    let r75 = read_result(195, 1)
+    let r99 = read_result(219, 1)
+    for reported in [r1, r75, r99] {
+        assert visible_limit(reported, false, observed, false, opened, now) == reported
+        assert reported_limit_fresh(reported, false, observed, false, opened, now)
+        assert visible_limit(reported, true, observed, false, opened, now) == 0
+        assert visible_limit(reported, false, observed, true, opened, now) == 0
+        assert visible_limit(reported, false, now - 61_000_000_000u64, false, opened, now) == 0
+        assert visible_limit(reported, false, observed, false, now - 70_000_000_000u64, now) == 0
+        assert !reported_limit_fresh(reported, true, observed, false, opened, now)
+        assert !reported_limit_fresh(reported, false, observed, true, opened, now)
+        assert !reported_limit_fresh(reported, false, now - 61_000_000_000u64, false, opened, now)
+        assert !reported_limit_fresh(reported, false, observed, false, now - 70_000_000_000u64, now)
+        // Exactly sixty seconds expires the one-shot session.
+        assert visible_limit(reported, false, observed, false, opened, opened + 59_999_999_999u64) == reported
+        assert visible_limit(reported, false, observed, false, opened, opened + 60_000_000_000u64) == 0
+    }
+    // Existing offered, loading, unsupported and failed states are unchanged.
+    assert visible_limit(80u64, true, observed, true, opened, now) == 80u64
+    assert visible_limit(1u64, true, observed, true, opened, now) == 1u64
+    assert visible_limit(CURRENT_UNSUPPORTED, true, observed, true, opened, now) == CURRENT_UNSUPPORTED
+    assert visible_limit(0u64, true, observed, true, opened, now) == 0u64
+    assert !reported_limit_fresh(80u64, false, observed, false, opened, now)
 }
 
 test "abnormal review exits block stickily and relaunch resets" {

@@ -265,6 +265,32 @@ pub fn read_limit() -> Option<u8> needs { ProbeSys, std.Unsafe } {
     powerui_read_fresh()
 }
 
+/// Each client is released before creating the next one. The diagnostic
+/// path can report an external value but cannot supply a write baseline.
+priv fn powerui_read_diagnostic_client(cls: std.ffi.Ptr<u8>) -> Option<u8> needs { ProbeSys, std.Unsafe } {
+    if !powerui_check_signatures(cls) { return .None }
+    let .Some(client) = powerui_new_client(cls) else { return .None }
+    defer { ProbeSys.objc_release(client) }
+    let s = powerui_fetch(client)
+    if limit_external_target(s.limit) {
+        return limit_external_read_value(s.supported, s.options.view_of(), s.enabled_err, s.enabled_raw, s.limit_err, s.limit)
+    }
+    limit_read_value(s.supported, s.options.view_of(), s.enabled_err, s.enabled_raw, s.limit_err, s.limit)
+}
+
+priv fn powerui_read_diagnostic_class(cls: std.ffi.Ptr<u8>) -> Option<u8> needs { ProbeSys, std.Unsafe } {
+    let first = powerui_read_diagnostic_client(cls)
+    if first.is_none() { return .None }
+    limit_diagnostic_pair(first, powerui_read_diagnostic_client(cls))
+}
+
+priv fn read_diagnostic_limit() -> Option<u8> needs { ProbeSys, std.Unsafe } {
+    let .Some(token) = ProbeSys.pool_push() else { return .None }
+    defer { ProbeSys.pool_pop(token) }
+    let .Some(cls) = powerui_load_class() else { return .None }
+    powerui_read_diagnostic_class(cls)
+}
+
 @derive(Copy, Eq)
 priv enum PowerUIAttempt {
     Blocked(LimitResult)

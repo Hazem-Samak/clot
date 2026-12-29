@@ -95,11 +95,12 @@ stage_panel() {
     if grep -Eq '_(IOService|IOConnect|AppleSMC|SMC|Authorization|setuid|seteuid|system$|execv|posix_spawn)' "$WORK/panel-imports"; then
         die "forbidden panel import"
     fi
-    # Confirmation can only register, check and cancel. No posting, state
+    # Confirmation can only register, read, check and cancel. No posting, state
     # changes, delivery callbacks or background notification services.
     actual=$(awk '$NF ~ /^_notify_/ {print $NF}' "$WORK/panel-imports" | LC_ALL=C sort)
     [ "$actual" = "_notify_cancel
 _notify_check
+_notify_get_state
 _notify_register_check" ] || die "unexpected panel notification imports"
 }
 stage_test() {
@@ -298,7 +299,7 @@ test_mode() {
     done
     cp "$REPO/menubar/experimental/panel/request_model.blood" "$REPO/menubar/experimental/panel/request_tests.blood" "$STAGE/"
     sed '/^    entry:/d' "$REPO/menubar/experimental/panel/package.blood" > "$STAGE/package.blood"
-    test_suite 41
+    test_suite 48
     STAGE="$WORK/preview-tests"; mkdir "$STAGE"
     for f in details_model settings_model onboarding_model; do
         cp "$REPO/menubar/preview/$f.blood" "$REPO/menubar/preview/${f}_tests.blood" "$STAGE/"
@@ -319,7 +320,7 @@ test_mode() {
     cp "$REPO/menubar/popover/connected_tests.blood" "$STAGE/"
     cp "$WORK/src/package.blood" "$REPO/battery.blood" "$STAGE/"
     cp "$REPO/menubar/popover/charge_time.blood" "$REPO/menubar/popover/charge_time_hint_tests.blood" "$STAGE/"
-    test_suite 450
+    test_suite 454
     # Keep the simulated policy in its own package, outside all app and CLI builds.
     STAGE="$WORK/policy-tests"; mkdir "$STAGE"
     for f in package policy policy_tests engine engine_tests thermal thermal_matrix_tests \

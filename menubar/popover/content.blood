@@ -115,7 +115,9 @@ priv fn pop_selection_index(selection: u64) -> i64 {
 
 /// Last configured limit read in this session, independent of the battery gauge.
 priv fn pop_current_text(current: u64) -> str {
-    if current == 1u64 {
+    if reported_limit(current) is .Some(percent) {
+        "Reported limit: ${percent}%"
+    } else if current == 1u64 {
         "Reading…"
     } else if !offered(current) {
         "Unavailable"
@@ -126,7 +128,9 @@ priv fn pop_current_text(current: u64) -> str {
 
 /// VoiceOver text for the charge-limit value; mirrors the visible state without guessing.
 priv fn pop_current_a11y(current: u64) -> str {
-    if current == 1u64 {
+    if reported_limit(current) is .Some(percent) {
+        "Reported charge limit: ${percent}%"
+    } else if current == 1u64 {
         "Reading the current charge limit"
     } else if !offered(current) {
         "Current charge limit unavailable"
@@ -237,6 +241,10 @@ priv fn add_limit_guide(page: GuidePage, root: Obj, top: f64, height: f64, dark:
         return add_guide_section(root, charge_top, height, GUIDE_RECOVERY_TITLE, GUIDE_RECOVERY_BODY, head, body, pal) &&
             add_guide_section(root, limits_top, height, GUIDE_RECOVERY_RETRY_TITLE, GUIDE_RECOVERY_RETRY_BODY, head, body, pal)
     }
+    if page == .Reported {
+        return add_guide_section(root, charge_top, height, GUIDE_REPORTED_TITLE, GUIDE_REPORTED_BODY, head, body, pal) &&
+            add_guide_section(root, limits_top, height, GUIDE_REPORTED_CHECK_TITLE, GUIDE_REPORTED_CHECK_BODY, head, body, pal)
+    }
     if page == .ChargingAtLimit {
         return add_guide_section(root, charge_top, height, GUIDE_CHARGING_TITLE, GUIDE_CHARGING_BODY, head, body, pal) &&
             add_guide_section(root, limits_top, height, GUIDE_CHECK_TITLE, GUIDE_CHECK_BODY, head, body, pal)
@@ -270,14 +278,20 @@ priv fn pop_content(header: Obj, target: Obj, current: u64, selection: u64, hint
     // it offers no choice, shows no estimate, and routes to Battery Settings.
     let shown_current = if blocked { 0u64 } else { current }
     let unreadable = !blocked && current == 0
-    let shown_selection = if blocked || unreadable { 0u64 } else { selection }
+    let reported = reported_limit(shown_current).is_some()
+    let shown_selection = if blocked || unreadable || reported { 0u64 } else { selection }
     let current_ready = offered(shown_current)
     let has_hint = !hint.is_empty()
-    // A provisional selection cannot be passed to System Settings.
-    let selection_index = pop_selection_index(if plugged { shown_current } else { shown_selection })
+    // A provisional selection cannot be passed to System Settings. A reported
+    // non-picker limit never preselects or enables a picker segment.
+    let selection_index = if blocked || unreadable || reported {
+        -1i64
+    } else {
+        pop_selection_index(if plugged { shown_current } else { shown_selection })
+    }
     let selection_valid = selection_index >= 0i64
     let ac_check = ac_offer && !blocked && plugged && current_ready && shown_current == AC_CHECK_FROM
-    let settings = blocked || unreadable || (plugged && current_ready && !ac_check)
+    let settings = blocked || unreadable || reported || (plugged && current_ready && !ac_check)
     let picker_enabled = current_ready && !has_hint && !plugged
     let review_enabled = picker_enabled && selection_valid && shown_selection != shown_current
     let status_text = if ac_check { AC_CHECK_STATUS } else { limit_status(shown_current, shown_selection, hint, blocked) }
@@ -300,9 +314,9 @@ priv fn pop_content(header: Obj, target: Obj, current: u64, selection: u64, hint
     let dark = overview_is_dark()
     let .Some(palette) = overview_palette(dark) else { return .None }
     if palette.clot_crimson.raw == 0u64 { return .None }
-    // A caller hint or blocked recovery explains why controls are unavailable, so it uses the
-    // primary label color; ordinary guidance ("You’ll confirm…", loading) stays quiet.
-    let status_color = if blocked || has_hint { label_color } else { secondary_color }
+    // A caller hint, blocked recovery or reported non-picker diagnostic explains why controls
+    // are unavailable, so it uses the primary label color; ordinary guidance stays quiet.
+    let status_color = if blocked || has_hint || reported { label_color } else { secondary_color }
 
     // --- Inline single-select charge-limit picker: 80 85 90 95 100 -------------------------
     let array_cls = PopSys.popui_mutable_array_cls()
@@ -328,6 +342,7 @@ priv fn pop_content(header: Obj, target: Obj, current: u64, selection: u64, hint
     let .Some(picker_label) = pop_nsstr("Charge limit") else { return .None }
     ClotSys.set_accessibility_label(picker, picker_label)
     let picker_help = if blocked { BLOCKED_PICKER_HELP }
+        else if reported { REPORTED_PICKER_HELP }
         else if unreadable { "Refresh to try again or check the limit in Battery Settings." }
         else if ac_check { "For other limits, unplug to use the picker or open Battery Settings → Charging." }
         else if plugged && current_ready { AC_LIMIT_HINT }
@@ -370,7 +385,7 @@ priv fn pop_content(header: Obj, target: Obj, current: u64, selection: u64, hint
     let .Some(review_a11y) = pop_nsstr(review_a11y_text) else { return .None }
     PopSys.popui_set_accessibility_element(review, true)
     ClotSys.set_accessibility_label(review, review_a11y)
-    let review_help = if blocked { BLOCKED_SETTINGS_HELP } else if settings { AC_LIMIT_HELP } else if ac_check { AC_CHECK_HELP } else { pop_review_help(review_enabled, has_hint, status_text, current_ready, shown_current, selection_valid, shown_selection == shown_current) }
+    let review_help = if blocked { BLOCKED_SETTINGS_HELP } else if reported { REPORTED_SETTINGS_HELP } else if settings { AC_LIMIT_HELP } else if ac_check { AC_CHECK_HELP } else { pop_review_help(review_enabled, has_hint, status_text, current_ready, shown_current, selection_valid, shown_selection == shown_current) }
     let .Some(review_help_obj) = pop_nsstr(review_help) else { return .None }
     PopSys.popui_set_accessibility_help(review, review_help_obj)
     ClotSys.set_tooltip(review, review_help_obj)
@@ -397,16 +412,20 @@ priv fn pop_content(header: Obj, target: Obj, current: u64, selection: u64, hint
     let guide = shown_page != .Closed
     let icon = if guide { "info.circle.fill" } else { "info.circle" }
     let info_label = if guide { "Hide charging guide" } else { "Show charging guide" }
-    let guide_help = if blocked { "Show or hide steps to verify the saved limit (⌘I)." } else { POP_GUIDE_HELP }
+    let guide_help = if blocked { "Show or hide steps to verify the saved limit (⌘I)." }
+        else if reported { "Show or hide guidance for the reported limit (⌘I)." }
+        else { POP_GUIDE_HELP }
     let .Some(info) = pop_footer_button("", icon, target, ClotSys.sel_register_name(c"clotLimitGuide:"), font_label, secondary_color, "i", info_label, guide_help) else { return .None }
     PopSys.set_bordered(info, false)
     let current_text = pop_current_text(shown_current)
     let current_a11y_text = pop_current_a11y(shown_current)
     let .Some(current_obj) = pop_nsstr(current_text) else { return .None }
     let .Some(current_a11y) = pop_nsstr(current_a11y_text) else { return .None }
-    let current_color = if current_ready { if dark { palette.glow_red } else { palette.clot_crimson } } else { secondary_color }
+    let current_color = if current_ready { if dark { palette.glow_red } else { palette.clot_crimson } }
+        else if reported { label_color }
+        else { secondary_color }
     let .Some(root_a11y) = pop_nsstr("Charge limit controls") else { return .None }
-    let root_help_text = if ac_check {
+    let root_help_text = if ac_check || reported {
         "Keyboard shortcuts: ⌘R Refresh, ⌘Y History, ⌘I charging guide, ⌘, Settings, ⌘Q Quit."
     } else {
         "Keyboard shortcuts: ⌘R Refresh, ⌘Y History, ⌘I charging guide, ⌘, Settings, ⌘Q Quit; Return reviews an enabled change."

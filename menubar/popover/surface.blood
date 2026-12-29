@@ -158,12 +158,12 @@ priv fn surface_bound_control(pop: Obj, tag: i64, sender: Obj) -> Option<Obj> ne
 }
 
 // Use the original deadline after dismissal too: current, choice and opened
-// are cleared on the live surface before calling AppKit. For AC, a new
+// are cleared on the live surface before calling AppKit. A new
 // observation during handoff invalidates even a matching percentage.
 priv fn review_ready(p: Platform, s: Surface, observed: u64, now: u64, ac: bool) -> bool {
+    if p.observed_ns != observed { return false }
     if ac {
-        return p.observed_ns == observed &&
-            ac_review_eligible(s.current, p.state.stale, observed, p.surface.blocked, s.opened, now, p.state.reading)
+        return ac_review_eligible(s.current, p.state.stale, observed, p.surface.blocked, s.opened, now, p.state.reading)
     }
     allow_review(s.current, s.choice, s.opened, now, surface_ready(p, now))
 }
@@ -203,6 +203,13 @@ priv fn surface_hint(p: Platform, now: u64) -> str {
         return "Limits unavailable on this Mac or OS"
     }
     if p.surface.current == 1 { return "" }
+    if reported_limit(p.surface.current) is .Some(_) {
+        if !reported_limit_fresh(p.surface.current, p.state.stale, p.observed_ns, p.surface.blocked, p.surface.opened, now) {
+            if !current_session(p.surface.opened, now) { return "Refresh to review a new limit" }
+            return "Refresh to check battery status"
+        }
+        return REPORTED_LIMIT_STATUS
+    }
     if !offered(p.surface.current) { return "Couldn’t read charge limit · Try Refresh" }
     if !current_session(p.surface.opened, now) { return "Refresh to review a new limit" }
     if !battery_current(p.state.stale, p.observed_ns, now) { return "Refresh to check battery status" }
@@ -243,10 +250,14 @@ priv fn surface_render(ptr: std.ffi.Ptr<u8>) -> bool needs { PopSys, ClotSys, Ov
         data.temperature = pack_temperature()
     }
     let reliable = limit_context_current(state.stale, p.observed_ns, p.surface.blocked, p.surface.opened, now)
-    let ac_offer = ac_review_eligible(p.surface.current, state.stale, p.observed_ns, p.surface.blocked,
+    let reported_current = reported_limit(p.surface.current).is_some()
+    // An expired, stale or blocked reported limit becomes 0 before any view,
+    // guide or status string can display its percentage.
+    let shown_current = visible_limit(p.surface.current, state.stale, p.observed_ns, p.surface.blocked, p.surface.opened, now)
+    let ac_offer = ac_review_eligible(shown_current, state.stale, p.observed_ns, p.surface.blocked,
         p.surface.opened, now, state.reading)
-    let time_hint = charge_time_hint(p.surface.charge_trend, state.reading, p.surface.current,
-        p.observed_ns, show, reliable)
+    let time_hint = if reported_current { "" } else { charge_time_hint(p.surface.charge_trend, state.reading, p.surface.current,
+        p.observed_ns, show, reliable) }
     // Avoid displaying two different charging destinations in the same view.
     let estimate = if time_hint.is_empty() { estimate_text(state.reading, minutes) } else { "" }
     let hint = if time_hint.is_empty() { surface_hint(p, now) } else { time_hint }
@@ -260,8 +271,8 @@ priv fn surface_render(ptr: std.ffi.Ptr<u8>) -> bool needs { PopSys, ClotSys, Ov
     let flow: Option<i64> = if battery_current(state.stale, p.observed_ns, now) { p.surface.live_battery } else { .None }
     if !add_charge_notes(header, notes) || !add_power_row(header, p.surface.live_load, flow) { return false }
     let plugged = !state.stale && state.reading.external_power == .Connected
-    let page = guide_page(p.surface.guide, reliable, state.reading, p.surface.current, p.surface.blocked)
-    let .Some(view) = pop_content(header, p.observer, p.surface.current, p.surface.choice, hint, page, plugged, p.surface.blocked, ac_offer) else { return false }
+    let page = guide_page(p.surface.guide, reliable, state.reading, shown_current, p.surface.blocked)
+    let .Some(view) = pop_content(header, p.observer, shown_current, p.surface.choice, hint, page, plugged, p.surface.blocked, ac_offer) else { return false }
     defer ClotSys.objc_release(view)
     let .Some(vc) = surface_new(PopSys.controller_class()) else { return false }
     defer ClotSys.objc_release(vc)
@@ -271,9 +282,10 @@ priv fn surface_render(ptr: std.ffi.Ptr<u8>) -> bool needs { PopSys, ClotSys, Ov
     // Expiring a heat warning must never postpone the review timeout.
     let expiry = ClotSys.sel_register_name(c"clotExpire:").raw
     PopSys.cancel_timer(PopSys.base_class(), p.observer, expiry, p.surface.pop)
-    let opened = if offered(p.surface.current) { p.surface.opened } else { 0u64 }
+    let tracked_current = offered(p.surface.current) || reported_current
+    let opened = if tracked_current { p.surface.opened } else { 0u64 }
     // The battery observation may expire before the picker, even without a notice.
-    let tracks_battery = !notes.heat.is_empty() || (offered(p.surface.current) && reliable)
+    let tracks_battery = !notes.heat.is_empty() || (tracked_current && reliable)
     let observed = if tracks_battery { p.observed_ns } else { 0u64 }
     if next_surface_expiry(opened, observed, now) is .Some(until_expiry) {
         // Withdraw the AC offer while there is still time to open Settings.
@@ -330,7 +342,7 @@ priv fn surface_result(ptr: std.ffi.Ptr<u8>, task: Obj) needs { ClotSys, PopSys,
     }
     p.surface.reader = null_obj()
     p.surface.current = value
-    p.surface.choice = value
+    p.surface.choice = if offered(value) { value } else { 0u64 }
     // A result arriving after dismissal should not consume the next visible comparison.
     let visible = p.surface.pop.raw != 0 && PopSys.shown(p.surface.pop)
     let reliable = limit_context_current(p.state.stale, p.observed_ns, p.surface.blocked, p.surface.opened, now)

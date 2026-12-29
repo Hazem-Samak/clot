@@ -5,6 +5,9 @@ priv const AC_LIMIT_HELP: str = "Open Battery in System Settings, then choose Ch
 priv const LIMIT_BLOCKED_STATUS: str = "Limit unconfirmed · Check Battery Settings"
 priv const BLOCKED_PICKER_HELP: str = "The last charge limit change is unconfirmed. Verify it in System Settings → Battery → Charging, then quit and reopen Clot."
 priv const BLOCKED_SETTINGS_HELP: str = "Open System Settings → Battery → Charging to verify the saved limit. After checking, quit and reopen Clot."
+priv const REPORTED_LIMIT_STATUS: str = "View only · Check Battery Settings"
+priv const REPORTED_PICKER_HELP: str = "Clot reported a saved limit outside the picker choices. Open Battery Settings → Charging to check it; Clot will not apply a change."
+priv const REPORTED_SETTINGS_HELP: str = "Open System Settings → Battery → Charging to check the reported limit. Clot will not apply a change."
 
 /// Copy for the two sections of the charging guide card.
 priv const GUIDE_CHARGE_TITLE: str = "Charge to full once"
@@ -27,12 +30,14 @@ priv enum GuidePage {
     AtLimit,
     ChargingAtLimit,
     AboveLimit,
+    Reported,
     Recovery,
 }
 
 priv fn guide_page(open: bool, reliable: bool, reading: BatteryReading, current: u64, blocked: bool) -> GuidePage {
     if !open { return .Closed }
     if blocked { return .Recovery }
+    if reliable && reported_limit(current).is_some() { return .Reported }
     if !reliable || !offered(current) || current == 100 || reading.external_power != .Connected { return .General }
     let .Some(level) = reading.percentage else { return .General }
     if level == current && reading.charging == .NotCharging { return .AtLimit }
@@ -55,6 +60,10 @@ priv const GUIDE_RECOVERY_TITLE: str = "Did the limit change?"
 priv const GUIDE_RECOVERY_BODY: str = "The change may have taken effect.\nOpen Battery Settings and choose\nCharging to check the saved limit."
 priv const GUIDE_RECOVERY_RETRY_TITLE: str = "After checking"
 priv const GUIDE_RECOVERY_RETRY_BODY: str = "Clot won’t retry the change.\nTo use the picker again,\nquit and reopen Clot."
+priv const GUIDE_REPORTED_TITLE: str = "View-only limit"
+priv const GUIDE_REPORTED_BODY: str = "Clot read a saved limit that is not a\npicker choice. It does not confirm\nwhich limit macOS enforces."
+priv const GUIDE_REPORTED_CHECK_TITLE: str = "Check Battery Settings"
+priv const GUIDE_REPORTED_CHECK_BODY: str = "Open Battery Settings, then Charging.\nRefresh Clot to check the saved limit.\nClot will not apply a change."
 
 /// One line comparing the observed AC charging state with the last checked limit.
 /// Returns AC_LIMIT_HINT unless the reading is connected, has a known charging state
@@ -84,6 +93,7 @@ priv fn ac_limit_hint(reading: BatteryReading, current: u64) -> str {
 /// valid change, 100% target, lowering, and other raises.
 priv fn limit_guidance(current: u64, selection: u64, hint: str) -> str {
     if !hint.is_empty() { return hint.clone() }
+    if reported_limit(current).is_some() { return REPORTED_LIMIT_STATUS }
     if current == 1u64 { return "Checking the configured limit…" }
     if !offered(current) { return "Charge limit unavailable." }
     if !offered(selection) || selection == current { return "Choose a new limit to review." }

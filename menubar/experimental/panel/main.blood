@@ -9,6 +9,7 @@ priv extern service PanelSys {
     fn clock_ns(id: i32) -> u64 = "clock_gettime_nsec_np";
     fn notify_register_check(name: std.ffi.CStr, mut out_token: i32) -> u32 = "notify_register_check";
     fn notify_check(token: i32, mut out_check: i32) -> u32 = "notify_check";
+    fn notify_get_state(token: i32, mut state: u64) -> u32 = "notify_get_state";
     fn notify_cancel(token: i32) -> u32 = "notify_cancel";
 }
 
@@ -29,6 +30,19 @@ priv fn source_change_check_clear(token: i32) -> bool needs { PanelSys } {
     PanelSys.notify_check(token, mut changed) == 0u32 && changed == 0i32
 }
 
+// This private signal is a veto only. Zero can also mean the key has
+// never been published; it cannot establish eligibility or ownership.
+priv const FULL_SIGNAL: std.ffi.CStr = c"com.apple.system.powersources.chargingtofulloverride"
+
+priv fn full_signal_clear(token: i32, initial: bool) -> bool needs { PanelSys } {
+    if token < 0 { return false }
+    let expected = if initial { 1i32 } else { 0i32 }
+    let changed = -1i32
+    let state = std.u64.MAX
+    PanelSys.notify_check(token, mut changed) == 0 && changed == expected &&
+        PanelSys.notify_get_state(token, mut state) == 0 && state == 0
+}
+
 priv fn hold_clock() -> HoldStart needs { PanelSys } {
     HoldStart { elapsed: PanelSys.clock_ns(6i32), awake: PanelSys.clock_ns(8i32) }
 }
@@ -38,12 +52,14 @@ priv fn consent_still_valid(parent: i32, opened: u64, watch: PanelWatch) -> bool
     if watch.hold is .Some(first) {
         let start = PanelSys.clock_ns(6i32)
         if start < first.elapsed || start - first.elapsed < 10_000_000_000 { return false }
-        if !fresh_consent(opened, start) || !ac_stopped_at(80u8) || !source_change_check_clear(watch.token) { return false }
+        if !fresh_consent(opened, start) || !ac_stopped_at(80u8) || !full_signal_clear(watch.full, false) || !source_change_check_clear(watch.token) { return false }
         let now = hold_clock()
         return now.elapsed >= start && now.elapsed - start < 10_000_000_000 &&
-            fresh_consent(opened, now.elapsed) && hold_current(first, now)
+            fresh_consent(opened, now.elapsed) && uninterrupted(watch.started, now) && hold_current(first, now)
     }
-    on_battery() && source_change_check_clear(watch.token) && fresh_consent(opened, PanelSys.clock_ns(6i32))
+    if !on_battery() || !full_signal_clear(watch.full, false) || !source_change_check_clear(watch.token) { return false }
+    let now = hold_clock()
+    fresh_consent(opened, now.elapsed) && uninterrupted(watch.started, now)
 }
 
 // Take the first observation only after registering, consuming the initial
@@ -64,7 +80,16 @@ priv fn begin_hold(request: ReviewRequest, token: i32) -> Option<HoldStart> need
 priv fn bounded_change(expected: u8, target: u8, parent: i32, opened: u64, watch: PanelWatch) -> LimitResult needs { PanelSys, SafetySys, PowerCheckSys, ProbeSys, std.Unsafe } {
     let _ = PanelSys.alarm(8u32)
     defer { let _ = PanelSys.alarm(0u32) }
-    change_limit(expected, target, parent, opened, watch)
+    let result = change_limit(expected, target, parent, opened, watch)
+    // A source interruption, sleep or full-charge event during the setter
+    // or readback makes a matching target inconclusive. Charging itself
+    // can legitimately start here, so do not require the stopped AC hold.
+    if result == .Changed {
+        if !full_signal_clear(watch.full, false) || !source_change_check_clear(watch.token) { return .Unconfirmed }
+        let now = hold_clock()
+        if !uninterrupted(watch.started, now) || !fresh_consent(opened, now.elapsed) { return .Unconfirmed }
+    }
+    result
 }
 
 priv fn report_result(result: LimitResult, target: u8) needs { DialogSys, std.Unsafe } {
@@ -85,7 +110,7 @@ priv fn expired_notice() needs { DialogSys, std.Unsafe } {
 }
 
 priv fn monitor_unavailable() needs { DialogSys, std.Unsafe } {
-    show_notice("Power source monitoring unavailable", "Clot could not monitor power source changes. No change was requested. Refresh and try again.")
+    show_notice("Charging checks unavailable", "Clot could not monitor charging and power source changes. No change was requested. Refresh and try again.")
 }
 
 priv fn run_panel(inline_request: Option<ReviewRequest>, check_ac: bool) -> u8 needs { PanelSys, SafetySys, PowerCheckSys, ProbeSys, DialogSys, std.Unsafe } {
@@ -121,7 +146,26 @@ priv fn run_panel(inline_request: Option<ReviewRequest>, check_ac: bool) -> u8 n
         monitor_unavailable()
         return 0u8
     }
-    let watch = PanelWatch { token, hold: .None }
+    // Keep both tokens until after readback. A full-charge request can
+    // change while the cable remains connected.
+    let full = -1i32
+    if PanelSys.notify_register_check(FULL_SIGNAL, mut full) != 0 || full < 0 || full == token {
+        monitor_unavailable()
+        return 0u8
+    }
+    defer { let _ = PanelSys.notify_cancel(full) }
+    if !full_signal_clear(full, true) {
+        show_notice("Limit unchanged", "Clot could not rule out a request to charge to full. Check your charging status in macOS before trying again.")
+        return 0u8
+    }
+    // Include the initial power snapshot and the standalone picker in the
+    // sleep check. The popover's original deadline still applies.
+    let started = hold_clock()
+    if started.elapsed == 0 || started.awake == 0 {
+        expired_notice()
+        return 0u8
+    }
+    let watch = PanelWatch { token, full, started, hold: .None }
     if check_ac {
         let .Some(request) = inline_request else { return REQUEST_FAIL_CODE }
         let .Some(first) = begin_hold(request, token) else {

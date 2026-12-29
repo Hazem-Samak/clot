@@ -135,6 +135,48 @@ priv fn limit_read_value(
     .Some(limit)
 }
 
+/// Diagnostic-only external targets: valid non-offered percentages in 1..99.
+/// The five picker values (including 80/85/90/95) and 100 stay offered.
+priv fn limit_external_target(v: u8) -> bool {
+    v >= 1u8 && v <= 99u8 && !selectable_limit(v)
+}
+
+/// Diagnostic-only fresh read guard for an external target. Requires the same
+/// strict supported flag, exact canonical option list, enabled flag and nil
+/// errors as the offered read guard, plus a valid non-offered target. Never
+/// used to write or to relax the offered guards.
+priv fn limit_external_read_value(
+    supported: u8,
+    options: [i64],
+    enabled_err: u64,
+    enabled_raw: u64,
+    limit_err: u64,
+    limit: u8,
+) -> Option<u8> {
+    if limit_supported_class(supported) != 1u8 { return .None }
+    if !limit_options_exact(options) { return .None }
+    if enabled_err != 0u64 || limit_enabled_class(enabled_raw) != 1u8 { return .None }
+    if limit_err != 0u64 { return .None }
+    if !limit_external_target(limit) { return .None }
+    .Some(limit)
+}
+
+/// Both fresh clients must agree on the same validated offered or external
+/// target. Either side failing or any difference fails closed.
+priv fn limit_diagnostic_pair(first: Option<u8>, second: Option<u8>) -> Option<u8> {
+    let a = match first {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let b = match second {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if a != b { return .None }
+    if !selectable_limit(a) && !limit_external_target(a) { return .None }
+    .Some(a)
+}
+
 @derive(Copy, Eq)
 priv enum LimitPlan {
     Noop
@@ -201,6 +243,8 @@ priv fn limit_verify_change(
 @derive(Copy)
 priv struct PanelWatch {
     token: i32
+    full: i32
+    started: HoldStart
     hold: Option<HoldStart>
 }
 
@@ -210,13 +254,20 @@ priv struct HoldStart {
     awake: u64
 }
 
-priv fn hold_current(first: HoldStart, now: HoldStart) -> bool {
+priv fn uninterrupted(first: HoldStart, now: HoldStart) -> bool {
     if first.elapsed == 0 || first.awake == 0 || now.elapsed < first.elapsed || now.awake < first.awake { return false }
     let span = now.elapsed - first.elapsed
     let active = now.awake - first.awake
     // Darwin CLOCK_MONOTONIC includes sleep; CLOCK_UPTIME_RAW excludes it.
-    // Allow a small clock sampling skew. A slow check can only abort review.
+    // Allow small sampling skew. Subtract in order even for invalid clocks.
+    let skew = if span >= active { span - active } else { active - span }
+    span < 60_000_000_000 && active < 60_000_000_000 && skew < 50_000_000
+}
+
+priv fn hold_current(first: HoldStart, now: HoldStart) -> bool {
+    if !uninterrupted(first, now) { return false }
+    let span = now.elapsed - first.elapsed
+    let active = now.awake - first.awake
     span >= 10_000_000_000 && span < 30_000_000_000 &&
-        active >= 10_000_000_000 && active < 30_000_000_000 &&
-        span < active + 50_000_000 && active < span + 50_000_000
+        active >= 10_000_000_000 && active < 30_000_000_000
 }

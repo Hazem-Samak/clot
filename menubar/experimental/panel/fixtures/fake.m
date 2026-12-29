@@ -5,15 +5,22 @@
 #import <objc/runtime.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static char fixtureCase[96];
 static uint64_t fixtureSetterCalls;
 static uint64_t fixtureSupportedCalls;
 static uint64_t fixtureOtherReadCalls;
+static int fixtureClientAttempt;
+static int fixtureLiveClients;
 
 static BOOL IsCase(const char *name) {
     return strcmp(fixtureCase, name) == 0;
+}
+
+static BOOL SecondClient(void) {
+    return fixtureClientAttempt >= 2;
 }
 
 static void SetCaseName(const char *name) {
@@ -23,6 +30,7 @@ static void SetCaseName(const char *name) {
     fixtureCase[n] = 0;
     fixtureSupportedCalls = 0;
     fixtureOtherReadCalls = 0;
+    fixtureClientAttempt = 0;
 }
 
 static void ClearError(NSError **error) {
@@ -39,7 +47,26 @@ static NSArray *ValidChoices(void) {
     return @[ @80, @85, @90, @95, @100 ];
 }
 
-@interface ClotFixturePowerUIClient : NSObject
+static uint8_t FixtureLimitValue(void) {
+    BOOL second = SecondClient();
+    if (strncmp(fixtureCase, "diag-ext-", 9) == 0) {
+        return (uint8_t)atoi(fixtureCase + 9);
+    }
+    if (IsCase("diag-target-drift")) return second ? 76 : 75;
+    if (IsCase("diag-target-drift-offered")) return second ? 80 : 75;
+    if (IsCase("diag-target-drift-offered-external")) return second ? 75 : 80;
+    if (strncmp(fixtureCase, "diag-", 5) == 0) return 75;
+    if (IsCase("read-limit-zero")) return 0;
+    if (IsCase("read-limit-79")) return 79;
+    if (IsCase("read-limit-81")) return 81;
+    if (IsCase("read-limit-100")) return 100;
+    if (IsCase("read-limit-255")) return 255;
+    return 80;
+}
+
+@interface ClotFixturePowerUIClient : NSObject {
+    BOOL _fixtureCounted;
+}
 - (instancetype)initWithClientName:(NSString *)name;
 - (BOOL)isMCLSupported;
 - (NSArray *)availableChargeLimitsWithError:(NSError **)error;
@@ -51,23 +78,53 @@ static NSArray *ValidChoices(void) {
 @implementation ClotFixturePowerUIClient
 
 - (instancetype)initWithClientName:(NSString *)name {
-    if (IsCase("client-init-nil") || ![name isEqualToString:@"ClotLimitPanel"]) return nil;
-    return [super init];
+    fixtureClientAttempt += 1;
+    BOOL second = SecondClient();
+    if (IsCase("client-init-nil")) return nil;
+    if (IsCase("diag-second-init-nil") && second) return nil;
+    if (![name isEqualToString:@"ClotLimitPanel"]) return nil;
+    if (fixtureLiveClients != 0) return nil;
+    self = [super init];
+    if (self) {
+        _fixtureCounted = YES;
+        fixtureLiveClients += 1;
+    }
+    return self;
+}
+
+- (void)dealloc {
+    if (_fixtureCounted) fixtureLiveClients -= 1;
 }
 
 - (BOOL)isMCLSupported {
     fixtureSupportedCalls += 1;
+    BOOL second = SecondClient();
+    if (IsCase("diag-supported-drift") && second) return NO;
     if (IsCase("read-supported-false")) return NO;
     return YES;
 }
 
 - (NSArray *)availableChargeLimitsWithError:(NSError **)error {
     fixtureOtherReadCalls += 1;
+    BOOL second = SecondClient();
     ClearError(error);
+    if (IsCase("diag-options-error-first") && !second) {
+        SetError(error);
+        return ValidChoices();
+    }
+    if (IsCase("diag-options-error-second") && second) {
+        SetError(error);
+        return ValidChoices();
+    }
     if (IsCase("options-error")) {
         SetError(error);
         return ValidChoices();
     }
+    if (IsCase("diag-options-drift-reordered") && second) return @[ @85, @80, @90, @95, @100 ];
+    if (IsCase("diag-options-drift-changed") && second) return @[ @80, @85, @90, @95, @99 ];
+    if (IsCase("diag-options-drift-added") && second) return @[ @80, @85, @90, @95, @100, @50 ];
+    if (IsCase("diag-options-drift-removed") && second) return @[ @80, @85, @90, @95 ];
+    if (IsCase("diag-options-added-both")) return @[ @80, @85, @90, @95, @100, @50 ];
     if (IsCase("options-nil")) return nil;
     if (IsCase("options-non-array-string")) return (NSArray *)(id)@"not-an-array";
     if (IsCase("options-non-array-dictionary")) return (NSArray *)(id)@{ @"limits": ValidChoices() };
@@ -97,26 +154,37 @@ static NSArray *ValidChoices(void) {
 
 - (uint8_t)getMCLLimitWithError:(NSError **)error {
     fixtureOtherReadCalls += 1;
+    BOOL second = SecondClient();
+    ClearError(error);
+    if (IsCase("diag-limit-error-first") && !second) {
+        SetError(error);
+        return 75;
+    }
+    if (IsCase("diag-limit-error-second") && second) {
+        SetError(error);
+        return 75;
+    }
     if (IsCase("read-limit-error")) {
         SetError(error);
         return 80;
     }
-    ClearError(error);
-    if (IsCase("read-limit-zero")) return 0;
-    if (IsCase("read-limit-79")) return 79;
-    if (IsCase("read-limit-81")) return 81;
-    if (IsCase("read-limit-255")) return 255;
-    if (IsCase("read-limit-100")) return 100;
-    return 80;
+    return FixtureLimitValue();
 }
 
 - (uint64_t)isMCLCurrentlyEnabled:(NSError **)error {
     fixtureOtherReadCalls += 1;
+    BOOL second = SecondClient();
+    ClearError(error);
+    if (IsCase("diag-enabled-error-second") && second) {
+        SetError(error);
+        return 1;
+    }
     if (IsCase("read-enabled-error")) {
         SetError(error);
         return 1;
     }
-    ClearError(error);
+    if (IsCase("diag-enabled-drift-zero")) return second ? 0 : 1;
+    if (IsCase("diag-enabled-drift-invalid")) return second ? 2 : 1;
     if (IsCase("read-enabled-zero")) return 0;
     if (IsCase("read-enabled-invalid")) return 2;
     if (IsCase("read-enabled-invalid-large")) return 255;
