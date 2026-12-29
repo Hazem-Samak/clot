@@ -1,0 +1,826 @@
+namespace policy
+
+// Deterministic hardware-adapter boundary for the existing pure policy models.
+// No live implementation, FFI, host service, transport or persistence exists.
+// Policy modules remain authoritative for advice, ownership, tokens and
+// deadlines; this file only admits exact capabilities and performs at most one
+// bounded service call per step. An executable setpoint is a request, never
+// proof of a physical response. A separate readback confirms controller state.
+
+/// Largest accepted pending-verification deadline in simulated seconds.
+pub const DRIVER_MAX_DEADLINE_S: u64 = 3600u64
+
+priv const DRIVER_MAX_HISTORY: u64 = 64u64
+
+/// Per-run pending deadline. Bound on the first step; later changes fail closed.
+@derive(Copy, Eq, Show)
+pub struct DriverConfig {
+    pub pending_deadline_s: u64,
+}
+
+pub fn DriverConfig.is_valid(config: DriverConfig) -> bool {
+    config.pending_deadline_s > 1u64 && config.pending_deadline_s <= DRIVER_MAX_DEADLINE_S
+}
+
+/// Exact typed operation. Each variant has its own capability variant below.
+@derive(Copy, Eq, Show)
+pub enum DriverOperation {
+    SetSavedLimit(u64),
+    HoldCharging(OwnershipToken),
+    ResumeCharging(OwnershipToken),
+    BeginTemporaryFull { token_id: u64, baseline_limit: u64, expires_at_s: u64 },
+    CancelTemporaryFull(u64),
+    BeginDischarge(DischargeOwner),
+    EndDischarge(DischargeOwner),
+}
+
+/// Logical identity used for duplicate-request rejection and bounded history.
+@derive(Copy, Eq, Show)
+pub enum DriverOperationKey {
+    SetSavedLimit(u64),
+    HoldCharging(OwnershipToken),
+    ResumeCharging(OwnershipToken),
+    BeginTemporaryFull(u64),
+    CancelTemporaryFull(u64),
+    BeginDischarge(DischargeOwner),
+    EndDischarge(DischargeOwner),
+}
+
+/// Requests are built from existing Coordinator or session outputs, plus the
+/// separate explicit saved-limit operation (never derived from Top Up/discharge).
+@derive(Copy, Eq, Show)
+pub enum DriverRequest {
+    Coordinated(CoordinatorForward),
+    Charge(ChargeRequest),
+    TopUp(TopUpIntent),
+    Discharge(DischargeIntent),
+    SetSavedLimit(u64),
+}
+
+/// Typed capability kind registry. Exhaustive: no wildcard covers two operations.
+@derive(Copy, Eq, Show)
+pub enum DriverCapabilityKind {
+    SetSavedLimit,
+    HoldCharging,
+    ResumeCharging,
+    BeginTemporaryFull,
+    CancelTemporaryFull,
+    BeginDischarge,
+    EndDischarge,
+}
+
+/// Exact per-operation capability grant. No live issuance path exists.
+@derive(Copy, Eq, Show)
+pub enum DriverCapability {
+    SetSavedLimit { limit_pct: u64, expires_at_s: u64 },
+    HoldCharging { token: OwnershipToken, expires_at_s: u64 },
+    ResumeCharging { token: OwnershipToken, expires_at_s: u64 },
+    BeginTemporaryFull(TopUpCapability),
+    CancelTemporaryFull { token_id: u64, expires_at_s: u64 },
+    BeginDischarge(DischargeCapability),
+    EndDischarge { owner: DischargeOwner, expires_at_s: u64 },
+}
+
+/// Exact registry entry for an operation. No operation is denied by omission.
+pub fn driver_operation_kind(operation: DriverOperation) -> DriverCapabilityKind {
+    match operation {
+        .SetSavedLimit(_) => .SetSavedLimit,
+        .HoldCharging(_) => .HoldCharging,
+        .ResumeCharging(_) => .ResumeCharging,
+        .BeginTemporaryFull { .. } => .BeginTemporaryFull,
+        .CancelTemporaryFull(_) => .CancelTemporaryFull,
+        .BeginDischarge(_) => .BeginDischarge,
+        .EndDischarge(_) => .EndDischarge,
+    }
+}
+
+pub fn driver_capability_kind(capability: DriverCapability) -> DriverCapabilityKind {
+    match capability {
+        .SetSavedLimit { .. } => .SetSavedLimit,
+        .HoldCharging { .. } => .HoldCharging,
+        .ResumeCharging { .. } => .ResumeCharging,
+        .BeginTemporaryFull(_) => .BeginTemporaryFull,
+        .CancelTemporaryFull { .. } => .CancelTemporaryFull,
+        .BeginDischarge(_) => .BeginDischarge,
+        .EndDischarge { .. } => .EndDischarge,
+    }
+}
+
+pub fn driver_capability_expires_at(capability: DriverCapability) -> u64 {
+    match capability {
+        .SetSavedLimit { expires_at_s, .. } => expires_at_s,
+        .HoldCharging { expires_at_s, .. } => expires_at_s,
+        .ResumeCharging { expires_at_s, .. } => expires_at_s,
+        .BeginTemporaryFull(cap) => cap.expires_at_s,
+        .CancelTemporaryFull { expires_at_s, .. } => expires_at_s,
+        .BeginDischarge(cap) => cap.expires_at_s,
+        .EndDischarge { expires_at_s, .. } => expires_at_s,
+    }
+}
+
+/// Exact binding: variant, identity, target and (where present) expiry must all match.
+pub fn driver_capability_matches(capability: DriverCapability, operation: DriverOperation) -> bool {
+    match (capability, operation) {
+        (.SetSavedLimit { limit_pct, .. }, .SetSavedLimit(target)) => limit_pct == target,
+        (.HoldCharging { token: granted, .. }, .HoldCharging(token)) => granted == token,
+        (.ResumeCharging { token: granted, .. }, .ResumeCharging(token)) => granted == token,
+        (.BeginTemporaryFull(cap), .BeginTemporaryFull { token_id, baseline_limit, expires_at_s }) =>
+            cap.token_id == token_id && cap.baseline_limit == baseline_limit
+                && cap.expires_at_s == expires_at_s,
+        (.CancelTemporaryFull { token_id: granted, .. }, .CancelTemporaryFull(token_id)) =>
+            granted == token_id,
+        (.BeginDischarge(cap), .BeginDischarge(owner)) => cap.owner == owner,
+        (.EndDischarge { owner: granted, .. }, .EndDischarge(owner)) => granted == owner,
+        _ => false,
+    }
+}
+
+priv fn driver_top_up_baseline(limit: u64) -> bool {
+    limit == 80u64 || limit == 85u64 || limit == 90u64 || limit == 95u64
+}
+
+/// Default-deny admission: exact match, unexpired, structurally valid and, for
+/// temporary full, bound to the same saved-limit baseline as this driver run.
+pub fn driver_check_capability(
+    now_s: u64,
+    baseline_limit: u64,
+    capability: DriverCapability,
+    operation: DriverOperation,
+) -> Option<DriverRefusal> {
+    if !driver_capability_matches(capability, operation) {
+        return .Some(DriverRefusal.CapabilityMismatch)
+    }
+    let expires_at_s = driver_capability_expires_at(capability)
+    if now_s >= expires_at_s {
+        return .Some(DriverRefusal.CapabilityExpired)
+    }
+    match capability {
+        .SetSavedLimit { limit_pct, .. } => {
+            if limit_pct == 0u64 || limit_pct > 100u64 {
+                return .Some(DriverRefusal.InvalidCapability)
+            }
+        }
+        .HoldCharging { token, .. } => {
+            if token.session_id == 0u64 || token.request_id == 0u64 {
+                return .Some(DriverRefusal.InvalidCapability)
+            }
+        }
+        .ResumeCharging { token, .. } => {
+            if token.session_id == 0u64 || token.request_id == 0u64 {
+                return .Some(DriverRefusal.InvalidCapability)
+            }
+        }
+        .BeginTemporaryFull(cap) => {
+            if !cap.verified_os_expiry || !cap.safe_cancellation || cap.token_id == 0u64
+                || !driver_top_up_baseline(cap.baseline_limit) {
+                return .Some(DriverRefusal.InvalidCapability)
+            }
+            if cap.baseline_limit != baseline_limit {
+                return .Some(DriverRefusal.BaselineMismatch)
+            }
+            let remaining = cap.expires_at_s - now_s
+            if remaining < TOP_UP_ACK_MAX_S || remaining > TOP_UP_WINDOW_MAX_S {
+                return .Some(DriverRefusal.InvalidCapability)
+            }
+        }
+        .CancelTemporaryFull { token_id, .. } => {
+            if token_id == 0u64 { return .Some(DriverRefusal.InvalidCapability) }
+        }
+        .BeginDischarge(cap) => {
+            if !cap.assumed_verified || cap.owner.owner_id == 0u64
+                || cap.owner.session_id == 0u64 || !cap.config.is_valid() {
+                return .Some(DriverRefusal.InvalidCapability)
+            }
+            if now_s > std.u64.MAX - cap.config.duration_s {
+                return .Some(DriverRefusal.InvalidCapability)
+            }
+        }
+        .EndDischarge { owner, .. } => {
+            if owner.owner_id == 0u64 || owner.session_id == 0u64 {
+                return .Some(DriverRefusal.InvalidCapability)
+            }
+        }
+    }
+    .None
+}
+
+/// Translate existing Coordinator proposals. Top Up is always temporary full;
+/// no mapping creates a persistent 100% saved-limit operation or a discharge.
+pub fn driver_operation_from_forward(forward: CoordinatorForward) -> Option<DriverOperation> {
+    match forward {
+        .TopUp(intent) => driver_operation_from_top_up(intent),
+        .Discharge(intent) => driver_operation_from_discharge(intent),
+        .Charge(request) => driver_operation_from_charge(request),
+    }
+}
+
+pub fn driver_operation_from_request(request: DriverRequest) -> Option<DriverOperation> {
+    match request {
+        .Coordinated(forward) => driver_operation_from_forward(forward),
+        .Charge(charge_request) => driver_operation_from_charge(charge_request),
+        .TopUp(intent) => driver_operation_from_top_up(intent),
+        .Discharge(intent) => driver_operation_from_discharge(intent),
+        .SetSavedLimit(limit_pct) => .Some(.SetSavedLimit(limit_pct)),
+    }
+}
+
+priv fn driver_operation_from_charge(request: ChargeRequest) -> Option<DriverOperation> {
+    let token = OwnershipToken { session_id: request.session_id, request_id: request.request_id }
+    match request.kind {
+        .Pause => .Some(.HoldCharging(token)),
+        .Resume => .Some(.ResumeCharging(token)),
+    }
+}
+
+priv fn driver_operation_from_top_up(intent: TopUpIntent) -> Option<DriverOperation> {
+    match intent {
+        .None => .None,
+        .Propose(token_id, baseline_limit, expires_at_s) =>
+            .Some(.BeginTemporaryFull { token_id, baseline_limit, expires_at_s }),
+        .Cancel(token_id) => .Some(.CancelTemporaryFull(token_id)),
+    }
+}
+
+priv fn driver_operation_from_discharge(intent: DischargeIntent) -> Option<DriverOperation> {
+    match intent {
+        .None => .None,
+        .StartSession(owner) => .Some(.BeginDischarge(owner)),
+        .StopSession(owner) => .Some(.EndDischarge(owner)),
+    }
+}
+
+/// One executable setpoint sent to the service. Acceptance proves no hardware confirmation.
+@derive(Eq, Show)
+pub struct ExecutableSetpoint {
+    pub capability: DriverCapability,
+    pub generation: u64,
+    pub operation: DriverOperation,
+    pub deadline_s: u64,
+}
+
+/// Service acknowledgment of the setpoint call only.
+@derive(Copy, Eq, Show)
+pub enum DriverServiceAck {
+    Accepted,
+    Refused,
+    Ambiguous,
+}
+
+@derive(Copy, Eq, Show)
+pub struct DriverVerifyQuery {
+    pub generation: u64,
+    pub operation: DriverOperation,
+}
+
+/// Independent controller readback. Clear means no owned controller is active.
+@derive(Copy, Eq, Show)
+pub enum DriverControllerReadback {
+    Clear,
+    ChargeHeld(OwnershipToken),
+    TemporaryFull(u64),
+    Discharging(DischargeOwner),
+    Unknown,
+}
+
+@derive(Copy, Eq, Show)
+pub struct DriverReadback {
+    pub freshness: Freshness,
+    pub generation: u64,
+    pub saved_limit: Option<u64>,
+    pub controller: DriverControllerReadback,
+}
+
+/// The only hardware boundary. No default or live layer exists; callers must
+/// provide an implementation explicitly. Tests provide a deterministic fake.
+pub service DriverService {
+    fn execute(setpoint: ExecutableSetpoint) -> DriverServiceAck;
+    fn verify(query: DriverVerifyQuery) -> DriverReadback;
+}
+
+/// Matching controller readback. Physical charging response is a separate observation.
+@derive(Copy, Eq, Show)
+pub enum DriverConfirmation {
+    SavedLimitObserved(u64),
+    ChargingHeld(OwnershipToken),
+    ChargingResumed,
+    TemporaryFullActive { token_id: u64, baseline_limit: u64 },
+    TemporaryFullReleased { token_id: u64, baseline_limit: u64 },
+    DischargeActive(DischargeOwner),
+    DischargeInactive(DischargeOwner),
+}
+
+/// Verified exclusive controller ownership held across steps.
+@derive(Copy, Eq, Show)
+pub enum DriverActive {
+    ChargeHeld(OwnershipToken),
+    TemporaryFull(u64),
+    Discharge(DischargeOwner),
+}
+
+@derive(Copy, Eq, Show)
+pub struct DriverPending {
+    pub generation: u64,
+    pub operation: DriverOperation,
+    pub issued_at_s: u64,
+    pub deadline_s: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum DriverReviewReason {
+    InvalidConfig,
+    TimeUncertain,
+    EmergencyConflict,
+    ExternalEdit,
+    Interrupted,
+    Cancelled,
+    DeadlineMissed,
+    DuplicateRequest,
+    OwnershipConflict,
+    ForeignOwner,
+    HistoryFull,
+    ServiceRefused,
+    ServiceAmbiguous,
+    StaleGeneration,
+    VerificationFailed,
+}
+
+@derive(Copy, Eq, Show)
+pub enum DriverRefusal {
+    NoCapability,
+    CapabilityMismatch,
+    CapabilityExpired,
+    InvalidCapability,
+    BaselineMismatch,
+    InvalidRequest,
+}
+
+@derive(Copy, Eq, Show)
+pub enum DriverPhase {
+    Idle,
+    Pending(DriverPending),
+    Active(DriverActive),
+    Review(DriverReviewReason),
+}
+
+/// Private state anchored to the saved-limit baseline. History is never evicted.
+@derive(Eq, Show)
+pub struct DriverState {
+    phase: DriverPhase,
+    baseline_limit: u64,
+    next_generation: u64,
+    deadline_s: u64,
+    last_time_s: Option<u64>,
+    expires: u64,
+    discharge_target: Option<u64>,
+    history: Vec<DriverOperationKey>,
+}
+
+pub fn DriverState.initial(baseline_limit: u64) -> DriverState {
+    DriverState {
+        phase: DriverPhase.Idle,
+        baseline_limit,
+        next_generation: 1u64,
+        deadline_s: 0u64,
+        last_time_s: .None,
+        expires: 0,
+        discharge_target: .None,
+        history: [],
+    }
+}
+
+/// Current persistent saved-limit baseline observed for this driver session.
+pub fn DriverState.saved_limit(state: DriverState) -> u64 {
+    state.baseline_limit
+}
+
+@derive(Eq, Show)
+pub struct DriverInput {
+    pub now_s: u64,
+    pub request: Option<DriverRequest>,
+    pub capability: Option<DriverCapability>,
+    pub external_edit: bool = false,
+    pub emergency_conflict: bool = false,
+    pub interrupted: bool = false,
+    pub cancelled: bool = false,
+}
+
+@derive(Eq, Show)
+pub struct DriverDecision {
+    pub state: DriverState,
+    pub phase: DriverPhase,
+    pub setpoint: Option<ExecutableSetpoint>,
+    pub confirmation: Option<DriverConfirmation>,
+    pub refusal: Option<DriverRefusal>,
+}
+
+priv fn driver_operation_key(operation: DriverOperation) -> DriverOperationKey {
+    match operation {
+        .SetSavedLimit(limit_pct) => .SetSavedLimit(limit_pct),
+        .HoldCharging(token) => .HoldCharging(token),
+        .ResumeCharging(token) => .ResumeCharging(token),
+        .BeginTemporaryFull { token_id, .. } => .BeginTemporaryFull(token_id),
+        .CancelTemporaryFull(token_id) => .CancelTemporaryFull(token_id),
+        .BeginDischarge(owner) => .BeginDischarge(owner),
+        .EndDischarge(owner) => .EndDischarge(owner),
+    }
+}
+
+priv fn driver_plain(state: DriverState, refusal: Option<DriverRefusal>) -> DriverDecision {
+    let phase = state.phase
+    DriverDecision { state: state.clone(), phase, setpoint: .None, confirmation: .None, refusal }
+}
+
+priv fn driver_verified(state: DriverState, confirmation: DriverConfirmation) -> DriverDecision {
+    let phase = state.phase
+    DriverDecision { state: state.clone(), phase, setpoint: .None, confirmation: .Some(confirmation), refusal: .None }
+}
+
+priv fn driver_setpoint_decision(state: DriverState, setpoint: ExecutableSetpoint) -> DriverDecision {
+    let phase = state.phase
+    DriverDecision {
+        state: state.clone(), phase, setpoint: .Some(setpoint.clone()), confirmation: .None, refusal: .None,
+    }
+}
+
+priv fn driver_review(state: DriverState, reason: DriverReviewReason) -> DriverDecision {
+    if state.phase is .Review(_) { return driver_plain(state, .None) }
+    let next = state.clone()
+    next.phase = .Review(reason)
+    driver_plain(next, .None)
+}
+
+priv fn driver_review_with_setpoint(
+    state: DriverState,
+    reason: DriverReviewReason,
+    setpoint: ExecutableSetpoint,
+) -> DriverDecision {
+    let next = state.clone()
+    next.phase = .Review(reason)
+    let phase = next.phase
+    DriverDecision {
+        state: next, phase, setpoint: .Some(setpoint.clone()), confirmation: .None, refusal: .None,
+    }
+}
+
+/// Only a matching, unoccupied transition may submit a new request.
+priv fn driver_active_denial(
+    active: Option<DriverActive>,
+    operation: DriverOperation,
+) -> Option<DriverReviewReason> {
+    match active {
+        .None => match operation {
+            .SetSavedLimit(_) | .HoldCharging(_) | .BeginTemporaryFull { .. }
+            | .BeginDischarge(_) => .None,
+            _ => .Some(.OwnershipConflict),
+        },
+        .Some(.ChargeHeld(held)) => match operation {
+            .ResumeCharging(token) => {
+                if token.session_id != held.session_id {
+                    .Some(.ForeignOwner)
+                } else if token == held {
+                    .Some(.DuplicateRequest)
+                } else if token.request_id < held.request_id {
+                    .Some(.OwnershipConflict)
+                } else {
+                    .None
+                }
+            }
+            _ => .Some(.OwnershipConflict),
+        },
+        .Some(.TemporaryFull(active_token)) => match operation {
+            .CancelTemporaryFull(token_id) => {
+                if token_id == active_token { .None } else { .Some(.ForeignOwner) }
+            }
+            _ => .Some(.OwnershipConflict),
+        },
+        .Some(.Discharge(active_owner)) => match operation {
+            .EndDischarge(owner) => {
+                if owner == active_owner { .None } else { .Some(.ForeignOwner) }
+            }
+            _ => .Some(.OwnershipConflict),
+        },
+    }
+}
+
+/// One request is admitted at a time. A permission/phase failure is a refusal;
+/// duplicate keys and conflicting state latch terminal review without a call.
+priv fn driver_attempt(
+    state: DriverState,
+    active: Option<DriverActive>,
+    config: DriverConfig,
+    input: DriverInput,
+) -> DriverDecision needs { DriverService } {
+    let request = match input.request {
+        .None => return driver_plain(state, .None),
+        .Some(value) => value,
+    }
+    let operation = match driver_operation_from_request(request) {
+        .None => return driver_plain(state, .Some(DriverRefusal.InvalidRequest)),
+        .Some(value) => value,
+    }
+    let capability = match input.capability {
+        .None => return driver_plain(state, .Some(DriverRefusal.NoCapability)),
+        .Some(value) => value,
+    }
+    let denial = driver_check_capability(input.now_s, state.baseline_limit, capability, operation)
+    if denial is .Some(reason) { return driver_plain(state, .Some(reason)) }
+
+    let key = driver_operation_key(operation)
+    if state.history.contains(key) {
+        return driver_review(state, .DuplicateRequest)
+    }
+    let blocked = driver_active_denial(active, operation)
+    if blocked is .Some(reason) { return driver_review(state, reason) }
+    if state.history.len() >= DRIVER_MAX_HISTORY {
+        return driver_review(state, .HistoryFull)
+    }
+    if input.now_s > std.u64.MAX - config.pending_deadline_s {
+        return driver_review(state, .TimeUncertain)
+    }
+    let raw_deadline = input.now_s + config.pending_deadline_s
+    let capability_expiry = driver_capability_expires_at(capability)
+    let deadline_s = if raw_deadline < capability_expiry { raw_deadline } else { capability_expiry }
+    if deadline_s <= input.now_s + 1u64 {
+        return driver_plain(state, .Some(DriverRefusal.InvalidCapability))
+    }
+    if state.next_generation == std.u64.MAX {
+        return driver_review(state, .HistoryFull)
+    }
+    let generation = state.next_generation
+    let next = state.clone()
+    if active.is_none() {
+        next.expires = capability_expiry
+        next.discharge_target = .None
+        if capability is .BeginDischarge(cap) {
+            let end = input.now_s + cap.config.duration_s
+            if end < next.expires { next.expires = end }
+            next.discharge_target = .Some(cap.config.target)
+        }
+        if next.expires <= input.now_s + 1 { return driver_plain(state, .Some(.InvalidCapability)) }
+    }
+    if next.expires < deadline_s { deadline_s = next.expires }
+    if deadline_s <= input.now_s + 1 { return driver_review(state, .DeadlineMissed) }
+    let setpoint = ExecutableSetpoint { generation, operation, deadline_s, capability }
+    let pending = DriverPending {
+        generation, operation, issued_at_s: input.now_s, deadline_s,
+    }
+    next.next_generation = generation + 1u64
+    next.history.push(key)
+    next.phase = .Pending(pending)
+    match DriverService.execute(setpoint) {
+        .Accepted => driver_setpoint_decision(next, setpoint),
+        .Refused => driver_review_with_setpoint(next, .ServiceRefused, setpoint),
+        .Ambiguous => driver_review_with_setpoint(next, .ServiceAmbiguous, setpoint),
+    }
+}
+
+priv fn driver_controller_review(
+    state: DriverState,
+    actual: DriverControllerReadback,
+    expected: DriverControllerReadback,
+) -> DriverDecision {
+    match actual {
+        .Unknown => driver_review(state, .VerificationFailed),
+        .Clear => driver_review(state, .VerificationFailed),
+        _ => match expected {
+            .Clear => driver_review(state, .VerificationFailed),
+            _ => driver_review(state, .ForeignOwner),
+        },
+    }
+}
+
+/// Compare an independent readback with the pending setpoint. Every mismatch
+/// latches review; nothing is retried, rewritten or restored.
+priv fn driver_verify_readback(
+    state: DriverState,
+    pending: DriverPending,
+    readback: DriverReadback,
+) -> DriverDecision {
+    if readback.generation != pending.generation {
+        return driver_review(state, .StaleGeneration)
+    }
+    if readback.freshness != Freshness.Fresh {
+        return driver_review(state, .VerificationFailed)
+    }
+    let .Some(saved_limit) = readback.saved_limit else {
+        return driver_review(state, .VerificationFailed)
+    }
+    if saved_limit == 0u64 || saved_limit > 100u64 {
+        return driver_review(state, .ExternalEdit)
+    }
+    let expected_saved = match pending.operation {
+        .SetSavedLimit(limit_pct) => limit_pct,
+        _ => state.baseline_limit,
+    }
+    if saved_limit != expected_saved {
+        return driver_review(state, .ExternalEdit)
+    }
+    match pending.operation {
+        .SetSavedLimit(limit_pct) => {
+            let expected = DriverControllerReadback.Clear
+            if readback.controller != expected {
+                return driver_controller_review(state, readback.controller, expected)
+            }
+            let next = state.clone()
+            next.baseline_limit = limit_pct
+            next.phase = .Idle
+            driver_verified(next, .SavedLimitObserved(limit_pct))
+        }
+        .HoldCharging(token) => {
+            let expected = DriverControllerReadback.ChargeHeld(token)
+            if readback.controller != expected {
+                return driver_controller_review(state, readback.controller, expected)
+            }
+            let next = state.clone()
+            next.phase = .Active(.ChargeHeld(token))
+            driver_verified(next, .ChargingHeld(token))
+        }
+        .ResumeCharging(_) => {
+            if readback.controller != DriverControllerReadback.Clear {
+                return driver_controller_review(state, readback.controller, .Clear)
+            }
+            let next = state.clone()
+            next.phase = .Idle
+            driver_verified(next, .ChargingResumed)
+        }
+        .BeginTemporaryFull { token_id, baseline_limit, expires_at_s: _ } => {
+            let expected = DriverControllerReadback.TemporaryFull(token_id)
+            if readback.controller != expected {
+                return driver_controller_review(state, readback.controller, expected)
+            }
+            let next = state.clone()
+            next.phase = .Active(.TemporaryFull(token_id))
+            driver_verified(next, .TemporaryFullActive { token_id, baseline_limit })
+        }
+        .CancelTemporaryFull(token_id) => {
+            if readback.controller != DriverControllerReadback.Clear {
+                return driver_controller_review(state, readback.controller, .Clear)
+            }
+            let next = state.clone()
+            next.phase = .Idle
+            driver_verified(next, .TemporaryFullReleased {
+                token_id, baseline_limit: state.baseline_limit,
+            })
+        }
+        .BeginDischarge(owner) => {
+            let expected = DriverControllerReadback.Discharging(owner)
+            if readback.controller != expected {
+                return driver_controller_review(state, readback.controller, expected)
+            }
+            let next = state.clone()
+            next.phase = .Active(.Discharge(owner))
+            driver_verified(next, .DischargeActive(owner))
+        }
+        .EndDischarge(owner) => {
+            if readback.controller != DriverControllerReadback.Clear {
+                return driver_controller_review(state, readback.controller, .Clear)
+            }
+            let next = state.clone()
+            next.phase = .Idle
+            driver_verified(next, .DischargeInactive(owner))
+        }
+    }
+}
+
+/// One deterministic bounded step. Precedence: existing Review; invalid config,
+/// baseline or changed deadline; non-increasing time; emergency conflict,
+/// external edit, interruption, cancellation; then Pending verification (one
+/// verify call) or Idle/Active admission (one execute call). No path retries.
+pub fn driver_step(
+    state: DriverState,
+    config: DriverConfig,
+    input: DriverInput,
+) -> DriverDecision needs { DriverService } {
+    if state.phase is .Review(_) {
+        return driver_plain(state, .None)
+    }
+    if !DriverConfig.is_valid(config)
+        || state.baseline_limit == 0u64 || state.baseline_limit > 100u64
+        || (state.deadline_s != 0u64 && state.deadline_s != config.pending_deadline_s)
+    {
+        return driver_review(state, .InvalidConfig)
+    }
+    if state.last_time_s is .Some(previous) {
+        if input.now_s <= previous {
+            return driver_review(state, .TimeUncertain)
+        }
+    }
+    let next = state.clone()
+    next.last_time_s = .Some(input.now_s)
+    next.deadline_s = config.pending_deadline_s
+    if input.emergency_conflict { return driver_review(next, .EmergencyConflict) }
+    if input.external_edit { return driver_review(next, .ExternalEdit) }
+    if input.interrupted { return driver_review(next, .Interrupted) }
+    if input.cancelled { return driver_review(next, .Cancelled) }
+
+    if next.phase != .Idle && input.now_s >= next.expires { return driver_review(next, .DeadlineMissed) }
+    match next.phase {
+        .Idle => driver_attempt(next, .None, config, input),
+        .Active(active) => driver_attempt(next, .Some(active), config, input),
+        .Pending(pending) => {
+            if input.now_s < pending.issued_at_s {
+                return driver_review(next, .TimeUncertain)
+            }
+            if input.now_s >= pending.deadline_s {
+                return driver_review(next, .DeadlineMissed)
+            }
+            if input.request is .Some(request) {
+                match driver_operation_from_request(request) {
+                    .None => return driver_plain(next, .Some(DriverRefusal.InvalidRequest)),
+                    .Some(operation) => {
+                        let key = driver_operation_key(operation)
+                        if next.history.contains(key) {
+                            return driver_review(next, .DuplicateRequest)
+                        }
+                        return driver_review(next, .OwnershipConflict)
+                    }
+                }
+            }
+            let query = DriverVerifyQuery {
+                generation: pending.generation,
+                operation: pending.operation,
+            }
+            let readback = DriverService.verify(query)
+            driver_verify_readback(next, pending, readback)
+        }
+        .Review(_) => driver_plain(next, .None),
+    }
+}
+
+
+/// Synthetic host observations. A host must collect registration, controller
+/// identity and power separately. No value here grants a capability.
+@derive(Eq, Show)
+pub struct DriverObservation {
+    pub at_s: u64,
+    pub heartbeat_s: u64,
+    pub saved: Option<u64>,
+    pub registered: Option<u64>,
+    pub owner: DriverControllerReadback,
+    pub level: Option<u64>,
+    pub lid_open: bool,
+    pub stable_power: bool,
+    pub awake: bool,
+    pub independent_expiry: bool,
+}
+
+/// One tick after the policy engine has selected an intent. This wrapper
+/// never fabricates a release request. A missed heartbeat or lost owner
+/// requires review and an independent fail-safe in the underlying actuator.
+pub fn supervised_step(state: DriverState, config: DriverConfig, input: DriverInput, sample: DriverObservation) -> DriverDecision needs { DriverService } {
+    if state.phase is .Review(_) { return driver_plain(state, .None) }
+    if input.emergency_conflict || input.external_edit || input.cancelled || input.interrupted {
+        return driver_step(state, config, input)
+    }
+    let now = input.now_s
+    if sample.at_s != now || sample.heartbeat_s > now || now - sample.heartbeat_s > DISCHARGE_MAX_GAP_S {
+        return driver_review(state, .TimeUncertain)
+    }
+    if state.last_time_s is .Some(last) {
+        if now <= last || now - last > DISCHARGE_MAX_GAP_S { return driver_review(state, .TimeUncertain) }
+    }
+    if !sample.lid_open || !sample.stable_power || !sample.awake {
+        return driver_review(state, .Interrupted)
+    }
+    let .Some(level) = sample.level else { return driver_review(state, .VerificationFailed) }
+    if level > 100 || !sample.independent_expiry {
+        return driver_review(state, .VerificationFailed)
+    }
+    // After a setter, require registration for the proposed level; the
+    // independent service readback must still agree and bind the generation.
+    let baseline = state.baseline_limit
+    if state.phase is .Pending(pending) {
+        if pending.operation is .SetSavedLimit(target) { baseline = target }
+    }
+    if sample.saved != .Some(baseline) || sample.registered != .Some(baseline) {
+        return driver_review(state, .ExternalEdit)
+    }
+    let owner = match state.phase {
+        .Idle => DriverControllerReadback.Clear,
+        .Active(.ChargeHeld(token)) => DriverControllerReadback.ChargeHeld(token),
+        .Active(.TemporaryFull(id)) => DriverControllerReadback.TemporaryFull(id),
+        .Active(.Discharge(owner)) => DriverControllerReadback.Discharging(owner),
+        .Pending(pending) => match pending.operation {
+            .HoldCharging(token) => DriverControllerReadback.ChargeHeld(token),
+            .BeginTemporaryFull { token_id, .. } => DriverControllerReadback.TemporaryFull(token_id),
+            .BeginDischarge(owner) => DriverControllerReadback.Discharging(owner),
+            _ => DriverControllerReadback.Clear,
+        },
+        .Review(_) => return driver_plain(state, .None),
+    }
+    if sample.owner != owner { return driver_controller_review(state, sample.owner, owner) }
+    if input.capability is .Some(.BeginDischarge(cap)) {
+        if level <= cap.config.target { return driver_review(state, .EmergencyConflict) }
+    }
+    if owner is .Discharging(_) {
+        let .Some(target) = state.discharge_target else { return driver_review(state, .VerificationFailed) }
+        if level <= target {
+            let .Some(.EndDischarge { .. }) = input.capability else { return driver_review(state, .EmergencyConflict) }
+            let .Some(request) = input.request else { return driver_review(state, .EmergencyConflict) }
+            if driver_operation_from_request(request) is .Some(.EndDischarge(_)) {
+                // Exact owner matching is enforced again by driver_step.
+            } else { return driver_review(state, .EmergencyConflict) }
+        }
+    }
+    driver_step(state, config, input)
+}

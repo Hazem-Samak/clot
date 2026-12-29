@@ -1,0 +1,401 @@
+namespace controller
+
+// Private create-once journal storage for a future optional administrator
+// helper. There is no entry point, inspector operation, service or authority
+// here to change charging state. The caller supplies a borrowed, open,
+// trusted, protected directory FD (normally O_RDONLY|O_DIRECTORY|O_CLOEXEC)
+// and keeps ownership of that FD; this module never closes it. Every lookup
+// is the fixed relative leaf RECORD_NAME through *at calls. Storage code
+// never overwrites, truncates, renames, unlinks or auto-removes a record. A
+// Trusted read proves only matching root-owned metadata and the
+// recovery.blood checksum; it is not independent ownership proof and never
+// authorizes retry, restoration, takeover or treating a saved level as clean.
+
+// Fixed leaf relative to the caller's directory FD: no slash, no "..", no
+// arbitrary path parameter.
+priv const RECORD_NAME: std.ffi.CStr = c"recovery.journal"
+
+// Darwin open flags. Read: O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK.
+// Create: O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, never O_TRUNC
+// or O_RDWR. A leaf symlink is observed by fstatat and refused before open.
+priv const OPEN_READ: i32 = 0x0100_0104i32
+priv const OPEN_CREATE: i32 = 0x0100_0B01i32
+priv const AT_NOFOLLOW: i32 = 0x0020i32
+priv const F_FULLFSYNC: i32 = 51i32
+
+priv const ROOT_UID: u32 = 0u32
+priv const DIR_PERMS: u16 = 0o700u16
+priv const FILE_PERMS: u16 = 0o600u16
+priv const PERMS_MASK: u16 = 0o7777u16
+priv const TYPE_MASK: u16 = 0o170000u16
+priv const TYPE_DIR: u16 = 0o040000u16
+priv const TYPE_REG: u16 = 0o100000u16
+priv const TYPE_LINK: u16 = 0o120000u16
+
+// The only live calls this private module can make. No unlink, rename,
+// truncate, chmod, chown, remove or path-based call is declared.
+priv extern service RecordSys {
+    fn openat(dirfd: i32, name: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "openat";
+    fn close(fd: i32) -> i32 = "close";
+    fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "read";
+    fn write(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno } = "write";
+    fn fstat(fd: i32, mut st: std.sys.CStat) -> i32 fails { std.os.Errno } = "fstat";
+    fn fstatat(dirfd: i32, name: std.ffi.CStr, mut st: std.sys.CStat, flags: i32) -> i32 fails { std.os.Errno } = "fstatat";
+    fn fsync(fd: i32) -> i32 fails { std.os.Errno } = "fsync";
+    fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 fails { std.os.Errno } = "fcntl";
+}
+
+@derive(Copy, Eq)
+priv struct Meta {
+    mode: u16,
+    uid: u32,
+    dev: u64,
+    ino: u64,
+    nlink: u64,
+    size: i64,
+}
+
+@derive(Copy, Eq)
+priv enum ReadFault {
+    Directory,
+    Io,
+    Symlink,
+    Type,
+    Owner,
+    Mode,
+    Links,
+    Size,
+    Identity,
+    Codec,
+}
+
+/// Storage classification only: Missing, Invalid(reason), or Trusted(record).
+/// Trusted needs root-owned metadata, exact checks and strict decode; it is
+/// never a durability, ownership or permission verdict.
+@derive(Copy, Eq)
+priv enum JournalState {
+    Missing,
+    Invalid(ReadFault),
+    Trusted(Operation),
+}
+
+@derive(Copy, Eq)
+priv enum CreateFault {
+    Directory,
+    Encoding,
+    Open, // no descriptor obtained; existence/durability not established
+    Metadata(ReadFault),
+    Write,
+    FileSync,
+    DirectorySync,
+    Close,
+    Readback,
+}
+
+/// Created means exclusive create, F_FULLFSYNC, directory fsync and exact
+/// readback matched; it is still storage evidence, never ownership proof.
+/// AlreadyExists never touched the leaf (a Missing state there means it
+/// vanished between EEXIST and read, not permission to create). NotCreated
+/// refused before openat, so this call made no directory entry. Ambiguous
+/// means an entry may exist or was created; completion and durability are
+/// unproven and any marker is left in place. Never overwrite, unlink or
+/// auto-remove it.
+@derive(Copy, Eq)
+priv enum CreateOutcome {
+    Created,
+    AlreadyExists(JournalState),
+    NotCreated(CreateFault),
+    Ambiguous(CreateFault),
+}
+
+priv enum Raw {
+    Missing,
+    Invalid(ReadFault),
+    Loaded(Vec<u8>),
+}
+
+priv fn kind_of(mode: u16) -> u16 { mode & TYPE_MASK }
+priv fn perms_of(mode: u16) -> u16 { mode & PERMS_MASK }
+
+priv fn meta_of(st: std.sys.CStat) -> Meta {
+    Meta {
+        mode: std.sys.stat_mode(st),
+        uid: std.sys.stat_uid(st),
+        dev: std.sys.stat_dev(st),
+        ino: std.sys.stat_ino(st),
+        nlink: std.sys.stat_nlink(st),
+        size: std.sys.stat_size(st),
+    }
+}
+
+priv fn same_meta(a: Meta, b: Meta) -> bool {
+    a.mode == b.mode && a.uid == b.uid && a.dev == b.dev && a.ino == b.ino
+        && a.nlink == b.nlink && a.size == b.size
+}
+
+priv fn dir_trusted(meta: Meta) -> bool {
+    kind_of(meta.mode) == TYPE_DIR && perms_of(meta.mode) == DIR_PERMS
+        && meta.uid == ROOT_UID && meta.nlink > 0u64
+}
+
+// Type, owner, exact permissions and single-link checks shared by a record
+// before and just after exclusive creation. Group IDs do not grant access at
+// 0700/0600 and are not trusted or needed for any decision.
+priv fn base_record_fault(meta: Meta) -> Option<ReadFault> {
+    let kind = kind_of(meta.mode)
+    if kind == TYPE_LINK { return .Some(.Symlink) }
+    if kind != TYPE_REG { return .Some(.Type) }
+    if meta.uid != ROOT_UID { return .Some(.Owner) }
+    if perms_of(meta.mode) != FILE_PERMS { return .Some(.Mode) }
+    if meta.nlink != 1u64 { return .Some(.Links) }
+    .None
+}
+
+priv fn record_fault(meta: Meta) -> Option<ReadFault> {
+    match base_record_fault(meta) {
+        .Some(f) => .Some(f)
+        .None => {
+            if meta.size < 0i64 { return .Some(.Size) }
+            if meta.size.to_u64() != BLOB_LEN { return .Some(.Size) }
+            .None
+        }
+    }
+}
+
+priv fn fresh_fault(meta: Meta) -> Option<ReadFault> {
+    match base_record_fault(meta) {
+        .Some(f) => .Some(f)
+        .None => if meta.size == 0i64 { .None } else { .Some(.Size) }
+    }
+}
+
+priv fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+// Caller-supplied directory FD must itself be a root-owned, exact 0700
+// directory with a positive link count. This checks the FD, never a pathname.
+priv fn dir_fd_ok(dirfd: i32) -> bool needs { RecordSys } {
+    let st = std.sys.stat_of(0u16, 0i64)
+    let r = RecordSys.fstat(dirfd, mut st) catch { std.os.Errno { .. } => return false }
+    r == 0 && dir_trusted(meta_of(st))
+}
+
+// Strict read of one already-open record FD. The caller closes fd exactly once.
+priv fn read_opened(dirfd: i32, fd: i32, named: Meta) -> Raw needs { RecordSys } {
+    let fd_st = std.sys.stat_of(0u16, 0i64)
+    let fr = RecordSys.fstat(fd, mut fd_st) catch { std.os.Errno { .. } => return .Invalid(.Io) }
+    if fr != 0 { return .Invalid(.Io) }
+    let opened = meta_of(fd_st)
+    match record_fault(opened) {
+        .Some(f) => return .Invalid(f)
+        .None => {}
+    }
+    if !same_meta(named, opened) { return .Invalid(.Identity) }
+
+    let buf = [0u8; 37]
+    let off = 0u64
+    while off < BLOB_LEN {
+        let n = RecordSys.read(fd, mut buf[off..BLOB_LEN]) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                return .Invalid(.Io)
+            }
+        }
+        if n <= 0 { return .Invalid(.Size) }
+        let got = n.to_u64()
+        if got > BLOB_LEN - off { return .Invalid(.Size) }
+        off += got
+    }
+    let extra = [0u8; 1]
+    let tail = 0i64
+    let tail_done = false
+    while !tail_done {
+        let r = RecordSys.read(fd, mut extra) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                return .Invalid(.Io)
+            }
+        }
+        tail = r
+        tail_done = true
+    }
+    if tail != 0 { return .Invalid(.Size) }
+
+    // Recheck both views after the read so a replacement or metadata change
+    // during the read cannot appear Trusted.
+    let after_st = std.sys.stat_of(0u16, 0i64)
+    let ar = RecordSys.fstat(fd, mut after_st) catch { std.os.Errno { .. } => return .Invalid(.Io) }
+    if ar != 0 { return .Invalid(.Io) }
+    let after_fd = meta_of(after_st)
+    match record_fault(after_fd) {
+        .Some(f) => return .Invalid(f)
+        .None => {}
+    }
+    if !same_meta(opened, after_fd) { return .Invalid(.Identity) }
+
+    let again_st = std.sys.stat_of(0u16, 0i64)
+    let nr = RecordSys.fstatat(dirfd, RECORD_NAME, mut again_st, AT_NOFOLLOW) catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { return .Invalid(.Identity) }
+            return .Invalid(.Io)
+        }
+    }
+    if nr != 0 { return .Invalid(.Io) }
+    let again = meta_of(again_st)
+    match record_fault(again) {
+        .Some(f) => return .Invalid(f)
+        .None => {}
+    }
+    if !same_meta(named, again) || !same_meta(after_fd, again) {
+        return .Invalid(.Identity)
+    }
+
+    let out: Vec<u8> = Vec.with_capacity(BLOB_LEN)
+    out.push_bytes(buf[0..BLOB_LEN])
+    .Loaded(out)
+}
+
+// Missing, Invalid or exact strict bytes. A close failure after bytes were
+// read still fails closed as Invalid(Io).
+priv fn load_raw(dirfd: i32) -> Raw needs { RecordSys } {
+    if !dir_fd_ok(dirfd) { return .Invalid(.Directory) }
+
+    let named_st = std.sys.stat_of(0u16, 0i64)
+    let r = RecordSys.fstatat(dirfd, RECORD_NAME, mut named_st, AT_NOFOLLOW) catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { return .Missing }
+            return .Invalid(.Io)
+        }
+    }
+    if r != 0 { return .Invalid(.Io) }
+    let named = meta_of(named_st)
+    match record_fault(named) {
+        .Some(f) => return .Invalid(f)
+        .None => {}
+    }
+
+    let fd = RecordSys.openat(dirfd, RECORD_NAME, OPEN_READ, 0u32) catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { return .Missing }
+            if code == std.os.ELOOP { return .Invalid(.Symlink) }
+            return .Invalid(.Io)
+        }
+    }
+    let raw = read_opened(dirfd, fd, named)
+    let closed = RecordSys.close(fd) == 0
+    match raw {
+        .Loaded(bytes) => if closed { .Loaded(bytes) } else { .Invalid(.Io) }
+        .Invalid(f) => .Invalid(f)
+        .Missing => .Missing
+    }
+}
+
+/// Read and strictly classify the fixed leaf. Trusted decodes a canonical
+/// recovery.blood Operation only after metadata and identity checks pass.
+priv fn read_journal(dirfd: i32) -> JournalState needs { RecordSys } {
+    match load_raw(dirfd) {
+        .Missing => .Missing,
+        .Invalid(f) => .Invalid(f),
+        .Loaded(bytes) => {
+            let op = decode(bytes.view_of()) catch {
+                CodecError.BadLength | CodecError.BadChecksum | CodecError.BadMagic
+                | CodecError.BadVersion | CodecError.BadStage | CodecError.BadOperation
+                    => return .Invalid(.Codec)
+            }
+            .Trusted(op)
+        }
+    }
+}
+
+// Run on the exclusive-created FD before close. Every failure leaves whatever
+// was created in place as the marker; nothing here closes, removes or retries
+// by replacing a file.
+priv fn fill_created(dirfd: i32, fd: i32, payload: [u8]) -> Option<CreateFault> needs { RecordSys } {
+    let fd_st = std.sys.stat_of(0u16, 0i64)
+    let fr = RecordSys.fstat(fd, mut fd_st) catch { std.os.Errno { .. } => return .Some(.Metadata(.Io)) }
+    if fr != 0 { return .Some(.Metadata(.Io)) }
+    let opened = meta_of(fd_st)
+    match fresh_fault(opened) {
+        .Some(f) => return .Some(.Metadata(f))
+        .None => {}
+    }
+    let named_st = std.sys.stat_of(0u16, 0i64)
+    let nr = RecordSys.fstatat(dirfd, RECORD_NAME, mut named_st, AT_NOFOLLOW) catch {
+        std.os.Errno { .. } => return .Some(.Metadata(.Io))
+    }
+    if nr != 0 { return .Some(.Metadata(.Io)) }
+    let named = meta_of(named_st)
+    match fresh_fault(named) {
+        .Some(f) => return .Some(.Metadata(f))
+        .None => {}
+    }
+    if !same_meta(opened, named) { return .Some(.Metadata(.Identity)) }
+
+    let off = 0u64
+    while off < payload.len() {
+        let n = RecordSys.write(fd, payload[off..payload.len()]) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                return .Some(.Write)
+            }
+        }
+        if n <= 0 { return .Some(.Write) }
+        let got = n.to_u64()
+        if got > payload.len() - off { return .Some(.Write) }
+        off += got
+    }
+
+    // F_FULLFSYNC is Darwin's drive-cache flush; plain fsync alone is weaker.
+    let synced = RecordSys.fcntl(fd, F_FULLFSYNC, 0i32) catch {
+        std.os.Errno { .. } => return .Some(.FileSync)
+    }
+    if synced != 0 { return .Some(.FileSync) }
+    .None
+}
+
+/// Exclusive create-once. Existing files, directories, FIFOs and symlinks are
+/// never overwritten or replaced. Post-open failures leave the marker and
+/// report Ambiguous; a retry must inspect first, never auto-remove.
+priv fn create_journal(dirfd: i32, op: Operation) -> CreateOutcome needs { RecordSys } {
+    if !dir_fd_ok(dirfd) { return .NotCreated(.Directory) }
+    let payload = encode(op) catch {
+        CodecError.BadLength | CodecError.BadChecksum | CodecError.BadMagic
+        | CodecError.BadVersion | CodecError.BadStage | CodecError.BadOperation
+            => return .NotCreated(.Encoding)
+    }
+    if payload.len() != BLOB_LEN { return .NotCreated(.Encoding) }
+
+    let fd = RecordSys.openat(dirfd, RECORD_NAME, OPEN_CREATE, 0o600u32) catch {
+        std.os.Errno { code } => {
+            if code == std.os.EEXIST { return .AlreadyExists(read_journal(dirfd)) }
+            return .Ambiguous(.Open)
+        }
+    }
+    let fault = fill_created(dirfd, fd, payload.view_of())
+    let closed = RecordSys.close(fd) == 0
+    match fault {
+        .Some(f) => return .Ambiguous(f)
+        .None => {}
+    }
+    if !closed { return .Ambiguous(.Close) }
+
+    let dir_synced = RecordSys.fsync(dirfd) catch {
+        std.os.Errno { .. } => return .Ambiguous(.DirectorySync)
+    }
+    if dir_synced != 0 { return .Ambiguous(.DirectorySync) }
+
+    match load_raw(dirfd) {
+        .Loaded(bytes) => if bytes_equal(bytes.view_of(), payload.view_of()) {
+            .Created
+        } else {
+            .Ambiguous(.Readback)
+        }
+        .Invalid(_) => .Ambiguous(.Readback)
+        .Missing => .Ambiguous(.Readback)
+    }
+}

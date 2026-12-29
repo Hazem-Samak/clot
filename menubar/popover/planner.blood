@@ -1,0 +1,183 @@
+namespace clot
+
+// Controller for the separate Charging Planner window. Preferences, window
+// ownership and notification synchronization live here in Blood; the native
+// bridge only schedules/cancels dedicated local requests. The legacy
+// ClotDailyReminder preference and clot.daily request are never touched.
+
+/// Reads the new planner key. Missing, non-string, non-canonical or malformed
+/// values fail closed to the disabled default plan. Never reads the legacy key.
+priv fn read_planner() -> Planner needs { ClotSys, SettingsSys, PopSys, std.mem.Arena } {
+    let .Some(text) = stored_choice(PLANNER_KEY) else { return default_planner() }
+    let code = PopSys.integer_value(text)
+    let .Some(value) = planner_decode(code) else { return default_planner() }
+    if ClotSys.same_text(text, nsstr("${code}")) { value } else { default_planner() }
+}
+
+/// True only when the planner key exists, including a saved off or malformed value.
+priv fn planner_key_stored() -> bool needs { ClotSys, SettingsSys, std.mem.Arena } {
+    if settings_defaults() is .Some(defaults) {
+        return SettingsSys.object_for_key(defaults, nsstr(PLANNER_KEY)).is_some()
+    }
+    false
+}
+
+/// Current read-only bridge state for each of the three slots.
+priv fn planner_slot_statuses() -> [i64; 3] needs { PopSys } {
+    [PopSys.plan_status(0i64), PopSys.plan_status(1i64), PopSys.plan_status(2i64)]
+}
+
+priv fn planner_cancel_slot(slot: i64) needs { PopSys } {
+    PopSys.plan_set(slot, false, 0i64, 0i64, 0i64, null_obj(), null_obj())
+}
+
+priv fn planner_cancel_all() needs { PopSys } {
+    for i in 0..PLANNER_SLOTS {
+        planner_cancel_slot(i.to_i64())
+    }
+}
+
+/// Reconciles the bridge with the saved plan on startup. A fresh install (no
+/// key) leaves the notification center alone. A stored off/malformed plan
+/// cancels orphaned plan requests after an interrupted edit. Returns whether
+/// any event is enabled so startup knows to check permission without prompting.
+priv fn planner_startup_reconcile() -> bool needs { ClotSys, SettingsSys, PopSys, std.mem.Arena } {
+    let stored = planner_key_stored()
+    let value = read_planner()
+    if planner_reconcile_off(stored, value) { planner_cancel_all() }
+    planner_any_enabled(value)
+}
+
+/// Mirrors the legacy reminder lifecycle: schedule enabled events only while
+/// authorized; cancel disabled events (and stale enabled requests when
+/// permission is off/unavailable); wait quietly while a check or prompt is in flight.
+priv fn sync_planner(value: Planner) needs { PopSys, ClotSys, std.mem.Arena } {
+    let permission = PopSys.alert_status()
+    let authorized = planner_authorized(permission)
+    let cancel = permission == 0i64 || permission == 1i64 || permission == -2i64
+    for i in 0..PLANNER_SLOTS {
+        let slot = i.to_i64()
+        let event = value.events[i]
+        if !event.enabled || cancel {
+            planner_cancel_slot(slot)
+        } else if authorized {
+            if planner_action_title(event.action.to_u64()) is .Some(title) {
+                if planner_action_body(event.action.to_u64()) is .Some(body) {
+                    PopSys.plan_set(slot, true, event.weekday.to_i64(), event.hour.to_i64(),
+                        event.minute.to_i64(), nsstr(title), nsstr(body))
+                }
+            }
+        }
+    }
+}
+
+priv fn paint_planner(p: Platform) -> bool needs { PopSys, ClotSys, OverviewSys, SettingsSys, std.mem.Arena } {
+    let statuses = planner_slot_statuses()
+    let permission = PopSys.alert_status()
+    let .Some(root) = planner_view(p.observer, read_planner(), permission, statuses) else { return false }
+    defer ClotSys.objc_release(root)
+    PopSys.window_content(p.surface.planner, root)
+    true
+}
+
+priv fn repaint_planner(p: Platform) needs { PopSys, ClotSys, OverviewSys, SettingsSys, std.mem.Arena } {
+    if p.surface.planner.raw != 0 && PopSys.window_visible(p.surface.planner) {
+        let _ = paint_planner(p)
+    }
+}
+
+/// Opens the separate utility window centered on screen. The existing Settings
+/// window is left open behind it; no popover or Notifications window is changed.
+priv fn planner_open(ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, OverviewSys, SettingsSys, ClotLauncherSys, std.Unsafe, std.mem.Arena } {
+    let p = read_platform(ptr)
+    if !p.alive { return }
+    if p.surface.planner.raw == 0 {
+        let .Some(win) = utility_window("Charging Planner", PLANNER_WIDTH, PLANNER_HEIGHT) else {
+            show_alert("Planner unavailable", "Clot could not create the planner window.")
+            return
+        }
+        p.surface.planner = win
+        write_platform(ptr, p)
+        if p.default_center.raw != 0 {
+            ClotSys.add_observer(p.default_center, p.observer, ClotSys.sel_register_name(c"clotPlanKey:"), nsstr("NSWindowDidBecomeKeyNotification"), win.raw)
+        }
+    }
+    if !paint_planner(p) {
+        show_alert("Planner unavailable", "Clot could not display the charging planner.")
+        return
+    }
+    // Refresh permission without prompting. The authorization-changed observer
+    // runs sync_planner and repaints the window when the result arrives.
+    PopSys.alert_check(false)
+    present_window(p, p.surface.planner)
+}
+
+/// Becoming key refreshes permission like the Notifications window does.
+priv fn planner_key(ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, std.Unsafe } {
+    let p = read_platform(ptr)
+    if !p.alive || p.surface.planner.raw == 0 { return }
+    PopSys.alert_check(false)
+}
+
+/// Handles planner window actions after verifying the sender belongs to the
+/// planner window. Every edit validates through the pure model, saves the new
+/// canonical key, reconciles notifications or prompts, then repaints from saved state.
+priv fn planner_action(this: std.ffi.Ptr<u8>, ptr: std.ffi.Ptr<u8>, cmd: Sel, sender: Obj) needs { PopSys, ClotSys, SettingsSys, OverviewSys, std.Unsafe, std.mem.Arena } {
+    let p = read_platform(ptr)
+    let window = p.surface.planner
+    if !p.alive || window.raw == 0 || !PopSys.window_visible(window) { return }
+    let .Some(owner) = PopSys.owner_window(sender) else { return }
+    if owner.raw != window.raw { return }
+    // Repainting replaces the content view and releases the sender.
+    let keep = ClotSys.objc_retain(sender)
+    defer ClotSys.objc_release(keep)
+    if cmd.raw == ClotSys.sel_register_name(c"clotPlanDone:").raw {
+        PopSys.close_settings(window, sender)
+        return
+    }
+    if cmd.raw == ClotSys.sel_register_name(c"clotPlanSystem:").raw {
+        if !PopSys.alert_settings() { show_alert("Open System Settings", "Choose Notifications, then Clot.") }
+        return
+    }
+    let toggle = cmd.raw == ClotSys.sel_register_name(c"clotPlanToggle:").raw
+    let day = cmd.raw == ClotSys.sel_register_name(c"clotPlanDay:").raw
+    let hour = cmd.raw == ClotSys.sel_register_name(c"clotPlanHour:").raw
+    let minute = cmd.raw == ClotSys.sel_register_name(c"clotPlanMinute:").raw
+    let action = cmd.raw == ClotSys.sel_register_name(c"clotPlanAction:").raw
+    if !toggle && !day && !hour && !minute && !action { return }
+    let slot_i = PopSys.tag_value(sender)
+    if slot_i < 0i64 || slot_i >= PLANNER_SLOTS.to_i64() { return }
+    let slot = slot_i.to_u64()
+    let current = read_planner()
+    let next: Option<Planner> = .None
+    if toggle {
+        let state = SettingsSys.item_state(sender)
+        if state != 0i64 && state != 1i64 { return }
+        next = planner_toggle(current, slot, state == 1i64)
+    } else if day {
+        next = planner_day_edit(current, slot, PopSys.popup_index(sender))
+    } else if hour {
+        next = planner_hour_edit(current, slot, PopSys.popup_index(sender))
+    } else if minute {
+        next = planner_minute_edit(current, slot, PopSys.popup_index(sender))
+    } else {
+        next = planner_action_edit(current, slot, PopSys.popup_index(sender))
+    }
+    let .Some(updated) = next else { return }
+    let .Some(code) = planner_encode(updated) else { return }
+    if !save_choice(PLANNER_KEY, code) {
+        let _ = paint_planner(p)
+        show_alert("Could not save plan", "Reopen the planner and check the events.")
+        return
+    }
+    let permission = PopSys.alert_status()
+    let turned_on = toggle && updated.events[slot].enabled
+    if turned_on && planner_should_request(permission) {
+        PopSys.alert_check(true)
+    } else if planner_any_enabled(updated) || (toggle && planner_any_enabled(current)) {
+        // Mirrors reminder_action: normal schedule edits reconcile when any
+        // event is on; turning the last event off always cancels its request.
+        sync_planner(updated)
+    }
+    let _ = paint_planner(p)
+}

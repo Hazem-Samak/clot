@@ -33,6 +33,7 @@ priv fn start_surface(ptr: std.ffi.Ptr<u8>) needs { HostCheckSys, PopSys, ClotSy
         ClotSys.add_observer(p.default_center, p.observer, ClotSys.sel_register_name(c"clotPowerStop:"), nsstr("NSPopoverWillCloseNotification"), 0)
         ClotSys.add_observer(p.default_center, p.observer, ClotSys.sel_register_name(c"clotAlertStatus:"), nsstr("ClotAuthorizationChanged"), 0)
         ClotSys.add_observer(p.default_center, p.observer, ClotSys.sel_register_name(c"clotReminderStatus:"), nsstr("ClotReminderChanged"), 0)
+        ClotSys.add_observer(p.default_center, p.observer, ClotSys.sel_register_name(c"clotPlanStatus:"), nsstr("ClotPlanChanged"), 0)
     }
     // Restore saved History before the first reading. This is local file I/O
     // only: it never prompts, registers anything or touches hardware.
@@ -45,7 +46,9 @@ priv fn start_surface(ptr: std.ffi.Ptr<u8>) needs { HostCheckSys, PopSys, ClotSy
             if SettingsSys.object_for_key(defaults, nsstr(REMINDER_KEY)).is_some() { PopSys.reminder_set(-1, 0, 0) }
         }
     }
-    if reminder.enabled || alerts_enabled(p.surface.alert_prefs) || (p.surface.pack_supported && p.surface.heat.enabled) {
+    // Reconcile the separate planner key with the same fresh-install guard.
+    let planner_on = planner_startup_reconcile()
+    if reminder.enabled || planner_on || alerts_enabled(p.surface.alert_prefs) || (p.surface.pack_supported && p.surface.heat.enabled) {
         PopSys.alert_check(false)
     }
     // First-launch welcome runs once, after preferences and History are restored.
@@ -115,8 +118,16 @@ priv fn preference_action(this: std.ffi.Ptr<u8>, cmd: Sel, sender: Obj) needs { 
         present_onboarding_window(ptr)
         return
     }
+    if cmd.raw == ClotSys.sel_register_name(c"clotCoachOpen:").raw {
+        open_coach(ptr)
+        return
+    }
     if cmd.raw == ClotSys.sel_register_name(c"clotAlerts:").raw {
         open_alerts(ptr)
+        return
+    }
+    if cmd.raw == ClotSys.sel_register_name(c"clotPlanOpen:").raw {
+        planner_open(ptr)
         return
     }
     if cmd.raw == ClotSys.sel_register_name(c"clotBatteryInfo:").raw {
@@ -142,6 +153,7 @@ priv fn preference_action(this: std.ffi.Ptr<u8>, cmd: Sel, sender: Obj) needs { 
         }
         let _ = paint_settings(p)
         repaint_alerts(p)
+        repaint_planner(p)
         repaint_onboarding(p)
         update_surface(ptr)
         return

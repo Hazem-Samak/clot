@@ -34,3 +34,116 @@ priv fn system_tenths(load_mw: Option<i64>, errors: Option<i64>) -> Option<i64> 
     if load < 50 || load > 200_000 { return .None }
     .Some((load + 50) / 100)
 }
+
+/// Rated adapter wattage bounds: whole watts from the public IOPS "Watts" key.
+/// Zero, negative, fractional and implausible sentinel values are rejected.
+priv const ADAPTER_MIN_WATTS: i64 = 1i64
+priv const ADAPTER_MAX_WATTS: i64 = 1000i64
+
+/// Raw result of one IOPSCopyExternalPowerAdapterDetails read. No identifier,
+/// serial number, name or other adapter string is ever stored.
+@derive(Copy, Eq)
+priv enum AdapterSnapshot {
+    Absent,
+    Invalid,
+    Rated(i64),
+}
+
+@derive(Copy, Eq)
+priv enum AdapterStatus {
+    Connected,
+    Disconnected,
+    Unavailable,
+}
+
+@derive(Copy, Eq)
+priv struct AdapterDisplay {
+    status: AdapterStatus,
+    rating: Option<i64>,
+}
+
+priv fn no_adapter_snapshot() -> AdapterSnapshot {
+    AdapterSnapshot.Absent
+}
+
+priv fn adapter_snapshot_valid(watts: i64) -> bool {
+    watts >= ADAPTER_MIN_WATTS && watts <= ADAPTER_MAX_WATTS
+}
+
+priv fn adapter_snapshot_from_watts(watts: i64) -> AdapterSnapshot {
+    if !adapter_snapshot_valid(watts) { return AdapterSnapshot.Invalid }
+    AdapterSnapshot.Rated(watts)
+}
+
+/// Connection status comes only from a fresh, valid battery reading.
+priv fn adapter_status(reading: BatteryReading, fresh: bool) -> AdapterStatus {
+    if !fresh { return AdapterStatus.Unavailable }
+    let .Some(level) = reading.percentage else { return AdapterStatus.Unavailable }
+    if level > 100u64 { return AdapterStatus.Unavailable }
+    match reading.external_power {
+        ExternalPower.Connected => AdapterStatus.Connected,
+        ExternalPower.Disconnected => AdapterStatus.Disconnected,
+        ExternalPower.Unknown => AdapterStatus.Unavailable,
+    }
+}
+
+/// Rated adapter watts are reported only for a fresh, coherent connected battery
+/// reading with a valid non-conflicting snapshot. Missing, invalid, stale,
+/// conflicting snapshots and disconnected batteries all hide the rating.
+priv fn adapter_rating(reading: BatteryReading, fresh: bool, snapshot: AdapterSnapshot) -> Option<i64> {
+    if adapter_status(reading, fresh) != AdapterStatus.Connected { return .None }
+    if reading.charging == ChargeState.Discharging || reading.charging == ChargeState.Unknown {
+        return .None
+    }
+    match snapshot {
+        AdapterSnapshot.Rated(watts) => if adapter_snapshot_valid(watts) { .Some(watts) } else { .None },
+        AdapterSnapshot.Absent => .None,
+        AdapterSnapshot.Invalid => .None,
+    }
+}
+
+priv fn adapter_display(reading: BatteryReading, fresh: bool, snapshot: AdapterSnapshot) -> AdapterDisplay {
+    AdapterDisplay {
+        status: adapter_status(reading, fresh),
+        rating: adapter_rating(reading, fresh, snapshot),
+    }
+}
+
+priv fn unavailable_adapter_display() -> AdapterDisplay {
+    AdapterDisplay { status: AdapterStatus.Unavailable, rating: .None }
+}
+
+priv fn adapter_status_label(status: AdapterStatus) -> str {
+    match status {
+        AdapterStatus.Connected => "Adapter connected",
+        AdapterStatus.Disconnected => "Adapter disconnected",
+        AdapterStatus.Unavailable => "Adapter",
+    }
+}
+
+priv fn adapter_text(rating: Option<i64>) -> str needs { std.mem.Arena } {
+    let .Some(watts) = rating else { return "—" }
+    "${watts} W"
+}
+
+priv fn adapter_help(display: AdapterDisplay) -> str {
+    match display.status {
+        AdapterStatus.Connected => match display.rating {
+            .Some(_) => "Rated power of the connected adapter. Not net power use.",
+            .None => "Power adapter connected. Rated adapter power is unavailable for the current reading.",
+        },
+        AdapterStatus.Disconnected => "No power adapter is connected.",
+        AdapterStatus.Unavailable => "Adapter connection status and rated adapter power are unavailable for the current reading.",
+    }
+}
+
+priv fn adapter_a11y(display: AdapterDisplay) -> str needs { std.mem.Arena } {
+    match display.status {
+        AdapterStatus.Connected => match display.rating {
+            .Some(watts) => "Adapter connected: rated ${watts} W",
+            .None => "Adapter connected: rated adapter power unavailable",
+        },
+        AdapterStatus.Disconnected => "Adapter disconnected",
+        AdapterStatus.Unavailable => "Adapter status unavailable",
+    }
+}

@@ -102,6 +102,13 @@ or AC. The picker remains disabled and no percentage is selected. You can
 also try **Refresh** (⌘R). A failed read alone does not tell Clot whether
 a temporary override is active or the limit is off.
 
+### Guided charging and reminders
+
+[Charging Sessions and Schedules](../menubar/README.md#charging-sessions)
+offer manual steps and local alerts. A guide never requests power changes.
+While it runs, the popover blocks direct limit review. Automatic charge
+control, controlled discharge and automatic restoration remain unverified.
+
 ### If a change is unconfirmed
 
 The saved limit may have changed. In the popover, choose **Open Battery

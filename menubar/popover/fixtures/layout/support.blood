@@ -89,6 +89,8 @@ priv extern service PopSys {
     @objc("setAccessibilityElement:") fn popui_set_accessibility_element(obj: Obj, flag: bool)
     @objc("setAccessibilityHelp:") fn popui_set_accessibility_help(obj: Obj, help: Obj)
     @objc("setMaximumNumberOfLines:") fn popui_set_max_lines(label: Obj, lines: i64)
+    @objc("setAlphaValue:") fn popui_set_alpha(obj: Obj, value: f64)
+    @objc("setRefusesFirstResponder:") fn popui_refuse_first_responder(control: Obj, flag: bool)
     @objc("array") fn popui_array(cls: Obj) -> Option<Obj>
     @objc("addObject:") fn popui_add_object(array: Obj, item: Obj)
     @objc("segmentedControlWithLabels:trackingMode:target:action:") fn popui_segmented_with_labels(cls: Obj, labels: Obj, tracking_mode: u64, target: Option<Obj>, action: u64) -> Option<Obj>
@@ -208,7 +210,10 @@ priv extern service InspectSys {
     fn expect_button_count(view: Obj, title: std.ffi.CStr, action: std.ffi.CStr, count: i64) -> bool = "clot_layout_expect_button_count";
     fn expect_action_count(view: Obj, action: std.ffi.CStr, count: i64) -> bool = "clot_layout_expect_action_count";
     fn expect_switch(view: Obj, a11y: std.ffi.CStr, state: i64, enabled: i64, action: std.ffi.CStr) -> bool = "clot_layout_expect_switch";
+    fn expect_switch_tag(view: Obj, a11y: std.ffi.CStr, tag: i64, state: i64, enabled: i64, action: std.ffi.CStr) -> bool = "clot_layout_expect_switch_tag";
+    fn expect_plan_popup(view: Obj, action: std.ffi.CStr, tag: i64, a11y: std.ffi.CStr, selected: i64) -> bool = "clot_layout_expect_plan_popup";
     fn expect_segmented(view: Obj, labels: std.ffi.CStr, selected: i64, enabled: i64, action: std.ffi.CStr) -> bool = "clot_layout_expect_segmented";
+    fn expect_popup(view: Obj, action: std.ffi.CStr, items: std.ffi.CStr, selected: i64, enabled: i64, a11y: std.ffi.CStr) -> bool = "clot_layout_expect_popup";
     fn expect_tag_range(view: Obj, action: std.ffi.CStr, first: i64, count: i64) -> bool = "clot_layout_expect_tag_range";
     fn render(view: Obj, filename: std.ffi.CStr) -> bool = "clot_layout_render";
 }

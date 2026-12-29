@@ -1,0 +1,121 @@
+namespace controller
+
+// Scoped fixture entry point. It runs only against the temporary folder in
+// which test.sh starts it (opened as "." by a fixture-only helper). Codes are
+// shared with fake.c.
+priv extern service FixtureSys {
+    fn select_case(n: i32) = "fixture_select";
+    fn open_cwd() -> i32 = "fixture_open_cwd";
+    fn open_plain() -> i32 = "fixture_open_plain";
+    fn close_dir(fd: i32) -> i32 = "fixture_close_dir";
+}
+
+priv fn base_op() -> Operation {
+    Operation {
+        generation: 7u64, operation_id: 42u64, original_level: 80u8,
+        intended_level: 85u8, stage: .Applied, deadline: 200u64,
+    }
+}
+
+priv fn other_op() -> Operation {
+    Operation {
+        generation: 8u64, operation_id: 43u64, original_level: 80u8,
+        intended_level: 90u8, stage: .Prepared, deadline: 201u64,
+    }
+}
+
+priv fn bad_op() -> Operation {
+    Operation {
+        generation: 7u64, operation_id: 42u64, original_level: 80u8,
+        intended_level: 80u8, stage: .Prepared, deadline: 200u64,
+    }
+}
+
+priv fn run_case(code: u64, dirfd: i32) -> bool needs { FixtureSys, RecordSys } {
+    match code {
+        0u64 => {
+            let op = base_op()
+            if read_journal(dirfd) != .Missing { return false }
+            if create_journal(dirfd, op) != .Created { return false }
+            if read_journal(dirfd) != .Trusted(op) { return false }
+            if create_journal(dirfd, other_op()) != .AlreadyExists(.Trusted(op)) { return false }
+            read_journal(dirfd) == .Trusted(op)
+        }
+        1u64 => read_journal(dirfd) == .Missing,
+        2u64 => read_journal(dirfd) == .Invalid(.Codec)
+            && create_journal(dirfd, base_op()) == .AlreadyExists(.Invalid(.Codec)),
+        3u64 => read_journal(dirfd) == .Invalid(.Size)
+            && create_journal(dirfd, base_op()) == .AlreadyExists(.Invalid(.Size)),
+        4u64 => read_journal(dirfd) == .Invalid(.Size),
+        5u64 => read_journal(dirfd) == .Invalid(.Mode)
+            && create_journal(dirfd, base_op()) == .AlreadyExists(.Invalid(.Mode)),
+        6u64 => read_journal(dirfd) == .Invalid(.Links)
+            && create_journal(dirfd, base_op()) == .AlreadyExists(.Invalid(.Links)),
+        7u64 => read_journal(dirfd) == .Invalid(.Symlink)
+            && create_journal(dirfd, base_op()) == .AlreadyExists(.Invalid(.Symlink)),
+        8u64 => read_journal(dirfd) == .Invalid(.Type)
+            && create_journal(dirfd, base_op()) == .AlreadyExists(.Invalid(.Type)),
+        9u64 => read_journal(dirfd) == .Invalid(.Type)
+            && create_journal(dirfd, base_op()) == .AlreadyExists(.Invalid(.Type)),
+        10u64 => read_journal(dirfd) == .Invalid(.Owner)
+            && create_journal(dirfd, base_op()) == .AlreadyExists(.Invalid(.Owner)),
+        11u64 => read_journal(dirfd) == .Invalid(.Directory)
+            && create_journal(dirfd, base_op()) == .NotCreated(.Directory),
+        12u64 => read_journal(dirfd) == .Invalid(.Directory)
+            && create_journal(dirfd, base_op()) == .NotCreated(.Directory),
+        13u64 => {
+            let plain = FixtureSys.open_plain()
+            let ok = read_journal(plain) == .Invalid(.Directory)
+                && create_journal(plain, base_op()) == .NotCreated(.Directory)
+            let _ = FixtureSys.close_dir(plain)
+            ok
+        }
+        14u64 => read_journal(dirfd) == .Invalid(.Identity)
+            && create_journal(dirfd, base_op()) == .AlreadyExists(.Invalid(.Identity)),
+        15u64 => create_journal(dirfd, bad_op()) == .NotCreated(.Encoding)
+            && read_journal(dirfd) == .Missing,
+        16u64 => create_journal(dirfd, base_op()) == .Created
+            && read_journal(dirfd) == .Trusted(base_op()),
+        17u64 => create_journal(dirfd, base_op()) == .Ambiguous(.Write),
+        18u64 => create_journal(dirfd, base_op()) == .Ambiguous(.Write),
+        19u64 => create_journal(dirfd, base_op()) == .Created
+            && read_journal(dirfd) == .Trusted(base_op()),
+        20u64 => create_journal(dirfd, base_op()) == .Ambiguous(.FileSync)
+            && read_journal(dirfd) == .Trusted(base_op()),
+        21u64 => create_journal(dirfd, base_op()) == .Ambiguous(.DirectorySync)
+            && read_journal(dirfd) == .Trusted(base_op()),
+        22u64 => create_journal(dirfd, base_op()) == .Ambiguous(.Close)
+            && read_journal(dirfd) == .Trusted(base_op()),
+        23u64 => create_journal(dirfd, base_op()) == .Ambiguous(.Readback)
+            && read_journal(dirfd) == .Trusted(base_op()),
+        24u64 => create_journal(dirfd, base_op()) == .Ambiguous(.Readback)
+            && read_journal(dirfd) == .Trusted(base_op()),
+        25u64 => create_journal(dirfd, base_op()) == .Ambiguous(.Open)
+            && read_journal(dirfd) == .Missing,
+        26u64 => read_journal(dirfd) == .Invalid(.Size),
+        27u64 => read_journal(dirfd) == .Invalid(.Io),
+        28u64 => create_journal(dirfd, other_op()) == .AlreadyExists(.Trusted(base_op()))
+            && read_journal(dirfd) == .Trusted(base_op()),
+        29u64 => create_journal(dirfd, base_op()) == .AlreadyExists(.Invalid(.Codec)),
+        30u64 => create_journal(dirfd, base_op()) == .Ambiguous(.Metadata(.Owner))
+            && read_journal(dirfd) == .Invalid(.Owner),
+        31u64 => create_journal(dirfd, base_op()) == .Ambiguous(.Metadata(.Identity))
+            && read_journal(dirfd) == .Invalid(.Size),
+        32u64 => read_journal(dirfd) == .Invalid(.Io),
+        _ => false,
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    let args = std.os.args()
+    if args.len() != 1 { return 99u8 }
+    let code = std.num.parse_u64(args[0]) ?? 99u64
+    provide { FixtureSys, RecordSys } {
+        FixtureSys.select_case(code.to_i32())
+        let dirfd = FixtureSys.open_cwd()
+        if dirfd < 0 { return 98u8 }
+        let ok = run_case(code, dirfd)
+        let _ = FixtureSys.close_dir(dirfd)
+        if ok { 0u8 } else { 1u8 }
+    }
+}

@@ -1,0 +1,679 @@
+namespace clot
+
+// Manual guided charging session window content (Blood 0.0.22, AppKit).
+//
+// coach_view builds only the owned (+1) 440 x 520 pt content NSView placed under the
+// caller's "Guided Charging" window title. The controller in the app owns the window, the
+// active session state and every control action. This view never reads or writes
+// preferences, never starts timers, never touches hardware, power sources or the network
+// and never requests a change to charging. Every threshold and instruction is manual
+// guidance; the user controls power.
+//
+// Mode order is Sailing, Top Up, Discharge, Calibration, Heat Monitor (mode 0..4).
+// Lower percentage: Sailing plug in, Discharge reconnect, Calibration reserve
+// (20%..90% in 5% steps). Upper percentage: Sailing unplug (50%..100% in 5% steps).
+// Hot threshold: every mode (30°C..45°C in 1°C steps). Fields that do not apply to the
+// current mode are omitted. While active, every configuration popup stays visible and is
+// disabled, the primary button reads Stop and the header shows an Active pill.
+//
+// Controls (all target the caller's observer):
+//   clotCoachMode:   NSPopUpButton, Sailing | Top Up | Discharge | Calibration | Heat Monitor
+//   clotCoachLow:    NSPopUpButton, 20%..90% in 5% steps (Sailing, Discharge, Calibration)
+//   clotCoachHigh:   NSPopUpButton, 50%..100% in 5% steps (Sailing only)
+//   clotCoachHot:    NSPopUpButton, 30°C..45°C in 1°C steps (every mode)
+//   clotCoachToggle: push button, Start or Stop (always enabled)
+//   clotCoachDone:   quiet button with Return (closes the window)
+//   clotCoachAlerts: quiet Notifications… button with ⌘N
+//
+// status is one dynamic line of at most 43 characters (for example
+// "Unplug to discharge to 75%"). An empty status renders a quiet ready line.
+// The caller holds an autorelease pool and releases the returned view after handing it
+// to -[NSWindow setContentView:]. Returns None without leaking a partial view.
+// The layout, typography and palette follow the Clot Settings and Notifications windows:
+// a 52 pt icon tile beside the title and status line, rounded cards, noninteractive
+// hairlines and a footer with quiet actions beside the single crimson primary button.
+
+// --- Geometry -------------------------------------------------------------------------------
+
+priv const COACH_WIDTH: f64 = 440.0f64
+priv const COACH_HEIGHT: f64 = 520.0f64
+priv const COACH_MARGIN: f64 = 24.0f64
+priv const COACH_CARD_W: f64 = 392.0f64
+priv const COACH_CARD_RADIUS: f64 = 12.0f64
+priv const COACH_TEXT_X: f64 = 42.0f64
+priv const COACH_TEXT_RIGHT: f64 = 398.0f64
+priv const COACH_TEXT_W: f64 = 356.0f64
+
+/// Header: 52 pt mode icon tile beside the title, dynamic status line and optional Active pill.
+priv const COACH_HEADER_TOP: f64 = 20.0f64
+priv const COACH_BADGE_SIZE: f64 = 52.0f64
+priv const COACH_BADGE_RADIUS: f64 = 14.0f64
+priv const COACH_BADGE_PT: f64 = 25.0f64
+priv const COACH_BADGE_ICON: f64 = 32.0f64
+priv const COACH_HEADER_TEXT_X: f64 = 90.0f64
+priv const COACH_TITLE_TOP: f64 = 21.0f64
+priv const COACH_TITLE_H: f64 = 30.0f64
+priv const COACH_TITLE_W: f64 = 240.0f64
+priv const COACH_STATUS_TOP: f64 = 52.0f64
+priv const COACH_STATUS_H: f64 = 16.0f64
+priv const COACH_STATUS_W: f64 = 326.0f64
+priv const COACH_PILL_TOP: f64 = 26.0f64
+priv const COACH_PILL_W: f64 = 64.0f64
+priv const COACH_PILL_H: f64 = 20.0f64
+priv const COACH_PILL_RADIUS: f64 = 10.0f64
+
+/// Instruction card: mode heading, quiet "Manual guide" tag and up to three wrapped lines.
+priv const COACH_GUIDE_CARD_TOP: f64 = 82.0f64
+priv const COACH_GUIDE_CARD_H: f64 = 94.0f64
+priv const COACH_GUIDE_TITLE_TOP: f64 = 93.0f64
+priv const COACH_GUIDE_TITLE_W: f64 = 200.0f64
+priv const COACH_GUIDE_TITLE_H: f64 = 18.0f64
+priv const COACH_GUIDE_TAG_TOP: f64 = 94.0f64
+priv const COACH_GUIDE_TAG_H: f64 = 16.0f64
+priv const COACH_GUIDE_BODY_TOP: f64 = 116.0f64
+priv const COACH_GUIDE_BODY_H: f64 = 48.0f64
+priv const COACH_GUIDE_LINES: i64 = 3i64
+
+/// Settings card: Mode row then only the threshold rows relevant to the current mode.
+/// Row order is Mode, lower (when shown), upper (Sailing only), hot safety.
+priv const COACH_SETTINGS_CARD_TOP: f64 = 186.0f64
+priv const COACH_ROW_H: f64 = 44.0f64
+priv const COACH_ROW_PAD: f64 = 4.0f64
+priv const COACH_ROW_TITLE_H: f64 = 18.0f64
+priv const COACH_ROW_LABEL_OFFSET: f64 = 13.0f64
+priv const COACH_ROW_POPUP_OFFSET: f64 = 9.0f64
+priv const COACH_ROW_RULE_OFFSET: f64 = 43.0f64
+priv const COACH_RULE_H: f64 = 1.0f64
+priv const COACH_POPUP_H: f64 = 26.0f64
+priv const COACH_POPUP_W: f64 = 68.0f64
+priv const COACH_MODE_POPUP_W: f64 = 160.0f64
+priv const COACH_MODE_POPUP_X: f64 = 238.0f64
+priv const COACH_FIELD_POPUP_X: f64 = 330.0f64
+priv const COACH_FIELD_LABEL_W: f64 = 278.0f64
+priv const COACH_MODE_LABEL_W: f64 = 186.0f64
+
+/// Disclaimer card and footer.
+priv const COACH_DISCLAIMER_H: f64 = 52.0f64
+priv const COACH_DISCLAIMER_GAP: f64 = 12.0f64
+priv const COACH_DISCLAIMER_ICON_SIZE: f64 = 18.0f64
+priv const COACH_DISCLAIMER_TEXT_X: f64 = 70.0f64
+priv const COACH_DISCLAIMER_TEXT_W: f64 = 328.0f64
+priv const COACH_DISCLAIMER_TEXT_H: f64 = 34.0f64
+priv const COACH_DISCLAIMER_LINES: i64 = 2i64
+priv const COACH_FOOTER_BOTTOM: f64 = 20.0f64
+priv const COACH_FOOTER_GAP: f64 = 10.0f64
+priv const COACH_QUIET_MIN_H: f64 = 24.0f64
+priv const COACH_ALERTS_MIN_W: f64 = 150.0f64
+priv const COACH_DONE_MIN_W: f64 = 64.0f64
+priv const COACH_TOGGLE_MIN_W: f64 = 88.0f64
+priv const COACH_TOGGLE_MIN_H: f64 = 30.0f64
+
+/// AppKit enum values used by these controls.
+priv const COACH_BEZEL_PUSH: u64 = 1u64
+priv const COACH_IMAGE_FIT: u64 = 3u64
+priv const COACH_ALIGN_LEFT: i64 = 0i64
+priv const COACH_ALIGN_CENTER: i64 = 1i64
+priv const COACH_ALIGN_RIGHT: i64 = 2i64
+priv const COACH_LINE_WRAP: u64 = 0u64
+
+// --- Copy -----------------------------------------------------------------------------------
+
+priv const COACH_TITLE: str = "Guided Charging"
+priv const COACH_ROOT_A11Y: str = "Guided Charging"
+priv const COACH_ROOT_HELP: str = "Plan a manual charging session. Clot only guides you; you control power. Return closes this window."
+priv const COACH_GUIDE_TAG: str = "Manual guide"
+priv const COACH_MODE_LABEL: str = "Mode"
+priv const COACH_HOT_LABEL: str = "Heat alert"
+priv const COACH_ACTIVE_TITLE: str = "Active"
+priv const COACH_ACTIVE_A11Y: str = "Session active, configuration locked"
+priv const COACH_STATUS_FALLBACK: str = "Ready — you control power."
+priv const COACH_START_TITLE: str = "Start"
+priv const COACH_STOP_TITLE: str = "Stop"
+priv const COACH_DONE_TITLE: str = "Done"
+priv const COACH_DONE_A11Y: str = "Done"
+priv const COACH_DONE_HELP: str = "Close the guided charging window (Return)."
+priv const COACH_ALERTS_TITLE: str = "Notifications…"
+priv const COACH_ALERTS_A11Y: str = "Notifications"
+priv const COACH_ALERTS_HELP: str = "Open Notifications and request permission for session alerts if needed (⌘N)."
+priv const COACH_START_HELP: str = "Start the guided session from the chosen mode and thresholds. You control power and Clot never changes limits, plugs, or charging."
+priv const COACH_STOP_HELP: str = "Stop the active guided session. You control power and Clot never changed limits, plugs, or charging."
+priv const COACH_DISCLAIMER_TEXT: str = "You control power. Heat alerts work only while charging. Sleep ends the guide."
+
+priv const COACH_MODE_HELP: str = "Choose the manual charging mode. Clot only guides you and never changes power or limits."
+priv const COACH_LOCKED_HELP: str = "Session active. Stop the session before changing the mode or thresholds."
+priv const COACH_HOT_A11Y: str = "Charging temperature alert threshold"
+priv const COACH_HOT_HELP: str = "Choose the battery temperature where you unplug or pause charging during a manual session. Clot only warns you and never stops charging automatically."
+
+/// Return key equivalent for the quiet Done button.
+priv const COACH_RETURN_KEY: str = "\r"
+
+// --- Pure helpers ---------------------------------------------------------------------------
+
+/// mode is 0..4; any other value clamps to the nearest valid mode so the menu stays usable.
+priv fn coach_mode_index(mode: i64) -> i64 {
+    if mode < 0i64 { 0i64 } else if mode > 4i64 { 4i64 } else { mode }
+}
+
+priv fn coach_mode_name(mode: i64) -> str {
+    match coach_mode_index(mode) {
+        1i64 => "Top Up",
+        2i64 => "Discharge",
+        3i64 => "Calibration",
+        4i64 => "Heat Monitor",
+        _ => "Sailing",
+    }
+}
+
+priv fn coach_mode_symbol(mode: i64) -> str {
+    match coach_mode_index(mode) {
+        1i64 => "bolt.fill",
+        2i64 => "arrow.down.circle.fill",
+        3i64 => "arrow.triangle.2.circlepath",
+        4i64 => "thermometer",
+        _ => "sailboat.fill",
+    }
+}
+
+priv fn coach_mode_icon_label(mode: i64) -> str {
+    match coach_mode_index(mode) {
+        1i64 => "Top Up mode icon",
+        2i64 => "Discharge mode icon",
+        3i64 => "Calibration mode icon",
+        4i64 => "Heat Monitor mode icon",
+        _ => "Sailing mode icon",
+    }
+}
+
+/// Concise manual guidance for each mode. No automatic charging, power or limit changes.
+priv fn coach_mode_instruction(mode: i64) -> str {
+    match coach_mode_index(mode) {
+        1i64 => "Open the macOS battery menu and choose “Charge to Full Now” if available. This guide leaves your limit alone.",
+        2i64 => "Unplug to run on battery, then plug back in at your lower limit. Clot never switches power for you.",
+        3i64 => "Charge to 100%, unplug to your reserve, then charge to 100% again. Use only when needed.",
+        4i64 => "Get a warning when the battery reaches your threshold while charging. Let it cool before continuing.",
+        _ => "Plug in at your lower limit and unplug at your upper limit. macOS decides when charging resumes.",
+    }
+}
+
+/// The lower percentage applies to Sailing plug in, Discharge reconnect and Calibration reserve.
+priv fn coach_has_lower(mode: i64) -> bool {
+    let mi = coach_mode_index(mode)
+    mi == 0i64 || mi == 2i64 || mi == 3i64
+}
+
+/// The upper percentage applies to Sailing unplug only.
+priv fn coach_has_upper(mode: i64) -> bool {
+    coach_mode_index(mode) == 0i64
+}
+
+priv fn coach_lower_label(mode: i64) -> str {
+    match coach_mode_index(mode) {
+        2i64 => "Reconnect at",
+        3i64 => "Reserve at",
+        _ => "Plug in at",
+    }
+}
+
+priv fn coach_lower_a11y(mode: i64) -> str {
+    match coach_mode_index(mode) {
+        2i64 => "Discharge reconnect percentage",
+        3i64 => "Calibration reserve percentage",
+        _ => "Sailing plug in percentage",
+    }
+}
+
+priv fn coach_lower_help(mode: i64) -> str {
+    match coach_mode_index(mode) {
+        2i64 => "Choose the lower percentage where you plug back in during a manual Discharge session. Clot only guides you and never controls power.",
+        3i64 => "Choose the lower reserve percentage where you charge during a manual Calibration session. Clot only guides you and never controls power.",
+        _ => "Choose the lower percentage where you plug in to recharge during a manual Sailing session. Clot only guides you and never controls power.",
+    }
+}
+
+priv fn coach_upper_label() -> str {
+    "Unplug at"
+}
+
+priv fn coach_upper_a11y() -> str {
+    "Sailing unplug percentage"
+}
+
+priv fn coach_upper_help() -> str {
+    "Choose the upper percentage where you unplug during a manual Sailing session. Clot only guides you and never controls power."
+}
+
+/// One dynamic status line, capped by contract at 43 characters; empty falls back quietly.
+priv fn coach_status_line(status: str) -> str {
+    if status.trim().is_empty() { COACH_STATUS_FALLBACK } else { status.clone() }
+}
+
+/// Choice index for 20%..90% in 5% steps (15 choices). Off-grid values round to nearest.
+priv fn coach_lower_selection(value: u64) -> i64 {
+    if value <= 20u64 { return 0i64 }
+    if value >= 90u64 { return 14i64 }
+    let rounded = (value - 20u64 + 2u64) / 5u64
+    rounded.to_i64()
+}
+
+/// Choice index for 50%..100% in 5% steps (11 choices). Off-grid values round to nearest.
+priv fn coach_upper_selection(value: u64) -> i64 {
+    if value <= 50u64 { return 0i64 }
+    if value >= 100u64 { return 10i64 }
+    let rounded = (value - 50u64 + 2u64) / 5u64
+    rounded.to_i64()
+}
+
+/// Choice index for 30°C..45°C in 1°C steps (16 choices).
+priv fn coach_hot_selection(value: u64) -> i64 {
+    if value <= 30u64 { return 0i64 }
+    if value >= 45u64 { return 15i64 }
+    (value - 30u64).to_i64()
+}
+
+// --- Layout and control helpers -------------------------------------------------------------
+
+/// Adds one single-line label with its visible text as accessibility label and an optional
+/// tooltip. Returns false when the text or any AppKit object cannot be created.
+priv fn coach_add_label(parent: Obj, x: f64, top: f64, width: f64, height: f64, text: str, font: Obj, color: Obj, alignment: i64, tip_text: str) -> bool needs { ClotSys, OverviewSys, std.mem.Arena } {
+    let text_obj = nsstr(text)
+    if text_obj.raw == 0u64 { return false }
+    let tip_obj = if tip_text.is_empty() { null_obj() } else { nsstr(tip_text) }
+    let tip: Option<Obj> = if tip_obj.raw == 0u64 { .None } else { .Some(tip_obj) }
+    let frame = overview_rect(x, top, width, height, COACH_HEIGHT)
+    overview_add_label(parent, move frame, text_obj, font, color, alignment, text_obj, tip)
+}
+
+/// Adds one word-wrapping label (at most max_lines) with its text as accessibility label
+/// and tooltip, so clipped lines stay readable to VoiceOver.
+priv fn coach_add_wrapping(parent: Obj, x: f64, top: f64, width: f64, height: f64, text: str, font: Obj, color: Obj, max_lines: i64) -> bool needs { ClotSys, PopSys, OverviewSys, std.mem.Arena } {
+    let text_obj = nsstr(text)
+    if text_obj.raw == 0u64 { return false }
+    let cls = OverviewSys.nstextfield_cls()
+    if cls.raw == 0u64 { return false }
+    let .Some(label) = PopSys.popui_wrapping_label(cls, text_obj) else { return false }
+    if label.raw == 0u64 { return false }
+    OverviewSys.set_font(label, font)
+    OverviewSys.set_text_color(label, color)
+    OverviewSys.set_alignment(label, COACH_ALIGN_LEFT)
+    OverviewSys.set_line_break_mode(label, COACH_LINE_WRAP)
+    PopSys.popui_set_max_lines(label, max_lines)
+    ClotSys.set_accessibility_label(label, text_obj)
+    ClotSys.set_tooltip(label, text_obj)
+    let frame = overview_rect(x, top, width, height, COACH_HEIGHT)
+    OverviewSys.set_frame(label, move frame)
+    OverviewSys.add_subview(parent, label)
+    true
+}
+
+/// Adds one 1 pt separator between settings rows inside the shared card width.
+priv fn coach_add_rule(root: Obj, y: f64, pal: PrefPalette) -> bool needs { ClotSys, OverviewSys } {
+    let frame = overview_rect(COACH_TEXT_X, y, COACH_TEXT_W, COACH_RULE_H, COACH_HEIGHT)
+    overview_add_box(root, move frame, pal.separator, pal.separator, 0.0f64, false, null_obj())
+}
+
+/// Adds the 52 pt rounded mode tile with its SF Symbol tinted Clot Crimson. If the symbol
+/// is unavailable the palette tile still stands in, so the header stays balanced.
+priv fn coach_add_badge(root: Obj, mode: i64, pal: PrefPalette) -> bool needs { ClotSys, OverviewSys, std.mem.Arena } {
+    let tile_frame = overview_rect(COACH_MARGIN, COACH_HEADER_TOP, COACH_BADGE_SIZE, COACH_BADGE_SIZE, COACH_HEIGHT)
+    if !overview_add_box(root, move tile_frame, pal.card_fill, pal.card_border, COACH_BADGE_RADIUS, true, null_obj()) { return false }
+    let image_cls = OverviewSys.nsimage_view_cls()
+    if image_cls.raw == 0u64 { return true }
+    let .Some(allocated) = ClotSys.alloc(image_cls) else { return true }
+    if allocated.raw == 0u64 { return true }
+    let icon_frame = overview_rect(COACH_MARGIN + 10.0f64, COACH_HEADER_TOP + 10.0f64, COACH_BADGE_ICON, COACH_BADGE_ICON, COACH_HEIGHT)
+    let .Some(view) = OverviewSys.init_with_frame(allocated, move icon_frame) else { return true }
+    if view.raw == 0u64 { return true }
+
+    let symbol_label = coach_mode_icon_label(mode)
+    let raw = match ClotSys.system_symbol_image(ClotSys.nsimage_cls(), nsstr(coach_mode_symbol(mode)), nsstr(symbol_label)) {
+        .Some(found) => found,
+        .None => null_obj(),
+    }
+    if raw.raw != 0u64 {
+        let configured = match ClotSys.symbol_configuration(ClotSys.symbol_config_cls(), COACH_BADGE_PT, 0.23f64) {
+            .Some(config) => match ClotSys.image_with_configuration(raw, config) {
+                .Some(image) => image,
+                .None => raw,
+            },
+            .None => raw,
+        }
+        ClotSys.set_template(configured, true)
+        let tint = if pal.accent.raw != 0u64 { pal.accent } else { pal.text_primary }
+        OverviewSys.set_image(view, configured)
+        OverviewSys.set_content_tint_color(view, tint)
+    }
+    OverviewSys.set_image_scaling(view, COACH_IMAGE_FIT)
+    let a11y = nsstr(symbol_label)
+    if a11y.raw != 0u64 { ClotSys.set_accessibility_label(view, a11y) }
+    OverviewSys.add_subview(root, view)
+    ClotSys.objc_release(view)
+    true
+}
+
+/// Adds the small hand icon inside the disclaimer card, tinted with the Clot accent.
+priv fn coach_add_disclaimer_icon(root: Obj, top: f64, pal: PrefPalette) -> bool needs { ClotSys, OverviewSys, std.mem.Arena } {
+    let image_cls = OverviewSys.nsimage_view_cls()
+    if image_cls.raw == 0u64 { return true }
+    let .Some(allocated) = ClotSys.alloc(image_cls) else { return true }
+    if allocated.raw == 0u64 { return true }
+    let frame = overview_rect(COACH_TEXT_X, top, COACH_DISCLAIMER_ICON_SIZE, COACH_DISCLAIMER_ICON_SIZE, COACH_HEIGHT)
+    let .Some(view) = OverviewSys.init_with_frame(allocated, move frame) else { return true }
+    if view.raw == 0u64 { return true }
+    let icon = symbol_image("hand.raised.fill", "You control power")
+    if icon.raw != 0u64 {
+        OverviewSys.set_image(view, icon)
+        let tint = if pal.accent.raw != 0u64 { pal.accent } else { pal.text_primary }
+        OverviewSys.set_content_tint_color(view, tint)
+    }
+    OverviewSys.set_image_scaling(view, COACH_IMAGE_FIT)
+    let a11y = nsstr("You control power")
+    if a11y.raw != 0u64 { ClotSys.set_accessibility_label(view, a11y) }
+    OverviewSys.add_subview(root, view)
+    ClotSys.objc_release(view)
+    true
+}
+
+/// Creates one owned (+1) native popup with the shared font, menu, accessibility, tooltip,
+/// target/action and enabled wiring. The caller adds choices, selects an item, attaches the
+/// popup to the root and releases it.
+priv fn coach_choice_popup(x: f64, top: f64, width: f64, font: Obj, enabled: bool, target: Obj, action: Sel, a11y_text: str, help_text: str) -> Option<Obj> needs { PopSys, ClotSys, std.mem.Arena } {
+    let frame = overview_rect(x, top, width, COACH_POPUP_H, COACH_HEIGHT)
+    let .Some(raw) = ClotSys.alloc(PopSys.popup_cls()) else { return .None }
+    let .Some(picker) = PopSys.init_popup(raw, move frame, false) else { return .None }
+    let .Some(menu) = PopSys.popup_menu(picker) else {
+        ClotSys.objc_release(picker)
+        return .None
+    }
+    ClotSys.set_font(menu, font)
+    ClotSys.set_font(picker, font)
+    let label_obj = nsstr(a11y_text)
+    let help_obj = nsstr(help_text)
+    if label_obj.raw == 0u64 || help_obj.raw == 0u64 {
+        ClotSys.objc_release(picker)
+        return .None
+    }
+    ClotSys.set_accessibility_label(picker, label_obj)
+    PopSys.popui_set_accessibility_help(picker, help_obj)
+    ClotSys.set_tooltip(picker, help_obj)
+    ClotSys.set_target(picker, target)
+    PopSys.surface_action(picker, action.raw)
+    ClotSys.set_enabled(picker, enabled)
+    .Some(picker)
+}
+
+/// Fills the mode popup with Sailing, Top Up, Discharge, Calibration, Heat Monitor.
+priv fn coach_mode_popup(root: Obj, target: Obj, x: f64, top: f64, enabled: bool, selected: i64, font: Obj, help: str) -> bool needs { PopSys, ClotSys, OverviewSys, std.mem.Arena } {
+    let action = ClotSys.sel_register_name(c"clotCoachMode:")
+    let .Some(picker) = coach_choice_popup(x, top, COACH_MODE_POPUP_W, font, enabled, target, action, COACH_MODE_LABEL, help) else { return false }
+    defer ClotSys.objc_release(picker)
+    let titles = ["Sailing", "Top Up", "Discharge", "Calibration", "Heat Monitor"]
+    for title in titles {
+        let label = nsstr(title)
+        if label.raw == 0u64 { return false }
+        PopSys.popup_add(picker, label)
+    }
+    PopSys.popup_select(picker, selected)
+    if PopSys.popup_index(picker) != selected { return false }
+    OverviewSys.add_subview(root, picker)
+    true
+}
+
+/// Fills a percentage popup with min..max in step increments and selects the chosen index.
+priv fn coach_percentage_popup(root: Obj, target: Obj, x: f64, top: f64, enabled: bool, action: Sel, a11y_text: str, help: str, font: Obj, minimum: u64, step: u64, count: u64, selected: i64) -> bool needs { PopSys, ClotSys, OverviewSys, std.mem.Arena } {
+    let .Some(picker) = coach_choice_popup(x, top, COACH_POPUP_W, font, enabled, target, action, a11y_text, help) else { return false }
+    defer ClotSys.objc_release(picker)
+    let i: u64 = 0u64
+    while i < count {
+        let percent = minimum + i * step
+        let title = nsstr("${percent}%")
+        if title.raw == 0u64 { return false }
+        PopSys.popup_add(picker, title)
+        i += 1u64
+    }
+    PopSys.popup_select(picker, selected)
+    if PopSys.popup_index(picker) != selected { return false }
+    OverviewSys.add_subview(root, picker)
+    true
+}
+
+/// Fills the hot threshold popup with 30°C..45°C in 1°C steps and selects the chosen index.
+priv fn coach_hot_popup(root: Obj, target: Obj, x: f64, top: f64, enabled: bool, selected: i64, font: Obj, help: str) -> bool needs { PopSys, ClotSys, OverviewSys, std.mem.Arena } {
+    let action = ClotSys.sel_register_name(c"clotCoachHot:")
+    let .Some(picker) = coach_choice_popup(x, top, COACH_POPUP_W, font, enabled, target, action, COACH_HOT_A11Y, help) else { return false }
+    defer ClotSys.objc_release(picker)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let degrees = 30u64 + i
+        let title = nsstr("${degrees}°C")
+        if title.raw == 0u64 { return false }
+        PopSys.popup_add(picker, title)
+        i += 1u64
+    }
+    PopSys.popup_select(picker, selected)
+    if PopSys.popup_index(picker) != selected { return false }
+    OverviewSys.add_subview(root, picker)
+    true
+}
+
+/// Builds the single crimson primary button (Start or Stop) with OpenMono title, accent
+/// bezel, accessibility label, help and tooltip. No key equivalent: starting or stopping a
+/// session should never happen from Return. Autoreleased; the caller's target receives action.
+priv fn coach_primary_button(title: str, target: Obj, action: Sel, font: Obj, accent: Obj, help_text: str) -> Option<Obj> needs { ClotSys, PopSys, std.mem.Arena } {
+    let cls = PopSys.popui_button_cls()
+    if cls.raw == 0u64 { return .None }
+    let title_obj = nsstr(title)
+    if title_obj.raw == 0u64 { return .None }
+    let .Some(button) = PopSys.popui_button_with_title(cls, title_obj, target, action.raw) else { return .None }
+    if button.raw == 0u64 { return .None }
+    PopSys.popui_set_bezel_style(button, COACH_BEZEL_PUSH)
+    PopSys.popui_set_bezel_color(button, accent)
+    ClotSys.set_font(button, font)
+    let a11y = nsstr(title)
+    let help = nsstr(help_text)
+    if a11y.raw == 0u64 || help.raw == 0u64 { return .None }
+    ClotSys.set_accessibility_label(button, a11y)
+    PopSys.popui_set_accessibility_help(button, help)
+    ClotSys.set_tooltip(button, help)
+    PopSys.popui_size_to_fit(button)
+    .Some(button)
+}
+
+/// Releases a partially built owned root before reporting failure.
+priv fn coach_discard(root: Obj) -> Option<Obj> needs { ClotSys } {
+    ClotSys.objc_release(root)
+    .None
+}
+
+// --- Guided charging content view -----------------------------------------------------------
+
+/// Builds the owned (+1) 440 x 520 pt guided charging content NSView, or None when any step
+/// fails. See the file header for the full selector and layout contract.
+///
+/// target receives clotCoachToggle: (Start/Stop), clotCoachDone: (Done, Return),
+/// clotCoachAlerts: (Notifications…, ⌘N) and the popup actions clotCoachMode:, clotCoachLow:,
+/// clotCoachHigh: and clotCoachHot:. While active, the popups are disabled and the header
+/// shows Active; Start/Stop stays enabled and reads Stop. The caller owns the window, the
+/// session state, the selected values and all handlers, and releases the returned view after
+/// handing it to -[NSWindow setContentView:]. This function never reads or writes preferences.
+///
+/// Caller holds an autorelease pool.
+priv fn coach_view(target: Obj, mode: i64, lower: u64, upper: u64, hot: u64, status: str, active: bool, ask: bool) -> Option<Obj> needs { PopSys, ClotSys, OverviewSys, std.mem.Arena } {
+    if target.raw == 0u64 { return .None }
+    let tok = ClotSys.pool_push()
+    defer pop_pool_opt(tok)
+
+    let dark = overview_is_dark()
+    let .Some(pal) = pref_palette(dark) else { return .None }
+
+    // OpenMono faces (SF fallback) resolved before any control is sized.
+    let .Some(font_title) = overview_font(false, 24.0f64, 0.3f64) else { return .None }
+    let .Some(font_status) = overview_font(false, 12.0f64, 0.0f64) else { return .None }
+    let .Some(font_caption) = overview_font(false, 11.0f64, 0.3f64) else { return .None }
+    let .Some(font_label) = overview_font(false, 13.0f64, 0.3f64) else { return .None }
+    let .Some(font_body) = overview_font(false, 12.0f64, 0.0f64) else { return .None }
+    let .Some(font_fine) = overview_font(false, 11.0f64, 0.0f64) else { return .None }
+    let .Some(font_button) = overview_font(false, 12.0f64, 0.0f64) else { return .None }
+    let .Some(font_primary) = overview_font(false, 13.0f64, 0.3f64) else { return .None }
+
+    let mi = coach_mode_index(mode)
+    let show_lower = coach_has_lower(mi)
+    let show_upper = coach_has_upper(mi)
+    let config_enabled = !active
+    let status_text = coach_status_line(status)
+    let lower_index = coach_lower_selection(lower)
+    let upper_index = coach_upper_selection(upper)
+    let hot_index = coach_hot_selection(hot)
+    let lower_rows: u64 = if show_lower { 1u64 } else { 0u64 }
+    let upper_rows: u64 = if show_upper { 1u64 } else { 0u64 }
+    let row_count = 2u64 + lower_rows + upper_rows
+
+    // Convenience-constructed controls are autoreleased; build and measure them before the
+    // root so a failed control leaves no partial view behind.
+    let alert_title = if ask { "Enable alerts…" } else { COACH_ALERTS_TITLE }
+    let alert_label = if ask { "Enable alerts" } else { COACH_ALERTS_A11Y }
+    let alert_action = if ask { ClotSys.sel_register_name(c"clotCoachEnable:") } else { ClotSys.sel_register_name(c"clotCoachAlerts:") }
+    let .Some(alerts_button) = pop_footer_button(alert_title, "bell", target, alert_action, font_button, pal.text_primary, "n", alert_label, COACH_ALERTS_HELP) else { return .None }
+    let alerts_w = pref_at_least(pref_measure_width(alerts_button, COACH_ALERTS_MIN_W), COACH_ALERTS_MIN_W)
+    let alerts_h = pref_at_least(pref_measure_height(alerts_button, COACH_QUIET_MIN_H), COACH_QUIET_MIN_H)
+
+    let .Some(done_button) = onb_quiet_button(COACH_DONE_TITLE, target, ClotSys.sel_register_name(c"clotCoachDone:"), font_button, pal.text_primary, COACH_RETURN_KEY, COACH_DONE_A11Y, COACH_DONE_HELP) else { return .None }
+    let done_w = pref_at_least(pref_measure_width(done_button, COACH_DONE_MIN_W), COACH_DONE_MIN_W)
+    let done_h = pref_at_least(pref_measure_height(done_button, COACH_QUIET_MIN_H), COACH_QUIET_MIN_H)
+
+    let toggle_title = if active { COACH_STOP_TITLE } else { COACH_START_TITLE }
+    let toggle_help = if active { COACH_STOP_HELP } else { COACH_START_HELP }
+    let .Some(toggle_button) = coach_primary_button(toggle_title, target, ClotSys.sel_register_name(c"clotCoachToggle:"), font_primary, pal.accent, toggle_help) else { return .None }
+    let toggle_w = pref_at_least(pref_measure_width(toggle_button, COACH_TOGGLE_MIN_W), COACH_TOGGLE_MIN_W)
+    let toggle_h = pref_at_least(pref_measure_height(toggle_button, COACH_TOGGLE_MIN_H), COACH_TOGGLE_MIN_H)
+
+    // Vertical anchors shared by the disclaimer and footer (footer height follows native metrics).
+    let footer_max = if alerts_h > done_h { alerts_h } else { done_h }
+    let footer_h = if toggle_h > footer_max { toggle_h } else { footer_max }
+    let footer_top = COACH_HEIGHT - COACH_FOOTER_BOTTOM - footer_h
+    let disclaimer_top = footer_top - COACH_DISCLAIMER_GAP - COACH_DISCLAIMER_H
+
+    // --- Owned (+1) root view ----------------------------------------------------------------
+    let view_cls = OverviewSys.nsview_cls()
+    if view_cls.raw == 0u64 { return .None }
+    let .Some(allocated) = ClotSys.alloc(view_cls) else { return .None }
+    if allocated.raw == 0u64 { return .None }
+    let root_frame = overview_rect(0.0f64, 0.0f64, COACH_WIDTH, COACH_HEIGHT, COACH_HEIGHT)
+    let .Some(root) = OverviewSys.init_with_frame(allocated, move root_frame) else { return .None }
+    if root.raw == 0u64 { return .None }
+
+    let root_a11y = nsstr(COACH_ROOT_A11Y)
+    let root_help = nsstr(COACH_ROOT_HELP)
+    if root_a11y.raw == 0u64 || root_help.raw == 0u64 { return coach_discard(root) }
+    ClotSys.set_accessibility_label(root, root_a11y)
+    PopSys.popui_set_accessibility_help(root, root_help)
+    ClotSys.set_tooltip(root, root_help)
+
+    // Pin AppKit controls to the appearance the palette was resolved for.
+    style_surface(root, dark)
+
+    // Opaque palette canvas behind every card and control.
+    let background_frame = overview_rect(0.0f64, 0.0f64, COACH_WIDTH, COACH_HEIGHT, COACH_HEIGHT)
+    if !overview_add_box(root, move background_frame, pal.root_bg, pal.root_bg, 0.0f64, false, null_obj()) { return coach_discard(root) }
+
+    // --- Header: mode tile, title, dynamic status line and optional Active pill --------------
+    if !coach_add_badge(root, mi, pal) { return coach_discard(root) }
+    if !coach_add_label(root, COACH_HEADER_TEXT_X, COACH_TITLE_TOP, COACH_TITLE_W, COACH_TITLE_H, COACH_TITLE, font_title, pal.text_primary, COACH_ALIGN_LEFT, "") { return coach_discard(root) }
+    if !coach_add_label(root, COACH_HEADER_TEXT_X, COACH_STATUS_TOP, COACH_STATUS_W, COACH_STATUS_H, status_text, font_status, pal.text_secondary, COACH_ALIGN_LEFT, status_text) { return coach_discard(root) }
+    if active {
+        let pill_x = COACH_TEXT_RIGHT - COACH_PILL_W
+        let pill_frame = overview_rect(pill_x, COACH_PILL_TOP, COACH_PILL_W, COACH_PILL_H, COACH_HEIGHT)
+        if !overview_add_box(root, move pill_frame, pal.accent, pal.accent, COACH_PILL_RADIUS, false, null_obj()) { return coach_discard(root) }
+        let .Some(pill_white) = overview_rgb(255u64, 255u64, 255u64) else { return coach_discard(root) }
+        let pill_text = nsstr(COACH_ACTIVE_TITLE)
+        let pill_a11y = nsstr(COACH_ACTIVE_A11Y)
+        if pill_text.raw == 0u64 || pill_a11y.raw == 0u64 { return coach_discard(root) }
+        let .Some(pill_label) = overview_make_label(pill_text, font_caption, pill_white, COACH_ALIGN_CENTER) else { return coach_discard(root) }
+        ClotSys.set_accessibility_label(pill_label, pill_a11y)
+        OverviewSys.set_tool_tip(pill_label, pill_a11y)
+        let pill_label_frame = overview_rect(pill_x, COACH_PILL_TOP + 2.0f64, COACH_PILL_W, 16.0f64, COACH_HEIGHT)
+        OverviewSys.set_frame(pill_label, move pill_label_frame)
+        OverviewSys.add_subview(root, pill_label)
+    }
+
+    // --- Instruction card: current mode heading, quiet tag and wrapped manual guidance --------
+    let guide_card = overview_rect(COACH_MARGIN, COACH_GUIDE_CARD_TOP, COACH_CARD_W, COACH_GUIDE_CARD_H, COACH_HEIGHT)
+    if !overview_add_box(root, move guide_card, pal.card_fill, pal.card_border, COACH_CARD_RADIUS, true, null_obj()) { return coach_discard(root) }
+    if !coach_add_label(root, COACH_TEXT_X, COACH_GUIDE_TITLE_TOP, COACH_GUIDE_TITLE_W, COACH_GUIDE_TITLE_H, coach_mode_name(mi), font_label, pal.text_primary, COACH_ALIGN_LEFT, "") { return coach_discard(root) }
+    if !coach_add_label(root, COACH_TEXT_X + COACH_GUIDE_TITLE_W, COACH_GUIDE_TAG_TOP, COACH_TEXT_W - COACH_GUIDE_TITLE_W, COACH_GUIDE_TAG_H, COACH_GUIDE_TAG, font_caption, pal.text_secondary, COACH_ALIGN_RIGHT, "") { return coach_discard(root) }
+    if !coach_add_wrapping(root, COACH_TEXT_X, COACH_GUIDE_BODY_TOP, COACH_TEXT_W, COACH_GUIDE_BODY_H, coach_mode_instruction(mi), font_body, pal.text_primary, COACH_GUIDE_LINES) { return coach_discard(root) }
+
+    // --- Settings card: Mode plus the visible thresholds for this mode ------------------------
+    let settings_h = COACH_ROW_PAD * 2.0f64 + row_count.to_f64() * COACH_ROW_H
+    let settings_card = overview_rect(COACH_MARGIN, COACH_SETTINGS_CARD_TOP, COACH_CARD_W, settings_h, COACH_HEIGHT)
+    if !overview_add_box(root, move settings_card, pal.card_fill, pal.card_border, COACH_CARD_RADIUS, true, null_obj()) { return coach_discard(root) }
+
+    let row_index: u64 = 0u64
+    let current_top = COACH_SETTINGS_CARD_TOP + COACH_ROW_PAD
+
+    // Mode row.
+    if !coach_add_label(root, COACH_TEXT_X, current_top + COACH_ROW_LABEL_OFFSET, COACH_MODE_LABEL_W, COACH_ROW_TITLE_H, COACH_MODE_LABEL, font_label, pal.text_primary, COACH_ALIGN_LEFT, COACH_MODE_HELP) { return coach_discard(root) }
+    let mode_help = if active { COACH_LOCKED_HELP } else { COACH_MODE_HELP }
+    if !coach_mode_popup(root, target, COACH_MODE_POPUP_X, current_top + COACH_ROW_POPUP_OFFSET, config_enabled, mi, font_label, mode_help) { return coach_discard(root) }
+    if row_index + 1u64 < row_count {
+        if !coach_add_rule(root, current_top + COACH_ROW_RULE_OFFSET, pal) { return coach_discard(root) }
+    }
+    row_index += 1u64
+    current_top += COACH_ROW_H
+
+    // Lower threshold row: Sailing plug in, Discharge reconnect or Calibration reserve.
+    if show_lower {
+        let lower_label = coach_lower_label(mi)
+        let lower_help = coach_lower_help(mi)
+        let popup_help = if active { COACH_LOCKED_HELP } else { lower_help }
+        if !coach_add_label(root, COACH_TEXT_X, current_top + COACH_ROW_LABEL_OFFSET, COACH_FIELD_LABEL_W, COACH_ROW_TITLE_H, lower_label, font_label, pal.text_primary, COACH_ALIGN_LEFT, lower_help) { return coach_discard(root) }
+        if !coach_percentage_popup(root, target, COACH_FIELD_POPUP_X, current_top + COACH_ROW_POPUP_OFFSET, config_enabled, ClotSys.sel_register_name(c"clotCoachLow:"), coach_lower_a11y(mi), popup_help, font_label, 20u64, 5u64, 15u64, lower_index) { return coach_discard(root) }
+        if row_index + 1u64 < row_count {
+            if !coach_add_rule(root, current_top + COACH_ROW_RULE_OFFSET, pal) { return coach_discard(root) }
+        }
+        row_index += 1u64
+        current_top += COACH_ROW_H
+    }
+
+    // Upper threshold row: Sailing unplug only.
+    if show_upper {
+        let upper_help = coach_upper_help()
+        let popup_help = if active { COACH_LOCKED_HELP } else { upper_help }
+        if !coach_add_label(root, COACH_TEXT_X, current_top + COACH_ROW_LABEL_OFFSET, COACH_FIELD_LABEL_W, COACH_ROW_TITLE_H, coach_upper_label(), font_label, pal.text_primary, COACH_ALIGN_LEFT, upper_help) { return coach_discard(root) }
+        if !coach_percentage_popup(root, target, COACH_FIELD_POPUP_X, current_top + COACH_ROW_POPUP_OFFSET, config_enabled, ClotSys.sel_register_name(c"clotCoachHigh:"), coach_upper_a11y(), popup_help, font_label, 50u64, 5u64, 11u64, upper_index) { return coach_discard(root) }
+        if row_index + 1u64 < row_count {
+            if !coach_add_rule(root, current_top + COACH_ROW_RULE_OFFSET, pal) { return coach_discard(root) }
+        }
+        row_index += 1u64
+        current_top += COACH_ROW_H
+    }
+
+    // Heat alert threshold row: relevant to every mode.
+    let hot_help = if active { COACH_LOCKED_HELP } else { COACH_HOT_HELP }
+    if !coach_add_label(root, COACH_TEXT_X, current_top + COACH_ROW_LABEL_OFFSET, COACH_FIELD_LABEL_W, COACH_ROW_TITLE_H, COACH_HOT_LABEL, font_label, pal.text_primary, COACH_ALIGN_LEFT, COACH_HOT_HELP) { return coach_discard(root) }
+    if !coach_hot_popup(root, target, COACH_FIELD_POPUP_X, current_top + COACH_ROW_POPUP_OFFSET, config_enabled, hot_index, font_label, hot_help) { return coach_discard(root) }
+
+    // --- Disclaimer card: the user always controls power -------------------------------------
+    let disclaimer_card = overview_rect(COACH_MARGIN, disclaimer_top, COACH_CARD_W, COACH_DISCLAIMER_H, COACH_HEIGHT)
+    if !overview_add_box(root, move disclaimer_card, pal.card_fill, pal.card_border, COACH_CARD_RADIUS, true, null_obj()) { return coach_discard(root) }
+    if !coach_add_disclaimer_icon(root, disclaimer_top + 17.0f64, pal) { return coach_discard(root) }
+    if !coach_add_wrapping(root, COACH_DISCLAIMER_TEXT_X, disclaimer_top + 9.0f64, COACH_DISCLAIMER_TEXT_W, COACH_DISCLAIMER_TEXT_H, COACH_DISCLAIMER_TEXT, font_fine, pal.text_primary, COACH_DISCLAIMER_LINES) { return coach_discard(root) }
+
+    // --- Footer: quiet Notifications… and Done on the edges with crimson Start/Stop at right --
+    let alerts_frame = overview_rect(COACH_MARGIN, footer_top + (footer_h - alerts_h) / 2.0f64, alerts_w, alerts_h, COACH_HEIGHT)
+    OverviewSys.set_frame(alerts_button, move alerts_frame)
+    OverviewSys.add_subview(root, alerts_button)
+
+    let toggle_x = COACH_WIDTH - COACH_MARGIN - toggle_w
+    let toggle_top = footer_top + (footer_h - toggle_h) / 2.0f64
+    let toggle_frame = overview_rect(toggle_x, toggle_top, toggle_w, toggle_h, COACH_HEIGHT)
+    OverviewSys.set_frame(toggle_button, move toggle_frame)
+    OverviewSys.add_subview(root, toggle_button)
+
+    let done_x = toggle_x - COACH_FOOTER_GAP - done_w
+    let done_top = footer_top + (footer_h - done_h) / 2.0f64
+    let done_frame = overview_rect(done_x, done_top, done_w, done_h, COACH_HEIGHT)
+    OverviewSys.set_frame(done_button, move done_frame)
+    OverviewSys.add_subview(root, done_button)
+
+    .Some(root)
+}

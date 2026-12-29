@@ -13,10 +13,13 @@ namespace clot
 //                       an alert (including a distinct collision message).
 //
 // Export happens only on an explicit click, never on open, on a timer or in the background.
-// Battery Info presents the recorded History snapshot and the wall clock; the snapshot may
-// include unsaved in-memory changes, which the subtitle and tooltips label honestly. It does
-// not capture a live power snapshot and touches no hardware, preferences or network. All calls
-// run on the main thread.
+// Battery Info presents the recorded History snapshot, the wall clock and one fresh current
+// observation for the header's macOS and approximate raw-capacity percentage labels. That
+// observation is read only while the current reading is fresh; its raw-capacity value is a
+// read-only AppleSmartBattery BatteryData registry lookup and is never saved to History or
+// CSV. The snapshot may include unsaved in-memory changes, which the subtitle and tooltips
+// label honestly. No preferences, network or charging controls are touched. All calls run on
+// the main thread.
 
 // Popover-only export I/O wrapper around the Objective-C file bridge (history_file.m). The
 // export path is computed fresh per call as <Downloads>/Clot-History-YYYYMMDD-HHMMSS.csv; the
@@ -82,7 +85,25 @@ priv struct InsightsPageRender {
     deadline_ns: Option<u64>,
 }
 
-priv fn render_insights_page(p: Platform, wall_now: u64, offset_seconds: Option<i64>) -> InsightsPageRender needs { ClotSys, PopSys, OverviewSys, std.Unsafe, std.mem.Arena } {
+/// Captures one fresh live observation for Battery Info's header labels. Only the current
+/// non-stale reading (within the same 60 s freshness window used elsewhere) supplies the
+/// macOS percentage; the raw-capacity registry read is requested only for that live
+/// observation and its result is checked against the same macOS percentage. Anything
+/// missing, stale or offline fails closed without reading or showing an older value.
+priv fn observed_battery_levels(p: Platform, now: u64) -> (CurrentBatteryLevels, Option<u64>) needs { PowerSourcesSys, DetailSys, PopSys } {
+    if !battery_current(p.state.stale, p.observed_ns, now) {
+        return (no_current_levels(), .None)
+    }
+    let macos = p.state.reading.percentage
+    let hardware: Option<u64> = match macos {
+        .Some(_) => raw_battery_level(),
+        .None => .None,
+    }
+    let levels = current_battery_levels(true, macos, hardware)
+    (levels, raw_level_observation_deadline(p.observed_ns, now))
+}
+
+priv fn render_insights_page(p: Platform, wall_now: u64, offset_seconds: Option<i64>) -> InsightsPageRender needs { ClotSys, PopSys, OverviewSys, PowerSourcesSys, DetailSys, std.Unsafe, std.mem.Arena } {
     let target = p.observer
     let data = history_data(p.surface)
     let history_state = p.surface.history_state
@@ -91,12 +112,15 @@ priv fn render_insights_page(p: Platform, wall_now: u64, offset_seconds: Option<
         let view = trends_view(target, data, wall_now, offset_seconds, history_state, history_save_failed, p.surface.trends_day)
         return InsightsPageRender { view: view, deadline_ns: .None }
     }
+    let now_mono = ClotSys.clock_monotonic_ns(CLOCK_MONOTONIC_ID)
+    let (current, current_deadline) = observed_battery_levels(p, now_mono)
     let runtime = history_runtime_recent_estimate(data.levels, wall_now, 24u64, INSIGHTS_RUNTIME_MAX_AGE_NS)
-    let deadline: Option<u64> = match runtime {
+    let runtime_deadline: Option<u64> = match runtime {
         .Some(entry) => entry.deadline_ns,
         .None => .None,
     }
-    let view = insights_view(target, data, wall_now, offset_seconds, history_state, history_save_failed, runtime)
+    let deadline = raw_level_earliest_deadline(runtime_repaint_time(runtime_deadline, wall_now, now_mono), current_deadline)
+    let view = insights_view(target, data, wall_now, offset_seconds, history_state, history_save_failed, runtime, current)
     InsightsPageRender { view: view, deadline_ns: deadline }
 }
 
@@ -105,7 +129,7 @@ priv fn render_insights_page(p: Platform, wall_now: u64, offset_seconds: Option<
 /// same snapshot, clock and runtime trend estimate supply both the displayed minutes/evidence
 /// and the next expiry deadline, so scheduling needs no second snapshot read or trend scan.
 /// The stored page survives History refreshes and Clear History.
-priv fn paint_insights(p: Platform) -> InsightsPaint needs { PopSys, ClotSys, OverviewSys, std.Unsafe, std.mem.Arena } {
+priv fn paint_insights(p: Platform) -> InsightsPaint needs { PopSys, ClotSys, OverviewSys, PowerSourcesSys, DetailSys, std.Unsafe, std.mem.Arena } {
     let wall_now = ClotSys.clock_monotonic_ns(CLOCK_REALTIME_ID)
     let rendered = render_insights_page(p, wall_now, local_offset_seconds())
     let deadline = rendered.deadline_ns
@@ -125,25 +149,18 @@ priv fn cancel_insights_expiry(observer: Obj, window: Obj) needs { ClotSys, PopS
     PopSys.cancel_timer(PopSys.base_class(), observer, ClotSys.sel_register_name(c"clotInsightsExpire:").raw, window)
 }
 
-// The 24 h runtime estimate is gated on the newest recorded battery sample being at most
-// 30 minutes old. If Battery Info is left open with no new samples, schedule one repaint
-// just after that boundary so the estimate cannot remain on screen as current. Only a
-// visible window whose last paint displayed a runtime estimate schedules a timer; repeated
-// scheduling replaces the previous request, and teardown/clear/Done cancel it. The deadline
-// comes from that paint's estimate (same snapshot, clock and trend scan as the displayed
-// row), and if it crossed before scheduling, the timer runs immediately so the stale row is
-// cleared on the next run-loop turn instead of being left without a timer.
+// Schedule the earlier monotonic expiry for live readings and recorded runtime.
 priv fn schedule_insights_expiry(p: Platform, deadline_ns: Option<u64>) needs { ClotSys, PopSys } {
     let window = p.surface.insights
     cancel_insights_expiry(p.observer, window)
     if p.observer.raw == 0u64 || window.raw == 0u64 || !PopSys.window_visible(window) { return }
     let .Some(deadline) = deadline_ns else { return }
-    let now = ClotSys.clock_monotonic_ns(CLOCK_REALTIME_ID)
+    let now = ClotSys.clock_monotonic_ns(CLOCK_MONOTONIC_ID)
     let delay = insights_expiry_delay_seconds(deadline, now)
     PopSys.schedule(p.observer, ClotSys.sel_register_name(c"clotInsightsExpire:").raw, window, delay)
 }
 
-priv fn refresh_visible_insights(p: Platform) needs { PopSys, ClotSys, OverviewSys, std.Unsafe, std.mem.Arena } {
+priv fn refresh_visible_insights(p: Platform) needs { PopSys, ClotSys, OverviewSys, PowerSourcesSys, DetailSys, std.Unsafe, std.mem.Arena } {
     let window = p.surface.insights
     let deadline: Option<u64> = if window.raw != 0u64 && PopSys.window_visible(window) {
         let painted = paint_insights(p)
@@ -173,7 +190,7 @@ priv fn schedule_insights_refresh(p: Platform) needs { ClotSys, PopSys } {
 // Invoked by the delayed selector for either a coalesced History update or the runtime
 // freshness boundary. Hidden windows are left untouched; a visible window is rebuilt once
 // and then schedules the next freshness deadline (or none when no runtime is shown).
-priv fn insights_expire(ptr: std.ffi.Ptr<u8>, sender: Obj) needs { ClotSys, PopSys, OverviewSys, std.Unsafe, std.mem.Arena } {
+priv fn insights_expire(ptr: std.ffi.Ptr<u8>, sender: Obj) needs { ClotSys, PopSys, OverviewSys, PowerSourcesSys, DetailSys, std.Unsafe, std.mem.Arena } {
     let p = read_platform(ptr)
     if !p.alive { return }
     let window = p.surface.insights
@@ -184,7 +201,7 @@ priv fn insights_expire(ptr: std.ffi.Ptr<u8>, sender: Obj) needs { ClotSys, PopS
 /// Opens or reuses the owned Battery Info utility window, resets it to Overview, paints fresh
 /// History and presents it. Called from the Settings footer's Battery Info… button
 /// (preference_action).
-priv fn surface_insights(ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, ClotLauncherSys, SettingsSys, OverviewSys, std.Unsafe, std.mem.Arena } {
+priv fn surface_insights(ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, ClotLauncherSys, SettingsSys, OverviewSys, PowerSourcesSys, DetailSys, std.Unsafe, std.mem.Arena } {
     let p = read_platform(ptr)
     if p.surface.insights.raw == 0 {
         let .Some(window) = utility_window("Battery Info", INSIGHTS_WIDTH, INSIGHTS_HEIGHT) else {
@@ -210,7 +227,7 @@ priv fn surface_insights(ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, ClotLaun
 /// Handles navigation, Done and Export CSV from the Battery Info window. Mirrors
 /// history_action's liveness, visibility and owner-window checks and retains the observer and
 /// sender across the modal result alert.
-priv fn insights_action(this: std.ffi.Ptr<u8>, ptr: std.ffi.Ptr<u8>, cmd: Sel, sender: Obj) needs { PopSys, ClotSys, ClotLauncherSys, SettingsSys, OverviewSys, InsightsStoreSys, std.Unsafe, std.mem.Arena } {
+priv fn insights_action(this: std.ffi.Ptr<u8>, ptr: std.ffi.Ptr<u8>, cmd: Sel, sender: Obj) needs { PopSys, ClotSys, ClotLauncherSys, SettingsSys, OverviewSys, InsightsStoreSys, PowerSourcesSys, DetailSys, std.Unsafe, std.mem.Arena } {
     let p = read_platform(ptr)
     let window = p.surface.insights
     if !p.alive || window.raw == 0 || !PopSys.window_visible(window) { return }

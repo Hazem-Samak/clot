@@ -706,14 +706,10 @@ priv fn history_runtime_recent_deadline_ns(
     }
 }
 
-/// Delay in seconds for Battery Info's next runtime-expiry repaint, using the
-/// deadline captured by the paint that displayed the estimate. At or before the
-/// inclusive deadline it waits one second past the boundary; if the deadline
-/// already crossed between painting and scheduling it returns 0 so the stale
-/// estimate is rebuilt on the next run-loop turn instead of leaving no timer.
+/// Delay to the combined monotonic repaint time. Repaint immediately if overdue.
 priv fn insights_expiry_delay_seconds(deadline_ns: u64, now_ns: u64) -> f64 {
     if now_ns > deadline_ns { return 0.0f64 }
-    (deadline_ns - now_ns).to_f64() / 1_000_000_000.0f64 + 1.0f64
+    (deadline_ns - now_ns).to_f64() / 1_000_000_000.0f64
 }
 
 /// Bounded whole-percent text for a share of recorded counts. A nonzero share

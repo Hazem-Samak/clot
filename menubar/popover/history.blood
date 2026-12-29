@@ -26,6 +26,8 @@ priv fn reset_charge_trend(mut s: Surface) {
 priv fn record_surface(mut s: Surface, observed: u64, wall_ns: u64, reading: BatteryReading) needs { ClotSys, PopSys, DetailSys, PowerSourcesSys, StoreSys, std.Unsafe } {
     // Uses only accepted observations. No storage or additional IOPS read.
     observe_charge(mut s.charge_trend, observed, reading)
+    // Adapter wattage belongs to a single observation. The visible tick or open will refresh it.
+    s.live_adapter = no_adapter_snapshot()
     if observed == 0 || reading.percentage.is_none() {
         s.live_load = .None
         s.live_battery = .None

@@ -19,11 +19,14 @@ namespace clot
 // light/dark and vibrancy. The picker and Review… button use the palette's Clot Crimson.
 //
 // Accessibility and keyboard: every interactive control carries a VoiceOver label and help
-// text, and static labels carry VoiceOver labels and tooltips. Shortcuts are ⌘R Refresh,
-// ⌘Y History, ⌘I charging guide, ⌘, Settings and ⌘Q Quit; Return reviews the selection only
-// while the battery-only Review… button is enabled (never the AC self-check), and the
-// transient popover closes with Esc. AppKit's automatic
-// key-view loop orders the controls for Tab / Full Keyboard Access. There are no timers or
+// text, and static labels carry VoiceOver labels and tooltips. Shortcuts are ⌘1–⌘5 select
+// 80%–100% only while the actual picker is enabled, ⌘R Refresh, ⌘Y History, ⌘I charging
+// guide, ⌘, Settings and ⌘Q Quit; Return reviews the selection only while the battery-only
+// Review… button is enabled (never the AC self-check), and the transient popover closes with
+// Esc. The five selection shortcuts dispatch through invisible, non-focusable key-equivalent
+// carriers that mirror the picker's enabled state and never open Review or start a write.
+// AppKit's automatic key-view loop orders the focusable controls for Tab / Full Keyboard
+// Access. There are no timers or
 // animations in this file: the popover's show animation is disabled by the caller when Reduce
 // Motion is on (surface_open -> PopSys.animate), and the Settings/History utility windows
 // choose their animation behavior the same way in present_window.
@@ -143,7 +146,7 @@ priv fn pop_current_a11y(current: u64) -> str {
 /// disabled.
 priv fn pop_picker_help(picker_enabled: bool, has_hint: bool, current: u64, hint: str) -> str {
     if picker_enabled {
-        "Last checked limit: ${current}%. Choose a new limit, then review it. Press ⌘I for the charging guide."
+        "Last checked limit: ${current}%. Choose a new limit with the picker or ⌘1–⌘5, then review it. Press ⌘I for the charging guide."
     } else if has_hint {
         hint.clone()
     } else if current == 1u64 {
@@ -156,7 +159,7 @@ priv fn pop_picker_help(picker_enabled: bool, has_hint: bool, current: u64, hint
 /// Review tooltip/help: either the review promise or the exact reason it is disabled.
 priv fn pop_review_help(review_enabled: bool, has_hint: bool, hint: str, current_ready: bool, current: u64, selection_valid: bool, selection_same: bool) -> str {
     if review_enabled {
-        "Review the selected charge limit before applying it."
+        "Review the selected charge limit before applying it. Press Return to review."
     } else if has_hint {
         hint.clone()
     } else if !current_ready {
@@ -201,6 +204,35 @@ priv fn pop_footer_button(title: str, symbol: str, target: Obj, action: Sel, fon
     PopSys.popui_set_accessibility_help(button, help_obj)
     ClotSys.set_tooltip(button, help_obj)
     PopSys.popui_size_to_fit(button)
+    .Some(button)
+}
+
+/// Builds one 1x1 borderless, accessibility-hidden Command+1..5 key-equivalent
+/// carrier. It mirrors the picker's enabled state; the tag binds the key to one
+/// of the five offered limits. surface_render() makes it transparent and
+/// non-focusable in the real popover.
+priv fn pop_shortcut_control(index: u64, target: Obj, action: Sel) -> Option<Obj> needs { ClotSys, PopSys, std.mem.Arena } {
+    if index >= POP_LIMITS.len() { return .None }
+    let cls = PopSys.popui_button_cls()
+    if cls.raw == 0u64 { return .None }
+    let .Some(empty) = pop_nsstr("") else { return .None }
+    let .Some(button) = PopSys.popui_button_with_title(cls, empty, target, action.raw) else { return .None }
+    if button.raw == 0u64 { return .None }
+    PopSys.set_bordered(button, false)
+    PopSys.tag_control(button, PICKER_SHORTCUT_TAG_BASE + index.to_i64())
+    let key = if index == 0u64 { "1" } else if index == 1u64 { "2" } else if index == 2u64 { "3" } else if index == 3u64 { "4" } else { "5" }
+    let .Some(key_obj) = pop_nsstr(key) else { return .None }
+    PopSys.popui_set_key_equivalent(button, key_obj)
+    ClotSys.set_key_modifiers(button, POP_MODIFIER_COMMAND)
+    let value = POP_LIMITS[index]
+    let label = "Select ${value}% limit"
+    let help = "Select ${value}% as the provisional limit (⌘${index + 1u64}). Review still requires explicit confirmation."
+    let .Some(label_obj) = pop_nsstr(label) else { return .None }
+    let .Some(help_obj) = pop_nsstr(help) else { return .None }
+    ClotSys.set_accessibility_label(button, label_obj)
+    PopSys.popui_set_accessibility_help(button, help_obj)
+    ClotSys.set_tooltip(button, help_obj)
+    PopSys.popui_set_accessibility_element(button, false)
     .Some(button)
 }
 
@@ -292,7 +324,7 @@ priv fn pop_content(header: Obj, target: Obj, current: u64, selection: u64, hint
     let selection_valid = selection_index >= 0i64
     let ac_check = ac_offer && !blocked && plugged && current_ready && shown_current == AC_CHECK_FROM
     let settings = blocked || unreadable || reported || (plugged && current_ready && !ac_check)
-    let picker_enabled = current_ready && !has_hint && !plugged
+    let picker_enabled = picker_shortcut_allowed(current_ready, has_hint, plugged)
     let review_enabled = picker_enabled && selection_valid && shown_selection != shown_current
     let status_text = if ac_check { AC_CHECK_STATUS } else { limit_status(shown_current, shown_selection, hint, blocked) }
     // An open guide in recovery always shows dedicated recovery copy, never top-up copy.
@@ -425,10 +457,14 @@ priv fn pop_content(header: Obj, target: Obj, current: u64, selection: u64, hint
         else if reported { label_color }
         else { secondary_color }
     let .Some(root_a11y) = pop_nsstr("Charge limit controls") else { return .None }
-    let root_help_text = if ac_check || reported {
-        "Keyboard shortcuts: ⌘R Refresh, ⌘Y History, ⌘I charging guide, ⌘, Settings, ⌘Q Quit."
+    let root_help_text = if picker_enabled {
+        if review_enabled {
+            "Keyboard shortcuts: ⌘1–⌘5 choose 80%–100%, ⌘R Refresh, ⌘Y History, ⌘I charging guide, ⌘, Settings, ⌘Q Quit; Return reviews an enabled change."
+        } else {
+            "Keyboard shortcuts: ⌘1–⌘5 choose 80%–100%, ⌘R Refresh, ⌘Y History, ⌘I charging guide, ⌘, Settings, ⌘Q Quit."
+        }
     } else {
-        "Keyboard shortcuts: ⌘R Refresh, ⌘Y History, ⌘I charging guide, ⌘, Settings, ⌘Q Quit; Return reviews an enabled change."
+        "Keyboard shortcuts: ⌘R Refresh, ⌘Y History, ⌘I charging guide, ⌘, Settings, ⌘Q Quit."
     }
     let .Some(root_help) = pop_nsstr(root_help_text) else { return .None }
     let .Some(row_title_tip) = pop_nsstr("The value on the right is the last checked charge limit.") else { return .None }
@@ -545,6 +581,27 @@ priv fn pop_content(header: Obj, target: Obj, current: u64, selection: u64, hint
     let quit_frame = overview_rect(POP_MARGIN + POP_CONTENT_WIDTH - side_w, footer_top, side_w, footer_h, total_h)
     OverviewSys.set_frame(quit_btn, move quit_frame)
     OverviewSys.add_subview(root, quit_btn)
+
+    // App-local ⌘1–⌘5 selection key equivalents. These 1x1 borderless,
+    // accessibility-hidden controls mirror the picker's enabled state and
+    // dispatch through the same visible-picker guard in surface.blood;
+    // surface_render() finishes them transparent and non-focusable. They never
+    // open Review, Battery Settings or the AC self-check.
+    let shortcut_action = ClotSys.sel_register_name(c"clotPickShortcut:")
+    let shortcut_i: u64 = 0u64
+    while shortcut_i < POP_LIMITS.len() {
+        let .Some(shortcut) = pop_shortcut_control(shortcut_i, target, shortcut_action) else {
+            ClotSys.objc_release(root)
+            return .None
+        }
+        ClotSys.set_enabled(shortcut, picker_enabled)
+        PopSys.popui_set_alpha(shortcut, 0.0f64)
+        PopSys.popui_refuse_first_responder(shortcut, true)
+        let shortcut_frame = overview_rect(0.0f64, 0.0f64, 1.0f64, 1.0f64, total_h)
+        OverviewSys.set_frame(shortcut, move shortcut_frame)
+        OverviewSys.add_subview(root, shortcut)
+        shortcut_i += 1u64
+    }
 
     .Some(root)
 }

@@ -661,9 +661,59 @@ If you choose a limit below the current battery level, macOS may use
 battery power even while plugged in. Clot cannot force or stop that
 discharge. See the [evidence and limitations](../docs/standalone-charge-control.md#phase-125-controlled-discharge).
 
+### Charging Sessions
+
+Open **Settings → Charging Sessions** (⌘G in Settings). Choose a mode,
+set its thresholds and select **Start**. Follow the status in the window or
+popover. Choose **Enable alerts** to request notification access if needed.
+Without access, keep the window visible to see cues. **Done** closes the
+window and leaves the session running. **Stop** ends it. Sleep, quitting or
+losing a reliable reading ends the session. The next launch starts idle.
+
+| Mode | What to do |
+| --- | --- |
+| Sailing | Choose two levels at least five points apart. Connect at the lower one and unplug at the upper one. macOS may stop charging before your upper threshold. |
+| Top Up | Connect power. Use **Charge to Full Now** in the macOS battery menu if available. At 100% on AC, check the saved limit in Battery Settings. |
+| Discharge | Unplug and use the Mac normally. Reconnect at the chosen reserve (minimum 20%). |
+| Calibration | For an occasional supervised check, charge to 100%, unplug to the reserve, then recharge to 100% and verify the original limit. This guide cannot recalibrate the battery electronics. Avoid unnecessary cycles. |
+| Heat Monitor | Watch charging temperature on supported hardware. The alert rearms after cooling by 2 °C. A missing temperature cannot establish that the battery has cooled. |
+
+These are manual guides. They never change a setting, run a charger command
+or keep the Mac awake. A session listens to battery events and refreshes once
+per minute while active. It may miss a crossing. Stay present and check the
+battery before acting on any delayed notification. An unplug cue on AC
+requires an open lid reading. The temperature selector uses 30–45 °C in
+1 °C steps. A high reading ends other guides. Heat Monitor and Sailing
+time out after 24 hours, Top Up after two, Discharge after six and
+Calibration after 72. Stop a guide before reviewing a saved limit.
+
+### Schedules
+
+**Settings → Schedules** (⌘J in Settings) supports three independent local
+reminders. Choose a weekday or Daily, an action and a time for each event.
+Turn on its switch to schedule it. Turn it off to cancel future deliveries.
+The choices are Connect, Disconnect, Top Up in macOS and Check goal.
+Check the status on each event; macOS can delay delivery or hide banners.
+A scheduled reminder only prompts you to act. Disable these events and
+any grouped Charge Reminder before going back to an older preview, since
+older builds cannot cancel the new notification IDs.
+
+### Reading the power display
+
+**Adapter** shows rated watts when available. Use **System Load** and the
+battery flow row for consumption and net battery power. **Battery Info**
+shows the current macOS percentage beside a rounded raw-capacity estimate
+when supported. The two can differ. An em dash means the value is stale,
+missing or inconsistent. Raw percentages and adapter ratings stay out of
+History, CSV and charging decisions.
+
+When the charge picker is enabled, ⌘1 through ⌘5 select 80%, 85%, 90%,
+95% and 100% respectively. Selection alone cannot start a review or write.
+The existing restrictions on 100% and AC changes still apply.
+
 ### Charge Reminder
 
-In **Settings → Notifications**, choose **Daily** or a day of the week,
+In **Settings → Notifications**, choose **Daily**, **Weekdays**, **Weekends** or a day of the week,
 then **Review** or a planned limit of 80%, 85%, 90% or 95%. Set the local
 time (24-hour clock, five-minute steps) and turn on **Charge Reminder**.
 For example, choose **Mon · 85% · 08:30** to review your plan every Monday
@@ -672,7 +722,7 @@ the percentage out.
 
 The switch starts off, with Daily, Review and 09:00 selected. Existing
 daily reminders keep their time and switch setting. Editing a menu never
-requests permission. Clot supports one recurring reminder. Changing a
+requests permission. Charge Reminder has one schedule, separate from the three planner events. Changing a
 selection replaces that schedule; turning it off cancels future reminders
 and remembers your choices. Turn it off before moving to an older preview
 that cannot read a weekly schedule or planned percentage.

@@ -197,11 +197,11 @@ test "reminder weekday and target default to daily generic" {
     assert reminder_decode(540i64) == .Some(reminder_t_at(false, 540u64))
 }
 
-test "reminder day popup follows Daily Monday through Sunday order" {
-    let weekdays = [0u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 1u64]
+test "reminder day popup groups Weekdays and Weekends before Monday through Sunday" {
+    let weekdays = [0u64, 8u64, 9u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 1u64]
     let base = reminder_t_ext(true, 575u64, 0u64, 90u64)
     let index: i64 = 0i64
-    while index <= 7i64 {
+    while index <= 9i64 {
         let .Some(edited) = reminder_day_edit(base, index) else {
             assert false
             return
@@ -244,11 +244,11 @@ test "reminder target popup maps Review and 80 through 95" {
 }
 
 test "reminder extended codes roundtrip every weekday and target boundary" {
-    let weekdays = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64]
+    let weekdays = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 9u64]
     let targets = [0u64, 80u64, 85u64, 90u64, 95u64]
     let checked: u64 = 0u64
     let wi: u64 = 0u64
-    while wi < 8u64 {
+    while wi < 10u64 {
         let ti: u64 = 0u64
         while ti < 5u64 {
             let weekday = weekdays[wi]
@@ -280,10 +280,16 @@ test "reminder extended codes roundtrip every weekday and target boundary" {
         }
         wi += 1u64
     }
-    assert checked == 40u64
+    assert checked == 50u64
     let interior = reminder_t_ext(true, 540u64, 3u64, 85u64)
     assert reminder_encode(interior) == .Some(1000000u64 + 17u64 * 10000u64 + 1980u64)
     assert reminder_decode(1171980i64) == .Some(interior)
+    let weekdays_group = reminder_t_ext(true, 540u64, 8u64, 85u64)
+    assert reminder_encode(weekdays_group) == .Some(1_421_980u64)
+    assert reminder_decode(1421980i64) == .Some(weekdays_group)
+    let weekends_boundary = reminder_t_ext(true, 1435u64, 9u64, 95u64)
+    assert reminder_encode(weekends_boundary) == .Some(1_492_875u64)
+    assert reminder_decode(1492875i64) == .Some(weekends_boundary)
 }
 
 test "reminder decode rejects extended gaps, zero group, bad low fields and overflow" {
@@ -294,7 +300,12 @@ test "reminder decode rejects extended gaps, zero group, bad low fields and over
         1009999i64, 1010001i64, 1010004i64, 1011439i64, 1012876i64,
         1012880i64, 1019999i64,
         1390001i64, 1392876i64, 1392880i64, 1399999i64,
-        1400000i64, 1400001i64, 1402875i64,
+        1400001i64, 1400004i64, 1401439i64, 1402876i64, 1402880i64,
+        1409999i64, 1420001i64, 1420004i64, 1421439i64, 1422876i64,
+        1422880i64, 1429999i64, 1442876i64, 1442880i64, 1449999i64,
+        1450001i64, 1450004i64, 1451439i64, 1452876i64, 1452880i64,
+        1459999i64, 1492876i64, 1492880i64, 1499999i64,
+        1500000i64, 1500001i64, 1502875i64,
         1000000000000i64, std.i64.MAX,
     ] {
         assert reminder_decode(bad) is .None
@@ -305,13 +316,21 @@ test "reminder decode rejects extended gaps, zero group, bad low fields and over
     assert reminder_decode(1392875i64) == .Some(max_extended)
     let sunday = reminder_t_ext(false, 5u64, 1u64, 0u64)
     assert reminder_decode(1050005i64) == .Some(sunday)
+    assert reminder_decode(1400000i64) == .Some(reminder_t_ext(false, 0u64, 8u64, 0u64))
+    assert reminder_decode(1442875i64) == .Some(reminder_t_ext(true, 1435u64, 8u64, 95u64))
+    assert reminder_decode(1450000i64) == .Some(reminder_t_ext(false, 0u64, 9u64, 0u64))
+    assert reminder_decode(1492875i64) == .Some(reminder_t_ext(true, 1435u64, 9u64, 95u64))
 }
 
 test "reminder encode rejects invalid weekday and target" {
-    for bad_weekday in [8u64, 9u64, 39u64, std.u64.MAX] {
+    for bad_weekday in [10u64, 11u64, 39u64, std.u64.MAX] {
         assert reminder_encode(reminder_t_ext(false, 0u64, bad_weekday, 0u64)) is .None
         assert reminder_encode(reminder_t_ext(true, 1435u64, bad_weekday, 95u64)) is .None
     }
+    assert reminder_encode(reminder_t_ext(false, 0u64, 8u64, 0u64)) == .Some(1_400_000u64)
+    assert reminder_encode(reminder_t_ext(true, 1435u64, 8u64, 95u64)) == .Some(1_442_875u64)
+    assert reminder_encode(reminder_t_ext(false, 0u64, 9u64, 0u64)) == .Some(1_450_000u64)
+    assert reminder_encode(reminder_t_ext(true, 1435u64, 9u64, 95u64)) == .Some(1_492_875u64)
     for bad_target in [1u64, 5u64, 79u64, 81u64, 84u64, 89u64, 94u64, 96u64, 100u64, std.u64.MAX] {
         assert reminder_encode(reminder_t_ext(false, 0u64, 0u64, bad_target)) is .None
         assert reminder_encode(reminder_t_ext(true, 1435u64, 7u64, bad_target)) is .None
@@ -324,14 +343,14 @@ test "reminder encode rejects invalid weekday and target" {
 
 test "reminder day and target edits reject bad indexes and invalid values" {
     let on = reminder_t_ext(true, 540u64, 3u64, 90u64)
-    for bad in [-60i64, -1i64, 8i64, 9i64, 40i64, std.i64.MIN, std.i64.MAX] {
+    for bad in [-60i64, -1i64, 10i64, 11i64, 40i64, std.i64.MIN, std.i64.MAX] {
         assert reminder_day_edit(on, bad) is .None
     }
     for bad in [-60i64, -1i64, 5i64, 6i64, 80i64, std.i64.MIN, std.i64.MAX] {
         assert reminder_target_edit(on, bad) is .None
     }
     for bad in [
-        reminder_t_ext(true, 540u64, 8u64, 0u64),
+        reminder_t_ext(true, 540u64, 10u64, 0u64),
         reminder_t_ext(true, 540u64, 0u64, 81u64),
         reminder_t_ext(true, 541u64, 0u64, 0u64),
         reminder_t_ext(true, 540u64, 7u64, 100u64),
@@ -346,12 +365,24 @@ test "reminder day and target edits reject bad indexes and invalid values" {
     let daily = reminder_t_at(false, 0u64)
     assert reminder_day_index(daily) == 0i64
     assert reminder_target_index(daily) == 0i64
-    let .Some(sunday) = reminder_day_edit(daily, 7i64) else {
+    let .Some(weekdays) = reminder_day_edit(daily, 1i64) else {
+        assert false
+        return
+    }
+    assert weekdays.weekday == 8u64
+    assert reminder_day_index(weekdays) == 1i64
+    let .Some(weekends) = reminder_day_edit(daily, 2i64) else {
+        assert false
+        return
+    }
+    assert weekends.weekday == 9u64
+    assert reminder_day_index(weekends) == 2i64
+    let .Some(sunday) = reminder_day_edit(daily, 9i64) else {
         assert false
         return
     }
     assert sunday.weekday == 1u64
-    assert reminder_day_index(sunday) == 7i64
+    assert reminder_day_index(sunday) == 9i64
     let .Some(ninety_five) = reminder_target_edit(daily, 4i64) else {
         assert false
         return
@@ -389,6 +420,69 @@ test "reminder hour and minute edits preserve weekday and target" {
         return
     }
     assert targeted_minute == reminder_t_ext(false, 560u64, 0u64, 80u64)
-    assert reminder_edit(reminder_t_ext(false, 540u64, 8u64, 0u64), true, 0i64) is .None
+    assert reminder_edit(reminder_t_ext(false, 540u64, 10u64, 0u64), true, 0i64) is .None
     assert reminder_edit(reminder_t_ext(false, 540u64, 0u64, 86u64), false, 0i64) is .None
+}
+
+test "reminder day titles group Weekdays and Weekends before Monday through Sunday" {
+    let titles = ["Daily", "Weekdays", "Weekends", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+    let index: u64 = 0u64
+    while index < titles.len() {
+        assert reminder_day_title(index) == titles[index]
+        index += 1u64
+    }
+    assert reminder_day_title(10u64) == ""
+    assert reminder_day_title(std.u64.MAX) == ""
+}
+
+test "reminder grouped schedules roundtrip every time target and state" {
+    let weekdays = [8u64, 9u64]
+    let targets = [0u64, 80u64, 85u64, 90u64, 95u64]
+    let checked: u64 = 0u64
+    for weekday in weekdays {
+        for target in targets {
+            let minutes: u64 = 0u64
+            while minutes <= 1435u64 {
+                let off = reminder_t_ext(false, minutes, weekday, target)
+                let on = reminder_t_ext(true, minutes, weekday, target)
+                let off_code = reminder_encode(off)
+                let on_code = reminder_encode(on)
+                if weekday == 8u64 && target == 0u64 {
+                    assert off_code == .Some(1_400_000u64 + minutes)
+                    assert on_code == .Some(1_400_000u64 + 1440u64 + minutes)
+                }
+                let .Some(off_value) = off_code else {
+                    assert false
+                    return
+                }
+                let .Some(on_value) = on_code else {
+                    assert false
+                    return
+                }
+                assert reminder_decode(off_value.to_i64()) == .Some(off)
+                assert reminder_decode(on_value.to_i64()) == .Some(on)
+                assert reminder_encode(reminder_decode(off_value.to_i64()).unwrap_or(default_reminder())) == .Some(off_value)
+                minutes += 5u64
+                checked += 2u64
+            }
+        }
+    }
+    assert checked == 2u64 * 5u64 * 288u64 * 2u64
+}
+
+test "reminder old canonical codes and preferences still decode unchanged" {
+    assert reminder_decode(540i64) == .Some(reminder_t_at(false, 540u64))
+    assert reminder_decode(1980i64) == .Some(reminder_t_at(true, 540u64))
+    assert reminder_decode(2875i64) == .Some(reminder_t_at(true, 1435u64))
+    assert reminder_decode(1010000i64) == .Some(reminder_t_ext(false, 0u64, 0u64, 80u64))
+    assert reminder_decode(1050005i64) == .Some(reminder_t_ext(false, 5u64, 1u64, 0u64))
+    assert reminder_decode(1171980i64) == .Some(reminder_t_ext(true, 540u64, 3u64, 85u64))
+    assert reminder_decode(1392875i64) == .Some(reminder_t_ext(true, 1435u64, 7u64, 95u64))
+    let old = reminder_t_ext(true, 575u64, 2u64, 90u64)
+    let .Some(code) = reminder_encode(old) else {
+        assert false
+        return
+    }
+    assert reminder_decode(code.to_i64()) == .Some(old)
+    assert code == 1_130_000u64 + 2015u64
 }

@@ -3,7 +3,7 @@ namespace clot
 // Repeating schedule, target and time pickers shared by Notifications and the
 // offscreen layout checks.
 priv const REMINDER_DAY_A11Y: str = "Charge Reminder repeat day"
-priv const REMINDER_DAY_HELP: str = "Choose Daily or a weekday for the repeating Charge Reminder schedule at a local 24-hour time. The plan is only a reminder and never changes the limit."
+priv const REMINDER_DAY_HELP: str = "Choose Daily, Weekdays (Mon-Fri), Weekends (Sat-Sun), or a weekday for the repeating Charge Reminder schedule at a local 24-hour time. The plan is only a reminder and never changes the limit."
 priv const REMINDER_TARGET_A11Y: str = "Charge Reminder target"
 priv const REMINDER_TARGET_HELP: str = "Choose Review or a charge limit percentage for the repeating Charge Reminder schedule at a local 24-hour time. The plan is only a reminder and never changes the limit; Clot never changes charging automatically."
 priv const REMINDER_HOUR_A11Y: str = "Charge Reminder hour, 24-hour clock"
@@ -38,7 +38,12 @@ priv fn reminder_menu(root: Obj, target: Obj, top: f64, x: f64, width: f64, font
 }
 
 priv fn reminder_day_picker(root: Obj, target: Obj, top: f64, value: Reminder, font: Obj) -> bool needs { PopSys, ClotSys, OverviewSys, std.mem.Arena } {
-    let days = ["Daily", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+    let days = [
+        reminder_day_title(0u64), reminder_day_title(1u64), reminder_day_title(2u64),
+        reminder_day_title(3u64), reminder_day_title(4u64), reminder_day_title(5u64),
+        reminder_day_title(6u64), reminder_day_title(7u64), reminder_day_title(8u64),
+        reminder_day_title(9u64),
+    ]
     reminder_menu(root, target, top, REMINDER_DAY_X, REMINDER_DAY_W, font,
         ClotSys.sel_register_name(c"clotReminderDay:"), REMINDER_DAY_A11Y, REMINDER_DAY_HELP, days, reminder_day_index(value))
 }

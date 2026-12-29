@@ -1,5 +1,11 @@
 namespace clot
 
+/// Public IOKit power-source API for the attached AC adapter details dictionary.
+/// Only the "Watts" integer is interpreted; identifiers and strings are ignored.
+priv extern service AdapterSys {
+    fn copy_external_power_adapter_details() -> Option<std.ffi.Ptr<u8>> = "IOPSCopyExternalPowerAdapterDetails";
+}
+
 // Read a small allowlist of properties from one installed battery service.
 // No writes, SMC access, or adapter-rating fallback.
 priv fn power_integer(service: u32, key: std.ffi.CStr) -> Option<i64> needs { PowerSourcesSys, DetailSys } {
@@ -38,6 +44,42 @@ priv fn read_system_load() -> Option<i64> needs { PowerSourcesSys, DetailSys } {
     let .Some(service) = power_service() else { return .None }
     defer release_io_object(service)
     system_power(service)
+}
+
+// Parse only the numeric "Watts" value from one owned adapter dictionary. A
+// non-dictionary, omitted key, wrong type, float, non-integer or out-of-range
+// number is Invalid; no other key, identifier or string is read or retained.
+priv fn adapter_snapshot_from_details(details: std.ffi.Ptr<u8>) -> AdapterSnapshot needs { PowerSourcesSys, DetailSys } {
+    if PowerSourcesSys.cf_get_type_id(details) != PowerSourcesSys.cf_dictionary_get_type_id() {
+        return AdapterSnapshot.Invalid
+    }
+    let value = match lookup_dictionary_value(details, c"Watts") {
+        DictionaryLookup.Found(found) => found,
+        DictionaryLookup.Omitted => return AdapterSnapshot.Invalid,
+        DictionaryLookup.LookupFailed => return AdapterSnapshot.Invalid,
+    }
+    if PowerSourcesSys.cf_get_type_id(value) != PowerSourcesSys.cf_number_get_type_id() {
+        return AdapterSnapshot.Invalid
+    }
+    if DetailSys.cf_number_is_float_type(value) != 0u8 { return AdapterSnapshot.Invalid }
+    let watts: i64 = 0i64
+    if PowerSourcesSys.cf_number_get_value(value, CF_NUMBER_SINT64, mut watts) == 0u8 {
+        return AdapterSnapshot.Invalid
+    }
+    adapter_snapshot_from_watts(watts)
+}
+
+// Read adapter details only for a connected battery reading; a missing,
+// disconnected or malformed battery reading never triggers an adapter query.
+priv fn read_adapter_snapshot(reading: BatteryReading) -> AdapterSnapshot needs { PowerSourcesSys, DetailSys, AdapterSys } {
+    if reading.percentage.is_none() || reading.external_power != ExternalPower.Connected {
+        return no_adapter_snapshot()
+    }
+    let .Some(details) = AdapterSys.copy_external_power_adapter_details() else {
+        return no_adapter_snapshot()
+    }
+    defer PowerSourcesSys.cf_release(details)
+    adapter_snapshot_from_details(details)
 }
 
 priv fn power_snapshot(reading: BatteryReading, include_power: bool, include_cycles: bool) -> PowerSnapshot needs { PowerSourcesSys, DetailSys } {

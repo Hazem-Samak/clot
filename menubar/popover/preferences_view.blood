@@ -6,7 +6,7 @@ namespace clot
 // --- Geometry -------------------------------------------------------------------------------
 
 priv const PREFS_WIDTH: f64 = 440.0f64
-priv const PREFS_HEIGHT: f64 = 590.0f64
+priv const PREFS_HEIGHT: f64 = 630.0f64
 priv const PREFS_CARD_X: f64 = 24.0f64
 priv const PREFS_CARD_W: f64 = 392.0f64
 priv const PREFS_TEXT_X: f64 = 42.0f64
@@ -36,7 +36,7 @@ priv const PREFS_WELCOME_ICON: str = "arrow.counterclockwise"
 
 /// Section captions sit above each card, aligned to the card edge. Caption 1: 84..100, card 1:
 /// 106..218, caption 2: 236..252, card 2: 258..(490 normal / 519 with login guidance), footer:
-/// 540..570 inside the 590 pt canvas.
+/// 540..610 inside the 630 pt canvas.
 priv const PREFS_SECTION_H: f64 = 16.0f64
 priv const PREFS_SECTION1_TOP: f64 = 84.0f64
 priv const PREFS_SECTION2_TOP: f64 = 236.0f64
@@ -539,6 +539,8 @@ priv fn preferences_view(target: Obj, theme: i64, menu_display: MenuBarDisplay, 
     let done_h = pref_at_least(pref_measure_height(done_button, PREFS_DONE_MIN_H), PREFS_DONE_MIN_H)
     let done_top = PREFS_HEIGHT - PREFS_FOOTER_BOTTOM - done_h
     let done_x = PREFS_CARD_X + PREFS_CARD_W - done_w
+    let .Some(sessions) = pop_footer_button("Charging Sessions…", "bolt.circle", target, ClotSys.sel_register_name(c"clotCoachOpen:"), font_button, pal.text_primary, "g", "Charging Sessions", "Open guided charging sessions (⌘G). You control charging.") else { return .None }
+    let .Some(plans) = pop_footer_button("Schedules…", "calendar", target, ClotSys.sel_register_name(c"clotPlanOpen:"), font_button, pal.text_primary, "j", "Schedules", "Manage scheduled charging reminders (⌘J).") else { return .None }
     let .Some(alerts) = pop_footer_button(PREFS_ALERTS_TITLE, "bell", target, ClotSys.sel_register_name(c"clotAlerts:"), font_button, pal.text_primary, "n", PREFS_ALERTS_A11Y, PREFS_ALERTS_HELP) else { return .None }
     let alerts_w = pref_at_least(pref_measure_width(alerts, PREFS_ALERTS_FALLBACK_W), PREFS_ALERTS_FALLBACK_W)
     let .Some(battery_info) = pop_footer_button(PREFS_BATTERY_TITLE, "", target, ClotSys.sel_register_name(c"clotBatteryInfo:"), font_button, pal.text_primary, "b", PREFS_BATTERY_A11Y, PREFS_BATTERY_HELP) else { return .None }
@@ -703,6 +705,13 @@ priv fn preferences_view(target: Obj, theme: i64, menu_display: MenuBarDisplay, 
         OverviewSys.set_frame(open_button, move open_frame)
         OverviewSys.add_subview(root, open_button)
     }
+
+    let session_frame = overview_rect(PREFS_CARD_X, done_top - 40.0f64, 208.0f64, done_h, PREFS_HEIGHT)
+    OverviewSys.set_frame(sessions, move session_frame)
+    OverviewSys.add_subview(root, sessions)
+    let plan_frame = overview_rect(PREFS_CARD_X + 220.0f64, done_top - 40.0f64, 172.0f64, done_h, PREFS_HEIGHT)
+    OverviewSys.set_frame(plans, move plan_frame)
+    OverviewSys.add_subview(root, plans)
 
     let alerts_frame = overview_rect(PREFS_CARD_X, done_top, alerts_w, done_h, PREFS_HEIGHT)
     OverviewSys.set_frame(alerts, move alerts_frame)

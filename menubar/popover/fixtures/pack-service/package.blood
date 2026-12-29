@@ -5,7 +5,10 @@ Package {
     ffi: Ffi {
         symbols: [
             "fixture_match", "fixture_release", "fixture_reset", "fixture_done",
-            "IOServiceGetMatchingServices", "IOIteratorNext", "IOIteratorIsValid"
+            "IOServiceGetMatchingServices", "IOIteratorNext", "IOIteratorIsValid",
+            "fixture_copy_property", "fixture_read_integer", "fixture_raw_reset", "fixture_raw_done",
+            "fixture_cf_get_type_id", "fixture_cf_dictionary_type_id", "fixture_cf_number_type_id",
+            "fixture_cf_boolean_type_id", "fixture_cf_boolean_get_value", "fixture_cf_release"
         ]
         macos: Link {
             c_sources: ["fake.c"]
