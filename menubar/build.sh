@@ -357,6 +357,7 @@ test_mode() {
         sh "$REPO/menubar/experimental/panel/fixtures/test.sh" "$mode"
         sh "$REPO/menubar/experimental/panel/fixtures/unplugged/test.sh" "$mode"
         sh "$REPO/menubar/experimental/panel/fixtures/review/test.sh" "$mode"
+        sh "$REPO/menubar/popover/fixtures/planner-bridge/test.sh" "$mode"
         sh "$REPO/menubar/popover/fixtures/adapter/test.sh" "$mode"
         sh "$REPO/menubar/popover/fixtures/pack-service/test.sh" "$mode"
         sh "$REPO/menubar/popover/fixtures/window-presentation/test.sh" "$mode"

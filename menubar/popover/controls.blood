@@ -21,7 +21,7 @@ priv extern service PopSys {
     fn reminder_status() -> i64 = "clot_reminder_status";
     fn reminder_minutes_left(minutes: i64, weekday: i64, target: i64) -> i64 = "clot_reminder_minutes_left";
     // Separate three-slot charging planner bridge (legacy reminder stays independent).
-    fn plan_set(slot: i64, enabled: bool, weekday: i64, hour: i64, minute: i64, title: Obj, body: Obj) = "clot_plan_set";
+    fn plan_set(slot: i64, enabled: bool, weekday: i64, hour: i64, minute: i64, title: Option<Obj>, body: Option<Obj>) = "clot_plan_set";
     fn plan_status(slot: i64) -> i64 = "clot_plan_status";
 
     @objc("integerValue") fn integer_value(text: Obj) -> i64
