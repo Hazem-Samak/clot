@@ -134,10 +134,17 @@ Please don't repeat a real write to reproduce a bug.
   again immediately before a confirmed write. It also checks the power source,
   elapsed and awake clocks, and a private full-charge signal through readback.
   A reported value outside the five picker choices must never enable a review.
-  In the popover, an unconfirmed
-  result or abnormal review exit blocks further
-  reviews in that running process until you quit and reopen Clot, and Clot never
-  retries or silently restores an uncertain write. The Phase 10 popover fallback
+  The popover creates an empty `review.pending` file (0600) beside History
+  before launching a review. It contains no readings or identifiers. File
+  metadata can reveal when a review started. An interrupted or ambiguous
+  review blocks new reviews across restarts. Only an observed clean exit
+  or [explicit acknowledgment](docs/charge-management.md#if-a-change-is-unconfirmed)
+  normally removes the file. Clear History leaves it alone. Acknowledgment
+  requires a lock on the sibling panel executable and on the marker. It
+  never retries or silently restores an uncertain write. These advisory
+  locks and final inode checks cannot exclude a different bundle, same-user
+  tampering, or a replacement between the last check and unlink. A missing
+  marker cannot establish that a change succeeded. The Phase 10 fallback
   menu keeps the legacy charge-limit action out; Phase 8.6 and Phase 9 retain it.
   Report any silent retry, stale confirmation, or ambiguous result presented
   as success.

@@ -29,6 +29,7 @@ priv fn start_surface(ptr: std.ffi.Ptr<u8>) needs { HostCheckSys, PopSys, ClotSy
     write_platform(ptr, p)
     let _ = apply_theme(p.app, read_theme())
     if p.default_center.raw != 0 {
+        ClotSys.add_observer(p.default_center, p.observer, ClotSys.sel_register_name(c"clotReviewFinished:"), nsstr("NSTaskDidTerminateNotification"), 0)
         ClotSys.add_observer(p.default_center, p.observer, ClotSys.sel_register_name(c"clotPalette:"), nsstr("NSSystemColorsDidChangeNotification"), 0)
         ClotSys.add_observer(p.default_center, p.observer, ClotSys.sel_register_name(c"clotPowerStop:"), nsstr("NSPopoverWillCloseNotification"), 0)
         ClotSys.add_observer(p.default_center, p.observer, ClotSys.sel_register_name(c"clotAlertStatus:"), nsstr("ClotAuthorizationChanged"), 0)

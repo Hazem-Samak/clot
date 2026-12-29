@@ -4,6 +4,11 @@ namespace clot
 /// Shared Foundation/runtime helpers (nsstr, symbol_image, set_font, set_enabled, set_target,
 /// set_tooltip, set_accessibility_label, set_image, set_key_modifiers) stay in ClotSys.
 priv extern service PopSys {
+    fn review_pending() -> i32 = "clot_review_pending";
+    fn review_begin() -> i32 = "clot_review_begin";
+    fn review_reserve() -> i32 = "clot_review_reserve";
+    fn review_finish(clear: i32) -> i32 = "clot_review_finish";
+
     // Read-only enumeration for the popover temperature fallback only.
     fn io_service_get_matching_services(main_port: u32, matching: std.ffi.Ptr<u8>, mut iterator: u32) -> i32 = "IOServiceGetMatchingServices";
     fn io_iterator_next(iterator: u32) -> u32 = "IOIteratorNext";

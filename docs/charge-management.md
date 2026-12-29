@@ -111,15 +111,25 @@ control, controlled discharge and automatic restoration remain unverified.
 
 ### If a change is unconfirmed
 
-The saved limit may have changed. In the popover, choose **Open Battery
-Settings…**, then **Charging**. Check the setting before you quit and reopen
-Clot. The button is available on battery and AC. If it can't open the pane,
-choose **System Settings → Battery** directly.
+The saved limit may have changed. Choose **Open Battery Settings… → Charging**
+on battery or AC. If the pane doesn't open, choose **System Settings → Battery**
+directly. Check that the limit is what you want. Close any other Clot windows
+reviewing a change. In the popover choose **I Checked the Limit…**, then
+confirm. Cancel keeps the warning. Open the popover again for a fresh reading.
 
-During recovery, the popover hides the selected percentage and offers no
-Review action. Refresh still updates the battery reading. Clot skips further
-limit reads and changes for this run. It cannot tell whether you checked the
-setting in macOS. A new launch starts with no memory of the interruption.
+The popover hides the percentage and stops limit reads and reviews during
+recovery. Refresh still updates battery readings. Neither relaunch nor
+**Clear History** clears the warning. Clot relies on your confirmation and
+cannot tell what you checked in macOS. Acknowledging never writes, retries
+or restores a limit.
+
+Before launching a review, Clot exclusively creates and syncs an empty
+`review.pending` file beside `history.bin`. An observed normal zero exit
+retires it, including when you cancel before a change. A crash or missing
+result can leave a warning even if nothing changed. If another copy holds
+the file or the panel is still running, finish that review first. If Clot
+can't verify its local files, use Battery Settings and check access to
+the preview's Application Support folder. Older builds ignore this marker.
 
 ## Readiness for automatic control
 

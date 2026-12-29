@@ -106,9 +106,11 @@ The battery icon uses a bolt during charging and a drop during discharge.
   Choose **Open Battery Settings…** even if you're on battery, then check
   **Charging**. Press ⌘I in the popover for instructions. The picker stays
   blank and disabled. **Refresh** still updates battery readings, but Clot
-  stops checking the limit and blocks further reviews until you quit.
-  After checking the setting, quit and reopen Clot. Clot never retries the
-  change or restores an earlier limit automatically.
+  stops checking the limit and blocks further reviews across restarts.
+  After checking the setting, choose **I Checked the Limit…** and confirm.
+  This clears the warning without changing the limit. Open the popover
+  again for a fresh reading. An empty `review.pending` file beside History
+  preserves the warning. **Clear History** leaves this file alone.
 
 The [Phase 8.6 safety constraints](#charge-limit-preview-phase-86) still apply.
 Phase 10's control flow has been exercised with simulated power and a fake

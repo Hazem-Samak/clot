@@ -275,7 +275,7 @@ test "reported non-picker display requires fresh session and hides expired or bl
     assert !reported_limit_fresh(80u64, false, observed, false, opened, now)
 }
 
-test "abnormal review exits block stickily and relaunch resets" {
+test "abnormal review exits block until explicit recovery" {
     assert !review_blocked(false, 0, 1)
     assert review_blocked(false, 1, 1)
     assert review_blocked(false, 2, 1)
@@ -288,7 +288,7 @@ test "abnormal review exits block stickily and relaunch resets" {
         assert review_blocked(false, i.to_i32(), 1)
         i += 1u64
     }
-    // A fresh process (relaunch) starts with prior=false and a clean normal exit.
+    // Only a clean exit without an existing block can retire the marker.
     assert !review_blocked(false, 0, 1)
 }
 

@@ -113,7 +113,7 @@ priv fn read_result(code: i32, reason: i64) -> u64 {
 }
 
 // Only a normal zero exit is non-blocking; a prior block stays sticky for the
-// running process. Relaunch starts with prior=false in a fresh Surface.
+// running process. Each open also checks the persistent review marker.
 priv fn review_blocked(prior: bool, code: i32, reason: i64) -> bool {
     prior || reason != 1 || code != 0
 }

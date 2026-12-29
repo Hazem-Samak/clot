@@ -297,6 +297,7 @@ Package {
             "clot_reminder_minutes_left",
             "clot_plan_set",
             "clot_plan_status",
+            "clot_review_pending", "clot_review_begin", "clot_review_reserve", "clot_review_finish",
             "clot_history_path",
             "clot_history_export_path",
             "clot_history_export",
@@ -419,7 +420,7 @@ Package {
             "setAnimationBehavior:",
         ]
         macos: Link {
-            c_sources: ["notifications.m", "history_file.m"]
+            c_sources: ["notifications.m", "history_file.m", "review_file.m"]
             c_flags: ["-fobjc-arc"]
             frameworks: ["AppKit", "Foundation", "IOKit", "CoreFoundation", "ServiceManagement", "UserNotifications"]
         }
