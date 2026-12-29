@@ -333,3 +333,16 @@ test "registered, different, absent and unknown are distinct on the view-only st
         if code == 2 { assert hint == REPORTED_LIMIT_STATUS }
     }
 }
+
+test "comparison guide explains lag and avoids charging claims" {
+    assert registration_status(85, .Level(75)) == "View only · macOS registered 75% instead"
+    assert registration_status(85, .Level(85)) == "View only · macOS registered 85%"
+    assert registration_status(85, .Absent) == "View only · No limit registered"
+    assert registration_status(85, .Unknown) == REPORTED_LIMIT_STATUS
+    assert COMPARE_HELP.contains("won’t change")
+    for text in [GUIDE_COMPARED_BODY, GUIDE_DELAY_BODY] {
+        let lines = text.split("\n")
+        assert lines.len() == 3
+        for line in lines { assert line.len() <= 40 }
+    }
+}

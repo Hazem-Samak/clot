@@ -71,6 +71,11 @@ The battery icon uses a bolt during charging and a drop during discharge.
   choices. The picker stays empty. The status line compares the reported value
   with the limit registered by macOS. Battery Settings can show 0% for a value
   outside its slider range. See [view-only limits and interrupted reviews](../docs/charge-management.md#when-a-limit-is-view-only).
+- **Compare with macOS** checks whether macOS has registered the saved
+  limit. On AC at a saved 80%, 85%, 90% or 95%, open the charging guide
+  (⌘I) and choose this button. The read-only result replaces the picker
+  selection and pauses limit alerts until **Refresh** (⌘R) or reopening
+  the popover. A mismatch can reflect a delay. Avoid repeating a change.
 - A selection is provisional. **Review…** opens a separate confirmation where
   **Cancel** is the default. Only **Set to …** can request a change.
   If the popover refreshes while you click, Clot ignores clicks from replaced

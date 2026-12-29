@@ -134,8 +134,11 @@ Please don't repeat a real write to reproduce a bug.
   again immediately before a confirmed write. It also checks the power source,
   elapsed and awake clocks, and a private full-charge signal through readback.
   A reported value outside the five picker choices must never enable a review.
-  For a non-picker value, the open popover can start `ClotRegistration`,
-  a separate, unprivileged sibling. It compares two bounded snapshots from
+  The open popover can start a separate, unprivileged sibling,
+  `ClotRegistration`, for a non-picker value or an explicit **Compare with
+  macOS** check at a saved 80%, 85%, 90% or 95% on AC. The latter checks
+  that both new reads match the displayed setting. Its result stays
+  separate from the editable limit. The sibling compares two snapshots from
   `/usr/bin/pmset -g battlimit`, with fixed arguments and environment.
   It never passes owner identifiers or raw command output to the app. Its
   exit status supplies display information only. No registration outcome
