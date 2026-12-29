@@ -30,7 +30,7 @@ HOSTILE_ENV.pop("DYLD_INSERT_LIBRARIES", None)
 
 
 def clear_case(scenario):
-    for name in ("count", "hang.pid", "invocations.log", "scenario"):
+    for name in ("count", "hang.pid", "grandchild.pid", "invocations.log", "scenario"):
         p = FAKELOG / name
         if p.exists():
             p.unlink()
@@ -50,6 +50,13 @@ def read_invocations():
                 fields[k] = v
         rows.append(fields)
     return rows
+
+
+def read_pids(name):
+    p = FAKELOG / name
+    if not p.exists():
+        return []
+    return [int(line) for line in p.read_text().splitlines() if line.strip()]
 
 
 def pid_gone(pid, timeout=1.5):
@@ -79,6 +86,9 @@ def check_invocations(scenario, expected_count):
         assert row.get("env_inject") == "0", row
         assert row.get("env_path_ok") == "1", row
         assert row.get("env_lc_ok") == "1", row
+        assert row.get("pgid_ok") == "1", row
+        assert row.get("sigdefault_ok") == "1", row
+        assert row.get("sigmask_ok") == "1", row
         pid = int(row["pid"])
         assert pid > 1
     return rows
@@ -128,6 +138,8 @@ def scenario_cases():
         ("timeout", 2, 1, 1.3, 2.6),
         ("timeout-second", 2, 2, 1.3, 2.6),
         ("close-hang", 2, 1, 1.3, 2.6),
+        ("grandchild-close", 205, 2, 0.0, 2.5),
+        ("grandchild-hold", 2, 1, 1.3, 2.2),
         ("slow1100", 205, 2, 2.0, 3.3),
     ]
     total = 0
@@ -136,12 +148,20 @@ def scenario_cases():
         rc, elapsed = run_parent(["--registration"])
         assert rc == want_rc, (scenario, rc, want_rc, elapsed)
         assert min_elapsed <= elapsed <= max_elapsed, (scenario, elapsed)
-        check_invocations(scenario, want_calls)
-        if scenario in ("timeout", "timeout-second", "close-hang"):
+        rows = check_invocations(scenario, want_calls)
+        if scenario in ("timeout", "timeout-second", "close-hang", "grandchild-hold"):
             hp = FAKELOG / "hang.pid"
             assert hp.exists(), scenario
             hung = int(hp.read_text().strip())
             assert pid_gone(hung), f"fake child {hung} not reaped/killed after {scenario}"
+        if scenario in ("grandchild-close", "grandchild-hold"):
+            grandchildren = read_pids("grandchild.pid")
+            assert len(grandchildren) == want_calls, (scenario, grandchildren)
+            for grandchild in grandchildren:
+                assert pid_gone(grandchild), f"fake grandchild {grandchild} survived {scenario}"
+            if scenario == "grandchild-close":
+                for row in rows:
+                    assert pid_gone(int(row["pid"])), f"direct child {row['pid']} survived {scenario}"
         total += 1
     print(f"PASS {total} isolated fake-transport cases: success/fail/corrupt/timeout/overflow/env/cwd/stdin/timing/two-snapshot matching")
 
