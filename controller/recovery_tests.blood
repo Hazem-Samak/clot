@@ -1,0 +1,296 @@
+namespace controller
+
+priv const T_NOW: u64 = 100u64
+priv const T_DEADLINE: u64 = 200u64
+
+priv fn make_op(stage: Stage, original: u8, intended: u8, deadline: u64) -> Operation {
+    Operation {
+        generation: 7u64, operation_id: 42u64, original_level: original,
+        intended_level: intended, stage, deadline,
+    }
+}
+
+priv fn op(stage: Stage) -> Operation { make_op(stage, 80u8, 85u8, T_DEADLINE) }
+
+priv fn proof_for(op: Operation, now: u64, state: OwnerState) -> Ownership {
+    .Independent(OwnershipProof {
+        generation: op.generation, operation_id: op.operation_id,
+        observed_at: now, state,
+    })
+}
+
+priv fn observe(op: Operation, now: u64, saved: SavedReading, owner: Ownership) -> Observation {
+    Observation { now, saved, owner }
+}
+
+priv fn check(op: Operation, now: u64, level: u8, owner: Ownership) -> Verdict {
+    assess(op, observe(op, now, .Trusted(level), owner))
+}
+
+priv fn absent(op: Operation, now: u64) -> Ownership { proof_for(op, now, .Absent) }
+priv fn active(op: Operation, now: u64) -> Ownership { proof_for(op, now, .Active) }
+
+priv fn rejects(bytes: [u8]) -> bool {
+    let _ = decode(bytes) catch {
+        CodecError.BadLength | CodecError.BadChecksum | CodecError.BadMagic
+        | CodecError.BadVersion | CodecError.BadStage | CodecError.BadOperation => return true
+    }
+    false
+}
+
+priv fn encode_rejects(op: Operation) -> bool {
+    let _ = encode(op) catch {
+        CodecError.BadLength | CodecError.BadChecksum | CodecError.BadMagic
+        | CodecError.BadVersion | CodecError.BadStage | CodecError.BadOperation => return true
+    }
+    false
+}
+
+priv fn golden_op() -> Operation {
+    Operation {
+        generation: 0x0102030405060708u64, operation_id: 0x1112131415161718u64,
+        original_level: 80u8, intended_level: 85u8, stage: .Applied,
+        deadline: 0x2122232425262728u64,
+    }
+}
+
+priv fn seal_head(magic0: u8, version: u8, stage: u8, original: u8, intended: u8,
+                  generation: u64, operation_id: u64, deadline: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(BLOB_LEN)
+    out.push_byte(magic0)
+    out.push_byte(MAGIC[1])
+    out.push_byte(MAGIC[2])
+    out.push_byte(MAGIC[3])
+    out.push_byte(version)
+    out.push_byte(stage)
+    out.push_byte(original)
+    out.push_byte(intended)
+    out.push_u64_le(generation)
+    out.push_u64_le(operation_id)
+    out.push_u64_le(deadline)
+    out.push_u32_le(crc32(out.view_of()))
+    out
+}
+
+test "canonical record layout and every stage round-trip" {
+    let g = golden_op()
+    let blob = encode(g)?
+    let expected: [u8; 36] = [
+        67u8, 76u8, 84u8, 82u8, 1u8, 1u8, 80u8, 85u8,
+        8u8, 7u8, 6u8, 5u8, 4u8, 3u8, 2u8, 1u8,
+        24u8, 23u8, 22u8, 21u8, 20u8, 19u8, 18u8, 17u8,
+        40u8, 39u8, 38u8, 37u8, 36u8, 35u8, 34u8, 33u8,
+        144u8, 250u8, 58u8, 26u8,
+    ]
+    assert blob.len() == BLOB_LEN
+    for i in 0..BLOB_LEN { assert blob[i] == expected[i] }
+    let back = decode(blob)?
+    assert back == g
+    let stages: [Stage; 3] = [.Prepared, .Applied, .Restored]
+    for stage in stages {
+        let original = make_op(stage, 80u8, 100u8, T_DEADLINE)
+        assert decode(encode(original)?)? == original
+        let maxed = Operation {
+            generation: std.u64.MAX, operation_id: std.u64.MAX,
+            original_level: 1u8, intended_level: 100u8, stage,
+            deadline: std.u64.MAX,
+        }
+        assert decode(encode(maxed)?)? == maxed
+    }
+}
+
+test "encoder rejects invalid operations" {
+    assert encode_rejects(make_op(.Prepared, 80u8, 80u8, T_DEADLINE))
+    assert encode_rejects(make_op(.Prepared, 0u8, 85u8, T_DEADLINE))
+    assert encode_rejects(make_op(.Prepared, 80u8, 101u8, T_DEADLINE))
+    assert encode_rejects(make_op(.Prepared, 80u8, 0u8, T_DEADLINE))
+    assert encode_rejects(make_op(.Prepared, 85u8, 80u8, 0u64))
+    let zero_gen = Operation {
+        generation: 0u64, operation_id: 42u64, original_level: 80u8,
+        intended_level: 85u8, stage: .Prepared, deadline: T_DEADLINE,
+    }
+    assert encode_rejects(zero_gen)
+    let zero_op = Operation {
+        generation: 7u64, operation_id: 0u64, original_level: 80u8,
+        intended_level: 85u8, stage: .Prepared, deadline: T_DEADLINE,
+    }
+    assert encode_rejects(zero_op)
+}
+
+test "decoder rejects partial, empty and trailing blobs" {
+    let blob = encode(op(.Applied))?
+    for n in 0..BLOB_LEN { assert rejects(blob[0..n]) }
+    let trailing: Vec<u8> = Vec.with_capacity(BLOB_LEN + 1u64)
+    trailing.push_bytes(blob.view_of())
+    trailing.push_byte(0u8)
+    assert rejects(trailing)
+    let extended: Vec<u8> = Vec.with_capacity(BLOB_LEN + 8u64)
+    extended.push_bytes(blob.view_of())
+    for _ in 0..8u64 { extended.push_byte(0u8) }
+    assert rejects(extended)
+}
+
+test "decoder rejects corruption in every byte" {
+    let blob = encode(op(.Applied))?
+    for i in 0..BLOB_LEN {
+        let low = blob.clone()
+        low[i] = low[i] ^ 1u8
+        assert rejects(low)
+        let high = blob.clone()
+        high[i] = high[i] ^ 128u8
+        assert rejects(high)
+    }
+}
+
+test "decoder rejects checksummed blobs with semantic faults" {
+    assert decode(seal_head(67u8, 1u8, 1u8, 80u8, 85u8, 7u64, 42u64, 200u64))? == op(.Applied)
+    assert rejects(seal_head(65u8, 1u8, 1u8, 80u8, 85u8, 7u64, 42u64, 200u64))
+    assert rejects(seal_head(67u8, 2u8, 1u8, 80u8, 85u8, 7u64, 42u64, 200u64))
+    assert rejects(seal_head(67u8, 1u8, 3u8, 80u8, 85u8, 7u64, 42u64, 200u64))
+    assert rejects(seal_head(67u8, 1u8, 255u8, 80u8, 85u8, 7u64, 42u64, 200u64))
+    assert rejects(seal_head(67u8, 1u8, 1u8, 85u8, 85u8, 7u64, 42u64, 200u64))
+    assert rejects(seal_head(67u8, 1u8, 1u8, 0u8, 85u8, 7u64, 42u64, 200u64))
+    assert rejects(seal_head(67u8, 1u8, 1u8, 80u8, 101u8, 7u64, 42u64, 200u64))
+    assert rejects(seal_head(67u8, 1u8, 1u8, 80u8, 85u8, 0u64, 42u64, 200u64))
+    assert rejects(seal_head(67u8, 1u8, 1u8, 80u8, 85u8, 7u64, 0u64, 200u64))
+    assert rejects(seal_head(67u8, 1u8, 1u8, 80u8, 85u8, 7u64, 42u64, 0u64))
+    let zeros: [u8; 36] = [0u8; 36]
+    assert rejects(zeros)
+}
+
+test "saved match alone is unresolved and untrusted ownership fails closed" {
+    let stages: [Stage; 3] = [.Prepared, .Applied, .Restored]
+    for stage in stages {
+        let record = op(stage)
+        let expected: u8 = if stage == .Applied { 85u8 } else { 80u8 }
+        assert check(record, T_NOW, expected, .Missing) == .Unresolved
+        assert check(record, T_NOW, expected, .Untrusted) == .FailClosed
+        assert check(record, T_NOW, expected, .Missing) != .ProvenClean
+        assert check(record, T_NOW, expected, .Missing) != .OwnedActive
+        assert check(record, T_NOW, expected, .Untrusted) != .ProvenClean
+    }
+}
+
+test "independent absence proves clean only for prepared or restored before expiry" {
+    let prepared = op(.Prepared)
+    let applied = op(.Applied)
+    let restored = op(.Restored)
+    assert check(prepared, 0, 80u8, absent(prepared, 0)) == .FailClosed
+    assert check(prepared, T_NOW, 80u8, absent(prepared, T_NOW)) == .ProvenClean
+    assert check(restored, T_NOW, 80u8, absent(restored, T_NOW)) == .ProvenClean
+    assert check(restored, T_DEADLINE - 1u64, 80u8, absent(restored, T_DEADLINE - 1u64)) == .ProvenClean
+    assert check(applied, T_NOW, 85u8, absent(applied, T_NOW)) == .Unresolved
+    for stage in [Stage.Prepared, .Restored] {
+        let record = op(stage)
+        assert check(record, T_DEADLINE, 80u8, absent(record, T_DEADLINE)) == .Unresolved
+        assert check(record, T_DEADLINE + 50u64, 80u8, absent(record, T_DEADLINE + 50u64)) == .Unresolved
+        assert check(record, T_DEADLINE + 50u64, 80u8, .Missing) == .Unresolved
+    }
+    assert check(applied, T_DEADLINE + 50u64, 85u8, .Missing) == .Unresolved
+}
+
+test "independent active ownership is reported only while bounded and allowed" {
+    let prepared = op(.Prepared)
+    let applied = op(.Applied)
+    let restored = op(.Restored)
+    assert check(prepared, T_NOW, 80u8, active(prepared, T_NOW)) == .OwnedActive
+    assert check(applied, T_NOW, 85u8, active(applied, T_NOW)) == .OwnedActive
+    assert check(applied, T_DEADLINE - 1u64, 85u8, active(applied, T_DEADLINE - 1u64)) == .OwnedActive
+    assert check(applied, T_DEADLINE, 85u8, active(applied, T_DEADLINE)) == .Unresolved
+    assert check(applied, T_DEADLINE + 1u64, 85u8, active(applied, T_DEADLINE + 1u64)) == .Unresolved
+    assert check(restored, T_NOW, 80u8, active(restored, T_NOW)) == .FailClosed
+}
+
+test "external saved changes are never clean, active or restored" {
+    let prepared = op(.Prepared)
+    let applied = op(.Applied)
+    let restored = op(.Restored)
+    assert check(prepared, T_NOW, 85u8, absent(prepared, T_NOW)) == .ExternallyChanged
+    assert check(prepared, T_NOW, 80u8, active(prepared, T_NOW)) == .OwnedActive
+    assert check(prepared, T_NOW, 90u8, active(prepared, T_NOW)) == .ExternallyChanged
+    assert check(applied, T_NOW, 80u8, absent(applied, T_NOW)) == .ExternallyChanged
+    assert check(applied, T_NOW, 90u8, active(applied, T_NOW)) == .ExternallyChanged
+    assert check(applied, T_NOW, 100u8, absent(applied, T_NOW)) == .ExternallyChanged
+    assert check(restored, T_NOW, 100u8, absent(restored, T_NOW)) == .ExternallyChanged
+    assert check(restored, T_NOW, 100u8, active(restored, T_NOW)) == .FailClosed
+    assert check(restored, T_NOW, 100u8, .Missing) == .ExternallyChanged
+    assert check(restored, T_NOW, 85u8, absent(restored, T_NOW)) == .ExternallyChanged
+    assert check(restored, T_DEADLINE + 10u64, 100u8, .Missing) == .ExternallyChanged
+}
+
+test "saved 100 is only valid when it is the exact recorded level" {
+    let from_100 = make_op(.Restored, 100u8, 80u8, T_DEADLINE)
+    assert check(from_100, T_NOW, 100u8, absent(from_100, T_NOW)) == .ProvenClean
+    assert check(from_100, T_NOW, 80u8, absent(from_100, T_NOW)) == .ExternallyChanged
+    let to_100 = make_op(.Restored, 80u8, 100u8, T_DEADLINE)
+    assert check(to_100, T_NOW, 100u8, absent(to_100, T_NOW)) == .ExternallyChanged
+    assert check(to_100, T_NOW, 80u8, absent(to_100, T_NOW)) == .ProvenClean
+    let applied_100 = make_op(.Applied, 80u8, 100u8, T_DEADLINE)
+    assert check(applied_100, T_NOW, 100u8, active(applied_100, T_NOW)) == .OwnedActive
+    assert check(applied_100, T_NOW, 100u8, absent(applied_100, T_NOW)) == .Unresolved
+}
+
+test "ownership proof binds generation, operation and observation time" {
+    let record = op(.Applied)
+    let wrong_gen: Ownership = Ownership.Independent(OwnershipProof {
+        generation: 8u64, operation_id: 42u64, observed_at: T_NOW, state: .Absent,
+    })
+    let wrong_op: Ownership = Ownership.Independent(OwnershipProof {
+        generation: 7u64, operation_id: 43u64, observed_at: T_NOW, state: .Absent,
+    })
+    let wrong_gen_active: Ownership = Ownership.Independent(OwnershipProof {
+        generation: 8u64, operation_id: 42u64, observed_at: T_NOW, state: .Active,
+    })
+    let old_proof: Ownership = Ownership.Independent(OwnershipProof {
+        generation: 7u64, operation_id: 42u64, observed_at: T_NOW - 1u64, state: .Absent,
+    })
+    let future_proof: Ownership = Ownership.Independent(OwnershipProof {
+        generation: 7u64, operation_id: 42u64, observed_at: T_NOW + 1u64, state: .Absent,
+    })
+    assert check(record, T_NOW, 85u8, wrong_gen) == .FailClosed
+    assert check(record, T_NOW, 85u8, wrong_op) == .FailClosed
+    assert check(record, T_NOW, 85u8, wrong_gen_active) == .FailClosed
+    assert check(record, T_NOW, 85u8, old_proof) == .FailClosed
+    assert check(record, T_NOW, 85u8, future_proof) == .FailClosed
+}
+
+test "invalid operations, missing or untrusted readings fail closed" {
+    let record = op(.Restored)
+    let clean_owner = absent(record, T_NOW)
+    for bad_reading in [SavedReading.Missing, .Untrusted, .Trusted(0u8), .Trusted(101u8)] {
+        assert assess(record, observe(record, T_NOW, bad_reading, clean_owner)) == .FailClosed
+    }
+    let bad_ops: [Operation; 4] = [
+        make_op(.Restored, 80u8, 80u8, T_DEADLINE),
+        make_op(.Restored, 0u8, 85u8, T_DEADLINE),
+        make_op(.Restored, 80u8, 101u8, T_DEADLINE),
+        make_op(.Restored, 80u8, 85u8, 0u64),
+    ]
+    for bad in bad_ops {
+        assert assess(bad, observe(record, T_NOW, .Trusted(80u8), clean_owner)) == .FailClosed
+    }
+    let zero_gen = Operation {
+        generation: 0u64, operation_id: 42u64, original_level: 80u8,
+        intended_level: 85u8, stage: .Restored, deadline: T_DEADLINE,
+    }
+    assert assess(zero_gen, observe(record, T_NOW, .Trusted(80u8), clean_owner)) == .FailClosed
+}
+
+test "inspect fails closed for untrusted, missing, partial, trailing or corrupt bytes" {
+    let record = op(.Restored)
+    let obs = observe(record, T_NOW, .Trusted(80u8), absent(record, T_NOW))
+    let blob = encode(record)?
+    assert inspect(blob, true, obs) == .ProvenClean
+    assert inspect(blob, false, obs) == .FailClosed
+    let empty: [u8; 0] = []
+    assert inspect(empty, true, obs) == .FailClosed
+    assert inspect(blob[0..35], true, obs) == .FailClosed
+    let trailing: Vec<u8> = Vec.with_capacity(BLOB_LEN + 1u64)
+    trailing.push_bytes(blob.view_of())
+    trailing.push_byte(0u8)
+    assert inspect(trailing, true, obs) == .FailClosed
+    let corrupt = blob.clone()
+    corrupt[9] = corrupt[9] ^ 1u8
+    assert inspect(corrupt, true, obs) == .FailClosed
+    assert inspect(blob, true, observe(record, T_NOW, .Untrusted, absent(record, T_NOW))) == .FailClosed
+}

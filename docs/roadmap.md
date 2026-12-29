@@ -1,6 +1,6 @@
 # Clot roadmap
 
-**Updated 28 December 2026.** Clot is a free, native macOS battery monitor.
+**Updated 29 December 2026.** Clot is a free, native macOS battery monitor.
 Distribute GPL-3.0-only source for Apple silicon. Keep the standard app
 read-only, local and usable without an account. The [0.12.1 preview](../menubar/README.md#phase-10-popover)
 is an explicit opt-in.
@@ -12,9 +12,10 @@ is an explicit opt-in.
   on one Mac. A [follow-up](phase-20-verification.md#follow-up-damaged-and-unsupported-history) covered damaged and
   unknown-format History files. [Phase 13](phase-13-verification.md) covered
   sleep/wake and a daily reminder on 0.11.9.
-- **Verified offline:** 0.12.1 (121) passes 657 tests per mode (44 menu/state,
-  23 CLI policy, 39 panel, 440 preview and 111 policy), both bridges, 99
-  charge-status cases, 24 unplugged power cases, 82 confirmation cases,
+- **Verified offline:** 0.12.1 (121) passes 706 tests per mode (44 menu/state,
+  23 CLI policy, 41 panel, 450 preview, 128 policy and 20 diagnostic/recovery),
+  12 preference snapshots, both bridges, 99
+  charge-status cases, 68 power cases, 144 confirmation cases,
   62 PowerUI guards and the presentation and History
   I/O fixtures. All four ad-hoc builds passed. Six `large_copy_struct`
   advisories remain: `AlertSession` since Phase 33 and the five listed in
@@ -23,7 +24,9 @@ is an explicit opt-in.
   See the [History v2 report](history-v2.md) before trying a different version.
 - **Next:** prioritize [standalone charging controls](charge-management.md)
   while continuing stability measurements, compatibility and security review.
-  Live tests require separate approval.
+  See the [80% → 85% AC review](charge-management.md#check-80--85-on-ac)
+  and the separate [administrator diagnostic](../controller/README.md).
+  Older phase notes below describe the controls available at that time.
 
 The checklists track planned work. For features available in the 0.12.1
 preview, see the [menu-bar guide](../menubar/README.md). Check off an item

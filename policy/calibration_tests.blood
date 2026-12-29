@@ -1,0 +1,524 @@
+namespace policy
+
+priv fn calibration_test_config() -> CalibrationConfig {
+    CalibrationConfig { goal: 80u64, reserve: 30u64, timeout_s: 60u64 }
+}
+
+priv fn calibration_test_input(now_s: u64, level: u64) -> CalibrationInput {
+    CalibrationInput {
+        now_s,
+        awake: true,
+        level: .Some(level),
+        freshness: Freshness.Fresh,
+        power: PowerState.Connected,
+        thermal: ThermalState.Normal,
+        saved_goal: 80u64,
+        settings_freshness: Freshness.Fresh,
+        evidence: CalibrationEvidence.None,
+        evidence_freshness: Freshness.Fresh,
+    }
+}
+
+priv fn calibration_test_goal_input(goal: u64, now_s: u64, level: u64) -> CalibrationInput {
+    let input = calibration_test_input(now_s, level)
+    input.saved_goal = goal
+    input
+}
+
+priv fn calibration_test_request(config: CalibrationConfig) -> CalibrationRequest {
+    CalibrationRequest { config, consent: true }
+}
+
+priv fn calibration_test_start(config: CalibrationConfig, input: CalibrationInput) -> CalibrationDecision {
+    calibration_start(CalibrationState.initial(), calibration_test_request(config), input)
+}
+
+priv fn calibration_test_refused(decision: CalibrationDecision, refusal: CalibrationStartRefusal) {
+    assert decision.refusal == .Some(refusal)
+    assert decision.state == CalibrationState.Idle
+    assert decision.intent == CalibrationIntent.None
+}
+
+priv fn calibration_test_running(config: CalibrationConfig, now_s: u64, level: u64) -> CalibrationState {
+    let started = calibration_test_start(config, calibration_test_input(now_s, level))
+    assert started.refusal == .None
+    assert started.state is .Running(_)
+    assert started.intent == CalibrationIntent.SeekFull
+    started.state
+}
+
+priv fn calibration_test_halts(decision: CalibrationDecision, reason: CalibrationHalt) {
+    assert decision.state == CalibrationState.Review(reason)
+    assert decision.intent == CalibrationIntent.None
+    assert decision.refusal == .None
+    let again = calibration_step(decision.state, calibration_test_input(200u64, 80u64))
+    assert again.state == CalibrationState.Review(reason)
+    assert again.intent == CalibrationIntent.None
+    assert again.refusal == .None
+    let restart = calibration_start(
+        decision.state, calibration_test_request(calibration_test_config()),
+        calibration_test_input(201u64, 80u64))
+    assert restart.refusal == .Some(CalibrationStartRefusal.AlreadySpent)
+    assert restart.state == CalibrationState.Review(reason)
+    assert restart.intent == CalibrationIntent.None
+}
+
+priv fn calibration_test_at_reserve(config: CalibrationConfig) -> CalibrationState {
+    let initial = calibration_test_running(config, 0u64, 80u64)
+    let full_input = calibration_test_input(1u64, 100u64)
+    full_input.evidence = CalibrationEvidence.Full
+    let full = calibration_step(initial, full_input)
+    assert full.state is .Running(_)
+    assert full.intent == CalibrationIntent.SeekReserve
+    let reserve_input = calibration_test_input(2u64, config.reserve)
+    let reserve = calibration_step(full.state, reserve_input)
+    assert reserve.state is .Running(_)
+    assert reserve.intent == CalibrationIntent.SeekFullAgain
+    reserve.state
+}
+
+priv fn calibration_test_at_settle(config: CalibrationConfig) -> CalibrationState {
+    let state = calibration_test_at_reserve(config)
+    let refill_input = calibration_test_input(3u64, 100u64)
+    refill_input.evidence = CalibrationEvidence.Full
+    let refill = calibration_step(state, refill_input)
+    assert refill.state is .Running(_)
+    assert refill.intent == CalibrationIntent.SeekSettled
+    refill.state
+}
+
+test "config validation and explicit consent gate start with no effects" {
+    let config = calibration_test_config()
+    assert CalibrationConfig.is_valid(config)
+    assert CalibrationConfig { goal: 100u64, reserve: 20u64, timeout_s: 600u64 }.is_valid()
+    assert CalibrationConfig { goal: 21u64, reserve: 20u64, timeout_s: 1u64 }.is_valid()
+    assert !CalibrationConfig { goal: 80u64, reserve: 19u64, timeout_s: 60u64 }.is_valid()
+    assert !CalibrationConfig { goal: 80u64, reserve: 80u64, timeout_s: 60u64 }.is_valid()
+    assert !CalibrationConfig { goal: 101u64, reserve: 30u64, timeout_s: 60u64 }.is_valid()
+    assert !CalibrationConfig { goal: 80u64, reserve: 30u64, timeout_s: 0u64 }.is_valid()
+    assert !CalibrationConfig { goal: 80u64, reserve: 30u64, timeout_s: 601u64 }.is_valid()
+
+    let idle_step = calibration_step(CalibrationState.initial(), calibration_test_input(0u64, 80u64))
+    assert idle_step.state == CalibrationState.Idle
+    assert idle_step.intent == CalibrationIntent.None
+    assert idle_step.refusal == .None
+
+    calibration_test_refused(
+        calibration_start(
+            CalibrationState.initial(), CalibrationRequest { config, consent: false },
+            calibration_test_input(0u64, 80u64)),
+        .NoConsent)
+
+    let started = calibration_test_start(config, calibration_test_input(0u64, 80u64))
+    assert started.state is .Running(_)
+    assert started.intent == CalibrationIntent.SeekFull
+    assert started.refusal == .None
+
+    let again = calibration_start(
+        started.state, calibration_test_request(config), calibration_test_input(1u64, 100u64))
+    assert again.refusal == .Some(CalibrationStartRefusal.AlreadySpent)
+    assert again.state == started.state
+    assert again.intent == CalibrationIntent.None
+}
+
+test "sequence requires distinct later fresh full, reserve, refill full and settled evidence" {
+    let config = calibration_test_config()
+    let s0 = calibration_test_running(config, 0u64, 80u64)
+
+    let level_only = calibration_step(s0, calibration_test_input(1u64, 100u64))
+    assert level_only.state is .Running(_)
+    assert level_only.intent == CalibrationIntent.SeekFull
+
+    let full_input = calibration_test_input(2u64, 100u64)
+    full_input.evidence = CalibrationEvidence.Full
+    let s1 = calibration_step(s0, full_input)
+    assert s1.state is .Running(_)
+    assert s1.intent == CalibrationIntent.SeekReserve
+
+    let lingering_input = calibration_test_input(3u64, 100u64)
+    lingering_input.evidence = CalibrationEvidence.Full
+    let linger = calibration_step(s1.state, lingering_input)
+    assert linger.state is .Running(_)
+    assert linger.intent == CalibrationIntent.SeekReserve
+
+    let above = calibration_step(linger.state, calibration_test_input(4u64, config.reserve + 1u64))
+    assert above.intent == CalibrationIntent.SeekReserve
+    let reserve = calibration_step(above.state, calibration_test_input(5u64, config.reserve))
+    assert reserve.state is .Running(_)
+    assert reserve.intent == CalibrationIntent.SeekFullAgain
+
+    let midpoint = calibration_step(reserve.state, calibration_test_input(6u64, 70u64))
+    assert midpoint.intent == CalibrationIntent.SeekFullAgain
+    let refill_input = calibration_test_input(7u64, 100u64)
+    refill_input.evidence = CalibrationEvidence.Full
+    let refill = calibration_step(midpoint.state, refill_input)
+    assert refill.state is .Running(_)
+    assert refill.intent == CalibrationIntent.SeekSettled
+
+    let settling_full_input = calibration_test_input(8u64, 100u64)
+    settling_full_input.evidence = CalibrationEvidence.Full
+    let settling_full = calibration_step(refill.state, settling_full_input)
+    assert settling_full.intent == CalibrationIntent.SeekSettled
+    let at_goal = calibration_step(settling_full.state, calibration_test_input(9u64, config.goal))
+    assert at_goal.intent == CalibrationIntent.SeekSettled
+
+    let settled_input = calibration_test_input(10u64, config.goal)
+    settled_input.evidence = CalibrationEvidence.Settled
+    let done = calibration_step(at_goal.state, settled_input)
+    assert done.state == CalibrationState.Done
+    assert done.intent == CalibrationIntent.None
+    assert done.refusal == .None
+
+    let terminal = calibration_step(done.state, calibration_test_input(11u64, 100u64))
+    assert terminal.state == CalibrationState.Done
+    assert terminal.intent == CalibrationIntent.None
+
+    let restart = calibration_start(
+        done.state, calibration_test_request(config), calibration_test_input(12u64, 80u64))
+    assert restart.refusal == .Some(CalibrationStartRefusal.AlreadySpent)
+    assert restart.state == CalibrationState.Done
+    assert restart.intent == CalibrationIntent.None
+}
+
+test "start snapshot and same-time evidence never count as a later observation" {
+    let config = calibration_test_config()
+    let snapshot_input = calibration_test_input(10u64, 100u64)
+    snapshot_input.evidence = CalibrationEvidence.Full
+    let started = calibration_test_start(config, snapshot_input)
+    assert started.state is .Running(_)
+    assert started.intent == CalibrationIntent.SeekFull
+
+    calibration_test_halts(calibration_step(started.state, snapshot_input), .TimeRegression)
+
+    let later_input = calibration_test_input(11u64, 100u64)
+    later_input.evidence = CalibrationEvidence.Full
+    let first_full = calibration_step(started.state, later_input)
+    assert first_full.intent == CalibrationIntent.SeekReserve
+
+    calibration_test_halts(
+        calibration_step(first_full.state, calibration_test_input(11u64, config.reserve)),
+        .TimeRegression)
+    let reserve = calibration_step(first_full.state, calibration_test_input(12u64, config.reserve))
+    assert reserve.intent == CalibrationIntent.SeekFullAgain
+
+    let midpoint = calibration_step(reserve.state, calibration_test_input(13u64, 60u64))
+    assert midpoint.intent == CalibrationIntent.SeekFullAgain
+    let refill_input = calibration_test_input(14u64, 100u64)
+    refill_input.evidence = CalibrationEvidence.Full
+    let refill = calibration_step(midpoint.state, refill_input)
+    assert refill.intent == CalibrationIntent.SeekSettled
+
+    let settled_same_tick = calibration_test_input(14u64, config.goal)
+    settled_same_tick.evidence = CalibrationEvidence.Settled
+    calibration_test_halts(calibration_step(refill.state, settled_same_tick), .TimeRegression)
+    let settled_later = calibration_test_input(15u64, config.goal)
+    settled_later.evidence = CalibrationEvidence.Settled
+    let done = calibration_step(refill.state, settled_later)
+    assert done.state == CalibrationState.Done
+}
+
+test "start gates fail closed on consent, config, timing, setting change and unsafe input" {
+    let config = calibration_test_config()
+    let good = calibration_test_input(10u64, 80u64)
+
+    calibration_test_refused(
+        calibration_start(CalibrationState.initial(), CalibrationRequest { config, consent: false }, good),
+        .NoConsent)
+    calibration_test_refused(
+        calibration_test_start(CalibrationConfig { goal: 80u64, reserve: 19u64, timeout_s: 60u64 }, good),
+        .InvalidConfig)
+    calibration_test_refused(
+        calibration_test_start(CalibrationConfig { goal: 80u64, reserve: 30u64, timeout_s: 0u64 }, good),
+        .InvalidConfig)
+    calibration_test_refused(
+        calibration_test_start(CalibrationConfig { goal: 80u64, reserve: 30u64, timeout_s: 601u64 }, good),
+        .InvalidConfig)
+    calibration_test_refused(
+        calibration_test_start(config, calibration_test_input(std.u64.MAX - 59u64, 80u64)),
+        .TimeOutOfRange)
+
+    let cancelled = good
+    cancelled.cancelled = true
+    calibration_test_refused(calibration_test_start(config, cancelled), .Cancelled)
+
+    let overridden = good
+    overridden.override_present = true
+    calibration_test_refused(calibration_test_start(config, overridden), .OverridePresent)
+
+    let jumped = good
+    jumped.phase_discontinuity = true
+    calibration_test_refused(calibration_test_start(config, jumped), .PhaseDiscontinuity)
+
+    let changed = good
+    changed.saved_goal = 79u64
+    calibration_test_refused(calibration_test_start(config, changed), .SettingChanged)
+
+    let asleep = good
+    asleep.awake = false
+    calibration_test_refused(calibration_test_start(config, asleep), .Asleep)
+
+    let unplugged = good
+    unplugged.power = PowerState.Disconnected
+    calibration_test_refused(calibration_test_start(config, unplugged), .Disconnected)
+
+    let hot = good
+    hot.thermal = ThermalState.Hot
+    calibration_test_refused(calibration_test_start(config, hot), .Heat)
+
+    let power_unknown = good
+    power_unknown.power = PowerState.Unknown
+    calibration_test_refused(calibration_test_start(config, power_unknown), .UnsafeData)
+
+    let thermal_unknown = good
+    thermal_unknown.thermal = ThermalState.Unknown
+    calibration_test_refused(calibration_test_start(config, thermal_unknown), .UnsafeData)
+
+    let stale_battery = good
+    stale_battery.freshness = Freshness.Stale
+    calibration_test_refused(calibration_test_start(config, stale_battery), .MissingVerification)
+
+    let stale_settings = good
+    stale_settings.settings_freshness = Freshness.Unknown
+    calibration_test_refused(calibration_test_start(config, stale_settings), .MissingVerification)
+
+    let stale_evidence = good
+    stale_evidence.evidence_freshness = Freshness.Stale
+    calibration_test_refused(calibration_test_start(config, stale_evidence), .MissingVerification)
+
+    let unknown_evidence = good
+    unknown_evidence.evidence = CalibrationEvidence.Unknown
+    calibration_test_refused(calibration_test_start(config, unknown_evidence), .MissingVerification)
+
+    let missing_level = good
+    missing_level.level = .None
+    calibration_test_refused(calibration_test_start(config, missing_level), .MissingVerification)
+
+    calibration_test_refused(
+        calibration_test_start(config, calibration_test_input(10u64, 101u64)), .MissingVerification)
+
+    let boundary = calibration_test_start(config, calibration_test_input(std.u64.MAX - 60u64, 80u64))
+    assert boundary.refusal == .None
+    assert boundary.state is .Running(_)
+}
+
+test "running fails closed on heat, sleep, disconnect, override, cancellation and setting change" {
+    let config = calibration_test_config()
+    let running = calibration_test_running(config, 0u64, 80u64)
+
+    let checked = calibration_step(running, calibration_test_input(1u64, 81u64))
+    assert checked.state is .Running(_)
+    assert checked.intent == CalibrationIntent.SeekFull
+
+    let hot = calibration_test_input(1u64, 82u64)
+    hot.thermal = ThermalState.Hot
+    calibration_test_halts(calibration_step(running, hot), .Heat)
+
+    let asleep = calibration_test_input(1u64, 82u64)
+    asleep.awake = false
+    calibration_test_halts(calibration_step(running, asleep), .Asleep)
+
+    let unplugged = calibration_test_input(1u64, 82u64)
+    unplugged.power = PowerState.Disconnected
+    calibration_test_halts(calibration_step(running, unplugged), .Disconnected)
+
+    let override_input = calibration_test_input(1u64, 82u64)
+    override_input.override_present = true
+    calibration_test_halts(calibration_step(running, override_input), .Override)
+
+    let cancelled = calibration_test_input(1u64, 82u64)
+    cancelled.cancelled = true
+    calibration_test_halts(calibration_step(running, cancelled), .Cancelled)
+
+    let changed = calibration_test_input(1u64, 82u64)
+    changed.saved_goal = 81u64
+    calibration_test_halts(calibration_step(running, changed), .SettingChanged)
+
+    let settle = calibration_test_at_settle(config)
+    let hot_at_settle = calibration_test_input(4u64, config.goal)
+    hot_at_settle.thermal = ThermalState.Hot
+    calibration_test_halts(calibration_step(settle, hot_at_settle), .Heat)
+
+    let changed_at_settle = calibration_test_input(4u64, config.goal)
+    changed_at_settle.saved_goal = 79u64
+    calibration_test_halts(calibration_step(settle, changed_at_settle), .SettingChanged)
+}
+
+test "gaps, regressions, timeouts, overflow and phase discontinuity fail closed" {
+    let config = CalibrationConfig { goal: 80u64, reserve: 30u64, timeout_s: 10u64 }
+    let running = calibration_test_running(config, 0u64, 80u64)
+
+    calibration_test_halts(calibration_step(running, calibration_test_input(0u64, 81u64)), .TimeRegression)
+
+    let later = calibration_test_running(config, 10u64, 80u64)
+    calibration_test_halts(calibration_step(later, calibration_test_input(9u64, 81u64)), .TimeRegression)
+
+    let allowed_gap = calibration_step(running, calibration_test_input(5u64, 81u64))
+    assert allowed_gap.state is .Running(_)
+    calibration_test_halts(calibration_step(running, calibration_test_input(6u64, 81u64)), .Gap)
+
+    let before_deadline = calibration_step(running, calibration_test_input(5u64, 81u64))
+    assert before_deadline.state is .Running(_)
+    let deadline_input = calibration_test_input(10u64, 100u64)
+    deadline_input.evidence = CalibrationEvidence.Full
+    calibration_test_halts(calibration_step(before_deadline.state, deadline_input), .Timeout)
+
+    let pre_full = calibration_step(running, calibration_test_input(4u64, 81u64))
+    assert pre_full.state is .Running(_)
+    let full_input = calibration_test_input(9u64, 100u64)
+    full_input.evidence = CalibrationEvidence.Full
+    let full = calibration_step(pre_full.state, full_input)
+    assert full.intent == CalibrationIntent.SeekReserve
+    let waiting = calibration_step(full.state, calibration_test_input(14u64, 90u64))
+    assert waiting.state is .Running(_)
+    calibration_test_halts(
+        calibration_step(waiting.state, calibration_test_input(19u64, config.reserve)), .Timeout)
+
+    let short = CalibrationConfig { goal: 80u64, reserve: 30u64, timeout_s: 3u64 }
+    let settle = calibration_test_at_settle(short)
+    let late_settled = calibration_test_input(6u64, 80u64)
+    late_settled.evidence = CalibrationEvidence.Settled
+    calibration_test_halts(calibration_step(settle, late_settled), .Timeout)
+
+    let discontinuity = calibration_test_input(1u64, 81u64)
+    discontinuity.phase_discontinuity = true
+    calibration_test_halts(calibration_step(running, discontinuity), .PhaseDiscontinuity)
+
+    let max_start = calibration_test_start(config, calibration_test_input(std.u64.MAX - 10u64, 80u64))
+    assert max_start.state is .Running(_)
+    let max_full_input = calibration_test_input(std.u64.MAX - 5u64, 100u64)
+    max_full_input.evidence = CalibrationEvidence.Full
+    calibration_test_halts(calibration_step(max_start.state, max_full_input), .Overflow)
+}
+
+test "missing verification and unknown power or thermal data fail closed" {
+    let config = calibration_test_config()
+    let running = calibration_test_running(config, 0u64, 80u64)
+
+    let missing_level = calibration_test_input(1u64, 80u64)
+    missing_level.level = .None
+    calibration_test_halts(calibration_step(running, missing_level), .MissingVerification)
+
+    calibration_test_halts(
+        calibration_step(running, calibration_test_input(1u64, 101u64)), .MissingVerification)
+
+    let stale_battery = calibration_test_input(1u64, 80u64)
+    stale_battery.freshness = Freshness.Stale
+    calibration_test_halts(calibration_step(running, stale_battery), .MissingVerification)
+
+    let unknown_battery = calibration_test_input(1u64, 80u64)
+    unknown_battery.freshness = Freshness.Unknown
+    calibration_test_halts(calibration_step(running, unknown_battery), .MissingVerification)
+
+    let stale_settings = calibration_test_input(1u64, 80u64)
+    stale_settings.settings_freshness = Freshness.Stale
+    calibration_test_halts(calibration_step(running, stale_settings), .MissingVerification)
+
+    let stale_evidence = calibration_test_input(1u64, 80u64)
+    stale_evidence.evidence_freshness = Freshness.Unknown
+    calibration_test_halts(calibration_step(running, stale_evidence), .MissingVerification)
+
+    let unknown_evidence = calibration_test_input(1u64, 80u64)
+    unknown_evidence.evidence = CalibrationEvidence.Unknown
+    calibration_test_halts(calibration_step(running, unknown_evidence), .MissingVerification)
+
+    let unknown_power = calibration_test_input(1u64, 80u64)
+    unknown_power.power = PowerState.Unknown
+    calibration_test_halts(calibration_step(running, unknown_power), .UnsafeData)
+
+    let unknown_thermal = calibration_test_input(1u64, 80u64)
+    unknown_thermal.thermal = ThermalState.Unknown
+    calibration_test_halts(calibration_step(running, unknown_thermal), .UnsafeData)
+}
+
+test "contradictory or out-of-phase evidence latches phase discontinuity" {
+    let config = calibration_test_config()
+    let running = calibration_test_running(config, 0u64, 80u64)
+
+    let full_low = calibration_test_input(1u64, 90u64)
+    full_low.evidence = CalibrationEvidence.Full
+    calibration_test_halts(calibration_step(running, full_low), .PhaseDiscontinuity)
+
+    let settled_early = calibration_test_input(1u64, config.goal)
+    settled_early.evidence = CalibrationEvidence.Settled
+    calibration_test_halts(calibration_step(running, settled_early), .PhaseDiscontinuity)
+
+    let reserve_phase = calibration_test_at_reserve(config)
+    let settled_before_refill = calibration_test_input(3u64, config.goal)
+    settled_before_refill.evidence = CalibrationEvidence.Settled
+    calibration_test_halts(
+        calibration_step(reserve_phase, settled_before_refill), .PhaseDiscontinuity)
+
+    let full_at_reserve = calibration_test_input(3u64, config.reserve)
+    full_at_reserve.evidence = CalibrationEvidence.Full
+    calibration_test_halts(calibration_step(reserve_phase, full_at_reserve), .PhaseDiscontinuity)
+
+    let refill_phase = calibration_test_at_settle(config)
+    let settled_wrong_level = calibration_test_input(4u64, config.goal - 1u64)
+    settled_wrong_level.evidence = CalibrationEvidence.Settled
+    calibration_test_halts(
+        calibration_step(refill_phase, settled_wrong_level), .PhaseDiscontinuity)
+
+    let settled_after_reserve = calibration_test_input(4u64, config.goal)
+    settled_after_reserve.evidence = CalibrationEvidence.Settled
+    let done = calibration_step(refill_phase, settled_after_reserve)
+    assert done.state == CalibrationState.Done
+}
+
+test "original goal is preserved across the sequence and required for settled evidence" {
+    let config = CalibrationConfig { goal: 85u64, reserve: 25u64, timeout_s: 60u64 }
+
+    let started = calibration_test_start(config, calibration_test_goal_input(85u64, 0u64, 85u64))
+    assert started.state is .Running(_)
+    let level_only = calibration_step(started.state, calibration_test_goal_input(85u64, 1u64, 100u64))
+    assert level_only.intent == CalibrationIntent.SeekFull
+
+    let edited = calibration_test_goal_input(84u64, 1u64, 100u64)
+    edited.evidence = CalibrationEvidence.Full
+    calibration_test_halts(calibration_step(started.state, edited), .SettingChanged)
+
+    let full_input = calibration_test_goal_input(85u64, 1u64, 100u64)
+    full_input.evidence = CalibrationEvidence.Full
+    let full = calibration_step(started.state, full_input)
+    assert full.intent == CalibrationIntent.SeekReserve
+    let reserve = calibration_step(full.state, calibration_test_goal_input(85u64, 2u64, 25u64))
+    assert reserve.intent == CalibrationIntent.SeekFullAgain
+    let refill_input = calibration_test_goal_input(85u64, 3u64, 100u64)
+    refill_input.evidence = CalibrationEvidence.Full
+    let refill = calibration_step(reserve.state, refill_input)
+    assert refill.intent == CalibrationIntent.SeekSettled
+
+    let wrong_goal_input = calibration_test_goal_input(85u64, 4u64, 84u64)
+    wrong_goal_input.evidence = CalibrationEvidence.Settled
+    calibration_test_halts(calibration_step(refill.state, wrong_goal_input), .PhaseDiscontinuity)
+
+    let changed_settle = calibration_test_goal_input(84u64, 4u64, 85u64)
+    changed_settle.evidence = CalibrationEvidence.Settled
+    calibration_test_halts(calibration_step(refill.state, changed_settle), .SettingChanged)
+
+    let settled_input = calibration_test_goal_input(85u64, 4u64, 85u64)
+    settled_input.evidence = CalibrationEvidence.Settled
+    let done = calibration_step(refill.state, settled_input)
+    assert done.state == CalibrationState.Done
+    assert done.intent == CalibrationIntent.None
+}
+
+test "each phase gets a fresh timeout budget and valid transitions reset it" {
+    let config = CalibrationConfig { goal: 80u64, reserve: 30u64, timeout_s: 4u64 }
+    let s0 = calibration_test_running(config, 0u64, 80u64)
+
+    let full_input = calibration_test_input(3u64, 100u64)
+    full_input.evidence = CalibrationEvidence.Full
+    let full = calibration_step(s0, full_input)
+    assert full.intent == CalibrationIntent.SeekReserve
+    let reserve = calibration_step(full.state, calibration_test_input(6u64, 30u64))
+    assert reserve.intent == CalibrationIntent.SeekFullAgain
+    let refill_input = calibration_test_input(9u64, 100u64)
+    refill_input.evidence = CalibrationEvidence.Full
+    let refill = calibration_step(reserve.state, refill_input)
+    assert refill.intent == CalibrationIntent.SeekSettled
+    let settled_input = calibration_test_input(12u64, 80u64)
+    settled_input.evidence = CalibrationEvidence.Settled
+    let done = calibration_step(refill.state, settled_input)
+    assert done.state == CalibrationState.Done
+    assert done.intent == CalibrationIntent.None
+}

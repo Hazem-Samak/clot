@@ -1,0 +1,81 @@
+namespace controller
+
+// Synthetic pure tests only. No test calls PrefSys, CoreFoundation, dlsym,
+// CFPreferences, hardware, or any live preference store.
+
+test "fixed domain and keys are the pinned literals" {
+    assert PREF_DOMAIN.to_str()? == "com.apple.smartcharging.topoffprotection"
+    assert PREF_KEY_FEATURE.to_str()? == "MCLFeatureState"
+    assert PREF_KEY_TARGET.to_str()? == "mclLimitValue"
+    assert PREF_CURRENT_USER_SYMBOL.to_str()? == "kCFPreferencesCurrentUser"
+    assert PREF_ANY_HOST_SYMBOL.to_str()? == "kCFPreferencesAnyHost"
+}
+
+test "constant encodings and feature state are pinned" {
+    assert PREF_CF_ENCODING_UTF8 == 0x0800_0100u32
+    assert PREF_CF_NUMBER_SINT64 == 4i64
+    assert PREF_RTLD_DEFAULT == 0xFFFF_FFFF_FFFF_FFFEu64
+    assert PREF_FEATURE_ENABLED == 1i64
+}
+
+test "exact integer CFNumber storage types only" {
+    assert pref_number_type_is_integer(1i64)
+    assert pref_number_type_is_integer(2i64)
+    assert pref_number_type_is_integer(3i64)
+    assert pref_number_type_is_integer(4i64)
+    assert pref_number_type_is_integer(7i64)
+    assert pref_number_type_is_integer(8i64)
+    assert pref_number_type_is_integer(9i64)
+    assert pref_number_type_is_integer(10i64)
+    assert pref_number_type_is_integer(11i64)
+    assert pref_number_type_is_integer(14i64)
+    assert pref_number_type_is_integer(15i64)
+    assert !pref_number_type_is_integer(0i64)
+    assert !pref_number_type_is_integer(5i64)
+    assert !pref_number_type_is_integer(6i64)
+    assert !pref_number_type_is_integer(12i64)
+    assert !pref_number_type_is_integer(13i64)
+    assert !pref_number_type_is_integer(16i64)
+    assert !pref_number_type_is_integer(17i64)
+    assert !pref_number_type_is_integer(-1i64)
+}
+
+test "integer decode requires number type, exact integrality, and exact conversion" {
+    assert pref_decode_integer(true, false, 4i64, true, 80i64) == .Some(80i64)
+    assert pref_decode_integer(true, false, 4i64, true, 1i64) == .Some(1i64)
+    assert pref_decode_integer(true, false, 4i64, true, 0i64) == .Some(0i64)
+    assert pref_decode_integer(true, false, 4i64, true, -1i64) == .Some(-1i64)
+    assert pref_decode_integer(true, false, 1i64, true, 1i64) == .Some(1i64)
+    assert pref_decode_integer(true, false, 15i64, true, 100i64) == .Some(100i64)
+    assert pref_decode_integer(false, false, 4i64, true, 80i64) == .None
+    assert pref_decode_integer(true, true, 4i64, true, 80i64) == .None
+    assert pref_decode_integer(true, false, 5i64, true, 80i64) == .None
+    assert pref_decode_integer(true, false, 6i64, true, 80i64) == .None
+    assert pref_decode_integer(true, false, 12i64, true, 80i64) == .None
+    assert pref_decode_integer(true, false, 13i64, true, 80i64) == .None
+    assert pref_decode_integer(true, false, 16i64, true, 80i64) == .None
+    assert pref_decode_integer(true, false, 0i64, true, 80i64) == .None
+    assert pref_decode_integer(true, false, 4i64, false, 80i64) == .None
+}
+
+test "enabled manual limit requires feature 1 and target 1 through 100" {
+    assert pref_enabled_limit(.Some(1i64), .Some(1i64)) == .Some(1u64)
+    assert pref_enabled_limit(.Some(1i64), .Some(55i64)) == .Some(55u64)
+    assert pref_enabled_limit(.Some(1i64), .Some(80i64)) == .Some(80u64)
+    assert pref_enabled_limit(.Some(1i64), .Some(99i64)) == .Some(99u64)
+    assert pref_enabled_limit(.Some(1i64), .Some(100i64)) == .Some(100u64)
+    assert pref_enabled_limit(.Some(1i64), .Some(0i64)) == .None
+    assert pref_enabled_limit(.Some(1i64), .Some(-1i64)) == .None
+    assert pref_enabled_limit(.Some(1i64), .Some(101i64)) == .None
+    assert pref_enabled_limit(.Some(1i64), .Some(255i64)) == .None
+    assert pref_enabled_limit(.Some(1i64), .None) == .None
+}
+
+test "disabled, override, missing, and unknown feature states fail closed" {
+    assert pref_enabled_limit(.Some(0i64), .Some(80i64)) == .None
+    assert pref_enabled_limit(.Some(2i64), .Some(80i64)) == .None
+    assert pref_enabled_limit(.Some(3i64), .Some(80i64)) == .None
+    assert pref_enabled_limit(.Some(-1i64), .Some(80i64)) == .None
+    assert pref_enabled_limit(.None, .Some(80i64)) == .None
+    assert pref_enabled_limit(.None, .None) == .None
+}

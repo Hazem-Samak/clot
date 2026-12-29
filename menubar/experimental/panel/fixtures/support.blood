@@ -13,4 +13,4 @@ priv extern service PowerCheckSys {
     fn noop() -> i32 = "getpid";
 }
 
-priv fn consent_still_valid(parent: i32, opened: u64, token: i32) -> bool { false }
+priv fn consent_still_valid(parent: i32, opened: u64, watch: PanelWatch) -> bool { false }

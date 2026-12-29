@@ -10,6 +10,7 @@ priv enum RequestForm {
     Legacy
     Read
     Review
+    CheckAC
     Invalid
 }
 
@@ -34,8 +35,13 @@ priv fn request_arg_equals(arg: [u8], flag: str) -> bool {
 priv fn classify_request(count: u64, first: [u8]) -> RequestForm {
     if count == 1u64 { return .Legacy }
     if count == 2u64 && request_arg_equals(first, "--read") { return .Read }
+    if count == 5u64 && request_arg_equals(first, "--check-ac") { return .CheckAC }
     if count == 5u64 && request_arg_equals(first, "--review") { return .Review }
     .Invalid
+}
+
+priv fn ac_request(request: ReviewRequest) -> bool {
+    request.baseline == 80 && request.target == 85 && request.opened != 0
 }
 
 /// Exact canonical decimal u64: "0" or a nonzero digit followed by digits.

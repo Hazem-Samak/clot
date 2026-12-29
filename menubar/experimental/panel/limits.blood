@@ -195,3 +195,28 @@ priv fn limit_verify_change(
     }
 }
 
+
+/// The notification registration is owned by this child through readback.
+/// No power evidence crosses the process boundary.
+@derive(Copy)
+priv struct PanelWatch {
+    token: i32
+    hold: Option<HoldStart>
+}
+
+@derive(Copy)
+priv struct HoldStart {
+    elapsed: u64
+    awake: u64
+}
+
+priv fn hold_current(first: HoldStart, now: HoldStart) -> bool {
+    if first.elapsed == 0 || first.awake == 0 || now.elapsed < first.elapsed || now.awake < first.awake { return false }
+    let span = now.elapsed - first.elapsed
+    let active = now.awake - first.awake
+    // Darwin CLOCK_MONOTONIC includes sleep; CLOCK_UPTIME_RAW excludes it.
+    // Allow a small clock sampling skew. A slow check can only abort review.
+    span >= 10_000_000_000 && span < 30_000_000_000 &&
+        active >= 10_000_000_000 && active < 30_000_000_000 &&
+        span < active + 50_000_000 && active < span + 50_000_000
+}

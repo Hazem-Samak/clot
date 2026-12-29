@@ -145,3 +145,72 @@ test "one-shot expiry selects the earlier live deadline without renewing it" {
     assert next_surface_expiry(1, 1, minute + 1).is_none()
     assert next_surface_expiry(std.u64.MAX, 1, std.u64.MAX) == .Some(minute)
 }
+
+priv fn ac_reading(percentage: Option<u64>, charging: ChargeState, power: ExternalPower) -> BatteryReading {
+    BatteryReading { percentage, charging, external_power: power }
+}
+
+test "AC check offer needs exact paused 80% connected reading, current 80 and fresh original deadlines" {
+    let now = 100_000_000_000u64
+    let opened = now - 10_000_000_000u64
+    let observed = now - 5_000_000_000u64
+    let paused = ac_reading(.Some(80u64), .NotCharging, .Connected)
+    assert ac_review_eligible(80u64, false, observed, false, opened, now, paused)
+    assert !ac_review_eligible(85u64, false, observed, false, opened, now, paused)
+    assert !ac_review_eligible(0u64, false, observed, false, opened, now, paused)
+    assert !ac_review_eligible(80u64, true, observed, false, opened, now, paused)
+    assert !ac_review_eligible(80u64, false, observed, true, opened, now, paused)
+    assert !ac_review_eligible(80u64, false, observed, false, opened, now,
+        ac_reading(.Some(81u64), .NotCharging, .Connected))
+    assert !ac_review_eligible(80u64, false, observed, false, opened, now,
+        ac_reading(.Some(80u64), .Charging, .Connected))
+    assert !ac_review_eligible(80u64, false, observed, false, opened, now,
+        ac_reading(.Some(80u64), .Charged, .Connected))
+    assert !ac_review_eligible(80u64, false, observed, false, opened, now,
+        ac_reading(.Some(80u64), .Discharging, .Connected))
+    assert !ac_review_eligible(80u64, false, observed, false, opened, now,
+        ac_reading(.Some(80u64), .NotCharging, .Disconnected))
+    assert !ac_review_eligible(80u64, false, observed, false, opened, now,
+        ac_reading(.Some(80u64), .NotCharging, .Unknown))
+    assert !ac_review_eligible(80u64, false, observed, false, opened, now,
+        ac_reading(.None, .NotCharging, .Connected))
+    // Strictly more than 15 seconds must remain on the earlier original deadline.
+    assert ac_review_eligible(80u64, false, observed, false, opened, opened + 44_999_999_999u64, paused)
+    assert !ac_review_eligible(80u64, false, observed, false, opened, opened + 45_000_000_000u64, paused)
+    assert !ac_review_eligible(80u64, false, observed, false, opened, opened + 60_000_000_000u64, paused)
+    // The earlier battery observation can be the limiting deadline.
+    let early_observed = now - 10_000_000_000u64
+    let late_opened = now - 5_000_000_000u64
+    assert ac_review_eligible(80u64, false, early_observed, false, late_opened, early_observed + 44_999_999_999u64, paused)
+    assert !ac_review_eligible(80u64, false, early_observed, false, late_opened, early_observed + 45_000_000_000u64, paused)
+    assert !ac_review_eligible(80u64, false, early_observed, false, late_opened, early_observed + 60_000_000_000u64, paused)
+    // Stale, reversed or zero starts never offer or launch.
+    assert !ac_review_eligible(80u64, false, observed, false, 0u64, now, paused)
+    assert !ac_review_eligible(80u64, false, 0u64, false, opened, now, paused)
+    assert !ac_review_eligible(80u64, false, observed, false, opened, opened - 1u64, paused)
+}
+
+test "AC check picker must remain disabled showing exactly 80%" {
+    assert ac_picker_matches(0i64, false)
+    assert !ac_picker_matches(0i64, true)
+    for i in 1..5 {
+        assert !ac_picker_matches(i.to_i64(), false)
+        assert !ac_picker_matches(i.to_i64(), true)
+    }
+    assert !ac_picker_matches(-1i64, false)
+    assert !ac_picker_matches(5i64, false)
+}
+
+test "AC check arguments preserve the flag, fixed pair and original opened timestamp" {
+    for opened in [1u64, 60_000_000_000u64, std.u64.MAX] {
+        let args = ac_check_arguments(opened)
+        assert args.len() == 4
+        assert args[0] == "--check-ac"
+        assert args[1] == "80"
+        assert args[2] == "85"
+        assert args[3] == "${opened}"
+    }
+    assert AC_CHECK_FROM == 80u64
+    assert AC_CHECK_TO == 85u64
+    assert AC_CHECK_MIN_REMAINING_NS == 15_000_000_000u64
+}

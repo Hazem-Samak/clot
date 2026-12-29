@@ -298,7 +298,7 @@ test_mode() {
     done
     cp "$REPO/menubar/experimental/panel/request_model.blood" "$REPO/menubar/experimental/panel/request_tests.blood" "$STAGE/"
     sed '/^    entry:/d' "$REPO/menubar/experimental/panel/package.blood" > "$STAGE/package.blood"
-    test_suite 39
+    test_suite 41
     STAGE="$WORK/preview-tests"; mkdir "$STAGE"
     for f in details_model settings_model onboarding_model; do
         cp "$REPO/menubar/preview/$f.blood" "$REPO/menubar/preview/${f}_tests.blood" "$STAGE/"
@@ -319,15 +319,29 @@ test_mode() {
     cp "$REPO/menubar/popover/connected_tests.blood" "$STAGE/"
     cp "$WORK/src/package.blood" "$REPO/battery.blood" "$STAGE/"
     cp "$REPO/menubar/popover/charge_time.blood" "$REPO/menubar/popover/charge_time_hint_tests.blood" "$STAGE/"
-    test_suite 440
+    test_suite 450
     # Keep the simulated policy in its own package, outside all app and CLI builds.
     STAGE="$WORK/policy-tests"; mkdir "$STAGE"
     for f in package policy policy_tests engine engine_tests thermal thermal_matrix_tests \
             top_up top_up_tests discharge discharge_tests ownership_tests schedule schedule_tests session_tests \
-            coordinator coordinator_tests coordination_tests completion_tests; do
+            coordinator coordinator_tests coordination_tests completion_tests \
+            weekly weekly_tests calibration calibration_tests; do
         cp "$REPO/policy/$f.blood" "$STAGE/"
     done
-    test_suite 111
+    test_suite 128
+    # The standalone administrator diagnostic is never installed or run here.
+    STAGE="$WORK/controller"; mkdir "$STAGE"
+    for f in package main reader reader_tests recovery recovery_tests; do
+        cp "$REPO/controller/$f.blood" "$STAGE/"
+    done
+    test_suite 20
+    sh "$REPO/controller/fixtures/test.sh"
+    run blood build --release -o "$WORK/ClotInspect"
+    nm -u "$WORK/ClotInspect" > "$WORK/inspect-imports"
+    grep -q '_CFPreferencesCopyMultiple$' "$WORK/inspect-imports" || die "missing diagnostic reader"
+    if grep -Eq '_(CFPreferences(Set|App|.*Synchronize)|notify_|IOService|IOConnect|setuid|seteuid|Authorization|execv|system$|posix_spawn)' "$WORK/inspect-imports"; then
+        die "unexpected diagnostic import"
+    fi
     xcrun clang -fobjc-arc -mmacosx-version-min="$MACOS" -framework AppKit -framework UserNotifications \
         "$REPO/menubar/popover/notifications_test.m" -o "$WORK/test-notifications"
     nm -u "$WORK/test-notifications" > "$WORK/notification-imports"

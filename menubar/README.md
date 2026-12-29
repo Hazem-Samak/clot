@@ -71,7 +71,10 @@ The battery icon uses a bolt during charging and a drop during discharge.
   **Cancel** is the default. Only **Set to …** can request a change.
   If the popover refreshes while you click, Clot ignores clicks from replaced
   controls. Check the selected percentage before choosing **Review…** again.
-- While plugged in, after a successful limit read, **Open Battery Settings…**
+- When charging has stopped at a saved 80% limit on AC, **Check 80% → 85%…**
+  can start a [ten-second check](../docs/charge-management.md#check-80--85-on-ac).
+  The panel then asks for confirmation. The change persists after quitting.
+- Otherwise, while plugged in, after a successful read, **Open Battery Settings…**
   takes the place of Review. Select **Charging** in macOS to inspect or edit
   the limit. The button sends no percentage or charging command. Clot clears
   the cached limit and selection; reopen the popover for a fresh check.
@@ -595,7 +598,7 @@ Replaying preserves the completion flag. Missing,
 wrong-typed or false values show it on the next launch. Onboarding explains
 that monitoring is read-only, there are no accounts, telemetry or network
 access, History is local and clearable, the charge-limit preview is
-experimental and unplugged-only, and notifications and Launch at Login are
+experimental and require confirmation, and notifications and Launch at Login are
 optional. It never requests notification permission or registers a login item
 by itself. The five-page onboarding window was exercised in the short
 [Phase 20 live session](../docs/phase-20-verification.md), including one
@@ -678,8 +681,8 @@ access returns.
 
 The reminder never reads or changes your charge limit. With **Show Battery
 Details** on, opening the popover compares the next accepted reminder with
-your current level and saved limit. If you're charging toward that same
-target, Clot compares its [time estimate](#time-to-your-saved-limit) with the time
+your current level and saved limit. If you’re charging and the reminder is at or below the saved limit,
+Clot compares its [time estimate](#time-to-your-saved-limit) with the time
 left. **On pace** allows at least ten minutes to spare. **Tight** means
 less than ten minutes to spare. **Likely short** means the estimate runs
 past the reminder. Charging speed can change.
@@ -823,7 +826,9 @@ your choice locally and defaults to 5 seconds. macOS may return the same
 sample across several refreshes.
 
 **Battery in** shows estimated power going into the battery. **Battery out**
-shows power drawn from it. **Battery idle** means the measured current is
+shows power drawn from it. On AC this requires two negative current fields
+that agree to a tenth of a watt while macOS reports no charging. This reading
+cannot identify what caused the draw. **Battery idle** means the measured current is
 zero while plugged in and macOS reports no charging. These readings come
 from battery voltage and current. They do not measure the charger’s output.
 A dash means the data is missing, inconsistent, or the battery reading is
@@ -1063,14 +1068,14 @@ automatic updates.
 ## Verification scope
 
 `./menubar/build.sh --test` runs **44 menu/state and presentation, 23 isolated
-CLI policy, 39 panel, 440 preview and 111 isolated
-[policy](../policy/README.md)** tests in development and release modes. The CLI
+CLI policy, 41 panel, 450 preview, 128 isolated
+[policy](../policy/README.md) and 20 diagnostic/recovery** tests in development and release modes. The CLI
 stage copies only `battery.blood`, `report.blood` and `battery_tests.blood`,
 with no `power_sources.blood`, `PowerSourcesSys` or FFI manifest. They use
 synthetic values and do not open a power source or touch the network. The
-0.12.1 run passed 44/23/39/440/111 in development
-and release with zero skips, plus both bridges, 99 charge-status cases, 24 unplugged
-power scenarios, 82 confirmation scenarios and 62 fake PowerUI cases. The presentation and History I/O fixtures passed
+0.12.1 run passed 44/23/41/450/128/20 in development
+and release with zero skips, plus both bridges, 99 charge-status cases, 12 preference snapshots, 68
+power scenarios, 144 confirmation scenarios and 62 fake PowerUI cases. The presentation and History I/O fixtures passed
 in both modes. The optional [layout check](popover/fixtures/layout/README.md)
 also passed all 64 cases. **Recorded overnight run (26 December 2026,
 [overnight review](../docs/overnight-review.md)): exit 0** — 39/39/283/12 in
@@ -1132,7 +1137,7 @@ the Phase 20 session collected short CPU/RSS samples only, and energy was not
 quantitatively measured. See the [read-only follow-up](../docs/charge-management.md)
 to the [temperature](../docs/battery-temperature.md) and
 [plugged-in charge limit](../docs/plugged-in-charge-limit.md) investigations.
-Writing a limit directly from Clot still requires unplugging. The seven Phase 15
+Only the popover offers the guarded 80% → 85% change on AC. The seven Phase 15
 investigations are summarized in
 [advanced charging research](../docs/advanced-charging-research.md); none adds
 code or enables an unsafe control.

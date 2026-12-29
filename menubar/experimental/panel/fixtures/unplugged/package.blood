@@ -10,6 +10,7 @@ Package {
             "CFArrayGetTypeID", "CFArrayGetCount", "CFArrayGetValueAtIndex",
             "CFDictionaryGetTypeID", "CFDictionaryGetValue",
             "CFBooleanGetTypeID", "CFBooleanGetValue",
+            "CFNumberGetTypeID", "CFNumberIsFloatType", "CFNumberGetType", "CFNumberGetValue",
             "CFGetTypeID", "CFStringGetTypeID", "CFStringCreateWithCString",
             "CFStringCompare", "CFRelease"
         ]

@@ -30,7 +30,7 @@ function field(name, value) {
 }
 
 BEGIN {
-    if (expected !~ /^(80|85|90|95)$/) reject()
+    if (expected !~ /^[1-9][0-9]?$/) reject()
     state = "start"
 }
 

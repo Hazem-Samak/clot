@@ -6,6 +6,7 @@ namespace limitpanel
 //   count 1 (no arguments)                          -> None: existing picker flow
 //   [--read]                                        -> bounded read-only snapshot
 //   [--review, baseline, target, opened]            -> confirmation-only change
+//   [--check-ac, 80, 85, opened]                    -> child starts AC checks
 // Every other shape fails closed with exit code 2 before any UI or power read.
 // Only the existing dialog, deadline and PowerUI helpers are reused.
 
@@ -81,11 +82,12 @@ priv fn request_mode() -> Option<u8> needs { RequestSys, PanelSys, SafetySys, Po
         .Some(v) => v,
         .None => return .Some(REQUEST_FAIL_CODE),
     }
-    match classify_request(count, first.bytes[0..first.len]) {
+    let form = classify_request(count, first.bytes[0..first.len])
+    match form {
         .Legacy => .None,
         .Invalid => .Some(REQUEST_FAIL_CODE),
         .Read => .Some(run_read_snapshot()),
-        .Review => {
+        .Review | .CheckAC => {
             let baseline = match request_arg_at(args, 2u64) {
                 .Some(v) => v,
                 .None => return .Some(REQUEST_FAIL_CODE),
@@ -99,7 +101,10 @@ priv fn request_mode() -> Option<u8> needs { RequestSys, PanelSys, SafetySys, Po
                 .None => return .Some(REQUEST_FAIL_CODE),
             }
             match parse_review_request(baseline.bytes[0..baseline.len], target.bytes[0..target.len], opened.bytes[0..opened.len]) {
-                .Some(request) => .Some(run_panel(.Some(request))),
+                .Some(request) => {
+                    if form == .CheckAC && !ac_request(request) { return .Some(REQUEST_FAIL_CODE) }
+                    .Some(run_panel(.Some(request), form == .CheckAC))
+                }
                 .None => .Some(REQUEST_FAIL_CODE),
             }
         }

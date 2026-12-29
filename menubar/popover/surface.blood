@@ -157,6 +157,17 @@ priv fn surface_bound_control(pop: Obj, tag: i64, sender: Obj) -> Option<Obj> ne
     .Some(control)
 }
 
+// Use the original deadline after dismissal too: current, choice and opened
+// are cleared on the live surface before calling AppKit. For AC, a new
+// observation during handoff invalidates even a matching percentage.
+priv fn review_ready(p: Platform, s: Surface, observed: u64, now: u64, ac: bool) -> bool {
+    if ac {
+        return p.observed_ns == observed &&
+            ac_review_eligible(s.current, p.state.stale, observed, p.surface.blocked, s.opened, now, p.state.reading)
+    }
+    allow_review(s.current, s.choice, s.opened, now, surface_ready(p, now))
+}
+
 // The Phase 10 fallback menu is monitoring-only for charge changes; the popover owns read/review.
 priv fn legacy_limit_menu() -> bool { false }
 
@@ -204,10 +215,13 @@ priv fn surface_hint(p: Platform, now: u64) -> str {
 priv fn plan_status(p: Platform, reliable: bool) -> str needs { ClotSys, PopSys, SettingsSys, std.mem.Arena } {
     if !reliable || !offered(p.surface.current) || PopSys.reminder_status() != 2 { return "" }
     let plan = read_reminder()
-    if !plan.enabled || plan.target == 0 { return "" }
+    if !plan.enabled || plan.target == 0 || reminder_encode(plan).is_none() { return "" }
     let left = PopSys.reminder_minutes_left(plan.minutes.to_i64(), plan.weekday.to_i64(), plan.target.to_i64())
     if left <= 0 || left > 10080 { return "" }
-    let estimate = minutes_to_limit(p.surface.charge_trend, p.observed_ns, p.state.reading, p.surface.current)
+    // A lower plan target uses the estimate for that exact destination. The
+    // saved-limit ETA remains separate in charge_time_hint.
+    let destination = if plan.target < p.surface.current { plan.target } else { p.surface.current }
+    let estimate = minutes_to_limit(p.surface.charge_trend, p.observed_ns, p.state.reading, destination)
     departure_hint(plan, p.state.reading, p.surface.current, .Some(left.to_u64()), estimate, reliable)
 }
 
@@ -229,6 +243,8 @@ priv fn surface_render(ptr: std.ffi.Ptr<u8>) -> bool needs { PopSys, ClotSys, Ov
         data.temperature = pack_temperature()
     }
     let reliable = limit_context_current(state.stale, p.observed_ns, p.surface.blocked, p.surface.opened, now)
+    let ac_offer = ac_review_eligible(p.surface.current, state.stale, p.observed_ns, p.surface.blocked,
+        p.surface.opened, now, state.reading)
     let time_hint = charge_time_hint(p.surface.charge_trend, state.reading, p.surface.current,
         p.observed_ns, show, reliable)
     // Avoid displaying two different charging destinations in the same view.
@@ -245,7 +261,7 @@ priv fn surface_render(ptr: std.ffi.Ptr<u8>) -> bool needs { PopSys, ClotSys, Ov
     if !add_charge_notes(header, notes) || !add_power_row(header, p.surface.live_load, flow) { return false }
     let plugged = !state.stale && state.reading.external_power == .Connected
     let page = guide_page(p.surface.guide, reliable, state.reading, p.surface.current, p.surface.blocked)
-    let .Some(view) = pop_content(header, p.observer, p.surface.current, p.surface.choice, hint, page, plugged, p.surface.blocked) else { return false }
+    let .Some(view) = pop_content(header, p.observer, p.surface.current, p.surface.choice, hint, page, plugged, p.surface.blocked, ac_offer) else { return false }
     defer ClotSys.objc_release(view)
     let .Some(vc) = surface_new(PopSys.controller_class()) else { return false }
     defer ClotSys.objc_release(vc)
@@ -259,7 +275,11 @@ priv fn surface_render(ptr: std.ffi.Ptr<u8>) -> bool needs { PopSys, ClotSys, Ov
     // The battery observation may expire before the picker, even without a notice.
     let tracks_battery = !notes.heat.is_empty() || (offered(p.surface.current) && reliable)
     let observed = if tracks_battery { p.observed_ns } else { 0u64 }
-    if next_surface_expiry(opened, observed, now) is .Some(remaining) {
+    if next_surface_expiry(opened, observed, now) is .Some(until_expiry) {
+        // Withdraw the AC offer while there is still time to open Settings.
+        let remaining = if ac_offer && until_expiry > AC_CHECK_MIN_REMAINING_NS {
+            until_expiry - AC_CHECK_MIN_REMAINING_NS
+        } else { until_expiry }
         let finished = ClotSys.clock_monotonic_ns(CLOCK_MONOTONIC_ID)
         let elapsed = if finished >= now { finished - now } else { remaining }
         let delay = if elapsed < remaining { remaining - elapsed } else { 0u64 }
@@ -409,30 +429,46 @@ priv fn surface_arguments(review: bool, s: Surface) -> Option<Obj> needs { ClotS
     .Some(arr)
 }
 
+priv fn surface_check_ac_arguments(s: Surface) -> Option<Obj> needs { ClotSys, OverviewSys, std.mem.Arena } {
+    let .Some(arr) = surface_new(OverviewSys.ns_mutable_array_cls()) else { return .None }
+    for arg in ac_check_arguments(s.opened) {
+        OverviewSys.add_object(arr, nsstr(arg))
+    }
+    .Some(arr)
+}
+
 priv fn surface_review(this: std.ffi.Ptr<u8>, sender: Obj) needs { ClotSys, PopSys, ClotLauncherSys, HostCheckSys, OverviewSys, SettingsSys, DetailSys, PowerSourcesSys, std.Unsafe, std.mem.Arena } {
     let .Some(ptr) = platform_from_self(this) else { return }
     let p = read_platform(ptr)
     let s = p.surface
     if !p.alive || p.extension_busy || p.extension_task.raw != 0 || s.reader.raw != 0 { return }
-    if surface_bound_control(s.pop, POP_REVIEW_TAG, sender) is .None { return }
+    let ac = surface_bound_control(s.pop, POP_AC_REVIEW_TAG, sender).is_some()
+    let tag = if ac { POP_AC_REVIEW_TAG } else { POP_REVIEW_TAG }
+    if surface_bound_control(s.pop, tag, sender) is .None { return }
+    let observed = p.observed_ns
     let now = ClotSys.clock_monotonic_ns(CLOCK_MONOTONIC_ID)
-    if !allow_review(s.current, s.choice, s.opened, now, surface_ready(p, now)) {
+    if !review_ready(p, s, observed, now, ac) {
         update_surface(ptr)
         return
     }
     // Keep the observer, whose context is cleared at teardown, across AppKit callbacks.
     let owner = ClotSys.objc_retain(p.observer)
     defer ClotSys.objc_release(owner)
-    let .Some(args) = surface_arguments(true, s) else { return }
+    let arguments = if ac { surface_check_ac_arguments(s) } else { surface_arguments(true, s) }
+    let .Some(args) = arguments else { return }
     defer ClotSys.objc_release(args)
     let .Some(active) = platform_from_self(this) else { return }
     let live = read_platform(active)
     if !live.alive || live.extension_busy || live.extension_task.raw != 0 || live.surface.reader.raw != 0 { return }
     if live.surface.pop.raw != s.pop.raw || live.surface.current != s.current ||
         live.surface.choice != s.choice || live.surface.opened != s.opened { return }
-    if surface_bound_control(s.pop, POP_REVIEW_TAG, sender) is .None { return }
+    if surface_bound_control(s.pop, tag, sender) is .None { return }
     let .Some(picker) = surface_control(s.pop, POP_PICKER_TAG) else { return }
-    if !visible_review_selection(s.choice, PopSys.choice_index(picker), PopSys.is_enabled(picker)) { return }
+    let keep_picker = ClotSys.objc_retain(picker)
+    defer ClotSys.objc_release(keep_picker)
+    if ac {
+        if !ac_picker_matches(PopSys.choice_index(picker), PopSys.is_enabled(picker)) { return }
+    } else if !visible_review_selection(s.choice, PopSys.choice_index(picker), PopSys.is_enabled(picker)) { return }
     if !popover_host_supported() {
         live.surface.current = CURRENT_UNSUPPORTED
         live.surface.choice = 0
@@ -442,7 +478,7 @@ priv fn surface_review(this: std.ffi.Ptr<u8>, sender: Obj) needs { ClotSys, PopS
         return
     }
     let checked = ClotSys.clock_monotonic_ns(CLOCK_MONOTONIC_ID)
-    if checked < now || !allow_review(s.current, s.choice, s.opened, checked, surface_ready(live, checked)) {
+    if checked < now || !review_ready(live, s, observed, checked, ac) {
         update_surface(active)
         return
     }
@@ -454,11 +490,14 @@ priv fn surface_review(this: std.ffi.Ptr<u8>, sender: Obj) needs { ClotSys, PopS
     write_platform(active, live)
     PopSys.animate(s.pop, false)
     PopSys.dismiss(s.pop)
+    let intact = !ac || (popover_host_supported() && PopSys.tag_value(sender) == tag && PopSys.is_enabled(sender) &&
+        ac_picker_matches(PopSys.choice_index(keep_picker), PopSys.is_enabled(keep_picker)))
     let .Some(before) = platform_from_self(this) else { return }
     let next = read_platform(before)
     let launch_time = ClotSys.clock_monotonic_ns(CLOCK_MONOTONIC_ID)
     if !next.alive || !next.extension_busy || next.extension_task.raw != 0 || next.surface.reader.raw != 0 ||
-        launch_time < checked || !allow_review(s.current, s.choice, s.opened, launch_time, surface_ready(next, launch_time)) {
+        !intact || next.surface.pop.raw != s.pop.raw || next.surface.current != 0 || next.surface.choice != 0 ||
+        next.surface.opened != 0 || launch_time < checked || !review_ready(next, s, observed, launch_time, ac) {
         next.extension_busy = false
         write_platform(before, next)
         return

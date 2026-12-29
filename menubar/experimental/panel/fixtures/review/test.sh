@@ -12,6 +12,7 @@ cp ../../choice.blood ../../limits.blood ../../request_model.blood main.blood fa
 # Keep production logic intact. Replace the entry point, service bindings,
 # library path and class name in the disposable package.
 sed -e '/^pub fn main()/,$d' \
+    -e 's/"sleep"/"fixture_wait"/' \
     -e 's/"notify_register_check"/"fixture_register"/' \
     -e 's/"notify_check"/"fixture_check"/' \
     -e 's/"notify_cancel"/"fixture_cancel"/' \
@@ -36,4 +37,4 @@ if grep -Eq ' _(IO|notify_|dlopen|posix_spawn|execv|system$|sysctlbyname|proc_|s
     exit 1
 fi
 "$work/fixture"
-echo "Offline confirmation guard ($mode): 82 scenarios passed"
+echo "Offline confirmation guard ($mode): 144 scenarios passed"

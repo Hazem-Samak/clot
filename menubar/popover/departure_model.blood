@@ -2,8 +2,9 @@ namespace clot
 
 priv const DEPARTURE_BUFFER_MINUTES: u64 = 10u64
 
-// The next scheduled occurrence is supplied by the calendar bridge. Never
-// use an estimate for another destination or change the saved setting.
+// The next scheduled occurrence is supplied by the calendar bridge. The
+// estimate must be for the plan target itself, never another destination.
+// A lower plan target may project pace without changing the saved setting.
 priv fn departure_hint(
     plan: Reminder,
     reading: BatteryReading,
@@ -28,10 +29,13 @@ priv fn departure_hint(
     if saved < target { return "Saved ${saved}% limit is below ${target}% plan" }
     if level >= target { return "${target}% plan reached" }
     if unplugged { return "Plug in to reach ${target}%" }
-    if saved != target { return "${target}% plan - saved limit is ${saved}%" }
-    if reading.charging != .Charging { return "${target}% plan - not charging" }
+    if reading.charging != .Charging {
+        if saved == target { return "${target}% plan - not charging" }
+        return "${target}% plan - saved limit is ${saved}%"
+    }
 
-    let pending = "${target}% plan - no estimate yet"
+    let pending = if saved == target { "${target}% plan - no estimate yet" }
+        else { "${target}% plan - saved limit is ${saved}%" }
     let .Some(need) = estimate else { return pending }
     if need == 0 || need > CHARGE_TREND_MAX_RAW_MINUTES || need % 5 != 0 { return pending }
     let days = ["", "Mon ", "Tue ", "Wed ", "Thu ", "Fri ", "Sat ", "Sun "]

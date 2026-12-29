@@ -36,3 +36,23 @@ test "charge time labels fit the status line for long estimates" {
     assert hint == "Charging · ≈2 hr 35 min to 95% at this rate"
     assert limit_guidance(95, 100, hint) == hint
 }
+
+test "charge time saved-limit ETA stays separate from a lower plan target" {
+    let trend = empty_charge_trend()
+    let minute = 60_000_000_000u64
+    let now = 20u64 * minute
+    observe_charge(mut trend, 10u64 * minute, guide_ac_reading(.Some(50), .Charging, .Connected))
+    observe_charge(mut trend, 15u64 * minute, guide_ac_reading(.Some(55), .Charging, .Connected))
+    observe_charge(mut trend, 20u64 * minute, guide_ac_reading(.Some(60), .Charging, .Connected))
+    let sample = guide_ac_reading(.Some(60), .Charging, .Connected)
+    let plan = Reminder { enabled: true, minutes: 510, weekday: 0, target: 80 }
+    let plan_estimate = minutes_to_limit(trend, now, sample, 80u64)
+    assert plan_estimate == .Some(20u64)
+    assert charge_time_hint(trend, sample, 90, now, true, true) == "Charging · ≈30 min to 90% at this rate"
+    assert departure_hint(plan, sample, 90, .Some(25u64), plan_estimate, true) == "80% by 08:30 - Tight"
+    // The lower plan target does not alter the saved-limit ETA.
+    assert charge_time_hint(trend, sample, 90, now, true, true) == "Charging · ≈30 min to 90% at this rate"
+    // A saved 100% limit stays without an ETA while the plan destination is supported.
+    assert charge_time_hint(trend, sample, 100, now, true, true) == ""
+    assert minutes_to_limit(trend, now, sample, 80u64) == .Some(20u64)
+}

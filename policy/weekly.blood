@@ -1,0 +1,153 @@
+namespace policy
+
+// Pure weekly occurrence layer over schedule.blood. There is no clock, calendar,
+// device, account, FFI or effect: callers supply the pre-resolved local minute,
+// weekday, zone token and explicit synthetic observation. Weekly scheduling only
+// gates weekdays and user skips, then delegates every occurrence decision
+// (lead time, exact firing minute, DST resolution, zone, wake, replay and
+// backdating) to schedule_step. Off-day or invalid-mask events leave state untouched.
+
+/// Local weekday. In a weekday mask bit 0 is Monday through bit 6 Sunday.
+@derive(Copy, Eq, Show)
+pub enum Weekday {
+    Monday,
+    Tuesday,
+    Wednesday,
+    Thursday,
+    Friday,
+    Saturday,
+    Sunday,
+}
+
+/// One-hot weekday bit in the seven-bit mask.
+pub fn weekday_bit(weekday: Weekday) -> u64 {
+    match weekday {
+        .Monday => 1u64,
+        .Tuesday => 2u64,
+        .Wednesday => 4u64,
+        .Thursday => 8u64,
+        .Friday => 16u64,
+        .Saturday => 32u64,
+        .Sunday => 64u64,
+    }
+}
+
+/// A valid mask is nonzero and uses only bits 0..=6 (Monday..Sunday).
+pub fn weekly_mask_valid(mask: u64) -> bool {
+    mask >= 1u64 && mask <= 127u64
+}
+
+/// Build a mask from explicit weekdays; duplicate days are harmless.
+pub fn weekly_mask(weekdays: [Weekday]) -> u64 {
+    let mask = 0u64
+    for weekday in weekdays {
+        mask = mask | weekday_bit(weekday)
+    }
+    mask
+}
+
+/// True only for a valid mask that includes the supplied weekday.
+pub fn weekly_day_enabled(mask: u64, weekday: Weekday) -> bool {
+    weekly_mask_valid(mask) && (mask & weekday_bit(weekday)) != 0u64
+}
+
+/// Immutable weekly rule. Occurrence identity and pre-resolved departure are supplied
+/// per occurrence so no calendar or clock is consulted.
+@derive(Copy, Eq, Show)
+pub struct WeeklyRule {
+    pub weekdays: u64,
+    pub target_pct: u64,
+    pub baseline_limit_pct: u64,
+    pub initial_level_pct: u64,
+    pub rate_pct_per_hour: u64,
+    pub buffer_min: u64,
+}
+
+/// Exact occurrence being offered: positive id, calendar weekday evidence and a
+/// pre-resolved local departure minute with opaque zone token.
+@derive(Copy, Eq, Show)
+pub struct WeeklyOccurrence {
+    pub occurrence_id: u64,
+    pub weekday: Weekday,
+    pub departure: LocalMinute,
+}
+
+/// Weekly gate results plus the shared schedule outcome for an enabled occurrence.
+/// UserSkipped is an explicit per-occurrence skip, not a cancellation of the rule.
+@derive(Copy, Eq, Show)
+pub enum WeeklyOutcome {
+    InvalidMask,
+    NotScheduled,
+    UserSkipped,
+    Scheduled(ScheduleOutcome),
+}
+
+/// Next shared schedule state plus descriptive outcome and, at most once, a proposal.
+@derive(Eq, Show)
+pub struct WeeklyDecision {
+    pub state: ScheduleState,
+    pub outcome: WeeklyOutcome,
+    pub proposal: Option<ScheduleProposal>,
+}
+
+/// Convert an enabled weekly occurrence into the shared immutable schedule config.
+/// Returns None for an invalid mask or a weekday outside the mask.
+pub fn weekly_config(rule: WeeklyRule, occurrence: WeeklyOccurrence) -> Option<ScheduleConfig> {
+    if !weekly_day_enabled(rule.weekdays, occurrence.weekday) { return .None }
+    .Some(ScheduleConfig {
+        occurrence_id: occurrence.occurrence_id,
+        departure: occurrence.departure,
+        target_pct: rule.target_pct,
+        baseline_limit_pct: rule.baseline_limit_pct,
+        initial_level_pct: rule.initial_level_pct,
+        rate_pct_per_hour: rule.rate_pct_per_hour,
+        buffer_min: rule.buffer_min,
+    })
+}
+
+priv fn weekly_plain(state: ScheduleState, outcome: WeeklyOutcome) -> WeeklyDecision {
+    WeeklyDecision { state: state.clone(), outcome, proposal: .None }
+}
+
+/// One pure deterministic simulated weekly event at a supplied local minute.
+///
+/// Precedence: invalid weekday mask -> InvalidMask; weekday not in mask -> NotScheduled;
+/// both leave state unchanged. An enabled occurrence builds the shared ScheduleConfig
+/// and delegates to schedule_step. A user skip closes only this occurrence with
+/// UserSkipped (observation.cancelled is set) so it cannot fire or be revived; a newer
+/// occurrence id can still schedule. Exact firing, early Pending, late/sleep wake,
+/// DST missing/ambiguous, changed zone, stale/unplugged/etc data, duplicate, superseded
+/// and backdated outcomes are schedule_step's unchanged results in Scheduled(...).
+pub fn weekly_step(
+    state: ScheduleState,
+    rule: WeeklyRule,
+    occurrence: WeeklyOccurrence,
+    observation: ScheduleObservation,
+    user_skipped: bool,
+) -> WeeklyDecision {
+    if !weekly_mask_valid(rule.weekdays) {
+        return weekly_plain(state, .InvalidMask)
+    }
+    let .Some(config) = weekly_config(rule, occurrence) else {
+        return weekly_plain(state, .NotScheduled)
+    }
+    let input = observation
+    if user_skipped { input.cancelled = true }
+    let decision = schedule_step(state, config, input)
+    let outcome = if user_skipped && decision.outcome == ScheduleOutcome.CancelledExplicit {
+        WeeklyOutcome.UserSkipped
+    } else {
+        WeeklyOutcome.Scheduled(decision.outcome)
+    }
+    WeeklyDecision { state: decision.state, outcome, proposal: decision.proposal }
+}
+
+/// Convenience for skipping one scheduled occurrence without cancelling future weeks.
+pub fn weekly_skip(
+    state: ScheduleState,
+    rule: WeeklyRule,
+    occurrence: WeeklyOccurrence,
+    observation: ScheduleObservation,
+) -> WeeklyDecision {
+    weekly_step(state, rule, occurrence, observation, true)
+}
