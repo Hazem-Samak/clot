@@ -45,7 +45,9 @@ battery-only edit or a different target.
 
 On 29 December a read-only probe on the test Mac observed two consistent
 85% saved and stopped AC readings ten seconds apart with a clear source
-watch, and two matching manual registrations. Lock contention and
+watch. A separate registration check found two matching manual entries.
+The administrator diagnostic also read an enabled 85% preference in the
+root context. The three observations were separate. Lock contention and
 reacquisition were checked separately. These checks did not exercise a
 power transition, confirmation or write. The two earlier supervised
 raises used different builds. The new route still needs a live trial.
@@ -186,7 +188,8 @@ on AC. It needs a separate test. Neither case enables a background writer.
 For [advanced features](advanced-charging-research.md), first establish a
 supported way to request and cancel each action. The
 [assertion review](reversible-charging.md) covers the limits of the available
-evidence. A separate [administrator diagnostic](../controller/README.md) can inspect two preference keys. Its live root scope remains unverified. Elevated access alone
+evidence. A separate [administrator diagnostic](../controller/README.md)
+reads two preference keys. Elevated access alone
 cannot establish that hardware controls are available, reversible, or safe
 when the process dies. Keep the simulated policy isolated until those
 questions are answered.

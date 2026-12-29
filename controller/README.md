@@ -31,6 +31,11 @@ Exit codes: 0 decoded, 2 invocation refused, 3 unsupported host,
 4 missing, disabled, overridden or unrecognized data. The system alarm
 bounds a stalled inspection. Any abnormal exit means unknown.
 
+On 29 December 2026, a one-shot administrator run on the supported host
+returned 85%. PowerUI and a separate registration check agreed. This was
+a read-only test of one enabled limit. Other values, overrides and writes
+remain unverified on hardware. No service was installed.
+
 `recovery.blood` is a separate **offline** record format and decision
 model. Nothing persists a record or uses a verdict to authorize a change.
 A checksum detects corruption; the caller must separately establish storage

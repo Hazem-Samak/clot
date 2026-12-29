@@ -329,7 +329,7 @@ priv fn pop_content(header: Obj, target: Obj, current: u64, selection: u64, hint
     ClotSys.set_accessibility_label(picker, picker_label)
     let picker_help = if blocked { BLOCKED_PICKER_HELP }
         else if unreadable { "Refresh to try again or check the limit in Battery Settings." }
-        else if ac_check { AC_CHECK_HELP }
+        else if ac_check { "For other limits, unplug to use the picker or open Battery Settings → Charging." }
         else if plugged && current_ready { AC_LIMIT_HINT }
         else { pop_picker_help(picker_enabled, has_hint, shown_current, status_text) }
     let .Some(picker_help_obj) = pop_nsstr(picker_help) else { return .None }
