@@ -117,7 +117,7 @@ priv fn release_surface(s: Surface, observer: Obj) needs { PopSys, ClotSys } {
 }
 
 priv fn install_surface(cls: Obj) -> bool needs { PopSys, ClotSys } {
-    for name in [c"clotOpen:", c"clotCheckedLimit:", c"clotReviewFinished:", c"clotPick:", c"clotPickShortcut:", c"clotLimitGuide:", c"clotReview:", c"clotRefreshPop:", c"clotSettingsPop:", c"clotReadFinished:", c"clotExpire:",
+    for name in [c"clotOpen:", c"clotCompareLimit:", c"clotCheckedLimit:", c"clotReviewFinished:", c"clotPick:", c"clotPickShortcut:", c"clotLimitGuide:", c"clotReview:", c"clotRefreshPop:", c"clotSettingsPop:", c"clotReadFinished:", c"clotExpire:",
         c"clotTheme:", c"clotMenuBarDisplay:", c"clotPercentageSwitch:", c"clotDetailsSwitch:", c"clotLoginSwitch:", c"clotDone:", c"clotPalette:", c"clotWindowKey:",
         c"clotPowerInterval:", c"clotPowerTick:", c"clotPowerStop:",
         c"clotAlerts:", c"clotAlertKey:", c"clotAlertStatus:", c"clotLowAlert:", c"clotLimitAlert:",
@@ -185,7 +185,7 @@ priv fn surface_focus_tag(pop: Obj) -> Option<i64> needs { PopSys } {
     if window.raw == 0u64 { return .None }
     let responder = PopSys.first_responder(window)
     if responder.raw == 0u64 { return .None }
-    for tag in [POP_PICKER_TAG, POP_REVIEW_TAG, POP_BATTERY_SETTINGS_TAG, POP_AC_REVIEW_TAG, POP_ACK_TAG] {
+    for tag in [POP_PICKER_TAG, POP_REVIEW_TAG, POP_BATTERY_SETTINGS_TAG, POP_AC_REVIEW_TAG, POP_ACK_TAG, POP_COMPARE_TAG] {
         if PopSys.find_tag(view, tag) is .Some(control) {
             if control.raw == responder.raw { return .Some(tag) }
         }
@@ -247,6 +247,7 @@ priv fn surface_hint(p: Platform, now: u64) -> str {
         }
         return registration_hint(p.surface.current, p.state.reading.external_power, p.surface.comparison)
     }
+    if p.surface.comparison.step == .Finished && p.surface.current == 0 { return "Comparison expired · Try Refresh" }
     if !offered(p.surface.current) { return "Couldn’t read charge limit · Try Refresh" }
     if !current_session(p.surface.opened, now) { return "Refresh to review a new limit" }
     if !battery_current(p.state.stale, p.observed_ns, now) { return "Refresh to check battery status" }
@@ -299,6 +300,11 @@ priv fn surface_render(ptr: std.ffi.Ptr<u8>) -> bool needs { PopSys, ClotSys, Ov
     // Avoid displaying two different charging destinations in the same view.
     let estimate = if time_hint.is_empty() { estimate_text(state.reading, minutes) } else { "" }
     let hint = if guiding && !p.surface.blocked && offered(shown_current) { "Stop guide to change limit" } else if time_hint.is_empty() { surface_hint(p, now) } else { time_hint }
+    let comparison = comparison_view(shown_current, state.reading.external_power, reliable,
+        p.surface.guide, p.surface.comparison)
+    if comparison is .Result(saved) {
+        hint = registration_status(saved, p.surface.comparison.registration)
+    }
     let (health, cycles, temp) = details_text(data)
     let heat = heat_warning(p.surface.heat, p.surface.pack_supported, state.reading,
         battery_current(state.stale, p.observed_ns, now), p.surface.heat_centi)
@@ -314,8 +320,10 @@ priv fn surface_render(ptr: std.ffi.Ptr<u8>) -> bool needs { PopSys, ClotSys, Ov
     let flow: Option<i64> = if fresh_power { p.surface.live_battery } else { .None }
     if !add_charge_notes(header, notes) || !add_power_row_with_adapter(header, p.surface.live_load, flow, adapter) { return false }
     let plugged = !state.stale && state.reading.external_power == .Connected
-    let page = guide_page(p.surface.guide, reliable, state.reading, shown_current, p.surface.blocked)
-    let .Some(view) = pop_content(header, p.observer, shown_current, p.surface.choice, hint, page, plugged, p.surface.blocked, ac_offer) else { return false }
+    let page = if p.surface.guide && !p.surface.blocked && p.surface.comparison.step == .Finished && offered(p.surface.comparison.saved) {
+        GuidePage.Compared
+    } else { guide_page(p.surface.guide, reliable, state.reading, shown_current, p.surface.blocked) }
+    let .Some(view) = pop_content(header, p.observer, shown_current, p.surface.choice, hint, page, plugged, p.surface.blocked, ac_offer, comparison) else { return false }
     defer ClotSys.objc_release(view)
     let focus_tag = surface_focus_tag(p.surface.pop)
     let .Some(vc) = surface_new(PopSys.controller_class()) else { return false }
@@ -337,7 +345,7 @@ priv fn surface_render(ptr: std.ffi.Ptr<u8>) -> bool needs { PopSys, ClotSys, Ov
     // Expiring a heat warning must never postpone the review timeout.
     let expiry = ClotSys.sel_register_name(c"clotExpire:").raw
     PopSys.cancel_timer(PopSys.base_class(), p.observer, expiry, p.surface.pop)
-    let tracked_current = offered(p.surface.current) || reported_current
+    let tracked_current = offered(p.surface.current) || reported_current || p.surface.comparison.step == .Finished
     let opened = if tracked_current { p.surface.opened } else { 0u64 }
     // The battery observation may expire before the picker, even without a notice.
     let tracks_battery = fresh_power || !notes.session.is_empty() || !notes.heat.is_empty() || (tracked_current && reliable)
@@ -419,7 +427,7 @@ priv fn surface_result(ptr: std.ffi.Ptr<u8>, task: Obj) needs { ClotSys, PopSys,
 
     // Only the first PowerUI result can enter the normal picker path. A
     // registration child can never supply a saved or selectable value.
-    let value = if valid && prior.step == .Idle { read_result(code, reason) } else { 0u64 }
+    let value = publish_limit(prior, next, code, reason, valid)
     if next.step == .Registration || next.step == .Confirm {
         let registration = next.step == .Registration
         if surface_read_arguments(registration) is .Some(args) {
@@ -435,9 +443,8 @@ priv fn surface_result(ptr: std.ffi.Ptr<u8>, task: Obj) needs { ClotSys, PopSys,
         // A missing helper cannot attest to a registration. If the second
         // PowerUI launch failed, also discard the initial observation.
         p.surface.comparison = no_comparison()
-    } else if next.step == .Finished {
-        value = next.saved
     }
+    if next.step == .Finished && offered(next.saved) { p.surface.guide = true }
     p.surface.current = value
     p.surface.choice = if offered(value) { value } else { 0u64 }
     observe_limit(mut p.surface.limit_watch, value, valid)
@@ -511,8 +518,9 @@ priv fn acknowledge_limit(this: std.ffi.Ptr<u8>, sender: Obj) needs { ClotSys, C
     }
 }
 
-// Never poll the battery limit while idle. Only a user open or refresh starts a reader.
-priv fn surface_open(ptr: std.ffi.Ptr<u8>, button: Obj, refresh: bool) needs { ClotSys, PopSys, ClotLauncherSys, HostCheckSys, StoreSys, OverviewSys, SettingsSys, DetailSys, PowerSourcesSys, AdapterSys, std.Unsafe, std.mem.Arena } {
+// Never poll the battery limit while idle. Compare is a user-requested
+// refresh with a pinned expected value and no editable result.
+priv fn surface_open(ptr: std.ffi.Ptr<u8>, button: Obj, refresh: bool, compare_saved: u64) needs { ClotSys, PopSys, ClotLauncherSys, HostCheckSys, StoreSys, OverviewSys, SettingsSys, DetailSys, PowerSourcesSys, AdapterSys, std.Unsafe, std.mem.Arena } {
     let initial = read_platform(ptr)
     if initial.extension_busy { return }
     if !refresh && initial.surface.pop.raw != 0 && PopSys.shown(initial.surface.pop) {
@@ -565,11 +573,17 @@ priv fn surface_open(ptr: std.ffi.Ptr<u8>, button: Obj, refresh: bool) needs { C
             p.surface.opened = ClotSys.clock_monotonic_ns(CLOCK_MONOTONIC_ID)
             if !p.surface.pack_supported {
                 p.surface.current = CURRENT_UNSUPPORTED
+            } else if compare_saved != 0 && (p.state.stale || !comparable_setting(compare_saved, p.state.reading.external_power)) {
+                invalidate_limit(mut p.surface)
             } else if surface_read_arguments(false) is .Some(args) {
                 defer ClotSys.objc_release(args)
                 if limit_launch_child(.Some(args)) is .Some(reader) {
                     p.surface.reader = reader
-                    p.surface.comparison.power = p.state.reading.external_power
+                    if compare_saved != 0 {
+                        p.surface.comparison = request_comparison(compare_saved)
+                    } else {
+                        p.surface.comparison.power = p.state.reading.external_power
+                    }
                     p.surface.current = 1
                     schedule_result(p.observer, reader)
                 }
@@ -744,7 +758,7 @@ fn surface_action_imp(this: std.ffi.Ptr<u8>, cmd: Sel, sender: Obj) {
         let p = read_platform(ptr)
         if !p.alive { return }
         if cmd.raw == ClotSys.sel_register_name(c"clotOpen:").raw {
-            surface_open(ptr, sender, false)
+            surface_open(ptr, sender, false, 0)
         } else if cmd.raw == ClotSys.sel_register_name(c"clotCoachMode:").raw ||
                 cmd.raw == ClotSys.sel_register_name(c"clotCoachLow:").raw ||
                 cmd.raw == ClotSys.sel_register_name(c"clotCoachHigh:").raw ||
@@ -919,9 +933,21 @@ fn surface_action_imp(this: std.ffi.Ptr<u8>, cmd: Sel, sender: Obj) {
                 }
             } else if cmd.raw == ClotSys.sel_register_name(c"clotReview:").raw {
                 surface_review(this, sender)
+            } else if cmd.raw == ClotSys.sel_register_name(c"clotCompareLimit:").raw {
+                if !p.alive || p.extension_busy || p.extension_task.raw != 0 || p.surface.reader.raw != 0 ||
+                    surface_bound_control(p.surface.pop, POP_COMPARE_TAG, sender).is_none() { return }
+                let now = ClotSys.clock_monotonic_ns(CLOCK_MONOTONIC_ID)
+                let reliable = limit_context_current(p.state.stale, p.observed_ns, p.surface.blocked, p.surface.opened, now)
+                if comparison_view(p.surface.current, p.state.reading.external_power, reliable,
+                    p.surface.guide, p.surface.comparison) != .Available {
+                    update_surface(ptr)
+                    return
+                }
+                let .Some(button) = ClotSys.button(p.status_item) else { return }
+                surface_open(ptr, button, true, p.surface.current)
             } else if cmd.raw == ClotSys.sel_register_name(c"clotRefreshPop:").raw {
                 let .Some(button) = ClotSys.button(p.status_item) else { return }
-                surface_open(ptr, button, true)
+                surface_open(ptr, button, true, 0)
             } else if cmd.raw == ClotSys.sel_register_name(c"clotHistory:").raw {
                 surface_history(ptr)
             } else if cmd.raw == ClotSys.sel_register_name(c"clotSettingsPop:").raw {

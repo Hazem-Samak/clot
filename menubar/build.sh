@@ -354,7 +354,7 @@ test_mode() {
     cp "$REPO/menubar/popover/connected_tests.blood" "$STAGE/"
     cp "$WORK/src/package.blood" "$REPO/battery.blood" "$STAGE/"
     cp "$REPO/menubar/popover/charge_time.blood" "$REPO/menubar/popover/charge_time_hint_tests.blood" "$STAGE/"
-    test_suite 503
+    test_suite 508
     # Keep the simulated policy in its own package, outside all app and CLI builds.
     STAGE="$WORK/policy-tests"; mkdir "$STAGE"
     for f in package policy policy_tests engine engine_tests thermal thermal_matrix_tests \

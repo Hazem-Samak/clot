@@ -445,3 +445,72 @@ test "interruption or power change discards a registration comparison" {
         assert next_comparison(step, 195, 1, .Connected, false) == start
     }
 }
+
+test "comparison action requires an open guide and reliable offered 80 through 95 on AC" {
+    for n in 0..1101 {
+        let expected = if n == 80 || n == 85 || n == 90 || n == 95 { ComparisonView.Available } else { ComparisonView.Hidden }
+        assert comparison_view(n, .Connected, true, true, no_comparison()) == expected
+        assert comparison_view(n, .Connected, true, false, no_comparison()) == .Hidden
+        assert comparison_view(n, .Connected, false, true, no_comparison()) == .Hidden
+        assert comparison_view(n, .Disconnected, true, true, no_comparison()) == .Hidden
+        assert comparison_view(n, .Unknown, true, true, no_comparison()) == .Hidden
+    }
+}
+
+test "manual check requires the displayed PowerUI value before and after registration" {
+    for n in [80u64, 85u64, 90u64, 95u64] {
+        let request = request_comparison(n)
+        let read = next_comparison(request, n.to_i32(), 1, .Connected, true)
+        assert read.step == .Registration
+        let verify = next_comparison(read, 195, 1, .Connected, true)
+        assert verify.step == .Confirm
+        for code in 0..256 {
+            let initial = next_comparison(request, code.to_i32(), 1, .Connected, true)
+            let done = next_comparison(verify, code.to_i32(), 1, .Connected, true)
+            assert (initial.step == .Registration) == (code == n)
+            assert (done.step == .Finished) == (code == n)
+            assert publish_limit(request, initial, code.to_i32(), 1, true) == 0
+            assert publish_limit(verify, done, code.to_i32(), 1, true) == 0
+        }
+        for stage in [request, read, verify] {
+            assert next_comparison(stage, n.to_i32(), 1, .Disconnected, true) == no_comparison()
+            assert next_comparison(stage, n.to_i32(), 1, .Connected, false) == no_comparison()
+            assert comparison_view(n, .Connected, true, true, stage) == .Hidden
+        }
+        assert next_comparison(request, n.to_i32(), 2, .Connected, true) == no_comparison()
+        assert next_comparison(verify, n.to_i32(), 2, .Connected, true) == no_comparison()
+    }
+}
+
+test "no registration exit code can prime a picker or arm an AC check" {
+    let first = next_comparison(request_comparison(80), 80, 1, .Connected, true)
+    for code in 0..256 {
+        let verify = next_comparison(first, code.to_i32(), 1, .Connected, true)
+        let result = next_comparison(verify, 80, 1, .Connected, true)
+        assert result.registration == registered_level(code.to_i32(), 1)
+        assert publish_limit(first, verify, code.to_i32(), 1, true) == 0
+        let saved = publish_limit(verify, result, 80, 1, true)
+        assert saved == 0 && !offered(saved)
+        assert comparison_view(saved, .Connected, true, true, result) == .Result(80)
+        assert comparison_view(saved, .Connected, true, false, result) == .Result(80)
+        assert comparison_view(saved, .Connected, false, true, result) == .Hidden
+        assert comparison_view(saved, .Disconnected, true, true, result) == .Hidden
+        assert comparison_view(85, .Connected, true, true, result) == .Hidden
+    }
+}
+
+test "ordinary reads preserve the picker and separate non-picker encoding" {
+    for n in [80i32, 85i32, 90i32, 95i32, 100i32] {
+        let first = next_comparison(no_comparison(), n, 1, .Connected, true)
+        assert first == no_comparison()
+        assert publish_limit(no_comparison(), first, n, 1, true) == n.to_u64()
+        assert publish_limit(no_comparison(), first, n, 1, false) == 0
+    }
+    let first = next_comparison(no_comparison(), 195, 1, .Connected, true)
+    let confirm = next_comparison(first, 205, 1, .Connected, true)
+    let final = next_comparison(confirm, 195, 1, .Connected, true)
+    assert publish_limit(confirm, final, 195, 1, true) == 1075
+    assert comparison_view(0, .Connected, true, true, final) == .Hidden
+    assert next_comparison(request_comparison(100), 100, 1, .Connected, true) == no_comparison()
+    assert next_comparison(request_comparison(1075), 195, 1, .Connected, true) == no_comparison()
+}

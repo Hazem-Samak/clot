@@ -31,6 +31,7 @@ priv enum GuidePage {
     ChargingAtLimit,
     AboveLimit,
     Reported,
+    Compared,
     Recovery,
 }
 
@@ -60,6 +61,13 @@ priv const GUIDE_RECOVERY_TITLE: str = "Did the limit change?"
 priv const GUIDE_RECOVERY_BODY: str = "The change may have taken effect.\nOpen Battery Settings and choose\nCharging to check the saved limit."
 priv const GUIDE_RECOVERY_RETRY_TITLE: str = "After checking"
 priv const GUIDE_RECOVERY_RETRY_BODY: str = "Clot won’t retry the change.\nAfter checking, choose\n“I Checked the Limit”."
+priv const COMPARE_TITLE: str = "Compare with macOS"
+priv const COMPARE_HELP: str = "Check the saved limit against macOS registration. This won’t change charging."
+priv const GUIDE_COMPARED_TITLE: str = "What the readings mean"
+priv const GUIDE_COMPARED_BODY: str = "Clot checks the saved limit twice.\nRegistration shows what macOS listed.\nNeither proves where charging stops."
+priv const GUIDE_DELAY_TITLE: str = "If the limits differ"
+priv const GUIDE_DELAY_BODY: str = "Registration can lag after a change.\nCheck again later. Don’t repeat a\nchange based on this result alone."
+
 priv const GUIDE_REPORTED_TITLE: str = "View-only limit"
 priv const GUIDE_REPORTED_BODY: str = "Clot read a saved limit that is not a\npicker choice. It does not confirm\nwhich limit macOS enforces."
 priv const GUIDE_REPORTED_CHECK_TITLE: str = "Check Battery Settings"
@@ -113,7 +121,11 @@ priv fn registration_hint(current: u64, power: ExternalPower, comparison: LimitC
     let .Some(saved) = reported_limit(current) else { return "" }
     if comparison.step != .Finished || comparison.saved != current || comparison.power != power ||
         power == .Unknown { return REPORTED_LIMIT_STATUS }
-    match comparison.registration {
+    registration_status(saved, comparison.registration)
+}
+
+priv fn registration_status(saved: u64, registration: Registration) -> str {
+    match registration {
         .Unknown => REPORTED_LIMIT_STATUS,
         .Absent => "View only · No limit registered",
         .Level(n) => {

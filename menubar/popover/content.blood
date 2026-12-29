@@ -64,6 +64,7 @@ priv const POP_LIMITS: [u64; 5] = [80u64, 85u64, 90u64, 95u64, 100u64]
 priv const POP_PICKER_TAG: i64 = 11211i64
 priv const POP_REVIEW_TAG: i64 = 11212i64
 priv const POP_BATTERY_SETTINGS_TAG: i64 = 11213i64
+priv const POP_COMPARE_TAG: i64 = 11216i64
 priv const POP_ACK_TAG: i64 = 11215i64
 priv const POP_AC_REVIEW_TAG: i64 = 11214i64
 
@@ -274,6 +275,10 @@ priv fn add_limit_guide(page: GuidePage, root: Obj, top: f64, height: f64, dark:
         return add_guide_section(root, charge_top, height, GUIDE_RECOVERY_TITLE, GUIDE_RECOVERY_BODY, head, body, pal) &&
             add_guide_section(root, limits_top, height, GUIDE_RECOVERY_RETRY_TITLE, GUIDE_RECOVERY_RETRY_BODY, head, body, pal)
     }
+    if page == .Compared {
+        return add_guide_section(root, charge_top, height, GUIDE_COMPARED_TITLE, GUIDE_COMPARED_BODY, head, body, pal) &&
+            add_guide_section(root, limits_top, height, GUIDE_DELAY_TITLE, GUIDE_DELAY_BODY, head, body, pal)
+    }
     if page == .Reported {
         return add_guide_section(root, charge_top, height, GUIDE_REPORTED_TITLE, GUIDE_REPORTED_BODY, head, body, pal) &&
             add_guide_section(root, limits_top, height, GUIDE_REPORTED_CHECK_TITLE, GUIDE_REPORTED_CHECK_BODY, head, body, pal)
@@ -302,15 +307,20 @@ priv fn add_limit_guide(page: GuidePage, root: Obj, top: f64, height: f64, dark:
 /// power values, offers no choice or Return shortcut, and shows the Battery Settings button.
 /// ac_offer: caller-validated paused 80% AC state with >15s left on the original
 /// deadlines; replaces the settings link with the separate ClotLimit AC self-check action.
-priv fn pop_content(header: Obj, target: Obj, current: u64, selection: u64, hint: str, page: GuidePage, plugged: bool, blocked: bool, ac_offer: bool) -> Option<Obj> needs { ClotSys, OverviewSys, PopSys, std.mem.Arena } {
+priv fn pop_content(header: Obj, target: Obj, current: u64, selection: u64, hint: str, page: GuidePage, plugged: bool, blocked: bool, ac_offer: bool, comparison: ComparisonView) -> Option<Obj> needs { ClotSys, OverviewSys, PopSys, std.mem.Arena } {
     if header.raw == 0u64 || target.raw == 0u64 { return .None }
     let tok = ClotSys.pool_push()
     defer pop_pool_opt(tok)
 
     // Blocked recovery never trusts stale saved-limit, selection or power values:
     // it offers no choice, shows no estimate, and routes to Battery Settings.
-    let shown_current = if blocked { 0u64 } else { current }
-    let unreadable = !blocked && current == 0
+    // A dedicated check never shares a value with the picker or AC review.
+    let compared = match comparison {
+        .Result(n) => if !blocked && plugged && comparable_setting(n, .Connected) { n } else { 0u64 },
+        _ => 0u64,
+    }
+    let shown_current = if blocked || compared != 0 { 0u64 } else { current }
+    let unreadable = !blocked && shown_current == 0
     let reported = reported_limit(shown_current).is_some()
     let shown_selection = if blocked || unreadable || reported { 0u64 } else { selection }
     let current_ready = offered(shown_current)
@@ -443,6 +453,7 @@ priv fn pop_content(header: Obj, target: Obj, current: u64, selection: u64, hint
     // --- Charge-limit row text -------------------------------------------------------------
     let .Some(row_title) = pop_nsstr("Charge Limit") else { return .None }
     let guide = shown_page != .Closed
+    let compare = comparison == .Available && guide && plugged && !blocked && comparable_setting(shown_current, .Connected)
     let icon = if guide { "info.circle.fill" } else { "info.circle" }
     let info_label = if guide { "Hide charging guide" } else { "Show charging guide" }
     let guide_help = if blocked { "Show or hide steps to verify the saved limit (⌘I)." }
@@ -450,8 +461,9 @@ priv fn pop_content(header: Obj, target: Obj, current: u64, selection: u64, hint
         else { POP_GUIDE_HELP }
     let .Some(info) = pop_footer_button("", icon, target, ClotSys.sel_register_name(c"clotLimitGuide:"), font_label, secondary_color, "i", info_label, guide_help) else { return .None }
     PopSys.set_bordered(info, false)
-    let current_text = pop_current_text(shown_current)
-    let current_a11y_text = pop_current_a11y(shown_current)
+    let label_value = if compared != 0 { compared } else { shown_current }
+    let current_text = pop_current_text(label_value)
+    let current_a11y_text = pop_current_a11y(label_value)
     let .Some(current_obj) = pop_nsstr(current_text) else { return .None }
     let .Some(current_a11y) = pop_nsstr(current_a11y_text) else { return .None }
     let current_color = if current_ready { if dark { palette.glow_red } else { palette.clot_crimson } }
@@ -502,6 +514,8 @@ priv fn pop_content(header: Obj, target: Obj, current: u64, selection: u64, hint
     cursor += POP_STATUS_HEIGHT
     let guide_top = cursor + 4.0f64
     if guide { cursor += POP_GUIDE_HEIGHT }
+    let compare_top = cursor + 4.0f64
+    if compare { cursor += review_h + 4.0f64 }
     cursor += POP_GAP_STATUS_DIVIDER
     let divider_top = cursor
     cursor += POP_DIVIDER_HEIGHT
@@ -558,30 +572,34 @@ priv fn pop_content(header: Obj, target: Obj, current: u64, selection: u64, hint
     OverviewSys.set_frame(review, move review_frame)
     OverviewSys.add_subview(root, review)
 
-    if blocked {
-        let .Some(title) = pop_nsstr("I Checked the Limit…") else {
+    if blocked || compare {
+        let action = if blocked { c"clotCheckedLimit:" } else { c"clotCompareLimit:" }
+        let caption = if blocked { "I Checked the Limit…" } else { COMPARE_TITLE }
+        let tip = if blocked { "Confirm that you checked Battery Settings. No charging change will be made." } else { COMPARE_HELP }
+        let .Some(title) = pop_nsstr(caption) else {
             ClotSys.objc_release(root)
             return .None
         }
-        let .Some(ack) = PopSys.popui_button_with_title(button_cls, title, target, ClotSys.sel_register_name(c"clotCheckedLimit:").raw) else {
+        let .Some(extra) = PopSys.popui_button_with_title(button_cls, title, target, ClotSys.sel_register_name(action).raw) else {
             ClotSys.objc_release(root)
             return .None
         }
-        PopSys.tag_control(ack, POP_ACK_TAG)
-        PopSys.popui_set_bezel_style(ack, POP_BEZEL_PUSH)
-        ClotSys.set_font(ack, font_label)
-        ClotSys.set_enabled(ack, true)
-        PopSys.popui_set_accessibility_element(ack, true)
-        ClotSys.set_accessibility_label(ack, title)
-        let .Some(help) = pop_nsstr("Confirm that you checked Battery Settings. No charging change will be made.") else {
+        PopSys.tag_control(extra, if blocked { POP_ACK_TAG } else { POP_COMPARE_TAG })
+        PopSys.popui_set_bezel_style(extra, POP_BEZEL_PUSH)
+        ClotSys.set_font(extra, font_label)
+        ClotSys.set_enabled(extra, true)
+        PopSys.popui_set_accessibility_element(extra, true)
+        ClotSys.set_accessibility_label(extra, title)
+        let .Some(help) = pop_nsstr(tip) else {
             ClotSys.objc_release(root)
             return .None
         }
-        ClotSys.set_tooltip(ack, help)
-        PopSys.popui_set_accessibility_help(ack, help)
-        let frame = overview_rect(POP_MARGIN, acknowledgment_top, POP_CONTENT_WIDTH, review_h, total_h)
-        OverviewSys.set_frame(ack, move frame)
-        OverviewSys.add_subview(root, ack)
+        ClotSys.set_tooltip(extra, help)
+        PopSys.popui_set_accessibility_help(extra, help)
+        let top = if blocked { acknowledgment_top } else { compare_top }
+        let frame = overview_rect(POP_MARGIN, top, POP_CONTENT_WIDTH, review_h, total_h)
+        OverviewSys.set_frame(extra, move frame)
+        OverviewSys.add_subview(root, extra)
     }
 
     let status_frame = overview_rect(POP_MARGIN, status_top, POP_CONTENT_WIDTH, POP_STATUS_HEIGHT, total_h)

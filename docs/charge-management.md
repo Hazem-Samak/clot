@@ -66,6 +66,20 @@ and disabled. The second line shows a separate check:
 - **No limit registered** — macOS explicitly returned an empty list twice.
 - **Registration unknown** — Clot could not verify the registration.
 
+On AC, you can also check a **Saved** value of 80%, 85%, 90% or 95%.
+Open the charging guide (⌘I) and choose **Compare with macOS**. For
+example, after choosing 85% in Battery Settings, you might see **Saved
+85%** and **macOS registered 75% instead**. The setting and registration
+can update at different times. Check again later without repeating the
+change. An empty or unknown registration cannot confirm recovery.
+
+The action starts a fresh ten-second check. Both new limit reads must
+match the value you saw before clicking. The result hides the selection
+and cannot start an AC review, supply a limit alert or project charging
+time. **Refresh** (⌘R) returns to the ordinary controls. The registration
+reader accepts values from 1% through 99%, so the check is unavailable
+at 100%. On battery macOS can withdraw the registration.
+
 A temporary, unprivileged `ClotRegistration` process runs the fixed
 `/usr/bin/pmset -g battlimit` query twice. It accepts only two matching
 manual entries with the expected flags in each response, or two explicit
@@ -91,10 +105,20 @@ Battery Settings displayed the slider at 80% and the caption at 0%.
 
 After reconnecting, ten observations over two minutes found both
 registrations at 75%. PowerUI agreed in four checks. The battery was
-at 85%, with charging off and a fresh reading of −231 mA on AC. This
-establishes registration on this Mac. It does not prove a charging
-cutoff at 75%, cancellation, recovery or compatibility with another OS.
-The experiment's writer is absent from all app builds.
+at 85%, with charging off and a fresh reading of −231 mA on AC.
+
+A further 44 minutes and 13 seconds on AC yielded 89 samples spanning
+49 distinct battery updates. PowerUI and both registrations agreed at
+75% throughout the sampled interval. The displayed level fell from
+85% to 75%. Both current readings were −1,649 mA on the first 75%
+sample, then −24 mA, then 0 mA on three distinct updates one minute
+apart. No sample showed charging or a level below 75%. Pack temperature
+ranged from 22.09 °C to 25.50 °C.
+
+This run showed the battery settling at 75% **from above**. It cannot
+establish a charging cutoff from below, prolonged holding, recovery to
+85%, control ownership or behavior on a different system. The experiment's
+writer is absent from all app builds.
 
 ### Interrupted reviews
 

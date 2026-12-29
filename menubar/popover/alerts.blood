@@ -123,6 +123,7 @@ priv fn invalidate_limit(mut s: Surface) {
     s.opened = 0
     s.current = 0
     s.choice = 0
+    if s.comparison.step == .Finished { s.guide = false }
     s.comparison = no_comparison()
 }
 
