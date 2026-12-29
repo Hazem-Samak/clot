@@ -103,6 +103,26 @@ _notify_check
 _notify_get_state
 _notify_register_check" ] || die "unexpected panel notification imports"
 }
+# Only the popover preview can cross-check an external, view-only limit.
+# Keep the fixed pmset bridge out of the parent and the charge-control panel.
+stage_registration() {
+    STAGE="$WORK/registration"; mkdir "$STAGE"
+    source_dir="$REPO/menubar/experimental/registration"
+    for unit in main.blood safety.blood package.blood registration.blood registration.c; do
+        cp "$source_dir/$unit" "$STAGE/"
+    done
+    run blood check
+    run blood lint
+    reader="$WORK/out/ClotRegistration"
+    run blood build --release -o "$reader"
+    check_local_only "$reader" 0
+    check_charge_boundary registration "$reader"
+    nm -u "$reader" > "$WORK/registration-imports" || die "cannot inspect registration reader"
+    if grep -Eq '_(IO[A-Z]|CFPreferences|SMJob|Authorization|notify_|setuid|seteuid|setgid|setegid|system$|popen|exec[vle]|posix_spawnp|fork|dlopen|objc_msgSend|NSTask)' "$WORK/registration-imports"; then
+        die "unexpected registration reader import"
+    fi
+    grep -Eq '(^|[[:space:]])_posix_spawn$' "$WORK/registration-imports" || die "missing fixed registration query"
+}
 stage_test() {
     STAGE="$WORK/src"; mkdir "$STAGE"
     for f in battery.blood menubar/presentation.blood menubar/state.blood menubar/presentation_tests.blood menubar/state_tests.blood; do
@@ -229,6 +249,13 @@ install() {
         plutil -replace CFBundleShortVersionString -string "$VERSION" "$NEW/Contents/Info.plist"
         plutil -replace CFBundleVersion -string "$BUILD" "$NEW/Contents/Info.plist"
     fi
+    if [ "$POPOVER" = 1 ]; then
+        registration="$NEW/Contents/MacOS/ClotRegistration"
+        cp "$WORK/out/ClotRegistration" "$registration"
+        chmod 755 "$registration"
+        codesign --force --sign - --identifier "$ID.registration" --timestamp=none "$registration"
+        codesign --verify --strict "$registration"
+    fi
     codesign --force --sign - --identifier "$ID" --timestamp=none "$NEW" || die "ad-hoc codesign failed"
     codesign --verify --deep --strict --verbose=2 "$NEW" || die "codesign verify failed"
     check_dest
@@ -271,6 +298,16 @@ test_charge_guard() {
     charge_panel='PowerUISmartChargeClient setMCLLimit:error:'
     charge_expect 0 parent 'Clot NSApplication'
     charge_expect 0 panel "$charge_panel"
+    charge_query='/usr/bin/pmset
+battlimit'
+    charge_expect 0 registration "$charge_query"
+    charge_expect 1 registration '/usr/bin/pmset'
+    charge_expect 1 registration 'battlimit'
+    charge_expect 1 registration "$charge_query
+$charge_panel"
+    charge_expect 1 parent "$charge_query"
+    charge_expect 1 panel "$charge_panel
+$charge_query"
     charge_expect 2 invalid 'Clot'
     charge_expect 1 parent ''
     charge_expect 1 panel 'PowerUISmartChargeClient'
@@ -320,7 +357,7 @@ test_mode() {
     cp "$REPO/menubar/popover/connected_tests.blood" "$STAGE/"
     cp "$WORK/src/package.blood" "$REPO/battery.blood" "$STAGE/"
     cp "$REPO/menubar/popover/charge_time.blood" "$REPO/menubar/popover/charge_time_hint_tests.blood" "$STAGE/"
-    test_suite 498
+    test_suite 503
     # Keep the simulated policy in its own package, outside all app and CLI builds.
     STAGE="$WORK/policy-tests"; mkdir "$STAGE"
     for f in package policy policy_tests engine engine_tests thermal thermal_matrix_tests \
@@ -336,6 +373,7 @@ test_mode() {
         cp "$REPO/controller/$f.blood" "$STAGE/"
     done
     test_suite 20
+    sh "$REPO/menubar/experimental/registration/fixtures/test.sh"
     sh "$REPO/controller/fixtures/test.sh"
     sh "$REPO/controller/fixtures/record-store/test.sh"
     run blood build --release -o "$WORK/ClotInspect"
@@ -391,6 +429,7 @@ build_mode() {
     check_local_only "$WORK/out/Clot" "$POPOVER"
     check_charge_boundary parent "$WORK/out/Clot"
     if [ "$EXPERIMENT" = 1 ]; then stage_panel; fi
+    if [ "$POPOVER" = 1 ]; then stage_registration; fi
     install "$WORK/out/Clot"
     printf 'built: %s\n' "$OUT"
 }

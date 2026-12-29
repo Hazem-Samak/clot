@@ -49,10 +49,13 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 cp /usr/bin/true "$APP/Contents/MacOS/Clot"
-chmod 755 "$APP/Contents/MacOS/Clot"
+cp /usr/bin/true "$APP/Contents/MacOS/ClotRegistration"
+chmod 755 "$APP/Contents/MacOS/Clot" "$APP/Contents/MacOS/ClotRegistration"
 printf 'test license\n' > "$APP/Contents/Resources/LICENSE"
 printf 'test notices\n' > "$APP/Contents/Resources/THIRD_PARTY_NOTICES.md"
 printf 'test font license\n' > "$APP/Contents/Resources/Fonts/OFL.txt"
+codesign --force --sign - "$APP/Contents/MacOS/ClotRegistration" >/dev/null 2>&1 \
+    || { printf 'cannot ad-hoc sign fixture ClotRegistration\n' >&2; exit 1; }
 codesign --force --sign - "$APP" >/dev/null 2>&1 || { printf 'cannot ad-hoc sign fixture\n' >&2; exit 1; }
 codesign --verify --deep --strict "$APP" >/dev/null 2>&1 || { printf 'fixture signature does not verify\n' >&2; exit 1; }
 
@@ -262,6 +265,103 @@ expect_fail "refuse non-image file at output path" "not a disk image" \
 [ "$(sha "$OUT/$DMG")" = "$dmg_before" ] && ok "foreign output file preserved" \
     || bad "foreign output file changed"
 
+# --- mock notarization nested ClotRegistration identity checks ---------------
+# No real Developer ID signature, notary service or disk image is used here.
+# Fake codesign/xcrun let nested ClotRegistration checks run and fail closed
+# before any staging, hdiutil create or notary submission.
+MOCKBIN="$TMP/notary-mock-bin"
+NOTARY_APP="$TMP/notary-mock-app/Clot.app"
+NOTARY_OUT="$TMP/notary-mock-out"
+mkdir -p "$MOCKBIN" "$TMP/notary-mock-app"
+ditto "$APP" "$NOTARY_APP"
+cat > "$MOCKBIN/codesign" <<'EOF'
+#!/bin/sh
+case $1 in
+    --verify) exit 0 ;;
+    -dv)
+        p=$3
+        [ -z "${MOCK_CODESIGN_LOG:-}" ] || printf '%s\n' "$p" >> "$MOCK_CODESIGN_LOG"
+        case $p in
+            */ClotRegistration)
+                case ${MOCK_REGISTRATION_MODE-valid} in
+                    adhoc) printf 'Signature=adhoc\n' ;;
+                    authority)
+                        printf 'Authority=Apple Development: Test (TEAMID)\n'
+                        printf '(runtime)\n'
+                        printf 'Timestamp=2026-12-30 00:00:00\n' ;;
+                    runtime)
+                        printf 'Authority=Developer ID Application: Test (TEAMID)\n'
+                        printf 'Timestamp=2026-12-30 00:00:00\n' ;;
+                    timestamp)
+                        printf 'Authority=Developer ID Application: Test (TEAMID)\n'
+                        printf '(runtime)\n' ;;
+                    *)
+                        printf 'Authority=Developer ID Application: Test (TEAMID)\n'
+                        printf '(runtime)\n'
+                        printf 'Timestamp=2026-12-30 00:00:00\n' ;;
+                esac ;;
+            *)
+                printf 'Authority=Developer ID Application: Test (TEAMID)\n'
+                printf '(runtime)\n'
+                printf 'Timestamp=2026-12-30 00:00:00\n' ;;
+        esac
+        exit 0 ;;
+esac
+exit 97
+EOF
+cat > "$MOCKBIN/xcrun" <<'EOF'
+#!/bin/sh
+[ "$1" = --find ] || exit 96
+exit 1
+EOF
+chmod +x "$MOCKBIN/codesign" "$MOCKBIN/xcrun"
+
+notary_mock() {
+    label=$1; needle=$2; mode=$3; shift 3
+    log="$TMP/notary-mock.log"
+    if PATH="$MOCKBIN:$PATH" MOCK_REGISTRATION_MODE="$mode" MOCK_CODESIGN_LOG="$TMP/mock-codesign.log" \
+        sh "$BUILD" --app "$NOTARY_APP" --output "$NOTARY_OUT" --version "$VERSION" \
+        --sign "Developer ID Application: Test (TEAMID)" --notarize "$@" >"$log" 2>&1; then
+        bad "$label (command succeeded)"
+    elif [ -n "$needle" ] && ! grep -F "$needle" "$log" >/dev/null 2>&1; then
+        fail "$label (unexpected error)" "$(cat "$log")"
+    else
+        ok "$label"
+    fi
+}
+
+notary_mock "notarization refuses ad-hoc ClotRegistration" \
+    "ClotRegistration is ad-hoc signed" adhoc
+notary_mock "notarization refuses ClotRegistration without Developer ID authority" \
+    "ClotRegistration is not signed with a Developer ID Application certificate" authority
+notary_mock "notarization refuses ClotRegistration without hardened runtime" \
+    "ClotRegistration is missing hardened runtime" runtime
+notary_mock "notarization refuses ClotRegistration without secure timestamp" \
+    "ClotRegistration is missing a secure timestamp" timestamp
+
+rm -f "$TMP/mock-codesign.log"
+notary_mock "notarization accepts valid nested ClotRegistration through identity checks" \
+    "xcrun notarytool not found" valid
+grep -Fqx "$NOTARY_APP/Contents/MacOS/ClotRegistration" "$TMP/mock-codesign.log" 2>/dev/null \
+    && ok "notarization checked nested ClotRegistration identity" \
+    || bad "notarization did not inspect nested ClotRegistration"
+
+SYMLINK_APP="$TMP/notary-symlink-app/Clot.app"
+mkdir -p "$TMP/notary-symlink-app"
+ditto "$APP" "$SYMLINK_APP"
+rm "$SYMLINK_APP/Contents/MacOS/ClotRegistration"
+ln -s Clot "$SYMLINK_APP/Contents/MacOS/ClotRegistration"
+if PATH="$MOCKBIN:$PATH" MOCK_REGISTRATION_MODE=valid \
+    sh "$BUILD" --app "$SYMLINK_APP" --output "$NOTARY_OUT" --version "$VERSION" \
+    --sign "Developer ID Application: Test (TEAMID)" --notarize >"$TMP/notary-symlink.log" 2>&1; then
+    bad "notarization with symlinked ClotRegistration succeeded"
+elif grep -F "ClotRegistration is not a regular executable file" "$TMP/notary-symlink.log" >/dev/null 2>&1; then
+    ok "notarization refuses symlinked ClotRegistration"
+else
+    fail "notarization with symlinked ClotRegistration failed unexpectedly" "$(cat "$TMP/notary-symlink.log")"
+fi
+[ ! -e "$NOTARY_OUT" ] && ok "mock notarization refusals created no output directory" \
+    || bad "mock notarization refusal created output directory"
 if [ "$FAIL" -ne 0 ]; then
     printf '%d passed, %d failed\n' "$PASS" "$FAIL" >&2
     exit 1

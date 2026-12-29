@@ -74,6 +74,7 @@ cat > "$WORK/fakebin/otool" <<'EOF'
 case ${2##*/} in
     Clot) file=${FIXTURE_MAIN_OTOOL_FILE:-}; rc=${FIXTURE_MAIN_OTOOL_EXIT:-0} ;;
     ClotLimit) file=${FIXTURE_LIMIT_OTOOL_FILE:-}; rc=${FIXTURE_LIMIT_OTOOL_EXIT:-0} ;;
+    ClotRegistration) file=${FIXTURE_REGISTRATION_OTOOL_FILE:-}; rc=${FIXTURE_REGISTRATION_OTOOL_EXIT:-0} ;;
     *) exit 96 ;;
 esac
 cat "${file:-${0%/*}/valid}" || exit 96
@@ -143,9 +144,23 @@ chmod +x "$TOOLS/blood" "$REPO2/tools with spaces/blood" "$REPO2/packaging/build
 cat > "$REPO2/menubar/build.sh" <<'EOF'
 #!/bin/sh
 [ "$(command -v blood)" = "$EXPECT_BLOOD" ] || { printf 'wrong blood on PATH: %s\n' "$(command -v blood)" >&2; exit 97; }
+registration=0
 case " $* " in
-    *" --popover "*) app=build/Phase-10/Clot.app id=local.clot.menubar.preview10 ver=0.12.1 bld=121 limit=1 icon=1 ;;
-    *) app=build/Clot.app id=local.clot.menubar ver=0.4.0 bld=4 limit=0 icon=1 ;;
+    *" --test "*) exit 0 ;;
+    *" --popover "*)
+        app=build/Phase-10/Clot.app id=local.clot.menubar.preview10 ver=0.12.1 bld=121 limit=1 icon=1 registration=1 ;;
+    *" --preview "*)
+        app=build/Phase-9/Clot.app id=local.clot.menubar.preview9 ver=0.9.1 bld=91 limit=1 icon=0 ;;
+    *" --experimental "*)
+        app=build/Phase-8.6/Clot.app id=local.clot.menubar.preview86 ver=0.8.6 bld=86 limit=1 icon=0 ;;
+    *)
+        app=build/Clot.app id=local.clot.menubar ver=0.4.0 bld=4 limit=0 icon=1 ;;
+esac
+case " $* " in
+    *" --popover "*) ;;
+    *" --preview "*) [ "${FIXTURE_REGISTRATION_OUTSIDE-}" = preview ] && registration=1 ;;
+    *" --experimental "*) [ "${FIXTURE_REGISTRATION_OUTSIDE-}" = experimental ] && registration=1 ;;
+    *) [ "${FIXTURE_REGISTRATION_OUTSIDE-}" = 1 ] && registration=1 ;;
 esac
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/Fonts"
@@ -182,6 +197,26 @@ if [ "$limit" = 1 ]; then
         printf 'Identifier=%s\n' "${FIXTURE_LIMIT_ID-${id}.limit}"
         printf '%s\n' "${FIXTURE_LIMIT_SIG-Signature=adhoc}"
     } > "$lp.sig"
+fi
+if [ "$registration" = 1 ]; then
+    rp="$app/Contents/MacOS/ClotRegistration"
+    if [ "${FIXTURE_REGISTRATION_MISSING-}" != 1 ]; then
+        case "${FIXTURE_REGISTRATION_KIND-regular}" in
+            symlink) ln -s Clot "$rp" ;;
+            directory) mkdir "$rp" ;;
+            non-exec)
+                printf '#!/bin/sh\nexit 0\n' > "$rp"
+                chmod 644 "$rp" ;;
+            *)
+                printf '#!/bin/sh\nexit 0\n' > "$rp"
+                chmod 755 "$rp" ;;
+        esac
+        printf '%s\n' "${FIXTURE_REGISTRATION_ARCH-arm64}" > "$rp.arch"
+        {
+            printf 'Identifier=%s\n' "${FIXTURE_REGISTRATION_ID-${id}.registration}"
+            printf '%s\n' "${FIXTURE_REGISTRATION_SIG-Signature=adhoc}"
+        } > "$rp.sig"
+    fi
 fi
 exit 0
 EOF
@@ -234,9 +269,9 @@ if ! fixture_env "$REPO2/packaging/build-local.sh" --offline --popover >"$WORK/p
     cat "$WORK/popover.log" >&2
     fail "popover fixture should verify"
 fi
-grep -q 'local.clot.menubar.preview10 0.12.1/121, arm64, limit=1, icon=1' "$WORK/popover.log" \
+grep -q 'local.clot.menubar.preview10 0.12.1/121, arm64, limit=1, registration=1, icon=1' "$WORK/popover.log" \
     || fail "popover verification summary missing"
-pass "popover bundle verifies exact arm64-only arch and identifiers"
+pass "popover bundle verifies exact arm64-only arch, identifiers and registration helper"
 
 verify_fail "main identifier suffix" "unexpected Clot signature identifier" standard \
     FIXTURE_MAIN_ID=local.clot.menubar.extra
@@ -246,9 +281,45 @@ verify_fail "universal main executable" "not arm64-only" standard FIXTURE_MAIN_A
 verify_fail "universal ClotLimit" "ClotLimit is not arm64-only" popover FIXTURE_LIMIT_ARCH="arm64 x86_64"
 verify_fail "non-ad-hoc signature" "expected Clot to be ad-hoc signed" standard \
     FIXTURE_MAIN_SIG="Signature=adhoc-extra"
+verify_fail "ClotRegistration identifier suffix" "unexpected ClotRegistration signature identifier" popover \
+    FIXTURE_REGISTRATION_ID=local.clot.menubar.preview10.registration.extra
+verify_fail "universal ClotRegistration" "ClotRegistration is not arm64-only" popover \
+    FIXTURE_REGISTRATION_ARCH="arm64 x86_64"
+verify_fail "registration signature" "expected ClotRegistration to be ad-hoc signed" popover \
+    FIXTURE_REGISTRATION_SIG="Signature=adhoc-extra"
 verify_fail "panel signature" "expected ClotLimit to be ad-hoc signed" popover \
     FIXTURE_LIMIT_SIG="Signature=adhoc-extra"
-pass "exact identifiers, arm64-only architecture and ad-hoc signature enforced"
+pass "exact identifiers, arm64-only architecture and ad-hoc signature enforced for all helpers"
+
+# ClotRegistration is mandatory in --popover and forbidden in every other variant.
+verify_fail "missing popover ClotRegistration" "missing executable ClotRegistration" popover \
+    FIXTURE_REGISTRATION_MISSING=1
+for kind in symlink directory non-exec; do
+    verify_fail "popover ClotRegistration $kind" "missing executable ClotRegistration" popover \
+        FIXTURE_REGISTRATION_KIND="$kind"
+done
+verify_fail "standard bundle with ClotRegistration" "must not contain ClotRegistration" standard \
+    FIXTURE_REGISTRATION_OUTSIDE=1
+if fixture_env FIXTURE_REGISTRATION_OUTSIDE=preview "$REPO2/packaging/build-local.sh" --offline --ci >"$WORK/ci-preview.log" 2>&1; then
+    fail "preview bundle with ClotRegistration should fail"
+fi
+grep -q 'must not contain ClotRegistration' "$WORK/ci-preview.log" || { cat "$WORK/ci-preview.log" >&2; fail "preview ClotRegistration refusal missing"; }
+if fixture_env FIXTURE_REGISTRATION_OUTSIDE=experimental "$REPO2/packaging/build-local.sh" --offline --ci >"$WORK/ci-experimental.log" 2>&1; then
+    fail "experimental bundle with ClotRegistration should fail"
+fi
+grep -q 'must not contain ClotRegistration' "$WORK/ci-experimental.log" || { cat "$WORK/ci-experimental.log" >&2; fail "experimental ClotRegistration refusal missing"; }
+if ! fixture_env "$REPO2/packaging/build-local.sh" --offline --ci >"$WORK/ci-positive.log" 2>&1; then
+    cat "$WORK/ci-positive.log" >&2
+    fail "--ci should verify all four variants without stray ClotRegistration"
+fi
+for summary in \
+    'local.clot.menubar 0.4.0/4, arm64, limit=0, registration=0, icon=1' \
+    'local.clot.menubar.preview10 0.12.1/121, arm64, limit=1, registration=1, icon=1' \
+    'local.clot.menubar.preview9 0.9.1/91, arm64, limit=1, registration=0, icon=0' \
+    'local.clot.menubar.preview86 0.8.6/86, arm64, limit=1, registration=0, icon=0'; do
+    grep -Fq "$summary" "$WORK/ci-positive.log" || { cat "$WORK/ci-positive.log" >&2; fail "--ci summary missing: $summary"; }
+done
+pass "ClotRegistration mandatory only in popover and forbidden in standard/preview/experimental"
 
 # Use the same complete command as the numeric positive fixture; vary one
 # property at a time, including output from a tool that exits unsuccessfully.
@@ -257,7 +328,9 @@ mkdir "$cases"
 cp "$WORK/verifybin/valid" "$cases/valid"
 sed -e 's/platform 1/platform MACOS/' -e 's/sdk 27.3/sdk 15.2/' "$cases/valid" > "$cases/main"
 sed -e 's/platform 1/platform macos/' -e 's/sdk 27.3/sdk 14.0/' "$cases/valid" > "$cases/limit"
+sed -e 's/platform 1/platform macos/' -e 's/sdk 27.3/sdk 16.1/' "$cases/valid" > "$cases/registration"
 if ! fixture_env FIXTURE_MAIN_OTOOL_FILE="$cases/main" FIXTURE_LIMIT_OTOOL_FILE="$cases/limit" \
+    FIXTURE_REGISTRATION_OTOOL_FILE="$cases/registration" \
     "$REPO2/packaging/build-local.sh" --offline --popover >"$WORK/symbolic.log" 2>&1; then
     cat "$WORK/symbolic.log" >&2
     fail "symbolic macOS platforms should verify"
@@ -293,12 +366,17 @@ done
 for name in missing duplicate ios newer split; do
     verify_fail "ClotLimit $name" "ClotLimit requires one macOS LC_BUILD_VERSION" popover \
         FIXTURE_LIMIT_OTOOL_FILE="$cases/$name"
+    verify_fail "ClotRegistration $name" "ClotRegistration requires one macOS LC_BUILD_VERSION" popover \
+        FIXTURE_REGISTRATION_OTOOL_FILE="$cases/$name"
 done
 verify_fail "invalid Clot with valid ClotLimit" "Clot requires one macOS LC_BUILD_VERSION" popover \
     FIXTURE_MAIN_OTOOL_FILE="$cases/newer"
+verify_fail "invalid ClotRegistration with valid Clot and ClotLimit" "ClotRegistration requires one macOS LC_BUILD_VERSION" popover \
+    FIXTURE_REGISTRATION_OTOOL_FILE="$cases/newer"
 verify_fail "Clot otool exit" "otool -l failed for Clot" standard FIXTURE_MAIN_OTOOL_EXIT=7
 verify_fail "ClotLimit otool exit" "otool -l failed for ClotLimit" popover FIXTURE_LIMIT_OTOOL_EXIT=9
-pass "Clot and ClotLimit require independent macOS 13.0 deployment targets"
+verify_fail "ClotRegistration otool exit" "otool -l failed for ClotRegistration" popover FIXTURE_REGISTRATION_OTOOL_EXIT=11
+pass "Clot, ClotLimit and ClotRegistration require independent macOS 13.0 deployment targets"
 
 # Private PATH: only the selected tools can be called, and every attempted
 # build, download or staging command leaves a marker even if it fails.

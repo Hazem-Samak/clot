@@ -5,9 +5,9 @@ priv const AC_LIMIT_HELP: str = "Open Battery in System Settings, then choose Ch
 priv const LIMIT_BLOCKED_STATUS: str = "Limit unconfirmed · Check Battery Settings"
 priv const BLOCKED_PICKER_HELP: str = "The last charge limit change is unconfirmed. Verify it in System Settings → Battery → Charging, then choose “I Checked the Limit”."
 priv const BLOCKED_SETTINGS_HELP: str = "Open System Settings → Battery → Charging to verify the saved limit. After checking, choose “I Checked the Limit”."
-priv const REPORTED_LIMIT_STATUS: str = "View only · Check Battery Settings"
-priv const REPORTED_PICKER_HELP: str = "Clot reported a saved limit outside the picker choices. Open Battery Settings → Charging to check it; Clot will not apply a change."
-priv const REPORTED_SETTINGS_HELP: str = "Open System Settings → Battery → Charging to check the reported limit. Clot will not apply a change."
+priv const REPORTED_LIMIT_STATUS: str = "View only · Registration unknown"
+priv const REPORTED_PICKER_HELP: str = "This reported limit is outside the picker choices. Battery Settings → Charging may show a different value. Clot will not apply a change."
+priv const REPORTED_SETTINGS_HELP: str = "Open System Settings → Battery → Charging. The slider may not show the reported limit. Clot will not apply a change."
 
 /// Copy for the two sections of the charging guide card.
 priv const GUIDE_CHARGE_TITLE: str = "Charge to full once"
@@ -63,7 +63,7 @@ priv const GUIDE_RECOVERY_RETRY_BODY: str = "Clot won’t retry the change.\nAft
 priv const GUIDE_REPORTED_TITLE: str = "View-only limit"
 priv const GUIDE_REPORTED_BODY: str = "Clot read a saved limit that is not a\npicker choice. It does not confirm\nwhich limit macOS enforces."
 priv const GUIDE_REPORTED_CHECK_TITLE: str = "Check Battery Settings"
-priv const GUIDE_REPORTED_CHECK_BODY: str = "Open Battery Settings, then Charging.\nRefresh Clot to check the saved limit.\nClot will not apply a change."
+priv const GUIDE_REPORTED_CHECK_BODY: str = "Battery Settings → Charging may show\na different value, even 0%. Refresh\nClot to check the reported limit."
 
 /// One line comparing the observed AC charging state with the last checked limit.
 /// Returns AC_LIMIT_HINT unless the reading is connected, has a known charging state
@@ -107,4 +107,18 @@ priv fn limit_guidance(current: u64, selection: u64, hint: str) -> str {
 priv fn limit_status(current: u64, selection: u64, hint: str, blocked: bool) -> str {
     if blocked { return LIMIT_BLOCKED_STATUS }
     limit_guidance(current, selection, hint)
+}
+
+priv fn registration_hint(current: u64, power: ExternalPower, comparison: LimitComparison) -> str {
+    let .Some(saved) = reported_limit(current) else { return "" }
+    if comparison.step != .Finished || comparison.saved != current || comparison.power != power ||
+        power == .Unknown { return REPORTED_LIMIT_STATUS }
+    match comparison.registration {
+        .Unknown => REPORTED_LIMIT_STATUS,
+        .Absent => "View only · No limit registered",
+        .Level(n) => {
+            if n == saved { return "View only · macOS registered ${n}%" }
+            "View only · macOS registered ${n}% instead"
+        }
+    }
 }

@@ -134,6 +134,12 @@ Please don't repeat a real write to reproduce a bug.
   again immediately before a confirmed write. It also checks the power source,
   elapsed and awake clocks, and a private full-charge signal through readback.
   A reported value outside the five picker choices must never enable a review.
+  For a non-picker value, the open popover can start `ClotRegistration`,
+  a separate, unprivileged sibling. It compares two bounded snapshots from
+  `/usr/bin/pmset -g battlimit`, with fixed arguments and environment.
+  It never passes owner identifiers or raw command output to the app. Its
+  exit status supplies display information only. No registration outcome
+  can populate the picker, authorize an edit or trigger a retry.
   The popover creates an empty `review.pending` file (0600) beside History
   before launching a review. It contains no readings or identifiers. File
   metadata can reveal when a review started. An interrupted or ambiguous

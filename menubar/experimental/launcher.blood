@@ -43,6 +43,12 @@ priv extern service ClotLauncherSys {
 /// Builds the sibling ClotLimit URL from mainBundle.executableURL and launches it with the supplied
 /// arguments (or no arguments for the legacy picker). Returns the retained (+1) task on success, None when any step fails.
 priv fn limit_launch_child(args: Option<Obj>) -> Option<Obj> needs { ClotSys, ClotLauncherSys, std.mem.Arena } {
+    limit_launch_sibling(args, false)
+}
+
+// The caller can choose only between the two fixed sibling names.
+priv fn limit_launch_sibling(args: Option<Obj>, registration: bool) -> Option<Obj> needs { ClotSys, ClotLauncherSys, std.mem.Arena } {
+    let name = if registration { "ClotRegistration" } else { LIMIT_EXECUTABLE }
     let bundle = match ClotLauncherSys.main_bundle(ClotLauncherSys.nsbundle_cls()) {
         .Some(found) => found,
         .None => return .None,
@@ -55,7 +61,7 @@ priv fn limit_launch_child(args: Option<Obj>) -> Option<Obj> needs { ClotSys, Cl
         .Some(found) => found,
         .None => return .None,
     }
-    let sibling = match ClotLauncherSys.url_appending_component(directory, nsstr(LIMIT_EXECUTABLE), false) {
+    let sibling = match ClotLauncherSys.url_appending_component(directory, nsstr(name), false) {
         .Some(found) => found,
         .None => return .None,
     }

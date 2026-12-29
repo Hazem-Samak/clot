@@ -1,0 +1,26 @@
+namespace registration
+
+// ClotRegistration — standalone phase 10 read-only ordinary-user sibling.
+// Exact argv: --registration only. No output is produced. Exit 121..219 =
+// 120 + confirmed manual percentage (1..99) from TWO matching strict
+// snapshots; exit 4 only for TWO exact "No battery level limits set\n"
+// snapshots; every other case exits 2. No owner value is retained or echoed.
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    let args = std.os.args()
+    if args.len() != 1u64 || args[0u64] != "--registration" { return 2u8 }
+    provide { RegistrationSys, SafetySys, std.Unsafe } {
+        if !uid_valid(SafetySys.getuid(), SafetySys.geteuid()) { return 2u8 }
+        if !host_supported() { return 2u8 }
+        let parent = SafetySys.getppid()
+        if !parent_valid(parent) { return 2u8 }
+        let code = registration_exit_code()
+        if code == 2u8 { return 2u8 }
+        // Same live Clot parent/sibling paths and ordinary credentials must
+        // still hold after both snapshots; host identity is immutable.
+        if !uid_valid(SafetySys.getuid(), SafetySys.geteuid()) { return 2u8 }
+        if !parent_valid(parent) { return 2u8 }
+        if !host_supported() { return 2u8 }
+        code
+    }
+}

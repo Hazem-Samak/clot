@@ -56,16 +56,45 @@ raises used different builds. The new route still needs a live trial.
 
 On open or refresh, the preview asks two new PowerUI clients for the
 configured percentage. Both must agree, with the same five expected
-options and an enabled manual limit. If macOS reports a value such as
-75% or 82%, Clot shows **Reported limit** with a disabled, empty picker.
-Use **Open Battery Settings… → Charging** to check it. Clot cannot tell
-whether macOS enforces that value. It will not use the reading as an
-alert target, time estimate, comparison or starting point for an edit.
-The display expires with the current reading. Wake clears pending choices.
+options and an enabled manual limit. For a value outside the picker,
+such as 75%, Clot shows **Reported limit** and leaves the picker empty
+and disabled. The second line shows a separate check:
 
-The nonstandard values were tested with simulated clients. A read-only
-hardware test returned 85% from four clients across two checks ten seconds
-apart. This does not establish that macOS accepts a new setting below 80%.
+- **macOS registered 75%** — the two readings agree on the same value.
+- **macOS registered 85% instead** — the registered value differs from
+  the reported 75%. A change might still be taking effect.
+- **No limit registered** — macOS explicitly returned an empty list twice.
+- **Registration unknown** — Clot could not verify the registration.
+
+A temporary, unprivileged `ClotRegistration` process runs the fixed
+`/usr/bin/pmset -g battlimit` query twice. It accepts only two matching
+manual entries with the expected flags in each response, or two explicit
+empty responses. It discards owner fields. Clot checks the reported
+limit again after this comparison. If the two PowerUI results differ,
+the combined reading is unavailable. The read deadline stays at ten
+seconds. The check never runs on an idle timer.
+
+These are snapshots. They cannot tell you where charging will stop.
+Opening **Battery Settings → Charging** may show a different number or
+even 0% for a value outside the slider range. Avoid reapplying a change
+to diagnose a mismatch. Refresh Clot after changing power sources. A
+view-only value cannot become an alert target, estimate or edit baseline.
+
+#### Supervised 75% experiment · 30 December 2026
+
+A separate, explicitly authorized administrator experiment outside the
+app changed the saved limit from 85% to 75% on battery. The immediate
+check was inconclusive. An independent administrator read confirmed
+the saved preference at 75%, and four fresh PowerUI clients read 75%.
+Both registrations initially stayed at 85%, then disappeared on battery.
+Battery Settings displayed the slider at 80% and the caption at 0%.
+
+After reconnecting, ten observations over two minutes found both
+registrations at 75%. PowerUI agreed in four checks. The battery was
+at 85%, with charging off and a fresh reading of −231 mA on AC. This
+establishes registration on this Mac. It does not prove a charging
+cutoff at 75%, cancellation, recovery or compatibility with another OS.
+The experiment's writer is absent from all app builds.
 
 ### Interrupted reviews
 

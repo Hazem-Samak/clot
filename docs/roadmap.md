@@ -1,6 +1,6 @@
 # Clot roadmap
 
-**Updated 29 December 2026.** Clot is a free, native macOS battery monitor.
+**Updated 30 December 2026.** Clot is a free, native macOS battery monitor.
 Distribute GPL-3.0-only source for Apple silicon. Keep the standard app
 read-only, local and usable without an account. The [0.12.1 preview](../menubar/README.md#phase-10-popover)
 is an explicit opt-in.
@@ -12,9 +12,9 @@ is an explicit opt-in.
   on one Mac. A [follow-up](phase-20-verification.md#follow-up-damaged-and-unsupported-history) covered damaged and
   unknown-format History files. [Phase 13](phase-13-verification.md) covered
   sleep/wake and a daily reminder on 0.11.9.
-- **Verified offline:** 0.12.1 (121) passes 717 tests per mode (44 menu/state,
-  23 CLI policy, 48 panel, 454 preview, 128 policy and 20 diagnostic/recovery),
-  12 preference snapshots, both bridges, 99
+- **Verified offline:** 0.12.1 (121) has 800 tests per mode (44 menu/state,
+  23 CLI policy, 48 panel, 10 registration, 503 preview, 147 policy,
+  20 diagnostic/recovery and 5 storage), 12 preference snapshots, both bridges, 99
   charge-status cases, 68 power cases, 219 confirmation cases,
   112 PowerUI guards and the presentation and History
   I/O fixtures. All four ad-hoc builds passed. Six `large_copy_struct`
@@ -599,6 +599,11 @@ No macOS capability follows from a passing simulation.
 - [x] Cancel a redundant retry when a power update reuses an existing
   dispatch after a failed manual refresh. Check two million synthetic
   event sequences in automatic and manual mode.
+- [x] Compare a reported limit outside the picker with two registration
+  snapshots. Keep this information view-only. In a [separate experiment](charge-management.md#supervised-75-experiment--30-december-2026),
+  75% was saved on battery and registered on AC after reconnecting.
+- [ ] Verify the physical behavior at 75% and recovery of the original
+  setting independently. No automatic retry or restore is permitted.
 - [ ] Run a separately approved 24-hour stability session on current code.
   Include sleep/wake, adapter transitions, actual idle wakeups and energy,
   notification delivery and accessibility. The accepted [12-hour baseline](phase-25-verification.md#12-hour-passive-baseline)
@@ -606,7 +611,7 @@ No macOS capability follows from a passing simulation.
   establish uninterrupted operation or current energy use.
 - [ ] Verify additional hardware and OS builds, complete an independent
   security review and compare real behavior with the [charge management goals](charge-management.md).
-  Clot still lacks direct control on AC, a verified one-time override,
+  Beyond the narrow 80% → 85% AC review, Clot still lacks general AC editing, a verified one-time override,
   independent automatic pause/resume, thermal intervention, controlled
   discharge and scheduled charging. Keep the stable release open.
 

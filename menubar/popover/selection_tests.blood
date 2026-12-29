@@ -386,3 +386,62 @@ test "AC check arguments preserve the flag, fixed pair and original opened times
     assert AC_CHECK_TO == 85u64
     assert AC_CHECK_MIN_REMAINING_NS == 15_000_000_000u64
 }
+
+test "a hidden, expired or cross-source reader cannot provide a picker or alert target" {
+    for initial in [ExternalPower.Connected, ExternalPower.Disconnected, ExternalPower.Unknown] {
+        for current in [ExternalPower.Connected, ExternalPower.Disconnected, ExternalPower.Unknown] {
+            assert reader_can_publish(initial, current, true, true, true) == (initial != .Unknown && initial == current)
+            assert !reader_can_publish(initial, current, false, true, true)
+            assert !reader_can_publish(initial, current, true, false, true)
+            assert !reader_can_publish(initial, current, true, true, false)
+        }
+    }
+}
+
+test "registration status is separate from picker and saved limit exit codes" {
+    for i in 0..256 {
+        let code = i.to_i32()
+        assert registered_level(code, 2) == .Unknown
+        assert registered_level(code, 0) == .Unknown
+        let expected = if i == 4 { Registration.Absent } else if i >= 121 && i <= 219 {
+            Registration.Level(i - 120)
+        } else { Registration.Unknown }
+        assert registered_level(code, 1) == expected
+    }
+    assert registered_level(-1, 1) == .Unknown
+    assert registered_level(256, 1) == .Unknown
+}
+
+test "registration cannot make a view-only limit editable or replace it" {
+    for power in [ExternalPower.Connected, ExternalPower.Disconnected] {
+        let start = no_comparison()
+        for code in [2i32,3i32,4i32,80i32,85i32,100i32,205i32] {
+            assert next_comparison(start, code, 1, power, true) == start
+        }
+        let first = next_comparison(start, 195, 1, power, true)
+        assert first.step == .Registration && first.saved == 1075
+        for code in [2i32,4i32,195i32,205i32,85i32] {
+            let check = next_comparison(first, code, 1, power, true)
+            assert check.step == .Confirm && check.saved == first.saved
+            let result = next_comparison(check, 195, 1, power, true)
+            assert result.step == .Finished && result.saved == first.saved
+            assert !offered(result.saved)
+            assert result.registration == registered_level(code, 1)
+            assert !allow_review(result.saved, 85, 1, 2, true)
+            assert next_comparison(check, 85, 1, power, true) == start
+            assert next_comparison(check, 196, 1, power, true) == start
+            assert next_comparison(check, 195, 2, power, true) == start
+        }
+    }
+}
+
+test "interruption or power change discards a registration comparison" {
+    let start = no_comparison()
+    let reading = next_comparison(start, 195, 1, .Connected, true)
+    let verifying = next_comparison(reading, 195, 1, .Connected, true)
+    for step in [reading, verifying] {
+        assert next_comparison(step, 195, 1, .Disconnected, true) == start
+        assert next_comparison(step, 195, 1, .Unknown, true) == start
+        assert next_comparison(step, 195, 1, .Connected, false) == start
+    }
+}

@@ -1139,7 +1139,13 @@ priv fn run_checks() -> bool needs { ClotSys, PopSys, OverviewSys, SettingsSys, 
             read_result(195, 1), REPORTED_LIMIT_STATUS, false, false, false, false,
             "Reported limit: 75%", "Reported charge limit: 75%") ||
         !check_reported_limit(target, c"reported-75-ac-guide", c"reported-75-ac-guide.png",
-            read_result(195, 1), REPORTED_LIMIT_STATUS, true, false, false, true,
+            read_result(195, 1), "View only · macOS registered 75%", true, false, false, true,
+            "Reported limit: 75%", "Reported charge limit: 75%") ||
+        !check_reported_limit(target, c"reported-75-different", c"reported-75-different.png",
+            read_result(195, 1), "View only · macOS registered 85% instead", false, false, false, true,
+            "Reported limit: 75%", "Reported charge limit: 75%") ||
+        !check_reported_limit(target, c"reported-75-absent", c"reported-75-absent.png",
+            read_result(195, 1), "View only · No limit registered", false, false, false, false,
             "Reported limit: 75%", "Reported charge limit: 75%") ||
         !check_reported_limit(target, c"reported-1-battery", c"reported-1-battery.png",
             read_result(121, 1), REPORTED_LIMIT_STATUS, false, false, false, false,

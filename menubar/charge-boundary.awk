@@ -6,9 +6,13 @@ NF { populated = 1 }
 /PowerUI\.framework|availableChargeLimitsWithError:|getMCLLimitWithError:|isMCLSupported|isMCLCurrentlyEnabled:/ { reader = 1 }
 /PowerUISmartChargeClient/ { client = 1 }
 /setMCLLimit:error:/ { setter = 1 }
+/^\/usr\/bin\/pmset$/ { pmset = 1 }
+/^battlimit$/ { query = 1 }
 END {
-    if (role != "parent" && role != "panel") exit 2
+    if (role != "parent" && role != "panel" && role != "registration") exit 2
     if (!populated || forbidden) exit 1
-    if (role == "parent" && (reader || client || setter)) exit 1
+    if (role != "panel" && (reader || client || setter)) exit 1
+    if (role == "registration" && (!pmset || !query)) exit 1
+    if (role != "registration" && (pmset || query)) exit 1
     if (role == "panel" && (!client || !setter)) exit 1
 }

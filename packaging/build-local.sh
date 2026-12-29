@@ -249,7 +249,7 @@ verify_build_version() {
 }
 
 verify_bundle() {
-    app=$1 label=$2 want_id=$3 want_version=$4 want_build=$5 expect_limit=$6 expect_icon=$7
+    app=$1 label=$2 want_id=$3 want_version=$4 want_build=$5 expect_limit=$6 expect_registration=$7 expect_icon=$8
     [ -d "$app" ] && [ ! -L "$app" ] || die "$label: bundle missing or symlinked: $app"
     plist="$app/Contents/Info.plist"
     exe="$app/Contents/MacOS/Clot"
@@ -284,6 +284,18 @@ verify_bundle() {
         [ ! -e "$limit" ] && [ ! -L "$limit" ] || die "$label: standard read-only bundle must not contain ClotLimit"
     fi
 
+    registration="$app/Contents/MacOS/ClotRegistration"
+    if [ "$expect_registration" = 1 ]; then
+        [ -f "$registration" ] && [ ! -L "$registration" ] && [ -x "$registration" ] || die "$label: missing executable ClotRegistration"
+        registration_archs=$(lipo -archs "$registration" 2>/dev/null) || die "$label: cannot read ClotRegistration architecture"
+        [ "$registration_archs" = arm64 ] || die "$label: ClotRegistration is not arm64-only ($registration_archs)"
+        verify_build_version "$registration" ClotRegistration
+        codesign --verify --strict "$registration" >/dev/null 2>&1 || die "$label: strict codesign verification failed for ClotRegistration"
+        verify_signature "$registration" ClotRegistration "$want_id.registration"
+    else
+        [ ! -e "$registration" ] && [ ! -L "$registration" ] || die "$label: bundle outside the popover preview must not contain ClotRegistration"
+    fi
+
     if [ "$expect_icon" = 1 ]; then
         icon="$app/Contents/Resources/Clot.icns"
         [ -f "$icon" ] && [ ! -L "$icon" ] || die "$label: missing bundled Clot.icns"
@@ -311,30 +323,30 @@ verify_bundle() {
         [ -f "$src" ] && [ ! -L "$src" ] || die "$label: missing source resource $rel"
         cmp -s "$src" "$dest" || die "$label: bundled resource differs from source: $rel"
     done
-    printf 'verified local ad-hoc bundle: %s (%s %s/%s, arm64, limit=%s, icon=%s)\n' \
-        "$app" "$got_id" "$got_version" "$got_build" "$expect_limit" "$expect_icon"
+    printf 'verified local ad-hoc bundle: %s (%s %s/%s, arm64, limit=%s, registration=%s, icon=%s)\n' \
+        "$app" "$got_id" "$got_version" "$got_build" "$expect_limit" "$expect_registration" "$expect_icon"
 }
 
 build_variant() {
     case $1 in
         standard)
             label="standard read-only app"; want_id=local.clot.menubar; want_version=0.4.0; want_build=4
-            app="$REPO/build/Clot.app"; expect_limit=0; expect_icon=1 ;;
+            app="$REPO/build/Clot.app"; expect_limit=0; expect_registration=0; expect_icon=1 ;;
         popover)
             label="Phase 10 popover preview"; want_id=local.clot.menubar.preview10; want_version=0.12.1; want_build=121
-            app="$REPO/build/Phase-10/Clot.app"; expect_limit=1; expect_icon=1 ;;
+            app="$REPO/build/Phase-10/Clot.app"; expect_limit=1; expect_registration=1; expect_icon=1 ;;
         preview)
             label="Phase 9 preview"; want_id=local.clot.menubar.preview9; want_version=0.9.1; want_build=91
-            app="$REPO/build/Phase-9/Clot.app"; expect_limit=1; expect_icon=0 ;;
+            app="$REPO/build/Phase-9/Clot.app"; expect_limit=1; expect_registration=0; expect_icon=0 ;;
         experimental)
             label="Phase 8.6 experimental preview"; want_id=local.clot.menubar.preview86; want_version=0.8.6; want_build=86
-            app="$REPO/build/Phase-8.6/Clot.app"; expect_limit=1; expect_icon=0 ;;
+            app="$REPO/build/Phase-8.6/Clot.app"; expect_limit=1; expect_registration=0; expect_icon=0 ;;
         *) die "unknown build variant: $1" ;;
     esac
     shift
     printf '==> building %s\n' "$label"
     (cd "$REPO" && PATH="$BLOOD_DIR:$PATH" TMPDIR="$WORK" ./menubar/build.sh "$@") || die "$label build failed"
-    verify_bundle "$app" "$label" "$want_id" "$want_version" "$want_build" "$expect_limit" "$expect_icon"
+    verify_bundle "$app" "$label" "$want_id" "$want_version" "$want_build" "$expect_limit" "$expect_registration" "$expect_icon"
 }
 
 if [ "$CI" = 1 ]; then
