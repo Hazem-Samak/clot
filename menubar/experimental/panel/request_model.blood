@@ -106,3 +106,23 @@ priv fn read_exit_code(value: Option<u8>) -> u8 {
         .None => REQUEST_FAIL_CODE,
     }
 }
+
+/// External diagnostic read exit codes are 120 + target, only for a validated
+/// non-offered target in 1..99. Offered targets keep read_exit_code unchanged.
+priv const EXTERNAL_READ_EXIT_BASE: u8 = 120u8
+
+priv fn external_read_exit_code(value: Option<u8>) -> u8 {
+    match value {
+        .Some(v) => if limit_external_target(v) { EXTERNAL_READ_EXIT_BASE + v } else { REQUEST_FAIL_CODE },
+        .None => REQUEST_FAIL_CODE,
+    }
+}
+
+/// --read diagnostic exit status: offered values keep their existing mapping,
+/// validated external targets map to 120 + target (121..219), all else is 2.
+priv fn diagnostic_read_exit_code(value: Option<u8>) -> u8 {
+    match value {
+        .Some(v) => if selectable_limit(v) { read_exit_code(.Some(v)) } else { external_read_exit_code(.Some(v)) },
+        .None => REQUEST_FAIL_CODE,
+    }
+}

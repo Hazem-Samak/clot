@@ -717,6 +717,87 @@ priv fn check_settings_fallback(target: Obj, blocked: bool, connected: bool, nam
     InspectSys.render(view, png)
 }
 
+// A fresh reported non-picker limit must show its percentage, status, a
+// disabled unselected picker and the Battery Settings path on AC or battery.
+// Expired and blocked states must hide the percentage and keep recovery priority.
+priv fn check_reported_limit(
+    target: Obj,
+    name: std.ffi.CStr,
+    png: std.ffi.CStr,
+    raw: u64,
+    hint: str,
+    connected: bool,
+    blocked: bool,
+    expired: bool,
+    show_guide: bool,
+    expected_label: str,
+    expected_a11y: str,
+) -> bool needs { ClotSys, PopSys, OverviewSys, InspectSys, std.mem.Arena } {
+    InspectSys.begin_case(name)
+    if !InspectSys.set_appearance(connected) { return false }
+    let .Some(raw_header) = ClotSys.alloc(OverviewSys.nsview_cls()) else { return false }
+    let frame = overview_rect(0.0f64, 0.0f64, OVERVIEW_WIDTH, 12.0f64, 12.0f64)
+    let .Some(header) = OverviewSys.init_with_frame(raw_header, move frame) else { return false }
+    defer ClotSys.objc_release(header)
+    let now = FIXTURE_NOW_NS
+    let observed = now - 5_000_000_000u64
+    let opened = if expired { now - 61_000_000_000u64 } else { now - 10_000_000_000u64 }
+    let shown = visible_limit(raw, false, observed, blocked, opened, now)
+    let reliable = limit_context_current(false, observed, blocked, opened, now)
+    let sample = if connected { reading(73u64, true) } else { reading(73u64, false) }
+    let page = guide_page(show_guide, reliable, sample, shown, blocked)
+    let .Some(view) = pop_content(header, target, shown, 85u64, hint, page, connected, blocked, false) else { return false }
+    defer ClotSys.objc_release(view)
+    if !InspectSys.check_tree(view, POP_WIDTH, PopSys.surface_bounds(view).size.height) ||
+        !InspectSys.expect_segmented(view, c"80%|85%|90%|95%|100%", -1i64, 0i64, c"clotPick:") ||
+        !InspectSys.expect_button(view, c"Open Battery Settings…", c"clotBatterySettings:", 1i64, c"", -1i64) ||
+        !InspectSys.expect_action_count(view, c"clotReview:", 0i64) ||
+        !InspectSys.expect_tag_range(view, c"clotBatterySettings:", POP_BATTERY_SETTINGS_TAG, 1i64) ||
+        !InspectSys.expect_help(view, c"clotBatterySettings:", c"Charging") {
+        return false
+    }
+    if blocked {
+        if !InspectSys.expect_text_at_least(view, cstr(LIMIT_BLOCKED_STATUS)) ||
+            !InspectSys.expect_text_at_least(view, cstr(hint)) ||
+            !InspectSys.expect_text_count(view, c"Unavailable", 1i64) ||
+            !InspectSys.expect_text_count(view, cstr("Reported limit: 75%"), 0i64) ||
+            !InspectSys.expect_help(view, c"clotPick:", c"System Settings") {
+            return false
+        }
+        if show_guide && (!InspectSys.expect_text_at_least(view, cstr(GUIDE_RECOVERY_BODY)) ||
+            !InspectSys.expect_text_at_least(view, cstr(GUIDE_RECOVERY_RETRY_BODY)) ||
+            !InspectSys.expect_text_count(view, cstr(GUIDE_REPORTED_TITLE), 0i64) ||
+            !InspectSys.expect_text_count(view, cstr(GUIDE_REPORTED_BODY), 0i64)) {
+            return false
+        }
+    } else if expired {
+        if !InspectSys.expect_text_count(view, c"Unavailable", 1i64) ||
+            !InspectSys.expect_text_at_least(view, cstr(hint)) ||
+            !InspectSys.expect_text_count(view, cstr("Reported limit: 75%"), 0i64) ||
+            !InspectSys.expect_text_count(view, c"75%", 0i64) ||
+            !InspectSys.expect_help(view, c"clotPick:", c"Refresh") {
+            return false
+        }
+    } else {
+        if !InspectSys.expect_text_count(view, cstr(expected_label), 1i64) ||
+            !InspectSys.expect_text_count(view, cstr(hint), 1i64) ||
+            !InspectSys.expect_a11y_contains(view, cstr(expected_a11y), 1i64) ||
+            !InspectSys.expect_help(view, c"clotPick:", c"Battery Settings") ||
+            !InspectSys.expect_help(view, c"clotBatterySettings:", c"reported") ||
+            !InspectSys.expect_text_count(view, cstr(AC_LIMIT_HINT), 0i64) {
+            return false
+        }
+        if show_guide && (!InspectSys.expect_text_count(view, cstr(GUIDE_REPORTED_TITLE), 1i64) ||
+            !InspectSys.expect_text_at_least(view, cstr(GUIDE_REPORTED_BODY)) ||
+            !InspectSys.expect_text_at_least(view, cstr(GUIDE_REPORTED_CHECK_TITLE)) ||
+            !InspectSys.expect_text_at_least(view, cstr(GUIDE_REPORTED_CHECK_BODY)) ||
+            !InspectSys.expect_text_count(view, cstr(GUIDE_AT_BODY), 0i64)) {
+            return false
+        }
+    }
+    InspectSys.render(view, png)
+}
+
 // Exercise both the initial render and the live, in-place direction change.
 priv fn check_power(name: std.ffi.CStr, png: std.ffi.CStr, dark: bool, plan: str,
     battery: Option<i64>, caption: std.ffi.CStr, amount: std.ffi.CStr, detail: std.ffi.CStr,
@@ -826,6 +907,25 @@ priv fn run_checks() -> bool needs { ClotSys, PopSys, OverviewSys, SettingsSys, 
         !check_settings_fallback(target, false, true, c"unreadable-connected", c"unreadable-connected.png") ||
         !check_settings_fallback(target, true, false, c"recovery-battery", c"recovery-battery.png") ||
         !check_settings_fallback(target, true, true, c"recovery-connected", c"recovery-connected.png") { return false }
+
+    // Reported non-picker limits: fresh 75/1/99 on both power sources, then
+    // expired and blocked states without any leaked percentage.
+    if !check_reported_limit(target, c"reported-75-battery", c"reported-75-battery.png",
+            read_result(195, 1), REPORTED_LIMIT_STATUS, false, false, false, false,
+            "Reported limit: 75%", "Reported charge limit: 75%") ||
+        !check_reported_limit(target, c"reported-75-ac-guide", c"reported-75-ac-guide.png",
+            read_result(195, 1), REPORTED_LIMIT_STATUS, true, false, false, true,
+            "Reported limit: 75%", "Reported charge limit: 75%") ||
+        !check_reported_limit(target, c"reported-1-battery", c"reported-1-battery.png",
+            read_result(121, 1), REPORTED_LIMIT_STATUS, false, false, false, false,
+            "Reported limit: 1%", "Reported charge limit: 1%") ||
+        !check_reported_limit(target, c"reported-99-ac", c"reported-99-ac.png",
+            read_result(219, 1), REPORTED_LIMIT_STATUS, true, false, false, false,
+            "Reported limit: 99%", "Reported charge limit: 99%") ||
+        !check_reported_limit(target, c"reported-75-expired", c"reported-75-expired.png",
+            read_result(195, 1), "Refresh to review a new limit", false, false, true, false, "", "") ||
+        !check_reported_limit(target, c"reported-75-blocked", c"reported-75-blocked.png",
+            read_result(195, 1), LIMIT_BLOCKED_STATUS, true, true, false, true, "", "") { return false }
 
     // Settings: all Launch at Login states, both appearances, guidance and switches.
     if !check_settings(c"settings-light-normal", c"settings-light-normal.png", target, 1i64, false, MenuBarDisplay.IconAndPercentage, true, LoginStatus.NotRegistered, 2i64, 1i64, 0i64, 2i64, 1i64, 0i64, 1i64, "") { return false }

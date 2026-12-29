@@ -126,7 +126,10 @@ Please don't repeat a real write to reproduce a bug.
   macOS interface. A change requires explicit confirmation, fresh checks and exact
   readback. The popover and child require Mac16,12, build 26C62 and arm64.
   Other hosts see “Limits unavailable on this Mac or OS”. The child checks
-  again immediately before a confirmed write. In the popover, an unconfirmed
+  again immediately before a confirmed write. It also checks the power source,
+  elapsed and awake clocks, and a private full-charge signal through readback.
+  A reported value outside the five picker choices must never enable a review.
+  In the popover, an unconfirmed
   result or abnormal review exit blocks further
   reviews in that running process until you quit and reopen Clot, and Clot never
   retries or silently restores an uncertain write. The Phase 10 popover fallback

@@ -15,7 +15,7 @@ case ${1:-release} in
 esac
 stage="$work/pkg"
 mkdir "$stage"
-cp "$panel/choice.blood" "$panel/limits.blood" "$panel/powerui.blood" "$stage/"
+cp "$panel/choice.blood" "$panel/limits.blood" "$panel/powerui.blood" "$panel/request_model.blood" "$stage/"
 cp "$fixtures/package.blood" "$fixtures/main.blood" "$fixtures/support.blood" "$fixtures/fake.m" "$stage/"
 run_blood() {
     (cd "$stage" && BLOOD_OFFLINE=1 BLOOD_TOOLCHAIN_AUTO=0 BLOOD_NO_VERDICT_CACHE=1 MACOSX_DEPLOYMENT_TARGET=13.0 blood "$@")

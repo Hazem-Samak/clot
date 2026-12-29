@@ -10,6 +10,7 @@ Package {
             "clock_gettime_nsec_np",
             "notify_register_check",
             "notify_check",
+            "notify_get_state",
             "notify_cancel",
             "getppid",
             "getpid",

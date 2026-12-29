@@ -270,3 +270,48 @@ test "blocked guide gives dedicated recovery steps instead of top up copy" {
         for line in lines { assert line.len() <= 40u64 }
     }
 }
+
+test "reported non-picker limit gets clear guidance without inferring enforcement" {
+    let r1 = read_result(121, 1)
+    let r75 = read_result(195, 1)
+    let r99 = read_result(219, 1)
+    assert REPORTED_LIMIT_STATUS == "View only · Check Battery Settings"
+    assert REPORTED_LIMIT_STATUS.len() <= 46u64
+    assert REPORTED_PICKER_HELP.contains("Battery Settings")
+    assert REPORTED_PICKER_HELP.contains("Charging")
+    assert REPORTED_PICKER_HELP.contains("picker")
+    assert REPORTED_SETTINGS_HELP.contains("System Settings")
+    assert REPORTED_SETTINGS_HELP.contains("Battery → Charging")
+    assert REPORTED_SETTINGS_HELP.contains("reported")
+    assert GUIDE_REPORTED_TITLE == "View-only limit"
+    assert GUIDE_REPORTED_CHECK_TITLE == "Check Battery Settings"
+    assert GUIDE_REPORTED_BODY.contains("does not confirm")
+    assert GUIDE_REPORTED_BODY.contains("enforces")
+    assert GUIDE_REPORTED_CHECK_BODY.contains("Battery Settings")
+    assert GUIDE_REPORTED_CHECK_BODY.contains("Charging")
+    for text in [GUIDE_REPORTED_BODY, GUIDE_REPORTED_CHECK_BODY] {
+        let lines = text.split("\n")
+        assert lines.len() <= 3u64
+        for line in lines { assert line.len() <= 40u64 }
+    }
+    for current in [r1, r75, r99] {
+        assert limit_guidance(current, 85u64, "") == REPORTED_LIMIT_STATUS
+        assert limit_guidance(current, 80u64, "") == REPORTED_LIMIT_STATUS
+        assert limit_status(current, 85u64, "", false) == REPORTED_LIMIT_STATUS
+        assert limit_status(current, 85u64, "Custom hint", false) == "Custom hint"
+        assert limit_status(current, 85u64, "", true) == LIMIT_BLOCKED_STATUS
+        assert ac_limit_hint(guide_ac_reading(.Some(73u64), .Charging, .Connected), current) == AC_LIMIT_HINT
+        assert guide_page(true, true, guide_ac_reading(.Some(73u64), .Charging, .Connected), current, false) == .Reported
+        assert guide_page(true, true, guide_ac_reading(.Some(73u64), .Discharging, .Disconnected), current, false) == .Reported
+        assert guide_page(true, false, guide_ac_reading(.Some(73u64), .Charging, .Connected), current, false) == .General
+        assert guide_page(true, true, guide_ac_reading(.Some(73u64), .Charging, .Connected), current, true) == .Recovery
+        assert guide_page(false, true, guide_ac_reading(.Some(73u64), .Charging, .Connected), current, false) == .Closed
+        assert guide_page(true, true, guide_ac_reading(.Some(100u64), .Charged, .Connected), current, false) == .Reported
+    }
+    // Unsupported and loading keep their existing priority and copy.
+    assert guide_page(true, true, guide_ac_reading(.Some(80u64), .Charging, .Connected), CURRENT_UNSUPPORTED, false) == .General
+    assert guide_page(true, true, guide_ac_reading(.Some(80u64), .Charging, .Connected), CURRENT_UNSUPPORTED, true) == .Recovery
+    assert limit_guidance(CURRENT_UNSUPPORTED, 85u64, "") == "Charge limit unavailable."
+    assert limit_guidance(1u64, 85u64, "") == "Checking the configured limit…"
+    assert limit_guidance(0u64, 85u64, "") == "Charge limit unavailable."
+}

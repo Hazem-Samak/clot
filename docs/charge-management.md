@@ -52,6 +52,41 @@ reacquisition were checked separately. These checks did not exercise a
 power transition, confirmation or write. The two earlier supervised
 raises used different builds. The new route still needs a live trial.
 
+### When a limit is view only
+
+On open or refresh, the preview asks two new PowerUI clients for the
+configured percentage. Both must agree, with the same five expected
+options and an enabled manual limit. If macOS reports a value such as
+75% or 82%, Clot shows **Reported limit** with a disabled, empty picker.
+Use **Open Battery Settings… → Charging** to check it. Clot cannot tell
+whether macOS enforces that value. It will not use the reading as an
+alert target, time estimate, comparison or starting point for an edit.
+The display expires with the current reading. Wake clears pending choices.
+
+The nonstandard values were tested with simulated clients. A read-only
+hardware test returned 85% from four clients across two checks ten seconds
+apart. This does not establish that macOS accepts a new setting below 80%.
+
+### Interrupted reviews
+
+On both AC and battery, Clot compares elapsed time with time awake and
+monitors source changes and an undocumented full-charge signal. A change,
+clock discrepancy of 50 ms or more, nonzero signal or failed check stops
+the review. If this happens after a request, the result is unconfirmed
+even if the setting matches. Open Battery Settings to verify it.
+
+On 29 December 2026, a separate read-only Blood observer detected a real
+unplug at 85% and confirmed battery power twice. An administrator check
+then saw an enabled 85% preference and two battery-only readings. Its
+process scan reported no known competing manager. After reconnection,
+the Mac was on AC at 85% with charging stopped. PowerUI and two manual
+registrations still showed 85%. No setting was changed.
+
+The full-charge signal read zero on battery and on AC. Zero may be the
+default for an unpublished key. The signal can block a review; it cannot
+establish override eligibility, completion or expiry. Sleep and full-charge
+interruptions during a real edit still need hardware validation.
+
 ### Check the limit after charging to full
 
 Open the preview before and after **Charge to Full Now** during the same

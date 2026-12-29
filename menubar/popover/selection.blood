@@ -44,6 +44,32 @@ priv fn offered(n: u64) -> bool {
     n >= 80 && n <= 100 && n % 5 == 0
 }
 
+// A normal --read exit 120 + percentage reserves codes 121..219 (excluding
+// 200, 205, 210 and 215, which are 120 + an offered picker value) for a fresh
+// saved PowerUI reading outside the five picker choices. The reported value is
+// encoded outside the offered and sentinel ranges so no existing consumer can
+// treat it as a choice, review baseline, watch trend, alert target, reminder
+// target or charge-time estimate.
+priv const REPORTED_LIMIT_BASE: u64 = 1000u64
+priv const READ_REPORTED_OFFSET: i32 = 120i32
+priv const READ_REPORTED_MIN_CODE: i32 = 121i32
+priv const READ_REPORTED_MAX_CODE: i32 = 219i32
+
+priv fn read_reported_limit(code: i32) -> Option<u64> {
+    if code < READ_REPORTED_MIN_CODE || code > READ_REPORTED_MAX_CODE { return .None }
+    let percentage = (code - READ_REPORTED_OFFSET).to_u64()
+    if percentage < 1u64 || percentage > 99u64 || offered(percentage) { return .None }
+    .Some(REPORTED_LIMIT_BASE + percentage)
+}
+
+/// Percentage carried by an encoded reported non-picker limit, else None.
+priv fn reported_limit(current: u64) -> Option<u64> {
+    if current <= REPORTED_LIMIT_BASE || current >= REPORTED_LIMIT_BASE + 100u64 { return .None }
+    let percentage = current - REPORTED_LIMIT_BASE
+    if percentage < 1u64 || percentage > 99u64 || offered(percentage) { return .None }
+    .Some(percentage)
+}
+
 priv fn picked_limit(index: i64) -> u64 {
     if index < 0 || index > 4 { return 0 }
     80 + index.to_u64() * 5
@@ -52,8 +78,9 @@ priv fn picked_limit(index: i64) -> u64 {
 priv fn read_result(code: i32, reason: i64) -> u64 {
     if reason != 1 || code < 0 { return 0 }
     if code == READ_UNSUPPORTED_CODE { return CURRENT_UNSUPPORTED }
-    if !offered(code.to_u64()) { return 0 }
-    code.to_u64()
+    if offered(code.to_u64()) { return code.to_u64() }
+    if read_reported_limit(code) is .Some(reported) { return reported }
+    0
 }
 
 // Only a normal zero exit is non-blocking; a prior block stays sticky for the
@@ -89,6 +116,21 @@ priv fn next_surface_expiry(opened: u64, observed: u64, now: u64) -> Option<u64>
     if !limit && !battery { return .None }
     let first = if battery && (!limit || observed < opened) { observed } else { opened }
     .Some(60_000_000_000u64 - (now - first))
+}
+
+// A reported non-picker reading shares the same one-shot limit session and
+// battery observation deadlines as an offered saved limit. Once the session,
+// battery observation or unblocked context expires, it becomes 0 so no
+// expired percentage can reach a view, guide or help string.
+priv fn reported_limit_fresh(current: u64, stale: bool, observed: u64, blocked: bool, opened: u64, now: u64) -> bool {
+    reported_limit(current).is_some() && limit_context_current(stale, observed, blocked, opened, now)
+}
+
+priv fn visible_limit(current: u64, stale: bool, observed: u64, blocked: bool, opened: u64, now: u64) -> u64 {
+    if reported_limit(current).is_some() && !reported_limit_fresh(current, stale, observed, blocked, opened, now) {
+        return 0u64
+    }
+    current
 }
 
 // The preview popover's only AC action opens the independent ClotLimit panel

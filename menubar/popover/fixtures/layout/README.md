@@ -75,8 +75,9 @@ from the production sources below (never `build/`), and removes it on exit.
 ## Optional private snapshots
 
 `--output DIR` must name an existing directory **outside the repository**; the
-script refuses paths inside it so generated PNGs are never committed. The 64
-cases include failed limit reads on battery and AC and disk conflicts in History and Battery Info. Each case renders to
+script refuses paths inside it so generated PNGs are never committed. The 70
+cases include view-only limits (1%, 75%, 99%, expiry and recovery),
+failed limit reads on battery and AC and disk conflicts in History and Battery Info. Each case renders to
 `<case>.png` for private inspection. Existing images are never replaced.
 Without `--output`, no snapshots are written.
 

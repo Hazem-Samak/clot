@@ -67,6 +67,9 @@ The battery icon uses a bolt during charging and a drop during discharge.
 - **Saved** is the last successful limit read for this session; it is independent
   of the gauge. Clot does not poll for edits made in System Settings. Refresh
   after changing a setting elsewhere.
+- **Reported limit** means macOS returned a percentage outside the picker
+  choices on two reads. The picker stays empty. Use **Open Battery Settings…**
+  to check it. See [view-only limits and interrupted reviews](../docs/charge-management.md#when-a-limit-is-view-only).
 - A selection is provisional. **Review…** opens a separate confirmation where
   **Cancel** is the default. Only **Set to …** can request a change.
   If the popover refreshes while you click, Clot ignores clicks from replaced
@@ -1068,16 +1071,16 @@ automatic updates.
 ## Verification scope
 
 `./menubar/build.sh --test` runs **44 menu/state and presentation, 23 isolated
-CLI policy, 41 panel, 450 preview, 128 isolated
+CLI policy, 48 panel, 454 preview, 128 isolated
 [policy](../policy/README.md) and 20 diagnostic/recovery** tests in development and release modes. The CLI
 stage copies only `battery.blood`, `report.blood` and `battery_tests.blood`,
 with no `power_sources.blood`, `PowerSourcesSys` or FFI manifest. They use
 synthetic values and do not open a power source or touch the network. The
-0.12.1 run passed 44/23/41/450/128/20 in development
+0.12.1 run passed 44/23/48/454/128/20 in development
 and release with zero skips, plus both bridges, 99 charge-status cases, 12 preference snapshots, 68
-power scenarios, 144 confirmation scenarios and 62 fake PowerUI cases. The presentation and History I/O fixtures passed
+power scenarios, 219 confirmation scenarios and 112 fake PowerUI cases. The presentation and History I/O fixtures passed
 in both modes. The optional [layout check](popover/fixtures/layout/README.md)
-also passed all 64 cases. **Recorded overnight run (26 December 2026,
+also passed all 70 cases. **Recorded overnight run (26 December 2026,
 [overnight review](../docs/overnight-review.md)): exit 0** — 39/39/283/12 in
 development and release; notification and History file bridges passed; 38
 charge-status cases passed (including separate AddressSanitizer and

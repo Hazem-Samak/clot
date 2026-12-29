@@ -28,7 +28,7 @@ Package {
             "CFNumberIsFloatType",
             "CFNumberGetType",
             "CFNumberGetValue",
-            "fixture_clock", "fixture_register", "fixture_check", "fixture_cancel",
+            "fixture_clock", "fixture_register", "fixture_check", "fixture_state", "fixture_cancel",
             "fixture_begin", "fixture_parent", "fixture_battery", "fixture_pick",
             "fixture_confirm", "fixture_finish"
         ]

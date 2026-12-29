@@ -66,6 +66,25 @@ priv fn read_accepts(name: std.ffi.CStr, want: u8) -> bool needs { FixtureSys, P
     read_client_case(name) == .Some(want)
 }
 
+/// Exercises the production diagnostic two-client read path against the fake class.
+priv fn diagnostic_read_case(name: std.ffi.CStr) -> Option<u8> needs { FixtureSys, ProbeSys, std.Unsafe } {
+    let cls = FixtureSys.select(name)
+    if cls.is_null() { return .None }
+    powerui_read_diagnostic_class(cls)
+}
+
+priv fn diagnostic_rejects(name: std.ffi.CStr) -> bool needs { FixtureSys, ProbeSys, std.Unsafe } {
+    diagnostic_read_case(name).is_none()
+}
+
+priv fn diagnostic_accepts_code(name: std.ffi.CStr, want: u8, code: u8) -> bool needs { FixtureSys, ProbeSys, std.Unsafe } {
+    let result = diagnostic_read_case(name)
+    if result != .Some(want) { return false }
+    if FixtureSys.supported_calls() != 2u64 || FixtureSys.other_read_calls() != 6u64 { return false }
+    if FixtureSys.setter_calls() != 0u64 { return false }
+    diagnostic_read_exit_code(result) == code
+}
+
 pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     provide { FixtureSys, ProbeSys, std.Unsafe } {
         let token = match ProbeSys.pool_push() {
@@ -209,6 +228,131 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
         cases += 1u64
 
         if !read_rejected(c"client-init-nil") { return 90u8 }
+        cases += 1u64
+
+        // Diagnostic --read path: two fresh independent clients must agree.
+        // Offered values keep their existing exits; external targets use 120 + target.
+        if !diagnostic_accepts_code(c"options-valid", 80u8, 80u8) { return 100u8 }
+        cases += 1u64
+        if !diagnostic_accepts_code(c"read-limit-100", 100u8, 100u8) { return 101u8 }
+        cases += 1u64
+        if !diagnostic_accepts_code(c"diag-ext-80", 80u8, 80u8) { return 102u8 }
+        cases += 1u64
+        if !diagnostic_accepts_code(c"diag-ext-100", 100u8, 100u8) { return 103u8 }
+        cases += 1u64
+        if !diagnostic_accepts_code(c"diag-ext-1", 1u8, 121u8) { return 104u8 }
+        cases += 1u64
+        if !diagnostic_accepts_code(c"diag-ext-50", 50u8, 170u8) { return 105u8 }
+        cases += 1u64
+        if !diagnostic_accepts_code(c"diag-ext-75", 75u8, 195u8) { return 106u8 }
+        cases += 1u64
+        if !diagnostic_accepts_code(c"diag-ext-79", 79u8, 199u8) { return 107u8 }
+        cases += 1u64
+        if !diagnostic_accepts_code(c"diag-ext-81", 81u8, 201u8) { return 108u8 }
+        cases += 1u64
+        if !diagnostic_accepts_code(c"diag-ext-99", 99u8, 219u8) { return 109u8 }
+        cases += 1u64
+        if !diagnostic_accepts_code(c"read-limit-79", 79u8, 199u8) { return 110u8 }
+        cases += 1u64
+        if !diagnostic_accepts_code(c"read-limit-81", 81u8, 201u8) { return 111u8 }
+        cases += 1u64
+
+        if !diagnostic_rejects(c"diag-ext-0") { return 112u8 }
+        if FixtureSys.supported_calls() != 1u64 || FixtureSys.other_read_calls() != 3u64 { return 113u8 }
+        cases += 1u64
+        if !diagnostic_rejects(c"diag-ext-101") { return 114u8 }
+        if FixtureSys.supported_calls() != 1u64 || FixtureSys.other_read_calls() != 3u64 { return 115u8 }
+        cases += 1u64
+        if !diagnostic_rejects(c"read-limit-zero") { return 116u8 }
+        cases += 1u64
+        if !diagnostic_rejects(c"read-limit-255") { return 117u8 }
+        cases += 1u64
+        if !diagnostic_rejects(c"read-limit-error") { return 118u8 }
+        cases += 1u64
+        if !diagnostic_rejects(c"read-supported-false") { return 119u8 }
+        if FixtureSys.supported_calls() != 1u64 || FixtureSys.other_read_calls() != 0u64 { return 120u8 }
+        cases += 1u64
+        if !diagnostic_rejects(c"options-reordered") { return 121u8 }
+        cases += 1u64
+        if !diagnostic_rejects(c"options-added") { return 122u8 }
+        cases += 1u64
+        if !diagnostic_rejects(c"options-removed") { return 123u8 }
+        cases += 1u64
+        if !diagnostic_rejects(c"options-changed") { return 124u8 }
+        cases += 1u64
+        if !diagnostic_rejects(c"options-nil") { return 125u8 }
+        cases += 1u64
+        if !diagnostic_rejects(c"options-error") { return 126u8 }
+        cases += 1u64
+        if !diagnostic_rejects(c"options-float") { return 127u8 }
+        cases += 1u64
+        if !diagnostic_rejects(c"options-32") { return 128u8 }
+        cases += 1u64
+        if !diagnostic_rejects(c"options-too-many") { return 129u8 }
+        cases += 1u64
+        if !diagnostic_rejects(c"read-enabled-zero") { return 130u8 }
+        cases += 1u64
+        if !diagnostic_rejects(c"read-enabled-invalid") { return 131u8 }
+        cases += 1u64
+        if !diagnostic_rejects(c"read-enabled-invalid-large") { return 132u8 }
+        cases += 1u64
+        if !diagnostic_rejects(c"read-enabled-error") { return 133u8 }
+        cases += 1u64
+        if !diagnostic_rejects(c"client-init-nil") { return 134u8 }
+        cases += 1u64
+        if !diagnostic_rejects(c"sig-retyped-limit-ret") { return 135u8 }
+        cases += 1u64
+
+        // Client drift must fail closed across target, options, flags and errors.
+        if !diagnostic_rejects(c"diag-target-drift") { return 136u8 }
+        if FixtureSys.supported_calls() != 2u64 || FixtureSys.other_read_calls() != 6u64 { return 137u8 }
+        cases += 1u64
+        if !diagnostic_rejects(c"diag-target-drift-offered") { return 138u8 }
+        if FixtureSys.supported_calls() != 2u64 || FixtureSys.other_read_calls() != 6u64 { return 139u8 }
+        cases += 1u64
+        if !diagnostic_rejects(c"diag-target-drift-offered-external") { return 140u8 }
+        if FixtureSys.supported_calls() != 2u64 || FixtureSys.other_read_calls() != 6u64 { return 141u8 }
+        cases += 1u64
+        if !diagnostic_rejects(c"diag-options-drift-reordered") { return 142u8 }
+        if FixtureSys.supported_calls() != 2u64 || FixtureSys.other_read_calls() != 6u64 { return 143u8 }
+        cases += 1u64
+        if !diagnostic_rejects(c"diag-options-drift-changed") { return 144u8 }
+        if FixtureSys.supported_calls() != 2u64 || FixtureSys.other_read_calls() != 6u64 { return 145u8 }
+        cases += 1u64
+        if !diagnostic_rejects(c"diag-options-drift-added") { return 146u8 }
+        if FixtureSys.supported_calls() != 2u64 || FixtureSys.other_read_calls() != 6u64 { return 147u8 }
+        cases += 1u64
+        if !diagnostic_rejects(c"diag-options-drift-removed") { return 148u8 }
+        if FixtureSys.supported_calls() != 2u64 || FixtureSys.other_read_calls() != 6u64 { return 149u8 }
+        cases += 1u64
+        if !diagnostic_rejects(c"diag-options-added-both") { return 150u8 }
+        cases += 1u64
+        if !diagnostic_rejects(c"diag-supported-drift") { return 151u8 }
+        if FixtureSys.supported_calls() != 2u64 || FixtureSys.other_read_calls() != 3u64 { return 152u8 }
+        cases += 1u64
+        if !diagnostic_rejects(c"diag-enabled-drift-zero") { return 153u8 }
+        if FixtureSys.supported_calls() != 2u64 || FixtureSys.other_read_calls() != 6u64 { return 154u8 }
+        cases += 1u64
+        if !diagnostic_rejects(c"diag-enabled-drift-invalid") { return 155u8 }
+        if FixtureSys.supported_calls() != 2u64 || FixtureSys.other_read_calls() != 6u64 { return 156u8 }
+        cases += 1u64
+        if !diagnostic_rejects(c"diag-enabled-error-second") { return 157u8 }
+        if FixtureSys.supported_calls() != 2u64 || FixtureSys.other_read_calls() != 6u64 { return 158u8 }
+        cases += 1u64
+        if !diagnostic_rejects(c"diag-limit-error-first") { return 159u8 }
+        if FixtureSys.supported_calls() != 1u64 || FixtureSys.other_read_calls() != 3u64 { return 160u8 }
+        cases += 1u64
+        if !diagnostic_rejects(c"diag-limit-error-second") { return 161u8 }
+        if FixtureSys.supported_calls() != 2u64 || FixtureSys.other_read_calls() != 6u64 { return 162u8 }
+        cases += 1u64
+        if !diagnostic_rejects(c"diag-options-error-first") { return 163u8 }
+        if FixtureSys.supported_calls() != 1u64 || FixtureSys.other_read_calls() != 3u64 { return 164u8 }
+        cases += 1u64
+        if !diagnostic_rejects(c"diag-options-error-second") { return 165u8 }
+        if FixtureSys.supported_calls() != 2u64 || FixtureSys.other_read_calls() != 6u64 { return 166u8 }
+        cases += 1u64
+        if !diagnostic_rejects(c"diag-second-init-nil") { return 167u8 }
+        if FixtureSys.supported_calls() != 1u64 || FixtureSys.other_read_calls() != 3u64 { return 168u8 }
         cases += 1u64
 
         if FixtureSys.setter_calls() != 0u64 { return 91u8 }
