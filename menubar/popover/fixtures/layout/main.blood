@@ -782,6 +782,11 @@ priv fn check_settings_fallback(target: Obj, blocked: bool, connected: bool, nam
         PopSys.find_tag(view, POP_REVIEW_TAG).is_some() ||
         !InspectSys.expect_text_at_least(view, cstr(if blocked { LIMIT_BLOCKED_STATUS } else { hint })) ||
         !InspectSys.expect_text_at_least(view, c"Unavailable") { return false }
+    if blocked {
+        if !InspectSys.expect_button(view, c"I Checked the Limit…", c"clotCheckedLimit:", 1i64, c"", -1i64) ||
+            !InspectSys.expect_tag_range(view, c"clotCheckedLimit:", POP_ACK_TAG, 1i64) ||
+            !InspectSys.expect_help(view, c"clotCheckedLimit:", c"No charging change") { return false }
+    } else if !InspectSys.expect_action_count(view, c"clotCheckedLimit:", 0i64) { return false }
     if blocked && connected && (!InspectSys.expect_text_at_least(view, cstr(GUIDE_RECOVERY_BODY)) ||
         !InspectSys.expect_text_at_least(view, cstr(GUIDE_RECOVERY_RETRY_BODY))) { return false }
     InspectSys.render(view, png)

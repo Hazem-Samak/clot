@@ -251,11 +251,11 @@ test "blocked status owns the line and suppresses normal guidance and estimates"
     assert limit_status(0u64, 85u64, "", false) == "Charge limit unavailable."
 }
 
-test "blocked picker and settings help explain verification and reopening" {
+test "blocked picker and settings help explain verification and acknowledgment" {
     for help in [BLOCKED_PICKER_HELP, BLOCKED_SETTINGS_HELP] {
         assert help.contains("System Settings")
         assert help.contains("Battery → Charging")
-        assert help.contains("quit and reopen Clot")
+        assert help.contains("I Checked the Limit")
     }
 }
 
@@ -263,7 +263,7 @@ test "blocked guide gives dedicated recovery steps instead of top up copy" {
     assert GUIDE_RECOVERY_BODY.contains("change may have taken effect")
     assert GUIDE_RECOVERY_BODY.contains("Battery")
     assert GUIDE_RECOVERY_BODY.contains("Charging")
-    assert GUIDE_RECOVERY_RETRY_BODY.contains("quit and reopen Clot")
+    assert GUIDE_RECOVERY_RETRY_BODY.contains("I Checked the Limit")
     for text in [GUIDE_RECOVERY_BODY, GUIDE_RECOVERY_RETRY_BODY] {
         let lines = text.split("\n")
         assert lines.len() <= 3u64

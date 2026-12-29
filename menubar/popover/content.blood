@@ -64,6 +64,7 @@ priv const POP_LIMITS: [u64; 5] = [80u64, 85u64, 90u64, 95u64, 100u64]
 priv const POP_PICKER_TAG: i64 = 11211i64
 priv const POP_REVIEW_TAG: i64 = 11212i64
 priv const POP_BATTERY_SETTINGS_TAG: i64 = 11213i64
+priv const POP_ACK_TAG: i64 = 11215i64
 priv const POP_AC_REVIEW_TAG: i64 = 11214i64
 
 /// AC self-check offer copy. The parent only opens the independent ClotLimit
@@ -494,6 +495,8 @@ priv fn pop_content(header: Obj, target: Obj, current: u64, selection: u64, hint
     cursor += POP_GAP_PICKER_REVIEW
     let review_top = cursor
     cursor += review_h
+    let acknowledgment_top = cursor + 4.0f64
+    if blocked { cursor += review_h + 4.0f64 }
     cursor += POP_GAP_REVIEW_STATUS
     let status_top = cursor
     cursor += POP_STATUS_HEIGHT
@@ -554,6 +557,32 @@ priv fn pop_content(header: Obj, target: Obj, current: u64, selection: u64, hint
     let review_frame = overview_rect(POP_MARGIN, review_top, POP_CONTENT_WIDTH, review_h, total_h)
     OverviewSys.set_frame(review, move review_frame)
     OverviewSys.add_subview(root, review)
+
+    if blocked {
+        let .Some(title) = pop_nsstr("I Checked the Limit…") else {
+            ClotSys.objc_release(root)
+            return .None
+        }
+        let .Some(ack) = PopSys.popui_button_with_title(button_cls, title, target, ClotSys.sel_register_name(c"clotCheckedLimit:").raw) else {
+            ClotSys.objc_release(root)
+            return .None
+        }
+        PopSys.tag_control(ack, POP_ACK_TAG)
+        PopSys.popui_set_bezel_style(ack, POP_BEZEL_PUSH)
+        ClotSys.set_font(ack, font_label)
+        ClotSys.set_enabled(ack, true)
+        PopSys.popui_set_accessibility_element(ack, true)
+        ClotSys.set_accessibility_label(ack, title)
+        let .Some(help) = pop_nsstr("Confirm that you checked Battery Settings. No charging change will be made.") else {
+            ClotSys.objc_release(root)
+            return .None
+        }
+        ClotSys.set_tooltip(ack, help)
+        PopSys.popui_set_accessibility_help(ack, help)
+        let frame = overview_rect(POP_MARGIN, acknowledgment_top, POP_CONTENT_WIDTH, review_h, total_h)
+        OverviewSys.set_frame(ack, move frame)
+        OverviewSys.add_subview(root, ack)
+    }
 
     let status_frame = overview_rect(POP_MARGIN, status_top, POP_CONTENT_WIDTH, POP_STATUS_HEIGHT, total_h)
     OverviewSys.set_frame(status, move status_frame)

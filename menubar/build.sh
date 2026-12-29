@@ -55,7 +55,7 @@ stage_build() {
             variant="$variant menubar/preview/$unit.blood"
         done
         if [ "$POPOVER" = 1 ]; then
-            cp "$REPO/menubar/popover/notifications.m" "$REPO/menubar/popover/history_file.m" "$STAGE/"
+            cp "$REPO/menubar/popover/notifications.m" "$REPO/menubar/popover/history_file.m" "$REPO/menubar/popover/review_file.m" "$STAGE/"
             variant="$variant menubar/preview/onboarding_model.blood"
             for unit in package content surface coach coach_model coach_view planner_model planner planner_view raw_level_model selection limit_watch_model guide controls preferences preferences_view window_presentation appearance appearance_model history history_model health_model insights_model history_store history_io history_protection history_navigation history_view insights insights_view trends_model trends_view load_model runtime_model charge_time_model charge_time power power_model pack_service pack_temperature pack_temperature_model capacity_reader live_power power_view departure_model cycles_model flow_model alerts alerts_model heat_model alerts_view reminder reminder_view reminder_model onboarding_view onboarding; do
                 variant="$variant menubar/popover/$unit.blood"
@@ -352,6 +352,9 @@ test_mode() {
     xcrun clang -fobjc-arc -Wall -Wextra -Werror -mmacosx-version-min="$MACOS" -framework Foundation \
         "$REPO/menubar/popover/history_file.m" "$REPO/menubar/popover/history_file_test.m" -o "$WORK/test-history-file"
     "$WORK/test-history-file"
+    xcrun clang -fobjc-arc -Wall -Wextra -Werror -mmacosx-version-min="$MACOS" -framework Foundation \
+        "$REPO/menubar/popover/review_file_test.m" -o "$WORK/test-review-file"
+    "$WORK/test-review-file"
     sh "$REPO/menubar/experimental/charge-status/test.sh"
     for mode in dev release; do
         sh "$REPO/menubar/experimental/panel/fixtures/test.sh" "$mode"

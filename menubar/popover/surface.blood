@@ -116,7 +116,7 @@ priv fn release_surface(s: Surface, observer: Obj) needs { PopSys, ClotSys } {
 }
 
 priv fn install_surface(cls: Obj) -> bool needs { PopSys, ClotSys } {
-    for name in [c"clotOpen:", c"clotPick:", c"clotPickShortcut:", c"clotLimitGuide:", c"clotReview:", c"clotRefreshPop:", c"clotSettingsPop:", c"clotReadFinished:", c"clotExpire:",
+    for name in [c"clotOpen:", c"clotCheckedLimit:", c"clotReviewFinished:", c"clotPick:", c"clotPickShortcut:", c"clotLimitGuide:", c"clotReview:", c"clotRefreshPop:", c"clotSettingsPop:", c"clotReadFinished:", c"clotExpire:",
         c"clotTheme:", c"clotMenuBarDisplay:", c"clotPercentageSwitch:", c"clotDetailsSwitch:", c"clotLoginSwitch:", c"clotDone:", c"clotPalette:", c"clotWindowKey:",
         c"clotPowerInterval:", c"clotPowerTick:", c"clotPowerStop:",
         c"clotAlerts:", c"clotAlertKey:", c"clotAlertStatus:", c"clotLowAlert:", c"clotLimitAlert:",
@@ -184,7 +184,7 @@ priv fn surface_focus_tag(pop: Obj) -> Option<i64> needs { PopSys } {
     if window.raw == 0u64 { return .None }
     let responder = PopSys.first_responder(window)
     if responder.raw == 0u64 { return .None }
-    for tag in [POP_PICKER_TAG, POP_REVIEW_TAG, POP_BATTERY_SETTINGS_TAG, POP_AC_REVIEW_TAG] {
+    for tag in [POP_PICKER_TAG, POP_REVIEW_TAG, POP_BATTERY_SETTINGS_TAG, POP_AC_REVIEW_TAG, POP_ACK_TAG] {
         if PopSys.find_tag(view, tag) is .Some(control) {
             if control.raw == responder.raw { return .Some(tag) }
         }
@@ -412,6 +412,72 @@ priv fn surface_result(ptr: std.ffi.Ptr<u8>, task: Obj) needs { ClotSys, PopSys,
     update_surface(ptr)
 }
 
+// Called on the launching run loop, with a second chance on next open in
+// case termination raced the assignment of extension_task. No idle timer.
+priv fn collect_review(mut p: Platform) needs { ClotSys, PopSys, ClotLauncherSys } {
+    let task = p.extension_task
+    let uncertain = review_blocked(p.surface.blocked,
+        ClotLauncherSys.termination_status(task), PopSys.exit_reason(task))
+    p.extension_task = null_obj()
+    let removed = PopSys.review_finish(if uncertain { 0i32 } else { 1i32 })
+    p.surface.blocked = uncertain || removed != 1
+    ClotSys.objc_release(task)
+}
+
+priv fn confirm_checked_limit() -> bool needs { ClotSys, ClotLauncherSys, std.mem.Arena } {
+    let .Some(allocated) = ClotSys.alloc(ClotLauncherSys.nsalert_cls()) else { return false }
+    let .Some(alert) = ClotSys.init(allocated) else { return false }
+    defer ClotSys.objc_release(alert)
+    ClotLauncherSys.alert_set_message_text(alert, nsstr("Did you check the saved limit?"))
+    ClotLauncherSys.alert_set_informative_text(alert, nsstr("Confirm only if you checked System Settings → Battery → Charging and the limit is what you want. This clears the warning. Clot won’t retry or undo anything."))
+    let cancel = ClotLauncherSys.alert_add_button(alert, nsstr("Cancel"))
+    if cancel.is_none() { return false }
+    let .Some(ack) = ClotLauncherSys.alert_add_button(alert, nsstr("I Checked the Limit")) else { return false }
+    if clot_font(13.0f64, false) is .Some(font) { ClotSys.set_font(ack, font) }
+    style_notice(alert, cancel)
+    ClotLauncherSys.alert_run_modal(alert) == NS_ALERT_SECOND_BUTTON_RETURN
+}
+
+priv fn acknowledge_limit(this: std.ffi.Ptr<u8>, sender: Obj) needs { ClotSys, ClotLauncherSys, PopSys, SettingsSys, std.Unsafe, std.mem.Arena } {
+    let .Some(ptr) = platform_from_self(this) else { return }
+    let p = read_platform(ptr)
+    if !p.alive || !p.surface.blocked || p.extension_busy || p.extension_task.raw != 0 || p.surface.reader.raw != 0 { return }
+    if surface_bound_control(p.surface.pop, POP_ACK_TAG, sender).is_none() { return }
+    let owner = ClotSys.objc_retain(p.observer)
+    defer ClotSys.objc_release(owner)
+    if PopSys.review_reserve() != 1 {
+        show_alert("Review unavailable", "Close other limit windows and copies of Clot. If this continues, check access to Clot’s Application Support folder and use Battery Settings.")
+        return
+    }
+    p.extension_busy = true
+    write_platform(ptr, p)
+    PopSys.dismiss(p.surface.pop)
+    // Both dismissal and the modal can tear down the original platform.
+    if platform_from_self(this).is_none() {
+        let _ = PopSys.review_finish(0)
+        return
+    }
+    let approved = confirm_checked_limit()
+    let .Some(active) = platform_from_self(this) else {
+        let _ = PopSys.review_finish(0)
+        return
+    }
+    let live = read_platform(active)
+    let valid = live.alive && live.extension_busy && live.surface.blocked && live.surface.pop.raw == p.surface.pop.raw &&
+        live.extension_task.raw == 0 && live.surface.reader.raw == 0
+    let cleared = PopSys.review_finish(if valid && approved { 1i32 } else { 0i32 }) == 1
+    if !valid { return }
+    live.extension_busy = false
+    live.surface.blocked = !cleared
+    live.surface.opened = 0
+    live.surface.current = 0
+    live.surface.choice = 0
+    write_platform(active, live)
+    if approved && !cleared {
+        show_alert("Warning still active", "Clot couldn’t verify the review file. Check Battery Settings and close any other copies of Clot.")
+    }
+}
+
 // Never poll the battery limit while idle. Only a user open or refresh starts a reader.
 priv fn surface_open(ptr: std.ffi.Ptr<u8>, button: Obj, refresh: bool) needs { ClotSys, PopSys, ClotLauncherSys, HostCheckSys, StoreSys, OverviewSys, SettingsSys, DetailSys, PowerSourcesSys, AdapterSys, std.Unsafe, std.mem.Arena } {
     let initial = read_platform(ptr)
@@ -441,14 +507,9 @@ priv fn surface_open(ptr: std.ffi.Ptr<u8>, button: Obj, refresh: bool) needs { C
             write_platform(ptr, p)
             return
         }
-        p.surface.blocked = review_blocked(
-            p.surface.blocked,
-            ClotLauncherSys.termination_status(p.extension_task),
-            PopSys.exit_reason(p.extension_task),
-        )
-        ClotSys.objc_release(p.extension_task)
-        p.extension_task = null_obj()
+        collect_review(mut p)
     }
+    p.surface.blocked = p.surface.blocked || PopSys.review_pending() != 0
     // Keep temperature support independent of the limit reader. After an
     // uncertain review, even a manual refresh must leave the limit blank.
     if p.surface.reader.raw == 0 {
@@ -579,6 +640,22 @@ priv fn surface_review(this: std.ffi.Ptr<u8>, sender: Obj) needs { ClotSys, PopS
         write_platform(before, next)
         return
     }
+    // Reserve before launch: losing the parent, child or exit status leaves
+    // the marker in place. The operation can take time on a slow disk.
+    if PopSys.review_begin() != 1 {
+        next.extension_busy = false
+        next.surface.blocked = PopSys.review_pending() != 0
+        write_platform(before, next)
+        show_alert("Review unavailable", "Clot couldn’t reserve a recovery file. Check Battery Settings and close other copies of Clot. No change was requested.")
+        return
+    }
+    let reserved = ClotSys.clock_monotonic_ns(CLOCK_MONOTONIC_ID)
+    if reserved < launch_time || !review_ready(next, s, observed, reserved, ac) {
+        next.surface.blocked = PopSys.review_finish(1) != 1
+        next.extension_busy = false
+        write_platform(before, next)
+        return
+    }
     let task = match limit_launch_child(.Some(args)) {
         .Some(child) => child,
         .None => null_obj(),
@@ -588,6 +665,10 @@ priv fn surface_review(this: std.ffi.Ptr<u8>, sender: Obj) needs { ClotSys, PopS
         return
     }
     let result = read_platform(after)
+    if task.raw == 0 {
+        let _ = PopSys.review_finish(0)
+        result.surface.blocked = true
+    }
     result.extension_task = task
     result.extension_busy = false
     write_platform(after, result)
@@ -641,6 +722,12 @@ fn surface_action_imp(this: std.ffi.Ptr<u8>, cmd: Sel, sender: Obj) {
             if PopSys.notification_object(sender).raw == p.surface.pop.raw {
                 stop_power(p.observer, p.surface.pop)
                 PopSys.cancel_timer(PopSys.base_class(), p.observer, ClotSys.sel_register_name(c"clotExpire:").raw, p.surface.pop)
+            }
+        } else if cmd.raw == ClotSys.sel_register_name(c"clotReviewFinished:").raw {
+            if !p.extension_busy && p.extension_task.raw != 0 && PopSys.notification_object(sender).raw == p.extension_task.raw &&
+                !ClotLauncherSys.is_running(p.extension_task) {
+                collect_review(mut p)
+                write_platform(ptr, p)
             }
         } else if cmd.raw == ClotSys.sel_register_name(c"clotReadFinished:").raw {
             surface_result(ptr, sender)
@@ -769,6 +856,8 @@ fn surface_action_imp(this: std.ffi.Ptr<u8>, cmd: Sel, sender: Obj) {
                 live.surface.guide = live.surface.choice == 100 && live.surface.current != 100
                 write_platform(ptr, live)
                 update_surface(ptr)
+            } else if cmd.raw == ClotSys.sel_register_name(c"clotCheckedLimit:").raw {
+                acknowledge_limit(this, sender)
             } else if cmd.raw == ClotSys.sel_register_name(c"clotBatterySettings:").raw {
                 if surface_bound_control(p.surface.pop, POP_BATTERY_SETTINGS_TAG, sender).is_some() {
                     surface_battery_settings(ptr)
