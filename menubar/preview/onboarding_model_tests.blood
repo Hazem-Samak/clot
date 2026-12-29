@@ -233,7 +233,7 @@ test "onboarding copy fits the fixed view and preserves disclosure" {
     let limits = onboarding_body(OnboardingPage.LimitsCare)
     assert limits.contains("experimental")
     assert limits.contains("supported Mac")
-    assert limits.contains("unplugged Mac")
+    assert limits.contains("unplug to choose") && limits.contains("80% → 85%")
     assert limits.contains("You confirm every change")
     assert limits.contains("macOS decides when charging resumes")
     let ready = onboarding_body(OnboardingPage.Ready)

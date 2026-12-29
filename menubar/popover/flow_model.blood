@@ -26,6 +26,34 @@ priv fn flow_idle_zero(
     .Some(0i64)
 }
 
+/// Validates voltage/current bounds and returns the signed µW product, or None when invalid.
+priv fn flow_bounded_product(voltage_mv: Option<i64>, current_ma: Option<i64>) -> Option<i64> {
+    let .Some(voltage) = voltage_mv else { return .None }
+    let .Some(current) = current_ma else { return .None }
+    if voltage < FLOW_MIN_VOLTAGE_MV || voltage > FLOW_MAX_VOLTAGE_MV { return .None }
+    if current < FLOW_MIN_CURRENT_MA || current > FLOW_MAX_CURRENT_MA { return .None }
+    let product_uw = voltage * current
+    if product_uw > FLOW_MAX_PRODUCT_UW || product_uw < -FLOW_MAX_PRODUCT_UW { return .None }
+    .Some(product_uw)
+}
+
+/// Rounds a bounded positive µW product to nonzero positive tenths, or rejects it.
+priv fn flow_charging_tenths(product_uw: i64) -> Option<i64> {
+    if product_uw <= 0i64 { return .None }
+    let tenths = (product_uw + FLOW_HALF_TENTH_UW) / FLOW_UW_PER_TENTH_WATT
+    if tenths <= 0i64 { return .None }
+    .Some(tenths)
+}
+
+/// Rounds a bounded negative µW product to nonzero negative tenths, or rejects it.
+/// A negative product that rounds to zero is rejected rather than reported as idle.
+priv fn flow_draw_tenths(product_uw: i64) -> Option<i64> {
+    if product_uw >= 0i64 { return .None }
+    let tenths = (-product_uw + FLOW_HALF_TENTH_UW) / FLOW_UW_PER_TENTH_WATT
+    if tenths <= 0i64 { return .None }
+    .Some(-tenths)
+}
+
 /// Converts a validated reading and raw power fields into signed tenths of a watt.
 ///
 /// Voltage is positive millivolts and current is signed milliamps, so a positive product is
@@ -43,37 +71,71 @@ priv fn flow_watts(
 ) -> Option<i64> {
     let .Some(level) = reading.percentage else { return .None }
     if level > 100u64 { return .None }
-    let .Some(voltage) = voltage_mv else { return .None }
-    let .Some(current) = current_ma else { return .None }
     let .Some(is_connected) = connected else { return .None }
     let .Some(is_charging) = charging else { return .None }
-    if voltage < FLOW_MIN_VOLTAGE_MV || voltage > FLOW_MAX_VOLTAGE_MV { return .None }
-    if current < FLOW_MIN_CURRENT_MA || current > FLOW_MAX_CURRENT_MA { return .None }
-
-    let product_uw = voltage * current
-    if product_uw > FLOW_MAX_PRODUCT_UW || product_uw < -FLOW_MAX_PRODUCT_UW { return .None }
+    let .Some(product_uw) = flow_bounded_product(voltage_mv, current_ma) else { return .None }
 
     if is_charging {
         if reading.charging != ChargeState.Charging { return .None }
         if reading.external_power != ExternalPower.Connected || !is_connected { return .None }
-        if product_uw <= 0i64 { return .None }
-        let tenths = (product_uw + FLOW_HALF_TENTH_UW) / FLOW_UW_PER_TENTH_WATT
-        if tenths <= 0i64 { return .None }
-        return .Some(tenths)
+        return flow_charging_tenths(product_uw)
     }
 
     match reading.charging {
         ChargeState.Discharging => {
             if reading.external_power != ExternalPower.Disconnected || is_connected { return .None }
-            if product_uw >= 0i64 { return .None }
-            let tenths = (-product_uw + FLOW_HALF_TENTH_UW) / FLOW_UW_PER_TENTH_WATT
-            if tenths <= 0i64 { return .None }
-            .Some(-tenths)
+            flow_draw_tenths(product_uw)
         }
         ChargeState.NotCharging => flow_idle_zero(reading.external_power, is_connected, product_uw),
         ChargeState.Charged => flow_idle_zero(reading.external_power, is_connected, product_uw),
         _ => .None,
     }
+}
+
+/// Negative bounded wattage for one current sample in a fresh, connected, not-charging
+/// reading with percentage 1..100 and exact ExternalConnected true / IsCharging false flags.
+/// Non-negative or implausible currents and negative flows that round to zero are rejected.
+priv fn flow_connected_draw_tenths(
+    reading: BatteryReading,
+    voltage_mv: Option<i64>,
+    current_ma: Option<i64>,
+    connected: Option<bool>,
+    charging: Option<bool>,
+) -> Option<i64> {
+    let .Some(level) = reading.percentage else { return .None }
+    if level < 1u64 || level > 100u64 { return .None }
+    if reading.charging != ChargeState.NotCharging || reading.external_power != ExternalPower.Connected {
+        return .None
+    }
+    if connected != .Some(true) || charging != .Some(false) { return .None }
+    let .Some(current) = current_ma else { return .None }
+    if current >= 0i64 { return .None }
+    let .Some(product_uw) = flow_bounded_product(voltage_mv, current_ma) else { return .None }
+    flow_draw_tenths(product_uw)
+}
+
+/// Preserves every legacy flow_watts result exactly. For a legacy-rejected connected
+/// not-charging draw, accepts only when both separately read signed negative currents
+/// (InstantAmperage and Amperage) yield the same bounded, plausible, nonzero negative
+/// tenths. It never guesses a magnitude or reinterprets large unsigned values.
+priv fn flow_watts_corroborated(
+    reading: BatteryReading,
+    voltage_mv: Option<i64>,
+    instant_ma: Option<i64>,
+    amperage_ma: Option<i64>,
+    connected: Option<bool>,
+    charging: Option<bool>,
+) -> Option<i64> {
+    let legacy = flow_watts(reading, voltage_mv, instant_ma, connected, charging)
+    if legacy is .Some(watts) { return .Some(watts) }
+    let .Some(instant_tenths) = flow_connected_draw_tenths(reading, voltage_mv, instant_ma, connected, charging) else {
+        return .None
+    }
+    let .Some(amperage_tenths) = flow_connected_draw_tenths(reading, voltage_mv, amperage_ma, connected, charging) else {
+        return .None
+    }
+    if instant_tenths != amperage_tenths { return .None }
+    .Some(instant_tenths)
 }
 
 /// Formats signed tenths of a watt as an unsigned magnitude with one decimal and no unit

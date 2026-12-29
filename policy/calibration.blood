@@ -1,0 +1,218 @@
+namespace policy
+
+/// Synthetic simulated bounds only; not a hardware or safety recommendation.
+pub const CALIBRATION_RESERVE_MIN: u64 = 20u64
+pub const CALIBRATION_TIMEOUT_MAX_S: u64 = 600u64
+pub const CALIBRATION_MAX_GAP_S: u64 = 5u64
+
+/// Immutable simulated run configuration. `goal` is the original saved value
+/// preserved for the whole run; `reserve` is the simulated discharge boundary.
+@derive(Copy, Eq, Show)
+pub struct CalibrationConfig { pub goal: u64, pub reserve: u64, pub timeout_s: u64 }
+
+/// Advisory phase labels for a simulated sequence. Nothing performs these steps.
+@derive(Copy, Eq, Show)
+pub enum CalibrationPhase { ToFull, ToReserve, ToFullAgain, VerifySettled }
+
+/// Independent simulated observation. `Full` means observed full; `Settled`
+/// means independently observed settled at the original goal.
+@derive(Copy, Eq, Show)
+pub enum CalibrationEvidence { None, Full, Settled, Unknown }
+
+/// Explicit synthetic input. Battery freshness and evidence freshness are
+/// separate; `saved_goal` is an external setting readback.
+@derive(Copy, Eq, Show)
+pub struct CalibrationInput {
+    pub now_s: u64,
+    pub awake: bool,
+    pub level: Option<u64>,
+    pub freshness: Freshness,
+    pub power: PowerState,
+    pub thermal: ThermalState,
+    pub saved_goal: u64,
+    pub settings_freshness: Freshness,
+    pub evidence: CalibrationEvidence,
+    pub evidence_freshness: Freshness,
+    pub override_present: bool = false,
+    pub cancelled: bool = false,
+    pub phase_discontinuity: bool = false,
+}
+
+/// Explicit one-shot request with consent and the original goal configuration.
+@derive(Copy, Eq, Show)
+pub struct CalibrationRequest { pub config: CalibrationConfig, pub consent: bool }
+
+/// Pure advisory labels only; no actuator consumes them and none proves control.
+@derive(Copy, Eq, Show)
+pub enum CalibrationIntent { None, SeekFull, SeekReserve, SeekFullAgain, SeekSettled }
+
+/// Terminal fail-closed reasons. A timeout is never treated as saturation.
+@derive(Copy, Eq, Show)
+pub enum CalibrationHalt {
+    Cancelled, Override, SettingChanged, Asleep, Disconnected, Heat,
+    TimeRegression, Gap, Timeout, MissingVerification, PhaseDiscontinuity,
+    UnsafeData, Overflow,
+}
+
+@derive(Copy, Eq, Show)
+pub enum CalibrationStartRefusal {
+    AlreadySpent, NoConsent, InvalidConfig, TimeOutOfRange, Cancelled,
+    OverridePresent, PhaseDiscontinuity, SettingChanged, Asleep,
+    Disconnected, Heat, MissingVerification, UnsafeData,
+}
+
+/// Private run history; fields stay private so phase and original goal cannot be forged.
+@derive(Copy, Eq, Show)
+pub struct CalibrationRun {
+    config: CalibrationConfig,
+    phase: CalibrationPhase,
+    deadline_s: u64,
+    last_time_s: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum CalibrationState {
+    Idle,
+    Running(CalibrationRun),
+    Done,
+    Review(CalibrationHalt),
+}
+
+@derive(Copy, Eq, Show)
+pub struct CalibrationDecision {
+    pub state: CalibrationState,
+    pub intent: CalibrationIntent,
+    pub refusal: Option<CalibrationStartRefusal>,
+}
+
+pub fn CalibrationState.initial() -> CalibrationState { CalibrationState.Idle }
+
+pub fn CalibrationConfig.is_valid(config: CalibrationConfig) -> bool {
+    config.goal <= 100u64 && config.reserve >= CALIBRATION_RESERVE_MIN
+        && config.reserve < config.goal && config.timeout_s > 0u64
+        && config.timeout_s <= CALIBRATION_TIMEOUT_MAX_S
+}
+
+priv fn calibration_decision(state: CalibrationState, intent: CalibrationIntent) -> CalibrationDecision { CalibrationDecision { state, intent, refusal: .None } }
+priv fn calibration_refused(state: CalibrationState, refusal: CalibrationStartRefusal) -> CalibrationDecision { CalibrationDecision { state, intent: CalibrationIntent.None, refusal: .Some(refusal) } }
+priv fn calibration_halt(reason: CalibrationHalt) -> CalibrationDecision { calibration_decision(CalibrationState.Review(reason), CalibrationIntent.None) }
+priv fn calibration_phase_intent(phase: CalibrationPhase) -> CalibrationIntent {
+    match phase {
+        .ToFull => CalibrationIntent.SeekFull,
+        .ToReserve => CalibrationIntent.SeekReserve,
+        .ToFullAgain => CalibrationIntent.SeekFullAgain,
+        .VerifySettled => CalibrationIntent.SeekSettled,
+    }
+}
+priv fn calibration_wait(run: CalibrationRun, now_s: u64) -> CalibrationDecision {
+    let next = CalibrationRun { last_time_s: now_s, ..run }
+    calibration_decision(CalibrationState.Running(next), calibration_phase_intent(run.phase))
+}
+priv fn calibration_advance(run: CalibrationRun, phase: CalibrationPhase, now_s: u64) -> CalibrationDecision {
+    if now_s > std.u64.MAX - run.config.timeout_s { return calibration_halt(.Overflow) }
+    let next = CalibrationRun {
+        config: run.config, phase, deadline_s: now_s + run.config.timeout_s, last_time_s: now_s,
+    }
+    calibration_decision(CalibrationState.Running(next), calibration_phase_intent(phase))
+}
+
+/// Explicit one-shot consent. Refusals keep the input state and emit no intent.
+pub fn calibration_start(
+    state: CalibrationState,
+    request: CalibrationRequest,
+    input: CalibrationInput,
+) -> CalibrationDecision {
+    if state != CalibrationState.Idle { return calibration_refused(state, .AlreadySpent) }
+    if !request.consent { return calibration_refused(state, .NoConsent) }
+    let config = request.config
+    if !CalibrationConfig.is_valid(config) { return calibration_refused(state, .InvalidConfig) }
+    if input.now_s > std.u64.MAX - config.timeout_s {
+        return calibration_refused(state, .TimeOutOfRange)
+    }
+    if input.cancelled { return calibration_refused(state, .Cancelled) }
+    if input.override_present { return calibration_refused(state, .OverridePresent) }
+    if input.phase_discontinuity { return calibration_refused(state, .PhaseDiscontinuity) }
+    if input.saved_goal != config.goal { return calibration_refused(state, .SettingChanged) }
+    if !input.awake { return calibration_refused(state, .Asleep) }
+    if input.power == PowerState.Disconnected { return calibration_refused(state, .Disconnected) }
+    if input.thermal == ThermalState.Hot { return calibration_refused(state, .Heat) }
+    if input.power != PowerState.Connected || input.thermal != ThermalState.Normal {
+        return calibration_refused(state, .UnsafeData)
+    }
+    if input.freshness != Freshness.Fresh || input.settings_freshness != Freshness.Fresh
+        || input.evidence_freshness != Freshness.Fresh
+        || input.evidence == CalibrationEvidence.Unknown
+    { return calibration_refused(state, .MissingVerification) }
+    let .Some(level) = input.level else {
+        return calibration_refused(state, .MissingVerification)
+    }
+    if level > 100u64 { return calibration_refused(state, .MissingVerification) }
+    let phase = CalibrationPhase.ToFull
+    let run = CalibrationRun {
+        config, phase, deadline_s: input.now_s + config.timeout_s, last_time_s: input.now_s,
+    }
+    calibration_decision(CalibrationState.Running(run), calibration_phase_intent(phase))
+}
+
+/// One pure simulated step. Running transitions need a later fresh observation;
+/// unsafe input, gaps, timeouts and contradictions latch terminal Review.
+pub fn calibration_step(state: CalibrationState, input: CalibrationInput) -> CalibrationDecision {
+    let .Running(run) = state else {
+        return calibration_decision(state, CalibrationIntent.None)
+    }
+    calibration_running(run, input)
+}
+
+priv fn calibration_running(run: CalibrationRun, input: CalibrationInput) -> CalibrationDecision {
+    if input.now_s <= run.last_time_s { return calibration_halt(.TimeRegression) }
+    if input.now_s - run.last_time_s > CALIBRATION_MAX_GAP_S { return calibration_halt(.Gap) }
+    if input.phase_discontinuity { return calibration_halt(.PhaseDiscontinuity) }
+    if input.cancelled { return calibration_halt(.Cancelled) }
+    if input.override_present { return calibration_halt(.Override) }
+    if input.saved_goal != run.config.goal { return calibration_halt(.SettingChanged) }
+    if !input.awake { return calibration_halt(.Asleep) }
+    if input.power == PowerState.Disconnected { return calibration_halt(.Disconnected) }
+    if input.thermal == ThermalState.Hot { return calibration_halt(.Heat) }
+    if input.now_s >= run.deadline_s { return calibration_halt(.Timeout) }
+    if input.power != PowerState.Connected || input.thermal != ThermalState.Normal {
+        return calibration_halt(.UnsafeData)
+    }
+    if input.freshness != Freshness.Fresh || input.settings_freshness != Freshness.Fresh
+        || input.evidence_freshness != Freshness.Fresh
+        || input.evidence == CalibrationEvidence.Unknown
+    { return calibration_halt(.MissingVerification) }
+    let .Some(level) = input.level else { return calibration_halt(.MissingVerification) }
+    if level > 100u64 { return calibration_halt(.MissingVerification) }
+    let full_claim = input.evidence == CalibrationEvidence.Full
+    let settled_claim = input.evidence == CalibrationEvidence.Settled
+    if full_claim && level != 100u64 { return calibration_halt(.PhaseDiscontinuity) }
+    if settled_claim && level != run.config.goal { return calibration_halt(.PhaseDiscontinuity) }
+    match run.phase {
+        .ToFull => calibration_seek_full(run, input, level, CalibrationPhase.ToReserve),
+        .ToFullAgain => calibration_seek_full(run, input, level, CalibrationPhase.VerifySettled),
+        .ToReserve => {
+            if settled_claim { return calibration_halt(.PhaseDiscontinuity) }
+            if level <= run.config.reserve {
+                return calibration_advance(run, CalibrationPhase.ToFullAgain, input.now_s)
+            }
+            calibration_wait(run, input.now_s)
+        },
+        .VerifySettled => {
+            if settled_claim { return calibration_decision(CalibrationState.Done, CalibrationIntent.None) }
+            calibration_wait(run, input.now_s)
+        },
+    }
+}
+
+priv fn calibration_seek_full(
+    run: CalibrationRun,
+    input: CalibrationInput,
+    level: u64,
+    next_phase: CalibrationPhase,
+) -> CalibrationDecision {
+    if input.evidence == CalibrationEvidence.Settled { return calibration_halt(.PhaseDiscontinuity) }
+    if input.evidence == CalibrationEvidence.Full && level == 100u64 {
+        return calibration_advance(run, next_phase, input.now_s)
+    }
+    calibration_wait(run, input.now_s)
+}

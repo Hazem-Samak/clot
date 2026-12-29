@@ -1,0 +1,189 @@
+namespace controller
+
+// Pure recovery protocol model and strict durable-record codec for future
+// optional privileged control. No services, filesystem, clock, FFI or
+// mutation authority. A verdict is evidence for a separately authorized
+// host: it is never permission to retry, take over, restore or treat saved
+// level 100 as a substitute. Missing independent proof never proves clean.
+
+priv const MAGIC: [u8; 4] = b"CLTR"
+priv const VERSION: u8 = 1u8
+priv const BODY_LEN: u64 = 32u64
+priv const BLOB_LEN: u64 = 36u64
+priv const MIN_LEVEL: u8 = 1u8
+priv const MAX_LEVEL: u8 = 100u8
+
+/// Journal stage recorded atomically with each operation transition.
+@derive(Copy, Eq)
+priv enum Stage { Prepared, Applied, Restored }
+
+/// Complete durable record. Levels are charge-limit percentages (1..=100).
+@derive(Copy, Eq)
+priv struct Operation {
+    priv generation: u64,
+    priv operation_id: u64,
+    priv original_level: u8,
+    priv intended_level: u8,
+    priv stage: Stage,
+    priv deadline: u64,
+}
+
+@derive(Copy, Eq)
+priv enum OwnerState { Active, Absent }
+
+/// Fresh observation from an owner authority independent of saved settings.
+@derive(Copy, Eq)
+priv struct OwnershipProof {
+    priv generation: u64,
+    priv operation_id: u64,
+    priv observed_at: u64,
+    priv state: OwnerState,
+}
+
+@derive(Copy, Eq)
+priv enum Ownership { Independent(OwnershipProof), Missing, Untrusted }
+
+@derive(Copy, Eq)
+priv enum SavedReading { Trusted(u8), Missing, Untrusted }
+
+@derive(Copy, Eq)
+priv struct Observation {
+    priv now: u64,
+    priv saved: SavedReading,
+    priv owner: Ownership,
+}
+
+@derive(Copy, Eq)
+priv enum Verdict { ProvenClean, Unresolved, ExternallyChanged, OwnedActive, FailClosed }
+
+@derive(Copy, Eq)
+priv enum CodecError { BadLength, BadChecksum, BadMagic, BadVersion, BadStage, BadOperation }
+
+priv fn valid_level(level: u8) -> bool { level >= MIN_LEVEL && level <= MAX_LEVEL }
+
+priv fn valid_operation(op: Operation) -> bool {
+    op.generation != 0u64 && op.operation_id != 0u64 && op.deadline != 0u64
+        && valid_level(op.original_level) && valid_level(op.intended_level)
+        && op.original_level != op.intended_level
+}
+
+priv fn stage_tag(stage: Stage) -> u8 {
+    match stage {
+        .Prepared => 0u8
+        .Applied => 1u8
+        .Restored => 2u8
+    }
+}
+
+priv fn stage_from_tag(tag: u8) -> Stage fails { CodecError } {
+    match tag {
+        0u8 => .Prepared
+        1u8 => .Applied
+        2u8 => .Restored
+        _ => fail .BadStage
+    }
+}
+
+priv fn crc32(data: [u8]) -> u32 {
+    let crc: u32 = 0xFFFFFFFFu32
+    for i in 0..data.len() {
+        crc ^= data[i].to_u32()
+        for _ in 0..8u64 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1u32) ^ 0xEDB88320u32
+            } else {
+                crc >>= 1u32
+            }
+        }
+    }
+    crc ^ 0xFFFFFFFFu32
+}
+
+/// One canonical 36-byte little-endian record: magic "CLTR", version, stage,
+/// original, intended, generation, operation id, deadline, CRC32 of bytes 0..32.
+/// CRC32 detects corruption, not forgery; inspect gates storage trust separately.
+priv fn encode(op: Operation) -> Vec<u8> fails { CodecError } {
+    if !valid_operation(op) { fail .BadOperation }
+    let out: Vec<u8> = Vec.with_capacity(BLOB_LEN)
+    for i in 0..4u64 { out.push_byte(MAGIC[i]) }
+    out.push_byte(VERSION)
+    out.push_byte(stage_tag(op.stage))
+    out.push_byte(op.original_level)
+    out.push_byte(op.intended_level)
+    out.push_u64_le(op.generation)
+    out.push_u64_le(op.operation_id)
+    out.push_u64_le(op.deadline)
+    let check = crc32(out.view_of())
+    out.push_u32_le(check)
+    out
+}
+
+/// Accepts only an exact 36-byte canonical blob with valid checksum and fields.
+priv fn decode(bytes: [u8]) -> Operation fails { CodecError } {
+    if bytes.len() != BLOB_LEN { fail .BadLength }
+    if crc32(bytes[0..BODY_LEN]) != std.bytes.load_u32_le(bytes, BODY_LEN) {
+        fail .BadChecksum
+    }
+    if bytes[0] != MAGIC[0] || bytes[1] != MAGIC[1]
+        || bytes[2] != MAGIC[2] || bytes[3] != MAGIC[3] {
+        fail .BadMagic
+    }
+    if bytes[4] != VERSION { fail .BadVersion }
+    let op = Operation {
+        generation: std.bytes.load_u64_le(bytes, 8u64),
+        operation_id: std.bytes.load_u64_le(bytes, 16u64),
+        original_level: bytes[6],
+        intended_level: bytes[7],
+        stage: stage_from_tag(bytes[5])?,
+        deadline: std.bytes.load_u64_le(bytes, 24u64),
+    }
+    if !valid_operation(op) { fail .BadOperation }
+    op
+}
+
+/// Classifies a decoded record. Independent owner evidence is mandatory:
+/// Missing is Unresolved; Untrusted, stale or foreign proof is FailClosed.
+/// Expiry is now >= deadline. Saved level must exactly match the stage:
+/// Prepared/Restored -> original_level, Applied -> intended_level.
+priv fn assess(op: Operation, obs: Observation) -> Verdict {
+    if obs.now == 0 || !valid_operation(op) { return .FailClosed }
+    let .Trusted(saved) = obs.saved else { return .FailClosed }
+    if !valid_level(saved) { return .FailClosed }
+    let owner: Option<OwnershipProof> = match obs.owner {
+        .Missing => Option.None
+        .Untrusted => return .FailClosed
+        .Independent(found) => {
+            if found.generation != op.generation || found.operation_id != op.operation_id
+                || found.observed_at != obs.now {
+                return .FailClosed
+            }
+            if found.state == .Active && op.stage == .Restored { return .FailClosed }
+            .Some(found)
+        }
+    }
+    let expected = match op.stage {
+        .Prepared => op.original_level
+        .Applied => op.intended_level
+        .Restored => op.original_level
+    }
+    if saved != expected { return .ExternallyChanged }
+    if obs.now >= op.deadline { return .Unresolved }
+    let .Some(proof) = owner else { return .Unresolved }
+    if proof.state == .Active { return .OwnedActive }
+    match op.stage {
+        .Applied => .Unresolved
+        .Prepared | .Restored => .ProvenClean
+    }
+}
+
+/// Full fail-closed entry point for persisted bytes. Missing state is an empty
+/// slice. trusted=true is only for controller-owned storage; CRC32 is not
+/// authentication, so untrusted storage returns FailClosed.
+priv fn inspect(blob: [u8], trusted: bool, obs: Observation) -> Verdict {
+    if !trusted { return .FailClosed }
+    let op = decode(blob) catch {
+        CodecError.BadLength | CodecError.BadChecksum | CodecError.BadMagic
+        | CodecError.BadVersion | CodecError.BadStage | CodecError.BadOperation => return .FailClosed
+    }
+    assess(op, obs)
+}

@@ -31,6 +31,16 @@ priv fn flow_test_watts(
     flow_watts(reading, .Some(voltage_mv), .Some(current_ma), .Some(connected), .Some(charging))
 }
 
+priv fn flow_test_connected_draw(
+    reading: BatteryReading,
+    voltage_mv: i64,
+    instant_ma: i64,
+    amperage_ma: i64,
+) -> Option<i64> {
+    flow_watts_corroborated(reading, .Some(voltage_mv), .Some(instant_ma), .Some(amperage_ma),
+        .Some(true), .Some(false))
+}
+
 test "flow watts computes signed tenths for coherent charging flow" {
     let charging = flow_charging_reading(50u64)
     assert flow_test_watts(charging, 12000i64, 700i64, true, true) == .Some(84i64)
@@ -314,4 +324,69 @@ test "flow battery display never implies idle for rejected or contradictory sign
         assert flow_text(stale) == "—"
         assert flow_battery_a11y(stale) == "Battery power unavailable"
     }
+}
+
+test "flow corroborated connected draw requires agreeing signed negative currents" {
+    let paused = flow_idle_reading(80u64, false)
+    assert flow_test_watts(paused, 12000i64, -700i64, true, false) == .None
+    assert flow_test_connected_draw(paused, 12000i64, -700i64, -700i64) == .Some(-84i64)
+    assert flow_test_connected_draw(flow_idle_reading(1u64, false), 5000i64, -10i64, -10i64) == .Some(-1i64)
+    assert flow_test_connected_draw(flow_idle_reading(100u64, false), 20000i64, -10000i64, -10000i64) == .Some(-2000i64)
+    // Both currents may differ by noise when they still round to the same wattage.
+    assert flow_test_connected_draw(paused, 12000i64, -700i64, -701i64) == .Some(-84i64)
+    assert flow_connected_draw_tenths(paused, .Some(12000i64), .Some(-700i64), .Some(true), .Some(false)) == .Some(-84i64)
+}
+
+test "connected draw requires not-charging connected state, 1..100 level and exact flags" {
+    let paused = flow_idle_reading(80u64, false)
+    assert flow_test_connected_draw(flow_idle_reading(100u64, true), 12000i64, -700i64, -700i64) == .None
+    assert flow_test_connected_draw(flow_test_reading(.Some(80u64), ChargeState.NotCharging, ExternalPower.Disconnected), 12000i64, -700i64, -700i64) == .None
+    assert flow_test_connected_draw(flow_test_reading(.Some(80u64), ChargeState.NotCharging, ExternalPower.Unknown), 12000i64, -700i64, -700i64) == .None
+    assert flow_test_connected_draw(flow_idle_reading(0u64, false), 12000i64, -700i64, -700i64) == .None
+    assert flow_test_connected_draw(flow_test_reading(.Some(101u64), ChargeState.NotCharging, ExternalPower.Connected), 12000i64, -700i64, -700i64) == .None
+    assert flow_test_connected_draw(flow_test_reading(.None, ChargeState.NotCharging, ExternalPower.Connected), 12000i64, -700i64, -700i64) == .None
+    assert flow_watts_corroborated(paused, .Some(12000i64), .Some(-700i64), .Some(-700i64), .Some(false), .Some(false)) == .None
+    assert flow_watts_corroborated(paused, .Some(12000i64), .Some(-700i64), .Some(-700i64), .Some(true), .Some(true)) == .None
+    assert flow_watts_corroborated(paused, .Some(12000i64), .Some(-700i64), .Some(-700i64), .None, .Some(false)) == .None
+    assert flow_watts_corroborated(paused, .Some(12000i64), .Some(-700i64), .Some(-700i64), .Some(true), .None) == .None
+    assert flow_watts_corroborated(paused, .Some(12000i64), .Some(-700i64), .Some(-700i64), .None, .None) == .None
+}
+
+test "connected draw rejects missing, non-negative, inconsistent, implausible or rounding-to-zero values" {
+    let paused = flow_idle_reading(80u64, false)
+    assert flow_watts_corroborated(paused, .Some(12000i64), .None, .Some(-700i64), .Some(true), .Some(false)) == .None
+    assert flow_watts_corroborated(paused, .Some(12000i64), .Some(-700i64), .None, .Some(true), .Some(false)) == .None
+    assert flow_watts_corroborated(paused, .None, .Some(-700i64), .Some(-700i64), .Some(true), .Some(false)) == .None
+    assert flow_test_connected_draw(paused, 12000i64, 700i64, -700i64) == .None
+    assert flow_test_connected_draw(paused, 12000i64, -700i64, 0i64) == .None
+    // Large values, including large positive values that cannot be signed negative, are rejected.
+    assert flow_test_connected_draw(paused, 12000i64, std.i64.MAX, std.i64.MAX) == .None
+    assert flow_test_connected_draw(paused, 12000i64, std.i64.MAX, -700i64) == .None
+    assert flow_test_connected_draw(paused, 12000i64, -700i64, std.i64.MAX) == .None
+    assert flow_test_connected_draw(paused, 12000i64, std.i64.MIN, std.i64.MIN) == .None
+    assert flow_test_connected_draw(paused, 12000i64, -700i64, -800i64) == .None
+    assert flow_test_connected_draw(paused, 12000i64, -100i64, -700i64) == .None
+    assert flow_test_connected_draw(paused, 4999i64, -700i64, -700i64) == .None
+    assert flow_test_connected_draw(paused, 25001i64, -700i64, -700i64) == .None
+    assert flow_test_connected_draw(paused, 12000i64, -15001i64, -15001i64) == .None
+    assert flow_test_connected_draw(paused, 25000i64, -10000i64, -10000i64) == .None
+    assert flow_test_connected_draw(paused, 20001i64, -10000i64, -10000i64) == .None
+    assert flow_test_connected_draw(paused, 5000i64, -15000i64, -15000i64) == .Some(-750i64)
+    assert flow_test_connected_draw(paused, 20000i64, -10000i64, -10000i64) == .Some(-2000i64)
+    // Negative flows are rejected, never rounded to Battery idle.
+    assert flow_test_connected_draw(paused, 5000i64, -9i64, -9i64) == .None
+    assert flow_test_connected_draw(paused, 5000i64, -9i64, -10i64) == .None
+    assert flow_test_connected_draw(paused, 5000i64, -10i64, -10i64) == .Some(-1i64)
+}
+
+test "corroborated draw preserves legacy charging, discharge and idle results" {
+    let charging = flow_charging_reading(50u64)
+    let discharging = flow_discharging_reading(50u64)
+    let idle = flow_idle_reading(80u64, false)
+    let charged = flow_idle_reading(100u64, true)
+    assert flow_watts_corroborated(charging, .Some(12000i64), .Some(700i64), .Some(-700i64), .Some(true), .Some(true)) == .Some(84i64)
+    assert flow_watts_corroborated(discharging, .Some(12000i64), .Some(-700i64), .None, .Some(false), .Some(false)) == .Some(-84i64)
+    assert flow_watts_corroborated(idle, .Some(12000i64), .Some(0i64), .Some(-700i64), .Some(true), .Some(false)) == .Some(0i64)
+    assert flow_watts_corroborated(charged, .Some(12000i64), .Some(0i64), .None, .Some(true), .Some(false)) == .Some(0i64)
+    assert flow_watts_corroborated(flow_test_reading(.Some(50u64), ChargeState.Unknown, ExternalPower.Unknown), .Some(12000i64), .Some(-700i64), .Some(-700i64), .Some(true), .Some(false)) == .None
 }

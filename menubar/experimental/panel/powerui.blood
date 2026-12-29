@@ -273,7 +273,7 @@ priv enum PowerUIAttempt {
 
 /// Fresh read and guard in one client; if all guards pass, sends exactly one setter call.
 /// The client is released on every exit path before any post-write readback client exists.
-priv fn powerui_attempt_change(expected: u8, target: u8, parent: i32, opened: u64, token: i32) -> PowerUIAttempt needs { PanelSys, SafetySys, PowerCheckSys, ProbeSys, std.Unsafe } {
+priv fn powerui_attempt_change(expected: u8, target: u8, parent: i32, opened: u64, watch: PanelWatch) -> PowerUIAttempt needs { PanelSys, SafetySys, PowerCheckSys, ProbeSys, std.Unsafe } {
     let cls = match powerui_load_class() { .Some(c) => c, .None => return .Blocked(LimitResult.Unavailable) }
     let client = match powerui_new_client(cls) { .Some(c) => c, .None => return .Blocked(LimitResult.Unavailable) }
     defer { ProbeSys.objc_release(client) }
@@ -290,7 +290,7 @@ priv fn powerui_attempt_change(expected: u8, target: u8, parent: i32, opened: u6
         .Proceed => {}
     }
 
-    if !consent_still_valid(parent, opened, token) { return .Blocked(LimitResult.Unavailable) }
+    if !consent_still_valid(parent, opened, watch) { return .Blocked(LimitResult.Unavailable) }
     let setter_err: u64 = 0u64
     let setter_ret = ProbeSys.msg_send4_byte(client, setter_sel, target, mut setter_err)
     .Sent(setter_ret, setter_err)
@@ -318,7 +318,8 @@ priv fn powerui_verify_fresh(setter_ret: u8, setter_err: u64, target: u8) -> Lim
 /// Requests one supported transition. Invalid values fail closed, equal values are
 /// a no-op, stale state conflicts, and ambiguous setter/readback results are Unconfirmed.
 /// Never retries, restores, or falls back to another target.
-pub fn change_limit(expected: u8, target: u8, parent: i32, opened: u64, token: i32) -> LimitResult needs { PanelSys, SafetySys, PowerCheckSys, ProbeSys, std.Unsafe } {
+pub fn change_limit(expected: u8, target: u8, parent: i32, opened: u64, watch: PanelWatch) -> LimitResult needs { PanelSys, SafetySys, PowerCheckSys, ProbeSys, std.Unsafe } {
+    if watch.hold.is_some() && (expected != 80 || target != 85) { return .Unavailable }
     match limit_change_plan(expected, target) {
         .Noop => return .Unchanged,
         .Invalid => return .Unavailable,
@@ -326,7 +327,7 @@ pub fn change_limit(expected: u8, target: u8, parent: i32, opened: u64, token: i
     }
     let pool = match ProbeSys.pool_push() { .Some(t) => t, .None => return .Unavailable }
     defer { ProbeSys.pool_pop(pool) }
-    match powerui_attempt_change(expected, target, parent, opened, token) {
+    match powerui_attempt_change(expected, target, parent, opened, watch) {
         .Blocked(result) => result,
         .Sent(ret, err) => powerui_verify_fresh(ret, err, target),
     }

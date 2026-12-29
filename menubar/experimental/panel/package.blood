@@ -6,7 +6,7 @@ Package {
         symbols: [
             "objc_autoreleasePoolPush",
             "objc_autoreleasePoolPop",
-            "alarm",
+            "alarm", "sleep", "open", "close",
             "clock_gettime_nsec_np",
             "notify_register_check",
             "notify_check",

@@ -641,7 +641,9 @@ priv fn check_charge_controls(show_guide: bool, target: Obj, sample: BatteryRead
     let time_hint = charge_time_hint(trend, sample, 80, FIXTURE_NOW_NS, true, true)
     let hint = if !time_hint.is_empty() { time_hint } else if plugged { ac_limit_hint(sample, 80u64) } else { "" }
     let page = guide_page(show_guide, true, sample, 80, false)
-    let .Some(view) = pop_content(header, target, 80u64, 85u64, hint, page, plugged, false) else { return false }
+    let now = FIXTURE_NOW_NS
+    let ac_offer = ac_review_eligible(80u64, false, now - 5_000_000_000u64, false, now - 10_000_000_000u64, now, sample)
+    let .Some(view) = pop_content(header, target, 80u64, 85u64, hint, page, plugged, false, ac_offer) else { return false }
     defer ClotSys.objc_release(view)
     let .Some(picker) = PopSys.find_tag(view, POP_PICKER_TAG) else { return false }
     if PopSys.choice_index(picker) != (if plugged { 0i64 } else { 1i64 }) { return false }
@@ -662,7 +664,18 @@ priv fn check_charge_controls(show_guide: bool, target: Obj, sample: BatteryRead
     }
     if !InspectSys.check_tree(view, POP_WIDTH, PopSys.surface_bounds(view).size.height) ||
         !InspectSys.expect_segmented(view, c"80%|85%|90%|95%|100%", if plugged { 0i64 } else { 1i64 }, if plugged { 0i64 } else { 1i64 }, c"clotPick:") { return false }
-    if plugged {
+    if plugged && ac_offer {
+        if !InspectSys.expect_button(view, c"Check 80% → 85%…", c"clotReview:", 1i64, c"", -1i64) ||
+            !InspectSys.expect_tag_range(view, c"clotReview:", POP_AC_REVIEW_TAG, 1i64) ||
+            !InspectSys.expect_action_count(view, c"clotBatterySettings:", 0i64) ||
+            !InspectSys.expect_help(view, c"clotReview:", c"10s") ||
+            !InspectSys.expect_help(view, c"clotReview:", c"confirm") ||
+            !InspectSys.expect_a11y_contains(view, c"Check power", 1i64) ||
+            !InspectSys.expect_a11y_contains(view, c"80% to 85%", 1i64) ||
+            !InspectSys.expect_help(view, c"clotPick:", c"unplug") ||
+            !InspectSys.expect_text_count(view, cstr(AC_CHECK_STATUS), 1i64) ||
+            !InspectSys.expect_text_at_least(view, cstr(expected)) { return false }
+    } else if plugged {
         if !InspectSys.expect_button(view, c"Open Battery Settings…", c"clotBatterySettings:", 1i64, c"", -1i64) ||
             !InspectSys.expect_action_count(view, c"clotReview:", 0i64) ||
             !InspectSys.expect_help(view, c"clotBatterySettings:", c"Charging") ||
@@ -687,7 +700,7 @@ priv fn check_settings_fallback(target: Obj, blocked: bool, connected: bool, nam
     let current = if blocked && connected { 80u64 } else { 0u64 }
     let hint = if blocked { "Charging · ≈15 min to 80% at this rate" } else { "Couldn’t read charge limit · Try Refresh" }
     let page = if blocked && connected { GuidePage.General } else { GuidePage.Closed }
-    let .Some(view) = pop_content(header, target, current, 85u64, hint, page, connected, blocked) else { return false }
+    let .Some(view) = pop_content(header, target, current, 85u64, hint, page, connected, blocked, false) else { return false }
     defer ClotSys.objc_release(view)
     if !InspectSys.check_tree(view, POP_WIDTH, PopSys.surface_bounds(view).size.height) ||
         !InspectSys.expect_button(view, c"Open Battery Settings…", c"clotBatterySettings:", 1i64, c"", -1i64) ||
@@ -746,7 +759,7 @@ priv fn check_charge_notes(target: Obj, name: std.ffi.CStr, png: std.ffi.CStr,
     let watts = if connected { 231i64 } else { -82i64 }
     if !add_charge_notes(header, notes) || !add_power_row(header, .Some(82i64), .Some(watts)) { return false }
     let hint = if connected { ac_limit_hint(reading(73, true), current) } else { "" }
-    let .Some(view) = pop_content(header, target, current, 90, hint, .Closed, connected, blocked) else { return false }
+    let .Some(view) = pop_content(header, target, current, 90, hint, .Closed, connected, blocked, false) else { return false }
     defer ClotSys.objc_release(view)
     if !InspectSys.check_tree(view, POP_WIDTH, PopSys.surface_bounds(view).size.height) { return false }
     if !notes.heat.is_empty() && !InspectSys.expect_detail(view, cstr(notes.heat), c"hasn’t paused") { return false }
@@ -800,10 +813,10 @@ priv fn run_checks() -> bool needs { ClotSys, PopSys, OverviewSys, SettingsSys, 
             ChargeNotes { heat: hot, limit: "", plan: "" }) { return false }
 
     let paused = BatteryReading { percentage: .Some(80u64), charging: .NotCharging, external_power: .Connected }
-    if !check_charge_controls(true, target, paused, "Not charging · At 80% limit", c"guide-at", c"guide-at.png") ||
+    if !check_charge_controls(true, target, paused, AC_CHECK_STATUS, c"guide-at", c"guide-at.png") ||
         !check_charge_controls(true, target, reading(80, true), "Charging · At 80% limit", c"guide-charging", c"guide-charging.png") ||
         !check_charge_controls(true, target, reading(81, true), "Charging · 1 point above 80%", c"guide-above", c"guide-above.png") ||
-        !check_charge_controls(false, target, paused, "Not charging · At 80% limit", c"charge-connected", c"charge-connected.png") ||
+        !check_charge_controls(false, target, paused, AC_CHECK_STATUS, c"charge-connected", c"charge-connected.png") ||
         !check_charge_controls(false, target, reading(17, true), "Charging · ≈2 hr 5 min to 80% at this rate", c"charge-time", c"charge-time.png") ||
         !check_charge_controls(false, target, reading(73, true), "Charging · 7 points below 80%", c"charge-below", c"charge-below.png") ||
         !check_charge_controls(false, target, reading(81, true), "Charging · 1 point above 80%", c"charge-above", c"charge-above.png") ||

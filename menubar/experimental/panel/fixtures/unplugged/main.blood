@@ -6,18 +6,55 @@ priv extern service FixtureSys {
     fn finish() = "fixture_finish";
 }
 
+/// Valid AC stopped-hold scenarios occupy 24..27 for 80/85/90/95.
+priv const BATTERY_SCENARIO_COUNT: u64 = 24u64
+priv const AC_VALID_FIRST: u64 = 24u64
+priv const FIXTURE_SCENARIO_COUNT: u64 = 68u64
+
+priv fn ac_should_accept(scenario: u64, expected: u8) -> bool {
+    if expected == 80u8 { return scenario == AC_VALID_FIRST }
+    if expected == 85u8 { return scenario == AC_VALID_FIRST + 1u64 }
+    if expected == 90u8 { return scenario == AC_VALID_FIRST + 2u64 }
+    if expected == 95u8 { return scenario == AC_VALID_FIRST + 3u64 }
+    false
+}
+
 pub fn main() -> u8 {
     provide { FixtureSys, PowerCheckSys } {
         let count = FixtureSys.count().to_u64()
-        if count != 24 { return 255u8 }
-        // Switch back to a known good snapshot after every refusal.
+        if count != FIXTURE_SCENARIO_COUNT { return 254u8 }
+        if BATTERY_SCENARIO_COUNT != AC_VALID_FIRST { return 253u8 }
+        // Preserve on_battery semantics over every old and new scenario, and
+        // return to a known-good snapshot after every refusal.
         for i in 0..count {
             for scenario in [i, 0u64] {
                 FixtureSys.start(scenario.to_u32())
                 let accepted = on_battery()
                 FixtureSys.finish()
-                if accepted != (scenario == 0) { return (scenario + 1).to_u8() }
+                if accepted != (scenario == 0u64) { return (scenario + 1u64).to_u8() }
             }
+        }
+        // Every allowed expected level must reject all fault scenarios and
+        // accept only the matching valid AC stopped-hold snapshot.
+        for i in 0..count {
+            for expected in [80u8, 85u8, 90u8, 95u8] {
+                FixtureSys.start(i.to_u32())
+                let accepted = ac_stopped_at(expected)
+                FixtureSys.finish()
+                if accepted != ac_should_accept(i, expected) { return (i + 1u64).to_u8() }
+            }
+        }
+        // Reject every other expected value before taking a snapshot. The
+        // following valid call proves a single snapshot was still available.
+        let invalid_limits: [u8; 14] = [0u8, 1u8, 79u8, 81u8, 84u8, 86u8, 89u8, 91u8, 94u8, 96u8, 99u8, 100u8, 101u8, 255u8]
+        let index = 0u64
+        while index < invalid_limits.len() {
+            FixtureSys.start(AC_VALID_FIRST.to_u32())
+            let refused = ac_stopped_at(invalid_limits[index])
+            let accepted = ac_stopped_at(80u8)
+            FixtureSys.finish()
+            if refused || !accepted { return (200u64 + index).to_u8() }
+            index += 1u64
         }
         0u8
     }

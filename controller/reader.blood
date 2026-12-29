@@ -1,0 +1,175 @@
+namespace controller
+
+// Strictly read-only Blood reader for the single Apple-managed preference
+// domain com.apple.smartcharging.topoffprotection. It reads at most the two
+// fixed keys MCLFeatureState and mclLimitValue, for the current user and any
+// host (matching the pinned batt PowerUI bridge). It never synchronizes,
+// writes, notifies, logs, dumps, enumerates keys, or reads any other domain,
+// key, path, environment value, or hardware.
+//
+// Ownership rule from CoreFoundation: CFPreferencesCopyMultiple returns a +1
+// copy and CFStringCreateWithCString returns a +1 string. Every such value
+// is released with CFRelease on every return path. The two kCFPreferences*
+// constants are borrowed exported CoreFoundation globals and are never
+// released. The exported symbols are located with dlsym and read once
+// because CFPreferences compares kCFPreferencesCurrentUser and
+// kCFPreferencesAnyHost by pointer identity (and the CFSTR macro is not a
+// callable function).
+
+priv extern service PrefSys {
+    fn cf_string_create(allocator: Option<std.ffi.Ptr<u8>>, text: std.ffi.CStr, encoding: u32) -> Option<std.ffi.Ptr<u8>> = "CFStringCreateWithCString";
+    fn array_create(allocator: Option<std.ffi.Ptr<u8>>, capacity: i64, callbacks: Option<std.ffi.Ptr<u8>>) -> Option<std.ffi.Ptr<u8>> = "CFArrayCreateMutable";
+    fn append(array: std.ffi.Ptr<u8>, key: std.ffi.Ptr<u8>) = "CFArrayAppendValue";
+    fn count(array: std.ffi.Ptr<u8>) -> i64 = "CFArrayGetCount";
+    fn snapshot(keys: std.ffi.Ptr<u8>, domain: std.ffi.Ptr<u8>, user: std.ffi.Ptr<u8>, host: std.ffi.Ptr<u8>) -> Option<std.ffi.Ptr<u8>> = "CFPreferencesCopyMultiple";
+    fn get(dict: std.ffi.Ptr<u8>, key: std.ffi.Ptr<u8>) -> Option<std.ffi.Ptr<u8>> = "CFDictionaryGetValue";
+    fn cf_release(value: std.ffi.Ptr<u8>) = "CFRelease";
+    fn cf_get_type_id(value: std.ffi.Ptr<u8>) -> u64 = "CFGetTypeID";
+    fn cf_number_get_type_id() -> u64 = "CFNumberGetTypeID";
+    fn cf_number_is_float_type(number: std.ffi.Ptr<u8>) -> u8 = "CFNumberIsFloatType";
+    fn cf_number_get_type(number: std.ffi.Ptr<u8>) -> i64 = "CFNumberGetType";
+    fn cf_number_get_value(number: std.ffi.Ptr<u8>, kind: i64, mut out: i64) -> u8 = "CFNumberGetValue";
+    fn dlsym(handle: std.ffi.Ptr<u8>, symbol: std.ffi.CStr) -> Option<std.ffi.Ptr<u8>> = "dlsym";
+}
+
+priv const PREF_DOMAIN: std.ffi.CStr = c"com.apple.smartcharging.topoffprotection"
+priv const PREF_KEY_FEATURE: std.ffi.CStr = c"MCLFeatureState"
+priv const PREF_KEY_TARGET: std.ffi.CStr = c"mclLimitValue"
+priv const PREF_CURRENT_USER_SYMBOL: std.ffi.CStr = c"kCFPreferencesCurrentUser"
+priv const PREF_ANY_HOST_SYMBOL: std.ffi.CStr = c"kCFPreferencesAnyHost"
+
+/// kCFStringEncodingUTF8.
+priv const PREF_CF_ENCODING_UTF8: u32 = 0x0800_0100u32
+/// kCFNumberSInt64Type.
+priv const PREF_CF_NUMBER_SINT64: i64 = 4i64
+/// RTLD_DEFAULT on Darwin: (void *)-2.
+priv const PREF_RTLD_DEFAULT: u64 = 0xFFFF_FFFF_FFFF_FFFEu64
+
+/// MCLFeatureState value that means the manual limit is enabled.
+/// 0 is disabled, 2 is macOS's one-time full-charge override, and any other
+/// value is unrecognized; all of those yield None.
+priv const PREF_FEATURE_ENABLED: i64 = 1i64
+
+// CFNumberType values. Only exact integer storage types are accepted; the
+// floating types (5, 6, 12, 13, 16) are rejected. CFBoolean is rejected
+// separately by its distinct CFTypeID.
+priv const PREF_NUMBER_TYPE_SINT8: i64 = 1i64
+priv const PREF_NUMBER_TYPE_SINT16: i64 = 2i64
+priv const PREF_NUMBER_TYPE_SINT32: i64 = 3i64
+priv const PREF_NUMBER_TYPE_SINT64: i64 = 4i64
+priv const PREF_NUMBER_TYPE_CHAR: i64 = 7i64
+priv const PREF_NUMBER_TYPE_SHORT: i64 = 8i64
+priv const PREF_NUMBER_TYPE_INT: i64 = 9i64
+priv const PREF_NUMBER_TYPE_LONG: i64 = 10i64
+priv const PREF_NUMBER_TYPE_LONGLONG: i64 = 11i64
+priv const PREF_NUMBER_TYPE_CFINDEX: i64 = 14i64
+priv const PREF_NUMBER_TYPE_NSINTEGER: i64 = 15i64
+
+/// Pure strict-integrality test for CFNumberGetType's result.
+priv fn pref_number_type_is_integer(t: i64) -> bool {
+    t == PREF_NUMBER_TYPE_SINT8 || t == PREF_NUMBER_TYPE_SINT16 ||
+        t == PREF_NUMBER_TYPE_SINT32 || t == PREF_NUMBER_TYPE_SINT64 ||
+        t == PREF_NUMBER_TYPE_CHAR || t == PREF_NUMBER_TYPE_SHORT ||
+        t == PREF_NUMBER_TYPE_INT || t == PREF_NUMBER_TYPE_LONG ||
+        t == PREF_NUMBER_TYPE_LONGLONG || t == PREF_NUMBER_TYPE_CFINDEX ||
+        t == PREF_NUMBER_TYPE_NSINTEGER
+}
+
+/// Pure integer decode decision. The value is accepted only if CFGetTypeID
+/// matched CFNumber, CFNumberIsFloatType was false, CFNumberGetType is an
+/// exact integer storage type, and CFNumberGetValue reported an exact
+/// conversion. No floating-point conversion is ever attempted.
+priv fn pref_decode_integer(
+    type_is_number: bool,
+    is_float: bool,
+    number_type: i64,
+    converted: bool,
+    value: i64,
+) -> Option<i64> {
+    if !type_is_number || is_float || !converted || !pref_number_type_is_integer(number_type) {
+        return .None
+    }
+    .Some(value)
+}
+
+/// Pure schema decision from already decoded integers: only an explicitly
+/// enabled manual limit (feature state 1) with an explicitly present target
+/// in 1..=100 yields Some. Missing, disabled, override (2), unknown, or
+/// out-of-range values fail closed to None.
+priv fn pref_enabled_limit(feature: Option<i64>, target: Option<i64>) -> Option<u64> {
+    let state = match feature {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if state != PREF_FEATURE_ENABLED { return .None }
+    let limit = match target {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if limit < 1i64 || limit > 100i64 { return .None }
+    .Some(limit.to_u64())
+}
+
+/// Create one owned CoreFoundation string from a fixed literal. The caller
+/// owns the returned +1 reference and must CFRelease it.
+priv fn pref_make_string(text: std.ffi.CStr) -> Option<std.ffi.Ptr<u8>> needs { PrefSys } {
+    PrefSys.cf_string_create(.None, text, PREF_CF_ENCODING_UTF8)
+}
+
+/// Load one exported CoreFoundation CFStringRef constant. dlsym returns the
+/// address of the exported pointer variable, so the pointer is read once
+/// with std.Unsafe. The returned CFStringRef is borrowed (never released).
+/// None on a missing symbol or a null pointer.
+priv fn pref_constant(symbol: std.ffi.CStr) -> Option<std.ffi.Ptr<u8>> needs { PrefSys, std.Unsafe } {
+    let handle = std.ffi.Ptr.from_raw<u8>(PREF_RTLD_DEFAULT)
+    let slot = match PrefSys.dlsym(handle, symbol) {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let pointer = std.ffi.Ptr.from_raw<u64>(slot.raw()).read()
+    if pointer == 0u64 { return .None }
+    .Some(std.ffi.Ptr.from_raw<u8>(pointer))
+}
+
+/// Decode one CFPreferences value as a strict exact integer. The caller
+/// retains ownership of value and releases it.
+priv fn pref_cf_integer(value: std.ffi.Ptr<u8>) -> Option<i64> needs { PrefSys } {
+    if PrefSys.cf_get_type_id(value) != PrefSys.cf_number_get_type_id() {
+        return pref_decode_integer(false, false, 0i64, false, 0i64)
+    }
+    let is_float = PrefSys.cf_number_is_float_type(value) != 0u8
+    let number_type = PrefSys.cf_number_get_type(value)
+    if is_float || !pref_number_type_is_integer(number_type) { return .None }
+    let out: i64 = 0i64
+    let converted = PrefSys.cf_number_get_value(value, PREF_CF_NUMBER_SINT64, mut out) == 1u8
+    pref_decode_integer(true, is_float, number_type, converted, out)
+}
+
+/// Read the enabled manual charge limit from the one fixed Apple-managed
+/// domain for the current user and any host. Strictly read-only: no
+/// synchronization, writes, notifications, logging, dumps, enumeration,
+/// dynamic keys, paths, environment lookups, or hardware access. Returns
+/// Some(percent) only for exact-integral MCLFeatureState 1 with exact
+/// integral mclLimitValue 1..=100; every other case fails closed to None.
+priv fn system_limit() -> Option<u64> needs { PrefSys, std.Unsafe } {
+    let .Some(user) = pref_constant(PREF_CURRENT_USER_SYMBOL) else { return .None }
+    let .Some(host) = pref_constant(PREF_ANY_HOST_SYMBOL) else { return .None }
+    let .Some(domain) = pref_make_string(PREF_DOMAIN) else { return .None }
+    defer PrefSys.cf_release(domain)
+    let .Some(feature) = pref_make_string(PREF_KEY_FEATURE) else { return .None }
+    defer PrefSys.cf_release(feature)
+    let .Some(target) = pref_make_string(PREF_KEY_TARGET) else { return .None }
+    defer PrefSys.cf_release(target)
+    // Borrow both keys until the array is released. A null key list would
+    // request the entire domain, so never pass a failed allocation through.
+    let .Some(keys) = PrefSys.array_create(.None, 2, .None) else { return .None }
+    defer PrefSys.cf_release(keys)
+    PrefSys.append(keys, feature)
+    PrefSys.append(keys, target)
+    if PrefSys.count(keys) != 2 { return .None }
+    let .Some(values) = PrefSys.snapshot(keys, domain, user, host) else { return .None }
+    defer PrefSys.cf_release(values)
+    let .Some(state) = PrefSys.get(values, feature) else { return .None }
+    let .Some(value) = PrefSys.get(values, target) else { return .None }
+    pref_enabled_limit(pref_cf_integer(state), pref_cf_integer(value))
+}

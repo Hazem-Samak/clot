@@ -49,9 +49,17 @@ priv fn power_snapshot(reading: BatteryReading, include_power: bool, include_cyc
     if include_cycles { result.cycles = registry_cycle_count(service) }
     result.system = system_power(service)
     if include_power {
-        result.battery = flow_watts(reading, power_integer(service, c"Voltage"),
-            power_integer(service, c"InstantAmperage"), power_flag(service, c"ExternalConnected"),
-            power_flag(service, c"IsCharging"))
+        let voltage = power_integer(service, c"Voltage")
+        let instant = power_integer(service, c"InstantAmperage")
+        let connected = power_flag(service, c"ExternalConnected")
+        let charging = power_flag(service, c"IsCharging")
+        // Read the separately signed corroborating key only for a possible connected draw.
+        let amperage: Option<i64> = if flow_connected_draw_tenths(reading, voltage, instant, connected, charging).is_some() {
+            power_integer(service, c"Amperage")
+        } else {
+            .None
+        }
+        result.battery = flow_watts_corroborated(reading, voltage, instant, amperage, connected, charging)
     }
     result
 }

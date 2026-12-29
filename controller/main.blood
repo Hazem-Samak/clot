@@ -1,0 +1,61 @@
+namespace controller
+
+// This command runs once under the administrator's own authorization.
+// No service, delegated clients, installation, command forwarding or setter.
+@repr(C) @derive(Copy)
+priv struct HostValue { bytes: [u8; 64] }
+
+priv extern service InspectSys {
+    fn uid() -> u32 = "getuid"
+    fn euid() -> u32 = "geteuid"
+    fn alarm(seconds: u32) -> u32 = "alarm"
+    fn sysctl(name: std.ffi.CStr, mut buf: HostValue, mut n: u64, value: Option<std.ffi.Ptr<u8>>, len: u64) -> i32 = "sysctlbyname"
+}
+
+priv fn matches_host(name: std.ffi.CStr, expected: str) -> bool needs { InspectSys } {
+    let buf = HostValue { bytes: [0; 64] }
+    let n = 64u64
+    if InspectSys.sysctl(name, mut buf, mut n, .None, 0) != 0 || n == 0 || n > 64 { return false }
+    if n != expected.len() + 1 || buf.bytes[n - 1] != 0 { return false }
+    for i in 0..expected.len() {
+        if buf.bytes[i] != expected.byte(i) { return false }
+    }
+    true
+}
+
+priv fn inspect_allowed(real: u32, effective: u32, argc: u64, flag: str) -> bool {
+    real == 0 && effective == 0 && argc == 1 && flag == "--inspect"
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = std.os.args()
+    provide { InspectSys, PrefSys, std.Unsafe } {
+        if args.len() != 1 || !inspect_allowed(InspectSys.uid(), InspectSys.euid(), args.len(), args[0]) {
+            std.sys.Stdio.write_out("Requires administrator execution and exactly --inspect.\n")?
+            return 2u8
+        }
+        let _ = InspectSys.alarm(5u32)
+        if !matches_host(c"hw.model", "Mac16,12") || !matches_host(c"kern.osversion", "26C62") ||
+            !matches_host(c"hw.machine", "arm64") {
+            std.sys.Stdio.write_out("Unsupported host or OS build.\n")?
+            return 3u8
+        }
+        let .Some(value) = system_limit() else {
+            std.sys.Stdio.write_out("Enabled manual preference unavailable.\n")?
+            return 4u8
+        }
+        std.sys.Stdio.write_out("Manual preference: ${value}%. Registration and charging behavior unverified.\n")?
+        0u8
+    }
+}
+
+test "inspector requires exact operation and real and effective administrator" {
+    assert inspect_allowed(0, 0, 1, "--inspect")
+    assert !inspect_allowed(0, 1, 1, "--inspect")
+    assert !inspect_allowed(1, 0, 1, "--inspect")
+    assert !inspect_allowed(1, 1, 1, "--inspect")
+    assert !inspect_allowed(0, 0, 0, "--inspect")
+    assert !inspect_allowed(0, 0, 2, "--inspect")
+    assert !inspect_allowed(0, 0, 1, "--inspect ")
+    assert !inspect_allowed(0, 0, 1, "--apply")
+}

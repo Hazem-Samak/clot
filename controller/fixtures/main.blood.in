@@ -1,0 +1,16 @@
+namespace controller
+
+priv extern service FakeSys {
+    fn select_case(n: i32) = "fixture_select";
+}
+
+pub fn main() -> u8 {
+    provide { FakeSys, PrefSys, std.Unsafe } {
+        for i in 0..12 {
+            FakeSys.select_case(i.to_i32())
+            let expected: Option<u64> = if i == 0 { .Some(85u64) } else if i == 6 { .Some(75u64) } else { .None }
+            if system_limit() != expected { return (i + 1).to_u8() }
+        }
+        0u8
+    }
+}

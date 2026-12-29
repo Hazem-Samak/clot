@@ -8,7 +8,7 @@ adds optional controls. These results apply to Mac16,12, arm64, macOS 27.3
 | Goal | What works today | What needs verification |
 | --- | --- | --- |
 | Hold a limit after quitting | macOS retains the native setting. Charging was observed to stop at 80% and, in a separate trial, 85%. | Repeatability, other settings, sleep and restart behavior. |
-| Change a limit | Clot confirms edits on battery. On AC, **Open Battery Settings…** opens the macOS pane for manual edits under **Charging**. | Live navigation and safe direct edits on AC. |
+| Change a limit | Review an edit on battery, or check 80% → 85% on AC when offered. | Live verification of the new AC review and other AC transitions. |
 | Pick two thresholds | Optional local reminders for plugging in and unplugging. They work independently of the native limit. | Automatic pause/resume, including below 80%. |
 | Charge to full once | Use the macOS battery menu's **Charge to Full Now** when offered. | An in-app override with verified expiration. Choosing 100% in the picker changes the saved target and has only been simulated. |
 | Watch heat | Temperature display, optional charging alerts and a warning in the open popover. | Reliable pause and recovery under thermal pressure. |
@@ -16,6 +16,41 @@ adds optional controls. These results apply to Mac16,12, arm64, macOS 27.3
 | Plan charging | One [daily or weekly reminder](../menubar/README.md#charge-reminder) with an optional planned percentage. | Scheduled changes, including how missed times are handled. |
 | Discharge while plugged in | No discharge command. Lowering the saved limit can affect how macOS uses battery power. | A separately owned session with a safe floor, expiry and confirmed stop. |
 | Explain charging above the limit | The preview guide (⌘I) explains possible causes and how to check the saved setting. | Clot cannot identify a calibration cycle or initiate one. |
+
+### Check 80% → 85% on AC
+
+When the saved limit and reported level are both 80% and charging has
+stopped on AC, the preview may offer **Check 80% → 85%…**. Keep the
+adapter connected and allow ten seconds for the checks. **Cancel** is
+the default in the confirmation. **Set to 85%** requests a persistent
+change. To inspect or edit a different value, use **System Settings →
+Battery → Charging**. A changed setting does not guarantee charging.
+
+The popover can start a check. Only the sibling panel can request the
+change. It acquires a nonblocking advisory lock on its own executable,
+registers for source changes, consumes the initial notification and takes
+its own readings. It requires a single present internal battery, both
+sources reporting AC, no charging, 80 of 100 capacity and the expected
+PowerUI setting. It checks again after ten seconds, around confirmation
+and immediately before the single setter call. The check expires within
+30 seconds of the first observation and never extends the original
+one-minute deadline. A second clock checks for time asleep. The panel
+reads the saved setting back with a new client.
+
+The lock covers one executable. The process scan is best effort across
+copies and other managers. Neither can prevent an outside edit between
+the last check and the call. Notifications can be missed. Quit other
+charge managers before review. A failed check never falls back to a
+battery-only edit or a different target.
+
+On 29 December a read-only probe on the test Mac observed two consistent
+85% saved and stopped AC readings ten seconds apart with a clear source
+watch. A separate registration check found two matching manual entries.
+The administrator diagnostic also read an enabled 85% preference in the
+root context. The three observations were separate. Lock contention and
+reacquisition were checked separately. These checks did not exercise a
+power transition, confirmation or write. The two earlier supervised
+raises used different builds. The new route still needs a live trial.
 
 ### Check the limit after charging to full
 
@@ -72,7 +107,9 @@ Battery → Charging**. If it is 80%, run this from the repository root:
 ./docs/fixtures/check-charge-registration.sh 80
 ```
 
-Pass the observed setting (80, 85, 90 or 95). The script calls
+Pass an independently observed manual target (1–99). The comparison also
+accepts percentages outside the picker to investigate unexpected registrations.
+This does not add choices or imply support. The script calls
 `/usr/bin/pmset -g battlimit` once. It prints only the manual percentage,
 entry count and comparison, or a generic error. Exit codes: `0` match,
 `1` mismatch, `2` unknown. The parser rejects missing, conflicting or
@@ -143,7 +180,7 @@ an isolated build changed the saved limit from 80% to 85% on AC. The owner
 restored 80% while unplugged. In a [second trial](plugged-in-charge-limit.md#phase-41-follow-up-charging-toward-85),
 the battery rose to 85%. macOS still reported charging at the first 85%
 sample, then reported charging stopped with the Mac plugged in and Clot
-closed. Direct edits in the regular preview still require battery power.
+closed. Only that upward transition is offered on AC in the new preview.
 
 Lowering a target below the present level can make macOS use battery power
 on AC. It needs a separate test. Neither case enables a background writer.
@@ -151,8 +188,8 @@ on AC. It needs a separate test. Neither case enables a background writer.
 For [advanced features](advanced-charging-research.md), first establish a
 supported way to request and cancel each action. The
 [assertion review](reversible-charging.md) covers the limits of the available
-evidence. A privileged helper would
-add installation, update and authorization risks. Elevated access alone
+evidence. A separate [administrator diagnostic](../controller/README.md)
+reads two preference keys. Elevated access alone
 cannot establish that hardware controls are available, reversible, or safe
 when the process dies. Keep the simulated policy isolated until those
 questions are answered.

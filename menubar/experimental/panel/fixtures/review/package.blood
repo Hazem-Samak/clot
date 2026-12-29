@@ -4,6 +4,7 @@ Package {
     entry: "limitpanel.main"
     ffi: Ffi {
         symbols: [
+            "fixture_ac", "fixture_wait", "fixture_lock", "fixture_unlock",
             "fixture_load", "alarm",
             "objc_getClass",
             "sel_registerName",

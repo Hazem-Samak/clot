@@ -12,7 +12,7 @@ test "flag comparison is exact and length-sensitive" {
     assert !request_arg_equals("--Read", "--read")
 }
 
-test "request classification requires exactly the two supported shapes" {
+test "request classification requires exactly the supported shapes" {
     assert classify_request(0u64, "") == .Invalid
     assert classify_request(1u64, "") == .Legacy
     assert classify_request(1u64, "--read") == .Legacy
@@ -225,4 +225,34 @@ test "read exit code returns only verified offered values and 2 on anything else
         }
         i += 1u64
     }
+}
+
+
+test "AC verification only accepts the supervised pair and exact flag" {
+    for n in 0..10 {
+        if n == 5 { assert classify_request(n, "--check-ac") == .CheckAC }
+        else if n != 1 { assert classify_request(n, "--check-ac") == .Invalid }
+    }
+    for flag in ["--check-ac ", "--check-ac\0", "--check-AC", "--ac", "--check"] {
+        assert classify_request(5, flag) == .Invalid
+    }
+    for from in 0..101 {
+        for to in 0..101 {
+            let req = ReviewRequest { baseline: from.to_u8(), target: to.to_u8(), opened: 1 }
+            assert ac_request(req) == (from == 80 && to == 85)
+        }
+    }
+    assert !ac_request(ReviewRequest { baseline: 80, target: 85, opened: 0 })
+}
+
+test "AC observations require bounded elapsed and awake time without sleep" {
+    let first = HoldStart { elapsed: 100, awake: 1 }
+    for span in [0u64, 9_999_999_999u64, 10_000_000_000u64, 29_999_999_999u64, 30_000_000_000u64] {
+        let now = HoldStart { elapsed: 100 + span, awake: 1 + span }
+        assert hold_current(first, now) == (span >= 10_000_000_000 && span < 30_000_000_000)
+    }
+    assert !hold_current(first, HoldStart { elapsed: 10_050_000_100, awake: 10_000_000_001 })
+    assert !hold_current(first, HoldStart { elapsed: 10_000_000_100, awake: 10_050_000_001 })
+    assert !hold_current(first, HoldStart { elapsed: 0, awake: 1 })
+    assert !hold_current(first, HoldStart { elapsed: 100, awake: 0 })
 }

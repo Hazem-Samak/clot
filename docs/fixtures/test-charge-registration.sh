@@ -149,6 +149,13 @@ expect_match 'reordered fields and arbitrary indentation' 85 \
  )
 EOF
 
+# Compare non-picker values from a separately observed preference. This is
+# diagnostic coverage only; the preview still has exactly five choices.
+for level in 1 8 10 65 75 79 81 99; do
+    stream_owners "$level" 424242 | expect_match "observed preference $level" "$level" \
+        "Registered manual limit: $level% (1 entry); matches expected $level%." 424242
+done
+
 # Canonical registrations that disagree with the expected target.
 stream_owners 85 618273 0 | expect_mismatch 'canonical 85 does not match expected 80' 80 \
     'Registered manual limit: 85% (2 entries); does not match expected 80%.' 618273
@@ -161,8 +168,8 @@ stream_owners 100 424242 0 | expect_mismatch '100 percent is a clear mismatch' 9
 stream_owners 90 111111 0 222222 | expect_mismatch 'three entries mismatch' 80 \
     'Registered manual limit: 90% (3 entries); does not match expected 80%.' 222222
 
-# Expected target must be one of the four canonical Clot values.
-for bad_expected in '' 8 80x 080 +80 95.0 100 ' 80' '80 '; do
+# Expected target must be a canonical 1–99 percentage.
+for bad_expected in '' 0 00 08 80x 080 +80 95.0 100 ' 80' '80 '; do
     stream_owners 80 424242 | expect_invalid "invalid expected parameter [$bad_expected]" "$bad_expected"
 done
 

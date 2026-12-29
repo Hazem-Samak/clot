@@ -1,5 +1,7 @@
 # Plugged-in charge-limit changes — Phase 13 investigation
 
+> **29 December update:** The preview adds one [guarded AC review](charge-management.md#check-80--85-on-ac) for 80% → 85%. The trials below used separate builds. Other direct edits still require battery power.
+>
 > **28 December update:** The popover now offers **Open Battery Settings…**
 > on AC after a successful limit read. Following an unconfirmed or abnormal
 > review exit, it offers [manual verification](charge-management.md#if-a-change-is-unconfirmed)

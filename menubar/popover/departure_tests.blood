@@ -44,7 +44,7 @@ priv fn dt_check_hint(target: u64, text: str) {
     assert text.len() <= 42u64
     assert dt_ascii_line(text)
     assert text.contains("${target}%")
-    for word in ["will", "schedul", "guarantee", "automatic"] {
+    for word in ["will", "schedul", "guarantee", "automatic", "raise", "increase", "lower", "change"] {
         assert !text.contains(word)
     }
 }
@@ -79,10 +79,11 @@ test "departure hint requires an enabled valid targeted plan and valid limit" {
         assert departure_hint(dt_daily(80u64), reading, bad_saved, .Some(60u64), .Some(10u64), true) == ""
     }
     assert departure_hint(dt_daily(80u64), reading, 80u64, .Some(60u64), .Some(10u64), true) == "80% by 08:30 - On pace"
-    assert departure_hint(dt_daily(80u64), reading, 85u64, .Some(60u64), .Some(10u64), true) == "80% plan - saved limit is 85%"
-    assert departure_hint(dt_daily(80u64), reading, 90u64, .Some(60u64), .Some(10u64), true) == "80% plan - saved limit is 90%"
-    assert departure_hint(dt_daily(80u64), reading, 95u64, .Some(60u64), .Some(10u64), true) == "80% plan - saved limit is 95%"
-    assert departure_hint(dt_daily(80u64), reading, 100u64, .Some(60u64), .Some(10u64), true) == "80% plan - saved limit is 100%"
+    assert departure_hint(dt_daily(80u64), reading, 85u64, .Some(60u64), .Some(10u64), true) == "80% by 08:30 - On pace"
+    assert departure_hint(dt_daily(80u64), reading, 90u64, .Some(60u64), .Some(10u64), true) == "80% by 08:30 - On pace"
+    assert departure_hint(dt_daily(80u64), reading, 95u64, .Some(60u64), .Some(10u64), true) == "80% by 08:30 - On pace"
+    assert departure_hint(dt_daily(80u64), reading, 100u64, .Some(60u64), .Some(10u64), true) == "80% by 08:30 - On pace"
+    assert departure_hint(dt_daily(80u64), reading, 85u64, .Some(60u64), .None, true) == "80% plan - saved limit is 85%"
 
     // Unreliable context and unknown interval are always empty.
     assert departure_hint(dt_daily(80u64), dt_charging(90u64), 80u64, .Some(10u64), .Some(5u64), false) == ""
@@ -164,25 +165,86 @@ test "departure hint asks to plug in only when unplugged below target" {
     assert departure_hint(dt_daily(90u64), dt_unplugged(50u64), 80u64, .Some(60u64), .Some(5u64), true) == "Saved 80% limit is below 90% plan"
 }
 
-test "departure hint never forecasts for a mismatched or 100 percent saved limit" {
+test "departure hint never forecasts when the saved limit is below the plan target" {
+    let cases = 0u64
+    let targets = [80u64, 85u64, 90u64, 95u64]
+    let saves = [80u64, 85u64, 90u64, 95u64, 100u64]
+    for target in targets {
+        let plan = dt_daily(target)
+        for saved in saves {
+            if saved < target {
+                cases += 1u64
+                let expected = "Saved ${saved}% limit is below ${target}% plan"
+                for level in [0u64, 50u64, target - 1u64, target, 100u64] {
+                    let text = departure_hint(plan, dt_charging(level), saved, .Some(300u64), .Some(5u64), true)
+                    assert text == expected
+                    assert !text.contains("On pace") && !text.contains("Tight") && !text.contains("Likely short")
+                }
+                assert departure_hint(plan, dt_unplugged(40u64), saved, .Some(300u64), .Some(5u64), true) == expected
+                assert departure_hint(plan, dt_plugged(40u64, ChargeState.NotCharging), saved, .Some(300u64), .Some(5u64), true) == expected
+            }
+        }
+    }
+    assert cases == 6u64
+}
+
+test "departure hint projects pace to a lower plan target without raising the saved limit" {
+    let cases = 0u64
     let targets = [80u64, 85u64, 90u64, 95u64]
     let saves = [80u64, 85u64, 90u64, 95u64, 100u64]
     for target in targets {
         let plan = dt_daily(target)
         for saved in saves {
             if saved > target {
-                let expected = "${target}% plan - saved limit is ${saved}%"
-                assert departure_hint(plan, dt_charging(50u64), saved, .Some(300u64), .Some(5u64), true) == expected
-                assert departure_hint(plan, dt_plugged(50u64, ChargeState.NotCharging), saved, .Some(300u64), .Some(5u64), true) == expected
-                let text = departure_hint(plan, dt_charging(target - 1u64), saved, .Some(300u64), .Some(5u64), true)
-                assert text == expected
-                assert !text.contains("On pace") && !text.contains("Tight") && !text.contains("Likely short")
+                cases += 1u64
+                let pace = "${target}% by 08:30 - On pace"
+                assert departure_hint(plan, dt_charging(50u64), saved, .Some(60u64), .Some(10u64), true) == pace
+                assert departure_hint(plan, dt_charging(target - 1u64), saved, .Some(60u64), .Some(10u64), true) == pace
+                let tight = "${target}% by 08:30 - Tight"
+                assert departure_hint(plan, dt_charging(50u64), saved, .Some(15u64), .Some(10u64), true) == tight
+                let short = "${target}% by 08:30 - Likely short"
+                assert departure_hint(plan, dt_charging(50u64), saved, .Some(9u64), .Some(10u64), true) == short
+                assert departure_hint(plan, dt_charging(50u64), saved, .Some(10u64), .Some(10u64), true) == tight
+                assert departure_hint(plan, dt_charging(50u64), saved, .Some(20u64), .Some(10u64), true) == pace
+                assert departure_hint(plan, dt_charging(50u64), saved, .Some(19u64), .Some(10u64), true) == tight
+
+                // Fallback keeps the saved-limit comparison until an estimate is usable.
+                let fallback = "${target}% plan - saved limit is ${saved}%"
+                assert departure_hint(plan, dt_charging(50u64), saved, .Some(60u64), .None, true) == fallback
+                for invalid in [0u64, 1u64, 4u64, 6u64, 9u64, 11u64, 361u64, std.u64.MAX] {
+                    assert departure_hint(plan, dt_charging(50u64), saved, .Some(60u64), .Some(invalid), true) == fallback
+                }
+                assert departure_hint(plan, dt_plugged(50u64, ChargeState.NotCharging), saved, .Some(60u64), .Some(10u64), true) == fallback
+                assert departure_hint(plan, dt_charging(target), saved, .Some(60u64), .Some(10u64), true) == "${target}% plan reached"
+                assert departure_hint(plan, dt_unplugged(target - 1u64), saved, .Some(60u64), .Some(10u64), true) == "Plug in to reach ${target}%"
+
+                for text in [pace, tight, short] {
+                    assert !text.contains("saved") && !text.contains("raise")
+                    assert !text.contains("increase") && !text.contains("lower") && !text.contains("change")
+                }
             }
         }
-        let full = departure_hint(dt_plan(true, target, 5u64, 510u64), dt_charging(40u64), 100u64, .Some(600u64), .Some(5u64), true)
-        assert full == "${target}% plan - saved limit is 100%"
-        assert !full.contains("On pace") && !full.contains("Tight") && !full.contains("Likely short")
     }
+    assert cases == 10u64
+}
+
+test "departure hint lower target uses the estimate for that exact destination" {
+    let minute = 60_000_000_000u64
+    let trend = empty_charge_trend()
+    let now = 20u64 * minute
+    observe_charge(mut trend, 10u64 * minute, dt_charging(50u64))
+    observe_charge(mut trend, 15u64 * minute, dt_charging(55u64))
+    observe_charge(mut trend, 20u64 * minute, dt_charging(60u64))
+    let sample = dt_charging(60u64)
+    let plan_estimate = minutes_to_limit(trend, now, sample, 80u64)
+    let saved_estimate = minutes_to_limit(trend, now, sample, 90u64)
+    assert plan_estimate == .Some(20u64)
+    assert saved_estimate == .Some(30u64)
+    let plan = dt_daily(80u64)
+    assert departure_hint(plan, sample, 90u64, .Some(25u64), plan_estimate, true) == "80% by 08:30 - Tight"
+    assert departure_hint(plan, sample, 90u64, .Some(25u64), saved_estimate, true) == "80% by 08:30 - Likely short"
+    assert departure_hint(plan, sample, 90u64, .Some(30u64), plan_estimate, true) == "80% by 08:30 - On pace"
+    assert departure_hint(plan, sample, 90u64, .Some(19u64), plan_estimate, true) == "80% by 08:30 - Likely short"
 }
 
 test "departure hint ignores estimates when not charging or unsupported" {

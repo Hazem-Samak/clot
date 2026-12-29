@@ -9,11 +9,17 @@ priv extern service DialogSys {
     fn finish(code: u8) = "fixture_finish";
 }
 priv extern service PowerCheckSys {
+    fn ac() -> i32 = "fixture_ac";
     fn battery() -> i32 = "fixture_battery";
 }
 priv extern service SafetySys {
+    fn lock() -> i32 = "fixture_lock";
+    fn unlock(fd: i32) = "fixture_unlock";
     fn parent() -> i32 = "fixture_parent";
 }
+priv fn lock_panel() -> i32 needs { SafetySys } { SafetySys.lock() }
+priv fn unlock_panel(fd: i32) needs { SafetySys } { SafetySys.unlock(fd) }
+priv fn ac_stopped_at(level: u8) -> bool needs { PowerCheckSys } { level == 80 && PowerCheckSys.ac() == 1 }
 priv fn launch_parent() -> Option<i32> needs { SafetySys } { .Some(SafetySys.parent()) }
 priv fn session_safe(parent: i32) -> bool { parent == 7 }
 priv fn host_supported() -> bool { true }
@@ -33,13 +39,14 @@ pub fn main() -> u8 {
     provide { DialogSys, SafetySys, PowerCheckSys, ProbeSys, PanelSys, std.Unsafe } {
         let .Some(pool) = PanelSys.pool_push() else { return 2u8 }
         defer { PanelSys.pool_pop(pool) }
-        for inline_review in [0i32, 1i32] {
-            let request: Option<ReviewRequest> = if inline_review == 1 {
+        for inline_review in [0i32, 1i32, 2i32] {
+            let request: Option<ReviewRequest> = if inline_review != 0 {
                 .Some(ReviewRequest { baseline: 80, target: 85, opened: 1 })
             } else { .None }
-            for scenario in 0..41 {
+            let count = if inline_review == 2 { 62u64 } else { 41u64 }
+            for scenario in 0..count {
                 DialogSys.begin(scenario.to_i32(), inline_review)
-                DialogSys.finish(run_panel(request))
+                DialogSys.finish(run_panel(request, inline_review == 2))
             }
         }
         0u8

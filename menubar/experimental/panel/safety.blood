@@ -14,6 +14,8 @@ namespace limitpanel
 @repr(C) @derive(Copy) priv struct SizeSlot { value: u64 }
 
 priv extern service SafetySys {
+    fn open_self(mut path: PathBuf, flags: i32) -> i32 = "open"
+    fn close_fd(fd: i32) -> i32 = "close"
     fn getppid() -> i32 = "getppid"
     fn getpid() -> i32 = "getpid"
     fn getuid() -> u32 = "getuid"
@@ -224,3 +226,19 @@ priv fn session_safe(parent: i32) -> bool needs { SafetySys, std.Unsafe } {
     processes_clear(self_pid, parent) && SafetySys.getppid() == parent
 }
 
+
+
+// Darwin open(O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_EXLOCK | O_NONBLOCK).
+// An advisory lock on this executable serializes reviewers from one bundle.
+// No lock file, user-supplied path or persistent state. Other bundles still
+// require the independent competing-process guard.
+priv fn lock_panel() -> i32 needs { SafetySys } {
+    let path = PathBuf { bytes: [0; 4096] }
+    let n = SafetySys.proc_pidpath(SafetySys.getpid(), mut path, 4096)
+    if n <= 0 || n >= 4096 || path.bytes[0] != 47u8 { return -1i32 }
+    SafetySys.open_self(mut path, 0x0100_0124i32)
+}
+
+priv fn unlock_panel(fd: i32) needs { SafetySys } {
+    let _ = SafetySys.close_fd(fd)
+}

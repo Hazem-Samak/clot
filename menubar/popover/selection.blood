@@ -90,3 +90,30 @@ priv fn next_surface_expiry(opened: u64, observed: u64, now: u64) -> Option<u64>
     let first = if battery && (!limit || observed < opened) { observed } else { opened }
     .Some(60_000_000_000u64 - (now - first))
 }
+
+// The preview popover's only AC action opens the independent ClotLimit panel
+// for a fixed 80% -> 85% check. It has no AC observation or consent state of
+// its own: the original popover deadline and battery observation must remain
+// live with more than 15 seconds left, and the child starts all AC watch and
+// confirmation work anew.
+priv const AC_CHECK_FROM: u64 = 80u64
+priv const AC_CHECK_TO: u64 = 85u64
+priv const AC_CHECK_MIN_REMAINING_NS: u64 = 15_000_000_000u64
+
+priv fn ac_review_eligible(current: u64, stale: bool, observed: u64, blocked: bool, opened: u64, now: u64, reading: BatteryReading) -> bool {
+    if current != AC_CHECK_FROM || stale || blocked { return false }
+    let .Some(level) = reading.percentage else { return false }
+    if level != AC_CHECK_FROM || reading.charging != .NotCharging || reading.external_power != .Connected { return false }
+    if !limit_context_current(stale, observed, blocked, opened, now) { return false }
+    let .Some(remaining) = next_surface_expiry(opened, observed, now) else { return false }
+    remaining > AC_CHECK_MIN_REMAINING_NS
+}
+
+// The disabled picker must still show the verified 80% limit behind the offer.
+priv fn ac_picker_matches(index: i64, enabled: bool) -> bool {
+    !enabled && picked_limit(index) == AC_CHECK_FROM
+}
+
+priv fn ac_check_arguments(opened: u64) -> [str; 4] {
+    ["--check-ac", "${AC_CHECK_FROM}", "${AC_CHECK_TO}", "${opened}"]
+}

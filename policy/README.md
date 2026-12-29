@@ -1,6 +1,6 @@
 # Charging policy simulations
 
-This directory is a separate, isolated Blood package (`name: "policy"`, Blood 0.0.22). It has no entry point, no FFI, no dependencies and no executable. It does not call the reader, CLI, monitor, IOKit, CoreFoundation, SMC or any helper, and it has no hardware or command effects. The CLI and menu-bar apps exclude it. `./menubar/build.sh --test` runs all 111 tests in a separate temporary package.
+This directory is a separate, isolated Blood package (`name: "policy"`, Blood 0.0.22). It has no entry point, no FFI, no dependencies and no executable. It does not call the reader, CLI, monitor, IOKit, CoreFoundation, SMC or any helper, and it has no hardware or command effects. The CLI and menu-bar apps exclude it. `./menubar/build.sh --test` runs all 128 tests in a separate temporary package.
 
 ```sh
 cd policy
@@ -8,6 +8,19 @@ BLOOD_OFFLINE=1 BLOOD_TOOLCHAIN_AUTO=0 blood check
 BLOOD_OFFLINE=1 BLOOD_TOOLCHAIN_AUTO=0 blood test --dev --engine native
 BLOOD_OFFLINE=1 BLOOD_TOOLCHAIN_AUTO=0 blood test --release --engine native
 ```
+
+## Weekly departures and calibration
+
+`weekly.blood` filters supplied occurrences by weekday and passes enabled
+ones to the existing scheduler. A user skip closes that occurrence. The
+caller supplies calendar resolution, weekday and stable occurrence IDs.
+There is no clock, calendar service or persistent schedule here.
+
+`calibration.blood` models a consented sequence to full, reserve, full
+again and the original goal. Each full or settled milestone needs later
+independent evidence. Timeouts are failures. The short simulated phase
+budgets are for tests; they are unsuitable for physical cycling. Cancellation,
+heat, conflicts, stale evidence and interruptions stop the sequence.
 
 ## Percentage model
 

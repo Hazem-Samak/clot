@@ -26,4 +26,4 @@ fi
     echo "Unplugged power fixture failed with status $code" >&2
     exit "$code"
 }
-echo "Offline unplugged power guard ($mode): 24 scenarios passed"
+echo "Offline unplugged power guard ($mode): 68 scenarios passed"
