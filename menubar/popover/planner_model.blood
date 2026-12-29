@@ -20,8 +20,8 @@ namespace clot
 //   bits 8..=12   hour 0..=23
 //   bits 13..=15  weekday 0..=7
 //   bit  16       enabled
-// Every 17-bit value is a valid event, so decoding only checks the version and
-// reserved bits. Malformed text or integers fail closed to the default plan.
+// Decoding checks the version, reserved bits and each packed hour and minute.
+// Malformed text or integers fail closed to the default plan.
 
 /// New preference key; never shared with the legacy "ClotDailyReminder" key.
 priv const PLANNER_KEY: str = "ClotChargePlanner"

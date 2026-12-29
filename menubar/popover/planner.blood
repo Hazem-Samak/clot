@@ -28,7 +28,8 @@ priv fn planner_slot_statuses() -> [i64; 3] needs { PopSys } {
 }
 
 priv fn planner_cancel_slot(slot: i64) needs { PopSys } {
-    PopSys.plan_set(slot, false, 0i64, 0i64, 0i64, null_obj(), null_obj())
+    // Cancellation passes nil strings. Blood rejects a zero non-optional Obj before entering C.
+    PopSys.plan_set(slot, false, 0i64, 0i64, 0i64, .None, .None)
 }
 
 priv fn planner_cancel_all() needs { PopSys } {
@@ -64,7 +65,7 @@ priv fn sync_planner(value: Planner) needs { PopSys, ClotSys, std.mem.Arena } {
             if planner_action_title(event.action.to_u64()) is .Some(title) {
                 if planner_action_body(event.action.to_u64()) is .Some(body) {
                     PopSys.plan_set(slot, true, event.weekday.to_i64(), event.hour.to_i64(),
-                        event.minute.to_i64(), nsstr(title), nsstr(body))
+                        event.minute.to_i64(), .Some(nsstr(title)), .Some(nsstr(body)))
                 }
             }
         }

@@ -1,0 +1,42 @@
+namespace clot
+
+@derive(Copy)
+@repr(transparent)
+priv struct Obj { priv raw: u64 }
+
+priv extern service ClotSys {
+    fn begin(mask: i64, permission: i64) = "fixture_begin"
+    fn finish() = "fixture_finish"
+}
+
+priv extern service SettingsSys {
+    fn stored() -> bool = "fixture_stored"
+}
+
+// Model a saved off or invalid plan. The production decoder has separate
+// tests. No preference or NSString creation is needed for these call checks.
+priv fn planner_key_stored() -> bool needs { SettingsSys } { SettingsSys.stored() }
+priv fn read_planner() -> Planner { default_planner() }
+priv fn nsstr(text: str) -> Obj {
+    assert !text.is_empty()
+    Obj { raw: 1u64 }
+}
+
+pub fn main() {
+    provide { ClotSys, SettingsSys, PopSys, std.mem.Arena } {
+        ClotSys.begin(0, 0)
+        assert !planner_startup_reconcile()
+        ClotSys.finish()
+        for mask in 0..8 {
+            let plan = default_planner()
+            for slot in 0..3 {
+                plan.events[slot].enabled = mask & (1u64 << slot) != 0
+            }
+            for i in 0..7 {
+                ClotSys.begin(mask.to_i64(), i.to_i64() - 3i64)
+                sync_planner(plan)
+                ClotSys.finish()
+            }
+        }
+    }
+}
