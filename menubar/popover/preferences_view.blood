@@ -118,7 +118,7 @@ priv const PREFS_POWER_HELP: str = "How often to update system power while the m
 priv const PREFS_SECTION_APPEARANCE: str = "Appearance & power"
 priv const PREFS_SECTION_CLUSTER: str = "Menu bar & startup"
 priv const PREFS_MENU_TITLE: str = "Menu Bar"
-priv const PREFS_MENU_DESC: str = "Choose the icon, percentage or both."
+priv const PREFS_MENU_DESC: str = "Power Flow can replace the standard text."
 priv const PREFS_MENU_HELP: str = "Choose whether the menu bar shows the Clot icon, the percentage, or both."
 priv const PREFS_DETAILS_TITLE: str = "Show Battery Details"
 priv const PREFS_DETAILS_DESC: str = "Show extra metrics and time estimates."
@@ -684,6 +684,13 @@ priv fn preferences_view(target: Obj, theme: i64, menu_display: MenuBarDisplay, 
     }
     let menu_picker_top = row1_top + PREFS_MENU_PICKER_OFFSET
     let menu_picker_x = PREFS_TEXT_RIGHT - menu_w
+    let .Some(meter_btn) = pop_footer_button("Power Flow…", "", target, ClotSys.sel_register_name(c"clotEnergyOpen:"), font_button, pal.text_primary, "e", "Open Power Flow", "Live power and custom menu readings (⌘E).") else {
+        ClotSys.objc_release(root)
+        return .None
+    }
+    let meter_frame = overview_rect(PREFS_TEXT_X, menu_picker_top, menu_picker_x - PREFS_TEXT_X - 6.0f64, menu_h, PREFS_HEIGHT)
+    OverviewSys.set_frame(meter_btn, move meter_frame)
+    OverviewSys.add_subview(root, meter_btn)
     let menu_picker_frame = overview_rect(menu_picker_x, menu_picker_top, menu_w, menu_h, PREFS_HEIGHT)
     OverviewSys.set_frame(menu_picker, move menu_picker_frame)
     OverviewSys.add_subview(root, menu_picker)

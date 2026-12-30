@@ -27,6 +27,7 @@ priv fn start_surface(ptr: std.ffi.Ptr<u8>) needs { HostCheckSys, PopSys, ClotSy
     p.surface.pack_supported = popover_host_supported()
     p.surface.heat = stored_heat()
     p.surface.routines = read_routines()
+    p.surface.meter.metric = read_metric()
     arm_routines(p)
     write_platform(ptr, p)
     let _ = apply_theme(p.app, read_theme())

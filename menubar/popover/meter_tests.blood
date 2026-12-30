@@ -1,0 +1,120 @@
+namespace clot
+
+priv fn meter_fixture() -> EnergySample {
+    EnergySample { system: .Some(71), battery: .Some(125), temp: .Some(29), macos: .Some(75),
+        hardware: .Some(74), adapter: AdapterDisplay { status: .Connected, rating: .Some(67) } }
+}
+
+test "status metrics are opt-in with no hidden default sampling" {
+    for index in -1i64..7i64 {
+        assert !energy_needed(true, index, true)
+        assert !energy_needed(false, index, true)
+        assert energy_needed(true, index, false)
+        assert energy_needed(false, index, false) == (index > 0 && index <= 5)
+    }
+}
+
+test "energy display rejects zero, reversed and expired observation times" {
+    assert !energy_fresh(0, 1)
+    assert !energy_fresh(12, 11)
+    assert energy_fresh(12, 12)
+    assert energy_fresh(12, 10_000_000_011)
+    assert !energy_fresh(12, 10_000_000_012)
+}
+
+test "battery watts distinguish input, output on AC, idle and unavailable" {
+    provide { std.mem.Arena } {
+        let sample = meter_fixture()
+        assert energy_title(sample, 1) == "+12.5W"
+        assert energy_title(sample, 5) == "75% +12.5W"
+        sample.battery = .Some(-23)
+        assert energy_title(sample, 5) == "75% −2.3W"
+        assert energy_detail(sample, 1) == "Battery out: 2.3 W"
+        sample.battery = .Some(0)
+        assert energy_title(sample, 1) == "0.0W"
+        sample.battery = .None
+        assert energy_title(sample, 5) == "75% —"
+        assert energy_detail(sample, 5) == "Battery power unavailable"
+    }
+}
+
+test "load and temperature never inherit the adapter rating" {
+    provide { std.mem.Arena } {
+        let sample = meter_fixture()
+        assert energy_title(sample, 2) == "7.1W"
+        assert energy_title(sample, 3) == "29°C"
+        sample.system = .None
+        sample.temp = .Some(101)
+        assert energy_title(sample, 2) == "—"
+        assert energy_title(sample, 3) == "—"
+        assert energy_detail(sample, 3) == "Battery temperature unavailable"
+    }
+}
+
+test "menu hardware percentage is approximate and requires a consistent macOS level" {
+    provide { std.mem.Arena } {
+        let sample = meter_fixture()
+        assert energy_title(sample, 4) == "≈74%"
+        sample.hardware = .Some(54)
+        assert energy_title(sample, 4) == "—"
+        sample.macos = .None
+        assert energy_title(sample, 4) == "—"
+        assert energy_title(sample, 5) == "—"
+    }
+}
+
+test "missing metrics never render as zero watts or a capacity" {
+    provide { std.mem.Arena } {
+        for i in 1i64..=5i64 { assert energy_title(missing_energy(), i) == "—" }
+    }
+}
+
+test "energy source requires a present battery and matching provider" {
+    let raw = BatterySample { present: .Some(true), current_capacity: .Some(75), max_capacity: .Some(100),
+        is_charging: .Some(false), is_charged: .Some(false), power_source: .AcPower, power_source_provenance: .DirectAgrees }
+    assert energy_reading(raw).is_some()
+    raw.power_source_provenance = .DirectDisagrees
+    assert energy_reading(raw).is_none()
+    raw.power_source_provenance = .DirectAgrees
+    raw.power_source = .UpsPower
+    assert energy_reading(raw).is_none()
+    raw.power_source = .BatteryPower
+    assert energy_reading(raw).is_some()
+    raw.charged_key = .WrongType
+    assert energy_reading(raw).is_none()
+    raw.charged_key = .Bool
+    raw.present = .None
+    assert energy_reading(raw).is_none()
+}
+
+test "sensor failure and source changes cannot accelerate five-second updates" {
+    assert energy_delay(0, 100) == 0.0f64
+    assert energy_delay(100, 90) == 0.0f64
+    assert energy_delay(100, 100) == 5.0f64
+    assert energy_delay(100, 1_500_000_100) == 3.5f64
+    assert energy_delay(100, 5_000_000_099) > 0.0f64
+    assert energy_delay(100, 5_000_000_100) == 0.0f64
+    assert energy_delay(100, 8_000_000_100) == 0.0f64
+}
+
+test "status metrics discard malformed values and accept sensor limits" {
+    provide { std.mem.Arena } {
+        let s = meter_fixture()
+        s.battery = .Some(-2001)
+        s.system = .Some(2001)
+        s.temp = .Some(-41)
+        s.macos = .Some(101)
+        for i in 1i64..=5i64 { assert energy_title(s, i) == "—" }
+        assert energy_detail(s, 1) == "Battery power unavailable"
+        s.battery = .Some(-2000)
+        s.system = .Some(2000)
+        s.temp = .Some(-40)
+        s.macos = .Some(100)
+        s.hardware = .Some(100)
+        assert energy_title(s, 1) == "−200.0W"
+        assert energy_title(s, 2) == "200.0W"
+        assert energy_title(s, 3) == "-40°C"
+        assert energy_title(s, 4) == "≈100%"
+        assert energy_title(s, 5) == "100% −200.0W"
+    }
+}

@@ -4,6 +4,7 @@ namespace clot
 // exactly one bounded read task. A review task uses the existing launcher slot.
 @derive(Copy)
 priv struct Surface {
+    meter: EnergyMeter,
     coaching: Coaching,
     routines: Routines,
     pop: Obj,
@@ -51,6 +52,7 @@ priv struct Surface {
 
 priv fn empty_surface() -> Surface {
     Surface {
+        meter: empty_meter(),
         coaching: empty_coaching(),
         routines: empty_routines(),
         chart: null_obj(), hours: 6, show_load: false, samples: std.ffi.Ptr.null<u8>(),
@@ -80,6 +82,12 @@ priv fn release_surface(s: Surface, observer: Obj) needs { PopSys, ClotSys } {
             PopSys.cancel_timer(PopSys.base_class(), observer, ClotSys.sel_register_name(c"clotInsightsExpire:").raw, s.insights)
         }
     }
+    cancel_meter(observer)
+    if s.meter.window.raw != 0 {
+        PopSys.dismiss(s.meter.window)
+        ClotSys.objc_release(s.meter.window)
+    }
+    if !s.meter.trace.is_null() { ClotSys.free_mem(s.meter.trace) }
     cancel_routines(observer)
     if s.routines.window.raw != 0 {
         PopSys.dismiss(s.routines.window)
@@ -126,6 +134,7 @@ priv fn release_surface(s: Surface, observer: Obj) needs { PopSys, ClotSys } {
 priv fn install_surface(cls: Obj) -> bool needs { PopSys, ClotSys } {
     for name in [c"clotOpen:", c"clotCompareLimit:", c"clotCheckedLimit:", c"clotReviewFinished:", c"clotPick:", c"clotPickShortcut:", c"clotLimitGuide:", c"clotReview:", c"clotRefreshPop:", c"clotSettingsPop:", c"clotReadFinished:", c"clotExpire:",
         c"clotTheme:", c"clotMenuBarDisplay:", c"clotPercentageSwitch:", c"clotDetailsSwitch:", c"clotLoginSwitch:", c"clotDone:", c"clotPalette:", c"clotWindowKey:",
+        c"clotEnergyOpen:", c"clotEnergyTick:", c"clotEnergyMetric:", c"clotEnergyClose:", c"clotEnergyDone:",
         c"clotPowerInterval:", c"clotPowerTick:", c"clotPowerStop:",
         c"clotAlerts:", c"clotAlertKey:", c"clotAlertStatus:", c"clotLowAlert:", c"clotLimitAlert:",
         c"clotReminder:", c"clotReminderDay:", c"clotReminderTarget:", c"clotReminderHour:", c"clotReminderMinute:", c"clotReminderStatus:",
@@ -193,7 +202,7 @@ priv fn surface_focus_tag(pop: Obj) -> Option<i64> needs { PopSys } {
     if window.raw == 0u64 { return .None }
     let responder = PopSys.first_responder(window)
     if responder.raw == 0u64 { return .None }
-    for tag in [POP_PICKER_TAG, POP_REVIEW_TAG, POP_BATTERY_SETTINGS_TAG, POP_AC_REVIEW_TAG, POP_ACK_TAG, POP_COMPARE_TAG] {
+    for tag in [POP_PICKER_TAG, POP_REVIEW_TAG, POP_BATTERY_SETTINGS_TAG, POP_AC_REVIEW_TAG, POP_ACK_TAG, POP_COMPARE_TAG, POP_ENERGY_TAG] {
         if PopSys.find_tag(view, tag) is .Some(control) {
             if control.raw == responder.raw { return .Some(tag) }
         }
@@ -388,7 +397,10 @@ priv fn surface_fallback(p: Platform) needs { ClotSys, PopSys } {
 priv fn update_surface(ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, OverviewSys, SettingsSys, DetailSys, PowerSourcesSys, std.Unsafe } {
     let p = read_platform(ptr)
     if !p.alive { return }
-    provide { std.mem.Arena } { repaint_routine(p) }
+    provide { std.mem.Arena } {
+        refresh_meter_surface(p)
+        repaint_routine(p)
+    }
     if p.surface.coaching.window.raw != 0 {
         if !coach_running(p.surface.coaching) { cancel_coach_tick(p.observer, p.surface.coaching.window) }
         if PopSys.window_visible(p.surface.coaching.window) {
@@ -776,6 +788,20 @@ fn surface_action_imp(this: std.ffi.Ptr<u8>, cmd: Sel, sender: Obj) {
         if !p.alive { return }
         if cmd.raw == ClotSys.sel_register_name(c"clotOpen:").raw {
             surface_open(ptr, sender, false, 0)
+        } else if cmd.raw == ClotSys.sel_register_name(c"clotEnergyTick:").raw {
+            if sender.raw == p.observer.raw { let _ = meter_tick(ptr, false) }
+        } else if cmd.raw == ClotSys.sel_register_name(c"clotEnergyOpen:").raw {
+            if sender.raw == 0 { return }
+            let .Some(owner) = PopSys.owner_window(sender) else { return }
+            let settings = owner.raw != 0 && owner.raw == p.surface.settings.raw && PopSys.window_visible(owner)
+            if !settings && surface_bound_control(p.surface.pop, POP_ENERGY_TAG, sender).is_none() { return }
+            let keep = ClotSys.objc_retain(sender)
+            defer ClotSys.objc_release(keep)
+            open_meter(ptr)
+        } else if cmd.raw == ClotSys.sel_register_name(c"clotEnergyDone:").raw ||
+                cmd.raw == ClotSys.sel_register_name(c"clotEnergyClose:").raw ||
+                cmd.raw == ClotSys.sel_register_name(c"clotEnergyMetric:").raw {
+            meter_action(ptr, cmd, sender)
         } else if cmd.raw == ClotSys.sel_register_name(c"clotRoutineTick:").raw {
             if sender.raw == p.observer.raw { routine_tick(ptr) }
         } else if cmd.raw == ClotSys.sel_register_name(c"clotRoutineOpen:").raw ||

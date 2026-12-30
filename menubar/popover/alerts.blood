@@ -127,9 +127,10 @@ priv fn invalidate_limit(mut s: Surface) {
     s.comparison = no_comparison()
 }
 
-priv fn reset_after_wake(mut s: Surface) needs { ClotSys, PopSys } {
+priv fn reset_after_wake(mut s: Surface) needs { ClotSys, PopSys, std.Unsafe } {
     // Make late pre-sleep reader callbacks stale without dropping the task
     // reference they must release. Never clear an uncertain review.
+    reset_meter(mut s.meter)
     interrupt_coach(mut s.coaching)
     s.routines.active = .None
     if routines_enabled(s.routines) {

@@ -12,13 +12,13 @@ is an explicit opt-in.
   on one Mac. A [follow-up](phase-20-verification.md#follow-up-damaged-and-unsupported-history) covered damaged and
   unknown-format History files. [Phase 13](phase-13-verification.md) covered
   sleep/wake and a daily reminder on 0.11.9.
-- **Verified offline:** 0.12.1 (121) has 844 tests per mode (44 menu/state,
-  23 CLI policy, 48 panel, 10 registration, 547 preview, 147 policy,
+- **Verified offline:** 0.12.1 (121) has 866 tests per mode (44 menu/state,
+  23 CLI policy, 48 panel, 10 registration, 569 preview, 147 policy,
   20 diagnostic/recovery and 5 storage), 12 preference snapshots, both bridges, 99
   charge-status cases, 68 power cases, 219 confirmation cases,
   112 PowerUI guards and the presentation and History
   I/O fixtures. All four ad-hoc builds passed. The compiler reports `large_copy_struct` advisories, including
-  the new `Routine` and `Routines` values. The [overnight review](overnight-review.md)
+  `Routine`, `Routines` and Power Flow chart values. The [overnight review](overnight-review.md)
   records the earlier 0.12.0 results.
   See the [History v2 report](history-v2.md) before trying a different version.
 - **Next:** prioritize [standalone charging controls](charge-management.md)
@@ -151,6 +151,11 @@ over time. Label estimates and show when the available data is incomplete.
 - [x] Improve runtime estimates using observed usage patterns.
 - [x] Show battery power in watts and direction alongside System Load
   while the popover is open. Reuse its refresh interval.
+- [x] Add [Power Flow](../menubar/README.md#power-flow) with a five-minute
+  chart, estimated battery energy in and out, and five optional menu-bar
+  metrics. Keep the samples separate from History and charging decisions.
+- [ ] Measure Power Flow refresh costs, check timer delivery and compare
+  the readings with independent observations during an approved live test.
 - [x] Let users export their history to a local CSV file.
 
 **Status (0.12.0; offline-verified and exercised in the short [Phase 20 live session](phase-20-verification.md)).** All eight items are

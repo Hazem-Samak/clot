@@ -1,0 +1,347 @@
+namespace clot
+
+// Pure offline tests for the five-minute live power chart and energy model.
+// All clock values and readings are synthetic; no host services are used.
+
+priv const EN_BUCKET: u64 = 5_000_000_000u64
+
+priv fn en_at(bucket: u64, offset: u64) -> u64 {
+    bucket * EN_BUCKET + offset
+}
+
+priv fn en_observe(
+    mut trace: EnergyTrace,
+    bucket: u64,
+    offset: u64,
+    system: Option<i64>,
+    battery: Option<i64>,
+) {
+    energy_observe(mut trace, en_at(bucket, offset), system, battery)
+}
+
+priv fn en_slot(chart: EnergyChart, column: u64, load: Option<i64>, flow: Option<i64>) {
+    assert chart.load[column] == load
+    assert chart.flow[column] == flow
+}
+
+priv fn en_empty(chart: EnergyChart) {
+    let i: u64 = 0u64
+    while i < 60u64 {
+        assert chart.load[i] is .None
+        assert chart.flow[i] is .None
+        i += 1u64
+    }
+    assert chart.average is .None
+    assert chart.peak is .None
+    assert chart.incoming is .None
+    assert chart.outgoing is .None
+}
+
+test "energy chart is empty before samples and right aligns tiny clocks" {
+    let empty = energy_chart(empty_energy_trace(), 0u64)
+    en_empty(empty)
+    en_empty(energy_chart(empty_energy_trace(), std.u64.MAX))
+
+    let trace = empty_energy_trace()
+    energy_observe(mut trace, 0u64, .Some(50i64), .Some(-20i64))
+    let chart = energy_chart(trace, 0u64)
+    let i: u64 = 0u64
+    while i < 59u64 {
+        assert chart.load[i] is .None
+        assert chart.flow[i] is .None
+        i += 1u64
+    }
+    en_slot(chart, 59u64, .Some(50i64), .Some(-20i64))
+    assert chart.average == .Some(50i64)
+    assert chart.peak == .Some(50i64)
+    assert chart.incoming is .None && chart.outgoing is .None
+}
+
+test "energy chart buckets by five seconds and keeps the newest bucket current" {
+    let current = 200u64
+    let trace = empty_energy_trace()
+    en_observe(mut trace, current - 60u64, 2_000_000_000u64, .Some(40i64), .Some(400i64))
+    en_observe(mut trace, current - 59u64, 1_000_000_000u64, .Some(10i64), .Some(100i64))
+    en_observe(mut trace, current - 10u64, 2_000_000_000u64, .Some(20i64), .Some(200i64))
+    en_observe(mut trace, current, 3_000_000_000u64, .Some(30i64), .Some(300i64))
+
+    let chart = energy_chart(trace, en_at(current, 4_000_000_000u64))
+    assert chart.load[49u64] == .Some(20i64) && chart.flow[49u64] == .Some(200i64)
+    assert chart.load[59u64] == .Some(30i64) && chart.flow[59u64] == .Some(300i64)
+    en_slot(chart, 0u64, .Some(10i64), .Some(100i64))
+    assert chart.load[1u64] is .None && chart.load[48u64] is .None
+    assert chart.average == .Some(20i64) && chart.peak == .Some(30i64)
+
+    // One bucket later the old sample rolls off and the new newest bucket is empty.
+    let next = energy_chart(trace, en_at(current + 1u64, 1_000_000_000u64))
+    en_slot(next, 0u64, .None, .None)
+    assert next.load[48u64] == .Some(20i64) && next.load[58u64] == .Some(30i64)
+    en_slot(next, 59u64, .None, .None)
+    assert next.average == .Some(25i64) && next.peak == .Some(30i64)
+}
+
+test "energy trace sanitizes bounds independently and accepts inclusive edges" {
+    let trace = empty_energy_trace()
+    en_observe(mut trace, 10u64, 0u64, .Some(0i64), .Some(2001i64))
+    en_observe(mut trace, 11u64, 0u64, .Some(2001i64), .Some(-2001i64))
+    en_observe(mut trace, 12u64, 0u64, .Some(-1i64), .Some(2000i64))
+    en_observe(mut trace, 13u64, 0u64, .Some(1i64), .Some(-2000i64))
+    en_observe(mut trace, 14u64, 0u64, .Some(2000i64), .Some(0i64))
+    en_observe(mut trace, 15u64, 0u64, .None, .None)
+    en_observe(mut trace, 16u64, 0u64, .Some(std.i64.MIN), .Some(std.i64.MAX))
+
+    let chart = energy_chart(trace, en_at(16u64, 1_000_000_000u64))
+    en_slot(chart, 53u64, .None, .None)
+    en_slot(chart, 54u64, .None, .None)
+    en_slot(chart, 55u64, .None, .Some(2000i64))
+    en_slot(chart, 56u64, .Some(1i64), .Some(-2000i64))
+    en_slot(chart, 57u64, .Some(2000i64), .Some(0i64))
+    en_slot(chart, 58u64, .None, .None)
+    en_slot(chart, 59u64, .None, .None)
+    assert chart.average == .Some(1001i64) && chart.peak == .Some(2000i64)
+    // Pair bucket 12 -> 13 is +2000/-2000 (zero net); pair 13 -> 14 draws 2000.
+    assert chart.incoming == .Some(0u64)
+    assert chart.outgoing == .Some(139u64)
+}
+
+test "energy trace keeps each bucket's last state while covered pairs still count" {
+    let trace = empty_energy_trace()
+    en_observe(mut trace, 40u64, 500_000_000u64, .Some(100i64), .Some(100i64))
+    en_observe(mut trace, 40u64, 1_500_000_000u64, .Some(300i64), .Some(300i64))
+    en_observe(mut trace, 40u64, 2_500_000_000u64, .Some(0i64), .Some(4001i64))
+    en_observe(mut trace, 41u64, 500_000_000u64, .Some(0i64), .Some(100i64))
+    en_observe(mut trace, 41u64, 1_500_000_000u64, .Some(500i64), .Some(700i64))
+
+    let chart = energy_chart(trace, en_at(41u64, 2_000_000_000u64))
+    en_slot(chart, 58u64, .None, .None)
+    en_slot(chart, 59u64, .Some(500i64), .Some(700i64))
+    assert chart.average == .Some(500i64) && chart.peak == .Some(500i64)
+    // 1 s at (+100,+300) -> 6 mWh; 1 s at (+100,+700) -> 11 mWh.
+    assert chart.incoming == .Some(17u64) && chart.outgoing == .Some(0u64)
+}
+
+test "energy chart averages displayed valid load buckets with nearest rounding" {
+    let trace = empty_energy_trace()
+    en_observe(mut trace, 0u64, 0u64, .Some(100i64), .None)
+    en_observe(mut trace, 1u64, 0u64, .Some(101i64), .None)
+    en_observe(mut trace, 2u64, 0u64, .None, .None)
+    en_observe(mut trace, 3u64, 0u64, .Some(100i64), .None)
+    let chart = energy_chart(trace, en_at(4u64, 0u64))
+    // Valid displayed loads: 100, 101, 100 -> mean 100.333 -> 100; peak 101.
+    assert chart.average == .Some(100i64) && chart.peak == .Some(101i64)
+    assert chart.incoming is .None && chart.outgoing is .None
+
+    let two = empty_energy_trace()
+    en_observe(mut two, 0u64, 0u64, .Some(100i64), .None)
+    en_observe(mut two, 1u64, 0u64, .Some(101i64), .None)
+    let half = energy_chart(two, en_at(2u64, 0u64))
+    assert half.average == .Some(101i64) && half.peak == .Some(101i64)
+}
+
+test "energy integrator sums signed trapezoids for charge and discharge" {
+    let up = empty_energy_trace()
+    en_observe(mut up, 100u64, 0u64, .Some(100i64), .Some(1000i64))
+    en_observe(mut up, 101u64, 0u64, .Some(200i64), .Some(2000i64))
+    let rising = energy_chart(up, en_at(101u64, 1u64))
+    assert rising.incoming == .Some(208u64) && rising.outgoing == .Some(0u64)
+
+    let down = empty_energy_trace()
+    en_observe(mut down, 100u64, 0u64, .Some(100i64), .Some(-1000i64))
+    en_observe(mut down, 101u64, 0u64, .Some(200i64), .Some(-2000i64))
+    let falling = energy_chart(down, en_at(101u64, 1u64))
+    assert falling.incoming == .Some(0u64) && falling.outgoing == .Some(208u64)
+
+    let flat = empty_energy_trace()
+    en_observe(mut flat, 100u64, 0u64, .Some(100i64), .Some(1000i64))
+    en_observe(mut flat, 101u64, 0u64, .Some(200i64), .Some(1000i64))
+    let steady = energy_chart(flat, en_at(101u64, 1u64))
+    assert steady.incoming == .Some(139u64) && steady.outgoing == .Some(0u64)
+}
+
+test "energy integrator accepts pairs up to eight seconds and rejects longer" {
+    let single = empty_energy_trace()
+    en_observe(mut single, 100u64, 0u64, .Some(100i64), .Some(1000i64))
+    let none = energy_chart(single, en_at(100u64, 1u64))
+    assert none.incoming is .None && none.outgoing is .None
+
+    let edge = empty_energy_trace()
+    en_observe(mut edge, 100u64, 0u64, .Some(100i64), .Some(1000i64))
+    energy_observe(mut edge, en_at(100u64, 0u64) + 8_000_000_000u64, .Some(100i64), .Some(1000i64))
+    let at_edge = energy_chart(edge, en_at(102u64, 0u64))
+    assert at_edge.incoming == .Some(222u64) && at_edge.outgoing == .Some(0u64)
+
+    let over = empty_energy_trace()
+    en_observe(mut over, 100u64, 0u64, .Some(100i64), .Some(1000i64))
+    energy_observe(mut over, en_at(100u64, 0u64) + 8_000_000_001u64, .Some(100i64), .Some(1000i64))
+    let too_far = energy_chart(over, en_at(102u64, 0u64))
+    assert too_far.incoming is .None && too_far.outgoing is .None
+}
+
+test "energy integrator does not bridge malformed gaps or inflate sign crossings" {
+    let gap = empty_energy_trace()
+    en_observe(mut gap, 2u64, 0u64, .Some(100i64), .Some(1000i64))
+    en_observe(mut gap, 2u64, 1_000_000_000u64, .Some(100i64), .Some(3000i64))
+    en_observe(mut gap, 3u64, 0u64, .Some(100i64), .Some(1000i64))
+    let broken = energy_chart(gap, en_at(3u64, 1u64))
+    en_slot(broken, 58u64, .Some(100i64), .None)
+    en_slot(broken, 59u64, .Some(100i64), .Some(1000i64))
+    assert broken.incoming is .None && broken.outgoing is .None
+
+    let zero_cross = empty_energy_trace()
+    en_observe(mut zero_cross, 100u64, 0u64, .Some(100i64), .Some(1000i64))
+    en_observe(mut zero_cross, 101u64, 0u64, .Some(100i64), .Some(-1000i64))
+    let balanced = energy_chart(zero_cross, en_at(101u64, 1u64))
+    assert balanced.incoming == .Some(0u64) && balanced.outgoing == .Some(0u64)
+
+    let charge_bias = empty_energy_trace()
+    en_observe(mut charge_bias, 100u64, 0u64, .Some(100i64), .Some(2000i64))
+    en_observe(mut charge_bias, 101u64, 0u64, .Some(100i64), .Some(-1000i64))
+    let biased = energy_chart(charge_bias, en_at(101u64, 1u64))
+    assert biased.incoming == .Some(69u64) && biased.outgoing == .Some(0u64)
+
+    let draw_bias = empty_energy_trace()
+    en_observe(mut draw_bias, 100u64, 0u64, .Some(100i64), .Some(-2000i64))
+    en_observe(mut draw_bias, 101u64, 0u64, .Some(100i64), .Some(1000i64))
+    let reversed = energy_chart(draw_bias, en_at(101u64, 1u64))
+    assert reversed.incoming == .Some(0u64) && reversed.outgoing == .Some(69u64)
+
+    let idle = empty_energy_trace()
+    en_observe(mut idle, 100u64, 0u64, .Some(100i64), .Some(0i64))
+    en_observe(mut idle, 101u64, 0u64, .Some(100i64), .Some(0i64))
+    let covered_zero = energy_chart(idle, en_at(101u64, 1u64))
+    assert covered_zero.incoming == .Some(0u64) && covered_zero.outgoing == .Some(0u64)
+}
+
+test "energy chart clips energy pairs to the displayed rolling bucket range" {
+    let trace = empty_energy_trace()
+    en_observe(mut trace, 50u64, 1_000_000_000u64, .Some(100i64), .Some(1000i64))
+    en_observe(mut trace, 51u64, 1_000_000_000u64, .Some(200i64), .Some(1000i64))
+    en_observe(mut trace, 52u64, 1_000_000_000u64, .Some(300i64), .Some(1000i64))
+
+    let all = energy_chart(trace, en_at(109u64, 2_000_000_000u64))
+    en_slot(all, 0u64, .Some(100i64), .Some(1000i64))
+    en_slot(all, 1u64, .Some(200i64), .Some(1000i64))
+    en_slot(all, 2u64, .Some(300i64), .Some(1000i64))
+    assert all.average == .Some(200i64) && all.peak == .Some(300i64)
+    assert all.incoming == .Some(278u64) && all.outgoing == .Some(0u64)
+
+    // Oldest displayed bucket is 51: the 50 -> 51 pair is clipped, 51 -> 52 stays.
+    let clipped = energy_chart(trace, en_at(110u64, 2_000_000_000u64))
+    en_slot(clipped, 0u64, .Some(200i64), .Some(1000i64))
+    en_slot(clipped, 1u64, .Some(300i64), .Some(1000i64))
+    assert clipped.average == .Some(250i64) && clipped.peak == .Some(300i64)
+    assert clipped.incoming == .Some(139u64) && clipped.outgoing == .Some(0u64)
+
+    // Only bucket 52 remains displayed, so its boundary pair has no older endpoint.
+    let newest_only = energy_chart(trace, en_at(111u64, 2_000_000_000u64))
+    en_slot(newest_only, 0u64, .Some(300i64), .Some(1000i64))
+    assert newest_only.average == .Some(300i64) && newest_only.peak == .Some(300i64)
+    assert newest_only.incoming is .None && newest_only.outgoing is .None
+}
+
+test "energy integrator keeps intra-bucket pairs at the oldest displayed edge" {
+    let trace = empty_energy_trace()
+    en_observe(mut trace, 50u64, 1_000_000_000u64, .Some(100i64), .Some(1000i64))
+    en_observe(mut trace, 50u64, 3_000_000_000u64, .Some(100i64), .Some(1000i64))
+    en_observe(mut trace, 51u64, 1_000_000_000u64, .Some(100i64), .Some(1000i64))
+    // Oldest displayed bucket is 51: the 3 s boundary pair 50 -> 51 is clipped
+    // with bucket 50, so no pair remains in range.
+    let chart = energy_chart(trace, en_at(110u64, 2_000_000_000u64))
+    assert chart.incoming is .None && chart.outgoing is .None
+    // Oldest displayed bucket is 50: the internal 2 s pair (56 mWh) and the
+    // 3 s boundary pair 50 -> 51 (83 mWh) round once together as 139 mWh.
+    let wider = energy_chart(trace, en_at(109u64, 2_000_000_000u64))
+    assert wider.incoming == .Some(139u64) && wider.outgoing == .Some(0u64)
+}
+
+test "energy trace ignores duplicates and clock reversals without losing state" {
+    let trace = empty_energy_trace()
+    en_observe(mut trace, 100u64, 1_000_000_000u64, .Some(100i64), .Some(1000i64))
+    energy_observe(mut trace, en_at(100u64, 1_000_000_000u64), .Some(999i64), .Some(2000i64))
+    energy_observe(mut trace, en_at(100u64, 500_000_000u64), .Some(888i64), .None)
+    let first = energy_chart(trace, en_at(100u64, 2_000_000_000u64))
+    en_slot(first, 59u64, .Some(100i64), .Some(1000i64))
+    assert first.average == .Some(100i64) && first.peak == .Some(100i64)
+    assert first.incoming is .None && first.outgoing is .None
+
+    en_observe(mut trace, 101u64, 1_000_000_000u64, .Some(200i64), .Some(1000i64))
+    energy_observe(mut trace, en_at(100u64, 3_000_000_000u64), .Some(1i64), .Some(-2000i64))
+    let second = energy_chart(trace, en_at(101u64, 2_000_000_000u64))
+    en_slot(second, 58u64, .Some(100i64), .Some(1000i64))
+    en_slot(second, 59u64, .Some(200i64), .Some(1000i64))
+    assert second.average == .Some(150i64) && second.peak == .Some(200i64)
+    assert second.incoming == .Some(139u64) && second.outgoing == .Some(0u64)
+}
+
+test "energy integrator handles jittered five-second ticks without counting a long gap" {
+    let start = en_at(20u64, 0u64)
+    let trace = empty_energy_trace()
+    energy_observe(mut trace, start, .Some(100i64), .Some(1000i64))
+    energy_observe(mut trace, start + 5_400_000_000u64, .Some(200i64), .Some(1000i64))
+    energy_observe(mut trace, start + 10_100_000_000u64, .Some(300i64), .Some(1000i64))
+    energy_observe(mut trace, start + 15_300_000_000u64, .Some(400i64), .Some(1000i64))
+    energy_observe(mut trace, start + 25_000_000_000u64, .Some(500i64), .Some(1000i64))
+
+    let chart = energy_chart(trace, start + 26_000_000_000u64)
+    let b: u64 = 20u64
+    let c: u64 = 25u64
+    en_slot(chart, 59u64 - (c - b), .Some(100i64), .Some(1000i64))
+    en_slot(chart, 59u64 - (c - (b + 1u64)), .Some(200i64), .Some(1000i64))
+    en_slot(chart, 59u64 - (c - (b + 2u64)), .Some(300i64), .Some(1000i64))
+    en_slot(chart, 59u64 - (c - (b + 3u64)), .Some(400i64), .Some(1000i64))
+    en_slot(chart, 58u64, .None, .None)
+    en_slot(chart, 59u64, .Some(500i64), .Some(1000i64))
+    assert chart.average == .Some(300i64) && chart.peak == .Some(500i64)
+    assert chart.incoming == .Some(425u64) && chart.outgoing == .Some(0u64)
+}
+
+test "energy integrator handles maximum load, dense samples and max timestamps" {
+    let full = empty_energy_trace()
+    let t: u64 = 0u64
+    while t <= 300u64 {
+        energy_observe(mut full, t * 1_000_000_000u64, .Some(2000i64), .Some(2000i64))
+        t += 5u64
+    }
+    let max_chart = energy_chart(full, 300_000_000_000u64)
+    let i: u64 = 0u64
+    while i < 60u64 {
+        en_slot(max_chart, i, .Some(2000i64), .Some(2000i64))
+        i += 1u64
+    }
+    assert max_chart.average == .Some(2000i64) && max_chart.peak == .Some(2000i64)
+    // 59 five-second pairs at 4000 summed tenths; the 0 -> 5 s pair is clipped.
+    assert max_chart.incoming == .Some(16_389u64) && max_chart.outgoing == .Some(0u64)
+
+    let dense = empty_energy_trace()
+    let k: u64 = 0u64
+    while k < 1000u64 {
+        let battery: Option<i64> = if k % 2u64 == 0u64 { .Some(2000i64) } else { .Some(-2000i64) }
+        energy_observe(mut dense, en_at(300u64, 0u64) + k * 4_000_000u64, .Some(100i64), battery)
+        k += 1u64
+    }
+    let balanced = energy_chart(dense, en_at(300u64, 4_000_000_000u64))
+    assert balanced.incoming == .Some(0u64) && balanced.outgoing == .Some(0u64)
+    assert balanced.average == .Some(100i64) && balanced.peak == .Some(100i64)
+
+    let positive = empty_energy_trace()
+    let j: u64 = 0u64
+    while j < 1000u64 {
+        energy_observe(mut positive, en_at(300u64, 0u64) + j * 4_000_000u64, .Some(100i64), .Some(2000i64))
+        j += 1u64
+    }
+    let dense_in = energy_chart(positive, en_at(300u64, 4_000_000_000u64))
+    assert dense_in.incoming == .Some(222u64) && dense_in.outgoing == .Some(0u64)
+
+    let top_bucket = std.u64.MAX / EN_BUCKET
+    let offset = (std.u64.MAX % EN_BUCKET) / 2u64
+    let latest = top_bucket * EN_BUCKET + offset
+    let earlier = latest - EN_BUCKET
+    let edge = empty_energy_trace()
+    energy_observe(mut edge, earlier, .Some(500i64), .Some(1000i64))
+    energy_observe(mut edge, latest, .Some(700i64), .Some(1000i64))
+    let top = energy_chart(edge, std.u64.MAX)
+    en_slot(top, 58u64, .Some(500i64), .Some(1000i64))
+    en_slot(top, 59u64, .Some(700i64), .Some(1000i64))
+    assert top.average == .Some(600i64) && top.peak == .Some(700i64)
+    assert top.incoming == .Some(139u64) && top.outgoing == .Some(0u64)
+}

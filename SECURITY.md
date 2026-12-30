@@ -33,6 +33,11 @@ Please don't repeat a real write to reproduce a bug.
   Settings → General → Login Items & Extensions** (Login Items on macOS 13).
   The build script never installs, copies or registers the app; rebuilding or
   replacing an ad-hoc bundle may require re-adding it.
+- **Power Flow** in the popover preview samples every five seconds while
+  open. A custom menu reading (`ClotPowerFlowMetric` in local defaults)
+  opts into sampling while closed. **Standard** turns off that background
+  refresh. The five-minute chart remains in memory and clears on close.
+  These samples have no charging authority and never feed persisted History.
 - The Phase 10 popover preview (since 0.12.0) also saves local History in
   `~/Library/Application Support/local.clot.menubar.preview10/history.bin`,
   using format v2 (`CLOTHIST`, version 2; decoder also reads v1; maximum valid
