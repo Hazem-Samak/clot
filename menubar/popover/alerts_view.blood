@@ -82,7 +82,7 @@ priv const ALERTS_LOW_HELP: str = "Alert when battery power drops to or below th
 
 priv const ALERTS_LIMIT_TITLE: str = "Charge Limit Reached"
 priv const ALERTS_LIMIT_DESC: str = "Uses the last limit Clot checked."
-priv const ALERTS_LIMIT_HELP: str = "Alert when the battery reaches the last enabled charge limit Clot verified this session. It cannot confirm that macOS stopped charging."
+priv const ALERTS_LIMIT_HELP: str = "Refresh after connecting power or waking your Mac. The alert uses the last limit checked on this power source. It cannot confirm that charging stopped."
 
 priv const ALERTS_START_TITLE: str = "Charging Started"
 priv const ALERTS_START_DESC: str = "When macOS reports active charging."

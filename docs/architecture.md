@@ -32,7 +32,12 @@ The Preview parent checks host support and displays readings. Only its
 unprivileged `ClotLimit` sibling in `menubar/experimental/panel/` can request
 a saved-limit change through private PowerUI. The separate `ClotRegistration`
 reader runs a fixed read-only query and cannot supply a write request.
+`menubar/popover/charge_control_model.blood` coordinates the saved read,
+registration and second saved read under one deadline. `surface.blood`
+owns the children and rechecks eligibility at handoff. Only a stable saved
+value can become a target. For 80–95% on AC, registration must also match.
 `review_file.m` persists an interrupted review independently of History.
+The optional comparison of a review goal with the next reading stays in memory.
 
 Guides, estimates, alerts and schedules have no write authority. The
 [charging guide](charge-management.md) owns current behavior, consent and

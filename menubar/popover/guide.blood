@@ -78,22 +78,41 @@ priv const GUIDE_REPORTED_CHECK_BODY: str = "Battery Settings → Charging may s
 /// with a valid percentage, and `current` is an offered limit.
 priv fn ac_limit_hint(reading: BatteryReading, current: u64) -> str {
     if reading.external_power != .Connected || !offered(current) { return AC_LIMIT_HINT }
-    let .Some(level) = reading.percentage else { return AC_LIMIT_HINT }
-    if level > 100u64 { return AC_LIMIT_HINT }
+    relative_charge_state(reading, current, false)
+}
+
+// Compare the gauge to a stable saved value even when it cannot be used
+// as a destination. Never infer enforcement, progress or time to a cutoff.
+priv fn view_only_state(reading: BatteryReading, check: LimitComparison, reliable: bool) -> str {
+    if !reliable || check.step != .Finished || check.power != .Connected ||
+        reading.external_power != .Connected || checked_ac_limit(check, check.saved) { return "" }
+    if reported_limit(check.saved) is .Some(saved) { return relative_charge_state(reading, saved, true) }
+    if comparable_setting(check.saved, check.power) { return relative_charge_state(reading, check.saved, true) }
+    ""
+}
+
+priv fn relative_charge_state(reading: BatteryReading, current: u64, view_only: bool) -> str {
+    let fallback = if view_only { "" } else { AC_LIMIT_HINT }
+    let .Some(level) = reading.percentage else { return fallback }
+    if level > 100u64 { return fallback }
     let state = if reading.charging == .Charging {
         "Charging"
     } else if reading.charging == .NotCharging {
         "Not charging"
     } else if reading.charging == .Charged && level == 100u64 {
         "Fully charged"
+    } else if view_only && reading.charging == .Discharging {
+        "Discharging"
     } else {
-        return AC_LIMIT_HINT
+        return fallback
     }
+    if level == current && view_only { return "${state} · At saved ${current}%" }
     if level == current { return "${state} · At ${current}% limit" }
     let above = level > current
     let difference = if above { level - current } else { current - level }
     let direction = if above { "above" } else { "below" }
     let unit = if difference == 1u64 { "point" } else { "points" }
+    if view_only { return "${state} · ${difference} ${unit} ${direction} saved ${current}%" }
     "${state} · ${difference} ${unit} ${direction} ${current}%"
 }
 

@@ -1,0 +1,130 @@
+namespace clot
+
+test "on AC a matching second saved read and paired registration are required" {
+    for n in [80u64, 85u64, 90u64, 95u64] {
+        let start = no_comparison()
+        start.power = .Connected
+        let first = next_comparison(start, n.to_i32(), 1, .Connected, true)
+        assert first.step == .Registration && !first.manual
+        assert publish_limit(start, first, n.to_i32(), 1, true) == 0
+        assert publish_limit(start, start, n.to_i32(), 1, true) == 0
+        for raw in 0..256 {
+            let middle = next_comparison(first, raw.to_i32(), 1, .Connected, true)
+            assert middle.step == .Confirm
+            assert publish_limit(first, middle, raw.to_i32(), 1, true) == 0
+            let last = next_comparison(middle, n.to_i32(), 1, .Connected, true)
+            let current = publish_limit(middle, last, n.to_i32(), 1, true)
+            assert last.step == .Finished
+            assert (current == n) == (raw == 120 + n)
+            assert checked_ac_limit(last, n) == (current == n)
+            if current == 0 {
+                assert comparison_view(current, .Connected, true, last) == .Result(n)
+            } else {
+                assert comparison_view(current, .Connected, true, last) == .Matched(n)
+            }
+            assert publish_limit(middle, last, n.to_i32(), 1, false) == 0
+            assert publish_limit(middle, last, n.to_i32(), 2, true) == 0
+        }
+    }
+}
+
+test "different final setting, source loss or interruption discards even a matching registration" {
+    let first = next_comparison(no_comparison(), 80, 1, .Connected, true)
+    let middle = next_comparison(first, 200, 1, .Connected, true)
+    for raw in 0..256 {
+        let last = next_comparison(middle, raw.to_i32(), 1, .Connected, true)
+        let actual = read_result(raw.to_i32(), 1)
+        let conflict = raw != 80 && (offered(actual) || reported_limit(actual).is_some())
+        assert (last.step == .Changed) == conflict
+        if conflict {
+            assert last.saved == 0 && last.registration == .Unknown
+            assert comparison_view(0, .Connected, true, last) == .Hidden
+            assert !checked_ac_limit(last, 80)
+        }
+        assert (last.step == .Finished) == (raw == 80)
+        assert (publish_limit(middle, last, raw.to_i32(), 1, true) == 80) == (raw == 80)
+    }
+    for stage in [first, middle] {
+        assert next_comparison(stage, 80, 1, .Disconnected, true) == no_comparison()
+        assert next_comparison(stage, 80, 1, .Unknown, true) == no_comparison()
+        assert next_comparison(stage, 80, 1, .Connected, false) == no_comparison()
+        assert !checked_ac_limit(stage, 80)
+    }
+    let bad = next_comparison(first, 200, 2, .Connected, true)
+    assert !checked_ac_limit(next_comparison(bad, 80, 1, .Connected, true), 80)
+}
+
+test "manual verification, 100 and 75 never enable a plugged-in review" {
+    let changed = next_comparison(request_comparison(80), 85, 1, .Connected, true)
+    assert changed.step == .Changed && changed.saved == 0
+    assert next_comparison(request_comparison(80), 85, 2, .Connected, true) == no_comparison()
+    let first = next_comparison(request_comparison(80), 80, 1, .Connected, true)
+    let second = next_comparison(first, 200, 1, .Connected, true)
+    let manual = next_comparison(second, 80, 1, .Connected, true)
+    assert manual.manual && !checked_ac_limit(manual, 80)
+    assert publish_limit(second, manual, 80, 1, true) == 0
+    let external = next_comparison(no_comparison(), 195, 1, .Connected, true)
+    let check = next_comparison(external, 195, 1, .Connected, true)
+    let last = next_comparison(check, 195, 1, .Connected, true)
+    assert !checked_ac_limit(last, 75) && !checked_ac_limit(last, 1075)
+    assert publish_limit(check, last, 195, 1, true) == 1075
+    let full = next_comparison(no_comparison(), 100, 1, .Connected, true)
+    assert full.step == .Idle && full.power == .Connected && !checked_ac_limit(full, 100)
+}
+
+test "the first fresh read after review reports the actual saved limit even on conflict" {
+    let trace = empty_review_trace()
+    review_observation(mut trace, 80, no_comparison(), true)
+    assert trace == empty_review_trace()
+    trace.target = 85
+    review_observation(mut trace, 85, no_comparison(), false)
+    review_observation(mut trace, 1, no_comparison(), true)
+    let read = next_comparison(no_comparison(), 80, 1, .Connected, true)
+    let check = next_comparison(read, 205, 1, .Connected, true)
+    review_observation(mut trace, 0, check, true)
+    assert review_observation_text(trace, true).is_empty()
+    let finished = next_comparison(check, 80, 1, .Connected, true)
+    review_observation(mut trace, 0, finished, true)
+    assert review_observation_text(trace, true) == "Review goal 85% · Read back 80%"
+    assert review_observation_text(trace, false).is_empty()
+    review_observation(mut trace, 85, no_comparison(), true)
+    assert trace.observed == 80
+}
+
+test "view only reports the observed gauge without turning registration into a destination" {
+    let charging = BatteryReading { percentage: .Some(73), charging: .Charging, external_power: .Connected }
+    let check = LimitComparison { step: .Finished, saved: 1075, power: .Connected, registration: .Level(75), manual: false }
+    assert view_only_state(charging, check, true) == "Charging · 2 points below saved 75%"
+    assert view_only_state(charging, check, false).is_empty()
+    let sample = charging
+    sample.percentage = .Some(75)
+    assert view_only_state(sample, check, true) == "Charging · At saved 75%"
+    sample.charging = .NotCharging
+    assert view_only_state(sample, check, true) == "Not charging · At saved 75%"
+    sample.percentage = .Some(76)
+    sample.charging = .Discharging
+    assert view_only_state(sample, check, true) == "Discharging · 1 point above saved 75%"
+    sample.external_power = .Disconnected
+    assert view_only_state(sample, check, true).is_empty()
+    check.saved = 85
+    assert view_only_state(charging, check, true) == "Charging · 12 points below saved 85%"
+    check.registration = .Level(85)
+    assert view_only_state(charging, check, true).is_empty()
+    check.step = .Confirm
+    check.registration = .Unknown
+    assert view_only_state(charging, check, true).is_empty()
+}
+
+test "source changes and invalidated results cannot publish an unverified AC picker" {
+    let start = no_comparison()
+    start.power = .Disconnected
+    let moved = next_comparison(start, 80, 1, .Connected, true)
+    assert moved == no_comparison()
+    assert publish_limit(start, moved, 80, 1, true) == 0
+    assert publish_limit(no_comparison(), moved, 80, 1, true) == 0
+    start.power = .Connected
+    let full = next_comparison(start, 100, 1, .Connected, true)
+    assert publish_limit(start, full, 100, 1, true) == 100
+    assert !checked_ac_limit(full, 100)
+    assert lost_limit_context(full, .Disconnected, false)
+}

@@ -150,7 +150,7 @@ registration=0
 case " $* " in
     *" --test "*) exit 0 ;;
     *" --popover "*)
-        app=build/Phase-10/Clot.app id=local.clot.menubar.preview10 ver=0.12.1 bld=121 limit=1 icon=1 registration=1 ;;
+        app=build/Phase-10/Clot.app id=local.clot.menubar.preview10 ver=0.13.0 bld=130 limit=1 icon=1 registration=1 ;;
     *)
         app=build/Clot.app id=local.clot.menubar ver=0.4.0 bld=4 limit=0 icon=1 ;;
 esac
@@ -265,7 +265,7 @@ if ! fixture_env "$REPO2/packaging/build-local.sh" --offline --popover >"$WORK/p
     cat "$WORK/popover.log" >&2
     fail "popover fixture should verify"
 fi
-grep -q 'local.clot.menubar.preview10 0.12.1/121, arm64, limit=1, registration=1, icon=1' "$WORK/popover.log" \
+grep -q 'local.clot.menubar.preview10 0.13.0/130, arm64, limit=1, registration=1, icon=1' "$WORK/popover.log" \
     || fail "popover verification summary missing"
 pass "popover bundle verifies exact arm64-only arch, identifiers and registration helper"
 
@@ -303,7 +303,7 @@ fi
 [ "$(grep -c '^verified local ad-hoc bundle:' "$WORK/ci-positive.log")" = 2 ] || fail "expected exactly two bundles"
 for summary in \
     'local.clot.menubar 0.4.0/4, arm64, limit=0, registration=0, icon=1' \
-    'local.clot.menubar.preview10 0.12.1/121, arm64, limit=1, registration=1, icon=1'; do
+    'local.clot.menubar.preview10 0.13.0/130, arm64, limit=1, registration=1, icon=1'; do
     grep -Fq "$summary" "$WORK/ci-positive.log" || { cat "$WORK/ci-positive.log" >&2; fail "--ci summary missing: $summary"; }
 done
 pass "ClotRegistration mandatory only in popover and forbidden in standard"

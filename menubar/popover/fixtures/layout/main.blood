@@ -694,13 +694,18 @@ priv fn check_charge_controls(show_guide: bool, target: Obj, sample: BatteryRead
     let hint = if !time_hint.is_empty() { time_hint } else if plugged { ac_limit_hint(sample, 80u64) } else { "" }
     let page = guide_page(show_guide, true, sample, 80, false)
     let now = FIXTURE_NOW_NS
-    let ac_offer = ac_review_eligible(80u64, false, now - 5_000_000_000u64, false, now - 10_000_000_000u64, now, sample)
-    let .Some(view) = pop_content(header, target, 80u64, 85u64, hint, page, plugged, false, ac_offer, comparison_view(80, sample.external_power, true, show_guide, no_comparison())) else { return false }
+    let first = next_comparison(no_comparison(), 80, 1, sample.external_power, true)
+    let middle = next_comparison(first, 200, 1, .Connected, plugged)
+    let check = next_comparison(middle, 80, 1, .Connected, plugged)
+    let ac_offer = checked_ac_limit(check, 80) && ac_review_eligible(80u64, false, now - 5_000_000_000u64, false, now - 10_000_000_000u64, now, sample)
+    let .Some(view) = pop_content(header, target, 80u64, 85u64, hint, page, plugged, false, ac_offer, comparison_view(80, sample.external_power, true, check)) else { return false }
     defer ClotSys.objc_release(view)
     let .Some(picker) = PopSys.find_tag(view, POP_PICKER_TAG) else { return false }
     if PopSys.choice_index(picker) != (if plugged { 0i64 } else { 1i64 }) { return false }
     if plugged {
-        if PopSys.find_tag(view, POP_REVIEW_TAG).is_some() { return false }
+        if PopSys.find_tag(view, POP_REVIEW_TAG).is_some() ||
+            !InspectSys.expect_text_count(view, c"Saved 80% · macOS 80%", 1i64) ||
+            !InspectSys.expect_a11y_contains(view, c"macOS registered 80%", 1i64) { return false }
     } else if !InspectSys.expect_tag_range(view, c"clotReview:", POP_REVIEW_TAG, 1i64) { return false }
     if !InspectSys.expect_button(view, c"Power", c"clotEnergyOpen:", 1i64, c"e", FIXTURE_CMD_MASK) ||
         !InspectSys.expect_tag_range(view, c"clotEnergyOpen:", POP_ENERGY_TAG, 1) { return false }
@@ -807,8 +812,22 @@ priv fn check_comparison(target: Obj, n: u64, registered: Registration, name: st
     let frame = overview_rect(0.0f64, 0.0f64, OVERVIEW_WIDTH, 12.0f64, 12.0f64)
     let .Some(header) = OverviewSys.init_with_frame(raw, move frame) else { return false }
     defer ClotSys.objc_release(header)
-    let hint = registration_status(n, registered)
-    let .Some(view) = pop_content(header, target, 0, 0, hint, .Compared, true, false, false, .Result(n)) else { return false }
+    let start = no_comparison()
+    start.power = .Connected
+    if registered == .Level(n) { start = request_comparison(n) }
+    let code = match registered {
+        .Level(value) => (120 + value).to_i32(),
+        .Absent => 4i32,
+        .Unknown => 2i32,
+    }
+    let first = next_comparison(start, n.to_i32(), 1, .Connected, true)
+    let middle = next_comparison(first, code, 1, .Connected, true)
+    let last = next_comparison(middle, n.to_i32(), 1, .Connected, true)
+    let current = publish_limit(middle, last, n.to_i32(), 1, true)
+    let comparison = comparison_view(current, .Connected, true, last)
+    if current != 0 || comparison != .Result(n) { return false }
+    let hint = registration_status(n, last.registration)
+    let .Some(view) = pop_content(header, target, current, n, hint, .Compared, true, false, true, comparison) else { return false }
     defer ClotSys.objc_release(view)
     if !InspectSys.check_tree(view, POP_WIDTH, PopSys.surface_bounds(view).size.height) ||
         !InspectSys.expect_text_count(view, cstr("Saved ${n}%"), 1i64) ||
@@ -912,7 +931,7 @@ priv fn check_power(name: std.ffi.CStr, png: std.ffi.CStr, dark: bool, plan: str
     InspectSys.begin_case(name)
     if !InspectSys.set_appearance(dark) { return false }
     let .Some(raw) = ClotSys.alloc(OverviewSys.nsview_cls()) else { return false }
-    let notes = ChargeNotes { session: "", plan: plan.clone(), limit: "", heat: "" }
+    let notes = ChargeNotes { review: "", session: "", plan: plan.clone(), limit: "", heat: "" }
     let height = 30.0f64 + power_header_height(notes)
     let frame = overview_rect(0.0f64, 0.0f64, OVERVIEW_WIDTH, height, height)
     let .Some(header) = OverviewSys.init_with_frame(raw, move frame) else { return false }
@@ -947,7 +966,8 @@ priv fn check_charge_notes(target: Obj, name: std.ffi.CStr, png: std.ffi.CStr,
     let watts = if connected { 231i64 } else { -82i64 }
     let display = if connected { AdapterDisplay { status: .Connected, rating: .Some(30) } } else { AdapterDisplay { status: .Disconnected, rating: .None } }
     if !add_charge_notes(header, notes) || !add_power_row_with_adapter(header, .Some(82i64), .Some(watts), display) { return false }
-    let hint = if !notes.session.is_empty() { SESSION_LIMIT_HINT }
+    let hint = if current == 1075 { registration_status(75, .Level(75)) }
+        else if !notes.session.is_empty() { SESSION_LIMIT_HINT }
         else if connected { ac_limit_hint(reading(73, true), current) } else { "" }
     let .Some(view) = pop_content(header, target, current, 90, hint, .Closed, connected, blocked, false, .Hidden) else { return false }
     defer ClotSys.objc_release(view)
@@ -956,6 +976,7 @@ priv fn check_charge_notes(target: Obj, name: std.ffi.CStr, png: std.ffi.CStr,
     if !notes.session.is_empty() && !InspectSys.expect_detail(view, cstr(notes.session), c"Charging Sessions") { return false }
     if !notes.heat.is_empty() && !InspectSys.expect_detail(view, cstr(notes.heat), c"hasn’t paused") { return false }
     if !notes.plan.is_empty() && !InspectSys.expect_detail(view, cstr(notes.plan), c"Charge Reminder") { return false }
+    if !notes.review.is_empty() && !InspectSys.expect_detail(view, cstr(notes.review), c"including cancellation") { return false }
     if !notes.limit.is_empty() && !InspectSys.expect_detail(view, cstr(notes.limit), c"Battery Settings") { return false }
     if connected || blocked {
         if !InspectSys.expect_action_count(view, c"clotReview:", 0i64) ||
@@ -1233,10 +1254,16 @@ priv fn run_checks() -> bool needs { ClotSys, PopSys, OverviewSys, SettingsSys, 
     }
     let reserve = session_progress(discharge, draining, reading(75, false), FIXTURE_NOW_NS, 0, false, true)
     if conflict != "Sailing 100% · Saved limit 85%" || reserve != "Discharge · ≈4 hr 35 min to 20%" { return false }
+    let external = next_comparison(no_comparison(), 195, 1, .Connected, true)
+    let confirmed = next_comparison(next_comparison(external, 195, 1, .Connected, true), 195, 1, .Connected, true)
+    let relative = view_only_state(reading(73, true), confirmed, true)
+    if relative != "Charging · 2 points below saved 75%" ||
+        !check_charge_notes(target, c"notes-reported", c"notes-reported.png", true, true, false, 1075,
+            ChargeNotes { review: "", session: "", heat: "", limit: relative, plan: "" }) { return false }
     if !check_charge_notes(target, c"notes-sailing", c"notes-sailing.png", true, true, false, 85,
-            ChargeNotes { session: conflict, heat: "", limit: "", plan: "" }) ||
+            ChargeNotes { review: "", session: conflict, heat: "", limit: "", plan: "" }) ||
         !check_charge_notes(target, c"notes-reserve", c"notes-reserve.png", false, false, false, 85,
-            ChargeNotes { session: reserve, heat: "", limit: "", plan: "" }) { return false }
+            ChargeNotes { review: "", session: reserve, heat: "", limit: "", plan: "" }) { return false }
     let watch = empty_limit_watch()
     observe_limit(mut watch, 80, true)
     observe_limit(mut watch, 85, true)
@@ -1244,17 +1271,17 @@ priv fn run_checks() -> bool needs { ClotSys, PopSys, OverviewSys, SettingsSys, 
     let hot = heat_warning(HeatPrefs { enabled: true, threshold: 45 }, true, reading(73, true), true, .Some(4500i64))
     if changed.is_empty() || hot.is_empty() { return false }
     if !check_charge_notes(target, c"notes-charging", c"notes-charging.png", true, true, false, 85,
-            ChargeNotes { session: "Unplug to discharge to 75%", heat: hot.clone(), limit: changed.clone(), plan: pace }) ||
+            ChargeNotes { review: "", session: "Unplug to discharge to 75%", heat: hot.clone(), limit: changed.clone(), plan: pace }) ||
         !check_charge_notes(target, c"notes-review", c"notes-review.png", false, false, false, 85,
-            ChargeNotes { session: "", heat: "", limit: changed, plan: "" }) { return false }
+            ChargeNotes { review: review_observation_text(ReviewTrace { target: 100, observed: 85 }, true), session: "", heat: "", limit: changed, plan: "" }) { return false }
     observe_limit(mut watch, 100, true)
     observe_limit(mut watch, 100, true)
     let full_limit = limit_watch_text(watch, 100, true)
     if full_limit.is_empty() || !limit_watch_text(watch, 100, false).is_empty() { return false }
     if !check_charge_notes(target, c"notes-full", c"notes-full.png", false, true, false, 100,
-            ChargeNotes { session: "", heat: "", limit: full_limit, plan: "" }) ||
+            ChargeNotes { review: "", session: "", heat: "", limit: full_limit, plan: "" }) ||
         !check_charge_notes(target, c"notes-recovery", c"notes-recovery.png", true, true, true, 0,
-            ChargeNotes { session: "", heat: hot, limit: "", plan: "" }) { return false }
+            ChargeNotes { review: "", session: "", heat: hot, limit: "", plan: "" }) { return false }
 
     let paused = BatteryReading { percentage: .Some(80u64), charging: .NotCharging, external_power: .Connected }
     if !check_charge_controls(true, target, paused, AC_CHECK_STATUS, c"guide-at", c"guide-at.png") ||
@@ -1274,6 +1301,8 @@ priv fn run_checks() -> bool needs { ClotSys, PopSys, OverviewSys, SettingsSys, 
     // Reported non-picker limits: fresh 75/1/99 on both power sources, then
     // expired and blocked states without any leaked percentage.
     if !check_comparison(target, 85, .Level(75), c"compare-lag", c"compare-lag.png") ||
+        !check_comparison(target, 80, .Absent, c"compare-absent", c"compare-absent.png") ||
+        !check_comparison(target, 80, .Unknown, c"compare-unknown", c"compare-unknown.png") ||
         !check_comparison(target, 80, .Level(80), c"compare-match", c"compare-match.png") { return false }
     if !check_reported_limit(target, c"reported-75-battery", c"reported-75-battery.png",
             read_result(195, 1), REPORTED_LIMIT_STATUS, false, false, false, false,
