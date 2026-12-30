@@ -153,7 +153,7 @@ priv fn add_charge_notes(header: Obj, notes: ChargeNotes) -> bool needs { ClotSy
     add_charge_note(header, height, mut top, font, warning, notes.heat,
         "Last charging temperature reached your alert threshold. Clot hasn’t paused charging.") &&
         add_charge_note(header, height, mut top, font, pal.text_primary, notes.session,
-            "Guided session · Open Settings → Charging Sessions for details or to stop. You control charging.") &&
+            "Estimates use your recent rate and can change. Open Settings → Charging Sessions for details or to stop. You control charging.") &&
         add_charge_note(header, height, mut top, font, pal.text_primary, notes.limit,
             "Saved limit checked in this session. Verify the setting in Battery Settings → Charging.") &&
         add_charge_note(header, height, mut top, font, pal.text_primary, notes.plan,

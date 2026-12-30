@@ -297,9 +297,21 @@ priv fn surface_render(ptr: std.ffi.Ptr<u8>) -> bool needs { PopSys, ClotSys, Ov
         p.surface.opened, now, state.reading)
     let time_hint = if reported_current { "" } else { charge_time_hint(p.surface.charge_trend, state.reading, p.surface.current,
         p.observed_ns, show, reliable) }
+    let fresh_power = battery_current(state.stale, p.observed_ns, now)
+    let coaching = p.surface.coaching
+    let session = ""
+    let progress = ""
+    if guiding && fresh_power && !p.surface.blocked {
+        session = coach_caption(coaching)
+        if coaching.session is .Some(run) {
+            progress = session_progress(run, coaching.pace, state.reading, p.observed_ns,
+                shown_current, reliable, show)
+            if !progress.is_empty() { session = progress.clone() }
+        }
+    }
     // Avoid displaying two different charging destinations in the same view.
-    let estimate = if time_hint.is_empty() { estimate_text(state.reading, minutes) } else { "" }
-    let hint = if guiding && !p.surface.blocked && offered(shown_current) { "Stop guide to change limit" } else if time_hint.is_empty() { surface_hint(p, now) } else { time_hint }
+    let estimate = if time_hint.is_empty() && progress.is_empty() { estimate_text(state.reading, minutes) } else { "" }
+    let hint = if guiding && !p.surface.blocked && offered(shown_current) { SESSION_LIMIT_HINT } else if time_hint.is_empty() { surface_hint(p, now) } else { time_hint }
     let comparison = comparison_view(shown_current, state.reading.external_power, reliable,
         p.surface.guide, p.surface.comparison)
     if comparison is .Result(saved) {
@@ -309,13 +321,9 @@ priv fn surface_render(ptr: std.ffi.Ptr<u8>) -> bool needs { PopSys, ClotSys, Ov
     let heat = heat_warning(p.surface.heat, p.surface.pack_supported, state.reading,
         battery_current(state.stale, p.observed_ns, now), p.surface.heat_centi)
     let limit = limit_watch_text(p.surface.limit_watch, p.surface.current, reliable)
-    let session = if coach_running(p.surface.coaching) && battery_current(state.stale, p.observed_ns, now) && !p.surface.blocked {
-        coach_caption(p.surface.coaching)
-    } else { "" }
     let notes = ChargeNotes { session, heat, limit, plan: plan_status(p, show && reliable) }
     let .Some(header) = overview_view(text, level, updated, OverviewDetails { health, cycles, temp, estimate }, show, power_header_height(notes)) else { return false }
     defer ClotSys.objc_release(header)
-    let fresh_power = battery_current(state.stale, p.observed_ns, now)
     let adapter = adapter_display(state.reading, fresh_power, p.surface.live_adapter)
     let flow: Option<i64> = if fresh_power { p.surface.live_battery } else { .None }
     if !add_charge_notes(header, notes) || !add_power_row_with_adapter(header, p.surface.live_load, flow, adapter) { return false }

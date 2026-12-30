@@ -106,6 +106,8 @@ for source in \
     menubar/popover/selection.blood \
     menubar/popover/limit_watch_model.blood \
     menubar/popover/content.blood \
+    menubar/popover/coach_model.blood \
+    menubar/popover/session_pace_model.blood \
     menubar/popover/coach_view.blood
 do
     cp "$repo/$source" "$stage/" || { printf 'error: missing source: %s\n' "$source" >&2; exit 1; }

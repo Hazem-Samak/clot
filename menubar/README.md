@@ -686,6 +686,25 @@ losing a reliable reading ends the session. The next launch starts idle.
 | Calibration | For an occasional supervised check, charge to 100%, unplug to the reserve, then recharge to 100% and verify the original limit. This guide cannot recalibrate the battery electronics. Avoid unnecessary cycles. |
 | Heat Monitor | Watch charging temperature on supported hardware. The alert rearms after cooling by 2 °C. A missing temperature cannot establish that the battery has cooled. |
 
+While a guide is running, open the popover to check its next threshold:
+
+- **Sailing 85% · Reported limit 75%** means the upper goal exceeds the
+  limit Clot just read on AC. Charging may stop short. Check the goal
+  and the reported setting. Clot leaves both alone.
+- **Sailing · ≈15 min to 75%** projects the recent rate to your next
+  threshold. On AC, this requires a fresh saved limit of 80–95% that
+  covers your goal. A reported value outside the picker never feeds the
+  estimate. On battery, Sailing and Discharge use the lower threshold.
+  For example, **Discharge · ≈40 min to 30%** estimates time to reconnect.
+
+Estimates require **Show Battery Details**, a current reading, and at least
+ten minutes and three percentage points of change during this session.
+Clot rounds to five minutes. A power change, pause, or gap over five
+minutes resets the trend. Estimates disappear when progress stalls or
+the projected time reaches the session timeout. Check the actual level
+before acting. Session cues take priority, and no timer or notification
+is scheduled from an estimate.
+
 These are manual guides. They never change a setting, run a charger command
 or keep the Mac awake. A session listens to battery events and refreshes once
 per minute while active. It may miss a crossing. Stay present and check the

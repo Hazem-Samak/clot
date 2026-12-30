@@ -17,10 +17,13 @@ priv fn charge_time_hint(
 ) -> str {
     if !show_details || !reliable { return "" }
     let .Some(minutes) = minutes_to_limit(trend, observed, reading, current) else { return "" }
+    "Charging · ≈${charge_duration(minutes)} to ${current}% at this rate"
+}
+
+priv fn charge_duration(minutes: u64) -> str {
     let hours = minutes / 60
     let rest = minutes % 60
-    let duration = if hours == 0 { "${rest} min" }
+    if hours == 0 { "${rest} min" }
         else if rest == 0 { "${hours} hr" }
         else { "${hours} hr ${rest} min" }
-    "Charging · ≈${duration} to ${current}% at this rate"
 }

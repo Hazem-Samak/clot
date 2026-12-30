@@ -21,11 +21,13 @@ priv fn history_data(s: Surface) -> HistoryData needs { std.Unsafe } {
 
 priv fn reset_charge_trend(mut s: Surface) {
     s.charge_trend = empty_charge_trend()
+    s.coaching.pace = empty_session_pace()
 }
 
 priv fn record_surface(mut s: Surface, observed: u64, wall_ns: u64, reading: BatteryReading) needs { ClotSys, PopSys, DetailSys, PowerSourcesSys, StoreSys, std.Unsafe } {
     // Uses only accepted observations. No storage or additional IOPS read.
     observe_charge(mut s.charge_trend, observed, reading)
+    observe_session_pace(mut s.coaching.pace, s.coaching.session, observed, reading)
     // Adapter wattage belongs to a single observation. The visible tick or open will refresh it.
     s.live_adapter = no_adapter_snapshot()
     if observed == 0 || reading.percentage.is_none() {
