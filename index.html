@@ -4,11 +4,33 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Clot — your Mac’s battery, told straight</title>
-  <meta name="description" content="Clot is a quiet macOS menu-bar battery monitor: read-only by default, with an opt-in preview adding local history, Battery Info and an experimental charge limit. No account, no telemetry, no network.">
+  <meta name="description" content="Source-only macOS menu-bar battery monitor. Read-only by default. Opt-in preview: local history, Battery Info, experimental charge limit. No telemetry.">
+  <meta name="author" content="Clot contributors">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'">
   <meta name="color-scheme" content="light dark">
   <meta name="theme-color" content="#FAF5F2" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#1A0D12" media="(prefers-color-scheme: dark)">
+  <link rel="canonical" href="https://hazem-samak.github.io/clot/">
+  <link rel="sitemap" type="application/xml" title="Sitemap" href="https://hazem-samak.github.io/clot/sitemap.xml">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Clot">
+  <meta property="og:locale" content="en_US">
+  <meta property="og:title" content="Clot — your Mac’s battery, told straight">
+  <meta property="og:description" content="Source-only macOS menu-bar battery monitor. Read-only by default. Opt-in preview: local history, Battery Info, experimental charge limit. No telemetry.">
+  <meta property="og:url" content="https://hazem-samak.github.io/clot/">
+  <meta property="og:image" content="https://hazem-samak.github.io/clot/assets/popover-light.png">
+  <meta property="og:image:type" content="image/png">
+  <meta property="og:image:width" content="708">
+  <meta property="og:image:height" content="826">
+  <meta property="og:image:alt" content="Simulated light-mode Clot preview: 67% battery and discharging, System Load, and a saved 80% charge limit.">
+  <meta name="twitter:card" content="summary">
+  <meta name="twitter:title" content="Clot — your Mac’s battery, told straight">
+  <meta name="twitter:description" content="Source-only macOS menu-bar battery monitor. Read-only by default. Opt-in preview: local history, Battery Info, experimental charge limit. No telemetry.">
+  <meta name="twitter:image" content="https://hazem-samak.github.io/clot/assets/popover-light.png">
+  <meta name="twitter:image:alt" content="Simulated light-mode Clot preview: 67% battery and discharging, System Load, and a saved 80% charge limit.">
   <link rel="icon" type="image/png" href="assets/clot-icon.png">
+  <link rel="apple-touch-icon" href="assets/clot-icon.png">
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
@@ -40,17 +62,17 @@
     <section class="hero" aria-labelledby="hero-title">
       <div class="wrap hero-grid">
         <div class="hero-copy">
-          <p class="status"><span class="status-dot" aria-hidden="true"></span>Clot for macOS <span class="status-muted">in development</span></p>
+          <p class="status"><span class="status-dot" aria-hidden="true"></span>Clot for macOS <span class="status-muted">in development</span><span class="status-muted">source only</span></p>
           <h1 id="hero-title">Your battery,<br>told straight.</h1>
           <p class="lede">
             See your battery level, charging status and power source in the menu bar.
-            The standard app is read-only. The preview adds 30 days of local history
-            and an experimental charge limit.
+            The standard monitor is read-only; the opt-in preview adds 30 days of local
+            history, Power Flow, guided charging sessions and an experimental charge limit.
           </p>
           <div class="actions">
             <a class="btn btn-primary" href="#build">Build from source</a>
           </div>
-          <p class="fineprint">Free for Apple silicon Macs. No Apple account required.</p>
+          <p class="fineprint">Source only: no binary, DMG or Homebrew package is published. Free to build on Apple silicon; no Apple account needed.</p>
         </div>
 
         <figure class="pv">
@@ -90,7 +112,7 @@
               </div>
             </div>
           </fieldset>
-          <figcaption>Clot 0.12.0 preview with synthetic readings.</figcaption>
+          <figcaption>Clot 0.12.0 preview, rendered offline in AppKit with synthetic readings — not a live capture.</figcaption>
         </figure>
       </div>
     </section>
@@ -123,7 +145,7 @@
     <section class="section showcase" id="battery-info" aria-labelledby="battery-info-title">
       <div class="wrap showcase-grid">
         <div class="showcase-copy">
-          <p class="mini-status">0.12.0 preview</p>
+          <p class="mini-status">0.12.1 preview</p>
           <h2 id="battery-info-title">Battery Info</h2>
           <p class="showcase-lede">
             <strong>Settings → Battery Info…</strong> summarizes 30 days of local History.
@@ -131,30 +153,45 @@
           <ul class="benefits">
             <li>
               <h3>Health and charging</h3>
-              <p>30-day health trend, capacity figures and approximate charging sessions.</p>
+              <p>Track reported capacity changes and see how quickly your battery gained charge during recorded sessions.</p>
             </li>
             <li>
               <h3>Energy and high charge</h3>
-              <p>See seven days of estimated energy use and time at or above 80%. Runtime estimates use the past 24 hours and require a sample no more than 30 minutes old.</p>
+              <p>Open Trends to compare days and weeks on an energy calendar. Overview shows time at or above 80% and how much evidence supports the runtime estimate.</p>
             </li>
             <li>
               <h3>CSV export</h3>
-              <p><strong>Export CSV…</strong> saves a copy to Downloads without replacing existing files. Missing intervals stay empty.</p>
+              <p><strong>Export CSV…</strong> saves a copy to Downloads without replacing existing files. Gaps stay empty.</p>
             </li>
           </ul>
         </div>
 
         <figure class="bi-shot">
-          <div class="bi-frame">
-            <picture>
-              <source srcset="assets/battery-info-dark.png" media="(prefers-color-scheme: dark)">
-              <img src="assets/battery-info-light.png" width="1008" height="1344"
-                   alt="Clot 0.12.0 Battery Info window: estimated health about 97% with a 30-day trend, charging sessions, seven days of energy, time at or above 80%, a 24-hour runtime estimate, and Export CSV and Done buttons.">
-            </picture>
-          </div>
-          <figcaption>
-            0.12.0 Battery Info, rendered offline with synthetic readings.
-          </figcaption>
+          <fieldset class="pv-widget">
+            <legend class="sr-only">Battery Info preview</legend>
+            <input class="pv-input" type="radio" id="bi-overview" name="bi-page" checked>
+            <input class="pv-input" type="radio" id="bi-trends" name="bi-page">
+            <div class="pv-bar">
+              <span class="pv-bar-label" aria-hidden="true">Battery Info preview</span>
+              <div class="pv-switch">
+                <label for="bi-overview">Overview</label>
+                <label for="bi-trends">Trends</label>
+              </div>
+            </div>
+            <div class="bi-frame">
+              <picture class="bi-overview">
+                <source srcset="assets/battery-info-dark.png" media="(prefers-color-scheme: dark)">
+                <img src="assets/battery-info-light.png" width="1008" height="1344"
+                     alt="Battery Info: estimated health of 91%, two charging sessions, partial daily energy, time at or above 80% and a runtime estimate with limited evidence.">
+              </picture>
+              <picture class="bi-trends">
+                <source srcset="assets/trends-dark.png" media="(prefers-color-scheme: dark)">
+                <img src="assets/trends-light.png" width="1008" height="1344"
+                     alt="Trends: a calendar of daily energy use with a gap on December 7, day and week comparisons, capacity trend and battery care advice.">
+              </picture>
+            </div>
+          </fieldset>
+          <figcaption>Clot 0.12.1 preview. Each page uses a separate set of synthetic readings rendered offline in AppKit.</figcaption>
         </figure>
       </div>
     </section>
@@ -174,7 +211,7 @@
               <span class="feat-tag">Both builds</span>
             </div>
             <p>
-              Level, charging, external power; the preview adds health, cycles, temperature.
+              Level, charging and external power. The preview adds health, cycles and temperature.
             </p>
           </li>
           <li class="feature">
@@ -183,7 +220,7 @@
               <span class="feat-tag">Preview</span>
             </div>
             <p>
-              Estimated Mac power draw in watts, charted up to 30 days.
+              Open Power Flow (⌘E) for five minutes of battery and system watts. Pick a live menu-bar reading.
             </p>
           </li>
           <li class="feature">
@@ -192,8 +229,8 @@
               <span class="feat-tag">Preview</span>
             </div>
             <p>
-              Five-minute battery and power records for 30 days. Press ⌘Y; click a bar to
-              inspect.
+              Five-minute battery and power records, kept locally for 30 days. Press ⌘Y;
+              click a bar to inspect.
             </p>
           </li>
           <li class="feature">
@@ -202,8 +239,8 @@
               <span class="feat-tag feat-tag-exp">Experimental</span>
             </div>
             <p>
-              80–100% on the supported Mac. Changes need a fresh reading, battery power,
-              confirmation and readback.
+              80–100% on battery on Mac16,12 with macOS 27.3 (26C62). On AC, review
+              80% → 85% when charging has stopped at 80%. Changes require confirmation.
             </p>
           </li>
         </ul>
@@ -213,39 +250,40 @@
     <!-- ============================== Two builds ============================== -->
     <section class="section" id="preview" aria-labelledby="preview-title">
       <div class="wrap">
-        <header class="section-head section-head-wide section-head-tight">
+        <header class="section-head section-head-wide">
           <h2 id="preview-title">Choose your build</h2>
+          <p>Both builds compile locally from the same source. The standard monitor is read-only and saves nothing; the opt-in preview adds the features below.</p>
         </header>
 
         <div class="table-wrap">
-          <table class="compare" role="table" aria-label="Standard monitor versus Popover preview">
+          <table class="compare" role="table" aria-label="Clot Monitor versus Clot Preview">
             <thead role="rowgroup">
               <tr role="row">
                 <th scope="col" role="columnheader"><span class="sr-only">Aspect</span></th>
-                <th scope="col" role="columnheader">Standard monitor</th>
-                <th scope="col" role="columnheader">Popover preview <span class="th-note">opt-in · 0.12.0</span></th>
+                <th scope="col" role="columnheader">Clot Monitor</th>
+                <th scope="col" role="columnheader">Clot Preview <span class="th-note">opt-in · 0.12.1</span></th>
               </tr>
             </thead>
             <tbody role="rowgroup">
               <tr role="row">
                 <th scope="row" role="rowheader">Build</th>
-                <td role="cell" data-label="Standard monitor"><code>./packaging/build-local.sh</code><span class="cell-out">0.4.0 → build/Clot.app</span></td>
-                <td role="cell" data-label="Popover preview"><code>./packaging/build-local.sh --popover</code><span class="cell-out">0.12.0 → build/Phase-10/Clot.app</span></td>
+                <td role="cell" data-label="Clot Monitor"><code>./packaging/build-local.sh</code><span class="cell-out">0.4.0 → build/Clot.app</span></td>
+                <td role="cell" data-label="Clot Preview"><code>./packaging/build-local.sh --popover</code><span class="cell-out">0.12.1 → build/Phase-10/Clot.app</span></td>
               </tr>
               <tr role="row">
                 <th scope="row" role="rowheader">Shows</th>
-                <td role="cell" data-label="Standard monitor">Level, charging, power source, last update.</td>
-                <td role="cell" data-label="Popover preview">Plus health, cycles, temperature, System Load, History, Battery Info and alerts.</td>
+                <td role="cell" data-label="Clot Monitor">Level, charging, power source and last update.</td>
+                <td role="cell" data-label="Clot Preview">Plus Power Flow, History, Battery Info, alerts and guided charging sessions with recurring schedules.</td>
               </tr>
               <tr role="row">
                 <th scope="row" role="rowheader">Changes</th>
-                <td role="cell" data-label="Standard monitor">Nothing. Read-only: no helper, login item or admin access.</td>
-                <td role="cell" data-label="Popover preview">Optional charge limit via private PowerUI on Mac16,12 / macOS 27.3 (26C62) only; unprivileged helper.</td>
+                <td role="cell" data-label="Clot Monitor">Nothing. Read-only: no helper, login item or admin access.</td>
+                <td role="cell" data-label="Clot Preview">Optional charge limit via private PowerUI on Mac16,12 with macOS 27.3 (26C62) only; unprivileged helper.</td>
               </tr>
               <tr role="row">
                 <th scope="row" role="rowheader">Saves</th>
-                <td role="cell" data-label="Standard monitor">Nothing.</td>
-                <td role="cell" data-label="Popover preview">Local settings and History v2 (30 days, max 656,672 bytes); CSV on click.</td>
+                <td role="cell" data-label="Clot Monitor">Nothing.</td>
+                <td role="cell" data-label="Clot Preview">Local settings, a pending review marker and up to 30 days of History (max 656,672 bytes), plus one older-version backup until cleared or deleted; CSV export only on click.</td>
               </tr>
             </tbody>
           </table>
@@ -260,7 +298,7 @@
         <div class="build-grid">
           <header class="section-head">
             <h2 id="download-title">Build from source</h2>
-            <p>Build the read-only monitor locally. For the experimental preview, add <code>--popover</code> to the last command.</p>
+            <p>Start with the read-only monitor. For the experimental preview, add <code>--popover</code> to both setup and build commands.</p>
           </header>
 
           <div class="terminal" role="group" aria-label="Build commands">
@@ -270,25 +308,26 @@
             </div>
             <pre tabindex="0" aria-label="Commands to clone Clot and build the read-only monitor"><code>git clone https://github.com/Hazem-Samak/clot.git
 cd clot
-./packaging/build-local.sh</code></pre>
+./packaging/build-local.sh --doctor &amp;&amp;
+  ./packaging/build-local.sh</code></pre>
           </div>
         </div>
 
         <div class="build-notes">
           <div class="build-note">
-            <h3>Toolchain</h3>
+            <h3>Setup check</h3>
             <p>
-              The script uses Blood 0.0.22 or downloads a temporary copy and verifies its SHA-256 before extraction. <code>--offline</code> needs an installed copy.
+              <code>--doctor</code> checks your Mac offline. The build uses Blood 0.0.22 or downloads a temporary copy and verifies its SHA-256. <code>--offline</code> requires an installed copy.
             </p>
           </div>
           <div class="build-note">
             <h3>Requirements</h3>
-            <p>Apple silicon and macOS Command Line Tools. Install the tools with <code>xcode-select --install</code>.</p>
+            <p>Apple silicon and macOS Command Line Tools (macOS 13+ target). Install the tools with <code>xcode-select --install</code>.</p>
           </div>
           <div class="build-note">
             <h3>Output</h3>
             <p>
-              Open <code>build/Clot.app</code> in Finder. The script signs the app for local use and leaves installation and launch to you.
+              In Finder, open <code>build/Clot.app</code> or, for the preview, <code>build/Phase-10/Clot.app</code>. Look for Clot in the menu bar.
             </p>
           </div>
         </div>
@@ -297,17 +336,25 @@ cd clot
           <div>
             <h3>Keeping a copy</h3>
             <p>
-              Ad-hoc previews can’t register a login item: copy the app to Applications,
-              open it once, then add it in System Settings → General → Login Items. If a
-              charge-limit change looks uncertain, check System Settings → Battery →
-              Charging.
+              To start a locally built copy at login, copy the
+              app to Applications, open it once, then add it in System Settings → General
+              → Login Items. If a charge-limit change looks uncertain, check System
+              Settings → Battery → Charging. Review warnings survive a restart. Verify the setting before acknowledging a warning.
             </p>
             <p class="callout-small">
               With Blood 0.0.22 installed, run offline checks with <code>./menubar/build.sh --test</code>. Never run unfiltered
-              <code>blood test</code> at the root; it hits live battery hardware.
+              <code>blood test</code> at the root; use the scoped offline suite instead.
             </p>
           </div>
         </div>
+
+        <p class="record-links build-links">
+          <a href="https://github.com/Hazem-Samak/clot/blob/main/docs/getting-started.md">Setup, troubleshooting and removal</a>
+          <a href="https://github.com/Hazem-Samak/clot/blob/main/packaging/README.md">Build script notes</a>
+          <a href="https://github.com/Hazem-Samak/clot/blob/main/CONTRIBUTING.md">Contributing</a>
+          <a href="https://github.com/Hazem-Samak/clot/blob/main/menubar/README.md">User guide</a>
+          <a href="https://github.com/Hazem-Samak/clot/blob/main/docs/history-v2.md#upgrade-and-downgrade-release-warning">Back up History before changing versions</a>
+        </p>
       </div>
     </section>
 
@@ -317,9 +364,8 @@ cd clot
         <header class="section-head section-head-wide">
           <h2 id="hardware-title">Tested on one Mac</h2>
           <p>
-            Offline, 26 December 2026: 39 menu/state, 39 panel, 283 preview, 12 policy,
-            both bridges, 38 charge-status cases and 62 simulated PowerUI cases. Last live run:
-            0.11.9, 25 December 2026.
+            We tested previews 0.12.0 and 0.12.1 on one Mac16,12 running macOS 27.3 (26C62)
+            on 26–27 December 2026.
           </p>
         </header>
 
@@ -328,12 +374,24 @@ cd clot
             <h3>Verified</h3>
             <ul class="ticks">
               <li>
-                <strong>Live session (0.11.9):</strong> UI, History, sleep/wake and daily
-                reminder while closed, on one Mac16,12 / macOS 27.3 (26C62).
+                <strong>Preview 0.12.1:</strong> Clot warned when a test History file changed on disk,
+                preserved the replacement and resumed saving after a restart. We also checked
+                chart navigation and replayed Welcome. Four one-minute samples through hour 12
+                showed 0.0% rounded CPU. Later samples were unavailable. This test predates Trends
+                and the new alert controls.
               </li>
               <li>
-                <strong>Charge limit:</strong> supervised unplugged trials verified 80–95%
-                configuration; only the 80% cutoff was physically observed.
+                <strong>Preview 0.12.0:</strong> onboarding, display settings, Battery Info and CSV export.
+                History survived an upgrade and restart. Clear History removed the readings and
+                backup while keeping the export and settings. Clot left damaged and unsupported
+                files intact and kept new readings in memory.
+              </li>
+              <li>
+                <strong>Preview 0.11.9:</strong> sleep and wake, plus a daily reminder delivered while Clot was closed.
+              </li>
+              <li>
+                <strong>Charge limit:</strong> supervised unplugged trials confirmed settings
+                from 80–95%; charging stopped at 80% and 85% in separate observations.
               </li>
             </ul>
           </div>
@@ -342,19 +400,21 @@ cd clot
             <h3>Unverified</h3>
             <ul class="ticks">
               <li>
-                <strong>0.12.0:</strong> The new interface, History v2 persistence and CSV export still need a live test.
+                <strong>Preview 0.12.0:</strong> oversized files, symbolic links, permission errors,
+                backup conflicts and failed writes were outside the live session. It also
+                excluded notifications, login, charge changes, sleep and adapter transitions.
               </li>
               <li>
-                <strong>One Mac, one OS:</strong> arm64-only; macOS 13–26 and Intel are
-                unverified. No external audit or 24-hour soak.
+                <strong>One Mac, one OS:</strong> arm64 only; macOS 13–26 and Intel are
+                unverified. An external audit and full 24-hour stability checks remain open.
               </li>
               <li>
-                <strong>Charge control is experimental:</strong> private PowerUI can change,
-                a saved limit can outlive Clot, plugged-in changes are unverified, and 100%
-                is simulated only.
+                <strong>Charge control is experimental:</strong> private PowerUI can change;
+                a saved limit can outlive Clot; the current AC review still needs a live trial; 100% is
+                simulated only.
               </li>
               <li>
-                <strong>Known gaps:</strong> Launch at Login is blocked on ad-hoc builds;
+                <strong>Known gaps:</strong> built-in Launch at Login failed on the tested ad-hoc build;
                 Battery Info values are estimates.
               </li>
             </ul>
@@ -362,10 +422,12 @@ cd clot
         </div>
 
         <p class="record-links">
-          <a href="https://github.com/Hazem-Samak/clot/blob/main/docs/phase-13-verification.md">Live verification</a>
+          <a href="https://github.com/Hazem-Samak/clot/blob/main/docs/archive/verification/phase-25-verification.md">0.12.1 live test</a>
+          <a href="https://github.com/Hazem-Samak/clot/blob/main/docs/archive/verification/phase-20-verification.md">0.12.0 live test</a>
+          <a href="https://github.com/Hazem-Samak/clot/blob/main/docs/archive/verification/phase-13-verification.md">Phase 13 live record</a>
           <a href="https://github.com/Hazem-Samak/clot/blob/main/docs/compatibility-security.md">Compatibility &amp; security</a>
-          <a href="https://github.com/Hazem-Samak/clot/blob/main/docs/standalone-charge-control.md">Charging evidence</a>
-          <a href="https://github.com/Hazem-Samak/clot/blob/main/docs/overnight-review.md">Review findings</a>
+          <a href="https://github.com/Hazem-Samak/clot/blob/main/docs/charge-management.md">Charging evidence</a>
+          <a href="https://github.com/Hazem-Samak/clot/blob/main/docs/testing.md">Verification guide</a>
         </p>
       </div>
     </section>
@@ -377,7 +439,8 @@ cd clot
           <header class="section-head">
             <h2 id="privacy-title">Local by default</h2>
             <p>
-              No accounts, telemetry, analytics or network code. No administrator access, privileged helper or SMC access.
+              Both builds keep data local: no accounts, telemetry, analytics or network access.
+              Neither has administrator access, a privileged helper or SMC access.
             </p>
           </header>
 
@@ -398,11 +461,30 @@ cd clot
             <div class="data-row">
               <dt>History <span>preview only</span></dt>
               <dd>
-                Up to 30 days of five-minute aggregates in
-                <code>~/Library/Application Support/local.clot.menubar.preview10/history.bin</code>:
-                level, flags, System Load, aggregate capacity. No serials, usernames,
-                hostnames or screen content. Clear it in History, or quit Clot and delete
-                the file.
+                <p>
+                  Up to 30 days of five-minute battery, load and capacity summaries in
+                  <code>~/Library/Application Support/local.clot.menubar.preview10/history.bin</code>
+                  (max 656,672 bytes). No serials, usernames, hostnames or screen content.
+                  <strong>Clear History</strong> removes saved History and any backup Clot made
+                  (if removal fails, Clot reports an error); exported CSVs in Downloads are left
+                  alone. You can also quit Clot and delete both files when present.
+                </p>
+                <p>
+                  When upgrading from an older version, Clot first saves one backup of the
+                  original History as <code>history.v1.bin</code> in the same folder. That backup
+                  may stay after the 30-day History has rolled over, until you clear History or
+                  delete both files; it only holds older history and cannot restore newer
+                  readings, so keep a copy of the current file before downgrading. If the
+                  original file has changed or Clot cannot save the backup, the upgrade stops
+                  without changing either file.
+                </p>
+                <p>
+                  If saved History cannot be restored, Clot leaves the file alone and keeps new
+                  readings in memory only. It also pauses saving if it detects a change to
+                  the file on disk. Use <strong>Export CSV</strong> in Battery Info to keep
+                  unsaved readings before relaunching. Clear History deletes saved files,
+                  including changes made by another copy of Clot.
+                </p>
               </dd>
             </div>
             <div class="data-row">
@@ -467,11 +549,13 @@ cd clot
         <img class="brand-mark" src="assets/clot-icon.png" width="32" height="32" alt="">
         <div>
           <p class="footer-name">Clot</p>
-          <p class="footer-note">Native macOS menu-bar battery monitor. Free to build from source.</p>
+          <p class="footer-note">Native macOS menu-bar battery monitor. Source only; free to build.</p>
         </div>
       </div>
       <nav class="footer-links" aria-label="Footer">
         <a href="https://github.com/Hazem-Samak/clot">Source</a>
+        <a href="https://github.com/Hazem-Samak/clot/blob/main/menubar/README.md">User guide</a>
+        <a href="https://github.com/Hazem-Samak/clot/blob/main/CONTRIBUTING.md">Contributing</a>
         <a href="https://github.com/Hazem-Samak/clot/blob/main/SECURITY.md">Security</a>
         <a href="#license">License</a>
         <a href="#top">Back to top</a>
