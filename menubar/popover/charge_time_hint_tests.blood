@@ -9,6 +9,9 @@ test "charge time uses the saved limit and expires with either snapshot" {
     }
     let sample = guide_ac_reading(.Some(60), .Charging, .Connected)
     assert charge_time_hint(trend, sample, 80, now, true, true) == "Charging · ≈20 min to 80% at this rate"
+    assert charge_time_hint(trend, sample, 75, now, true, true) == "Charging · ≈15 min to 75% at this rate"
+    assert charge_time_hint(trend, sample, 1075, now, true, true).is_empty()
+    assert charge_time_hint(trend, sample, 75, now, true, false).is_empty()
     assert limit_context_current(false, now, false, now, now + minute - 1)
     assert charge_time_hint(trend, sample, 95, now, true, true) == "Charging · ≈35 min to 95% at this rate"
     for opened in [0u64, now - minute, now + 1] {

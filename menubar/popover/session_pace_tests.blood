@@ -19,7 +19,9 @@ test "Sailing projects to its own upper threshold even below the picker range" {
     pace_window(mut pace, mut run, false)
     let sample = coach_t_ac(60, .Charging)
     assert session_progress(run, pace, sample, run.last_ns, 85, true, true) == "Sailing · ≈15 min to 75%"
-    assert minutes_to_limit(pace.trend, run.last_ns, sample, 75).is_none()
+    assert session_progress(run, pace, sample, run.last_ns, 75, true, true) == "Sailing · ≈15 min to 75%"
+    assert minutes_to_limit(pace.trend, run.last_ns, sample, 75) == .Some(15)
+    assert minutes_to_limit(pace.trend, run.last_ns, sample, 1075).is_none()
     assert session_progress(run, pace, sample, run.last_ns, 85, true, false).is_empty()
     assert session_progress(run, pace, sample, run.last_ns, 85, false, true).is_empty()
 }
@@ -32,7 +34,8 @@ test "Sailing flags lower reported and saved limits without projecting past them
     assert session_progress(run, pace, sample, run.last_ns, 80, true, true) == "Sailing 85% · Saved limit 80%"
     assert session_progress(run, pace, sample, run.last_ns, 1075, true, false) == "Sailing 85% · Reported limit 75%"
     assert session_progress(run, pace, sample, run.last_ns, 1075, false, true).is_empty()
-    for saved in [0u64, 1, 2, 75, 100, 1080, 1086] {
+    assert session_progress(run, pace, sample, run.last_ns, 75, true, true) == "Sailing 85% · Saved limit 75%"
+    for saved in [0u64, 1, 2, 74, 76, 100, 1080, 1086] {
         assert session_progress(run, pace, sample, run.last_ns, saved, true, true).is_empty()
     }
 }

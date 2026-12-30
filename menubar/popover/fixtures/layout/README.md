@@ -49,7 +49,8 @@ from the production sources below (never `build/`), and removes it on exit.
 - **Charge controls:** an inert header above the real picker and buttons.
   Check the charging state below, at and above the last checked limit,
   matching saved and registered values, a session estimate toward 80%,
-  a post-review reading, a reported 75% setting and view-only results
+  a post-review reading, 75% monitoring while charging and stopped, the
+  manual Sailing preset and view-only results
   for a mismatch, empty registration or failed registration. Check
   that a pending selection gives way to the saved limit on AC, that the
   guide distinguishes charging at the limit, a stopped battery at the

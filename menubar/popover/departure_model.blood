@@ -13,7 +13,7 @@ priv fn departure_hint(
     estimate: Option<u64>,
     reliable: bool,
 ) -> str {
-    if !reliable || !plan.enabled || plan.target == 0 || !offered(saved) { return "" }
+    if !reliable || !plan.enabled || plan.target == 0 || !trackable(saved) { return "" }
     if reminder_encode(plan).is_none() { return "" }
     let day_label = if plan.weekday == 0u64 { "" }
         else if plan.weekday == 1u64 { "Sun " }

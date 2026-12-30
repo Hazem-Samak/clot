@@ -66,7 +66,7 @@ test "charge time matches steady and fractional rate estimates" {
     assert minutes_to_limit(slow, slow_now, slow_sample, 95u64) == .Some(155u64)
 }
 
-test "charge time target is offered in 80 to 95 and strictly above" {
+test "charge time target is trackable in 75 to 95 and strictly above" {
     let minute = CT_MIN
     let trend = empty_charge_trend()
     observe_charge(mut trend, 10u64 * minute, ct_charging(50u64))
@@ -74,7 +74,7 @@ test "charge time target is offered in 80 to 95 and strictly above" {
     observe_charge(mut trend, 20u64 * minute, ct_charging(60u64))
     let now = 20u64 * minute
     let sample = ct_charging(60u64)
-    for target in [80u64, 85u64, 90u64, 95u64] {
+    for target in [75u64, 80u64, 85u64, 90u64, 95u64] {
         assert minutes_to_limit(trend, now, sample, target).is_some()
     }
     for target in [0u64, 60u64, 79u64, 81u64, 84u64, 96u64, 100u64, std.u64.MAX] {

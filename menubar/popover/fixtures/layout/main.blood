@@ -841,6 +841,38 @@ priv fn check_comparison(target: Obj, n: u64, registered: Registration, name: st
     InspectSys.render(view, png)
 }
 
+priv fn check_tracking_75(target: Obj, charging: bool, name: std.ffi.CStr, png: std.ffi.CStr) -> bool needs { ClotSys, PopSys, OverviewSys, InspectSys, std.mem.Arena } {
+    InspectSys.begin_case(name)
+    if !InspectSys.set_appearance(charging) { return false }
+    let .Some(raw) = ClotSys.alloc(OverviewSys.nsview_cls()) else { return false }
+    let frame = overview_rect(0.0f64, 0.0f64, OVERVIEW_WIDTH, 12.0f64, 12.0f64)
+    let .Some(header) = OverviewSys.init_with_frame(raw, move frame) else { return false }
+    defer ClotSys.objc_release(header)
+    let first = next_comparison(no_comparison(), 195, 1, .Connected, true)
+    let middle = next_comparison(first, 195, 1, .Connected, true)
+    let last = next_comparison(middle, 195, 1, .Connected, true)
+    let current = publish_limit(middle, last, 195, 1, true)
+    let sample = reading(75, true)
+    if !charging { sample.charging = .NotCharging }
+    let page = guide_page(true, true, sample, current, false)
+    let comparison = comparison_view(current, .Connected, true, last)
+    let .Some(view) = pop_content(header, target, current, 85, tracking_75_status(sample), page, true, false, true, comparison) else { return false }
+    defer ClotSys.objc_release(view)
+    let status = if charging { "Charging · At saved 75%" } else { "Not charging · At saved 75%" }
+    if !InspectSys.check_tree(view, POP_WIDTH, PopSys.surface_bounds(view).size.height) ||
+        !InspectSys.expect_text_count(view, c"Saved 75% · macOS 75%", 1i64) ||
+        !InspectSys.expect_a11y_contains(view, c"Monitoring only", 1i64) ||
+        !InspectSys.expect_text_count(view, cstr(status), 1i64) ||
+        !InspectSys.expect_text_count(view, cstr(GUIDE_TRACKING_BODY), 1i64) ||
+        !InspectSys.expect_text_count(view, cstr(GUIDE_RETURN_BODY), 1i64) ||
+        !InspectSys.expect_segmented(view, c"80%|85%|90%|95%|100%", -1i64, 0i64, c"clotPick:") ||
+        !InspectSys.expect_action_count(view, c"clotCompareLimit:", 0i64) ||
+        PopSys.find_tag(view, POP_AC_REVIEW_TAG).is_some() ||
+        !InspectSys.expect_action_count(view, c"clotReview:", 0i64) ||
+        !InspectSys.expect_button(view, c"Open Battery Settings…", c"clotBatterySettings:", 1i64, c"", -1i64) { return false }
+    InspectSys.render(view, png)
+}
+
 // A fresh reported non-picker limit must show its percentage, status, a
 // disabled unselected picker and the Battery Settings path on AC or battery.
 // Expired and blocked states must hide the percentage and keep recovery priority.
@@ -1105,6 +1137,11 @@ priv fn check_coach(
             !InspectSys.expect_text_count(view, c"Reserve at", 0i64) { return false }
     }
 
+    if upper_shown && !active && (lower != 70 || upper != 75) {
+        if !InspectSys.expect_button(view, c"Use 70–75%", c"clotCoachPreset:", 1i64, c"", -1i64) ||
+            !InspectSys.expect_help(view, c"clotCoachPreset:", c"saved limit stays unchanged") { return false }
+    } else if !InspectSys.expect_action_count(view, c"clotCoachPreset:", 0i64) { return false }
+
     if upper_shown {
         if !InspectSys.expect_popup(view, c"clotCoachHigh:", c"50%|55%|60%|65%|70%|75%|80%|85%|90%|95%|100%", coach_test_upper_sel(upper), enabled, c"Sailing unplug percentage") ||
             !InspectSys.expect_text_count(view, c"Unplug at", 1i64) ||
@@ -1304,11 +1341,13 @@ priv fn run_checks() -> bool needs { ClotSys, PopSys, OverviewSys, SettingsSys, 
         !check_comparison(target, 80, .Absent, c"compare-absent", c"compare-absent.png") ||
         !check_comparison(target, 80, .Unknown, c"compare-unknown", c"compare-unknown.png") ||
         !check_comparison(target, 80, .Level(80), c"compare-match", c"compare-match.png") { return false }
+    if !check_tracking_75(target, true, c"tracking-75-charging", c"tracking-75-charging.png") ||
+        !check_tracking_75(target, false, c"tracking-75-stopped", c"tracking-75-stopped.png") { return false }
     if !check_reported_limit(target, c"reported-75-battery", c"reported-75-battery.png",
             read_result(195, 1), REPORTED_LIMIT_STATUS, false, false, false, false,
             "Reported limit: 75%", "Reported charge limit: 75%") ||
         !check_reported_limit(target, c"reported-75-ac-guide", c"reported-75-ac-guide.png",
-            read_result(195, 1), "View only · macOS registered 75%", true, false, false, true,
+            read_result(195, 1), REPORTED_LIMIT_STATUS, true, false, false, true,
             "Reported limit: 75%", "Reported charge limit: 75%") ||
         !check_reported_limit(target, c"reported-75-different", c"reported-75-different.png",
             read_result(195, 1), "View only · macOS registered 85% instead", false, false, false, true,
@@ -1427,6 +1466,7 @@ priv fn run_checks() -> bool needs { ClotSys, PopSys, OverviewSys, SettingsSys, 
 
     // Guided charging: all five modes in light and dark, threshold boundaries, hidden
     // rows, status line including the 43-character limit and the active lock state.
+    if !check_coach(c"coach-preset-dark", c"coach-preset-dark.png", target, true, 0i64, 70u64, 75u64, 38u64, "", false) { return false }
     if !check_coach(c"coach-sailing-light", c"coach-sailing-light.png", target, false, 0i64, 75u64, 80u64, 40u64, "Unplug at 80%, plug in at 75%", false) { return false }
     if !check_coach(c"coach-sailing-dark", c"coach-sailing-dark.png", target, true, 0i64, 70u64, 85u64, 42u64, "Unplug at 85%, plug in at 70%", false) { return false }
     if !check_coach(c"coach-topup-light", c"coach-topup-light.png", target, false, 1i64, 75u64, 80u64, 35u64, "Use Charge to Full Now in the battery menu", false) { return false }

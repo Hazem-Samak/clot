@@ -140,7 +140,7 @@ priv fn install_surface(cls: Obj) -> bool needs { PopSys, ClotSys } {
         c"clotAlerts:", c"clotAlertKey:", c"clotAlertStatus:", c"clotLowAlert:", c"clotLimitAlert:",
         c"clotReminder:", c"clotReminderDay:", c"clotReminderTarget:", c"clotReminderHour:", c"clotReminderMinute:", c"clotReminderStatus:",
         c"clotRoutineOpen:", c"clotRoutineEdit:", c"clotRoutineDone:", c"clotRoutineTick:",
-        c"clotCoachOpen:", c"clotCoachMode:", c"clotCoachLow:", c"clotCoachHigh:", c"clotCoachHot:", c"clotCoachToggle:", c"clotCoachDone:", c"clotCoachAlerts:", c"clotCoachEnable:", c"clotCoachTick:",
+        c"clotCoachOpen:", c"clotCoachPreset:", c"clotCoachMode:", c"clotCoachLow:", c"clotCoachHigh:", c"clotCoachHot:", c"clotCoachToggle:", c"clotCoachDone:", c"clotCoachAlerts:", c"clotCoachEnable:", c"clotCoachTick:",
         c"clotPlanOpen:", c"clotPlanDone:", c"clotPlanSystem:", c"clotPlanToggle:", c"clotPlanDay:", c"clotPlanHour:",
         c"clotPlanMinute:", c"clotPlanAction:", c"clotPlanStatus:", c"clotPlanKey:",
         c"clotHeatAlert:", c"clotHeatThreshold:",
@@ -278,17 +278,17 @@ priv fn surface_hint(p: Platform, now: u64) -> str {
 }
 
 // Compare against an accepted reminder without changing it or extending a review.
-priv fn plan_status(p: Platform, reliable: bool) -> str needs { ClotSys, PopSys, SettingsSys, std.mem.Arena } {
-    if !reliable || !offered(p.surface.current) || PopSys.reminder_status() != 2 { return "" }
+priv fn plan_status(p: Platform, saved: u64, reliable: bool) -> str needs { ClotSys, PopSys, SettingsSys, std.mem.Arena } {
+    if !reliable || !trackable(saved) || PopSys.reminder_status() != 2 { return "" }
     let plan = read_reminder()
     if !plan.enabled || plan.target == 0 || reminder_encode(plan).is_none() { return "" }
     let left = PopSys.reminder_minutes_left(plan.minutes.to_i64(), plan.weekday.to_i64(), plan.target.to_i64())
     if left <= 0 || left > 10080 { return "" }
     // A lower plan target uses the estimate for that exact destination. The
     // saved-limit ETA remains separate in charge_time_hint.
-    let destination = if plan.target < p.surface.current { plan.target } else { p.surface.current }
+    let destination = if plan.target < saved { plan.target } else { saved }
     let estimate = minutes_to_limit(p.surface.charge_trend, p.observed_ns, p.state.reading, destination)
-    departure_hint(plan, p.state.reading, p.surface.current, .Some(left.to_u64()), estimate, reliable)
+    departure_hint(plan, p.state.reading, saved, .Some(left.to_u64()), estimate, reliable)
 }
 
 priv fn surface_render(ptr: std.ffi.Ptr<u8>) -> bool needs { PopSys, ClotSys, OverviewSys, SettingsSys, DetailSys, PowerSourcesSys, std.Unsafe, std.mem.Arena } {
@@ -317,8 +317,8 @@ priv fn surface_render(ptr: std.ffi.Ptr<u8>) -> bool needs { PopSys, ClotSys, Ov
     let ac_offer = !guiding && checked_ac_limit(p.surface.comparison, shown_current) &&
         ac_review_eligible(shown_current, state.stale, p.observed_ns, p.surface.blocked,
             p.surface.opened, now, state.reading)
-    let time_hint = if reported_current { "" } else { charge_time_hint(p.surface.charge_trend, state.reading, p.surface.current,
-        p.observed_ns, show, reliable) }
+    let tracked = tracking_limit(shown_current, state.reading.external_power, reliable, p.surface.comparison)
+    let time_hint = charge_time_hint(p.surface.charge_trend, state.reading, tracked, p.observed_ns, show, reliable && !guiding)
     let fresh_power = battery_current(state.stale, p.observed_ns, now)
     let coaching = p.surface.coaching
     let session = ""
@@ -326,8 +326,9 @@ priv fn surface_render(ptr: std.ffi.Ptr<u8>) -> bool needs { PopSys, ClotSys, Ov
     if guiding && fresh_power && !p.surface.blocked {
         session = coach_caption(coaching)
         if coaching.session is .Some(run) {
-            progress = session_progress(run, coaching.pace, state.reading, p.observed_ns,
-                shown_current, reliable, show)
+            // A view-only limit can warn about an unreachable goal, never project a time.
+            let ceiling = if tracked == 0 && reported_current { shown_current } else { tracked }
+            progress = session_progress(run, coaching.pace, state.reading, p.observed_ns, ceiling, reliable, show)
             if !progress.is_empty() { session = progress.clone() }
         }
     }
@@ -336,16 +337,19 @@ priv fn surface_render(ptr: std.ffi.Ptr<u8>) -> bool needs { PopSys, ClotSys, Ov
     let estimate = if !limited_ac && time_hint.is_empty() && progress.is_empty() { estimate_text(state.reading, minutes) } else { "" }
     let hint = if guiding && !p.surface.blocked && offered(shown_current) { SESSION_LIMIT_HINT } else if time_hint.is_empty() { surface_hint(p, now) } else { time_hint }
     let comparison = comparison_view(shown_current, state.reading.external_power, reliable, p.surface.comparison)
+    if comparison == .Tracking75 && time_hint.is_empty() {
+        hint = tracking_75_status(state.reading)
+    }
     if comparison is .Result(saved) {
         hint = registration_status(saved, p.surface.comparison.registration)
     }
     let (health, cycles, temp) = details_text(data)
     let heat = heat_warning(p.surface.heat, p.surface.pack_supported, state.reading,
         battery_current(state.stale, p.observed_ns, now), p.surface.heat_centi)
-    let limit = if offered(p.surface.current) { limit_watch_text(p.surface.limit_watch, p.surface.current, reliable) }
+    let limit = if tracked != 0 { limit_watch_text(p.surface.limit_watch, tracked, reliable) }
         else { view_only_state(state.reading, p.surface.comparison, reliable) }
     let review = review_observation_text(p.surface.review, reliable)
-    let notes = ChargeNotes { session, heat, limit, review, plan: plan_status(p, show && reliable) }
+    let notes = ChargeNotes { session, heat, limit, review, plan: plan_status(p, tracked, show && reliable) }
     let .Some(header) = overview_view(text, level, updated, OverviewDetails { health, cycles, temp, estimate }, show, power_header_height(notes)) else { return false }
     defer ClotSys.objc_release(header)
     let adapter = adapter_display(state.reading, fresh_power, p.surface.live_adapter)
@@ -490,7 +494,8 @@ priv fn surface_result(ptr: std.ffi.Ptr<u8>, task: Obj) needs { ClotSys, PopSys,
     review_observation(mut p.surface.review, value, p.surface.comparison, valid)
     p.surface.current = value
     p.surface.choice = if offered(value) { value } else { 0u64 }
-    observe_limit(mut p.surface.limit_watch, value, valid)
+    let tracked = tracking_limit(value, p.state.reading.external_power, valid, p.surface.comparison)
+    observe_limit(mut p.surface.limit_watch, tracked, valid)
     prime_alerts(mut p.surface, p.state)
     write_platform(ptr, p)
     ClotSys.objc_release(task)
@@ -826,7 +831,8 @@ fn surface_action_imp(this: std.ffi.Ptr<u8>, cmd: Sel, sender: Obj) {
                 cmd.raw == ClotSys.sel_register_name(c"clotRoutineEdit:").raw ||
                 cmd.raw == ClotSys.sel_register_name(c"clotRoutineDone:").raw {
             routine_action(ptr, cmd, sender)
-        } else if cmd.raw == ClotSys.sel_register_name(c"clotCoachMode:").raw ||
+        } else if cmd.raw == ClotSys.sel_register_name(c"clotCoachPreset:").raw ||
+                cmd.raw == ClotSys.sel_register_name(c"clotCoachMode:").raw ||
                 cmd.raw == ClotSys.sel_register_name(c"clotCoachLow:").raw ||
                 cmd.raw == ClotSys.sel_register_name(c"clotCoachHigh:").raw ||
                 cmd.raw == ClotSys.sel_register_name(c"clotCoachHot:").raw ||

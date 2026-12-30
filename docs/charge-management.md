@@ -7,12 +7,12 @@ adds optional controls. These results apply to Mac16,12, arm64, macOS 27.3
 
 | Goal | What works today | What needs verification |
 | --- | --- | --- |
-| Hold a limit after quitting | macOS retains the native setting. Charging was observed to stop at 80% and, in a separate trial, 85%. | Repeatability, other settings, sleep and restart behavior. |
+| Hold a limit after quitting | macOS retains the native setting. Separate trials observed charging stopped at 75%, 80% and 85%. | Repeatability, prolonged holds, restart and other settings. |
 | Change a limit | Review an edit on battery, or check 80% → 85% on AC when offered. | Live verification of the new AC review and other AC transitions. |
 | Pick two thresholds | [Guided Sailing](../menubar/README.md#charging-sessions) estimates time to a threshold and flags lower saved limits on AC. Plug-in and unplug reminders remain independent. | Automatic pause/resume, including below 80%. |
 | Charge to full once | Use the macOS battery menu's **Charge to Full Now** when offered. | An in-app override with verified expiration. Choosing 100% in the picker changes the saved target and has only been simulated. |
 | Watch heat | Temperature display, optional charging alerts and a warning in the open popover. | Reliable pause and recovery under thermal pressure. |
-| Estimate time to the limit | The preview projects the recent charging rate to a freshly read 80–95% setting. See [time to your saved limit](../menubar/README.md#time-to-your-saved-limit). | Accuracy across adapters, changing loads and charging slowdowns. |
+| Estimate time to the limit | The preview projects the recent charging rate to a checked 75% or 80–95% setting. See [time to your saved limit](../menubar/README.md#time-to-your-saved-limit). | Accuracy across adapters, changing loads and charging slowdowns. |
 | Plan charging | Three recurring [guided sessions](../menubar/README.md#scheduled-sessions), three [scheduled reminders](../menubar/README.md#schedules) and a separate [Charge Reminder](../menubar/README.md#charge-reminder) with an optional goal. | Live guide timing and scheduled changes to physical charging. |
 | Discharge while plugged in | The manual Discharge guide estimates time to the reserve on battery. Lowering a saved limit can affect battery use on AC. | A separately owned session with a safe floor, expiry and confirmed stop. |
 | Explain charging above the limit | The preview guide (⌘I) explains possible causes and how to check the saved setting. | Clot cannot identify a calibration cycle or initiate one. |
@@ -54,10 +54,11 @@ raises used different builds. The new route still needs a live trial.
 
 ### How Preview checks a limit
 
-On AC, Preview checks 80%, 85%, 90% and 95% automatically when you open
+On AC, Preview checks 75%, 80%, 85%, 90% and 95% automatically when you open
 the popover or refresh (⌘R). **Saved 85% · macOS 85%** means the saved
 value was stable across the registration check and both sources agree.
-Clot uses this result for limit estimates, reminders and review eligibility.
+Clot uses this result for limit estimates and reminders. Only an eligible
+80% setting can lead to an AC review.
 It hides the macOS time to full while displaying a checked lower limit.
 The ordinary battery picker uses the saved value because registration
 can disappear on battery. Refresh after a source change, stale observation
@@ -70,15 +71,36 @@ This also applies after cancellation. It cannot tell whether a request
 was sent or who changed a setting. The comparison lasts for that reading
 only, stays in memory and never clears a recovery warning.
 
+### Monitoring 75%
+
+If 75% is already saved, connect the adapter and open Preview or press ⌘R.
+**Saved 75% · macOS 75%** means two saved readings agreed across a matching
+registration check. Preview can estimate charging time, flag a higher
+reminder goal and send the optional limit alert on an upward crossing.
+The gauge can reach 75% while charging continues. Check the charging
+status separately. A fresh check is needed after reconnecting or waking.
+
+Clot cannot set 75%. The picker stays empty and disabled. For manual cues
+with any saved limit, use **Charging Sessions → Sailing → Use 70–75%**,
+then **Start**. Clot reminds you when to plug in or unplug.
+
+To return to a standard value such as 85%, use **System Settings → Battery
+→ Charging**. The slider can show 80% and the caption 0% while 75% is
+saved. Only confirm a new value if both clearly show the value you intend.
+On AC, reopen Preview and look for **Saved 85% · macOS 85%**. A change
+from the last checked limit can also appear during the same launch.
+If the readings disagree, check again later without repeating the change.
+A match cannot dismiss an interrupted-review warning.
+
 ### When a limit is view only
 
 On open or refresh, the preview asks two new PowerUI clients for the
 configured percentage. Both must agree, with the same five expected
-options and an enabled manual limit. For a value outside the picker,
-such as 75%, Clot shows **Reported limit** and leaves the picker empty
-and disabled. The second line shows a separate check:
+options and an enabled manual limit. Outside the picker, unless 75% passes
+the AC check above, Clot shows **Reported limit** and leaves the picker
+empty and disabled. The second line shows a separate check:
 
-- **macOS registered 75%** — the two readings agree on the same value.
+- **macOS registered 75%** — the readings agree, but the Mac is on battery.
 - **macOS registered 85% instead** — the registered value differs from
   the reported 75%. A change might still be taking effect.
 - **No limit registered** — macOS explicitly returned an empty list twice.
@@ -114,7 +136,7 @@ even 0% for a value outside the slider range. Avoid reapplying a change
 to diagnose a mismatch. Refresh Clot after changing power sources. A
 view-only value cannot become an alert target, estimate or edit baseline.
 
-#### Supervised 75% experiment · 30 December 2026
+#### Supervised 75% experiment · 30–31 December 2026
 
 A separate, explicitly authorized administrator experiment outside the
 app changed the saved limit from 85% to 75% on battery. The immediate
@@ -135,10 +157,25 @@ sample, then −24 mA, then 0 mA on three distinct updates one minute
 apart. No sample showed charging or a level below 75%. Pack temperature
 ranged from 22.09 °C to 25.50 °C.
 
-This run showed the battery settling at 75% **from above**. It cannot
-establish a charging cutoff from below, prolonged holding, recovery to
-85%, control ownership or behavior on a different system. The experiment's
-writer is absent from all app builds.
+In a separate trial, the Mac discharged to 70% on battery. After reconnecting,
+all 76 polls over 15 minutes and 12 seconds agreed on AC, saved 75% and both
+registrations at 75%. Of 18 distinct battery updates, 13 showed positive
+charging current below 75%. The first update at 75% still showed +1,744 mA.
+Three subsequent updates spanning two minutes showed 75%, charging off
+and both currents at zero. No sampled level exceeded 75%.
+
+The lid was closed for 9 minutes and 44 seconds on AC. Sleep and wake events
+that recorded a level showed 75%. After wake the saved setting and both
+registrations were 75%, with charging off and both currents zero.
+These event samples cannot establish continuous behavior during sleep.
+
+After a supervised change to 85% in Battery Settings, both saved readings
+and both registrations returned to 85%. A fresh update at 75% showed
++1,584 mA. Later, two distinct updates one minute apart showed 85% on AC,
+charging off and both currents zero. The approach to 85% was not logged
+continuously. These observations cover one Mac and one recovery via Settings.
+They do not establish repeatability, long holds, ownership or recovery
+after a crash. The experimental writer is absent from all app builds.
 
 ### Interrupted reviews
 

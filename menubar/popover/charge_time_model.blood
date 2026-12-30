@@ -134,10 +134,10 @@ priv fn observe_progress(mut trend: ChargeTrend, observed: u64, level: u64) {
     charge_trend_store_bucket(mut trend, observed, level)
 }
 
-/// Estimated whole minutes to reach an offered limit at the recent charging rate.
+/// Estimated whole minutes to reach a checked limit at the recent charging rate.
 ///
-/// Requires the exact newest sample timestamp and matching eligible reading, an
-/// offered target in 80..=95 strictly above the current level, at least three
+/// Requires the exact newest sample timestamp and matching eligible reading, a
+/// checked target from 75 to 95 strictly above the current level, at least three
 /// points net gain over 10..=20 minutes, a gain within the last five minutes and
 /// an average no faster than three points per minute. The raw estimate must be
 /// positive and at most six hours; the result is rounded to the nearest five
@@ -148,7 +148,7 @@ priv fn minutes_to_limit(
     reading: BatteryReading,
     target: u64,
 ) -> Option<u64> {
-    if target < 80u64 || target > 95u64 || !offered(target) { return .None }
+    if target > 95 || !trackable(target) { return .None }
     let .Some(level) = charge_trend_level(reading) else { return .None }
     progress_minutes(trend, observed, level, target)
 }

@@ -13,7 +13,7 @@ priv fn empty_limit_watch() -> LimitWatch {
 }
 
 priv fn observe_limit(mut watch: LimitWatch, value: u64, fresh: bool) {
-    if !fresh || !offered(value) { return }
+    if !fresh || !trackable(value) { return }
     // Keep the original change visible on subsequent 100% checks.
     if value == 100 && watch.latest == 100 { return }
     watch.previous = watch.latest
@@ -21,11 +21,11 @@ priv fn observe_limit(mut watch: LimitWatch, value: u64, fresh: bool) {
 }
 
 priv fn limit_watch_text(watch: LimitWatch, current: u64, reliable: bool) -> str {
-    if !reliable || !offered(current) || current != watch.latest { return "" }
+    if !reliable || !trackable(current) || current != watch.latest { return "" }
     if watch.previous == 0 {
         return if current == 100 { "Saved limit: 100% · Check if intended" } else { "" }
     }
-    if watch.previous == current || !offered(watch.previous) { return "" }
+    if watch.previous == current || !trackable(watch.previous) { return "" }
     let change = "Saved limit: ${watch.previous}% → ${current}%"
     if current == 100 { "${change} · Check Settings" } else { change }
 }

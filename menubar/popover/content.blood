@@ -281,6 +281,10 @@ priv fn add_limit_guide(page: GuidePage, root: Obj, top: f64, height: f64, dark:
         return add_guide_section(root, charge_top, height, GUIDE_COMPARED_TITLE, GUIDE_COMPARED_BODY, head, body, pal) &&
             add_guide_section(root, limits_top, height, GUIDE_DELAY_TITLE, GUIDE_DELAY_BODY, head, body, pal)
     }
+    if page == .Tracking75 {
+        return add_guide_section(root, charge_top, height, GUIDE_TRACKING_TITLE, GUIDE_TRACKING_BODY, head, body, pal) &&
+            add_guide_section(root, limits_top, height, GUIDE_RETURN_TITLE, GUIDE_RETURN_BODY, head, body, pal)
+    }
     if page == .Reported {
         return add_guide_section(root, charge_top, height, GUIDE_REPORTED_TITLE, GUIDE_REPORTED_BODY, head, body, pal) &&
             add_guide_section(root, limits_top, height, GUIDE_REPORTED_CHECK_TITLE, GUIDE_REPORTED_CHECK_BODY, head, body, pal)
@@ -336,13 +340,15 @@ priv fn pop_content(header: Obj, target: Obj, current: u64, selection: u64, hint
     }
     let selection_valid = selection_index >= 0i64
     let matched = !blocked && plugged && comparable_setting(shown_current, .Connected) && comparison == .Matched(shown_current)
+    let tracking = plugged && reported_limit(shown_current) == .Some(75) && comparison == .Tracking75
     let ac_check = ac_offer && matched && shown_current == AC_CHECK_FROM
     let settings = blocked || unreadable || reported || (plugged && current_ready && !ac_check)
     let picker_enabled = picker_shortcut_allowed(current_ready, has_hint, plugged)
     let review_enabled = picker_enabled && selection_valid && shown_selection != shown_current
     let status_text = if ac_check { AC_CHECK_STATUS } else { limit_status(shown_current, shown_selection, hint, blocked) }
     // An open guide in recovery always shows dedicated recovery copy, never top-up copy.
-    let shown_page = if blocked && page != .Closed { GuidePage.Recovery } else { page }
+    let shown_page = if blocked && page != .Closed { GuidePage.Recovery }
+        else if tracking && page != .Closed { GuidePage.Tracking75 } else { page }
 
     // OpenMono faces (SF fallback) resolved before any control is sized.
     let .Some(font_label) = overview_font(false, 13.0f64, 0.3f64) else { return .None }
@@ -464,9 +470,11 @@ priv fn pop_content(header: Obj, target: Obj, current: u64, selection: u64, hint
         else { POP_GUIDE_HELP }
     let .Some(info) = pop_footer_button("", icon, target, ClotSys.sel_register_name(c"clotLimitGuide:"), font_label, secondary_color, "i", info_label, guide_help) else { return .None }
     PopSys.set_bordered(info, false)
-    let label_value = if compared != 0 { compared } else { shown_current }
-    let current_text = if matched { "Saved ${label_value}% · macOS ${label_value}%" } else { pop_current_text(label_value) }
-    let current_a11y_text = if matched {
+    let label_value = if tracking { 75u64 } else if compared != 0 { compared } else { shown_current }
+    let current_text = if matched || tracking { "Saved ${label_value}% · macOS ${label_value}%" } else { pop_current_text(label_value) }
+    let current_a11y_text = if tracking {
+        "Saved limit 75%. macOS registered 75%. Monitoring only. Clot cannot set 75%."
+    } else if matched {
         "Saved limit ${label_value}%. macOS registered ${label_value}%. Charging cutoff is unverified."
     } else { pop_current_a11y(label_value) }
     let .Some(current_obj) = pop_nsstr(current_text) else { return .None }

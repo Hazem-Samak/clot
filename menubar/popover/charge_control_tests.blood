@@ -128,3 +128,92 @@ test "source changes and invalidated results cannot publish an unverified AC pic
     assert !checked_ac_limit(full, 100)
     assert lost_limit_context(full, .Disconnected, false)
 }
+
+test "only the encoded 75 with a complete matching AC chain can become a lower monitoring target" {
+    let start = no_comparison()
+    start.power = .Connected
+    let first = next_comparison(start, 195, 1, .Connected, true)
+    for code in 0..256 {
+        let middle = next_comparison(first, code.to_i32(), 1, .Connected, true)
+        let last = next_comparison(middle, 195, 1, .Connected, true)
+        let current = publish_limit(middle, last, 195, 1, true)
+        assert current == 1075
+        assert tracking_limit(current, .Connected, true, middle) == 0
+        assert tracking_limit(75, .Connected, true, last) == 0
+        assert tracking_limit(current, .Disconnected, true, last) == 0
+        assert tracking_limit(current, .Unknown, true, last) == 0
+        assert tracking_limit(current, .Connected, false, last) == 0
+        assert tracking_limit(current, .Connected, true, last) == (if code == 195 { 75u64 } else { 0u64 })
+        assert (comparison_view(current, .Connected, true, last) == .Tracking75) == (code == 195)
+        let changed = next_comparison(middle, 85, 1, .Connected, true)
+        assert tracking_limit(current, .Connected, true, changed) == 0
+        last.manual = true
+        assert tracking_limit(current, .Connected, true, last) == 0
+    }
+    let interrupted = next_comparison(first, 195, 2, .Connected, true)
+    let unknown = next_comparison(interrupted, 195, 1, .Connected, true)
+    assert tracking_limit(1075, .Connected, true, unknown) == 0
+    let matched = next_comparison(first, 195, 1, .Connected, true)
+    for raw in 0..256 {
+        let last = next_comparison(matched, raw.to_i32(), 1, .Connected, true)
+        let current = publish_limit(matched, last, raw.to_i32(), 1, true)
+        assert (tracking_limit(current, .Connected, true, last) == 75) == (raw == 195)
+        assert publish_limit(matched, last, raw.to_i32(), 2, true) == 0
+    }
+    for n in 1..100 {
+        if offered(n) { continue }
+        let check = LimitComparison { step: .Finished, saved: 1000 + n, power: .Connected, registration: .Level(n), manual: false }
+        assert (tracking_limit(check.saved, .Connected, true, check) == n) == (n == 75)
+        check.power = .Disconnected
+        assert tracking_limit(check.saved, .Disconnected, true, check) == 0
+    }
+}
+
+test "tracking follows fresh AC recovery and never accepts lagging registration" {
+    let watch = empty_limit_watch()
+    for saved in [85u64, 75, 85] {
+        let code = if saved == 75 { 195i32 } else { 85i32 }
+        let first = next_comparison(no_comparison(), code, 1, .Connected, true)
+        let lag = next_comparison(first, if saved == 75 { 205i32 } else { 195i32 }, 1, .Connected, true)
+        let conflict = next_comparison(lag, code, 1, .Connected, true)
+        let raw = publish_limit(lag, conflict, code, 1, true)
+        assert tracking_limit(raw, .Connected, true, conflict) == 0
+        let middle = next_comparison(first, (120 + saved).to_i32(), 1, .Connected, true)
+        let last = next_comparison(middle, code, 1, .Connected, true)
+        let current = publish_limit(middle, last, code, 1, true)
+        let tracked = tracking_limit(current, .Connected, true, last)
+        assert tracked == saved
+        observe_limit(mut watch, tracked, true)
+        if tracked == 75 {
+            assert !offered(tracked) && !offered(current)
+            assert !checked_ac_limit(last, tracked) && !checked_ac_limit(last, current)
+            assert departure_hint(dt_daily(85), dt_charging(72), tracked, .Some(45), .None, true) == "Saved 75% limit is below 85% plan"
+            let prefs = alerts_t_prefs(false, true, false, false, 20)
+            let session = empty_alert_session()
+            assert observe_alerts(mut session, alerts_t_charge(74), prefs, .Some(tracked)) == 0
+            assert observe_alerts(mut session, alerts_t_charge(75), prefs, .Some(tracked)) == 2
+            assert observe_alerts(mut session, alerts_t_charge(75), prefs, .Some(tracked)) == 0
+        }
+    }
+    assert limit_watch_text(watch, 85, true) == "Saved limit: 75% → 85%"
+    assert limit_watch_text(watch, 85, false).is_empty()
+}
+
+test "ordinary limits retain their monitoring rules on battery and AC" {
+    for n in [80u64, 85, 90, 95, 100] {
+        for power in [ExternalPower.Disconnected, .Connected] {
+            let start = no_comparison()
+            start.power = power
+            let code = n.to_i32()
+            let first = next_comparison(start, code, 1, power, true)
+            if first.step == .Idle {
+                let current = publish_limit(start, first, code, 1, true)
+                assert tracking_limit(current, power, true, first) == n
+            } else {
+                let middle = next_comparison(first, 120 + code, 1, power, true)
+                let last = next_comparison(middle, code, 1, power, true)
+                assert tracking_limit(n, power, true, last) == n
+            }
+        }
+    }
+}

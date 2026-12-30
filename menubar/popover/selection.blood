@@ -48,8 +48,8 @@ priv fn offered(n: u64) -> bool {
 // 200, 205, 210 and 215, which are 120 + an offered picker value) for a fresh
 // saved PowerUI reading outside the five picker choices. The reported value is
 // encoded outside the offered and sentinel ranges so no existing consumer can
-// treat it as a choice, review baseline, watch trend, alert target, reminder
-// target or charge-time estimate.
+// treat it as a choice or review baseline. Only tracking_limit can turn a
+// matching 75% reading into a separate monitoring target.
 priv const REPORTED_LIMIT_BASE: u64 = 1000u64
 priv const READ_REPORTED_OFFSET: i32 = 120i32
 priv const READ_REPORTED_MIN_CODE: i32 = 121i32

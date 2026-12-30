@@ -126,6 +126,10 @@ priv fn coach_initial_phase(mode: CoachMode) -> u8 {
     }
 }
 
+// Manual Sailing preset. These are prompts for the user, never saved limits.
+priv const SAIL_PRESET_LOW: u64 = 70u64
+priv const SAIL_PRESET_HIGH: u64 = 75u64
+
 /// Starts one bounded coaching session. Invalid bounds/thresholds return None.
 /// Starting is the caller's explicit action; no state is written anywhere.
 priv fn coach_start(

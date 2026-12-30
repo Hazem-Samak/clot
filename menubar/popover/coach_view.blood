@@ -19,6 +19,7 @@ namespace clot
 // Controls (all target the caller's observer):
 //   clotCoachMode:   NSPopUpButton, Sailing | Top Up | Discharge | Calibration | Heat Monitor
 //   clotCoachLow:    NSPopUpButton, 20%..90% in 5% steps (Sailing, Discharge, Calibration)
+//   clotCoachPreset: quiet button, prefill a 70–75% Sailing guide without starting it
 //   clotCoachHigh:   NSPopUpButton, 50%..100% in 5% steps (Sailing only)
 //   clotCoachHot:    NSPopUpButton, 30°C..45°C in 1°C steps (every mode)
 //   clotCoachToggle: push button, Start or Stop (always enabled)
@@ -641,7 +642,15 @@ priv fn coach_view(target: Obj, mode: i64, lower: u64, upper: u64, hot: u64, sta
     if show_upper {
         let upper_help = coach_upper_help()
         let popup_help = if active { COACH_LOCKED_HELP } else { upper_help }
-        if !coach_add_label(root, COACH_TEXT_X, current_top + COACH_ROW_LABEL_OFFSET, COACH_FIELD_LABEL_W, COACH_ROW_TITLE_H, coach_upper_label(), font_label, pal.text_primary, COACH_ALIGN_LEFT, upper_help) { return coach_discard(root) }
+        if !coach_add_label(root, COACH_TEXT_X, current_top + COACH_ROW_LABEL_OFFSET, 142.0f64, COACH_ROW_TITLE_H, coach_upper_label(), font_label, pal.text_primary, COACH_ALIGN_LEFT, upper_help) { return coach_discard(root) }
+        if !active && (lower != SAIL_PRESET_LOW || upper != SAIL_PRESET_HIGH) {
+            let .Some(preset) = onb_quiet_button("Use 70–75%", target, ClotSys.sel_register_name(c"clotCoachPreset:"),
+                font_button, pal.text_primary, "", "Use 70 to 75 percent Sailing reminders",
+                "Set plug-in at 70% and unplug at 75%. Choose Start when ready. Your saved limit stays unchanged.") else { return coach_discard(root) }
+            let frame = overview_rect(188.0f64, current_top + 9.0f64, 130.0f64, 26.0f64, COACH_HEIGHT)
+            OverviewSys.set_frame(preset, move frame)
+            OverviewSys.add_subview(root, preset)
+        }
         if !coach_percentage_popup(root, target, COACH_FIELD_POPUP_X, current_top + COACH_ROW_POPUP_OFFSET, config_enabled, ClotSys.sel_register_name(c"clotCoachHigh:"), coach_upper_a11y(), popup_help, font_label, 50u64, 5u64, 11u64, upper_index) { return coach_discard(root) }
         if row_index + 1u64 < row_count {
             if !coach_add_rule(root, current_top + COACH_ROW_RULE_OFFSET, pal) { return coach_discard(root) }

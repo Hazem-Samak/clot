@@ -7,8 +7,10 @@ and [charging capability table](charge-management.md) for what ships.
 ## Next decisions
 
 1. **Reliable charge control.** Establish independent readback and recovery
-   before widening the guarded AC change. The separate 75% experiment left
-   cutoff from below and restoration to 85% unverified. No automatic restore.
+   before widening the guarded AC change. The [75% trial](charge-management.md#monitoring-75)
+   showed cutoff and manual recovery on one Mac. Validate Preview monitoring
+   separately. Setting 75% in the app still needs a safe authorization path,
+   crash recovery and repeatable independent checks. No automatic restore.
 2. **Useful automation.** Keep guided sessions usable while investigating
    ownership, cancellation and OS-enforced expiry for a true one-time Top Up,
    pause/resume, thermal intervention and bounded discharge. Tie simulations
