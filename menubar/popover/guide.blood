@@ -135,6 +135,8 @@ priv fn relative_charge_state(reading: BatteryReading, current: u64, view_only: 
     "${state} · ${difference} ${unit} ${direction} ${current}%"
 }
 
+priv const VERIFY_LIMIT_STATUS: str = "Verifying save · Keep this open"
+
 /// One line of picker guidance: caller hints win, then loading, availability,
 /// valid change, 100% target, lowering, and other raises.
 priv fn limit_guidance(current: u64, selection: u64, hint: str) -> str {

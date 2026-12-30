@@ -6,7 +6,7 @@ and [charging capability table](charge-management.md) for what ships.
 
 ## Next decisions
 
-1. **Reliable charge control.** Validate the [AC verification and recovery flow](testing.md#supervised-charge-review)
+1. **Reliable charge control.** Validate [verification and recovery on both power sources](testing.md#supervised-charge-review)
    before widening the guarded AC change. The [75% trial](charge-management.md#monitoring-75)
    showed cutoff and manual recovery on one Mac. Validate Preview monitoring
    separately. Setting 75% in the app still needs a safe authorization path,

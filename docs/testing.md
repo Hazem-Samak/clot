@@ -95,6 +95,12 @@ approval. A missing prerequisite means skip the case.
    with Battery Settings and record the actual charging state separately.
    A match does not prove cutoff. Observe a hold only within the agreed
    time window.
+4. **Battery review.** With separate approval for a particular change
+   within 80–95%, disconnect external power, refresh and check the baseline.
+   Review and confirm once. Stay on battery, reopen the popover and compare
+   the requested and saved percentages with Battery Settings. Only after
+   verification, if approved, reconnect and refresh to check registration.
+   Keep 100% and all interruption cases synthetic.
 
 If you already have a recovery warning, skip the edit cases. With separate
 approval for observation, use **⌘I → Check saved limit** on AC and compare

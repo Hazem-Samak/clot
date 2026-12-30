@@ -30,7 +30,7 @@ Package {
             "CFNumberGetValue",
             "fixture_clock", "fixture_register", "fixture_check", "fixture_state", "fixture_cancel",
             "fixture_begin", "fixture_parent", "fixture_battery", "fixture_pick",
-            "fixture_confirm", "fixture_finish"
+            "fixture_confirm", "fixture_notice", "fixture_finish"
         ]
         macos: Link {
             c_sources: ["fake.m"]

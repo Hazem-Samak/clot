@@ -8,7 +8,7 @@ adds optional controls. These results apply to Mac16,12, arm64, macOS 27.3
 | Goal | What works today | What needs verification |
 | --- | --- | --- |
 | Hold a limit after quitting | macOS retains the native setting. Separate trials observed charging stopped at 75%, 80% and 85%. | Repeatability, prolonged holds, restart and other settings. |
-| Change a limit | Review an edit on battery, or check 80% → 85% on AC when offered. | Live verification of the new AC review and other AC transitions. |
+| Change a limit | Review an edit on battery, or check 80% → 85% on AC when offered. Reopen on the same power source to verify. | Live verification of both review paths and other AC transitions. |
 | Pick two thresholds | [Guided Sailing](../menubar/README.md#charging-sessions) estimates time to a threshold and flags lower saved limits on AC. Plug-in and unplug reminders remain independent. | Automatic pause/resume, including below 80%. |
 | Charge to full once | Use the macOS battery menu's **Charge to Full Now** when offered. | An in-app override with verified expiration. Choosing 100% in the picker changes the saved target and has only been simulated. |
 | Watch heat | Temperature display, optional charging alerts and a warning in the open popover. | Reliable pause and recovery under thermal pressure. |
@@ -16,6 +16,24 @@ adds optional controls. These results apply to Mac16,12, arm64, macOS 27.3
 | Plan charging | Three recurring [guided sessions](../menubar/README.md#scheduled-sessions), three [scheduled reminders](../menubar/README.md#schedules) and a separate [Charge Reminder](../menubar/README.md#charge-reminder) with an optional goal. | Live guide timing and scheduled changes to physical charging. |
 | Discharge while plugged in | The manual Discharge guide estimates time to the reserve on battery. Lowering a saved limit can affect battery use on AC. | A separately owned session with a safe floor, expiry and confirmed stop. |
 | Explain charging above the limit | The preview guide (⌘I) explains possible causes and how to check the saved setting. | Clot cannot identify a calibration cycle or initiate one. |
+
+### Change a limit on battery
+
+Disconnect the charger and any powered dock. Open Preview and choose
+80%, 85%, 90% or 95%, then **Review…**. Check the proposed change before
+confirming. The 100% choice changes the persistent setting and has only
+been tested in simulation. Clot cannot select 75%.
+
+**After saving, stay on battery and reopen the popover.** Keep it open
+until the reading appears. The panel checks the saved value twice after
+the request. On reopen, a new reader checks it twice again. The result
+must match your selection before Clot removes the pending review marker.
+If you connect power, quit or close the popover during verification,
+[check Battery Settings](#if-a-change-is-unconfirmed) before another edit.
+
+This checks the saved setting. macOS can withdraw its registration on
+battery. To compare an 80–95% setting with registration, connect power
+after verification and refresh (⌘R). Check charging behavior separately.
 
 ### Check 80% → 85% on AC
 

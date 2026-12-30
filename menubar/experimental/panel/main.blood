@@ -92,11 +92,11 @@ priv fn bounded_change(expected: u8, target: u8, parent: i32, opened: u64, watch
     result
 }
 
-priv fn report_result(result: LimitResult, target: u8, ac_hold: bool) needs { DialogSys, std.Unsafe } {
+priv fn report_result(result: LimitResult, target: u8, route: ReviewRoute) needs { DialogSys, std.Unsafe } {
     match result {
         .Changed => {
             let title = "Saved limit: ${target}%"
-            show_notice(title, changed_notice_detail(ac_hold))
+            show_notice(title, changed_notice_detail(route))
         }
         .Unchanged => show_notice("Limit unchanged", "The selected limit is already in effect."),
         .Conflict => show_notice("The limit changed", "Clot left the newer setting alone. Reopen Charge Limit to review it."),
@@ -173,14 +173,14 @@ priv fn run_panel(inline_request: Option<ReviewRequest>, check_ac: bool) -> u8 n
             return 0u8
         }
         watch.hold = .Some(first)
-        return review_change(parent, request.baseline, request.target, request.opened, watch)
+        return review_change(parent, request.baseline, request.target, request.opened, watch, .HeldAC)
     }
     if !on_battery() {
         show_notice("Check your power source", "Clot could not verify battery-only power. Disconnect the charger and any powered dock. If this continues, use System Settings → Battery → Charging.")
         return 0u8
     }
     if inline_request is .Some(request) {
-        return review_change(parent, request.baseline, request.target, request.opened, watch)
+        return review_change(parent, request.baseline, request.target, request.opened, watch, .Battery)
     }
     let current = match bounded_read() {
         .Some(n) => n,
@@ -195,13 +195,15 @@ priv fn run_panel(inline_request: Option<ReviewRequest>, check_ac: bool) -> u8 n
         .Some(n) => n,
         .None => return 0u8,
     }
-    review_change(parent, current, target, opened, watch)
+    review_change(parent, current, target, opened, watch, .Standalone)
 }
 
 // Both pickers enter the same path. Never start a fresh clock on review.
-priv fn review_change(parent: i32, current: u8, target: u8, opened: u64, watch: PanelWatch) -> u8 needs { PanelSys, SafetySys, PowerCheckSys, ProbeSys, DialogSys, std.Unsafe } {
+priv fn review_change(parent: i32, current: u8, target: u8, opened: u64, watch: PanelWatch, route: ReviewRoute) -> u8 needs { PanelSys, SafetySys, PowerCheckSys, ProbeSys, DialogSys, std.Unsafe } {
     if limit_change_plan(current, target) != .Transition { return 0u8 }
-    let ac_hold = ac_hold_change(watch, current, target)
+    if route == .HeldAC {
+        if !ac_hold_change(watch, current, target) { return REQUEST_FAIL_CODE }
+    } else if watch.hold.is_some() { return REQUEST_FAIL_CODE }
     if !consent_still_valid(parent, opened, watch) {
         expired_notice()
         return 0u8
@@ -211,11 +213,11 @@ priv fn review_change(parent: i32, current: u8, target: u8, opened: u64, watch: 
     match limit_guard_change(current, target, bounded_read()) {
         .Proceed => {}
         .Conflict => {
-            report_result(.Conflict, target, ac_hold)
+            report_result(.Conflict, target, route)
             return 0u8
         }
         _ => {
-            report_result(.Unavailable, target, ac_hold)
+            report_result(.Unavailable, target, route)
             return 0u8
         }
     }
@@ -229,8 +231,8 @@ priv fn review_change(parent: i32, current: u8, target: u8, opened: u64, watch: 
         return 0u8
     }
     let result = bounded_change(current, target, parent, opened, watch)
-    report_result(result, target, ac_hold)
-    review_exit_code(result, ac_hold)
+    report_result(result, target, route)
+    review_exit_code(result, route)
 }
 
 pub fn main() -> u8 {

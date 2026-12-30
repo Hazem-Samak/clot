@@ -48,8 +48,9 @@ File checks cannot protect against every same-user edit or a compromised Mac.
 
 Only Preview bundles the unprivileged limit panel and registration reader.
 The panel depends on private macOS behavior restricted to the tested host.
-A confirmed setting can persist after quit. After a saved AC change,
-reopen Preview on AC to complete the independent registration check.
+A confirmed setting can persist after quit. Reopen the popover on the
+same power source to verify the saved value. On AC, Preview also requires
+matching macOS registration.
 An uncertain reply can mean that a change took effect. The read-only
 comparison in the recovery guide never clears the marker. Check Battery
 Settings before acknowledging the warning. Avoid retrying or deleting

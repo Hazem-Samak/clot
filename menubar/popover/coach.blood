@@ -151,7 +151,7 @@ priv fn coach_action(ptr: std.ffi.Ptr<u8>, cmd: Sel, sender: Obj) needs { PopSys
             c.session = .None
         } else {
             if p.surface.blocked || p.extension_busy || p.extension_task.raw != 0 ||
-                p.surface.review_held || ac_verify_pending(p.surface.ac_verify) {
+                p.surface.review_held || save_check_pending(p.surface.save_check) {
                 show_alert("Check your limit", "Finish any review, verify your saved limit and refresh Clot before starting a session.")
                 return
             }

@@ -6,6 +6,7 @@ priv extern service DialogSys {
     fn begin(scenario: i32, inline_review: i32) = "fixture_begin";
     fn pick() -> i32 = "fixture_pick";
     fn confirm() -> i32 = "fixture_confirm";
+    fn notice(kind: i32) = "fixture_notice";
     fn finish(code: u8) = "fixture_finish";
 }
 priv extern service PowerCheckSys {
@@ -25,7 +26,17 @@ priv fn session_safe(parent: i32) -> bool { parent == 7 }
 priv fn host_supported() -> bool { true }
 priv fn on_battery() -> bool needs { PowerCheckSys } { PowerCheckSys.battery() == 1 }
 priv fn start_dialog() -> bool { true }
-priv fn show_notice(title: str, detail: str) {}
+priv fn show_notice(title: str, detail: str) needs { DialogSys } {
+    if detail.contains("Stay on battery") {
+        DialogSys.notice(2)
+    } else if detail.contains("Reopen Clot on AC") {
+        DialogSys.notice(1)
+    } else if detail.contains("read back this setting") {
+        DialogSys.notice(0)
+    } else if title == "Check your charge limit" {
+        DialogSys.notice(3)
+    }
+}
 
 priv fn choose_limit(value: u8) -> Option<u8> needs { DialogSys } {
     if value == 80 && DialogSys.pick() == 1 { .Some(85u8) } else { .None }

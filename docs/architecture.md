@@ -41,11 +41,15 @@ target only after that check. The picker and review paths retain the encoded
 value and reject it. The manual Sailing preset uses separate session thresholds.
 `review_file.m` persists an interrupted review independently of History.
 The panel checks a successful setter response with two new clients.
-For a saved AC change, normal exit 5 requests independent verification
-by the parent. Only the matching AC review may accept this status. The
-parent retains its exclusive marker until a fresh saved–registered–saved
-check finishes at 85% on AC. Quitting loses the in-memory request and
-leaves the marker for manual recovery.
+For popover reviews, a normal exit of 5 reports an AC change and 6 a
+battery change. Exit 0 covers cancellation and other no-write outcomes.
+The parent binds each change to the original source and target and holds
+the marker through a new read on reopen. AC requires a saved–registered–saved
+match at 85%. Battery requires a new helper's paired saved readings to
+match the selected value. A source change, stale observation, wake or
+unexpected result invalidates verification. Quitting loses the in-memory
+request and leaves the marker for manual recovery.
+
 While blocked, a separate user action can reserve the pending marker
 and panel lock for a read-only comparison on AC. This path keeps its
 result separate from the picker and releases the reservation without

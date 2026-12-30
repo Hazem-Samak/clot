@@ -811,6 +811,24 @@ priv fn check_settings_fallback(target: Obj, blocked: bool, connected: bool, nam
     InspectSys.render(view, png)
 }
 
+priv fn check_verifying(target: Obj, plugged: bool, name: std.ffi.CStr, png: std.ffi.CStr) -> bool needs { ClotSys, PopSys, OverviewSys, InspectSys, std.mem.Arena } {
+    InspectSys.begin_case(name)
+    if !InspectSys.set_appearance(plugged) { return false }
+    let .Some(raw) = ClotSys.alloc(OverviewSys.nsview_cls()) else { return false }
+    let frame = overview_rect(0.0f64, 0.0f64, OVERVIEW_WIDTH, 12.0f64, 12.0f64)
+    let .Some(header) = OverviewSys.init_with_frame(raw, move frame) else { return false }
+    defer ClotSys.objc_release(header)
+    let .Some(view) = pop_content(header, target, 1, 0, VERIFY_LIMIT_STATUS, .Closed, plugged, false, false, .Hidden) else { return false }
+    defer ClotSys.objc_release(view)
+    InspectSys.check_tree(view, POP_WIDTH, PopSys.surface_bounds(view).size.height) &&
+        InspectSys.expect_text_count(view, cstr(VERIFY_LIMIT_STATUS), 1) &&
+        InspectSys.expect_segmented(view, c"80%|85%|90%|95%|100%", -1, 0, c"clotPick:") &&
+        InspectSys.expect_button(view, c"Review…", c"clotReview:", 0, c"", -1) &&
+        InspectSys.expect_help(view, c"clotReview:", cstr(VERIFY_LIMIT_STATUS)) &&
+        InspectSys.expect_action_count(view, c"clotCheckedLimit:", 0) &&
+        InspectSys.render(view, png)
+}
+
 // Blocked recovery diagnostic: present only while the recovery guide is open on AC
 // with an explicit recovery variant. The warning, picker lockout, Battery Settings
 // and separate acknowledgment stay intact; results stay inside the guide card.
@@ -1453,6 +1471,8 @@ priv fn run_checks() -> bool needs { ClotSys, PopSys, OverviewSys, SettingsSys, 
             ChargeNotes { review: "", session: "", heat: hot, limit: "", plan: "" }) { return false }
 
     let paused = BatteryReading { percentage: .Some(80u64), charging: .NotCharging, external_power: .Connected }
+    if !check_verifying(target, false, c"verify-battery", c"verify-battery.png") ||
+        !check_verifying(target, true, c"verify-ac", c"verify-ac.png") { return false }
     if !check_charge_controls(true, target, paused, AC_CHECK_STATUS, c"guide-at", c"guide-at.png") ||
         !check_charge_controls(true, target, reading(80, true), "Charging · At 80% limit", c"guide-charging", c"guide-charging.png") ||
         !check_charge_controls(true, target, reading(81, true), "Charging · 1 point above 80%", c"guide-above", c"guide-above.png") ||

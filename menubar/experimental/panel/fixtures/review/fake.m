@@ -30,6 +30,7 @@ static int scenario, inlineReview, registers, checks, cancels, snapshots;
 static int picks, confirmations, clients, live, writes, clientAttempts;
 static bool interrupted, locked;
 static int waits, fullRegistered, fullCancelled, fullChecks, fullStates;
+static int notices, lastNotice;
 
 #define CHECK(expr) do { if (!(expr)) { \
     fprintf(stderr, "Review fixture failed at %d (scenario %d, popover %d)\n", \
@@ -45,6 +46,8 @@ void fixture_begin(int test, int fromPopover) {
     inlineReview = fromPopover;
     registers = checks = cancels = snapshots = 0;
     picks = confirmations = clients = live = writes = clientAttempts = 0;
+    notices = 0;
+    lastNotice = -1;
     interrupted = false;
 }
 
@@ -67,6 +70,11 @@ int fixture_lock(void) {
 void fixture_unlock(int fd) {
     CHECK(fd == 98 && locked && !live);
     locked = false;
+}
+void fixture_notice(int kind) {
+    CHECK(kind >= 0 && kind <= 3);
+    notices++;
+    lastNotice = kind;
 }
 uint32_t fixture_wait(uint32_t seconds) {
     CHECK(locked && inlineReview == 2 && checks == 2 && !cancels && !confirmations);
@@ -279,8 +287,18 @@ void fixture_finish(uint8_t code) {
     if (scenario == Success) CHECK(fullChecks == 6 && checks == 6 + ac);
     bool verifiedChange = !ambiguous && (scenario == Success || scenario == CancelError ||
                                          (scenario == DeclinedPicker && inlineReview));
-    uint8_t expectedCode = ambiguous ? 1 : (verifiedChange && ac ? 5 : 0);
+    // Held AC keeps 5; popover --review on battery reports 6; the standalone
+    // picker stays 0. Unconfirmed remains 1 and cancellation remains 0.
+    uint8_t changedCode = ac ? 5 : (inlineReview == 1 ? 6 : 0);
+    uint8_t expectedCode = ambiguous ? 1 : (verifiedChange ? changedCode : 0);
     CHECK(code == expectedCode);
+    if (verifiedChange) {
+        int expectedNotice = ac ? 1 : (inlineReview == 1 ? 2 : 0);
+        CHECK(notices == 1 && lastNotice == expectedNotice);
+    }
+    if (ambiguous) CHECK(notices == 1 && lastNotice == 3);
+    if (scenario == Declined) CHECK(!writes && code == 0 && notices == 0);
+    if (scenario == DeclinedPicker && !inlineReview) CHECK(!writes && code == 0 && notices == 0);
     if (scenario == RegisterError || scenario == InvalidToken) {
         CHECK(!checks && !cancels && !clients && !snapshots && !writes && !confirmations);
         return;

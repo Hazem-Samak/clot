@@ -115,7 +115,7 @@ priv fn routine_tick(ptr: std.ffi.Ptr<u8>) needs { ClotSys, PopSys, SettingsSys,
     let minute = routine_now()
     let available = !coach_running(p.surface.coaching) && !p.state.stale &&
         !p.surface.blocked && !p.extension_busy && p.extension_task.raw == 0 &&
-        !p.surface.review_held && !ac_verify_pending(p.surface.ac_verify)
+        !p.surface.review_held && !save_check_pending(p.surface.save_check)
     let r = p.surface.routines
     let slot = routine_take(r.items, mut r.seen, minute, available, p.surface.pack_supported)
     if slot is .Some(index) {

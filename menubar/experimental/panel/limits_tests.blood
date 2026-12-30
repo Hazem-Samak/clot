@@ -423,21 +423,26 @@ test "verification rejects every unoffered target even with matching readback" {
     assert limit_verify_change(1u8, 0u64, 1u8, opts, 0u64, 1u64, 0u64, 255u8, 255u8) == LimitResult.Unconfirmed
 }
 
-test "only ambiguous Unconfirmed fails and only held AC Changed exits 5" {
-    assert review_exit_code(LimitResult.Changed, false) == 0u8
-    assert review_exit_code(LimitResult.Unchanged, false) == 0u8
-    assert review_exit_code(LimitResult.Conflict, false) == 0u8
-    assert review_exit_code(LimitResult.Unavailable, false) == 0u8
-    assert review_exit_code(LimitResult.Unconfirmed, false) == REVIEW_UNCONFIRMED_EXIT
-    assert review_exit_code(LimitResult.Changed, true) == AC_CHANGED_EXIT
-    assert review_exit_code(LimitResult.Unchanged, true) == 0u8
-    assert review_exit_code(LimitResult.Conflict, true) == 0u8
-    assert review_exit_code(LimitResult.Unavailable, true) == 0u8
-    assert review_exit_code(LimitResult.Unconfirmed, true) == REVIEW_UNCONFIRMED_EXIT
+test "Unconfirmed fails and Changed separates battery review, held AC and standalone" {
+    assert review_exit_code(.Changed, .Standalone) == 0u8
+    assert review_exit_code(.Changed, .Battery) == BATTERY_CHANGED_EXIT
+    assert review_exit_code(.Changed, .HeldAC) == AC_CHANGED_EXIT
+    for route in [ReviewRoute.Standalone, .Battery, .HeldAC] {
+        assert review_exit_code(.Unchanged, route) == 0u8
+        assert review_exit_code(.Conflict, route) == 0u8
+        assert review_exit_code(.Unavailable, route) == 0u8
+        assert review_exit_code(.Unconfirmed, route) == REVIEW_UNCONFIRMED_EXIT
+    }
     assert AC_CHANGED_EXIT == 5u8
+    assert BATTERY_CHANGED_EXIT == 6u8
+    assert AC_CHANGED_EXIT != BATTERY_CHANGED_EXIT
     assert AC_CHANGED_EXIT != 0u8
     assert AC_CHANGED_EXIT != REVIEW_UNCONFIRMED_EXIT
+    assert BATTERY_CHANGED_EXIT != 0u8
+    assert BATTERY_CHANGED_EXIT != REVIEW_UNCONFIRMED_EXIT
+    assert BATTERY_CHANGED_EXIT != 2u8
     assert !selectable_limit(AC_CHANGED_EXIT)
+    assert !selectable_limit(BATTERY_CHANGED_EXIT)
 }
 
 test "AC changed exit context requires a hold on exactly 80 to 85" {
@@ -461,19 +466,34 @@ test "AC changed exit context requires a hold on exactly 80 to 85" {
     assert !ac_hold_change(held, 90u8, 85u8)
 }
 
-test "AC change notice names saved readback, reopen registration and interruption warning" {
-    let ac = changed_notice_detail(true)
+test "changed notice preserves standalone and AC, battery review tells stay on battery and reopen" {
+    let ac = changed_notice_detail(.HeldAC)
     assert ac.contains("saved")
     assert ac.contains("read back")
     assert ac.contains("Reopen Clot on AC")
     assert ac.contains("macOS registration")
     assert ac.contains("interrupted")
     assert ac.contains("System Settings")
-    let battery = changed_notice_detail(false)
+
+    let battery = changed_notice_detail(.Battery)
+    assert battery.contains("saved")
     assert battery.contains("read back")
+    assert battery.contains("Stay on battery")
+    assert battery.contains("reopen Clot")
+    assert battery.contains("finish checking")
+    assert battery.contains("verify the limit")
+    assert battery.contains("System Settings")
+    assert battery.contains("interrupted")
     assert !battery.contains("Reopen Clot on AC")
     assert !battery.contains("macOS registration")
-    assert !battery.contains("interrupted")
+
+    let standalone = changed_notice_detail(.Standalone)
+    assert standalone == "Clot read back this setting. Charging may vary. You can change it in System Settings → Battery → Charging."
+    assert standalone.contains("read back")
+    assert !standalone.contains("Stay on battery")
+    assert !standalone.contains("Reopen Clot on AC")
+    assert !standalone.contains("macOS registration")
+    assert !standalone.contains("interrupted")
 }
 
 test "two fresh verification clients must both confirm Changed" {

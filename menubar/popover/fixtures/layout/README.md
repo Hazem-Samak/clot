@@ -56,7 +56,9 @@ from the production sources below (never `build/`), and removes it on exit.
   guide distinguishes charging at the limit, a stopped battery at the
   limit and a reading above it,
   that the Settings shortcut has no Return key and that only the eligible
-  unplugged view offers Review. In recovery, verify that a prior selection
+  unplugged view offers Review. During verification on either source,
+  check the progress message, empty picker and disabled review button.
+  In recovery, verify that a prior selection
   disappears and that the button opens Battery Settings on either power
   source. Check that the optional recovery comparison remains separate
   from both acknowledgement and editing. The fixture checks the

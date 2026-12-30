@@ -220,9 +220,9 @@ test "ordinary limits retain their monitoring rules on battery and AC" {
 
 
 test "panel exit classification accepts code 5 only for fresh active AC 85 review" {
-    let ac = launch_ac_review(.Connected, AC_CHECK_TO)
+    let ac = review_launch(.Connected, AC_CHECK_TO)
     let trace = ReviewTrace { target: AC_CHECK_TO, observed: 0 }
-    assert !no_ac_review().active && no_ac_review().power == .Unknown && no_ac_review().target == 0
+    assert !no_review_launch().active && no_review_launch().power == .Unknown && no_review_launch().target == 0
     assert ac.active && ac.power == .Connected && ac.target == AC_CHECK_TO
     for raw in 0..257 {
         let code = raw.to_i32()
@@ -240,13 +240,13 @@ test "panel exit classification accepts code 5 only for fresh active AC 85 revie
     assert review_outcome(ac, trace, false, 5, 2, .Connected, false, true) == .Uncertain
     assert review_outcome(ac, trace, false, 5, 0, .Connected, false, true) == .Uncertain
     assert review_outcome(ac, trace, false, 5, -1, .Connected, false, true) == .Uncertain
-    assert review_outcome(no_ac_review(), trace, false, 5, 1, .Connected, false, true) == .Uncertain
+    assert review_outcome(no_review_launch(), trace, false, 5, 1, .Connected, false, true) == .Uncertain
     for review in [
-        launch_ac_review(.Disconnected, 85u64),
-        launch_ac_review(.Unknown, 85u64),
-        launch_ac_review(.Connected, 80u64),
-        launch_ac_review(.Connected, 100u64),
-        launch_ac_review(.Connected, 0u64),
+        review_launch(.Disconnected, 85u64),
+        review_launch(.Unknown, 85u64),
+        review_launch(.Connected, 80u64),
+        review_launch(.Connected, 100u64),
+        review_launch(.Connected, 0u64),
     ] {
         assert review_outcome(review, trace, false, 5, 1, .Connected, false, true) == .Uncertain
     }
@@ -264,94 +264,94 @@ test "panel exit classification accepts code 5 only for fresh active AC 85 revie
     }
     assert review_outcome(ac, trace, false, 5, 1, .Connected, true, true) == .Uncertain
     assert review_outcome(ac, trace, false, 5, 1, .Connected, false, false) == .Uncertain
-    assert !ac_review_source_current(no_ac_review(), .Connected, false)
-    assert ac_review_source_current(ac, .Connected, false)
-    assert !ac_review_source_current(ac, .Connected, true)
-    assert !ac_review_source_current(ac, .Disconnected, false)
-    assert !ac_review_source_current(launch_ac_review(.Disconnected, 85u64), .Disconnected, false)
-    assert !ac_review_source_current(launch_ac_review(.Unknown, 85u64), .Unknown, false)
+    assert !review_source_current(no_review_launch(), .Connected, false)
+    assert review_source_current(ac, .Connected, false)
+    assert !review_source_current(ac, .Connected, true)
+    assert !review_source_current(ac, .Disconnected, false)
+    assert review_source_current(review_launch(.Disconnected, 85u64), .Disconnected, false)
+    assert !review_source_current(review_launch(.Unknown, 85u64), .Unknown, false)
     assert review_observation_text(ReviewTrace { target: 100, observed: 85 }, true) == "Review goal 100% · Read back 85%"
 }
 
 test "confirmation arms the held marker and verification starts only on fresh same AC context" {
-    let ac = launch_ac_review(.Connected, AC_CHECK_TO)
-    let verify = arm_ac_verify(ac)
+    let ac = review_launch(.Connected, AC_CHECK_TO)
+    let verify = arm_save_check(ac)
     let trace = ReviewTrace { target: AC_CHECK_TO, observed: 0 }
     assert verify.phase == .AwaitingOpen && verify.power == .Connected && verify.target == AC_CHECK_TO
-    assert ac_verify_pending(verify)
-    assert !ac_verify_pending(no_ac_verify()) && no_ac_verify().phase == .None
-    assert ac_verify_start(verify, trace, .Connected, false, true, false, true)
-    assert ac_verify_source_current(verify, .Connected, false)
-    assert !ac_verify_source_current(no_ac_verify(), .Connected, false)
-    assert !ac_verify_source_current(verify, .Connected, true)
-    assert !ac_verify_source_current(verify, .Disconnected, false)
+    assert save_check_pending(verify)
+    assert !save_check_pending(no_save_check()) && no_save_check().phase == .None
+    assert save_check_start(verify, trace, .Connected, false, true, false, true)
+    assert save_check_source_current(verify, .Connected, false)
+    assert !save_check_source_current(no_save_check(), .Connected, false)
+    assert !save_check_source_current(verify, .Connected, true)
+    assert !save_check_source_current(verify, .Disconnected, false)
     for power in [ExternalPower.Disconnected, ExternalPower.Unknown] {
-        assert !ac_verify_start(verify, trace, power, false, true, false, true)
+        assert !save_check_start(verify, trace, power, false, true, false, true)
     }
-    assert !ac_verify_start(verify, trace, .Connected, true, true, false, true)
-    assert !ac_verify_start(verify, trace, .Connected, false, false, false, true)
-    assert !ac_verify_start(verify, trace, .Connected, false, true, true, true)
-    assert !ac_verify_start(verify, trace, .Connected, false, true, false, false)
+    assert !save_check_start(verify, trace, .Connected, true, true, false, true)
+    assert !save_check_start(verify, trace, .Connected, false, false, false, true)
+    assert !save_check_start(verify, trace, .Connected, false, true, true, true)
+    assert !save_check_start(verify, trace, .Connected, false, true, false, false)
     let checking = verify
     checking.phase = .Checking
-    assert !ac_verify_start(checking, trace, .Connected, false, true, false, true)
+    assert !save_check_start(checking, trace, .Connected, false, true, false, true)
     let none = verify
     none.phase = .None
-    assert !ac_verify_start(none, trace, .Connected, false, true, false, true)
+    assert !save_check_start(none, trace, .Connected, false, true, false, true)
     for bad_trace in [
         ReviewTrace { target: 80u64, observed: 0u64 },
         ReviewTrace { target: 85u64, observed: 1u64 },
         empty_review_trace(),
     ] {
-        assert !ac_verify_start(verify, bad_trace, .Connected, false, true, false, true)
+        assert !save_check_start(verify, bad_trace, .Connected, false, true, false, true)
     }
     let bad_power = verify
-    bad_power.power = .Disconnected
-    assert !ac_verify_start(bad_power, trace, .Disconnected, false, true, false, true)
+    bad_power.power = .Unknown
+    assert !save_check_start(bad_power, trace, .Unknown, false, true, false, true)
     let bad_target = verify
     bad_target.target = 80
-    assert !ac_verify_start(bad_target, trace, .Connected, false, true, false, true)
+    assert !save_check_start(bad_target, trace, .Connected, false, true, false, true)
 }
 
 test "verification requires fresh PowerUI registration PowerUI checked 85 before marker removal" {
-    let ac = launch_ac_review(.Connected, AC_CHECK_TO)
-    let verify = arm_ac_verify(ac)
+    let ac = review_launch(.Connected, AC_CHECK_TO)
+    let verify = arm_save_check(ac)
     verify.phase = .Checking
     let trace = ReviewTrace { target: AC_CHECK_TO, observed: 0 }
     let start = no_comparison()
     start.power = .Connected
     let first = next_comparison(start, 85, 1, .Connected, true)
     assert first.step == .Registration && first.saved == 85 && !first.manual
-    assert ac_verify_result(verify, trace, start, first, 85, 1, .Connected, true, 0) == .Continue
+    assert save_check_result(verify, trace, start, first, 85, 1, .Connected, true, 0) == .Continue
     let reg = next_comparison(first, 205, 1, .Connected, true)
     assert reg.step == .Confirm && reg.saved == 85 && reg.registration == .Level(85)
-    assert ac_verify_result(verify, trace, first, reg, 205, 1, .Connected, true, 0) == .Continue
+    assert save_check_result(verify, trace, first, reg, 205, 1, .Connected, true, 0) == .Continue
     let done = next_comparison(reg, 85, 1, .Connected, true)
     let value = publish_limit(reg, done, 85, 1, true)
     assert done.step == .Finished && value == 85 && checked_ac_limit(done, 85)
-    assert ac_verify_result(verify, trace, reg, done, 85, 1, .Connected, true, value) == .Ready
+    assert save_check_result(verify, trace, reg, done, 85, 1, .Connected, true, value) == .Ready
 
     // The first fresh PowerUI read must already be 85.
     for raw in 0..257 {
         if raw == 85 { continue }
         let bad_first = next_comparison(start, raw.to_i32(), 1, .Connected, true)
-        assert ac_verify_result(verify, trace, start, bad_first, raw.to_i32(), 1, .Connected, true, 0) == .Failed
+        assert save_check_result(verify, trace, start, bad_first, raw.to_i32(), 1, .Connected, true, 0) == .Failed
     }
-    assert ac_verify_result(verify, trace, start, first, 85, 2, .Connected, true, 0) == .Failed
-    assert ac_verify_result(verify, trace, start, first, 85, 1, .Connected, true, 85) == .Failed
-    assert ac_verify_result(verify, trace, start, first, 85, 1, .Connected, false, 0) == .Failed
-    assert ac_verify_result(verify, trace, start, first, 85, 1, .Disconnected, true, 0) == .Failed
+    assert save_check_result(verify, trace, start, first, 85, 2, .Connected, true, 0) == .Failed
+    assert save_check_result(verify, trace, start, first, 85, 1, .Connected, true, 85) == .Failed
+    assert save_check_result(verify, trace, start, first, 85, 1, .Connected, false, 0) == .Failed
+    assert save_check_result(verify, trace, start, first, 85, 1, .Disconnected, true, 0) == .Failed
 
     // The registration reader may pass or veto, but only 85 can finish checked.
     for raw in 0..257 {
         let code = raw.to_i32()
         let confirm = next_comparison(first, code, 1, .Connected, true)
         assert confirm.step == .Confirm && confirm.saved == 85
-        assert ac_verify_result(verify, trace, first, confirm, code, 1, .Connected, true, 0) == .Continue
-        assert ac_verify_result(verify, trace, first, confirm, code, 2, .Connected, true, 0) == .Failed
+        assert save_check_result(verify, trace, first, confirm, code, 1, .Connected, true, 0) == .Continue
+        assert save_check_result(verify, trace, first, confirm, code, 2, .Connected, true, 0) == .Failed
         let final = next_comparison(confirm, 85, 1, .Connected, true)
         let published = publish_limit(confirm, final, 85, 1, true)
-        let step = ac_verify_result(verify, trace, confirm, final, 85, 1, .Connected, true, published)
+        let step = save_check_result(verify, trace, confirm, final, 85, 1, .Connected, true, published)
         assert (step == .Ready) == (raw == 205)
         if raw != 205 { assert step == .Failed }
         assert (published == 85) == (raw == 205)
@@ -362,49 +362,274 @@ test "verification requires fresh PowerUI registration PowerUI checked 85 before
         let code = raw.to_i32()
         let final = next_comparison(reg, code, 1, .Connected, true)
         let published = publish_limit(reg, final, code, 1, true)
-        let step = ac_verify_result(verify, trace, reg, final, code, 1, .Connected, true, published)
+        let step = save_check_result(verify, trace, reg, final, code, 1, .Connected, true, published)
         assert (step == .Ready) == (raw == 85)
         if raw != 85 { assert step == .Failed }
         assert (published == 85) == (raw == 85)
-        assert ac_verify_result(verify, trace, reg, final, code, 2, .Connected, true, published) == .Failed
+        assert save_check_result(verify, trace, reg, final, code, 2, .Connected, true, published) == .Failed
     }
-    assert ac_verify_result(verify, trace, reg, done, 85, 1, .Connected, false, 85) == .Failed
-    assert ac_verify_result(verify, trace, reg, done, 85, 1, .Disconnected, true, 85) == .Failed
-    assert ac_verify_result(verify, trace, reg, done, 85, 1, .Unknown, true, 85) == .Failed
-    assert ac_verify_result(verify, trace, reg, done, 85, 1, .Connected, true, 0) == .Failed
-    assert ac_verify_result(verify, trace, reg, done, 85, 1, .Connected, true, 80) == .Failed
-    assert ac_verify_result(verify, trace, reg, done, 84, 1, .Connected, true, 85) == .Failed
+    assert save_check_result(verify, trace, reg, done, 85, 1, .Connected, false, 85) == .Failed
+    assert save_check_result(verify, trace, reg, done, 85, 1, .Disconnected, true, 85) == .Failed
+    assert save_check_result(verify, trace, reg, done, 85, 1, .Unknown, true, 85) == .Failed
+    assert save_check_result(verify, trace, reg, done, 85, 1, .Connected, true, 0) == .Failed
+    assert save_check_result(verify, trace, reg, done, 85, 1, .Connected, true, 80) == .Failed
+    assert save_check_result(verify, trace, reg, done, 84, 1, .Connected, true, 85) == .Failed
     let manual_next = done
     manual_next.manual = true
-    assert ac_verify_result(verify, trace, reg, manual_next, 85, 1, .Connected, true, 85) == .Failed
+    assert save_check_result(verify, trace, reg, manual_next, 85, 1, .Connected, true, 85) == .Failed
     let manual_prior = reg
     manual_prior.manual = true
-    assert ac_verify_result(verify, trace, manual_prior, done, 85, 1, .Connected, true, 85) == .Failed
+    assert save_check_result(verify, trace, manual_prior, done, 85, 1, .Connected, true, 85) == .Failed
     let wrong_trace = trace
     wrong_trace.observed = 85
-    assert ac_verify_result(verify, wrong_trace, reg, done, 85, 1, .Connected, true, 85) == .Failed
+    assert save_check_result(verify, wrong_trace, reg, done, 85, 1, .Connected, true, 85) == .Failed
     let wrong_target = trace
     wrong_target.target = 80
-    assert ac_verify_result(verify, wrong_target, reg, done, 85, 1, .Connected, true, 85) == .Failed
+    assert save_check_result(verify, wrong_target, reg, done, 85, 1, .Connected, true, 85) == .Failed
     let waiting = verify
     waiting.phase = .AwaitingOpen
-    assert ac_verify_result(waiting, trace, reg, done, 85, 1, .Connected, true, 85) == .Failed
+    assert save_check_result(waiting, trace, reg, done, 85, 1, .Connected, true, 85) == .Failed
     let bad_verify = verify
     bad_verify.power = .Disconnected
-    assert ac_verify_result(bad_verify, trace, reg, done, 85, 1, .Connected, true, 85) == .Failed
+    assert save_check_result(bad_verify, trace, reg, done, 85, 1, .Connected, true, 85) == .Failed
     let bad_target_verify = verify
     bad_target_verify.target = 80
-    assert ac_verify_result(bad_target_verify, trace, reg, done, 85, 1, .Connected, true, 85) == .Failed
-    assert ac_verify_result(verify, trace, start, done, 85, 1, .Connected, true, 85) == .Failed
-    assert ac_verify_result(verify, trace, reg, first, 85, 1, .Connected, true, 85) == .Failed
+    assert save_check_result(bad_target_verify, trace, reg, done, 85, 1, .Connected, true, 85) == .Failed
+    assert save_check_result(verify, trace, start, done, 85, 1, .Connected, true, 85) == .Failed
+    assert save_check_result(verify, trace, reg, first, 85, 1, .Connected, true, 85) == .Failed
 
     // Marker removal is required before publishing.
-    assert ac_verify_can_publish(.Ready, true)
-    assert !ac_verify_can_publish(.Ready, false)
-    assert !ac_verify_can_publish(.Continue, true)
-    assert !ac_verify_can_publish(.Continue, false)
-    assert !ac_verify_can_publish(.Failed, true)
-    assert !ac_verify_can_publish(.Failed, false)
+    assert save_check_can_publish(.Ready, true)
+    assert !save_check_can_publish(.Ready, false)
+    assert !save_check_can_publish(.Continue, true)
+    assert !save_check_can_publish(.Continue, false)
+    assert !save_check_can_publish(.Failed, true)
+    assert !save_check_can_publish(.Failed, false)
+}
+
+test "battery review exit classifies status 6 only for fresh same-source offered target" {
+    assert REVIEW_EXIT_AC_CHANGED == 5i32
+    assert REVIEW_EXIT_BATTERY_CHANGED == 6i32
+    for target in [80u64, 85, 90, 95, 100] {
+        let review = review_launch(.Disconnected, target)
+        let trace = ReviewTrace { target: target, observed: 0 }
+        assert review.active && review.power == .Disconnected && review.target == target
+        assert review_source_current(review, .Disconnected, false)
+        assert !review_source_current(review, .Disconnected, true)
+        assert !review_source_current(review, .Connected, false)
+        assert !review_source_current(review, .Unknown, false)
+        for raw in 0..257 {
+            let code = raw.to_i32()
+            let outcome = review_outcome(review, trace, false, code, 1, .Disconnected, false, true)
+            if code == 0 {
+                assert outcome == .Normal
+            } else if code == 6 {
+                assert outcome == .BatteryChanged
+            } else {
+                assert outcome == .Uncertain
+            }
+            assert review_outcome(review, trace, true, code, 1, .Disconnected, false, true) == .Uncertain
+        }
+        assert review_outcome(review, trace, false, 6, 2, .Disconnected, false, true) == .Uncertain
+        assert review_outcome(review, trace, false, 6, 0, .Disconnected, false, true) == .Uncertain
+        assert review_outcome(review, trace, false, 6, -1, .Disconnected, false, true) == .Uncertain
+        assert review_outcome(review, trace, false, 6, 1, .Connected, false, true) == .Uncertain
+        assert review_outcome(review, trace, false, 6, 1, .Unknown, false, true) == .Uncertain
+        assert review_outcome(review, trace, false, 6, 1, .Disconnected, true, true) == .Uncertain
+        assert review_outcome(review, trace, false, 6, 1, .Disconnected, false, false) == .Uncertain
+        assert review_outcome(review, trace, false, 5, 1, .Disconnected, false, true) == .Uncertain
+        let ac = review_launch(.Connected, target)
+        assert review_outcome(ac, trace, false, 6, 1, .Connected, false, true) == .Uncertain
+        let other: u64 = if target == 80u64 { 85u64 } else { 80u64 }
+        let wrong_trace = ReviewTrace { target: other, observed: 0 }
+        assert review_outcome(review, wrong_trace, false, 6, 1, .Disconnected, false, true) == .Uncertain
+        let observed_trace = ReviewTrace { target: target, observed: target }
+        assert review_outcome(review, observed_trace, false, 6, 1, .Disconnected, false, true) == .Uncertain
+        let observed_one = ReviewTrace { target: target, observed: 1 }
+        assert review_outcome(review, observed_one, false, 6, 1, .Disconnected, false, true) == .Uncertain
+    }
+    for bad_target in [0u64, 1, 75, 79, 81, 99, 101, 255] {
+        let review = review_launch(.Disconnected, bad_target)
+        let trace = ReviewTrace { target: bad_target, observed: 0 }
+        assert review_outcome(review, trace, false, 6, 1, .Disconnected, false, true) == .Uncertain
+    }
+    let trace85 = ReviewTrace { target: 85, observed: 0 }
+    assert review_outcome(no_review_launch(), trace85, false, 6, 1, .Unknown, false, true) == .Uncertain
+    let inactive = ReviewLaunch { active: false, power: .Disconnected, target: 85 }
+    assert !review_source_current(inactive, .Disconnected, false)
+    assert review_outcome(inactive, trace85, false, 6, 1, .Disconnected, false, true) == .Uncertain
+    assert !review_source_current(review_launch(.Unknown, 85u64), .Unknown, false)
+    assert review_outcome(review_launch(.Unknown, 85u64), trace85, false, 6, 1, .Unknown, false, true) == .Uncertain
+    let review = review_launch(.Disconnected, 90)
+    let trace = ReviewTrace { target: 90, observed: 0 }
+    assert review_outcome(review, trace, false, 0, 1, .Connected, true, false) == .Normal
+    assert review_outcome(review, trace, false, 0, 1, .Unknown, true, false) == .Normal
+}
+
+test "battery verification starts only on fresh same-source offered target" {
+    for target in [80u64, 85, 90, 95, 100] {
+        let review = review_launch(.Disconnected, target)
+        let verify = arm_save_check(review)
+        let trace = ReviewTrace { target: target, observed: 0 }
+        assert verify.phase == .AwaitingOpen && verify.power == .Disconnected && verify.target == target
+        assert save_check_pending(verify)
+        assert save_check_start(verify, trace, .Disconnected, false, true, false, true)
+        assert save_check_source_current(verify, .Disconnected, false)
+        assert !save_check_source_current(verify, .Disconnected, true)
+        assert !save_check_source_current(verify, .Connected, false)
+        assert !save_check_source_current(verify, .Unknown, false)
+        assert !save_check_start(verify, trace, .Connected, false, true, false, true)
+        assert !save_check_start(verify, trace, .Unknown, false, true, false, true)
+        assert !save_check_start(verify, trace, .Disconnected, true, true, false, true)
+        assert !save_check_start(verify, trace, .Disconnected, false, false, false, true)
+        assert !save_check_start(verify, trace, .Disconnected, false, true, true, true)
+        assert !save_check_start(verify, trace, .Disconnected, false, true, false, false)
+        let checking = verify
+        checking.phase = .Checking
+        assert !save_check_start(checking, trace, .Disconnected, false, true, false, true)
+        let none = verify
+        none.phase = .None
+        assert !save_check_start(none, trace, .Disconnected, false, true, false, true)
+        let other: u64 = if target == 80u64 { 85u64 } else { 80u64 }
+        for bad_trace in [
+            ReviewTrace { target: other, observed: 0 },
+            ReviewTrace { target: target, observed: 1 },
+            ReviewTrace { target: target, observed: target },
+            ReviewTrace { target: 0u64, observed: 0 },
+            ReviewTrace { target: 75u64, observed: 0 },
+        ] {
+            assert !save_check_start(verify, bad_trace, .Disconnected, false, true, false, true)
+        }
+        let mismatched = verify
+        mismatched.target = if target == 100u64 { 95u64 } else { target + 5u64 }
+        assert !save_check_start(mismatched, trace, .Disconnected, false, true, false, true)
+    }
+    for bad_target in [0u64, 1, 75, 79, 81, 99, 101, 255] {
+        let armed = arm_save_check(review_launch(.Disconnected, bad_target))
+        let trace = ReviewTrace { target: bad_target, observed: 0 }
+        assert !save_check_start(armed, trace, .Disconnected, false, true, false, true)
+    }
+    let unknown = arm_save_check(review_launch(.Unknown, 85))
+    assert !save_check_source_current(unknown, .Unknown, false)
+    assert !save_check_start(unknown, ReviewTrace { target: 85, observed: 0 }, .Unknown, false, true, false, true)
+    let ac = arm_save_check(review_launch(.Connected, AC_CHECK_TO))
+    assert !save_check_start(ac, ReviewTrace { target: AC_CHECK_TO, observed: 0 }, .Disconnected, false, true, false, true)
+}
+
+test "battery verification accepts only one exact fresh idle read for each offered target" {
+    for target in [80u64, 85, 90, 95, 100] {
+        let verify = arm_save_check(review_launch(.Disconnected, target))
+        verify.phase = .Checking
+        let trace = ReviewTrace { target: target, observed: 0 }
+        let prior = no_comparison()
+        prior.power = .Disconnected
+        for raw in 0..257 {
+            let code = raw.to_i32()
+            let next = next_comparison(prior, code, 1, .Disconnected, true)
+            let published = publish_limit(prior, next, code, 1, true)
+            let step = save_check_result(verify, trace, prior, next, code, 1, .Disconnected, true, published)
+            assert (step == .Ready) == (raw == target)
+            if raw != target { assert step == .Failed }
+            if raw == target {
+                assert next.step == .Idle && next.saved == 0 && next.registration == .Unknown && !next.manual
+                assert next.power == .Disconnected && published == target
+            }
+        }
+        let next = next_comparison(prior, target.to_i32(), 1, .Disconnected, true)
+        let value = publish_limit(prior, next, target.to_i32(), 1, true)
+        assert next.step == .Idle && next.power == .Disconnected && next.saved == 0 &&
+            next.registration == .Unknown && !next.manual
+        assert value == target
+        assert save_check_result(verify, trace, prior, next, target.to_i32(), 1, .Disconnected, true, value) == .Ready
+        let other: u64 = if target == 80u64 { 85u64 } else { 80u64 }
+        let wrong_code: i32 = if target == 80u64 { 85i32 } else { 80i32 }
+        assert save_check_result(verify, trace, prior, next, target.to_i32(), 1, .Disconnected, true, 0) == .Failed
+        assert save_check_result(verify, trace, prior, next, target.to_i32(), 1, .Disconnected, true, other) == .Failed
+        assert save_check_result(verify, trace, prior, next, wrong_code, 1, .Disconnected, true, value) == .Failed
+        assert save_check_result(verify, trace, prior, next, target.to_i32(), 1, .Disconnected, true, value + 1000u64) == .Failed
+        assert save_check_result(verify, trace, prior, next, target.to_i32(), 2, .Disconnected, true, value) == .Failed
+        assert save_check_result(verify, trace, prior, next, target.to_i32(), 1, .Disconnected, false, value) == .Failed
+        for power in [ExternalPower.Connected, .Unknown] {
+            assert save_check_result(verify, trace, prior, next, target.to_i32(), 1, power, true, value) == .Failed
+        }
+        let manual_next = next
+        manual_next.manual = true
+        assert save_check_result(verify, trace, prior, manual_next, target.to_i32(), 1, .Disconnected, true, value) == .Failed
+        let manual_prior = prior
+        manual_prior.manual = true
+        assert save_check_result(verify, trace, manual_prior, next, target.to_i32(), 1, .Disconnected, true, value) == .Failed
+        let observed_trace = ReviewTrace { target: target, observed: target }
+        assert save_check_result(verify, observed_trace, prior, next, target.to_i32(), 1, .Disconnected, true, value) == .Failed
+        let wrong_trace = ReviewTrace { target: other, observed: 0 }
+        assert save_check_result(verify, wrong_trace, prior, next, target.to_i32(), 1, .Disconnected, true, value) == .Failed
+        let waiting = verify
+        waiting.phase = .AwaitingOpen
+        assert save_check_result(waiting, trace, prior, next, target.to_i32(), 1, .Disconnected, true, value) == .Failed
+        let connected_next = next
+        connected_next.power = .Connected
+        assert save_check_result(verify, trace, prior, connected_next, target.to_i32(), 1, .Disconnected, true, value) == .Failed
+        let connected_prior = prior
+        connected_prior.power = .Connected
+        assert save_check_result(verify, trace, connected_prior, next, target.to_i32(), 1, .Disconnected, true, value) == .Failed
+    }
+
+    // Battery verification never accepts registration or non-idle stages.
+    let verify = arm_save_check(review_launch(.Disconnected, 85))
+    verify.phase = .Checking
+    let trace = ReviewTrace { target: 85, observed: 0 }
+    let prior = no_comparison()
+    prior.power = .Disconnected
+    let idle = next_comparison(prior, 85, 1, .Disconnected, true)
+    let value = publish_limit(prior, idle, 85, 1, true)
+    assert value == 85 && idle.step == .Idle && idle.power == .Disconnected
+    assert save_check_result(verify, trace, prior, idle, 85, 1, .Disconnected, true, value) == .Ready
+    let registered = idle
+    registered.registration = .Level(85)
+    assert save_check_result(verify, trace, prior, registered, 85, 1, .Disconnected, true, value) == .Failed
+    let absent = idle
+    absent.registration = .Absent
+    assert save_check_result(verify, trace, prior, absent, 85, 1, .Disconnected, true, value) == .Failed
+    let prior_registered = prior
+    prior_registered.registration = .Level(85)
+    assert save_check_result(verify, trace, prior_registered, idle, 85, 1, .Disconnected, true, value) == .Failed
+    let saved_next = idle
+    saved_next.saved = 85
+    assert save_check_result(verify, trace, prior, saved_next, 85, 1, .Disconnected, true, value) == .Failed
+    let saved_prior = prior
+    saved_prior.saved = 85
+    assert save_check_result(verify, trace, saved_prior, idle, 85, 1, .Disconnected, true, value) == .Failed
+    let registration = LimitComparison { step: .Registration, saved: 85, power: .Disconnected, registration: .Unknown, manual: false }
+    let confirm = LimitComparison { step: .Confirm, saved: 85, power: .Disconnected, registration: .Level(85), manual: false }
+    let finished = LimitComparison { step: .Finished, saved: 85, power: .Disconnected, registration: .Level(85), manual: false }
+    assert save_check_result(verify, trace, prior, registration, 85, 1, .Disconnected, true, 0) == .Failed
+    assert save_check_result(verify, trace, idle, registration, 85, 1, .Disconnected, true, 0) == .Failed
+    assert save_check_result(verify, trace, registration, confirm, 205, 1, .Disconnected, true, 0) == .Failed
+    assert save_check_result(verify, trace, confirm, finished, 85, 1, .Disconnected, true, 85) == .Failed
+    let connected_next = idle
+    connected_next.power = .Connected
+    assert save_check_result(verify, trace, prior, connected_next, 85, 1, .Disconnected, true, value) == .Failed
+    let connected_prior = prior
+    connected_prior.power = .Connected
+    assert save_check_result(verify, trace, connected_prior, idle, 85, 1, .Disconnected, true, value) == .Failed
+    let connected_verify = verify
+    connected_verify.power = .Connected
+    assert save_check_result(connected_verify, trace, prior, idle, 85, 1, .Disconnected, true, value) == .Failed
+    let unknown_verify = verify
+    unknown_verify.power = .Unknown
+    assert save_check_result(unknown_verify, trace, prior, idle, 85, 1, .Disconnected, true, value) == .Failed
+    let save_check = arm_save_check(review_launch(.Connected, AC_CHECK_TO))
+    save_check.phase = .Checking
+    let ac_trace = ReviewTrace { target: AC_CHECK_TO, observed: 0 }
+    assert save_check_result(save_check, ac_trace, prior, idle, 85, 1, .Disconnected, true, value) == .Failed
+    assert save_check_result(save_check, ac_trace, prior, idle, 85, 1, .Connected, true, value) == .Failed
+
+    // 75 is never an offered battery verification target.
+    let verify75 = arm_save_check(review_launch(.Disconnected, 75))
+    verify75.phase = .Checking
+    let trace75 = ReviewTrace { target: 75, observed: 0 }
+    let idle75 = no_comparison()
+    idle75.power = .Disconnected
+    assert save_check_result(verify75, trace75, prior, idle75, 75, 1, .Disconnected, true, 75) == .Failed
 }
 
 test "owned marker never blocks scheduled guide checks" {

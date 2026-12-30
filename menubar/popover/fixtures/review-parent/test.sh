@@ -37,7 +37,7 @@ extract_fn() {
 
 {
     echo 'namespace clot'
-    extract_fn "$popover/surface.blood" fail_ac_verify "$stage/.extract"
+    extract_fn "$popover/surface.blood" fail_save_check "$stage/.extract"
     extract_fn "$popover/surface.blood" schedule_result "$stage/.extract"
     extract_fn "$popover/surface.blood" surface_result "$stage/.extract"
     extract_fn "$popover/surface.blood" surface_recovery_result "$stage/.extract"
@@ -58,7 +58,7 @@ if grep -nE '= "[^"]*"' "$stage/support.blood" | grep -vE '= "fixture_[a-z0-9_]+
     echo 'Unexpected non-fixture FFI binding in review-parent support' >&2
     exit 1
 fi
-for symbol in collect_review surface_result surface_recovery_result fail_ac_verify invalidate_limit invalidate_recovery release_recovery review_outcome ac_verify_start ac_verify_result ac_verify_can_publish ac_verify_source_current arm_ac_verify review_marker_blocks recovery_advance recovery_eligible recovery_saved_percent recovery_expired recovery_timed recovery_reading; do
+for symbol in collect_review surface_result surface_recovery_result fail_save_check invalidate_limit invalidate_recovery release_recovery review_outcome save_check_start save_check_result save_check_can_publish save_check_source_current arm_save_check review_marker_blocks recovery_advance recovery_eligible recovery_saved_percent recovery_expired recovery_timed recovery_reading; do
     if ! grep -q "priv fn $symbol(" "$stage/model.blood" "$stage/extracted.blood"; then
         echo "Required production symbol missing: $symbol" >&2
         exit 1

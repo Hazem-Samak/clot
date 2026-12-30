@@ -10,29 +10,30 @@ pub enum LimitResult {
     Unconfirmed
 }
 
-/// Only an ambiguous post-write result blocks future popover reviews.
+/// A popover change keeps the marker for a separate check on reopen.
+/// The standalone picker has no parent verification callback.
+@derive(Copy, Eq)
+priv enum ReviewRoute { Standalone, Battery, HeldAC }
+
 priv const REVIEW_UNCONFIRMED_EXIT: u8 = 1u8
-
-/// A verified AC 80->85 change asks the parent to require independent
-/// macOS registration on reopen. It is not an offered percentage or failure.
 priv const AC_CHANGED_EXIT: u8 = 5u8
+priv const BATTERY_CHANGED_EXIT: u8 = 6u8
 
-priv fn review_exit_code(result: LimitResult, ac_hold: bool) -> u8 {
-    match result {
-        .Unconfirmed => REVIEW_UNCONFIRMED_EXIT,
-        .Changed => if ac_hold { AC_CHANGED_EXIT } else { 0u8 },
-        _ => 0u8,
+priv fn review_exit_code(result: LimitResult, route: ReviewRoute) -> u8 {
+    if result == .Unconfirmed { return REVIEW_UNCONFIRMED_EXIT }
+    if result != .Changed { return 0u8 }
+    match route {
+        .HeldAC => AC_CHANGED_EXIT,
+        .Battery => BATTERY_CHANGED_EXIT,
+        .Standalone => 0u8,
     }
 }
 
-/// Notice detail for a verified change. The AC path explains that reopening
-/// Clot on AC finishes independent registration verification and warns that an
-/// interrupted check must not be retried blindly.
-priv fn changed_notice_detail(ac_hold: bool) -> str {
-    if ac_hold {
-        "Clot read back the saved limit. Reopen Clot on AC to check macOS registration. If interrupted, verify the limit in System Settings → Battery → Charging before making another change."
-    } else {
-        "Clot read back this setting. Charging may vary. You can change it in System Settings → Battery → Charging."
+priv fn changed_notice_detail(route: ReviewRoute) -> str {
+    match route {
+        .HeldAC => "Clot read back the saved limit. Reopen Clot on AC to check macOS registration. If interrupted, verify the limit in System Settings → Battery → Charging before making another change.",
+        .Battery => "Clot read back the saved limit. Stay on battery and reopen Clot to finish checking. If interrupted, verify the limit in System Settings → Battery → Charging before making another change.",
+        .Standalone => "Clot read back this setting. Charging may vary. You can change it in System Settings → Battery → Charging.",
     }
 }
 

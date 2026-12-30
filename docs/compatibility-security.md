@@ -6,7 +6,7 @@
 | Hardware | Mac16,12, arm64, macOS 27.3 (26C62) | Other model and OS combinations lack live evidence. Keep charging edits disabled there. |
 | Preview | [0.12.1](archive/verification/phase-25-verification.md) covered History replacement, relaunch, navigation and Welcome. [0.12.0](archive/verification/phase-20-verification.md) covered startup, export and recovery. | These sessions predate subsequent changes. Current guides, schedule delivery and Power Flow still need live evaluation. |
 | Background use | [Four one-minute samples](archive/verification/phase-25-verification.md#12-hour-passive-baseline) on an earlier revision | Rounded CPU readings cannot establish continuous uptime, energy use or a 24-hour pass. |
-| Limits | Separate trials observed 80% and 85% holds. A [75% trial](charge-management.md#monitoring-75) reached 75% from both directions, retained it across one lid sleep and returned to 85% via Settings. | Repeatability, long holds, Preview monitoring on hardware, general AC editing and 100% behavior. |
+| Limits | Separate trials observed 80% and 85% holds. A [75% trial](charge-management.md#monitoring-75) reached 75% from both directions, retained it across one lid sleep and returned to 85% via Settings. | [Post-save checks on both power sources](testing.md#supervised-charge-review), recovery comparisons, repeatability, long holds, Preview monitoring on hardware, general AC editing and 100% behavior. |
 
 ## What to check during review
 
