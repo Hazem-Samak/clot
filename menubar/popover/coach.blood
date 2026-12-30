@@ -10,13 +10,14 @@ priv struct Coaching {
     upper: u64,
     hot: u64,
     session: Option<Coach>,
+    pace: SessionPace,
     interrupted: bool,
     lid: bool,
     waiting: bool,
 }
 
 priv fn empty_coaching() -> Coaching {
-    Coaching { window: null_obj(), mode: 0, lower: 75, upper: 85, hot: 38, session: .None, interrupted: false, lid: false, waiting: false }
+    Coaching { window: null_obj(), mode: 0, lower: 75, upper: 85, hot: 38, session: .None, pace: empty_session_pace(), interrupted: false, lid: false, waiting: false }
 }
 
 priv fn coach_running(c: Coaching) -> bool {
@@ -27,6 +28,7 @@ priv fn coach_running(c: Coaching) -> bool {
 priv fn interrupt_coach(mut c: Coaching) {
     if !coach_running(c) { return }
     c.session = .None
+    c.pace = empty_session_pace()
     c.interrupted = true
 }
 
@@ -183,6 +185,7 @@ priv fn coach_action(ptr: std.ffi.Ptr<u8>, cmd: Sel, sender: Obj) needs { PopSys
         } else { return }
         c.session = .None
     }
+    c.pace = empty_session_pace()
     c.interrupted = false
     c.lid = false
     c.waiting = false

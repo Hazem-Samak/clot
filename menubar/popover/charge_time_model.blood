@@ -94,6 +94,11 @@ priv fn observe_charge(mut trend: ChargeTrend, observed: u64, reading: BatteryRe
         charge_trend_clear(mut trend)
         return
     }
+    observe_progress(mut trend, observed, level)
+}
+
+// Shared rising percentage series. Callers validate the physical direction.
+priv fn observe_progress(mut trend: ChargeTrend, observed: u64, level: u64) {
     if trend.latest_ns == 0u64 {
         charge_trend_restart(mut trend, observed, level)
         return
@@ -145,7 +150,11 @@ priv fn minutes_to_limit(
 ) -> Option<u64> {
     if target < 80u64 || target > 95u64 || !offered(target) { return .None }
     let .Some(level) = charge_trend_level(reading) else { return .None }
-    if target <= level { return .None }
+    progress_minutes(trend, observed, level, target)
+}
+
+priv fn progress_minutes(trend: ChargeTrend, observed: u64, level: u64, target: u64) -> Option<u64> {
+    if target <= level || target > 100 { return .None }
     if trend.latest_ns == 0u64 || observed != trend.latest_ns ||
         level != trend.latest_level.to_u64() {
         return .None

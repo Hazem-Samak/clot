@@ -1,0 +1,71 @@
+namespace clot
+
+priv const SESSION_LIMIT_HINT: str = "Stop guide to change limit"
+
+// A separate trend starts with the guide. In either direction the measured
+// quantity increases: battery percentage on AC, percentage used on battery.
+// Never synthesize a charging reading or feed this into saved-limit policy.
+@derive(Copy)
+priv struct SessionPace {
+    trend: ChargeTrend,
+    draining: bool,
+}
+
+priv fn empty_session_pace() -> SessionPace {
+    SessionPace { trend: empty_charge_trend(), draining: false }
+}
+
+priv fn observe_session_pace(mut pace: SessionPace, session: Option<Coach>, observed: u64, reading: BatteryReading) {
+    let .Some(run) = session else { return }
+    if coach_done(run) || (run.mode != .Sailing && run.mode != .Discharge) ||
+        observed <= run.started_ns || !coach_reading_valid(reading) {
+        pace = empty_session_pace()
+        return
+    }
+    let draining = reading.charging == .Discharging
+    if !draining && (run.mode != .Sailing || reading.charging != .Charging) {
+        pace = empty_session_pace()
+        return
+    }
+    let .Some(level) = reading.percentage else { return }
+    if draining != pace.draining {
+        charge_trend_clear(mut pace.trend)
+        pace.draining = draining
+    }
+    observe_progress(mut pace.trend, observed, if draining { 100 - level } else { level })
+}
+
+// A display-only alternative to a waiting caption. Action cues, including
+// reconnecting at the reserve, always win. No limit read is needed on battery.
+priv fn session_progress(
+    run: Coach, pace: SessionPace, reading: BatteryReading, observed: u64,
+    current: u64, reliable_limit: bool, details: bool,
+) -> str {
+    if coach_done(run) || coach_cue(run) != 0 || !coach_reading_valid(reading) ||
+        observed <= run.started_ns || observed > run.last_ns { return "" }
+    let .Some(level) = reading.percentage else { return "" }
+    let draining = reading.charging == .Discharging
+    if draining {
+        if run.mode != .Sailing && run.mode != .Discharge { return "" }
+        if level <= run.lower { return "" }
+    } else {
+        if run.mode != .Sailing || !reliable_limit || level >= run.upper { return "" }
+        if reported_limit(current) is .Some(value) {
+            if value < run.upper { return "Sailing ${run.upper}% · Reported limit ${value}%" }
+            return ""
+        }
+        if !comparable_setting(current, reading.external_power) { return "" }
+        if current < run.upper { return "Sailing ${run.upper}% · Saved limit ${current}%" }
+        if reading.charging != .Charging { return "Sailing ${run.upper}% · Not charging" }
+    }
+    if !details || draining != pace.draining { return "" }
+    let target = if draining { run.lower } else { run.upper }
+    let progress = if draining { 100 - level } else { level }
+    let goal = if draining { 100 - target } else { target }
+    let .Some(minutes) = progress_minutes(pace.trend, observed, progress, goal) else { return "" }
+    let elapsed = run.last_ns - run.started_ns
+    let timeout = coach_mode_timeout_ns(run.mode)
+    if elapsed >= timeout || minutes * CHARGE_TREND_NS_PER_MINUTE >= timeout - elapsed { return "" }
+    let name = if run.mode == .Sailing { "Sailing" } else { "Discharge" }
+    "${name} · ≈${charge_duration(minutes)} to ${target}%"
+}

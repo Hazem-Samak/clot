@@ -943,7 +943,8 @@ priv fn check_charge_notes(target: Obj, name: std.ffi.CStr, png: std.ffi.CStr,
     let watts = if connected { 231i64 } else { -82i64 }
     let display = if connected { AdapterDisplay { status: .Connected, rating: .Some(30) } } else { AdapterDisplay { status: .Disconnected, rating: .None } }
     if !add_charge_notes(header, notes) || !add_power_row_with_adapter(header, .Some(82i64), .Some(watts), display) { return false }
-    let hint = if connected { ac_limit_hint(reading(73, true), current) } else { "" }
+    let hint = if !notes.session.is_empty() { SESSION_LIMIT_HINT }
+        else if connected { ac_limit_hint(reading(73, true), current) } else { "" }
     let .Some(view) = pop_content(header, target, current, 90, hint, .Closed, connected, blocked, false, .Hidden) else { return false }
     defer ClotSys.objc_release(view)
     if !InspectSys.check_tree(view, POP_WIDTH, PopSys.surface_bounds(view).size.height) { return false }
@@ -955,6 +956,9 @@ priv fn check_charge_notes(target: Obj, name: std.ffi.CStr, png: std.ffi.CStr,
     if connected || blocked {
         if !InspectSys.expect_action_count(view, c"clotReview:", 0i64) ||
             !InspectSys.expect_button(view, c"Open Battery Settings…", c"clotBatterySettings:", 1i64, c"", -1i64) { return false }
+    } else if !notes.session.is_empty() {
+        if !InspectSys.expect_button(view, c"Review…", c"clotReview:", 0i64, c"", -1i64) ||
+            !InspectSys.expect_text_at_least(view, cstr(SESSION_LIMIT_HINT)) { return false }
     } else if !InspectSys.expect_button(view, c"Review 85% → 90%…", c"clotReview:", 1i64, c"return", 0i64) { return false }
     if blocked && !InspectSys.expect_text_at_least(view, cstr(LIMIT_BLOCKED_STATUS)) { return false }
     InspectSys.render(view, png)
@@ -1125,6 +1129,24 @@ priv fn run_checks() -> bool needs { ClotSys, PopSys, OverviewSys, SettingsSys, 
         !check_power(c"power-idle", c"power-idle.png", false, "", .Some(0i64), c"Battery idle", c"0.0 W", c"Battery idle: 0.0 W") ||
         !check_power(c"power-unknown", c"power-unknown.png", true, short, .None, c"Battery", c"—", c"Battery power unavailable") { return false }
 
+    let b = FIXTURE_BUCKET_NS
+    let .Some(sail) = coach_start(.Sailing, 50, 100, 38, FIXTURE_NOW_NS - b) else { return false }
+    let _ = coach_step(mut sail, reading(73, true), .None, FIXTURE_NOW_NS)
+    let conflict = session_progress(sail, empty_session_pace(), reading(73, true), FIXTURE_NOW_NS, 85, true, true)
+    let .Some(discharge) = coach_start(.Discharge, 20, 85, 38, FIXTURE_NOW_NS - 4 * b) else { return false }
+    let draining = empty_session_pace()
+    for i in 0..4 {
+        let at = FIXTURE_NOW_NS - (3 - i) * b
+        let sample = reading(78 - i, false)
+        observe_session_pace(mut draining, .Some(discharge), at, sample)
+        let _ = coach_step(mut discharge, sample, .None, at)
+    }
+    let reserve = session_progress(discharge, draining, reading(75, false), FIXTURE_NOW_NS, 0, false, true)
+    if conflict != "Sailing 100% · Saved limit 85%" || reserve != "Discharge · ≈4 hr 35 min to 20%" { return false }
+    if !check_charge_notes(target, c"notes-sailing", c"notes-sailing.png", true, true, false, 85,
+            ChargeNotes { session: conflict, heat: "", limit: "", plan: "" }) ||
+        !check_charge_notes(target, c"notes-reserve", c"notes-reserve.png", false, false, false, 85,
+            ChargeNotes { session: reserve, heat: "", limit: "", plan: "" }) { return false }
     let watch = empty_limit_watch()
     observe_limit(mut watch, 80, true)
     observe_limit(mut watch, 85, true)

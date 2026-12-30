@@ -12,8 +12,8 @@ is an explicit opt-in.
   on one Mac. A [follow-up](phase-20-verification.md#follow-up-damaged-and-unsupported-history) covered damaged and
   unknown-format History files. [Phase 13](phase-13-verification.md) covered
   sleep/wake and a daily reminder on 0.11.9.
-- **Verified offline:** 0.12.1 (121) has 805 tests per mode (44 menu/state,
-  23 CLI policy, 48 panel, 10 registration, 508 preview, 147 policy,
+- **Verified offline:** 0.12.1 (121) has 815 tests per mode (44 menu/state,
+  23 CLI policy, 48 panel, 10 registration, 518 preview, 147 policy,
   20 diagnostic/recovery and 5 storage), 12 preference snapshots, both bridges, 99
   charge-status cases, 68 power cases, 219 confirmation cases,
   112 PowerUI guards and the presentation and History
@@ -604,6 +604,8 @@ No macOS capability follows from a passing simulation.
   75% was saved on battery and registered on AC after reconnecting.
 - [x] Add an on-demand, view-only comparison for saved limits of 80–95%
   on AC. Test registration lag, missing data and interrupted checks offline.
+- [x] Show time to a guided Sailing or Discharge threshold and identify a
+  lower limit on AC. Verified with simulated readings only.
 - [x] Observe 85% down to 75% on AC with three distinct zero-current
   updates at 75%. This checks settling from above.
 - [ ] Verify a charging cutoff at 75% from below and recovery of the original
