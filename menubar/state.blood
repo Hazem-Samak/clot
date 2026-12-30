@@ -1,6 +1,6 @@
 namespace clot
 
-// Pure menu-bar monitor state machine for Blood 0.0.22.
+// Pure menu-bar monitor state machine.
 //
 // Shared interface (namespace clot, staged with `battery.blood`):
 //   menu_initial() -> MenuState

@@ -41,10 +41,10 @@ cask "clot" do
     strategy :github_latest
   end
 
-  # Current builds are arm64-only and target macOS 13 (Ventura). Intel Macs and
+  # Current builds are arm64-only and target macOS 14.4 (Sonoma). Intel Macs and
   # older macOS versions have not been validated; see docs/release.md.
   depends_on arch: :arm64
-  depends_on macos: ">= :ventura"
+  depends_on macos: ">= 14.4"
 
   app "Clot.app"
 

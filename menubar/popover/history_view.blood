@@ -1,6 +1,6 @@
 namespace clot
 
-// Phase 13 Battery History window content (Blood 0.0.22, AppKit).
+// Phase 13 Battery History window content (AppKit).
 //
 // history_view builds only the owned (+1) 504 x 484 pt content NSView placed under the
 // caller's normal window title. The caller owns the window, history storage, range state and
@@ -488,7 +488,7 @@ priv fn history_view(target: Obj, data: HistoryData, now: u64, hours: u64, load:
     let first_value = if !has_data { "—" } else if load { flow_text(.Some(avg)) } else { "${low}%" }
     let second_value = if !has_data { "—" } else if load { flow_text(.Some(peak)) } else { "${high}%" }
     let last_value = if load {
-        if runtime.is_empty() { "—" } else { runtime }
+        if runtime.is_empty() { "—" } else { runtime.clone() }
     } else if has_data { "${latest}%" } else { "—" }
     let first_tip = if load { "Average system load across recorded five-minute intervals." } else { "Lowest observed battery level." }
     let second_tip = if load { "Highest individual system load reading." } else { "Highest observed battery level." }

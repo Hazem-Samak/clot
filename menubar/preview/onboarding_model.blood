@@ -1,6 +1,6 @@
 namespace clot
 
-// Pure first-launch and reusable Welcome tour model for Clot (Blood 0.0.22).
+// Pure first-launch and reusable Welcome tour model for Clot.
 //
 // Onboarding is five concise pages shown once on first launch. This file has no UI, no timers
 // and no native calls: the window layer shows onboarding when onboarding_should_show(

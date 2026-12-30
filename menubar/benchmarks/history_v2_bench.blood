@@ -1,6 +1,6 @@
 namespace clot
 
-// Standalone synthetic History format v2 codec benchmark (Blood 0.0.22).
+// Standalone synthetic History format v2 codec benchmark.
 //
 // Opt-in only: this file is not staged by menubar/build.sh and is not part of
 // the offline test suite. It builds no app, reads no clock-backed History,

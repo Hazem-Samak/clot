@@ -1,6 +1,6 @@
 namespace clot
 
-// Offline History I/O integration fixture (Blood 0.0.22). test.sh stages the
+// Offline History I/O integration fixture. test.sh stages the
 // real production history_io/history_store/history_protection/history_file.m
 // and only renames the staged clot_history_path definition to unused; fixture.m
 // supplies the temporary-root path. No app launch, registration, AppKit or

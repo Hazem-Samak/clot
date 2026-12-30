@@ -1,8 +1,8 @@
 # Contributing to Clot
 
-Build locally on Apple silicon with Command Line Tools and Blood 0.0.22.
+Build locally on Apple silicon running macOS 15+ with Command Line Tools and Blood 0.0.28.
 See [setup](docs/getting-started.md) and the [source map](docs/architecture.md).
-The app targets macOS 13 or later. Keep dependencies minimal.
+The app targets macOS 14.4 or later. Keep dependencies minimal.
 
 ## Development and verification
 

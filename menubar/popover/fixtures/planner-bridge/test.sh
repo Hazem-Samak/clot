@@ -20,7 +20,7 @@ cp ../../planner_model.blood main.blood package.blood fake.c "$work/pkg/"
         -e '/^priv fn sync_planner(/,/^}/p' ../../planner.blood
 } > "$work/pkg/bridge.blood"
 cd "$work/pkg"
-export BLOOD_OFFLINE=1 BLOOD_TOOLCHAIN_AUTO=0 BLOOD_NO_VERDICT_CACHE=1 MACOSX_DEPLOYMENT_TARGET=13.0
+export BLOOD_OFFLINE=1 BLOOD_TOOLCHAIN_AUTO=0 BLOOD_NO_VERDICT_CACHE=1 MACOSX_DEPLOYMENT_TARGET=14.4
 blood check
 blood build "--$mode" -o "$work/check"
 nm -u "$work/check" > "$work/imports"

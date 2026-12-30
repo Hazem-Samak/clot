@@ -9,7 +9,7 @@ mkdir "$work/pkg"
 cp ../../pack_service.blood ../../raw_level_model.blood main.blood package.blood fake.c "$work/pkg/"
 (
     cd "$work/pkg"
-    export BLOOD_OFFLINE=1 BLOOD_TOOLCHAIN_AUTO=0 BLOOD_NO_VERDICT_CACHE=1 MACOSX_DEPLOYMENT_TARGET=13.0
+    export BLOOD_OFFLINE=1 BLOOD_TOOLCHAIN_AUTO=0 BLOOD_NO_VERDICT_CACHE=1 MACOSX_DEPLOYMENT_TARGET=14.4
     blood check
     blood build "--${1:-release}" -o "$work/fixture"
 )

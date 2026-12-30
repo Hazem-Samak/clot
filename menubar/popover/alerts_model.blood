@@ -1,6 +1,6 @@
 namespace clot
 
-// Pure, session-only notification policy for Clot (Blood 0.0.22).
+// Pure, session-only notification policy for Clot.
 //
 // observe_alerts returns a bitmask for notifications raised by the newest reading:
 //   1  low      battery fell to or below the low threshold while discharging

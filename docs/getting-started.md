@@ -1,7 +1,7 @@
 # Get started with Clot
 
-Clot is free to build on an Apple silicon MacBook. It targets macOS 13 or
-later. [Hardware testing](../README.md#tested-on-one-mac) so far covers
+Build Clot for free on an Apple silicon MacBook running macOS 15 or later.
+The apps target macOS 14.4 and later. [Hardware testing](../README.md#tested-on-one-mac) so far covers
 one Mac and one macOS build. There’s no Intel build or installer.
 You don’t need an Apple Developer account.
 
@@ -42,7 +42,7 @@ You don’t need an Apple Developer account.
    ./packaging/build-local.sh --popover
    ```
 
-   The check never downloads a compiler. The build reuses Blood 0.0.22
+   The check never downloads a compiler. The build reuses Blood 0.0.28
    from your command path or downloads a temporary copy and checks its
    SHA-256 before use. Add `--offline` to **both** commands to require
    the installed compiler. No `sudo` is needed.
@@ -77,7 +77,7 @@ Login. Locally signed copies use this manual step. Use **–** to remove it.
 | Folder already exists | If it’s your existing Clot checkout, follow [Update Clot](#update-clot). Otherwise clone in a different folder. |
 | Script missing | In Terminal, `cd` into the downloaded `clot` folder. Check that it contains `packaging/build-local.sh`. |
 | Architecture check fails | Use an Apple silicon Mac and a native Terminal session. Running under Rosetta can report `x86_64`. |
-| Blood missing or wrong version | Use the normal build for the verified temporary download, or put Blood 0.0.22 on your command path for `--offline`. |
+| Blood missing or wrong version | Use the normal build for the verified temporary download, or put Blood 0.0.28 on your command path for `--offline`. |
 | Download, checksum or signature verification fails | Stop. Check the [pinned source and build requirements](../packaging/README.md#build-requirements). Don’t bypass verification, disable Gatekeeper or open a failed build. |
 | No History or Settings | Check which `Clot.app` you opened. Only `build/Phase-10/Clot.app` has these features. |
 | History saving paused | Export any unsaved readings from Battery Info before quitting. Back up the files, then reopen one copy to retry. **Clear History** deletes saved data, including another copy’s changes. |

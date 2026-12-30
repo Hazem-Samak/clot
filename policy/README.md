@@ -1,6 +1,6 @@
 # Charging policy simulations
 
-This directory is a separate, isolated Blood package (`name: "policy"`, Blood 0.0.22). It has no entry point, no FFI, no dependencies and no executable. It does not call the reader, CLI, monitor, IOKit, CoreFoundation, SMC or any helper, and it has no hardware or command effects. The CLI and menu-bar apps exclude it. `./menubar/build.sh --test` runs the policy tests in a separate temporary package.
+This directory is a separate, isolated Blood package (`name: "policy"`, Blood 0.0.28). It has no entry point, no FFI, no dependencies and no executable. It does not call the reader, CLI, monitor, IOKit, CoreFoundation, SMC or any helper, and it has no hardware or command effects. The CLI and menu-bar apps exclude it. `./menubar/build.sh --test` runs the policy tests in a separate temporary package.
 
 ```sh
 cd policy

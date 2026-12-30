@@ -18,6 +18,8 @@ jobs:
         run: ./docs/fixtures/test-idle-wakeups.sh
       - name: Check synthetic charge registrations
         run: sh ./docs/fixtures/test-charge-registration.sh
+      - name: Check Blood pins
+        run: python3 packaging/sync-toolchain.py
       - name: Run build-local.sh offline checks
         run: ./packaging/test-build-local.sh
       - name: Run offline suite and all local builds via build-local.sh

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Standalone opt-in synthetic History format v2 codec benchmark (Blood 0.0.22).
+# Standalone opt-in synthetic History format v2 codec benchmark.
 #
 # Usage: ./menubar/benchmarks/history_v2.sh [--hotpaths]
 # --hotpaths adds sparse data, chart queries and observation timings; its
@@ -15,9 +15,10 @@
 # so release optimization cannot elide the work.
 set -eu
 umask 022
-BLOOD=0.0.22
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 REPO=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd -P)
+. "$REPO/packaging/toolchain.conf"
+BLOOD=$BLOOD_VERSION
 WORK=
 
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
@@ -36,6 +37,7 @@ make_work() {
     case $t in /*) t=${t%/} ;; *) t=/tmp ;; esac
     [ -d "$t" ] || t=/tmp
     WORK=$(mktemp -d "$t/clot-history-v2-bench.XXXXXX") || die "mktemp failed under $t"
+    export BLOOD_CACHE_DIR="${BLOOD_CACHE_DIR:-$WORK/blood-cache}"
 }
 
 check_blood() {
@@ -71,7 +73,7 @@ done
 
 run() {
     (cd "$STAGE" && BLOOD_OFFLINE=1 BLOOD_TOOLCHAIN_AUTO=0 BLOOD_NO_VERDICT_CACHE=1 \
-        MACOSX_DEPLOYMENT_TARGET=13.0 "$@")
+        MACOSX_DEPLOYMENT_TARGET="$MACOS_TARGET" "$@")
 }
 run blood check
 run blood build --release -o "$WORK/history-v2-bench"

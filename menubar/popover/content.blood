@@ -1,6 +1,6 @@
 namespace clot
 
-// Native AppKit popover content for Clot (Blood 0.0.22).
+// Native AppKit popover content for Clot.
 //
 // pop_content builds only the content NSView placed inside the caller's NSPopover. The caller
 // supplies the existing 330 pt overview_view header and owns the popover, selection state,

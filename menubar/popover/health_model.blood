@@ -43,7 +43,7 @@ priv struct CapacityBucket {
 
 // Array lengths require integer literals, so the 8640 below always equals
 // HISTORY_BUCKET_COUNT (declared in history_model.blood).
-// Copy is required by Blood 0.0.22's raw-pointer FFI transport: HistoryData is
+// Copy is required by Blood's raw-pointer FFI transport: HistoryData is
 // a copied value stored with MutPtr.write (T: Copy). CapacityHistory holds
 // only a fixed inline array and a u64, with no owned heap data, so a bitwise
 // copy is safe.

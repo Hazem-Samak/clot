@@ -1,6 +1,6 @@
 namespace clot
 
-// Pure offline multiple-event charge planner model for Clot (Blood 0.0.22).
+// Pure offline multiple-event charge planner model for Clot.
 //
 // Three independent local recurring events share one canonical preference key.
 // Each event stores whether it is enabled, a repeat day (0 every day or 1..=7

@@ -1,6 +1,6 @@
 namespace clot
 
-// Pure local reminder model for Clot (Blood 0.0.22).
+// Pure local reminder model for Clot.
 //
 // One user plan: a repeating local wall-clock time on a five-minute grid from
 // 00:00 through 23:55, an enabled flag, a schedule (0 every day, 1..=7 Sunday

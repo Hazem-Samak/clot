@@ -33,7 +33,7 @@
 
 [First build, troubleshooting, upgrades and removal](docs/getting-started.md)
 
-**Apple silicon · macOS 13+ target · Command Line Tools.** No Apple account or paid membership is needed. Clot is distributed as source. If needed, install the tools with `xcode-select --install`.
+**Apple silicon · macOS 15+ to build · macOS 14.4+ app target · Command Line Tools.** No Apple account or paid membership is needed. Clot is distributed as source. If needed, install the tools with `xcode-select --install`.
 
 ```sh
 git clone https://github.com/Hazem-Samak/clot.git
@@ -45,7 +45,7 @@ The offline setup check (`--doctor`) runs first. Once the build succeeds, open `
 
 For the **experimental preview**, add `--popover` to both commands on the last line. Open `build/Phase-10/Clot.app` and click the menu-bar battery. [Back up existing preview History](docs/getting-started.md#update-clot) before changing versions.
 
-The [build script](packaging/README.md) reuses Blood 0.0.22 or downloads a temporary copy and verifies its SHA-256 before extraction. Add `--offline` to require an installed compiler. The script signs locally and verifies the app. It leaves installation and launch to you.
+The [build script](packaging/README.md) reuses Blood 0.0.28 or downloads a temporary copy and verifies its SHA-256 before extraction. Add `--offline` to require an installed compiler. The script signs locally and verifies the app. It leaves installation and launch to you.
 
 **Start at login:** Move your local build to Applications, open it once, then add it in **System Settings → General → Login Items**. The preview’s built-in switch can’t register a locally signed copy.
 

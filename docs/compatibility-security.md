@@ -2,7 +2,7 @@
 
 | Scope | Evidence | Limits |
 | --- | --- | --- |
-| Build | Apple silicon, macOS 13 deployment target, Blood 0.0.22 | A deployment target does not prove runtime coverage. Intel is unsupported. |
+| Build | Apple silicon, macOS 15+ build host, macOS 14.4 deployment target, Blood 0.0.28 | A deployment target does not prove runtime coverage. Intel is unsupported. |
 | Hardware | Mac16,12, arm64, macOS 27.3 (26C62) | Other model and OS combinations lack live evidence. Keep charging edits disabled there. |
 | Preview | [0.12.1](archive/verification/phase-25-verification.md) covered History replacement, relaunch, navigation and Welcome. [0.12.0](archive/verification/phase-20-verification.md) covered startup, export and recovery. | These sessions predate subsequent changes. Current guides, schedule delivery and Power Flow still need live evaluation. |
 | Background use | [Four one-minute samples](archive/verification/phase-25-verification.md#12-hour-passive-baseline) on an earlier revision | Rounded CPU readings cannot establish continuous uptime, energy use or a 24-hour pass. |

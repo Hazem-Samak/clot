@@ -156,5 +156,5 @@ Package {
             frameworks: ["AppKit", "Foundation", "IOKit", "CoreFoundation"]
         }
     }
-    toolchain: "0.0.22"
+    toolchain: "0.0.28"
 }

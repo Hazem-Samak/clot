@@ -25,12 +25,12 @@ native macOS integration and user control.
 
 ## Technology
 
-- Blood 0.0.22 is the primary implementation language.
+- Blood 0.0.28 is the primary implementation language.
 - Read the installed Blood skill before Blood development.
 - Use native bridges where Blood cannot reasonably provide the
   required macOS functionality.
 - Keep dependencies minimal.
-- Target Apple silicon and macOS 13 or later.
+- Target Apple silicon and macOS 14.4 or later. Build on macOS 15+.
 - Preserve GPL-3.0-only licensing and third-party notices.
 
 ## Application architecture

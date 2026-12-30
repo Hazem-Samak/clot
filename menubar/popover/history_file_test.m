@@ -59,7 +59,7 @@
 // save/export/read APIs keep their prior behavior.
 //
 // Build and run (offline; matches menubar/build.sh warnings):
-//   xcrun clang -fobjc-arc -Wall -Wextra -Werror -mmacosx-version-min=13.0 \
+//   xcrun clang -fobjc-arc -Wall -Wextra -Werror -mmacosx-version-min=14.4 \
 //       -framework Foundation menubar/popover/history_file.m \
 //       menubar/popover/history_file_test.m -o /tmp/test-history-file
 //   /tmp/test-history-file

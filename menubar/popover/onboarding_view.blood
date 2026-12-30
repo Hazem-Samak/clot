@@ -1,6 +1,6 @@
 namespace clot
 
-// Phase 16 first-launch onboarding window content (Blood 0.0.22, AppKit).
+// Phase 16 first-launch onboarding window content (AppKit).
 //
 // onboarding_view builds only the owned (+1) 440 x 380 pt content NSView placed under the
 // caller's "Welcome to Clot" window title. The controller in onboarding.blood owns the window,

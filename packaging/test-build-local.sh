@@ -7,6 +7,7 @@ umask 022
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 REPO=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd -P)
 BUILD="$REPO/packaging/build-local.sh"
+. "$SCRIPT_DIR/toolchain.conf"
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/clot-build-local-test.XXXXXX")
 cleanup() { rm -rf -- "$WORK" 2>/dev/null || true; }
 trap cleanup EXIT
@@ -99,7 +100,7 @@ if env -i HOME="${HOME:-/tmp}" PATH="$WORK/fakebin:/usr/bin:/bin:/usr/sbin:/sbin
     CURL_LOG="$WORK/forbidden.args" "$BUILD" --offline >"$WORK/wrong.log" 2>&1; then
     fail "offline with wrong Blood version should fail"
 fi
-grep -q 'not 0.0.22' "$WORK/wrong.log" || fail "wrong-version error message missing"
+grep -Fq "not $BLOOD_VERSION" "$WORK/wrong.log" || fail "wrong-version error message missing"
 [ ! -e "$WORK/forbidden.args" ] || fail "--offline invoked curl"
 pass "offline rejects a different Blood version"
 
@@ -114,6 +115,7 @@ if find "$WORK/tmp" -maxdepth 1 -name 'clot-local.*' -print | grep -q .; then
     fail "temporary toolchain directory was not cleaned up"
 fi
 [ "$(sed -n '1p' "$WORK/curl.args")" = "-q" ] || fail "curl must disable config with -q first"
+grep -Fxq "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/blood-$BLOOD_VERSION-macos-arm64.tar.gz" "$WORK/curl.args" || fail "incorrect toolchain URL"
 for flag in --proto --proto-redir; do
     value=$(awk -v f="$flag" '$0 == f { getline; print; exit }' "$WORK/curl.args")
     [ "$value" = '=https' ] || fail "curl $flag should allow only HTTPS"
@@ -132,12 +134,12 @@ REPO2="$FIX/repo with spaces"
 TOOLS="$FIX/tools with spaces"
 mkdir -p "$REPO2/packaging" "$REPO2/menubar/fonts" "$REPO2/assets" "$TOOLS" "$REPO2/tools with spaces"
 TOOLS_REAL=$(CDPATH= cd -- "$TOOLS" && pwd -P)
-cp "$BUILD" "$REPO2/packaging/build-local.sh"
+cp "$BUILD" "$SCRIPT_DIR/toolchain.conf" "$REPO2/packaging/"
 for f in LICENSE THIRD_PARTY_NOTICES.md menubar/fonts/OFL.txt menubar/fonts/OpenMono-Regular.ttf \
     menubar/fonts/OpenMono-SemiBold.ttf assets/Clot.icns; do
     printf 'fixture %s\n' "$f" > "$REPO2/$f"
 done
-printf '#!/bin/sh\nprintf "blood 0.0.22\\n"\n' > "$TOOLS/blood"
+printf '#!/bin/sh\nprintf "blood %s\\n"\n' "$BLOOD_VERSION" > "$TOOLS/blood"
 printf '#!/bin/sh\nprintf "blood 0.0.21 (decoy)\\n"\n' > "$REPO2/tools with spaces/blood"
 chmod +x "$TOOLS/blood" "$REPO2/tools with spaces/blood" "$REPO2/packaging/build-local.sh"
 
@@ -166,8 +168,8 @@ plutil -insert CFBundleVersion -string "$bld" "$plist" >/dev/null
 plutil -insert CFBundleExecutable -string Clot "$plist" >/dev/null
 case "${FIXTURE_MIN_OS_TYPE-string}" in
     missing) ;;
-    float) plutil -insert LSMinimumSystemVersion -float "${FIXTURE_MIN_OS-13.0}" "$plist" >/dev/null ;;
-    *) plutil -insert LSMinimumSystemVersion -string "${FIXTURE_MIN_OS-13.0}" "$plist" >/dev/null ;;
+    float) plutil -insert LSMinimumSystemVersion -float "${FIXTURE_MIN_OS-14.4}" "$plist" >/dev/null ;;
+    *) plutil -insert LSMinimumSystemVersion -string "${FIXTURE_MIN_OS-14.4}" "$plist" >/dev/null ;;
 esac
 printf '#!/bin/sh\nexit 0\n' > "$app/Contents/MacOS/Clot"
 chmod 755 "$app/Contents/MacOS/Clot"
@@ -225,7 +227,7 @@ Load command 0
       cmd LC_BUILD_VERSION
   cmdsize 32
  platform 1
-    minos 13.0
+    minos 14.4
       sdk 27.3
    ntools 1
      tool 3
@@ -325,7 +327,7 @@ pass "numeric and symbolic macOS platforms with differing SDKs accepted"
 verify_fail "plist minimum" "LSMinimumSystemVersion is '12.0'" standard FIXTURE_MIN_OS=12.0
 verify_fail "missing plist minimum" "missing or non-string LSMinimumSystemVersion" standard FIXTURE_MIN_OS_TYPE=missing
 verify_fail "numeric plist minimum" "missing or non-string LSMinimumSystemVersion" standard FIXTURE_MIN_OS_TYPE=float
-pass "LSMinimumSystemVersion must be the string 13.0"
+pass "LSMinimumSystemVersion must be the string 14.4"
 
 : > "$cases/empty"
 sed 's/LC_BUILD_VERSION/LC_VERSION_MIN_MACOSX/' "$cases/valid" > "$cases/missing"
@@ -336,12 +338,12 @@ sed 's/platform 1/platform 2/' "$cases/valid" > "$cases/ios"
 sed 's/platform 1/platform IOS/' "$cases/valid" > "$cases/named-ios"
 sed '/minos/d' "$cases/valid" > "$cases/no-minos"
 sed '/minos/p' "$cases/valid" > "$cases/two-minos"
-sed 's/minos 13.0/minos 13.00/' "$cases/valid" > "$cases/noncanonical"
-sed 's/minos 13.0/minos 14.0/' "$cases/valid" > "$cases/newer"
-sed 's/minos 13.0/minos 13.0 extra/' "$cases/valid" > "$cases/malformed"
+sed 's/minos 14.4/minos 14.40/' "$cases/valid" > "$cases/noncanonical"
+sed 's/minos 14.4/minos 15.0/' "$cases/valid" > "$cases/newer"
+sed 's/minos 14.4/minos 14.4 extra/' "$cases/valid" > "$cases/malformed"
 sed 's/cmd LC_BUILD_VERSION/cmd LC_BUILD_VERSION extra/' "$cases/valid" > "$cases/bad-cmd"
 cp "$cases/no-minos" "$cases/split"
-printf 'Load command 1\n  cmd LC_SEGMENT_64\n  minos 13.0\n' >> "$cases/split"
+printf 'Load command 1\n  cmd LC_SEGMENT_64\n  minos 14.4\n' >> "$cases/split"
 
 for name in empty missing duplicate no-platform two-platforms ios named-ios \
     no-minos two-minos noncanonical newer malformed bad-cmd split; do
@@ -361,14 +363,14 @@ verify_fail "invalid ClotRegistration with valid Clot and ClotLimit" "ClotRegist
 verify_fail "Clot otool exit" "otool -l failed for Clot" standard FIXTURE_MAIN_OTOOL_EXIT=7
 verify_fail "ClotLimit otool exit" "otool -l failed for ClotLimit" popover FIXTURE_LIMIT_OTOOL_EXIT=9
 verify_fail "ClotRegistration otool exit" "otool -l failed for ClotRegistration" popover FIXTURE_REGISTRATION_OTOOL_EXIT=11
-pass "Clot, ClotLimit and ClotRegistration require independent macOS 13.0 deployment targets"
+pass "Clot, ClotLimit and ClotRegistration require independent macOS 14.4 deployment targets"
 
 # Private PATH: only the selected tools can be called, and every attempted
 # build, download or staging command leaves a marker even if it fails.
 root="$WORK/PRIVATESECRET with spaces"
 bin="$root/bin"
 mkdir -p "$bin" "$root/tmp" "$root/packaging"
-cp "$BUILD" "$root/packaging/build-local.sh"
+cp "$BUILD" "$SCRIPT_DIR/toolchain.conf" "$root/packaging/"
 ln -s /usr/bin/dirname "$bin/dirname"
 cat > "$bin/stub" <<'EOF'
 #!/bin/sh
@@ -381,7 +383,7 @@ case ${0##*/} in
         esac ;;
     sw_vers)
         [ "$*" = -productVersion ] || exit 97
-        echo "${OS-13.0}"
+        echo "${OS-15.0}"
         exit "${OS_RC-0}" ;;
     xcode-select)
         [ "$*" = -p ] || exit 97
@@ -393,7 +395,7 @@ case ${0##*/} in
         exit "${CLANG_RC-0}" ;;
     blood)
         [ "$*" = --version ] && [ "$BLOOD_OFFLINE" = 1 ] && [ "$BLOOD_TOOLCHAIN_AUTO" = 0 ] || exit 97
-        echo "${VERSION-blood 0.0.22}"
+        echo "${VERSION-blood $PIN}"
         exit "${BLOOD_RC-0}" ;;
     *) echo "$0" >> "$HOME/forbidden"; exit 99 ;;
 esac
@@ -409,7 +411,7 @@ doctor_case() {
     rc=0
     # Extra environment settings come before the script; the remaining
     # arguments after the script name are the actual flags under test.
-    env -i HOME="$root" TMPDIR="$root/tmp" USER=PRIVATESECRET PATH="$bin" "$@" \
+    env -i HOME="$root" TMPDIR="$root/tmp" USER=PRIVATESECRET PIN="$BLOOD_VERSION" PATH="$bin" "$@" \
         </dev/null >"$WORK/doctor.log" 2>&1 || rc=$?
     [ ! -e "$root/forbidden" ] || fail "doctor called a forbidden command"
     [ ! -e "$root/build" ] && [ -z "$(ls -A "$root/tmp")" ] || fail "doctor wrote files"
@@ -429,7 +431,7 @@ doctor_case 0 'next: ./packaging/build-local.sh' "$doc" --doctor
 doctor_case 0 'next: ./packaging/build-local.sh --popover --offline' OS=27.3.1 "$doc" --popover --doctor --offline
 doctor_case 1 'macOS required' SYSTEM=PRIVATESECRET "$doc" --doctor
 doctor_case 1 'Apple silicon required' ARCH=x86_64 "$doc" --doctor
-doctor_case 1 '13.0 or later required' OS=12.7.1 "$doc" --doctor
+doctor_case 1 '15 or later required' OS=14.4 "$doc" --doctor
 doctor_case 1 'Cannot read' OS_RC=1 "$doc" --doctor
 for v in '' 13. 13..2 13.1.2.3 PRIVATESECRET; do
     doctor_case 1 'Cannot read' OS="$v" "$doc" --doctor
@@ -447,13 +449,13 @@ done
 pass "doctor checks platform, macOS target, Command Line Tools and variant tools"
 
 doctor_case 0 'verify its SHA-256' VERSION='blood 0.0.21 PRIVATESECRET' "$doc" --doctor
-doctor_case 1 'Install Blood 0.0.22' VERSION='blood 0.0.220' "$doc" --doctor --offline
-doctor_case 1 'Install Blood 0.0.22' BLOOD_RC=1 "$doc" --doctor --offline
+doctor_case 1 "Install Blood $BLOOD_VERSION" VERSION="blood ${BLOOD_VERSION}0" "$doc" --doctor --offline
+doctor_case 1 "Install Blood $BLOOD_VERSION" BLOOD_RC=1 "$doc" --doctor --offline
 rm "$bin/curl"
 doctor_case 0 'no download needed' "$doc" --doctor
 rm "$bin/blood"
 doctor_case 1 'Install curl' "$doc" --doctor
-doctor_case 1 'Install Blood 0.0.22' "$doc" --doctor --offline
+doctor_case 1 "Install Blood $BLOOD_VERSION" "$doc" --doctor --offline
 ln -s stub "$bin/curl"
 doctor_case 0 'temporary copy' "$doc" --doctor
 pass "doctor reports compiler requirements without downloads, file creation or private output"

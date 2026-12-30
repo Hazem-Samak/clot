@@ -1,6 +1,6 @@
 namespace clot
 
-// Pure appearance preference policy for Clot (Blood 0.0.22).
+// Pure appearance preference policy for Clot.
 //
 // The preference is stored as one of three exact NSString values under the ClotAppearance
 // key. Indices are i64: 0 System, 1 Light, 2 Dark. Missing, wrong-typed or unknown stored
