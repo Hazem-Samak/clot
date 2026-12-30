@@ -54,7 +54,7 @@ stage_build() {
         done
         cp "$REPO/menubar/popover/notifications.m" "$REPO/menubar/popover/history_file.m" "$REPO/menubar/popover/review_file.m" "$STAGE/"
         variant="$variant menubar/preview/onboarding_model.blood"
-        for unit in package content surface meter meter_model energy_model energy_view coach coach_model session_pace_model coach_view routine_model routine_time_model routine_view routine planner_model planner planner_view raw_level_model selection limit_watch_model guide controls preferences preferences_view window_presentation appearance appearance_model history history_model health_model insights_model history_store history_io history_protection history_navigation history_view insights insights_view trends_model trends_view load_model runtime_model charge_time_model charge_time power power_model pack_service pack_temperature pack_temperature_model capacity_reader live_power power_view departure_model cycles_model flow_model alerts alerts_model heat_model alerts_view reminder reminder_view reminder_model onboarding_view onboarding; do
+        for unit in package content surface meter meter_model energy_model energy_view coach coach_model session_pace_model coach_view routine_model routine_time_model routine_view routine planner_model planner planner_view raw_level_model selection charge_control_model limit_watch_model guide controls preferences preferences_view window_presentation appearance appearance_model history history_model health_model insights_model history_store history_io history_protection history_navigation history_view insights insights_view trends_model trends_view load_model runtime_model charge_time_model charge_time power power_model pack_service pack_temperature pack_temperature_model capacity_reader live_power power_view departure_model cycles_model flow_model alerts alerts_model heat_model alerts_view reminder reminder_view reminder_model onboarding_view onboarding; do
             variant="$variant menubar/popover/$unit.blood"
         done
     else
@@ -355,7 +355,7 @@ test_mode() {
         cp "$REPO/menubar/popover/history_store.blood" "$REPO/menubar/popover/history_store_tests.blood" "$STAGE/"
         cp "$REPO/menubar/popover/history_protection.blood" "$REPO/menubar/popover/history_protection_tests.blood" "$STAGE/"
         cp "$REPO/menubar/preview/estimate_model.blood" "$REPO/menubar/preview/estimate_tests.blood" "$STAGE/"
-        for f in meter energy coach session_pace routine routine_time planner raw_level cycles flow power alerts load runtime charge_time reminder departure limit_watch trends pack_temperature heat; do
+        for f in meter energy coach session_pace routine routine_time planner raw_level cycles flow power alerts load runtime charge_time reminder departure charge_control limit_watch trends pack_temperature heat; do
             cp "$REPO/menubar/popover/${f}_model.blood" "$REPO/menubar/popover/${f}_tests.blood" "$STAGE/"
         done
         cp "$REPO/menubar/popover/selection.blood" "$REPO/menubar/popover/selection_tests.blood" "$STAGE/"
@@ -421,7 +421,7 @@ test_mode() {
 build_mode() {
     if [ "$POPOVER" = 1 ]; then
         ID=local.clot.menubar.preview10
-        VERSION=0.12.1 BUILD=121
+        VERSION=0.13.0 BUILD=130
         [ -n "$OUT" ] || OUT="$REPO/build/Phase-10/Clot.app"
     fi
     [ -n "$OUT" ] || OUT="$REPO/build/Clot.app"

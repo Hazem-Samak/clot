@@ -335,7 +335,8 @@ priv fn pop_content(header: Obj, target: Obj, current: u64, selection: u64, hint
         pop_selection_index(if plugged { shown_current } else { shown_selection })
     }
     let selection_valid = selection_index >= 0i64
-    let ac_check = ac_offer && !blocked && plugged && current_ready && shown_current == AC_CHECK_FROM
+    let matched = !blocked && plugged && comparable_setting(shown_current, .Connected) && comparison == .Matched(shown_current)
+    let ac_check = ac_offer && matched && shown_current == AC_CHECK_FROM
     let settings = blocked || unreadable || reported || (plugged && current_ready && !ac_check)
     let picker_enabled = picker_shortcut_allowed(current_ready, has_hint, plugged)
     let review_enabled = picker_enabled && selection_valid && shown_selection != shown_current
@@ -455,7 +456,7 @@ priv fn pop_content(header: Obj, target: Obj, current: u64, selection: u64, hint
     // --- Charge-limit row text -------------------------------------------------------------
     let .Some(row_title) = pop_nsstr("Charge Limit") else { return .None }
     let guide = shown_page != .Closed
-    let compare = comparison == .Available && guide && plugged && !blocked && comparable_setting(shown_current, .Connected)
+    let compare = matched && guide
     let icon = if guide { "info.circle.fill" } else { "info.circle" }
     let info_label = if guide { "Hide charging guide" } else { "Show charging guide" }
     let guide_help = if blocked { "Show or hide steps to verify the saved limit (⌘I)." }
@@ -464,8 +465,10 @@ priv fn pop_content(header: Obj, target: Obj, current: u64, selection: u64, hint
     let .Some(info) = pop_footer_button("", icon, target, ClotSys.sel_register_name(c"clotLimitGuide:"), font_label, secondary_color, "i", info_label, guide_help) else { return .None }
     PopSys.set_bordered(info, false)
     let label_value = if compared != 0 { compared } else { shown_current }
-    let current_text = pop_current_text(label_value)
-    let current_a11y_text = pop_current_a11y(label_value)
+    let current_text = if matched { "Saved ${label_value}% · macOS ${label_value}%" } else { pop_current_text(label_value) }
+    let current_a11y_text = if matched {
+        "Saved limit ${label_value}%. macOS registered ${label_value}%. Charging cutoff is unverified."
+    } else { pop_current_a11y(label_value) }
     let .Some(current_obj) = pop_nsstr(current_text) else { return .None }
     let .Some(current_a11y) = pop_nsstr(current_a11y_text) else { return .None }
     let current_color = if current_ready { if dark { palette.glow_red } else { palette.clot_crimson } }
@@ -564,7 +567,7 @@ priv fn pop_content(header: Obj, target: Obj, current: u64, selection: u64, hint
     let info_frame = overview_rect(113.0f64, row_top - 3.0f64, 24.0f64, 24.0f64, total_h)
     OverviewSys.set_frame(info, move info_frame)
     OverviewSys.add_subview(root, info)
-    let row_value_frame = overview_rect(192.0f64, row_top, 150.0f64, POP_ROW_HEIGHT, total_h)
+    let row_value_frame = overview_rect(142.0f64, row_top, 200.0f64, POP_ROW_HEIGHT, total_h)
     if !overview_add_label(root, move row_value_frame, current_obj, font_value, current_color, OVERVIEW_ALIGN_RIGHT, current_a11y, .Some(current_a11y)) {
         ClotSys.objc_release(root)
         return .None

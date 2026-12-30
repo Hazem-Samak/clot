@@ -120,6 +120,7 @@ priv fn reset_alerts(mut s: Surface) {
 // Invalidate even the role of a pending child. A zero session timestamp
 // rejects its result before any exit code can be interpreted.
 priv fn invalidate_limit(mut s: Surface) {
+    if s.review.observed != 0 { s.review = empty_review_trace() }
     s.opened = 0
     s.current = 0
     s.choice = 0
@@ -130,6 +131,7 @@ priv fn invalidate_limit(mut s: Surface) {
 priv fn reset_after_wake(mut s: Surface) needs { ClotSys, PopSys, std.Unsafe } {
     // Make late pre-sleep reader callbacks stale without dropping the task
     // reference they must release. Never clear an uncertain review.
+    s.review = empty_review_trace()
     reset_meter(mut s.meter)
     interrupt_coach(mut s.coaching)
     s.routines.active = .None
@@ -145,8 +147,7 @@ priv fn reset_after_wake(mut s: Surface) needs { ClotSys, PopSys, std.Unsafe } {
 priv fn record_alerts(mut s: Surface, reading: BatteryReading, stale: bool) needs { ClotSys, PopSys, PowerSourcesSys, DetailSys, std.mem.Arena } {
     // Invalidate the comparison on every observed power edge, even if the
     // next sample returns to the same source before the task exits.
-    if (s.reader.raw != 0 || s.comparison.step == .Finished) &&
-        (stale || reading.external_power != s.comparison.power) {
+    if lost_limit_context(s.comparison, reading.external_power, stale) {
         invalidate_limit(mut s)
     }
     if stale {

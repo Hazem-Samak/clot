@@ -111,6 +111,7 @@ for source in \
     menubar/popover/charge_time.blood \
     menubar/popover/guide.blood \
     menubar/popover/selection.blood \
+    menubar/popover/charge_control_model.blood \
     menubar/popover/limit_watch_model.blood \
     menubar/popover/content.blood \
     menubar/popover/coach_model.blood \

@@ -48,9 +48,16 @@ confirmation. On AC the only offered change is a guarded 80% → 85% review
 after charging has stopped at 80%. The 100% choice is simulation-tested
 only. For a one-time full charge look for **Charge to Full Now** in macOS.
 
-A saved target can outlive Clot. A value outside the picker is view-only.
-**Compare with macOS** can check registration without changing the target.
-A saved or registered value alone cannot predict when charging will stop.
+On AC, open or refresh the popover to compare an 80–95% setting with
+macOS registration. **Saved 85% · macOS 85%** means both readings agree.
+If they differ or registration is missing, the picker clears and the
+limit estimate, limit alert and AC review stay off. Use ⌘I for details.
+**Compare with macOS** repeats a matching check in view-only mode.
+Refresh after changing power sources to rearm limit alerts.
+
+A value outside the picker stays view-only. The popover can show how far
+the battery is above or below that value. A saved target can outlive Clot.
+Neither reading establishes where charging will stop.
 
 If a change is unconfirmed, check **System Settings → Battery → Charging**
 and follow the [recovery steps](../docs/charge-management.md#if-a-change-is-unconfirmed).

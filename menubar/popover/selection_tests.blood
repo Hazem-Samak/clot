@@ -415,7 +415,7 @@ test "registration status is separate from picker and saved limit exit codes" {
 test "registration cannot make a view-only limit editable or replace it" {
     for power in [ExternalPower.Connected, ExternalPower.Disconnected] {
         let start = no_comparison()
-        for code in [2i32,3i32,4i32,80i32,85i32,100i32,205i32] {
+        for code in [2i32,3i32,4i32,205i32] {
             assert next_comparison(start, code, 1, power, true) == start
         }
         let first = next_comparison(start, 195, 1, power, true)
@@ -428,8 +428,8 @@ test "registration cannot make a view-only limit editable or replace it" {
             assert !offered(result.saved)
             assert result.registration == registered_level(code, 1)
             assert !allow_review(result.saved, 85, 1, 2, true)
-            assert next_comparison(check, 85, 1, power, true) == start
-            assert next_comparison(check, 196, 1, power, true) == start
+            assert next_comparison(check, 85, 1, power, true).step == .Changed
+            assert next_comparison(check, 196, 1, power, true).step == .Changed
             assert next_comparison(check, 195, 2, power, true) == start
         }
     }
@@ -446,14 +446,15 @@ test "interruption or power change discards a registration comparison" {
     }
 }
 
-test "comparison action requires an open guide and reliable offered 80 through 95 on AC" {
+test "only a reliable matching AC check can display matching values" {
     for n in 0..1101 {
-        let expected = if n == 80 || n == 85 || n == 90 || n == 95 { ComparisonView.Available } else { ComparisonView.Hidden }
-        assert comparison_view(n, .Connected, true, true, no_comparison()) == expected
-        assert comparison_view(n, .Connected, true, false, no_comparison()) == .Hidden
-        assert comparison_view(n, .Connected, false, true, no_comparison()) == .Hidden
-        assert comparison_view(n, .Disconnected, true, true, no_comparison()) == .Hidden
-        assert comparison_view(n, .Unknown, true, true, no_comparison()) == .Hidden
+        let verified = LimitComparison { step: .Finished, saved: n, power: .Connected, registration: .Level(n), manual: false }
+        let expected = if n == 80 || n == 85 || n == 90 || n == 95 { ComparisonView.Matched(n) } else { ComparisonView.Hidden }
+        assert comparison_view(n, .Connected, true, verified) == expected
+        assert comparison_view(n, .Connected, true, no_comparison()) == .Hidden
+        assert comparison_view(n, .Connected, false, verified) == .Hidden
+        assert comparison_view(n, .Disconnected, true, verified) == .Hidden
+        assert comparison_view(n, .Unknown, true, verified) == .Hidden
     }
 }
 
@@ -475,7 +476,7 @@ test "manual check requires the displayed PowerUI value before and after registr
         for stage in [request, read, verify] {
             assert next_comparison(stage, n.to_i32(), 1, .Disconnected, true) == no_comparison()
             assert next_comparison(stage, n.to_i32(), 1, .Connected, false) == no_comparison()
-            assert comparison_view(n, .Connected, true, true, stage) == .Hidden
+            assert comparison_view(n, .Connected, true, stage) == .Hidden
         }
         assert next_comparison(request, n.to_i32(), 2, .Connected, true) == no_comparison()
         assert next_comparison(verify, n.to_i32(), 2, .Connected, true) == no_comparison()
@@ -491,26 +492,31 @@ test "no registration exit code can prime a picker or arm an AC check" {
         assert publish_limit(first, verify, code.to_i32(), 1, true) == 0
         let saved = publish_limit(verify, result, 80, 1, true)
         assert saved == 0 && !offered(saved)
-        assert comparison_view(saved, .Connected, true, true, result) == .Result(80)
-        assert comparison_view(saved, .Connected, true, false, result) == .Result(80)
-        assert comparison_view(saved, .Connected, false, true, result) == .Hidden
-        assert comparison_view(saved, .Disconnected, true, true, result) == .Hidden
-        assert comparison_view(85, .Connected, true, true, result) == .Hidden
+        assert comparison_view(saved, .Connected, true, result) == .Result(80)
+        assert comparison_view(saved, .Connected, false, result) == .Hidden
+        assert comparison_view(saved, .Disconnected, true, result) == .Hidden
+        assert comparison_view(85, .Connected, true, result) == .Hidden
     }
 }
 
-test "ordinary reads preserve the picker and separate non-picker encoding" {
+test "battery reads preserve the picker and separate non-picker encoding" {
     for n in [80i32, 85i32, 90i32, 95i32, 100i32] {
-        let first = next_comparison(no_comparison(), n, 1, .Connected, true)
-        assert first == no_comparison()
-        assert publish_limit(no_comparison(), first, n, 1, true) == n.to_u64()
-        assert publish_limit(no_comparison(), first, n, 1, false) == 0
+        let start = no_comparison()
+        start.power = .Disconnected
+        let first = next_comparison(start, n, 1, .Disconnected, true)
+        assert first == start
+        assert publish_limit(start, first, n, 1, true) == n.to_u64()
+        assert publish_limit(start, first, n, 1, false) == 0
+        assert lost_limit_context(first, .Connected, false)
+        assert lost_limit_context(first, .Unknown, false)
+        assert lost_limit_context(first, .Disconnected, true)
+        assert !lost_limit_context(first, .Disconnected, false)
     }
     let first = next_comparison(no_comparison(), 195, 1, .Connected, true)
     let confirm = next_comparison(first, 205, 1, .Connected, true)
     let final = next_comparison(confirm, 195, 1, .Connected, true)
     assert publish_limit(confirm, final, 195, 1, true) == 1075
-    assert comparison_view(0, .Connected, true, true, final) == .Hidden
+    assert comparison_view(0, .Connected, true, final) == .Hidden
     assert next_comparison(request_comparison(100), 100, 1, .Connected, true) == no_comparison()
     assert next_comparison(request_comparison(1075), 195, 1, .Connected, true) == no_comparison()
 }

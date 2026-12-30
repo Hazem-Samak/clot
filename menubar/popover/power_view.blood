@@ -118,6 +118,7 @@ priv struct ChargeNotes {
     session: str,
     heat: str,
     limit: str,
+    review: str,
     plan: str,
 }
 
@@ -127,6 +128,7 @@ priv fn power_header_height(notes: ChargeNotes) -> f64 {
     let height = POWER_ROW_HEIGHT
     if !notes.session.is_empty() { height += NOTE_HEIGHT }
     if !notes.heat.is_empty() { height += NOTE_HEIGHT }
+    if !notes.review.is_empty() { height += NOTE_HEIGHT }
     if !notes.limit.is_empty() { height += NOTE_HEIGHT }
     if !notes.plan.is_empty() { height += NOTE_HEIGHT }
     height
@@ -154,8 +156,10 @@ priv fn add_charge_notes(header: Obj, notes: ChargeNotes) -> bool needs { ClotSy
         "Last charging temperature reached your alert threshold. Clot hasn’t paused charging.") &&
         add_charge_note(header, height, mut top, font, pal.text_primary, notes.session,
             "Estimates use your recent rate and can change. Open Settings → Charging Sessions for details or to stop. You control charging.") &&
+        add_charge_note(header, height, mut top, font, pal.text_primary, notes.review,
+            "First saved limit read after review, including cancellation. This does not confirm who changed the setting.") &&
         add_charge_note(header, height, mut top, font, pal.text_primary, notes.limit,
-            "Saved limit checked in this session. Verify the setting in Battery Settings → Charging.") &&
+            "The saved limit may differ from the actual cutoff. Battery Settings may display a different value.") &&
         add_charge_note(header, height, mut top, font, pal.text_primary, notes.plan,
             "Compared with your next Charge Reminder. Estimates can change. Clot won’t change charging automatically.")
 }

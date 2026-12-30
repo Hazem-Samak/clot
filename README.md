@@ -85,20 +85,22 @@ While charging, the preview can show [time to your saved limit](menubar/README.m
 
 If macOS reports a limit outside the five choices, such as 75%, the preview can [show it for reference](docs/charge-management.md#when-a-limit-is-view-only). The picker stays disabled. The preview checks whether macOS registered the same value.
 
-If charging has stopped at a saved 80% limit on AC, the preview can offer **Check 80% → 85%…**. Allow ten seconds for the checks, then confirm or cancel. This changes the saved limit and still needs a live trial in this build. For other plugged-in edits, open **System Settings → Battery → Charging**. See [charging features and verification](docs/charge-management.md).
+**Preview 0.13.0** checks saved limits of 80–95% against macOS registration whenever you open or refresh the popover on AC. A mismatch, empty registration or failed comparison keeps the reading view-only and disables the limit estimate, limit alert and plugged-in review. Refresh after connecting or disconnecting power.
+
+If both checks agree and charging has stopped at a saved 80% limit on AC, the preview can offer **Check 80% → 85%…**. Allow ten seconds for the checks, then confirm or cancel. This changes the saved limit and still needs a live trial in this build. For other plugged-in edits, open **System Settings → Battery → Charging**. See [charging features and verification](docs/charge-management.md).
 
 ## Choose your build
 
 | | Clot Monitor | Clot Preview (`--popover`) |
 | --- | --- | --- |
-| **Build** | `./packaging/build-local.sh` → `build/Clot.app` | `./packaging/build-local.sh --popover` → 0.12.1, `build/Phase-10/Clot.app` |
+| **Build** | `./packaging/build-local.sh` → `build/Clot.app` | `./packaging/build-local.sh --popover` → 0.13.0, `build/Phase-10/Clot.app` |
 | **Shows** | Level, charging, power source, last update | Plus health, cycles, temperature, Power Flow, live menu readings, History, Battery Info, alerts |
 | **Changes** | Nothing: read-only, no helper, login item or admin | Optional charge limit (80–100%) via private PowerUI and an unprivileged helper on Mac16,12 / macOS 27.3 only |
 | **Saves** | Nothing | Local settings and up to 30 days of History (max 656,672 bytes), plus one older-version backup until cleared; CSV only on click |
 
 ## Tested on one Mac
 
-Preview **0.12.1** adds **Welcome…** in Settings, **Previous** and **Next** for recorded History columns, and warnings if another copy changes saved History. In a [live test on 27 December](docs/archive/verification/phase-25-verification.md), Clot preserved a replacement History file across two refreshes and resumed saving after relaunch. That session predates the new Trends page and charging alert options.
+Preview **0.12.1** added **Welcome…** in Settings, **Previous** and **Next** for recorded History columns, and warnings if another copy changes saved History. In a [live test on 27 December](docs/archive/verification/phase-25-verification.md), Clot preserved a replacement History file across two refreshes and resumed saving after relaunch. That session predates the new Trends page and charging alert options.
 
 On 26 December 2026, we [tested the 0.12.0 preview](docs/archive/verification/phase-20-verification.md) on Mac16,12 with macOS 27.3 (26C62). After fixing a first-launch crash, we verified onboarding, display settings, Battery Info, History upgrade and backup, CSV export, relaunch and Clear History using disposable data. A [follow-up test](docs/archive/verification/phase-20-verification.md#follow-up-damaged-and-unsupported-history) confirmed that Clot left damaged and unsupported History files intact while monitoring continued. The [earlier 0.11.9 session](docs/archive/verification/phase-13-verification.md) also covered sleep/wake and a daily reminder. Other models and older macOS versions remain unverified. There is no Intel build.
 

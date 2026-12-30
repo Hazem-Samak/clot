@@ -19,7 +19,7 @@ adds optional controls. These results apply to Mac16,12, arm64, macOS 27.3
 
 ### Check 80% → 85% on AC
 
-When the saved limit and reported level are both 80% and charging has
+When the saved limit, registration and battery level all read 80% and charging has
 stopped on AC, the preview may offer **Check 80% → 85%…**. Keep the
 adapter connected and allow ten seconds for the checks. **Cancel** is
 the default in the confirmation. **Set to 85%** requests a persistent
@@ -52,6 +52,24 @@ reacquisition were checked separately. These checks did not exercise a
 power transition, confirmation or write. The two earlier supervised
 raises used different builds. The new route still needs a live trial.
 
+### How Preview checks a limit
+
+On AC, Preview checks 80%, 85%, 90% and 95% automatically when you open
+the popover or refresh (⌘R). **Saved 85% · macOS 85%** means the saved
+value was stable across the registration check and both sources agree.
+Clot uses this result for limit estimates, reminders and review eligibility.
+It hides the macOS time to full while displaying a checked lower limit.
+The ordinary battery picker uses the saved value because registration
+can disappear on battery. Refresh after a source change, stale observation
+or wake to reestablish the limit alert. The alert uses the last successful
+check on that source; outside edits can go unnoticed until the next check.
+
+After a review ends normally, reopen the popover. **Review goal 85% ·
+Read back 80%** compares the goal with the first fresh saved value.
+This also applies after cancellation. It cannot tell whether a request
+was sent or who changed a setting. The comparison lasts for that reading
+only, stays in memory and never clears a recovery warning.
+
 ### When a limit is view only
 
 On open or refresh, the preview asks two new PowerUI clients for the
@@ -66,14 +84,15 @@ and disabled. The second line shows a separate check:
 - **No limit registered** — macOS explicitly returned an empty list twice.
 - **Registration unknown** — Clot could not verify the registration.
 
-On AC, you can also check a **Saved** value of 80%, 85%, 90% or 95%.
-Open the charging guide (⌘I) and choose **Compare with macOS**. For
-example, after choosing 85% in Battery Settings, you might see **Saved
-85%** and **macOS registered 75% instead**. The setting and registration
-can update at different times. Check again later without repeating the
-change. An empty or unknown registration cannot confirm recovery.
+For example, after choosing 85% in Battery Settings, you might see
+**Saved 85%** and **macOS registered 75% instead**. A different, empty or
+unavailable registration leaves that AC setting view-only. Clot can show
+the observed battery level relative to the saved value. The setting and
+registration can update at different times. Check again later without
+repeating the change. An empty or unknown registration cannot confirm recovery.
 
-The action starts a fresh ten-second check. Both new limit reads must
+After a match at 80–95% on AC, choose **Compare with macOS** in the guide
+(⌘I) for a fresh ten-second check. Both new limit reads must
 match the value you saw before clicking. The result hides the selection
 and cannot start an AC review, supply a limit alert or project charging
 time. **Refresh** (⌘R) returns to the ordinary controls. The registration
@@ -85,7 +104,8 @@ A temporary, unprivileged `ClotRegistration` process runs the fixed
 manual entries with the expected flags in each response, or two explicit
 empty responses. It discards owner fields. Clot checks the reported
 limit again after this comparison. If the two PowerUI results differ,
-the combined reading is unavailable. The read deadline stays at ten
+Clot discards both values and asks you to refresh. A failed read alone
+cannot establish a conflict. The read deadline stays at ten
 seconds. The check never runs on an idle timer.
 
 These are snapshots. They cannot tell you where charging will stop.
