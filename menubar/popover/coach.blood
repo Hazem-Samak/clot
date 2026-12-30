@@ -45,6 +45,13 @@ priv fn coach_caption(c: Coaching) -> str {
 
 priv fn paint_coach(p: Platform) -> bool needs { PopSys, ClotSys, OverviewSys, std.mem.Arena } {
     let c = p.surface.coaching
+    if p.surface.routines.active is .Some(run) {
+        let item = p.surface.routines.items[run.slot]
+        c.mode = item.mode.to_i64()
+        c.lower = item.lower
+        c.upper = item.upper
+        c.hot = item.hot
+    }
     let .Some(view) = coach_view(p.observer, c.mode, c.lower, c.upper, c.hot, coach_caption(c), coach_running(c), PopSys.alert_status() == 0) else { return false }
     defer ClotSys.objc_release(view)
     PopSys.window_content(c.window, view)
@@ -189,6 +196,7 @@ priv fn coach_action(ptr: std.ffi.Ptr<u8>, cmd: Sel, sender: Obj) needs { PopSys
     c.interrupted = false
     c.lid = false
     c.waiting = false
+    p.surface.routines.active = .None
     p.surface.coaching = c
     write_platform(ptr, p)
     schedule_coach(p)

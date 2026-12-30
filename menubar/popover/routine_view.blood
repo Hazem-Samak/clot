@@ -1,0 +1,638 @@
+namespace clot
+
+// Scheduled Sessions window content (Blood 0.0.22, AppKit).
+//
+// routine_view builds only the owned (+1) 440 x 600 pt content NSView placed under
+// the caller's "Scheduled Sessions" window title. The controller owns the window,
+// the three persisted profiles, the selected profile and every edit. This view
+// never reads or writes preferences, never starts timers, never touches hardware,
+// power sources or the network and never requests a change to charging. While Clot
+// is awake, enabled profiles automatically start and end Guided Charging guides;
+// they never connect power, change charge limits or control charging.
+//
+// Controls (all target the caller's observer):
+//   clotRoutineEdit:  NSPopUpButton tag 9  profile selector 0..2 (Profile 1..3 · mode · On/Off)
+//                     NSSwitch    tag 0  enabled (SettingsSys.item_state)
+//                     NSPopUpButton tag 1  repeat day [Daily,Weekdays,Weekends,Mon..Sun]
+//                     NSPopUpButton tag 2  start hour 0..23
+//                     NSPopUpButton tag 3  start minute index 0..11 in 5-minute steps
+//                     NSPopUpButton tag 4  duration index [30,60,120,240,360,480,720] minutes,
+//                                          truncated at 120 for Top Up and 360 for Discharge
+//                     NSPopUpButton tag 5  mode index [Sailing,Top Up,Discharge,Heat Monitor]
+//                     NSPopUpButton tag 6  lower 20%..90% in 5% steps (Sailing, Discharge)
+//                     NSPopUpButton tag 7  upper 50%..100% in 5% steps (Sailing)
+//                     NSPopUpButton tag 8  heat safety 30°C..45°C in 1°C steps
+//   clotRoutineDone:  push button with Return (closes the window)
+//
+// status is one dynamic line of at most 46 characters; empty renders a quiet ready
+// line. The caller holds an autorelease pool and releases the returned view after
+// handing it to -[NSWindow setContentView:]. Returns None without leaking a partial view.
+
+// --- Geometry -------------------------------------------------------------------------------
+
+priv const ROUTINE_WIDTH: f64 = 440.0f64
+priv const ROUTINE_HEIGHT: f64 = 600.0f64
+priv const ROUTINE_CARD_X: f64 = 24.0f64
+priv const ROUTINE_CARD_W: f64 = 392.0f64
+priv const ROUTINE_CARD_RADIUS: f64 = 12.0f64
+priv const ROUTINE_TEXT_X: f64 = 42.0f64
+priv const ROUTINE_TEXT_RIGHT: f64 = 398.0f64
+priv const ROUTINE_TEXT_W: f64 = 356.0f64
+
+/// Header: 52 pt calendar tile beside the title and supplied status line.
+priv const ROUTINE_BADGE_X: f64 = 24.0f64
+priv const ROUTINE_HEADER_TOP: f64 = 20.0f64
+priv const ROUTINE_BADGE_SIZE: f64 = 52.0f64
+priv const ROUTINE_BADGE_RADIUS: f64 = 14.0f64
+priv const ROUTINE_BADGE_PT: f64 = 25.0f64
+priv const ROUTINE_BADGE_ICON: f64 = 32.0f64
+priv const ROUTINE_HEADER_TEXT_X: f64 = 90.0f64
+priv const ROUTINE_TITLE_TOP: f64 = 21.0f64
+priv const ROUTINE_TITLE_H: f64 = 30.0f64
+priv const ROUTINE_TITLE_W: f64 = 326.0f64
+priv const ROUTINE_STATUS_TOP: f64 = 52.0f64
+priv const ROUTINE_STATUS_H: f64 = 16.0f64
+priv const ROUTINE_STATUS_W: f64 = 326.0f64
+
+/// Profile selector card: caption above one full-width popup.
+priv const ROUTINE_PROFILE_TOP: f64 = 82.0f64
+priv const ROUTINE_PROFILE_H: f64 = 68.0f64
+priv const ROUTINE_PROFILE_CAPTION_TOP: f64 = 91.0f64
+priv const ROUTINE_CAPTION_H: f64 = 13.0f64
+priv const ROUTINE_PROFILE_POPUP_TOP: f64 = 108.0f64
+
+/// Settings card: enabled, mode, schedule strip, then visible thresholds.
+priv const ROUTINE_SETTINGS_TOP: f64 = 160.0f64
+priv const ROUTINE_ROW_H: f64 = 44.0f64
+priv const ROUTINE_ROW_PAD: f64 = 4.0f64
+priv const ROUTINE_SCHEDULE_ROW_H: f64 = 68.0f64
+priv const ROUTINE_ROW_LABEL_OFFSET: f64 = 13.0f64
+priv const ROUTINE_ROW_TITLE_H: f64 = 18.0f64
+priv const ROUTINE_ROW_POPUP_OFFSET: f64 = 9.0f64
+priv const ROUTINE_SCHEDULE_CAPTION_OFFSET: f64 = 10.0f64
+priv const ROUTINE_SCHEDULE_POPUP_OFFSET: f64 = 27.0f64
+priv const ROUTINE_POPUP_H: f64 = 26.0f64
+priv const ROUTINE_RULE_H: f64 = 1.0f64
+priv const ROUTINE_FIELD_LABEL_W: f64 = 278.0f64
+priv const ROUTINE_MODE_LABEL_W: f64 = 186.0f64
+priv const ROUTINE_MODE_POPUP_X: f64 = 238.0f64
+priv const ROUTINE_MODE_POPUP_W: f64 = 160.0f64
+priv const ROUTINE_FIELD_POPUP_X: f64 = 330.0f64
+priv const ROUTINE_FIELD_POPUP_W: f64 = 68.0f64
+priv const ROUTINE_DAY_X: f64 = 42.0f64
+priv const ROUTINE_DAY_W: f64 = 96.0f64
+priv const ROUTINE_START_CAPTION_X: f64 = 150.0f64
+priv const ROUTINE_START_CAPTION_W: f64 = 116.0f64
+priv const ROUTINE_HOUR_X: f64 = 150.0f64
+priv const ROUTINE_HOUR_W: f64 = 50.0f64
+priv const ROUTINE_COLON_X: f64 = 200.0f64
+priv const ROUTINE_COLON_W: f64 = 10.0f64
+priv const ROUTINE_COLON_H: f64 = 18.0f64
+priv const ROUTINE_MINUTE_X: f64 = 210.0f64
+priv const ROUTINE_MINUTE_W: f64 = 56.0f64
+priv const ROUTINE_DURATION_X: f64 = 278.0f64
+priv const ROUTINE_DURATION_W: f64 = 120.0f64
+
+/// Safety note card and footer.
+priv const ROUTINE_NOTE_TOP: f64 = 468.0f64
+priv const ROUTINE_NOTE_H: f64 = 56.0f64
+priv const ROUTINE_NOTE_ICON_SIZE: f64 = 18.0f64
+priv const ROUTINE_NOTE_ICON_TOP_OFFSET: f64 = 19.0f64
+priv const ROUTINE_NOTE_TEXT_X: f64 = 70.0f64
+priv const ROUTINE_NOTE_TEXT_W: f64 = 328.0f64
+priv const ROUTINE_NOTE_TEXT_H: f64 = 38.0f64
+priv const ROUTINE_NOTE_TEXT_TOP_OFFSET: f64 = 10.0f64
+priv const ROUTINE_NOTE_LINES: i64 = 2i64
+priv const ROUTINE_FOOTER_BOTTOM: f64 = 18.0f64
+priv const ROUTINE_DONE_FALLBACK_W: f64 = 88.0f64
+priv const ROUTINE_DONE_MIN_H: f64 = 30.0f64
+priv const ROUTINE_SWITCH_FALLBACK_W: f64 = 38.0f64
+priv const ROUTINE_SWITCH_FALLBACK_H: f64 = 22.0f64
+
+/// AppKit enum values used by these controls.
+priv const ROUTINE_BEZEL_PUSH: u64 = 1u64
+priv const ROUTINE_IMAGE_FIT: u64 = 3u64
+priv const ROUTINE_ALIGN_LEFT: i64 = 0i64
+priv const ROUTINE_ALIGN_CENTER: i64 = 1i64
+
+// --- Copy -----------------------------------------------------------------------------------
+
+priv const ROUTINE_TITLE: str = "Scheduled Sessions"
+priv const ROUTINE_ROOT_A11Y: str = "Clot scheduled sessions"
+priv const ROUTINE_ROOT_HELP: str = "Choose one of three scheduled session profiles. While Clot is awake, enabled schedules automatically start and end Guided Charging guides. Clot never connects power, changes charge limits or controls charging. Return closes this window."
+priv const ROUTINE_BADGE_A11Y: str = "Scheduled sessions icon"
+priv const ROUTINE_PROFILE_CAPTION: str = "Profile"
+priv const ROUTINE_PROFILE_A11Y: str = "Scheduled session profile"
+priv const ROUTINE_PROFILE_HELP: str = "Choose which of the three scheduled session profiles to view and edit. Each entry shows its mode and whether it is on or off."
+priv const ROUTINE_ENABLED_LABEL: str = "Enabled"
+priv const ROUTINE_ENABLED_A11Y: str = "Enable this scheduled profile"
+priv const ROUTINE_ENABLED_HELP: str = "Turn this scheduled profile on or off. Editing an active profile ends its guide. Clot never changes power or limits."
+priv const ROUTINE_MODE_LABEL: str = "Mode"
+priv const ROUTINE_MODE_A11Y: str = "Scheduled session mode"
+priv const ROUTINE_MODE_HELP: str = "Choose the Guided Charging mode this schedule starts automatically while Clot is awake. Clot only guides you and never controls power."
+priv const ROUTINE_DAY_CAPTION: str = "Repeat"
+priv const ROUTINE_DAY_A11Y: str = "Repeat day"
+priv const ROUTINE_DAY_HELP: str = "Choose the repeat day for this scheduled profile: Daily, Weekdays, Weekends or a single day."
+priv const ROUTINE_START_CAPTION: str = "Start"
+priv const ROUTINE_HOUR_A11Y: str = "Start hour, 24-hour clock"
+priv const ROUTINE_HOUR_HELP: str = "Choose the start hour for this scheduled profile."
+priv const ROUTINE_MINUTE_A11Y: str = "Start minute"
+priv const ROUTINE_MINUTE_HELP: str = "Choose the start minute in five-minute steps for this scheduled profile."
+priv const ROUTINE_DURATION_CAPTION: str = "Duration"
+priv const ROUTINE_DURATION_A11Y: str = "Scheduled guide duration"
+priv const ROUTINE_DURATION_HELP: str = "Choose how long the guided charging session runs before it ends automatically."
+priv const ROUTINE_LOWER_SAILING: str = "Plug in at"
+priv const ROUTINE_LOWER_SAILING_A11Y: str = "Sailing plug in percentage"
+priv const ROUTINE_LOWER_SAILING_HELP: str = "Choose the lower percentage where the guide asks you to plug in during a Sailing session. Clot never changes power."
+priv const ROUTINE_LOWER_DISCHARGE: str = "Reconnect at"
+priv const ROUTINE_LOWER_DISCHARGE_A11Y: str = "Discharge reconnect percentage"
+priv const ROUTINE_LOWER_DISCHARGE_HELP: str = "Choose the lower percentage where the guide asks you to reconnect during a Discharge session. Clot never changes power."
+priv const ROUTINE_UPPER_LABEL: str = "Unplug at"
+priv const ROUTINE_UPPER_A11Y: str = "Sailing unplug percentage"
+priv const ROUTINE_UPPER_HELP: str = "Choose the upper percentage where the guide asks you to unplug during a Sailing session. Clot never changes power."
+priv const ROUTINE_HOT_LABEL: str = "Heat safety"
+priv const ROUTINE_HOT_A11Y: str = "Heat safety threshold"
+priv const ROUTINE_HOT_HELP: str = "Choose the battery temperature for heat safety alerts during scheduled guides. Clot only advises and never changes power."
+priv const ROUTINE_NOTE_TEXT: str = "Guides start and end while Clot is open and your Mac is awake. You control charging."
+priv const ROUTINE_NOTE_ICON_A11Y: str = "No power changes"
+priv const ROUTINE_DONE_TITLE: str = "Done"
+priv const ROUTINE_DONE_HELP: str = "Close scheduled sessions (Return)."
+priv const ROUTINE_STATUS_FALLBACK: str = "Ready — guides run only while Clot is awake."
+
+// --- Pure selection and copy helpers --------------------------------------------------------
+
+priv fn routine_ui_mode_label(mode: u64) -> str {
+    let name = routine_mode_name(mode)
+    if name.is_empty() { "Sailing" } else { name }
+}
+
+/// Popup index for mode value: 0 Sailing, 1 Top Up, 2 Discharge, 4 Heat Monitor.
+priv fn routine_ui_mode_selection(mode: u64) -> i64 {
+    if mode == 1u64 { 1i64 } else if mode == 2u64 { 2i64 } else if mode == 4u64 { 3i64 } else { 0i64 }
+}
+
+/// Lower threshold applies to Sailing and Discharge.
+priv fn routine_ui_has_lower(mode: u64) -> bool {
+    mode == 0u64 || mode == 2u64
+}
+
+/// Upper threshold applies to Sailing only.
+priv fn routine_ui_has_upper(mode: u64) -> bool {
+    mode == 0u64
+}
+
+/// Popup index for day: [Daily, Weekdays, Weekends, Mon, Tue, Wed, Thu, Fri, Sat, Sun].
+priv fn routine_ui_day_selection(day: u64) -> i64 {
+    if day == 8u64 { 1i64 } else if day == 9u64 { 2i64 } else if day == 2u64 { 3i64 } else if day == 3u64 { 4i64 } else if day == 4u64 { 5i64 } else if day == 5u64 { 6i64 } else if day == 6u64 { 7i64 } else if day == 7u64 { 8i64 } else if day == 1u64 { 9i64 } else { 0i64 }
+}
+
+priv fn routine_ui_hour_selection(hour: u64) -> i64 {
+    if hour > 23u64 { 23i64 } else { hour.to_i64() }
+}
+
+priv fn routine_ui_minute_selection(minute: u64) -> i64 {
+    if minute >= 55u64 { 11i64 } else { (minute / 5u64).to_i64() }
+}
+
+/// Duration popup shows the full ladder, truncated for Top Up (3) and Discharge (5).
+priv fn routine_ui_duration_count(mode: u64) -> u64 {
+    if mode == 1u64 { 3u64 } else if mode == 2u64 { 5u64 } else { 7u64 }
+}
+
+priv fn routine_ui_duration_selection(duration: u64, count: u64) -> i64 {
+    let slot: u64 = if duration <= 30u64 { 0u64 } else if duration <= 60u64 { 1u64 } else if duration <= 120u64 { 2u64 } else if duration <= 240u64 { 3u64 } else if duration <= 360u64 { 4u64 } else if duration <= 480u64 { 5u64 } else { 6u64 }
+    let last = if count == 0u64 { 0u64 } else { count - 1u64 }
+    let bounded = if slot > last { last } else { slot }
+    bounded.to_i64()
+}
+
+/// Choice index for 20%..90% in 5% steps (15 choices).
+priv fn routine_ui_lower_selection(lower: u64) -> i64 {
+    if lower <= 20u64 { return 0i64 }
+    if lower >= 90u64 { return 14i64 }
+    ((lower - 20u64 + 2u64) / 5u64).to_i64()
+}
+
+/// Choice index for 50%..100% in 5% steps (11 choices).
+priv fn routine_ui_upper_selection(upper: u64) -> i64 {
+    if upper <= 50u64 { return 0i64 }
+    if upper >= 100u64 { return 10i64 }
+    ((upper - 50u64 + 2u64) / 5u64).to_i64()
+}
+
+/// Choice index for 30°C..45°C in 1°C steps (16 choices).
+priv fn routine_ui_hot_selection(hot: u64) -> i64 {
+    if hot <= 30u64 { return 0i64 }
+    if hot >= 45u64 { return 15i64 }
+    (hot - 30u64).to_i64()
+}
+
+priv fn routine_ui_status_line(status: str) -> str {
+    if status.trim().is_empty() { ROUTINE_STATUS_FALLBACK } else { status.clone() }
+}
+
+// --- Layout and control helpers -------------------------------------------------------------
+
+priv fn routine_ui_add_label(parent: Obj, x: f64, top: f64, width: f64, height: f64, text: str, font: Obj, color: Obj, alignment: i64, tip_text: str) -> bool needs { ClotSys, OverviewSys, std.mem.Arena } {
+    let text_obj = nsstr(text)
+    if text_obj.raw == 0u64 { return false }
+    let tip_obj = if tip_text.is_empty() { null_obj() } else { nsstr(tip_text) }
+    let tip: Option<Obj> = if tip_obj.raw == 0u64 { .None } else { .Some(tip_obj) }
+    let frame = overview_rect(x, top, width, height, ROUTINE_HEIGHT)
+    overview_add_label(parent, move frame, text_obj, font, color, alignment, text_obj, tip)
+}
+
+priv fn routine_ui_add_wrapping(parent: Obj, x: f64, top: f64, width: f64, height: f64, text: str, font: Obj, color: Obj, max_lines: i64) -> bool needs { ClotSys, PopSys, OverviewSys, std.mem.Arena } {
+    let text_obj = nsstr(text)
+    if text_obj.raw == 0u64 { return false }
+    let cls = OverviewSys.nstextfield_cls()
+    if cls.raw == 0u64 { return false }
+    let .Some(label) = PopSys.popui_wrapping_label(cls, text_obj) else { return false }
+    if label.raw == 0u64 { return false }
+    OverviewSys.set_font(label, font)
+    OverviewSys.set_text_color(label, color)
+    OverviewSys.set_alignment(label, ROUTINE_ALIGN_LEFT)
+    OverviewSys.set_line_break_mode(label, 0u64)
+    PopSys.popui_set_max_lines(label, max_lines)
+    ClotSys.set_accessibility_label(label, text_obj)
+    ClotSys.set_tooltip(label, text_obj)
+    let frame = overview_rect(x, top, width, height, ROUTINE_HEIGHT)
+    OverviewSys.set_frame(label, move frame)
+    OverviewSys.add_subview(parent, label)
+    true
+}
+
+/// Adds one 1 pt separator between settings rows inside the shared card width.
+priv fn routine_ui_add_rule(root: Obj, y: f64, pal: PrefPalette) -> bool needs { ClotSys, OverviewSys } {
+    let frame = overview_rect(ROUTINE_TEXT_X, y, ROUTINE_TEXT_W, ROUTINE_RULE_H, ROUTINE_HEIGHT)
+    overview_add_box(root, move frame, pal.separator, pal.separator, 0.0f64, false, null_obj())
+}
+
+/// Adds the 52 pt rounded calendar tile. Missing SF Symbols leave the tile in place.
+priv fn routine_ui_add_badge(root: Obj, pal: PrefPalette) -> bool needs { ClotSys, OverviewSys, std.mem.Arena } {
+    let tile_frame = overview_rect(ROUTINE_BADGE_X, ROUTINE_HEADER_TOP, ROUTINE_BADGE_SIZE, ROUTINE_BADGE_SIZE, ROUTINE_HEIGHT)
+    if !overview_add_box(root, move tile_frame, pal.card_fill, pal.card_border, ROUTINE_BADGE_RADIUS, true, null_obj()) { return false }
+    let image_cls = OverviewSys.nsimage_view_cls()
+    if image_cls.raw == 0u64 { return true }
+    let .Some(allocated) = ClotSys.alloc(image_cls) else { return true }
+    if allocated.raw == 0u64 { return true }
+    let icon_frame = overview_rect(ROUTINE_BADGE_X + 10.0f64, ROUTINE_HEADER_TOP + 10.0f64, ROUTINE_BADGE_ICON, ROUTINE_BADGE_ICON, ROUTINE_HEIGHT)
+    let .Some(view) = OverviewSys.init_with_frame(allocated, move icon_frame) else { return true }
+    if view.raw == 0u64 { return true }
+    let raw = match ClotSys.system_symbol_image(ClotSys.nsimage_cls(), nsstr("calendar.badge.clock"), nsstr(ROUTINE_BADGE_A11Y)) {
+        .Some(found) => found,
+        .None => null_obj(),
+    }
+    if raw.raw != 0u64 {
+        let configured = match ClotSys.symbol_configuration(ClotSys.symbol_config_cls(), ROUTINE_BADGE_PT, 0.23f64) {
+            .Some(config) => match ClotSys.image_with_configuration(raw, config) {
+                .Some(image) => image,
+                .None => raw,
+            },
+            .None => raw,
+        }
+        ClotSys.set_template(configured, true)
+        let tint = if pal.accent.raw != 0u64 { pal.accent } else { pal.text_primary }
+        OverviewSys.set_image(view, configured)
+        OverviewSys.set_content_tint_color(view, tint)
+    }
+    OverviewSys.set_image_scaling(view, ROUTINE_IMAGE_FIT)
+    let a11y = nsstr(ROUTINE_BADGE_A11Y)
+    if a11y.raw != 0u64 { ClotSys.set_accessibility_label(view, a11y) }
+    OverviewSys.add_subview(root, view)
+    ClotSys.objc_release(view)
+    true
+}
+
+/// Adds the small hand icon inside the no-power-changes note card.
+priv fn routine_ui_add_note_icon(root: Obj, top: f64, pal: PrefPalette) -> bool needs { ClotSys, OverviewSys, std.mem.Arena } {
+    let image_cls = OverviewSys.nsimage_view_cls()
+    if image_cls.raw == 0u64 { return true }
+    let .Some(allocated) = ClotSys.alloc(image_cls) else { return true }
+    if allocated.raw == 0u64 { return true }
+    let frame = overview_rect(ROUTINE_TEXT_X, top, ROUTINE_NOTE_ICON_SIZE, ROUTINE_NOTE_ICON_SIZE, ROUTINE_HEIGHT)
+    let .Some(view) = OverviewSys.init_with_frame(allocated, move frame) else { return true }
+    if view.raw == 0u64 { return true }
+    let icon = symbol_image("hand.raised.fill", ROUTINE_NOTE_ICON_A11Y)
+    if icon.raw != 0u64 {
+        OverviewSys.set_image(view, icon)
+        let tint = if pal.accent.raw != 0u64 { pal.accent } else { pal.text_primary }
+        OverviewSys.set_content_tint_color(view, tint)
+    }
+    OverviewSys.set_image_scaling(view, ROUTINE_IMAGE_FIT)
+    let a11y = nsstr(ROUTINE_NOTE_ICON_A11Y)
+    if a11y.raw != 0u64 { ClotSys.set_accessibility_label(view, a11y) }
+    OverviewSys.add_subview(root, view)
+    ClotSys.objc_release(view)
+    true
+}
+
+/// Creates one owned (+1) native popup with shared font, menu, accessibility, tooltip,
+/// target/action, tag and enabled wiring.
+priv fn routine_ui_choice_popup(x: f64, top: f64, width: f64, font: Obj, enabled: bool, target: Obj, action: Sel, a11y_text: str, help_text: str, tag: i64) -> Option<Obj> needs { PopSys, ClotSys, std.mem.Arena } {
+    let frame = overview_rect(x, top, width, ROUTINE_POPUP_H, ROUTINE_HEIGHT)
+    let .Some(raw) = ClotSys.alloc(PopSys.popup_cls()) else { return .None }
+    let .Some(picker) = PopSys.init_popup(raw, move frame, false) else { return .None }
+    let .Some(menu) = PopSys.popup_menu(picker) else {
+        ClotSys.objc_release(picker)
+        return .None
+    }
+    ClotSys.set_font(menu, font)
+    ClotSys.set_font(picker, font)
+    let label_obj = nsstr(a11y_text)
+    let help_obj = nsstr(help_text)
+    if label_obj.raw == 0u64 || help_obj.raw == 0u64 {
+        ClotSys.objc_release(picker)
+        return .None
+    }
+    ClotSys.set_accessibility_label(picker, label_obj)
+    PopSys.popui_set_accessibility_help(picker, help_obj)
+    ClotSys.set_tooltip(picker, help_obj)
+    ClotSys.set_target(picker, target)
+    PopSys.surface_action(picker, action.raw)
+    PopSys.tag_control(picker, tag)
+    ClotSys.set_enabled(picker, enabled)
+    .Some(picker)
+}
+
+/// Adds one popup column from the supplied titles and selects the chosen index.
+priv fn routine_ui_popup_column(root: Obj, target: Obj, top: f64, x: f64, width: f64, font: Obj, action: Sel,
+    label: str, help: str, titles: [str], count: u64, selected: i64, tag: i64,
+) -> bool needs { PopSys, ClotSys, OverviewSys, std.mem.Arena } {
+    if count == 0u64 || count > titles.len() || selected < 0i64 || selected.to_u64() >= count { return false }
+    let .Some(picker) = routine_ui_choice_popup(x, top, width, font, true, target, action, label, help, tag) else { return false }
+    defer ClotSys.objc_release(picker)
+    for i in 0..count {
+        let text = nsstr(titles[i])
+        if text.raw == 0u64 { return false }
+        PopSys.popup_add(picker, text)
+    }
+    PopSys.popup_select(picker, selected)
+    if PopSys.popup_index(picker) != selected { return false }
+    OverviewSys.add_subview(root, picker)
+    true
+}
+
+/// Profile selector: each of the three slots shows its name, mode and On/Off state.
+priv fn routine_ui_profile_popup(root: Obj, target: Obj, items: [Routine; 3], selected: i64, top: f64, font: Obj, action: Sel) -> bool needs { PopSys, ClotSys, OverviewSys, std.mem.Arena } {
+    if selected < 0i64 || selected > 2i64 { return false }
+    let .Some(picker) = routine_ui_choice_popup(ROUTINE_TEXT_X, top, ROUTINE_TEXT_W, font, true, target, action, ROUTINE_PROFILE_A11Y, ROUTINE_PROFILE_HELP, 9i64) else { return false }
+    defer ClotSys.objc_release(picker)
+    for slot in 0..3u64 {
+        let item = items[slot]
+        let state = if item.enabled { "On" } else { "Off" }
+        let mode = routine_ui_mode_label(item.mode)
+        let title = "Profile ${slot + 1u64} · ${mode} · ${state}"
+        let text = nsstr(title)
+        if text.raw == 0u64 { return false }
+        PopSys.popup_add(picker, text)
+    }
+    PopSys.popup_select(picker, selected)
+    if PopSys.popup_index(picker) != selected { return false }
+    OverviewSys.add_subview(root, picker)
+    true
+}
+
+/// Adds the visible enabled switch tagged 0 with the shared edit action.
+priv fn routine_ui_add_switch(parent: Obj, right: f64, row_top: f64, row_h: f64, on: bool, target: Obj, action: Sel, a11y_text: str, help_text: str, tag: i64) -> bool needs { ClotSys, PopSys, OverviewSys, SettingsSys, std.mem.Arena } {
+    let cls = PopSys.switch_cls()
+    if cls.raw == 0u64 { return false }
+    let .Some(allocated) = ClotSys.alloc(cls) else { return false }
+    if allocated.raw == 0u64 { return false }
+    let initial = overview_rect(0.0f64, 0.0f64, ROUTINE_SWITCH_FALLBACK_W, ROUTINE_SWITCH_FALLBACK_H, ROUTINE_HEIGHT)
+    let .Some(switch_ctl) = OverviewSys.init_with_frame(allocated, move initial) else { return false }
+    if switch_ctl.raw == 0u64 { return false }
+
+    SettingsSys.set_state(switch_ctl, if on { 1i64 } else { 0i64 })
+    ClotSys.set_enabled(switch_ctl, true)
+    ClotSys.set_target(switch_ctl, target)
+    PopSys.surface_action(switch_ctl, action.raw)
+    PopSys.tag_control(switch_ctl, tag)
+
+    let a11y = nsstr(a11y_text)
+    let help = nsstr(help_text)
+    if a11y.raw != 0u64 { ClotSys.set_accessibility_label(switch_ctl, a11y) }
+    if help.raw != 0u64 {
+        PopSys.popui_set_accessibility_help(switch_ctl, help)
+        ClotSys.set_tooltip(switch_ctl, help)
+    }
+
+    PopSys.popui_size_to_fit(switch_ctl)
+    let w = pref_at_least(pref_measure_width(switch_ctl, ROUTINE_SWITCH_FALLBACK_W), ROUTINE_SWITCH_FALLBACK_W)
+    let h = pref_at_least(pref_measure_height(switch_ctl, ROUTINE_SWITCH_FALLBACK_H), ROUTINE_SWITCH_FALLBACK_H)
+    let top = row_top + (row_h - h) / 2.0f64
+    let frame = overview_rect(right - w, top, w, h, ROUTINE_HEIGHT)
+    OverviewSys.set_frame(switch_ctl, move frame)
+    OverviewSys.add_subview(parent, switch_ctl)
+    ClotSys.objc_release(switch_ctl)
+    true
+}
+
+/// Builds the crimson Done push button with Return as its key equivalent.
+priv fn routine_ui_done_button(target: Obj, font: Obj, accent: Obj, action: Sel) -> Option<Obj> needs { ClotSys, PopSys, std.mem.Arena } {
+    let cls = PopSys.popui_button_cls()
+    if cls.raw == 0u64 { return .None }
+    let title = nsstr(ROUTINE_DONE_TITLE)
+    if title.raw == 0u64 { return .None }
+    let .Some(button) = PopSys.popui_button_with_title(cls, title, target, action.raw) else { return .None }
+    if button.raw == 0u64 { return .None }
+    PopSys.popui_set_bezel_style(button, ROUTINE_BEZEL_PUSH)
+    PopSys.popui_set_bezel_color(button, accent)
+    ClotSys.set_font(button, font)
+    let return_key = nsstr("\r")
+    if return_key.raw != 0u64 {
+        PopSys.popui_set_key_equivalent(button, return_key)
+        ClotSys.set_key_modifiers(button, 0u64)
+    }
+    let a11y = nsstr(ROUTINE_DONE_TITLE)
+    let help = nsstr(ROUTINE_DONE_HELP)
+    if a11y.raw == 0u64 || help.raw == 0u64 { return .None }
+    ClotSys.set_accessibility_label(button, a11y)
+    PopSys.popui_set_accessibility_help(button, help)
+    ClotSys.set_tooltip(button, help)
+    PopSys.popui_size_to_fit(button)
+    .Some(button)
+}
+
+priv fn routine_ui_discard(root: Obj) -> Option<Obj> needs { ClotSys } {
+    ClotSys.objc_release(root)
+    .None
+}
+
+// --- Scheduled Sessions content view --------------------------------------------------------
+
+/// Builds the owned (+1) 440 x 600 pt Scheduled Sessions content NSView, or None when any
+/// step fails. items are the three stored profiles; selected is the viewed profile slot
+/// (clamped to 0..2); status is one dynamic line of at most 46 characters. See the file header
+/// for the full selector, tag and layout contract. This function never reads or writes
+/// preferences and never contacts hardware, power sources or the network.
+///
+/// Caller holds an autorelease pool and releases the returned view after handing it to
+/// -[NSWindow setContentView:].
+priv fn routine_view(target: Obj, items: [Routine; 3], selected: u64, status: str) -> Option<Obj> needs { ClotSys, PopSys, OverviewSys, SettingsSys, std.mem.Arena } {
+    if target.raw == 0u64 { return .None }
+    let tok = ClotSys.pool_push()
+    defer pop_pool_opt(tok)
+
+    let dark = overview_is_dark()
+    let .Some(pal) = pref_palette(dark) else { return .None }
+
+    // OpenMono faces (SF fallback) resolved before any control is sized.
+    let .Some(font_title) = overview_font(false, 24.0f64, 0.3f64) else { return .None }
+    let .Some(font_status) = overview_font(false, 12.0f64, 0.0f64) else { return .None }
+    let .Some(font_caption) = overview_font(false, 10.5f64, 0.0f64) else { return .None }
+    let .Some(font_label) = overview_font(false, 13.0f64, 0.3f64) else { return .None }
+    let .Some(font_picker) = overview_font(false, 12.0f64, 0.0f64) else { return .None }
+    let .Some(font_fine) = overview_font(false, 11.0f64, 0.0f64) else { return .None }
+    let .Some(font_done) = overview_font(false, 13.0f64, 0.3f64) else { return .None }
+
+    let edit_action = ClotSys.sel_register_name(c"clotRoutineEdit:")
+    let done_action = ClotSys.sel_register_name(c"clotRoutineDone:")
+
+    // Build and measure Done before allocating the root view.
+    let .Some(done_button) = routine_ui_done_button(target, font_done, pal.accent, done_action) else { return .None }
+    let done_w = pref_at_least(pref_measure_width(done_button, ROUTINE_DONE_FALLBACK_W), ROUTINE_DONE_FALLBACK_W)
+    let done_h = pref_at_least(pref_measure_height(done_button, ROUTINE_DONE_MIN_H), ROUTINE_DONE_MIN_H)
+    let done_x = ROUTINE_CARD_X + ROUTINE_CARD_W - done_w
+    let done_top = ROUTINE_HEIGHT - ROUTINE_FOOTER_BOTTOM - done_h
+
+    let profile_slot = if selected > 2u64 { 2u64 } else { selected }
+    let profile = items[profile_slot]
+    let profile_index = profile_slot.to_i64()
+    let mode = profile.mode
+    let show_lower = routine_ui_has_lower(mode)
+    let show_upper = routine_ui_has_upper(mode)
+    let duration_count = routine_ui_duration_count(mode)
+    let status_text = routine_ui_status_line(status)
+
+    let lower_row: u64 = if show_lower { 1u64 } else { 0u64 }
+    let upper_row: u64 = if show_upper { 1u64 } else { 0u64 }
+    let row_count = 4u64 + lower_row + upper_row
+    let settings_h = ROUTINE_ROW_PAD * 2.0f64 + row_count.to_f64() * ROUTINE_ROW_H + (ROUTINE_SCHEDULE_ROW_H - ROUTINE_ROW_H)
+
+    // Shared option titles.
+    let day_titles = ["Daily", "Weekdays", "Weekends", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+    let hour_titles = ["00", "01", "02", "03", "04", "05", "06", "07", "08", "09", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20", "21", "22", "23"]
+    let minute_titles = ["00", "05", "10", "15", "20", "25", "30", "35", "40", "45", "50", "55"]
+    let duration_titles = ["30 min", "1 hr", "2 hr", "4 hr", "6 hr", "8 hr", "12 hr"]
+    let mode_titles = ["Sailing", "Top Up", "Discharge", "Heat Monitor"]
+    let lower_titles = ["20%", "25%", "30%", "35%", "40%", "45%", "50%", "55%", "60%", "65%", "70%", "75%", "80%", "85%", "90%"]
+    let upper_titles = ["50%", "55%", "60%", "65%", "70%", "75%", "80%", "85%", "90%", "95%", "100%"]
+    let hot_titles = ["30°C", "31°C", "32°C", "33°C", "34°C", "35°C", "36°C", "37°C", "38°C", "39°C", "40°C", "41°C", "42°C", "43°C", "44°C", "45°C"]
+
+    // --- Owned (+1) root view ----------------------------------------------------------------
+    let view_cls = OverviewSys.nsview_cls()
+    if view_cls.raw == 0u64 { return .None }
+    let .Some(allocated) = ClotSys.alloc(view_cls) else { return .None }
+    if allocated.raw == 0u64 { return .None }
+    let root_frame = overview_rect(0.0f64, 0.0f64, ROUTINE_WIDTH, ROUTINE_HEIGHT, ROUTINE_HEIGHT)
+    let .Some(root) = OverviewSys.init_with_frame(allocated, move root_frame) else { return .None }
+    if root.raw == 0u64 { return .None }
+
+    let root_a11y = nsstr(ROUTINE_ROOT_A11Y)
+    let root_help = nsstr(ROUTINE_ROOT_HELP)
+    if root_a11y.raw == 0u64 || root_help.raw == 0u64 { return routine_ui_discard(root) }
+    ClotSys.set_accessibility_label(root, root_a11y)
+    PopSys.popui_set_accessibility_help(root, root_help)
+    ClotSys.set_tooltip(root, root_help)
+
+    // Pin AppKit controls to the appearance the palette was resolved for.
+    style_surface(root, dark)
+
+    let background_frame = overview_rect(0.0f64, 0.0f64, ROUTINE_WIDTH, ROUTINE_HEIGHT, ROUTINE_HEIGHT)
+    if !overview_add_box(root, move background_frame, pal.root_bg, pal.root_bg, 0.0f64, false, null_obj()) { return routine_ui_discard(root) }
+
+    // --- Header: calendar tile, title and supplied status line --------------------------------
+    if !routine_ui_add_badge(root, pal) ||
+        !routine_ui_add_label(root, ROUTINE_HEADER_TEXT_X, ROUTINE_TITLE_TOP, ROUTINE_TITLE_W, ROUTINE_TITLE_H, ROUTINE_TITLE, font_title, pal.text_primary, ROUTINE_ALIGN_LEFT, "") ||
+        !routine_ui_add_label(root, ROUTINE_HEADER_TEXT_X, ROUTINE_STATUS_TOP, ROUTINE_STATUS_W, ROUTINE_STATUS_H, status_text, font_status, pal.text_secondary, ROUTINE_ALIGN_LEFT, status_text) {
+        return routine_ui_discard(root)
+    }
+
+    // --- Profile selector card ----------------------------------------------------------------
+    let profile_card = overview_rect(ROUTINE_CARD_X, ROUTINE_PROFILE_TOP, ROUTINE_CARD_W, ROUTINE_PROFILE_H, ROUTINE_HEIGHT)
+    if !overview_add_box(root, move profile_card, pal.card_fill, pal.card_border, ROUTINE_CARD_RADIUS, true, null_obj()) { return routine_ui_discard(root) }
+    if !routine_ui_add_label(root, ROUTINE_TEXT_X, ROUTINE_PROFILE_CAPTION_TOP, ROUTINE_TEXT_W, ROUTINE_CAPTION_H, ROUTINE_PROFILE_CAPTION, font_caption, pal.text_secondary, ROUTINE_ALIGN_LEFT, "") { return routine_ui_discard(root) }
+    if !routine_ui_profile_popup(root, target, items, profile_index, ROUTINE_PROFILE_POPUP_TOP, font_picker, edit_action) { return routine_ui_discard(root) }
+
+    // --- Settings card: enabled, mode, schedule strip and visible thresholds ------------------
+    let settings_card = overview_rect(ROUTINE_CARD_X, ROUTINE_SETTINGS_TOP, ROUTINE_CARD_W, settings_h, ROUTINE_HEIGHT)
+    if !overview_add_box(root, move settings_card, pal.card_fill, pal.card_border, ROUTINE_CARD_RADIUS, true, null_obj()) { return routine_ui_discard(root) }
+
+    let row_top = ROUTINE_SETTINGS_TOP + ROUTINE_ROW_PAD
+
+    // Enabled row (switch tag 0).
+    if !routine_ui_add_label(root, ROUTINE_TEXT_X, row_top + ROUTINE_ROW_LABEL_OFFSET, ROUTINE_FIELD_LABEL_W, ROUTINE_ROW_TITLE_H, ROUTINE_ENABLED_LABEL, font_label, pal.text_primary, ROUTINE_ALIGN_LEFT, ROUTINE_ENABLED_HELP) ||
+        !routine_ui_add_switch(root, ROUTINE_TEXT_RIGHT, row_top, ROUTINE_ROW_H, profile.enabled, target, edit_action, ROUTINE_ENABLED_A11Y, ROUTINE_ENABLED_HELP, 0i64) ||
+        !routine_ui_add_rule(root, row_top + ROUTINE_ROW_H - 1.0f64, pal) {
+        return routine_ui_discard(root)
+    }
+    let mode_top = row_top + ROUTINE_ROW_H
+
+    // Mode row (popup tag 5).
+    if !routine_ui_add_label(root, ROUTINE_TEXT_X, mode_top + ROUTINE_ROW_LABEL_OFFSET, ROUTINE_MODE_LABEL_W, ROUTINE_ROW_TITLE_H, ROUTINE_MODE_LABEL, font_label, pal.text_primary, ROUTINE_ALIGN_LEFT, ROUTINE_MODE_HELP) ||
+        !routine_ui_popup_column(root, target, mode_top + ROUTINE_ROW_POPUP_OFFSET, ROUTINE_MODE_POPUP_X, ROUTINE_MODE_POPUP_W, font_label, edit_action, ROUTINE_MODE_A11Y, ROUTINE_MODE_HELP, mode_titles, 4u64, routine_ui_mode_selection(mode), 5i64) ||
+        !routine_ui_add_rule(root, mode_top + ROUTINE_ROW_H - 1.0f64, pal) {
+        return routine_ui_discard(root)
+    }
+    let sched_top = mode_top + ROUTINE_ROW_H
+
+    // Schedule strip: Repeat (tag 1), Start hour (tag 2) : minute (tag 3), Duration (tag 4).
+    if !routine_ui_add_label(root, ROUTINE_DAY_X, sched_top + ROUTINE_SCHEDULE_CAPTION_OFFSET, ROUTINE_DAY_W, ROUTINE_CAPTION_H, ROUTINE_DAY_CAPTION, font_caption, pal.text_secondary, ROUTINE_ALIGN_LEFT, "") ||
+        !routine_ui_add_label(root, ROUTINE_START_CAPTION_X, sched_top + ROUTINE_SCHEDULE_CAPTION_OFFSET, ROUTINE_START_CAPTION_W, ROUTINE_CAPTION_H, ROUTINE_START_CAPTION, font_caption, pal.text_secondary, ROUTINE_ALIGN_LEFT, "") ||
+        !routine_ui_add_label(root, ROUTINE_DURATION_X, sched_top + ROUTINE_SCHEDULE_CAPTION_OFFSET, ROUTINE_DURATION_W, ROUTINE_CAPTION_H, ROUTINE_DURATION_CAPTION, font_caption, pal.text_secondary, ROUTINE_ALIGN_LEFT, "") {
+        return routine_ui_discard(root)
+    }
+    let sched_popup_top = sched_top + ROUTINE_SCHEDULE_POPUP_OFFSET
+    if !routine_ui_popup_column(root, target, sched_popup_top, ROUTINE_DAY_X, ROUTINE_DAY_W, font_picker, edit_action, ROUTINE_DAY_A11Y, ROUTINE_DAY_HELP, day_titles, 10u64, routine_ui_day_selection(profile.day), 1i64) ||
+        !routine_ui_popup_column(root, target, sched_popup_top, ROUTINE_HOUR_X, ROUTINE_HOUR_W, font_picker, edit_action, ROUTINE_HOUR_A11Y, ROUTINE_HOUR_HELP, hour_titles, 24u64, routine_ui_hour_selection(profile.hour), 2i64) ||
+        !routine_ui_add_label(root, ROUTINE_COLON_X, sched_popup_top + 4.0f64, ROUTINE_COLON_W, ROUTINE_COLON_H, ":", font_picker, pal.text_secondary, ROUTINE_ALIGN_CENTER, "") ||
+        !routine_ui_popup_column(root, target, sched_popup_top, ROUTINE_MINUTE_X, ROUTINE_MINUTE_W, font_picker, edit_action, ROUTINE_MINUTE_A11Y, ROUTINE_MINUTE_HELP, minute_titles, 12u64, routine_ui_minute_selection(profile.minute), 3i64) ||
+        !routine_ui_popup_column(root, target, sched_popup_top, ROUTINE_DURATION_X, ROUTINE_DURATION_W, font_picker, edit_action, ROUTINE_DURATION_A11Y, ROUTINE_DURATION_HELP, duration_titles, duration_count, routine_ui_duration_selection(profile.duration, duration_count), 4i64) ||
+        !routine_ui_add_rule(root, sched_top + ROUTINE_SCHEDULE_ROW_H - 1.0f64, pal) {
+        return routine_ui_discard(root)
+    }
+
+    // Threshold rows: lower (Sailing/Discharge), upper (Sailing), hot safety (always).
+    let threshold_top = sched_top + ROUTINE_SCHEDULE_ROW_H
+    let lower_top = threshold_top
+    let upper_top = lower_top + (if show_lower { ROUTINE_ROW_H } else { 0.0f64 })
+    let hot_top = upper_top + (if show_upper { ROUTINE_ROW_H } else { 0.0f64 })
+
+    if show_lower {
+        let lower_label = if mode == 2u64 { ROUTINE_LOWER_DISCHARGE } else { ROUTINE_LOWER_SAILING }
+        let lower_a11y = if mode == 2u64 { ROUTINE_LOWER_DISCHARGE_A11Y } else { ROUTINE_LOWER_SAILING_A11Y }
+        let lower_help = if mode == 2u64 { ROUTINE_LOWER_DISCHARGE_HELP } else { ROUTINE_LOWER_SAILING_HELP }
+        if !routine_ui_add_label(root, ROUTINE_TEXT_X, lower_top + ROUTINE_ROW_LABEL_OFFSET, ROUTINE_FIELD_LABEL_W, ROUTINE_ROW_TITLE_H, lower_label, font_label, pal.text_primary, ROUTINE_ALIGN_LEFT, lower_help) ||
+            !routine_ui_popup_column(root, target, lower_top + ROUTINE_ROW_POPUP_OFFSET, ROUTINE_FIELD_POPUP_X, ROUTINE_FIELD_POPUP_W, font_label, edit_action, lower_a11y, lower_help, lower_titles, 15u64, routine_ui_lower_selection(profile.lower), 6i64) ||
+            !routine_ui_add_rule(root, lower_top + ROUTINE_ROW_H - 1.0f64, pal) {
+            return routine_ui_discard(root)
+        }
+    }
+
+    if show_upper {
+        if !routine_ui_add_label(root, ROUTINE_TEXT_X, upper_top + ROUTINE_ROW_LABEL_OFFSET, ROUTINE_FIELD_LABEL_W, ROUTINE_ROW_TITLE_H, ROUTINE_UPPER_LABEL, font_label, pal.text_primary, ROUTINE_ALIGN_LEFT, ROUTINE_UPPER_HELP) ||
+            !routine_ui_popup_column(root, target, upper_top + ROUTINE_ROW_POPUP_OFFSET, ROUTINE_FIELD_POPUP_X, ROUTINE_FIELD_POPUP_W, font_label, edit_action, ROUTINE_UPPER_A11Y, ROUTINE_UPPER_HELP, upper_titles, 11u64, routine_ui_upper_selection(profile.upper), 7i64) ||
+            !routine_ui_add_rule(root, upper_top + ROUTINE_ROW_H - 1.0f64, pal) {
+            return routine_ui_discard(root)
+        }
+    }
+
+    if !routine_ui_add_label(root, ROUTINE_TEXT_X, hot_top + ROUTINE_ROW_LABEL_OFFSET, ROUTINE_FIELD_LABEL_W, ROUTINE_ROW_TITLE_H, ROUTINE_HOT_LABEL, font_label, pal.text_primary, ROUTINE_ALIGN_LEFT, ROUTINE_HOT_HELP) ||
+        !routine_ui_popup_column(root, target, hot_top + ROUTINE_ROW_POPUP_OFFSET, ROUTINE_FIELD_POPUP_X, ROUTINE_FIELD_POPUP_W, font_label, edit_action, ROUTINE_HOT_A11Y, ROUTINE_HOT_HELP, hot_titles, 16u64, routine_ui_hot_selection(profile.hot), 8i64) {
+        return routine_ui_discard(root)
+    }
+
+    // --- Safety note card: guides run only while Clot is awake; no power changes --------------
+    let note_card = overview_rect(ROUTINE_CARD_X, ROUTINE_NOTE_TOP, ROUTINE_CARD_W, ROUTINE_NOTE_H, ROUTINE_HEIGHT)
+    if !overview_add_box(root, move note_card, pal.card_fill, pal.card_border, ROUTINE_CARD_RADIUS, true, null_obj()) { return routine_ui_discard(root) }
+    if !routine_ui_add_note_icon(root, ROUTINE_NOTE_TOP + ROUTINE_NOTE_ICON_TOP_OFFSET, pal) { return routine_ui_discard(root) }
+    if !routine_ui_add_wrapping(root, ROUTINE_NOTE_TEXT_X, ROUTINE_NOTE_TOP + ROUTINE_NOTE_TEXT_TOP_OFFSET, ROUTINE_NOTE_TEXT_W, ROUTINE_NOTE_TEXT_H, ROUTINE_NOTE_TEXT, font_fine, pal.text_primary, ROUTINE_NOTE_LINES) { return routine_ui_discard(root) }
+
+    // --- Footer: Done on the right ------------------------------------------------------------
+    let done_frame = overview_rect(done_x, done_top, done_w, done_h, ROUTINE_HEIGHT)
+    OverviewSys.set_frame(done_button, move done_frame)
+    OverviewSys.add_subview(root, done_button)
+
+    .Some(root)
+}

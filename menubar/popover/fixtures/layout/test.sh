@@ -98,6 +98,8 @@ for source in \
     menubar/popover/alerts_view.blood \
     menubar/popover/reminder_model.blood \
     menubar/popover/reminder_view.blood \
+    menubar/popover/routine_model.blood \
+    menubar/popover/routine_view.blood \
     menubar/popover/planner_model.blood \
     menubar/popover/planner_view.blood \
     menubar/popover/charge_time_model.blood \
