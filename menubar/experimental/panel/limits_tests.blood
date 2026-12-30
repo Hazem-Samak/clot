@@ -423,13 +423,70 @@ test "verification rejects every unoffered target even with matching readback" {
     assert limit_verify_change(1u8, 0u64, 1u8, opts, 0u64, 1u64, 0u64, 255u8, 255u8) == LimitResult.Unconfirmed
 }
 
-test "only ambiguous Unconfirmed review results exit nonzero" {
-    assert review_exit_code(LimitResult.Changed) == 0u8
-    assert review_exit_code(LimitResult.Unchanged) == 0u8
-    assert review_exit_code(LimitResult.Conflict) == 0u8
-    assert review_exit_code(LimitResult.Unavailable) == 0u8
-    assert review_exit_code(LimitResult.Unconfirmed) == REVIEW_UNCONFIRMED_EXIT
-    assert review_exit_code(LimitResult.Unconfirmed) != 0u8
+test "only ambiguous Unconfirmed fails and only held AC Changed exits 5" {
+    assert review_exit_code(LimitResult.Changed, false) == 0u8
+    assert review_exit_code(LimitResult.Unchanged, false) == 0u8
+    assert review_exit_code(LimitResult.Conflict, false) == 0u8
+    assert review_exit_code(LimitResult.Unavailable, false) == 0u8
+    assert review_exit_code(LimitResult.Unconfirmed, false) == REVIEW_UNCONFIRMED_EXIT
+    assert review_exit_code(LimitResult.Changed, true) == AC_CHANGED_EXIT
+    assert review_exit_code(LimitResult.Unchanged, true) == 0u8
+    assert review_exit_code(LimitResult.Conflict, true) == 0u8
+    assert review_exit_code(LimitResult.Unavailable, true) == 0u8
+    assert review_exit_code(LimitResult.Unconfirmed, true) == REVIEW_UNCONFIRMED_EXIT
+    assert AC_CHANGED_EXIT == 5u8
+    assert AC_CHANGED_EXIT != 0u8
+    assert AC_CHANGED_EXIT != REVIEW_UNCONFIRMED_EXIT
+    assert !selectable_limit(AC_CHANGED_EXIT)
+}
+
+test "AC changed exit context requires a hold on exactly 80 to 85" {
+    let start = HoldStart { elapsed: 10u64, awake: 20u64 }
+    let held = PanelWatch { token: 42i32, full: 74i32, started: start, hold: .Some(start) }
+    let unheld = PanelWatch { token: 42i32, full: 74i32, started: start, hold: .None }
+    let from: u64 = 0u64
+    while from < 101u64 {
+        let to: u64 = 0u64
+        while to < 101u64 {
+            let pair_ok = from == 80u64 && to == 85u64
+            assert ac_hold_change(held, from.to_u8(), to.to_u8()) == pair_ok
+            assert !ac_hold_change(unheld, from.to_u8(), to.to_u8())
+            to += 1u64
+        }
+        from += 1u64
+    }
+    assert ac_hold_change(held, 80u8, 85u8)
+    assert !ac_hold_change(held, 85u8, 80u8)
+    assert !ac_hold_change(held, 80u8, 90u8)
+    assert !ac_hold_change(held, 90u8, 85u8)
+}
+
+test "AC change notice names saved readback, reopen registration and interruption warning" {
+    let ac = changed_notice_detail(true)
+    assert ac.contains("saved")
+    assert ac.contains("read back")
+    assert ac.contains("Reopen Clot on AC")
+    assert ac.contains("macOS registration")
+    assert ac.contains("interrupted")
+    assert ac.contains("System Settings")
+    let battery = changed_notice_detail(false)
+    assert battery.contains("read back")
+    assert !battery.contains("Reopen Clot on AC")
+    assert !battery.contains("macOS registration")
+    assert !battery.contains("interrupted")
+}
+
+test "two fresh verification clients must both confirm Changed" {
+    assert limit_verify_change_pair(LimitResult.Changed, LimitResult.Changed) == LimitResult.Changed
+    assert limit_verify_change_pair(LimitResult.Changed, LimitResult.Unchanged) == LimitResult.Unconfirmed
+    assert limit_verify_change_pair(LimitResult.Changed, LimitResult.Conflict) == LimitResult.Unconfirmed
+    assert limit_verify_change_pair(LimitResult.Changed, LimitResult.Unavailable) == LimitResult.Unconfirmed
+    assert limit_verify_change_pair(LimitResult.Changed, LimitResult.Unconfirmed) == LimitResult.Unconfirmed
+    assert limit_verify_change_pair(LimitResult.Unchanged, LimitResult.Changed) == LimitResult.Unconfirmed
+    assert limit_verify_change_pair(LimitResult.Conflict, LimitResult.Changed) == LimitResult.Unconfirmed
+    assert limit_verify_change_pair(LimitResult.Unavailable, LimitResult.Changed) == LimitResult.Unconfirmed
+    assert limit_verify_change_pair(LimitResult.Unconfirmed, LimitResult.Changed) == LimitResult.Unconfirmed
+    assert limit_verify_change_pair(LimitResult.Unconfirmed, LimitResult.Unconfirmed) == LimitResult.Unconfirmed
 }
 
 test "setter failure, disabled after setter, errors and flag drift are Unconfirmed at every offered target" {

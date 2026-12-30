@@ -92,11 +92,11 @@ priv fn bounded_change(expected: u8, target: u8, parent: i32, opened: u64, watch
     result
 }
 
-priv fn report_result(result: LimitResult, target: u8) needs { DialogSys, std.Unsafe } {
+priv fn report_result(result: LimitResult, target: u8, ac_hold: bool) needs { DialogSys, std.Unsafe } {
     match result {
         .Changed => {
             let title = "Saved limit: ${target}%"
-            show_notice(title, "Clot read back this setting. Charging may vary. You can change it in System Settings → Battery → Charging.")
+            show_notice(title, changed_notice_detail(ac_hold))
         }
         .Unchanged => show_notice("Limit unchanged", "The selected limit is already in effect."),
         .Conflict => show_notice("The limit changed", "Clot left the newer setting alone. Reopen Charge Limit to review it."),
@@ -201,6 +201,7 @@ priv fn run_panel(inline_request: Option<ReviewRequest>, check_ac: bool) -> u8 n
 // Both pickers enter the same path. Never start a fresh clock on review.
 priv fn review_change(parent: i32, current: u8, target: u8, opened: u64, watch: PanelWatch) -> u8 needs { PanelSys, SafetySys, PowerCheckSys, ProbeSys, DialogSys, std.Unsafe } {
     if limit_change_plan(current, target) != .Transition { return 0u8 }
+    let ac_hold = ac_hold_change(watch, current, target)
     if !consent_still_valid(parent, opened, watch) {
         expired_notice()
         return 0u8
@@ -210,11 +211,11 @@ priv fn review_change(parent: i32, current: u8, target: u8, opened: u64, watch: 
     match limit_guard_change(current, target, bounded_read()) {
         .Proceed => {}
         .Conflict => {
-            report_result(.Conflict, target)
+            report_result(.Conflict, target, ac_hold)
             return 0u8
         }
         _ => {
-            report_result(.Unavailable, target)
+            report_result(.Unavailable, target, ac_hold)
             return 0u8
         }
     }
@@ -228,8 +229,8 @@ priv fn review_change(parent: i32, current: u8, target: u8, opened: u64, watch: 
         return 0u8
     }
     let result = bounded_change(current, target, parent, opened, watch)
-    report_result(result, target)
-    review_exit_code(result)
+    report_result(result, target, ac_hold)
+    review_exit_code(result, ac_hold)
 }
 
 pub fn main() -> u8 {

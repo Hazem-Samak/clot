@@ -161,3 +161,146 @@ priv fn review_observation_text(trace: ReviewTrace, reliable: bool) -> str {
     if !reliable || !offered(trace.target) || trace.observed == 0 || trace.observed > 100 { return "" }
     "Review goal ${trace.target}% · Read back ${trace.observed}%"
 }
+
+// The panel can now confirm only a changed 80% -> 85% AC review with exit
+// status 5 on a normal termination. Record its AC source and target separately
+// from the editable comparison, and keep that confirmation distinct from an
+// ordinary zero exit.
+priv const REVIEW_EXIT_AC_CHANGED: i32 = 5i32
+priv const REVIEW_EXIT_REASON_NORMAL: i64 = 1i64
+
+@derive(Copy, Eq)
+priv struct AcReview {
+    active: bool,
+    power: ExternalPower,
+    target: u64,
+}
+
+priv fn no_ac_review() -> AcReview {
+    AcReview { active: false, power: .Unknown, target: 0 }
+}
+
+priv fn launch_ac_review(power: ExternalPower, target: u64) -> AcReview {
+    AcReview { active: true, power: power, target: target }
+}
+
+priv fn ac_review_source_current(review: AcReview, power: ExternalPower, stale: bool) -> bool {
+    review.active && review.power == .Connected && !stale && power == review.power
+}
+
+@derive(Copy, Eq)
+priv enum ReviewOutcome { Normal, AcChanged, Uncertain }
+
+// A zero normal exit keeps ordinary recovery (cancellation or battery
+// completion). Exit 5 is accepted only for an active AC 85% review whose
+// launch AC is still current and fresh; every other result stays uncertain.
+priv fn review_outcome(
+    review: AcReview,
+    trace: ReviewTrace,
+    prior_blocked: bool,
+    code: i32,
+    reason: i64,
+    power: ExternalPower,
+    stale: bool,
+    fresh: bool,
+) -> ReviewOutcome {
+    if prior_blocked || reason != REVIEW_EXIT_REASON_NORMAL { return .Uncertain }
+    if !review_blocked(prior_blocked, code, reason) { return .Normal }
+    if code != REVIEW_EXIT_AC_CHANGED { return .Uncertain }
+    if review.target != AC_CHECK_TO || trace.target != AC_CHECK_TO || trace.observed != 0 { return .Uncertain }
+    if !ac_review_source_current(review, power, stale) || !fresh { return .Uncertain }
+    .AcChanged
+}
+
+// After a confirmed AC change the existing review marker lock is held through
+// the next ordinary open's fresh PowerUI -> registration -> PowerUI chain.
+@derive(Copy, Eq)
+priv enum AcVerifyPhase { None, AwaitingOpen, Checking }
+
+@derive(Copy, Eq)
+priv struct AcVerify {
+    phase: AcVerifyPhase,
+    power: ExternalPower,
+    target: u64,
+}
+
+priv fn no_ac_verify() -> AcVerify {
+    AcVerify { phase: .None, power: .Unknown, target: 0 }
+}
+
+priv fn ac_verify_pending(verify: AcVerify) -> bool {
+    verify.phase != .None
+}
+
+priv fn arm_ac_verify(review: AcReview) -> AcVerify {
+    AcVerify { phase: .AwaitingOpen, power: review.power, target: review.target }
+}
+
+priv fn ac_verify_source_current(verify: AcVerify, power: ExternalPower, stale: bool) -> bool {
+    ac_verify_pending(verify) && verify.power == .Connected && !stale && power == verify.power
+}
+
+priv fn ac_verify_start(
+    verify: AcVerify,
+    trace: ReviewTrace,
+    power: ExternalPower,
+    stale: bool,
+    fresh: bool,
+    blocked: bool,
+    owned: bool,
+) -> bool {
+    verify.phase == .AwaitingOpen && verify.power == .Connected && verify.target == AC_CHECK_TO &&
+        trace.target == AC_CHECK_TO && trace.observed == 0 &&
+        ac_verify_source_current(verify, power, stale) && fresh && !blocked && owned
+}
+
+@derive(Copy, Eq)
+priv enum AcVerifyStep { Continue, Ready, Failed }
+
+// Only the existing three-stage chain can progress verification. Any wrong
+// saved value, changed source, stale/invalid read, interruption, manual
+// comparison or bad helper result fails closed without publishing.
+priv fn ac_verify_result(
+    verify: AcVerify,
+    trace: ReviewTrace,
+    prior: LimitComparison,
+    next: LimitComparison,
+    code: i32,
+    reason: i64,
+    power: ExternalPower,
+    valid: bool,
+    value: u64,
+) -> AcVerifyStep {
+    if verify.phase != .Checking || verify.power != .Connected || verify.target != AC_CHECK_TO ||
+        trace.target != AC_CHECK_TO || trace.observed != 0 || !valid ||
+        reason != REVIEW_EXIT_REASON_NORMAL || power != verify.power ||
+        prior.power != verify.power || prior.manual || next.power != verify.power || next.manual { return .Failed }
+    if prior.step == .Idle {
+        if prior.saved == 0 && next.step == .Registration && next.saved == verify.target && value == 0 {
+            return .Continue
+        }
+        return .Failed
+    }
+    if prior.step == .Registration {
+        if next.step == .Confirm && prior.saved == verify.target && next.saved == verify.target &&
+            value == 0 { return .Continue }
+        return .Failed
+    }
+    if prior.step == .Confirm {
+        if next.step == .Finished && prior.saved == verify.target && next.saved == verify.target &&
+            read_result(code, reason) == verify.target &&
+            checked_ac_limit(next, verify.target) && value == verify.target { return .Ready }
+        return .Failed
+    }
+    .Failed
+}
+
+// Marker removal is part of publishing: a Ready chain alone is not enough.
+priv fn ac_verify_can_publish(step: AcVerifyStep, removed: bool) -> bool {
+    step == .Ready && removed
+}
+
+// Our own held marker must never look like an external recovery warning.
+priv fn review_marker_blocks(owned: bool, pending: i32) -> bool {
+    !owned && pending != 0
+}

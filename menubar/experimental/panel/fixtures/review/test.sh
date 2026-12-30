@@ -45,4 +45,4 @@ if grep -Eq '(^|[[:space:]])_(IO|notify_|dlopen|proc_|setuid|seteuid)' "$work/im
     exit 1
 fi
 "$work/fixture"
-echo "Offline confirmation guard ($mode): 219 scenarios passed"
+echo "Offline confirmation guard ($mode): passed"

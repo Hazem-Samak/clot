@@ -48,8 +48,9 @@ File checks cannot protect against every same-user edit or a compromised Mac.
 
 Only Preview bundles the unprivileged limit panel and registration reader.
 The panel depends on private macOS behavior restricted to the tested host.
-A confirmed setting can persist after quit. An uncertain reply can mean that
-a change took effect. Check the setting independently before acknowledging
+A confirmed setting can persist after quit. After a saved AC change,
+reopen Preview on AC to complete the independent registration check.
+An uncertain reply can mean that a change took effect. Check the setting independently before acknowledging
 the warning; avoid retrying or deleting the marker. Follow the
 [recovery guide](docs/charge-management.md#if-a-change-is-unconfirmed).
 

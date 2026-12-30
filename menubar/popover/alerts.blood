@@ -129,6 +129,10 @@ priv fn invalidate_limit(mut s: Surface) {
 }
 
 priv fn reset_after_wake(mut s: Surface) needs { ClotSys, PopSys, std.Unsafe } {
+    // Wake during our own verification fails closed: release the held marker
+    // lock, preserve the file and leave the warning.
+    if ac_verify_pending(s.ac_verify) { fail_ac_verify(mut s) }
+    s.ac_review = no_ac_review()
     // Make late pre-sleep reader callbacks stale without dropping the task
     // reference they must release. Never clear an uncertain review.
     s.review = empty_review_trace()
@@ -145,6 +149,14 @@ priv fn reset_after_wake(mut s: Surface) needs { ClotSys, PopSys, std.Unsafe } {
 }
 
 priv fn record_alerts(mut s: Surface, reading: BatteryReading, stale: bool) needs { ClotSys, PopSys, PowerSourcesSys, DetailSys, std.mem.Arena } {
+    // A source edge, stale sample or sleep invalidates an active AC review
+    // launch and fails any held AC verification closed.
+    if s.ac_review.active && !ac_review_source_current(s.ac_review, reading.external_power, stale) {
+        s.ac_review = no_ac_review()
+    }
+    if ac_verify_pending(s.ac_verify) && !ac_verify_source_current(s.ac_verify, reading.external_power, stale) {
+        fail_ac_verify(mut s)
+    }
     // Invalidate the comparison on every observed power edge, even if the
     // next sample returns to the same source before the task exits.
     if lost_limit_context(s.comparison, reading.external_power, stale) {

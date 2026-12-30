@@ -40,6 +40,12 @@ match. `tracking_limit` converts the encoded 75% reading into a monitoring
 target only after that check. The picker and review paths retain the encoded
 value and reject it. The manual Sailing preset uses separate session thresholds.
 `review_file.m` persists an interrupted review independently of History.
+The panel checks a successful setter response with two new clients.
+For a saved AC change, normal exit 5 requests independent verification
+by the parent. Only the matching AC review may accept this status. The
+parent retains its exclusive marker until a fresh saved–registered–saved
+check finishes at 85% on AC. Quitting loses the in-memory request and
+leaves the marker for manual recovery.
 The optional comparison of a review goal with the next reading stays in memory.
 
 Guides, estimates, alerts and schedules have no write authority. The

@@ -411,6 +411,7 @@ test_mode() {
         sh "$REPO/menubar/experimental/panel/fixtures/test.sh" "$mode"
         sh "$REPO/menubar/experimental/panel/fixtures/unplugged/test.sh" "$mode"
         sh "$REPO/menubar/experimental/panel/fixtures/review/test.sh" "$mode"
+        sh "$REPO/menubar/popover/fixtures/review-parent/test.sh" "$mode"
         sh "$REPO/menubar/popover/fixtures/planner-bridge/test.sh" "$mode"
         sh "$REPO/menubar/popover/fixtures/adapter/test.sh" "$mode"
         sh "$REPO/menubar/popover/fixtures/pack-service/test.sh" "$mode"
@@ -421,7 +422,7 @@ test_mode() {
 build_mode() {
     if [ "$POPOVER" = 1 ]; then
         ID=local.clot.menubar.preview10
-        VERSION=0.14.0 BUILD=140
+        VERSION=0.15.0 BUILD=150
         [ -n "$OUT" ] || OUT="$REPO/build/Phase-10/Clot.app"
     fi
     [ -n "$OUT" ] || OUT="$REPO/build/Clot.app"

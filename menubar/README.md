@@ -45,7 +45,9 @@ the upgrade backup. It leaves exports and charge-review warnings alone.
 Use ⌘I for the charging guide. On the supported Mac, select a value on
 battery with the picker or ⌘1–⌘5. A selection still needs review and
 confirmation. On AC the only offered change is a guarded 80% → 85% review
-after charging has stopped at 80%. The 100% choice is simulation-tested
+after charging has stopped at 80%. After saving 85% on AC, stay plugged
+in and reopen Clot to finish checking the registration. Keep the popover
+open until the result appears. The 100% choice is simulation-tested
 only. For a one-time full charge look for **Charge to Full Now** in macOS.
 
 On AC, open or refresh the popover to compare 75% or an 80–95% setting with

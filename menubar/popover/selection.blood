@@ -112,8 +112,8 @@ priv fn read_result(code: i32, reason: i64) -> u64 {
     0
 }
 
-// Only a normal zero exit is non-blocking; a prior block stays sticky for the
-// running process. Each open also checks the persistent review marker.
+// Only a normal zero exit allows immediate retirement of the marker.
+// review_outcome handles the additional AC verification separately.
 priv fn review_blocked(prior: bool, code: i32, reason: i64) -> bool {
     prior || reason != 1 || code != 0
 }

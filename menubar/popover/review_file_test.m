@@ -41,6 +41,13 @@ int main(int argc, char **argv) {
             assert(clot_review_begin() == 1);
             _exit(0);
         }
+        if (!strcmp(argv[1], "acknowledge")) {
+            // A second copy can see the warning during independent readback,
+            // but cannot acknowledge it until the owner has finished.
+            assert(clot_review_pending() && !reserveReview(history));
+            assert(!clot_review_finish(1) && clot_review_pending());
+            return 0;
+        }
         assert(clot_review_pending() && !clot_review_begin());
         assert(!holdMarker(false));
         assert(!clot_review_finish(0));
@@ -88,6 +95,13 @@ int main(int argc, char **argv) {
     assert(!chmod("app", 0700) && !unlink(history) && !rmdir("app"));
     assert(!mkdir("app", 0700));
     emptyFile(history, 0700);
+    assert(clot_review_begin());
+    launch(exe, "acknowledge");
+    assert(stillHeld());
+    launch(exe, "busy");
+    assert(stillHeld() && !clot_review_finish(0));
+    assert(clot_review_pending() && reserveReview(history));
+    assert(clot_review_finish(1) && !clot_review_pending());
     int lock = reservePanel(history);
     assert(lock >= 0 && clot_review_begin() && !clot_review_finish(0));
     assert(!reserveReview(history) && clot_review_pending() && !close(lock));

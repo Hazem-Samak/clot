@@ -34,8 +34,16 @@ sources reporting AC, no charging, 80 of 100 capacity and the expected
 PowerUI setting. It checks again after ten seconds, around confirmation
 and immediately before the single setter call. The check expires within
 30 seconds of the first observation and never extends the original
-one-minute deadline. A second clock checks for time asleep. The panel
-reads the saved setting back with a new client.
+one-minute deadline. A second clock checks for time asleep. After asking
+macOS to save the limit, the panel checks the response and reads the
+setting with two new PowerUI clients. It never repeats the request.
+
+**After setting 85% on AC, stay plugged in and reopen Clot.** Leave the
+popover open while it checks the saved value, macOS registration and
+the saved value again. All three must agree at 85% before Clot retires
+the review marker. A delayed registration can leave a warning even if
+the change worked. If the check fails or you quit before finishing,
+[check the setting independently](#if-a-change-is-unconfirmed).
 
 The lock covers one executable. The process scan is best effort across
 copies and other managers. Neither can prevent an outside edit between
@@ -234,9 +242,10 @@ cannot tell what you checked in macOS. Acknowledging never writes, retries
 or restores a limit.
 
 Before launching a review, Clot exclusively creates and syncs an empty
-`review.pending` file beside `history.bin`. An observed normal zero exit
-retires it, including when you cancel before a change. A crash or missing
-result can leave a warning even if nothing changed. If another copy holds
+`review.pending` file beside `history.bin`. Cancelling before a change
+or completing a battery edit normally retires it. For a saved AC change
+Clot holds the marker through the additional registration check. A crash
+or missing result can leave a warning even if nothing changed. If another copy holds
 the file or the panel is still running, finish that review first. If Clot
 can't verify its local files, use Battery Settings and check access to
 the preview's Application Support folder. Older builds ignore this marker.

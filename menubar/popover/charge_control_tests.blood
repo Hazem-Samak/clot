@@ -217,3 +217,202 @@ test "ordinary limits retain their monitoring rules on battery and AC" {
         }
     }
 }
+
+
+test "panel exit classification accepts code 5 only for fresh active AC 85 review" {
+    let ac = launch_ac_review(.Connected, AC_CHECK_TO)
+    let trace = ReviewTrace { target: AC_CHECK_TO, observed: 0 }
+    assert !no_ac_review().active && no_ac_review().power == .Unknown && no_ac_review().target == 0
+    assert ac.active && ac.power == .Connected && ac.target == AC_CHECK_TO
+    for raw in 0..257 {
+        let code = raw.to_i32()
+        let outcome = review_outcome(ac, trace, false, code, 1, .Connected, false, true)
+        if code == 0 {
+            assert outcome == .Normal
+        } else if code == 5 {
+            assert outcome == .AcChanged
+        } else {
+            assert outcome == .Uncertain
+        }
+        assert review_outcome(ac, trace, true, code, 1, .Connected, false, true) == .Uncertain
+    }
+    assert review_outcome(ac, trace, false, 0, 1, .Disconnected, true, false) == .Normal
+    assert review_outcome(ac, trace, false, 5, 2, .Connected, false, true) == .Uncertain
+    assert review_outcome(ac, trace, false, 5, 0, .Connected, false, true) == .Uncertain
+    assert review_outcome(ac, trace, false, 5, -1, .Connected, false, true) == .Uncertain
+    assert review_outcome(no_ac_review(), trace, false, 5, 1, .Connected, false, true) == .Uncertain
+    for review in [
+        launch_ac_review(.Disconnected, 85u64),
+        launch_ac_review(.Unknown, 85u64),
+        launch_ac_review(.Connected, 80u64),
+        launch_ac_review(.Connected, 100u64),
+        launch_ac_review(.Connected, 0u64),
+    ] {
+        assert review_outcome(review, trace, false, 5, 1, .Connected, false, true) == .Uncertain
+    }
+    for bad_trace in [
+        ReviewTrace { target: 80u64, observed: 0u64 },
+        ReviewTrace { target: 100u64, observed: 0u64 },
+        ReviewTrace { target: 85u64, observed: 1u64 },
+        ReviewTrace { target: 85u64, observed: 85u64 },
+        empty_review_trace(),
+    ] {
+        assert review_outcome(ac, bad_trace, false, 5, 1, .Connected, false, true) == .Uncertain
+    }
+    for power in [ExternalPower.Disconnected, ExternalPower.Unknown] {
+        assert review_outcome(ac, trace, false, 5, 1, power, false, true) == .Uncertain
+    }
+    assert review_outcome(ac, trace, false, 5, 1, .Connected, true, true) == .Uncertain
+    assert review_outcome(ac, trace, false, 5, 1, .Connected, false, false) == .Uncertain
+    assert !ac_review_source_current(no_ac_review(), .Connected, false)
+    assert ac_review_source_current(ac, .Connected, false)
+    assert !ac_review_source_current(ac, .Connected, true)
+    assert !ac_review_source_current(ac, .Disconnected, false)
+    assert !ac_review_source_current(launch_ac_review(.Disconnected, 85u64), .Disconnected, false)
+    assert !ac_review_source_current(launch_ac_review(.Unknown, 85u64), .Unknown, false)
+    assert review_observation_text(ReviewTrace { target: 100, observed: 85 }, true) == "Review goal 100% · Read back 85%"
+}
+
+test "confirmation arms the held marker and verification starts only on fresh same AC context" {
+    let ac = launch_ac_review(.Connected, AC_CHECK_TO)
+    let verify = arm_ac_verify(ac)
+    let trace = ReviewTrace { target: AC_CHECK_TO, observed: 0 }
+    assert verify.phase == .AwaitingOpen && verify.power == .Connected && verify.target == AC_CHECK_TO
+    assert ac_verify_pending(verify)
+    assert !ac_verify_pending(no_ac_verify()) && no_ac_verify().phase == .None
+    assert ac_verify_start(verify, trace, .Connected, false, true, false, true)
+    assert ac_verify_source_current(verify, .Connected, false)
+    assert !ac_verify_source_current(no_ac_verify(), .Connected, false)
+    assert !ac_verify_source_current(verify, .Connected, true)
+    assert !ac_verify_source_current(verify, .Disconnected, false)
+    for power in [ExternalPower.Disconnected, ExternalPower.Unknown] {
+        assert !ac_verify_start(verify, trace, power, false, true, false, true)
+    }
+    assert !ac_verify_start(verify, trace, .Connected, true, true, false, true)
+    assert !ac_verify_start(verify, trace, .Connected, false, false, false, true)
+    assert !ac_verify_start(verify, trace, .Connected, false, true, true, true)
+    assert !ac_verify_start(verify, trace, .Connected, false, true, false, false)
+    let checking = verify
+    checking.phase = .Checking
+    assert !ac_verify_start(checking, trace, .Connected, false, true, false, true)
+    let none = verify
+    none.phase = .None
+    assert !ac_verify_start(none, trace, .Connected, false, true, false, true)
+    for bad_trace in [
+        ReviewTrace { target: 80u64, observed: 0u64 },
+        ReviewTrace { target: 85u64, observed: 1u64 },
+        empty_review_trace(),
+    ] {
+        assert !ac_verify_start(verify, bad_trace, .Connected, false, true, false, true)
+    }
+    let bad_power = verify
+    bad_power.power = .Disconnected
+    assert !ac_verify_start(bad_power, trace, .Disconnected, false, true, false, true)
+    let bad_target = verify
+    bad_target.target = 80
+    assert !ac_verify_start(bad_target, trace, .Connected, false, true, false, true)
+}
+
+test "verification requires fresh PowerUI registration PowerUI checked 85 before marker removal" {
+    let ac = launch_ac_review(.Connected, AC_CHECK_TO)
+    let verify = arm_ac_verify(ac)
+    verify.phase = .Checking
+    let trace = ReviewTrace { target: AC_CHECK_TO, observed: 0 }
+    let start = no_comparison()
+    start.power = .Connected
+    let first = next_comparison(start, 85, 1, .Connected, true)
+    assert first.step == .Registration && first.saved == 85 && !first.manual
+    assert ac_verify_result(verify, trace, start, first, 85, 1, .Connected, true, 0) == .Continue
+    let reg = next_comparison(first, 205, 1, .Connected, true)
+    assert reg.step == .Confirm && reg.saved == 85 && reg.registration == .Level(85)
+    assert ac_verify_result(verify, trace, first, reg, 205, 1, .Connected, true, 0) == .Continue
+    let done = next_comparison(reg, 85, 1, .Connected, true)
+    let value = publish_limit(reg, done, 85, 1, true)
+    assert done.step == .Finished && value == 85 && checked_ac_limit(done, 85)
+    assert ac_verify_result(verify, trace, reg, done, 85, 1, .Connected, true, value) == .Ready
+
+    // The first fresh PowerUI read must already be 85.
+    for raw in 0..257 {
+        if raw == 85 { continue }
+        let bad_first = next_comparison(start, raw.to_i32(), 1, .Connected, true)
+        assert ac_verify_result(verify, trace, start, bad_first, raw.to_i32(), 1, .Connected, true, 0) == .Failed
+    }
+    assert ac_verify_result(verify, trace, start, first, 85, 2, .Connected, true, 0) == .Failed
+    assert ac_verify_result(verify, trace, start, first, 85, 1, .Connected, true, 85) == .Failed
+    assert ac_verify_result(verify, trace, start, first, 85, 1, .Connected, false, 0) == .Failed
+    assert ac_verify_result(verify, trace, start, first, 85, 1, .Disconnected, true, 0) == .Failed
+
+    // The registration reader may pass or veto, but only 85 can finish checked.
+    for raw in 0..257 {
+        let code = raw.to_i32()
+        let confirm = next_comparison(first, code, 1, .Connected, true)
+        assert confirm.step == .Confirm && confirm.saved == 85
+        assert ac_verify_result(verify, trace, first, confirm, code, 1, .Connected, true, 0) == .Continue
+        assert ac_verify_result(verify, trace, first, confirm, code, 2, .Connected, true, 0) == .Failed
+        let final = next_comparison(confirm, 85, 1, .Connected, true)
+        let published = publish_limit(confirm, final, 85, 1, true)
+        let step = ac_verify_result(verify, trace, confirm, final, 85, 1, .Connected, true, published)
+        assert (step == .Ready) == (raw == 205)
+        if raw != 205 { assert step == .Failed }
+        assert (published == 85) == (raw == 205)
+    }
+
+    // The final PowerUI read must match 85 and agree with the registration.
+    for raw in 0..257 {
+        let code = raw.to_i32()
+        let final = next_comparison(reg, code, 1, .Connected, true)
+        let published = publish_limit(reg, final, code, 1, true)
+        let step = ac_verify_result(verify, trace, reg, final, code, 1, .Connected, true, published)
+        assert (step == .Ready) == (raw == 85)
+        if raw != 85 { assert step == .Failed }
+        assert (published == 85) == (raw == 85)
+        assert ac_verify_result(verify, trace, reg, final, code, 2, .Connected, true, published) == .Failed
+    }
+    assert ac_verify_result(verify, trace, reg, done, 85, 1, .Connected, false, 85) == .Failed
+    assert ac_verify_result(verify, trace, reg, done, 85, 1, .Disconnected, true, 85) == .Failed
+    assert ac_verify_result(verify, trace, reg, done, 85, 1, .Unknown, true, 85) == .Failed
+    assert ac_verify_result(verify, trace, reg, done, 85, 1, .Connected, true, 0) == .Failed
+    assert ac_verify_result(verify, trace, reg, done, 85, 1, .Connected, true, 80) == .Failed
+    assert ac_verify_result(verify, trace, reg, done, 84, 1, .Connected, true, 85) == .Failed
+    let manual_next = done
+    manual_next.manual = true
+    assert ac_verify_result(verify, trace, reg, manual_next, 85, 1, .Connected, true, 85) == .Failed
+    let manual_prior = reg
+    manual_prior.manual = true
+    assert ac_verify_result(verify, trace, manual_prior, done, 85, 1, .Connected, true, 85) == .Failed
+    let wrong_trace = trace
+    wrong_trace.observed = 85
+    assert ac_verify_result(verify, wrong_trace, reg, done, 85, 1, .Connected, true, 85) == .Failed
+    let wrong_target = trace
+    wrong_target.target = 80
+    assert ac_verify_result(verify, wrong_target, reg, done, 85, 1, .Connected, true, 85) == .Failed
+    let waiting = verify
+    waiting.phase = .AwaitingOpen
+    assert ac_verify_result(waiting, trace, reg, done, 85, 1, .Connected, true, 85) == .Failed
+    let bad_verify = verify
+    bad_verify.power = .Disconnected
+    assert ac_verify_result(bad_verify, trace, reg, done, 85, 1, .Connected, true, 85) == .Failed
+    let bad_target_verify = verify
+    bad_target_verify.target = 80
+    assert ac_verify_result(bad_target_verify, trace, reg, done, 85, 1, .Connected, true, 85) == .Failed
+    assert ac_verify_result(verify, trace, start, done, 85, 1, .Connected, true, 85) == .Failed
+    assert ac_verify_result(verify, trace, reg, first, 85, 1, .Connected, true, 85) == .Failed
+
+    // Marker removal is required before publishing.
+    assert ac_verify_can_publish(.Ready, true)
+    assert !ac_verify_can_publish(.Ready, false)
+    assert !ac_verify_can_publish(.Continue, true)
+    assert !ac_verify_can_publish(.Continue, false)
+    assert !ac_verify_can_publish(.Failed, true)
+    assert !ac_verify_can_publish(.Failed, false)
+}
+
+test "owned marker never blocks scheduled guide checks" {
+    assert !review_marker_blocks(true, 0)
+    assert !review_marker_blocks(true, 1)
+    assert !review_marker_blocks(true, -1)
+    assert !review_marker_blocks(false, 0)
+    assert review_marker_blocks(false, 1)
+    assert review_marker_blocks(false, -1)
+    assert review_marker_blocks(false, 2)
+}

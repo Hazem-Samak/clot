@@ -1,0 +1,156 @@
+namespace clot
+
+// Minimal declarations for standalone staging of the production review parent
+// callbacks. All state lives in fake.c; no native UI, hardware, preference,
+// filesystem, wall clock or real child process is linked.
+@derive(Copy)
+@repr(transparent)
+priv struct Obj { priv raw: u64 }
+
+@derive(Copy)
+@repr(transparent)
+priv struct Sel { priv raw: u64 }
+
+@derive(Copy, Eq)
+priv enum ExternalPower { Connected, Disconnected, Unknown }
+
+@derive(Copy, Eq)
+priv enum ChargeState { Charging, Charged, NotCharging, Discharging, Unknown }
+
+@derive(Copy, Eq)
+priv struct BatteryReading {
+    percentage: Option<u64>,
+    charging: ChargeState,
+    external_power: ExternalPower,
+}
+
+@derive(Copy)
+priv struct LimitWatch { dummy: u64 }
+
+@derive(Copy)
+priv struct Surface {
+    reader: Obj,
+    comparison: LimitComparison,
+    review: ReviewTrace,
+    ac_review: AcReview,
+    ac_verify: AcVerify,
+    review_held: bool,
+    pop: Obj,
+    limit_watch: LimitWatch,
+    opened: u64,
+    current: u64,
+    choice: u64,
+    guide: bool,
+    blocked: bool,
+}
+
+@derive(Copy)
+priv struct MenuState {
+    stale: bool,
+    reading: BatteryReading,
+}
+
+@derive(Copy)
+priv struct Platform {
+    state: MenuState,
+    alive: bool,
+    observer: Obj,
+    observed_ns: u64,
+    extension_task: Obj,
+    extension_busy: bool,
+    surface: Surface,
+}
+
+priv const CLOCK_MONOTONIC_ID: i32 = 6i32
+
+// In-memory fixture control and observation.
+priv extern service SettingsSys {
+    fn fx_reset() = "fixture_reset";
+    fn fx_set_now(value: u64) = "fixture_set_now";
+    fn fx_set_marker(owned: bool, present: bool) = "fixture_set_marker";
+    fn fx_set_clear_fail(fail: bool) = "fixture_set_clear_fail";
+    fn fx_marker_present() -> bool = "fixture_marker_present";
+    fn fx_marker_owned() -> bool = "fixture_marker_owned";
+    fn fx_task_new(code: i32, reason: i64, running: bool) -> u64 = "fixture_task_new";
+    fn fx_task_set(id: u64, running: bool, code: i32, reason: i64) = "fixture_task_set";
+    fn fx_task_released(id: u64) -> bool = "fixture_task_released";
+    fn fx_set_shown(value: bool) = "fixture_set_shown";
+    fn fx_set_launch(registration: bool, fail: bool, code: i32, reason: i64, running: bool) = "fixture_set_launch";
+    fn fx_launch_count() -> u64 = "fixture_launch_count";
+    fn fx_launch_kind(index: u64) -> i32 = "fixture_launch_kind";
+    fn fx_schedule_count() -> u64 = "fixture_schedule_count";
+    fn fx_scheduled_task() -> u64 = "fixture_scheduled_task";
+    fn fx_cancel_count() -> u64 = "fixture_cancel_count";
+    fn fx_update_count() -> u64 = "fixture_update_count";
+    fn fx_release_count() -> u64 = "fixture_release_count";
+    fn fx_clear1_calls() -> u64 = "fixture_clear1_calls";
+    fn fx_launch(registration: bool) -> u64 = "fixture_launch";
+    fn fx_update() = "fixture_update";
+    fn fx_platform_ptr() -> std.ffi.Ptr<u8> = "fixture_platform_ptr";
+}
+
+priv extern service ClotSys {
+    fn clock_monotonic_ns(id: i32) -> u64 = "fixture_clock";
+    fn objc_release(obj: Obj) = "fixture_release";
+    fn sel_register_name(name: std.ffi.CStr) -> Sel = "fixture_sel_register";
+}
+
+priv extern service PopSys {
+    fn base_class() -> Obj = "fixture_base_class";
+    fn shown(pop: Obj) -> bool = "fixture_shown";
+    fn exit_reason(task: Obj) -> i64 = "fixture_exit_reason";
+    fn review_pending() -> i32 = "fixture_review_pending";
+    fn review_finish(clear: i32) -> i32 = "fixture_review_finish";
+    fn cancel_timer(cls: Obj, target: Obj, selector: u64, token: Obj) = "fixture_cancel_timer";
+    fn schedule(target: Obj, selector: u64, token: Obj, seconds: f64) = "fixture_schedule";
+}
+
+priv extern service ClotLauncherSys {
+    fn is_running(task: Obj) -> bool = "fixture_task_running";
+    fn termination_status(task: Obj) -> i32 = "fixture_termination_status";
+}
+
+// Present only to satisfy production needs lists; nothing live is bound.
+priv extern service OverviewSys { fn noop() = "fixture_noop"; }
+priv extern service DetailSys { fn noop() = "fixture_noop"; }
+priv extern service PowerSourcesSys { fn noop() = "fixture_noop"; }
+
+priv fn null_obj() -> Obj { Obj { raw: 0u64 } }
+
+priv fn read_platform(p_ptr: std.ffi.Ptr<u8>) -> Platform needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<Platform>(p_ptr.raw()).read()
+}
+
+priv fn write_platform(p_ptr: std.ffi.Ptr<u8>, move value: Platform) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<Platform>(p_ptr.raw()).write(move value)
+}
+
+// Fixture substitutes for the launch/UI boundary only. Arguments preserve the
+// production read/registration identity so a wrong helper is rejected.
+priv fn surface_read_arguments(registration: bool) -> Option<Obj> {
+    .Some(Obj { raw: if registration { 2u64 } else { 1u64 } })
+}
+
+priv fn limit_launch_sibling(args: Option<Obj>, registration: bool) -> Option<Obj> needs { SettingsSys } {
+    let .Some(list) = args else { return .None }
+    let want = if registration { 2u64 } else { 1u64 }
+    if list.raw != want { return .None }
+    let id = SettingsSys.fx_launch(registration)
+    if id == 0u64 { .None } else { .Some(Obj { raw: id }) }
+}
+
+priv fn update_surface(ptr: std.ffi.Ptr<u8>) needs { SettingsSys } {
+    let _ = ptr
+    SettingsSys.fx_update()
+}
+
+priv fn observe_limit(mut watch: LimitWatch, tracked: u64, valid: bool) {
+    let _ = watch
+    let _ = tracked
+    let _ = valid
+}
+
+priv fn prime_alerts(mut s: Surface, state: MenuState) {
+    let _ = s
+    let _ = state
+}

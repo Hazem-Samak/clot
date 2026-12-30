@@ -81,7 +81,7 @@ from the production sources below (never `build/`), and removes it on exit.
 ## Optional private snapshots
 
 `--output DIR` must name an existing directory **outside the repository**; the
-script refuses paths inside it so generated PNGs are never committed. The 91
+script refuses paths inside it so generated PNGs are never committed. The
 cases cover the five guides, planner permissions, adapter rating, raw and macOS levels,
 keyboard selection and view-only limits (1%, 75%, 99%, expiry and recovery),
 failed limit reads on battery and AC and disk conflicts in History and Battery Info. Each case renders to

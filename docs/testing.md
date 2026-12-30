@@ -19,6 +19,7 @@ Run the smallest relevant check while iterating:
 | Diagnostic and recovery models | `./menubar/build.sh --test controller` |
 | Website | `python3 site/check.py` |
 | Documentation | `python3 docs/check-links.py` |
+| Preview version and build number | `python3 packaging/check-preview.py` |
 | Compiler pins | `python3 packaging/sync-toolchain.py` |
 | Build wrapper | `./packaging/test-build-local.sh` |
 
@@ -30,7 +31,7 @@ and [SMC](../smc/README.md) for the separate offline diagnostics suite.
 ## Full
 
 Run `./menubar/build.sh --test` for a completed app feature. This includes
-the groups above, synthetic registration, storage, panel, notification,
+the groups above, synthetic registration, storage, panel, review callbacks, notification,
 History and other native fixtures. It does not run the website, packaging
 or layout checks. For UI changes run the layout fixture in both modes.
 
@@ -70,3 +71,33 @@ Agree on a supervised plan, scope, stop conditions and independent recovery
 check first. A plan can cover a sequence of steps. Stop on an ambiguous
 result; a failed reply can follow a successful write. See
 [recovery](charge-management.md#if-a-change-is-unconfirmed).
+
+### Supervised charge review
+
+Use the exact reviewed Preview bundle on the supported model and OS build.
+Record the revision, power source, battery level, charging state, saved
+limit and macOS registration at each checkpoint. Keep owner IDs and raw
+diagnostic dumps private. Agree on the desired final setting and a way to
+check it in Battery Settings before starting. Each case needs explicit
+approval. A missing prerequisite means skip the case.
+
+1. **Observe only.** With a known saved setting on AC, open the popover,
+   compare the two percentages and refresh. Record whether the charging
+   state changes after the gauge reaches the target. With an existing 75%
+   setting, check the [75% display](charge-management.md#monitoring-75),
+   including the disabled picker. Never create a 75% setting for this check.
+2. **Cancel.** If the saved and registered limits are 80% and the battery
+   has stopped charging at 80% on AC, start the ten-second check and
+   cancel at confirmation. Reopen and verify the original setting.
+3. **Confirm one change.** Only when separately approved and the same
+   prerequisites still hold, confirm 85% once. Leave AC connected. Record
+   the panel result, reopen Clot and wait for both percentages. Compare
+   with Battery Settings and record the actual charging state separately.
+   A match does not prove cutoff. Observe a hold only within the agreed
+   time window.
+
+Stop on a warning, a changed baseline, lost power, sleep, another manager,
+unexpected prompt or disagreement. Never repeat an ambiguous request.
+Preserve the marker. An edit in Settings, a return to the original limit,
+administrator inspection and deliberate interruption of a real change are
+separate decisions. Exercise crash and timeout cases with fakes first.

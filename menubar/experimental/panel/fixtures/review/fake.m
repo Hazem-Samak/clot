@@ -18,10 +18,16 @@ enum {
     FullStateError, FullStateMissing, FullStateUnknown, FullStateSet,
     FullAfterConfirmation, FullAtSetter, FullFinalError, FullPulse, FullCheckMissing,
     ExternalInitial, ExternalBeforeSet, ExternalReadback, FullDuringWrite,
-    SourceDuringWrite, SleepDuringWrite, PostCheckFailed
+    SourceDuringWrite, SleepDuringWrite, PostCheckFailed,
+    SecondVerifyBadLimit, SecondVerifyUnsupported, SecondVerifyDisabled,
+    SecondVerifyEnabledError, SecondVerifyOptions, SecondVerifyLimitError,
+    SecondVerifyInitNil, FirstVerifyUnsupported, FirstVerifyDisabled,
+    FirstVerifyEnabledError, FirstVerifyOptions, FirstVerifyLimitError,
+    FirstVerifyInitNil, SetterRefused, SetterError
 };
+_Static_assert(SetterError == 103, "Update the scenario range in main.blood");
 static int scenario, inlineReview, registers, checks, cancels, snapshots;
-static int picks, confirmations, clients, live, writes;
+static int picks, confirmations, clients, live, writes, clientAttempts;
 static bool interrupted, locked;
 static int waits, fullRegistered, fullCancelled, fullChecks, fullStates;
 
@@ -38,8 +44,18 @@ void fixture_begin(int test, int fromPopover) {
     scenario = test;
     inlineReview = fromPopover;
     registers = checks = cancels = snapshots = 0;
-    picks = confirmations = clients = live = writes = 0;
+    picks = confirmations = clients = live = writes = clientAttempts = 0;
     interrupted = false;
+}
+
+static int WriterClientNumber(void) { return 3 - (inlineReview == 1); }
+static int FirstVerifyClientNumber(void) { return 4 - (inlineReview == 1); }
+static int SecondVerifyClientNumber(void) { return 5 - (inlineReview == 1); }
+
+static void SetReviewError(NSError **error) {
+    if (error != NULL) {
+        *error = [NSError errorWithDomain:@"ClotFixtureReviewError" code:1 userInfo:nil];
+    }
 }
 
 int fixture_lock(void) {
@@ -174,25 +190,58 @@ void *fixture_load(const char *path, int mode) {
     return &clients;
 }
 
-@interface ClotFixtureReview : NSObject
+@interface ClotFixtureReview : NSObject {
+    BOOL _fixtureCounted;
+}
 @end
 
 @implementation ClotFixtureReview
 - (instancetype)initWithClientName:(NSString *)name {
+    clientAttempts++;
     CHECK([name isEqualToString:@"ClotLimitPanel"] && !live);
+    if (writes && scenario == FirstVerifyInitNil && clientAttempts == FirstVerifyClientNumber()) return nil;
+    if (writes && scenario == SecondVerifyInitNil && clientAttempts == SecondVerifyClientNumber()) return nil;
     self = [super init];
-    if (self) { clients++; live++; }
+    if (self) { _fixtureCounted = YES; clients++; live++; }
     return self;
 }
-- (void)dealloc { live--; }
-- (BOOL)isMCLSupported { return YES; }
+- (void)dealloc { if (_fixtureCounted) live--; }
+- (BOOL)isMCLSupported {
+    if (writes && clients == FirstVerifyClientNumber() && scenario == FirstVerifyUnsupported) return NO;
+    if (writes && clients == SecondVerifyClientNumber() && scenario == SecondVerifyUnsupported) return NO;
+    return YES;
+}
 - (NSArray *)availableChargeLimitsWithError:(NSError **)error {
     *error = nil;
+    if (writes && clients == FirstVerifyClientNumber() && scenario == FirstVerifyOptions) {
+        return @[@85, @80, @90, @95, @100];
+    }
+    if (writes && clients == SecondVerifyClientNumber() && scenario == SecondVerifyOptions) {
+        return @[@80, @85, @90, @95, @99];
+    }
     return @[@80, @85, @90, @95, @100];
 }
-- (uint64_t)isMCLCurrentlyEnabled:(NSError **)error { *error = nil; return 1; }
+- (uint64_t)isMCLCurrentlyEnabled:(NSError **)error {
+    *error = nil;
+    if (writes && clients == FirstVerifyClientNumber()) {
+        if (scenario == FirstVerifyDisabled) return 0;
+        if (scenario == FirstVerifyEnabledError) { SetReviewError(error); return 1; }
+    }
+    if (writes && clients == SecondVerifyClientNumber()) {
+        if (scenario == SecondVerifyDisabled) return 0;
+        if (scenario == SecondVerifyEnabledError) { SetReviewError(error); return 1; }
+    }
+    return 1;
+}
 - (uint8_t)getMCLLimitWithError:(NSError **)error {
     *error = nil;
+    if (writes && clients == FirstVerifyClientNumber()) {
+        if (scenario == FirstVerifyLimitError) { SetReviewError(error); return 85; }
+    }
+    if (writes && clients == SecondVerifyClientNumber()) {
+        if (scenario == SecondVerifyLimitError) { SetReviewError(error); return 85; }
+        if (scenario == SecondVerifyBadLimit) return 80;
+    }
     if (scenario == ExternalInitial || (scenario == ExternalBeforeSet && confirmations) ||
         (scenario == ExternalReadback && writes)) return 75;
     if (scenario == WrongStart && clients == 1) return 85;
@@ -204,10 +253,12 @@ void *fixture_load(const char *path, int mode) {
 - (BOOL)setMCLLimit:(uint8_t)value error:(NSError **)error {
     CHECK(locked && !interrupted && checks == 5 + (inlineReview == 2) && !cancels && snapshots == 5);
     CHECK(fullRegistered && !fullCancelled && fullStates == 5 && fullChecks == 5);
-    CHECK(value == 85 && confirmations == 1 && clients == 3 - (inlineReview == 1));
+    CHECK(value == 85 && confirmations == 1 && clients == WriterClientNumber());
     CHECK(++writes == 1);
     if (scenario == SourceDuringWrite) interrupted = true;
     *error = nil;
+    if (scenario == SetterRefused) return NO;
+    if (scenario == SetterError) { SetReviewError(error); return YES; }
     return YES;
 }
 @end
@@ -226,7 +277,10 @@ void fixture_finish(uint8_t code) {
     int ac = inlineReview == 2;
     bool ambiguous = scenario == BadReadback || scenario == BadReadbackCancelError || scenario >= ExternalReadback;
     if (scenario == Success) CHECK(fullChecks == 6 && checks == 6 + ac);
-    CHECK(code == (ambiguous ? 1 : 0));
+    bool verifiedChange = !ambiguous && (scenario == Success || scenario == CancelError ||
+                                         (scenario == DeclinedPicker && inlineReview));
+    uint8_t expectedCode = ambiguous ? 1 : (verifiedChange && ac ? 5 : 0);
+    CHECK(code == expectedCode);
     if (scenario == RegisterError || scenario == InvalidToken) {
         CHECK(!checks && !cancels && !clients && !snapshots && !writes && !confirmations);
         return;
@@ -246,7 +300,22 @@ void fixture_finish(uint8_t code) {
     if (scenario == LateDuringCheck) CHECK(checks == 5 + ac);
     if (scenario == LostPower) CHECK(snapshots == 5);
     if (scenario == Success || ambiguous || scenario == CancelError || (scenario == DeclinedPicker && inlineReview)) {
-        CHECK(writes == 1 && clients == 4 - (inlineReview == 1));
+        int writer = WriterClientNumber();
+        int firstVerify = FirstVerifyClientNumber();
+        int secondVerify = SecondVerifyClientNumber();
+        int expectedClients = secondVerify;
+        if (scenario == SetterRefused || scenario == SetterError ||
+            scenario == FirstVerifyInitNil) {
+            expectedClients = writer;
+        } else if (scenario == SecondVerifyInitNil ||
+                   scenario == BadReadback || scenario == BadReadbackCancelError ||
+                   scenario == ExternalReadback ||
+                   scenario == FirstVerifyUnsupported || scenario == FirstVerifyDisabled ||
+                   scenario == FirstVerifyEnabledError || scenario == FirstVerifyOptions ||
+                   scenario == FirstVerifyLimitError) {
+            expectedClients = firstVerify;
+        }
+        CHECK(writes == 1 && clients == expectedClients);
     } else {
         CHECK(!writes);
     }
