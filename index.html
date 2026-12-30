@@ -317,12 +317,12 @@ cd clot
           <div class="build-note">
             <h3>Setup check</h3>
             <p>
-              <code>--doctor</code> checks your Mac offline. The build uses Blood 0.0.22 or downloads a temporary copy and verifies its SHA-256. <code>--offline</code> requires an installed copy.
+              <code>--doctor</code> checks your Mac offline. The build uses Blood 0.0.28 or downloads a temporary copy and verifies its SHA-256. <code>--offline</code> requires an installed copy.
             </p>
           </div>
           <div class="build-note">
             <h3>Requirements</h3>
-            <p>Apple silicon and macOS Command Line Tools (macOS 13+ target). Install the tools with <code>xcode-select --install</code>.</p>
+            <p>Build on Apple silicon with macOS 15+ and Command Line Tools. The apps target macOS 14.4+. Install the tools with <code>xcode-select --install</code>.</p>
           </div>
           <div class="build-note">
             <h3>Output</h3>
@@ -342,7 +342,7 @@ cd clot
               Settings → Battery → Charging. Review warnings survive a restart. Verify the setting before acknowledging a warning.
             </p>
             <p class="callout-small">
-              With Blood 0.0.22 installed, run offline checks with <code>./menubar/build.sh --test</code>. Never run unfiltered
+              With Blood 0.0.28 installed, run offline checks with <code>./menubar/build.sh --test</code>. Never run unfiltered
               <code>blood test</code> at the root; use the scoped offline suite instead.
             </p>
           </div>
@@ -405,7 +405,7 @@ cd clot
                 excluded notifications, login, charge changes, sleep and adapter transitions.
               </li>
               <li>
-                <strong>One Mac, one OS:</strong> arm64 only; macOS 13–26 and Intel are
+                <strong>One Mac, one OS:</strong> arm64 only; macOS 14.4–26 and Intel are
                 unverified. An external audit and full 24-hour stability checks remain open.
               </li>
               <li>
@@ -528,7 +528,7 @@ cd clot
             <p>
               OpenMono is under the
               <a href="https://github.com/Hazem-Samak/clot/blob/main/menubar/fonts/OFL.txt">SIL Open Font License 1.1</a>;
-              Blood 0.0.22 and other credits are in
+              Blood 0.0.28 and other credits are in
               <a href="https://github.com/Hazem-Samak/clot/blob/main/THIRD_PARTY_NOTICES.md">THIRD_PARTY_NOTICES.md</a>.
               Design references are excluded.
             </p>
