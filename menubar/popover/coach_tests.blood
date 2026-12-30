@@ -680,3 +680,16 @@ test "a closed or unreadable lid blocks every unplug prompt" {
         assert coach_can_continue(s, .Some(true))
     }
 }
+
+test "Sailing preset gives manual cues on the 70 to 75 round trip" {
+    let .Some(run) = coach_start(.Sailing, SAIL_PRESET_LOW, SAIL_PRESET_HIGH, 38, 1) else { assert false; return }
+    assert coach_step(mut run, coach_t_battery(70), .None, 2)
+    assert coach_text(run) == "Plug in · 70% reached"
+    assert !coach_step(mut run, coach_t_ac(70, .Charging), .None, 3)
+    assert !coach_step(mut run, coach_t_ac(74, .Charging), .None, 4)
+    assert coach_step(mut run, coach_t_ac(75, .Charging), .None, 5)
+    assert coach_text(run) == "Unplug · 75% reached"
+    assert !coach_step(mut run, coach_t_ac(75, .NotCharging), .None, 6)
+    assert !coach_step(mut run, coach_t_battery(73), .None, 7)
+    assert coach_step(mut run, coach_t_battery(70), .None, 8)
+}

@@ -32,10 +32,31 @@ priv fn registered_level(code: i32, reason: i64) -> Registration {
 // A deliberate comparison starts another read-only chain, bound to the
 // value the person saw. Its result lives outside the editable limit state.
 @derive(Copy, Eq)
-priv enum ComparisonView { Hidden, Matched(u64), Result(u64) }
+priv enum ComparisonView { Hidden, Matched(u64), Result(u64), Tracking75 }
 
 priv fn comparable_setting(saved: u64, power: ExternalPower) -> bool {
     power == .Connected && offered(saved) && saved < 100
+}
+
+// A 75% limit is never a picker choice. Only the encoded saved value and
+// a completed independent AC check can give it a monitoring destination.
+// Never pass this projection back to selection, review or the child.
+priv fn tracking_limit(current: u64, power: ExternalPower, reliable: bool, check: LimitComparison) -> u64 {
+    if !reliable || power == .Unknown || check.power != power || check.manual { return 0 }
+    if offered(current) {
+        if comparable_setting(current, power) {
+            return if checked_ac_limit(check, current) { current } else { 0 }
+        }
+        return if check.step == .Idle { current } else { 0 }
+    }
+    if power == .Connected && check.step == .Finished && check.saved == current &&
+        reported_limit(current) == .Some(75) && check.registration == .Level(75) { return 75 }
+    0
+}
+
+// Accepted percentages after tracking_limit has checked their origin.
+priv fn trackable(n: u64) -> bool {
+    n == 75 || offered(n)
 }
 
 priv fn comparison_view(current: u64, power: ExternalPower, reliable: bool, comparison: LimitComparison) -> ComparisonView {
@@ -44,6 +65,7 @@ priv fn comparison_view(current: u64, power: ExternalPower, reliable: bool, comp
         comparable_setting(comparison.saved, power) {
         return .Result(comparison.saved)
     }
+    if tracking_limit(current, power, reliable, comparison) == 75 { return .Tracking75 }
     if checked_ac_limit(comparison, current) { return .Matched(current) }
     .Hidden
 }

@@ -31,6 +31,7 @@ priv enum GuidePage {
     ChargingAtLimit,
     AboveLimit,
     Reported,
+    Tracking75,
     Compared,
     Recovery,
 }
@@ -67,6 +68,16 @@ priv const GUIDE_COMPARED_TITLE: str = "What the readings mean"
 priv const GUIDE_COMPARED_BODY: str = "Clot checks the saved limit twice.\nRegistration shows what macOS listed.\nNeither proves where charging stops."
 priv const GUIDE_DELAY_TITLE: str = "If the limits differ"
 priv const GUIDE_DELAY_BODY: str = "Registration can lag after a change.\nCheck again later. Don’t repeat a\nchange based on this result alone."
+
+priv const GUIDE_TRACKING_TITLE: str = "Monitoring 75%"
+priv const GUIDE_TRACKING_BODY: str = "Clot can track this limit but can’t set it.\nReaching 75% and stopping charging\ncan happen at different times."
+priv const GUIDE_RETURN_TITLE: str = "To change the limit"
+priv const GUIDE_RETURN_BODY: str = "Battery Settings may show 0% or 80%.\nOnly save if the new value is clear.\nReopen Clot on AC to check both values."
+
+priv fn tracking_75_status(reading: BatteryReading) -> str {
+    let state = relative_charge_state(reading, 75, true)
+    if state.is_empty() { "Monitoring 75% · Charging state unknown" } else { state }
+}
 
 priv const GUIDE_REPORTED_TITLE: str = "View-only limit"
 priv const GUIDE_REPORTED_BODY: str = "Clot read a saved limit that is not a\npicker choice. It does not confirm\nwhich limit macOS enforces."

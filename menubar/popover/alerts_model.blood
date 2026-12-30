@@ -269,10 +269,10 @@ priv fn alerts_valid_percent(reading: BatteryReading) -> Option<u64> {
     .Some(percent)
 }
 
-/// Only 80, 85, 90, 95 and 100 are supported, verified charge limits.
+/// Accept only a monitoring target supplied by the last successful check.
 priv fn alerts_supported_limit(limit: Option<u64>) -> u64 {
     let .Some(value) = limit else { return 0 }
-    if offered(value) { value } else { 0 }
+    if trackable(value) { value } else { 0 }
 }
 
 /// Low rearm via percentage requires at least threshold + 2, without overflowing

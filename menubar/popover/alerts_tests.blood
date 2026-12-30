@@ -207,7 +207,7 @@ test "low thresholds and arbitrary threshold values stay safe" {
 }
 
 test "limit reached requires a supported unchanged limit and earlier charging" {
-    for l in [80u64, 85u64, 90u64, 95u64, 100u64] {
+    for l in [75u64, 80u64, 85u64, 90u64, 95u64, 100u64] {
         let p = alerts_t_prefs(false, true, false, false, 20u64)
         let s = empty_alert_session()
         assert observe_alerts(mut s, alerts_t_charge(l - 2u64), p, .Some(l)) == 0u64

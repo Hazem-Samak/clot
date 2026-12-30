@@ -48,16 +48,17 @@ confirmation. On AC the only offered change is a guarded 80% → 85% review
 after charging has stopped at 80%. The 100% choice is simulation-tested
 only. For a one-time full charge look for **Charge to Full Now** in macOS.
 
-On AC, open or refresh the popover to compare an 80–95% setting with
+On AC, open or refresh the popover to compare 75% or an 80–95% setting with
 macOS registration. **Saved 85% · macOS 85%** means both readings agree.
 If they differ or registration is missing, the picker clears and the
 limit estimate, limit alert and AC review stay off. Use ⌘I for details.
-**Compare with macOS** repeats a matching check in view-only mode.
+At 80–95%, **Compare with macOS** repeats a matching check in view-only mode.
 Refresh after changing power sources to rearm limit alerts.
 
-A value outside the picker stays view-only. The popover can show how far
-the battery is above or below that value. A saved target can outlive Clot.
-Neither reading establishes where charging will stop.
+**Saved 75% · macOS 75%** enables [75% monitoring](../docs/charge-management.md#monitoring-75)
+on AC, including estimates and the optional limit alert. The picker stays
+disabled. Other values outside the picker remain view-only. A saved target
+can outlive Clot. Neither reading establishes where charging will stop.
 
 If a change is unconfirmed, check **System Settings → Battery → Charging**
 and follow the [recovery steps](../docs/charge-management.md#if-a-change-is-unconfirmed).
@@ -83,7 +84,7 @@ Refresh (⌘R) to check again.
 Estimates use the recent average, rounded to five minutes. Charging can
 slow down or stop early, so the actual time can differ. Clot hides
 estimates that round to zero, exceed six hours or lack a verified
-80–95% setting above the current level. This adds no polling. The
+75% or 80–95% setting above the current level. This adds no polling. The
 trend stays in memory and clears with History or on quit.
 
 ### Charging Sessions
@@ -103,15 +104,19 @@ losing a reliable reading ends the session. The next launch starts idle.
 | Calibration | For an occasional supervised check, charge to 100%, unplug to the reserve, then recharge to 100% and verify the original limit. This guide cannot recalibrate the battery electronics. Avoid unnecessary cycles. |
 | Heat Monitor | Watch charging temperature on supported hardware. The alert rearms after cooling by 2 °C. A missing temperature cannot establish that the battery has cooled. |
 
+In **Sailing**, choose **Use 70–75%** to fill in both thresholds. Choose
+**Start** to get a plug-in cue at 70% and an unplug cue at 75%. You control
+the cable. The preset leaves your saved limit and schedules unchanged.
+
 While a guide is running, open the popover to check its next threshold:
 
 - **Sailing 85% · Reported limit 75%** means the upper goal exceeds the
   limit Clot just read on AC. Charging may stop short. Check the goal
   and the reported setting. Clot leaves both alone.
 - **Sailing · ≈15 min to 75%** projects the recent rate to your next
-  threshold. On AC, this requires a fresh saved limit of 80–95% that
-  covers your goal. A reported value outside the picker never feeds the
-  estimate. On battery, Sailing and Discharge use the lower threshold.
+  threshold. On AC, this requires a checked limit of 75% or 80–95% that
+  covers your goal. A view-only value never feeds the estimate. On battery,
+  Sailing and Discharge use the lower threshold.
   For example, **Discharge · ≈40 min to 30%** estimates time to reconnect.
 
 Estimates require **Show Battery Details**, a current reading, and at least

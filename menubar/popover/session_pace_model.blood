@@ -54,7 +54,7 @@ priv fn session_progress(
             if value < run.upper { return "Sailing ${run.upper}% · Reported limit ${value}%" }
             return ""
         }
-        if !comparable_setting(current, reading.external_power) { return "" }
+        if reading.external_power != .Connected || current == 100 || !trackable(current) { return "" }
         if current < run.upper { return "Sailing ${run.upper}% · Saved limit ${current}%" }
         if reading.charging != .Charging { return "Sailing ${run.upper}% · Not charging" }
     }

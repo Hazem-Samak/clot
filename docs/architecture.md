@@ -35,7 +35,10 @@ reader runs a fixed read-only query and cannot supply a write request.
 `menubar/popover/charge_control_model.blood` coordinates the saved read,
 registration and second saved read under one deadline. `surface.blood`
 owns the children and rechecks eligibility at handoff. Only a stable saved
-value can become a target. For 80–95% on AC, registration must also match.
+value can become a target. For 75% and 80–95% on AC, registration must also
+match. `tracking_limit` converts the encoded 75% reading into a monitoring
+target only after that check. The picker and review paths retain the encoded
+value and reject it. The manual Sailing preset uses separate session thresholds.
 `review_file.m` persists an interrupted review independently of History.
 The optional comparison of a review goal with the next reading stays in memory.
 

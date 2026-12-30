@@ -99,9 +99,9 @@ priv fn alerts_enabled(prefs: AlertPrefs) -> bool {
 
 // Only the last successful read in this process can supply a target.
 // The provisional picker choice never enters notification policy.
-priv fn alert_target(s: Surface) -> Option<u64> {
-    if s.blocked || !offered(s.current) { return .None }
-    .Some(s.current)
+priv fn alert_target(s: Surface, power: ExternalPower) -> Option<u64> {
+    let target = tracking_limit(s.current, power, !s.blocked, s.comparison)
+    if target == 0 { .None } else { .Some(target) }
 }
 
 priv fn prime_alerts(mut s: Surface, state: MenuState) {
@@ -109,7 +109,7 @@ priv fn prime_alerts(mut s: Surface, state: MenuState) {
         s.alert_session = empty_alert_session()
         return
     }
-    let target = alert_target(s)
+    let target = alert_target(s, state.reading.external_power)
     let _ = observe_alerts(mut s.alert_session, state.reading, s.alert_prefs, target)
 }
 
@@ -170,7 +170,7 @@ priv fn record_alerts(mut s: Surface, reading: BatteryReading, stale: bool) need
         s.alert_session = empty_alert_session()
         return
     }
-    let target = alert_target(s)
+    let target = alert_target(s, reading.external_power)
     // Read clocks only for an enabled transition with a filter configured.
     let prefs = s.alert_prefs
     let charging = reading.charging == ChargeState.Charging

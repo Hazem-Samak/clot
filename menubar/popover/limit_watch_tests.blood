@@ -1,8 +1,8 @@
 namespace clot
 
-test "all offered transitions compare the last two visible checks" {
-    for a in [80u64, 85u64, 90u64, 95u64, 100u64] {
-        for b in [80u64, 85u64, 90u64, 95u64, 100u64] {
+test "all monitored transitions compare the last two visible checks" {
+    for a in [75u64, 80u64, 85u64, 90u64, 95u64, 100u64] {
+        for b in [75u64, 80u64, 85u64, 90u64, 95u64, 100u64] {
             let watch = empty_limit_watch()
             assert limit_watch_text(watch, a, true).is_empty()
             observe_limit(mut watch, a, true)
@@ -26,7 +26,7 @@ test "invalid or hidden reads never advance a comparison" {
         let baseline = watch
         for n in 0..102 {
             observe_limit(mut watch, n, false)
-            if !offered(n) { observe_limit(mut watch, n, true) }
+            if !trackable(n) { observe_limit(mut watch, n, true) }
             assert watch == baseline
         }
         observe_limit(mut watch, std.u64.MAX, true)
