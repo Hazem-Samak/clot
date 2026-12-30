@@ -1,0 +1,212 @@
+namespace clot
+
+// Five-minute rolling live power chart and battery energy integrator.
+//
+// Time is monotonic nanoseconds from the caller. Samples are placed into
+// absolute 5-second buckets (bucket = now / 5s) in a fixed 60-slot ring; a slot
+// answers only for the absolute bucket stored in it, so stale slots never leak.
+// The chart's newest column (59) is always the bucket containing the query now.
+//
+// Each observation independently sanitizes system and battery values: missing
+// or out-of-range fields become gaps. The last observation in a bucket supplies
+// load and flow (either Some or None). Strictly increasing observation times are
+// required; duplicate or reversed times are ignored without touching the trace.
+//
+// Battery energy uses the signed trapezoid of adjacent accepted observations:
+// both observations must have valid battery values, be no more than 8 s apart,
+// and lie in displayed buckets (no bridging a malformed observation or a gap).
+// A pair that crosses zero contributes only its net signed area, never both
+// directions. Numerator units are (tenths W * ns), converted once at the end:
+// mWh = numerator / 72_000_000_000 (since 1 tenth W = 0.1 W and 1 mWh = 3.6 J).
+
+priv const ENERGY_BUCKET_NS: u64 = 5_000_000_000u64
+priv const ENERGY_BUCKET_COUNT: u64 = 60u64
+priv const ENERGY_MAX_GAP_NS: u64 = 8_000_000_000u64
+// (b1 + b2) * dt / (2 * 36_000_000_000): 10 tenths W * 1 h (3.6e12 ns) = 1000 mWh.
+priv const ENERGY_MWH_DEN: u64 = 72_000_000_000u64
+priv const ENERGY_SYSTEM_MIN: i64 = 1i64
+priv const ENERGY_SYSTEM_MAX: i64 = 2000i64
+priv const ENERGY_BATTERY_MIN: i64 = -2000i64
+priv const ENERGY_BATTERY_MAX: i64 = 2000i64
+
+@derive(Copy)
+priv struct EnergyBucket {
+    used: bool,
+    id: u64,
+    last_ns: u64,
+    load: Option<i64>,
+    flow: Option<i64>,
+    inside: bool,
+    inside_in: u64,
+    inside_out: u64,
+    entry: bool,
+    entry_older: u64,
+    entry_in: u64,
+    entry_out: u64,
+}
+
+@derive(Copy)
+priv struct EnergyTrace {
+    buckets: [EnergyBucket; 60],
+    has_last: bool,
+    last_ns: u64,
+    last_battery: Option<i64>,
+}
+
+@derive(Copy)
+priv struct EnergyChart {
+    load: [Option<i64>; 60],
+    flow: [Option<i64>; 60],
+    average: Option<i64>,
+    peak: Option<i64>,
+    incoming: Option<u64>,
+    outgoing: Option<u64>,
+}
+
+priv fn empty_energy_bucket() -> EnergyBucket {
+    EnergyBucket {
+        used: false,
+        id: 0u64,
+        last_ns: 0u64,
+        load: .None,
+        flow: .None,
+        inside: false,
+        inside_in: 0u64,
+        inside_out: 0u64,
+        entry: false,
+        entry_older: 0u64,
+        entry_in: 0u64,
+        entry_out: 0u64,
+    }
+}
+
+priv fn empty_energy_trace() -> EnergyTrace {
+    EnergyTrace {
+        buckets: [empty_energy_bucket(); 60],
+        has_last: false,
+        last_ns: 0u64,
+        last_battery: .None,
+    }
+}
+
+priv fn energy_system_value(system: Option<i64>) -> Option<i64> {
+    let .Some(value) = system else { return .None }
+    if value < ENERGY_SYSTEM_MIN || value > ENERGY_SYSTEM_MAX { return .None }
+    .Some(value)
+}
+
+priv fn energy_battery_value(battery: Option<i64>) -> Option<i64> {
+    let .Some(value) = battery else { return .None }
+    if value < ENERGY_BATTERY_MIN || value > ENERGY_BATTERY_MAX { return .None }
+    .Some(value)
+}
+
+priv fn energy_observe(
+    mut trace: EnergyTrace,
+    now: u64,
+    system: Option<i64>,
+    battery: Option<i64>,
+) {
+    if trace.has_last && now <= trace.last_ns { return }
+    let load = energy_system_value(system)
+    let flow = energy_battery_value(battery)
+    let bucket = now / ENERGY_BUCKET_NS
+    let index = bucket % ENERGY_BUCKET_COUNT
+    // A fresh slot starts empty; a reused slot in the same bucket keeps its
+    // earlier pairs while load/flow follow the newest observation.
+    let old = trace.buckets[index]
+    let slot = if old.used && old.id == bucket { old } else { empty_energy_bucket() }
+    slot.used = true
+    slot.id = bucket
+    slot.last_ns = now
+    slot.load = load
+    slot.flow = flow
+    if trace.has_last {
+        let dt = now - trace.last_ns
+        if dt > 0u64 && dt <= ENERGY_MAX_GAP_NS {
+            if trace.last_battery is .Some(older) && flow is .Some(newer) {
+                let sum = older + newer
+                let magnitude = if sum < 0i64 { (0i64 - sum).to_u64() } else { sum.to_u64() }
+                let numerator = magnitude * dt
+                let older_bucket = trace.last_ns / ENERGY_BUCKET_NS
+                if older_bucket == bucket {
+                    slot.inside = true
+                    if sum > 0i64 { slot.inside_in += numerator }
+                    else if sum < 0i64 { slot.inside_out += numerator }
+                } else {
+                    slot.entry = true
+                    slot.entry_older = older_bucket
+                    slot.entry_in = if sum > 0i64 { numerator } else { 0u64 }
+                    slot.entry_out = if sum < 0i64 { numerator } else { 0u64 }
+                }
+            }
+        }
+    }
+    trace.buckets[index] = slot
+    trace.has_last = true
+    trace.last_ns = now
+    trace.last_battery = flow
+}
+
+priv fn energy_chart(trace: EnergyTrace, now: u64) -> EnergyChart {
+    let load: [Option<i64>; 60] = [.None; 60]
+    let flow: [Option<i64>; 60] = [.None; 60]
+    let current = now / ENERGY_BUCKET_NS
+    let oldest = if current >= 59u64 { current - 59u64 } else { 0u64 }
+    let total: u64 = 0u64
+    let count: u64 = 0u64
+    let peak: u64 = 0u64
+    let incoming_num: u64 = 0u64
+    let outgoing_num: u64 = 0u64
+    let has_pair = false
+    let back: u64 = 0u64
+    while back < ENERGY_BUCKET_COUNT {
+        let column = 59u64 - back
+        if current >= back {
+            let bucket_id = current - back
+            let slot = trace.buckets[bucket_id % ENERGY_BUCKET_COUNT]
+            // Future observations inside the query's current bucket are hidden.
+            if slot.used && slot.id == bucket_id && slot.last_ns <= now {
+                load[column] = slot.load
+                flow[column] = slot.flow
+                if slot.load is .Some(value) {
+                    let tenths = value.to_u64()
+                    total += tenths
+                    count += 1u64
+                    if tenths > peak { peak = tenths }
+                }
+                if slot.inside {
+                    has_pair = true
+                    incoming_num += slot.inside_in
+                    outgoing_num += slot.inside_out
+                }
+                // A boundary pair is displayed only when its older sample's
+                // bucket is also in the displayed range.
+                if slot.entry && slot.entry_older >= oldest && slot.entry_older < bucket_id {
+                    has_pair = true
+                    incoming_num += slot.entry_in
+                    outgoing_num += slot.entry_out
+                }
+            }
+        }
+        back += 1u64
+    }
+    let average: Option<i64> = if count == 0u64 {
+        .None
+    } else {
+        .Some(((total + count / 2u64) / count).to_i64())
+    }
+    let peak_value: Option<i64> = if count == 0u64 { .None } else { .Some(peak.to_i64()) }
+    let half = ENERGY_MWH_DEN / 2u64
+    let incoming: Option<u64> = if has_pair {
+        .Some((incoming_num + half) / ENERGY_MWH_DEN)
+    } else {
+        .None
+    }
+    let outgoing: Option<u64> = if has_pair {
+        .Some((outgoing_num + half) / ENERGY_MWH_DEN)
+    } else {
+        .None
+    }
+    EnergyChart { load, flow, average, peak: peak_value, incoming, outgoing }
+}

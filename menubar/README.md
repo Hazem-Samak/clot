@@ -425,7 +425,7 @@ and capacity changes. **Overview** returns to the original summary. Both
 pages offer **Export CSV…** and **Done**.
 
 **Keyboard shortcuts** apply to the active window. In Settings, press
-**⌘B** for Battery Info, **⌘N** for Notifications or **⇧⌘H** for Welcome.
+**⌘E** for Power Flow, **⌘B** for Battery Info, **⌘N** for Notifications or **⇧⌘H** for Welcome.
 In Battery Info, press **⌘T** to switch between Overview and Trends.
 Return closes Battery Info. Export CSV requires an explicit button action.
 
@@ -569,7 +569,7 @@ refresh) and **Menu bar & startup** (Menu bar display, Show Battery Details,
 Launch at Login). The footer holds **Notifications…**, **Battery Info…** and
 **Done**.
 
-**Menu bar** is a three-segment picker: **Icon + %** (default), **Icon only**
+With [Power Flow](#power-flow) set to **Standard**, **Menu bar** uses the three-segment picker: **Icon + %** (default), **Icon only**
 or **% only**. It is stored as the exact string `icon_percentage`,
 `icon_only` or `percentage_only` under `ClotMenuBarDisplay` in the app's own
 defaults domain. The legacy **Show Percentage** boolean
@@ -756,6 +756,39 @@ Check the status on each event; macOS can delay delivery or hide banners.
 A scheduled reminder only prompts you to act. Disable these events and
 any grouped Charge Reminder before going back to an older preview, since
 older builds cannot cancel the new notification IDs.
+
+### Power Flow
+
+Choose **Power** in the popover (⌘E) or **Power Flow…** in Settings.
+The window samples every five seconds. It compares the adapter's rated
+watts with estimated System Load and net battery power. The adapter number
+is its rating. Clot cannot measure wall power or tell you how much power
+the charger is delivering. The battery can supply power even on AC.
+An em dash means a reading is missing or inconsistent.
+
+The two charts cover the last five minutes in 60 five-second columns.
+Average and peak use the latest valid load values in displayed columns.
+Battery energy in and out are estimates in milliwatt-hours. Clot uses
+pairs of valid readings at most eight seconds apart and counts the net
+direction of each interval. A break in observations leaves a gap.
+Closing the window, sleep or a stale monitor reading clears this timeline. These samples never update
+saved History, alerts, charging guides or a pending charge-limit check.
+
+**Menu bar** in Power Flow lets you replace the standard text with:
+
+- **Battery watts**: `+12.5W` into the battery, `−2.3W` out, `0.0W` idle.
+- **System load**: estimated watts used by the Mac.
+- **Temperature**: battery temperature in degrees Celsius.
+- **Hardware %**: an approximate raw-capacity level, marked `≈`.
+- **% + watts**: the macOS percentage and signed battery power.
+
+Choosing a metric opts into five-second refreshes even with the window
+closed. It overrides the standard title, including Icon only, and keeps
+the icon visibility you chose in Settings. Choose **Standard** to restore
+your normal display and stop these extra reads when the window closes.
+The selection is stored locally as `ClotPowerFlowMetric`. The popover's
+**Power refresh** setting still controls just its own rows. Timers can be
+delayed, and the underlying sensors may update less often.
 
 ### Reading the power display
 

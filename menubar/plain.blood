@@ -17,6 +17,10 @@ priv fn surface_icon(name: str, description: str) -> Obj needs { ClotSys, std.me
     symbol_image(name, description)
 }
 
+priv fn surface_status(p: Platform) -> (BatteryReading, str, str) {
+    (p.state.reading, "", "")
+}
+
 priv fn start_surface(_ptr: std.ffi.Ptr<u8>) {}
 priv fn record_alerts(mut _s: Surface, _reading: BatteryReading, _stale: bool) {}
 

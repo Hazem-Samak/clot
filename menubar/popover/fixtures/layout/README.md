@@ -1,7 +1,7 @@
 # Offline native layout smoke check
 
 Standalone, opt-in check for the real Blood view factories behind Settings,
-Notifications, Charging Sessions, Schedules, onboarding, History and both Battery Info pages. It constructs the production AppKit
+Power Flow, Notifications, Charging Sessions, Schedules, onboarding, History and both Battery Info pages. It constructs the production AppKit
 views offscreen with deterministic synthetic History data, in light and dark
 appearances, and checks layout, rendered controls, state copy and navigation
 wiring without launching Clot.
@@ -20,9 +20,12 @@ from the production sources below (never `build/`), and removes it on exit.
 
 ## What it checks
 
-- **Factories:** `pop_content`, `preferences_view`, `alerts_view`, `onboarding_view`, `history_view`,
+- **Factories:** `pop_content`, `preferences_view`, `energy_view`, `alerts_view`, `onboarding_view`, `history_view`,
   `insights_view` and `trends_view` from the working tree, plus their pure models and shared
   layout helpers.
+- **Power Flow:** exercise the six menu choices with missing values, charging,
+  battery draw, idle, battery draw on AC and maximum readings. Include gaps
+  in each populated chart. Verify both entry points and keyboard shortcuts.
 - **Geometry and clipping:** root canvas size, every direct subview frame stays
   inside the canvas, single-line labels fit their frames, wrapping labels fit
   their measured height/width, and button/segment titles fit their controls.

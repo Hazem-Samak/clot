@@ -100,7 +100,7 @@ priv fn check_settings(
         !InspectSys.expect_text_at_least(view, c"Power refresh") ||
         !InspectSys.expect_text_at_least(view, c"Menu bar & startup") ||
         !InspectSys.expect_text_at_least(view, c"Menu Bar") ||
-        !InspectSys.expect_text_at_least(view, c"Choose the icon, percentage or both.") ||
+        !InspectSys.expect_text_at_least(view, c"Power Flow can replace the standard text.") ||
         !InspectSys.expect_text_at_least(view, c"Show Battery Details") ||
         !InspectSys.expect_text_at_least(view, c"Show extra metrics and time estimates.") ||
         !InspectSys.expect_text_at_least(view, c"Launch at Login") ||
@@ -114,6 +114,7 @@ priv fn check_settings(
         if !InspectSys.expect_button_count(view, c"Open Login Items…", c"clotOpenLoginItems:", 0i64) { return false }
     }
     if !InspectSys.expect_button(view, c"Welcome…", c"clotShowWelcome:", 1i64, c"H", 0x0012_0000i64) ||
+        !InspectSys.expect_button(view, c"Power Flow…", c"clotEnergyOpen:", 1i64, c"e", FIXTURE_CMD_MASK) ||
         !InspectSys.expect_button(view, c"Charging Sessions…", c"clotCoachOpen:", 1i64, c"g", FIXTURE_CMD_MASK) ||
         !InspectSys.expect_button(view, c"Schedules…", c"clotPlanOpen:", 1i64, c"j", FIXTURE_CMD_MASK) ||
         !InspectSys.expect_button(view, c"Notifications…", c"clotAlerts:", 1i64, c"n", FIXTURE_CMD_MASK) ||
@@ -701,6 +702,8 @@ priv fn check_charge_controls(show_guide: bool, target: Obj, sample: BatteryRead
     if plugged {
         if PopSys.find_tag(view, POP_REVIEW_TAG).is_some() { return false }
     } else if !InspectSys.expect_tag_range(view, c"clotReview:", POP_REVIEW_TAG, 1i64) { return false }
+    if !InspectSys.expect_button(view, c"Power", c"clotEnergyOpen:", 1i64, c"e", FIXTURE_CMD_MASK) ||
+        !InspectSys.expect_tag_range(view, c"clotEnergyOpen:", POP_ENERGY_TAG, 1) { return false }
     if !InspectSys.expect_action_count(view, c"clotCompareLimit:", if show_guide && plugged { 1i64 } else { 0i64 }) { return false }
     if show_guide {
         if plugged && (!InspectSys.expect_tag_range(view, c"clotCompareLimit:", POP_COMPARE_TAG, 1i64) ||
@@ -1141,6 +1144,61 @@ priv fn check_routine(name: std.ffi.CStr, png: std.ffi.CStr, target: Obj, dark: 
     InspectSys.render(view, png)
 }
 
+priv fn check_energy(name: std.ffi.CStr, png: std.ffi.CStr, target: Obj, dark: bool, metric: i64) -> bool needs { ClotSys, PopSys, OverviewSys, SettingsSys, InspectSys, std.mem.Arena } {
+    InspectSys.begin_case(name)
+    if !InspectSys.set_appearance(dark) { return false }
+    let sample = missing_energy()
+    let trace = empty_energy_trace()
+    if metric != 0 {
+        sample.macos = .Some(75)
+        sample.hardware = .Some(73)
+        sample.temp = .Some(29)
+        sample.adapter = if metric == 2 { AdapterDisplay { status: .Disconnected, rating: .None } }
+            else { AdapterDisplay { status: .Connected, rating: .Some(67) } }
+        for i in 0..60 {
+            let load = (48 + (i * 23) % 48 + (i / 15) * 27).to_i64()
+            let flow = if i < 18 || metric == 2 { -load } else if i < 32 { 0i64 } else { 372 - load }
+            sample.system = .Some(load)
+            sample.battery = if metric == 3 { .Some(0i64) } else if metric == 4 { .Some(-35i64) } else { .Some(flow) }
+            if metric == 5 {
+                sample.system = .Some(2000)
+                sample.battery = .Some(-2000)
+                sample.temp = .Some(100)
+                sample.macos = .Some(100)
+                sample.hardware = .Some(100)
+                sample.adapter.rating = .Some(1000)
+            }
+            if i == 23 || i == 24 { sample.system = .None; sample.battery = .None }
+            energy_observe(mut trace, FIXTURE_NOW_NS - (59 - i) * 5_000_000_000, sample.system, sample.battery)
+        }
+    }
+    let .Some(view) = energy_view(target, sample, energy_chart(trace, FIXTURE_NOW_NS), metric) else { return false }
+    defer ClotSys.objc_release(view)
+    if !InspectSys.check_tree(view, ENERGY_WIDTH, ENERGY_HEIGHT) ||
+        !InspectSys.expect_appearance(view, dark) ||
+        !InspectSys.expect_popup(view, c"clotEnergyMetric:", c"Standard|Battery watts|System load|Temperature|Hardware %|% + watts", metric, 1, c"Menu bar") ||
+        !InspectSys.expect_button(view, c"Done", c"clotEnergyDone:", 1, c"return", 0) { return false }
+    if !InspectSys.expect_text_at_least(view, c"Power Flow") ||
+        !InspectSys.expect_a11y_contains(view, c"60 five-second bars", 2) { return false }
+    if metric == 0 {
+        if !InspectSys.expect_a11y_contains(view, c"Battery power unavailable", 1) ||
+            !InspectSys.expect_text_at_least(view, c"Average — · Peak —") { return false }
+    } else {
+        if !InspectSys.expect_a11y_contains(view, c"58 readings and 2 gaps", 1) ||
+            !InspectSys.expect_text_at_least(view, cstr(flow_battery_label(sample.battery))) { return false }
+    }
+    if metric == 1 && (!InspectSys.expect_text_at_least(view, c"888 mWh") ||
+        !InspectSys.expect_text_at_least(view, c"190 mWh") ||
+        !InspectSys.expect_text_at_least(view, c"≈73%") ||
+        !InspectSys.expect_text_at_least(view, c"Average 11.3 W · Peak 17.5 W")) { return false }
+    if metric == 2 && !InspectSys.expect_text_at_least(view, c"on battery") { return false }
+    if metric == 3 && !InspectSys.expect_text_count(view, c"0 mWh", 2) { return false }
+    if metric == 4 && (!InspectSys.expect_text_at_least(view, c"draw on AC") ||
+        !InspectSys.expect_detail(view, c"3.5 W", c"while the adapter is connected")) { return false }
+    if metric == 5 && !InspectSys.expect_text_count(view, c"200.0 W", 2) { return false }
+    InspectSys.render(view, png)
+}
+
 priv fn run_checks() -> bool needs { ClotSys, PopSys, OverviewSys, SettingsSys, InspectSys, std.mem.Arena } {
     if !InspectSys.init() { return false }
     let target = ClotSys.shared_application(ClotSys.nsapplication_cls())
@@ -1261,6 +1319,12 @@ priv fn run_checks() -> bool needs { ClotSys, PopSys, OverviewSys, SettingsSys, 
         !check_routine(c"schedule-topup-dark", c"schedule-topup-dark.png", target, true, 1, 1, "Running until 08:00 · Disable to stop") ||
         !check_routine(c"schedule-discharge-dark", c"schedule-discharge-dark.png", target, true, 2, 2, "Next · Wednesday at 18:00") ||
         !check_routine(c"schedule-heat-light", c"schedule-heat-light.png", target, false, 0, 4, "Off · Enable to schedule this guide") { return false }
+    if !check_energy(c"energy-unknown", c"energy-unknown.png", target, false, 0) ||
+        !check_energy(c"energy-charge", c"energy-charge.png", target, true, 1) ||
+        !check_energy(c"energy-draw", c"energy-draw.png", target, false, 2) ||
+        !check_energy(c"energy-idle", c"energy-idle.png", target, true, 3) ||
+        !check_energy(c"energy-ac-draw", c"energy-ac-draw.png", target, false, 4) ||
+        !check_energy(c"energy-bounds", c"energy-bounds.png", target, true, 5) { return false }
     let planner_empty = default_planner()
     let planner_active = Planner { events: [
         PlannerEvent { enabled: true, weekday: 2u8, hour: 7u8, minute: 5u8, action: 0u8 },

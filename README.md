@@ -67,6 +67,8 @@ The [build script](packaging/README.md) reuses Blood 0.0.22 or downloads a tempo
   <sub><em>Overview and Trends (0.12.1 preview). Each AppKit view uses a separate set of synthetic readings.</em></sub>
 </p>
 
+[**Power Flow**](menubar/README.md#power-flow) (⌘E) charts five minutes of system load and battery power. Choose a live menu-bar reading: signed battery watts, system watts, temperature, approximate hardware percentage, or macOS percentage with watts. Custom readings refresh every five seconds while Clot is running and awake.
+
 **Settings → Battery Info…** shows capacity, charging sessions, estimated energy use and time at or above 80%. A runtime estimate appears when recent on-battery readings support it. Open **Trends** to compare days and weeks, see gaps in the energy calendar and check how reported full-charge capacity has changed. **Export CSV…** writes 13 aggregate columns to Downloads only on click.
 
 In **Settings → Notifications → Charge Range**, choose when to get a plug-in or unplug reminder (default 30% and 80%, off until enabled). These are manual reminders. Quiet hours and repeat delays apply only to charging started and stopped.
@@ -90,7 +92,7 @@ If charging has stopped at a saved 80% limit on AC, the preview can offer **Chec
 | | Standard monitor | Popover preview (`--popover`) |
 | --- | --- | --- |
 | **Build** | `./packaging/build-local.sh` → `build/Clot.app` | `./packaging/build-local.sh --popover` → 0.12.1, `build/Phase-10/Clot.app` |
-| **Shows** | Level, charging, power source, last update | Plus health, cycles, temperature, System Load, battery watts, History, Battery Info, alerts |
+| **Shows** | Level, charging, power source, last update | Plus health, cycles, temperature, Power Flow, live menu readings, History, Battery Info, alerts |
 | **Changes** | Nothing: read-only, no helper, login item or admin | Optional charge limit (80–100%) via private PowerUI and an unprivileged helper on Mac16,12 / macOS 27.3 only |
 | **Saves** | Nothing | Local settings and up to 30 days of History (max 656,672 bytes), plus one older-version backup until cleared; CSV only on click |
 
@@ -101,7 +103,7 @@ Preview **0.12.1** adds **Welcome…** in Settings, **Previous** and **Next** fo
 On 26 December 2026, we [tested the 0.12.0 preview](docs/phase-20-verification.md) on Mac16,12 with macOS 27.3 (26C62). After fixing a first-launch crash, we verified onboarding, display settings, Battery Info, History upgrade and backup, CSV export, relaunch and Clear History using disposable data. A [follow-up test](docs/phase-20-verification.md#follow-up-damaged-and-unsupported-history) confirmed that Clot left damaged and unsupported History files intact while monitoring continued. The [earlier 0.11.9 session](docs/phase-13-verification.md) also covered sleep/wake and a daily reminder. Other models and older macOS versions remain unverified. There is no Intel build.
 
 - **[12-hour passive baseline](docs/phase-25-verification.md#12-hour-passive-baseline):** Four one-minute samples at 1, 4, 8 and 12 hours on `1460073` showed 0.0% rounded CPU. The last sample showed 53,072–57,184 KiB resident memory. After a reported lid closure, later checks yielded no data. The cause is unknown.
-- **[Offline tests](CONTRIBUTING.md#development-and-verification):** 844 tests pass in each build mode. The 24-hour stability and energy assessment and external review remain open.
+- **[Offline tests](CONTRIBUTING.md#development-and-verification):** 866 tests pass in each build mode. The 24-hour stability and energy assessment and external review remain open.
 - **[Charge limits](docs/standalone-charge-control.md):** Charge changes require that exact model and build. Unplugged trials confirmed settings from 80–95%. Charging stopped at [80% and 85% in separate observations](docs/charge-management.md). The 100% option has only been tested in simulation. A saved limit can persist after quitting; verify uncertain changes in System Settings → Battery → Charging.
 
 ## Privacy and where data lives

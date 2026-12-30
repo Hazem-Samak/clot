@@ -1,0 +1,849 @@
+namespace clot
+
+// Power Flow dashboard content (Blood 0.0.22, AppKit).
+//
+// energy_view builds only the owned (+1) 540 x 640 pt content NSView. The caller owns the
+// window, model, timer, entry point and callbacks. No timers, file access, hardware reads,
+// preference writes or network access happen here: every rebuild renders the supplied
+// EnergySample and EnergyChart.
+//
+// Controls and selectors:
+//   NSPopUpButton   accessibility label "Menu bar", action clotEnergyMetric:, shows
+//                   [Standard, Battery watts, System load, Temperature, Hardware %,
+//                   % + watts] and selects metric clamped to 0..5.
+//   NSButton        title "Done", action clotEnergyDone:, Return key equivalent.
+// All other subviews are display-only labels, rounded boxes and 120 chart bars.
+//
+// Safety copy: unknown values render an em dash and say unavailable in VoiceOver/tooltips;
+// the adapter is shown as its rating only (never measured adapter input); negative battery
+// flow while the adapter is connected is labelled as AC draw and is kept distinct from an
+// unplugged battery draw. Clot is never shown as controlling charging or changing limits.
+
+/// Root content size (<= 560 x 640) and outer rhythm.
+priv const ENERGY_WIDTH: f64 = 540.0f64
+priv const ENERGY_HEIGHT: f64 = 640.0f64
+
+/// Control tags used by the Power Flow controller to restore keyboard focus after a redraw.
+priv const ENERGY_METRIC_TAG: i64 = 11219i64
+priv const ENERGY_DONE_TAG: i64 = 11220i64
+
+// Internal layout constants are prefixed ENERGY_UI_ so they cannot collide with model files.
+priv const ENERGY_UI_MARGIN: f64 = 24.0f64
+priv const ENERGY_UI_INNER: f64 = 492.0f64
+priv const ENERGY_UI_CARD_RADIUS: f64 = 12.0f64
+priv const ENERGY_UI_NODE_RADIUS: f64 = 10.0f64
+priv const ENERGY_UI_STAT_RADIUS: f64 = 10.0f64
+
+// Header popup: right-aligned 160 x 26 pt under the visible "Menu bar" caption.
+priv const ENERGY_UI_POPUP_X: f64 = 356.0f64
+priv const ENERGY_UI_POPUP_TOP: f64 = 27.0f64
+priv const ENERGY_UI_POPUP_W: f64 = 160.0f64
+priv const ENERGY_UI_POPUP_H: f64 = 26.0f64
+
+// Power flow card (x = 24..516, top = 64..244).
+priv const ENERGY_UI_FLOW_TOP: f64 = 64.0f64
+priv const ENERGY_UI_FLOW_H: f64 = 180.0f64
+priv const ENERGY_UI_NODE_X: f64 = 40.0f64
+priv const ENERGY_UI_NODE_W: f64 = 188.0f64
+priv const ENERGY_UI_HUB_X: f64 = 302.0f64
+priv const ENERGY_UI_HUB_W: f64 = 198.0f64
+priv const ENERGY_UI_ROW1_TOP: f64 = 102.0f64
+priv const ENERGY_UI_ROW2_TOP: f64 = 168.0f64
+priv const ENERGY_UI_NODE_H: f64 = 58.0f64
+priv const ENERGY_UI_HUB_H: f64 = 124.0f64
+priv const ENERGY_UI_CONN_X: f64 = 228.0f64
+priv const ENERGY_UI_CONN_W: f64 = 74.0f64
+priv const ENERGY_UI_LINE1_TOP: f64 = 130.0f64
+priv const ENERGY_UI_LINE2_TOP: f64 = 196.0f64
+priv const ENERGY_UI_ARROW1_TOP: f64 = 122.0f64
+priv const ENERGY_UI_ARROW2_TOP: f64 = 188.0f64
+priv const ENERGY_UI_ARROW_H: f64 = 18.0f64
+priv const ENERGY_UI_ARROW_W: f64 = 24.0f64
+
+// Readings row: three 157 pt tiles at x = 24, 191.5 and 359 (top = 252..304).
+priv const ENERGY_UI_STAT_TOP: f64 = 252.0f64
+priv const ENERGY_UI_STAT_H: f64 = 52.0f64
+priv const ENERGY_UI_STAT_W: f64 = 157.0f64
+priv const ENERGY_UI_STAT_STEP: f64 = 167.5f64
+
+// Charts card (x = 24..516, top = 312..572).
+priv const ENERGY_UI_CHART_TOP: f64 = 312.0f64
+priv const ENERGY_UI_CHART_H: f64 = 260.0f64
+priv const ENERGY_UI_PLOT_LEFT: f64 = 74.0f64
+priv const ENERGY_UI_PLOT_W: f64 = 426.0f64
+priv const ENERGY_UI_GUIDE_X: f64 = 71.0f64
+priv const ENERGY_UI_GUIDE_W: f64 = 429.0f64
+priv const ENERGY_UI_BAR_W: f64 = 4.8f64
+priv const ENERGY_UI_BAR_STEP: f64 = 7.1f64
+priv const ENERGY_UI_AXIS_X: f64 = 26.0f64
+priv const ENERGY_UI_AXIS_W: f64 = 44.0f64
+priv const ENERGY_UI_AXIS_H: f64 = 13.0f64
+
+// System Load chart plot (top = 343, baseline = 403, height = 60).
+priv const ENERGY_UI_LOAD_TOP: f64 = 343.0f64
+priv const ENERGY_UI_LOAD_MID: f64 = 373.0f64
+priv const ENERGY_UI_LOAD_BASE: f64 = 403.0f64
+priv const ENERGY_UI_LOAD_H: f64 = 60.0f64
+
+// Signed battery flow chart plot (top = 456, zero = 486, bottom = 516, half = 30).
+priv const ENERGY_UI_FLOW_PLOT_TOP: f64 = 456.0f64
+priv const ENERGY_UI_FLOW_ZERO: f64 = 486.0f64
+priv const ENERGY_UI_FLOW_BOTTOM: f64 = 516.0f64
+priv const ENERGY_UI_FLOW_HALF: f64 = 30.0f64
+
+// Footer: centered on the two footnote lines; Done anchors right.
+priv const ENERGY_UI_FOOTER_CENTER: f64 = 601.5f64
+priv const ENERGY_UI_DONE_FALLBACK_W: f64 = 68.0f64
+priv const ENERGY_UI_DONE_FALLBACK_H: f64 = 24.0f64
+
+/// Resolved colors for one rebuild, derived from the shared History palette.
+priv struct EnergyUiPalette {
+    canvas: Obj,
+    card: Obj,
+    card_border: Obj,
+    hairline: Obj,
+    text_primary: Obj,
+    text_secondary: Obj,
+    accent: Obj,
+    charging: Obj,
+    charge_text: Obj,
+    idle: Obj,
+    gap: Obj,
+    zero: Obj,
+    node: Obj,
+}
+
+/// Dark: #FF4D5C bars/arrows on Gunmetal for non-text contrast, #3FB96B charging,
+/// 55% Chrome Silver gap markers and a 40% zero baseline. Light: Clot Crimson bars,
+/// #3FB96B charging bars with darker #217A44 charging text, 55% Ash Mauve gap markers
+/// and a 35% zero baseline. Nodes use the canvas color inside the card.
+priv fn energy_ui_palette(dark: bool) -> Option<EnergyUiPalette> needs { OverviewSys } {
+    let .Some(base) = history_palette(dark) else { return .None }
+    if base.canvas.raw == 0u64 || base.card.raw == 0u64 || base.card_border.raw == 0u64 || base.hairline.raw == 0u64 || base.text_primary.raw == 0u64 || base.text_secondary.raw == 0u64 || base.accent.raw == 0u64 || base.charging.raw == 0u64 { return .None }
+    let accent_opt: Option<Obj> = if dark { history_rgba(255u64, 77u64, 92u64, 1.0f64) } else { .Some(base.accent) }
+    let .Some(accent_fill) = accent_opt else { return .None }
+    let gap_opt: Option<Obj> = if dark { history_rgba(199u64, 204u64, 209u64, 0.55f64) } else { history_rgba(122u64, 106u64, 112u64, 0.55f64) }
+    let .Some(gap) = gap_opt else { return .None }
+    let zero_opt: Option<Obj> = if dark { history_rgba(199u64, 204u64, 209u64, 0.40f64) } else { history_rgba(122u64, 106u64, 112u64, 0.35f64) }
+    let .Some(zero) = zero_opt else { return .None }
+    let charge_text_opt: Option<Obj> = if dark { .Some(base.charging) } else { history_rgba(33u64, 122u64, 68u64, 1.0f64) }
+    let .Some(charge_text) = charge_text_opt else { return .None }
+    if accent_fill.raw == 0u64 || gap.raw == 0u64 || zero.raw == 0u64 || charge_text.raw == 0u64 { return .None }
+    .Some(EnergyUiPalette {
+        canvas: base.canvas
+        card: base.card
+        card_border: base.card_border
+        hairline: base.hairline
+        text_primary: base.text_primary
+        text_secondary: base.text_secondary
+        accent: accent_fill
+        charging: base.charging
+        charge_text: charge_text
+        idle: base.text_secondary
+        gap: gap
+        zero: zero
+        node: base.canvas
+    })
+}
+
+// --- Text and value helpers ------------------------------------------------------------------
+
+priv fn energy_ui_metric_index(metric: i64) -> i64 {
+    if metric < 0i64 { return 0i64 }
+    if metric > 5i64 { return 5i64 }
+    metric
+}
+
+/// Formats approximate covered battery energy in mWh, or an em dash when unknown.
+priv fn energy_ui_mwh_text(mwh: Option<u64>) -> str needs { std.mem.Arena } {
+    let .Some(value) = mwh else { return "—" }
+    "${value} mWh"
+}
+
+priv fn energy_ui_mwh_a11y(incoming: bool, mwh: Option<u64>) -> str needs { std.mem.Arena } {
+    let direction = if incoming { "in" } else { "out" }
+    let .Some(value) = mwh else { return "Approximate covered battery energy ${direction} unavailable." }
+    "Approximate covered battery energy ${direction}: ${value} mWh."
+}
+
+priv fn energy_ui_percent_text(percent: Option<u64>) -> str needs { std.mem.Arena } {
+    let .Some(value) = percent else { return "—" }
+    "${value}%"
+}
+
+priv fn energy_ui_hardware_text(percent: Option<u64>) -> str needs { std.mem.Arena } {
+    let .Some(value) = percent else { return "—" }
+    "≈${value}%"
+}
+
+priv fn energy_ui_temp_text(temp: Option<i64>) -> str needs { std.mem.Arena } {
+    let .Some(value) = temp else { return "—" }
+    "${value}°C"
+}
+
+priv fn energy_ui_macos_a11y(percent: Option<u64>) -> str needs { std.mem.Arena } {
+    let .Some(value) = percent else { return "macOS battery level unavailable." }
+    "macOS battery level: ${value}%."
+}
+
+priv fn energy_ui_hardware_a11y(percent: Option<u64>) -> str needs { std.mem.Arena } {
+    let .Some(value) = percent else { return "Approximate hardware battery level unavailable." }
+    "Approximate hardware battery level: ${value}%."
+}
+
+priv fn energy_ui_temp_a11y(temp: Option<i64>) -> str needs { std.mem.Arena } {
+    let .Some(value) = temp else { return "Battery temperature unavailable." }
+    "Battery temperature: ${value}°C."
+}
+
+priv fn energy_ui_system_a11y(system: Option<i64>) -> str needs { std.mem.Arena } {
+    let .Some(_) = system else { return "System Load unavailable." }
+    "System Load: ${flow_text(system)}."
+}
+
+priv fn energy_ui_system_tip(system: Option<i64>) -> str {
+    let .Some(_) = system else { return "System Load is unavailable for the current reading." }
+    "Estimated Mac power use from the system load sensor. Wall power can differ."
+}
+
+priv fn energy_ui_adapter_state(status: AdapterStatus) -> str {
+    match status {
+        AdapterStatus.Connected => "Connected",
+        AdapterStatus.Disconnected => "Disconnected",
+        AdapterStatus.Unavailable => "Unavailable",
+    }
+}
+
+/// Where the adapter stands in plain words. It never claims adapter power delivery.
+priv fn energy_ui_battery_context(status: AdapterStatus) -> str {
+    match status {
+        AdapterStatus.Connected => "on AC",
+        AdapterStatus.Disconnected => "unplugged",
+        AdapterStatus.Unavailable => "source unknown",
+    }
+}
+
+/// Connector between the adapter node and System Load: the rating is reference only.
+priv fn energy_ui_adapter_link(adapter: AdapterDisplay) -> str {
+    match adapter.status {
+        AdapterStatus.Connected => {
+            if adapter.rating is .Some(_) { "rating only" } else { "rating —" }
+        }
+        AdapterStatus.Disconnected => "unplugged",
+        AdapterStatus.Unavailable => "unknown",
+    }
+}
+
+/// Connector between the battery node and System Load, direction and source aware.
+priv fn energy_ui_flow_link(flow: Option<i64>, status: AdapterStatus) -> str {
+    let .Some(value) = flow else { return "unknown" }
+    if value > 0i64 { return "charging" }
+    if value < 0i64 {
+        return match status {
+            AdapterStatus.Connected => "draw on AC",
+            AdapterStatus.Disconnected => "on battery",
+            AdapterStatus.Unavailable => "battery draw",
+        }
+    }
+    "idle"
+}
+
+/// Complete accessible battery flow phrase. Negative flow while connected is described as
+/// AC draw, distinct from an unplugged battery draw; unknown never implies idle or direction.
+priv fn energy_ui_battery_a11y(flow: Option<i64>, adapter: AdapterDisplay) -> str needs { std.mem.Arena } {
+    let .Some(value) = flow else { return "Battery power unavailable." }
+    let base = flow_battery_a11y(flow)
+    if value > 0i64 {
+        let detail = match adapter.status {
+            AdapterStatus.Connected => "Charging while the adapter is connected (on AC).",
+            AdapterStatus.Disconnected => "Charging flow reported; adapter status says disconnected.",
+            AdapterStatus.Unavailable => "Charging flow reported; adapter status unavailable.",
+        }
+        return "${base}. ${detail}"
+    }
+    if value < 0i64 {
+        let detail = match adapter.status {
+            AdapterStatus.Connected => "Drawing from the battery while the adapter is connected (on AC).",
+            AdapterStatus.Disconnected => "Running on battery power; unplugged.",
+            AdapterStatus.Unavailable => "Adapter connection status unavailable.",
+        }
+        return "${base}. ${detail}"
+    }
+    let detail = match adapter.status {
+        AdapterStatus.Connected => "Adapter connected (on AC).",
+        AdapterStatus.Disconnected => "Unplugged.",
+        AdapterStatus.Unavailable => "Adapter connection status unavailable.",
+    }
+    "${base}. ${detail}"
+}
+
+/// Direction and source aware battery tooltip. It never claims adapter input or control.
+priv fn energy_ui_battery_tip(flow: Option<i64>, adapter: AdapterDisplay) -> str {
+    let .Some(value) = flow else { return "Battery power is unavailable for the current reading." }
+    if value > 0i64 {
+        return match adapter.status {
+            AdapterStatus.Connected => "Estimated power flowing into the battery while charging on AC.",
+            AdapterStatus.Disconnected => "Estimated power flowing into the battery. Adapter status says disconnected.",
+            AdapterStatus.Unavailable => "Estimated power flowing into the battery. Adapter status is unavailable.",
+        }
+    }
+    if value < 0i64 {
+        return match adapter.status {
+            AdapterStatus.Connected => "Estimated battery draw while the adapter is connected (on AC). Adapter input is not measured.",
+            AdapterStatus.Disconnected => "Estimated battery draw while unplugged; the Mac is running on battery power.",
+            AdapterStatus.Unavailable => "Estimated battery draw. Adapter connection status is unavailable.",
+        }
+    }
+    match adapter.status {
+        AdapterStatus.Connected => "Estimated battery power is zero: no measured flow into or out of the battery. Adapter connected (on AC).",
+        AdapterStatus.Disconnected => "Estimated battery power is zero: no measured flow into or out of the battery. Unplugged.",
+        AdapterStatus.Unavailable => "Estimated battery power is zero: no measured flow into or out of the battery. Adapter status unavailable.",
+    }
+}
+
+priv fn energy_ui_flow_link_tip(flow: Option<i64>, adapter: AdapterDisplay) -> str {
+    let .Some(_) = flow else { return "Battery flow is unavailable for the current reading." }
+    energy_ui_battery_tip(flow, adapter)
+}
+
+// --- Shared palette-free layout helpers -----------------------------------------------------
+
+/// Adds one single-line OpenMono label with VoiceOver text (visible text when empty) and an
+/// optional tooltip, converting top-based coordinates for the 540 x 640 content view.
+priv fn energy_ui_add_text(parent: Obj, x: f64, top: f64, width: f64, height: f64, text: str, a11y_text: str, font: Obj, color: Obj, alignment: i64, tip_text: str) -> bool needs { ClotSys, OverviewSys, std.mem.Arena } {
+    let text_obj = nsstr(text)
+    if text_obj.raw == 0u64 { return false }
+    let a11y_obj = if a11y_text.is_empty() { text_obj } else { nsstr(a11y_text) }
+    if a11y_obj.raw == 0u64 { return false }
+    let tip_obj = if tip_text.is_empty() { null_obj() } else { nsstr(tip_text) }
+    let tip: Option<Obj> = if tip_obj.raw == 0u64 { .None } else { .Some(tip_obj) }
+    let frame = overview_rect(x, top, width, height, ENERGY_HEIGHT)
+    overview_add_label(parent, move frame, text_obj, font, color, alignment, a11y_obj, tip)
+}
+
+/// Adds a decorative single-line glyph (flow arrows) hidden from the accessibility tree so
+/// VoiceOver never announces punctuation as a control.
+priv fn energy_ui_add_decor_text(parent: Obj, x: f64, top: f64, width: f64, height: f64, text: str, font: Obj, color: Obj) -> bool needs { ClotSys, PopSys, OverviewSys, std.mem.Arena } {
+    let text_obj = nsstr(text)
+    if text_obj.raw == 0u64 { return false }
+    let frame = overview_rect(x, top, width, height, ENERGY_HEIGHT)
+    let .Some(label) = overview_make_label(text_obj, font, color, HISTORY_ALIGN_CENTER) else { return false }
+    PopSys.popui_set_accessibility_element(label, false)
+    OverviewSys.set_frame(label, move frame)
+    OverviewSys.add_subview(parent, label)
+    true
+}
+
+/// Adds one rounded or square filled box at the Energy view's coordinates.
+priv fn energy_ui_add_fill(parent: Obj, x: f64, top: f64, width: f64, height: f64, color: Obj, radius: f64) -> bool needs { ClotSys, OverviewSys } {
+    if color.raw == 0u64 { return false }
+    let frame = overview_rect(x, top, width, height, ENERGY_HEIGHT)
+    overview_add_box(parent, move frame, color, color, radius, false, null_obj())
+}
+
+/// Four 12 pt segments with 6 pt gaps starting at x (covers x .. x + 66).
+priv fn energy_ui_add_dashes(parent: Obj, x: f64, top: f64, color: Obj) -> bool needs { ClotSys, OverviewSys } {
+    energy_ui_add_fill(parent, x, top, 12.0f64, 2.0f64, color, 1.0f64) &&
+        energy_ui_add_fill(parent, x + 18.0f64, top, 12.0f64, 2.0f64, color, 1.0f64) &&
+        energy_ui_add_fill(parent, x + 36.0f64, top, 12.0f64, 2.0f64, color, 1.0f64) &&
+        energy_ui_add_fill(parent, x + 54.0f64, top, 12.0f64, 2.0f64, color, 1.0f64)
+}
+
+/// Adds one reading tile: bordered card, small caption and bold value.
+priv fn energy_ui_add_stat(root: Obj, x: f64, top: f64, width: f64, caption: str, value: str, caption_font: Obj, value_font: Obj, a11y_text: str, tip_text: str, pal: EnergyUiPalette) -> bool needs { ClotSys, OverviewSys, std.mem.Arena } {
+    let frame = overview_rect(x, top, width, ENERGY_UI_STAT_H, ENERGY_HEIGHT)
+    if !overview_add_box(root, move frame, pal.card, pal.card_border, ENERGY_UI_STAT_RADIUS, true, null_obj()) { return false }
+    energy_ui_add_text(root, x + 12.0f64, top + 8.0f64, width - 24.0f64, 13.0f64, caption, "", caption_font, pal.text_secondary, OVERVIEW_ALIGN_LEFT, "") &&
+        energy_ui_add_text(root, x + 12.0f64, top + 21.0f64, width - 24.0f64, 24.0f64, value, a11y_text, value_font, pal.text_primary, OVERVIEW_ALIGN_LEFT, tip_text)
+}
+
+priv fn energy_ui_discard(root: Obj) -> Option<Obj> needs { ClotSys } {
+    ClotSys.objc_release(root)
+    .None
+}
+
+/// Creates one owned (+1) native popup with the shared font, menu, accessibility, tooltip,
+/// target/action and enabled wiring. The caller adds items, selects one, attaches it to the
+/// root and releases it.
+priv fn energy_ui_popup(target: Obj, action: Sel, a11y_text: str, help_text: str, font: Obj) -> Option<Obj> needs { PopSys, ClotSys, std.mem.Arena } {
+    let frame = overview_rect(ENERGY_UI_POPUP_X, ENERGY_UI_POPUP_TOP, ENERGY_UI_POPUP_W, ENERGY_UI_POPUP_H, ENERGY_HEIGHT)
+    let cls = PopSys.popup_cls()
+    if cls.raw == 0u64 { return .None }
+    let .Some(raw) = ClotSys.alloc(cls) else { return .None }
+    let .Some(picker) = PopSys.init_popup(raw, move frame, false) else { return .None }
+    if picker.raw == 0u64 { return .None }
+    let .Some(menu) = PopSys.popup_menu(picker) else {
+        ClotSys.objc_release(picker)
+        return .None
+    }
+    ClotSys.set_font(menu, font)
+    ClotSys.set_font(picker, font)
+    let label_obj = nsstr(a11y_text)
+    let help_obj = nsstr(help_text)
+    if label_obj.raw == 0u64 || help_obj.raw == 0u64 {
+        ClotSys.objc_release(picker)
+        return .None
+    }
+    ClotSys.set_accessibility_label(picker, label_obj)
+    PopSys.popui_set_accessibility_help(picker, help_obj)
+    ClotSys.set_tooltip(picker, help_obj)
+    ClotSys.set_target(picker, target)
+    PopSys.surface_action(picker, action.raw)
+    PopSys.tag_control(picker, ENERGY_METRIC_TAG)
+    ClotSys.set_enabled(picker, true)
+    .Some(picker)
+}
+
+/// Builds the quiet accessory-bar Done button targeting clotEnergyDone: with Return as its
+/// key equivalent. Returns an autoreleased button.
+priv fn energy_ui_done_button(target: Obj, font: Obj, tint: Obj) -> Option<Obj> needs { ClotSys, PopSys, std.mem.Arena } {
+    let cls = PopSys.popui_button_cls()
+    if cls.raw == 0u64 { return .None }
+    let title = nsstr("Done")
+    if title.raw == 0u64 { return .None }
+    let action = ClotSys.sel_register_name(c"clotEnergyDone:").raw
+    let .Some(button) = PopSys.popui_button_with_title(cls, title, target, action) else { return .None }
+    if button.raw == 0u64 { return .None }
+    PopSys.popui_set_bezel_style(button, HISTORY_BEZEL_ACCESSORY_ACTION)
+    PopSys.popui_set_control_size(button, HISTORY_CONTROL_SMALL)
+    PopSys.tag_control(button, ENERGY_DONE_TAG)
+    ClotSys.set_font(button, font)
+    PopSys.popui_set_content_tint(button, tint)
+    let return_key = nsstr("\r")
+    if return_key.raw != 0u64 {
+        PopSys.popui_set_key_equivalent(button, return_key)
+        ClotSys.set_key_modifiers(button, 0u64)
+    }
+    let a11y = nsstr("Done")
+    let help = nsstr("Close Power Flow (Return).")
+    if a11y.raw == 0u64 || help.raw == 0u64 { return .None }
+    ClotSys.set_accessibility_label(button, a11y)
+    PopSys.popui_set_accessibility_help(button, help)
+    ClotSys.set_tooltip(button, help)
+    PopSys.popui_size_to_fit(button)
+    .Some(button)
+}
+
+// --- Chart model helpers --------------------------------------------------------------------
+
+/// Rounded 100-tenths (10 W) ceiling covering average, peak and every load bar; 10..200 W.
+priv fn energy_ui_load_scale(chart: EnergyChart) -> i64 {
+    let highest: i64 = 0i64
+    if chart.average is .Some(value) {
+        if value > highest { highest = value }
+    }
+    if chart.peak is .Some(value) {
+        if value > highest { highest = value }
+    }
+    for i in 0..60u64 {
+        if chart.load[i] is .Some(value) {
+            if value > highest { highest = value }
+        }
+    }
+    let capped = if highest > 2000i64 { 2000i64 } else { highest }
+    if capped <= 100i64 { return 100i64 }
+    ((capped + 99i64) / 100i64) * 100i64
+}
+
+/// Symmetric rounded 100-tenths (10 W) half-range for signed battery flow; 10..200 W.
+priv fn energy_ui_flow_scale(chart: EnergyChart) -> i64 {
+    let highest: i64 = 0i64
+    for i in 0..60u64 {
+        if chart.flow[i] is .Some(value) {
+            let magnitude = if value < 0i64 {
+                if value < -2000i64 { 2000i64 } else { -value }
+            } else if value > 2000i64 {
+                2000i64
+            } else {
+                value
+            }
+            if magnitude > highest { highest = magnitude }
+        }
+    }
+    if highest <= 100i64 { return 100i64 }
+    ((highest + 99i64) / 100i64) * 100i64
+}
+
+priv fn energy_ui_load_stats_a11y(average: Option<i64>, peak: Option<i64>) -> str needs { std.mem.Arena } {
+    let .Some(avg) = average else {
+        let .Some(peak_value) = peak else { return "Average System Load unavailable. Peak System Load unavailable." }
+        return "Average System Load unavailable. Peak System Load: ${flow_text(.Some(peak_value))}."
+    }
+    let .Some(peak_value) = peak else {
+        return "Average System Load: ${flow_text(.Some(avg))}. Peak System Load unavailable."
+    }
+    "Average System Load: ${flow_text(.Some(avg))}. Peak System Load: ${flow_text(.Some(peak_value))}."
+}
+
+priv fn energy_ui_load_summary(chart: EnergyChart, scale: i64) -> str needs { std.mem.Arena } {
+    let readings: u64 = 0u64
+    let gaps: u64 = 0u64
+    for i in 0..60u64 {
+        if chart.load[i] is .Some(_) { readings += 1u64 } else { gaps += 1u64 }
+    }
+    let avg = flow_text(chart.average)
+    let peak = flow_text(chart.peak)
+    "System Load chart: 60 five-second bars oldest to newest, covering the last 5 minutes, with ${readings} readings and ${gaps} gaps. Average ${avg}, peak ${peak}. Scale 0 to ${scale / 10i64} W. Gaps are muted markers with no reading."
+}
+
+priv fn energy_ui_flow_summary(chart: EnergyChart, scale: i64) -> str needs { std.mem.Arena } {
+    let charging: u64 = 0u64
+    let drawing: u64 = 0u64
+    let idle: u64 = 0u64
+    let gaps: u64 = 0u64
+    for i in 0..60u64 {
+        if chart.flow[i] is .Some(value) {
+            if value > 0i64 {
+                charging += 1u64
+            } else if value < 0i64 {
+                drawing += 1u64
+            } else {
+                idle += 1u64
+            }
+        } else {
+            gaps += 1u64
+        }
+    }
+    "Battery flow chart: 60 five-second bars oldest to newest, covering the last 5 minutes, with ${charging} charging bars into the battery, ${drawing} drawing bars out of the battery, ${idle} idle bars and ${gaps} gaps. Positive is into the battery; negative is out. Scale -${scale / 10i64} W to +${scale / 10i64} W around zero. Gaps are muted markers with no reading."
+}
+
+/// One five-second System Load bar anchored on the zero baseline, or a muted 2 pt gap marker.
+priv fn energy_ui_load_bar(root: Obj, col: u64, value: Option<i64>, scale: i64, pal: EnergyUiPalette) -> bool needs { ClotSys, OverviewSys, std.mem.Arena } {
+    let x = ENERGY_UI_PLOT_LEFT + col.to_f64() * ENERGY_UI_BAR_STEP
+    let position = "Bar ${col + 1u64} of 60, oldest to newest."
+    let .Some(raw) = value else {
+        let gap_tip = nsstr("${position} No System Load reading in this five-second interval.")
+        if gap_tip.raw == 0u64 { return false }
+        let frame = overview_rect(x, ENERGY_UI_LOAD_BASE - 2.0f64, ENERGY_UI_BAR_W, 2.0f64, ENERGY_HEIGHT)
+        return history_add_bar(root, move frame, pal.gap, gap_tip)
+    }
+    let bounded = if raw < 0i64 { 0i64 } else if raw > scale { scale } else { raw }
+    let raw_height = ENERGY_UI_LOAD_H * bounded.to_f64() / scale.to_f64()
+    let bar_height = if raw_height < 2.0f64 { 2.0f64 } else { raw_height }
+    let frame = overview_rect(x, ENERGY_UI_LOAD_BASE - bar_height, ENERGY_UI_BAR_W, bar_height, ENERGY_HEIGHT)
+    let bar_tip = nsstr("${position} System Load: ${flow_text(.Some(raw))}.")
+    if bar_tip.raw == 0u64 { return false }
+    history_add_bar(root, move frame, pal.accent, bar_tip)
+}
+
+/// One five-second signed battery flow bar around the zero baseline: charging green above,
+/// draw crimson below, idle neutral on the line, or a muted 2 pt gap marker on the line.
+priv fn energy_ui_flow_bar(root: Obj, col: u64, value: Option<i64>, scale: i64, pal: EnergyUiPalette) -> bool needs { ClotSys, OverviewSys, std.mem.Arena } {
+    let x = ENERGY_UI_PLOT_LEFT + col.to_f64() * ENERGY_UI_BAR_STEP
+    let position = "Bar ${col + 1u64} of 60, oldest to newest."
+    let .Some(raw) = value else {
+        let gap_tip = nsstr("${position} No battery flow reading in this five-second interval.")
+        if gap_tip.raw == 0u64 { return false }
+        let frame = overview_rect(x, ENERGY_UI_FLOW_ZERO - 1.0f64, ENERGY_UI_BAR_W, 2.0f64, ENERGY_HEIGHT)
+        return history_add_bar(root, move frame, pal.gap, gap_tip)
+    }
+    let bar_tip = nsstr("${position} ${flow_battery_a11y(.Some(raw))}.")
+    if bar_tip.raw == 0u64 { return false }
+    if raw > 0i64 {
+        let bounded = if raw > scale { scale } else { raw }
+        let raw_height = ENERGY_UI_FLOW_HALF * bounded.to_f64() / scale.to_f64()
+        let bar_height = if raw_height < 2.0f64 { 2.0f64 } else { raw_height }
+        let frame = overview_rect(x, ENERGY_UI_FLOW_ZERO - bar_height, ENERGY_UI_BAR_W, bar_height, ENERGY_HEIGHT)
+        return history_add_bar(root, move frame, pal.charging, bar_tip)
+    }
+    if raw < 0i64 {
+        let magnitude = if raw < -2000i64 { 2000i64 } else { -raw }
+        let bounded = if magnitude > scale { scale } else { magnitude }
+        let raw_height = ENERGY_UI_FLOW_HALF * bounded.to_f64() / scale.to_f64()
+        let bar_height = if raw_height < 2.0f64 { 2.0f64 } else { raw_height }
+        let frame = overview_rect(x, ENERGY_UI_FLOW_ZERO, ENERGY_UI_BAR_W, bar_height, ENERGY_HEIGHT)
+        return history_add_bar(root, move frame, pal.accent, bar_tip)
+    }
+    let idle_frame = overview_rect(x, ENERGY_UI_FLOW_ZERO - 1.0f64, ENERGY_UI_BAR_W, 2.0f64, ENERGY_HEIGHT)
+    history_add_bar(root, move idle_frame, pal.idle, bar_tip)
+}
+
+// --- Power Flow content view -----------------------------------------------------------------
+
+/// Builds the owned (+1) 540 x 640 pt Power Flow content NSView, or None when any step fails.
+/// sample supplies the live readings (system and battery tenths of a watt, whole Celsius
+/// temperature, macOS and approximate hardware percentage and rated adapter display); chart
+/// supplies 60 oldest-to-newest five-second slots covering the last five minutes for System
+/// Load and signed battery flow, plus average/peak system load and approximate covered battery
+/// energy in/out in mWh; metric is clamped to 0..5 for the Menu bar popup. Caller holds an
+/// autorelease pool and owns timers, callbacks and integration.
+priv fn energy_view(target: Obj, sample: EnergySample, chart: EnergyChart, metric: i64) -> Option<Obj> needs { ClotSys, PopSys, OverviewSys, SettingsSys, std.mem.Arena } {
+    if target.raw == 0u64 { return .None }
+    let tok = ClotSys.pool_push()
+    defer pop_pool_opt(tok)
+
+    let dark = overview_is_dark()
+    let .Some(pal) = energy_ui_palette(dark) else { return .None }
+
+    // OpenMono faces (SF fallback) resolved before any control is sized.
+    let .Some(font_title) = overview_font(false, 20.0f64, 0.3f64) else { return .None }
+    let .Some(font_subtitle) = overview_font(false, 10.5f64, 0.0f64) else { return .None }
+    let .Some(font_caption) = overview_font(false, 10.5f64, 0.0f64) else { return .None }
+    let .Some(font_picker) = overview_font(false, 12.0f64, 0.0f64) else { return .None }
+    let .Some(font_button) = overview_font(false, 12.0f64, 0.0f64) else { return .None }
+    let .Some(font_card) = overview_font(false, 12.5f64, 0.3f64) else { return .None }
+    let .Some(font_body) = overview_font(false, 10.0f64, 0.0f64) else { return .None }
+    let .Some(font_micro) = overview_font(false, 9.5f64, 0.0f64) else { return .None }
+    let .Some(font_node) = overview_font(true, 18.0f64, 0.3f64) else { return .None }
+    let .Some(font_direction) = overview_font(false, 10.5f64, 0.3f64) else { return .None }
+    let .Some(font_hub_caption) = overview_font(false, 10.5f64, 0.3f64) else { return .None }
+    let .Some(font_hero) = overview_font(true, 28.0f64, 0.3f64) else { return .None }
+    let .Some(font_axis) = overview_font(false, 9.5f64, 0.0f64) else { return .None }
+    let .Some(font_chart) = overview_font(false, 10.5f64, 0.3f64) else { return .None }
+    let .Some(font_stat_row) = overview_font(false, 10.5f64, 0.0f64) else { return .None }
+    let .Some(font_legend) = overview_font(false, 10.0f64, 0.0f64) else { return .None }
+    let .Some(font_energy_value) = overview_font(false, 10.5f64, 0.3f64) else { return .None }
+    let .Some(font_footer) = overview_font(false, 11.0f64, 0.0f64) else { return .None }
+    let .Some(font_arrow) = overview_font(false, 13.0f64, 0.3f64) else { return .None }
+
+    // Menu bar popup: 6 items, clamped selection, owned (+1) until added to the root.
+    let metric_selected = energy_ui_metric_index(metric)
+    let metric_action = ClotSys.sel_register_name(c"clotEnergyMetric:")
+    let metric_help = "Choose what Clot shows in the menu bar: Standard, Battery watts, System load, Temperature, Hardware % or % + watts. Custom readings refresh every 5 seconds even when this window is closed."
+    let .Some(picker) = energy_ui_popup(target, metric_action, "Menu bar", metric_help, font_picker) else { return .None }
+    defer ClotSys.objc_release(picker)
+    let metric_titles = ["Standard", "Battery watts", "System load", "Temperature", "Hardware %", "% + watts"]
+    for i in 0..6u64 {
+        let item = nsstr(metric_titles[i])
+        if item.raw == 0u64 { return .None }
+        PopSys.popup_add(picker, item)
+    }
+    PopSys.popup_select(picker, metric_selected)
+    if PopSys.popup_index(picker) != metric_selected { return .None }
+
+    // Done button before the root so the footer footnote width can clear it.
+    let .Some(done_button) = energy_ui_done_button(target, font_button, pal.text_primary) else { return .None }
+    let done_measured = PopSys.popui_frame(done_button)
+    let done_w = if done_measured.size.width > 0.0f64 { done_measured.size.width } else { ENERGY_UI_DONE_FALLBACK_W }
+    let done_h = if done_measured.size.height > 0.0f64 { done_measured.size.height } else { ENERGY_UI_DONE_FALLBACK_H }
+    let done_x = ENERGY_WIDTH - ENERGY_UI_MARGIN - done_w
+    let done_top = ENERGY_UI_FOOTER_CENTER - done_h / 2.0f64
+    let footer_raw = done_x - ENERGY_UI_MARGIN - 12.0f64
+    if footer_raw < 336.0f64 { return .None }
+    let footer_w = footer_raw
+
+    // --- Owned (+1) root view ----------------------------------------------------------------
+    let view_cls = OverviewSys.nsview_cls()
+    if view_cls.raw == 0u64 { return .None }
+    let .Some(allocated) = ClotSys.alloc(view_cls) else { return .None }
+    if allocated.raw == 0u64 { return .None }
+    let root_frame = overview_rect(0.0f64, 0.0f64, ENERGY_WIDTH, ENERGY_HEIGHT, ENERGY_HEIGHT)
+    let .Some(root) = OverviewSys.init_with_frame(allocated, move root_frame) else { return .None }
+    if root.raw == 0u64 { return .None }
+    let root_a11y = nsstr("Power Flow")
+    let root_help = nsstr("Power Flow dashboard: rated adapter, System Load, battery flow, macOS and approximate hardware levels, temperature and two 5-minute charts. Custom menu bar readings refresh every 5 seconds even when this window is closed. Adapter is rating only.")
+    if root_a11y.raw == 0u64 || root_help.raw == 0u64 { return energy_ui_discard(root) }
+    ClotSys.set_accessibility_label(root, root_a11y)
+    PopSys.popui_set_accessibility_help(root, root_help)
+    ClotSys.set_tooltip(root, root_help)
+    style_surface(root, dark)
+    let background = overview_rect(0.0f64, 0.0f64, ENERGY_WIDTH, ENERGY_HEIGHT, ENERGY_HEIGHT)
+    if !overview_add_box(root, move background, pal.canvas, pal.canvas, 0.0f64, false, null_obj()) { return energy_ui_discard(root) }
+
+    // --- Header: title, subtitle and the visible Menu bar selector ---------------------------
+    if !energy_ui_add_text(root, ENERGY_UI_MARGIN, 12.0f64, 240.0f64, 30.0f64, "Power Flow", "", font_title, pal.text_primary, OVERVIEW_ALIGN_LEFT, "") ||
+        !energy_ui_add_text(root, ENERGY_UI_MARGIN, 42.0f64, 320.0f64, 14.0f64, "Last five minutes · Updates every 5 seconds", "", font_subtitle, pal.text_secondary, OVERVIEW_ALIGN_LEFT, "") ||
+        !energy_ui_add_text(root, ENERGY_UI_POPUP_X, 11.0f64, ENERGY_UI_POPUP_W, 14.0f64, "Menu bar", "", font_caption, pal.text_secondary, OVERVIEW_ALIGN_LEFT, "Choose what Clot shows in the menu bar.") {
+        return energy_ui_discard(root)
+    }
+    let picker_frame = overview_rect(ENERGY_UI_POPUP_X, ENERGY_UI_POPUP_TOP, ENERGY_UI_POPUP_W, ENERGY_UI_POPUP_H, ENERGY_HEIGHT)
+    OverviewSys.set_frame(picker, move picker_frame)
+    OverviewSys.add_subview(root, picker)
+
+    // --- Power flow diagram card -------------------------------------------------------------
+    let flow_a11y = nsstr("Power flow: rated adapter, System Load and battery with direction-aware labels")
+    if flow_a11y.raw == 0u64 { return energy_ui_discard(root) }
+    let flow_card_frame = overview_rect(ENERGY_UI_MARGIN, ENERGY_UI_FLOW_TOP, ENERGY_UI_INNER, ENERGY_UI_FLOW_H, ENERGY_HEIGHT)
+    if !overview_add_box(root, move flow_card_frame, pal.card, pal.card_border, ENERGY_UI_CARD_RADIUS, true, flow_a11y) { return energy_ui_discard(root) }
+    if !energy_ui_add_text(root, 40.0f64, 76.0f64, 180.0f64, 17.0f64, "Live readings", "", font_card, pal.text_primary, OVERVIEW_ALIGN_LEFT, "") ||
+        !energy_ui_add_text(root, 270.0f64, 79.0f64, 230.0f64, 14.0f64, "Adapter shows rated capacity", "", font_body, pal.text_secondary, OVERVIEW_ALIGN_RIGHT, "The adapter value is its rated wattage, not measured power delivered.") {
+        return energy_ui_discard(root)
+    }
+
+    // Adapter node (left, row 1): status and rated adapter wattage.
+    let adapter_box = overview_rect(ENERGY_UI_NODE_X, ENERGY_UI_ROW1_TOP, ENERGY_UI_NODE_W, ENERGY_UI_NODE_H, ENERGY_HEIGHT)
+    if !overview_add_box(root, move adapter_box, pal.node, pal.card_border, ENERGY_UI_NODE_RADIUS, true, null_obj()) { return energy_ui_discard(root) }
+    let adapter_state = energy_ui_adapter_state(sample.adapter.status)
+    let adapter_value = if sample.adapter.status == AdapterStatus.Connected { adapter_text(sample.adapter.rating) } else { "—" }
+    let adapter_a11y_text = adapter_a11y(sample.adapter)
+    let adapter_tip = adapter_help(sample.adapter)
+    if !energy_ui_add_text(root, 52.0f64, 112.0f64, 60.0f64, 13.0f64, "ADAPTER", "", font_micro, pal.text_secondary, OVERVIEW_ALIGN_LEFT, adapter_tip) ||
+        !energy_ui_add_text(root, 112.0f64, 112.0f64, 104.0f64, 13.0f64, adapter_state, "", font_micro, pal.text_secondary, OVERVIEW_ALIGN_RIGHT, adapter_tip) ||
+        !energy_ui_add_text(root, 52.0f64, 127.0f64, 164.0f64, 24.0f64, adapter_value, adapter_a11y_text, font_node, pal.text_primary, OVERVIEW_ALIGN_LEFT, adapter_tip) {
+        return energy_ui_discard(root)
+    }
+
+    // Battery node (left, row 2): signed battery flow, direction and power source context.
+    let battery_box = overview_rect(ENERGY_UI_NODE_X, ENERGY_UI_ROW2_TOP, ENERGY_UI_NODE_W, ENERGY_UI_NODE_H, ENERGY_HEIGHT)
+    if !overview_add_box(root, move battery_box, pal.node, pal.card_border, ENERGY_UI_NODE_RADIUS, true, null_obj()) { return energy_ui_discard(root) }
+    let battery_context = energy_ui_battery_context(sample.adapter.status)
+    let battery_value = flow_text(sample.battery)
+    let battery_direction = flow_battery_label(sample.battery)
+    let battery_a11y_text = energy_ui_battery_a11y(sample.battery, sample.adapter)
+    let battery_tip = energy_ui_battery_tip(sample.battery, sample.adapter)
+    let direction_color = if sample.battery is .Some(value) {
+        if value > 0i64 { pal.charge_text } else if value < 0i64 { pal.accent } else { pal.text_secondary }
+    } else {
+        pal.text_secondary
+    }
+    if !energy_ui_add_text(root, 52.0f64, 178.0f64, 56.0f64, 13.0f64, "BATTERY", "", font_micro, pal.text_secondary, OVERVIEW_ALIGN_LEFT, "Battery flow and adapter connection context.") ||
+        !energy_ui_add_text(root, 112.0f64, 178.0f64, 104.0f64, 13.0f64, battery_context, "", font_micro, pal.text_secondary, OVERVIEW_ALIGN_RIGHT, "Power source context from the adapter connection status.") ||
+        !energy_ui_add_text(root, 52.0f64, 193.0f64, 80.0f64, 24.0f64, battery_value, battery_a11y_text, font_node, pal.text_primary, OVERVIEW_ALIGN_LEFT, battery_tip) ||
+        !energy_ui_add_text(root, 132.0f64, 198.0f64, 84.0f64, 15.0f64, battery_direction, "", font_direction, direction_color, OVERVIEW_ALIGN_RIGHT, battery_tip) {
+        return energy_ui_discard(root)
+    }
+
+    // System Load hub (right, spans both rows): estimated Mac power use.
+    let hub_box = overview_rect(ENERGY_UI_HUB_X, ENERGY_UI_ROW1_TOP, ENERGY_UI_HUB_W, ENERGY_UI_HUB_H, ENERGY_HEIGHT)
+    if !overview_add_box(root, move hub_box, pal.node, pal.card_border, ENERGY_UI_NODE_RADIUS, true, null_obj()) { return energy_ui_discard(root) }
+    let system_value = flow_text(sample.system)
+    let system_a11y_text = energy_ui_system_a11y(sample.system)
+    let system_tip = energy_ui_system_tip(sample.system)
+    if !energy_ui_add_text(root, 318.0f64, 126.0f64, 166.0f64, 14.0f64, "System Load", "", font_hub_caption, pal.text_secondary, OVERVIEW_ALIGN_LEFT, "") ||
+        !energy_ui_add_text(root, 318.0f64, 141.0f64, 166.0f64, 40.0f64, system_value, system_a11y_text, font_hero, pal.text_primary, OVERVIEW_ALIGN_LEFT, system_tip) ||
+        !energy_ui_add_text(root, 318.0f64, 187.0f64, 166.0f64, 14.0f64, "Estimated Mac use", "", font_body, pal.text_secondary, OVERVIEW_ALIGN_LEFT, "Estimated Mac power use from the system load sensor. Wall power can differ.") {
+        return energy_ui_discard(root)
+    }
+
+    // Adapter connector: solid arrow when connected, dashed when not; rating only, never input.
+    let adapter_link = energy_ui_adapter_link(sample.adapter)
+    if !energy_ui_add_text(root, ENERGY_UI_CONN_X, 109.0f64, ENERGY_UI_CONN_W, 13.0f64, adapter_link, "", font_micro, pal.text_secondary, HISTORY_ALIGN_CENTER, adapter_tip) {
+        return energy_ui_discard(root)
+    }
+    if sample.adapter.status == AdapterStatus.Connected {
+        if !energy_ui_add_fill(root, 232.0f64, ENERGY_UI_LINE1_TOP, 46.0f64, 2.0f64, pal.text_secondary, 1.0f64) ||
+            !energy_ui_add_decor_text(root, 276.0f64, ENERGY_UI_ARROW1_TOP, ENERGY_UI_ARROW_W, ENERGY_UI_ARROW_H, "→", font_arrow, pal.text_secondary) {
+            return energy_ui_discard(root)
+        }
+    } else if !energy_ui_add_dashes(root, 232.0f64, ENERGY_UI_LINE1_TOP, pal.gap) {
+        return energy_ui_discard(root)
+    }
+
+    // Battery connector: arrow and color follow the signed flow direction.
+    let flow_link = energy_ui_flow_link(sample.battery, sample.adapter.status)
+    let flow_link_tip = energy_ui_flow_link_tip(sample.battery, sample.adapter)
+    if !energy_ui_add_text(root, ENERGY_UI_CONN_X, 175.0f64, ENERGY_UI_CONN_W, 13.0f64, flow_link, "", font_micro, pal.text_secondary, HISTORY_ALIGN_CENTER, flow_link_tip) {
+        return energy_ui_discard(root)
+    }
+    if sample.battery is .Some(value) {
+        if value > 0i64 {
+            if !energy_ui_add_decor_text(root, 228.0f64, ENERGY_UI_ARROW2_TOP, ENERGY_UI_ARROW_W, ENERGY_UI_ARROW_H, "←", font_arrow, pal.charging) ||
+                !energy_ui_add_fill(root, 252.0f64, ENERGY_UI_LINE2_TOP, 46.0f64, 2.0f64, pal.charging, 1.0f64) {
+                return energy_ui_discard(root)
+            }
+        } else if value < 0i64 {
+            let link_color = if sample.adapter.status == AdapterStatus.Unavailable { pal.text_secondary } else { pal.accent }
+            if !energy_ui_add_fill(root, 232.0f64, ENERGY_UI_LINE2_TOP, 46.0f64, 2.0f64, link_color, 1.0f64) ||
+                !energy_ui_add_decor_text(root, 276.0f64, ENERGY_UI_ARROW2_TOP, ENERGY_UI_ARROW_W, ENERGY_UI_ARROW_H, "→", font_arrow, link_color) {
+                return energy_ui_discard(root)
+            }
+        } else if !energy_ui_add_fill(root, 232.0f64, ENERGY_UI_LINE2_TOP, 66.0f64, 2.0f64, pal.text_secondary, 1.0f64) {
+            return energy_ui_discard(root)
+        }
+    } else if !energy_ui_add_dashes(root, 232.0f64, ENERGY_UI_LINE2_TOP, pal.gap) {
+        return energy_ui_discard(root)
+    }
+
+    // --- Readings row: macOS %, approximate hardware % and temperature ------------------------
+    let macos_value = energy_ui_percent_text(sample.macos)
+    let hardware_value = energy_ui_hardware_text(sample.hardware)
+    let temp_value = energy_ui_temp_text(sample.temp)
+    let macos_tip = if sample.macos is .None { "macOS battery percentage is unavailable for the current reading." } else { "Battery percentage reported by macOS." }
+    let hardware_tip = if sample.hardware is .None { "Approximate hardware battery percentage is unavailable for the current reading." } else { "Approximate battery percentage estimated from hardware readings. It can differ from the macOS percentage." }
+    let temp_tip = if sample.temp is .None { "Battery temperature is unavailable for the current reading." } else { "Battery temperature in degrees Celsius." }
+    if !energy_ui_add_stat(root, ENERGY_UI_MARGIN, ENERGY_UI_STAT_TOP, ENERGY_UI_STAT_W, "macOS level", macos_value, font_micro, font_node, energy_ui_macos_a11y(sample.macos), macos_tip, pal) ||
+        !energy_ui_add_stat(root, ENERGY_UI_MARGIN + ENERGY_UI_STAT_STEP, ENERGY_UI_STAT_TOP, ENERGY_UI_STAT_W, "Hardware % (approx.)", hardware_value, font_micro, font_node, energy_ui_hardware_a11y(sample.hardware), hardware_tip, pal) ||
+        !energy_ui_add_stat(root, ENERGY_UI_MARGIN + ENERGY_UI_STAT_STEP * 2.0f64, ENERGY_UI_STAT_TOP, ENERGY_UI_STAT_W, "Temperature", temp_value, font_micro, font_node, energy_ui_temp_a11y(sample.temp), temp_tip, pal) {
+        return energy_ui_discard(root)
+    }
+
+    // --- Charts card: two 60-bar five-second charts covering five minutes, plus energy --------
+    let charts_a11y = nsstr("5-minute charts: System Load and signed battery flow")
+    if charts_a11y.raw == 0u64 { return energy_ui_discard(root) }
+    let charts_frame = overview_rect(ENERGY_UI_MARGIN, ENERGY_UI_CHART_TOP, ENERGY_UI_INNER, ENERGY_UI_CHART_H, ENERGY_HEIGHT)
+    if !overview_add_box(root, move charts_frame, pal.card, pal.card_border, ENERGY_UI_CARD_RADIUS, true, charts_a11y) { return energy_ui_discard(root) }
+
+    // System Load chart: title, average and peak, axis labels, time labels, guides, 60 bars.
+    let load_scale = energy_ui_load_scale(chart)
+    let avg_text = flow_text(chart.average)
+    let peak_text = flow_text(chart.peak)
+    let load_stats_text = "Average ${avg_text} · Peak ${peak_text}"
+    let load_stats_a11y_text = energy_ui_load_stats_a11y(chart.average, chart.peak)
+    let load_stats_tip = "Average and peak System Load over the last five minutes (60 five-second bars). — means unavailable."
+    if !energy_ui_add_text(root, 40.0f64, 322.0f64, 200.0f64, 14.0f64, "System Load · 5 min", "", font_chart, pal.text_secondary, OVERVIEW_ALIGN_LEFT, "Estimated System Load for each of the last 60 five-second intervals, oldest to newest (five minutes total).") ||
+        !energy_ui_add_text(root, 236.0f64, 322.0f64, 264.0f64, 14.0f64, load_stats_text, load_stats_a11y_text, font_stat_row, pal.text_primary, OVERVIEW_ALIGN_RIGHT, load_stats_tip) {
+        return energy_ui_discard(root)
+    }
+    let load_summary = energy_ui_load_summary(chart, load_scale)
+    let load_a11y = nsstr(load_summary)
+    if load_a11y.raw == 0u64 { return energy_ui_discard(root) }
+    let load_plot_frame = overview_rect(ENERGY_UI_PLOT_LEFT, ENERGY_UI_LOAD_TOP, ENERGY_UI_PLOT_W, ENERGY_UI_LOAD_H, ENERGY_HEIGHT)
+    if !overview_add_box(root, move load_plot_frame, pal.card, pal.card, 0.0f64, false, load_a11y) ||
+        !energy_ui_add_fill(root, ENERGY_UI_GUIDE_X, ENERGY_UI_LOAD_TOP, ENERGY_UI_GUIDE_W, 1.0f64, pal.hairline, 0.0f64) ||
+        !energy_ui_add_fill(root, ENERGY_UI_GUIDE_X, ENERGY_UI_LOAD_MID, ENERGY_UI_GUIDE_W, 1.0f64, pal.hairline, 0.0f64) ||
+        !energy_ui_add_fill(root, ENERGY_UI_GUIDE_X, ENERGY_UI_LOAD_BASE, ENERGY_UI_GUIDE_W, 1.0f64, pal.hairline, 0.0f64) ||
+        !energy_ui_add_text(root, ENERGY_UI_AXIS_X, 338.0f64, ENERGY_UI_AXIS_W, ENERGY_UI_AXIS_H, "${load_scale / 10i64} W", "", font_axis, pal.text_secondary, OVERVIEW_ALIGN_RIGHT, "") ||
+        !energy_ui_add_text(root, ENERGY_UI_AXIS_X, 367.0f64, ENERGY_UI_AXIS_W, ENERGY_UI_AXIS_H, "${load_scale / 20i64} W", "", font_axis, pal.text_secondary, OVERVIEW_ALIGN_RIGHT, "") ||
+        !energy_ui_add_text(root, ENERGY_UI_AXIS_X, 397.0f64, ENERGY_UI_AXIS_W, ENERGY_UI_AXIS_H, "0 W", "", font_axis, pal.text_secondary, OVERVIEW_ALIGN_RIGHT, "") ||
+        !energy_ui_add_text(root, ENERGY_UI_PLOT_LEFT, 408.0f64, 90.0f64, ENERGY_UI_AXIS_H, "5 min ago", "", font_axis, pal.text_secondary, OVERVIEW_ALIGN_LEFT, "") ||
+        !energy_ui_add_text(root, 217.0f64, 408.0f64, 140.0f64, ENERGY_UI_AXIS_H, "2.5 min ago", "", font_axis, pal.text_secondary, HISTORY_ALIGN_CENTER, "") ||
+        !energy_ui_add_text(root, 450.0f64, 408.0f64, 50.0f64, ENERGY_UI_AXIS_H, "Now", "", font_axis, pal.text_secondary, OVERVIEW_ALIGN_RIGHT, "") {
+        return energy_ui_discard(root)
+    }
+    for col in 0..60u64 {
+        if !energy_ui_load_bar(root, col, chart.load[col], load_scale, pal) { return energy_ui_discard(root) }
+    }
+    if !energy_ui_add_fill(root, 40.0f64, 429.0f64, 460.0f64, 1.0f64, pal.hairline, 0.0f64) { return energy_ui_discard(root) }
+
+    // Battery flow chart: signed around zero, color-coded direction and gaps.
+    let flow_scale = energy_ui_flow_scale(chart)
+    let flow_summary = energy_ui_flow_summary(chart, flow_scale)
+    let flow_a11y_summary = nsstr(flow_summary)
+    if flow_a11y_summary.raw == 0u64 { return energy_ui_discard(root) }
+    let flow_plot_frame = overview_rect(ENERGY_UI_PLOT_LEFT, ENERGY_UI_FLOW_PLOT_TOP, ENERGY_UI_PLOT_W, 60.0f64, ENERGY_HEIGHT)
+    if !energy_ui_add_text(root, 40.0f64, 435.0f64, 200.0f64, 14.0f64, "Battery flow · 5 min", "", font_chart, pal.text_secondary, OVERVIEW_ALIGN_LEFT, "Signed battery power for each of the last 60 five-second intervals, oldest to newest (five minutes total). Positive is into the battery; negative is out of the battery.") ||
+        !energy_ui_add_text(root, 280.0f64, 435.0f64, 220.0f64, 14.0f64, "In + · Out - · Gaps muted", "Battery flow legend: In positive, Out negative, gaps muted.", font_legend, pal.text_secondary, OVERVIEW_ALIGN_RIGHT, "Green bars show charging into the battery (+). Crimson bars show battery draw (-). Muted dots mark intervals without readings.") ||
+        !overview_add_box(root, move flow_plot_frame, pal.card, pal.card, 0.0f64, false, flow_a11y_summary) ||
+        !energy_ui_add_fill(root, ENERGY_UI_GUIDE_X, ENERGY_UI_FLOW_PLOT_TOP, ENERGY_UI_GUIDE_W, 1.0f64, pal.hairline, 0.0f64) ||
+        !energy_ui_add_fill(root, ENERGY_UI_GUIDE_X, ENERGY_UI_FLOW_ZERO, ENERGY_UI_GUIDE_W, 1.0f64, pal.zero, 0.0f64) ||
+        !energy_ui_add_fill(root, ENERGY_UI_GUIDE_X, ENERGY_UI_FLOW_BOTTOM, ENERGY_UI_GUIDE_W, 1.0f64, pal.hairline, 0.0f64) ||
+        !energy_ui_add_text(root, ENERGY_UI_AXIS_X, 450.0f64, ENERGY_UI_AXIS_W, ENERGY_UI_AXIS_H, "+${flow_scale / 10i64} W", "", font_axis, pal.text_secondary, OVERVIEW_ALIGN_RIGHT, "") ||
+        !energy_ui_add_text(root, ENERGY_UI_AXIS_X, 480.0f64, ENERGY_UI_AXIS_W, ENERGY_UI_AXIS_H, "0", "", font_axis, pal.text_secondary, OVERVIEW_ALIGN_RIGHT, "") ||
+        !energy_ui_add_text(root, ENERGY_UI_AXIS_X, 510.0f64, ENERGY_UI_AXIS_W, ENERGY_UI_AXIS_H, "-${flow_scale / 10i64} W", "", font_axis, pal.text_secondary, OVERVIEW_ALIGN_RIGHT, "") ||
+        !energy_ui_add_text(root, ENERGY_UI_PLOT_LEFT, 521.0f64, 90.0f64, ENERGY_UI_AXIS_H, "5 min ago", "", font_axis, pal.text_secondary, OVERVIEW_ALIGN_LEFT, "") ||
+        !energy_ui_add_text(root, 217.0f64, 521.0f64, 140.0f64, ENERGY_UI_AXIS_H, "2.5 min ago", "", font_axis, pal.text_secondary, HISTORY_ALIGN_CENTER, "") ||
+        !energy_ui_add_text(root, 450.0f64, 521.0f64, 50.0f64, ENERGY_UI_AXIS_H, "Now", "", font_axis, pal.text_secondary, OVERVIEW_ALIGN_RIGHT, "") {
+        return energy_ui_discard(root)
+    }
+    for col in 0..60u64 {
+        if !energy_ui_flow_bar(root, col, chart.flow[col], flow_scale, pal) { return energy_ui_discard(root) }
+    }
+    if !energy_ui_add_fill(root, 40.0f64, 540.0f64, 460.0f64, 1.0f64, pal.hairline, 0.0f64) { return energy_ui_discard(root) }
+
+    // Approximate covered battery energy in/out over intervals with readings (mWh).
+    let energy_in_text = energy_ui_mwh_text(chart.incoming)
+    let energy_out_text = energy_ui_mwh_text(chart.outgoing)
+    let energy_in_a11y = energy_ui_mwh_a11y(true, chart.incoming)
+    let energy_out_a11y = energy_ui_mwh_a11y(false, chart.outgoing)
+    let energy_in_tip = if chart.incoming is .None { "Approximate covered battery energy in is unavailable for the current chart." } else { "Approximate battery energy charged into the battery during covered five-second intervals over the last five minutes, in mWh. Unknown readings are excluded." }
+    let energy_out_tip = if chart.outgoing is .None { "Approximate covered battery energy out is unavailable for the current chart." } else { "Approximate battery energy discharged out of the battery during covered five-second intervals over the last five minutes, in mWh. Unknown readings are excluded." }
+    if !energy_ui_add_fill(root, 270.0f64, 547.0f64, 1.0f64, 16.0f64, pal.hairline, 0.0f64) ||
+        !energy_ui_add_text(root, 40.0f64, 548.0f64, 128.0f64, 14.0f64, "Energy in (approx.)", "", font_legend, pal.text_secondary, OVERVIEW_ALIGN_LEFT, energy_in_tip) ||
+        !energy_ui_add_text(root, 170.0f64, 547.0f64, 96.0f64, 15.0f64, energy_in_text, energy_in_a11y, font_energy_value, pal.text_primary, OVERVIEW_ALIGN_LEFT, energy_in_tip) ||
+        !energy_ui_add_text(root, 280.0f64, 548.0f64, 128.0f64, 14.0f64, "Energy out (approx.)", "", font_legend, pal.text_secondary, OVERVIEW_ALIGN_LEFT, energy_out_tip) ||
+        !energy_ui_add_text(root, 410.0f64, 547.0f64, 90.0f64, 15.0f64, energy_out_text, energy_out_a11y, font_energy_value, pal.text_primary, OVERVIEW_ALIGN_LEFT, energy_out_tip) {
+        return energy_ui_discard(root)
+    }
+
+    // --- Footer: refresh and menu preferences, then Done -----------------------------------
+    if !energy_ui_add_fill(root, ENERGY_UI_MARGIN, 579.0f64, ENERGY_UI_INNER, 1.0f64, pal.hairline, 0.0f64) ||
+        !energy_ui_add_text(root, ENERGY_UI_MARGIN, 586.0f64, footer_w, 15.0f64, "Custom readings keep updating with this window closed.", "", font_footer, pal.text_secondary, OVERVIEW_ALIGN_LEFT, "Custom menu bar readings (Battery watts, System load, Temperature, Hardware % and % + watts) update every 5 seconds even when this window is closed.") ||
+        !energy_ui_add_text(root, ENERGY_UI_MARGIN, 602.0f64, footer_w, 15.0f64, "Choose Standard to stop extra readings on close.", "", font_footer, pal.text_secondary, OVERVIEW_ALIGN_LEFT, "Standard restores your usual menu bar display. Power Flow never changes charging.") {
+        return energy_ui_discard(root)
+    }
+    let done_frame = overview_rect(done_x, done_top, done_w, done_h, ENERGY_HEIGHT)
+    OverviewSys.set_frame(done_button, move done_frame)
+    OverviewSys.add_subview(root, done_button)
+
+    .Some(root)
+}

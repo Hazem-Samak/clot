@@ -9,7 +9,7 @@ namespace clot
 // Layout is 354 pt wide with 12 pt side margins. The supplied overview header sits at the top
 // with a live power row, followed by the charge-limit row, an inline
 // single-select 80/85/90/95/100 picker, a Review…, Check 80% → 85%… or Open Battery
-// Settings… button, a short hint line, a hairline divider and a footer with Refresh, History,
+// Settings… button, a short hint line, a hairline divider and a footer with Refresh, Power, History,
 // Settings and Quit. The paused-80% AC offer only opens the separate ClotLimit panel, which
 // observes and confirms anew; it has no Return shortcut. A blocked review replaces the
 // picker/review offer with the recovery status and explicit Battery Settings path, with no
@@ -20,7 +20,7 @@ namespace clot
 //
 // Accessibility and keyboard: every interactive control carries a VoiceOver label and help
 // text, and static labels carry VoiceOver labels and tooltips. Shortcuts are ⌘1–⌘5 select
-// 80%–100% only while the actual picker is enabled, ⌘R Refresh, ⌘Y History, ⌘I charging
+// 80%–100% only while the actual picker is enabled, ⌘R Refresh, ⌘E Power Flow, ⌘Y History, ⌘I charging
 // guide, ⌘, Settings and ⌘Q Quit; Return reviews the selection only while the battery-only
 // Review… button is enabled (never the AC self-check), and the transient popover closes with
 // Esc. The five selection shortcuts dispatch through invisible, non-focusable key-equivalent
@@ -41,6 +41,7 @@ namespace clot
 
 /// Popover content width and 12 pt horizontal margins (330 pt inner content).
 priv const POP_WIDTH: f64 = 354.0f64
+priv const POP_ENERGY_TAG: i64 = 11218
 priv const POP_MARGIN: f64 = 12.0f64
 priv const POP_CONTENT_WIDTH: f64 = OVERVIEW_WIDTH
 
@@ -202,6 +203,7 @@ priv fn pop_footer_button(title: str, symbol: str, target: Obj, action: Sel, fon
     ClotSys.set_key_modifiers(button, POP_MODIFIER_COMMAND)
     let .Some(a11y_obj) = pop_nsstr(a11y) else { return .None }
     ClotSys.set_accessibility_label(button, a11y_obj)
+    PopSys.popui_set_accessibility_element(button, true)
     let .Some(help_obj) = pop_nsstr(help) else { return .None }
     PopSys.popui_set_accessibility_help(button, help_obj)
     ClotSys.set_tooltip(button, help_obj)
@@ -472,27 +474,31 @@ priv fn pop_content(header: Obj, target: Obj, current: u64, selection: u64, hint
     let .Some(root_a11y) = pop_nsstr("Charge limit controls") else { return .None }
     let root_help_text = if picker_enabled {
         if review_enabled {
-            "Keyboard shortcuts: ⌘1–⌘5 choose 80%–100%, ⌘R Refresh, ⌘Y History, ⌘I charging guide, ⌘, Settings, ⌘Q Quit; Return reviews an enabled change."
+            "Keyboard shortcuts: ⌘1–⌘5 choose 80%–100%, ⌘R Refresh, ⌘E Power Flow, ⌘Y History, ⌘I charging guide, ⌘, Settings, ⌘Q Quit; Return reviews an enabled change."
         } else {
-            "Keyboard shortcuts: ⌘1–⌘5 choose 80%–100%, ⌘R Refresh, ⌘Y History, ⌘I charging guide, ⌘, Settings, ⌘Q Quit."
+            "Keyboard shortcuts: ⌘1–⌘5 choose 80%–100%, ⌘R Refresh, ⌘E Power Flow, ⌘Y History, ⌘I charging guide, ⌘, Settings, ⌘Q Quit."
         }
     } else {
-        "Keyboard shortcuts: ⌘R Refresh, ⌘Y History, ⌘I charging guide, ⌘, Settings, ⌘Q Quit."
+        "Keyboard shortcuts: ⌘R Refresh, ⌘E Power Flow, ⌘Y History, ⌘I charging guide, ⌘, Settings, ⌘Q Quit."
     }
     let .Some(root_help) = pop_nsstr(root_help_text) else { return .None }
     let .Some(row_title_tip) = pop_nsstr("The value on the right is the last checked charge limit.") else { return .None }
 
-    // Keep labels on the two destinations. Native symbol buttons at each end
+    // Keep labels on the three destinations. Native symbol buttons at each end
     // provide Refresh and Quit with their keyboard equivalents and tooltips.
     let .Some(refresh_btn) = pop_footer_button("", "arrow.clockwise", target, ClotSys.sel_register_name(c"clotRefreshPop:"), font_footer, secondary_color, "r", "Refresh", "Refresh the battery and charge limit (⌘R).") else { return .None }
-    let .Some(history_btn) = pop_footer_button("History", "chart.bar", target, ClotSys.sel_register_name(c"clotHistory:"), font_footer, secondary_color, "y", "Battery and power history", "Show battery and power history (⌘Y).") else { return .None }
-    let .Some(settings_btn) = pop_footer_button("Settings", "gearshape", target, ClotSys.sel_register_name(c"clotSettingsPop:"), font_footer, secondary_color, ",", "Open Clot settings", "Open Clot settings (⌘,).") else { return .None }
+    let .Some(energy_btn) = pop_footer_button("Power", "waveform.path.ecg", target, ClotSys.sel_register_name(c"clotEnergyOpen:"), font_footer, secondary_color, "e", "Open Power Flow", "Live watts, battery temperature and menu readings (⌘E).") else { return .None }
+    PopSys.tag_control(energy_btn, POP_ENERGY_TAG)
+    let .Some(history_btn) = pop_footer_button("History", "", target, ClotSys.sel_register_name(c"clotHistory:"), font_footer, secondary_color, "y", "Battery and power history", "Show battery and power history (⌘Y).") else { return .None }
+    let .Some(settings_btn) = pop_footer_button("Settings", "", target, ClotSys.sel_register_name(c"clotSettingsPop:"), font_footer, secondary_color, ",", "Open Clot settings", "Open Clot settings (⌘,).") else { return .None }
     let .Some(quit_btn) = pop_footer_button("", "power", target, ClotSys.sel_register_name(c"clotQuit:"), font_footer, secondary_color, "q", "Quit Clot", "Quit Clot (⌘Q).") else { return .None }
     let footer_h = 26.0f64
-    let side_w = 36.0f64
-    let gap = 10.0f64
-    let middle_w = (POP_CONTENT_WIDTH - side_w * 2.0f64 - gap * 3.0f64) / 2.0f64
-    let history_x = POP_MARGIN + side_w + gap
+    let side_w = 31.0f64
+    let gap = 5.0f64
+    let energy_w = 76.0f64
+    let middle_w = (POP_CONTENT_WIDTH - side_w * 2.0f64 - energy_w - gap * 4.0f64) / 2.0f64
+    let energy_x = POP_MARGIN + side_w + gap
+    let history_x = energy_x + energy_w + gap
     let settings_x = history_x + middle_w + gap
 
     // --- Top-based vertical layout converted to bottom-left AppKit frames ------------------
@@ -619,6 +625,9 @@ priv fn pop_content(header: Obj, target: Obj, current: u64, selection: u64, hint
     let refresh_frame = overview_rect(POP_MARGIN, footer_top, side_w, footer_h, total_h)
     OverviewSys.set_frame(refresh_btn, move refresh_frame)
     OverviewSys.add_subview(root, refresh_btn)
+    let energy_frame = overview_rect(energy_x, footer_top, energy_w, footer_h, total_h)
+    OverviewSys.set_frame(energy_btn, move energy_frame)
+    OverviewSys.add_subview(root, energy_btn)
     let history_frame = overview_rect(history_x, footer_top, middle_w, footer_h, total_h)
     OverviewSys.set_frame(history_btn, move history_frame)
     OverviewSys.add_subview(root, history_btn)

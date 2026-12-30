@@ -336,18 +336,19 @@ priv fn render_button(p_ptr: std.ffi.Ptr<u8>) needs { SettingsSys, ClotSys, std.
     let p = read_platform(p_ptr)
     if !p.alive || p.status_item.raw == 0u64 { return }
     let state = p.state
-    let text = menu_text(state.reading, state.stale, state.automatic, state.retrying)
+    let (reading, metric, detail) = surface_status(p)
+    let text = menu_text(reading, state.stale, state.automatic, state.retrying)
     match ClotSys.button(p.status_item) {
         .Some(button) => {
-            let tip = nsstr(text.tooltip)
+            let tip = if detail.is_empty() { nsstr(text.tooltip) } else { nsstr("${text.tooltip} ${detail}.") }
             // Icon-only and percentage-only modes come from the Settings picker. Only look up
             // the status icon when it should be shown. If an icon-only item cannot get any icon
             // (missing asset and missing SF Symbol), keep the percentage title so the menu-bar
             // item never renders blank.
             let shows_icon = menu_bar_shows_icon()
             let shows_pct = menu_bar_shows_percentage()
-            let icon = if shows_icon { surface_icon(status_symbol(text.symbol, state.reading.charging, state.stale), text.tooltip) } else { null_obj() }
-            let title = if shows_pct || icon.raw == 0u64 { text.title } else { "" }
+            let icon = if shows_icon { surface_icon(status_symbol(text.symbol, reading.charging, state.stale), text.tooltip) } else { null_obj() }
+            let title = if !metric.is_empty() { metric } else if shows_pct || icon.raw == 0u64 { text.title } else { "" }
             match clot_font(13.0f64, false) {
                 .Some(font) => ClotSys.set_font(button, font),
                 .None => {}

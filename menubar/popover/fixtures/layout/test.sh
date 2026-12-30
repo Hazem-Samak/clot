@@ -85,6 +85,9 @@ for source in \
     menubar/popover/history_model.blood \
     menubar/popover/history_store.blood \
     menubar/popover/history_protection.blood \
+    menubar/popover/meter_model.blood \
+    menubar/popover/energy_model.blood \
+    menubar/popover/energy_view.blood \
     menubar/popover/flow_model.blood \
     menubar/popover/history_view.blood \
     menubar/popover/history_navigation.blood \

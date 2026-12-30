@@ -287,6 +287,7 @@ Package {
             "clotExpire:",
             "clotTheme:",
             "clotPowerInterval:",
+            "clotEnergyOpen:", "clotEnergyTick:", "clotEnergyMetric:", "clotEnergyClose:", "clotEnergyDone:",
             "clotPowerTick:",
             "clotPowerStop:",
             "clot_alert_status",
