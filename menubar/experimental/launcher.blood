@@ -15,7 +15,7 @@ priv const LIMIT_EMPTY_KEY: str = ""
 
 /// Experimental-only bindings: Foundation bundle/task/alert plus the few AppKit calls used to add
 /// one menu row. Kept separate from platform.blood's ClotSys; all symbols live in
-/// menubar/experimental/package.blood (the base manifest plus these additions).
+/// menubar/popover/package.blood.
 priv extern service ClotLauncherSys {
     @objc_class("NSBundle") fn nsbundle_cls() -> Obj
     @objc_class("NSTask") fn nstask_cls() -> Obj

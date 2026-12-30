@@ -1,3 +1,5 @@
+> **Historical record.** This document describes earlier builds and trials. Use [current charging and recovery guidance](../../charge-management.md) and [current tests](../../testing.md) for development. Links below refer to the [preserved source](https://github.com/Hazem-Samak/clot/blob/b65e386551bf492a5fdf92b61be1999d8decf79c/docs/phase-25-verification.md).
+
 # Phase 25: History conflict recovery and passive monitoring on macOS
 
 On 27 December 2026, the 0.12.1 (121) preview at `1460073` detected a
@@ -37,7 +39,7 @@ or login items were changed.
    Battery Info reported saved History and insufficient recent on-battery
    data for a runtime estimate.
 
-This tests a specific replacement conflict. See the [save guard limits](history-v2.md#changes-to-history-while-clot-is-open-0121)
+This tests a specific replacement conflict. See the [save guard limits](https://github.com/Hazem-Samak/clot/blob/b65e386551bf492a5fdf92b61be1999d8decf79c/docs/history-v2.md#changes-to-history-while-clot-is-open-0121)
 for in-place edits, concurrent writers and the separate Clear operation.
 
 ## Short resource samples
@@ -104,7 +106,7 @@ crashed or why the directory disappeared. Lid closure alone does not
 explain those findings. **The 24-hour test remains incomplete.** No
 supervised sleep/wake or adapter cycle was verified in this run.
 
-The [extended stability plan](compatibility-security.md#73-extended-supervised-stability-test-plan-proposal-requires-fresh-approval)
+The [extended stability plan](https://github.com/Hazem-Samak/clot/blob/b65e386551bf492a5fdf92b61be1999d8decf79c/docs/compatibility-security.md#73-extended-supervised-stability-test-plan-proposal-requires-fresh-approval)
 remains open. It includes owner-assisted sleep/wake and adapter cycles
 and longer checks at different System Load intervals. Accessibility actions
 covered control labels and responses; keyboard-only navigation, VoiceOver,

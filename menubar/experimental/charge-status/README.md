@@ -49,7 +49,7 @@ identity-mismatched process before opening a client.
 | 2–5 | Invalid or conflicting invocation, unsupported host or ABI, failed client creation or identity, or exception |
 | 10 | Initial enabled configuration unavailable or invalid (first client in saved-only) |
 | 11–13 | Invalid current limit, UI state response, or charging flags response, respectively (full mode only) |
-| 14 | Retired: [original live check](../../../docs/standalone-charge-control.md#phase-121-read-only-status-comparison) found one or both disagreements |
+| 14 | Retired: [original live check](../../../docs/archive/research/standalone-charge-control.md#phase-121-read-only-status-comparison) found one or both disagreements |
 | 15 | Final configuration unavailable or different (full mode), or second configuration unavailable, invalid or different (saved-only) |
 | 16 | Override flags disagree (full mode only) |
 | 17 | Current and UI limits disagree (full mode only) |
@@ -57,7 +57,7 @@ identity-mismatched process before opening a client.
 
 On exits 16–18, only the two limit fields and two override flags go to
 stderr. There is no final configuration check or snapshot on stdout. See
-the [second comparison](../../../docs/standalone-charge-control.md#phase-122-conflicting-override-flags).
+the [second comparison](../../../docs/archive/research/standalone-charge-control.md#phase-122-conflicting-override-flags).
 On full-mode success the two configuration checks use the same client and
 cannot guarantee an atomic snapshot. The saved value and the two status
 limits are reported separately. In particular, 100% and disabled remain

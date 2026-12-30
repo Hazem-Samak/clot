@@ -35,6 +35,7 @@ tar -xf "$work/source.tar" -C "$work/tree"
     cd "$work/tree"
     ./docs/fixtures/test-idle-wakeups.sh
     sh ./docs/fixtures/test-charge-registration.sh
+    python3 docs/check-links.py
     python3 site/check.py
     ./packaging/test-build-local.sh
     ./packaging/build-local.sh --ci --offline

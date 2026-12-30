@@ -2,8 +2,6 @@
 # Clot menu-bar packaging (macOS, Blood 0.0.22).
 #   menubar/build.sh [--output /absolute/path/Clot.app]
 #   menubar/build.sh --test
-#   menubar/build.sh --experimental [--output /absolute/path/Clot.app]
-#   menubar/build.sh --preview [--output /absolute/path/Clot.app]
 #   menubar/build.sh --popover [--output /absolute/path/Clot.app]
 set -eu
 umask 022
@@ -12,14 +10,12 @@ ID=local.clot.menubar
 MACOS=13.0
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 REPO=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd -P)
-EXPERIMENT=0
-PREVIEW=0
 POPOVER=0
-VERSION=0.8.6 BUILD=86
-MODE=build OUT= WORK= STAGE= NEW= BACKUP= PARENT=
+VERSION=0.4.0
+OUT= WORK= STAGE= NEW= BACKUP= PARENT=
 
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
-usage() { printf 'usage: %s [--experimental | --preview | --popover] [--output /absolute/path/Clot.app] | %s --test\n' "$0" "$0" >&2; exit 2; }
+usage() { printf 'usage: %s [--popover] [--output /absolute/path/Clot.app] | %s --test [menu|cli|panel|preview|policy|controller]\n' "$0" "$0" >&2; exit 2; }
 signals() { trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; }
 cleanup() {
     s=$?; trap - EXIT HUP INT TERM
@@ -49,22 +45,16 @@ check_blood() {
 run() { (cd "$STAGE" && BLOOD_OFFLINE=1 BLOOD_TOOLCHAIN_AUTO=0 BLOOD_NO_VERDICT_CACHE=1 MACOSX_DEPLOYMENT_TARGET="$MACOS" "$@"); }
 stage_build() {
     STAGE="$WORK/src"; mkdir "$STAGE"
-    if [ "$PREVIEW" = 1 ]; then
+    if [ "$POPOVER" = 1 ]; then
         variant="menubar/experimental/launcher.blood"
         for unit in dashboard header design settings settings_model details details_model estimate estimate_model; do
             variant="$variant menubar/preview/$unit.blood"
         done
-        if [ "$POPOVER" = 1 ]; then
-            cp "$REPO/menubar/popover/notifications.m" "$REPO/menubar/popover/history_file.m" "$REPO/menubar/popover/review_file.m" "$STAGE/"
-            variant="$variant menubar/preview/onboarding_model.blood"
-            for unit in package content surface meter meter_model energy_model energy_view coach coach_model session_pace_model coach_view routine_model routine_time_model routine_view routine planner_model planner planner_view raw_level_model selection limit_watch_model guide controls preferences preferences_view window_presentation appearance appearance_model history history_model health_model insights_model history_store history_io history_protection history_navigation history_view insights insights_view trends_model trends_view load_model runtime_model charge_time_model charge_time power power_model pack_service pack_temperature pack_temperature_model capacity_reader live_power power_view departure_model cycles_model flow_model alerts alerts_model heat_model alerts_view reminder reminder_view reminder_model onboarding_view onboarding; do
-                variant="$variant menubar/popover/$unit.blood"
-            done
-        else
-            variant="$variant menubar/preview/package.blood"
-        fi
-    elif [ "$EXPERIMENT" = 1 ]; then
-        variant="menubar/experimental/package.blood menubar/experimental/launcher.blood menubar/classic.blood"
+        cp "$REPO/menubar/popover/notifications.m" "$REPO/menubar/popover/history_file.m" "$REPO/menubar/popover/review_file.m" "$STAGE/"
+        variant="$variant menubar/preview/onboarding_model.blood"
+        for unit in package content surface meter meter_model energy_model energy_view coach coach_model session_pace_model coach_view routine_model routine_time_model routine_view routine planner_model planner planner_view raw_level_model selection limit_watch_model guide controls preferences preferences_view window_presentation appearance appearance_model history history_model health_model insights_model history_store history_io history_protection history_navigation history_view insights insights_view trends_model trends_view load_model runtime_model charge_time_model charge_time power power_model pack_service pack_temperature pack_temperature_model capacity_reader live_power power_view departure_model cycles_model flow_model alerts alerts_model heat_model alerts_view reminder reminder_view reminder_model onboarding_view onboarding; do
+            variant="$variant menubar/popover/$unit.blood"
+        done
     else
         variant="menubar/package.blood menubar/standard.blood menubar/classic.blood"
     fi
@@ -75,15 +65,9 @@ stage_build() {
 }
 stage_panel() {
     STAGE="$WORK/panel"; mkdir "$STAGE"
-    if [ "$POPOVER" = 1 ]; then
-        cp "$REPO/menubar/experimental/panel/popover_package.blood" "$STAGE/package.blood"
-        cp "$REPO/menubar/experimental/panel/dialog_theme.blood" "$STAGE/"
-        mode=request
-    else
-        cp "$REPO/menubar/experimental/panel/package.blood" "$STAGE/package.blood"
-        mode=classic_request
-    fi
-    for f in main choice limits safety dialog power powerui request_model "$mode"; do
+    cp "$REPO/menubar/experimental/panel/popover_package.blood" "$STAGE/package.blood"
+    cp "$REPO/menubar/experimental/panel/dialog_theme.blood" "$STAGE/"
+    for f in main choice limits safety dialog power powerui request_model request; do
         cp "$REPO/menubar/experimental/panel/$f.blood" "$STAGE/" || die "missing panel source: $f"
     done
     run blood check
@@ -189,12 +173,12 @@ check_imports() {
     for s in IOPSCopyPowerSourcesInfo IOPSCopyPowerSourcesList IOPSGetPowerSourceDescription IOPSGetProvidingPowerSourceType IOPSNotificationCreateRunLoopSource; do
         grep -Fqx "$s" "$WORK/imports" || die "missing required import: $s"
     done
-    bad=$(awk -v preview="$PREVIEW" -v popover="$POPOVER" '
+    bad=$(awk -v popover="$POPOVER" '
         BEGIN { ok = "^(IOPSCopyPowerSourcesInfo|IOPSCopyPowerSourcesList|IOPSGetPowerSourceDescription|IOPSGetProvidingPowerSourceType|IOPSNotificationCreateRunLoopSource)$" }
-        preview && /^(IOServiceMatching|IOServiceGetMatchingService|IORegistryEntryCreateCFProperty|IOObjectRelease)$/ { next }
+        popover && /^(IOServiceMatching|IOServiceGetMatchingService|IORegistryEntryCreateCFProperty|IOObjectRelease)$/ { next }
         popover && /^(IOPSCopyExternalPowerAdapterDetails|IOServiceGetMatchingServices|IOIteratorNext|IOIteratorIsValid)$/ { next }
         $0 ~ /^IO/ && $0 !~ ok { print; next }
-        !preview && /OBJC_CLASS_\$_(SMAppService|NSUserDefaults)$/ { print; next }
+        !popover && /OBJC_CLASS_\$_(SMAppService|NSUserDefaults)$/ { print; next }
         !popover && /OBJC_CLASS_\$_UN(UserNotificationCenter|NotificationRequest|MutableNotificationContent|CalendarNotificationTrigger)$/ { print; next }
         $0 ~ /^(Authorization|SMJob|SMC|AppleSMC|mach_|task_)/ { print; next }
         $0 ~ /^(geteuid|getuid|seteuid|setuid|setreuid|setresuid)$/ { print; next }
@@ -228,14 +212,22 @@ install() {
         cp "$REPO/menubar/fonts/$font" "$NEW/Contents/Resources/Fonts/$font"
     done
     cp "$REPO/LICENSE" "$REPO/THIRD_PARTY_NOTICES.md" "$NEW/Contents/Resources/"
-    # Finder icon: standard read-only monitor and Phase 10 popover; older previews unchanged.
-    if [ "$POPOVER" = 1 ] || [ "$EXPERIMENT" = 0 ]; then
-        cp "$REPO/assets/Clot.icns" "$NEW/Contents/Resources/Clot.icns" || die "missing icon: assets/Clot.icns"
-        plutil -insert CFBundleIconFile -string Clot.icns "$NEW/Contents/Info.plist"
+    cp "$REPO/assets/Clot.icns" "$NEW/Contents/Resources/Clot.icns" || die "missing icon: assets/Clot.icns"
+    plutil -insert CFBundleIconFile -string Clot.icns "$NEW/Contents/Info.plist"
+    # Embed the revision before ad-hoc signing. Extracted archives may lack Git.
+    revision=archive
+    if [ -e "$REPO/.git" ] && git -C "$REPO" rev-parse --verify HEAD >/dev/null 2>&1; then
+        revision=$(git -C "$REPO" rev-parse --short=12 HEAD)
+        if [ -n "$(git -C "$REPO" status --porcelain --untracked-files=no)" ]; then
+            revision="$revision-dirty"
+        fi
     fi
+    plutil -insert ClotSourceRevision -string "$revision" "$NEW/Contents/Info.plist"
+    plutil -insert CFBundleGetInfoString -string "Clot $VERSION ($revision)" "$NEW/Contents/Info.plist"
+    printf 'source revision: %s\n' "$revision"
     if [ "$POPOVER" = 1 ]; then stage_icons; fi
     chmod 755 "$NEW/Contents/MacOS/Clot"
-    if [ "$EXPERIMENT" = 1 ]; then
+    if [ "$POPOVER" = 1 ]; then
         panel="$NEW/Contents/MacOS/ClotLimit"
         cp "$WORK/out/ClotLimit" "$panel"
         chmod 755 "$panel"
@@ -245,13 +237,13 @@ install() {
         plutil -replace CFBundleDisplayName -string "Clot Preview" "$NEW/Contents/Info.plist"
         plutil -replace CFBundleShortVersionString -string "$VERSION" "$NEW/Contents/Info.plist"
         plutil -replace CFBundleVersion -string "$BUILD" "$NEW/Contents/Info.plist"
-    fi
-    if [ "$POPOVER" = 1 ]; then
         registration="$NEW/Contents/MacOS/ClotRegistration"
         cp "$WORK/out/ClotRegistration" "$registration"
         chmod 755 "$registration"
         codesign --force --sign - --identifier "$ID.registration" --timestamp=none "$registration"
         codesign --verify --strict "$registration"
+    else
+        plutil -replace CFBundleDisplayName -string "Clot Monitor" "$NEW/Contents/Info.plist"
     fi
     codesign --force --sign - --identifier "$ID" --timestamp=none "$NEW" || die "ad-hoc codesign failed"
     codesign --verify --deep --strict --verbose=2 "$NEW" || die "codesign verify failed"
@@ -273,7 +265,11 @@ install() {
 }
 
 test_suite() {
-    expected=$1
+    # Count declarations in the source set independently of the staging list.
+    # A forgotten test file, a skipped test or a partial run must fail.
+    expected=$(awk -f "$SCRIPT_DIR/test-count.awk" "$@")
+    staged=$(awk -f "$SCRIPT_DIR/test-count.awk" "$STAGE"/*.blood)
+    [ "$expected" = "$staged" ] || die "staged $staged tests; source declares $expected"
     run blood check
     run blood lint
     for pair in "dev --dev" "release --release"; do
@@ -322,54 +318,68 @@ $charge_query"
     printf 'Offline charging marker checks passed\n'
 }
 test_mode() {
-    make_work; check_blood; stage_test
-    test_charge_guard
-    test_suite 44
-    stage_cli_tests
-    test_suite 23
-    STAGE="$WORK/panel-tests"; mkdir "$STAGE"
-    for f in choice limits safety; do
-        cp "$REPO/menubar/experimental/panel/$f.blood" "$REPO/menubar/experimental/panel/${f}_tests.blood" "$STAGE/"
-    done
-    cp "$REPO/menubar/experimental/panel/request_model.blood" "$REPO/menubar/experimental/panel/request_tests.blood" "$STAGE/"
-    sed '/^    entry:/d' "$REPO/menubar/experimental/panel/package.blood" > "$STAGE/package.blood"
-    test_suite 48
-    STAGE="$WORK/preview-tests"; mkdir "$STAGE"
-    for f in details_model settings_model onboarding_model; do
-        cp "$REPO/menubar/preview/$f.blood" "$REPO/menubar/preview/${f}_tests.blood" "$STAGE/"
-    done
-    cp "$REPO/menubar/popover/appearance_model.blood" "$REPO/menubar/popover/appearance_tests.blood" "$STAGE/"
-    cp "$REPO/menubar/popover/history_navigation.blood" "$REPO/menubar/popover/history_navigation_tests.blood" "$STAGE/"
-    cp "$REPO/menubar/popover/history_model.blood" "$REPO/menubar/popover/history_tests.blood" "$STAGE/"
-    cp "$REPO/menubar/popover/health_model.blood" "$REPO/menubar/popover/health_tests.blood" "$STAGE/"
-    cp "$REPO/menubar/popover/insights_model.blood" "$REPO/menubar/popover/insights_tests.blood" "$STAGE/"
-    cp "$REPO/menubar/popover/history_store.blood" "$REPO/menubar/popover/history_store_tests.blood" "$STAGE/"
-    cp "$REPO/menubar/popover/history_protection.blood" "$REPO/menubar/popover/history_protection_tests.blood" "$STAGE/"
-    cp "$REPO/menubar/preview/estimate_model.blood" "$REPO/menubar/preview/estimate_tests.blood" "$STAGE/"
-    for f in meter energy coach session_pace routine routine_time planner raw_level cycles flow power alerts load runtime charge_time reminder departure limit_watch trends pack_temperature heat; do
-        cp "$REPO/menubar/popover/${f}_model.blood" "$REPO/menubar/popover/${f}_tests.blood" "$STAGE/"
-    done
-    cp "$REPO/menubar/popover/selection.blood" "$REPO/menubar/popover/selection_tests.blood" "$STAGE/"
-    cp "$REPO/menubar/popover/guide.blood" "$REPO/menubar/popover/guide_tests.blood" "$STAGE/"
-    cp "$REPO/menubar/popover/connected_tests.blood" "$STAGE/"
-    cp "$WORK/src/package.blood" "$REPO/battery.blood" "$STAGE/"
-    cp "$REPO/menubar/popover/charge_time.blood" "$REPO/menubar/popover/charge_time_hint_tests.blood" "$STAGE/"
-    test_suite 569
-    # Keep the simulated policy in its own package, outside all app and CLI builds.
-    STAGE="$WORK/policy-tests"; mkdir "$STAGE"
-    for f in package policy policy_tests engine engine_tests thermal thermal_matrix_tests \
-            top_up top_up_tests discharge discharge_tests ownership_tests schedule schedule_tests session_tests \
-            coordinator coordinator_tests coordination_tests completion_tests \
-            weekly weekly_tests calibration calibration_tests driver driver_tests; do
-        cp "$REPO/policy/$f.blood" "$STAGE/"
-    done
-    test_suite 147
-    # The standalone administrator diagnostic is never installed or run here.
-    STAGE="$WORK/controller"; mkdir "$STAGE"
-    for f in package main reader reader_tests recovery recovery_tests; do
-        cp "$REPO/controller/$f.blood" "$STAGE/"
-    done
-    test_suite 20
+    make_work; check_blood; test_charge_guard
+    if [ "$suite" = all ] || [ "$suite" = menu ]; then
+        stage_test
+        test_suite "$REPO/menubar"/*.blood
+    fi
+    if [ "$suite" = all ] || [ "$suite" = cli ]; then
+        stage_cli_tests
+        test_suite "$REPO"/*.blood
+    fi
+    if [ "$suite" = all ] || [ "$suite" = panel ]; then
+        STAGE="$WORK/panel-tests"; mkdir "$STAGE"
+        for f in choice limits safety; do
+            cp "$REPO/menubar/experimental/panel/$f.blood" "$REPO/menubar/experimental/panel/${f}_tests.blood" "$STAGE/"
+        done
+        cp "$REPO/menubar/experimental/panel/request_model.blood" "$REPO/menubar/experimental/panel/request_tests.blood" "$STAGE/"
+        sed '/^    entry:/d' "$REPO/menubar/experimental/panel/package.blood" > "$STAGE/package.blood"
+        test_suite "$REPO/menubar/experimental/panel"/*.blood
+    fi
+    if [ "$suite" = all ] || [ "$suite" = preview ]; then
+        STAGE="$WORK/preview-tests"; mkdir "$STAGE"
+        for f in details_model settings_model onboarding_model; do
+            cp "$REPO/menubar/preview/$f.blood" "$REPO/menubar/preview/${f}_tests.blood" "$STAGE/"
+        done
+        cp "$REPO/menubar/popover/appearance_model.blood" "$REPO/menubar/popover/appearance_tests.blood" "$STAGE/"
+        cp "$REPO/menubar/popover/history_navigation.blood" "$REPO/menubar/popover/history_navigation_tests.blood" "$STAGE/"
+        cp "$REPO/menubar/popover/history_model.blood" "$REPO/menubar/popover/history_tests.blood" "$STAGE/"
+        cp "$REPO/menubar/popover/health_model.blood" "$REPO/menubar/popover/health_tests.blood" "$STAGE/"
+        cp "$REPO/menubar/popover/insights_model.blood" "$REPO/menubar/popover/insights_tests.blood" "$STAGE/"
+        cp "$REPO/menubar/popover/history_store.blood" "$REPO/menubar/popover/history_store_tests.blood" "$STAGE/"
+        cp "$REPO/menubar/popover/history_protection.blood" "$REPO/menubar/popover/history_protection_tests.blood" "$STAGE/"
+        cp "$REPO/menubar/preview/estimate_model.blood" "$REPO/menubar/preview/estimate_tests.blood" "$STAGE/"
+        for f in meter energy coach session_pace routine routine_time planner raw_level cycles flow power alerts load runtime charge_time reminder departure limit_watch trends pack_temperature heat; do
+            cp "$REPO/menubar/popover/${f}_model.blood" "$REPO/menubar/popover/${f}_tests.blood" "$STAGE/"
+        done
+        cp "$REPO/menubar/popover/selection.blood" "$REPO/menubar/popover/selection_tests.blood" "$STAGE/"
+        cp "$REPO/menubar/popover/guide.blood" "$REPO/menubar/popover/guide_tests.blood" "$STAGE/"
+        cp "$REPO/menubar/popover/connected_tests.blood" "$STAGE/"
+        printf 'Package {\n    name: "clot"\n    version: "0.1.0"\n    toolchain: "0.0.22"\n}\n' > "$STAGE/package.blood"
+        cp "$REPO/battery.blood" "$STAGE/"
+        cp "$REPO/menubar/popover/charge_time.blood" "$REPO/menubar/popover/charge_time_hint_tests.blood" "$STAGE/"
+        test_suite "$REPO/menubar/preview"/*.blood "$REPO/menubar/popover"/*.blood
+    fi
+    if [ "$suite" = all ] || [ "$suite" = policy ]; then
+        # Keep the simulated policy in its own package, outside all app and CLI builds.
+        STAGE="$WORK/policy-tests"; mkdir "$STAGE"
+        for f in package policy policy_tests engine engine_tests thermal thermal_matrix_tests \
+                top_up top_up_tests discharge discharge_tests ownership_tests schedule schedule_tests session_tests \
+                coordinator coordinator_tests coordination_tests completion_tests \
+                weekly weekly_tests calibration calibration_tests driver driver_tests; do
+            cp "$REPO/policy/$f.blood" "$STAGE/"
+        done
+        test_suite "$REPO/policy"/*.blood
+    fi
+    if [ "$suite" = all ] || [ "$suite" = controller ]; then
+        # The standalone administrator diagnostic is never installed or run here.
+        STAGE="$WORK/controller"; mkdir "$STAGE"
+        for f in package main reader reader_tests recovery recovery_tests; do
+            cp "$REPO/controller/$f.blood" "$STAGE/"
+        done
+        test_suite "$REPO/controller"/*.blood
+    fi
+    [ "$suite" = all ] || return 0
     sh "$REPO/menubar/experimental/registration/fixtures/test.sh"
     sh "$REPO/controller/fixtures/test.sh"
     sh "$REPO/controller/fixtures/record-store/test.sh"
@@ -407,13 +417,6 @@ build_mode() {
         ID=local.clot.menubar.preview10
         VERSION=0.12.1 BUILD=121
         [ -n "$OUT" ] || OUT="$REPO/build/Phase-10/Clot.app"
-    elif [ "$PREVIEW" = 1 ]; then
-        ID=local.clot.menubar.preview9
-        VERSION=0.9.1 BUILD=91
-        [ -n "$OUT" ] || OUT="$REPO/build/Phase-9/Clot.app"
-    elif [ "$EXPERIMENT" = 1 ]; then
-        ID=local.clot.menubar.preview86
-        [ -n "$OUT" ] || OUT="$REPO/build/Phase-8.6/Clot.app"
     fi
     [ -n "$OUT" ] || OUT="$REPO/build/Clot.app"
     case $OUT in /*) ;; *) die "output must be absolute: $OUT" ;; esac
@@ -425,22 +428,25 @@ build_mode() {
     check_imports "$WORK/out/Clot"
     check_local_only "$WORK/out/Clot" "$POPOVER"
     check_charge_boundary parent "$WORK/out/Clot"
-    if [ "$EXPERIMENT" = 1 ]; then stage_panel; fi
-    if [ "$POPOVER" = 1 ]; then stage_registration; fi
+    if [ "$POPOVER" = 1 ]; then stage_panel; stage_registration; fi
     install "$WORK/out/Clot"
     printf 'built: %s\n' "$OUT"
 }
 
-if [ "${1:-}" = --experimental ] || [ "${1:-}" = --preview ] || [ "${1:-}" = --popover ]; then
-    if [ "$1" = --popover ]; then PREVIEW=1; POPOVER=1; fi
-    if [ "$1" = --preview ]; then PREVIEW=1; fi
-    EXPERIMENT=1; shift
-    [ "$#" = 0 ] || [ "$#" = 2 ] || usage
+suite=all
+if [ "${1:-}" = --test ]; then
+    [ "$#" -le 2 ] || usage
+    suite=${2-all}
+    case $suite in all|menu|cli|panel|preview|policy|controller) ;; *) usage ;; esac
+    test_mode
+    exit 0
+fi
+if [ "${1:-}" = --popover ]; then
+    POPOVER=1; shift
 fi
 case $# in
     0) ;;
-    1) [ "$1" = --test ] || usage; MODE=test ;;
     2) [ "$1" = --output ] && [ -n "$2" ] || usage; OUT=$2 ;;
     *) usage ;;
 esac
-if [ "$MODE" = test ]; then test_mode; else build_mode; fi
+build_mode

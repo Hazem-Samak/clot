@@ -1,7 +1,7 @@
 # Charge management on the M4 MacBook Air
 
 Clot's goal is a free, local alternative to AlDente Pro. The standard monitor
-remains read-only. The [popover preview](../menubar/README.md#phase-10-popover)
+remains read-only. The [popover preview](../menubar/README.md#preview)
 adds optional controls. These results apply to Mac16,12, arm64, macOS 27.3
 (26C62). A different OS build needs its own checks.
 
@@ -200,7 +200,7 @@ effect and cancel just that request. Verify what remains after unplugging,
 sleep, quitting and an outside edit. A successful settings read alone cannot
 answer those questions. Keep each trial separate and supervised. The
 [compatibility review](compatibility-security.md) and
-[stability record](phase-25-verification.md#12-hour-passive-baseline)
+[stability record](archive/verification/phase-25-verification.md#12-hour-passive-baseline)
 also leave release checks open.
 
 ## Checking a registration
@@ -237,7 +237,7 @@ root keys on `AppleSmartBattery` were absent. The direct pack dictionary
 `BatteryData.Temperature` contained integers 2239, 2279 and 2329. The
 corresponding pack `VirtualTemperature` values agreed but may share a sensor.
 Clot reads only `Temperature` from the pack. Under the [fixed units for this
-path](battery-temperature.md#fixed-per-source-rules-for-the-conditional-fallback),
+path](archive/research/battery-temperature.md#fixed-per-source-rules-for-the-conditional-fallback),
 those are 22.39, 22.79 and 23.29 °C. An isolated build of the Blood reader
 returned 23 °C on the third sample. No deliberate heating or charging change
 was involved. There was no independently calibrated thermometer.
@@ -280,9 +280,9 @@ cannot suspend or resume charging.
 
 ## Before enabling more control
 
-In the [first supervised raise](plugged-in-charge-limit.md#phase-41-one-supervised-raise-on-ac),
+In the [first supervised raise](archive/research/plugged-in-charge-limit.md#phase-41-one-supervised-raise-on-ac),
 an isolated build changed the saved limit from 80% to 85% on AC. The owner
-restored 80% while unplugged. In a [second trial](plugged-in-charge-limit.md#phase-41-follow-up-charging-toward-85),
+restored 80% while unplugged. In a [second trial](archive/research/plugged-in-charge-limit.md#phase-41-follow-up-charging-toward-85),
 the battery rose to 85%. macOS still reported charging at the first 85%
 sample, then reported charging stopped with the Mac plugged in and Clot
 closed. Only that upward transition is offered on AC in the new preview.
@@ -290,9 +290,9 @@ closed. Only that upward transition is offered on AC in the new preview.
 Lowering a target below the present level can make macOS use battery power
 on AC. It needs a separate test. Neither case enables a background writer.
 
-For [advanced features](advanced-charging-research.md), first establish a
+For [advanced features](archive/research/advanced-charging-research.md), first establish a
 supported way to request and cancel each action. The
-[assertion review](reversible-charging.md) covers the limits of the available
+[assertion review](archive/research/reversible-charging.md) covers the limits of the available
 evidence. A separate [administrator diagnostic](../controller/README.md)
 reads two preference keys. Elevated access alone
 cannot establish that hardware controls are available, reversible, or safe

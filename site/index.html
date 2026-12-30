@@ -67,7 +67,7 @@
           <p class="lede">
             See your battery level, charging status and power source in the menu bar.
             The standard monitor is read-only; the opt-in preview adds 30 days of local
-            history, Battery Info and an experimental charge limit.
+            history, Power Flow, guided charging sessions and an experimental charge limit.
           </p>
           <div class="actions">
             <a class="btn btn-primary" href="#build">Build from source</a>
@@ -220,7 +220,7 @@
               <span class="feat-tag">Preview</span>
             </div>
             <p>
-              Estimated Mac power draw in watts, charted up to 30 days.
+              Open Power Flow (⌘E) for five minutes of battery and system watts. Pick a live menu-bar reading.
             </p>
           </li>
           <li class="feature">
@@ -256,34 +256,34 @@
         </header>
 
         <div class="table-wrap">
-          <table class="compare" role="table" aria-label="Standard monitor versus Popover preview">
+          <table class="compare" role="table" aria-label="Clot Monitor versus Clot Preview">
             <thead role="rowgroup">
               <tr role="row">
                 <th scope="col" role="columnheader"><span class="sr-only">Aspect</span></th>
-                <th scope="col" role="columnheader">Standard monitor</th>
-                <th scope="col" role="columnheader">Popover preview <span class="th-note">opt-in · 0.12.1</span></th>
+                <th scope="col" role="columnheader">Clot Monitor</th>
+                <th scope="col" role="columnheader">Clot Preview <span class="th-note">opt-in · 0.12.1</span></th>
               </tr>
             </thead>
             <tbody role="rowgroup">
               <tr role="row">
                 <th scope="row" role="rowheader">Build</th>
-                <td role="cell" data-label="Standard monitor"><code>./packaging/build-local.sh</code><span class="cell-out">0.4.0 → build/Clot.app</span></td>
-                <td role="cell" data-label="Popover preview"><code>./packaging/build-local.sh --popover</code><span class="cell-out">0.12.1 → build/Phase-10/Clot.app</span></td>
+                <td role="cell" data-label="Clot Monitor"><code>./packaging/build-local.sh</code><span class="cell-out">0.4.0 → build/Clot.app</span></td>
+                <td role="cell" data-label="Clot Preview"><code>./packaging/build-local.sh --popover</code><span class="cell-out">0.12.1 → build/Phase-10/Clot.app</span></td>
               </tr>
               <tr role="row">
                 <th scope="row" role="rowheader">Shows</th>
-                <td role="cell" data-label="Standard monitor">Level, charging, power source and last update.</td>
-                <td role="cell" data-label="Popover preview">Plus health, cycles, temperature, System Load, History, Battery Info and alerts.</td>
+                <td role="cell" data-label="Clot Monitor">Level, charging, power source and last update.</td>
+                <td role="cell" data-label="Clot Preview">Plus Power Flow, History, Battery Info, alerts and guided charging sessions with recurring schedules.</td>
               </tr>
               <tr role="row">
                 <th scope="row" role="rowheader">Changes</th>
-                <td role="cell" data-label="Standard monitor">Nothing. Read-only: no helper, login item or admin access.</td>
-                <td role="cell" data-label="Popover preview">Optional charge limit via private PowerUI on Mac16,12 with macOS 27.3 (26C62) only; unprivileged helper.</td>
+                <td role="cell" data-label="Clot Monitor">Nothing. Read-only: no helper, login item or admin access.</td>
+                <td role="cell" data-label="Clot Preview">Optional charge limit via private PowerUI on Mac16,12 with macOS 27.3 (26C62) only; unprivileged helper.</td>
               </tr>
               <tr role="row">
                 <th scope="row" role="rowheader">Saves</th>
-                <td role="cell" data-label="Standard monitor">Nothing.</td>
-                <td role="cell" data-label="Popover preview">Local settings and up to 30 days of History (max 656,672 bytes), plus one older-version backup until cleared or deleted; CSV export only on click.</td>
+                <td role="cell" data-label="Clot Monitor">Nothing.</td>
+                <td role="cell" data-label="Clot Preview">Local settings, a pending review marker and up to 30 days of History (max 656,672 bytes), plus one older-version backup until cleared or deleted; CSV export only on click.</td>
               </tr>
             </tbody>
           </table>
@@ -339,7 +339,7 @@ cd clot
               To start a locally built copy at login, copy the
               app to Applications, open it once, then add it in System Settings → General
               → Login Items. If a charge-limit change looks uncertain, check System
-              Settings → Battery → Charging.
+              Settings → Battery → Charging. Review warnings survive a restart. Verify the setting before acknowledging a warning.
             </p>
             <p class="callout-small">
               With Blood 0.0.22 installed, run offline checks with <code>./menubar/build.sh --test</code>. Never run unfiltered
@@ -391,7 +391,7 @@ cd clot
               </li>
               <li>
                 <strong>Charge limit:</strong> supervised unplugged trials confirmed settings
-                from 80–95%; only the 80% cutoff was physically observed.
+                from 80–95%; charging stopped at 80% and 85% in separate observations.
               </li>
             </ul>
           </div>
@@ -410,7 +410,7 @@ cd clot
               </li>
               <li>
                 <strong>Charge control is experimental:</strong> private PowerUI can change;
-                a saved limit can outlive Clot; plugged-in changes are unverified; 100% is
+                a saved limit can outlive Clot; the current AC review still needs a live trial; 100% is
                 simulated only.
               </li>
               <li>
@@ -422,12 +422,12 @@ cd clot
         </div>
 
         <p class="record-links">
-          <a href="https://github.com/Hazem-Samak/clot/blob/main/docs/phase-25-verification.md">0.12.1 live test</a>
-          <a href="https://github.com/Hazem-Samak/clot/blob/main/docs/phase-20-verification.md">0.12.0 live test</a>
-          <a href="https://github.com/Hazem-Samak/clot/blob/main/docs/phase-13-verification.md">Phase 13 live record</a>
+          <a href="https://github.com/Hazem-Samak/clot/blob/main/docs/archive/verification/phase-25-verification.md">0.12.1 live test</a>
+          <a href="https://github.com/Hazem-Samak/clot/blob/main/docs/archive/verification/phase-20-verification.md">0.12.0 live test</a>
+          <a href="https://github.com/Hazem-Samak/clot/blob/main/docs/archive/verification/phase-13-verification.md">Phase 13 live record</a>
           <a href="https://github.com/Hazem-Samak/clot/blob/main/docs/compatibility-security.md">Compatibility &amp; security</a>
-          <a href="https://github.com/Hazem-Samak/clot/blob/main/docs/standalone-charge-control.md">Charging evidence</a>
-          <a href="https://github.com/Hazem-Samak/clot/blob/main/docs/overnight-review.md">Review findings</a>
+          <a href="https://github.com/Hazem-Samak/clot/blob/main/docs/charge-management.md">Charging evidence</a>
+          <a href="https://github.com/Hazem-Samak/clot/blob/main/docs/testing.md">Verification guide</a>
         </p>
       </div>
     </section>

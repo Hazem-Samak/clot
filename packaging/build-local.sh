@@ -6,8 +6,8 @@
 #   packaging/build-local.sh --ci [--offline]
 #
 # Builds Clot from this checkout with the same menubar/build.sh used by the
-# project. The default is the standard read-only app; --popover is an explicit
-# opt-in for the Phase 10 preview. The result is a local ad-hoc bundle: it is
+# project. The default is the Clot Monitor; --popover is an explicit
+# opt-in for the Clot Preview. The result is a local ad-hoc bundle: it is
 # verified, but never installed, launched, registered at login or published.
 #
 # Toolchain network access is confined to this script: if Blood 0.0.22 is not
@@ -41,10 +41,10 @@ usage: $0 [--popover] [--offline]
        $0 --doctor [--popover] [--offline]
        $0 --ci [--offline]
   (default)     build the standard read-only app -> build/Clot.app
-  --popover     build the Phase 10 preview (explicit opt-in) -> build/Phase-10/Clot.app
+  --popover     build Clot Preview (explicit opt-in) -> build/Phase-10/Clot.app
   --offline     never download Blood; require an installed Blood $BLOOD
   --doctor      read-only setup check; no build, download, install or temp files
-  --ci          run the offline suite and all four local builds with one toolchain
+  --ci          run the offline suite and both local builds with one toolchain
   --help        show this help
 EOF
     exit "${1:-2}"
@@ -333,14 +333,8 @@ build_variant() {
             label="standard read-only app"; want_id=local.clot.menubar; want_version=0.4.0; want_build=4
             app="$REPO/build/Clot.app"; expect_limit=0; expect_registration=0; expect_icon=1 ;;
         popover)
-            label="Phase 10 popover preview"; want_id=local.clot.menubar.preview10; want_version=0.12.1; want_build=121
+            label="Clot Preview"; want_id=local.clot.menubar.preview10; want_version=0.12.1; want_build=121
             app="$REPO/build/Phase-10/Clot.app"; expect_limit=1; expect_registration=1; expect_icon=1 ;;
-        preview)
-            label="Phase 9 preview"; want_id=local.clot.menubar.preview9; want_version=0.9.1; want_build=91
-            app="$REPO/build/Phase-9/Clot.app"; expect_limit=1; expect_registration=0; expect_icon=0 ;;
-        experimental)
-            label="Phase 8.6 experimental preview"; want_id=local.clot.menubar.preview86; want_version=0.8.6; want_build=86
-            app="$REPO/build/Phase-8.6/Clot.app"; expect_limit=1; expect_registration=0; expect_icon=0 ;;
         *) die "unknown build variant: $1" ;;
     esac
     shift
@@ -354,8 +348,6 @@ if [ "$CI" = 1 ]; then
     (cd "$REPO" && PATH="$BLOOD_DIR:$PATH" TMPDIR="$WORK" ./menubar/build.sh --test) || die "offline test suite failed"
     build_variant standard
     build_variant popover --popover
-    build_variant preview --preview
-    build_variant experimental --experimental
 elif [ "$POPOVER" = 1 ]; then
     build_variant popover --popover
 else

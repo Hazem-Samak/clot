@@ -35,8 +35,9 @@ cp "$root"/*.blood "$root"/registration.c "$work/prod/"
     TMPDIR="$work/blood-tmp" "$blood_bin" build --release -o "$work/ClotRegistration.prod"
 ) > "$work/prod.log" 2>&1 || { cat "$work/prod.log" >&2; exit 1; }
 cat "$work/prod.log"
-test "$(grep -Ec '^ok .* passed=10 failed=0 skipped=0 refused=0$' "$work/prod.log")" = 2
-echo 'offline tests passed: dev and release (10 each)'
+expected=$(awk -f "$root/../../test-count.awk" "$root"/*.blood)
+test "$(grep -Ec "^ok .* passed=$expected failed=0 skipped=0 refused=0$" "$work/prod.log")" = 2
+echo "offline tests passed: dev and release ($expected each)"
 grep -q '0 lint findings' "$work/prod.log"
 
 nm "$work/ClotRegistration.prod" > "$work/prod.symbols"

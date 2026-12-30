@@ -1,3 +1,5 @@
+> **Historical record.** This document describes earlier builds and trials. Use [current charging and recovery guidance](../../charge-management.md) and [current tests](../../testing.md) for development. Links below refer to the [preserved source](https://github.com/Hazem-Samak/clot/blob/b65e386551bf492a5fdf92b61be1999d8decf79c/docs/standalone-charge-control.md).
+
 # Standalone charge control
 
 ## Advanced charging feasibility · 25 December 2026
@@ -47,7 +49,7 @@ The displayed 80% cannot fill in the missing configuration value.
 
 ### Phase 12.2: conflicting override flags
 
-The revised [standalone reader](../menubar/experimental/charge-status/reader.m)
+The revised [standalone reader](https://github.com/Hazem-Samak/clot/blob/b65e386551bf492a5fdf92b61be1999d8decf79c/menubar/experimental/charge-status/reader.m)
 ran once with separate approval. It exited after 287 ms with code 16.
 The two limit fields agreed; the flags disagreed:
 
@@ -65,7 +67,7 @@ button. The reader made no change request, and its executable was removed.
 Any further live check requires fresh approval.
 
 Clot 0.11.5 retains the existing configured-limit reader. The [charging
-guide](../menubar/README.md#one-time-full-charge-0115) points to the macOS
+guide](https://github.com/Hazem-Samak/clot/blob/b65e386551bf492a5fdf92b61be1999d8decf79c/menubar/README.md#one-time-full-charge-0115) points to the macOS
 menu without checking eligibility. A simulated regression case reproduces
 the four comparison fields and verifies rejection in this direction too.
 
@@ -87,7 +89,7 @@ Before considering an override in Clot:
 
 | Feature | What the current design can support |
 | --- | --- |
-| Scheduled limits | The [daily or weekly reminder](../menubar/README.md#charge-reminder) invites the user to review a limit. Neither delivery nor a missed reminder launches `ClotLimit`. Scheduled changes would lack the required fresh confirmation and could run on AC. |
+| Scheduled limits | The [daily or weekly reminder](https://github.com/Hazem-Samak/clot/blob/b65e386551bf492a5fdf92b61be1999d8decf79c/menubar/README.md#charge-reminder) invites the user to review a limit. Neither delivery nor a missed reminder launches `ClotLimit`. Scheduled changes would lack the required fresh confirmation and could run on AC. |
 | [Sailing mode](#phase-124-sailing-mode) | macOS manages when charging resumes. Clot can set a ceiling on the verified host. Independent lower thresholds remain simulated. |
 | [Controlled discharge](#phase-125-controlled-discharge) | macOS may use battery power above a lower target. Clot has no verified way to request, stop or independently confirm that behavior. |
 
@@ -100,7 +102,7 @@ points while still connected. The Mac can stop near the chosen limit and
 occasionally charge to full to maintain accurate battery estimates. An 80%
 setting therefore cannot promise a restart at exactly 75%.
 
-**Why the distinction matters.** In the [simulated policy](../policy/README.md#sailing-simulation),
+**Why the distinction matters.** In the [simulated policy](https://github.com/Hazem-Samak/clot/blob/b65e386551bf492a5fdf92b61be1999d8decf79c/policy/README.md#sailing-simulation),
 two configurations reach 80% and fall to 75% after the minimum hold time.
 The 70–80 policy keeps holding; the 75–80 policy releases. They still differ
 at 78% on the way back up. Both configurations would send the same 80%
@@ -156,7 +158,7 @@ power may be used even while plugged in.
   This is a third-party report. Clot has no physical observation of this
   behavior on 26C62. Clot does not switch the adapter, restart `powerd`,
   prevent sleep or use a privileged helper.
-- A [synthetic regression](../menubar/popover/connected_tests.blood)
+- A [synthetic regression](https://github.com/Hazem-Samak/clot/blob/b65e386551bf492a5fdf92b61be1999d8decf79c/menubar/popover/connected_tests.blood)
   drops from 84% through 80% to 74% on external power. Negative current
   during that sequence yields unavailable battery flow. The drop causes
   no limit alert or runtime estimate. The first coherent unplugged sample
@@ -170,7 +172,7 @@ SMC diagnostics remain disabled.
 
 ## Phase 9: overview and preferences
 
-The [new preview](../menubar/README.md#phase-9-preview) has a separate bundle identifier and build directory. Its menu displays the observed battery level. The charge limit appears only in the panel, where Clot can ask macOS for a fresh setting. A stationary battery percentage does not establish that a limit is active.
+The [new preview](https://github.com/Hazem-Samak/clot/blob/b65e386551bf492a5fdf92b61be1999d8decf79c/menubar/README.md#phase-9-preview) has a separate bundle identifier and build directory. Its menu displays the observed battery level. The charge limit appears only in the panel, where Clot can ask macOS for a fresh setting. A stationary battery percentage does not establish that a limit is active.
 
 The panel source is unchanged from Phase 8.6. After removing the different ad-hoc signatures from temporary copies, the Phase 9 and Phase 8.6 panel binaries matched byte for byte. The menu has no PowerUI client or setter. It adds read-only battery details, per-app display preferences and an explicit Service Management action. The real login registration and charging actions were excluded from Phase 9 verification. The last supervised charge change remains the [Phase 8.8 trial](#phase-88-live-95-picker-test).
 
@@ -213,7 +215,7 @@ Further live changes require separate approval.
 ## Phase 8.6: five-limit preview
 
 **Verified with simulated charging on 25 December 2026.** The
-[opt-in preview](../menubar/README.md#charge-limit-preview-phase-86) now offers
+[opt-in preview](https://github.com/Hazem-Samak/clot/blob/b65e386551bf492a5fdf92b61be1999d8decf79c/menubar/README.md#charge-limit-preview-phase-86) now offers
 **80%, 85%, 90%, 95% and 100%**. The regular app and CLI remain read-only.
 The new bundle is `build/Phase-8.6/Clot.app` (`local.clot.menubar.preview86`).
 It is ad-hoc signed for local use and contains a real PowerUI setter.
@@ -409,7 +411,7 @@ The two processes returned identical output. System Settings → Battery → Cha
 
 The disposable reader checked Objective-C method signatures before issuing requests. It contained no setter. The review tightened error handling so an invalid result stops the check, then verified the compiled calls, imported symbols and signing status. Nine offline tests passed in development, release, AddressSanitizer and UndefinedBehaviorSanitizer builds. Both live processes exited within the eight-second limit.
 
-Phase 8.1 covered read access only. Apple provides no public compatibility guarantee for this interface. The previous [80% → 85% → 80% experiment](independent-charge-control.md) used Shortcuts. Its results apply only to that path.
+Phase 8.1 covered read access only. Apple provides no public compatibility guarantee for this interface. The previous [80% → 85% → 80% experiment](https://github.com/Hazem-Samak/clot/blob/b65e386551bf492a5fdf92b61be1999d8decf79c/docs/independent-charge-control.md) used Shortcuts. Its results apply only to that path.
 
 ## Phase 7.3: source review
 
@@ -421,7 +423,7 @@ Phase 7.3 used static evidence only. We checked the local model identifier, OS v
 
 The local model identifier is `Mac16,12`, Apple's [13-inch M4 MacBook Air](https://support.apple.com/en-us/102869). [Battune's hardware log](https://github.com/cykawatte/Battune/blob/6be344ef2a3b7027181fa396083d6b194d51a521/docs/HARDWARE_SUPPORT.md#L44-L65) records a logged-in user reading 80, 85, 90, 95 and 100%, changing the setting and restoring it on that model. Its test used **macOS 27.0.1 (26A434)**. This Mac runs on **27.3 (26C62)**. The maintainers explicitly leave full-cycle AC enforcement and sleep behavior open.
 
-The [native bridge](https://github.com/cykawatte/Battune/blob/6be344ef2a3b7027181fa396083d6b194d51a521/shared/NativeCharge/NativeCharge.m#L5-L43) loads Apple's private PowerUI framework and checks the expected method signatures. Its [read path](https://github.com/cykawatte/Battune/blob/6be344ef2a3b7027181fa396083d6b194d51a521/shared/NativeCharge/NativeCharge.m#L60-L83) asks for available choices, the limit and the enabled flag separately. [BatteryPlus's M3 Air measurements](https://github.com/ThreeFreeTrees/BatteryPlus-mac/blob/31075892e9098eea36e4e2b97a0be5d07a77a32b/spikes/004-charge-limit/README.md#L113-L132) also describe an ordinary process changing the limit and reading it back. These results are maintainer reports. The earlier [Clot trial](independent-charge-control.md) only exercised Apple's Shortcuts actions.
+The [native bridge](https://github.com/cykawatte/Battune/blob/6be344ef2a3b7027181fa396083d6b194d51a521/shared/NativeCharge/NativeCharge.m#L5-L43) loads Apple's private PowerUI framework and checks the expected method signatures. Its [read path](https://github.com/cykawatte/Battune/blob/6be344ef2a3b7027181fa396083d6b194d51a521/shared/NativeCharge/NativeCharge.m#L60-L83) asks for available choices, the limit and the enabled flag separately. [BatteryPlus's M3 Air measurements](https://github.com/ThreeFreeTrees/BatteryPlus-mac/blob/31075892e9098eea36e4e2b97a0be5d07a77a32b/spikes/004-charge-limit/README.md#L113-L132) also describe an ordinary process changing the limit and reading it back. These results are maintainer reports. The earlier [Clot trial](https://github.com/Hazem-Samak/clot/blob/b65e386551bf492a5fdf92b61be1999d8decf79c/docs/independent-charge-control.md) only exercised Apple's Shortcuts actions.
 
 **Recovery caveat.** Battune [saves the original state before a change](https://github.com/cykawatte/Battune/blob/6be344ef2a3b7027181fa396083d6b194d51a521/app/Battune/Services/NativeChargeClient.swift#L75-L123). On reset it checks the current value against its expected value, but its error path can restore without that check. Consider a user choosing 90% after a request for 85% times out. A blind rollback to 80% could erase that edit. Clot should suspend further changes until a fresh read and user review resolve any uncertainty. Even an exact percentage match cannot establish who last edited it. Treat disabled and 100% separately until the mapping is verified on this OS build.
 
@@ -433,7 +435,7 @@ The [native bridge](https://github.com/cykawatte/Battune/blob/6be344ef2a3b702718
 | [Battery v2 beta 2](https://github.com/actuallymentor/battery/blob/80b169f4451eaeb9316f934b3cc6840d7cb43111/README.md#L41-L57) | An administrator-approved helper chooses among [SMC controls](https://github.com/actuallymentor/battery/blob/80b169f4451eaeb9316f934b3cc6840d7cb43111/macos/Sources/BatteryCore/SMCPlan.swift#L21-L50) based on hardware capabilities. | [Maintainer notes](https://github.com/actuallymentor/battery/blob/80b169f4451eaeb9316f934b3cc6840d7cb43111/PROGRESS.md#L8-L36) put testing on macOS 26.1, explicitly exclude the native macOS 27 backend and report that charging can stay off if the helper dies. |
 | [Ampere](https://github.com/az-code-lab/ampere/blob/8a9c542a9a2bc079e990d40b56f6978bb4714eeb/README.md#L57-L64) | A privileged helper changes undocumented preferences. It [saves the prior settings](https://github.com/az-code-lab/ampere/blob/8a9c542a9a2bc079e990d40b56f6978bb4714eeb/Sources/SMCWriter/main.swift#L374-L384) and uses a private client when releasing the limit. | The authors observed that clearing one preference could leave the limit active. They maintain separate [crash recovery](https://github.com/az-code-lab/ampere/blob/8a9c542a9a2bc079e990d40b56f6978bb4714eeb/README.md#L415-L421). |
 
-The [earlier Clot diagnostic](../smc/README.md) found no usable metadata for six candidate keys on this Mac. Those results neither establish the behavior of every key nor justify escalation. Adapter switching interrupts wall power and can draw from the battery even while plugged in. It is outside Clot's current scope.
+The [earlier Clot diagnostic](https://github.com/Hazem-Samak/clot/blob/b65e386551bf492a5fdf92b61be1999d8decf79c/smc/README.md) found no usable metadata for six candidate keys on this Mac. Those results neither establish the behavior of every key nor justify escalation. Adapter switching interrupts wall power and can draw from the battery even while plugged in. It is outside Clot's current scope.
 
 ## What the commercial comparison establishes
 
@@ -453,4 +455,4 @@ Start with a **user-selected macOS charge limit**. The person chooses an offered
 
 Any further direct write test requires separate approval. It should first confirm a single controller, the prior setting, a way to recover manually and a fresh independent read after each change. An unexpected prompt, timeout, conflicting edit or ambiguous result must stop the test. Never overwrite a newer choice or silently switch to a different control method.
 
-The [menu app](../menubar/README.md) handles callbacks on the main thread. Isolate any compatibility check in a disposable, unprivileged process with a time limit. If the service is unavailable, the monitor must continue to work. Keep any future persistent user choice separate from a temporary test: automatically reverting a deliberate setting on quit would defeat the user's intent.
+The [menu app](https://github.com/Hazem-Samak/clot/blob/b65e386551bf492a5fdf92b61be1999d8decf79c/menubar/README.md) handles callbacks on the main thread. Isolate any compatibility check in a disposable, unprivileged process with a time limit. If the service is unavailable, the monitor must continue to work. Keep any future persistent user choice separate from a temporary test: automatically reverting a deliberate setting on quit would defeat the user's intent.

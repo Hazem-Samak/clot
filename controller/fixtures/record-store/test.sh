@@ -299,12 +299,13 @@ run_suite() {
     echo "Offline record store ($mode): $count scenarios passed"
 }
 
+expected=$(awk -f ../../../menubar/test-count.awk ./*.blood)
 cd "$work/pkg"
 export BLOOD_OFFLINE=1 BLOOD_TOOLCHAIN_AUTO=0 BLOOD_NO_VERDICT_CACHE=1
 for mode in dev release; do
     blood test "--$mode" --engine native > "$work/tests-$mode" || { cat "$work/tests-$mode"; exit 1; }
     cat "$work/tests-$mode"
-    grep -Fq "executed=5 passed=5 failed=0 skipped=0 refused=0" "$work/tests-$mode" || fail "wrong test count"
+    grep -Fq "executed=$expected passed=$expected failed=0 skipped=0 refused=0" "$work/tests-$mode" || fail "wrong test count"
     blood build "--$mode" -o "$work/check-$mode"
     run_suite "$work/check-$mode" "$work/suite-$mode" "$mode"
 done
