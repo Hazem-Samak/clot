@@ -378,6 +378,9 @@ priv fn planner_view(target: Obj, plan: Planner, permission: i64, statuses: [i64
     let system_w = pref_at_least(pref_measure_width(system_button, PLANNER_SYSTEM_FALLBACK_W), PLANNER_SYSTEM_FALLBACK_W)
     let system_h = pref_at_least(pref_measure_height(system_button, PLANNER_SYSTEM_MIN_H), PLANNER_SYSTEM_MIN_H)
 
+    let .Some(schedule_button) = onb_quiet_button("Schedule…", target, ClotSys.sel_register_name(c"clotRoutineOpen:"),
+        font_button, pal.text_primary, "", "Scheduled Sessions", "Set repeating times for guided sessions.") else { return .None }
+
     let .Some(done_button) = pref_done_button(target, font_label, pal.accent) else { return .None }
     PopSys.surface_action(done_button, ClotSys.sel_register_name(c"clotPlanDone:").raw)
     let done_help = nsstr(PLANNER_DONE_HELP)
@@ -444,6 +447,10 @@ priv fn planner_view(target: Obj, plan: Planner, permission: i64, statuses: [i64
     let system_frame = overview_rect(PLANNER_CARD_X, system_top, system_w, system_h, PLANNER_HEIGHT)
     OverviewSys.set_frame(system_button, move system_frame)
     OverviewSys.add_subview(root, system_button)
+    let schedule_x = PLANNER_CARD_X + system_w + 6.0f64
+    let schedule_frame = overview_rect(schedule_x, system_top, done_x - schedule_x - 6.0f64, system_h, PLANNER_HEIGHT)
+    OverviewSys.set_frame(schedule_button, move schedule_frame)
+    OverviewSys.add_subview(root, schedule_button)
     let done_frame = overview_rect(done_x, done_top, done_w, done_h, PLANNER_HEIGHT)
     OverviewSys.set_frame(done_button, move done_frame)
     OverviewSys.add_subview(root, done_button)

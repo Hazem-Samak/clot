@@ -649,6 +649,7 @@ priv fn check_planner(name: std.ffi.CStr, png: std.ffi.CStr, target: Obj, dark: 
     if !InspectSys.expect_a11y_contains(view, c"manual", 12i64) ||
         !InspectSys.expect_a11y_contains(view, c"manual reminder", 8i64) { return false }
     if !InspectSys.expect_button(view, c"System Settings…", c"clotPlanSystem:", 1i64, c"", -1i64) ||
+        !InspectSys.expect_button(view, c"Schedule…", c"clotRoutineOpen:", 1i64, c"", -1i64) ||
         !InspectSys.expect_button(view, c"Done", c"clotPlanDone:", 1i64, c"return", 0i64) { return false }
     let off_count = 0i64
     for slot in 0..PLANNER_SLOTS {
@@ -1101,11 +1102,42 @@ priv fn check_coach(
         !InspectSys.expect_help(view, c"clotCoachDone:", c"Return") ||
         !InspectSys.expect_button(view, alerts_title, alerts_action, 1i64, c"n", FIXTURE_CMD_MASK) ||
         !InspectSys.expect_help(view, alerts_action, c"Notifications") ||
+        !InspectSys.expect_button(view, c"Schedule…", c"clotRoutineOpen:", 1i64, c"", -1i64) ||
         !InspectSys.expect_button(view, toggle_title, c"clotCoachToggle:", 1i64, c"", -1i64) ||
         !InspectSys.expect_button_count(view, toggle_absent, c"clotCoachToggle:", 0i64) ||
         !InspectSys.expect_action_count(view, c"clotCoachToggle:", 1i64) ||
         !InspectSys.expect_help(view, c"clotCoachToggle:", toggle_help) { return false }
 
+    InspectSys.render(view, png)
+}
+
+priv fn check_routine(name: std.ffi.CStr, png: std.ffi.CStr, target: Obj, dark: bool, selected: u64, mode: u64, status: str) -> bool needs { ClotSys, PopSys, OverviewSys, SettingsSys, InspectSys, std.mem.Arena } {
+    InspectSys.begin_case(name)
+    if !InspectSys.set_appearance(dark) { return false }
+    let items = [routine_default(0), routine_default(1), routine_default(2)]
+    let item = items[selected]
+    item.mode = mode
+    item.enabled = dark
+    items[selected] = item
+    let .Some(view) = routine_view(target, items, selected, status) else { return false }
+    defer ClotSys.objc_release(view)
+    let edit = c"clotRoutineEdit:"
+    if !InspectSys.check_tree(view, 440.0f64, 600.0f64) ||
+        !InspectSys.expect_appearance(view, dark) ||
+        !InspectSys.expect_a11y(view, c"Clot scheduled sessions") ||
+        !InspectSys.expect_text_at_least(view, cstr(status)) ||
+        !InspectSys.expect_switch_tag(view, c"Enable this scheduled profile", 0, if dark { 1i64 } else { 0i64 }, 1, edit) ||
+        !InspectSys.expect_plan_popup(view, edit, 9, c"Scheduled session profile", selected.to_i64()) ||
+        !InspectSys.expect_plan_popup(view, edit, 1, c"Repeat day", if selected == 0 { 0i64 } else { 1i64 }) ||
+        !InspectSys.expect_plan_popup(view, edit, 2, c"Start hour, 24-hour clock", item.hour.to_i64()) ||
+        !InspectSys.expect_plan_popup(view, edit, 3, c"Start minute", 0) ||
+        !InspectSys.expect_plan_popup(view, edit, 4, c"Scheduled guide duration", if selected == 0 { 5i64 } else if selected == 1 { 2i64 } else { 4i64 }) ||
+        !InspectSys.expect_plan_popup(view, edit, 5, c"Scheduled session mode", if mode == 4 { 3i64 } else { mode.to_i64() }) ||
+        !InspectSys.expect_plan_popup(view, edit, 8, c"Heat safety threshold", item.hot.to_i64() - 30) ||
+        !InspectSys.expect_button(view, c"Done", c"clotRoutineDone:", 1, c"return", 0) { return false }
+    if mode == 0 && (!InspectSys.expect_plan_popup(view, edit, 6, c"Sailing plug in percentage", 11) ||
+        !InspectSys.expect_plan_popup(view, edit, 7, c"Sailing unplug percentage", 7)) { return false }
+    if mode == 2 && !InspectSys.expect_plan_popup(view, edit, 6, c"Discharge reconnect percentage", 2) { return false }
     InspectSys.render(view, png)
 }
 
@@ -1225,6 +1257,10 @@ priv fn run_checks() -> bool needs { ClotSys, PopSys, OverviewSys, SettingsSys, 
     if !check_notifications(c"notifications-unavailable-light", c"notifications-unavailable-light.png", target, false, false, HeatPrefs { enabled: true, threshold: 40i64 }, false) { return false }
 
     // Charging Planner: separate manual-only window with three tagged slots in light and dark.
+    if !check_routine(c"schedule-sailing-light", c"schedule-sailing-light.png", target, false, 0, 0, "Off · Enable to schedule this guide") ||
+        !check_routine(c"schedule-topup-dark", c"schedule-topup-dark.png", target, true, 1, 1, "Running until 08:00 · Disable to stop") ||
+        !check_routine(c"schedule-discharge-dark", c"schedule-discharge-dark.png", target, true, 2, 2, "Next · Wednesday at 18:00") ||
+        !check_routine(c"schedule-heat-light", c"schedule-heat-light.png", target, false, 0, 4, "Off · Enable to schedule this guide") { return false }
     let planner_empty = default_planner()
     let planner_active = Planner { events: [
         PlannerEvent { enabled: true, weekday: 2u8, hour: 7u8, minute: 5u8, action: 0u8 },

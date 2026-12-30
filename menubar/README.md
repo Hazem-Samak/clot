@@ -714,6 +714,38 @@ requires an open lid reading. The temperature selector uses 30–45 °C in
 time out after 24 hours, Top Up after two, Discharge after six and
 Calibration after 72. Stop a guide before reviewing a saved limit.
 
+### Scheduled Sessions
+
+In **Settings → Charging Sessions → Schedule…**, choose one of three
+profiles. You can also open **Schedule…** from **Settings → Schedules**.
+Each profile starts off. Pick a guide, repeat day, local start time and
+duration, then turn on **Enabled**. Clot saves each edit on this Mac.
+The status line shows the next start or the current end time.
+
+For example, choose **Top Up**, **Weekdays**, **06:00** and **2 hr** for
+a morning guide. Clot starts watching for the goal at 06:00. You still
+decide whether to use **Charge to Full Now** in macOS. The guide ends
+at 08:00 or sooner if it reaches its goal. It cannot end a macOS override,
+change the saved limit or switch power. Check the limit yourself afterward.
+
+- Choose Daily, Weekdays, Weekends or one day of the week. Starts are in
+  five-minute steps. Sailing and Heat Monitor allow up to 12 hours,
+  Discharge six hours and Top Up two hours. Calibration stays manual.
+- Windows can cross midnight. Overlapping profiles are rejected. Two
+  guides can meet at the same time. A manual session takes priority.
+- Clot must be running and the Mac awake. Missed starts are skipped.
+  So are starts during an unresolved limit review, while readings are
+  stale or when Heat Monitor is unsupported. A backward clock change
+  pauses starts until local time catches up. A forward jump can skip a
+  start or end a guide early.
+- **Stop** in Charging Sessions ends just this occurrence. Editing or
+  disabling the running profile ends it too. Sleep and quitting end a run.
+  The next scheduled start still applies if the profile stays enabled.
+- Enable notifications in Charging Sessions for action cues. Closing
+  the editor leaves the schedule enabled. While any profile is enabled,
+  Clot checks local time once per minute. Only active guides request
+  battery refreshes. No schedule wakes your Mac.
+
 ### Schedules
 
 **Settings → Schedules** (⌘J in Settings) supports three independent local

@@ -313,6 +313,7 @@ Package {
             "clotReminderHour:",
             "clotReminderMinute:",
             "clotReminderStatus:",
+            "clotRoutineOpen:", "clotRoutineEdit:", "clotRoutineDone:", "clotRoutineTick:",
             "clotPlanOpen:",
             "clotPlanDone:",
             "clotPlanSystem:",

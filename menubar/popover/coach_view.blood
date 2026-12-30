@@ -103,9 +103,9 @@ priv const COACH_DISCLAIMER_LINES: i64 = 2i64
 priv const COACH_FOOTER_BOTTOM: f64 = 20.0f64
 priv const COACH_FOOTER_GAP: f64 = 10.0f64
 priv const COACH_QUIET_MIN_H: f64 = 24.0f64
-priv const COACH_ALERTS_MIN_W: f64 = 150.0f64
-priv const COACH_DONE_MIN_W: f64 = 64.0f64
-priv const COACH_TOGGLE_MIN_W: f64 = 88.0f64
+priv const COACH_ALERTS_MIN_W: f64 = 124.0f64
+priv const COACH_DONE_MIN_W: f64 = 56.0f64
+priv const COACH_TOGGLE_MIN_W: f64 = 74.0f64
 priv const COACH_TOGGLE_MIN_H: f64 = 30.0f64
 
 /// AppKit enum values used by these controls.
@@ -536,6 +536,9 @@ priv fn coach_view(target: Obj, mode: i64, lower: u64, upper: u64, hot: u64, sta
     let alerts_w = pref_at_least(pref_measure_width(alerts_button, COACH_ALERTS_MIN_W), COACH_ALERTS_MIN_W)
     let alerts_h = pref_at_least(pref_measure_height(alerts_button, COACH_QUIET_MIN_H), COACH_QUIET_MIN_H)
 
+    let .Some(schedule_button) = onb_quiet_button("Schedule…", target, ClotSys.sel_register_name(c"clotRoutineOpen:"),
+        font_button, pal.text_primary, "", "Scheduled Sessions", "Set repeating times for guided sessions.") else { return .None }
+
     let .Some(done_button) = onb_quiet_button(COACH_DONE_TITLE, target, ClotSys.sel_register_name(c"clotCoachDone:"), font_button, pal.text_primary, COACH_RETURN_KEY, COACH_DONE_A11Y, COACH_DONE_HELP) else { return .None }
     let done_w = pref_at_least(pref_measure_width(done_button, COACH_DONE_MIN_W), COACH_DONE_MIN_W)
     let done_h = pref_at_least(pref_measure_height(done_button, COACH_QUIET_MIN_H), COACH_QUIET_MIN_H)
@@ -671,6 +674,10 @@ priv fn coach_view(target: Obj, mode: i64, lower: u64, upper: u64, hot: u64, sta
 
     let done_x = toggle_x - COACH_FOOTER_GAP - done_w
     let done_top = footer_top + (footer_h - done_h) / 2.0f64
+    let schedule_x = COACH_MARGIN + alerts_w + 4.0f64
+    let schedule_frame = overview_rect(schedule_x, done_top, done_x - schedule_x - 4.0f64, done_h, COACH_HEIGHT)
+    OverviewSys.set_frame(schedule_button, move schedule_frame)
+    OverviewSys.add_subview(root, schedule_button)
     let done_frame = overview_rect(done_x, done_top, done_w, done_h, COACH_HEIGHT)
     OverviewSys.set_frame(done_button, move done_frame)
     OverviewSys.add_subview(root, done_button)

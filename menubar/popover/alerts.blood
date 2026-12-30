@@ -127,10 +127,15 @@ priv fn invalidate_limit(mut s: Surface) {
     s.comparison = no_comparison()
 }
 
-priv fn reset_after_wake(mut s: Surface) {
+priv fn reset_after_wake(mut s: Surface) needs { ClotSys, PopSys } {
     // Make late pre-sleep reader callbacks stale without dropping the task
     // reference they must release. Never clear an uncertain review.
     interrupt_coach(mut s.coaching)
+    s.routines.active = .None
+    if routines_enabled(s.routines) {
+        let now = routine_now()
+        if now > s.routines.seen { s.routines.seen = now }
+    }
     invalidate_limit(mut s)
     reset_charge_trend(mut s)
     reset_alerts(mut s)
@@ -145,9 +150,11 @@ priv fn record_alerts(mut s: Surface, reading: BatteryReading, stale: bool) need
     }
     if stale {
         interrupt_coach(mut s.coaching)
+        s.routines.active = .None
         reset_alerts(mut s)
         return
     }
+    expire_routine(mut s)
     let guided = coach_running(s.coaching) && s.pack_supported && reading.charging == .Charging
     let temperature: Option<i64> = if guided || heat_requested(s.heat, s.pack_supported, reading, stale) {
         charging_temperature(reading)
@@ -155,6 +162,7 @@ priv fn record_alerts(mut s: Surface, reading: BatteryReading, stale: bool) need
     s.heat_centi = temperature
     let hot = observe_heat(mut s.heat_session, s.heat, temperature)
     let cue = observe_coach(mut s.coaching, reading, temperature)
+    if !coach_running(s.coaching) { s.routines.active = .None }
     if cue && !hot { PopSys.alert_send(nsstr("clot.session"), nsstr("Charging Sessions"), nsstr(coach_caption(s.coaching))) }
     if !hot && !alerts_enabled(s.alert_prefs) {
         s.alert_session = empty_alert_session()

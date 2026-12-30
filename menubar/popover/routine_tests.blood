@@ -1,0 +1,811 @@
+namespace clot
+
+// Pure offline tests for the scheduled charging-guide profile model. No clocks,
+// power APIs, FFI, files, settings or other host capabilities are touched.
+
+priv fn routine_test_on(day: u64, hour: u64, minute: u64, duration: u64, mode: u64) -> Routine {
+    Routine {
+        enabled: true,
+        day: day,
+        hour: hour,
+        minute: minute,
+        duration: duration,
+        mode: mode,
+        lower: 50u64,
+        upper: 80u64,
+        hot: 38u64,
+    }
+}
+
+priv fn routine_test_off(day: u64, hour: u64, minute: u64, duration: u64, mode: u64) -> Routine {
+    let item = routine_test_on(day, hour, minute, duration, mode)
+    item.enabled = false
+    item
+}
+
+priv fn routine_test_roundtrip(item: Routine) {
+    let .Some(code) = routine_encode(item) else {
+        assert false
+        return
+    }
+    assert code > 0u64
+    assert code <= 9_223_372_036_854_775_807u64
+    let .Some(decoded) = routine_decode(code.to_i64()) else {
+        assert false
+        return
+    }
+    assert decoded == item
+    let .Some(again) = routine_encode(decoded) else {
+        assert false
+        return
+    }
+    assert again == code
+}
+
+test "routine defaults are disabled valid presets" {
+    for slot in 0..3u64 {
+        let item = routine_default(slot)
+        assert !item.enabled
+        assert routine_valid(item)
+        routine_test_roundtrip(item)
+    }
+    let first = routine_default(0u64)
+    let second = routine_default(1u64)
+    let third = routine_default(2u64)
+    assert first != second && second != third && first != third
+    assert first.mode == 0u64
+    assert second.mode == 1u64
+    assert third.mode == 2u64
+    assert first.duration <= 720u64
+    assert second.duration <= 120u64
+    assert third.duration <= 360u64
+    assert routine_default(3u64) == first
+    assert routine_default(99u64) == first
+}
+
+test "routine mode names match exact labels" {
+    assert routine_mode_name(0u64) == "Sailing"
+    assert routine_mode_name(1u64) == "Top Up"
+    assert routine_mode_name(2u64) == "Discharge"
+    assert routine_mode_name(4u64) == "Heat Monitor"
+    assert routine_mode_name(3u64) == ""
+    assert routine_mode_name(5u64) == ""
+}
+
+test "routine day matching covers every selector and weekday" {
+    for weekday in 1u64..=7u64 {
+        assert routine_day_matches(0u64, weekday)
+        let weekdays = weekday >= 2u64 && weekday <= 6u64
+        let weekends = weekday == 1u64 || weekday == 7u64
+        assert routine_day_matches(8u64, weekday) == weekdays
+        assert routine_day_matches(9u64, weekday) == weekends
+        for day in 1u64..=7u64 {
+            if day == weekday {
+                assert routine_day_matches(day, weekday)
+            } else {
+                assert !routine_day_matches(day, weekday)
+            }
+        }
+    }
+    assert !routine_day_matches(0u64, 0u64)
+    assert !routine_day_matches(0u64, 8u64)
+    assert !routine_day_matches(1u64, 0u64)
+    assert !routine_day_matches(8u64, 0u64)
+    assert !routine_day_matches(9u64, 8u64)
+    assert !routine_day_matches(10u64, 1u64)
+    assert !routine_day_matches(99u64, 2u64)
+}
+
+test "routine edit toggles enabled and rejects other states" {
+    let base = routine_default(0u64)
+    let off = routine_edit(base, 0i64, 0i64)
+    assert off == .Some(base)
+    let .Some(on) = routine_edit(base, 0i64, 1i64) else {
+        assert false
+        return
+    }
+    assert on.enabled
+    assert on.day == base.day && on.hour == base.hour && on.minute == base.minute
+    assert on.duration == base.duration && on.mode == base.mode
+    assert on.lower == base.lower && on.upper == base.upper && on.hot == base.hot
+    assert routine_edit(base, 0i64, -1i64) == .None
+    assert routine_edit(base, 0i64, 2i64) == .None
+    assert routine_edit(base, 0i64, 100i64) == .None
+    assert routine_edit(base, -1i64, 0i64) == .None
+    assert routine_edit(base, 9i64, 0i64) == .None
+    assert routine_edit(base, 10i64, 1i64) == .None
+}
+
+test "routine edit maps day popup indices exactly" {
+    let base = routine_default(0u64)
+    let expected = [0u64, 8u64, 9u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 1u64]
+    for i in 0..10u64 {
+        let .Some(edited) = routine_edit(base, 1i64, i.to_i64()) else {
+            assert false
+            return
+        }
+        assert edited.day == expected[i]
+        assert edited.enabled == base.enabled && edited.hour == base.hour && edited.minute == base.minute
+        assert edited.duration == base.duration && edited.mode == base.mode
+        assert edited.lower == base.lower && edited.upper == base.upper && edited.hot == base.hot
+        routine_test_roundtrip(edited)
+    }
+    assert routine_edit(base, 1i64, -1i64) == .None
+    assert routine_edit(base, 1i64, 10i64) == .None
+    assert routine_edit(base, 1i64, 99i64) == .None
+}
+
+test "routine edit sets hour and minute grid" {
+    let base = routine_default(0u64)
+    for h in 0..24u64 {
+        let .Some(edited) = routine_edit(base, 2i64, h.to_i64()) else {
+            assert false
+            return
+        }
+        assert edited.hour == h
+        assert edited.minute == base.minute && edited.day == base.day
+    }
+    assert routine_edit(base, 2i64, -1i64) == .None
+    assert routine_edit(base, 2i64, 24i64) == .None
+    assert routine_edit(base, 2i64, 25i64) == .None
+    for i in 0..12u64 {
+        let .Some(edited) = routine_edit(base, 3i64, i.to_i64()) else {
+            assert false
+            return
+        }
+        assert edited.minute == i * 5u64
+        assert edited.hour == base.hour && edited.day == base.day
+    }
+    assert routine_edit(base, 3i64, -1i64) == .None
+    assert routine_edit(base, 3i64, 12i64) == .None
+    assert routine_edit(base, 3i64, 13i64) == .None
+}
+
+test "routine edit duration ladder respects mode limits" {
+    let ladder = [30u64, 60u64, 120u64, 240u64, 360u64, 480u64, 720u64]
+    let sailing = routine_default(0u64)
+    for i in 0..7u64 {
+        let .Some(edited) = routine_edit(sailing, 4i64, i.to_i64()) else {
+            assert false
+            return
+        }
+        assert edited.duration == ladder[i]
+        assert edited.mode == 0u64
+    }
+    let .Some(topup) = routine_edit(sailing, 5i64, 1i64) else {
+        assert false
+        return
+    }
+    for i in 0..7u64 {
+        let result = routine_edit(topup, 4i64, i.to_i64())
+        if i <= 2u64 {
+            let .Some(edited) = result else {
+                assert false
+                return
+            }
+            assert edited.duration == ladder[i]
+            assert edited.mode == 1u64
+        } else {
+            assert result == .None
+        }
+    }
+    let .Some(discharge) = routine_edit(sailing, 5i64, 2i64) else {
+        assert false
+        return
+    }
+    for i in 0..7u64 {
+        let result = routine_edit(discharge, 4i64, i.to_i64())
+        if i <= 4u64 {
+            let .Some(edited) = result else {
+                assert false
+                return
+            }
+            assert edited.duration == ladder[i]
+            assert edited.mode == 2u64
+        } else {
+            assert result == .None
+        }
+    }
+    let .Some(heat) = routine_edit(sailing, 5i64, 3i64) else {
+        assert false
+        return
+    }
+    for i in 0..7u64 {
+        let .Some(edited) = routine_edit(heat, 4i64, i.to_i64()) else {
+            assert false
+            return
+        }
+        assert edited.duration == ladder[i]
+        assert edited.mode == 4u64
+    }
+    for base in [sailing, topup, discharge, heat] {
+        assert routine_edit(base, 4i64, -1i64) == .None
+        assert routine_edit(base, 4i64, 7i64) == .None
+        assert routine_edit(base, 4i64, 8i64) == .None
+    }
+}
+
+test "routine edit mode switch shortens only when over limit" {
+    let base = routine_default(0u64)
+    let .Some(long_sailing) = routine_edit(base, 4i64, 6i64) else {
+        assert false
+        return
+    }
+    assert long_sailing.duration == 720u64
+    let .Some(to_topup) = routine_edit(long_sailing, 5i64, 1i64) else {
+        assert false
+        return
+    }
+    assert to_topup.mode == 1u64 && to_topup.duration == 120u64
+    assert to_topup.day == long_sailing.day && to_topup.hour == long_sailing.hour
+    assert to_topup.minute == long_sailing.minute && to_topup.lower == long_sailing.lower
+    assert to_topup.upper == long_sailing.upper && to_topup.hot == long_sailing.hot
+    let .Some(to_discharge) = routine_edit(long_sailing, 5i64, 2i64) else {
+        assert false
+        return
+    }
+    assert to_discharge.mode == 2u64 && to_discharge.duration == 360u64
+    let .Some(to_heat) = routine_edit(long_sailing, 5i64, 3i64) else {
+        assert false
+        return
+    }
+    assert to_heat.mode == 4u64 && to_heat.duration == 720u64
+    let .Some(to_sailing) = routine_edit(long_sailing, 5i64, 0i64) else {
+        assert false
+        return
+    }
+    assert to_sailing.mode == 0u64 && to_sailing.duration == 720u64
+
+    let .Some(max_discharge) = routine_edit(to_discharge, 4i64, 4i64) else {
+        assert false
+        return
+    }
+    assert max_discharge.duration == 360u64
+    let .Some(discharge_topup) = routine_edit(max_discharge, 5i64, 1i64) else {
+        assert false
+        return
+    }
+    assert discharge_topup.mode == 1u64 && discharge_topup.duration == 120u64
+    let .Some(discharge_heat) = routine_edit(max_discharge, 5i64, 3i64) else {
+        assert false
+        return
+    }
+    assert discharge_heat.mode == 4u64 && discharge_heat.duration == 360u64
+    let .Some(discharge_sailing) = routine_edit(max_discharge, 5i64, 0i64) else {
+        assert false
+        return
+    }
+    assert discharge_sailing.mode == 0u64 && discharge_sailing.duration == 360u64
+
+    let .Some(topup_to_discharge) = routine_edit(to_topup, 5i64, 2i64) else {
+        assert false
+        return
+    }
+    assert topup_to_discharge.mode == 2u64 && topup_to_discharge.duration == 120u64
+    let .Some(topup_to_heat) = routine_edit(to_topup, 5i64, 3i64) else {
+        assert false
+        return
+    }
+    assert topup_to_heat.mode == 4u64 && topup_to_heat.duration == 120u64
+    let .Some(same_heat) = routine_edit(to_heat, 5i64, 3i64) else {
+        assert false
+        return
+    }
+    assert same_heat.mode == 4u64 && same_heat.duration == 720u64
+    for base in [long_sailing, to_topup, max_discharge, to_heat] {
+        assert routine_edit(base, 5i64, -1i64) == .None
+        assert routine_edit(base, 5i64, 4i64) == .None
+        assert routine_edit(base, 5i64, 5i64) == .None
+    }
+}
+
+test "routine edit lower bound moves upper like coach" {
+    let base = routine_default(0u64)
+    assert base.lower == 75u64 && base.upper == 85u64
+    for i in 0..15u64 {
+        let .Some(edited) = routine_edit(base, 6i64, i.to_i64()) else {
+            assert false
+            return
+        }
+        let lower = 20u64 + i * 5u64
+        let expected_upper = if base.upper < lower + 5u64 { lower + 5u64 } else { base.upper }
+        assert edited.lower == lower
+        assert edited.upper == expected_upper
+        assert edited.upper >= edited.lower + 5u64
+        assert routine_valid(edited)
+    }
+    let .Some(low_floor) = routine_edit(base, 6i64, 14i64) else {
+        assert false
+        return
+    }
+    assert low_floor.lower == 90u64 && low_floor.upper == 95u64
+    let .Some(low_relax) = routine_edit(low_floor, 6i64, 3i64) else {
+        assert false
+        return
+    }
+    assert low_relax.lower == 35u64 && low_relax.upper == 95u64
+    let .Some(low_keep) = routine_edit(base, 6i64, 0i64) else {
+        assert false
+        return
+    }
+    assert low_keep.lower == 20u64 && low_keep.upper == 85u64
+    assert routine_edit(base, 6i64, -1i64) == .None
+    assert routine_edit(base, 6i64, 15i64) == .None
+    assert routine_edit(base, 6i64, 16i64) == .None
+}
+
+test "routine edit upper bound moves lower like coach" {
+    let base = routine_default(0u64)
+    for i in 0..11u64 {
+        let .Some(edited) = routine_edit(base, 7i64, i.to_i64()) else {
+            assert false
+            return
+        }
+        let upper = 50u64 + i * 5u64
+        let expected_lower = if base.lower + 5u64 > upper { upper - 5u64 } else { base.lower }
+        assert edited.upper == upper
+        assert edited.lower == expected_lower
+        assert edited.upper >= edited.lower + 5u64
+        assert routine_valid(edited)
+    }
+    let .Some(high_floor) = routine_edit(base, 7i64, 0i64) else {
+        assert false
+        return
+    }
+    assert high_floor.upper == 50u64 && high_floor.lower == 45u64
+    let .Some(high_raise) = routine_edit(high_floor, 7i64, 10i64) else {
+        assert false
+        return
+    }
+    assert high_raise.upper == 100u64 && high_raise.lower == 45u64
+    let .Some(high_keep) = routine_edit(base, 7i64, 10i64) else {
+        assert false
+        return
+    }
+    assert high_keep.upper == 100u64 && high_keep.lower == 75u64
+    assert routine_edit(base, 7i64, -1i64) == .None
+    assert routine_edit(base, 7i64, 11i64) == .None
+    assert routine_edit(base, 7i64, 12i64) == .None
+}
+
+test "routine edit hot threshold and invalid bases" {
+    let base = routine_default(0u64)
+    for i in 0..16u64 {
+        let .Some(edited) = routine_edit(base, 8i64, i.to_i64()) else {
+            assert false
+            return
+        }
+        assert edited.hot == 30u64 + i
+        assert edited.lower == base.lower && edited.upper == base.upper
+        routine_test_roundtrip(edited)
+    }
+    assert routine_edit(base, 8i64, -1i64) == .None
+    assert routine_edit(base, 8i64, 16i64) == .None
+    assert routine_edit(base, 8i64, 17i64) == .None
+    let bad_day = base
+    bad_day.day = 10u64
+    assert routine_edit(bad_day, 0i64, 1i64) == .None
+    assert routine_edit(bad_day, 2i64, 5i64) == .None
+    let bad_bounds = base
+    bad_bounds.upper = 80u64
+    bad_bounds.lower = 80u64
+    assert routine_edit(bad_bounds, 0i64, 1i64) == .None
+    assert routine_edit(bad_bounds, 6i64, 0i64) == .None
+    assert routine_edit(bad_bounds, 7i64, 10i64) == .None
+}
+
+test "routine edit preserves unrelated fields" {
+    let full = Routine {
+        enabled: true,
+        day: 9u64,
+        hour: 23u64,
+        minute: 55u64,
+        duration: 720u64,
+        mode: 0u64,
+        lower: 90u64,
+        upper: 100u64,
+        hot: 45u64,
+    }
+    assert routine_valid(full)
+    let .Some(a) = routine_edit(full, 0i64, 0i64) else {
+        assert false
+        return
+    }
+    assert !a.enabled && a.day == full.day && a.hour == full.hour && a.duration == full.duration
+    let .Some(b) = routine_edit(full, 1i64, 0i64) else {
+        assert false
+        return
+    }
+    assert b.day == 0u64 && b.enabled == full.enabled && b.hour == full.hour
+    assert b.minute == full.minute && b.duration == full.duration && b.mode == full.mode
+    let .Some(c) = routine_edit(full, 2i64, 4i64) else {
+        assert false
+        return
+    }
+    assert c.hour == 4u64 && c.day == full.day && c.minute == full.minute
+    assert c.duration == full.duration && c.lower == full.lower && c.upper == full.upper
+    let .Some(d) = routine_edit(full, 3i64, 0i64) else {
+        assert false
+        return
+    }
+    assert d.minute == 0u64 && d.hour == full.hour && d.day == full.day
+    let .Some(e) = routine_edit(full, 4i64, 0i64) else {
+        assert false
+        return
+    }
+    assert e.duration == 30u64 && e.mode == full.mode && e.lower == full.lower
+    let .Some(f) = routine_edit(full, 5i64, 3i64) else {
+        assert false
+        return
+    }
+    assert f.mode == 4u64 && f.duration == 720u64 && f.day == full.day
+    let .Some(g) = routine_edit(full, 6i64, 13i64) else {
+        assert false
+        return
+    }
+    assert g.lower == 85u64 && g.upper == full.upper && g.hot == full.hot
+    let .Some(h) = routine_edit(full, 7i64, 10i64) else {
+        assert false
+        return
+    }
+    assert h.upper == 100u64 && h.lower == full.lower && h.hot == full.hot
+    let .Some(k) = routine_edit(full, 8i64, 0i64) else {
+        assert false
+        return
+    }
+    assert k.hot == 30u64 && k.lower == full.lower && k.upper == full.upper
+    assert routine_encode(full) == .Some(851_550_479u64)
+}
+
+test "routine encode decode round trips valid range" {
+    let base = routine_default(0u64)
+    let extremes = Routine {
+        enabled: true,
+        day: 9u64,
+        hour: 23u64,
+        minute: 55u64,
+        duration: 720u64,
+        mode: 4u64,
+        lower: 90u64,
+        upper: 100u64,
+        hot: 45u64,
+    }
+    let minimum = Routine {
+        enabled: false,
+        day: 0u64,
+        hour: 0u64,
+        minute: 0u64,
+        duration: 30u64,
+        mode: 0u64,
+        lower: 20u64,
+        upper: 50u64,
+        hot: 30u64,
+    }
+    routine_test_roundtrip(extremes)
+    routine_test_roundtrip(minimum)
+    assert routine_encode(minimum) == .Some(425_779_200u64)
+    assert routine_encode(extremes) == .Some(851_558_399u64)
+    for slot in 0..3u64 {
+        routine_test_roundtrip(routine_default(slot))
+        let .Some(on) = routine_edit(routine_default(slot), 0i64, 1i64) else {
+            assert false
+            return
+        }
+        routine_test_roundtrip(on)
+    }
+    for i in 0..10u64 {
+        let .Some(edited) = routine_edit(base, 1i64, i.to_i64()) else {
+            assert false
+            return
+        }
+        routine_test_roundtrip(edited)
+    }
+    for i in 0..24u64 {
+        let .Some(edited) = routine_edit(base, 2i64, i.to_i64()) else {
+            assert false
+            return
+        }
+        routine_test_roundtrip(edited)
+    }
+    for i in 0..12u64 {
+        let .Some(edited) = routine_edit(base, 3i64, i.to_i64()) else {
+            assert false
+            return
+        }
+        routine_test_roundtrip(edited)
+    }
+    for i in 0..7u64 {
+        let .Some(edited) = routine_edit(base, 4i64, i.to_i64()) else {
+            assert false
+            return
+        }
+        routine_test_roundtrip(edited)
+    }
+    for i in 0..4u64 {
+        let .Some(edited) = routine_edit(base, 5i64, i.to_i64()) else {
+            assert false
+            return
+        }
+        routine_test_roundtrip(edited)
+        let .Some(maxed) = routine_edit(edited, 4i64, if edited.mode == 1u64 { 2i64 } else if edited.mode == 2u64 { 4i64 } else { 6i64 }) else {
+            assert false
+            return
+        }
+        routine_test_roundtrip(maxed)
+    }
+    for i in 0..15u64 {
+        let .Some(edited) = routine_edit(base, 6i64, i.to_i64()) else {
+            assert false
+            return
+        }
+        routine_test_roundtrip(edited)
+    }
+    for i in 0..11u64 {
+        let .Some(edited) = routine_edit(base, 7i64, i.to_i64()) else {
+            assert false
+            return
+        }
+        routine_test_roundtrip(edited)
+    }
+    for i in 0..16u64 {
+        let .Some(edited) = routine_edit(base, 8i64, i.to_i64()) else {
+            assert false
+            return
+        }
+        routine_test_roundtrip(edited)
+    }
+}
+
+test "routine encode rejects invalid routines" {
+    let base = routine_default(0u64)
+    let bad_day = base
+    bad_day.day = 10u64
+    assert routine_encode(bad_day) == .None
+    let bad_hour = base
+    bad_hour.hour = 24u64
+    assert routine_encode(bad_hour) == .None
+    let bad_minute_hi = base
+    bad_minute_hi.minute = 60u64
+    assert routine_encode(bad_minute_hi) == .None
+    let bad_minute_step = base
+    bad_minute_step.minute = 7u64
+    assert routine_encode(bad_minute_step) == .None
+    let bad_minute_56 = base
+    bad_minute_56.minute = 56u64
+    assert routine_encode(bad_minute_56) == .None
+    let bad_duration = base
+    bad_duration.duration = 90u64
+    assert routine_encode(bad_duration) == .None
+    let zero_duration = base
+    zero_duration.duration = 0u64
+    assert routine_encode(zero_duration) == .None
+    let topup_too_long = base
+    topup_too_long.mode = 1u64
+    topup_too_long.duration = 240u64
+    assert routine_encode(topup_too_long) == .None
+    let discharge_too_long = base
+    discharge_too_long.mode = 2u64
+    discharge_too_long.duration = 480u64
+    assert routine_encode(discharge_too_long) == .None
+    let bad_mode3 = base
+    bad_mode3.mode = 3u64
+    assert routine_encode(bad_mode3) == .None
+    let bad_mode5 = base
+    bad_mode5.mode = 5u64
+    assert routine_encode(bad_mode5) == .None
+    let low_below = base
+    low_below.lower = 15u64
+    assert routine_encode(low_below) == .None
+    let low_above = base
+    low_above.lower = 95u64
+    low_above.upper = 100u64
+    assert routine_encode(low_above) == .None
+    let low_step = base
+    low_step.lower = 72u64
+    low_step.upper = 85u64
+    assert routine_encode(low_step) == .None
+    let high_below = base
+    high_below.upper = 45u64
+    high_below.lower = 20u64
+    assert routine_encode(high_below) == .None
+    let high_above = base
+    high_above.upper = 105u64
+    assert routine_encode(high_above) == .None
+    let high_step = base
+    high_step.upper = 83u64
+    assert routine_encode(high_step) == .None
+    let too_close = base
+    too_close.lower = 80u64
+    too_close.upper = 80u64
+    assert routine_encode(too_close) == .None
+    let reversed = base
+    reversed.lower = 85u64
+    reversed.upper = 80u64
+    assert routine_encode(reversed) == .None
+    let hot_low = base
+    hot_low.hot = 29u64
+    assert routine_encode(hot_low) == .None
+    let hot_high = base
+    hot_high.hot = 46u64
+    assert routine_encode(hot_high) == .None
+}
+
+test "routine decode rejects malformed and noncanonical codes" {
+    let base_code = 425_779_200u64
+    assert routine_decode(-1i64) == .None
+    assert routine_decode(0i64) == .None
+    assert routine_decode(-42i64) == .None
+    assert routine_decode((base_code - 1u64).to_i64()) == .None
+    assert routine_decode((base_code * 2u64).to_i64()) == .None
+    assert routine_decode((base_code * 2u64 + 123u64).to_i64()) == .None
+    assert routine_decode(9_223_372_036_854_775_807i64) == .None
+    let .Some(minimum) = routine_decode(base_code.to_i64()) else {
+        assert false
+        return
+    }
+    assert !minimum.enabled && minimum.day == 0u64 && minimum.hour == 0u64
+    assert minimum.minute == 0u64 && minimum.duration == 30u64 && minimum.mode == 0u64
+    assert minimum.lower == 20u64 && minimum.upper == 50u64 && minimum.hot == 30u64
+    assert routine_decode((base_code * 2u64 - 1u64).to_i64()) == .Some(Routine {
+        enabled: true,
+        day: 9u64,
+        hour: 23u64,
+        minute: 55u64,
+        duration: 720u64,
+        mode: 4u64,
+        lower: 90u64,
+        upper: 100u64,
+        hot: 45u64,
+    })
+    // Payload digits use weights hot=1, upper=16, lower=176, mode=2640,
+    // duration=10560 in the first five slots.
+    let bad_threshold = base_code + 14u64 * 176u64
+    assert routine_decode(bad_threshold.to_i64()) == .None
+    let bad_threshold2 = base_code + 10u64 * 176u64
+    assert routine_decode(bad_threshold2.to_i64()) == .None
+    let bad_topup = base_code + 6u64 * 10_560u64 + 1u64 * 2_640u64
+    assert routine_decode(bad_topup.to_i64()) == .None
+    let bad_discharge = base_code + 5u64 * 10_560u64 + 2u64 * 2_640u64
+    assert routine_decode(bad_discharge.to_i64()) == .None
+    let bad_topup_240 = base_code + 3u64 * 10_560u64 + 1u64 * 2_640u64
+    assert routine_decode(bad_topup_240.to_i64()) == .None
+    let max_discharge = base_code + 4u64 * 10_560u64 + 2u64 * 2_640u64
+    let .Some(md) = routine_decode(max_discharge.to_i64()) else {
+        assert false
+        return
+    }
+    assert md.mode == 2u64 && md.duration == 360u64
+    let max_heat = base_code + 6u64 * 10_560u64 + 3u64 * 2_640u64
+    let .Some(mh) = routine_decode(max_heat.to_i64()) else {
+        assert false
+        return
+    }
+    assert mh.mode == 4u64 && mh.duration == 720u64
+    let max_topup = base_code + 2u64 * 10_560u64 + 1u64 * 2_640u64
+    let .Some(mt) = routine_decode(max_topup.to_i64()) else {
+        assert false
+        return
+    }
+    assert mt.mode == 1u64 && mt.duration == 120u64
+}
+
+test "routine overlaps requires both routines enabled" {
+    let on = routine_test_on(0u64, 10u64, 0u64, 60u64, 0u64)
+    let off = routine_test_off(0u64, 10u64, 0u64, 60u64, 0u64)
+    assert routine_overlaps(on, on)
+    assert !routine_overlaps(on, off)
+    assert !routine_overlaps(off, on)
+    assert !routine_overlaps(off, off)
+    let other = routine_test_on(0u64, 12u64, 0u64, 30u64, 0u64)
+    assert !routine_overlaps(on, other)
+    assert !routine_overlaps(other, on)
+}
+
+test "routine overlaps uses half-open touching boundaries" {
+    let a = routine_test_on(0u64, 10u64, 0u64, 60u64, 0u64)
+    let after = routine_test_on(0u64, 11u64, 0u64, 30u64, 0u64)
+    assert !routine_overlaps(a, after)
+    assert !routine_overlaps(after, a)
+    let before = routine_test_on(0u64, 9u64, 30u64, 30u64, 0u64)
+    assert !routine_overlaps(a, before)
+    assert !routine_overlaps(before, a)
+    let tail = routine_test_on(0u64, 10u64, 30u64, 30u64, 0u64)
+    assert routine_overlaps(a, tail)
+    assert routine_overlaps(tail, a)
+    let head = routine_test_on(0u64, 9u64, 45u64, 30u64, 0u64)
+    assert routine_overlaps(a, head)
+    assert routine_overlaps(head, a)
+    let inside = routine_test_on(0u64, 10u64, 55u64, 30u64, 0u64)
+    assert routine_overlaps(a, inside)
+    let broad = routine_test_on(0u64, 9u64, 30u64, 120u64, 0u64)
+    assert routine_overlaps(a, broad)
+    let touching_right = routine_test_on(0u64, 12u64, 0u64, 30u64, 0u64)
+    assert !routine_overlaps(broad, touching_right)
+    let touching_left = routine_test_on(0u64, 9u64, 0u64, 30u64, 0u64)
+    assert !routine_overlaps(broad, touching_left)
+    let gap = routine_test_on(0u64, 11u64, 30u64, 30u64, 0u64)
+    assert !routine_overlaps(a, gap)
+}
+
+test "routine overlaps crosses midnight and week wrap" {
+    let sunday_night = routine_test_on(1u64, 23u64, 30u64, 60u64, 0u64)
+    let monday_start = routine_test_on(2u64, 0u64, 0u64, 30u64, 0u64)
+    assert routine_overlaps(sunday_night, monday_start)
+    assert routine_overlaps(monday_start, sunday_night)
+    let monday_touch = routine_test_on(2u64, 0u64, 30u64, 30u64, 0u64)
+    assert !routine_overlaps(sunday_night, monday_touch)
+    assert !routine_overlaps(monday_touch, sunday_night)
+    let monday_late = routine_test_on(2u64, 0u64, 35u64, 30u64, 0u64)
+    assert !routine_overlaps(sunday_night, monday_late)
+    let monday_overlap = routine_test_on(2u64, 0u64, 25u64, 30u64, 0u64)
+    assert routine_overlaps(sunday_night, monday_overlap)
+    let sunday_before = routine_test_on(1u64, 22u64, 30u64, 60u64, 0u64)
+    assert !routine_overlaps(sunday_night, sunday_before)
+    let sunday_into = routine_test_on(1u64, 22u64, 35u64, 60u64, 0u64)
+    assert routine_overlaps(sunday_night, sunday_into)
+
+    let saturday_night = routine_test_on(7u64, 23u64, 30u64, 60u64, 0u64)
+    let sunday_start = routine_test_on(1u64, 0u64, 0u64, 30u64, 0u64)
+    assert routine_overlaps(saturday_night, sunday_start)
+    let sunday_touch = routine_test_on(1u64, 0u64, 30u64, 30u64, 0u64)
+    assert !routine_overlaps(saturday_night, sunday_touch)
+    let sunday_late = routine_test_on(1u64, 0u64, 25u64, 30u64, 0u64)
+    assert routine_overlaps(saturday_night, sunday_late)
+    let sunday_early = routine_test_on(1u64, 0u64, 0u64, 60u64, 0u64)
+    let saturday_end_touch = routine_test_on(7u64, 23u64, 0u64, 60u64, 0u64)
+    assert !routine_overlaps(sunday_early, saturday_end_touch)
+    let saturday_wrap = routine_test_on(7u64, 23u64, 5u64, 60u64, 0u64)
+    assert routine_overlaps(sunday_early, saturday_wrap)
+    let daily_midnight = routine_test_on(0u64, 0u64, 0u64, 30u64, 0u64)
+    assert routine_overlaps(saturday_night, daily_midnight)
+    let weekday_midnight = routine_test_on(8u64, 0u64, 0u64, 30u64, 0u64)
+    assert routine_overlaps(sunday_night, weekday_midnight)
+    let weekend_midnight = routine_test_on(9u64, 0u64, 0u64, 30u64, 0u64)
+    assert !routine_overlaps(sunday_night, weekend_midnight)
+    let weekend_sunday = routine_test_on(9u64, 0u64, 15u64, 30u64, 0u64)
+    assert routine_overlaps(saturday_night, weekend_sunday)
+    assert !routine_overlaps(sunday_night, routine_test_on(7u64, 23u64, 30u64, 60u64, 0u64))
+}
+
+test "routine overlaps handles day groups and long windows" {
+    for day in 0..10u64 {
+        for weekday in 1u64..=7u64 {
+            let a = routine_test_on(day, 10u64, 0u64, 60u64, 0u64)
+            let b = routine_test_on(weekday, 10u64, 0u64, 30u64, 0u64)
+            if routine_day_matches(day, weekday) {
+                assert routine_overlaps(a, b)
+                assert routine_overlaps(b, a)
+            } else {
+                assert !routine_overlaps(a, b)
+                assert !routine_overlaps(b, a)
+            }
+        }
+    }
+    let weekdays = routine_test_on(8u64, 10u64, 0u64, 30u64, 0u64)
+    let weekends_sat = routine_test_on(9u64, 10u64, 0u64, 30u64, 0u64)
+    assert !routine_overlaps(weekdays, weekends_sat)
+    let friday_night = routine_test_on(8u64, 23u64, 30u64, 60u64, 0u64)
+    let saturday_midnight = routine_test_on(9u64, 0u64, 0u64, 30u64, 0u64)
+    assert routine_overlaps(friday_night, saturday_midnight)
+    let saturday_touch = routine_test_on(9u64, 0u64, 30u64, 30u64, 0u64)
+    assert !routine_overlaps(friday_night, saturday_touch)
+    let saturday_overlap = routine_test_on(9u64, 0u64, 25u64, 30u64, 0u64)
+    assert routine_overlaps(friday_night, saturday_overlap)
+
+    let long_sunday = routine_test_on(1u64, 18u64, 0u64, 720u64, 0u64)
+    assert routine_overlaps(long_sunday, routine_test_on(2u64, 5u64, 30u64, 30u64, 0u64))
+    assert routine_overlaps(long_sunday, routine_test_on(2u64, 5u64, 55u64, 30u64, 0u64))
+    assert !routine_overlaps(long_sunday, routine_test_on(2u64, 6u64, 0u64, 30u64, 0u64))
+    assert routine_overlaps(long_sunday, long_sunday)
+    let long_saturday = routine_test_on(7u64, 18u64, 0u64, 720u64, 0u64)
+    assert routine_overlaps(long_saturday, routine_test_on(1u64, 5u64, 30u64, 30u64, 0u64))
+    assert routine_overlaps(long_saturday, routine_test_on(1u64, 0u64, 0u64, 30u64, 0u64))
+    assert !routine_overlaps(long_saturday, routine_test_on(1u64, 6u64, 0u64, 30u64, 0u64))
+
+    let evening = routine_test_on(0u64, 22u64, 0u64, 720u64, 0u64)
+    assert routine_overlaps(evening, routine_test_on(0u64, 9u64, 30u64, 30u64, 0u64))
+    assert !routine_overlaps(evening, routine_test_on(0u64, 10u64, 0u64, 30u64, 0u64))
+    assert routine_overlaps(evening, routine_test_on(0u64, 21u64, 35u64, 30u64, 0u64))
+    assert !routine_overlaps(evening, routine_test_on(0u64, 21u64, 30u64, 30u64, 0u64))
+    assert !routine_overlaps(evening, routine_test_on(0u64, 10u64, 5u64, 30u64, 0u64))
+}

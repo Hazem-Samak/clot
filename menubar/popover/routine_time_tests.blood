@@ -1,0 +1,107 @@
+namespace clot
+
+priv fn routine_monday() -> Routine {
+    Routine { enabled: true, day: 2, hour: 23, minute: 30, duration: 60, mode: 0, lower: 65, upper: 85, hot: 37 }
+}
+
+priv const MONDAY_LATE: u64 = 4 * 1440 + 1410
+
+test "local minutes handle offsets across midnight and reject missing clocks" {
+    assert local_minutes(0, 0) == 0
+    assert local_minutes(5 * 1440 * ROUTINE_MINUTE_NS, -1800) == MONDAY_LATE
+    assert local_minutes(4 * 1440 * ROUTINE_MINUTE_NS, 19800) == 4 * 1440 + 330
+    assert local_minutes(5 * 1440 * ROUTINE_MINUTE_NS, 50401) == 0
+}
+
+test "only the scheduled weekday starts a guide" {
+    let a = routine_monday()
+    assert routine_due(a, MONDAY_LATE)
+    assert !routine_due(a, MONDAY_LATE + 1440)
+    assert !routine_due(a, MONDAY_LATE - 1)
+    assert routine_due(a, MONDAY_LATE + 7 * 1440)
+}
+
+test "launch wake and missed starts do not catch up" {
+    let slots = [routine_monday(), routine_default(1), routine_default(2)]
+    for prior in [0u64, MONDAY_LATE - 2, MONDAY_LATE, MONDAY_LATE + 1] {
+        let seen = prior
+        assert routine_take(slots, mut seen, MONDAY_LATE, true, true).is_none()
+        assert seen >= MONDAY_LATE
+    }
+}
+
+test "manual sessions and pending reviews consume their minute without a late start" {
+    let slots = [routine_default(0), routine_monday(), routine_default(2)]
+    let seen = MONDAY_LATE - 1
+    assert routine_take(slots, mut seen, MONDAY_LATE, false, true).is_none()
+    assert routine_take(slots, mut seen, MONDAY_LATE, true, true).is_none()
+    assert routine_take(slots, mut seen, MONDAY_LATE + 1, true, true).is_none()
+}
+
+test "stopping a guide or repeating a local hour never replays it" {
+    let slots = [routine_default(0), routine_default(1), routine_monday()]
+    let seen = MONDAY_LATE - 1
+    assert routine_take(slots, mut seen, MONDAY_LATE, true, false) == .Some(2u64)
+    assert routine_take(slots, mut seen, MONDAY_LATE - 60, true, true).is_none()
+    assert routine_take(slots, mut seen, MONDAY_LATE, true, true).is_none()
+    seen = MONDAY_LATE + 7 * 1440 - 1
+    assert routine_take(slots, mut seen, MONDAY_LATE + 7 * 1440, true, true) == .Some(2u64)
+}
+
+test "Heat Monitor needs supported readings" {
+    let a = routine_monday()
+    a.mode = 4
+    let slots = [a, routine_default(1), routine_default(2)]
+    let seen = MONDAY_LATE - 1
+    assert routine_take(slots, mut seen, MONDAY_LATE, true, false).is_none()
+    seen = MONDAY_LATE - 1
+    assert routine_take(slots, mut seen, MONDAY_LATE, true, true) == .Some(0u64)
+}
+
+test "cross-midnight guide ends on the first wall or elapsed deadline" {
+    let a = routine_monday()
+    let run = RoutineRun { slot: 0, start: MONDAY_LATE, stamp: 100 }
+    assert routine_live(run, a, MONDAY_LATE + 59, 100 + 59 * ROUTINE_MINUTE_NS)
+    assert !routine_live(run, a, MONDAY_LATE + 60, 100 + 59 * ROUTINE_MINUTE_NS)
+    assert !routine_live(run, a, MONDAY_LATE + 1, 100 + 60 * ROUTINE_MINUTE_NS)
+    assert !routine_live(run, a, MONDAY_LATE - 1, 101)
+    assert !routine_live(run, a, MONDAY_LATE, 99)
+    a.enabled = false
+    assert !routine_live(run, a, MONDAY_LATE, 101)
+}
+
+test "all four modes reuse the real guided session settings and safety bounds" {
+    let a = routine_monday()
+    for mode in [0u64, 1, 2, 4] {
+        a.mode = mode
+        let .Some(run) = routine_start(a, 123) else { assert false; return }
+        assert run.lower == 65 && run.upper == 85 && run.hot == 37
+        assert run.mode == (match mode { 0 => CoachMode.Sailing, 1 => CoachMode.TopUp, 2 => CoachMode.Discharge, _ => CoachMode.Heat })
+    }
+    a.mode = 3
+    assert routine_start(a, 123).is_none()
+    a.mode = 2
+    a.lower = 15
+    assert routine_start(a, 123).is_none()
+}
+
+test "conflicts include a window spanning consecutive days" {
+    let a = routine_monday()
+    let b = a
+    b.day = 3
+    b.hour = 0
+    b.minute = 25
+    assert routine_conflict([a, routine_default(1), b])
+    b.minute = 30
+    assert !routine_conflict([a, routine_default(1), b])
+}
+
+test "next start labels advance over midnight and by a week" {
+    provide { std.mem.Arena } {
+        let a = routine_monday()
+        assert routine_next(a, MONDAY_LATE - 1) == "Next · today at 23:30"
+        assert routine_next(a, MONDAY_LATE) == "Next · Monday at 23:30"
+        assert routine_next(a, MONDAY_LATE - 1440) == "Next · tomorrow at 23:30"
+        assert routine_clock(MONDAY_LATE + 60) == "00:30"
+    }
+}

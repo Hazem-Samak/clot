@@ -540,7 +540,7 @@ priv fn preferences_view(target: Obj, theme: i64, menu_display: MenuBarDisplay, 
     let done_top = PREFS_HEIGHT - PREFS_FOOTER_BOTTOM - done_h
     let done_x = PREFS_CARD_X + PREFS_CARD_W - done_w
     let .Some(sessions) = pop_footer_button("Charging Sessions…", "bolt.circle", target, ClotSys.sel_register_name(c"clotCoachOpen:"), font_button, pal.text_primary, "g", "Charging Sessions", "Open guided charging sessions (⌘G). You control charging.") else { return .None }
-    let .Some(plans) = pop_footer_button("Schedules…", "calendar", target, ClotSys.sel_register_name(c"clotPlanOpen:"), font_button, pal.text_primary, "j", "Schedules", "Manage scheduled charging reminders (⌘J).") else { return .None }
+    let .Some(plans) = pop_footer_button("Schedules…", "calendar", target, ClotSys.sel_register_name(c"clotPlanOpen:"), font_button, pal.text_primary, "j", "Schedules", "Manage charging reminders and recurring guides (⌘J).") else { return .None }
     let .Some(alerts) = pop_footer_button(PREFS_ALERTS_TITLE, "bell", target, ClotSys.sel_register_name(c"clotAlerts:"), font_button, pal.text_primary, "n", PREFS_ALERTS_A11Y, PREFS_ALERTS_HELP) else { return .None }
     let alerts_w = pref_at_least(pref_measure_width(alerts, PREFS_ALERTS_FALLBACK_W), PREFS_ALERTS_FALLBACK_W)
     let .Some(battery_info) = pop_footer_button(PREFS_BATTERY_TITLE, "", target, ClotSys.sel_register_name(c"clotBatteryInfo:"), font_button, pal.text_primary, "b", PREFS_BATTERY_A11Y, PREFS_BATTERY_HELP) else { return .None }

@@ -5,6 +5,7 @@ namespace clot
 @derive(Copy)
 priv struct Surface {
     coaching: Coaching,
+    routines: Routines,
     pop: Obj,
     settings: Obj,
     alerts: Obj,
@@ -51,6 +52,7 @@ priv struct Surface {
 priv fn empty_surface() -> Surface {
     Surface {
         coaching: empty_coaching(),
+        routines: empty_routines(),
         chart: null_obj(), hours: 6, show_load: false, samples: std.ffi.Ptr.null<u8>(),
         charge_trend: empty_charge_trend(),
         cycles: empty_cycles(), power: no_power_snapshot(), power_time: .None, live_load: .None,
@@ -77,6 +79,11 @@ priv fn release_surface(s: Surface, observer: Obj) needs { PopSys, ClotSys } {
         if s.insights.raw != 0 {
             PopSys.cancel_timer(PopSys.base_class(), observer, ClotSys.sel_register_name(c"clotInsightsExpire:").raw, s.insights)
         }
+    }
+    cancel_routines(observer)
+    if s.routines.window.raw != 0 {
+        PopSys.dismiss(s.routines.window)
+        ClotSys.objc_release(s.routines.window)
     }
     cancel_coach_tick(observer, s.coaching.window)
     if s.coaching.window.raw != 0 {
@@ -122,6 +129,7 @@ priv fn install_surface(cls: Obj) -> bool needs { PopSys, ClotSys } {
         c"clotPowerInterval:", c"clotPowerTick:", c"clotPowerStop:",
         c"clotAlerts:", c"clotAlertKey:", c"clotAlertStatus:", c"clotLowAlert:", c"clotLimitAlert:",
         c"clotReminder:", c"clotReminderDay:", c"clotReminderTarget:", c"clotReminderHour:", c"clotReminderMinute:", c"clotReminderStatus:",
+        c"clotRoutineOpen:", c"clotRoutineEdit:", c"clotRoutineDone:", c"clotRoutineTick:",
         c"clotCoachOpen:", c"clotCoachMode:", c"clotCoachLow:", c"clotCoachHigh:", c"clotCoachHot:", c"clotCoachToggle:", c"clotCoachDone:", c"clotCoachAlerts:", c"clotCoachEnable:", c"clotCoachTick:",
         c"clotPlanOpen:", c"clotPlanDone:", c"clotPlanSystem:", c"clotPlanToggle:", c"clotPlanDay:", c"clotPlanHour:",
         c"clotPlanMinute:", c"clotPlanAction:", c"clotPlanStatus:", c"clotPlanKey:",
@@ -380,6 +388,7 @@ priv fn surface_fallback(p: Platform) needs { ClotSys, PopSys } {
 priv fn update_surface(ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, OverviewSys, SettingsSys, DetailSys, PowerSourcesSys, std.Unsafe } {
     let p = read_platform(ptr)
     if !p.alive { return }
+    provide { std.mem.Arena } { repaint_routine(p) }
     if p.surface.coaching.window.raw != 0 {
         if !coach_running(p.surface.coaching) { cancel_coach_tick(p.observer, p.surface.coaching.window) }
         if PopSys.window_visible(p.surface.coaching.window) {
@@ -767,6 +776,12 @@ fn surface_action_imp(this: std.ffi.Ptr<u8>, cmd: Sel, sender: Obj) {
         if !p.alive { return }
         if cmd.raw == ClotSys.sel_register_name(c"clotOpen:").raw {
             surface_open(ptr, sender, false, 0)
+        } else if cmd.raw == ClotSys.sel_register_name(c"clotRoutineTick:").raw {
+            if sender.raw == p.observer.raw { routine_tick(ptr) }
+        } else if cmd.raw == ClotSys.sel_register_name(c"clotRoutineOpen:").raw ||
+                cmd.raw == ClotSys.sel_register_name(c"clotRoutineEdit:").raw ||
+                cmd.raw == ClotSys.sel_register_name(c"clotRoutineDone:").raw {
+            routine_action(ptr, cmd, sender)
         } else if cmd.raw == ClotSys.sel_register_name(c"clotCoachMode:").raw ||
                 cmd.raw == ClotSys.sel_register_name(c"clotCoachLow:").raw ||
                 cmd.raw == ClotSys.sel_register_name(c"clotCoachHigh:").raw ||
