@@ -7,6 +7,9 @@ drain, system sleep/wake cycles or every timer event. It excludes any
 separate helper process. No elevated privileges or extra permissions
 are needed.
 
+Add `--resources` to compare process CPU and memory with Power Flow
+closed and open. The default mode reports idle wakeups only.
+
 ## During a supervised run
 
 1. Use a separately approved test session. Record the source commit,
@@ -43,17 +46,58 @@ For comparisons, repeat with the same conditions, sample length and
 refresh setting. Investigate reproducible differences across multiple
 runs. There is no universal pass threshold.
 
+## Measuring CPU and memory with `--resources`
+
+Use the same supervised setup and pass `--resources` before the PID:
+
+```sh
+./docs/fixtures/sample-idle.sh --resources 1234 "/Applications/Clot.app"
+```
+
+A successful run prints the wakeup aggregates plus separate CPU and
+memory aggregates:
+
+```text
+samples=12 idle_wakeups=9 peak_interval=3 cpu_percent_avg=1.25 cpu_percent_peak=4.50 memory_mib_avg=45.67 memory_mib_peak=46.00
+```
+
+In this **illustrative** result:
+
+- `samples`, `idle_wakeups` and `peak_interval` are the same idle
+  wakeup metrics as the default mode. `peak_interval` is the highest
+  idle wakeup count in one interval.
+- `cpu_percent_avg` and `cpu_percent_peak` are the average and highest
+  `top` `%CPU` readings over the twelve measured intervals. In delta
+  mode `%CPU` covers usage since the previous sample. A multithreaded
+  process can exceed 100%.
+- `memory_mib_avg` and `memory_mib_peak` are the average and highest
+  `top` `MEM` physical memory footprint readings over the twelve
+  measured samples, converted to MiB using 1024-based units. Memory is
+  a point-in-time reading. The parser ignores a trailing `+` or `-`
+  change indicator on `MEM`.
+
+For a supervised comparison, collect a minute with the popover and
+Power Flow closed. Open Power Flow, close the popover, allow the graph
+to settle and repeat. Keep the power source, workload and refresh
+setting fixed. Repeat in reverse order to check for drift. Record a
+failed sample as **unavailable**. The script prints no partial metrics.
+
 ## How the check works
 
 `top -c d` reports deltas between samples. The script requests 13 samples
 five seconds apart and drops the first row, which has no preceding
-interval. It expects one matching `PID IDLEW` row per sample. A missing
-or malformed row invalidates the result. A wall-clock check accepts
-59–65 seconds to allow scheduling and timestamp rounding. Short
-interruptions can still escape detection.
+interval. In the default mode it requests `-stats pid,idlew` and expects
+one matching `PID IDLEW` row per sample. With `--resources` it requests
+`-stats pid,idlew,cpu,mem` and expects one matching `PID IDLEW %CPU MEM`
+row per sample. Only the baseline may use `?` for CPU. The parser
+requires a nonnegative decimal CPU percentage for each interval and
+memory units of `B`, `K`, `M`, `G` or `T`. An unsupported header or
+malformed row invalidates the run. A wall-clock check accepts 59–65 seconds to allow
+scheduling and timestamp rounding. Short interruptions can still escape
+detection.
 
-Other macOS versions may format the columns differently or lack this
-counter. The sampler is separate from Clot and the builds.
+Other macOS versions may format the columns differently or lack these
+counters. The sampler is separate from Clot and the builds.
 Run the parser tests without observing any processes:
 
 ```sh
@@ -75,3 +119,6 @@ Some intervals with a running timer still reported zero idle wakeups.
 The counts depend on the rest of the system and cannot be used to infer
 timer frequency. These observations verify the sampling method on one
 Mac. No Clot instance was sampled in this experiment.
+
+The `--resources` parser has synthetic coverage only. The CPU and
+memory columns still need a supervised trial on the target macOS build.
