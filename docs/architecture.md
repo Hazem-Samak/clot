@@ -1,0 +1,48 @@
+# Clot architecture
+
+Two menu-bar targets share a Blood monitoring core. The root CLI takes one
+sample. Neither target needs a background daemon.
+
+| Area | Entry points and responsibility |
+| --- | --- |
+| CLI | `main.blood` calls the reader and formats Battery / Charging / External power through `report.blood`. |
+| Shared reader | `power_sources.blood` owns public IOPowerSources access; `battery.blood` validates and normalizes readings. |
+| Event loop | `menubar/platform.blood` owns AppKit, sources and timers; `state.blood` and `presentation.blood` keep transitions and display decisions testable. |
+| Monitor | `menubar/standard.blood`, `classic.blood` and `plain.blood` supply the read-only menu and stubs. |
+| Preview | `menubar/preview/` supplies shared settings and battery details; `menubar/popover/` owns the feature UI and models. |
+| Packaging | `menubar/build.sh` stages explicit file sets and verifies imports; `packaging/build-local.sh` verifies shipped bundle contents. |
+
+## Reading and display
+
+Process updates on the main thread. Coalesce bursts and discard completions
+from obsolete generations. Wake invalidates prior samples and refreshes the
+reader. Bounded retries recover missing data; manual refresh remains available.
+A missing percentage must not turn an earlier sample into a current one.
+Keep external power, charging and level separate.
+
+Preview's `surface.blood` coordinates UI and child tasks. `content.blood`
+builds the popover. Power Flow keeps a short in-memory timeline; its custom
+menu metric opts into additional reads. `history_store.blood` owns the codec,
+`history_io.blood` connects it to `history_file.m`. See [History](history-v2.md)
+for migration and conflict handling.
+
+## Charging
+
+The Preview parent checks host support and displays readings. Only its
+unprivileged `ClotLimit` sibling in `menubar/experimental/panel/` can request
+a saved-limit change through private PowerUI. The separate `ClotRegistration`
+reader runs a fixed read-only query and cannot supply a write request.
+`review_file.m` persists an interrupted review independently of History.
+
+Guides, estimates, alerts and schedules have no write authority. The
+[charging guide](charge-management.md) owns current behavior, consent and
+recovery. [Policy](../policy/README.md) is a disconnected simulation.
+[Controller](../controller/README.md) and [SMC](../smc/README.md) diagnostics
+remain outside both bundles.
+
+## Changing a boundary
+
+Review the staged file list, package manifest, native imports, child identities
+and `menubar/charge-boundary.awk` together. Check both targets with the
+[release verifier](testing.md#release). The import and string checks detect
+known regressions; they cannot establish hardware safety.

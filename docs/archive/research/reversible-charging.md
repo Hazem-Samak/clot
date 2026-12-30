@@ -1,3 +1,5 @@
+> **Historical record.** This document describes earlier builds and trials. Use [current charging and recovery guidance](../../charge-management.md) and [current tests](../../testing.md) for development. Links below refer to the [preserved source](https://github.com/Hazem-Samak/clot/blob/b65e386551bf492a5fdf92b61be1999d8decf79c/docs/reversible-charging.md).
+
 # Can a power assertion pause charging on Apple silicon?
 
 **Decision, 28 December 2026:** Keep power assertions out of Clot’s
@@ -41,5 +43,5 @@ This review used source and headers only. No assertion was created.
 A future control needs independent evidence of the owner, the actual
 charging state, and the outcome of cancellation or expiry after sleep
 or process exit. An assertion ID, its reported level and a saved limit
-cannot establish those facts. The [offline simulations](../policy/README.md#one-controller-at-a-time)
+cannot establish those facts. The [offline simulations](https://github.com/Hazem-Samak/clot/blob/b65e386551bf492a5fdf92b61be1999d8decf79c/policy/README.md#one-controller-at-a-time)
 assume explicit ownership evidence. They have no connection to macOS.

@@ -149,17 +149,11 @@ case " $* " in
     *" --test "*) exit 0 ;;
     *" --popover "*)
         app=build/Phase-10/Clot.app id=local.clot.menubar.preview10 ver=0.12.1 bld=121 limit=1 icon=1 registration=1 ;;
-    *" --preview "*)
-        app=build/Phase-9/Clot.app id=local.clot.menubar.preview9 ver=0.9.1 bld=91 limit=1 icon=0 ;;
-    *" --experimental "*)
-        app=build/Phase-8.6/Clot.app id=local.clot.menubar.preview86 ver=0.8.6 bld=86 limit=1 icon=0 ;;
     *)
         app=build/Clot.app id=local.clot.menubar ver=0.4.0 bld=4 limit=0 icon=1 ;;
 esac
 case " $* " in
     *" --popover "*) ;;
-    *" --preview "*) [ "${FIXTURE_REGISTRATION_OUTSIDE-}" = preview ] && registration=1 ;;
-    *" --experimental "*) [ "${FIXTURE_REGISTRATION_OUTSIDE-}" = experimental ] && registration=1 ;;
     *) [ "${FIXTURE_REGISTRATION_OUTSIDE-}" = 1 ] && registration=1 ;;
 esac
 rm -rf "$app"
@@ -300,26 +294,17 @@ for kind in symlink directory non-exec; do
 done
 verify_fail "standard bundle with ClotRegistration" "must not contain ClotRegistration" standard \
     FIXTURE_REGISTRATION_OUTSIDE=1
-if fixture_env FIXTURE_REGISTRATION_OUTSIDE=preview "$REPO2/packaging/build-local.sh" --offline --ci >"$WORK/ci-preview.log" 2>&1; then
-    fail "preview bundle with ClotRegistration should fail"
-fi
-grep -q 'must not contain ClotRegistration' "$WORK/ci-preview.log" || { cat "$WORK/ci-preview.log" >&2; fail "preview ClotRegistration refusal missing"; }
-if fixture_env FIXTURE_REGISTRATION_OUTSIDE=experimental "$REPO2/packaging/build-local.sh" --offline --ci >"$WORK/ci-experimental.log" 2>&1; then
-    fail "experimental bundle with ClotRegistration should fail"
-fi
-grep -q 'must not contain ClotRegistration' "$WORK/ci-experimental.log" || { cat "$WORK/ci-experimental.log" >&2; fail "experimental ClotRegistration refusal missing"; }
 if ! fixture_env "$REPO2/packaging/build-local.sh" --offline --ci >"$WORK/ci-positive.log" 2>&1; then
     cat "$WORK/ci-positive.log" >&2
-    fail "--ci should verify all four variants without stray ClotRegistration"
+    fail "--ci should verify both variants without stray ClotRegistration"
 fi
+[ "$(grep -c '^verified local ad-hoc bundle:' "$WORK/ci-positive.log")" = 2 ] || fail "expected exactly two bundles"
 for summary in \
     'local.clot.menubar 0.4.0/4, arm64, limit=0, registration=0, icon=1' \
-    'local.clot.menubar.preview10 0.12.1/121, arm64, limit=1, registration=1, icon=1' \
-    'local.clot.menubar.preview9 0.9.1/91, arm64, limit=1, registration=0, icon=0' \
-    'local.clot.menubar.preview86 0.8.6/86, arm64, limit=1, registration=0, icon=0'; do
+    'local.clot.menubar.preview10 0.12.1/121, arm64, limit=1, registration=1, icon=1'; do
     grep -Fq "$summary" "$WORK/ci-positive.log" || { cat "$WORK/ci-positive.log" >&2; fail "--ci summary missing: $summary"; }
 done
-pass "ClotRegistration mandatory only in popover and forbidden in standard/preview/experimental"
+pass "ClotRegistration mandatory only in popover and forbidden in standard"
 
 # Use the same complete command as the numeric positive fixture; vary one
 # property at a time, including output from a tool that exits unsuccessfully.

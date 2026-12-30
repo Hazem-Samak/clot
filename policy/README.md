@@ -1,6 +1,6 @@
 # Charging policy simulations
 
-This directory is a separate, isolated Blood package (`name: "policy"`, Blood 0.0.22). It has no entry point, no FFI, no dependencies and no executable. It does not call the reader, CLI, monitor, IOKit, CoreFoundation, SMC or any helper, and it has no hardware or command effects. The CLI and menu-bar apps exclude it. `./menubar/build.sh --test` runs all 147 tests in a separate temporary package.
+This directory is a separate, isolated Blood package (`name: "policy"`, Blood 0.0.22). It has no entry point, no FFI, no dependencies and no executable. It does not call the reader, CLI, monitor, IOKit, CoreFoundation, SMC or any helper, and it has no hardware or command effects. The CLI and menu-bar apps exclude it. `./menubar/build.sh --test` runs the policy tests in a separate temporary package.
 
 ```sh
 cd policy
@@ -64,7 +64,7 @@ These two policies see the same connected, fresh readings at normal temperature:
 
 Starting at 78% without either history gives `Unavailable`. A low reading
 while disconnected cannot release the hold. The [tests](policy_tests.blood)
-repeat the comparison at five ceilings. See [what macOS can control](../docs/standalone-charge-control.md#phase-124-sailing-mode).
+repeat the comparison at five ceilings. See [what macOS can control](../docs/archive/research/standalone-charge-control.md#phase-124-sailing-mode).
 
 ### Config
 
@@ -147,7 +147,7 @@ tests](completion_tests.blood) exercise these boundaries.
 
 These checks are local to one simulation. Nothing here identifies a real
 macOS session, proves that a request took effect or recovers control after a
-crash. See the [macOS assertion review](../docs/reversible-charging.md).
+crash. See the [macOS assertion review](../docs/archive/research/reversible-charging.md).
 
 ### Temporary Top Up
 

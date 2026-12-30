@@ -3,12 +3,12 @@
 This note closes the offline Phase 14 History v2 verification gaps: downgrade
 rejection fixture coverage, safe v1 upgrade coverage, and a repeatable release
 benchmark of the v2 codec. The coverage and benchmark sections here are
-synthetic and offline. The [Phase 20 session](phase-20-verification.md)
+synthetic and offline. The [Phase 20 session](archive/verification/phase-20-verification.md)
 checked a synthetic v1 upgrade, private backup and v2 restore on one Mac
-using a separate bundle ID; a later [follow-up](phase-20-verification.md#follow-up-damaged-and-unsupported-history)
+using a separate bundle ID; a later [follow-up](archive/verification/phase-20-verification.md#follow-up-damaged-and-unsupported-history)
 covered damaged and unknown-format files. Format details
 and storage/clearing guidance are in
-[menubar/README.md](../menubar/README.md#saved-history-0118);
+[menubar/README.md](../menubar/README.md#saved-history);
 the codec contract is in
 [history_store.blood](../menubar/popover/history_store.blood).
 
@@ -110,7 +110,7 @@ excludes file I/O, `fsync`/`rename`, app startup, AppKit, hardware battery
 and capacity reads, UI work and energy use. It is synthetic in-memory data on
 one host/toolchain and does not prove live app performance, memory behavior or
 persistence; the older v1 benchmark in
-[phase-13-verification.md](phase-13-verification.md) used a separate harness
+[phase-13-verification.md](archive/verification/phase-13-verification.md) used a separate harness
 and is not a direct comparison.
 
 ## Phase 19 copy and performance revision (26 December 2026)
@@ -323,8 +323,8 @@ stops if it cannot be removed (preserving `history.bin`), then attempts
 `history.bin`; a failed main removal may leave only `history.bin`. On success
 it also clears in-memory History, leaving exported CSV files and other manual
 backups until you delete them. See
-[menubar/README.md](../menubar/README.md#saved-history-0118) for clearing
+[menubar/README.md](../menubar/README.md#saved-history) for clearing
 details. The live session covered successful export, restart and clearing,
-and a [follow-up](phase-20-verification.md#follow-up-damaged-and-unsupported-history) covered damaged and unknown-format
+and a [follow-up](archive/verification/phase-20-verification.md#follow-up-damaged-and-unsupported-history) covered damaged and unknown-format
 files. Long-term persistence, backup conflicts and other recovery faults still
 need live verification.

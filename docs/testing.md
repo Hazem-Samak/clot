@@ -1,0 +1,71 @@
+# Testing Clot
+
+Run from the repository root on Apple silicon with Command Line Tools and
+Blood 0.0.22. Use synthetic data throughout. Avoid unfiltered root `blood test`:
+the scoped CLI stage deliberately excludes live bindings. The separate
+`battery_live_tests.blood.in` template stays outside discovery.
+
+## Quick
+
+Run the smallest relevant check while iterating:
+
+| Change | Command |
+| --- | --- |
+| State and presentation | `./menubar/build.sh --test menu` |
+| CLI formatting and policy | `./menubar/build.sh --test cli` |
+| Picker and review models | `./menubar/build.sh --test panel` |
+| Preview models, History, alerts and schedules | `./menubar/build.sh --test preview` |
+| Simulations | `./menubar/build.sh --test policy` |
+| Diagnostic and recovery models | `./menubar/build.sh --test controller` |
+| Website | `python3 site/check.py` |
+| Documentation | `python3 docs/check-links.py` |
+| Build wrapper | `./packaging/test-build-local.sh` |
+
+These Blood checks stage isolated packages and run both development and
+release tests. Add a focused native fixture when changing a bridge.
+See [layout](../menubar/popover/fixtures/layout/README.md) for AppKit checks
+and [SMC](../smc/README.md) for the separate offline diagnostics suite.
+
+## Full
+
+Run `./menubar/build.sh --test` for a completed app feature. This includes
+the groups above, synthetic registration, storage, panel, notification,
+History and other native fixtures. It does not run the website, packaging
+or layout checks. For UI changes run the layout fixture in both modes.
+
+The test harness counts named Blood declarations and checks the executed
+totals, failures, skips and refusals. Keep each `test "name"` declaration
+on its own line. Stage new files explicitly in `menubar/build.sh`; the suite
+compares source and staged counts. Check removed tests in code review.
+Keep run totals with the tested revision.
+
+## Release
+
+Review the proposed merge, including scripts. The verifier runs code with
+your permissions in a temporary archive. Use only trusted branches. With
+`base` and `head` set to the reviewed full commit IDs and the PR up to date:
+
+```sh
+tree=$(git merge-tree --write-tree "$base" "$head") &&
+  ./packaging/verify-local.sh "$tree"
+```
+
+Use the verifier from the reviewed PR checkout. This runs documentation,
+synthetic wakeup and registration checks, site validation, packaging fixtures,
+the full offline suite, both app builds and both layout modes. The final line
+must identify the verified tree. Hosted macOS is optional and manual.
+
+Record the IDs, result and Site status. Reuse a successful local run only
+within the same merge operation on the same Mac with unchanged tools and
+identical tree and expected parents. Verify Site on the merged revision
+separately. After an interruption or an environment change, verify the exact
+merge commit afresh. A different tree or unexpected parents require review.
+
+## Physical tests
+
+Keep live observations, charging changes, SMC probes, power transitions,
+permission prompts and login registration outside routine verification.
+Agree on a supervised plan, scope, stop conditions and independent recovery
+check first. A plan can cover a sequence of steps. Stop on an ambiguous
+result; a failed reply can follow a successful write. See
+[recovery](charge-management.md#if-a-change-is-unconfirmed).

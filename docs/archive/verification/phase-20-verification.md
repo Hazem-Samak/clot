@@ -1,3 +1,5 @@
+> **Historical record.** This document describes earlier builds and trials. Use [current charging and recovery guidance](../../charge-management.md) and [current tests](../../testing.md) for development. Links below refer to the [preserved source](https://github.com/Hazem-Samak/clot/blob/b65e386551bf492a5fdf92b61be1999d8decf79c/docs/phase-20-verification.md).
+
 # Phase 20: first launch and History on macOS
 
 On 26 December 2026, the 0.12.0 (120) popover preview exited before showing
@@ -15,7 +17,7 @@ A second launch captured `assertion_failed in clot:clot.present_window` at
 
 The fix checks for a popover before disabling animation and dismissing it.
 Window activation, Reduce Motion handling and presentation still run in both
-cases. The [offline fixture](../menubar/popover/fixtures/window-presentation/)
+cases. The [offline fixture](https://github.com/Hazem-Samak/clot/blob/b65e386551bf492a5fdf92b61be1999d8decf79c/menubar/popover/fixtures/window-presentation)
 builds the production function with fake services. Running it against the
 pre-fix function reproduced the assertion (exit 101). Both development and
 release runs passed with the fix, including the existing-popover case.
@@ -61,8 +63,8 @@ absent. No raw readings, screenshots or exported files are included here.
 
 The initial session did not exercise the normal bundle identity, notification
 delivery, login items, charge changes, sleep/wake, adapter transitions or
-other Mac and OS combinations. The [extended stability plan](compatibility-security.md#73-extended-supervised-stability-test-plan-proposal-requires-fresh-approval)
-requires separate approval. The [earlier 0.11.9 session](phase-13-verification.md)
+other Mac and OS combinations. The [extended stability plan](https://github.com/Hazem-Samak/clot/blob/b65e386551bf492a5fdf92b61be1999d8decf79c/docs/compatibility-security.md#73-extended-supervised-stability-test-plan-proposal-requires-fresh-approval)
+requires separate approval. The [earlier 0.11.9 session](https://github.com/Hazem-Samak/clot/blob/b65e386551bf492a5fdf92b61be1999d8decf79c/docs/phase-13-verification.md)
 records sleep/wake and reminder evidence for that build.
 
 ## Follow-up: damaged and unsupported History

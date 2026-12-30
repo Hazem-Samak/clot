@@ -34,7 +34,7 @@ You don’t need an Apple Developer account.
 
    **Experimental preview** — adds History, Trends and optional alerts.
    Monitoring works without enabling alerts or changing a charge limit.
-   [Charge controls](standalone-charge-control.md) are restricted to
+   [Charge controls](charge-management.md) are restricted to
    Mac16,12 on macOS 27.3 (26C62).
 
    ```sh
@@ -78,7 +78,7 @@ Login. Locally signed copies use this manual step. Use **–** to remove it.
 | Script missing | In Terminal, `cd` into the downloaded `clot` folder. Check that it contains `packaging/build-local.sh`. |
 | Architecture check fails | Use an Apple silicon Mac and a native Terminal session. Running under Rosetta can report `x86_64`. |
 | Blood missing or wrong version | Use the normal build for the verified temporary download, or put Blood 0.0.22 on your command path for `--offline`. |
-| Download, checksum or signature verification fails | Stop. Check the [pinned source and build requirements](../packaging/README.md#local-reviewed-source-build-free-no-apple-account). Don’t bypass verification, disable Gatekeeper or open a failed build. |
+| Download, checksum or signature verification fails | Stop. Check the [pinned source and build requirements](../packaging/README.md#build-requirements). Don’t bypass verification, disable Gatekeeper or open a failed build. |
 | No History or Settings | Check which `Clot.app` you opened. Only `build/Phase-10/Clot.app` has these features. |
 | History saving paused | Export any unsaved readings from Battery Info before quitting. Back up the files, then reopen one copy to retry. **Clear History** deletes saved data, including another copy’s changes. |
 
@@ -107,7 +107,7 @@ identifiers, terminal logs, screenshots of private data and History files.
 
 ## Remove Clot
 
-- If you enabled **Charge Reminder** (formerly **Daily Limit Reminder**), turn it off in **Settings →
+- Turn off scheduled sessions and reminders before removal. Resolve any [pending charge review](charge-management.md#if-a-change-is-unconfirmed). If you enabled **Charge Reminder** (formerly **Daily Limit Reminder**), turn it off in **Settings →
   Notifications…** before quitting. macOS can deliver it while Clot is
   closed. A saved charge limit can also persist. Check **System Settings →
   Battery → Charging** if you previously changed it.

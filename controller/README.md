@@ -22,7 +22,7 @@ needed to use the menu app or run the tests.
 A single `CFPreferencesCopyMultiple` requests `MCLFeatureState` and
 `mclLimitValue` in `com.apple.smartcharging.topoffprotection`, for
 the process's current user and any host. The scope and feature flag
-are based on [third-party observations](../docs/advanced-charging-research.md#2-configurable-charge-limits-below-80).
+are based on [third-party observations](../docs/archive/research/advanced-charging-research.md#2-configurable-charge-limits-below-80).
 This is a private schema. The diagnostic accepts only integer state 1
 and an integer target of 1–100. It does not synchronize or modify the
 store. The snapshot may be cached. Even a fresh matching preference
