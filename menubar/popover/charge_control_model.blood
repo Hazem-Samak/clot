@@ -31,8 +31,18 @@ priv fn registered_level(code: i32, reason: i64) -> Registration {
 
 // A deliberate comparison starts another read-only chain, bound to the
 // value the person saw. Its result lives outside the editable limit state.
+// Recovery variants are display-only diagnostics for an interrupted review.
 @derive(Copy, Eq)
-priv enum ComparisonView { Hidden, Matched(u64), Result(u64), Tracking75 }
+priv enum ComparisonView {
+    Hidden,
+    Matched(u64),
+    Result(u64),
+    Tracking75,
+    RecoveryReady,
+    RecoveryReading,
+    RecoveryFailed,
+    RecoveryResult(u64, Registration),
+}
 
 priv fn comparable_setting(saved: u64, power: ExternalPower) -> bool {
     power == .Connected && offered(saved) && saved < 100
@@ -82,7 +92,7 @@ priv fn checked_ac_limit(check: LimitComparison, saved: u64) -> bool {
 }
 
 priv fn publish_limit(prior: LimitComparison, next: LimitComparison, code: i32, reason: i64, valid: bool) -> u64 {
-    if !valid || prior.power == .Unknown { return 0 }
+    if !valid || prior.manual || next.manual || prior.power == .Unknown { return 0 }
     if prior.step == .Idle && next.step == .Idle {
         let value = read_result(code, reason)
         if (offered(value) && next.power != prior.power) || comparable_setting(value, prior.power) || reported_limit(value).is_some() { return 0 }
@@ -109,7 +119,7 @@ priv fn next_comparison(prior: LimitComparison, code: i32, reason: i64, power: E
             if offered(saved) { result.power = power }
             return result
         }
-        return LimitComparison { step: .Registration, saved, power, registration: .Unknown, manual: false }
+        return LimitComparison { step: .Registration, saved, power, registration: .Unknown, manual: prior.manual }
     }
     if reported_limit(prior.saved).is_none() && !comparable_setting(prior.saved, power) { return no_comparison() }
     let next = prior
@@ -303,4 +313,133 @@ priv fn ac_verify_can_publish(step: AcVerifyStep, removed: bool) -> bool {
 // Our own held marker must never look like an external recovery warning.
 priv fn review_marker_blocks(owned: bool, pending: i32) -> bool {
     !owned && pending != 0
+}
+
+// Recovery diagnostics are explicit, read-only checks while the review marker
+// blocks changes. The chain reuses next_comparison with a manual flag so no
+// value can ever be published as a current limit, target or alert.
+@derive(Copy, Eq)
+priv enum RecoveryPhase { Ready, Reading, Failed, Done, Hidden }
+
+@derive(Copy, Eq)
+priv struct RecoveryCheck {
+    phase: RecoveryPhase,
+    comparison: LimitComparison,
+    opened: u64,
+    reserved: bool,
+    saved: u64,
+}
+
+@derive(Copy, Eq)
+priv enum RecoveryAdvance { Registration, Saved, Done, Failed }
+
+priv struct RecoveryUpdate {
+    check: RecoveryCheck,
+    action: RecoveryAdvance,
+}
+
+priv fn recovery_request() -> LimitComparison {
+    LimitComparison { step: .Idle, saved: 0, power: .Connected, registration: .Unknown, manual: true }
+}
+
+priv fn no_recovery() -> RecoveryCheck {
+    RecoveryCheck { phase: .Ready, comparison: no_comparison(), opened: 0, reserved: false, saved: 0 }
+}
+
+priv fn hidden_recovery() -> RecoveryCheck {
+    RecoveryCheck { phase: .Hidden, comparison: no_comparison(), opened: 0, reserved: false, saved: 0 }
+}
+
+priv fn recovery_reading(started: u64) -> RecoveryCheck {
+    RecoveryCheck { phase: .Reading, comparison: recovery_request(), opened: started, reserved: true, saved: 0 }
+}
+
+priv fn recovery_failed(opened: u64) -> RecoveryCheck {
+    RecoveryCheck { phase: .Failed, comparison: no_comparison(), opened: opened, reserved: false, saved: 0 }
+}
+
+priv fn recovery_done(opened: u64, saved: u64, registration: Registration, comparison: LimitComparison) -> RecoveryCheck {
+    let result = comparison
+    result.registration = registration
+    RecoveryCheck { phase: .Done, comparison: result, opened, reserved: false, saved }
+}
+
+priv fn recovery_timed(check: RecoveryCheck) -> bool {
+    check.phase == .Reading || check.phase == .Failed || check.phase == .Done
+}
+
+priv fn recovery_expired(check: RecoveryCheck, now: u64) -> bool {
+    if check.phase == .Reading { return !limit_reader_current(check.opened, now) }
+    if check.phase == .Failed || check.phase == .Done { return !current_session(check.opened, now) }
+    false
+}
+
+priv fn recovery_eligible(guide: bool, blocked: bool, power: ExternalPower, fresh: bool, supported: bool) -> bool {
+    guide && blocked && power == .Connected && fresh && supported
+}
+
+priv fn recovery_comparison_view(
+    check: RecoveryCheck,
+    guide: bool,
+    blocked: bool,
+    power: ExternalPower,
+    fresh: bool,
+    supported: bool,
+    now: u64,
+) -> ComparisonView {
+    if !recovery_eligible(guide, blocked, power, fresh, supported) { return .Hidden }
+    if check.phase == .Ready { return .RecoveryReady }
+    if check.phase == .Hidden { return .Hidden }
+    if check.phase == .Reading {
+        return if limit_reader_current(check.opened, now) { .RecoveryReading } else { .Hidden }
+    }
+    if check.phase == .Failed {
+        return if current_session(check.opened, now) { .RecoveryFailed } else { .Hidden }
+    }
+    if !current_session(check.opened, now) || check.saved < 1u64 || check.saved > 99u64 { return .Hidden }
+    .RecoveryResult(check.saved, check.comparison.registration)
+}
+
+// Decode only a stable saved percentage 1..99. 100, invalid and unsupported
+// readings stay unavailable rather than becoming a review or alert value.
+priv fn recovery_saved_percent(encoded: u64) -> Option<u64> {
+    if reported_limit(encoded) is .Some(percent) {
+        if percent >= 1u64 && percent <= 99u64 { return .Some(percent) }
+        return .None
+    }
+    if offered(encoded) && encoded >= 1u64 && encoded <= 99u64 { return .Some(encoded) }
+    .None
+}
+
+// One completed child result advances the bounded saved -> registration ->
+// saved chain. Only a matching final saved read produces a display-only result.
+priv fn recovery_advance(
+    check: RecoveryCheck,
+    code: i32,
+    reason: i64,
+    power: ExternalPower,
+    valid: bool,
+) -> RecoveryUpdate {
+    let failed = RecoveryUpdate { check: recovery_failed(check.opened), action: .Failed }
+    if check.phase != .Reading || !check.reserved || !check.comparison.manual || !valid || power != .Connected { return failed }
+    let next = next_comparison(check.comparison, code, reason, power, true)
+    if check.comparison.step == .Idle && next.step == .Registration {
+        let updated = check
+        updated.comparison = next
+        return RecoveryUpdate { check: updated, action: .Registration }
+    }
+    if check.comparison.step == .Registration && next.step == .Confirm {
+        let updated = check
+        updated.comparison = next
+        return RecoveryUpdate { check: updated, action: .Saved }
+    }
+    if check.comparison.step == .Confirm && next.step == .Finished {
+        if recovery_saved_percent(next.saved) is .Some(percent) {
+            return RecoveryUpdate {
+                check: recovery_done(check.opened, percent, next.registration, next),
+                action: .Done,
+            }
+        }
+    }
+    failed
 }

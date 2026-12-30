@@ -58,7 +58,9 @@ from the production sources below (never `build/`), and removes it on exit.
   that the Settings shortcut has no Return key and that only the eligible
   unplugged view offers Review. In recovery, verify that a prior selection
   disappears and that the button opens Battery Settings on either power
-  source. The fixture checks the selector without opening System Settings.
+  source. Check that the optional recovery comparison remains separate
+  from both acknowledgement and editing. The fixture checks the
+  selector without opening System Settings.
 - **Notifications:** synthetic permission states, thresholds, charge range, supported and unavailable temperature alerts, charging alert
   controls, daily and weekly reminders, planned limits and time pickers. No permission request or delivery.
 - **Onboarding:** all five pages in light and dark: page title, wrapped body,

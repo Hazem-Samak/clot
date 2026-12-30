@@ -80,6 +80,7 @@ Login. Locally signed copies use this manual step. Use **–** to remove it.
 | Blood missing or wrong version | Use the normal build for the verified temporary download, or put Blood 0.0.28 on your command path for `--offline`. |
 | Download, checksum or signature verification fails | Stop. Check the [pinned source and build requirements](../packaging/README.md#build-requirements). Don’t bypass verification, disable Gatekeeper or open a failed build. |
 | No History or Settings | Check which `Clot.app` you opened. Only `build/Phase-10/Clot.app` has these features. |
+| Limit unconfirmed | [Check the saved limit](charge-management.md#if-a-change-is-unconfirmed) in Battery Settings. For a second reading, open Preview on AC and choose **⌘I → Check saved limit**. Leave the warning in place if you’re unsure. |
 | History saving paused | Export any unsaved readings from Battery Info before quitting. Back up the files, then reopen one copy to retry. **Clear History** deletes saved data, including another copy’s changes. |
 
 For a [public bug report](https://github.com/Hazem-Samak/clot/issues/new/choose),
@@ -88,6 +89,10 @@ identifiers, terminal logs, screenshots of private data and History files.
 [Report security problems privately](../SECURITY.md).
 
 ## Update Clot
+
+Finish any charge review before switching builds. If you see an unresolved
+warning, follow the [recovery steps](charge-management.md#if-a-change-is-unconfirmed).
+Keep `review.pending` in place. Older versions can ignore the warning.
 
 1. If you want a readable copy of preview data, choose **Battery Info… →
    Export CSV…** before quitting. A CSV can’t restore History. Quit all copies.

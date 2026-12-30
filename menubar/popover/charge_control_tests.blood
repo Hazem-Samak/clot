@@ -416,3 +416,138 @@ test "owned marker never blocks scheduled guide checks" {
     assert review_marker_blocks(false, -1)
     assert review_marker_blocks(false, 2)
 }
+
+test "recovery diagnostics require guide, blocked, fresh supported AC and expire" {
+    let ready = no_recovery()
+    let now = 1_000_000_000_000u64
+    assert ready.phase == .Ready && !ready.reserved && !recovery_timed(ready) && !recovery_expired(ready, now)
+    assert recovery_comparison_view(ready, true, true, .Connected, true, true, now) == .RecoveryReady
+    assert recovery_comparison_view(ready, false, true, .Connected, true, true, now) == .Hidden
+    assert recovery_comparison_view(ready, true, false, .Connected, true, true, now) == .Hidden
+    assert recovery_comparison_view(ready, true, true, .Disconnected, true, true, now) == .Hidden
+    assert recovery_comparison_view(ready, true, true, .Unknown, true, true, now) == .Hidden
+    assert recovery_comparison_view(ready, true, true, .Connected, false, true, now) == .Hidden
+    assert recovery_comparison_view(ready, true, true, .Connected, true, false, now) == .Hidden
+    assert recovery_eligible(true, true, .Connected, true, true)
+    assert !recovery_eligible(false, true, .Connected, true, true)
+    assert !recovery_eligible(true, false, .Connected, true, true)
+    assert !recovery_eligible(true, true, .Disconnected, true, true)
+    assert !recovery_eligible(true, true, .Connected, false, true)
+    assert !recovery_eligible(true, true, .Connected, true, false)
+
+    let reading = recovery_reading(now)
+    assert reading.phase == .Reading && reading.reserved && recovery_timed(reading)
+    assert recovery_comparison_view(reading, true, true, .Connected, true, true, now) == .RecoveryReading
+    assert recovery_comparison_view(reading, true, true, .Connected, false, true, now) == .Hidden
+    assert recovery_comparison_view(reading, true, true, .Connected, true, true, now + 9_999_999_999u64) == .RecoveryReading
+    assert recovery_comparison_view(reading, true, true, .Connected, true, true, now + 10_000_000_000u64) == .Hidden
+    assert !recovery_expired(reading, now + 9_999_999_999u64)
+    assert recovery_expired(reading, now + 10_000_000_000u64)
+
+    let failed = recovery_failed(now)
+    assert failed.phase == .Failed && !failed.reserved && recovery_timed(failed)
+    assert recovery_comparison_view(failed, true, true, .Connected, true, true, now) == .RecoveryFailed
+    assert recovery_comparison_view(failed, true, true, .Connected, true, true, now + 59_999_999_999u64) == .RecoveryFailed
+    assert recovery_comparison_view(failed, true, true, .Connected, true, true, now + 60_000_000_000u64) == .Hidden
+    assert recovery_expired(failed, now + 60_000_000_000u64)
+
+    let hidden = hidden_recovery()
+    assert hidden.phase == .Hidden && !hidden.reserved && !recovery_timed(hidden)
+    assert recovery_comparison_view(hidden, true, true, .Connected, true, true, now) == .Hidden
+
+    let matched = recovery_done(now, 85, .Level(85), no_comparison())
+    assert matched.phase == .Done && !matched.reserved && matched.saved == 85
+    assert recovery_comparison_view(matched, true, true, .Connected, true, true, now) == .RecoveryResult(85, .Level(85))
+    assert recovery_comparison_view(matched, true, true, .Connected, false, true, now) == .Hidden
+    assert recovery_comparison_view(matched, true, true, .Connected, true, true, now + 60_000_000_000u64) == .Hidden
+    assert recovery_comparison_view(recovery_done(now, 75, .Level(75), no_comparison()),
+        true, true, .Connected, true, true, now) == .RecoveryResult(75, .Level(75))
+    assert recovery_comparison_view(recovery_done(now, 75, .Level(80), no_comparison()),
+        true, true, .Connected, true, true, now) == .RecoveryResult(75, .Level(80))
+    assert recovery_comparison_view(recovery_done(now, 75, .Absent, no_comparison()),
+        true, true, .Connected, true, true, now) == .RecoveryResult(75, .Absent)
+    assert recovery_comparison_view(recovery_done(now, 75, .Unknown, no_comparison()),
+        true, true, .Connected, true, true, now) == .RecoveryResult(75, .Unknown)
+    assert recovery_comparison_view(recovery_done(now, 100, .Level(99), no_comparison()),
+        true, true, .Connected, true, true, now) == .Hidden
+    assert recovery_comparison_view(recovery_done(now, 0, .Unknown, no_comparison()),
+        true, true, .Connected, true, true, now) == .Hidden
+    assert recovery_saved_percent(100) == .None
+    assert recovery_saved_percent(1075) == .Some(75)
+    assert recovery_saved_percent(1120) == .None
+    assert recovery_saved_percent(195) == .None
+    assert recovery_saved_percent(80) == .Some(80)
+}
+
+test "recovery chain decodes only stable saved 1-99 with registration detail" {
+    let start = recovery_reading(5_000_000_000u64)
+    for saved in 1..100 {
+        let code: i32 = if offered(saved) { saved.to_i32() } else { (120u64 + saved).to_i32() }
+        for kind in 0..4 {
+            let other: u64 = if saved == 75 { 80u64 } else { 75u64 }
+            let reg_code: i32 = if kind == 0 { (120u64 + saved).to_i32() }
+                else if kind == 1 { (120u64 + other).to_i32() }
+                else if kind == 2 { 4i32 }
+                else { 3i32 }
+            let reg_reason: i64 = if kind == 3 { 2i64 } else { 1i64 }
+            let expected: Registration = if kind == 0 { .Level(saved) }
+                else if kind == 1 { .Level(other) }
+                else if kind == 2 { .Absent }
+                else { .Unknown }
+            let first = recovery_advance(start, code, 1, .Connected, true)
+            assert first.action == .Registration
+            assert first.check.phase == .Reading && first.check.reserved
+            assert first.check.comparison.step == .Registration && first.check.comparison.manual
+            let second = recovery_advance(first.check, reg_code, reg_reason, .Connected, true)
+            assert second.action == .Saved
+            assert second.check.phase == .Reading && second.check.reserved
+            assert second.check.comparison.step == .Confirm && second.check.comparison.manual
+            assert second.check.comparison.registration == expected
+            let done = recovery_advance(second.check, code, 1, .Connected, true)
+            assert done.action == .Done
+            assert done.check.phase == .Done && !done.check.reserved
+            assert done.check.saved == saved && done.check.comparison.registration == expected
+            assert done.check.comparison.manual && done.check.comparison.step == .Finished
+            assert publish_limit(second.check.comparison, done.check.comparison, code, 1, true) == 0
+            assert !checked_ac_limit(done.check.comparison, done.check.comparison.saved)
+            assert recovery_comparison_view(done.check, true, true, .Connected, true, true, 5_000_000_001u64) ==
+                .RecoveryResult(saved, expected)
+        }
+    }
+
+    // 100, 0, unsupported and abnormal reads never become a result.
+    for bad in [100i32, 0i32, 3i32, 4i32, 220i32, 255i32] {
+        let first = recovery_advance(start, bad, 1, .Connected, true)
+        assert first.action == .Failed && first.check.phase == .Failed && !first.check.reserved
+    }
+    let abnormal = recovery_advance(start, 80, 2, .Connected, true)
+    assert abnormal.action == .Failed && abnormal.check.phase == .Failed && !abnormal.check.reserved
+    let wrong_power = recovery_advance(start, 80, 1, .Disconnected, true)
+    assert wrong_power.action == .Failed && !wrong_power.check.reserved
+    let invalid = recovery_advance(start, 80, 1, .Connected, false)
+    assert invalid.action == .Failed && !invalid.check.reserved
+    assert recovery_advance(no_recovery(), 80, 1, .Connected, true).action == .Failed
+    assert recovery_advance(recovery_done(1, 80, .Level(80), no_comparison()),
+        80, 1, .Connected, true).action == .Failed
+
+    // Both saved reads must agree. A conflict or failed second read is unavailable.
+    let first = recovery_advance(start, 80, 1, .Connected, true)
+    let reg = recovery_advance(first.check, 200, 1, .Connected, true)
+    assert recovery_advance(reg.check, 85, 1, .Connected, true).action == .Failed
+    assert recovery_advance(reg.check, 80, 2, .Connected, true).action == .Failed
+    assert recovery_advance(reg.check, 80, 1, .Connected, true).action == .Done
+    let first75 = recovery_advance(start, 195, 1, .Connected, true)
+    let reg75 = recovery_advance(first75.check, 195, 1, .Connected, true)
+    let done75 = recovery_advance(reg75.check, 195, 1, .Connected, true)
+    assert done75.action == .Done && done75.check.saved == 75
+    assert done75.check.comparison.registration == .Level(75)
+    assert recovery_advance(reg75.check, 195, 1, .Connected, false).action == .Failed
+}
+
+test "recovery never publishes even an ordinary idle read" {
+    let prior = recovery_request()
+    for code in [80i32, 100i32, 195i32, 3i32] {
+        let next = next_comparison(prior, code, 1, .Connected, true)
+        assert publish_limit(prior, next, code, 1, true) == 0
+    }
+}

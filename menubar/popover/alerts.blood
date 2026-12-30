@@ -117,9 +117,26 @@ priv fn reset_alerts(mut s: Surface) {
     reset_alert_baselines(mut s.alert_session, mut s.heat_session, mut s.heat_centi)
 }
 
+// Release any recovery reservation without ever removing the pending marker.
+priv fn release_recovery(mut s: Surface) -> bool needs { PopSys } {
+    if !s.recovery.reserved { return false }
+    let _ = PopSys.review_finish(0)
+    s.recovery.reserved = false
+    true
+}
+
+// Clear recovery diagnostics and drop the panel/marker lock. hide keeps the
+// diagnostic out of view even while the recovery guide remains eligible.
+priv fn invalidate_recovery(mut s: Surface, hide: bool) needs { PopSys } {
+    let reading = s.recovery.phase == .Reading
+    let _ = release_recovery(mut s)
+    s.recovery = if hide || reading { hidden_recovery() } else { no_recovery() }
+}
+
 // Invalidate even the role of a pending child. A zero session timestamp
 // rejects its result before any exit code can be interpreted.
-priv fn invalidate_limit(mut s: Surface) {
+priv fn invalidate_limit(mut s: Surface) needs { PopSys } {
+    invalidate_recovery(mut s, false)
     if s.review.observed != 0 { s.review = empty_review_trace() }
     s.opened = 0
     s.current = 0
@@ -144,6 +161,7 @@ priv fn reset_after_wake(mut s: Surface) needs { ClotSys, PopSys, std.Unsafe } {
         if now > s.routines.seen { s.routines.seen = now }
     }
     invalidate_limit(mut s)
+    invalidate_recovery(mut s, true)
     reset_charge_trend(mut s)
     reset_alerts(mut s)
 }
@@ -156,6 +174,12 @@ priv fn record_alerts(mut s: Surface, reading: BatteryReading, stale: bool) need
     }
     if ac_verify_pending(s.ac_verify) && !ac_verify_source_current(s.ac_verify, reading.external_power, stale) {
         fail_ac_verify(mut s)
+    }
+    // Recovery diagnostics hide on observation expiry, stale samples and any
+    // source loss, releasing their held reservation.
+    if recovery_timed(s.recovery) &&
+        (stale || reading.external_power != .Connected || recovery_expired(s.recovery, ClotSys.clock_monotonic_ns(CLOCK_MONOTONIC_ID))) {
+        invalidate_recovery(mut s, true)
     }
     // Invalidate the comparison on every observed power edge, even if the
     // next sample returns to the same source before the task exits.

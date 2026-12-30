@@ -31,6 +31,7 @@ priv struct LimitWatch { dummy: u64 }
 priv struct Surface {
     reader: Obj,
     comparison: LimitComparison,
+    recovery: RecoveryCheck,
     review: ReviewTrace,
     ac_review: AcReview,
     ac_verify: AcVerify,
@@ -41,6 +42,7 @@ priv struct Surface {
     current: u64,
     choice: u64,
     guide: bool,
+    pack_supported: bool,
     blocked: bool,
 }
 

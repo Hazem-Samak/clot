@@ -46,6 +46,10 @@ by the parent. Only the matching AC review may accept this status. The
 parent retains its exclusive marker until a fresh saved–registered–saved
 check finishes at 85% on AC. Quitting loses the in-memory request and
 leaves the marker for manual recovery.
+While blocked, a separate user action can reserve the pending marker
+and panel lock for a read-only comparison on AC. This path keeps its
+result separate from the picker and releases the reservation without
+deleting the marker. Acknowledgement remains a separate modal action.
 The optional comparison of a review goal with the next reading stays in memory.
 
 Guides, estimates, alerts and schedules have no write authority. The

@@ -36,6 +36,7 @@ priv struct Surface {
     opening: bool,
     reader: Obj,
     comparison: LimitComparison,
+    recovery: RecoveryCheck,
     review: ReviewTrace,
     ac_review: AcReview,
     ac_verify: AcVerify,
@@ -63,7 +64,7 @@ priv fn empty_surface() -> Surface {
         charge_trend: empty_charge_trend(),
         cycles: empty_cycles(), power: no_power_snapshot(), power_time: .None, live_load: .None,
         live_battery: .None, live_adapter: no_adapter_snapshot(), opening: false,
-        settings: null_obj(), pop: null_obj(), reader: null_obj(), comparison: no_comparison(), review: empty_review_trace(),
+        settings: null_obj(), pop: null_obj(), reader: null_obj(), comparison: no_comparison(), recovery: no_recovery(), review: empty_review_trace(),
         ac_review: no_ac_review(), ac_verify: no_ac_verify(), review_held: false,
         alerts: null_obj(), planner: null_obj(), insights: null_obj(), insights_trends: false, trends_day: .None,
         onboarding: null_obj(), onboarding_step: 0u64, alert_prefs: default_alerts(), alert_session: empty_alert_session(),
@@ -76,7 +77,7 @@ priv fn empty_surface() -> Surface {
 priv fn release_surface(s: Surface, observer: Obj) needs { PopSys, ClotSys } {
     // Cancel every delayed selector before releasing its target token, so no callback can
     // run after teardown.
-    if s.review_held { let _ = PopSys.review_finish(0) }
+    if s.review_held || s.recovery.reserved { let _ = PopSys.review_finish(0) }
     if observer.raw != 0 {
         if s.reader.raw != 0 {
             PopSys.cancel_timer(PopSys.base_class(), observer, ClotSys.sel_register_name(c"clotReadFinished:").raw, s.reader)
@@ -138,7 +139,7 @@ priv fn release_surface(s: Surface, observer: Obj) needs { PopSys, ClotSys } {
 }
 
 priv fn install_surface(cls: Obj) -> bool needs { PopSys, ClotSys } {
-    for name in [c"clotOpen:", c"clotCompareLimit:", c"clotCheckedLimit:", c"clotReviewFinished:", c"clotPick:", c"clotPickShortcut:", c"clotLimitGuide:", c"clotReview:", c"clotRefreshPop:", c"clotSettingsPop:", c"clotReadFinished:", c"clotExpire:",
+    for name in [c"clotOpen:", c"clotCompareLimit:", c"clotCheckedLimit:", c"clotRecoveryCheck:", c"clotReviewFinished:", c"clotPick:", c"clotPickShortcut:", c"clotLimitGuide:", c"clotReview:", c"clotRefreshPop:", c"clotSettingsPop:", c"clotReadFinished:", c"clotExpire:",
         c"clotTheme:", c"clotMenuBarDisplay:", c"clotPercentageSwitch:", c"clotDetailsSwitch:", c"clotLoginSwitch:", c"clotDone:", c"clotPalette:", c"clotWindowKey:",
         c"clotEnergyOpen:", c"clotEnergyTick:", c"clotEnergyMetric:", c"clotEnergyClose:", c"clotEnergyDone:",
         c"clotPowerInterval:", c"clotPowerTick:", c"clotPowerStop:",
@@ -208,7 +209,7 @@ priv fn surface_focus_tag(pop: Obj) -> Option<i64> needs { PopSys } {
     if window.raw == 0u64 { return .None }
     let responder = PopSys.first_responder(window)
     if responder.raw == 0u64 { return .None }
-    for tag in [POP_PICKER_TAG, POP_REVIEW_TAG, POP_BATTERY_SETTINGS_TAG, POP_AC_REVIEW_TAG, POP_ACK_TAG, POP_COMPARE_TAG, POP_ENERGY_TAG] {
+    for tag in [POP_PICKER_TAG, POP_REVIEW_TAG, POP_BATTERY_SETTINGS_TAG, POP_AC_REVIEW_TAG, POP_ACK_TAG, POP_COMPARE_TAG, POP_RECOVERY_TAG, POP_ENERGY_TAG] {
         if PopSys.find_tag(view, tag) is .Some(control) {
             if control.raw == responder.raw { return .Some(tag) }
         }
@@ -355,7 +356,12 @@ priv fn surface_render(ptr: std.ffi.Ptr<u8>) -> bool needs { PopSys, ClotSys, Ov
     let limited_ac = state.reading.external_power == .Connected && p.surface.comparison.step == .Finished
     let estimate = if !limited_ac && time_hint.is_empty() && progress.is_empty() { estimate_text(state.reading, minutes) } else { "" }
     let hint = if guiding && !p.surface.blocked && offered(shown_current) { SESSION_LIMIT_HINT } else if time_hint.is_empty() { surface_hint(p, now) } else { time_hint }
-    let comparison = comparison_view(shown_current, state.reading.external_power, reliable, p.surface.comparison)
+    let comparison = if p.surface.blocked {
+        recovery_comparison_view(p.surface.recovery, p.surface.guide, p.surface.blocked,
+            state.reading.external_power, fresh_power, p.surface.pack_supported, now)
+    } else {
+        comparison_view(shown_current, state.reading.external_power, reliable, p.surface.comparison)
+    }
     if comparison == .Tracking75 && time_hint.is_empty() {
         hint = tracking_75_status(state.reading)
     }
@@ -402,7 +408,10 @@ priv fn surface_render(ptr: std.ffi.Ptr<u8>) -> bool needs { PopSys, ClotSys, Ov
     PopSys.cancel_timer(PopSys.base_class(), p.observer, expiry, p.surface.pop)
     let tracked_current = offered(p.surface.current) || reported_current ||
         p.surface.comparison.step == .Finished || p.surface.comparison.step == .Changed
-    let opened = if tracked_current { p.surface.opened } else { 0u64 }
+    let recovery_opened = if p.surface.blocked && recovery_timed(p.surface.recovery) {
+        p.surface.recovery.opened
+    } else { 0u64 }
+    let opened = if tracked_current { p.surface.opened } else { recovery_opened }
     // The battery observation may expire before the picker, even without a notice.
     let tracks_battery = fresh_power || !notes.session.is_empty() || !notes.heat.is_empty() || (tracked_current && reliable)
     let observed = if tracks_battery { p.observed_ns } else { 0u64 }
@@ -459,6 +468,11 @@ priv fn schedule_result(observer: Obj, task: Obj) needs { ClotSys, PopSys } {
 priv fn surface_result(ptr: std.ffi.Ptr<u8>, task: Obj) needs { ClotSys, PopSys, ClotLauncherSys, OverviewSys, SettingsSys, DetailSys, PowerSourcesSys, std.Unsafe, std.mem.Arena } {
     let p = read_platform(ptr)
     if task.raw == 0 || task.raw != p.surface.reader.raw { return }
+    if p.surface.recovery.phase == .Reading ||
+        (p.surface.blocked && p.surface.opened == 0 && p.surface.recovery.phase == .Hidden) {
+        surface_recovery_result(ptr, task)
+        return
+    }
     let running = ClotLauncherSys.is_running(task)
     // Another copy may have begun a review since we opened. Our own held
     // verification marker is not an external warning. Check only at child
@@ -550,6 +564,59 @@ priv fn surface_result(ptr: std.ffi.Ptr<u8>, task: Obj) needs { ClotSys, PopSys,
     let tracked = tracking_limit(value, p.state.reading.external_power, valid, p.surface.comparison)
     observe_limit(mut p.surface.limit_watch, tracked, valid)
     prime_alerts(mut p.surface, p.state)
+    write_platform(ptr, p)
+    ClotSys.objc_release(task)
+    update_surface(ptr)
+}
+
+// Recovery check callbacks share the bounded reader slot and scheduled timer.
+// Nothing here publishes a limit, arms a review, alert, estimate or watch,
+// or removes the pending marker. A held reservation is always finished(0).
+priv fn surface_recovery_result(ptr: std.ffi.Ptr<u8>, task: Obj) needs { ClotSys, PopSys, ClotLauncherSys, OverviewSys, SettingsSys, DetailSys, PowerSourcesSys, std.Unsafe, std.mem.Arena } {
+    let p = read_platform(ptr)
+    if task.raw == 0 || task.raw != p.surface.reader.raw { return }
+    let running = ClotLauncherSys.is_running(task)
+    let now = ClotSys.clock_monotonic_ns(CLOCK_MONOTONIC_ID)
+    let visible = p.surface.pop.raw != 0 && PopSys.shown(p.surface.pop)
+    let fresh = battery_current(p.state.stale, p.observed_ns, now)
+    let valid = p.alive && visible && p.surface.recovery.phase == .Reading &&
+        p.surface.recovery.reserved && limit_reader_current(p.surface.recovery.opened, now) &&
+        recovery_eligible(p.surface.guide, p.surface.blocked, p.state.reading.external_power, fresh, p.surface.pack_supported)
+    if !valid {
+        invalidate_recovery(mut p.surface, true)
+        // A running task stays retained for NSTaskDidTerminateNotification.
+        if !running { p.surface.reader = null_obj() }
+        write_platform(ptr, p)
+        if !running { ClotSys.objc_release(task) }
+        if p.alive { update_surface(ptr) }
+        return
+    }
+    if running {
+        schedule_result(p.observer, task)
+        return
+    }
+    let code = ClotLauncherSys.termination_status(task)
+    let reason = PopSys.exit_reason(task)
+    let update = recovery_advance(p.surface.recovery, code, reason, p.state.reading.external_power, true)
+    let action = update.action
+    if action == .Registration || action == .Saved {
+        let registration = action == .Registration
+        if surface_read_arguments(registration) is .Some(args) {
+            defer ClotSys.objc_release(args)
+            if limit_launch_sibling(.Some(args), registration) is .Some(reader) {
+                p.surface.recovery = update.check
+                p.surface.reader = reader
+                write_platform(ptr, p)
+                ClotSys.objc_release(task)
+                schedule_result(p.observer, reader)
+                return
+            }
+        }
+        update.check = recovery_failed(p.surface.recovery.opened)
+    }
+    let _ = release_recovery(mut p.surface)
+    p.surface.recovery = update.check
+    p.surface.reader = null_obj()
     write_platform(ptr, p)
     ClotSys.objc_release(task)
     update_surface(ptr)
@@ -651,6 +718,8 @@ priv fn surface_open(ptr: std.ffi.Ptr<u8>, button: Obj, refresh: bool, compare_s
     let initial = read_platform(ptr)
     if initial.extension_busy { return }
     if !refresh && initial.surface.pop.raw != 0 && PopSys.shown(initial.surface.pop) {
+        invalidate_recovery(mut initial.surface, true)
+        write_platform(ptr, initial)
         PopSys.dismiss(initial.surface.pop)
         return
     }
@@ -658,6 +727,17 @@ priv fn surface_open(ptr: std.ffi.Ptr<u8>, button: Obj, refresh: bool, compare_s
     // record. Do not disturb or self-block it.
     if initial.extension_task.raw != 0 && ClotLauncherSys.is_running(initial.extension_task) {
         return
+    }
+    // Refresh hides any recovery diagnostic, releases its held reservation and
+    // never starts another read over a running child.
+    if refresh && initial.surface.recovery.phase != .Ready {
+        invalidate_recovery(mut initial.surface, true)
+        initial.surface.guide = false
+        write_platform(ptr, initial)
+        if initial.surface.reader.raw != 0 && ClotLauncherSys.is_running(initial.surface.reader) {
+            update_surface(ptr)
+            return
+        }
     }
     if initial.surface.ac_verify.phase != .None {
         if refresh || compare_saved != 0 { return }
@@ -914,6 +994,72 @@ priv fn surface_review(this: std.ffi.Ptr<u8>, sender: Obj) needs { ClotSys, PopS
     if task.raw == 0 { limit_show_failure(LIMIT_MESSAGE_TITLE, LIMIT_MESSAGE_DETAIL) }
 }
 
+priv fn recovery_button_current(p: Platform, pop: Obj, sender: Obj, now: u64) -> bool needs { PopSys } {
+    let s = p.surface
+    if !p.alive || p.extension_busy || p.extension_task.raw != 0 || s.reader.raw != 0 ||
+        s.review_held || ac_verify_pending(s.ac_verify) || s.recovery.reserved || s.pop.raw != pop.raw { return false }
+    let view = recovery_comparison_view(s.recovery, s.guide, s.blocked, p.state.reading.external_power,
+        battery_current(p.state.stale, p.observed_ns, now), s.pack_supported, now)
+    recovery_check_enabled(view) && surface_bound_control(pop, POP_RECOVERY_TAG, sender).is_some()
+}
+
+// Reserve the interrupted marker for observation only. The recovery callback
+// owns the reservation once a reader is installed; every earlier exit drops it.
+priv fn surface_recovery_check(this: std.ffi.Ptr<u8>, sender: Obj) needs { ClotSys, PopSys, ClotLauncherSys, HostCheckSys, OverviewSys, SettingsSys, DetailSys, PowerSourcesSys, std.Unsafe, std.mem.Arena } {
+    let .Some(ptr) = platform_from_self(this) else { return }
+    let p = read_platform(ptr)
+    let pop = p.surface.pop
+    let start = ClotSys.clock_monotonic_ns(CLOCK_MONOTONIC_ID)
+    if !recovery_button_current(p, pop, sender, start) || !popover_host_supported() { return }
+    let owner = ClotSys.objc_retain(p.observer)
+    defer ClotSys.objc_release(owner)
+    let .Some(args) = surface_read_arguments(false) else { return }
+    defer ClotSys.objc_release(args)
+    let reserved = PopSys.review_reserve() == 1
+    let .Some(active) = platform_from_self(this) else {
+        if reserved { let _ = PopSys.review_finish(0) }
+        return
+    }
+    let live = read_platform(active)
+    let now = ClotSys.clock_monotonic_ns(CLOCK_MONOTONIC_ID)
+    if !limit_reader_current(start, now) || !recovery_button_current(live, pop, sender, now) {
+        if reserved { let _ = PopSys.review_finish(0) }
+        return
+    }
+    if !reserved {
+        live.surface.recovery = recovery_failed(start)
+        write_platform(active, live)
+        update_surface(active)
+        return
+    }
+    let task = limit_launch_sibling(.Some(args), false)
+    let .Some(after) = platform_from_self(this) else {
+        if task is .Some(child) { ClotSys.objc_release(child) }
+        let _ = PopSys.review_finish(0)
+        return
+    }
+    let result = read_platform(after)
+    let launched = ClotSys.clock_monotonic_ns(CLOCK_MONOTONIC_ID)
+    if launched < now || !limit_reader_current(start, launched) || !recovery_button_current(result, pop, sender, launched) {
+        if task is .Some(child) { ClotSys.objc_release(child) }
+        let _ = PopSys.review_finish(0)
+        return
+    }
+    if task is .Some(reader) {
+        result.surface.reader = reader
+        result.surface.recovery = recovery_reading(start)
+        result.surface.current = 0
+        result.surface.choice = 0
+        write_platform(after, result)
+        schedule_result(result.observer, reader)
+    } else {
+        let _ = PopSys.review_finish(0)
+        result.surface.recovery = recovery_failed(start)
+        write_platform(after, result)
+    }
+    update_surface(after)
+}
+
 // Open only the Battery pane. Discard the cached limit before handing off:
 // a change outside Clot must not leave the previous alert target armed.
 priv fn surface_battery_settings(ptr: std.ffi.Ptr<u8>) needs { ClotSys, PopSys, SettingsSys, std.Unsafe, std.mem.Arena } {
@@ -981,6 +1127,10 @@ fn surface_action_imp(this: std.ffi.Ptr<u8>, cmd: Sel, sender: Obj) {
             if PopSys.notification_object(sender).raw == p.surface.pop.raw {
                 stop_power(p.observer, p.surface.pop)
                 PopSys.cancel_timer(PopSys.base_class(), p.observer, ClotSys.sel_register_name(c"clotExpire:").raw, p.surface.pop)
+                if recovery_timed(p.surface.recovery) {
+                    invalidate_recovery(mut p.surface, true)
+                    write_platform(ptr, p)
+                }
                 if p.surface.ac_verify.phase == .Checking {
                     if p.surface.reader.raw != 0 {
                         PopSys.cancel_timer(PopSys.base_class(), p.observer, ClotSys.sel_register_name(c"clotReadFinished:").raw, p.surface.reader)
@@ -993,8 +1143,8 @@ fn surface_action_imp(this: std.ffi.Ptr<u8>, cmd: Sel, sender: Obj) {
             // For an invalidated read, collect the retained task without
             // inspecting its result. Active readers use their scheduled callback.
             let reader = p.surface.reader
-            if reader.raw != 0 && p.surface.opened == 0 && PopSys.notification_object(sender).raw == reader.raw &&
-                !ClotLauncherSys.is_running(reader) {
+            if reader.raw != 0 && p.surface.opened == 0 && p.surface.recovery.phase != .Reading &&
+                PopSys.notification_object(sender).raw == reader.raw && !ClotLauncherSys.is_running(reader) {
                 PopSys.cancel_timer(PopSys.base_class(), p.observer, ClotSys.sel_register_name(c"clotReadFinished:").raw, reader)
                 p.surface.reader = null_obj()
                 write_platform(ptr, p)
@@ -1011,6 +1161,14 @@ fn surface_action_imp(this: std.ffi.Ptr<u8>, cmd: Sel, sender: Obj) {
             surface_result(ptr, sender)
         } else if cmd.raw == ClotSys.sel_register_name(c"clotExpire:").raw {
             if sender.raw == p.surface.pop.raw && sender.raw != 0 && PopSys.shown(sender) {
+                let expire_now = ClotSys.clock_monotonic_ns(CLOCK_MONOTONIC_ID)
+                let expire_fresh = battery_current(p.state.stale, p.observed_ns, expire_now)
+                if recovery_timed(p.surface.recovery) &&
+                    (recovery_expired(p.surface.recovery, expire_now) || !expire_fresh ||
+                     p.state.reading.external_power != .Connected) {
+                    invalidate_recovery(mut p.surface, true)
+                    write_platform(ptr, p)
+                }
                 if !surface_render(ptr) { surface_fallback(p) }
             }
         } else if cmd.raw == ClotSys.sel_register_name(c"clotPalette:").raw {
@@ -1104,10 +1262,13 @@ fn surface_action_imp(this: std.ffi.Ptr<u8>, cmd: Sel, sender: Obj) {
             let keep = ClotSys.objc_retain(sender)
             defer ClotSys.objc_release(keep)
             if cmd.raw == ClotSys.sel_register_name(c"clotLimitGuide:").raw {
-                // Pure presentation: preserve the reader, selection and original deadline.
+                // Closing the guide also retires any recovery-only reading.
                 p.surface.guide = !p.surface.guide
+                invalidate_recovery(mut p.surface, false)
                 write_platform(ptr, p)
                 update_surface(ptr)
+            } else if cmd.raw == ClotSys.sel_register_name(c"clotRecoveryCheck:").raw {
+                surface_recovery_check(this, sender)
             } else if cmd.raw == ClotSys.sel_register_name(c"clotPick:").raw ||
                     cmd.raw == ClotSys.sel_register_name(c"clotPickShortcut:").raw {
                 let live = read_platform(ptr)

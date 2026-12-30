@@ -11,6 +11,7 @@ priv fn fixture_surface() -> Surface {
     Surface {
         reader: null_obj(),
         comparison: no_comparison(),
+        recovery: no_recovery(),
         review: empty_review_trace(),
         ac_review: no_ac_review(),
         ac_verify: no_ac_verify(),
@@ -21,6 +22,7 @@ priv fn fixture_surface() -> Surface {
         current: 0u64,
         choice: 0u64,
         guide: false,
+        pack_supported: false,
         blocked: false,
     }
 }
@@ -320,6 +322,86 @@ priv fn panel_cancel_zero(ptr: std.ffi.Ptr<u8>) -> bool needs { SettingsSys, Clo
     ok
 }
 
+priv fn start_recovery(ptr: std.ffi.Ptr<u8>, running: bool) -> u64 needs { SettingsSys, std.Unsafe } {
+    SettingsSys.fx_reset()
+    SettingsSys.fx_set_now(FX_NOW)
+    SettingsSys.fx_set_shown(true)
+    SettingsSys.fx_set_marker(true, true)
+    let p = fixture_platform()
+    p.surface.blocked = true
+    p.surface.guide = true
+    p.surface.pack_supported = true
+    p.surface.recovery = recovery_reading(FX_NOW)
+    let id = SettingsSys.fx_task_new(195i32, 1i64, running)
+    p.surface.reader = fixture_obj(id)
+    write_platform(ptr, p)
+    id
+}
+
+// Every recovery callback leaves the picker empty, the warning blocked and
+// the held recovery marker present after releasing its lock without clearing.
+priv fn recovery_kept(ptr: std.ffi.Ptr<u8>, phase: RecoveryPhase) -> bool needs { SettingsSys, std.Unsafe } {
+    let s = read_platform(ptr).surface
+    SettingsSys.fx_marker_present() && !SettingsSys.fx_marker_owned() &&
+        SettingsSys.fx_clear1_calls() == 0u64 &&
+        s.blocked && s.guide && s.current == 0u64 && s.choice == 0u64 && s.opened == 0u64 &&
+        !s.review_held && s.review == empty_review_trace() &&
+        s.ac_review == no_ac_review() && s.ac_verify == no_ac_verify() &&
+        s.comparison == no_comparison() && s.recovery.phase == phase && !s.recovery.reserved
+}
+
+// Real surface_result recovery chain: saved 75 -> registration -> saved 75.
+priv fn recovery_chain(ptr: std.ffi.Ptr<u8>, reg_code: i32, expected: Registration) -> bool needs { ClotSys, PopSys, ClotLauncherSys, OverviewSys, SettingsSys, DetailSys, PowerSourcesSys, std.Unsafe, std.mem.Arena } {
+    let first = start_recovery(ptr, false)
+    if first == 0u64 { return false }
+    SettingsSys.fx_set_launch(true, false, reg_code, 1i64, false)
+    SettingsSys.fx_set_launch(false, false, 195i32, 1i64, false)
+    run_result(ptr, first)
+    let reg = read_platform(ptr).surface.reader.raw
+    let mid = read_platform(ptr).surface
+    if reg == 0u64 || !mid.blocked || mid.current != 0u64 || mid.choice != 0u64 ||
+        mid.recovery.phase != .Reading || !mid.recovery.reserved ||
+        mid.recovery.comparison.step != .Registration ||
+        !SettingsSys.fx_marker_present() || !SettingsSys.fx_marker_owned() { return false }
+    run_result(ptr, reg)
+    let fin = read_platform(ptr).surface.reader.raw
+    let confirm = read_platform(ptr).surface
+    if fin == 0u64 || !confirm.blocked || confirm.current != 0u64 || confirm.choice != 0u64 ||
+        confirm.recovery.phase != .Reading || !confirm.recovery.reserved ||
+        confirm.recovery.comparison.step != .Confirm ||
+        confirm.recovery.comparison.registration != expected ||
+        !SettingsSys.fx_marker_present() || !SettingsSys.fx_marker_owned() { return false }
+    run_result(ptr, fin)
+    let s = read_platform(ptr).surface
+    let r = s.recovery
+    recovery_kept(ptr, .Done) && r.saved == 75u64 && r.comparison.registration == expected &&
+        r.comparison.step == .Finished && r.comparison.manual &&
+        s.reader.raw == 0u64 && SettingsSys.fx_task_released(fin) &&
+        SettingsSys.fx_launch_count() == 2u64 &&
+        SettingsSys.fx_launch_kind(0u64) == 1i32 && SettingsSys.fx_launch_kind(1u64) == 0i32
+}
+
+// kind 0 = timeout while running, 1 = hidden while running, 2 = unplugged completed.
+priv fn recovery_abort(ptr: std.ffi.Ptr<u8>, kind: u64) -> bool needs { ClotSys, PopSys, ClotLauncherSys, OverviewSys, SettingsSys, DetailSys, PowerSourcesSys, std.Unsafe, std.mem.Arena } {
+    let first = start_recovery(ptr, kind != 2u64)
+    if first == 0u64 { return false }
+    if kind == 0u64 {
+        SettingsSys.fx_set_now(FX_NOW + 10_000_000_000u64)
+    } else if kind == 1u64 {
+        SettingsSys.fx_set_shown(false)
+    } else {
+        let p = read_platform(ptr)
+        p.state.reading.external_power = .Disconnected
+        write_platform(ptr, p)
+    }
+    run_result(ptr, first)
+    let s = read_platform(ptr).surface
+    let retained = s.reader.raw == first && !SettingsSys.fx_task_released(first)
+    let released = s.reader.raw == 0u64 && SettingsSys.fx_task_released(first)
+    recovery_kept(ptr, .Hidden) && (if kind == 2u64 { released } else { retained }) &&
+        SettingsSys.fx_update_count() == 1u64
+}
+
 pub fn main() -> u8 {
     provide { ClotSys, PopSys, ClotLauncherSys, OverviewSys, SettingsSys, DetailSys, PowerSourcesSys, std.Unsafe, std.mem.Arena } {
         let ptr = SettingsSys.fx_platform_ptr()
@@ -348,6 +430,13 @@ pub fn main() -> u8 {
         if !panel_outcome_fail(ptr, 5i32, 1i64, false, .Connected, false, AC_CHECK_TO, true, true) { return 22u8 }
         if !panel_cancel_zero(ptr) { return 23u8 }
         if !failed_chain(ptr, 2, .Unknown, 85, false) { return 24u8 }
+        if !recovery_chain(ptr, 195i32, .Level(75)) { return 25u8 }
+        if !recovery_chain(ptr, 200i32, .Level(80)) { return 26u8 }
+        if !recovery_chain(ptr, 2i32, .Unknown) { return 27u8 }
+        if !recovery_chain(ptr, 4i32, .Absent) { return 28u8 }
+        if !recovery_abort(ptr, 0u64) { return 29u8 }
+        if !recovery_abort(ptr, 1u64) { return 30u8 }
+        if !recovery_abort(ptr, 2u64) { return 31u8 }
     }
     0u8
 }

@@ -727,6 +727,9 @@ priv fn check_charge_controls(show_guide: bool, target: Obj, sample: BatteryRead
     }
     if !InspectSys.check_tree(view, POP_WIDTH, PopSys.surface_bounds(view).size.height) ||
         !InspectSys.expect_segmented(view, c"80%|85%|90%|95%|100%", if plugged { 0i64 } else { 1i64 }, if plugged { 0i64 } else { 1i64 }, c"clotPick:") { return false }
+    if !InspectSys.expect_action_count(view, c"clotRecoveryCheck:", 0i64) ||
+        PopSys.find_tag(view, POP_RECOVERY_TAG).is_some() ||
+        !InspectSys.expect_text_count(view, cstr(RECOVERY_CHECK_NOTE), 0i64) { return false }
     // Five keyboard-only Command+1..5 carriers mirror the real picker. Their
     // labels and help name each choice and keep explicit confirmation clear;
     // inspect.m verifies synthetic dispatch, accessibility hiding and enabled
@@ -792,6 +795,9 @@ priv fn check_settings_fallback(target: Obj, blocked: bool, connected: bool, nam
         !InspectSys.expect_help(view, c"clotBatterySettings:", c"Charging") ||
         !InspectSys.expect_help(view, c"clotPick:", c"Settings") ||
         !InspectSys.expect_tag_range(view, c"clotBatterySettings:", POP_BATTERY_SETTINGS_TAG, 1i64) ||
+        !InspectSys.expect_action_count(view, c"clotRecoveryCheck:", 0i64) ||
+        PopSys.find_tag(view, POP_RECOVERY_TAG).is_some() ||
+        !InspectSys.expect_text_count(view, cstr(RECOVERY_CHECK_NOTE), 0i64) ||
         PopSys.find_tag(view, POP_REVIEW_TAG).is_some() ||
         !InspectSys.expect_text_at_least(view, cstr(if blocked { LIMIT_BLOCKED_STATUS } else { hint })) ||
         !InspectSys.expect_text_at_least(view, c"Unavailable") { return false }
@@ -802,6 +808,125 @@ priv fn check_settings_fallback(target: Obj, blocked: bool, connected: bool, nam
     } else if !InspectSys.expect_action_count(view, c"clotCheckedLimit:", 0i64) { return false }
     if blocked && connected && (!InspectSys.expect_text_at_least(view, cstr(GUIDE_RECOVERY_BODY)) ||
         !InspectSys.expect_text_at_least(view, cstr(GUIDE_RECOVERY_RETRY_BODY))) { return false }
+    InspectSys.render(view, png)
+}
+
+// Blocked recovery diagnostic: present only while the recovery guide is open on AC
+// with an explicit recovery variant. The warning, picker lockout, Battery Settings
+// and separate acknowledgment stay intact; results stay inside the guide card.
+priv fn check_recovery_diag(
+    target: Obj,
+    name: std.ffi.CStr,
+    png: std.ffi.CStr,
+    dark: bool,
+    plugged: bool,
+    page: GuidePage,
+    comparison: ComparisonView,
+    expected_status: str,
+    check_enabled: i64,
+    show_check: bool,
+) -> bool needs { ClotSys, PopSys, OverviewSys, InspectSys, std.mem.Arena } {
+    InspectSys.begin_case(name)
+    if !InspectSys.set_appearance(dark) { return false }
+    let .Some(raw) = ClotSys.alloc(OverviewSys.nsview_cls()) else { return false }
+    let frame = overview_rect(0.0f64, 0.0f64, OVERVIEW_WIDTH, 12.0f64, 12.0f64)
+    let .Some(header) = OverviewSys.init_with_frame(raw, move frame) else { return false }
+    defer ClotSys.objc_release(header)
+    let hint = "Charging · ≈15 min to 80% at this rate"
+    let .Some(view) = pop_content(header, target, 80u64, 85u64, hint, page, plugged, true, false, comparison) else { return false }
+    defer ClotSys.objc_release(view)
+    if !InspectSys.check_tree(view, POP_WIDTH, PopSys.surface_bounds(view).size.height) ||
+        !InspectSys.expect_appearance(view, dark) ||
+        !InspectSys.expect_text_at_least(view, cstr(LIMIT_BLOCKED_STATUS)) ||
+        !InspectSys.expect_text_count(view, c"Unavailable", 1i64) ||
+        !InspectSys.expect_segmented(view, c"80%|85%|90%|95%|100%", -1i64, 0i64, c"clotPick:") ||
+        !InspectSys.expect_action_count(view, c"clotPickShortcut:", 5i64) ||
+        !InspectSys.expect_help(view, c"clotPickShortcut:", c"explicit confirmation") ||
+        !InspectSys.expect_action_count(view, c"clotReview:", 0i64) ||
+        !InspectSys.expect_action_count(view, c"clotCompareLimit:", 0i64) ||
+        !InspectSys.expect_button(view, c"Open Battery Settings…", c"clotBatterySettings:", 1i64, c"", -1i64) ||
+        !InspectSys.expect_tag_range(view, c"clotBatterySettings:", POP_BATTERY_SETTINGS_TAG, 1i64) ||
+        !InspectSys.expect_help(view, c"clotBatterySettings:", c"Charging") ||
+        !InspectSys.expect_button(view, c"I Checked the Limit…", c"clotCheckedLimit:", 1i64, c"", -1i64) ||
+        !InspectSys.expect_tag_range(view, c"clotCheckedLimit:", POP_ACK_TAG, 1i64) ||
+        !InspectSys.expect_help(view, c"clotCheckedLimit:", c"No charging change") ||
+        PopSys.find_tag(view, POP_REVIEW_TAG).is_some() {
+        return false
+    }
+    if page != .Closed {
+        if !InspectSys.expect_text_count(view, cstr(GUIDE_RECOVERY_BODY), 1i64) ||
+            !InspectSys.expect_text_count(view, cstr(GUIDE_RECOVERY_RETRY_BODY), if show_check { 0i64 } else { 1i64 }) { return false }
+    } else if !InspectSys.expect_text_count(view, cstr(GUIDE_RECOVERY_BODY), 0i64) {
+        return false
+    }
+    if show_check {
+        if !InspectSys.expect_button(view, c"Check saved limit", c"clotRecoveryCheck:", check_enabled, c"", -1i64) ||
+            !InspectSys.expect_action_count(view, c"clotRecoveryCheck:", 1i64) ||
+            !InspectSys.expect_a11y_contains(view, c"Check saved limit", 1i64) ||
+            !InspectSys.expect_help(view, c"clotRecoveryCheck:", c"won’t change the limit") ||
+            !InspectSys.expect_help(view, c"clotRecoveryCheck:", c"clear the warning") ||
+            !InspectSys.expect_text_count(view, cstr(RECOVERY_CHECK_NOTE), 1i64) ||
+            !InspectSys.expect_detail(view, cstr(RECOVERY_CHECK_NOTE), c"clear the warning") ||
+            !InspectSys.expect_text_count(view, cstr(expected_status), 1i64) ||
+            !InspectSys.expect_detail(view, cstr(expected_status), cstr(expected_status)) ||
+            !InspectSys.expect_help(view, c"clotPick:", c"Settings") ||
+            PopSys.find_tag(view, POP_RECOVERY_TAG).is_none() {
+            return false
+        }
+        if check_enabled == 1i64 {
+            if !InspectSys.expect_tag_range(view, c"clotRecoveryCheck:", POP_RECOVERY_TAG, 1i64) ||
+                !InspectSys.expect_help(view, c"clotRecoveryCheck:", c"check again") { return false }
+        } else if !InspectSys.expect_help(view, c"clotRecoveryCheck:", c"Reading the saved limit") {
+            return false
+        }
+    } else if !InspectSys.expect_action_count(view, c"clotRecoveryCheck:", 0i64) ||
+        PopSys.find_tag(view, POP_RECOVERY_TAG).is_some() ||
+        !InspectSys.expect_text_count(view, c"Check saved limit", 0i64) ||
+        !InspectSys.expect_text_count(view, cstr(RECOVERY_CHECK_NOTE), 0i64) ||
+        !InspectSys.expect_text_count(view, cstr(expected_status), 0i64) {
+        return false
+    }
+    InspectSys.render(view, png)
+}
+
+// New recovery-only variants must be ignored by ordinary controls on battery or AC:
+// no recovery check, result, or warning leaks into the picker, target or normal header.
+priv fn check_recovery_normal_ignored(target: Obj, name: std.ffi.CStr, png: std.ffi.CStr, dark: bool, plugged: bool, comparison: ComparisonView) -> bool needs { ClotSys, PopSys, OverviewSys, InspectSys, std.mem.Arena } {
+    InspectSys.begin_case(name)
+    if !InspectSys.set_appearance(dark) { return false }
+    let .Some(raw) = ClotSys.alloc(OverviewSys.nsview_cls()) else { return false }
+    let frame = overview_rect(0.0f64, 0.0f64, OVERVIEW_WIDTH, 12.0f64, 12.0f64)
+    let .Some(header) = OverviewSys.init_with_frame(raw, move frame) else { return false }
+    defer ClotSys.objc_release(header)
+    let hint = if plugged { AC_LIMIT_HINT } else { "" }
+    let .Some(view) = pop_content(header, target, 80u64, 85u64, hint, .AtLimit, plugged, false, false, comparison) else { return false }
+    defer ClotSys.objc_release(view)
+    let leaked = recovery_check_status(comparison)
+    if leaked.is_empty() { return false }
+    if !InspectSys.check_tree(view, POP_WIDTH, PopSys.surface_bounds(view).size.height) ||
+        !InspectSys.expect_appearance(view, dark) ||
+        !InspectSys.expect_text_count(view, c"Saved 80%", 1i64) ||
+        !InspectSys.expect_text_count(view, c"Unavailable", 0i64) ||
+        !InspectSys.expect_text_count(view, cstr(leaked), 0i64) ||
+        !InspectSys.expect_text_count(view, cstr(RECOVERY_CHECK_NOTE), 0i64) ||
+        !InspectSys.expect_text_count(view, cstr(GUIDE_RECOVERY_BODY), 0i64) ||
+        !InspectSys.expect_text_count(view, cstr(GUIDE_AT_BODY), 1i64) ||
+        !InspectSys.expect_action_count(view, c"clotRecoveryCheck:", 0i64) ||
+        PopSys.find_tag(view, POP_RECOVERY_TAG).is_some() ||
+        !InspectSys.expect_text_count(view, c"Check saved limit", 0i64) {
+        return false
+    }
+    if plugged {
+        if !InspectSys.expect_segmented(view, c"80%|85%|90%|95%|100%", 0i64, 0i64, c"clotPick:") ||
+            !InspectSys.expect_button(view, c"Open Battery Settings…", c"clotBatterySettings:", 1i64, c"", -1i64) ||
+            !InspectSys.expect_action_count(view, c"clotReview:", 0i64) ||
+            !InspectSys.expect_text_count(view, cstr(AC_LIMIT_HINT), 1i64) { return false }
+    } else if !InspectSys.expect_segmented(view, c"80%|85%|90%|95%|100%", 1i64, 1i64, c"clotPick:") ||
+        !InspectSys.expect_button(view, c"Review 80% → 85%…", c"clotReview:", 1i64, c"return", 0i64) ||
+        !InspectSys.expect_action_count(view, c"clotBatterySettings:", 0i64) ||
+        !InspectSys.expect_text_count(view, c"You’ll confirm before anything changes.", 1i64) {
+        return false
+    }
     InspectSys.render(view, png)
 }
 
@@ -836,6 +961,8 @@ priv fn check_comparison(target: Obj, n: u64, registered: Registration, name: st
         !InspectSys.expect_text_count(view, cstr(GUIDE_DELAY_BODY), 1i64) ||
         !InspectSys.expect_segmented(view, c"80%|85%|90%|95%|100%", -1i64, 0i64, c"clotPick:") ||
         !InspectSys.expect_action_count(view, c"clotCompareLimit:", 0i64) ||
+        !InspectSys.expect_action_count(view, c"clotRecoveryCheck:", 0i64) ||
+        PopSys.find_tag(view, POP_RECOVERY_TAG).is_some() ||
         !InspectSys.expect_action_count(view, c"clotReview:", 0i64) ||
         !InspectSys.expect_button(view, c"Open Battery Settings…", c"clotBatterySettings:", 1i64, c"", -1i64) { return false }
     InspectSys.render(view, png)
@@ -867,6 +994,8 @@ priv fn check_tracking_75(target: Obj, charging: bool, name: std.ffi.CStr, png: 
         !InspectSys.expect_text_count(view, cstr(GUIDE_RETURN_BODY), 1i64) ||
         !InspectSys.expect_segmented(view, c"80%|85%|90%|95%|100%", -1i64, 0i64, c"clotPick:") ||
         !InspectSys.expect_action_count(view, c"clotCompareLimit:", 0i64) ||
+        !InspectSys.expect_action_count(view, c"clotRecoveryCheck:", 0i64) ||
+        PopSys.find_tag(view, POP_RECOVERY_TAG).is_some() ||
         PopSys.find_tag(view, POP_AC_REVIEW_TAG).is_some() ||
         !InspectSys.expect_action_count(view, c"clotReview:", 0i64) ||
         !InspectSys.expect_button(view, c"Open Battery Settings…", c"clotBatterySettings:", 1i64, c"", -1i64) { return false }
@@ -908,6 +1037,9 @@ priv fn check_reported_limit(
         !InspectSys.expect_segmented(view, c"80%|85%|90%|95%|100%", -1i64, 0i64, c"clotPick:") ||
         !InspectSys.expect_action_count(view, c"clotPickShortcut:", 5i64) ||
         !InspectSys.expect_help(view, c"clotPickShortcut:", c"explicit confirmation") ||
+        !InspectSys.expect_action_count(view, c"clotRecoveryCheck:", 0i64) ||
+        PopSys.find_tag(view, POP_RECOVERY_TAG).is_some() ||
+        !InspectSys.expect_text_count(view, cstr(RECOVERY_CHECK_NOTE), 0i64) ||
         !InspectSys.expect_button(view, c"Open Battery Settings…", c"clotBatterySettings:", 1i64, c"", -1i64) ||
         !InspectSys.expect_action_count(view, c"clotReview:", 0i64) ||
         !InspectSys.expect_tag_range(view, c"clotBatterySettings:", POP_BATTERY_SETTINGS_TAG, 1i64) ||
@@ -1334,6 +1466,49 @@ priv fn run_checks() -> bool needs { ClotSys, PopSys, OverviewSys, SettingsSys, 
         !check_settings_fallback(target, false, true, c"unreadable-connected", c"unreadable-connected.png") ||
         !check_settings_fallback(target, true, false, c"recovery-battery", c"recovery-battery.png") ||
         !check_settings_fallback(target, true, true, c"recovery-connected", c"recovery-connected.png") { return false }
+
+    // Recovery diagnostic: only the open recovery guide on AC with an explicit
+    // recovery variant shows the read-only check and its result.
+    if !check_recovery_diag(target, c"recovery-check-ready-light", c"recovery-check-ready-light.png",
+            false, true, .Recovery, .RecoveryReady, RECOVERY_CHECK_READY, 1i64, true) ||
+        !check_recovery_diag(target, c"recovery-check-reading-dark", c"recovery-check-reading-dark.png",
+            true, true, .Recovery, .RecoveryReading, RECOVERY_CHECK_READING, 0i64, true) ||
+        !check_recovery_diag(target, c"recovery-check-failed-light", c"recovery-check-failed-light.png",
+            false, true, .Recovery, .RecoveryFailed, RECOVERY_CHECK_FAILED, 1i64, true) ||
+        !check_recovery_diag(target, c"recovery-check-result-match-dark", c"recovery-check-result-match-dark.png",
+            true, true, .Recovery, .RecoveryResult(85u64, .Level(85u64)),
+            recovery_result_text(85u64, .Level(85u64)), 1i64, true) ||
+        !check_recovery_diag(target, c"recovery-check-result-mismatch-light", c"recovery-check-result-mismatch-light.png",
+            false, true, .Recovery, .RecoveryResult(80u64, .Level(85u64)),
+            recovery_result_text(80u64, .Level(85u64)), 1i64, true) ||
+        !check_recovery_diag(target, c"recovery-check-result-absent-dark", c"recovery-check-result-absent-dark.png",
+            true, true, .Recovery, .RecoveryResult(75u64, .Absent),
+            recovery_result_text(75u64, .Absent), 1i64, true) ||
+        !check_recovery_diag(target, c"recovery-check-result-unknown-light", c"recovery-check-result-unknown-light.png",
+            false, true, .Recovery, .RecoveryResult(99u64, .Unknown),
+            recovery_result_text(99u64, .Unknown), 1i64, true) ||
+        !check_recovery_diag(target, c"recovery-check-result-wide-light", c"recovery-check-result-wide-light.png",
+            false, true, .Recovery, .RecoveryResult(99u64, .Level(98u64)),
+            recovery_result_text(99u64, .Level(98u64)), 1i64, true) ||
+        !check_recovery_diag(target, c"recovery-check-bogus-dark", c"recovery-check-bogus-dark.png",
+            true, true, .Recovery, .RecoveryResult(0u64, .Level(100u64)),
+            recovery_result_text(0u64, .Level(100u64)), 1i64, true) ||
+        !check_recovery_diag(target, c"recovery-check-unplugged", c"recovery-check-unplugged.png",
+            false, false, .Recovery, .RecoveryResult(80u64, .Level(85u64)),
+            recovery_result_text(80u64, .Level(85u64)), 1i64, false) ||
+        !check_recovery_diag(target, c"recovery-check-closed", c"recovery-check-closed.png",
+            true, true, .Closed, .RecoveryReady, RECOVERY_CHECK_READY, 1i64, false) ||
+        !check_recovery_diag(target, c"recovery-check-hidden", c"recovery-check-hidden.png",
+            false, true, .Recovery, .Hidden, RECOVERY_CHECK_READY, 1i64, false) ||
+        !check_recovery_diag(target, c"recovery-check-nonrecovery", c"recovery-check-nonrecovery.png",
+            true, true, .Recovery, .Result(80u64), RECOVERY_CHECK_READY, 1i64, false) { return false }
+
+    // Normal battery and AC views ignore recovery-only variants completely.
+    if !check_recovery_normal_ignored(target, c"recovery-normal-ready-battery", c"recovery-normal-ready-battery.png", false, false, .RecoveryReady) ||
+        !check_recovery_normal_ignored(target, c"recovery-normal-reading-battery", c"recovery-normal-reading-battery.png", true, false, .RecoveryReading) ||
+        !check_recovery_normal_ignored(target, c"recovery-normal-failed-battery", c"recovery-normal-failed-battery.png", false, false, .RecoveryFailed) ||
+        !check_recovery_normal_ignored(target, c"recovery-normal-result-battery", c"recovery-normal-result-battery.png", true, false, .RecoveryResult(80u64, .Level(85u64))) ||
+        !check_recovery_normal_ignored(target, c"recovery-normal-result-ac", c"recovery-normal-result-ac.png", false, true, .RecoveryResult(80u64, .Level(85u64))) { return false }
 
     // Reported non-picker limits: fresh 75/1/99 on both power sources, then
     // expired and blocked states without any leaked percentage.

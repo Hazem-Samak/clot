@@ -64,8 +64,10 @@ can outlive Clot. Neither reading establishes where charging will stop.
 
 If a change is unconfirmed, check **System Settings → Battery → Charging**
 and follow the [recovery steps](../docs/charge-management.md#if-a-change-is-unconfirmed).
-The warning survives restart. **I Checked the Limit…** acknowledges your
-check; it never writes the setting. Avoid repeating an uncertain change.
+The warning survives restart. On AC, use **⌘I → Check saved limit** to
+[compare readings](../docs/charge-management.md#compare-readings-during-recovery)
+without dismissing it. **I Checked the Limit…** acknowledges your own
+check in Battery Settings. Avoid repeating an uncertain change.
 
 ### Time to your saved limit
 

@@ -13,7 +13,9 @@ namespace clot
 // Settings and Quit. The paused-80% AC offer only opens the separate ClotLimit panel, which
 // observes and confirms anew; it has no Return shortcut. A blocked review replaces the
 // picker/review offer with the recovery status and explicit Battery Settings path, with no
-// Return shortcut.
+// Return shortcut. While that guide is open on AC, an explicit recovery variant adds a
+// read-only saved-limit check inside the guide card, with no keyboard shortcut and no
+// change to the picker, target or normal header.
 //
 // Foreground text uses AppKit's semantic label colors so the native popover material handles
 // light/dark and vibrancy. The picker and Review… button use the palette's Clot Crimson.
@@ -68,6 +70,8 @@ priv const POP_BATTERY_SETTINGS_TAG: i64 = 11213i64
 priv const POP_COMPARE_TAG: i64 = 11216i64
 priv const POP_ACK_TAG: i64 = 11215i64
 priv const POP_AC_REVIEW_TAG: i64 = 11214i64
+/// Unique tag for the read-only saved-limit check inside the open recovery guide.
+priv const POP_RECOVERY_TAG: i64 = 11230i64
 
 /// AC self-check offer copy. The parent only opens the independent ClotLimit
 /// panel; the panel observes AC power anew under continuous watch and asks for
@@ -102,6 +106,15 @@ priv const POP_GUIDE_BODY_HEIGHT: f64 = 44.0f64
 priv const POP_GUIDE_SECTION_GAP: f64 = 10.0f64
 priv const POP_GUIDE_LINES: i64 = 3i64
 priv const POP_GUIDE_HELP: str = "Show or hide guidance for your current charge level (⌘I)."
+/// Replace the second paragraph with the comparison to fit shorter screens.
+priv const POP_GUIDE_CARD_HEIGHT: f64 = POP_GUIDE_HEIGHT - 6.0f64
+priv const POP_GUIDE_RECOVERY_BUTTON_HEIGHT: f64 = 30.0f64
+priv const POP_GUIDE_RECOVERY_RESULT_GAP: f64 = 4.0f64
+priv const POP_GUIDE_RECOVERY_RESULT_HEIGHT: f64 = 18.0f64
+priv const POP_GUIDE_RECOVERY_NOTE_GAP: f64 = 2.0f64
+priv const POP_GUIDE_RECOVERY_NOTE_HEIGHT: f64 = 30.0f64
+priv const POP_GUIDE_RECOVERY_CARD_HEIGHT: f64 = 178.0f64
+priv const POP_GUIDE_RECOVERY_HEIGHT: f64 = POP_GUIDE_RECOVERY_CARD_HEIGHT + 6.0f64
 
 /// Creates an NSString or fails, so no null object reaches AppKit.
 priv fn pop_nsstr(text: str) -> Option<Obj> needs { ClotSys, std.mem.Arena } {
@@ -264,18 +277,73 @@ priv fn add_guide_section(root: Obj, top: f64, height: f64, title: str, detail: 
     true
 }
 
+/// Adds one wrapped accessibility-labelled line inside the recovery guide card.
+priv fn add_recovery_text(root: Obj, top: f64, height: f64, text: str, lines: i64, frame_h: f64, font: Obj, color: Obj) -> bool needs { ClotSys, PopSys, OverviewSys, std.mem.Arena } {
+    let .Some(text_obj) = pop_nsstr(text) else { return false }
+    let .Some(label) = PopSys.popui_wrapping_label(OverviewSys.nstextfield_cls(), text_obj) else { return false }
+    if label.raw == 0u64 { return false }
+    OverviewSys.set_font(label, font)
+    OverviewSys.set_text_color(label, color)
+    OverviewSys.set_alignment(label, OVERVIEW_ALIGN_LEFT)
+    OverviewSys.set_line_break_mode(label, POP_LINE_WRAP)
+    PopSys.popui_set_max_lines(label, lines)
+    ClotSys.set_accessibility_label(label, text_obj)
+    ClotSys.set_tooltip(label, text_obj)
+    let frame = overview_rect(POP_GUIDE_INSET, top, POP_GUIDE_TEXT_WIDTH, frame_h, height)
+    OverviewSys.set_frame(label, move frame)
+    OverviewSys.add_subview(root, label)
+    true
+}
+
+/// Adds the read-only recovery diagnostic inside the recovery guide card. The
+/// button never has a keyboard shortcut and is disabled while reading. Results
+/// stay in this card and never feed the picker, target or normal header.
+priv fn add_recovery_check(root: Obj, top: f64, height: f64, comparison: ComparisonView, body: Obj, pal: OverviewPalette, target: Obj) -> bool needs { ClotSys, PopSys, OverviewSys, std.mem.Arena } {
+    let button_cls = PopSys.popui_button_cls()
+    if button_cls.raw == 0u64 { return false }
+    let .Some(title_obj) = pop_nsstr(RECOVERY_CHECK_TITLE) else { return false }
+    let action = ClotSys.sel_register_name(c"clotRecoveryCheck:").raw
+    let .Some(button) = PopSys.popui_button_with_title(button_cls, title_obj, target, action) else { return false }
+    if button.raw == 0u64 { return false }
+    PopSys.tag_control(button, POP_RECOVERY_TAG)
+    PopSys.popui_set_bezel_style(button, POP_BEZEL_PUSH)
+    let .Some(button_font) = overview_font(false, 12.0f64, 0.0f64) else { return false }
+    ClotSys.set_font(button, button_font)
+    ClotSys.set_enabled(button, recovery_check_enabled(comparison))
+    PopSys.popui_set_accessibility_element(button, true)
+    let .Some(help) = pop_nsstr(recovery_check_help(comparison)) else { return false }
+    ClotSys.set_accessibility_label(button, title_obj)
+    PopSys.popui_set_accessibility_help(button, help)
+    ClotSys.set_tooltip(button, help)
+    let button_frame = overview_rect(POP_GUIDE_INSET, top, POP_GUIDE_TEXT_WIDTH, POP_GUIDE_RECOVERY_BUTTON_HEIGHT, height)
+    OverviewSys.set_frame(button, move button_frame)
+    OverviewSys.add_subview(root, button)
+    let result_top = top + POP_GUIDE_RECOVERY_BUTTON_HEIGHT + POP_GUIDE_RECOVERY_RESULT_GAP
+    if !add_recovery_text(root, result_top, height, recovery_check_status(comparison), 1i64, POP_GUIDE_RECOVERY_RESULT_HEIGHT, body, pal.text_primary) {
+        return false
+    }
+    let note_top = result_top + POP_GUIDE_RECOVERY_RESULT_HEIGHT + POP_GUIDE_RECOVERY_NOTE_GAP
+    add_recovery_text(root, note_top, height, RECOVERY_CHECK_NOTE, 2i64, POP_GUIDE_RECOVERY_NOTE_HEIGHT, body, pal.text_secondary)
+}
+
 // Explain the observed state or Apple’s menu without inferring override eligibility.
-priv fn add_limit_guide(page: GuidePage, root: Obj, top: f64, height: f64, dark: bool) -> bool needs { ClotSys, PopSys, OverviewSys, std.mem.Arena } {
+priv fn add_limit_guide(page: GuidePage, root: Obj, top: f64, height: f64, dark: bool,
+    recovery_check: bool, recovery_comparison: ComparisonView, target: Obj) -> bool needs { ClotSys, PopSys, OverviewSys, std.mem.Arena } {
     let .Some(pal) = overview_palette(dark) else { return false }
     let .Some(head) = overview_font(true, 12.0f64, 0.3f64) else { return false }
     let .Some(body) = overview_font(false, 11.0f64, 0.0f64) else { return false }
-    let card = overview_rect(POP_MARGIN, top, POP_CONTENT_WIDTH, POP_GUIDE_HEIGHT - 6.0f64, height)
+    let show_check = page == .Recovery && recovery_check
+    let card_h = if show_check { POP_GUIDE_RECOVERY_CARD_HEIGHT } else { POP_GUIDE_CARD_HEIGHT }
+    let card = overview_rect(POP_MARGIN, top, POP_CONTENT_WIDTH, card_h, height)
     if !overview_add_box(root, move card, pal.card_fill, pal.card_border, 10.0f64, true, null_obj()) { return false }
     let charge_top = top + POP_GUIDE_TOP_PAD
     let limits_top = charge_top + POP_GUIDE_HEAD_HEIGHT + POP_GUIDE_BODY_GAP + POP_GUIDE_BODY_HEIGHT + POP_GUIDE_SECTION_GAP
     if page == .Recovery {
-        return add_guide_section(root, charge_top, height, GUIDE_RECOVERY_TITLE, GUIDE_RECOVERY_BODY, head, body, pal) &&
-            add_guide_section(root, limits_top, height, GUIDE_RECOVERY_RETRY_TITLE, GUIDE_RECOVERY_RETRY_BODY, head, body, pal)
+        if !add_guide_section(root, charge_top, height, GUIDE_RECOVERY_TITLE, GUIDE_RECOVERY_BODY, head, body, pal) { return false }
+        if show_check {
+            return add_recovery_check(root, limits_top, height, recovery_comparison, body, pal, target)
+        }
+        return add_guide_section(root, limits_top, height, GUIDE_RECOVERY_RETRY_TITLE, GUIDE_RECOVERY_RETRY_BODY, head, body, pal)
     }
     if page == .Compared {
         return add_guide_section(root, charge_top, height, GUIDE_COMPARED_TITLE, GUIDE_COMPARED_BODY, head, body, pal) &&
@@ -462,6 +530,8 @@ priv fn pop_content(header: Obj, target: Obj, current: u64, selection: u64, hint
     // --- Charge-limit row text -------------------------------------------------------------
     let .Some(row_title) = pop_nsstr("Charge Limit") else { return .None }
     let guide = shown_page != .Closed
+    let recovery_diag = recovery_check_visible(blocked, plugged, guide, comparison)
+    let guide_height = if shown_page == .Recovery && recovery_diag { POP_GUIDE_RECOVERY_HEIGHT } else { POP_GUIDE_HEIGHT }
     let compare = matched && guide
     let icon = if guide { "info.circle.fill" } else { "info.circle" }
     let info_label = if guide { "Hide charging guide" } else { "Show charging guide" }
@@ -530,7 +600,7 @@ priv fn pop_content(header: Obj, target: Obj, current: u64, selection: u64, hint
     let status_top = cursor
     cursor += POP_STATUS_HEIGHT
     let guide_top = cursor + 4.0f64
-    if guide { cursor += POP_GUIDE_HEIGHT }
+    if guide { cursor += guide_height }
     let compare_top = cursor + 4.0f64
     if compare { cursor += review_h + 4.0f64 }
     cursor += POP_GAP_STATUS_DIVIDER
@@ -622,7 +692,7 @@ priv fn pop_content(header: Obj, target: Obj, current: u64, selection: u64, hint
     let status_frame = overview_rect(POP_MARGIN, status_top, POP_CONTENT_WIDTH, POP_STATUS_HEIGHT, total_h)
     OverviewSys.set_frame(status, move status_frame)
     OverviewSys.add_subview(root, status)
-    if guide && !add_limit_guide(shown_page, root, guide_top, total_h, dark) {
+    if guide && !add_limit_guide(shown_page, root, guide_top, total_h, dark, recovery_diag, comparison, target) {
         ClotSys.objc_release(root)
         return .None
     }

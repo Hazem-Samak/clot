@@ -235,11 +235,25 @@ directly. Check that the limit is what you want. Close any other Clot windows
 reviewing a change. In the popover choose **I Checked the Limit…**, then
 confirm. Cancel keeps the warning. Open the popover again for a fresh reading.
 
-The popover hides the percentage and stops limit reads and reviews during
-recovery. Refresh still updates battery readings. Neither relaunch nor
-**Clear History** clears the warning. Clot relies on your confirmation and
-cannot tell what you checked in macOS. Acknowledging never writes, retries
-or restores a limit.
+#### Compare readings during recovery
+
+On the supported Mac, connect power, open the charging guide (⌘I) and
+choose **Check saved limit**. Keep the popover open during the check.
+This compares the saved value with the macOS registration, then reads
+the saved value again. The guide can show a difference, a missing
+registration or an unavailable result. If the values disagree, allow
+time for macOS to update. Avoid repeating the change.
+
+The result is for comparison only. Even a match cannot tell you who
+changed the setting or where charging will stop. It cannot clear the
+warning, supply an alert or estimate, or enable an edit. If another
+copy still holds the review file, finish that review first.
+
+The picker stays empty during recovery. Refresh still updates battery
+readings and never starts a recovery comparison. Neither relaunch nor
+**Clear History** clears the warning. Clot relies on your confirmation
+and cannot tell what you checked in macOS. Acknowledging never writes,
+retries or restores a limit.
 
 Before launching a review, Clot exclusively creates and syncs an empty
 `review.pending` file beside `history.bin`. Cancelling before a change

@@ -50,8 +50,10 @@ Only Preview bundles the unprivileged limit panel and registration reader.
 The panel depends on private macOS behavior restricted to the tested host.
 A confirmed setting can persist after quit. After a saved AC change,
 reopen Preview on AC to complete the independent registration check.
-An uncertain reply can mean that a change took effect. Check the setting independently before acknowledging
-the warning; avoid retrying or deleting the marker. Follow the
+An uncertain reply can mean that a change took effect. The read-only
+comparison in the recovery guide never clears the marker. Check Battery
+Settings before acknowledging the warning. Avoid retrying or deleting
+the marker. Follow the
 [recovery guide](docs/charge-management.md#if-a-change-is-unconfirmed).
 
 Treat unexpected prompts, elevation, changes without confirmation, identifier

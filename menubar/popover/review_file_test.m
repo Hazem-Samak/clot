@@ -41,6 +41,10 @@ int main(int argc, char **argv) {
             assert(clot_review_begin() == 1);
             _exit(0);
         }
+        if (!strcmp(argv[1], "interrupted-check")) {
+            assert(reserveReview(history));
+            _exit(0);
+        }
         if (!strcmp(argv[1], "acknowledge")) {
             // A second copy can see the warning during independent readback,
             // but cannot acknowledge it until the owner has finished.
@@ -105,6 +109,15 @@ int main(int argc, char **argv) {
     int lock = reservePanel(history);
     assert(lock >= 0 && clot_review_begin() && !clot_review_finish(0));
     assert(!reserveReview(history) && clot_review_pending() && !close(lock));
+    // A comparison can be interrupted and performed again without losing
+    // the warning. Only a subsequent explicit acknowledgement can clear it.
+    struct stat before, after;
+    assert(!lstat(file, &before));
+    launch(exe, "interrupted-check");
+    assert(clot_review_pending() && reserveReview(history));
+    launch(exe, "acknowledge");
+    assert(!clot_review_finish(0) && clot_review_pending());
+    assert(!lstat(file, &after) && sameNode(before, after) && after.st_size == 0);
     assert(reserveReview(history) && !clot_review_begin() && reservePanel(history) < 0);
     assert(!clot_review_finish(0) && clot_review_pending());
     assert(reserveReview(history) && clot_review_finish(1) && !clot_review_pending());

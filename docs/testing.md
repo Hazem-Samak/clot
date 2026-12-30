@@ -96,7 +96,13 @@ approval. A missing prerequisite means skip the case.
    A match does not prove cutoff. Observe a hold only within the agreed
    time window.
 
-Stop on a warning, a changed baseline, lost power, sleep, another manager,
+If you already have a recovery warning, skip the edit cases. With separate
+approval for observation, use **⌘I → Check saved limit** on AC and compare
+the result with Battery Settings. Check that the warning remains, the picker
+stays empty and no edit is offered. Do not manufacture a real interruption
+to exercise this flow.
+
+Stop on a new warning, a changed baseline, lost power, sleep, another manager,
 unexpected prompt or disagreement. Never repeat an ambiguous request.
 Preserve the marker. An edit in Settings, a return to the original limit,
 administrator inspection and deliberate interruption of a real change are

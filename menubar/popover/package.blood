@@ -1,6 +1,6 @@
 Package {
     name: "clot"
-    version: "0.15.0"
+    version: "0.16.0"
     entry: "clot.main"
     ffi: Ffi {
         symbols: [
@@ -278,6 +278,7 @@ Package {
             "clotPick:",
             "clotLimitGuide:",
             "clotCompareLimit:",
+            "clotRecoveryCheck:",
             "setBordered:",
             "clotReview:",
             "clotBatterySettings:",
