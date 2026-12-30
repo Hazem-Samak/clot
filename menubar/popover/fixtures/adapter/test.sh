@@ -21,7 +21,7 @@ cp "$repo/battery.blood" "$repo/power_sources.blood" "$stage/"
 cp "$popover/power_model.blood" "$popover/flow_model.blood" "$popover/power.blood" "$stage/"
 cp "$fixtures/package.blood" "$fixtures/support.blood" "$fixtures/main.blood" "$fixtures/fake.c" "$stage/"
 run_blood() {
-    (cd "$stage" && BLOOD_OFFLINE=1 BLOOD_TOOLCHAIN_AUTO=0 BLOOD_NO_VERDICT_CACHE=1 MACOSX_DEPLOYMENT_TARGET=13.0 blood "$@")
+    (cd "$stage" && BLOOD_OFFLINE=1 BLOOD_TOOLCHAIN_AUTO=0 BLOOD_NO_VERDICT_CACHE=1 MACOSX_DEPLOYMENT_TARGET=14.4 blood "$@")
 }
 if ! run_blood check >"$work/check.log" 2>&1; then cat "$work/check.log" >&2; exit 1; fi
 if ! run_blood build "$buildflag" -o "$work/fixture" >"$work/build.log" 2>&1; then cat "$work/build.log" >&2; exit 1; fi

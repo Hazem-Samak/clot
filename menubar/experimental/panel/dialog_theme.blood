@@ -1,6 +1,6 @@
 namespace limitpanel
 
-// Appearance preference for the separate ClotLimit applet (Blood 0.0.22).
+// Appearance preference for the separate ClotLimit applet.
 //
 // ClotLimit is a sibling executable inside the same Clot.app bundle, so its
 // NSUserDefaults.standardUserDefaults shares the main bundle domain and reads the same

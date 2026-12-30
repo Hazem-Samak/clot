@@ -1,7 +1,7 @@
 # Testing Clot
 
-Run from the repository root on Apple silicon with Command Line Tools and
-Blood 0.0.22. Use synthetic data throughout. Avoid unfiltered root `blood test`:
+Run from the repository root on Apple silicon running macOS 15+ with Command Line Tools and
+Blood 0.0.28. Use synthetic data throughout. Avoid unfiltered root `blood test`:
 the scoped CLI stage deliberately excludes live bindings. The separate
 `battery_live_tests.blood.in` template stays outside discovery.
 
@@ -19,6 +19,7 @@ Run the smallest relevant check while iterating:
 | Diagnostic and recovery models | `./menubar/build.sh --test controller` |
 | Website | `python3 site/check.py` |
 | Documentation | `python3 docs/check-links.py` |
+| Compiler pins | `python3 packaging/sync-toolchain.py` |
 | Build wrapper | `./packaging/test-build-local.sh` |
 
 These Blood checks stage isolated packages and run both development and

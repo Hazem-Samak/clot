@@ -1,6 +1,6 @@
 namespace clot
 
-// Standalone synthetic History hot-path benchmark (Blood 0.0.22).
+// Standalone synthetic History hot-path benchmark.
 //
 // Opt-in only, synthetic and in-memory: no files, hardware, AppKit,
 // IOKit, network or user data are touched. It measures the pure model and

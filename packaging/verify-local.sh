@@ -25,6 +25,7 @@ work=$(mktemp -d "${tmp%/}/clot-verify-local.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
+export BLOOD_CACHE_DIR="${BLOOD_CACHE_DIR:-$work/blood-cache}"
 trap 'exit 143' TERM
 
 # Separate commands so an archive failure cannot be hidden by a successful tar.
@@ -35,6 +36,7 @@ tar -xf "$work/source.tar" -C "$work/tree"
     cd "$work/tree"
     ./docs/fixtures/test-idle-wakeups.sh
     sh ./docs/fixtures/test-charge-registration.sh
+    python3 packaging/sync-toolchain.py
     python3 docs/check-links.py
     python3 site/check.py
     ./packaging/test-build-local.sh

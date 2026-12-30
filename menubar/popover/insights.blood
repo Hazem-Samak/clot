@@ -1,6 +1,6 @@
 namespace clot
 
-// Phase 14/16 Battery Info window controller (Blood 0.0.22, AppKit).
+// Phase 14/16 Battery Info window controller (AppKit).
 //
 // The controller owns the nonmodal "Battery Info" utility window (Surface.insights), paints the
 // selected page from the recorded History snapshot and handles the

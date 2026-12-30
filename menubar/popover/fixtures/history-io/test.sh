@@ -1,5 +1,5 @@
 #!/bin/sh
-# Offline History I/O integration fixture (Blood 0.0.22, macOS).
+# Offline History I/O integration fixture (macOS).
 # Stages real production history_io/history_store/history_protection and
 # history_file.m with fixture.m; in the staged copy only, clot_history_path is
 # renamed unused and replaced by a temporary-root path (fail closed otherwise).
@@ -12,6 +12,7 @@ cd "$(dirname "$0")"
 fixtures=$(pwd -P)
 popover=$(CDPATH= cd -- "$fixtures/../.." && pwd -P)
 repo=$(CDPATH= cd -- "$popover/../.." && pwd -P)
+. "$repo/packaging/toolchain.conf"
 
 [ "$#" -le 1 ] || fail "usage: sh test.sh [dev|release]"
 case ${1:-release} in
@@ -21,11 +22,11 @@ case ${1:-release} in
 esac
 
 command -v python3 >/dev/null 2>&1 || fail "python3 not found"
-command -v blood >/dev/null 2>&1 || fail "blood not found (need 0.0.22)"
+command -v blood >/dev/null 2>&1 || fail "blood not found (need $BLOOD_VERSION)"
 version=$(BLOOD_OFFLINE=1 BLOOD_TOOLCHAIN_AUTO=0 blood --version 2>&1) || fail "blood --version failed"
 case $version in
-    "blood 0.0.22"|"blood 0.0.22 "*) ;;
-    *) fail "Blood 0.0.22 required (found: $version)" ;;
+    "blood $BLOOD_VERSION"|"blood $BLOOD_VERSION "*) ;;
+    *) fail "Blood $BLOOD_VERSION required (found: $version)" ;;
 esac
 
 tmp=${TMPDIR:-/tmp}
@@ -62,7 +63,7 @@ fi
 [ "$(grep -Fc 'clot_history_path_unused' "$stage/history_file.m")" = 1 ] || fail "staged unused definition is referenced"
 
 run_blood() {
-    (cd "$stage" && BLOOD_OFFLINE=1 BLOOD_TOOLCHAIN_AUTO=0 BLOOD_NO_VERDICT_CACHE=1 MACOSX_DEPLOYMENT_TARGET=13.0 blood "$@")
+    (cd "$stage" && BLOOD_OFFLINE=1 BLOOD_TOOLCHAIN_AUTO=0 BLOOD_NO_VERDICT_CACHE=1 MACOSX_DEPLOYMENT_TARGET="$MACOS_TARGET" blood "$@")
 }
 if ! run_blood check >"$work/check.log" 2>&1; then cat "$work/check.log" >&2; fail "blood check failed"; fi
 if ! run_blood build "$buildflag" -o "$work/fixture" >"$work/build.log" 2>&1; then cat "$work/build.log" >&2; fail "blood build failed"; fi

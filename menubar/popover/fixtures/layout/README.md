@@ -14,7 +14,7 @@ until portability is proven.
 ./menubar/popover/fixtures/layout/test.sh [dev|release] [--output DIR]
 ```
 
-Requires Blood 0.0.22 on `PATH` and Apple Command Line Tools. The script runs
+Requires Blood 0.0.28 on `PATH` and Apple Command Line Tools. The script runs
 Blood with `BLOOD_OFFLINE=1 BLOOD_TOOLCHAIN_AUTO=0`, stages a temporary package
 from the production sources below (never `build/`), and removes it on exit.
 

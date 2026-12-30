@@ -1,6 +1,6 @@
 #!/bin/sh
 # Offline native layout smoke check for Clot's real Blood view factories.
-# Standalone opt-in: stages a temporary package, builds with Blood 0.0.22
+# Standalone opt-in: stages a temporary package, builds with Blood
 # offline, checks the binary's imports, then constructs AppKit views offscreen
 # with deterministic synthetic data in light and dark appearances.
 # Optional --output DIR (outside the repository) writes private PNG snapshots.
@@ -9,6 +9,7 @@ cd "$(dirname "$0")"
 fixtures=$(pwd -P)
 popover=$(CDPATH= cd -- "$fixtures/../.." && pwd -P)
 repo=$(CDPATH= cd -- "$popover/../.." && pwd -P)
+. "$repo/packaging/toolchain.conf"
 
 usage() {
     printf 'usage: %s [dev|release] [--output DIR]\n' "$0" >&2
@@ -48,14 +49,15 @@ if [ -n "$out" ]; then
     [ -w "$out_abs" ] || { printf 'error: --output directory is not writable: %s\n' "$out_abs" >&2; exit 2; }
 fi
 
-command -v blood >/dev/null 2>&1 || { printf 'error: blood 0.0.22 not found on PATH\n' >&2; exit 1; }
+command -v blood >/dev/null 2>&1 || { printf 'error: blood %s not found on PATH\n' "$BLOOD_VERSION" >&2; exit 1; }
 version=$(BLOOD_OFFLINE=1 BLOOD_TOOLCHAIN_AUTO=0 blood --version 2>&1) || { printf 'error: blood --version failed\n' >&2; exit 1; }
 case $version in
-    "blood 0.0.22"|"blood 0.0.22 "*) ;;
-    *) printf 'error: Blood 0.0.22 required (found: %s)\n' "$version" >&2; exit 1 ;;
+    "blood $BLOOD_VERSION"|"blood $BLOOD_VERSION "*) ;;
+    *) printf 'error: Blood %s required (found: %s)\n' "$BLOOD_VERSION" "$version" >&2; exit 1 ;;
 esac
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/clot-layout.XXXXXXXX")
+export BLOOD_CACHE_DIR="${BLOOD_CACHE_DIR:-$work/blood-cache}"
 trap 'rm -rf "$work"' EXIT
 case $mode in
     release) buildflag=--release ;;
@@ -122,7 +124,7 @@ mkdir "$work/fonts"
 cp "$repo/menubar/fonts/OpenMono-Regular.ttf" "$repo/menubar/fonts/OpenMono-SemiBold.ttf" "$work/fonts/"
 
 run_blood() {
-    (cd "$stage" && BLOOD_OFFLINE=1 BLOOD_TOOLCHAIN_AUTO=0 BLOOD_NO_VERDICT_CACHE=1 MACOSX_DEPLOYMENT_TARGET=13.0 blood "$@")
+    (cd "$stage" && BLOOD_OFFLINE=1 BLOOD_TOOLCHAIN_AUTO=0 BLOOD_NO_VERDICT_CACHE=1 MACOSX_DEPLOYMENT_TARGET="$MACOS_TARGET" blood "$@")
 }
 if ! run_blood check >"$work/check.log" 2>&1; then
     cat "$work/check.log" >&2
@@ -134,7 +136,7 @@ if ! run_blood build "$buildflag" -o "$work/fixture" >"$work/build.log" 2>&1; th
 fi
 
 nm "$work/fixture" >"$work/symbols" 2>"$work/nm.err" || { cat "$work/nm.err" >&2; exit 1; }
-nm -u "$work/fixture" >"$work/imports" 2>"$work/nm.err" || { cat "$work/nm.err" >&2; exit 1; }
+sh "$fixtures/../../../stdio-imports.sh" "$work/fixture" "$stage" fixture >"$work/imports" 2>"$work/nm.err" || { cat "$work/nm.err" >&2; exit 1; }
 strings -a "$work/fixture" >"$work/strings"
 otool -L "$work/fixture" >"$work/libs"
 

@@ -1,15 +1,16 @@
 #!/bin/sh
-# Clot menu-bar packaging (macOS, Blood 0.0.22).
+# Clot menu-bar packaging (macOS).
 #   menubar/build.sh [--output /absolute/path/Clot.app]
 #   menubar/build.sh --test
 #   menubar/build.sh --popover [--output /absolute/path/Clot.app]
 set -eu
 umask 022
-BLOOD=0.0.22
 ID=local.clot.menubar
-MACOS=13.0
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 REPO=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd -P)
+. "$REPO/packaging/toolchain.conf"
+BLOOD=$BLOOD_VERSION
+MACOS=$MACOS_TARGET
 POPOVER=0
 VERSION=0.4.0
 OUT= WORK= STAGE= NEW= BACKUP= PARENT=
@@ -36,6 +37,7 @@ make_work() {
     case $t in /*) t=${t%/} ;; *) t=/tmp ;; esac
     [ -d "$t" ] || t=/tmp
     WORK=$(mktemp -d "$t/clot-menubar.XXXXXX") || die "mktemp failed under $t"
+    export BLOOD_CACHE_DIR="${BLOOD_CACHE_DIR:-$WORK/blood-cache}"
 }
 check_blood() {
     command -v blood >/dev/null 2>&1 || die "blood not found (need $BLOOD)"
@@ -101,7 +103,7 @@ stage_registration() {
     run blood build --release -o "$reader"
     check_local_only "$reader" 0
     check_charge_boundary registration "$reader"
-    nm -u "$reader" > "$WORK/registration-imports" || die "cannot inspect registration reader"
+    sh "$SCRIPT_DIR/stdio-imports.sh" "$reader" "$STAGE" registration > "$WORK/registration-imports" || die "cannot inspect registration reader"
     sh "$source_dir/audit.sh" "$WORK/registration-imports" "$WORK/charge-registration.strings" || die "registration executable failed safety checks"
 }
 stage_test() {
@@ -109,7 +111,7 @@ stage_test() {
     for f in battery.blood menubar/presentation.blood menubar/state.blood menubar/presentation_tests.blood menubar/state_tests.blood; do
         cp "$REPO/$f" "$STAGE/" || die "missing source: $f"
     done
-    printf 'Package {\n    name: "clot"\n    version: "0.1.0"\n    toolchain: "0.0.22"\n}\n' > "$STAGE/package.blood"
+    printf 'Package {\n    name: "clot"\n    version: "0.1.0"\n    toolchain: "%s"\n}\n' "$BLOOD" > "$STAGE/package.blood"
 }
 stage_cli_tests() {
     STAGE="$WORK/cli-tests"; mkdir "$STAGE"
@@ -117,7 +119,7 @@ stage_cli_tests() {
     for f in battery.blood report.blood battery_tests.blood; do
         cp "$REPO/$f" "$STAGE/" || die "missing CLI test source: $f"
     done
-    printf 'Package {\n    name: "clot"\n    version: "0.1.0"\n    toolchain: "0.0.22"\n}\n' > "$STAGE/package.blood"
+    printf 'Package {\n    name: "clot"\n    version: "0.1.0"\n    toolchain: "%s"\n}\n' "$BLOOD" > "$STAGE/package.blood"
 }
 check_plist() {
     p="$REPO/menubar/Info.plist"
@@ -167,7 +169,11 @@ check_charge_boundary() {
     charge_verdict "$1" "$charge_file" || die "unexpected or missing $1 charging markers"
 }
 check_imports() {
-    nm -u "$1" > "$WORK/nm" 2>"$WORK/nm.err" || die "nm -u failed: $(cat "$WORK/nm.err" 2>/dev/null)"
+    if [ "$POPOVER" = 0 ]; then
+        sh "$SCRIPT_DIR/stdio-imports.sh" "$1" "$STAGE" monitor > "$WORK/nm" || die "Monitor import check failed"
+    else
+        nm -u "$1" > "$WORK/nm" || die "nm -u failed"
+    fi
     awk 'NF { s=$NF; sub(/^_+/, "", s); print s }' "$WORK/nm" | LC_ALL=C sort -u > "$WORK/imports" || die "cannot parse nm output"
     [ -s "$WORK/imports" ] || die "nm -u reported no imports"
     for s in IOPSCopyPowerSourcesInfo IOPSCopyPowerSourcesList IOPSGetPowerSourceDescription IOPSGetProvidingPowerSourceType IOPSNotificationCreateRunLoopSource; do
@@ -355,7 +361,7 @@ test_mode() {
         cp "$REPO/menubar/popover/selection.blood" "$REPO/menubar/popover/selection_tests.blood" "$STAGE/"
         cp "$REPO/menubar/popover/guide.blood" "$REPO/menubar/popover/guide_tests.blood" "$STAGE/"
         cp "$REPO/menubar/popover/connected_tests.blood" "$STAGE/"
-        printf 'Package {\n    name: "clot"\n    version: "0.1.0"\n    toolchain: "0.0.22"\n}\n' > "$STAGE/package.blood"
+        printf 'Package {\n    name: "clot"\n    version: "0.1.0"\n    toolchain: "%s"\n}\n' "$BLOOD" > "$STAGE/package.blood"
         cp "$REPO/battery.blood" "$STAGE/"
         cp "$REPO/menubar/popover/charge_time.blood" "$REPO/menubar/popover/charge_time_hint_tests.blood" "$STAGE/"
         test_suite "$REPO/menubar/preview"/*.blood "$REPO/menubar/popover"/*.blood

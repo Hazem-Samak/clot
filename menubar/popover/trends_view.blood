@@ -1,6 +1,6 @@
 namespace clot
 
-// Phase 27/28 Battery Info Trends window content (Blood 0.0.22, AppKit).
+// Phase 27/28 Battery Info Trends window content (AppKit).
 //
 // trends_view builds only the owned (+1) 504 x 672 pt content NSView placed
 // under the caller's "Battery Info" utility window when Trends is selected.

@@ -34,7 +34,7 @@ priv const HISTORY_RANGE_COUNT: u64 = 4u64
 
 // Array lengths and repeat counts must be integer literals in Blood, so the
 // 8640 below always equals HISTORY_BUCKET_COUNT.
-// Copy is required by Blood 0.0.22's raw-pointer FFI transport: Surface is a
+// Copy is required by Blood's raw-pointer FFI transport: Surface is a
 // copied value and its HistoryData lives in a calloc buffer read/written with
 // Ptr.read / MutPtr.write (T: Copy). The model owns no heap fields, so a
 // bitwise copy is safe.

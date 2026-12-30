@@ -56,7 +56,7 @@ Run:
 ```
 
 The standalone script is opt-in and not staged by the app build or test suite.
-It guards Blood 0.0.22, builds only in a temporary directory with offline
+It checks the pinned Blood version, builds only in a temporary directory with offline
 environment settings, removes the temporary directory on exit, and never
 touches the real History file, Application Support, Downloads, hardware,
 AppKit/IOKit, network or user data. The harness

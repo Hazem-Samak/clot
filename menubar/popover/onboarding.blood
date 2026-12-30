@@ -1,6 +1,6 @@
 namespace clot
 
-// Phase 16/21 first-launch and reusable Welcome tour window controller (Blood 0.0.22, AppKit).
+// Phase 16/21 first-launch and reusable Welcome tour window controller (AppKit).
 //
 // The pure page model lives in preview/onboarding_model.blood and the content view in
 // onboarding_view.blood. This file owns the single nonmodal "Welcome to Clot" utility window

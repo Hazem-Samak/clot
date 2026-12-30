@@ -1,6 +1,6 @@
 namespace clot
 
-// Pure settings, menu-bar display mode and Launch at Login policy for Clot (Blood 0.0.22).
+// Pure settings, menu-bar display mode and Launch at Login policy for Clot.
 //
 // This file has no services and no native calls, so every decision can be tested offline with
 // synthetic values. settings.blood supplies the AppKit / NSUserDefaults / ServiceManagement

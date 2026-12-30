@@ -8,9 +8,10 @@ umask 077
 test "$(id -u)" != 0 || { echo 'refuse: run fixtures as ordinary user' >&2; exit 1; }
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/.." && pwd)
+. "$root/../../../packaging/toolchain.conf"
 blood_bin=${BLOOD:-blood}
-version=$("$blood_bin" --version 2>/dev/null | sed -n '1p')
-case "$version" in "blood 0.0.22"*) ;; *) echo "refuse: Blood 0.0.22 required: $version" >&2; exit 1 ;; esac
+version=$(BLOOD_OFFLINE=1 BLOOD_TOOLCHAIN_AUTO=0 "$blood_bin" --version)
+case "$version" in "blood $BLOOD_VERSION"|"blood $BLOOD_VERSION "*) ;; *) echo "refuse: Blood $BLOOD_VERSION required: $version" >&2; exit 1 ;; esac
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/reg49.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
@@ -19,8 +20,8 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 mkdir -p "$work/prod" "$work/fixture" "$work/fakelog" "$work/unit" "$work/pywork" "$work/blood-tmp"
 export BLOOD_OFFLINE=1 BLOOD_TOOLCHAIN_AUTO=0 BLOOD_NO_VERDICT_CACHE=1
-export MACOSX_DEPLOYMENT_TARGET=13.0
-sdk_min="-mmacosx-version-min=13.0"
+export MACOSX_DEPLOYMENT_TARGET="$MACOS_TARGET"
+sdk_min="-mmacosx-version-min=$MACOS_TARGET"
 unset PYTHONOPTIMIZE
 
 # 1. Production offline build (compile/test/lint/import checks; NEVER executed).
@@ -41,10 +42,14 @@ echo "offline tests passed: dev and release ($expected each)"
 grep -q '0 lint findings' "$work/prod.log"
 
 nm "$work/ClotRegistration.prod" > "$work/prod.symbols"
-nm -u "$work/ClotRegistration.prod" > "$work/prod.imports"
+sh "$root/../../stdio-imports.sh" "$work/ClotRegistration.prod" "$work/prod" registration > "$work/prod.imports"
 grep -q ' _registration_copy$' "$work/prod.symbols" || { echo 'missing registration_copy' >&2; exit 1; }
 LC_ALL=C /usr/bin/strings -a "$work/ClotRegistration.prod" > "$work/prod.strings"
 sh "$root/audit.sh" "$work/prod.imports" "$work/prod.strings"
+# A second call can reuse the runtime import. Reject it at the source boundary.
+printf '%s\n' 'int bad(void) { return open("unexpected", 0); }' > "$work/prod/unexpected.c"
+if sh "$root/../../stdio-imports.sh" "$work/ClotRegistration.prod" "$work/prod" registration >/dev/null 2>&1; then exit 1; fi
+rm "$work/prod/unexpected.c"
 for bad in _open '_openat$NOCANCEL' _accept _IOServiceMatching _posix_spawnp _execve; do
     { cat "$work/prod.imports"; printf '\n%s\n' "$bad"; } > "$work/bad.imports"
     if sh "$root/audit.sh" "$work/bad.imports" "$work/prod.strings"; then exit 1; fi

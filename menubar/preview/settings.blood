@@ -1,6 +1,6 @@
 namespace clot
 
-// Native Settings submenu for Clot (Blood 0.0.22).
+// Native Settings submenu for Clot.
 //
 // The submenu contains two persisted display toggles and a Launch at Login control:
 //   Show Percentage       default on; toggles effective percentage visibility. Checked from the

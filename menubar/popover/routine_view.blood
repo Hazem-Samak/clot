@@ -1,6 +1,6 @@
 namespace clot
 
-// Scheduled Sessions window content (Blood 0.0.22, AppKit).
+// Scheduled Sessions window content (AppKit).
 //
 // routine_view builds only the owned (+1) 440 x 600 pt content NSView placed under
 // the caller's "Scheduled Sessions" window title. The controller owns the window,

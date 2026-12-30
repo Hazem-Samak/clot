@@ -1,6 +1,6 @@
 namespace clot
 
-// Native appearance preference for Clot (Blood 0.0.22).
+// Native appearance preference for Clot.
 //
 // The preference lives in NSUserDefaults under ClotAppearance as one exact string:
 // "system", "light" or "dark". Reads fall back to System (0) for missing, wrong-typed or

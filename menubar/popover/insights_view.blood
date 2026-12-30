@@ -1,6 +1,6 @@
 namespace clot
 
-// Phase 14/16 Battery Info window content (Blood 0.0.22, AppKit).
+// Phase 14/16 Battery Info window content (AppKit).
 //
 // insights_view builds only the owned (+1) 504 x 672 pt content NSView placed under the caller's
 // utility window title "Battery Info". The controller in insights.blood owns the window, the

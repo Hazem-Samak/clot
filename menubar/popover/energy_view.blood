@@ -1,6 +1,6 @@
 namespace clot
 
-// Power Flow dashboard content (Blood 0.0.22, AppKit).
+// Power Flow dashboard content (AppKit).
 //
 // energy_view builds only the owned (+1) 540 x 640 pt content NSView. The caller owns the
 // window, model, timer, entry point and callbacks. No timers, file access, hardware reads,

@@ -1,6 +1,6 @@
 namespace clot
 
-// Pure session-only estimate for time to a saved charging limit (Blood 0.0.22).
+// Pure session-only estimate for time to a saved charging limit.
 // Uses only accepted monotonic battery observations while explicitly charging on
 // connected external power. No clocks, power APIs, FFI or host capabilities are
 // touched here.

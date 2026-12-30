@@ -1,6 +1,6 @@
 namespace clot
 
-// Pure scheduled charging-guide profiles for the Clot popover (Blood 0.0.22).
+// Pure scheduled charging-guide profiles for the Clot popover.
 //
 // This model stores three independent weekly guide schedules. It performs no
 // I/O, FFI, clock reads, persistence writes, hardware control or notifications.

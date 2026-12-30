@@ -1,5 +1,5 @@
 #!/bin/sh
-# Clot reviewed-source local build (macOS arm64, Blood 0.0.22).
+# Clot reviewed-source local build (macOS arm64).
 #
 #   packaging/build-local.sh [--popover] [--offline]
 #   packaging/build-local.sh --doctor [--popover] [--offline]
@@ -10,7 +10,7 @@
 # opt-in for the Clot Preview. The result is a local ad-hoc bundle: it is
 # verified, but never installed, launched, registered at login or published.
 #
-# Toolchain network access is confined to this script: if Blood 0.0.22 is not
+# Toolchain network access is confined to this script: if the pinned Blood compiler is not
 # already installed, the official release archive is downloaded into a
 # disposable temporary directory, its pinned SHA-256 is verified before
 # extraction, and the directory is removed on exit. --offline forbids that
@@ -20,15 +20,13 @@
 set -eu
 umask 022
 
-BLOOD=0.0.22
-BLOOD_ARCHIVE=blood-0.0.22-macos-arm64.tar.gz
-BLOOD_URL="https://github.com/anomalyco/blood/releases/download/v0.0.22/$BLOOD_ARCHIVE"
-BLOOD_SHA=c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4
-# Must match menubar/build.sh MACOS and the bundled Info.plist policy.
-MACOS_TARGET=13.0
-
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 REPO=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd -P)
+
+. "$SCRIPT_DIR/toolchain.conf"
+BLOOD=$BLOOD_VERSION
+BLOOD_ARCHIVE="blood-$BLOOD-macos-arm64.tar.gz"
+BLOOD_URL="https://github.com/anomalyco/blood/releases/download/v$BLOOD/$BLOOD_ARCHIVE"
 
 POPOVER=0 OFFLINE=0 CI=0 DOCTOR=0
 WORK= BLOOD_DIR=
@@ -56,7 +54,7 @@ cleanup() {
     exit "$s"
 }
 
-# --- Blood 0.0.22 check and read-only --doctor ----------------------------
+# --- Blood check and read-only --doctor ----------------------------
 blood_ok() {
     [ -x "$1" ] || return 1
     v=$(BLOOD_OFFLINE=1 BLOOD_TOOLCHAIN_AUTO=0 "$1" --version 2>/dev/null) || return 1
@@ -100,10 +98,10 @@ doctor() {
         ''|.*|*.|*..*|*.*.*.*|*[!0-9.]*)
             doc_fail "Cannot read macOS version - check sw_vers" ;;
         *)
-            if [ "${ver%%.*}" -ge "${MACOS_TARGET%%.*}" ] 2>/dev/null; then
-                doc_ok "macOS $MACOS_TARGET or later"
+            if [ "${ver%%.*}" -ge "$MACOS_BUILD" ] 2>/dev/null; then
+                doc_ok "macOS $MACOS_BUILD or later (app target $MACOS_TARGET)"
             else
-                doc_fail "macOS $MACOS_TARGET or later required"
+                doc_fail "macOS $MACOS_BUILD or later required"
             fi ;;
     esac
 
@@ -169,6 +167,8 @@ trap cleanup EXIT; signals
 # --- platform and Command Line Tools ---------------------------------------
 [ "$(uname -s)" = Darwin ] || die "macOS is required"
 [ "$(uname -m)" = arm64 ] || die "Apple silicon (arm64) is required; current builds are arm64-only"
+host=$(sw_vers -productVersion) || die "cannot read macOS version"
+[ "${host%%.*}" -ge "$MACOS_BUILD" ] || die "macOS $MACOS_BUILD or later required to build Clot"
 xcode-select -p >/dev/null 2>&1 || die "Apple Command Line Tools required (run: xcode-select --install)"
 command -v xcrun >/dev/null 2>&1 && xcrun --find clang >/dev/null 2>&1 || die "Apple Command Line Tools (clang via xcrun) required"
 for tool in $BUILD_TOOLS; do
@@ -181,8 +181,9 @@ t=${TMPDIR:-/tmp}
 case $t in /*) t=${t%/} ;; *) t=/tmp ;; esac
 [ -d "$t" ] || t=/tmp
 WORK=$(mktemp -d "$t/clot-local.XXXXXX") || die "mktemp failed under $t"
+export BLOOD_CACHE_DIR="${BLOOD_CACHE_DIR:-$WORK/blood-cache}"
 
-# --- Blood 0.0.22: reuse exact install, otherwise verified temp download ---
+# --- Blood: reuse exact install, otherwise verified temp download ---
 find_installed_blood
 if [ -n "$installed" ] && blood_ok "$installed"; then
     BLOOD_EXE=$installed

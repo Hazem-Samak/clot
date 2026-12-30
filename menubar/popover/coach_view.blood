@@ -1,6 +1,6 @@
 namespace clot
 
-// Manual guided charging session window content (Blood 0.0.22, AppKit).
+// Manual guided charging session window content (AppKit).
 //
 // coach_view builds only the owned (+1) 440 x 520 pt content NSView placed under the
 // caller's "Guided Charging" window title. The controller in the app owns the window, the

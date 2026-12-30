@@ -1,6 +1,6 @@
 namespace clot
 
-// Pure, session-only supervised charge coaching for the Clot popover (Blood 0.0.22).
+// Pure, session-only supervised charge coaching for the Clot popover.
 //
 // This model performs no I/O, FFI, setting writes, hardware commands or live tests.
 // Every cue is manual guidance rendered from synthetic BatteryReading/optional

@@ -1,6 +1,6 @@
 namespace clot
 
-// Pure session-only runtime estimate for the popover (Blood 0.0.22).
+// Pure session-only runtime estimate for the popover.
 // Uses only observed percentage loss while explicitly discharging and disconnected.
 // No clocks, power APIs, FFI or other host capabilities are touched here.
 

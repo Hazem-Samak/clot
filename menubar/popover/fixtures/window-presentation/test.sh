@@ -18,7 +18,7 @@ mkdir "$stage"
 cp "$popover/window_presentation.blood" "$stage/"
 cp "$fixtures/package.blood" "$fixtures/main.blood" "$fixtures/support.blood" "$fixtures/fake.c" "$stage/"
 run_blood() {
-    (cd "$stage" && BLOOD_OFFLINE=1 BLOOD_TOOLCHAIN_AUTO=0 BLOOD_NO_VERDICT_CACHE=1 MACOSX_DEPLOYMENT_TARGET=13.0 blood "$@")
+    (cd "$stage" && BLOOD_OFFLINE=1 BLOOD_TOOLCHAIN_AUTO=0 BLOOD_NO_VERDICT_CACHE=1 MACOSX_DEPLOYMENT_TARGET=14.4 blood "$@")
 }
 if ! run_blood check >"$work/check.log" 2>&1; then
     cat "$work/check.log" >&2
@@ -28,7 +28,7 @@ if ! run_blood build "$buildflag" -o "$work/fixture" >"$work/build.log" 2>&1; th
     cat "$work/build.log" >&2
     exit 1
 fi
-nm -u "$work/fixture" > "$work/imports"
+sh "$fixtures/../../../stdio-imports.sh" "$work/fixture" "$stage" fixture > "$work/imports"
 nm "$work/fixture" > "$work/symbols"
 strings -a "$work/fixture" > "$work/strings"
 otool -L "$work/fixture" > "$work/libs"

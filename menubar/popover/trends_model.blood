@@ -1,6 +1,6 @@
 namespace clot
 
-// Phase 27/28 Battery Info Trends model (pure, Blood 0.0.22).
+// Phase 27/28 Battery Info Trends model (pure).
 //
 // Everything here is derived from recorded five-minute History aggregates
 // (System Load, battery level and capacity readings) and the caller-supplied
