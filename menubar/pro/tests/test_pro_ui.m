@@ -1,0 +1,597 @@
+// Offline AppKit layout, state and callback tests for Clot Basic / Clot Pro UI.
+// Never activates the application, opens hardware services or touches the network.
+#import <AppKit/AppKit.h>
+#import <Foundation/Foundation.h>
+#include <limits.h>
+#include <stdio.h>
+
+#include "../pro_ui.m"
+
+static int g_failures = 0;
+static int g_checks = 0;
+
+static void check(BOOL condition, NSString *message) {
+    g_checks++;
+    if (!condition) {
+        g_failures++;
+        fprintf(stderr, "FAIL: %s\n", message.UTF8String);
+    }
+}
+
+static int32_t g_last_action = -1;
+static int32_t g_last_a = -1;
+static int32_t g_last_b = -1;
+static int32_t g_last_c = -1;
+static int g_action_calls = 0;
+
+static void test_action_handler(int32_t action, int32_t a, int32_t b, int32_t c) {
+    g_last_action = action;
+    g_last_a = a;
+    g_last_b = b;
+    g_last_c = c;
+    g_action_calls++;
+}
+
+static int32_t g_sched_slot = -1;
+static int32_t g_sched_enabled = -1;
+static int32_t g_sched_mask = -1;
+static int32_t g_sched_hour = -1;
+static int32_t g_sched_minute = -1;
+static int32_t g_sched_kind = -1;
+static int32_t g_sched_arg1 = -1;
+static int32_t g_sched_arg2 = -1;
+static int g_schedule_calls = 0;
+
+static void test_schedule_handler(int32_t slot, int32_t enabled, int32_t weekday_mask,
+                                  int32_t hour, int32_t minute, int32_t action_kind,
+                                  int32_t arg1, int32_t arg2) {
+    g_sched_slot = slot;
+    g_sched_enabled = enabled;
+    g_sched_mask = weekday_mask;
+    g_sched_hour = hour;
+    g_sched_minute = minute;
+    g_sched_kind = action_kind;
+    g_sched_arg1 = arg1;
+    g_sched_arg2 = arg2;
+    g_schedule_calls++;
+}
+
+static void reset_action(void) {
+    g_last_action = -1;
+    g_last_a = -1;
+    g_last_b = -1;
+    g_last_c = -1;
+    g_action_calls = 0;
+}
+
+static void reset_schedule(void) {
+    g_sched_slot = -1;
+    g_sched_enabled = -1;
+    g_sched_mask = -1;
+    g_sched_hour = -1;
+    g_sched_minute = -1;
+    g_sched_kind = -1;
+    g_sched_arg1 = -1;
+    g_sched_arg2 = -1;
+    g_schedule_calls = 0;
+}
+
+static void expect_action(int32_t action, int32_t a, int32_t b, int32_t c, NSString *label) {
+    BOOL ok = g_action_calls == 1 && g_last_action == action && g_last_a == a && g_last_b == b && g_last_c == c;
+    check(ok, [NSString stringWithFormat:@"%@ (got calls=%d action=%d a=%d b=%d c=%d)",
+               label, g_action_calls, g_last_action, g_last_a, g_last_b, g_last_c]);
+}
+
+static void expect_schedule(int32_t slot, int32_t enabled, int32_t mask, int32_t hour,
+                            int32_t minute, int32_t kind, int32_t arg1, int32_t arg2,
+                            NSString *label) {
+    BOOL ok = g_schedule_calls == 1 &&
+              g_sched_slot == slot && g_sched_enabled == enabled && g_sched_mask == mask &&
+              g_sched_hour == hour && g_sched_minute == minute && g_sched_kind == kind &&
+              g_sched_arg1 == arg1 && g_sched_arg2 == arg2;
+    check(ok, [NSString stringWithFormat:@"%@ (got calls=%d slot=%d enabled=%d mask=%d hour=%d minute=%d kind=%d arg1=%d arg2=%d)",
+               label, g_schedule_calls, g_sched_slot, g_sched_enabled, g_sched_mask,
+               g_sched_hour, g_sched_minute, g_sched_kind, g_sched_arg1, g_sched_arg2]);
+}
+
+static void check_view_layout(NSView *view, NSString *path) {
+    NSRect bounds = view.bounds;
+    for (NSView *subview in view.subviews) {
+        NSRect frame = subview.frame;
+        BOOL inside = frame.size.width > 0.0 && frame.size.height > 0.0 &&
+                      frame.origin.x >= -0.5 && frame.origin.y >= -0.5 &&
+                      NSMaxX(frame) <= bounds.size.width + 0.5 &&
+                      NSMaxY(frame) <= bounds.size.height + 0.5;
+        if (!inside) {
+            check(NO, [NSString stringWithFormat:@"clipping in %@: %@ frame=%@ bounds=%@",
+                       path, subview, NSStringFromRect(frame), NSStringFromRect(bounds)]);
+        } else {
+            g_checks++;
+        }
+        if (![subview isKindOfClass:[NSControl class]]) {
+            check_view_layout(subview, [path stringByAppendingFormat:@"/%@", NSStringFromClass([subview class])]);
+        }
+    }
+}
+
+static void check_all_layout(NSString *context) {
+    if (g_popover_root != nil) {
+        check_view_layout(g_popover_root, [context stringByAppendingString:@"/popover"]);
+    }
+    if (g_settings_window != nil && g_settings_window.contentView != nil) {
+        check_view_layout(g_settings_window.contentView, [context stringByAppendingString:@"/settings"]);
+    }
+    for (int i = 0; i < 5; i++) {
+        if (g_tab_views[i] != nil) {
+            check_view_layout(g_tab_views[i], [context stringByAppendingFormat:@"/tab%d", i]);
+        }
+    }
+}
+
+static void push_basic_state(void) {
+    clot_pro_ui_update_telemetry(80, 1, 1, 0, 2850, 14200, 5000, 97, 132);
+    clot_pro_ui_update_engine(CLOT_UI_MODE_CHARGING, CLOT_UI_BACKEND_POWERUI, 15,
+                              80, 80, 100, 75, 100, 0, 0,
+                              CLOT_UI_HELPER_NOT_INSTALLED, 0, 0, 0, 0);
+    clot_pro_ui_update_settings(80, 0, 0, 5, 0, 20, 1, 35, 288, 15, 60, 0, 0, 0);
+    clot_pro_ui_update_schedule(0, 1, 127, 7, 30, 1, 0, 0);
+    clot_pro_ui_update_caps(1, 0, 0, 0, 0, 0);
+}
+
+static void push_pro_state(void) {
+    clot_pro_ui_update_telemetry(75, 1, 1, 0, 3850, 14200, 5000, 97, 132);
+    clot_pro_ui_update_engine(CLOT_UI_MODE_IDLE, CLOT_UI_BACKEND_TAHOE, 27,
+                              75, 20, 100, 60, 70, 0, 0,
+                              CLOT_UI_HELPER_REQUIRES_APPROVAL, 0, 0, 0, 0);
+    clot_pro_ui_update_settings(75, 1, 1, 15, 1, 25, 1, 42, 600, 20, 90, 1, 1, 2);
+    clot_pro_ui_update_schedule(0, 1, 127, 7, 30, 2, 20, 0);
+    clot_pro_ui_update_caps(1, 1, 1, 0, 1, 1);
+}
+
+static void test_defaults_and_clock(void) {
+    const char *key = "ClotProUITestIntegerKey";
+    [[NSUserDefaults standardUserDefaults] removeObjectForKey:[NSString stringWithUTF8String:key]];
+    check(clot_pro_defaults_get_int(key, 42) == 42, @"defaults fallback when absent");
+    check(clot_pro_defaults_get_int(NULL, 7) == 7, @"defaults null key fallback");
+    clot_pro_defaults_set_int(key, 123);
+    check(clot_pro_defaults_get_int(key, 42) == 123, @"defaults set/get positive");
+    clot_pro_defaults_set_int(key, 0);
+    check(clot_pro_defaults_get_int(key, 42) == 0, @"defaults set/get zero");
+    clot_pro_defaults_set_int(key, -7);
+    check(clot_pro_defaults_get_int(key, 42) == -7, @"defaults set/get negative");
+    [[NSUserDefaults standardUserDefaults] removeObjectForKey:[NSString stringWithUTF8String:key]];
+    clot_pro_defaults_set_int(NULL, 5);
+    clot_pro_defaults_set_int("", 5);
+
+    int64_t epoch_min = 0;
+    int32_t weekday = -1;
+    int32_t minute_of_day = -1;
+    int32_t ok = clot_pro_local_clock(&epoch_min, &weekday, &minute_of_day);
+    check(ok == 1, @"local clock returns success");
+    check(epoch_min > 20000000, @"local clock epoch minutes plausible");
+    check(weekday >= 0 && weekday <= 6, @"local clock weekday 0..6");
+    check(minute_of_day >= 0 && minute_of_day < 1440, @"local clock minute of day 0..1439");
+    check(clot_pro_local_clock(NULL, NULL, NULL) == 1, @"local clock accepts null outputs");
+}
+
+static void test_basic(void) {
+    clot_pro_ui_init(0);
+    clot_pro_ui_set_action_handler(test_action_handler);
+    clot_pro_ui_set_schedule_handler(test_schedule_handler);
+    push_basic_state();
+
+    check(clot_pro_ui_test_build_views() == 1, @"basic build views succeeds");
+    check(clot_pro_ui_test_build_views() == 1, @"basic build views idempotent");
+
+    check([g_title_label.stringValue isEqualToString:@"Clot Basic"], @"basic title");
+    check([g_soc_label.stringValue isEqualToString:@"80%"], @"basic soc");
+    check([g_power_label.stringValue isEqualToString:@"Charging"], @"basic power state");
+    check([g_temp_value.stringValue isEqualToString:@"28.5 °C"], @"basic temperature");
+    check([g_batt_power_value.stringValue isEqualToString:@"+14.2 W"], @"basic battery power");
+    check([g_health_value.stringValue isEqualToString:@"97%"], @"basic health");
+    check([g_cycles_value.stringValue isEqualToString:@"132"], @"basic cycles");
+    check([g_limit_readout.stringValue isEqualToString:@"80%"], @"basic limit readout");
+    check(g_limit_slider.minValue == 80.0 && g_limit_slider.maxValue == 100.0, @"basic slider bounds");
+    check(g_limit_slider.doubleValue == 80.0, @"basic slider value");
+    check([g_preset_buttons[0].title isEqualToString:@"80%"] &&
+          [g_preset_buttons[1].title isEqualToString:@"85%"] &&
+          [g_preset_buttons[2].title isEqualToString:@"90%"] &&
+          [g_preset_buttons[3].title isEqualToString:@"100%"], @"basic preset titles");
+    check(g_preset_buttons[0].tag == 80 && g_preset_buttons[1].tag == 85 &&
+          g_preset_buttons[2].tag == 90 && g_preset_buttons[3].tag == 100, @"basic preset tags");
+    check([g_mode_headline.stringValue isEqualToString:@"Charging to 80%"], @"basic mode headline");
+    check([g_backend_badge.stringValue containsString:@"PowerUI"], @"basic backend badge");
+    check(g_mismatch_banner.hidden, @"basic mismatch banner hidden");
+    check(g_helper_banner.hidden && g_helper_banner_button.hidden, @"basic helper banner hidden");
+    check(g_discharge_button.hidden, @"basic discharge button hidden");
+    check(g_allow_below_row.hidden && !g_allow_below_switch.enabled, @"basic allow below hidden");
+    check(g_stop_sleep_row.hidden && !g_stop_sleep_switch.enabled, @"basic stop sleep hidden");
+    check(g_auto_discharge_row.hidden && !g_auto_discharge_switch.enabled, @"basic auto discharge hidden");
+    check(!g_cal_basic_note.hidden && g_cal_pro_view.hidden, @"basic calibration note");
+    check(!g_hardware_basic_view.hidden && g_hardware_pro_view.hidden, @"basic hardware summary");
+    check([g_basic_edition_summary.stringValue isEqualToString:@"Clot Basic — Unprivileged PowerUI, zero admin helper"],
+          @"basic edition summary");
+    check([g_heat_detail_label.stringValue containsString:@"Basic"], @"basic heat detail");
+    check_all_layout(@"basic");
+
+    // Slider + presets.
+    g_limit_slider.doubleValue = 85.0;
+    reset_action();
+    [g_controller handleLimitSlider:g_limit_slider];
+    expect_action(CLOT_UI_ACTION_SET_LIMIT, 85, 0, 0, @"basic slider action");
+    check([g_limit_readout.stringValue isEqualToString:@"85%"], @"basic slider readout updates");
+
+    reset_action();
+    [g_controller handlePreset:g_preset_buttons[3]];
+    expect_action(CLOT_UI_ACTION_SET_LIMIT, 100, 0, 0, @"basic preset action");
+    check([g_limit_readout.stringValue isEqualToString:@"100%"], @"basic preset readout updates");
+
+    // Quick actions.
+    reset_action();
+    [g_controller handleTopUp:g_topup_button];
+    expect_action(CLOT_UI_ACTION_TOGGLE_TOPUP, 0, 0, 0, @"basic top up action");
+    reset_action();
+    [g_controller handlePause:g_pause_button];
+    expect_action(CLOT_UI_ACTION_TOGGLE_PAUSE, 0, 0, 0, @"basic pause action");
+    reset_action();
+    [g_controller handleRefresh:g_refresh_button];
+    expect_action(CLOT_UI_ACTION_REFRESH, 0, 0, 0, @"basic refresh action");
+    reset_action();
+    [g_controller handleQuit:g_quit_button];
+    expect_action(CLOT_UI_ACTION_QUIT, 0, 0, 0, @"basic quit action");
+    reset_action();
+    check(clot_pro_ui_test_trigger_action(CLOT_UI_ACTION_REFRESH, 0, 0, 0) == 1, @"test trigger returns 1");
+    expect_action(CLOT_UI_ACTION_REFRESH, 0, 0, 0, @"test trigger callback");
+
+    // Settings window tab navigation.
+    clot_pro_ui_open_settings(3);
+    check(g_selected_tab == 3, @"open settings selects tab 3");
+    check(g_tab_control.selectedSegment == 3, @"tab control reflects tab 3");
+    check(!g_tab_views[3].hidden && g_tab_views[0].hidden && g_tab_views[4].hidden, @"tab visibility");
+    [g_settings_window orderOut:nil];
+
+    // Schedule editor in Basic.
+    clot_pro_ui_update_schedule(0, 1, 31, 7, 30, 0, 80, 0);
+    check([g_schedule_summary.stringValue containsString:@"Weekdays"], @"schedule summary weekdays");
+    check([g_schedule_summary.stringValue containsString:@"07:30"], @"schedule summary time");
+    check([g_schedule_summary.stringValue containsString:@"Limit 80%"], @"schedule summary action");
+    check(switch_value(g_schedule_enabled_switch) == 1, @"schedule editor enabled");
+    check(selected_tag(g_schedule_weekday_popup) == 31, @"schedule editor weekday");
+    check(selected_tag(g_schedule_hour_popup) == 7, @"schedule editor hour");
+    check(selected_tag(g_schedule_minute_popup) == 30, @"schedule editor minute");
+    check(selected_tag(g_schedule_action_popup) == 0, @"schedule editor action");
+    check(selected_tag(g_schedule_target_popup) == 80, @"schedule editor target");
+
+    g_schedule_enabled_switch.state = NSControlStateValueOn;
+    select_popup_tag(g_schedule_weekday_popup, 96);
+    select_popup_tag(g_schedule_hour_popup, 9);
+    select_popup_tag(g_schedule_minute_popup, 15);
+    select_popup_tag(g_schedule_action_popup, 3);
+    [g_controller handleScheduleActionChange:g_schedule_action_popup];
+    select_popup_tag(g_schedule_target_popup, 70);
+    select_popup_tag(g_schedule_upper_popup, 90);
+    reset_schedule();
+    [g_controller handleScheduleSave:g_schedule_save_button];
+    expect_schedule(0, 1, 96, 9, 15, 3, 70, 90, @"basic schedule save");
+    check([g_schedule_summary.stringValue containsString:@"Weekends"], @"schedule summary after save");
+    check([g_schedule_summary.stringValue containsString:@"Sailing 70–90%"], @"schedule summary sailing action");
+
+    g_slot_selector.selectedSegment = 2;
+    [g_controller handleSlotChange:g_slot_selector];
+    check(g_selected_slot == 2, @"slot change selects slot 2");
+    check(switch_value(g_schedule_enabled_switch) == 0, @"slot 2 default disabled");
+    check(selected_tag(g_schedule_action_popup) == 1, @"slot 2 default top up");
+    clot_pro_ui_update_schedule(1, 1, 127, 22, 45, 1, 0, 0);
+    check([g_schedule_summary.stringValue containsString:@"Daily"], @"schedule summary daily");
+    check([g_schedule_summary.stringValue containsString:@"22:45"], @"schedule summary 22:45");
+    check([g_schedule_summary.stringValue containsString:@"Top Up to 100%"], @"schedule summary top up");
+    clot_pro_ui_update_schedule(99, 1, 127, 1, 0, 1, 0, 0);
+
+    // Telemetry unavailable sentinels and negative battery power.
+    clot_pro_ui_update_telemetry(-1, 0, 0, 1, -1, INT32_MIN, INT32_MIN, -1, -1);
+    check([g_soc_label.stringValue isEqualToString:@"—"], @"unavailable soc");
+    check([g_temp_value.stringValue isEqualToString:@"—"], @"unavailable temperature");
+    check([g_batt_power_value.stringValue isEqualToString:@"—"], @"unavailable battery power");
+    check([g_health_value.stringValue isEqualToString:@"—"], @"unavailable health");
+    check([g_cycles_value.stringValue isEqualToString:@"—"], @"unavailable cycles");
+    check([g_power_label.stringValue isEqualToString:@"On Battery · Stale"], @"stale battery state");
+    clot_pro_ui_update_telemetry(40, 0, 0, 0, 2850, -6800, -1000, 90, 50);
+    check([g_batt_power_value.stringValue isEqualToString:@"-6.8 W"], @"negative battery power formatting");
+    check([g_power_label.stringValue isEqualToString:@"On Battery"], @"battery state");
+
+    // Clamped hint and backend / mode transparency.
+    clot_pro_ui_update_engine(CLOT_UI_MODE_IDLE, CLOT_UI_BACKEND_POWERUI, 15,
+                              80, 80, 100, 75, 100, 1, 0,
+                              CLOT_UI_HELPER_NOT_INSTALLED, 0, 0, 0, 0);
+    check(!g_limit_hint.hidden && [g_limit_hint.stringValue isEqualToString:@"Clamped to 80%"],
+          @"popover clamped hint");
+    check(!g_settings_limit_hint.hidden && [g_settings_limit_hint.stringValue isEqualToString:@"Clamped to 80%"],
+          @"settings clamped hint");
+
+    clot_pro_ui_update_engine(CLOT_UI_MODE_SAILING, CLOT_UI_BACKEND_TAHOE, 26,
+                              80, 80, 100, 75, 100, 0, 0,
+                              CLOT_UI_HELPER_NOT_INSTALLED, 0, 0, 0, 0);
+    check([g_mode_headline.stringValue isEqualToString:@"Sailing 75–80%"], @"sailing headline");
+    check([g_backend_badge.stringValue isEqualToString:@"Tahoe SMC"], @"tahoe <27 badge");
+    clot_pro_ui_update_engine(CLOT_UI_MODE_SAILING, CLOT_UI_BACKEND_TAHOE, 27,
+                              80, 80, 100, 75, 100, 0, 0,
+                              CLOT_UI_HELPER_NOT_INSTALLED, 0, 0, 0, 0);
+    check([g_backend_badge.stringValue isEqualToString:@"Tahoe SMC (discharge only)"], @"tahoe 27 badge");
+    clot_pro_ui_update_engine(CLOT_UI_MODE_IDLE, CLOT_UI_BACKEND_PREFERENCES, 15,
+                              80, 80, 100, 75, 100, 0, 0,
+                              CLOT_UI_HELPER_NOT_INSTALLED, 0, 0, 0, 0);
+    check([g_backend_badge.stringValue isEqualToString:@"Preferences (software fallback)"], @"preferences badge");
+    check([g_backend_badge.textColor isEqual:clot_amber_color()], @"preferences amber color");
+    clot_pro_ui_update_engine(CLOT_UI_MODE_IDLE, CLOT_UI_BACKEND_NONE, 15,
+                              80, 80, 100, 75, 100, 0, 0,
+                              CLOT_UI_HELPER_NOT_INSTALLED, 0, 0, 0, 0);
+    check([g_backend_badge.stringValue isEqualToString:@"No active backend"], @"no backend badge");
+
+    clot_pro_ui_update_telemetry(80, 1, 1, 0, 3800, 14200, 5000, 97, 132);
+    clot_pro_ui_update_engine(CLOT_UI_MODE_HEAT_PROTECT, CLOT_UI_BACKEND_POWERUI, 15,
+                              80, 80, 100, 75, 100, 0, 1,
+                              CLOT_UI_HELPER_NOT_INSTALLED, 0, 0, 0, 0);
+    check([g_mode_headline.stringValue isEqualToString:@"Heat Protection · 38°C"], @"heat headline");
+    check(!g_mismatch_banner.hidden && [g_mismatch_banner.stringValue containsString:@"mismatch storm"],
+          @"mismatch storm banner");
+    clot_pro_ui_update_engine(CLOT_UI_MODE_CALIBRATION, CLOT_UI_BACKEND_POWERUI, 15,
+                              80, 80, 100, 75, 100, 0, 0,
+                              CLOT_UI_HELPER_NOT_INSTALLED, 2, 0, 0, 0);
+    check([g_mode_headline.stringValue isEqualToString:@"Calibration · Step 2/4"], @"calibration headline");
+    clot_pro_ui_update_engine(CLOT_UI_MODE_TOPUP, CLOT_UI_BACKEND_POWERUI, 15,
+                              80, 80, 100, 75, 100, 0, 0,
+                              CLOT_UI_HELPER_NOT_INSTALLED, 0, 1, 0, 0);
+    check([g_mode_headline.stringValue isEqualToString:@"Top Up to 100%"], @"top up headline");
+    check([g_topup_button.title isEqualToString:@"Stop Top Up"], @"top up active title");
+    clot_pro_ui_update_engine(CLOT_UI_MODE_DEFERRED_APPLE_CAL, CLOT_UI_BACKEND_POWERUI, 15,
+                              80, 80, 100, 75, 100, 0, 0,
+                              CLOT_UI_HELPER_NOT_INSTALLED, 0, 0, 0, 0);
+    check([g_mode_headline.stringValue isEqualToString:@"Apple Calibration Deferred"], @"deferred apple cal headline");
+    clot_pro_ui_update_engine(CLOT_UI_MODE_PAUSED, CLOT_UI_BACKEND_POWERUI, 15,
+                              80, 80, 100, 75, 100, 0, 0,
+                              CLOT_UI_HELPER_NOT_INSTALLED, 0, 0, 0, 1);
+    check([g_power_label.stringValue isEqualToString:@"On AC · Paused"], @"paused power state");
+    check([g_pause_button.title isEqualToString:@"Resume"], @"resume button title");
+
+    // Settings controls update in Basic even while Pro rows stay hidden.
+    clot_pro_ui_update_settings(75, 1, 1, 15, 1, 25, 1, 42, 600, 20, 90, 1, 1, 2);
+    check(switch_value(g_allow_below_switch) == 1, @"settings allow below value");
+    check(switch_value(g_keep_awake_switch) == 1, @"settings keep awake value");
+    check(switch_value(g_stop_sleep_switch) == 1, @"settings stop sleep value");
+    check(switch_value(g_sailing_switch) == 1, @"settings sailing value");
+    check(switch_value(g_auto_discharge_switch) == 1, @"settings auto discharge value");
+    check(switch_value(g_heat_switch) == 1, @"settings heat value");
+    check(g_sailing_delta_slider.doubleValue == 15.0, @"settings sailing delta slider");
+    check([g_sailing_delta_readout.stringValue isEqualToString:@"15%"], @"settings sailing delta readout");
+    check([g_sailing_lower_label.stringValue isEqualToString:@"Resume at 60%"], @"settings sailing lower readout");
+    check(g_discharge_floor_slider.doubleValue == 25.0, @"settings discharge floor slider");
+    check([g_discharge_floor_readout.stringValue isEqualToString:@"25%"], @"settings discharge floor readout");
+    check(g_heat_temp_slider.doubleValue == 42.0, @"settings heat temp slider");
+    check([g_heat_temp_readout.stringValue isEqualToString:@"42°C"], @"settings heat temp readout");
+    check(selected_tag(g_heat_hysteresis_popup) == 600, @"settings heat hysteresis popup");
+    check(selected_tag(g_cal_reserve_popup) == 20, @"settings cal reserve popup");
+    check(selected_tag(g_cal_hold_popup) == 90, @"settings cal hold popup");
+    check(g_led_control.selectedSegment == 2, @"settings led selection");
+    check(g_auto_discharge_row.hidden, @"basic auto discharge remains hidden");
+    check_all_layout(@"basic-after-updates");
+
+    clot_pro_ui_toggle_popover(NULL);
+    clot_pro_ui_close_popover();
+}
+
+static void test_pro(void) {
+    clot_pro_ui_init(1);
+    clot_pro_ui_set_action_handler(test_action_handler);
+    clot_pro_ui_set_schedule_handler(test_schedule_handler);
+    push_pro_state();
+
+    check(clot_pro_ui_test_build_views() == 1, @"pro build views succeeds");
+    check([g_title_label.stringValue isEqualToString:@"Clot Pro"], @"pro title");
+    check([g_soc_label.stringValue isEqualToString:@"75%"], @"pro soc");
+    check([g_limit_readout.stringValue isEqualToString:@"75%"], @"pro limit readout");
+    check(g_limit_slider.minValue == 20.0 && g_limit_slider.maxValue == 100.0, @"pro slider bounds");
+    check(g_limit_slider.doubleValue == 75.0, @"pro slider value");
+    check([g_preset_buttons[0].title isEqualToString:@"60%"] &&
+          [g_preset_buttons[1].title isEqualToString:@"75%"] &&
+          [g_preset_buttons[2].title isEqualToString:@"80%"] &&
+          [g_preset_buttons[3].title isEqualToString:@"100%"], @"pro preset titles");
+    check(g_preset_buttons[0].tag == 60 && g_preset_buttons[1].tag == 75 &&
+          g_preset_buttons[2].tag == 80 && g_preset_buttons[3].tag == 100, @"pro preset tags");
+    check(!g_discharge_button.hidden, @"pro discharge visible");
+    check(!g_allow_below_row.hidden && g_allow_below_switch.enabled, @"pro allow below visible");
+    check(!g_stop_sleep_row.hidden && g_stop_sleep_switch.enabled, @"pro stop sleep visible");
+    check(!g_auto_discharge_row.hidden && g_auto_discharge_switch.enabled, @"pro auto discharge visible");
+    check(g_cal_basic_note.hidden && !g_cal_pro_view.hidden, @"pro calibration view");
+    check(g_hardware_basic_view.hidden && !g_hardware_pro_view.hidden, @"pro hardware view");
+    check([g_heat_detail_label.stringValue containsString:@"Pauses"], @"pro heat detail");
+    check(!g_helper_banner.hidden && !g_helper_banner_button.hidden, @"pro helper banner visible");
+    check([g_helper_banner.stringValue containsString:@"Approval required"], @"pro helper banner text");
+    check([g_helper_status_label.stringValue isEqualToString:@"Approval required"], @"pro helper status");
+    check([g_helper_primary_button.title isEqualToString:@"Open Login Items…"], @"pro helper action title");
+    check([g_backend_badge.stringValue isEqualToString:@"Tahoe SMC (discharge only)"], @"pro tahoe 27 badge");
+    check([g_mode_headline.stringValue isEqualToString:@"Idle · Limit 75%"], @"pro idle headline");
+    check([g_cap_powerui_label.stringValue isEqualToString:@"Available"], @"cap powerui");
+    check([g_cap_goldengate_label.stringValue isEqualToString:@"Available"], @"cap goldengate");
+    check([g_cap_tahoe_label.stringValue isEqualToString:@"Available"], @"cap tahoe");
+    check([g_cap_preferences_label.stringValue isEqualToString:@"Not available"], @"cap preferences");
+    check([g_cap_led_label.stringValue isEqualToString:@"Available"], @"cap led");
+    check(g_led_control.enabled && g_led_control.selectedSegment == 2, @"led control state");
+    check([g_sailing_lower_label.stringValue isEqualToString:@"Resume at 60%"], @"pro sailing lower");
+    check_all_layout(@"pro");
+
+    // Calibration progress.
+    check([g_cal_status_label.stringValue isEqualToString:@"Calibration idle"], @"pro calibration idle status");
+    check([g_cal_toggle_button.title isEqualToString:@"Start Calibration"], @"pro calibration start title");
+    clot_pro_ui_update_engine(CLOT_UI_MODE_CALIBRATION, CLOT_UI_BACKEND_TAHOE, 27,
+                              75, 20, 100, 60, 70, 0, 0,
+                              CLOT_UI_HELPER_REQUIRES_APPROVAL, 2, 0, 0, 0);
+    check([g_cal_status_label.stringValue containsString:@"Step 2/4"], @"pro calibration running status");
+    check([g_cal_toggle_button.title isEqualToString:@"Cancel Calibration"], @"pro calibration cancel title");
+    check([g_cal_step_boxes[1].borderOverride isEqual:clot_accent_color()], @"pro calibration active step");
+    check([g_cal_step_boxes[0].borderOverride isEqual:[NSColor labelColor]], @"pro calibration completed step");
+    check([g_mode_headline.stringValue isEqualToString:@"Calibration · Step 2/4"], @"pro calibration headline");
+
+    // Quick actions.
+    reset_action();
+    [g_controller handleDischarge:g_discharge_button];
+    expect_action(CLOT_UI_ACTION_TOGGLE_DISCHARGE, 70, 0, 0, @"pro discharge action uses target");
+
+    clot_pro_ui_update_engine(CLOT_UI_MODE_IDLE, CLOT_UI_BACKEND_TAHOE, 27,
+                              75, 20, 100, 60, 0, 0, 0,
+                              CLOT_UI_HELPER_REQUIRES_APPROVAL, 0, 0, 0, 0);
+    reset_action();
+    [g_controller handleDischarge:g_discharge_button];
+    expect_action(CLOT_UI_ACTION_TOGGLE_DISCHARGE, 25, 0, 0, @"pro discharge action falls back to floor");
+
+    g_allow_below_switch.state = NSControlStateValueOff;
+    reset_action();
+    [g_controller handleAllowBelow80:g_allow_below_switch];
+    expect_action(CLOT_UI_ACTION_SET_ALLOW_BELOW_80, 0, 0, 0, @"pro allow below off");
+    g_allow_below_switch.state = NSControlStateValueOn;
+    reset_action();
+    [g_controller handleAllowBelow80:g_allow_below_switch];
+    expect_action(CLOT_UI_ACTION_SET_ALLOW_BELOW_80, 1, 0, 0, @"pro allow below on");
+
+    g_keep_awake_switch.state = NSControlStateValueOn;
+    reset_action();
+    [g_controller handleKeepAwake:g_keep_awake_switch];
+    expect_action(CLOT_UI_ACTION_SET_KEEP_AWAKE, 1, 0, 0, @"pro keep awake");
+
+    g_stop_sleep_switch.state = NSControlStateValueOn;
+    reset_action();
+    [g_controller handleStopOnSleep:g_stop_sleep_switch];
+    expect_action(CLOT_UI_ACTION_SET_STOP_ON_SLEEP, 1, 0, 0, @"pro stop on sleep");
+
+    g_sailing_switch.state = NSControlStateValueOn;
+    reset_action();
+    [g_controller handleSailingSwitch:g_sailing_switch];
+    expect_action(CLOT_UI_ACTION_SET_SAILING, 1, 15, 0, @"pro sailing switch");
+    g_sailing_delta_slider.doubleValue = 20.0;
+    reset_action();
+    [g_controller handleSailingDelta:g_sailing_delta_slider];
+    expect_action(CLOT_UI_ACTION_SET_SAILING, 1, 20, 0, @"pro sailing delta");
+    check([g_sailing_delta_readout.stringValue isEqualToString:@"20%"], @"pro sailing delta readout");
+    check([g_sailing_lower_label.stringValue isEqualToString:@"Resume at 55%"], @"pro sailing lower updates");
+
+    g_auto_discharge_switch.state = NSControlStateValueOn;
+    reset_action();
+    [g_controller handleAutoDischargeSwitch:g_auto_discharge_switch];
+    expect_action(CLOT_UI_ACTION_SET_AUTO_DISCHARGE, 1, 25, 0, @"pro auto discharge switch");
+    g_discharge_floor_slider.doubleValue = 30.0;
+    reset_action();
+    [g_controller handleDischargeFloorSlider:g_discharge_floor_slider];
+    expect_action(CLOT_UI_ACTION_SET_AUTO_DISCHARGE, 1, 30, 0, @"pro discharge floor");
+    check([g_discharge_floor_readout.stringValue isEqualToString:@"30%"], @"pro discharge floor readout");
+
+    g_heat_switch.state = NSControlStateValueOff;
+    reset_action();
+    [g_controller handleHeatSwitch:g_heat_switch];
+    expect_action(CLOT_UI_ACTION_SET_HEAT_PROTECT, 0, 42, 600, @"pro heat switch");
+    g_heat_temp_slider.doubleValue = 40.0;
+    reset_action();
+    [g_controller handleHeatTempSlider:g_heat_temp_slider];
+    expect_action(CLOT_UI_ACTION_SET_HEAT_PROTECT, 0, 40, 600, @"pro heat temp");
+    check([g_heat_temp_readout.stringValue isEqualToString:@"40°C"], @"pro heat temp readout");
+    select_popup_tag(g_heat_hysteresis_popup, 180);
+    reset_action();
+    [g_controller handleHeatHysteresis:g_heat_hysteresis_popup];
+    expect_action(CLOT_UI_ACTION_SET_HEAT_PROTECT, 0, 40, 180, @"pro heat hysteresis");
+
+    select_popup_tag(g_cal_reserve_popup, 25);
+    reset_action();
+    [g_controller handleCalReserve:g_cal_reserve_popup];
+    expect_action(CLOT_UI_ACTION_SET_CALIBRATION_CFG, 25, 90, 0, @"pro cal reserve");
+    select_popup_tag(g_cal_hold_popup, 120);
+    reset_action();
+    [g_controller handleCalHold:g_cal_hold_popup];
+    expect_action(CLOT_UI_ACTION_SET_CALIBRATION_CFG, 25, 120, 0, @"pro cal hold");
+
+    reset_action();
+    [g_controller handleCalToggle:g_cal_toggle_button];
+    expect_action(CLOT_UI_ACTION_TOGGLE_CALIBRATION, 0, 0, 0, @"pro calibration toggle");
+
+    g_led_control.selectedSegment = 3;
+    reset_action();
+    [g_controller handleLedControl:g_led_control];
+    expect_action(CLOT_UI_ACTION_SET_MAGSAFE_LED, 3, 0, 0, @"pro led control");
+
+    reset_action();
+    [g_controller handleHelperPrimary:g_helper_primary_button];
+    expect_action(CLOT_UI_ACTION_HELPER, CLOT_UI_HELPER_REQUIRES_APPROVAL, 0, 0, @"pro helper action");
+    reset_action();
+    [g_controller handleOpenLoginItems:g_open_login_items_button];
+    expect_action(CLOT_UI_ACTION_OPEN_LOGIN_ITEMS, 0, 0, 0, @"pro open login items");
+
+    // Pro schedules, including Discharge and Sailing.
+    clot_pro_ui_update_schedule(0, 1, 31, 8, 15, 2, 25, 0);
+    check([g_schedule_summary.stringValue containsString:@"Discharge to 25%"], @"pro schedule summary discharge");
+    check(selected_tag(g_schedule_action_popup) == 2, @"pro schedule editor discharge");
+    g_schedule_enabled_switch.state = NSControlStateValueOn;
+    select_popup_tag(g_schedule_weekday_popup, 127);
+    select_popup_tag(g_schedule_hour_popup, 6);
+    select_popup_tag(g_schedule_minute_popup, 0);
+    select_popup_tag(g_schedule_action_popup, 3);
+    [g_controller handleScheduleActionChange:g_schedule_action_popup];
+    select_popup_tag(g_schedule_target_popup, 70);
+    select_popup_tag(g_schedule_upper_popup, 90);
+    reset_schedule();
+    [g_controller handleScheduleSave:g_schedule_save_button];
+    expect_schedule(0, 1, 127, 6, 0, 3, 70, 90, @"pro schedule save sailing");
+    check([g_schedule_summary.stringValue containsString:@"Sailing 70–90%"], @"pro schedule summary sailing");
+
+    g_slot_selector.selectedSegment = 4;
+    [g_controller handleSlotChange:g_slot_selector];
+    check(g_selected_slot == 4, @"pro slot change selects slot 4");
+    check(switch_value(g_schedule_enabled_switch) == 0, @"pro slot 4 default disabled");
+    check(selected_tag(g_schedule_action_popup) == 1, @"pro slot 4 default top up");
+
+    // Helper status transitions.
+    clot_pro_ui_update_engine(CLOT_UI_MODE_IDLE, CLOT_UI_BACKEND_TAHOE, 27,
+                              75, 20, 100, 60, 70, 0, 0,
+                              CLOT_UI_HELPER_ENABLED, 0, 0, 0, 0);
+    check(g_helper_banner.hidden && g_helper_banner_button.hidden, @"helper banner hidden when enabled");
+    check([g_helper_primary_button.title isEqualToString:@"Uninstall Helper…"], @"helper enabled title");
+    clot_pro_ui_update_engine(CLOT_UI_MODE_IDLE, CLOT_UI_BACKEND_TAHOE, 27,
+                              75, 20, 100, 60, 70, 0, 0,
+                              CLOT_UI_HELPER_DISCONNECTED, 0, 0, 0, 0);
+    check(!g_helper_banner.hidden, @"helper banner visible when disconnected");
+    check([g_helper_primary_button.title isEqualToString:@"Reconnect"], @"helper disconnected title");
+    clot_pro_ui_update_engine(CLOT_UI_MODE_IDLE, CLOT_UI_BACKEND_TAHOE, 27,
+                              75, 20, 100, 60, 70, 0, 0,
+                              CLOT_UI_HELPER_UNSUPPORTED, 0, 0, 0, 0);
+    check([g_helper_primary_button.title isEqualToString:@"Unavailable"], @"helper unsupported title");
+    check(!g_helper_primary_button.enabled, @"helper unsupported disabled");
+    clot_pro_ui_update_engine(CLOT_UI_MODE_IDLE, CLOT_UI_BACKEND_TAHOE, 27,
+                              75, 20, 100, 60, 70, 0, 0,
+                              CLOT_UI_HELPER_NOT_INSTALLED, 0, 0, 0, 0);
+    check([g_helper_primary_button.title isEqualToString:@"Install Helper…"], @"helper not installed title");
+
+    check_all_layout(@"pro-after-updates");
+
+    clot_pro_ui_teardown();
+    check(g_popover == nil && g_settings_window == nil, @"teardown releases views");
+    clot_pro_ui_update_telemetry(50, 0, 0, 0, 2500, 0, 0, 90, 10);
+    clot_pro_ui_update_engine(CLOT_UI_MODE_IDLE, CLOT_UI_BACKEND_NONE, 15,
+                              80, 80, 100, 75, 100, 0, 0,
+                              CLOT_UI_HELPER_NOT_INSTALLED, 0, 0, 0, 0);
+    clot_pro_ui_update_settings(80, 0, 0, 5, 0, 20, 1, 35, 288, 15, 60, 0, 0, 0);
+    clot_pro_ui_update_schedule(0, 0, 127, 7, 30, 1, 0, 0);
+    clot_pro_ui_update_caps(0, 0, 0, 0, 0, 0);
+    clot_pro_ui_teardown();
+}
+
+int main(void) {
+    @autoreleasepool {
+        NSApplication *app = [NSApplication sharedApplication];
+        [app setActivationPolicy:NSApplicationActivationPolicyProhibited];
+        test_defaults_and_clock();
+        test_basic();
+        test_pro();
+    }
+    if (g_failures != 0) {
+        fprintf(stderr, "FAILED: %d of %d checks failed\n", g_failures, g_checks);
+        return 1;
+    }
+    printf("Clot Pro UI offline tests: %d checks passed\n", g_checks);
+    return 0;
+}

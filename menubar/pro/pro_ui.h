@@ -1,0 +1,117 @@
+#ifndef CLOT_PRO_UI_H
+#define CLOT_PRO_UI_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Action codes delivered to Blood via clot_pro_ui_action_fn(action, a, b, c)
+enum {
+    CLOT_UI_ACTION_SET_LIMIT = 1,          // a = limit (20..100)
+    CLOT_UI_ACTION_TOGGLE_TOPUP = 2,       // no args
+    CLOT_UI_ACTION_TOGGLE_DISCHARGE = 3,   // a = target (15..95)
+    CLOT_UI_ACTION_TOGGLE_PAUSE = 4,       // no args
+    CLOT_UI_ACTION_TOGGLE_CALIBRATION = 5, // no args
+    CLOT_UI_ACTION_SET_ALLOW_BELOW_80 = 6, // a = 0/1
+    CLOT_UI_ACTION_SET_SAILING = 7,        // a = enabled (0/1), b = delta (5..50)
+    CLOT_UI_ACTION_SET_AUTO_DISCHARGE = 8, // a = enabled (0/1), b = floor (15..80)
+    CLOT_UI_ACTION_SET_HEAT_PROTECT = 9,   // a = enabled (0/1), b = max_c (30..45), c = hysteresis_s (60..900)
+    CLOT_UI_ACTION_SET_CALIBRATION_CFG = 10, // a = reserve (15..25), b = hold_min (15..120)
+    CLOT_UI_ACTION_SET_STOP_ON_SLEEP = 11, // a = 0/1
+    CLOT_UI_ACTION_SET_KEEP_AWAKE = 12,    // a = 0/1
+    CLOT_UI_ACTION_SET_MAGSAFE_LED = 13,   // a = 0(auto), 1(green), 2(amber), 3(off)
+    CLOT_UI_ACTION_HELPER = 14,            // install/uninstall/open-login-items/reconnect
+    CLOT_UI_ACTION_REFRESH = 16,           // manual refresh
+    CLOT_UI_ACTION_QUIT = 17,              // quit app
+    CLOT_UI_ACTION_OPEN_LOGIN_ITEMS = 18,  // open System Settings Login Items
+};
+
+// Mode codes (matching ChargeModeState)
+enum {
+    CLOT_UI_MODE_IDLE = 0,
+    CLOT_UI_MODE_CHARGING = 1,
+    CLOT_UI_MODE_PAUSED = 2,
+    CLOT_UI_MODE_SAILING = 3,
+    CLOT_UI_MODE_DISCHARGING = 4,
+    CLOT_UI_MODE_TOPUP = 5,
+    CLOT_UI_MODE_HEAT_PROTECT = 6,
+    CLOT_UI_MODE_CALIBRATION = 7,
+    CLOT_UI_MODE_DEFERRED_APPLE_CAL = 8,
+};
+
+// Backend codes (matching BackendKind + None)
+enum {
+    CLOT_UI_BACKEND_NONE = 0,
+    CLOT_UI_BACKEND_POWERUI = 1,
+    CLOT_UI_BACKEND_GOLDENGATE = 2,
+    CLOT_UI_BACKEND_TAHOE = 3,
+    CLOT_UI_BACKEND_PREFERENCES = 4,
+};
+
+// Helper status codes (matching ProHelperStatus / clot_pro_helper_status)
+enum {
+    CLOT_UI_HELPER_NOT_INSTALLED = 0,
+    CLOT_UI_HELPER_ENABLED = 1,
+    CLOT_UI_HELPER_REQUIRES_APPROVAL = 2,
+    CLOT_UI_HELPER_DISCONNECTED = 3,
+    CLOT_UI_HELPER_UNSUPPORTED = 4,
+};
+
+typedef void (*ClotProUIActionFn)(int32_t action, int32_t a, int32_t b, int32_t c);
+typedef void (*ClotProUIScheduleFn)(int32_t slot, int32_t enabled, int32_t weekday_mask,
+                                    int32_t hour, int32_t minute, int32_t action_kind,
+                                    int32_t arg1, int32_t arg2);
+
+void clot_pro_ui_init(int32_t is_pro);
+void clot_pro_ui_teardown(void);
+void clot_pro_ui_set_action_handler(ClotProUIActionFn fn);
+void clot_pro_ui_set_schedule_handler(ClotProUIScheduleFn fn);
+
+void clot_pro_ui_toggle_popover(void *status_button_objc);
+void clot_pro_ui_close_popover(void);
+void clot_pro_ui_open_settings(int32_t tab_index);
+
+void clot_pro_ui_update_telemetry(int32_t soc, int32_t charging, int32_t external_power,
+                                  int32_t stale, int32_t temp_centi_c, int32_t battery_mw,
+                                  int32_t system_mw, int32_t health_pct, int32_t cycles);
+
+void clot_pro_ui_update_engine(int32_t mode, int32_t backend, int32_t macos_major,
+                               int32_t effective_limit, int32_t slider_min, int32_t slider_max,
+                               int32_t sailing_lower, int32_t target_pct, int32_t limit_clamped,
+                               int32_t mismatch_storm, int32_t helper_status, int32_t cal_step,
+                               int32_t topup_active, int32_t discharging_active,
+                               int32_t paused_active);
+
+void clot_pro_ui_update_settings(int32_t charge_limit, int32_t allow_below_80,
+                                 int32_t sailing_enabled, int32_t sailing_delta,
+                                 int32_t auto_discharge, int32_t discharge_floor,
+                                 int32_t heat_enabled, int32_t heat_max_c,
+                                 int32_t heat_hysteresis_s, int32_t cal_reserve,
+                                 int32_t cal_hold_min, int32_t stop_on_sleep,
+                                 int32_t keep_awake, int32_t led_mode);
+
+void clot_pro_ui_update_schedule(int32_t slot, int32_t enabled, int32_t weekday_mask,
+                                 int32_t hour, int32_t minute, int32_t action_kind,
+                                 int32_t arg1, int32_t arg2);
+
+void clot_pro_ui_update_caps(int32_t powerui, int32_t goldengate, int32_t tahoe,
+                             int32_t preferences, int32_t magsafe_led,
+                             int32_t helper_connected);
+
+// Lightweight NSUserDefaults integer persistence helpers for Blood runtime.
+int32_t clot_pro_defaults_get_int(const char *key, int32_t fallback);
+void clot_pro_defaults_set_int(const char *key, int32_t value);
+
+// Wall-clock local calendar helper for Blood schedule evaluator (epoch_min, weekday 0=Mon..6=Sun, minute_of_day 0..1439).
+int32_t clot_pro_local_clock(int64_t *out_epoch_min, int32_t *out_weekday, int32_t *out_minute_of_day);
+
+// Optional UI inspection helpers for offline AppKit layout & callback tests.
+int32_t clot_pro_ui_test_build_views(void);
+int32_t clot_pro_ui_test_trigger_action(int32_t action, int32_t a, int32_t b, int32_t c);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

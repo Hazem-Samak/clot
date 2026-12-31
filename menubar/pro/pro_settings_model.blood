@@ -1,0 +1,805 @@
+namespace clot_pro
+
+// Pure persisted settings, bounds, codecs and schedule rules for Clot Pro.
+//
+// This file contains no FFI, no services and no clock or preference reads. The
+// native Pro views and the unified engine pass raw NSUserDefaults values in and
+// persist the returned values themselves. Every helper is deterministic so the
+// full settings surface can be verified offline with synthetic values.
+
+/// NSUserDefaults keys in the standard app defaults domain.
+pub const PRO_SETTINGS_KEY_CHARGE_LIMIT: str = "ClotProChargeLimit"
+pub const PRO_SETTINGS_KEY_ALLOW_BELOW_80: str = "ClotProAllowBelow80"
+pub const PRO_SETTINGS_KEY_SAILING_ENABLED: str = "ClotProSailingEnabled"
+pub const PRO_SETTINGS_KEY_SAILING_DELTA: str = "ClotProSailingDelta"
+pub const PRO_SETTINGS_KEY_AUTOMATIC_DISCHARGE: str = "ClotProAutomaticDischarge"
+pub const PRO_SETTINGS_KEY_DISCHARGE_FLOOR: str = "ClotProDischargeFloor"
+pub const PRO_SETTINGS_KEY_HEAT_PROTECT_ENABLED: str = "ClotProHeatProtectEnabled"
+pub const PRO_SETTINGS_KEY_HEAT_MAX_TEMP_C: str = "ClotProHeatMaxTempC"
+pub const PRO_SETTINGS_KEY_HEAT_HYSTERESIS_S: str = "ClotProHeatHysteresisSeconds"
+pub const PRO_SETTINGS_KEY_CALIBRATION_RESERVE: str = "ClotProCalibrationReserve"
+pub const PRO_SETTINGS_KEY_CALIBRATION_HOLD_MINUTES: str = "ClotProCalibrationHoldMinutes"
+pub const PRO_SETTINGS_KEY_STOP_CHARGING_WHEN_SLEEPING: str = "ClotProStopChargingWhenSleeping"
+pub const PRO_SETTINGS_KEY_KEEP_AWAKE_UNTIL_LIMIT: str = "ClotProKeepAwakeUntilLimit"
+pub const PRO_SETTINGS_KEY_MAGSAFE_LED_MODE: str = "ClotProMagSafeLedMode"
+pub const PRO_SETTINGS_KEY_SCHEDULES: str = "ClotProSchedules"
+
+/// Charge-limit bounds. Basic Clot and Pro without a sub-80 backend stay on
+/// the native 80..=100 range; Pro can opt in to 20..=100.
+pub const PRO_CHARGE_LIMIT_MIN: u8 = 20u8
+pub const PRO_CHARGE_LIMIT_MAX: u8 = 100u8
+pub const PRO_CHARGE_LIMIT_DEFAULT: u8 = 80u8
+pub const PRO_BASIC_SLIDER_MIN: u8 = 80u8
+
+/// Sailing delta bounds and the hard lower floor.
+pub const PRO_SAILING_DELTA_MIN: u8 = 5u8
+pub const PRO_SAILING_DELTA_MAX: u8 = 50u8
+pub const PRO_SAILING_DELTA_DEFAULT: u8 = 5u8
+pub const PRO_SAILING_FLOOR: u8 = 20u8
+
+/// Automatic discharge floor bounds.
+pub const PRO_DISCHARGE_FLOOR_MIN: u8 = 15u8
+pub const PRO_DISCHARGE_FLOOR_MAX: u8 = 80u8
+pub const PRO_DISCHARGE_FLOOR_DEFAULT: u8 = 20u8
+
+/// Heat protection bounds.
+pub const PRO_HEAT_MAX_TEMP_MIN_C: u8 = 30u8
+pub const PRO_HEAT_MAX_TEMP_MAX_C: u8 = 45u8
+pub const PRO_HEAT_MAX_TEMP_DEFAULT_C: u8 = 35u8
+pub const PRO_HEAT_HYSTERESIS_MIN_S: u64 = 60u64
+pub const PRO_HEAT_HYSTERESIS_MAX_S: u64 = 900u64
+pub const PRO_HEAT_HYSTERESIS_DEFAULT_S: u64 = 288u64
+
+/// Calibration bounds.
+pub const PRO_CALIBRATION_RESERVE_MIN: u8 = 15u8
+pub const PRO_CALIBRATION_RESERVE_MAX: u8 = 25u8
+pub const PRO_CALIBRATION_RESERVE_DEFAULT: u8 = 15u8
+pub const PRO_CALIBRATION_HOLD_MINUTES_MIN: u64 = 15u64
+pub const PRO_CALIBRATION_HOLD_MINUTES_MAX: u64 = 120u64
+pub const PRO_CALIBRATION_HOLD_MINUTES_DEFAULT: u64 = 60u64
+
+/// Schedules use at most eight slots numbered 0..=7.
+pub const PRO_SCHEDULE_MAX_SLOTS: u64 = 8u64
+pub const PRO_SCHEDULE_SLOT_LIMIT: u8 = 8u8
+
+/// MagSafe LED stored names. Only these exact lowercase strings are accepted.
+pub const PRO_LED_NAME_AUTO: str = "auto"
+pub const PRO_LED_NAME_GREEN: str = "green"
+pub const PRO_LED_NAME_AMBER: str = "amber"
+pub const PRO_LED_NAME_OFF: str = "off"
+
+/// Weekday-mask bits: bit 0 Monday through bit 6 Sunday.
+pub const PRO_WEEKDAY_MONDAY: u8 = 1u8
+pub const PRO_WEEKDAY_TUESDAY: u8 = 2u8
+pub const PRO_WEEKDAY_WEDNESDAY: u8 = 4u8
+pub const PRO_WEEKDAY_THURSDAY: u8 = 8u8
+pub const PRO_WEEKDAY_FRIDAY: u8 = 16u8
+pub const PRO_WEEKDAY_SATURDAY: u8 = 32u8
+pub const PRO_WEEKDAY_SUNDAY: u8 = 64u8
+pub const PRO_WEEKDAY_MASK_DAILY: u8 = 127u8
+pub const PRO_WEEKDAY_MASK_WEEKDAYS: u8 = 31u8
+pub const PRO_WEEKDAY_MASK_WEEKENDS: u8 = 96u8
+
+/// MagSafe LED behavior while charging is managed by Clot Pro.
+@derive(Copy, Eq, Show)
+pub enum ProLedMode {
+    Auto,
+    Green,
+    Amber,
+    Off,
+}
+
+/// Parses the exact stored LED string. Missing, unknown and differently-cased
+/// values return None instead of guessing.
+pub fn led_mode_from_stored(stored: Option<str>) -> Option<ProLedMode> {
+    match stored {
+        .Some(name) => {
+            if name == PRO_LED_NAME_AUTO {
+                .Some(ProLedMode.Auto)
+            } else if name == PRO_LED_NAME_GREEN {
+                .Some(ProLedMode.Green)
+            } else if name == PRO_LED_NAME_AMBER {
+                .Some(ProLedMode.Amber)
+            } else if name == PRO_LED_NAME_OFF {
+                .Some(ProLedMode.Off)
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+}
+
+/// Exact string to persist for a MagSafe LED mode.
+pub fn led_mode_stored_name(mode: ProLedMode) -> str {
+    match mode {
+        ProLedMode.Auto => PRO_LED_NAME_AUTO,
+        ProLedMode.Green => PRO_LED_NAME_GREEN,
+        ProLedMode.Amber => PRO_LED_NAME_AMBER,
+        ProLedMode.Off => PRO_LED_NAME_OFF,
+    }
+}
+
+/// Effective LED mode with the documented Auto default for missing or
+/// malformed stored values.
+pub fn led_mode_effective(stored: Option<str>) -> ProLedMode {
+    match led_mode_from_stored(stored) {
+        .Some(mode) => mode,
+        .None => ProLedMode.Auto,
+    }
+}
+
+/// Inclusive clamp for a u8 setting.
+pub fn clamp_u8(value: u8, min: u8, max: u8) -> u8 {
+    if value < min {
+        min
+    } else if value > max {
+        max
+    } else {
+        value
+    }
+}
+
+/// Inclusive clamp for a u64 setting.
+pub fn clamp_u64(value: u64, min: u64, max: u64) -> u64 {
+    if value < min {
+        min
+    } else if value > max {
+        max
+    } else {
+        value
+    }
+}
+
+/// Clamps a signed NSUserDefaults integer into an inclusive u8 range.
+pub fn clamp_i64_to_u8(value: i64, min: u8, max: u8) -> u8 {
+    if value <= min.to_i64() {
+        min
+    } else if value >= max.to_i64() {
+        max
+    } else {
+        value.to_u8()
+    }
+}
+
+/// Clamps a signed NSUserDefaults integer into an inclusive u64 range.
+pub fn clamp_i64_to_u64(value: i64, min: u64, max: u64) -> u64 {
+    if value <= min.to_i64() {
+        min
+    } else if value >= max.to_i64() {
+        max
+    } else {
+        value.to_u64()
+    }
+}
+
+/// Effective boolean setting: a missing or wrong-typed stored value uses the
+/// supplied default.
+pub fn bool_setting_effective(stored: Option<bool>, default_value: bool) -> bool {
+    match stored {
+        .Some(value) => value,
+        .None => default_value,
+    }
+}
+
+pub fn charge_limit_clamp(value: u8) -> u8 {
+    clamp_u8(value, PRO_CHARGE_LIMIT_MIN, PRO_CHARGE_LIMIT_MAX)
+}
+
+pub fn charge_limit_effective(stored: Option<i64>) -> u8 {
+    match stored {
+        .Some(value) => clamp_i64_to_u8(value, PRO_CHARGE_LIMIT_MIN, PRO_CHARGE_LIMIT_MAX),
+        .None => PRO_CHARGE_LIMIT_DEFAULT,
+    }
+}
+
+pub fn allow_below_80_effective(stored: Option<bool>) -> bool {
+    bool_setting_effective(stored, false)
+}
+
+pub fn sailing_enabled_effective(stored: Option<bool>) -> bool {
+    bool_setting_effective(stored, false)
+}
+
+pub fn sailing_delta_clamp(value: u8) -> u8 {
+    clamp_u8(value, PRO_SAILING_DELTA_MIN, PRO_SAILING_DELTA_MAX)
+}
+
+pub fn sailing_delta_effective(stored: Option<i64>) -> u8 {
+    match stored {
+        .Some(value) => clamp_i64_to_u8(value, PRO_SAILING_DELTA_MIN, PRO_SAILING_DELTA_MAX),
+        .None => PRO_SAILING_DELTA_DEFAULT,
+    }
+}
+
+/// Lower Sailing threshold for a limit and delta, never below the 20% floor.
+pub fn sailing_lower_bound(limit: u8, delta: u8) -> u8 {
+    let lowered = if delta >= limit { 0u8 } else { limit - delta }
+    if lowered < PRO_SAILING_FLOOR {
+        PRO_SAILING_FLOOR
+    } else {
+        lowered
+    }
+}
+
+pub fn automatic_discharge_effective(stored: Option<bool>) -> bool {
+    bool_setting_effective(stored, false)
+}
+
+pub fn discharge_floor_clamp(value: u8) -> u8 {
+    clamp_u8(value, PRO_DISCHARGE_FLOOR_MIN, PRO_DISCHARGE_FLOOR_MAX)
+}
+
+pub fn discharge_floor_effective(stored: Option<i64>) -> u8 {
+    match stored {
+        .Some(value) => clamp_i64_to_u8(value, PRO_DISCHARGE_FLOOR_MIN, PRO_DISCHARGE_FLOOR_MAX),
+        .None => PRO_DISCHARGE_FLOOR_DEFAULT,
+    }
+}
+
+pub fn heat_protect_enabled_effective(stored: Option<bool>) -> bool {
+    bool_setting_effective(stored, true)
+}
+
+pub fn heat_max_temp_clamp(value: u8) -> u8 {
+    clamp_u8(value, PRO_HEAT_MAX_TEMP_MIN_C, PRO_HEAT_MAX_TEMP_MAX_C)
+}
+
+pub fn heat_max_temp_effective(stored: Option<i64>) -> u8 {
+    match stored {
+        .Some(value) => clamp_i64_to_u8(value, PRO_HEAT_MAX_TEMP_MIN_C, PRO_HEAT_MAX_TEMP_MAX_C),
+        .None => PRO_HEAT_MAX_TEMP_DEFAULT_C,
+    }
+}
+
+pub fn heat_hysteresis_clamp(value: u64) -> u64 {
+    clamp_u64(value, PRO_HEAT_HYSTERESIS_MIN_S, PRO_HEAT_HYSTERESIS_MAX_S)
+}
+
+pub fn heat_hysteresis_effective(stored: Option<i64>) -> u64 {
+    match stored {
+        .Some(value) => clamp_i64_to_u64(value, PRO_HEAT_HYSTERESIS_MIN_S, PRO_HEAT_HYSTERESIS_MAX_S),
+        .None => PRO_HEAT_HYSTERESIS_DEFAULT_S,
+    }
+}
+
+pub fn calibration_reserve_clamp(value: u8) -> u8 {
+    clamp_u8(value, PRO_CALIBRATION_RESERVE_MIN, PRO_CALIBRATION_RESERVE_MAX)
+}
+
+pub fn calibration_reserve_effective(stored: Option<i64>) -> u8 {
+    match stored {
+        .Some(value) => clamp_i64_to_u8(value, PRO_CALIBRATION_RESERVE_MIN, PRO_CALIBRATION_RESERVE_MAX),
+        .None => PRO_CALIBRATION_RESERVE_DEFAULT,
+    }
+}
+
+pub fn calibration_hold_minutes_clamp(value: u64) -> u64 {
+    clamp_u64(value, PRO_CALIBRATION_HOLD_MINUTES_MIN, PRO_CALIBRATION_HOLD_MINUTES_MAX)
+}
+
+pub fn calibration_hold_minutes_effective(stored: Option<i64>) -> u64 {
+    match stored {
+        .Some(value) => clamp_i64_to_u64(
+            value,
+            PRO_CALIBRATION_HOLD_MINUTES_MIN,
+            PRO_CALIBRATION_HOLD_MINUTES_MAX,
+        ),
+        .None => PRO_CALIBRATION_HOLD_MINUTES_DEFAULT,
+    }
+}
+
+pub fn stop_charging_when_sleeping_effective(stored: Option<bool>) -> bool {
+    bool_setting_effective(stored, false)
+}
+
+pub fn keep_awake_until_limit_effective(stored: Option<bool>) -> bool {
+    bool_setting_effective(stored, false)
+}
+
+/// Effective slider bounds. Basic Clot, Pro without a connected helper, Pro
+/// with the below-80 opt-in off, and Pro without a sub-80 backend all stay on
+/// the native 80..=100 range. Only Pro with a connected helper, the explicit
+/// below-80 opt-in and a verified sub-80 backend unlocks 20..=100.
+pub fn effective_slider_bounds(
+    is_pro: bool,
+    helper_connected: bool,
+    allow_below_80: bool,
+    sub80_backend_available: bool,
+) -> (u8, u8) {
+    if is_pro && helper_connected && allow_below_80 && sub80_backend_available {
+        (PRO_CHARGE_LIMIT_MIN, PRO_CHARGE_LIMIT_MAX)
+    } else {
+        (PRO_BASIC_SLIDER_MIN, PRO_CHARGE_LIMIT_MAX)
+    }
+}
+
+/// Complete persisted Pro settings with documented defaults.
+@derive(Copy, Eq, Show)
+pub struct ProSettings {
+    pub charge_limit: u8,
+    pub allow_below_80: bool,
+    pub sailing_enabled: bool,
+    pub sailing_delta: u8,
+    pub automatic_discharge: bool,
+    pub discharge_floor: u8,
+    pub heat_protect_enabled: bool,
+    pub heat_max_temp_c: u8,
+    pub heat_hysteresis_s: u64,
+    pub calibration_reserve: u8,
+    pub calibration_hold_minutes: u64,
+    pub stop_charging_when_sleeping: bool,
+    pub keep_awake_until_limit: bool,
+    pub magsafe_led_mode: ProLedMode,
+}
+
+pub fn pro_settings_default() -> ProSettings {
+    ProSettings {
+        charge_limit: PRO_CHARGE_LIMIT_DEFAULT,
+        allow_below_80: false,
+        sailing_enabled: false,
+        sailing_delta: PRO_SAILING_DELTA_DEFAULT,
+        automatic_discharge: false,
+        discharge_floor: PRO_DISCHARGE_FLOOR_DEFAULT,
+        heat_protect_enabled: true,
+        heat_max_temp_c: PRO_HEAT_MAX_TEMP_DEFAULT_C,
+        heat_hysteresis_s: PRO_HEAT_HYSTERESIS_DEFAULT_S,
+        calibration_reserve: PRO_CALIBRATION_RESERVE_DEFAULT,
+        calibration_hold_minutes: PRO_CALIBRATION_HOLD_MINUTES_DEFAULT,
+        stop_charging_when_sleeping: false,
+        keep_awake_until_limit: false,
+        magsafe_led_mode: ProLedMode.Auto,
+    }
+}
+
+/// Clamps every numeric setting into its documented range. Booleans and the
+/// LED enum are already total and stay unchanged.
+pub fn pro_settings_clamped(settings: ProSettings) -> ProSettings {
+    ProSettings {
+        charge_limit: charge_limit_clamp(settings.charge_limit),
+        allow_below_80: settings.allow_below_80,
+        sailing_enabled: settings.sailing_enabled,
+        sailing_delta: sailing_delta_clamp(settings.sailing_delta),
+        automatic_discharge: settings.automatic_discharge,
+        discharge_floor: discharge_floor_clamp(settings.discharge_floor),
+        heat_protect_enabled: settings.heat_protect_enabled,
+        heat_max_temp_c: heat_max_temp_clamp(settings.heat_max_temp_c),
+        heat_hysteresis_s: heat_hysteresis_clamp(settings.heat_hysteresis_s),
+        calibration_reserve: calibration_reserve_clamp(settings.calibration_reserve),
+        calibration_hold_minutes: calibration_hold_minutes_clamp(settings.calibration_hold_minutes),
+        stop_charging_when_sleeping: settings.stop_charging_when_sleeping,
+        keep_awake_until_limit: settings.keep_awake_until_limit,
+        magsafe_led_mode: settings.magsafe_led_mode,
+    }
+}
+
+/// True only when every numeric field is already inside its documented range.
+pub fn pro_settings_valid(settings: ProSettings) -> bool {
+    settings.charge_limit >= PRO_CHARGE_LIMIT_MIN
+        && settings.charge_limit <= PRO_CHARGE_LIMIT_MAX
+        && settings.sailing_delta >= PRO_SAILING_DELTA_MIN
+        && settings.sailing_delta <= PRO_SAILING_DELTA_MAX
+        && settings.discharge_floor >= PRO_DISCHARGE_FLOOR_MIN
+        && settings.discharge_floor <= PRO_DISCHARGE_FLOOR_MAX
+        && settings.heat_max_temp_c >= PRO_HEAT_MAX_TEMP_MIN_C
+        && settings.heat_max_temp_c <= PRO_HEAT_MAX_TEMP_MAX_C
+        && settings.heat_hysteresis_s >= PRO_HEAT_HYSTERESIS_MIN_S
+        && settings.heat_hysteresis_s <= PRO_HEAT_HYSTERESIS_MAX_S
+        && settings.calibration_reserve >= PRO_CALIBRATION_RESERVE_MIN
+        && settings.calibration_reserve <= PRO_CALIBRATION_RESERVE_MAX
+        && settings.calibration_hold_minutes >= PRO_CALIBRATION_HOLD_MINUTES_MIN
+        && settings.calibration_hold_minutes <= PRO_CALIBRATION_HOLD_MINUTES_MAX
+}
+
+/// One scheduled Pro action. Payload percentages carry the same safety bounds
+/// as their manual counterparts.
+@derive(Copy, Eq, Show)
+pub enum ProScheduleAction {
+    SetLimit(u8),
+    StartTopUp,
+    StartDischarge(u8),
+    StartSailing(u8, u8),
+    DisableLimit,
+    RestoreLimit,
+}
+
+/// One weekly schedule slot. Weekday mask bit 0 is Monday and bit 6 Sunday.
+@derive(Copy, Eq, Show)
+pub struct ProScheduleRule {
+    pub slot: u8,
+    pub enabled: bool,
+    pub weekday_mask: u8,
+    pub hour: u8,
+    pub minute: u8,
+    pub action: ProScheduleAction,
+}
+
+/// Validates action payloads. Sailing requires a 20..=95 lower threshold, a
+/// 50..=100 upper threshold and at least a five-point gap.
+pub fn schedule_action_valid(action: ProScheduleAction) -> bool {
+    match action {
+        ProScheduleAction.SetLimit(limit) => {
+            limit >= PRO_CHARGE_LIMIT_MIN && limit <= PRO_CHARGE_LIMIT_MAX
+        },
+        ProScheduleAction.StartTopUp => true,
+        ProScheduleAction.StartDischarge(target) => {
+            target >= PRO_DISCHARGE_FLOOR_MIN && target <= PRO_DISCHARGE_FLOOR_MAX
+        },
+        ProScheduleAction.StartSailing(lower, upper) => {
+            lower >= PRO_SAILING_FLOOR
+                && lower <= 95u8
+                && upper >= 50u8
+                && upper <= PRO_CHARGE_LIMIT_MAX
+                && upper >= lower + 5u8
+        },
+        ProScheduleAction.DisableLimit => true,
+        ProScheduleAction.RestoreLimit => true,
+    }
+}
+
+/// Exact persisted action string. The inverse is schedule_action_from_stored.
+pub fn schedule_action_stored_name(action: ProScheduleAction) -> str {
+    match action {
+        ProScheduleAction.SetLimit(limit) => "set_limit:${limit}",
+        ProScheduleAction.StartTopUp => "start_top_up",
+        ProScheduleAction.StartDischarge(target) => "start_discharge:${target}",
+        ProScheduleAction.StartSailing(lower, upper) => "start_sailing:${lower}:${upper}",
+        ProScheduleAction.DisableLimit => "disable_limit",
+        ProScheduleAction.RestoreLimit => "restore_limit",
+    }
+}
+
+priv fn pro_parse_decimal_u8(text: str) -> Option<u8> {
+    let n = text.len()
+    if n == 0u64 || n > 3u64 {
+        return .None
+    }
+    if n > 1u64 && text.byte(0u64) == 48u8 {
+        return .None
+    }
+    let value = loop (i: u64 = 0u64, acc: u64 = 0u64) {
+        if i >= n {
+            break Option.Some(acc)
+        }
+        let c = text.byte(i)
+        if c < 48u8 || c > 57u8 {
+            break Option.None
+        }
+        continue(i + 1u64, acc * 10u64 + (c - 48u8).to_u64())
+    }
+    let .Some(v) = value else {
+        return .None
+    }
+    if v > 255u64 {
+        return .None
+    }
+    .Some(v.to_u8())
+}
+
+/// Parses an exact stored action string. Missing, unknown, malformed and
+/// out-of-range actions return None.
+pub fn schedule_action_from_stored(stored: Option<str>) -> Option<ProScheduleAction> {
+    let .Some(text) = stored else {
+        return .None
+    }
+    if text == "start_top_up" {
+        return .Some(ProScheduleAction.StartTopUp)
+    }
+    if text == "disable_limit" {
+        return .Some(ProScheduleAction.DisableLimit)
+    }
+    if text == "restore_limit" {
+        return .Some(ProScheduleAction.RestoreLimit)
+    }
+    let parts = text.split(":")
+    if parts.len() == 2u64 && parts[0u64] == "set_limit" {
+        let .Some(limit) = pro_parse_decimal_u8(parts[1u64]) else {
+            return .None
+        }
+        let action = ProScheduleAction.SetLimit(limit)
+        if !schedule_action_valid(action) {
+            return .None
+        }
+        return .Some(action)
+    }
+    if parts.len() == 2u64 && parts[0u64] == "start_discharge" {
+        let .Some(target) = pro_parse_decimal_u8(parts[1u64]) else {
+            return .None
+        }
+        let action = ProScheduleAction.StartDischarge(target)
+        if !schedule_action_valid(action) {
+            return .None
+        }
+        return .Some(action)
+    }
+    if parts.len() == 3u64 && parts[0u64] == "start_sailing" {
+        let .Some(lower) = pro_parse_decimal_u8(parts[1u64]) else {
+            return .None
+        }
+        let .Some(upper) = pro_parse_decimal_u8(parts[2u64]) else {
+            return .None
+        }
+        let action = ProScheduleAction.StartSailing(lower, upper)
+        if !schedule_action_valid(action) {
+            return .None
+        }
+        return .Some(action)
+    }
+    .None
+}
+
+/// Human-readable action description used by schedule rows and tooltips.
+pub fn schedule_action_label(action: ProScheduleAction) -> str {
+    match action {
+        ProScheduleAction.SetLimit(limit) => "Limit ${limit}%",
+        ProScheduleAction.StartTopUp => "Top Up to 100%",
+        ProScheduleAction.StartDischarge(target) => "Discharge to ${target}%",
+        ProScheduleAction.StartSailing(lower, upper) => "Sailing ${lower}–${upper}%",
+        ProScheduleAction.DisableLimit => "Disable Limit",
+        ProScheduleAction.RestoreLimit => "Restore Limit",
+    }
+}
+
+/// True for masks with at least one day and no reserved bit 7.
+pub fn weekday_mask_valid(mask: u8) -> bool {
+    mask >= 1u8 && mask <= PRO_WEEKDAY_MASK_DAILY
+}
+
+priv fn pro_weekday_short(day: u64) -> str {
+    match day {
+        0u64 => "Mon",
+        1u64 => "Tue",
+        2u64 => "Wed",
+        3u64 => "Thu",
+        4u64 => "Fri",
+        5u64 => "Sat",
+        6u64 => "Sun",
+        _ => "",
+    }
+}
+
+priv fn pro_weekday_code(day: u64) -> str {
+    match day {
+        0u64 => "mon",
+        1u64 => "tue",
+        2u64 => "wed",
+        3u64 => "thu",
+        4u64 => "fri",
+        5u64 => "sat",
+        6u64 => "sun",
+        _ => "",
+    }
+}
+
+priv fn pro_weekday_from_code(code: str) -> Option<u64> {
+    if code == "mon" {
+        return .Some(0u64)
+    }
+    if code == "tue" {
+        return .Some(1u64)
+    }
+    if code == "wed" {
+        return .Some(2u64)
+    }
+    if code == "thu" {
+        return .Some(3u64)
+    }
+    if code == "fri" {
+        return .Some(4u64)
+    }
+    if code == "sat" {
+        return .Some(5u64)
+    }
+    if code == "sun" {
+        return .Some(6u64)
+    }
+    .None
+}
+
+/// Human-readable weekday selection: Daily, Weekdays, Weekends, a single day
+/// abbreviation or a comma-separated list of selected days.
+pub fn weekday_mask_label(mask: u8) -> str {
+    if mask == PRO_WEEKDAY_MASK_DAILY {
+        return "Daily"
+    }
+    if mask == PRO_WEEKDAY_MASK_WEEKDAYS {
+        return "Weekdays"
+    }
+    if mask == PRO_WEEKDAY_MASK_WEEKENDS {
+        return "Weekends"
+    }
+    if mask == 0u8 {
+        return "None"
+    }
+    if mask > PRO_WEEKDAY_MASK_DAILY {
+        return "Invalid"
+    }
+    let b = std.text.Builder.from_str("")
+    let first = true
+    for day in 0..7u64 {
+        if (mask.to_u64() & (1u64 << day)) != 0u64 {
+            if !first {
+                b.push_str(", ")
+            }
+            b.push_str(pro_weekday_short(day))
+            first = false
+        }
+    }
+    b.finish()
+}
+
+/// Canonical stored weekday-mask string. Special sets use their names; other
+/// valid masks use comma-separated lowercase day codes in Monday..Sunday order.
+pub fn weekday_mask_stored_name(mask: u8) -> Option<str> {
+    if !weekday_mask_valid(mask) {
+        return .None
+    }
+    if mask == PRO_WEEKDAY_MASK_DAILY {
+        return .Some("daily")
+    }
+    if mask == PRO_WEEKDAY_MASK_WEEKDAYS {
+        return .Some("weekdays")
+    }
+    if mask == PRO_WEEKDAY_MASK_WEEKENDS {
+        return .Some("weekends")
+    }
+    let b = std.text.Builder.from_str("")
+    let first = true
+    for day in 0..7u64 {
+        if (mask.to_u64() & (1u64 << day)) != 0u64 {
+            if !first {
+                b.push_str(",")
+            }
+            b.push_str(pro_weekday_code(day))
+            first = false
+        }
+    }
+    .Some(b.finish())
+}
+
+/// Parses the exact stored weekday-mask string. Missing, empty, duplicated,
+/// unknown or reserved-bit values return None.
+pub fn weekday_mask_from_stored(stored: Option<str>) -> Option<u8> {
+    let .Some(text) = stored else {
+        return .None
+    }
+    if text == "daily" {
+        return .Some(PRO_WEEKDAY_MASK_DAILY)
+    }
+    if text == "weekdays" {
+        return .Some(PRO_WEEKDAY_MASK_WEEKDAYS)
+    }
+    if text == "weekends" {
+        return .Some(PRO_WEEKDAY_MASK_WEEKENDS)
+    }
+    let parts = text.split(",")
+    if parts.len() == 0u64 {
+        return .None
+    }
+    let mask = 0u64
+    for i in 0..parts.len() {
+        let .Some(day) = pro_weekday_from_code(parts[i]) else {
+            return .None
+        }
+        let bit = 1u64 << day
+        if (mask & bit) != 0u64 {
+            return .None
+        }
+        mask = mask | bit
+    }
+    if mask == 0u64 || mask > PRO_WEEKDAY_MASK_DAILY.to_u64() {
+        return .None
+    }
+    .Some(mask.to_u8())
+}
+
+/// Default disabled rule for a slot. Invalid slots fall back to slot 0 so the
+/// result is always valid.
+pub fn pro_schedule_rule_default(slot: u8) -> ProScheduleRule {
+    let safe_slot = if slot < PRO_SCHEDULE_SLOT_LIMIT { slot } else { 0u8 }
+    ProScheduleRule {
+        slot: safe_slot,
+        enabled: false,
+        weekday_mask: PRO_WEEKDAY_MASK_DAILY,
+        hour: 7u8,
+        minute: 30u8,
+        action: ProScheduleAction.StartTopUp,
+    }
+}
+
+/// Validates slot, weekday mask, clock fields and action payload together.
+pub fn schedule_rule_valid(rule: ProScheduleRule) -> bool {
+    rule.slot < PRO_SCHEDULE_SLOT_LIMIT
+        && weekday_mask_valid(rule.weekday_mask)
+        && rule.hour <= 23u8
+        && rule.minute <= 59u8
+        && schedule_action_valid(rule.action)
+}
+
+priv fn pro_two_digits(value: u8) -> str {
+    if value < 10u8 {
+        "0${value}"
+    } else {
+        "${value}"
+    }
+}
+
+/// Compact human-readable rule, e.g. "Weekdays · 07:30 · Top Up to 100%".
+pub fn schedule_rule_format(rule: ProScheduleRule) -> str {
+    let days = weekday_mask_label(rule.weekday_mask)
+    let hour = pro_two_digits(rule.hour)
+    let minute = pro_two_digits(rule.minute)
+    let action = schedule_action_label(rule.action)
+    "${days} · ${hour}:${minute} · ${action}"
+}
+
+/// Canonical bit-packed rule code for persistence. Invalid rules return None.
+/// Layout (39 bits, higher bits reserved as zero):
+///   bits 0..=2 slot, bit 3 enabled, bits 4..=10 weekday mask,
+///   bits 11..=15 hour, bits 16..=21 minute, bits 22..=24 action kind,
+///   bits 25..=31 first argument, bits 32..=38 second argument.
+pub fn schedule_rule_encode(rule: ProScheduleRule) -> Option<u64> {
+    if !schedule_rule_valid(rule) {
+        return .None
+    }
+    let action_bits = match rule.action {
+        ProScheduleAction.SetLimit(limit) => limit.to_u64() << 25u64,
+        ProScheduleAction.StartTopUp => 1u64 << 22u64,
+        ProScheduleAction.StartDischarge(target) => {
+            (2u64 << 22u64) | (target.to_u64() << 25u64)
+        },
+        ProScheduleAction.StartSailing(lower, upper) => {
+            (3u64 << 22u64) | (lower.to_u64() << 25u64) | (upper.to_u64() << 32u64)
+        },
+        ProScheduleAction.DisableLimit => 4u64 << 22u64,
+        ProScheduleAction.RestoreLimit => 5u64 << 22u64,
+    }
+    let enabled_bit = if rule.enabled { 1u64 } else { 0u64 }
+    let raw = rule.slot.to_u64()
+        | (enabled_bit << 3u64)
+        | (rule.weekday_mask.to_u64() << 4u64)
+        | (rule.hour.to_u64() << 11u64)
+        | (rule.minute.to_u64() << 16u64)
+        | action_bits
+    return .Some(raw)
+}
+
+/// Decodes only canonical rule codes. Reserved high bits, unknown action kinds
+/// and non-canonical unused argument bits return None.
+pub fn schedule_rule_decode(code: u64) -> Option<ProScheduleRule> {
+    if (code >> 39u64) != 0u64 {
+        return .None
+    }
+    let slot = (code & 7u64).to_u8()
+    let enabled = ((code >> 3u64) & 1u64) == 1u64
+    let weekday_mask = ((code >> 4u64) & 127u64).to_u8()
+    let hour = ((code >> 11u64) & 31u64).to_u8()
+    let minute = ((code >> 16u64) & 63u64).to_u8()
+    let kind = ((code >> 22u64) & 7u64).to_u8()
+    let arg1 = ((code >> 25u64) & 127u64).to_u8()
+    let arg2 = ((code >> 32u64) & 127u64).to_u8()
+    let action = match kind {
+        0u8 => ProScheduleAction.SetLimit(arg1),
+        1u8 => ProScheduleAction.StartTopUp,
+        2u8 => ProScheduleAction.StartDischarge(arg1),
+        3u8 => ProScheduleAction.StartSailing(arg1, arg2),
+        4u8 => ProScheduleAction.DisableLimit,
+        5u8 => ProScheduleAction.RestoreLimit,
+        _ => return .None,
+    }
+    let rule = ProScheduleRule {
+        slot,
+        enabled,
+        weekday_mask,
+        hour,
+        minute,
+        action,
+    }
+    if !schedule_rule_valid(rule) {
+        return .None
+    }
+    if schedule_rule_encode(rule) != .Some(code) {
+        return .None
+    }
+    .Some(rule)
+}
