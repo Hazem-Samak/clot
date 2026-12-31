@@ -1056,6 +1056,25 @@ static void test_powerui(void) {
               CLOT_POWERUI_ERR_UNCERTAIN);
     clot_powerui_install_ops(&ops);
 
+    // C4b: a successful set_limit also requires unconditional fresh
+    // readback. Missing fresh callbacks are uncertain instead of falling
+    // back to cached readers.
+    CHECK_INT(CLOT_POWERUI_ERR_UNCERTAIN, -21);
+    pui.enabled = 1;
+    pui.limit = 85;
+    pui.fail_set = 0;
+    no_fresh_limit_ops = fake_powerui_ops(&pui);
+    no_fresh_limit_ops.get_limit_fresh = NULL;
+    clot_powerui_install_ops(&no_fresh_limit_ops);
+    CHECK_INT(clot_powerui_apply_intent(CLOT_INTENT_CHARGE, 90, 60),
+              CLOT_POWERUI_ERR_UNCERTAIN);
+    no_fresh_enabled_ops = fake_powerui_ops(&pui);
+    no_fresh_enabled_ops.is_enabled_fresh = NULL;
+    clot_powerui_install_ops(&no_fresh_enabled_ops);
+    CHECK_INT(clot_powerui_apply_intent(CLOT_INTENT_CHARGE, 90, 60),
+              CLOT_POWERUI_ERR_UNCERTAIN);
+    clot_powerui_install_ops(&ops);
+
     pui.fail_set = 0;
     pui.enabled = 0;
     pui.limit = 100;

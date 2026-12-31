@@ -1485,6 +1485,7 @@ pub fn runtime_take_release_discharge(mut state: RuntimeState) -> bool {
 pub fn runtime_note_discharge_released(mut state: RuntimeState) {
     state.release_discharge_pending = false
     state.engine.active_discharge_backend = .None
+    state.engine.uncertain_discharge_backend = .None
     if state.pending_event == clot_engine.EngineEvent.None {
         state.pending_event = clot_engine.EngineEvent.DischargeReleased
     }
@@ -1874,6 +1875,21 @@ pub fn runtime_after_write(
         state.last_write = .None
         state.last_write_ok = false
         state.engine.writes_suspended_uncertain = true
+        // An uncertain SMC discharge attempt may have left the activation key
+        // set on hardware. Keep a recovery obligation distinct from confirmed
+        // ownership so a later AcknowledgeRecovery still forces verified
+        // release before any conflicting or retry write.
+        match write.intent {
+            .Discharge { target: _ } => {
+                if write.backend == clot_engine.BackendKind.GoldenGateSMC
+                    || write.backend == clot_engine.BackendKind.TahoeSMC
+                {
+                    state.engine.uncertain_discharge_backend = .Some(write.backend)
+                    state.release_discharge_pending = true
+                }
+            },
+            _ => {},
+        }
         state.pending_intent = .None
         state.pending_resolution = .None
         state.last_deferred = .Some(clot_engine.DeferredReason.UncertainWriteRecovery)

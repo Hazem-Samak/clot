@@ -94,6 +94,7 @@ pub struct EngineState {
     pub control_authorized: bool,
     pub observed_macos_limit: Option<u8>,
     pub active_discharge_backend: Option<BackendKind>,
+    pub uncertain_discharge_backend: Option<BackendKind>,
     pub needs_limit_restore: bool,
     pub auto_discharge_suppressed: bool,
     pub saved_limit: u8,
@@ -120,6 +121,7 @@ pub fn EngineState.initial(config: EngineConfig) -> EngineState {
         control_authorized: false,
         observed_macos_limit: .None,
         active_discharge_backend: .None,
+        uncertain_discharge_backend: .None,
         needs_limit_restore: false,
         auto_discharge_suppressed: false,
         saved_limit: config.charge_limit,
@@ -153,6 +155,7 @@ pub enum EngineEvent {
     RevokeControl,
     SyncObservedLimit(u8),
     RecordUncertainWrite,
+    RecordUncertainDischarge(BackendKind),
     AcknowledgeRecovery,
     DischargeReleased,
     DischargeBackendConfirmed(BackendKind),
@@ -236,6 +239,25 @@ priv fn auto_discharge_target(limit: u8, floor: u8) -> u8 {
 
 priv fn smc_discharge_backend(backend: BackendKind) -> bool {
     backend == BackendKind.GoldenGateSMC || backend == BackendKind.TahoeSMC
+}
+
+/// Recovery obligation for a discharge that may be active on hardware: a
+/// confirmed SMC latch takes precedence, otherwise an uncertain SMC discharge
+/// write still requires verified release before any follow-up write.
+priv fn effective_discharge_recovery(state: EngineState) -> Option<BackendKind> {
+    match state.active_discharge_backend {
+        .Some(kind) => .Some(kind),
+        .None => state.uncertain_discharge_backend,
+    }
+}
+
+/// True once an uncertain SMC discharge obligation may be released (i.e.
+/// recovery was acknowledged and writes are no longer suspended).
+priv fn uncertain_discharge_release_ready(state: EngineState) -> bool {
+    match state.uncertain_discharge_backend {
+        .Some(_) => !state.writes_suspended_uncertain,
+        .None => false,
+    }
 }
 
 priv fn mode_name(mode: ChargeModeState) -> str {
@@ -384,6 +406,12 @@ pub fn engine_step(
     if event == EngineEvent.RecordUncertainWrite {
         next.writes_suspended_uncertain = true
     }
+    if event is .RecordUncertainDischarge(kind) {
+        next.writes_suspended_uncertain = true
+        if smc_discharge_backend(kind) {
+            next.uncertain_discharge_backend = .Some(kind)
+        }
+    }
     if event == EngineEvent.AcknowledgeRecovery {
         next.writes_suspended_uncertain = false
         next.mismatch_storm_suspended = false
@@ -395,6 +423,7 @@ pub fn engine_step(
     }
     if event == EngineEvent.DischargeReleased {
         next.active_discharge_backend = .None
+        next.uncertain_discharge_backend = .None
     }
     if event is .DischargeBackendConfirmed(kind) {
         // C3a: only SMC backends own a discharge latch that requires an
@@ -441,7 +470,7 @@ pub fn engine_step(
         next.last_limit = restored_effective
         next.mode = ChargeModeState.Idle
         let terminated_clamped = limit_clamped || restored_clamped
-        let release_backend = next.active_discharge_backend
+        let release_backend = effective_discharge_recovery(next)
         if obs.apple_calibration_override {
             let outcome = outcome_from(
                 next,
@@ -582,7 +611,7 @@ pub fn engine_step(
             next.manual_discharge_target = .None
             limit_clamped = limit_clamped || applied_clamped
         }
-        let release_backend = next.active_discharge_backend
+        let release_backend = effective_discharge_recovery(next)
         let outcome = outcome_from(
             next,
             cfg,
@@ -612,6 +641,7 @@ pub fn engine_step(
         } else {
             Option.None
         }
+        let release_backend = effective_discharge_recovery(next)
         let outcome = outcome_from(
             next,
             cfg,
@@ -624,14 +654,14 @@ pub fn engine_step(
             false,
             deferred,
         )
-        return outcome
+        return mark_release(outcome, release_backend)
     }
 
     // Stop charging when sleeping emits a hold immediately when enabled.
     if event == EngineEvent.WillSleep {
         if cfg.stop_charging_when_sleeping && obs.external_power {
             next.mode = ChargeModeState.Pause
-            let release_backend = next.active_discharge_backend
+            let release_backend = effective_discharge_recovery(next)
             if next.writes_suspended_uncertain {
                 let outcome = outcome_from(
                     next,
@@ -828,7 +858,7 @@ pub fn engine_step(
     // once while staying Idle so the preference is applied immediately. On AC
     // the limit update falls through to the normal safety-priority path.
     if apply_limit_target is .Some(applied_limit) {
-        let release_backend = next.active_discharge_backend
+        let release_backend = effective_discharge_recovery(next)
         if next.writes_suspended_uncertain {
             let outcome = outcome_from(
                 next,
@@ -970,13 +1000,28 @@ pub fn engine_step(
             next.mode = ChargeModeState.Calibration
             let intent = decision.intent
             let is_discharge_request = intent is .Some(ChargeIntent.Discharge { target: _ })
+            let uncertain_release = uncertain_discharge_release_ready(next)
             let release_on_leave: Option<BackendKind> = if is_discharge_request {
-                Option.None
+                match next.uncertain_discharge_backend {
+                    .Some(_) => effective_discharge_recovery(next),
+                    .None => Option.None,
+                }
             } else {
-                next.active_discharge_backend
+                effective_discharge_recovery(next)
             }
             if intent is .Some(requested) {
-                let resolution = resolve_intent(cfg.edition, caps, obs, requested, attempts)
+                let effective_intent = if is_discharge_request && uncertain_release {
+                    ChargeIntent.ReleaseDischarge
+                } else {
+                    requested
+                }
+                let resolution = resolve_intent(
+                    cfg.edition,
+                    caps,
+                    obs,
+                    effective_intent,
+                    attempts,
+                )
                 let resolved_ok = ResolveOutcome.is_resolved(resolution)
                 if cfg.edition == Edition.Pro && !caps.helper_connected && !resolved_ok {
                     let outcome = outcome_from(
@@ -1028,7 +1073,7 @@ pub fn engine_step(
                     next,
                     cfg,
                     ChargeModeState.Calibration,
-                    intent,
+                    .Some(effective_intent),
                     .Some(resolution),
                     limit_clamped,
                     false,
@@ -1099,7 +1144,7 @@ pub fn engine_step(
     }
 
     if obs.stale {
-        let release_backend = next.active_discharge_backend
+        let release_backend = effective_discharge_recovery(next)
         let outcome = outcome_from(
             next,
             cfg,
@@ -1115,7 +1160,7 @@ pub fn engine_step(
         return mark_release(outcome, release_backend)
     }
     if obs.asleep {
-        let release_backend = next.active_discharge_backend
+        let release_backend = effective_discharge_recovery(next)
         let outcome = outcome_from(
             next,
             cfg,
@@ -1139,7 +1184,7 @@ pub fn engine_step(
         next.manual_discharge_target = .None
         next.heat_start_s = .None
         next.mode = ChargeModeState.Idle
-        let release_backend = next.active_discharge_backend
+        let release_backend = effective_discharge_recovery(next)
         if next.writes_suspended_uncertain {
             let outcome = outcome_from(
                 next,
@@ -1220,7 +1265,7 @@ pub fn engine_step(
     }
 
     let .Some(soc) = obs.soc else {
-        let release_backend = next.active_discharge_backend
+        let release_backend = effective_discharge_recovery(next)
         let outcome = outcome_from(
             next,
             cfg,
@@ -1236,7 +1281,7 @@ pub fn engine_step(
         return mark_release(outcome, release_backend)
     }
     if soc > 100u8 {
-        let release_backend = next.active_discharge_backend
+        let release_backend = effective_discharge_recovery(next)
         let outcome = outcome_from(
             next,
             cfg,
@@ -1464,8 +1509,9 @@ pub fn engine_step(
     // itself is only set by a confirmed SMC write, never by resolution.
     let continuing_discharge = final_mode == ChargeModeState.Discharging
         && final_intent is .Some(ChargeIntent.Discharge { target: _ })
-    let release_backend = next.active_discharge_backend
-    if !continuing_discharge && release_backend is .Some(_) {
+    let release_backend = effective_discharge_recovery(next)
+    let uncertain_release = uncertain_discharge_release_ready(next)
+    if release_backend is .Some(_) {
         // Release when the next action carries no higher-priority recovery.
         // Ownership stays latched until the runtime confirms DischargeReleased.
         let can_replace = deferred.is_none()
@@ -1474,7 +1520,9 @@ pub fn engine_step(
             && (final_intent is .None
                 || final_intent is .Some(ChargeIntent.Hold { target: _, sailing_lower: _ })
                 || final_intent is .Some(ChargeIntent.Off))
-        if can_replace {
+        if (!continuing_discharge && can_replace)
+            || (continuing_discharge && uncertain_release)
+        {
             let release_intent = ChargeIntent.ReleaseDischarge
             let release_res = resolve_intent(
                 cfg.edition,
@@ -1588,7 +1636,7 @@ pub fn engine_step(
         deferred_reason: deferred,
         status_summary: summary,
     }
-    if !continuing_discharge && release_backend is .Some(_) {
+    if release_backend is .Some(_) && (!continuing_discharge || uncertain_release) {
         return mark_release(outcome, release_backend)
     }
     outcome

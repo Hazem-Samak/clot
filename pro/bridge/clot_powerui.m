@@ -666,18 +666,19 @@ int32_t clot_powerui_apply_intent(int32_t intent_kind, int32_t target,
 
     // A write has been attempted. Any fresh readback failure or
     // disagreement is an uncertain mutation, never a pre-mutation refusal.
+    // Confirming the post-write state requires unconditional fresh
+    // readback; cached readers are never an acceptable substitute.
+    if (!ops.get_limit_fresh || !ops.is_enabled_fresh) {
+        return CLOT_POWERUI_ERR_UNCERTAIN;
+    }
     int readback = -1;
-    int readback_rc = ops.get_limit_fresh
-                          ? ops.get_limit_fresh(ops.ctx, &readback)
-                          : ops.get_limit(ops.ctx, &readback);
+    int readback_rc = ops.get_limit_fresh(ops.ctx, &readback);
     if (readback_rc != 0) {
         return CLOT_POWERUI_ERR_UNCERTAIN;
     }
     int readback_enabled = 0;
     int readback_enabled_rc =
-        ops.is_enabled_fresh
-            ? ops.is_enabled_fresh(ops.ctx, &readback_enabled)
-            : ops.is_enabled(ops.ctx, &readback_enabled);
+        ops.is_enabled_fresh(ops.ctx, &readback_enabled);
     if (readback_enabled_rc != 0) {
         return CLOT_POWERUI_ERR_UNCERTAIN;
     }

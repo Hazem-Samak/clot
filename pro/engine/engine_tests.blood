@@ -2735,3 +2735,289 @@ test "M8 basic alert-only heat protect never accumulates mismatches" {
         mut_state = outcome.engine.clone()
     }
 }
+
+test "C3c uncertain SMC discharge obligation survives cancellation and clears on release" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+    let start = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        obs_at(0u64, 90u8),
+        caps,
+        EngineEvent.StartDischarge(70u8),
+    )
+    assert start.state == ChargeModeState.Discharging
+    assert start.engine.active_discharge_backend == .None
+    assert start.engine.uncertain_discharge_backend == .None
+
+    for kind in [BackendKind.GoldenGateSMC, BackendKind.TahoeSMC] {
+        let uncertain = step_event(
+            start.engine.clone(),
+            start.config,
+            obs_at(1u64, 90u8),
+            caps,
+            EngineEvent.RecordUncertainDischarge(kind),
+        )
+        assert uncertain.engine.writes_suspended_uncertain == true
+        assert uncertain.engine.active_discharge_backend == .None
+        assert uncertain.engine.uncertain_discharge_backend == .Some(kind)
+        assert uncertain.intent == .None
+        assert uncertain.deferred_reason == .Some(DeferredReason.UncertainWriteRecovery)
+
+        // Still suspended: no automatic release or retry write.
+        let still = step_obs(
+            uncertain.engine.clone(),
+            uncertain.config,
+            obs_at(2u64, 90u8),
+            caps,
+        )
+        assert still.engine.writes_suspended_uncertain == true
+        assert still.engine.uncertain_discharge_backend == .Some(kind)
+        assert still.intent == .None
+
+        // Cancelling during suspension keeps the obligation pending.
+        let cancelled = step_event(
+            uncertain.engine.clone(),
+            uncertain.config,
+            obs_at(3u64, 85u8),
+            caps,
+            EngineEvent.CancelDischarge,
+        )
+        assert cancelled.engine.manual_discharge_target == .None
+        assert cancelled.engine.writes_suspended_uncertain == true
+        assert cancelled.engine.uncertain_discharge_backend == .Some(kind)
+        assert cancelled.release_discharge == true
+        assert cancelled.release_discharge_backend == .Some(kind)
+        assert cancelled.intent == .None
+
+        // Target completion during suspension also keeps the obligation.
+        let reached = step_obs(
+            uncertain.engine.clone(),
+            uncertain.config,
+            obs_at(3u64, 70u8),
+            caps,
+        )
+        assert reached.engine.manual_discharge_target == .None
+        assert reached.engine.writes_suspended_uncertain == true
+        assert reached.engine.uncertain_discharge_backend == .Some(kind)
+        assert reached.release_discharge == true
+        assert reached.release_discharge_backend == .Some(kind)
+
+        // Recovery acknowledgement surfaces verified release before retries.
+        let acked = step_event(
+            cancelled.engine.clone(),
+            cancelled.config,
+            obs_at(4u64, 85u8),
+            caps,
+            EngineEvent.AcknowledgeRecovery,
+        )
+        assert acked.engine.writes_suspended_uncertain == false
+        assert acked.engine.uncertain_discharge_backend == .Some(kind)
+        assert acked.release_discharge == true
+        assert acked.release_discharge_backend == .Some(kind)
+        assert acked.intent == .Some(ChargeIntent.ReleaseDischarge)
+
+        // Confirmed release clears the obligation and resumes ordinary writes.
+        let released = step_event(
+            acked.engine.clone(),
+            acked.config,
+            obs_at(5u64, 85u8),
+            caps,
+            EngineEvent.DischargeReleased,
+        )
+        assert released.engine.uncertain_discharge_backend == .None
+        assert released.engine.active_discharge_backend == .None
+        assert released.release_discharge == false
+        assert released.release_discharge_backend == .None
+        assert released.intent == .Some(ChargeIntent.Hold {
+            target: .Some(80u8),
+            sailing_lower: .None,
+        })
+    }
+}
+
+test "C3c non-SMC uncertain discharge never creates an SMC release obligation" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+    let start = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        obs_at(0u64, 90u8),
+        caps,
+        EngineEvent.StartDischarge(70u8),
+    )
+    for kind in [BackendKind.PowerUI, BackendKind.Preferences] {
+        let uncertain = step_event(
+            start.engine.clone(),
+            start.config,
+            obs_at(1u64, 90u8),
+            caps,
+            EngineEvent.RecordUncertainDischarge(kind),
+        )
+        assert uncertain.engine.writes_suspended_uncertain == true
+        assert uncertain.engine.active_discharge_backend == .None
+        assert uncertain.engine.uncertain_discharge_backend == .None
+        assert uncertain.intent == .None
+        let acked = step_event(
+            uncertain.engine.clone(),
+            uncertain.config,
+            obs_at(2u64, 90u8),
+            caps,
+            EngineEvent.AcknowledgeRecovery,
+        )
+        assert acked.engine.uncertain_discharge_backend == .None
+        assert acked.release_discharge == false
+        assert acked.release_discharge_backend == .None
+    }
+}
+
+test "C3c acknowledged uncertain discharge releases before retry while still discharging" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+    let start = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        obs_at(0u64, 90u8),
+        caps,
+        EngineEvent.StartDischarge(70u8),
+    )
+    let uncertain = step_event(
+        start.engine.clone(),
+        start.config,
+        obs_at(1u64, 90u8),
+        caps,
+        EngineEvent.RecordUncertainDischarge(BackendKind.GoldenGateSMC),
+    )
+    let acked = step_event(
+        uncertain.engine.clone(),
+        uncertain.config,
+        obs_at(2u64, 90u8),
+        caps,
+        EngineEvent.AcknowledgeRecovery,
+    )
+    assert acked.state == ChargeModeState.Discharging
+    assert acked.engine.uncertain_discharge_backend
+        == .Some(BackendKind.GoldenGateSMC)
+    assert acked.release_discharge == true
+    assert acked.release_discharge_backend == .Some(BackendKind.GoldenGateSMC)
+    assert acked.intent == .Some(ChargeIntent.ReleaseDischarge)
+
+    let released = step_event(
+        acked.engine.clone(),
+        acked.config,
+        obs_at(3u64, 90u8),
+        caps,
+        EngineEvent.DischargeReleased,
+    )
+    assert released.engine.uncertain_discharge_backend == .None
+    assert released.release_discharge == false
+    assert released.intent == .Some(ChargeIntent.Discharge { target: 70u8 })
+}
+
+test "C3c calibration uncertain SMC discharge releases after recovery" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+    let started = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        obs_at(0u64, 80u8),
+        caps,
+        EngineEvent.StartCalibration,
+    )
+    let full = step_obs(
+        started.engine.clone(),
+        started.config,
+        obs_at(1u64, 100u8),
+        caps,
+    )
+    assert full.engine.calibration.step == CalibrationStep.DischargeToReserve
+    assert full.intent == .Some(ChargeIntent.Discharge { target: 15u8 })
+
+    // Cancel during suspension keeps the SMC recovery obligation.
+    let uncertain = step_event(
+        full.engine.clone(),
+        full.config,
+        obs_at(2u64, 90u8),
+        caps,
+        EngineEvent.RecordUncertainDischarge(BackendKind.TahoeSMC),
+    )
+    assert uncertain.engine.writes_suspended_uncertain == true
+    assert uncertain.engine.uncertain_discharge_backend
+        == .Some(BackendKind.TahoeSMC)
+    assert uncertain.intent == .None
+    let cancelled = step_event(
+        uncertain.engine.clone(),
+        uncertain.config,
+        obs_at(3u64, 90u8),
+        caps,
+        EngineEvent.CancelCalibration,
+    )
+    assert cancelled.engine.calibration.step == CalibrationStep.Aborted
+    assert cancelled.engine.uncertain_discharge_backend
+        == .Some(BackendKind.TahoeSMC)
+    assert cancelled.release_discharge == true
+    assert cancelled.release_discharge_backend == .Some(BackendKind.TahoeSMC)
+    let acked = step_event(
+        cancelled.engine.clone(),
+        cancelled.config,
+        obs_at(4u64, 90u8),
+        caps,
+        EngineEvent.AcknowledgeRecovery,
+    )
+    assert acked.engine.uncertain_discharge_backend
+        == .Some(BackendKind.TahoeSMC)
+    assert acked.release_discharge == true
+    assert acked.release_discharge_backend == .Some(BackendKind.TahoeSMC)
+    let released = step_event(
+        acked.engine.clone(),
+        acked.config,
+        obs_at(5u64, 90u8),
+        caps,
+        EngineEvent.DischargeReleased,
+    )
+    assert released.engine.uncertain_discharge_backend == .None
+    assert released.release_discharge == false
+
+    // Reaching the reserve during suspension also keeps the obligation.
+    let uncertain2 = step_event(
+        full.engine.clone(),
+        full.config,
+        obs_at(6u64, 100u8),
+        caps,
+        EngineEvent.RecordUncertainDischarge(BackendKind.GoldenGateSMC),
+    )
+    let reserve = step_obs(
+        uncertain2.engine.clone(),
+        uncertain2.config,
+        obs_at(7u64, 15u8),
+        caps,
+    )
+    assert reserve.engine.calibration.step == CalibrationStep.ChargeToFull2
+    assert reserve.engine.uncertain_discharge_backend
+        == .Some(BackendKind.GoldenGateSMC)
+    assert reserve.release_discharge == true
+    assert reserve.release_discharge_backend == .Some(BackendKind.GoldenGateSMC)
+    let reserve_acked = step_event(
+        reserve.engine.clone(),
+        reserve.config,
+        obs_at(8u64, 15u8),
+        caps,
+        EngineEvent.AcknowledgeRecovery,
+    )
+    assert reserve_acked.release_discharge == true
+    assert reserve_acked.release_discharge_backend
+        == .Some(BackendKind.GoldenGateSMC)
+    let reserve_released = step_event(
+        reserve_acked.engine.clone(),
+        reserve_acked.config,
+        obs_at(9u64, 15u8),
+        caps,
+        EngineEvent.DischargeReleased,
+    )
+    assert reserve_released.engine.uncertain_discharge_backend == .None
+    assert reserve_released.release_discharge == false
+}
