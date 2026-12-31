@@ -748,8 +748,9 @@ priv fn surface_open(ptr: std.ffi.Ptr<u8>, button: Obj, refresh: bool, compare_s
     // record. Do not disturb or self-block it.
     if initial.extension_task.raw != 0 && ClotLauncherSys.is_running(initial.extension_task) {
         // The panel can outlive many foreground app changes. Clicking the
-        // menu icon brings its Stop button back without launching a new task.
-        if !refresh && initial.surface.launch.route == .Sail {
+        // menu icon brings its Stop button back without launching a new task,
+        // even after stale/source loss invalidated verification.
+        if sail_child_activation(initial.surface.launch, refresh) {
             let task = initial.extension_task
             let pid = ClotLauncherSys.task_pid(task)
             if pid > 0 {

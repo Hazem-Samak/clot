@@ -149,7 +149,9 @@ priv fn reset_after_wake(mut s: Surface) needs { ClotSys, PopSys, std.Unsafe } {
     // Wake during our own verification fails closed: release the held marker
     // lock, preserve the file and leave the warning.
     if save_check_pending(s.save_check) { fail_save_check(mut s) }
-    s.launch = no_review_launch()
+    // Wake invalidates verification but keeps a child's route so a running
+    // Sailing helper can still be surfaced for Stop. Collection clears it.
+    s.launch = invalidate_review_launch(s.launch)
     // Make late pre-sleep reader callbacks stale without dropping the task
     // reference they must release. Never clear an uncertain review.
     s.review = empty_review_trace()
@@ -167,11 +169,10 @@ priv fn reset_after_wake(mut s: Surface) needs { ClotSys, PopSys, std.Unsafe } {
 }
 
 priv fn record_alerts(mut s: Surface, reading: BatteryReading, stale: bool) needs { ClotSys, PopSys, PowerSourcesSys, DetailSys, std.mem.Arena } {
-    // A source edge or stale sample invalidates the original launch even
-    // if the same source returns before the panel exits.
-    if s.launch.active && !review_source_current(s.launch, reading.external_power, stale) {
-        s.launch = no_review_launch()
-    }
+    // A source edge or stale sample invalidates verification even if the
+    // same source returns later. Preserve the route while the child may still
+    // be running; collection or failed launch clears the record.
+    s.launch = observe_review_launch(s.launch, reading.external_power, stale)
     if save_check_pending(s.save_check) && !save_check_source_current(s.save_check, reading.external_power, stale) {
         fail_save_check(mut s)
     }

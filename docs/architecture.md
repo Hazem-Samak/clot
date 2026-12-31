@@ -57,8 +57,10 @@ outcomes. The parent binds the result to the original route and holds
 the marker through a new read on reopen. AC requires a saved–registered–saved
 match at the reported target. Battery requires a new helper's paired saved readings to
 match the selected value. A source change, stale observation, wake or
-unexpected result invalidates verification. Quitting loses the in-memory
-request and leaves the marker for manual recovery.
+unexpected result invalidates verification. The menu bar can still bring
+a running Sailing window forward so the user can reach Stop. Returning
+to AC does not restore verification eligibility. Quitting loses the
+in-memory request and leaves the marker for manual recovery.
 
 While blocked, a separate user action can reserve the pending marker
 and panel lock for a read-only comparison on AC. This path keeps its

@@ -26,7 +26,8 @@ evidence for every target through it.
 ## Current work
 
 The [supervised Sailing trials](charge-management.md#supervised-sailing-results)
-confirmed both limit changes and charging resumption. Preview timed out
+confirmed both limit changes, charging resumption at 80% and cutoff at
+85% under the saved macOS limit. Preview timed out
 before it detected the restart. Verify that the next
 [plugged-in cycle](testing.md#supervised-sailing-cycle) reports completion
 and passes the independent check on reopening.

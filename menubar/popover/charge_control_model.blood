@@ -218,6 +218,33 @@ priv fn sail_source_current(review: ReviewLaunch, power: ExternalPower, stale: b
         review.target == 0 && !stale && power == .Connected
 }
 
+/// Clear the verification identity while retaining the child route. An
+/// ordinary Review launch still becomes exactly no_review_launch().
+priv fn invalidate_review_launch(review: ReviewLaunch) -> ReviewLaunch {
+    ReviewLaunch { active: false, power: .Unknown, target: 0, route: review.route }
+}
+
+priv fn launch_source_current(review: ReviewLaunch, power: ExternalPower, stale: bool) -> bool {
+    if review.route == .Sail { sail_source_current(review, power, stale) }
+    else { review_source_current(review, power, stale) }
+}
+
+/// A stale or source-lost sample permanently clears verification identity,
+/// but keeps a Sail route so a running helper can still be surfaced for Stop.
+/// Later readings cannot revive an inactive launch.
+priv fn observe_review_launch(review: ReviewLaunch, power: ExternalPower, stale: bool) -> ReviewLaunch {
+    if review.active && !launch_source_current(review, power, stale) {
+        return invalidate_review_launch(review)
+    }
+    review
+}
+
+/// Menu-icon access to a running Sailing helper's Stop window survives
+/// invalidation; collection or failed launch clears the route.
+priv fn sail_child_activation(review: ReviewLaunch, refresh: bool) -> bool {
+    !refresh && review.route == .Sail
+}
+
 @derive(Copy, Eq)
 priv enum ReviewOutcome { Normal, AcChanged, BatteryChanged, SailSaved80, SailSaved85, Uncertain }
 

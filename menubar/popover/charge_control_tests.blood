@@ -976,3 +976,57 @@ test "Sailing verification confirms both final targets through PowerUI registrat
     let normal80 = arm_save_check(review_launch(.Connected, SAIL_LOWER))
     assert !save_check_start(normal80, ReviewTrace { target: SAIL_LOWER, observed: 0 }, .Connected, false, true, false, true)
 }
+
+test "invalidated Sailing launch keeps Stop route but never revives verification" {
+    let launch = sail_launch()
+    assert sail_child_activation(launch, false)
+    assert !sail_child_activation(launch, true)
+    assert observe_review_launch(launch, .Connected, false) == launch
+
+    let stale = observe_review_launch(launch, .Connected, true)
+    assert stale == ReviewLaunch { active: false, power: .Unknown, target: 0, route: .Sail }
+    assert !stale.active && stale.power == .Unknown && stale.target == 0 && stale.route == .Sail
+    assert !review_source_current(stale, .Connected, false)
+    assert !sail_source_current(stale, .Connected, false)
+    assert !launch_source_current(stale, .Connected, false)
+    assert sail_child_activation(stale, false)
+    assert !sail_child_activation(stale, true)
+    assert review_outcome(stale, empty_review_trace(), false, 7, 1, .Connected, false, true) == .Uncertain
+    assert review_outcome(stale, empty_review_trace(), false, 8, 1, .Connected, false, true) == .Uncertain
+
+    // Restored readings cannot revive verification; Stop access remains.
+    let restored = observe_review_launch(stale, .Connected, false)
+    assert restored == stale
+    assert sail_child_activation(restored, false)
+    assert review_outcome(restored, empty_review_trace(), false, 7, 1, .Connected, false, true) == .Uncertain
+    assert review_outcome(restored, empty_review_trace(), false, 8, 1, .Connected, false, true) == .Uncertain
+
+    let lost = observe_review_launch(launch, .Disconnected, false)
+    assert lost == stale
+    assert sail_child_activation(lost, false)
+    assert !sail_source_current(lost, .Connected, false)
+    assert review_outcome(lost, empty_review_trace(), false, 8, 1, .Connected, false, true) == .Uncertain
+
+    // Wake-style invalidation has the same route-preserving state.
+    let woke = invalidate_review_launch(launch)
+    assert woke == stale
+    assert observe_review_launch(woke, .Connected, false) == stale
+    assert sail_child_activation(woke, false)
+
+    // Ordinary reviews keep the exact old cleared launch and no Sailing access.
+    let review = review_launch(.Connected, AC_CHECK_TO)
+    assert observe_review_launch(review, .Connected, false) == review
+    let review_stale = observe_review_launch(review, .Connected, true)
+    assert review_stale == no_review_launch()
+    assert !sail_child_activation(review, false)
+    assert !sail_child_activation(review_stale, false)
+    let review_lost = observe_review_launch(review, .Disconnected, false)
+    assert review_lost == no_review_launch()
+    assert invalidate_review_launch(review) == no_review_launch()
+    let battery = review_launch(.Disconnected, 85u64)
+    assert observe_review_launch(battery, .Disconnected, false) == battery
+    assert observe_review_launch(battery, .Connected, false) == no_review_launch()
+    assert !sail_child_activation(battery, false)
+    assert observe_review_launch(no_review_launch(), .Connected, false) == no_review_launch()
+    assert !sail_child_activation(no_review_launch(), false)
+}

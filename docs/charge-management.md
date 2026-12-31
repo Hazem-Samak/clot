@@ -125,7 +125,10 @@ Both trials began on AC with the battery already idle at 85%.
   macOS registrations matched at each change. The next battery update
   showed charging at 80% (+1,765 mA), confirmed by another update
   (+1,666 mA). Clot timed out before it collected that first positive
-  reading, so it kept the warning.
+  reading, so it kept the warning. With the panel closed, the battery
+  rose to 85% on AC. Two updates a minute apart showed charging stopped
+  at 85% with zero current. The saved limit and both registrations still
+  read 85%. The warning cleared after the owner acknowledged the limit.
 
 The two battery updates on either side of the restart were a minute apart.
 An offline replay reproduced the timeout and passed with the longer
@@ -330,9 +333,10 @@ retries or restores a limit.
 
 Before launching a review, Clot exclusively creates and syncs an empty
 `review.pending` file beside `history.bin`. Cancelling before a change
-or completing a battery edit normally retires it. For a saved AC change
-Clot holds the marker through the additional registration check. A crash
-or missing result can leave a warning even if nothing changed. If another copy holds
+normally removes it. After a change, reopen Preview on the same power
+source. Clot keeps the file until it verifies the saved limit and, on AC,
+the macOS registration. A crash or missing result can leave a warning
+even if nothing changed. If another copy holds
 the file or the panel is still running, finish that review first. If Clot
 can't verify its local files, use Battery Settings and check access to
 the preview's Application Support folder. Older builds ignore this marker.

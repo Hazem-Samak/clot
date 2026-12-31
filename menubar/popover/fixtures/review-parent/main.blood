@@ -493,6 +493,48 @@ priv fn recovery_abort(ptr: std.ffi.Ptr<u8>, kind: u64) -> bool needs { ClotSys,
         SettingsSys.fx_update_count() == 1u64
 }
 
+// Stale or source-loss invalidation must preserve a running Sailing child's
+// route for menu-icon Stop access while verification and outcome fail closed.
+// Restored readings must not revive it, and collection must reset the route.
+priv fn invalidated_sail_access(ptr: std.ffi.Ptr<u8>, stale: bool) -> bool needs { SettingsSys, ClotSys, PopSys, ClotLauncherSys, std.Unsafe } {
+    SettingsSys.fx_reset()
+    SettingsSys.fx_set_now(FX_NOW)
+    SettingsSys.fx_set_shown(true)
+    SettingsSys.fx_set_marker(true, true)
+    let p = fixture_platform()
+    let panel = SettingsSys.fx_task_new(8i32, 1i64, true)
+    p.extension_task = fixture_obj(panel)
+    p.surface.review_held = true
+    p.surface.launch = sail_launch()
+    p.state.stale = stale
+    if !stale {
+        p.state.reading.external_power = .Disconnected
+        p.state.reading.percentage = .Some(47u64)
+        p.state.reading.charging = .Discharging
+    }
+    p.surface.launch = observe_review_launch(p.surface.launch, p.state.reading.external_power, p.state.stale)
+    if p.surface.launch.active || p.surface.launch.power != .Unknown ||
+        p.surface.launch.target != 0 || p.surface.launch.route != .Sail { return false }
+    if !sail_child_activation(p.surface.launch, false) || sail_child_activation(p.surface.launch, true) { return false }
+    if sail_source_current(p.surface.launch, .Connected, false) { return false }
+    if review_outcome(p.surface.launch, p.surface.review, false, 8i32, 1i64, .Connected, false, true) != .Uncertain { return false }
+    // Restored readings cannot become valid or remove Stop access.
+    p.state.stale = false
+    p.state.reading.external_power = .Connected
+    p.state.reading.percentage = .Some(80u64)
+    p.state.reading.charging = .NotCharging
+    p.surface.launch = observe_review_launch(p.surface.launch, p.state.reading.external_power, p.state.stale)
+    if p.surface.launch.active || p.surface.launch.route != .Sail ||
+        !sail_child_activation(p.surface.launch, false) { return false }
+    if review_outcome(p.surface.launch, p.surface.review, false, 7i32, 1i64, .Connected, false, true) != .Uncertain { return false }
+    if p.extension_task.raw != panel || !ClotLauncherSys.is_running(fixture_obj(panel)) { return false }
+    SettingsSys.fx_task_set(panel, false, 8i32, 1i64)
+    collect_review(mut p)
+    write_platform(ptr, p)
+    failed_closed(ptr) && p.extension_task.raw == 0u64 && SettingsSys.fx_task_released(panel) &&
+        p.surface.launch == no_review_launch()
+}
+
 pub fn main() -> u8 {
     provide { ClotSys, PopSys, ClotLauncherSys, OverviewSys, SettingsSys, DetailSys, PowerSourcesSys, std.Unsafe, std.mem.Arena } {
         let ptr = SettingsSys.fx_platform_ptr()
@@ -551,6 +593,8 @@ pub fn main() -> u8 {
         if !panel_outcome_route(ptr, 6i32, 1i64, false, .Connected, false, AC_CHECK_TO, true, false, .Connected, AC_CHECK_TO) { return 41u8 }
         if !panel_outcome_route(ptr, 6i32, 1i64, false, .Disconnected, false, 80u64, true, false, .Disconnected, 85u64) { return 42u8 }
         if !panel_outcome_route(ptr, 6i32, 1i64, true, .Disconnected, false, 85u64, true, false, .Disconnected, 85u64) { return 43u8 }
+        if !invalidated_sail_access(ptr, true) { return 48u8 }
+        if !invalidated_sail_access(ptr, false) { return 49u8 }
     }
     0u8
 }
