@@ -87,6 +87,11 @@ int clot_sleep_set_policy(ClotSleepContext *ctx, int allow_sleep,
     if (!ctx) {
         return CLOT_SLEEP_ERR_INVALID_ARGUMENT;
     }
+    if ((allow_sleep != 0 && allow_sleep != 1) ||
+        (prevent_idle != 0 && prevent_idle != 1) ||
+        (prevent_system != 0 && prevent_system != 1)) {
+        return CLOT_SLEEP_ERR_INVALID_ARGUMENT;
+    }
     if (allow_sleep != 0) {
         return clot_sleep_restore_all(ctx);
     }

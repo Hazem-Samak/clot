@@ -5,6 +5,7 @@
 #import <Foundation/Foundation.h>
 #import <CoreFoundation/CoreFoundation.h>
 #import <objc/runtime.h>
+#import <xpc/xpc.h>
 
 #include <stddef.h>
 #include <stdio.h>
@@ -1037,6 +1038,24 @@ static void test_powerui(void) {
               CLOT_POWERUI_ERR_UNCERTAIN);
     pui.use_enabled_readback_override = 0;
 
+    // C4b: setter failure requires unconditional fresh readback. Missing
+    // fresh callbacks are uncertain instead of falling back to cached
+    // readers that could falsely confirm a pre-mutation refusal.
+    pui.enabled = 1;
+    pui.limit = 85;
+    pui.fail_set = 1;
+    ClotPowerUIOps no_fresh_limit_ops = fake_powerui_ops(&pui);
+    no_fresh_limit_ops.get_limit_fresh = NULL;
+    clot_powerui_install_ops(&no_fresh_limit_ops);
+    CHECK_INT(clot_powerui_apply_intent(CLOT_INTENT_CHARGE, 90, 60),
+              CLOT_POWERUI_ERR_UNCERTAIN);
+    ClotPowerUIOps no_fresh_enabled_ops = fake_powerui_ops(&pui);
+    no_fresh_enabled_ops.is_enabled_fresh = NULL;
+    clot_powerui_install_ops(&no_fresh_enabled_ops);
+    CHECK_INT(clot_powerui_apply_intent(CLOT_INTENT_CHARGE, 90, 60),
+              CLOT_POWERUI_ERR_UNCERTAIN);
+    clot_powerui_install_ops(&ops);
+
     pui.fail_set = 0;
     pui.enabled = 0;
     pui.limit = 100;
@@ -1706,6 +1725,126 @@ static void test_client_robustness(void) {
     g_last_request = nil;
 }
 
+static void test_client_xpc_conversion(void) {
+    // Direct conversion: unsupported XPC value types become [NSNull null],
+    // never an absent key.
+    xpc_object_t raw = xpc_dictionary_create(NULL, NULL, 0);
+    xpc_dictionary_set_int64(raw, "error", CLOT_HELPER_ERR_SMC);
+    xpc_object_t mutated_array = xpc_array_create(NULL, 0);
+    xpc_dictionary_set_value(raw, "mutated", mutated_array);
+    NSMutableDictionary *converted = [NSMutableDictionary dictionary];
+    clot_pro_xpc_into_dict(raw, converted);
+    CHECK(converted[@"mutated"] != nil);
+    CHECK([converted[@"mutated"] isKindOfClass:[NSNull class]]);
+    CHECK_INT([converted[@"error"] intValue], CLOT_HELPER_ERR_SMC);
+
+    // NULL and non-dictionary messages are ignored cleanly.
+    clot_pro_xpc_into_dict(NULL, converted);
+    xpc_object_t not_dict = xpc_array_create(NULL, 0);
+    clot_pro_xpc_into_dict(not_dict, converted);
+
+    // Invalid UTF-8 string values become [NSNull null].
+    xpc_object_t bad_str = xpc_dictionary_create(NULL, NULL, 0);
+    const char bad_utf8[] = {(char)0xFF, (char)0xFE, 0};
+    xpc_dictionary_set_string(bad_str, "error", bad_utf8);
+    NSMutableDictionary *bad_str_dict = [NSMutableDictionary dictionary];
+    clot_pro_xpc_into_dict(bad_str, bad_str_dict);
+    CHECK([bad_str_dict[@"error"] isKindOfClass:[NSNull class]]);
+
+    FakeSmcState smc;
+    memset(&smc, 0, sizeof(smc));
+    fake_smc_add(&smc, "bfD0", 1, FAKE_TYPE_UI8, 100);
+    fake_smc_add(&smc, "bfE0", 1, FAKE_TYPE_UI8, 50);
+    fake_smc_add(&smc, "bfF0", 1, FAKE_TYPE_UI8, 0);
+    fake_smc_add(&smc, "CH0B", 1, FAKE_TYPE_UI8, 0);
+    fake_smc_add(&smc, "CH0C", 1, FAKE_TYPE_UI8, 0);
+    fake_smc_add(&smc, "CHTE", 1, FAKE_TYPE_UI8, 0);
+    fake_smc_add(&smc, "CH0I", 1, FAKE_TYPE_UI8, 0);
+    fake_smc_add(&smc, "CHIE", 1, FAKE_TYPE_UI8, 0);
+    fake_smc_add(&smc, "ACLC", 1, FAKE_TYPE_UI8, 0x02);
+
+    NSMutableDictionary *dict = [NSMutableDictionary dictionary];
+    dict[@"isManuallyChargeLimited"] = @YES;
+    dict[@"mclLimitValue"] = @80;
+    dict[@"MCLFeatureState"] = @1;
+    FakePrefsState prefs;
+    memset(&prefs, 0, sizeof(prefs));
+    prefs.dict = (__bridge void *)dict;
+    FakeSleepState sleep;
+    memset(&sleep, 0, sizeof(sleep));
+
+    VerifyState verify;
+    verify.allow = 1;
+    verify.calls = 0;
+    ClotHelperContext helper;
+    clot_helper_context_init_with_ops(&helper, fake_smc_ops(&smc),
+                                      fake_prefs_ops(&prefs),
+                                      fake_sleep_ops(&sleep), 26);
+    helper.verify_peer = fake_verify;
+    helper.verify_peer_ctx = &verify;
+
+    FakeTransport transport;
+    memset(&transport, 0, sizeof(transport));
+    transport.helper = &helper;
+    transport.now_ms = 1000;
+    transport.helper_status_value = 0;
+    ClotProTransportOps tops = fake_transport_ops(&transport);
+    clot_pro_client_install_ops(&tops);
+    NotifyRecorder client_notify;
+    memset(&client_notify, 0, sizeof(client_notify));
+    clot_pro_client_set_notification_handler(fake_notify, &client_notify);
+    CHECK_INT(clot_pro_client_reconnect(), CLOT_PRO_OK);
+
+    // error=-7 with array-valued mutated: conversion preserves mutated as
+    // [NSNull null], so the mutating reply is uncertain (-21) rather than an
+    // ordinary refusal that permits fallback.
+    xpc_object_t reply_xpc = xpc_dictionary_create(NULL, NULL, 0);
+    xpc_dictionary_set_int64(reply_xpc, "error", CLOT_HELPER_ERR_SMC);
+    xpc_object_t mutated_array_value = xpc_array_create(NULL, 0);
+    xpc_dictionary_set_value(reply_xpc, "mutated", mutated_array_value);
+    NSMutableDictionary *reply_dict = [NSMutableDictionary dictionary];
+    clot_pro_xpc_into_dict(reply_xpc, reply_dict);
+    g_custom_reply = reply_dict;
+    transport.use_custom_reply = 1;
+    CHECK_INT(clot_pro_apply_backend(CLOT_BACKEND_GOLDENGATE_SMC,
+                                     CLOT_INTENT_CHARGE, 85, 70, 75),
+              CLOT_PRO_ERR_UNCERTAIN);
+    CHECK_INT(clot_pro_set_magsafe_led(CLOT_LED_GREEN),
+              CLOT_PRO_ERR_UNCERTAIN);
+
+    // Data-valued version field on handshake is rejected.
+    xpc_object_t bad_version_xpc = xpc_dictionary_create(NULL, NULL, 0);
+    xpc_dictionary_set_int64(bad_version_xpc, "error", 0);
+    xpc_dictionary_set_data(bad_version_xpc, "version", "2", 1);
+    xpc_dictionary_set_int64(bad_version_xpc, "goldengate", 1);
+    xpc_dictionary_set_int64(bad_version_xpc, "tahoe", 1);
+    xpc_dictionary_set_int64(bad_version_xpc, "preferences", 1);
+    xpc_dictionary_set_int64(bad_version_xpc, "magsafe_led", 1);
+    NSMutableDictionary *bad_version_dict =
+        [NSMutableDictionary dictionary];
+    clot_pro_xpc_into_dict(bad_version_xpc, bad_version_dict);
+    expect_handshake_rejected(&transport, bad_version_dict);
+
+    // Data-valued error field on handshake is rejected.
+    xpc_object_t bad_error_xpc = xpc_dictionary_create(NULL, NULL, 0);
+    xpc_dictionary_set_data(bad_error_xpc, "error", "0", 1);
+    xpc_dictionary_set_int64(bad_error_xpc, "version", 2);
+    xpc_dictionary_set_int64(bad_error_xpc, "goldengate", 1);
+    xpc_dictionary_set_int64(bad_error_xpc, "tahoe", 1);
+    xpc_dictionary_set_int64(bad_error_xpc, "preferences", 1);
+    xpc_dictionary_set_int64(bad_error_xpc, "magsafe_led", 1);
+    NSMutableDictionary *bad_error_dict =
+        [NSMutableDictionary dictionary];
+    clot_pro_xpc_into_dict(bad_error_xpc, bad_error_dict);
+    expect_handshake_rejected(&transport, bad_error_dict);
+
+    transport.use_custom_reply = 0;
+    g_custom_reply = nil;
+    clot_pro_client_set_notification_handler(NULL, NULL);
+    clot_pro_client_install_ops(NULL);
+    clot_powerui_set_macos_major_override(0);
+}
+
 int main(void) {
     @autoreleasepool {
         test_powerui_signatures();
@@ -1713,6 +1852,7 @@ int main(void) {
         test_powerui();
         test_client_end_to_end();
         test_client_robustness();
+        test_client_xpc_conversion();
     }
     printf("bridge tests: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

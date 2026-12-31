@@ -397,7 +397,11 @@ pub fn engine_step(
         next.active_discharge_backend = .None
     }
     if event is .DischargeBackendConfirmed(kind) {
-        next.active_discharge_backend = .Some(kind)
+        // C3a: only SMC backends own a discharge latch that requires an
+        // explicit SMC release. Non-SMC confirmations never create or clear it.
+        if smc_discharge_backend(kind) {
+            next.active_discharge_backend = .Some(kind)
+        }
     }
     if event is .SyncObservedLimit(observed) {
         next.observed_macos_limit = .Some(observed)
@@ -989,17 +993,6 @@ pub fn engine_step(
                     )
                     return mark_release(outcome, release_on_leave)
                 }
-                if is_discharge_request {
-                    if resolved_ok {
-                        if ResolveOutcome.backend(resolution) is .Some(backend) {
-                            if smc_discharge_backend(backend)
-                                && next.active_discharge_backend.is_none()
-                            {
-                                next.active_discharge_backend = .Some(backend)
-                            }
-                        }
-                    }
-                }
                 if next.writes_suspended_uncertain {
                     let outcome = outcome_from(
                         next,
@@ -1466,23 +1459,11 @@ pub fn engine_step(
         }
     }
 
-    // Track SMC hardware discharge latches and always surface their release
-    // when leaving discharge, even when another recovery intent has priority.
+    // Surface SMC hardware discharge release obligations when leaving
+    // discharge, even when another recovery intent has priority. The latch
+    // itself is only set by a confirmed SMC write, never by resolution.
     let continuing_discharge = final_mode == ChargeModeState.Discharging
         && final_intent is .Some(ChargeIntent.Discharge { target: _ })
-    if final_intent is .Some(ChargeIntent.Discharge { target: _ }) {
-        if final_mode == ChargeModeState.Discharging && resolution is .Some(res) {
-            if ResolveOutcome.is_resolved(res) {
-                if ResolveOutcome.backend(res) is .Some(backend) {
-                    if smc_discharge_backend(backend)
-                        && next.active_discharge_backend.is_none()
-                    {
-                        next.active_discharge_backend = .Some(backend)
-                    }
-                }
-            }
-        }
-    }
     let release_backend = next.active_discharge_backend
     if !continuing_discharge && release_backend is .Some(_) {
         // Release when the next action carries no higher-priority recovery.

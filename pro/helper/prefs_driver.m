@@ -358,6 +358,24 @@ int clot_prefs_apply_mcl(ClotPrefsContext *ctx, int intent, int target,
         !ctx->ops.synchronize) {
         return CLOT_PREFS_ERR_INVALID_ARGUMENT;
     }
+    if (intent != CLOT_INTENT_CHARGE && intent != CLOT_INTENT_HOLD &&
+        intent != CLOT_INTENT_DISCHARGE && intent != CLOT_INTENT_OFF) {
+        return CLOT_PREFS_ERR_INVALID_ARGUMENT;
+    }
+    if (current_soc < 0 || current_soc > 100) {
+        return CLOT_PREFS_ERR_INVALID_ARGUMENT;
+    }
+    if (target < 0 || target > 100) {
+        return CLOT_PREFS_ERR_INVALID_ARGUMENT;
+    }
+    if ((intent == CLOT_INTENT_CHARGE ||
+         intent == CLOT_INTENT_DISCHARGE) &&
+        target < 1) {
+        return CLOT_PREFS_ERR_INVALID_ARGUMENT;
+    }
+    if (intent == CLOT_INTENT_HOLD && target == 0 && current_soc < 1) {
+        return CLOT_PREFS_ERR_INVALID_ARGUMENT;
+    }
 
     int rc = CLOT_PREFS_OK;
     int is_off = 0;
@@ -385,19 +403,12 @@ int clot_prefs_apply_mcl(ClotPrefsContext *ctx, int intent, int target,
             return CLOT_PREFS_ERR_PARTIAL_MUTATION;
         }
     } else {
-        if (intent != CLOT_INTENT_CHARGE && intent != CLOT_INTENT_HOLD &&
-            intent != CLOT_INTENT_DISCHARGE) {
-            return CLOT_PREFS_ERR_INVALID_ARGUMENT;
-        }
         effective = target;
         if (intent == CLOT_INTENT_HOLD && effective <= 0) {
             effective = current_soc;
         }
-        if (effective < 1) {
-            effective = 1;
-        }
-        if (effective > 100) {
-            effective = 100;
+        if (effective < 1 || effective > 100) {
+            return CLOT_PREFS_ERR_INVALID_ARGUMENT;
         }
         rc = clot_prefs_write_key_locked(ctx, CLOT_PRO_MCL_DOMAIN,
                                          "isManuallyChargeLimited",

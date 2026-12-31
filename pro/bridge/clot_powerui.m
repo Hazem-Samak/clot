@@ -642,20 +642,19 @@ int32_t clot_powerui_apply_intent(int32_t intent_kind, int32_t target,
         if (!have_prior_limit) {
             return CLOT_POWERUI_ERR_UNCERTAIN;
         }
+        // Confirming a pre-mutation refusal requires unconditional fresh
+        // readback. Cached readers are never an acceptable substitute.
+        if (!ops.get_limit_fresh || !ops.is_enabled_fresh) {
+            return CLOT_POWERUI_ERR_UNCERTAIN;
+        }
         int fresh_limit = 0;
-        int fresh_limit_rc =
-            ops.get_limit_fresh
-                ? ops.get_limit_fresh(ops.ctx, &fresh_limit)
-                : (ops.get_limit ? ops.get_limit(ops.ctx, &fresh_limit) : -1);
+        int fresh_limit_rc = ops.get_limit_fresh(ops.ctx, &fresh_limit);
         if (fresh_limit_rc != 0) {
             return CLOT_POWERUI_ERR_UNCERTAIN;
         }
         int fresh_enabled = 0;
         int fresh_enabled_rc =
-            ops.is_enabled_fresh
-                ? ops.is_enabled_fresh(ops.ctx, &fresh_enabled)
-                : (ops.is_enabled ? ops.is_enabled(ops.ctx, &fresh_enabled)
-                                  : -1);
+            ops.is_enabled_fresh(ops.ctx, &fresh_enabled);
         if (fresh_enabled_rc != 0 || fresh_enabled != 1) {
             return CLOT_POWERUI_ERR_UNCERTAIN;
         }

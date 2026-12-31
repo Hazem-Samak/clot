@@ -334,6 +334,48 @@ void clot_helper_context_init_production(ClotHelperContext *ctx) {
 }
 
 // ---------------------------------------------------------------------------
+// XPC conversion
+// ---------------------------------------------------------------------------
+
+NSDictionary *clot_helper_dict_from_xpc(xpc_object_t message) {
+    NSMutableDictionary *dict = [NSMutableDictionary dictionary];
+    if (!message || xpc_get_type(message) != XPC_TYPE_DICTIONARY) {
+        return dict;
+    }
+    xpc_dictionary_apply(message, ^bool(const char *key, xpc_object_t value) {
+        if (!key) {
+            return true;
+        }
+        NSString *name = [NSString stringWithUTF8String:key];
+        if (!name) {
+            return true;
+        }
+        xpc_type_t type = xpc_get_type(value);
+        if (type == XPC_TYPE_STRING) {
+            const char *text = xpc_string_get_string_ptr(value);
+            NSString *string =
+                text ? [NSString stringWithUTF8String:text] : nil;
+            dict[name] = string ? string : [NSNull null];
+        } else if (type == XPC_TYPE_INT64) {
+            dict[name] = @(xpc_int64_get_value(value));
+        } else if (type == XPC_TYPE_UINT64) {
+            dict[name] = @(xpc_uint64_get_value(value));
+        } else if (type == XPC_TYPE_BOOL) {
+            dict[name] = @(xpc_bool_get_value(value));
+        } else if (type == XPC_TYPE_DOUBLE) {
+            dict[name] = @(xpc_double_get_value(value));
+        } else {
+            // Preserve the key as a non-NSNumber/non-NSString sentinel so
+            // validation rejects the request instead of treating the field
+            // as absent and falling back to a default.
+            dict[name] = [NSNull null];
+        }
+        return true;
+    });
+    return dict;
+}
+
+// ---------------------------------------------------------------------------
 // Dictionary helpers
 // ---------------------------------------------------------------------------
 
@@ -425,6 +467,45 @@ static int clot_helper_map_smc_error(int smc_rc) {
     return CLOT_HELPER_ERR_SMC;
 }
 
+static int clot_helper_intent_valid(int intent) {
+    return intent == CLOT_INTENT_CHARGE || intent == CLOT_INTENT_HOLD ||
+           intent == CLOT_INTENT_DISCHARGE || intent == CLOT_INTENT_OFF;
+}
+
+static int clot_helper_range_valid(int value, int min_value, int max_value) {
+    return value >= min_value && value <= max_value;
+}
+
+// Field-specific protocol domain validation shared by all apply handlers.
+// Runs before any driver call so invalid requests never mutate state.
+static int clot_helper_validate_apply_fields(int intent, int target,
+                                             int current_soc) {
+    if (!clot_helper_intent_valid(intent)) {
+        return 0;
+    }
+    if (!clot_helper_range_valid(current_soc, 0, 100)) {
+        return 0;
+    }
+    switch (intent) {
+    case CLOT_INTENT_CHARGE:
+        return clot_helper_range_valid(target, 1, 100) ? 1 : 0;
+    case CLOT_INTENT_HOLD:
+        if (!clot_helper_range_valid(target, 0, 100)) {
+            return 0;
+        }
+        if (target == 0 && !clot_helper_range_valid(current_soc, 1, 100)) {
+            return 0;
+        }
+        return 1;
+    case CLOT_INTENT_DISCHARGE:
+        return clot_helper_range_valid(target, 0, 100) ? 1 : 0;
+    case CLOT_INTENT_OFF:
+        return clot_helper_range_valid(target, 0, 100) ? 1 : 0;
+    default:
+        return 0;
+    }
+}
+
 static int clot_helper_map_prefs_error(int prefs_rc) {
     if (prefs_rc == CLOT_PREFS_OK) {
         return CLOT_HELPER_OK;
@@ -490,6 +571,10 @@ static int clot_helper_handle_apply_goldengate(ClotHelperContext *ctx,
                                        0, &sailing_lower)) {
         return CLOT_HELPER_ERR_INVALID_ARGUMENT;
     }
+    if (!clot_helper_validate_apply_fields(intent, target, current_soc) ||
+        !clot_helper_range_valid(sailing_lower, 0, 100)) {
+        return CLOT_HELPER_ERR_INVALID_ARGUMENT;
+    }
     int smc_rc = clot_smc_apply_goldengate(&ctx->smc, intent, target,
                                            current_soc, sailing_lower);
     clot_smc_close(&ctx->smc);
@@ -515,6 +600,19 @@ static int clot_helper_handle_apply_tahoe(ClotHelperContext *ctx,
                                        &target) ||
         !clot_helper_dict_optional_int(request, @CLOT_XPC_KEY_CURRENT_SOC, 0,
                                        &current_soc)) {
+        return CLOT_HELPER_ERR_INVALID_ARGUMENT;
+    }
+    // Tahoe does not resolve HOLD target 0 via current_soc, so only CHARGE
+    // requires a non-zero target.
+    if (!clot_helper_intent_valid(intent) ||
+        !clot_helper_range_valid(current_soc, 0, 100)) {
+        return CLOT_HELPER_ERR_INVALID_ARGUMENT;
+    }
+    if (intent == CLOT_INTENT_CHARGE) {
+        if (!clot_helper_range_valid(target, 1, 100)) {
+            return CLOT_HELPER_ERR_INVALID_ARGUMENT;
+        }
+    } else if (!clot_helper_range_valid(target, 0, 100)) {
         return CLOT_HELPER_ERR_INVALID_ARGUMENT;
     }
     // The helper's own macOS major governs the macOS 27 restriction; the
@@ -563,6 +661,27 @@ static int clot_helper_handle_apply_preferences(ClotHelperContext *ctx,
                                        &current_soc)) {
         return CLOT_HELPER_ERR_INVALID_ARGUMENT;
     }
+    if (!clot_helper_intent_valid(intent) ||
+        !clot_helper_range_valid(current_soc, 0, 100)) {
+        return CLOT_HELPER_ERR_INVALID_ARGUMENT;
+    }
+    if (intent == CLOT_INTENT_CHARGE || intent == CLOT_INTENT_DISCHARGE) {
+        // Preferences discharge writes the target as the charge limit; 0 is
+        // not a valid MCL limit value.
+        if (!clot_helper_range_valid(target, 1, 100)) {
+            return CLOT_HELPER_ERR_INVALID_ARGUMENT;
+        }
+    } else if (intent == CLOT_INTENT_HOLD) {
+        if (!clot_helper_range_valid(target, 0, 100)) {
+            return CLOT_HELPER_ERR_INVALID_ARGUMENT;
+        }
+        if (target == 0 &&
+            !clot_helper_range_valid(current_soc, 1, 100)) {
+            return CLOT_HELPER_ERR_INVALID_ARGUMENT;
+        }
+    } else if (!clot_helper_range_valid(target, 0, 100)) {
+        return CLOT_HELPER_ERR_INVALID_ARGUMENT;
+    }
     int prefs_rc = clot_prefs_apply_mcl(&ctx->prefs, intent, target,
                                         current_soc);
     if (reply) {
@@ -603,6 +722,10 @@ static int clot_helper_handle_set_led(ClotHelperContext *ctx,
     if (!clot_helper_dict_int(request, @CLOT_XPC_KEY_LED_MODE, &mode)) {
         return CLOT_HELPER_ERR_INVALID_ARGUMENT;
     }
+    if (mode != CLOT_LED_AUTO && mode != CLOT_LED_GREEN &&
+        mode != CLOT_LED_AMBER && mode != CLOT_LED_OFF) {
+        return CLOT_HELPER_ERR_INVALID_ARGUMENT;
+    }
     int smc_rc = clot_smc_set_magsafe_led(&ctx->smc, mode);
     clot_smc_close(&ctx->smc);
     return clot_helper_map_smc_error(smc_rc);
@@ -624,6 +747,11 @@ static int clot_helper_handle_set_sleep(ClotHelperContext *ctx,
                                        &prevent_idle) ||
         !clot_helper_dict_optional_int(request, @CLOT_XPC_KEY_PREVENT_SYSTEM,
                                        0, &prevent_system)) {
+        return CLOT_HELPER_ERR_INVALID_ARGUMENT;
+    }
+    if ((allow_sleep != 0 && allow_sleep != 1) ||
+        (prevent_idle != 0 && prevent_idle != 1) ||
+        (prevent_system != 0 && prevent_system != 1)) {
         return CLOT_HELPER_ERR_INVALID_ARGUMENT;
     }
     int sleep_rc = clot_sleep_set_policy(&ctx->sleep, allow_sleep,

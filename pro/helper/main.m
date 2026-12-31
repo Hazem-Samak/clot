@@ -25,34 +25,6 @@ static dispatch_source_t g_sigint_source = NULL;
 static xpc_connection_t g_listener = NULL;
 static xpc_connection_t g_active_peer = NULL;
 
-static NSDictionary *clot_helper_dict_from_xpc(xpc_object_t message) {
-    NSMutableDictionary *dict = [NSMutableDictionary dictionary];
-    xpc_dictionary_apply(message, ^bool(const char *key, xpc_object_t value) {
-        if (!key) {
-            return true;
-        }
-        NSString *name = [NSString stringWithUTF8String:key];
-        if (!name) {
-            return true;
-        }
-        xpc_type_t type = xpc_get_type(value);
-        if (type == XPC_TYPE_STRING) {
-            const char *text = xpc_string_get_string_ptr(value);
-            dict[name] = text ? [NSString stringWithUTF8String:text] : @"";
-        } else if (type == XPC_TYPE_INT64) {
-            dict[name] = @(xpc_int64_get_value(value));
-        } else if (type == XPC_TYPE_UINT64) {
-            dict[name] = @(xpc_uint64_get_value(value));
-        } else if (type == XPC_TYPE_BOOL) {
-            dict[name] = @(xpc_bool_get_value(value));
-        } else if (type == XPC_TYPE_DOUBLE) {
-            dict[name] = @(xpc_double_get_value(value));
-        }
-        return true;
-    });
-    return dict;
-}
-
 static void clot_helper_fill_xpc_reply(xpc_object_t reply, NSDictionary *dict) {
     for (id key in dict) {
         if (![key isKindOfClass:[NSString class]]) {

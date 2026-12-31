@@ -78,8 +78,10 @@ static xpc_object_t clot_pro_xpc_from_dict(NSDictionary *dict) {
     return message;
 }
 
-static void clot_pro_xpc_into_dict(xpc_object_t message,
-                                   NSMutableDictionary *out) {
+void clot_pro_xpc_into_dict(xpc_object_t message, NSMutableDictionary *out) {
+    if (!out || !message || xpc_get_type(message) != XPC_TYPE_DICTIONARY) {
+        return;
+    }
     xpc_dictionary_apply(message, ^bool(const char *key, xpc_object_t value) {
         if (!key) {
             return true;
@@ -91,7 +93,9 @@ static void clot_pro_xpc_into_dict(xpc_object_t message,
         xpc_type_t type = xpc_get_type(value);
         if (type == XPC_TYPE_STRING) {
             const char *text = xpc_string_get_string_ptr(value);
-            out[name] = text ? [NSString stringWithUTF8String:text] : @"";
+            NSString *string =
+                text ? [NSString stringWithUTF8String:text] : nil;
+            out[name] = string ? string : [NSNull null];
         } else if (type == XPC_TYPE_INT64) {
             out[name] = @(xpc_int64_get_value(value));
         } else if (type == XPC_TYPE_UINT64) {
@@ -100,6 +104,11 @@ static void clot_pro_xpc_into_dict(xpc_object_t message,
             out[name] = @(xpc_bool_get_value(value));
         } else if (type == XPC_TYPE_DOUBLE) {
             out[name] = @(xpc_double_get_value(value));
+        } else {
+            // Preserve the key as a non-NSNumber/non-NSString sentinel so
+            // exact reply decoding rejects the reply instead of treating the
+            // field as absent.
+            out[name] = [NSNull null];
         }
         return true;
     });

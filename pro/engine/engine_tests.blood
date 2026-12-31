@@ -270,6 +270,15 @@ test "scenario 3 discharge from 90 to 70 fallback order and target completion" {
         BackendKind.PowerUI,
         BackendRefusal.PowerUIDischargeOutOfRange,
     ))
+    let confirmed = step_event(
+        start.engine.clone(),
+        start.config,
+        obs,
+        caps,
+        EngineEvent.DischargeBackendConfirmed(BackendKind.GoldenGateSMC),
+    )
+    assert confirmed.state == ChargeModeState.Discharging
+    assert confirmed.engine.active_discharge_backend == .Some(BackendKind.GoldenGateSMC)
 
     let golden_fail = BackendAttemptTable.succeed_all().failing(
         BackendKind.GoldenGateSMC,
@@ -308,7 +317,7 @@ test "scenario 3 discharge from 90 to 70 fallback order and target completion" {
     }
 
     let reached = obs_at(10u64, 70u8)
-    let paused = step_obs(start.engine.clone(), cfg, reached, caps)
+    let paused = step_obs(confirmed.engine.clone(), cfg, reached, caps)
     assert paused.state == ChargeModeState.Pause
     assert paused.intent == .Some(ChargeIntent.ReleaseDischarge)
     assert paused.release_discharge == true
@@ -1551,11 +1560,21 @@ test "C3 release discharge resolver support and engine latch release" {
         caps,
         EngineEvent.StartDischarge(70u8),
     )
-    assert start.engine.active_discharge_backend == .Some(BackendKind.GoldenGateSMC)
+    assert start.engine.active_discharge_backend == .None
     assert start.release_discharge == false
     assert start.release_discharge_backend == .None
 
-    let reached = step_obs(start.engine.clone(), cfg, obs_at(10u64, 70u8), caps)
+    let confirmed = step_event(
+        start.engine.clone(),
+        start.config,
+        obs_at(0u64, 90u8),
+        caps,
+        EngineEvent.DischargeBackendConfirmed(BackendKind.GoldenGateSMC),
+    )
+    assert confirmed.engine.active_discharge_backend == .Some(BackendKind.GoldenGateSMC)
+    assert confirmed.release_discharge == false
+
+    let reached = step_obs(confirmed.engine.clone(), cfg, obs_at(10u64, 70u8), caps)
     assert reached.state == ChargeModeState.Pause
     assert reached.intent == .Some(ChargeIntent.ReleaseDischarge)
     assert reached.release_discharge == true
@@ -1564,7 +1583,7 @@ test "C3 release discharge resolver support and engine latch release" {
     assert reached.engine.active_discharge_backend == .Some(BackendKind.GoldenGateSMC)
 
     let cancel = step_event(
-        start.engine.clone(),
+        confirmed.engine.clone(),
         cfg,
         obs_at(15u64, 85u8),
         caps,
@@ -1577,14 +1596,14 @@ test "C3 release discharge resolver support and engine latch release" {
 
     let unplug_obs = obs_at(20u64, 75u8)
     unplug_obs.external_power = false
-    let unplugged = step_obs(start.engine.clone(), cfg, unplug_obs, caps)
+    let unplugged = step_obs(confirmed.engine.clone(), cfg, unplug_obs, caps)
     assert unplugged.release_discharge == true
     assert unplugged.release_discharge_backend == .Some(BackendKind.GoldenGateSMC)
     assert unplugged.intent == .Some(ChargeIntent.ReleaseDischarge)
     assert unplugged.engine.active_discharge_backend == .Some(BackendKind.GoldenGateSMC)
 
     let acked = step_event(
-        start.engine.clone(),
+        confirmed.engine.clone(),
         cfg,
         obs_at(25u64, 70u8),
         caps,
@@ -1594,13 +1613,13 @@ test "C3 release discharge resolver support and engine latch release" {
 
     let hot_obs = obs_at(30u64, 75u8)
     hot_obs.temp_centi_c = .Some(3800i64)
-    let heat = step_obs(start.engine.clone(), cfg, hot_obs, caps)
+    let heat = step_obs(confirmed.engine.clone(), cfg, hot_obs, caps)
     assert heat.state == ChargeModeState.HeatProtect
     assert heat.release_discharge == true
     assert heat.release_discharge_backend == .Some(BackendKind.GoldenGateSMC)
 
     let terminated = on_terminate(
-        start.engine.clone(),
+        confirmed.engine.clone(),
         cfg,
         obs_at(40u64, 75u8),
         caps,
@@ -1623,10 +1642,19 @@ test "C3 release discharge resolver support and engine latch release" {
         obs_at(1u64, 100u8),
         caps,
     )
-    assert cal_full.engine.active_discharge_backend == .Some(BackendKind.GoldenGateSMC)
-    let cal_reserve = step_obs(
+    assert cal_full.engine.active_discharge_backend == .None
+    let cal_confirmed = step_event(
         cal_full.engine.clone(),
         cal_full.config,
+        obs_at(1u64, 100u8),
+        caps,
+        EngineEvent.DischargeBackendConfirmed(BackendKind.GoldenGateSMC),
+    )
+    assert cal_confirmed.engine.active_discharge_backend
+        == .Some(BackendKind.GoldenGateSMC)
+    let cal_reserve = step_obs(
+        cal_confirmed.engine.clone(),
+        cal_confirmed.config,
         obs_at(2u64, 15u8),
         caps,
     )
@@ -1635,8 +1663,8 @@ test "C3 release discharge resolver support and engine latch release" {
     assert cal_reserve.release_discharge_backend == .Some(BackendKind.GoldenGateSMC)
 
     let cal_cancel = step_event(
-        cal_full.engine.clone(),
-        cal_full.config,
+        cal_confirmed.engine.clone(),
+        cal_confirmed.config,
         obs_at(3u64, 90u8),
         caps,
         EngineEvent.CancelCalibration,
@@ -1875,9 +1903,16 @@ test "H11 stop discharge suppresses automatic discharge and enforces discharge f
         caps,
         EngineEvent.StartDischarge(70u8),
     )
-    let cancelled = step_event(
+    let confirmed = step_event(
         started.engine.clone(),
         started.config,
+        obs_at(1u64, 90u8),
+        caps,
+        EngineEvent.DischargeBackendConfirmed(BackendKind.GoldenGateSMC),
+    )
+    let cancelled = step_event(
+        confirmed.engine.clone(),
+        confirmed.config,
         obs_at(5u64, 85u8),
         caps,
         EngineEvent.CancelDischarge,
@@ -2411,10 +2446,21 @@ test "C3 calibration discharge keeps ownership until reserve transition" {
     )
     assert full.engine.calibration.step == CalibrationStep.DischargeToReserve
     assert full.intent == .Some(ChargeIntent.Discharge { target: 15u8 })
-    assert full.engine.active_discharge_backend == .Some(BackendKind.GoldenGateSMC)
+    assert full.engine.active_discharge_backend == .None
     assert full.release_discharge == false
 
-    let mid1 = step_obs(full.engine.clone(), full.config, obs_at(2u64, 90u8), caps)
+    let confirmed = step_event(
+        full.engine.clone(),
+        full.config,
+        obs_at(1u64, 100u8),
+        caps,
+        EngineEvent.DischargeBackendConfirmed(BackendKind.GoldenGateSMC),
+    )
+    assert confirmed.engine.active_discharge_backend
+        == .Some(BackendKind.GoldenGateSMC)
+    assert confirmed.release_discharge == false
+
+    let mid1 = step_obs(confirmed.engine.clone(), confirmed.config, obs_at(2u64, 90u8), caps)
     assert mid1.intent == .Some(ChargeIntent.Discharge { target: 15u8 })
     assert mid1.release_discharge == false
     assert mid1.release_discharge_backend == .None
@@ -2493,6 +2539,82 @@ test "C3 confirmed discharge backend owns latch until DischargeReleased" {
     assert unplugged.release_discharge == true
     assert unplugged.release_discharge_backend == .Some(BackendKind.TahoeSMC)
     assert unplugged.engine.active_discharge_backend == .Some(BackendKind.TahoeSMC)
+}
+
+test "C3a unconfirmed discharge resolution never owns the SMC latch" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+    let start = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        obs_at(0u64, 90u8),
+        caps,
+        EngineEvent.StartDischarge(70u8),
+    )
+    assert start.state == ChargeModeState.Discharging
+    assert res_backend(start) == .Some(BackendKind.GoldenGateSMC)
+    assert start.engine.active_discharge_backend == .None
+    assert start.release_discharge == false
+
+    // Cancelling before any SMC write is confirmed must not create a release
+    // obligation for hardware that was never latched.
+    let cancelled = step_event(
+        start.engine.clone(),
+        start.config,
+        obs_at(5u64, 85u8),
+        caps,
+        EngineEvent.CancelDischarge,
+    )
+    assert cancelled.engine.active_discharge_backend == .None
+    assert cancelled.release_discharge == false
+    assert cancelled.release_discharge_backend == .None
+
+    // Non-SMC confirmations never create an SMC latch.
+    let powerui = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        obs_at(10u64, 90u8),
+        caps,
+        EngineEvent.DischargeBackendConfirmed(BackendKind.PowerUI),
+    )
+    assert powerui.engine.active_discharge_backend == .None
+    let preferences = step_event(
+        powerui.engine.clone(),
+        powerui.config,
+        obs_at(11u64, 90u8),
+        caps,
+        EngineEvent.DischargeBackendConfirmed(BackendKind.Preferences),
+    )
+    assert preferences.engine.active_discharge_backend == .None
+
+    // Non-SMC confirmations never clear an existing confirmed SMC latch.
+    let smc = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        obs_at(20u64, 90u8),
+        caps,
+        EngineEvent.DischargeBackendConfirmed(BackendKind.GoldenGateSMC),
+    )
+    assert smc.engine.active_discharge_backend == .Some(BackendKind.GoldenGateSMC)
+    let keep_powerui = step_event(
+        smc.engine.clone(),
+        smc.config,
+        obs_at(21u64, 90u8),
+        caps,
+        EngineEvent.DischargeBackendConfirmed(BackendKind.PowerUI),
+    )
+    assert keep_powerui.engine.active_discharge_backend
+        == .Some(BackendKind.GoldenGateSMC)
+    let keep_preferences = step_event(
+        keep_powerui.engine.clone(),
+        keep_powerui.config,
+        obs_at(22u64, 90u8),
+        caps,
+        EngineEvent.DischargeBackendConfirmed(BackendKind.Preferences),
+    )
+    assert keep_preferences.engine.active_discharge_backend
+        == .Some(BackendKind.GoldenGateSMC)
 }
 
 test "H4 cancel topup during apple calibration override does not resume" {

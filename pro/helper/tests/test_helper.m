@@ -605,6 +605,26 @@ static void test_goldengate_backend(void) {
               CLOT_SMC_ERR_INVALID_ARGUMENT);
     CHECK_INT(clot_smc_apply_goldengate(&ctx, CLOT_INTENT_CHARGE, 80, 80, 101),
               CLOT_SMC_ERR_INVALID_ARGUMENT);
+    int writes_before_invalid = st.write_log_count;
+    CHECK_INT(clot_smc_apply_goldengate(&ctx, CLOT_INTENT_DISCHARGE, -1, 90, 0),
+              CLOT_SMC_ERR_INVALID_ARGUMENT);
+    CHECK_INT(clot_smc_apply_goldengate(&ctx, CLOT_INTENT_DISCHARGE, 101, 90, 0),
+              CLOT_SMC_ERR_INVALID_ARGUMENT);
+    CHECK_INT(clot_smc_apply_goldengate(&ctx, CLOT_INTENT_HOLD, 0, 0, 0),
+              CLOT_SMC_ERR_INVALID_ARGUMENT);
+    CHECK_INT(clot_smc_apply_goldengate(&ctx, CLOT_INTENT_HOLD, -1, 80, 0),
+              CLOT_SMC_ERR_INVALID_ARGUMENT);
+    CHECK_INT(clot_smc_apply_goldengate(&ctx, CLOT_INTENT_CHARGE, 80, -1, 0),
+              CLOT_SMC_ERR_INVALID_ARGUMENT);
+    CHECK_INT(clot_smc_apply_goldengate(&ctx, CLOT_INTENT_CHARGE, 80, 101, 0),
+              CLOT_SMC_ERR_INVALID_ARGUMENT);
+    CHECK_INT(clot_smc_apply_goldengate(&ctx, CLOT_INTENT_OFF, -1, 0, 0),
+              CLOT_SMC_ERR_INVALID_ARGUMENT);
+    CHECK_INT(clot_smc_apply_goldengate(&ctx, CLOT_INTENT_OFF, 101, 0, 0),
+              CLOT_SMC_ERR_INVALID_ARGUMENT);
+    CHECK_INT(clot_smc_apply_goldengate(&ctx, CLOT_INTENT_CHARGE, 80, 80, -1),
+              CLOT_SMC_ERR_INVALID_ARGUMENT);
+    CHECK_INT(st.write_log_count, writes_before_invalid);
 
     FakeSmcState partial;
     memset(&partial, 0, sizeof(partial));
@@ -656,6 +676,22 @@ static void test_tahoe_backend(void) {
     CHECK_INT(fake_smc_byte(&st, "CH0I"), 0);
     CHECK_INT(fake_smc_byte(&st, "CHIE"), 0);
 
+    // Out-of-domain Tahoe arguments are rejected before any write.
+    int writes_before_invalid = st.write_log_count;
+    CHECK_INT(clot_smc_apply_tahoe(&ctx, 26, CLOT_INTENT_CHARGE, 0, 80),
+              CLOT_SMC_ERR_INVALID_ARGUMENT);
+    CHECK_INT(clot_smc_apply_tahoe(&ctx, 26, CLOT_INTENT_CHARGE, 101, 80),
+              CLOT_SMC_ERR_INVALID_ARGUMENT);
+    CHECK_INT(clot_smc_apply_tahoe(&ctx, 26, CLOT_INTENT_DISCHARGE, -1, 90),
+              CLOT_SMC_ERR_INVALID_ARGUMENT);
+    CHECK_INT(clot_smc_apply_tahoe(&ctx, 26, CLOT_INTENT_DISCHARGE, 101, 90),
+              CLOT_SMC_ERR_INVALID_ARGUMENT);
+    CHECK_INT(clot_smc_apply_tahoe(&ctx, 26, CLOT_INTENT_DISCHARGE, 70, -1),
+              CLOT_SMC_ERR_INVALID_ARGUMENT);
+    CHECK_INT(clot_smc_apply_tahoe(&ctx, 26, CLOT_INTENT_DISCHARGE, 70, 101),
+              CLOT_SMC_ERR_INVALID_ARGUMENT);
+    CHECK_INT(st.write_log_count, writes_before_invalid);
+
     // macOS 27+: only discharge is supported and only discharge keys are
     // present.
     FakeSmcState st27;
@@ -674,6 +710,20 @@ static void test_tahoe_backend(void) {
               CLOT_SMC_ERR_UNSUPPORTED_MACOS);
     CHECK_INT(clot_smc_apply_tahoe(&ctx27, 27, CLOT_INTENT_OFF, 0, 0),
               CLOT_SMC_ERR_UNSUPPORTED_MACOS);
+    // Invalid domains are rejected even on macOS 27, before the macOS
+    // restriction is applied.
+    CHECK_INT(clot_smc_apply_tahoe(&ctx27, 27, CLOT_INTENT_CHARGE, 0, 80),
+              CLOT_SMC_ERR_INVALID_ARGUMENT);
+    CHECK_INT(clot_smc_apply_tahoe(&ctx27, 27, CLOT_INTENT_CHARGE, 101, 80),
+              CLOT_SMC_ERR_INVALID_ARGUMENT);
+    CHECK_INT(clot_smc_apply_tahoe(&ctx27, 27, CLOT_INTENT_DISCHARGE, -1, 90),
+              CLOT_SMC_ERR_INVALID_ARGUMENT);
+    CHECK_INT(clot_smc_apply_tahoe(&ctx27, 27, CLOT_INTENT_DISCHARGE, 101, 90),
+              CLOT_SMC_ERR_INVALID_ARGUMENT);
+    CHECK_INT(clot_smc_apply_tahoe(&ctx27, 27, CLOT_INTENT_DISCHARGE, 70, -1),
+              CLOT_SMC_ERR_INVALID_ARGUMENT);
+    CHECK_INT(clot_smc_apply_tahoe(&ctx27, 27, CLOT_INTENT_DISCHARGE, 70, 101),
+              CLOT_SMC_ERR_INVALID_ARGUMENT);
     CHECK_INT(st27.write_log_count, writes_before);
     CHECK_INT(st27.call_count, calls_before);
 
@@ -763,13 +813,32 @@ static void test_preferences_driver(void) {
               CLOT_PREFS_OK);
     CHECK_INT(fake_prefs_int(&st, "mclLimitValue"), 78);
 
+    // Out-of-range values are rejected before any write; no silent clamping.
+    int writes_before_invalid = st.write_count;
+    int removes_before_invalid = st.remove_count;
     CHECK_INT(clot_prefs_apply_mcl(&ctx, CLOT_INTENT_DISCHARGE, 150, 90),
-              CLOT_PREFS_OK);
-    CHECK_INT(fake_prefs_int(&st, "mclLimitValue"), 100);
-
+              CLOT_PREFS_ERR_INVALID_ARGUMENT);
     CHECK_INT(clot_prefs_apply_mcl(&ctx, CLOT_INTENT_CHARGE, -5, 90),
-              CLOT_PREFS_OK);
-    CHECK_INT(fake_prefs_int(&st, "mclLimitValue"), 1);
+              CLOT_PREFS_ERR_INVALID_ARGUMENT);
+    CHECK_INT(clot_prefs_apply_mcl(&ctx, CLOT_INTENT_CHARGE, 0, 90),
+              CLOT_PREFS_ERR_INVALID_ARGUMENT);
+    CHECK_INT(clot_prefs_apply_mcl(&ctx, CLOT_INTENT_DISCHARGE, 0, 90),
+              CLOT_PREFS_ERR_INVALID_ARGUMENT);
+    CHECK_INT(clot_prefs_apply_mcl(&ctx, CLOT_INTENT_HOLD, 0, 0),
+              CLOT_PREFS_ERR_INVALID_ARGUMENT);
+    CHECK_INT(clot_prefs_apply_mcl(&ctx, CLOT_INTENT_HOLD, -1, 50),
+              CLOT_PREFS_ERR_INVALID_ARGUMENT);
+    CHECK_INT(clot_prefs_apply_mcl(&ctx, CLOT_INTENT_CHARGE, 80, -1),
+              CLOT_PREFS_ERR_INVALID_ARGUMENT);
+    CHECK_INT(clot_prefs_apply_mcl(&ctx, CLOT_INTENT_CHARGE, 80, 101),
+              CLOT_PREFS_ERR_INVALID_ARGUMENT);
+    CHECK_INT(clot_prefs_apply_mcl(&ctx, CLOT_INTENT_OFF, -1, 0),
+              CLOT_PREFS_ERR_INVALID_ARGUMENT);
+    CHECK_INT(clot_prefs_apply_mcl(&ctx, CLOT_INTENT_OFF, 101, 0),
+              CLOT_PREFS_ERR_INVALID_ARGUMENT);
+    CHECK_INT(st.write_count, writes_before_invalid);
+    CHECK_INT(st.remove_count, removes_before_invalid);
+    CHECK_INT(fake_prefs_int(&st, "mclLimitValue"), 78);
 
     // Off removes isManuallyChargeLimited and sets MCLFeatureState = 0.
     int removes_before = st.remove_count;
@@ -1001,6 +1070,26 @@ static void test_sleep_driver(void) {
     CHECK_INT(clot_sleep_idle_held(&rctx), 0);
     CHECK_INT(rollback.active_count, 0);
     CHECK_INT(rollback.release_count, 1);
+
+    // Binary flags must be exactly 0 or 1 before any assertion is touched.
+    int creates_before_invalid = st.create_count;
+    int releases_before_invalid = st.release_count;
+    CHECK_INT(clot_sleep_set_policy(&ctx, -1, 0, 0),
+              CLOT_SLEEP_ERR_INVALID_ARGUMENT);
+    CHECK_INT(clot_sleep_set_policy(&ctx, 2, 0, 0),
+              CLOT_SLEEP_ERR_INVALID_ARGUMENT);
+    CHECK_INT(clot_sleep_set_policy(&ctx, 0, -1, 0),
+              CLOT_SLEEP_ERR_INVALID_ARGUMENT);
+    CHECK_INT(clot_sleep_set_policy(&ctx, 0, 2, 0),
+              CLOT_SLEEP_ERR_INVALID_ARGUMENT);
+    CHECK_INT(clot_sleep_set_policy(&ctx, 0, 0, -1),
+              CLOT_SLEEP_ERR_INVALID_ARGUMENT);
+    CHECK_INT(clot_sleep_set_policy(&ctx, 0, 0, 2),
+              CLOT_SLEEP_ERR_INVALID_ARGUMENT);
+    CHECK_INT(clot_sleep_set_policy(&ctx, 0, 1, 2),
+              CLOT_SLEEP_ERR_INVALID_ARGUMENT);
+    CHECK_INT(st.create_count, creates_before_invalid);
+    CHECK_INT(st.release_count, releases_before_invalid);
 
     // Rollback does not release an assertion that was already held before
     // this call.
@@ -2041,6 +2130,426 @@ static void test_preferences_helper_error_mapping(void) {
     prefs.fail_synchronize = 0;
 }
 
+static void test_helper_domain_validation(void) {
+    FakeSmcState smc;
+    memset(&smc, 0, sizeof(smc));
+    fake_smc_add_goldengate(&smc);
+    fake_smc_add_tahoe(&smc, 1);
+    fake_smc_add(&smc, "ACLC", 1, FAKE_TYPE_UI8, 0x02);
+
+    NSMutableDictionary *dict = [NSMutableDictionary dictionary];
+    dict[@"isManuallyChargeLimited"] = @YES;
+    dict[@"mclLimitValue"] = @80;
+    dict[@"MCLFeatureState"] = @1;
+    FakePrefsState prefs;
+    memset(&prefs, 0, sizeof(prefs));
+    prefs.dict = (__bridge void *)dict;
+    FakeSleepState sleep;
+    memset(&sleep, 0, sizeof(sleep));
+
+    ClotHelperContext ctx;
+    clot_helper_context_init_with_ops(&ctx, fake_smc_ops(&smc),
+                                      fake_prefs_ops(&prefs),
+                                      fake_sleep_ops(&sleep), 26);
+    NSMutableDictionary *reply = [NSMutableDictionary dictionary];
+
+    // set_sleep_policy binary flags: only 0/1 accepted; invalid values never
+    // create or release an assertion.
+    NSArray *bad_sleep_flags = @[@(-1), @2];
+    for (NSNumber *bad in bad_sleep_flags) {
+        int creates_before = sleep.create_count;
+        int releases_before = sleep.release_count;
+        [reply removeAllObjects];
+        CHECK_INT(clot_helper_handle_request(
+                      &ctx,
+                      @{@"op" : @"set_sleep_policy",
+                        @"allow_sleep" : bad,
+                        @"prevent_idle" : @0,
+                        @"prevent_system" : @0},
+                      reply),
+                  CLOT_HELPER_ERR_INVALID_ARGUMENT);
+        CHECK_INT([reply[@"error"] intValue],
+                  CLOT_HELPER_ERR_INVALID_ARGUMENT);
+        CHECK_INT(sleep.create_count, creates_before);
+        CHECK_INT(sleep.release_count, releases_before);
+
+        [reply removeAllObjects];
+        CHECK_INT(clot_helper_handle_request(
+                      &ctx,
+                      @{@"op" : @"set_sleep_policy",
+                        @"allow_sleep" : @0,
+                        @"prevent_idle" : bad,
+                        @"prevent_system" : @0},
+                      reply),
+                  CLOT_HELPER_ERR_INVALID_ARGUMENT);
+        CHECK_INT(sleep.create_count, creates_before);
+        CHECK_INT(sleep.release_count, releases_before);
+
+        // prevent_system=2 must never create a system sleep assertion.
+        [reply removeAllObjects];
+        CHECK_INT(clot_helper_handle_request(
+                      &ctx,
+                      @{@"op" : @"set_sleep_policy",
+                        @"allow_sleep" : @0,
+                        @"prevent_idle" : @0,
+                        @"prevent_system" : bad},
+                      reply),
+                  CLOT_HELPER_ERR_INVALID_ARGUMENT);
+        CHECK_INT(sleep.create_count, creates_before);
+        CHECK_INT(sleep.release_count, releases_before);
+        CHECK_INT(clot_sleep_system_held(&ctx.sleep), 0);
+        CHECK_INT(clot_sleep_idle_held(&ctx.sleep), 0);
+    }
+
+    // apply_preferences field-specific domains.
+    NSArray *bad_prefs_requests = @[
+        @{@"op" : @"apply_preferences",
+          @"intent" : @(CLOT_INTENT_CHARGE), @"target" : @0,
+          @"current_soc" : @50},
+        @{@"op" : @"apply_preferences",
+          @"intent" : @(CLOT_INTENT_CHARGE), @"target" : @101,
+          @"current_soc" : @50},
+        @{@"op" : @"apply_preferences",
+          @"intent" : @(CLOT_INTENT_CHARGE), @"target" : @(-1),
+          @"current_soc" : @50},
+        @{@"op" : @"apply_preferences",
+          @"intent" : @(CLOT_INTENT_DISCHARGE), @"target" : @0,
+          @"current_soc" : @50},
+        @{@"op" : @"apply_preferences",
+          @"intent" : @(CLOT_INTENT_DISCHARGE), @"target" : @101,
+          @"current_soc" : @50},
+        @{@"op" : @"apply_preferences",
+          @"intent" : @(CLOT_INTENT_HOLD), @"target" : @0,
+          @"current_soc" : @0},
+        @{@"op" : @"apply_preferences",
+          @"intent" : @(CLOT_INTENT_HOLD), @"target" : @(-1),
+          @"current_soc" : @50},
+        @{@"op" : @"apply_preferences",
+          @"intent" : @(CLOT_INTENT_CHARGE), @"target" : @80,
+          @"current_soc" : @(-1)},
+        @{@"op" : @"apply_preferences",
+          @"intent" : @(CLOT_INTENT_CHARGE), @"target" : @80,
+          @"current_soc" : @101},
+        @{@"op" : @"apply_preferences",
+          @"intent" : @(CLOT_INTENT_OFF), @"target" : @(-1),
+          @"current_soc" : @0},
+        @{@"op" : @"apply_preferences",
+          @"intent" : @(CLOT_INTENT_OFF), @"target" : @101,
+          @"current_soc" : @0},
+        @{@"op" : @"apply_preferences",
+          @"intent" : @0, @"target" : @80, @"current_soc" : @50},
+        @{@"op" : @"apply_preferences",
+          @"intent" : @5, @"target" : @80, @"current_soc" : @50},
+    ];
+    for (NSDictionary *req in bad_prefs_requests) {
+        int writes_before = prefs.write_count;
+        int removes_before = prefs.remove_count;
+        int sync_before = prefs.sync_count;
+        int reads_before = prefs.read_count;
+        [reply removeAllObjects];
+        CHECK_INT(clot_helper_handle_request(&ctx, req, reply),
+                  CLOT_HELPER_ERR_INVALID_ARGUMENT);
+        CHECK_INT([reply[@"error"] intValue],
+                  CLOT_HELPER_ERR_INVALID_ARGUMENT);
+        CHECK_INT(prefs.write_count, writes_before);
+        CHECK_INT(prefs.remove_count, removes_before);
+        CHECK_INT(prefs.sync_count, sync_before);
+        CHECK_INT(prefs.read_count, reads_before);
+    }
+
+    // apply_tahoe domains are validated before the macOS 27 restriction.
+    NSArray *bad_tahoe_requests = @[
+        @{@"op" : @"apply_tahoe",
+          @"intent" : @(CLOT_INTENT_DISCHARGE), @"target" : @(-1),
+          @"current_soc" : @90},
+        @{@"op" : @"apply_tahoe",
+          @"intent" : @(CLOT_INTENT_DISCHARGE), @"target" : @101,
+          @"current_soc" : @90},
+        @{@"op" : @"apply_tahoe",
+          @"intent" : @(CLOT_INTENT_DISCHARGE), @"target" : @70,
+          @"current_soc" : @(-1)},
+        @{@"op" : @"apply_tahoe",
+          @"intent" : @(CLOT_INTENT_DISCHARGE), @"target" : @70,
+          @"current_soc" : @101},
+        @{@"op" : @"apply_tahoe",
+          @"intent" : @(CLOT_INTENT_CHARGE), @"target" : @0,
+          @"current_soc" : @80},
+        @{@"op" : @"apply_tahoe",
+          @"intent" : @(CLOT_INTENT_CHARGE), @"target" : @101,
+          @"current_soc" : @80},
+    ];
+    int majors[2] = {26, 27};
+    for (int mi = 0; mi < 2; mi += 1) {
+        ctx.macos_major = majors[mi];
+        for (NSDictionary *req in bad_tahoe_requests) {
+            int writes_before = smc.write_log_count;
+            int calls_before = smc.call_count;
+            [reply removeAllObjects];
+            CHECK_INT(clot_helper_handle_request(&ctx, req, reply),
+                      CLOT_HELPER_ERR_INVALID_ARGUMENT);
+            CHECK_INT([reply[@"error"] intValue],
+                      CLOT_HELPER_ERR_INVALID_ARGUMENT);
+            CHECK_INT(smc.write_log_count, writes_before);
+            CHECK_INT(smc.call_count, calls_before);
+        }
+    }
+    ctx.macos_major = 26;
+
+    // apply_goldengate domains.
+    NSArray *bad_gg_requests = @[
+        @{@"op" : @"apply_goldengate",
+          @"intent" : @(CLOT_INTENT_DISCHARGE), @"target" : @(-1),
+          @"current_soc" : @90, @"sailing_lower" : @0},
+        @{@"op" : @"apply_goldengate",
+          @"intent" : @(CLOT_INTENT_DISCHARGE), @"target" : @101,
+          @"current_soc" : @90, @"sailing_lower" : @0},
+        @{@"op" : @"apply_goldengate",
+          @"intent" : @(CLOT_INTENT_CHARGE), @"target" : @0,
+          @"current_soc" : @80, @"sailing_lower" : @0},
+        @{@"op" : @"apply_goldengate",
+          @"intent" : @(CLOT_INTENT_CHARGE), @"target" : @101,
+          @"current_soc" : @80, @"sailing_lower" : @0},
+        @{@"op" : @"apply_goldengate",
+          @"intent" : @(CLOT_INTENT_HOLD), @"target" : @(-1),
+          @"current_soc" : @80, @"sailing_lower" : @0},
+        @{@"op" : @"apply_goldengate",
+          @"intent" : @(CLOT_INTENT_HOLD), @"target" : @0,
+          @"current_soc" : @0, @"sailing_lower" : @0},
+        @{@"op" : @"apply_goldengate",
+          @"intent" : @(CLOT_INTENT_CHARGE), @"target" : @85,
+          @"current_soc" : @70, @"sailing_lower" : @(-1)},
+        @{@"op" : @"apply_goldengate",
+          @"intent" : @(CLOT_INTENT_CHARGE), @"target" : @85,
+          @"current_soc" : @70, @"sailing_lower" : @101},
+        @{@"op" : @"apply_goldengate",
+          @"intent" : @(CLOT_INTENT_CHARGE), @"target" : @85,
+          @"current_soc" : @(-1), @"sailing_lower" : @0},
+        @{@"op" : @"apply_goldengate",
+          @"intent" : @(CLOT_INTENT_CHARGE), @"target" : @85,
+          @"current_soc" : @101, @"sailing_lower" : @0},
+        @{@"op" : @"apply_goldengate",
+          @"intent" : @(CLOT_INTENT_OFF), @"target" : @(-1),
+          @"current_soc" : @0, @"sailing_lower" : @0},
+        @{@"op" : @"apply_goldengate",
+          @"intent" : @(CLOT_INTENT_OFF), @"target" : @101,
+          @"current_soc" : @0, @"sailing_lower" : @0},
+        @{@"op" : @"apply_goldengate",
+          @"intent" : @0, @"target" : @80, @"current_soc" : @80,
+          @"sailing_lower" : @0},
+        @{@"op" : @"apply_goldengate",
+          @"intent" : @5, @"target" : @80, @"current_soc" : @80,
+          @"sailing_lower" : @0},
+    ];
+    for (NSDictionary *req in bad_gg_requests) {
+        int writes_before = smc.write_log_count;
+        int calls_before = smc.call_count;
+        [reply removeAllObjects];
+        CHECK_INT(clot_helper_handle_request(&ctx, req, reply),
+                  CLOT_HELPER_ERR_INVALID_ARGUMENT);
+        CHECK_INT([reply[@"error"] intValue],
+                  CLOT_HELPER_ERR_INVALID_ARGUMENT);
+        CHECK_INT(smc.write_log_count, writes_before);
+        CHECK_INT(smc.call_count, calls_before);
+    }
+
+    // set_magsafe_led mode domain.
+    NSArray *bad_led_modes = @[@(-1), @4];
+    for (NSNumber *bad in bad_led_modes) {
+        int writes_before = smc.write_log_count;
+        int calls_before = smc.call_count;
+        [reply removeAllObjects];
+        CHECK_INT(clot_helper_handle_request(
+                      &ctx,
+                      @{@"op" : @"set_magsafe_led", @"led_mode" : bad},
+                      reply),
+                  CLOT_HELPER_ERR_INVALID_ARGUMENT);
+        CHECK_INT([reply[@"error"] intValue],
+                  CLOT_HELPER_ERR_INVALID_ARGUMENT);
+        CHECK_INT(smc.write_log_count, writes_before);
+        CHECK_INT(smc.call_count, calls_before);
+    }
+
+    // Valid zero defaults still pass.
+    [reply removeAllObjects];
+    CHECK_INT(clot_helper_handle_request(
+                  &ctx,
+                  @{@"op" : @"apply_goldengate",
+                    @"intent" : @(CLOT_INTENT_DISCHARGE), @"target" : @0,
+                    @"current_soc" : @80, @"sailing_lower" : @0},
+                  reply),
+              CLOT_HELPER_OK);
+    CHECK_INT(fake_smc_byte(&smc, "bfD0"), 100);
+    CHECK_INT(fake_smc_byte(&smc, "bfE0"), 5);
+    CHECK_INT(fake_smc_byte(&smc, "bfF0"), 1);
+
+    [reply removeAllObjects];
+    CHECK_INT(clot_helper_handle_request(
+                  &ctx,
+                  @{@"op" : @"apply_goldengate",
+                    @"intent" : @(CLOT_INTENT_HOLD), @"target" : @0,
+                    @"current_soc" : @75, @"sailing_lower" : @0},
+                  reply),
+              CLOT_HELPER_OK);
+    CHECK_INT(fake_smc_byte(&smc, "bfD0"), 75);
+
+    [reply removeAllObjects];
+    CHECK_INT(clot_helper_handle_request(
+                  &ctx,
+                  @{@"op" : @"apply_preferences",
+                    @"intent" : @(CLOT_INTENT_HOLD), @"target" : @0,
+                    @"current_soc" : @78},
+                  reply),
+              CLOT_HELPER_OK);
+    CHECK_INT(fake_prefs_int(&prefs, "mclLimitValue"), 78);
+
+    [reply removeAllObjects];
+    CHECK_INT(clot_helper_handle_request(
+                  &ctx,
+                  @{@"op" : @"apply_tahoe",
+                    @"intent" : @(CLOT_INTENT_DISCHARGE), @"target" : @0,
+                    @"current_soc" : @80},
+                  reply),
+              CLOT_HELPER_OK);
+    CHECK_INT(fake_smc_byte(&smc, "CH0I"), 1);
+    CHECK_INT(fake_smc_byte(&smc, "CHIE"), 1);
+
+    [reply removeAllObjects];
+    CHECK_INT(clot_helper_handle_request(
+                  &ctx,
+                  @{@"op" : @"apply_tahoe",
+                    @"intent" : @(CLOT_INTENT_OFF), @"target" : @0,
+                    @"current_soc" : @0},
+                  reply),
+              CLOT_HELPER_OK);
+    CHECK_INT(fake_smc_byte(&smc, "CH0B"), 0);
+    CHECK_INT(fake_smc_byte(&smc, "CH0I"), 0);
+}
+
+static void test_helper_xpc_conversion(void) {
+    // NULL and non-dictionary messages convert to an empty dictionary.
+    CHECK_INT([clot_helper_dict_from_xpc(NULL) count], 0);
+    xpc_object_t not_dict = xpc_array_create(NULL, 0);
+    CHECK_INT([clot_helper_dict_from_xpc(not_dict) count], 0);
+
+    // Supported scalar XPC types convert with their exact types.
+    xpc_object_t good = xpc_dictionary_create(NULL, NULL, 0);
+    xpc_dictionary_set_string(good, "op", "apply_goldengate");
+    xpc_dictionary_set_int64(good, "intent", CLOT_INTENT_CHARGE);
+    xpc_dictionary_set_uint64(good, "u", 7);
+    xpc_dictionary_set_bool(good, "b", true);
+    xpc_dictionary_set_double(good, "d", 1.5);
+    NSDictionary *good_dict = clot_helper_dict_from_xpc(good);
+    CHECK([good_dict[@"op"] isEqualToString:@"apply_goldengate"]);
+    CHECK_INT([good_dict[@"intent"] intValue], CLOT_INTENT_CHARGE);
+    CHECK_INT([good_dict[@"u"] unsignedLongLongValue], 7);
+    CHECK_INT([good_dict[@"b"] boolValue], 1);
+    CHECK_INT((int)([good_dict[@"d"] doubleValue] * 2.0), 3);
+
+    FakeSmcState smc;
+    memset(&smc, 0, sizeof(smc));
+    fake_smc_add_goldengate(&smc);
+    fake_smc_add_tahoe(&smc, 1);
+    fake_smc_add(&smc, "ACLC", 1, FAKE_TYPE_UI8, 0x02);
+
+    NSMutableDictionary *dict = [NSMutableDictionary dictionary];
+    dict[@"isManuallyChargeLimited"] = @YES;
+    dict[@"mclLimitValue"] = @80;
+    dict[@"MCLFeatureState"] = @1;
+    FakePrefsState prefs;
+    memset(&prefs, 0, sizeof(prefs));
+    prefs.dict = (__bridge void *)dict;
+    FakeSleepState sleep;
+    memset(&sleep, 0, sizeof(sleep));
+
+    ClotHelperContext ctx;
+    clot_helper_context_init_with_ops(&ctx, fake_smc_ops(&smc),
+                                      fake_prefs_ops(&prefs),
+                                      fake_sleep_ops(&sleep), 26);
+    NSMutableDictionary *reply = [NSMutableDictionary dictionary];
+
+    // Data-valued target must be rejected, never treated as absent (0).
+    xpc_object_t msg = xpc_dictionary_create(NULL, NULL, 0);
+    xpc_dictionary_set_string(msg, "op", "apply_goldengate");
+    xpc_dictionary_set_int64(msg, "intent", CLOT_INTENT_CHARGE);
+    xpc_dictionary_set_data(msg, "target", "x", 1);
+    xpc_dictionary_set_int64(msg, "current_soc", 70);
+    xpc_dictionary_set_int64(msg, "sailing_lower", 75);
+    NSDictionary *converted = clot_helper_dict_from_xpc(msg);
+    CHECK(converted[@"target"] != nil);
+    CHECK([converted[@"target"] isKindOfClass:[NSNull class]]);
+    int writes_before = smc.write_log_count;
+    int calls_before = smc.call_count;
+    [reply removeAllObjects];
+    CHECK_INT(clot_helper_handle_request(&ctx, converted, reply),
+              CLOT_HELPER_ERR_INVALID_ARGUMENT);
+    CHECK_INT(smc.write_log_count, writes_before);
+    CHECK_INT(smc.call_count, calls_before);
+
+    // Array-valued sailing_lower must be rejected with zero writes.
+    msg = xpc_dictionary_create(NULL, NULL, 0);
+    xpc_dictionary_set_string(msg, "op", "apply_goldengate");
+    xpc_dictionary_set_int64(msg, "intent", CLOT_INTENT_CHARGE);
+    xpc_dictionary_set_int64(msg, "target", 85);
+    xpc_dictionary_set_int64(msg, "current_soc", 70);
+    xpc_object_t array_value = xpc_array_create(NULL, 0);
+    xpc_dictionary_set_value(msg, "sailing_lower", array_value);
+    converted = clot_helper_dict_from_xpc(msg);
+    CHECK(converted[@"sailing_lower"] != nil);
+    CHECK([converted[@"sailing_lower"] isKindOfClass:[NSNull class]]);
+    [reply removeAllObjects];
+    CHECK_INT(clot_helper_handle_request(&ctx, converted, reply),
+              CLOT_HELPER_ERR_INVALID_ARGUMENT);
+    CHECK_INT(smc.write_log_count, writes_before);
+    CHECK_INT(smc.call_count, calls_before);
+
+    // Dictionary-valued prevent_system must not create any assertion.
+    msg = xpc_dictionary_create(NULL, NULL, 0);
+    xpc_dictionary_set_string(msg, "op", "set_sleep_policy");
+    xpc_dictionary_set_int64(msg, "allow_sleep", 0);
+    xpc_dictionary_set_int64(msg, "prevent_idle", 0);
+    xpc_object_t dict_value = xpc_dictionary_create(NULL, NULL, 0);
+    xpc_dictionary_set_value(msg, "prevent_system", dict_value);
+    converted = clot_helper_dict_from_xpc(msg);
+    CHECK([converted[@"prevent_system"] isKindOfClass:[NSNull class]]);
+    int creates_before = sleep.create_count;
+    [reply removeAllObjects];
+    CHECK_INT(clot_helper_handle_request(&ctx, converted, reply),
+              CLOT_HELPER_ERR_INVALID_ARGUMENT);
+    CHECK_INT(sleep.create_count, creates_before);
+
+    // Data-valued current_soc on preferences must be rejected before writes.
+    msg = xpc_dictionary_create(NULL, NULL, 0);
+    xpc_dictionary_set_string(msg, "op", "apply_preferences");
+    xpc_dictionary_set_int64(msg, "intent", CLOT_INTENT_CHARGE);
+    xpc_dictionary_set_int64(msg, "target", 80);
+    xpc_dictionary_set_data(msg, "current_soc", "x", 1);
+    converted = clot_helper_dict_from_xpc(msg);
+    int prefs_writes_before = prefs.write_count;
+    [reply removeAllObjects];
+    CHECK_INT(clot_helper_handle_request(&ctx, converted, reply),
+              CLOT_HELPER_ERR_INVALID_ARGUMENT);
+    CHECK_INT(prefs.write_count, prefs_writes_before);
+
+    // Non-string op is rejected as an invalid request.
+    msg = xpc_dictionary_create(NULL, NULL, 0);
+    xpc_dictionary_set_data(msg, "op", "x", 1);
+    converted = clot_helper_dict_from_xpc(msg);
+    CHECK([converted[@"op"] isKindOfClass:[NSNull class]]);
+    [reply removeAllObjects];
+    CHECK_INT(clot_helper_handle_request(&ctx, converted, reply),
+              CLOT_HELPER_ERR_INVALID_REQUEST);
+
+    // Invalid UTF-8 string values are preserved as [NSNull null].
+    msg = xpc_dictionary_create(NULL, NULL, 0);
+    const char bad_utf8[] = {(char)0xFF, (char)0xFE, 0};
+    xpc_dictionary_set_string(msg, "op", bad_utf8);
+    converted = clot_helper_dict_from_xpc(msg);
+    CHECK([converted[@"op"] isKindOfClass:[NSNull class]]);
+    [reply removeAllObjects];
+    CHECK_INT(clot_helper_handle_request(&ctx, converted, reply),
+              CLOT_HELPER_ERR_INVALID_REQUEST);
+}
+
 int main(void) {
     @autoreleasepool {
         test_protocol_constants();
@@ -2062,6 +2571,8 @@ int main(void) {
         test_request_dispatch();
         test_helper_mutation_and_restore_errors();
         test_helper_request_numeric_validation();
+        test_helper_domain_validation();
+        test_helper_xpc_conversion();
     }
     printf("helper tests: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

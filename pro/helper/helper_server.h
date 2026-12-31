@@ -10,6 +10,7 @@
 #import <Foundation/Foundation.h>
 #include <mach/message.h>
 #include <stddef.h>
+#include <xpc/xpc.h>
 
 #include "clot_helper_protocol.h"
 #include "prefs_driver.h"
@@ -57,6 +58,13 @@ int clot_helper_peer_authorized(const char *identifier,
 // or exact sibling-bundle verification for ad-hoc local builds. Logs
 // "HELPER CONNECTION IS INVALID" and returns 0 on any failure.
 int clot_helper_verify_peer_audit_token(const audit_token_t *token);
+
+// Converts a raw XPC message dictionary into an NSDictionary request/reply.
+// Unsupported XPC value types (data, array, dictionary, null, fd, date,
+// uuid, ...) and invalid UTF-8 strings are preserved as [NSNull null] rather
+// than silently omitted, so later validation rejects them instead of seeing
+// an absent field. A NULL or non-dictionary message yields an empty dict.
+NSDictionary *clot_helper_dict_from_xpc(xpc_object_t message);
 
 int clot_helper_handle_request(ClotHelperContext *ctx, NSDictionary *request,
                                NSMutableDictionary *reply);

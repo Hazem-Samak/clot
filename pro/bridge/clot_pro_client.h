@@ -9,6 +9,7 @@
 
 #import <Foundation/Foundation.h>
 #include <stdint.h>
+#include <xpc/xpc.h>
 
 #include "../helper/clot_helper_protocol.h"
 
@@ -89,6 +90,12 @@ void clot_pro_client_set_notification_handler(ClotProNotifyFn fn, void *ctx);
 // Pure generation guard used by the production XPC event handler: an event
 // from a superseded connection must not invalidate the current connection.
 int clot_pro_xpc_generation_matches(uint64_t event_gen, uint64_t current_gen);
+
+// Converts a raw XPC message dictionary into `out`. Unsupported XPC value
+// types (data, array, dictionary, null, fd, date, uuid, ...) and invalid
+// UTF-8 strings are preserved as [NSNull null] rather than silently omitted,
+// so malformed reply fields are rejected instead of appearing absent.
+void clot_pro_xpc_into_dict(xpc_object_t message, NSMutableDictionary *out);
 
 // C ABI for Blood.
 int32_t clot_pro_helper_status(void);

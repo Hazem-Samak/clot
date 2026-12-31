@@ -2096,6 +2096,114 @@ test "C3a non-SMC discharge writes never own the SMC release latch" {
         == .Some(clot_engine.BackendKind.GoldenGateSMC)
 }
 
+test "C3a fallback discharge never owns the SMC release latch" {
+    let settings = clot_pro.pro_settings_default()
+    let state = test_runtime_pro(settings)
+    assert state.caps.powerui_available
+    assert state.caps.goldengate_available
+    assert state.caps.tahoe_available
+    assert state.caps.preferences_available
+    assert state.caps.helper_connected
+
+    runtime_apply_action(mut state, UiAction.ToggleDischarge(30u8), 0u64)
+    let start = runtime_step(
+        mut state,
+        test_charging_obs(100u64, 90u8),
+        test_clock(100u64, 0u8, 0u16),
+    )
+    let .Some(first) = start.pending else { assert false; return }
+    assert first.backend == clot_engine.BackendKind.GoldenGateSMC
+    assert first.intent == clot_engine.ChargeIntent.Discharge { target: 30u8 }
+
+    // GoldenGateSMC refuses pre-mutation, then TahoeSMC refuses pre-mutation.
+    let golden = runtime_after_write(mut state, first, -3i32)
+    assert !golden.ok
+    let .Some(second) = golden.next else { assert false; return }
+    assert second.backend == clot_engine.BackendKind.TahoeSMC
+    assert second.intent == clot_engine.ChargeIntent.Discharge { target: 30u8 }
+    let tahoe = runtime_after_write(mut state, second, -3i32)
+    assert !tahoe.ok
+    let .Some(third) = tahoe.next else { assert false; return }
+    assert third.backend == clot_engine.BackendKind.Preferences
+    assert third.intent == clot_engine.ChargeIntent.Discharge { target: 30u8 }
+
+    // Preferences succeeds, but it never owns the SMC discharge latch.
+    assert runtime_after_write(mut state, third, 0i32).ok
+    assert state.engine.active_discharge_backend.is_none()
+
+    runtime_apply_action(mut state, UiAction.StopDischarge, 0u64)
+    let cancelled = runtime_step(
+        mut state,
+        test_charging_obs(110u64, 85u8),
+        test_clock(110u64, 0u8, 0u16),
+    )
+    assert !cancelled.release_discharge
+    assert !runtime_pending_release_discharge(state)
+    assert !runtime_should_attempt_release(state)
+    assert state.engine.active_discharge_backend.is_none()
+}
+
+test "C3a calibration fallback discharge never owns the SMC release latch" {
+    let settings = clot_pro.pro_settings_default()
+    let state = test_runtime_pro(settings)
+    assert state.caps.powerui_available
+    assert state.caps.goldengate_available
+    assert state.caps.tahoe_available
+    assert state.caps.preferences_available
+    assert state.caps.helper_connected
+
+    runtime_apply_action(mut state, UiAction.ToggleCalibration, 0u64)
+    let start = runtime_step(
+        mut state,
+        test_charging_obs(100u64, 80u8),
+        test_clock(100u64, 0u8, 0u16),
+    )
+    assert state.last_mode == clot_engine.ChargeModeState.Calibration
+    assert state.engine.calibration.step == clot_engine.CalibrationStep.ChargeToFull1
+    let .Some(charge) = start.pending else { assert false; return }
+    assert charge.backend == clot_engine.BackendKind.PowerUI
+    assert charge.intent == clot_engine.ChargeIntent.Charge { target: 100u8 }
+    assert runtime_after_write(mut state, charge, 0i32).ok
+
+    let discharge = runtime_step(
+        mut state,
+        test_charging_obs(110u64, 100u8),
+        test_clock(110u64, 0u8, 0u16),
+    )
+    assert state.last_mode == clot_engine.ChargeModeState.Calibration
+    assert state.engine.calibration.step == clot_engine.CalibrationStep.DischargeToReserve
+    let .Some(first) = discharge.pending else { assert false; return }
+    assert first.backend == clot_engine.BackendKind.GoldenGateSMC
+    assert first.intent == clot_engine.ChargeIntent.Discharge { target: 15u8 }
+
+    let golden = runtime_after_write(mut state, first, -3i32)
+    assert !golden.ok
+    let .Some(second) = golden.next else { assert false; return }
+    assert second.backend == clot_engine.BackendKind.TahoeSMC
+    assert second.intent == clot_engine.ChargeIntent.Discharge { target: 15u8 }
+    let tahoe = runtime_after_write(mut state, second, -3i32)
+    assert !tahoe.ok
+    let .Some(third) = tahoe.next else { assert false; return }
+    assert third.backend == clot_engine.BackendKind.Preferences
+    assert third.intent == clot_engine.ChargeIntent.Discharge { target: 15u8 }
+
+    assert runtime_after_write(mut state, third, 0i32).ok
+    assert state.engine.active_discharge_backend.is_none()
+
+    runtime_apply_action(mut state, UiAction.ToggleCalibration, 0u64)
+    assert state.pending_event == clot_engine.EngineEvent.CancelCalibration
+    let cancelled = runtime_step(
+        mut state,
+        test_charging_obs(120u64, 90u8),
+        test_clock(120u64, 0u8, 0u16),
+    )
+    assert state.engine.calibration.step == clot_engine.CalibrationStep.Aborted
+    assert !cancelled.release_discharge
+    assert !runtime_pending_release_discharge(state)
+    assert !runtime_should_attempt_release(state)
+    assert state.engine.active_discharge_backend.is_none()
+}
+
 test "C3b failed release is not auto-retried during uncertain suspension" {
     let settings = clot_pro.pro_settings_default()
     let state = test_runtime_pro(settings)

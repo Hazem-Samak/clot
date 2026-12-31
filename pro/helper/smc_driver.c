@@ -684,6 +684,12 @@ int clot_smc_apply_goldengate(ClotSmcContext *ctx, int intent, int target,
     if (!ctx) {
         return CLOT_SMC_ERR_INVALID_ARGUMENT;
     }
+    if (current_soc < 0 || current_soc > 100) {
+        return CLOT_SMC_ERR_INVALID_ARGUMENT;
+    }
+    if (target < 0 || target > 100) {
+        return CLOT_SMC_ERR_INVALID_ARGUMENT;
+    }
     if (sailing_lower < 0 || sailing_lower > 100) {
         return CLOT_SMC_ERR_INVALID_ARGUMENT;
     }
@@ -770,15 +776,6 @@ int clot_smc_apply_tahoe(ClotSmcContext *ctx, int macos_major, int intent,
     if (!ctx) {
         return CLOT_SMC_ERR_INVALID_ARGUMENT;
     }
-    (void)target;
-    (void)current_soc;
-    if (macos_major >= 27) {
-        // RE report: Tahoe SMC backend on macOS 27+ only supports discharge.
-        if (intent != CLOT_INTENT_DISCHARGE) {
-            return CLOT_SMC_ERR_UNSUPPORTED_MACOS;
-        }
-        return clot_smc_apply_tahoe_writes(ctx, intent, 0);
-    }
     switch (intent) {
     case CLOT_INTENT_CHARGE:
     case CLOT_INTENT_HOLD:
@@ -787,6 +784,25 @@ int clot_smc_apply_tahoe(ClotSmcContext *ctx, int macos_major, int intent,
         break;
     default:
         return CLOT_SMC_ERR_UNSUPPORTED_INTENT;
+    }
+    // Domain validation happens before the macOS restriction so malformed
+    // arguments are never reported as an unsupported-macOS refusal.
+    if (current_soc < 0 || current_soc > 100) {
+        return CLOT_SMC_ERR_INVALID_ARGUMENT;
+    }
+    if (intent == CLOT_INTENT_CHARGE) {
+        if (target < 1 || target > 100) {
+            return CLOT_SMC_ERR_INVALID_ARGUMENT;
+        }
+    } else if (target < 0 || target > 100) {
+        return CLOT_SMC_ERR_INVALID_ARGUMENT;
+    }
+    if (macos_major >= 27) {
+        // RE report: Tahoe SMC backend on macOS 27+ only supports discharge.
+        if (intent != CLOT_INTENT_DISCHARGE) {
+            return CLOT_SMC_ERR_UNSUPPORTED_MACOS;
+        }
+        return clot_smc_apply_tahoe_writes(ctx, intent, 0);
     }
     return clot_smc_apply_tahoe_writes(ctx, intent, 1);
 }
