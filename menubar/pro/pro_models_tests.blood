@@ -1805,9 +1805,52 @@ test "history chart series downsamples evenly and preserves endpoints" {
     assert ten.soc.len() == 10u64
     assert ten.soc[0u64] == 0i32
     assert ten.soc[9u64] == 99i32
-    // Indices floor(j * 99 / 9) = 11*j.
-    assert ten.soc[1u64] == 11i32
-    assert ten.soc[8u64] == 88i32
+    // Contiguous buckets [start..end) pick the bucket end except for the
+    // first bucket, which preserves sample 0.
+    assert ten.soc[1u64] == 19i32
+    assert ten.soc[8u64] == 89i32
+}
+
+test "history chart downsampling preserves telemetry gaps" {
+    let log = history_new()
+    for i in 0..120u64 {
+        let power = if i == 60u64 {
+            HISTORY_UNKNOWN
+        } else {
+            (1000u64 + i * 10u64).to_i32()
+        }
+        let temp = if i == 60u64 {
+            HISTORY_UNKNOWN
+        } else {
+            (3000u64 + i).to_i32()
+        }
+        history_record(
+            mut log,
+            pro_test_sample(
+                i * 300u64,
+                (40u64 + (i % 40u64)).to_i32(),
+                power,
+                5000i32,
+                temp,
+                1i32,
+                true,
+            ),
+        )
+    }
+    assert log.samples.len() == 120u64
+    let series = history_chart_series(log, 60u64)
+    assert series.soc.len() == 60u64
+    assert series.power_mw.len() == 60u64
+    assert series.temp_centi_c.len() == 60u64
+    // Bucket 30 covers samples 60..62. Sample 60 is unknown while the bucket
+    // representative sample 61 is known, so downsampling must propagate the gap.
+    assert series.power_mw[30u64] == HISTORY_UNKNOWN
+    assert series.temp_centi_c[30u64] == HISTORY_UNKNOWN
+    assert series.soc[30u64] == 61i32
+    assert series.power_mw[29u64] != HISTORY_UNKNOWN
+    assert series.power_mw[31u64] != HISTORY_UNKNOWN
+    assert series.temp_centi_c[29u64] != HISTORY_UNKNOWN
+    assert series.temp_centi_c[31u64] != HISTORY_UNKNOWN
 }
 
 test "history csv export is clean, ordered and empty safe" {

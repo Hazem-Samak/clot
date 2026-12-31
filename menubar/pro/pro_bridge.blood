@@ -43,6 +43,9 @@ pub const INTENT_HOLD: i32 = 2
 pub const INTENT_DISCHARGE: i32 = 3
 pub const INTENT_OFF: i32 = 4
 
+/// Mirrors EngineConfig.heat_min_soc in the engine state manager.
+priv const RUNTIME_HEAT_MIN_SOC: i32 = 15i32
+
 pub const HELPER_NOT_INSTALLED: i32 = 0
 pub const HELPER_ENABLED: i32 = 1
 pub const HELPER_REQUIRES_APPROVAL: i32 = 2
@@ -1095,6 +1098,7 @@ pub struct RuntimeState {
     pub prev_uncertain_suspended: bool,
     pub prev_storm_suspended: bool,
     pub prev_discharge_target: i32,
+    pub prev_heat_start_s: Option<u64>,
     pub discharge_cancelled_explicitly: bool,
     pub notify_baseline_ready: bool,
     pub last_soc: i32,
@@ -1174,6 +1178,7 @@ pub fn runtime_new(
         prev_uncertain_suspended: false,
         prev_storm_suspended: false,
         prev_discharge_target: 0i32,
+        prev_heat_start_s: .None,
         discharge_cancelled_explicitly: false,
         notify_baseline_ready: false,
         last_soc: -1i32,
@@ -2703,20 +2708,34 @@ pub fn runtime_evaluate_notification(
         state.prev_uncertain_suspended = next_uncertain
         state.prev_storm_suspended = next_storm
         state.prev_discharge_target = current_target
+        state.prev_heat_start_s = state.engine.heat_start_s
         state.notify_baseline_ready = true
         return
     }
     let is_pro = state.edition == clot_engine.Edition.Pro
+    let heat_hold_write = match state.last_write {
+        .Some(write) => write.intent == INTENT_HOLD,
+        .None => false,
+    }
     let heat_paused_charging = is_pro
-        && state.last_write_ok
         && state.last_mode == clot_engine.ChargeModeState.HeatProtect
+        && state.last_write_ok
+        && state.active_quality == clot_engine.EnforcementQuality.BackendReadback
+        && heat_hold_write
+    let heat_hysteresis_complete = match state.prev_heat_start_s {
+        .Some(start_s) => state.last_now_s >= start_s
+            && state.last_now_s - start_s >= state.settings.heat_hysteresis_s,
+        .None => false,
+    }
     let heat_cooled_and_resumed = state.prev_notify_mode
             == clot_pro.ProModeDisplay.HeatProtect
         && next_mode != clot_pro.ProModeDisplay.HeatProtect
         && state.last_obs.external_power
         && state.settings.heat_protect_enabled
+        && soc >= RUNTIME_HEAT_MIN_SOC
         && temp_centi_c != clot_pro.HISTORY_UNKNOWN
         && temp_centi_c < state.settings.heat_max_temp_c.to_i32() * 100i32
+        && heat_hysteresis_complete
     let calibration_completed = state.engine.calibration.step
         == clot_engine.CalibrationStep.Complete
     let calibration_aborted = state.engine.calibration.step
@@ -2754,6 +2773,7 @@ pub fn runtime_evaluate_notification(
     state.prev_uncertain_suspended = next_uncertain
     state.prev_storm_suspended = next_storm
     state.prev_discharge_target = current_target
+    state.prev_heat_start_s = state.engine.heat_start_s
     if payload.kind != clot_pro.ProNotificationKind.None {
         state.pending_notification = .Some(payload)
     }

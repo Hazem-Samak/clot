@@ -360,7 +360,8 @@ pub fn history_summarize(log: HistoryLog) -> HistorySummary {
 
 /// Downsamples history evenly to at most min(max_points, HISTORY_CHART_MAX_POINTS)
 /// points, always preserving the first and latest samples when at least two
-/// points fit.
+/// points fit. Downsampled buckets propagate HISTORY_UNKNOWN telemetry gaps for
+/// any field touched by an unknown sample so gaps are never silently bridged.
 pub fn history_chart_series(log: HistoryLog, max_points: u64) -> HistorySeries {
     let soc: Vec<i32> = []
     let power_mw: Vec<i32> = []
@@ -378,17 +379,6 @@ pub fn history_chart_series(log: HistoryLog, max_points: u64) -> HistorySeries {
     } else {
         HISTORY_CHART_MAX_POINTS
     }
-    if limit == 1u64 {
-        let last = log.samples[count - 1u64]
-        soc.push(last.soc)
-        power_mw.push(last.battery_mw)
-        temp_centi_c.push(last.temp_centi_c)
-        return HistorySeries {
-            soc,
-            power_mw,
-            temp_centi_c,
-        }
-    }
     if count <= limit {
         for i in 0..count {
             let sample = log.samples[i]
@@ -402,12 +392,36 @@ pub fn history_chart_series(log: HistoryLog, max_points: u64) -> HistorySeries {
             temp_centi_c,
         }
     }
-    for j in 0..limit {
-        let index = (j * (count - 1u64)) / (limit - 1u64)
-        let sample = log.samples[index]
-        soc.push(sample.soc)
-        power_mw.push(sample.battery_mw)
-        temp_centi_c.push(sample.temp_centi_c)
+    for bucket in 0..limit {
+        let start = (bucket * count) / limit
+        let end = ((bucket + 1u64) * count) / limit
+        let representative = if bucket == 0u64 && limit > 1u64 {
+            0u64
+        } else {
+            end - 1u64
+        }
+        let sample = log.samples[representative]
+        let value_soc = sample.soc
+        let value_power = sample.battery_mw
+        let value_temp = sample.temp_centi_c
+        let power_missing = false
+        let temp_missing = false
+        let soc_missing = false
+        for k in start..end {
+            let bucket_sample = log.samples[k]
+            if bucket_sample.battery_mw == HISTORY_UNKNOWN {
+                power_missing = true
+            }
+            if bucket_sample.temp_centi_c == HISTORY_UNKNOWN {
+                temp_missing = true
+            }
+            if bucket_sample.soc < 0i32 || bucket_sample.soc > 100i32 {
+                soc_missing = true
+            }
+        }
+        soc.push(if soc_missing { HISTORY_UNKNOWN } else { value_soc })
+        power_mw.push(if power_missing { HISTORY_UNKNOWN } else { value_power })
+        temp_centi_c.push(if temp_missing { HISTORY_UNKNOWN } else { value_temp })
     }
     HistorySeries {
         soc,

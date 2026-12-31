@@ -10,7 +10,7 @@ SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 BUILD="$SCRIPT_DIR/build-dmg.sh"
 [ -f "$BUILD" ] || { printf 'missing %s\n' "$BUILD" >&2; exit 1; }
 
-for tool in hdiutil ditto shasum codesign plutil readlink stat; do
+for tool in hdiutil ditto shasum codesign plutil readlink stat python3; do
     command -v "$tool" >/dev/null 2>&1 || { printf 'missing tool: %s\n' "$tool" >&2; exit 1; }
 done
 
@@ -492,6 +492,56 @@ check_dmg_contents() {
     if [ "$good" = 1 ]; then ok "$label"; else bad "$label"; fi
 }
 
+write_malformed_identifier_plist() {
+    plist=$1; value=$2; mode=$3
+    python3 - "$plist" "$value" "$mode" <<'PY'
+import plistlib, sys
+
+path, value, mode = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(path, "rb") as fh:
+    data = plistlib.load(fh)
+if mode == "dict":
+    data["CFBundleIdentifier"] = {value: ""}
+elif mode == "newline":
+    data["CFBundleIdentifier"] = value + "\n"
+else:
+    sys.exit(2)
+with open(path, "wb") as fh:
+    plistlib.dump(data, fh)
+PY
+}
+
+write_contract_plist_variant() {
+    plist=$1; mode=$2
+    python3 - "$plist" "$mode" <<'PY'
+import plistlib, sys
+
+path, mode = sys.argv[1], sys.argv[2]
+with open(path, "rb") as fh:
+    data = plistlib.load(fh)
+if mode == "mach-string-true":
+    data["MachServices"]["local.clot.pro.helper"] = "true"
+elif mode == "mach-integer-1":
+    data["MachServices"]["local.clot.pro.helper"] = 1
+elif mode == "assoc-dict":
+    data["AssociatedBundleIdentifiers"] = {"local.clot.menubar.pro": ""}
+elif mode == "assoc-string":
+    data["AssociatedBundleIdentifiers"] = "local.clot.menubar.pro"
+elif mode == "assoc-wrong":
+    data["AssociatedBundleIdentifiers"] = ["local.clot.menubar.basic"]
+elif mode == "label-dict":
+    data["Label"] = {"local.clot.pro.helper": ""}
+elif mode == "label-array":
+    data["Label"] = ["local.clot.pro.helper"]
+elif mode == "program-newline":
+    data["BundleProgram"] = "Contents/MacOS/ClotProHelper\n"
+else:
+    sys.exit(2)
+with open(path, "wb") as fh:
+    plistlib.dump(data, fh)
+PY
+}
+
 # Clot Basic: no helper, unprivileged only.
 BASIC_APP="$TMP/ClotBasic.app"
 make_edition_app "$BASIC_APP" local.clot.menubar.basic "Clot Basic"
@@ -636,6 +686,28 @@ expect_fail "ClotBasic.app with a foreign CFBundleIdentifier is refused" \
 [ ! -e "$TMP/wrong-basic-id-out" ] && ok "wrong-id ClotBasic rejection created no output" \
     || bad "wrong-id ClotBasic rejection created output"
 
+# --- typed plist identity checks (B4) ---------------------------------------
+BAD_ID_DICT_APP="$TMP/malformed-id-dict/ClotPro.app"
+mkdir -p "$TMP/malformed-id-dict"
+ditto "$PRO_APP" "$BAD_ID_DICT_APP"
+write_malformed_identifier_plist "$BAD_ID_DICT_APP/Contents/Info.plist" \
+    local.clot.menubar.pro dict
+expect_fail "ClotPro.app with dict-valued CFBundleIdentifier is refused" \
+    "CFBundleIdentifier" \
+    --app "$BAD_ID_DICT_APP" --output "$TMP/bad-id-dict-out" --version "$VERSION"
+
+BAD_ID_NEWLINE_APP="$TMP/malformed-id-newline/ClotPro.app"
+mkdir -p "$TMP/malformed-id-newline"
+ditto "$PRO_APP" "$BAD_ID_NEWLINE_APP"
+write_malformed_identifier_plist "$BAD_ID_NEWLINE_APP/Contents/Info.plist" \
+    local.clot.menubar.pro newline
+expect_fail "ClotPro.app with trailing-newline CFBundleIdentifier is refused" \
+    "CFBundleIdentifier" \
+    --app "$BAD_ID_NEWLINE_APP" --output "$TMP/bad-id-newline-out" --version "$VERSION"
+[ ! -e "$TMP/bad-id-dict-out" ] && [ ! -e "$TMP/bad-id-newline-out" ] \
+    && ok "malformed CFBundleIdentifier rejections created no outputs" \
+    || bad "malformed CFBundleIdentifier rejection created output"
+
 # --- symlinked intermediate bundle directories (B5) -------------------------
 SYM_MACOS_APP="$TMP/symlink-macos/Clot.app"
 mkdir -p "$TMP/symlink-macos"
@@ -725,9 +797,57 @@ expect_fail "ClotPro refuses helper plist with wrong MachServices key" \
 
 CONTRACT_APP="$CONTRACT_DIR/ClotProWrongAssociated.app"
 ditto "$PRO_APP" "$CONTRACT_APP"
-plutil -replace AssociatedBundleIdentifiers.0 -string local.clot.menubar.basic \
-    "$CONTRACT_APP/$HELPER_PLIST_REL"
+write_contract_plist_variant "$CONTRACT_APP/$HELPER_PLIST_REL" assoc-wrong
 expect_fail "ClotPro refuses helper plist with wrong AssociatedBundleIdentifiers" \
+    "does not match the canonical helper contract" \
+    --app "$CONTRACT_APP" --output "$TMP/contract-out" --version "$VERSION"
+
+CONTRACT_APP="$CONTRACT_DIR/ClotProMachStringTrue.app"
+ditto "$PRO_APP" "$CONTRACT_APP"
+write_contract_plist_variant "$CONTRACT_APP/$HELPER_PLIST_REL" mach-string-true
+expect_fail "ClotPro refuses helper plist with MachServices string true" \
+    "does not match the canonical helper contract" \
+    --app "$CONTRACT_APP" --output "$TMP/contract-out" --version "$VERSION"
+
+CONTRACT_APP="$CONTRACT_DIR/ClotProMachIntegerOne.app"
+ditto "$PRO_APP" "$CONTRACT_APP"
+write_contract_plist_variant "$CONTRACT_APP/$HELPER_PLIST_REL" mach-integer-1
+expect_fail "ClotPro refuses helper plist with MachServices integer 1" \
+    "does not match the canonical helper contract" \
+    --app "$CONTRACT_APP" --output "$TMP/contract-out" --version "$VERSION"
+
+CONTRACT_APP="$CONTRACT_DIR/ClotProAssocDict.app"
+ditto "$PRO_APP" "$CONTRACT_APP"
+write_contract_plist_variant "$CONTRACT_APP/$HELPER_PLIST_REL" assoc-dict
+expect_fail "ClotPro refuses helper plist with AssociatedBundleIdentifiers dict" \
+    "does not match the canonical helper contract" \
+    --app "$CONTRACT_APP" --output "$TMP/contract-out" --version "$VERSION"
+
+CONTRACT_APP="$CONTRACT_DIR/ClotProAssocString.app"
+ditto "$PRO_APP" "$CONTRACT_APP"
+write_contract_plist_variant "$CONTRACT_APP/$HELPER_PLIST_REL" assoc-string
+expect_fail "ClotPro refuses helper plist with AssociatedBundleIdentifiers string" \
+    "does not match the canonical helper contract" \
+    --app "$CONTRACT_APP" --output "$TMP/contract-out" --version "$VERSION"
+
+CONTRACT_APP="$CONTRACT_DIR/ClotProLabelDict.app"
+ditto "$PRO_APP" "$CONTRACT_APP"
+write_contract_plist_variant "$CONTRACT_APP/$HELPER_PLIST_REL" label-dict
+expect_fail "ClotPro refuses helper plist with dict-valued Label" \
+    "does not match the canonical helper contract" \
+    --app "$CONTRACT_APP" --output "$TMP/contract-out" --version "$VERSION"
+
+CONTRACT_APP="$CONTRACT_DIR/ClotProLabelArray.app"
+ditto "$PRO_APP" "$CONTRACT_APP"
+write_contract_plist_variant "$CONTRACT_APP/$HELPER_PLIST_REL" label-array
+expect_fail "ClotPro refuses helper plist with array-valued Label" \
+    "does not match the canonical helper contract" \
+    --app "$CONTRACT_APP" --output "$TMP/contract-out" --version "$VERSION"
+
+CONTRACT_APP="$CONTRACT_DIR/ClotProProgramNewline.app"
+ditto "$PRO_APP" "$CONTRACT_APP"
+write_contract_plist_variant "$CONTRACT_APP/$HELPER_PLIST_REL" program-newline
+expect_fail "ClotPro refuses helper plist with trailing-newline BundleProgram" \
     "does not match the canonical helper contract" \
     --app "$CONTRACT_APP" --output "$TMP/contract-out" --version "$VERSION"
 [ ! -e "$TMP/contract-out" ] && ok "helper contract rejections created no output directory" \
@@ -831,6 +951,32 @@ write_sum_to "$PRO_OUT" "ClotPro-$VERSION.dmg"
 expect_image_refusal "refuse existing image with symlinked LaunchDaemons" \
     "$PRO_OUT/ClotPro-$VERSION.dmg" "$PRO_OUT/ClotPro-$VERSION.dmg.sha256" \
     --app "$PRO_APP" --output "$PRO_OUT" --version "$VERSION"
+
+stage="$TMP/stage-mounted-id-dict"
+mkdir "$stage"
+ditto "$BASIC_APP" "$stage/ClotBasic.app"
+write_malformed_identifier_plist "$stage/ClotBasic.app/Contents/Info.plist" \
+    local.clot.menubar.basic dict
+ln -s /Applications "$stage/Applications"
+make_image "$stage" "$TMP/mounted-id-dict.dmg"
+cp "$TMP/mounted-id-dict.dmg" "$BASIC_OUT/ClotBasic-$VERSION.dmg"
+write_sum_to "$BASIC_OUT" "ClotBasic-$VERSION.dmg"
+expect_image_refusal "refuse existing image with dict-valued CFBundleIdentifier" \
+    "$BASIC_OUT/ClotBasic-$VERSION.dmg" "$BASIC_OUT/ClotBasic-$VERSION.dmg.sha256" \
+    --app "$BASIC_APP" --output "$BASIC_OUT" --version "$VERSION"
+
+stage="$TMP/stage-mounted-id-newline"
+mkdir "$stage"
+ditto "$BASIC_APP" "$stage/ClotBasic.app"
+write_malformed_identifier_plist "$stage/ClotBasic.app/Contents/Info.plist" \
+    local.clot.menubar.basic newline
+ln -s /Applications "$stage/Applications"
+make_image "$stage" "$TMP/mounted-id-newline.dmg"
+cp "$TMP/mounted-id-newline.dmg" "$BASIC_OUT/ClotBasic-$VERSION.dmg"
+write_sum_to "$BASIC_OUT" "ClotBasic-$VERSION.dmg"
+expect_image_refusal "refuse existing image with trailing-newline CFBundleIdentifier" \
+    "$BASIC_OUT/ClotBasic-$VERSION.dmg" "$BASIC_OUT/ClotBasic-$VERSION.dmg.sha256" \
+    --app "$BASIC_APP" --output "$BASIC_OUT" --version "$VERSION"
 
 # Mock notarization must also check ClotProHelper for Developer ID identity.
 NOTARY_PRO_APP="$TMP/notary-mock-pro/ClotPro.app"

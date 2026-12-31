@@ -37,27 +37,81 @@ REPO=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd -P)
 APP= OUT= VERSION= SIGN_ID= NOTARIZE=0 PROFILE=clot-notary
 WORK= NEW= SUM_NEW= STAGE= TMP_DMG= OUT_DMG= SUM_FILE=
 
+# Print one string value from a plist only when the top-level object is a
+# dict, the key maps to a genuine string (not a dict, list, bool, integer,
+# real, bytes or date), and the value contains no control characters
+# (including trailing newlines). Fails closed on any parse/type error.
+plist_read_string() {
+    _prs_plist=$1; _prs_key=$2
+    python3 - "$_prs_plist" "$_prs_key" <<'PY'
+import plistlib, sys
+
+path, key = sys.argv[1], sys.argv[2]
+try:
+    with open(path, "rb") as fh:
+        data = plistlib.load(fh)
+except Exception:
+    sys.exit(1)
+if type(data) is not dict or key not in data:
+    sys.exit(1)
+val = data[key]
+if type(val) is not str:
+    sys.exit(1)
+if any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in val):
+    sys.exit(1)
+sys.stdout.write(val)
+PY
+}
+
+# Succeed only when the key exists as a genuine string exactly equal to the
+# expected value.
+plist_exact_string() {
+    _pes_plist=$1; _pes_key=$2; _pes_want=$3
+    _pes_val=$(plist_read_string "$_pes_plist" "$_pes_key") || return 1
+    [ "$_pes_val" = "$_pes_want" ]
+}
+
 # Validate the canonical Clot Pro LaunchDaemon plist contract for one app
-# bundle identifier. Returns 0 only for a regular plist whose Label,
-# BundleProgram, MachServices and AssociatedBundleIdentifiers match.
-pro_plist_contract_ok() {
-    hp=$1; want_id=$2
-    [ -f "$hp" ] && [ ! -L "$hp" ] || return 1
-    plutil -lint "$hp" >/dev/null 2>&1 || return 1
-    val=$(plutil -extract Label raw -o - "$hp" 2>/dev/null) || return 1
-    [ "$val" = local.clot.pro.helper ] || return 1
-    val=$(plutil -extract BundleProgram raw -o - "$hp" 2>/dev/null) || return 1
-    [ "$val" = Contents/MacOS/ClotProHelper ] || return 1
-    services=$(plutil -extract MachServices raw -o - "$hp" 2>/dev/null) || return 1
-    [ "$services" = local.clot.pro.helper ] || return 1
-    val=$(plutil -extract 'MachServices.local\.clot\.pro\.helper' raw -o - "$hp" 2>/dev/null) || return 1
-    [ "$val" = true ] || return 1
-    count=$(plutil -extract AssociatedBundleIdentifiers raw -o - "$hp" 2>/dev/null) || return 1
-    case $count in ''|*[!0-9]*) return 1 ;; esac
-    [ "$count" -eq 1 ] || return 1
-    val=$(plutil -extract AssociatedBundleIdentifiers.0 raw -o - "$hp" 2>/dev/null) || return 1
-    [ "$val" = "$want_id" ] || return 1
-    return 0
+# bundle identifier. Returns 0 only for a regular plist whose top-level
+# object and every container/scalar type match strictly.
+validate_pro_helper_plist() {
+    _vph_plist=$1; _vph_want=$2
+    [ -f "$_vph_plist" ] && [ ! -L "$_vph_plist" ] || return 1
+    plutil -lint "$_vph_plist" >/dev/null 2>&1 || return 1
+    python3 - "$_vph_plist" "$_vph_want" <<'PY'
+import plistlib, sys
+
+path, want_id = sys.argv[1], sys.argv[2]
+try:
+    with open(path, "rb") as fh:
+        data = plistlib.load(fh)
+except Exception:
+    sys.exit(1)
+if type(data) is not dict:
+    sys.exit(1)
+label = data.get("Label")
+if type(label) is not str or label != "local.clot.pro.helper":
+    sys.exit(1)
+program = data.get("BundleProgram")
+if type(program) is not str or program != "Contents/MacOS/ClotProHelper":
+    sys.exit(1)
+services = data.get("MachServices")
+if type(services) is not dict or list(services.keys()) != ["local.clot.pro.helper"]:
+    sys.exit(1)
+service = services["local.clot.pro.helper"]
+if type(service) is not bool or service is not True:
+    sys.exit(1)
+assoc = data.get("AssociatedBundleIdentifiers")
+if type(assoc) is not list or len(assoc) < 1:
+    sys.exit(1)
+for item in assoc:
+    if type(item) is not str:
+        sys.exit(1)
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in item):
+        sys.exit(1)
+if want_id not in assoc:
+    sys.exit(1)
+PY
 }
 
 # Intermediate app-bundle directories must be real directories, not symlinks.
@@ -87,7 +141,7 @@ bundle_edition_contents_valid() {
             [ -d "$app/Contents/Library/LaunchDaemons" ] \
                 && [ ! -L "$app/Contents/Library/LaunchDaemons" ] || return 1
             [ -f "$helper" ] && [ ! -L "$helper" ] && [ -x "$helper" ] || return 1
-            pro_plist_contract_ok "$daemon" "$want_id" || return 1
+            validate_pro_helper_plist "$daemon" "$want_id" || return 1
             ;;
         *)
             [ ! -e "$helper" ] && [ ! -L "$helper" ] || return 1
@@ -172,10 +226,10 @@ is_clot_image() {
                 && [ -x "$img_app/Contents/MacOS/Clot" ] || img_ok=0
         fi
         if [ "$img_ok" = 1 ]; then
-            img_exe=$(plutil -extract CFBundleExecutable raw -o - "$img_app/Contents/Info.plist" 2>/dev/null) || img_ok=0
-            [ "${img_exe:-}" = Clot ] || img_ok=0
-            img_id=$(plutil -extract CFBundleIdentifier raw -o - "$img_app/Contents/Info.plist" 2>/dev/null) || img_ok=0
-            [ "${img_id:-}" = "$want_id" ] || img_ok=0
+            plist_exact_string "$img_app/Contents/Info.plist" CFBundleExecutable Clot || img_ok=0
+            plist_exact_string "$img_app/Contents/Info.plist" CFBundleIdentifier "$want_id" || img_ok=0
+            img_ver=$(plist_read_string "$img_app/Contents/Info.plist" CFBundleShortVersionString 2>/dev/null) || img_ok=0
+            [ -n "${img_ver:-}" ] || img_ok=0
         fi
         if [ "$img_ok" = 1 ]; then
             bundle_edition_contents_valid "$img_app" "$want_edition" "$want_id" || img_ok=0
@@ -220,7 +274,7 @@ done
 [ -n "$OUT" ] || OUT="$REPO/dist"
 case $OUT in /*) ;; *) OUT="$PWD/$OUT" ;; esac
 
-for tool in hdiutil ditto shasum codesign plutil readlink stat; do
+for tool in hdiutil ditto shasum codesign plutil readlink stat python3; do
     command -v "$tool" >/dev/null 2>&1 || die "$tool not found (run on macOS with Command Line Tools)"
 done
 
@@ -251,9 +305,10 @@ fi
 PLIST="$APP/Contents/Info.plist"
 [ -f "$PLIST" ] && [ ! -L "$PLIST" ] || die "missing Info.plist: $APP"
 plutil -lint "$PLIST" >/dev/null 2>&1 || die "invalid Info.plist: $PLIST"
-exe=$(plutil -extract CFBundleExecutable raw -o - "$PLIST" 2>/dev/null) || die "Info.plist has no CFBundleExecutable"
-[ "$exe" = Clot ] || die "not a Clot bundle (CFBundleExecutable is '$exe'): $APP"
-bundle_id=$(plutil -extract CFBundleIdentifier raw -o - "$PLIST" 2>/dev/null) || die "Info.plist has no CFBundleIdentifier"
+plist_exact_string "$PLIST" CFBundleExecutable Clot \
+    || die "not a Clot bundle (CFBundleExecutable must be the string 'Clot'): $APP"
+bundle_id=$(plist_read_string "$PLIST" CFBundleIdentifier) \
+    || die "Info.plist has a missing or non-string CFBundleIdentifier: $APP"
 case $bundle_id in ''|*[!A-Za-z0-9.-]*) die "unexpected CFBundleIdentifier: $bundle_id" ;; esac
 [ -f "$APP/Contents/MacOS/Clot" ] && [ ! -L "$APP/Contents/MacOS/Clot" ] && [ -x "$APP/Contents/MacOS/Clot" ] \
     || die "missing or non-executable Contents/MacOS/Clot: $APP"
@@ -294,12 +349,14 @@ for f in LICENSE THIRD_PARTY_NOTICES.md Fonts/OFL.txt; do
         || die "bundle is missing Contents/Resources/$f; not ready to distribute: $APP"
 done
 
+plist_version=$(plist_read_string "$PLIST" CFBundleShortVersionString) \
+    || die "Info.plist has a missing or non-string CFBundleShortVersionString: $APP"
+[ -n "$plist_version" ] || die "Info.plist has an empty CFBundleShortVersionString: $APP"
 if [ -z "$VERSION" ]; then
-    VERSION=$(plutil -extract CFBundleShortVersionString raw -o - "$PLIST" 2>/dev/null) \
-        || die "Info.plist has no CFBundleShortVersionString"
+    VERSION=$plist_version
 fi
 case $VERSION in ''|*[!0-9A-Za-z._+-]*) die "version is not safe for a file name: $VERSION" ;; esac
-bundle_build=$(plutil -extract CFBundleVersion raw -o - "$PLIST" 2>/dev/null || printf '?')
+bundle_build=$(plist_read_string "$PLIST" CFBundleVersion 2>/dev/null) || bundle_build='?'
 DMG_NAME="$DMG_BASE-$VERSION.dmg"
 VOL_NAME="$VOL_LABEL $VERSION"
 
@@ -318,7 +375,7 @@ case $EDITION in
             || die "Clot Pro bundle is missing Contents/Library/LaunchDaemons/local.clot.pro.helper.plist: $APP"
         plutil -lint "$daemon" >/dev/null 2>&1 \
             || die "invalid local.clot.pro.helper.plist: $daemon"
-        pro_plist_contract_ok "$daemon" "$bundle_id" \
+        validate_pro_helper_plist "$daemon" "$bundle_id" \
             || die "local.clot.pro.helper.plist does not match the canonical helper contract: $daemon"
         ;;
     *)
