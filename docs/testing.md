@@ -24,6 +24,7 @@ Run the smallest relevant check while iterating:
 | Pro AppKit UI and import guard | `sh menubar/pro/tests/test_ui.sh` |
 | Local Clot Basic bundle | `./packaging/build-local.sh --basic --offline` |
 | Local Clot Pro bundle | `./packaging/build-local.sh --pro --offline` |
+| Dual-edition DMG packaging | `sh packaging/test-dmg.sh` |
 | Simulations | `./menubar/build.sh --test policy` |
 | Diagnostic and recovery models | `./menubar/build.sh --test controller` |
 | Website | `python3 site/check.py` |
@@ -35,7 +36,10 @@ Run the smallest relevant check while iterating:
 
 The build script stages isolated packages and runs both development and
 release tests. Replace `dev` with `release` for the optimized native fixtures.
-Add a focused native fixture when changing a bridge.
+Add a focused native fixture when changing a bridge. The Pro runtime suite
+covers menu-bar style persistence and formatting, rolling history/flow/CSV and
+notification edge transitions; the Pro UI audit compiles `pro_services.m` with
+strict warnings and verifies the Basic/Pro unprivileged service boundary.
 Both Clot Basic and Clot Pro start in observation-only mode: the runtime
 performs no write until the user clicks **Enable Charge Control** or makes
 an explicit control change (setting a limit or starting Top Up, Discharge

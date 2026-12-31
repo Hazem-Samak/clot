@@ -381,7 +381,9 @@ Backend badges reflect setting readback rather than physical-current proof.
    not physical-current proof).
 3. **Tahoe SMC** — Pro with `ClotProHelper` connected. On macOS ≥ 27 only
    discharge is eligible; charge, hold and off intents are refused with a
-   discharge-only reason and resolution continues to the next backend. On
+   discharge-only reason and resolution continues to the next backend. Classic
+   Macs expose `CH0I`+`CHIE`; the tested M4 (Mac16,12) exposes only `CHIE`,
+   which Clot detects read-only and writes without touching absent keys. On
    earlier supported systems it supports the full 20–100% range.
 4. **Preferences** — Pro with `ClotProHelper` connected. Writes the
    domain-locked `com.apple.smartcharging.topoffprotection` preference and
@@ -409,6 +411,20 @@ bytes, releases IOPM sleep assertions and resets transient state. Transient
 controls are never persisted, and termination restores the saved charge
 limit. Crash recovery and live helper writes still require supervised
 hardware verification.
+
+## Clot Basic and Clot Pro surface features
+
+Both editions share a native AppKit surface with a custom CoreGraphics Battery
+Ring, live Power Flow and rolling 24-hour History charts, UTF-8 CSV
+export through the system save panel, five menu-bar styles (Icon + %, Icon
+only, % only, Icon + % + Watts and Icon + % + Temp) and staged `ClotDrop`/
+`ClotBolt`/`ClotIdle` template icons with SF Symbol fallback. Launch at Login
+uses only the standard unprivileged `SMAppService.mainAppService`; Clot never
+requests notification permission or changes login-item state at startup.
+Notifications are opt-in and edge-triggered from real state transitions
+(heat protection, calibration completion, discharge target and recovery), and
+preference actions never alter charging intent. History is kept in memory for
+the session; exported CSVs are written only when the user chooses Export.
 
 ## Readiness for automatic control
 

@@ -84,15 +84,23 @@ surface, split at compile time by edition:
 | Engine | `pro/engine/` contains the pure `Intent` model, edition-gated `BackendResolver`, unified `StateManager`, `Calibration` state machine and `Schedules` evaluator. It performs no I/O and probes nothing. |
 | Helper | `pro/helper/` builds `ClotProHelper`, an on-demand raw-XPC Mach service (`local.clot.pro.helper`). It verifies every peer's audit token, enforces an 11-key SMC allowlist and saves each key's original bytes in a reset dictionary restored on peer invalidation and `SIGTERM`/`SIGINT`. Its `com.apple.smartcharging.topoffprotection` CFPreferences driver is domain-locked and verifies writes with up to three readback attempts. It also owns IOPM sleep assertions and MagSafe LED (`ACLC`). |
 | Bridge | `pro/bridge/` holds `clot_powerui.m`, the unprivileged runtime PowerUI driver used by both editions, and `clot_pro_client.m`, the Pro-only XPC client and `SMAppService` wrapper. Both expose injectable operations so offline tests never load private frameworks, launchd or AppleSMC. |
-| Menu bar | `menubar/pro/` holds the compile-time edition split (`edition_basic.blood` and `edition_pro.blood`), the pure runtime bridge (`pro_bridge.blood`), the shared surface (`pro_surface.blood`) and the native AppKit interface (`pro_ui.m`). |
+| History | `menubar/pro/pro_history_model.blood` owns the pure rolling telemetry log, power-flow estimate, ETA, 24-hour summary, chart downsampling and CSV export. No persistence or I/O lives there. |
+| Services | `menubar/pro/pro_services.m` provides the shared unprivileged services: standard Launch at Login (`SMAppService.mainAppService` only), opt-in `UNUserNotificationCenter` banners and the `NSSavePanel` CSV export. Injectable operation tables keep offline tests away from real system state. |
+| Menu bar | `menubar/pro/` holds the compile-time edition split (`edition_basic.blood` and `edition_pro.blood`), the pure runtime bridge (`pro_bridge.blood`), the shared surface (`pro_surface.blood`) and the native AppKit interface (`pro_ui.m`). `pro_ui.m` renders the CoreGraphics battery ring, Power Flow and History charts, five menu-bar styles, preferences and history views. `pro_surface.blood` supplies the shell hooks (dynamic menu-bar icon/title, custom staged `ClotDrop`/`ClotBolt`/`ClotIdle` template icons with SF Symbol fallback, settings refresh, notification and CSV requests). |
 
 The Basic/Pro security boundary is enforced at compile time. `ClotBasic.app`
-stages only `edition_basic.blood`, `clot_powerui.m`, `pro_ui.m` and
-`power_assertion.m`; it links no helper client, `ServiceManagement`, SMC or
-root symbols. The build verifies that absence, and `edition_basic.blood` never
-names a helper symbol. `ClotPro.app` adds `edition_pro.blood` and
-`clot_pro_client.m`; the helper itself is installed only by explicit user
-registration from Clot Pro.
+stages only `edition_basic.blood`, `clot_powerui.m`, `pro_services.m`,
+`pro_ui.m` and `power_assertion.m`; it links no helper client, daemon/agent
+registration API, SMC or root symbols. It links `ServiceManagement` solely for
+the unprivileged `SMAppService.mainAppService` Launch at Login switch, plus
+`UserNotifications` and `UniformTypeIdentifiers` for opt-in notifications and
+the CSV save panel. `pro_services.m` never names `local.clot.pro.helper`,
+daemon/agent/login-item service APIs or SMC keys. The build verifies that
+absence, and `edition_basic.blood` never names a helper symbol.
+`ClotPro.app` adds `edition_pro.blood` and `clot_pro_client.m`; the helper
+itself is installed only by explicit user registration from Clot Pro. The
+Basic/Pro menu-bar shell does not stage `classic.blood`; `pro_surface.blood`
+supplies its hooks and reads the persisted menu-bar style.
 
 ## Changing a boundary
 

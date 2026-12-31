@@ -300,6 +300,24 @@ case $1 in
                         printf '(runtime)\n'
                         printf 'Timestamp=2026-12-30 00:00:00\n' ;;
                 esac ;;
+            */ClotProHelper)
+                case ${MOCK_HELPER_MODE-valid} in
+                    adhoc) printf 'Signature=adhoc\n' ;;
+                    authority)
+                        printf 'Authority=Apple Development: Test (TEAMID)\n'
+                        printf '(runtime)\n'
+                        printf 'Timestamp=2026-12-30 00:00:00\n' ;;
+                    runtime)
+                        printf 'Authority=Developer ID Application: Test (TEAMID)\n'
+                        printf 'Timestamp=2026-12-30 00:00:00\n' ;;
+                    timestamp)
+                        printf 'Authority=Developer ID Application: Test (TEAMID)\n'
+                        printf '(runtime)\n' ;;
+                    *)
+                        printf 'Authority=Developer ID Application: Test (TEAMID)\n'
+                        printf '(runtime)\n'
+                        printf 'Timestamp=2026-12-30 00:00:00\n' ;;
+                esac ;;
             *)
                 printf 'Authority=Developer ID Application: Test (TEAMID)\n'
                 printf '(runtime)\n'
@@ -362,6 +380,243 @@ else
 fi
 [ ! -e "$NOTARY_OUT" ] && ok "mock notarization refusals created no output directory" \
     || bad "mock notarization refusal created output directory"
+
+# --- dual-edition bundles: ClotBasic.app and ClotPro.app --------------------
+write_helper_plist() {
+    mkdir -p "$(dirname "$1")"
+    cat > "$1" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>local.clot.pro.helper</string>
+    <key>BundleProgram</key>
+    <string>Contents/MacOS/ClotProHelper</string>
+    <key>MachServices</key>
+    <dict>
+        <key>local.clot.pro.helper</key>
+        <true/>
+    </dict>
+    <key>AssociatedBundleIdentifiers</key>
+    <array>
+        <string>local.clot.menubar.pro</string>
+    </array>
+</dict>
+</plist>
+PLIST
+}
+
+make_edition_app() {
+    app=$1; bundle_id=$2; label=$3
+    mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/Fonts"
+    cat > "$app/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key><string>Clot</string>
+    <key>CFBundleIdentifier</key><string>$bundle_id</string>
+    <key>CFBundleDisplayName</key><string>$label</string>
+    <key>CFBundleShortVersionString</key><string>$VERSION</string>
+    <key>CFBundleVersion</key><string>1</string>
+</dict>
+</plist>
+PLIST
+    cp /usr/bin/true "$app/Contents/MacOS/Clot"
+    chmod 755 "$app/Contents/MacOS/Clot"
+    printf 'test license\n' > "$app/Contents/Resources/LICENSE"
+    printf 'test notices\n' > "$app/Contents/Resources/THIRD_PARTY_NOTICES.md"
+    printf 'test font license\n' > "$app/Contents/Resources/Fonts/OFL.txt"
+}
+
+check_dmg_contents() {
+    label=$1; img=$2; app_name=$3
+    mnt=$(mktemp -d "$TMP/mnt.XXXXXX") || { bad "$label (mktemp failed)"; return 0; }
+    if ! hdiutil attach -nobrowse -readonly -noautoopen -mountpoint "$mnt" "$img" >/dev/null 2>&1; then
+        rmdir "$mnt" 2>/dev/null || true
+        bad "$label (attach failed)"
+        return 0
+    fi
+    good=1
+    [ -d "$mnt/$app_name" ] && [ ! -L "$mnt/$app_name" ] || good=0
+    [ -d "$mnt/$app_name/Contents" ] && [ ! -L "$mnt/$app_name/Contents" ] || good=0
+    [ -f "$mnt/$app_name/Contents/Info.plist" ] && [ ! -L "$mnt/$app_name/Contents/Info.plist" ] || good=0
+    [ -x "$mnt/$app_name/Contents/MacOS/Clot" ] && [ ! -L "$mnt/$app_name/Contents/MacOS/Clot" ] || good=0
+    [ -L "$mnt/Applications" ] && [ "$(readlink "$mnt/Applications")" = /Applications ] || good=0
+    count=0
+    for entry in "$mnt"/* "$mnt"/.[!.]* "$mnt"/..?*; do
+        [ -e "$entry" ] || [ -L "$entry" ] || continue
+        count=$((count + 1))
+        entry_name=${entry##*/}
+        if [ "$entry_name" != "$app_name" ] && [ "$entry_name" != Applications ]; then
+            good=0
+        fi
+    done
+    [ "$count" -eq 2 ] || good=0
+    hdiutil detach "$mnt" >/dev/null 2>&1 || hdiutil detach -force "$mnt" >/dev/null 2>&1 || true
+    rmdir "$mnt" 2>/dev/null || true
+    if [ "$good" = 1 ]; then ok "$label"; else bad "$label"; fi
+}
+
+# Clot Basic: no helper, unprivileged only.
+BASIC_APP="$TMP/ClotBasic.app"
+make_edition_app "$BASIC_APP" local.clot.menubar.basic "Clot Basic"
+codesign --force --sign - "$BASIC_APP" >/dev/null 2>&1 \
+    || { printf 'cannot ad-hoc sign fixture ClotBasic\n' >&2; exit 1; }
+codesign --verify --deep --strict "$BASIC_APP" >/dev/null 2>&1 \
+    || { printf 'fixture ClotBasic signature does not verify\n' >&2; exit 1; }
+
+BASIC_OUT="$TMP/basic-out"
+BASIC_DMG="$BASIC_OUT/ClotBasic-$VERSION.dmg"
+BASIC_SUM="$BASIC_DMG.sha256"
+expect_ok "build ClotBasic DMG into new output directory" \
+    --app "$BASIC_APP" --output "$BASIC_OUT" --version "$VERSION"
+[ -f "$BASIC_DMG" ] && [ -f "$BASIC_SUM" ] \
+    && [ ! -e "$BASIC_OUT/Clot-$VERSION.dmg" ] && [ ! -e "$BASIC_OUT/ClotPro-$VERSION.dmg" ] \
+    && ok "ClotBasic DMG and checksum use edition-specific names" \
+    || bad "ClotBasic DMG or checksum missing or misnamed"
+( cd "$BASIC_OUT" && shasum -a 256 -c "ClotBasic-$VERSION.dmg.sha256" >/dev/null 2>&1 ) \
+    && ok "ClotBasic checksum verifies" || bad "ClotBasic checksum does not verify"
+check_dmg_contents "ClotBasic DMG contains ClotBasic.app and Applications only" "$BASIC_DMG" ClotBasic.app
+expect_ok "replace existing ClotBasic DMG and matching checksum" \
+    --app "$BASIC_APP" --output "$BASIC_OUT" --version "$VERSION"
+BASIC_GOOD="$TMP/basic-good.dmg"
+BASIC_GOOD_SUM="$TMP/basic-good.sha256"
+cp "$BASIC_DMG" "$BASIC_GOOD"
+cp "$BASIC_SUM" "$BASIC_GOOD_SUM"
+
+cp "$GOOD_DMG" "$BASIC_OUT/ClotBasic-$VERSION.dmg"
+printf '%s  %s\n' "$(sha "$BASIC_OUT/ClotBasic-$VERSION.dmg")" "ClotBasic-$VERSION.dmg" \
+    > "$BASIC_OUT/ClotBasic-$VERSION.dmg.sha256"
+basic_before=$(sha "$BASIC_OUT/ClotBasic-$VERSION.dmg")
+expect_fail "refuse standard Clot image at ClotBasic output path" "not a Clot image" \
+    --app "$BASIC_APP" --output "$BASIC_OUT" --version "$VERSION"
+[ "$(sha "$BASIC_OUT/ClotBasic-$VERSION.dmg")" = "$basic_before" ] \
+    && ok "mismatched-edition ClotBasic image preserved" \
+    || bad "mismatched-edition ClotBasic image changed"
+
+cp "$BASIC_GOOD" "$BASIC_OUT/ClotBasic-$VERSION.dmg"
+cp "$BASIC_GOOD_SUM" "$BASIC_OUT/ClotBasic-$VERSION.dmg.sha256"
+expect_ok "replace valid ClotBasic DMG after mismatch test" \
+    --app "$BASIC_APP" --output "$BASIC_OUT" --version "$VERSION"
+
+BASIC_HELPER_APP="$TMP/ClotBasicHelper.app"
+ditto "$BASIC_APP" "$BASIC_HELPER_APP"
+cp /usr/bin/true "$BASIC_HELPER_APP/Contents/MacOS/ClotProHelper"
+chmod 755 "$BASIC_HELPER_APP/Contents/MacOS/ClotProHelper"
+expect_fail "ClotBasic refuses bundled ClotProHelper" "must not contain ClotProHelper" \
+    --app "$BASIC_HELPER_APP" --output "$TMP/basic-helper-out" --version "$VERSION"
+[ ! -e "$TMP/basic-helper-out" ] && ok "ClotBasic helper rejection created no output" \
+    || bad "ClotBasic helper rejection created output"
+
+BASIC_PLIST_APP="$TMP/ClotBasicPlist.app"
+ditto "$BASIC_APP" "$BASIC_PLIST_APP"
+write_helper_plist "$BASIC_PLIST_APP/Contents/Library/LaunchDaemons/local.clot.pro.helper.plist"
+expect_fail "ClotBasic refuses bundled helper plist" "must not contain local.clot.pro.helper.plist" \
+    --app "$BASIC_PLIST_APP" --output "$TMP/basic-plist-out" --version "$VERSION"
+
+# Clot Pro: requires ClotProHelper and a valid launchd plist.
+PRO_APP="$TMP/ClotPro.app"
+make_edition_app "$PRO_APP" local.clot.menubar.pro "Clot Pro"
+cp /usr/bin/true "$PRO_APP/Contents/MacOS/ClotProHelper"
+chmod 755 "$PRO_APP/Contents/MacOS/ClotProHelper"
+write_helper_plist "$PRO_APP/Contents/Library/LaunchDaemons/local.clot.pro.helper.plist"
+codesign --force --sign - "$PRO_APP/Contents/MacOS/ClotProHelper" >/dev/null 2>&1 \
+    || { printf 'cannot ad-hoc sign fixture ClotProHelper\n' >&2; exit 1; }
+codesign --force --sign - "$PRO_APP" >/dev/null 2>&1 \
+    || { printf 'cannot ad-hoc sign fixture ClotPro\n' >&2; exit 1; }
+codesign --verify --deep --strict "$PRO_APP" >/dev/null 2>&1 \
+    || { printf 'fixture ClotPro signature does not verify\n' >&2; exit 1; }
+
+PRO_OUT="$TMP/pro-out"
+PRO_DMG="$PRO_OUT/ClotPro-$VERSION.dmg"
+PRO_SUM="$PRO_DMG.sha256"
+expect_ok "build ClotPro DMG into new output directory" \
+    --app "$PRO_APP" --output "$PRO_OUT" --version "$VERSION"
+[ -f "$PRO_DMG" ] && [ -f "$PRO_SUM" ] \
+    && [ ! -e "$PRO_OUT/Clot-$VERSION.dmg" ] && [ ! -e "$PRO_OUT/ClotBasic-$VERSION.dmg" ] \
+    && ok "ClotPro DMG and checksum use edition-specific names" \
+    || bad "ClotPro DMG or checksum missing or misnamed"
+( cd "$PRO_OUT" && shasum -a 256 -c "ClotPro-$VERSION.dmg.sha256" >/dev/null 2>&1 ) \
+    && ok "ClotPro checksum verifies" || bad "ClotPro checksum does not verify"
+check_dmg_contents "ClotPro DMG contains ClotPro.app and Applications only" "$PRO_DMG" ClotPro.app
+expect_ok "replace existing ClotPro DMG and matching checksum" \
+    --app "$PRO_APP" --output "$PRO_OUT" --version "$VERSION"
+
+PRO_NOH_APP="$TMP/ClotProNoHelper.app"
+ditto "$PRO_APP" "$PRO_NOH_APP"
+rm "$PRO_NOH_APP/Contents/MacOS/ClotProHelper"
+expect_fail "ClotPro refuses missing ClotProHelper" "missing executable ClotProHelper" \
+    --app "$PRO_NOH_APP" --output "$TMP/pro-noh-out" --version "$VERSION"
+
+PRO_SYM_APP="$TMP/ClotProSymlinkHelper.app"
+ditto "$PRO_APP" "$PRO_SYM_APP"
+rm "$PRO_SYM_APP/Contents/MacOS/ClotProHelper"
+ln -s Clot "$PRO_SYM_APP/Contents/MacOS/ClotProHelper"
+expect_fail "ClotPro refuses symlinked ClotProHelper" "missing executable ClotProHelper" \
+    --app "$PRO_SYM_APP" --output "$TMP/pro-sym-out" --version "$VERSION"
+
+PRO_NOEXEC_APP="$TMP/ClotProNonExecHelper.app"
+ditto "$PRO_APP" "$PRO_NOEXEC_APP"
+chmod 644 "$PRO_NOEXEC_APP/Contents/MacOS/ClotProHelper"
+expect_fail "ClotPro refuses non-executable ClotProHelper" "missing executable ClotProHelper" \
+    --app "$PRO_NOEXEC_APP" --output "$TMP/pro-noexec-out" --version "$VERSION"
+
+PRO_NOPLIST_APP="$TMP/ClotProNoPlist.app"
+ditto "$PRO_APP" "$PRO_NOPLIST_APP"
+rm "$PRO_NOPLIST_APP/Contents/Library/LaunchDaemons/local.clot.pro.helper.plist"
+expect_fail "ClotPro refuses missing helper plist" "local.clot.pro.helper.plist" \
+    --app "$PRO_NOPLIST_APP" --output "$TMP/pro-noplist-out" --version "$VERSION"
+
+PRO_BADPLIST_APP="$TMP/ClotProBadPlist.app"
+ditto "$PRO_APP" "$PRO_BADPLIST_APP"
+printf 'not a plist\n' > "$PRO_BADPLIST_APP/Contents/Library/LaunchDaemons/local.clot.pro.helper.plist"
+expect_fail "ClotPro refuses invalid helper plist" "invalid local.clot.pro.helper.plist" \
+    --app "$PRO_BADPLIST_APP" --output "$TMP/pro-badplist-out" --version "$VERSION"
+
+[ ! -e "$TMP/pro-noh-out" ] && [ ! -e "$TMP/pro-sym-out" ] && [ ! -e "$TMP/pro-noexec-out" ] \
+    && [ ! -e "$TMP/pro-noplist-out" ] && [ ! -e "$TMP/pro-badplist-out" ] \
+    && ok "ClotPro helper rejections created no output directories" \
+    || bad "ClotPro helper rejection created output directory"
+
+# Mock notarization must also check ClotProHelper for Developer ID identity.
+NOTARY_PRO_APP="$TMP/notary-mock-pro/ClotPro.app"
+NOTARY_PRO_OUT="$TMP/notary-mock-pro-out"
+mkdir -p "$TMP/notary-mock-pro"
+ditto "$PRO_APP" "$NOTARY_PRO_APP"
+notary_pro_mock() {
+    label=$1; needle=$2; mode=$3; shift 3
+    log="$TMP/notary-pro-mock.log"
+    if PATH="$MOCKBIN:$PATH" MOCK_HELPER_MODE="$mode" MOCK_CODESIGN_LOG="$TMP/mock-pro-codesign.log" \
+        sh "$BUILD" --app "$NOTARY_PRO_APP" --output "$NOTARY_PRO_OUT" --version "$VERSION" \
+        --sign "Developer ID Application: Test (TEAMID)" --notarize "$@" >"$log" 2>&1; then
+        bad "$label (command succeeded)"
+    elif [ -n "$needle" ] && ! grep -F "$needle" "$log" >/dev/null 2>&1; then
+        fail "$label (unexpected error)" "$(cat "$log")"
+    else
+        ok "$label"
+    fi
+}
+
+notary_pro_mock "notarization refuses ad-hoc ClotProHelper" \
+    "ClotProHelper is ad-hoc signed" adhoc
+notary_pro_mock "notarization refuses ClotProHelper without Developer ID authority" \
+    "ClotProHelper is not signed with a Developer ID Application certificate" authority
+notary_pro_mock "notarization refuses ClotProHelper without hardened runtime" \
+    "ClotProHelper is missing hardened runtime" runtime
+notary_pro_mock "notarization refuses ClotProHelper without secure timestamp" \
+    "ClotProHelper is missing a secure timestamp" timestamp
+
+rm -f "$TMP/mock-pro-codesign.log"
+notary_pro_mock "notarization accepts valid ClotProHelper through identity checks" \
+    "xcrun notarytool not found" valid
+grep -Fqx "$NOTARY_PRO_APP/Contents/MacOS/ClotProHelper" "$TMP/mock-pro-codesign.log" 2>/dev/null \
+    && ok "notarization checked ClotProHelper identity" \
+    || bad "notarization did not inspect ClotProHelper"
+[ ! -e "$NOTARY_PRO_OUT" ] && ok "mock ClotPro notarization refusals created no output directory" \
+    || bad "mock ClotPro notarization refusal created output directory"
+
 if [ "$FAIL" -ne 0 ]; then
     printf '%d passed, %d failed\n' "$PASS" "$FAIL" >&2
     exit 1
