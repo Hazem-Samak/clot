@@ -463,7 +463,7 @@ static void test_basic(void) {
     check(switch_value(g_heat_switch) == 1, @"settings heat value");
     check(g_sailing_delta_slider.doubleValue == 15.0, @"settings sailing delta slider");
     check([g_sailing_delta_readout.stringValue isEqualToString:@"15%"], @"settings sailing delta readout");
-    check([g_sailing_lower_label.stringValue isEqualToString:@"Resume at 60%"], @"settings sailing lower readout");
+    check([g_sailing_lower_label.stringValue isEqualToString:@"Resume at 80%"], @"basic sailing lower readout respects 80 floor");
     check(g_discharge_floor_slider.doubleValue == 25.0, @"settings discharge floor slider");
     check([g_discharge_floor_readout.stringValue isEqualToString:@"25%"], @"settings discharge floor readout");
     check(g_heat_temp_slider.doubleValue == 42.0, @"settings heat temp slider");
@@ -696,6 +696,33 @@ static void test_pro(void) {
                               75, 20, 100, 60, 70, 0, 0,
                               CLOT_UI_HELPER_NOT_INSTALLED, 0, 0, 0, 0);
     check([g_helper_primary_button.title isEqualToString:@"Install Helper…"], @"helper not installed title");
+
+    // M2: policy-aware Sailing lower bound display matches enforcement in both
+    // the popover headline and the settings readout.
+    clot_pro_ui_update_settings(85, 0, 1, 10, 0, 20, 1, 35, 288, 15, 60, 0, 0, 0);
+    clot_pro_ui_update_engine(CLOT_UI_MODE_SAILING, CLOT_UI_BACKEND_TAHOE, 27,
+                              85, 20, 100, 80, 100, 0, 0,
+                              CLOT_UI_HELPER_ENABLED, 0, 0, 0, 0);
+    check([g_mode_headline.stringValue isEqualToString:@"Sailing 80–85%"],
+          @"m2 sailing headline clamps to 80");
+    check([g_sailing_lower_label.stringValue isEqualToString:@"Resume at 80%"],
+          @"m2 settings sailing lower clamps to 80");
+    clot_pro_ui_update_settings(85, 1, 1, 10, 0, 20, 1, 35, 288, 15, 60, 0, 0, 0);
+    clot_pro_ui_update_engine(CLOT_UI_MODE_SAILING, CLOT_UI_BACKEND_TAHOE, 27,
+                              85, 20, 100, 75, 100, 0, 0,
+                              CLOT_UI_HELPER_ENABLED, 0, 0, 0, 0);
+    check([g_mode_headline.stringValue isEqualToString:@"Sailing 75–85%"],
+          @"m2 sailing headline allows below 80 when opted in");
+    check([g_sailing_lower_label.stringValue isEqualToString:@"Resume at 75%"],
+          @"m2 settings sailing lower allows below 80 when opted in");
+    // Interactive delta change recomputes both readouts from local state.
+    g_sailing_delta_slider.doubleValue = 20.0;
+    reset_action();
+    [g_controller handleSailingDelta:g_sailing_delta_slider];
+    check([g_sailing_lower_label.stringValue isEqualToString:@"Resume at 65%"],
+          @"m2 settings sailing lower tracks interactive delta");
+    check([g_mode_headline.stringValue isEqualToString:@"Sailing 65–85%"],
+          @"m2 sailing headline tracks interactive delta");
 
     check_all_layout(@"pro-after-updates");
 

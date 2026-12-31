@@ -1320,19 +1320,19 @@ static void test_request_dispatch(void) {
     CHECK_INT(clot_helper_handle_request(
                   &ctx, @{@"op": @"apply_goldengate", @"intent": @85.5},
                   reply),
-              CLOT_HELPER_ERR_INVALID_REQUEST);
+              CLOT_HELPER_ERR_INVALID_ARGUMENT);
     [reply removeAllObjects];
     CHECK_INT(clot_helper_handle_request(
                   &ctx,
                   @{@"op": @"apply_goldengate",
                     @"intent": @(5000000000LL)},
                   reply),
-              CLOT_HELPER_ERR_INVALID_REQUEST);
+              CLOT_HELPER_ERR_INVALID_ARGUMENT);
     [reply removeAllObjects];
     CHECK_INT(clot_helper_handle_request(
                   &ctx, @{@"op": @"apply_tahoe", @"intent": @85.0},
                   reply),
-              CLOT_HELPER_ERR_INVALID_REQUEST);
+              CLOT_HELPER_ERR_INVALID_ARGUMENT);
 }
 
 static void test_protocol_constants(void) {
@@ -1868,6 +1868,130 @@ static void test_preferences_probe_dispatch(void) {
               CLOT_HELPER_ERR_PREFERENCES);
 }
 
+static void test_helper_request_numeric_validation(void) {
+    FakeSmcState smc;
+    memset(&smc, 0, sizeof(smc));
+    fake_smc_add_goldengate(&smc);
+    fake_smc_add_tahoe(&smc, 1);
+    fake_smc_add(&smc, "ACLC", 1, FAKE_TYPE_UI8, 0x02);
+
+    NSMutableDictionary *dict = [NSMutableDictionary dictionary];
+    dict[@"isManuallyChargeLimited"] = @YES;
+    dict[@"mclLimitValue"] = @80;
+    dict[@"MCLFeatureState"] = @1;
+    FakePrefsState prefs;
+    memset(&prefs, 0, sizeof(prefs));
+    prefs.dict = (__bridge void *)dict;
+    FakeSleepState sleep;
+    memset(&sleep, 0, sizeof(sleep));
+    ClotHelperContext ctx;
+    clot_helper_context_init_with_ops(&ctx, fake_smc_ops(&smc),
+                                      fake_prefs_ops(&prefs),
+                                      fake_sleep_ops(&sleep), 26);
+    NSMutableDictionary *reply = [NSMutableDictionary dictionary];
+
+    // Malformed/float/out-of-range optional fields must be rejected before
+    // any SMC, preferences or sleep driver mutation.
+    NSArray *bad_targets = @[
+        @85.5, @"85", @(5000000000LL),
+        @(0xFFFFFFFFFFFFFFFFULL), @YES
+    ];
+    for (id bad in bad_targets) {
+        int writes_before = smc.write_log_count;
+        int calls_before = smc.call_count;
+        int prefs_writes_before = prefs.write_count;
+        [reply removeAllObjects];
+        CHECK_INT(clot_helper_handle_request(
+                      &ctx,
+                      @{@"op" : @"apply_goldengate",
+                        @"intent" : @(CLOT_INTENT_CHARGE),
+                        @"target" : bad,
+                        @"current_soc" : @70,
+                        @"sailing_lower" : @75},
+                      reply),
+                  CLOT_HELPER_ERR_INVALID_ARGUMENT);
+        CHECK_INT([reply[@"error"] intValue],
+                  CLOT_HELPER_ERR_INVALID_ARGUMENT);
+        CHECK_INT(smc.write_log_count, writes_before);
+        CHECK_INT(smc.call_count, calls_before);
+
+        [reply removeAllObjects];
+        CHECK_INT(clot_helper_handle_request(
+                      &ctx,
+                      @{@"op" : @"apply_goldengate",
+                        @"intent" : @(CLOT_INTENT_CHARGE),
+                        @"target" : @85,
+                        @"current_soc" : bad,
+                        @"sailing_lower" : @75},
+                      reply),
+                  CLOT_HELPER_ERR_INVALID_ARGUMENT);
+        CHECK_INT(smc.write_log_count, writes_before);
+        CHECK_INT(smc.call_count, calls_before);
+
+        [reply removeAllObjects];
+        CHECK_INT(clot_helper_handle_request(
+                      &ctx,
+                      @{@"op" : @"apply_goldengate",
+                        @"intent" : @(CLOT_INTENT_CHARGE),
+                        @"target" : @85,
+                        @"current_soc" : @70,
+                        @"sailing_lower" : bad},
+                      reply),
+                  CLOT_HELPER_ERR_INVALID_ARGUMENT);
+        CHECK_INT(smc.write_log_count, writes_before);
+        CHECK_INT(smc.call_count, calls_before);
+
+        [reply removeAllObjects];
+        CHECK_INT(clot_helper_handle_request(
+                      &ctx,
+                      @{@"op" : @"apply_tahoe",
+                        @"intent" : @(CLOT_INTENT_HOLD),
+                        @"target" : bad,
+                        @"current_soc" : @80},
+                      reply),
+                  CLOT_HELPER_ERR_INVALID_ARGUMENT);
+        CHECK_INT(smc.write_log_count, writes_before);
+        CHECK_INT(smc.call_count, calls_before);
+
+        [reply removeAllObjects];
+        CHECK_INT(clot_helper_handle_request(
+                      &ctx,
+                      @{@"op" : @"apply_preferences",
+                        @"intent" : @(CLOT_INTENT_CHARGE),
+                        @"target" : @80,
+                        @"current_soc" : bad},
+                      reply),
+                  CLOT_HELPER_ERR_INVALID_ARGUMENT);
+        CHECK_INT(prefs.write_count, prefs_writes_before);
+    }
+
+    NSArray *bad_sleep_values = @[@1.0, @"1", @(5000000000LL), @YES];
+    for (id bad in bad_sleep_values) {
+        int creates_before = sleep.create_count;
+        [reply removeAllObjects];
+        CHECK_INT(clot_helper_handle_request(
+                      &ctx,
+                      @{@"op" : @"set_sleep_policy",
+                        @"allow_sleep" : @0,
+                        @"prevent_idle" : @1,
+                        @"prevent_system" : bad},
+                      reply),
+                  CLOT_HELPER_ERR_INVALID_ARGUMENT);
+        CHECK_INT(sleep.create_count, creates_before);
+
+        [reply removeAllObjects];
+        CHECK_INT(clot_helper_handle_request(
+                      &ctx,
+                      @{@"op" : @"set_sleep_policy",
+                        @"allow_sleep" : @0,
+                        @"prevent_idle" : bad,
+                        @"prevent_system" : @0},
+                      reply),
+                  CLOT_HELPER_ERR_INVALID_ARGUMENT);
+        CHECK_INT(sleep.create_count, creates_before);
+    }
+}
+
 static void test_preferences_helper_error_mapping(void) {
     FakeSmcState smc;
     memset(&smc, 0, sizeof(smc));
@@ -1937,6 +2061,7 @@ int main(void) {
         test_peer_validation();
         test_request_dispatch();
         test_helper_mutation_and_restore_errors();
+        test_helper_request_numeric_validation();
     }
     printf("helper tests: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

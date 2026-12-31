@@ -107,6 +107,13 @@ static ClotSettingsState g_set;
 static ClotScheduleState g_sched[8];
 static ClotCapsState g_caps;
 
+// Snapshot of the settings/limit used for the last engine telemetry push.
+// When it still matches local state, g_eng.sailing_lower is authoritative.
+static int32_t g_engine_sailing_limit = -1;
+static int32_t g_engine_sailing_delta = -1;
+static int32_t g_engine_allow_below = -1;
+static BOOL g_engine_sailing_is_pro = NO;
+
 static int32_t g_selected_tab = 0;
 static int32_t g_selected_slot = 0;
 static BOOL g_schedule_draft_dirty = NO;
@@ -511,16 +518,32 @@ static int32_t displayed_limit_value(void) {
     return clamp_int(value, effective_slider_min(), effective_slider_max());
 }
 
-static int32_t sailing_lower_bound_value(void) {
-    int32_t limit = clamp_int(g_set.charge_limit > 0 ? g_set.charge_limit : 80, 20, 100);
+static int32_t computed_sailing_lower_bound(void) {
+    int32_t limit = g_eng.effective_limit > 0 ? g_eng.effective_limit : g_set.charge_limit;
+    if (limit <= 0) limit = 80;
+    limit = clamp_int(limit, 20, 100);
     int32_t delta = clamp_int(g_set.sailing_delta, 5, 80);
     int32_t lowered = delta >= limit ? 0 : limit - delta;
-    return lowered < 20 ? 20 : lowered;
+    if (lowered < 20) lowered = 20;
+    BOOL allow_below = g_is_pro && g_set.allow_below_80 != 0;
+    if (!allow_below && lowered < 80) lowered = 80;
+    return lowered;
+}
+
+static int32_t sailing_lower_bound_value(void) {
+    if (g_eng.sailing_lower >= 20 && g_eng.sailing_lower <= 100 &&
+        g_engine_sailing_limit == g_eng.effective_limit &&
+        g_engine_sailing_delta == g_set.sailing_delta &&
+        g_engine_allow_below == g_set.allow_below_80 &&
+        g_engine_sailing_is_pro == g_is_pro) {
+        return g_eng.sailing_lower;
+    }
+    return computed_sailing_lower_bound();
 }
 
 static NSString *mode_headline_text(void) {
     int32_t limit = displayed_limit_value();
-    int32_t lower = g_eng.sailing_lower > 0 ? g_eng.sailing_lower : sailing_lower_bound_value();
+    int32_t lower = sailing_lower_bound_value();
     int32_t target = g_eng.target_pct > 0 ? g_eng.target_pct : 100;
     switch (g_eng.mode) {
         case CLOT_UI_MODE_IDLE:
@@ -2053,6 +2076,10 @@ void clot_pro_ui_init(int32_t is_pro) {
     g_is_pro = is_pro != 0;
     g_selected_tab = 0;
     g_selected_slot = 0;
+    g_engine_sailing_limit = -1;
+    g_engine_sailing_delta = -1;
+    g_engine_allow_below = -1;
+    g_engine_sailing_is_pro = NO;
     reset_state();
     g_controller = [[ClotProUIController alloc] init];
 }
@@ -2251,6 +2278,10 @@ void clot_pro_ui_update_engine(int32_t mode, int32_t backend, int32_t macos_majo
     if (effective_limit > 0) {
         g_set.charge_limit = effective_limit;
     }
+    g_engine_sailing_limit = g_eng.effective_limit;
+    g_engine_sailing_delta = g_set.sailing_delta;
+    g_engine_allow_below = g_set.allow_below_80;
+    g_engine_sailing_is_pro = g_is_pro;
 
     refreshPowerStateUI();
     refreshLimitUI();
@@ -2452,6 +2483,8 @@ static void apply_limit_slider_value(NSSlider *slider) {
 - (void)handleAllowBelow80:(id)sender {
     int32_t value = switch_value((NSSwitch *)sender);
     g_set.allow_below_80 = value;
+    refreshSettingsUI();
+    refreshModeAndBackendUI();
     emit_action(CLOT_UI_ACTION_SET_ALLOW_BELOW_80, value, 0, 0);
 }
 
@@ -2478,6 +2511,7 @@ static void apply_limit_slider_value(NSSlider *slider) {
     int32_t value = clamp_int((int32_t)lround(slider.doubleValue), 5, 80);
     g_set.sailing_delta = value;
     refreshSettingsUI();
+    refreshModeAndBackendUI();
     emit_action(CLOT_UI_ACTION_SET_SAILING, g_set.sailing_enabled != 0 ? 1 : 0, value, 0);
 }
 

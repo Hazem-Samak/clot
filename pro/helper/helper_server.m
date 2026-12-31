@@ -347,15 +347,59 @@ static int clot_helper_dict_int(NSDictionary *dict, NSString *key,
         return 0;
     }
     NSNumber *number = (NSNumber *)value;
-    if (CFNumberIsFloatType((__bridge CFNumberRef)number)) {
+    CFNumberRef cf_number = (__bridge CFNumberRef)number;
+    if (CFGetTypeID(cf_number) == CFBooleanGetTypeID()) {
         return 0;
     }
-    long long wide_value = number.longLongValue;
-    if (wide_value < INT_MIN || wide_value > INT_MAX) {
+    if (CFNumberIsFloatType(cf_number)) {
         return 0;
     }
-    *out_value = (int)wide_value;
-    return 1;
+    const char *objc_type = [number objCType];
+    if (!objc_type || objc_type[0] == '\0') {
+        return 0;
+    }
+    switch (objc_type[0]) {
+    case 'C':
+    case 'I':
+    case 'S':
+    case 'L':
+    case 'Q': {
+        unsigned long long wide_unsigned = number.unsignedLongLongValue;
+        if (wide_unsigned > (unsigned long long)INT_MAX) {
+            return 0;
+        }
+        *out_value = (int)wide_unsigned;
+        return 1;
+    }
+    case 'c':
+    case 'i':
+    case 's':
+    case 'l':
+    case 'q': {
+        long long wide_signed = number.longLongValue;
+        if (wide_signed < (long long)INT_MIN ||
+            wide_signed > (long long)INT_MAX) {
+            return 0;
+        }
+        *out_value = (int)wide_signed;
+        return 1;
+    }
+    case 'B':
+    case 'f':
+    case 'd':
+    default:
+        return 0;
+    }
+}
+
+static int clot_helper_dict_optional_int(NSDictionary *dict, NSString *key,
+                                         int default_value, int *out_value) {
+    id value = dict[key];
+    if (!value) {
+        *out_value = default_value;
+        return 1;
+    }
+    return clot_helper_dict_int(dict, key, out_value);
 }
 
 static int clot_helper_map_smc_error(int smc_rc) {
@@ -432,14 +476,20 @@ static int clot_helper_handle_apply_goldengate(ClotHelperContext *ctx,
     int target = 0;
     int current_soc = 0;
     int sailing_lower = 0;
-    if (!clot_helper_dict_int(request, @CLOT_XPC_KEY_INTENT, &intent)) {
+    if (!request[@CLOT_XPC_KEY_INTENT]) {
         return CLOT_HELPER_ERR_INVALID_REQUEST;
     }
-    (void)clot_helper_dict_int(request, @CLOT_XPC_KEY_TARGET, &target);
-    (void)clot_helper_dict_int(request, @CLOT_XPC_KEY_CURRENT_SOC,
-                               &current_soc);
-    (void)clot_helper_dict_int(request, @CLOT_XPC_KEY_SAILING_LOWER,
-                               &sailing_lower);
+    if (!clot_helper_dict_int(request, @CLOT_XPC_KEY_INTENT, &intent)) {
+        return CLOT_HELPER_ERR_INVALID_ARGUMENT;
+    }
+    if (!clot_helper_dict_optional_int(request, @CLOT_XPC_KEY_TARGET, 0,
+                                       &target) ||
+        !clot_helper_dict_optional_int(request, @CLOT_XPC_KEY_CURRENT_SOC, 0,
+                                       &current_soc) ||
+        !clot_helper_dict_optional_int(request, @CLOT_XPC_KEY_SAILING_LOWER,
+                                       0, &sailing_lower)) {
+        return CLOT_HELPER_ERR_INVALID_ARGUMENT;
+    }
     int smc_rc = clot_smc_apply_goldengate(&ctx->smc, intent, target,
                                            current_soc, sailing_lower);
     clot_smc_close(&ctx->smc);
@@ -455,12 +505,18 @@ static int clot_helper_handle_apply_tahoe(ClotHelperContext *ctx,
     int intent = 0;
     int target = 0;
     int current_soc = 0;
-    if (!clot_helper_dict_int(request, @CLOT_XPC_KEY_INTENT, &intent)) {
+    if (!request[@CLOT_XPC_KEY_INTENT]) {
         return CLOT_HELPER_ERR_INVALID_REQUEST;
     }
-    (void)clot_helper_dict_int(request, @CLOT_XPC_KEY_TARGET, &target);
-    (void)clot_helper_dict_int(request, @CLOT_XPC_KEY_CURRENT_SOC,
-                               &current_soc);
+    if (!clot_helper_dict_int(request, @CLOT_XPC_KEY_INTENT, &intent)) {
+        return CLOT_HELPER_ERR_INVALID_ARGUMENT;
+    }
+    if (!clot_helper_dict_optional_int(request, @CLOT_XPC_KEY_TARGET, 0,
+                                       &target) ||
+        !clot_helper_dict_optional_int(request, @CLOT_XPC_KEY_CURRENT_SOC, 0,
+                                       &current_soc)) {
+        return CLOT_HELPER_ERR_INVALID_ARGUMENT;
+    }
     // The helper's own macOS major governs the macOS 27 restriction; the
     // client cannot override it.
     int smc_rc = clot_smc_apply_tahoe(&ctx->smc, ctx->macos_major, intent,
@@ -495,12 +551,18 @@ static int clot_helper_handle_apply_preferences(ClotHelperContext *ctx,
     int intent = 0;
     int target = 0;
     int current_soc = 0;
-    if (!clot_helper_dict_int(request, @CLOT_XPC_KEY_INTENT, &intent)) {
+    if (!request[@CLOT_XPC_KEY_INTENT]) {
         return CLOT_HELPER_ERR_INVALID_REQUEST;
     }
-    (void)clot_helper_dict_int(request, @CLOT_XPC_KEY_TARGET, &target);
-    (void)clot_helper_dict_int(request, @CLOT_XPC_KEY_CURRENT_SOC,
-                               &current_soc);
+    if (!clot_helper_dict_int(request, @CLOT_XPC_KEY_INTENT, &intent)) {
+        return CLOT_HELPER_ERR_INVALID_ARGUMENT;
+    }
+    if (!clot_helper_dict_optional_int(request, @CLOT_XPC_KEY_TARGET, 0,
+                                       &target) ||
+        !clot_helper_dict_optional_int(request, @CLOT_XPC_KEY_CURRENT_SOC, 0,
+                                       &current_soc)) {
+        return CLOT_HELPER_ERR_INVALID_ARGUMENT;
+    }
     int prefs_rc = clot_prefs_apply_mcl(&ctx->prefs, intent, target,
                                         current_soc);
     if (reply) {
@@ -535,8 +597,11 @@ static int clot_helper_handle_read_preferences(ClotHelperContext *ctx,
 static int clot_helper_handle_set_led(ClotHelperContext *ctx,
                                       NSDictionary *request) {
     int mode = 0;
-    if (!clot_helper_dict_int(request, @CLOT_XPC_KEY_LED_MODE, &mode)) {
+    if (!request[@CLOT_XPC_KEY_LED_MODE]) {
         return CLOT_HELPER_ERR_INVALID_REQUEST;
+    }
+    if (!clot_helper_dict_int(request, @CLOT_XPC_KEY_LED_MODE, &mode)) {
+        return CLOT_HELPER_ERR_INVALID_ARGUMENT;
     }
     int smc_rc = clot_smc_set_magsafe_led(&ctx->smc, mode);
     clot_smc_close(&ctx->smc);
@@ -548,14 +613,19 @@ static int clot_helper_handle_set_sleep(ClotHelperContext *ctx,
     int allow_sleep = 0;
     int prevent_idle = 0;
     int prevent_system = 0;
-    if (!clot_helper_dict_int(request, @CLOT_XPC_KEY_ALLOW_SLEEP,
-                              &allow_sleep)) {
+    if (!request[@CLOT_XPC_KEY_ALLOW_SLEEP]) {
         return CLOT_HELPER_ERR_INVALID_REQUEST;
     }
-    (void)clot_helper_dict_int(request, @CLOT_XPC_KEY_PREVENT_IDLE,
-                               &prevent_idle);
-    (void)clot_helper_dict_int(request, @CLOT_XPC_KEY_PREVENT_SYSTEM,
-                               &prevent_system);
+    if (!clot_helper_dict_int(request, @CLOT_XPC_KEY_ALLOW_SLEEP,
+                              &allow_sleep)) {
+        return CLOT_HELPER_ERR_INVALID_ARGUMENT;
+    }
+    if (!clot_helper_dict_optional_int(request, @CLOT_XPC_KEY_PREVENT_IDLE, 0,
+                                       &prevent_idle) ||
+        !clot_helper_dict_optional_int(request, @CLOT_XPC_KEY_PREVENT_SYSTEM,
+                                       0, &prevent_system)) {
+        return CLOT_HELPER_ERR_INVALID_ARGUMENT;
+    }
     int sleep_rc = clot_sleep_set_policy(&ctx->sleep, allow_sleep,
                                          prevent_idle, prevent_system);
     if (sleep_rc != CLOT_SLEEP_OK) {

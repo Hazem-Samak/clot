@@ -901,6 +901,7 @@ pub fn empty_observation() -> clot_engine.BatteryObservation {
     clot_engine.BatteryObservation {
         now_s: 0u64,
         soc: .None,
+        power_known: false,
         external_power: false,
         charging: false,
         temp_centi_c: .None,
@@ -1468,6 +1469,13 @@ pub fn runtime_pending_release_discharge(state: RuntimeState) -> bool {
     state.release_discharge_pending
 }
 
+/// C3b: a pending discharge release may only be submitted while ordinary
+/// writes are allowed. A failed release suspends writes, so automatic ticks
+/// must not resubmit it until recovery is explicitly acknowledged.
+pub fn runtime_should_attempt_release(state: RuntimeState) -> bool {
+    state.release_discharge_pending && runtime_writes_allowed(state)
+}
+
 pub fn runtime_take_release_discharge(mut state: RuntimeState) -> bool {
     let pending = state.release_discharge_pending
     state.release_discharge_pending = false
@@ -1846,11 +1854,16 @@ pub fn runtime_after_write(
         })
         state.last_write_ok = true
         state.active_backend = .Some(write.backend)
-        // C3: the backend that actually accepted the discharge owns the latch,
-        // including when fallback moved the write off the first candidate.
+        // C3a: only SMC backends own a discharge latch that requires an
+        // explicit SMC release. PowerUI and Preferences never own it, and any
+        // pre-existing SMC latch stays intact until it is released.
         match write.intent {
             .Discharge { target: _ } => {
-                state.engine.active_discharge_backend = .Some(write.backend)
+                if write.backend == clot_engine.BackendKind.GoldenGateSMC
+                    || write.backend == clot_engine.BackendKind.TahoeSMC
+                {
+                    state.engine.active_discharge_backend = .Some(write.backend)
+                }
             },
             _ => {},
         }
@@ -2066,8 +2079,8 @@ pub struct EngineTelemetry {
     pub paused_active: i32,
 }
 
-pub fn engine_telemetry(state: RuntimeState) -> EngineTelemetry {
-    let effective = if !state.engine.control_authorized {
+priv fn telemetry_effective_limit(state: RuntimeState) -> u8 {
+    if !state.engine.control_authorized {
         match state.engine.observed_macos_limit {
             .Some(observed) => observed,
             .None => state.last_effective_limit,
@@ -2075,6 +2088,25 @@ pub fn engine_telemetry(state: RuntimeState) -> EngineTelemetry {
     } else {
         state.last_effective_limit
     }
+}
+
+/// M2: effective Sailing lower bound after applying the runtime limit, the
+/// effective Sailing delta (including scheduled overrides) and the below-80
+/// policy. Matches the engine's Sailing enforcement clamp exactly.
+pub fn effective_sailing_lower_for(state: RuntimeState) -> u8 {
+    let effective = telemetry_effective_limit(state)
+    let lower = clot_pro.sailing_lower_bound(effective, state.config.sailing_delta)
+    if (!state.config.allow_below_80 || state.edition == clot_engine.Edition.Basic)
+        && lower < 80u8
+    {
+        80u8
+    } else {
+        lower
+    }
+}
+
+pub fn engine_telemetry(state: RuntimeState) -> EngineTelemetry {
+    let effective = telemetry_effective_limit(state)
     let is_pro = state.edition == clot_engine.Edition.Pro
     let sub80 = clot_engine.supports_below_80(state.edition, state.caps)
     let (slider_min, slider_max) = clot_pro.effective_slider_bounds(
@@ -2083,11 +2115,7 @@ pub fn engine_telemetry(state: RuntimeState) -> EngineTelemetry {
         state.settings.allow_below_80,
         sub80,
     )
-    let sailing_lower = if state.settings.sailing_enabled {
-        clot_pro.sailing_lower_bound(effective, state.settings.sailing_delta).to_i32()
-    } else {
-        0i32
-    }
+    let sailing_lower = effective_sailing_lower_for(state).to_i32()
     let target_pct = match state.last_mode {
         .Discharging => match state.engine.manual_discharge_target {
             .Some(target) => target.to_i32(),
@@ -2146,6 +2174,29 @@ pub fn settings_telemetry(settings: clot_pro.ProSettings) -> SettingsTelemetry {
         allow_below_80: bool_i32(clamped.allow_below_80),
         sailing_enabled: bool_i32(clamped.sailing_enabled),
         sailing_delta: clamped.sailing_delta.to_i32(),
+        auto_discharge: bool_i32(clamped.automatic_discharge),
+        discharge_floor: clamped.discharge_floor.to_i32(),
+        heat_enabled: bool_i32(clamped.heat_protect_enabled),
+        heat_max_c: clamped.heat_max_temp_c.to_i32(),
+        heat_hysteresis_s: clamped.heat_hysteresis_s.to_i32(),
+        cal_reserve: clamped.calibration_reserve.to_i32(),
+        cal_hold_min: clamped.calibration_hold_minutes.to_i32(),
+        stop_on_sleep: bool_i32(clamped.stop_charging_when_sleeping),
+        keep_awake: bool_i32(clamped.keep_awake_until_limit),
+        led_mode: led_mode_code(clamped.magsafe_led_mode),
+    }
+}
+
+/// Settings telemetry with the effective runtime Sailing enabled/delta values
+/// (including any active scheduled Sailing override) so the settings readout
+/// can never contradict enforcement.
+pub fn runtime_settings_telemetry(state: RuntimeState) -> SettingsTelemetry {
+    let clamped = clot_pro.pro_settings_clamped(state.settings)
+    SettingsTelemetry {
+        charge_limit: clamped.charge_limit.to_i32(),
+        allow_below_80: bool_i32(clamped.allow_below_80),
+        sailing_enabled: bool_i32(state.config.sailing_enabled),
+        sailing_delta: state.config.sailing_delta.to_i32(),
         auto_discharge: bool_i32(clamped.automatic_discharge),
         discharge_floor: clamped.discharge_floor.to_i32(),
         heat_enabled: bool_i32(clamped.heat_protect_enabled),

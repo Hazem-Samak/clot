@@ -618,11 +618,51 @@ int32_t clot_powerui_apply_intent(int32_t intent_kind, int32_t target,
         // MCL state was mutated disabled -> enabled.
         did_enable = 1;
     }
+    // When MCL was already enabled, capture the pre-write limit so a failed
+    // setter can be confirmed as a pre-mutation refusal only when a fresh
+    // readback proves the prior state is unchanged.
+    int prior_limit = 0;
+    int have_prior_limit = 0;
+    if (!did_enable) {
+        int prior_rc = ops.get_limit
+                           ? ops.get_limit(ops.ctx, &prior_limit)
+                           : (ops.get_limit_fresh
+                                  ? ops.get_limit_fresh(ops.ctx, &prior_limit)
+                                  : -1);
+        if (prior_rc == 0) {
+            have_prior_limit = 1;
+        }
+    }
     if (ops.set_limit(ops.ctx, effective) != 0) {
-        // After a successful enable, a failed limit write is a partial
-        // mutation and must never be reported as a pre-mutation refusal.
-        return did_enable ? CLOT_POWERUI_ERR_PARTIAL_MUTATION
-                          : CLOT_POWERUI_ERR_SET_LIMIT;
+        if (did_enable) {
+            // After a successful enable, a failed limit write is a partial
+            // mutation and must never be reported as a pre-mutation refusal.
+            return CLOT_POWERUI_ERR_PARTIAL_MUTATION;
+        }
+        if (!have_prior_limit) {
+            return CLOT_POWERUI_ERR_UNCERTAIN;
+        }
+        int fresh_limit = 0;
+        int fresh_limit_rc =
+            ops.get_limit_fresh
+                ? ops.get_limit_fresh(ops.ctx, &fresh_limit)
+                : (ops.get_limit ? ops.get_limit(ops.ctx, &fresh_limit) : -1);
+        if (fresh_limit_rc != 0) {
+            return CLOT_POWERUI_ERR_UNCERTAIN;
+        }
+        int fresh_enabled = 0;
+        int fresh_enabled_rc =
+            ops.is_enabled_fresh
+                ? ops.is_enabled_fresh(ops.ctx, &fresh_enabled)
+                : (ops.is_enabled ? ops.is_enabled(ops.ctx, &fresh_enabled)
+                                  : -1);
+        if (fresh_enabled_rc != 0 || fresh_enabled != 1) {
+            return CLOT_POWERUI_ERR_UNCERTAIN;
+        }
+        if (fresh_limit != prior_limit) {
+            return CLOT_POWERUI_ERR_UNCERTAIN;
+        }
+        return CLOT_POWERUI_ERR_SET_LIMIT;
     }
 
     // A write has been attempted. Any fresh readback failure or

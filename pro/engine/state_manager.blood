@@ -885,7 +885,39 @@ pub fn engine_step(
             )
             return mark_release(outcome, release_backend)
         }
+        // Unknown power source or missing state of charge must never trigger
+        // an unguarded immediate write; the saved limit is still updated.
+        if !obs.power_known {
+            let outcome = outcome_from(
+                next,
+                cfg,
+                next.mode,
+                .None,
+                .None,
+                limit_clamped,
+                false,
+                false,
+                false,
+                .Some(DeferredReason.StaleObservation),
+            )
+            return mark_release(outcome, release_backend)
+        }
         if !obs.external_power {
+            if obs.soc.is_none() {
+                let outcome = outcome_from(
+                    next,
+                    cfg,
+                    next.mode,
+                    .None,
+                    .None,
+                    limit_clamped,
+                    false,
+                    false,
+                    false,
+                    .Some(DeferredReason.MissingSoc),
+                )
+                return mark_release(outcome, release_backend)
+            }
             let requested = ChargeIntent.Charge { target: applied_limit }
             let resolution = resolve_intent(cfg.edition, caps, obs, requested, attempts)
             let resolved_ok = ResolveOutcome.is_resolved(resolution)
@@ -1370,7 +1402,9 @@ pub fn engine_step(
     // Below-80 sailing targets are only allowed when the user policy permits.
     if !handled && cfg.sailing_enabled {
         let raw_lower = sailing_lower_bound(limit, cfg.sailing_delta)
-        let lower = if !cfg.allow_below_80 && raw_lower < 80u8 {
+        let lower = if (!cfg.allow_below_80 || cfg.edition == Edition.Basic)
+            && raw_lower < 80u8
+        {
             80u8
         } else {
             raw_lower
@@ -1379,7 +1413,7 @@ pub fn engine_step(
             desired_mode = ChargeModeState.Charging
             intent = .Some(ChargeIntent.Charge { target: limit })
             handled = true
-        } else if !cfg.allow_below_80 && soc < 80u8 {
+        } else if (!cfg.allow_below_80 || cfg.edition == Edition.Basic) && soc < 80u8 {
             desired_mode = ChargeModeState.Charging
             intent = .Some(ChargeIntent.Charge { target: limit })
             handled = true

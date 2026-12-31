@@ -109,6 +109,7 @@ pub fn BackendCapabilities.pro(macos_major: u32) -> BackendCapabilities {
 pub struct BatteryObservation {
     pub now_s: u64,
     pub soc: Option<u8>,
+    pub power_known: bool,
     pub external_power: bool,
     pub charging: bool,
     pub temp_centi_c: Option<i64>,
@@ -122,6 +123,7 @@ pub fn BatteryObservation.plugged(now_s: u64, soc: u8) -> BatteryObservation {
     BatteryObservation {
         now_s,
         soc: .Some(soc),
+        power_known: true,
         external_power: true,
         charging: false,
         temp_centi_c: .Some(3000i64),

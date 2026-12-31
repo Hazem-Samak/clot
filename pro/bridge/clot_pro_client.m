@@ -406,26 +406,61 @@ static int clot_pro_client_send_raw(ClotProClient *client,
     return CLOT_PRO_OK;
 }
 
-// Exact integer decoding for XPC replies: reject non-numbers, floats and
-// values outside the int range instead of silently truncating via intValue.
+// Exact integer decoding for XPC replies: reject non-numbers, booleans,
+// floats, unsigned values above INT_MAX and values outside the int range
+// instead of silently truncating via intValue.
 static int clot_pro_dict_exact_int(NSDictionary *dict, NSString *key,
                                    int *out_value) {
     if (!dict || !key || !out_value) {
         return 0;
     }
     id value = dict[key];
-    if (![value isKindOfClass:[NSNumber class]]) {
+    if (!value || ![value isKindOfClass:[NSNumber class]]) {
         return 0;
     }
-    if (CFNumberIsFloatType((__bridge CFNumberRef)value)) {
+    NSNumber *number = (NSNumber *)value;
+    CFNumberRef cf_number = (__bridge CFNumberRef)number;
+    if (CFGetTypeID(cf_number) == CFBooleanGetTypeID()) {
         return 0;
     }
-    long long raw = [(NSNumber *)value longLongValue];
-    if (raw < INT_MIN || raw > INT_MAX) {
+    if (CFNumberIsFloatType(cf_number)) {
         return 0;
     }
-    *out_value = (int)raw;
-    return 1;
+    const char *objc_type = [number objCType];
+    if (!objc_type || objc_type[0] == '\0') {
+        return 0;
+    }
+    switch (objc_type[0]) {
+    case 'C':
+    case 'I':
+    case 'S':
+    case 'L':
+    case 'Q': {
+        unsigned long long wide_unsigned = number.unsignedLongLongValue;
+        if (wide_unsigned > (unsigned long long)INT_MAX) {
+            return 0;
+        }
+        *out_value = (int)wide_unsigned;
+        return 1;
+    }
+    case 'c':
+    case 'i':
+    case 's':
+    case 'l':
+    case 'q': {
+        long long raw = number.longLongValue;
+        if (raw < (long long)INT_MIN || raw > (long long)INT_MAX) {
+            return 0;
+        }
+        *out_value = (int)raw;
+        return 1;
+    }
+    case 'B':
+    case 'f':
+    case 'd':
+    default:
+        return 0;
+    }
 }
 
 // Helper error codes are zero (success) or negative. Returns 1 only when
@@ -454,6 +489,31 @@ static int clot_pro_reply_flag(NSDictionary *reply, NSString *key,
     }
     *out_value = value;
     return 1;
+}
+
+// Explicit allowlist of helper protocol error codes defined in
+// clot_helper_protocol.h. Any other negative value from a mutating helper
+// request is contradictory metadata and must be reported as uncertain.
+static int clot_pro_helper_error_known(int error) {
+    switch (error) {
+    case CLOT_HELPER_OK:
+    case CLOT_HELPER_ERR_INVALID_REQUEST:
+    case CLOT_HELPER_ERR_UNKNOWN_OP:
+    case CLOT_HELPER_ERR_UNSUPPORTED:
+    case CLOT_HELPER_ERR_INVALID_ARGUMENT:
+    case CLOT_HELPER_ERR_TRANSPORT:
+    case CLOT_HELPER_ERR_PEER_INVALID:
+    case CLOT_HELPER_ERR_SMC:
+    case CLOT_HELPER_ERR_PREFERENCES:
+    case CLOT_HELPER_ERR_SLEEP:
+    case CLOT_HELPER_ERR_PARTIAL_MUTATION:
+    case CLOT_HELPER_ERR_UNCERTAIN:
+    case CLOT_HELPER_ERR_RESTORE_FAILED:
+    case CLOT_HELPER_ERR_BUSY:
+        return 1;
+    default:
+        return 0;
+    }
 }
 
 static int clot_pro_op_is_mutating(id op_value) {
@@ -561,6 +621,37 @@ static int32_t clot_pro_client_send_op(ClotProClient *client,
     if (!clot_pro_client_decode_error(reply, &helper_error)) {
         // Malformed/missing/out-of-range error field after submission.
         return mutating ? CLOT_PRO_ERR_UNCERTAIN : CLOT_PRO_ERR_TRANSPORT;
+    }
+    if (mutating) {
+        int mutated = 0;
+        if (reply[@CLOT_XPC_KEY_MUTATED] != nil) {
+            if (!clot_pro_reply_flag(reply, @CLOT_XPC_KEY_MUTATED,
+                                     &mutated)) {
+                return CLOT_PRO_ERR_UNCERTAIN;
+            }
+        } else {
+            mutated = (helper_error == CLOT_HELPER_ERR_PARTIAL_MUTATION ||
+                       helper_error == CLOT_HELPER_ERR_UNCERTAIN ||
+                       helper_error == CLOT_HELPER_ERR_RESTORE_FAILED)
+                          ? 1
+                          : 0;
+        }
+        if (mutated == 1 && helper_error != CLOT_HELPER_OK) {
+            if (helper_error == CLOT_HELPER_ERR_PARTIAL_MUTATION) {
+                return CLOT_PRO_ERR_PARTIAL_MUTATION;
+            }
+            if (helper_error == CLOT_HELPER_ERR_RESTORE_FAILED) {
+                return CLOT_PRO_ERR_RESTORE_FAILED;
+            }
+            // Contradictory reply (e.g. a normal refusal code with
+            // mutated=1): a write may have happened, so never report a
+            // pre-mutation failure.
+            return CLOT_PRO_ERR_UNCERTAIN;
+        }
+        if (helper_error < 0 &&
+            !clot_pro_helper_error_known(helper_error)) {
+            return CLOT_PRO_ERR_UNCERTAIN;
+        }
     }
     return helper_error;
 }

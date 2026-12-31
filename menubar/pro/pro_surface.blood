@@ -178,15 +178,15 @@ priv fn rt_refresh_probe(raw: u64, probe: clot_runtime.ProbeResult) {
     })
 }
 
-priv fn rt_pending_release_discharge(raw: u64) -> bool {
-    std.hot.with_box<clot_runtime.RuntimeState, bool>(raw, |rt| -> bool {
-        clot_runtime.runtime_pending_release_discharge(rt)
-    })
-}
-
 priv fn rt_writes_allowed(raw: u64) -> bool {
     std.hot.with_box<clot_runtime.RuntimeState, bool>(raw, |rt| -> bool {
         clot_runtime.runtime_writes_allowed(rt)
+    })
+}
+
+priv fn rt_should_attempt_release(raw: u64) -> bool {
+    std.hot.with_box<clot_runtime.RuntimeState, bool>(raw, |rt| -> bool {
+        clot_runtime.runtime_should_attempt_release(rt)
     })
 }
 
@@ -397,7 +397,7 @@ priv fn rt_engine_telemetry(raw: u64) -> clot_runtime.EngineTelemetry {
 
 priv fn rt_settings_telemetry(raw: u64) -> clot_runtime.SettingsTelemetry {
     std.hot.with_box<clot_runtime.RuntimeState, clot_runtime.SettingsTelemetry>(raw, |rt| -> clot_runtime.SettingsTelemetry {
-        clot_runtime.settings_telemetry(rt.settings)
+        clot_runtime.runtime_settings_telemetry(rt)
     })
 }
 
@@ -817,7 +817,9 @@ priv fn pro_read_telemetry(reading: BatteryReading, stale: bool) -> ProTelemetry
 // ---------------------------------------------------------------------------
 
 priv fn pro_release_if_needed(raw: u64) -> bool needs { PopSys } {
-    if !rt_pending_release_discharge(raw) {
+    // C3b: never automatically resubmit a release while writes are suspended
+    // (including after a failed release). Recovery must be acknowledged first.
+    if !rt_should_attempt_release(raw) {
         return false
     }
     let rc = PopSys.edition_release_discharge()
@@ -1047,6 +1049,7 @@ priv fn pro_reading_obs(
     }
     base.now_s = now_s
     base.soc = soc
+    base.power_known = reading.external_power != ExternalPower.Unknown
     base.external_power = external
     base.charging = charging
     base.temp_centi_c = temp_centi_c

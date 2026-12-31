@@ -997,15 +997,49 @@ static void test_powerui(void) {
     CHECK_INT(pui.set_count, sets_before + 1);
     CHECK_INT(pui.enabled, 1);
     pui.fail_set = 0;
-    // Already-enabled set_limit failure stays a pre-mutation SET_LIMIT.
+    // Already-enabled set_limit failure stays a pre-mutation SET_LIMIT only
+    // when a fresh readback confirms the prior enabled/limit state unchanged.
     pui.enabled = 1;
+    pui.limit = 85;
     pui.fail_set = 1;
     sets_before = pui.set_count;
-    CHECK_INT(clot_powerui_apply_intent(CLOT_INTENT_CHARGE, 85, 60),
+    int fresh_before = pui.fresh_count;
+    int fresh_enabled_before = pui.fresh_enabled_count;
+    CHECK_INT(clot_powerui_apply_intent(CLOT_INTENT_CHARGE, 90, 60),
               CLOT_POWERUI_ERR_SET_LIMIT);
     CHECK_INT(pui.set_count, sets_before + 1);
+    CHECK_INT(pui.fresh_count, fresh_before + 1);
+    CHECK_INT(pui.fresh_enabled_count, fresh_enabled_before + 1);
+
+    // Already-enabled setter failure with a failed fresh readback is
+    // uncertain, never a confirmed pre-mutation refusal.
+    pui.fail_fresh_read = 1;
+    CHECK_INT(clot_powerui_apply_intent(CLOT_INTENT_CHARGE, 90, 60),
+              CLOT_POWERUI_ERR_UNCERTAIN);
+    pui.fail_fresh_read = 0;
+
+    pui.fail_fresh_enabled_read = 1;
+    CHECK_INT(clot_powerui_apply_intent(CLOT_INTENT_CHARGE, 90, 60),
+              CLOT_POWERUI_ERR_UNCERTAIN);
+    pui.fail_fresh_enabled_read = 0;
+
+    // Already-enabled setter failure where fresh readback shows a changed
+    // limit or disabled state is uncertain.
+    pui.use_readback_override = 1;
+    pui.readback_limit = 80;
+    CHECK_INT(clot_powerui_apply_intent(CLOT_INTENT_CHARGE, 90, 60),
+              CLOT_POWERUI_ERR_UNCERTAIN);
+    pui.use_readback_override = 0;
+
+    pui.use_enabled_readback_override = 1;
+    pui.readback_enabled = 0;
+    CHECK_INT(clot_powerui_apply_intent(CLOT_INTENT_CHARGE, 90, 60),
+              CLOT_POWERUI_ERR_UNCERTAIN);
+    pui.use_enabled_readback_override = 0;
+
     pui.fail_set = 0;
     pui.enabled = 0;
+    pui.limit = 100;
     sets_before = pui.set_count;
 
     // Missing enableMCL selector in production returns -1 (unsupported),
@@ -1600,6 +1634,46 @@ static void test_client_robustness(void) {
     g_custom_reply = [@{@"error" : @1} mutableCopy];
     CHECK_INT(clot_pro_set_magsafe_led(CLOT_LED_AUTO),
               CLOT_PRO_ERR_UNCERTAIN);
+
+    // C4a: unknown helper error codes and contradictory mutated metadata
+    // must never surface as pre-mutation refusals.
+    g_custom_reply = [@{@"error" : @(-999)} mutableCopy];
+    CHECK_INT(clot_pro_set_magsafe_led(CLOT_LED_AUTO),
+              CLOT_PRO_ERR_UNCERTAIN);
+    CHECK_INT(clot_pro_release_discharge(), CLOT_PRO_ERR_UNCERTAIN);
+    g_custom_reply = [@{@"error" : @(CLOT_HELPER_ERR_SMC),
+                        @"mutated" : @1}
+        mutableCopy];
+    CHECK_INT(clot_pro_set_magsafe_led(CLOT_LED_AUTO),
+              CLOT_PRO_ERR_UNCERTAIN);
+    CHECK_INT(clot_pro_apply_backend(CLOT_BACKEND_PREFERENCES,
+                                     CLOT_INTENT_CHARGE, 85, 70, 0),
+              CLOT_PRO_ERR_UNCERTAIN);
+    g_custom_reply = [@{@"error" : @0, @"mutated" : @"yes"}
+        mutableCopy];
+    CHECK_INT(clot_pro_set_magsafe_led(CLOT_LED_AUTO),
+              CLOT_PRO_ERR_UNCERTAIN);
+    g_custom_reply = [@{@"error" : @0, @"mutated" : @2} mutableCopy];
+    CHECK_INT(clot_pro_set_magsafe_led(CLOT_LED_AUTO),
+              CLOT_PRO_ERR_UNCERTAIN);
+    // Contradictory partial/restore replies remain their exact codes only
+    // when consistent with mutated=1.
+    g_custom_reply = [@{@"error" : @(CLOT_HELPER_ERR_PARTIAL_MUTATION),
+                        @"mutated" : @1}
+        mutableCopy];
+    CHECK_INT(clot_pro_set_magsafe_led(CLOT_LED_AUTO),
+              CLOT_PRO_ERR_PARTIAL_MUTATION);
+    g_custom_reply = [@{@"error" : @(CLOT_HELPER_ERR_RESTORE_FAILED),
+                        @"mutated" : @1}
+        mutableCopy];
+    CHECK_INT(clot_pro_set_magsafe_led(CLOT_LED_AUTO),
+              CLOT_PRO_ERR_RESTORE_FAILED);
+    // A defined pre-mutation refusal with mutated=0 is preserved.
+    g_custom_reply = [@{@"error" : @(CLOT_HELPER_ERR_INVALID_ARGUMENT),
+                        @"mutated" : @0}
+        mutableCopy];
+    CHECK_INT(clot_pro_set_magsafe_led(CLOT_LED_AUTO),
+              CLOT_HELPER_ERR_INVALID_ARGUMENT);
     transport.use_custom_reply = 0;
     g_custom_reply = nil;
 

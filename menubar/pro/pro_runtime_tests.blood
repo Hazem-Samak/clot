@@ -1250,7 +1250,7 @@ test "probe updates wake handling and telemetry snapshots" {
     let s1 = runtime_step(mut sail, test_charging_obs(100u64, 82u8), test_clock(100u64, 0u8, 0u16))
     let sail_tel = engine_telemetry(sail)
     assert sail_tel.mode == MODE_SAILING
-    assert sail_tel.sailing_lower == 75i32
+    assert sail_tel.sailing_lower == 80i32
     assert sail_tel.target_pct == 85i32
     let _ = s1
 
@@ -1987,6 +1987,213 @@ test "C3 fallback discharge confirms backend and failed release blocks writes" {
     assert !runtime_pending_release_discharge(state)
     assert state.engine.active_discharge_backend.is_none()
     assert state.pending_event == clot_engine.EngineEvent.DischargeReleased
+}
+
+test "C3a non-SMC discharge writes never own the SMC release latch" {
+    let settings = clot_pro.pro_settings_default()
+
+    // Pro without a connected helper discharges to 80% through PowerUI.
+    let caps = test_pro_caps()
+    caps.helper_connected = false
+    let powerui_state = runtime_new(
+        clot_engine.Edition.Pro,
+        caps,
+        settings,
+        test_no_rules(),
+        HELPER_DISCONNECTED,
+    )
+    test_authorize(mut powerui_state)
+    runtime_apply_action(mut powerui_state, UiAction.ToggleDischarge(80u8), 0u64)
+    let start = runtime_step(
+        mut powerui_state,
+        test_charging_obs(100u64, 90u8),
+        test_clock(100u64, 0u8, 0u16),
+    )
+    let .Some(w) = start.pending else { assert false; return }
+    assert w.backend == clot_engine.BackendKind.PowerUI
+    assert w.intent == clot_engine.ChargeIntent.Discharge { target: 80u8 }
+    assert runtime_after_write(mut powerui_state, w, 0i32).ok
+    assert powerui_state.engine.active_discharge_backend.is_none()
+    let reached = runtime_step(
+        mut powerui_state,
+        test_charging_obs(110u64, 80u8),
+        test_clock(110u64, 0u8, 0u16),
+    )
+    assert !reached.release_discharge
+    assert !runtime_pending_release_discharge(powerui_state)
+    assert !runtime_should_attempt_release(powerui_state)
+    assert !powerui_state.engine.writes_suspended_uncertain
+
+    // Cancelling a PowerUI discharge also leaves no release obligation.
+    runtime_apply_action(mut powerui_state, UiAction.ToggleDischarge(80u8), 0u64)
+    let start2 = runtime_step(
+        mut powerui_state,
+        test_charging_obs(120u64, 90u8),
+        test_clock(120u64, 0u8, 0u16),
+    )
+    let .Some(w2) = start2.pending else { assert false; return }
+    assert w2.backend == clot_engine.BackendKind.PowerUI
+    assert runtime_after_write(mut powerui_state, w2, 0i32).ok
+    runtime_apply_action(mut powerui_state, UiAction.StopDischarge, 0u64)
+    let cancelled = runtime_step(
+        mut powerui_state,
+        test_charging_obs(130u64, 85u8),
+        test_clock(130u64, 0u8, 0u16),
+    )
+    assert !cancelled.release_discharge
+    assert !runtime_pending_release_discharge(powerui_state)
+    assert !powerui_state.engine.writes_suspended_uncertain
+
+    // Preferences fallback discharge never owns the SMC latch either.
+    let pref_caps = test_pro_caps()
+    pref_caps.powerui_available = false
+    pref_caps.goldengate_available = false
+    pref_caps.tahoe_available = false
+    pref_caps.preferences_available = true
+    let pref_state = runtime_new(
+        clot_engine.Edition.Pro,
+        pref_caps,
+        settings,
+        test_no_rules(),
+        HELPER_ENABLED,
+    )
+    test_authorize(mut pref_state)
+    runtime_apply_action(mut pref_state, UiAction.ToggleDischarge(30u8), 0u64)
+    let pstart = runtime_step(
+        mut pref_state,
+        test_charging_obs(200u64, 90u8),
+        test_clock(200u64, 0u8, 0u16),
+    )
+    let .Some(pw) = pstart.pending else { assert false; return }
+    assert pw.backend == clot_engine.BackendKind.Preferences
+    assert pw.intent == clot_engine.ChargeIntent.Discharge { target: 30u8 }
+    assert runtime_after_write(mut pref_state, pw, 0i32).ok
+    assert pref_state.engine.active_discharge_backend.is_none()
+    runtime_apply_action(mut pref_state, UiAction.StopDischarge, 0u64)
+    let pcancel = runtime_step(
+        mut pref_state,
+        test_charging_obs(210u64, 80u8),
+        test_clock(210u64, 0u8, 0u16),
+    )
+    assert !pcancel.release_discharge
+    assert !runtime_pending_release_discharge(pref_state)
+    assert !pref_state.engine.writes_suspended_uncertain
+
+    // A pre-existing SMC latch is preserved when a non-SMC write lands.
+    let preserve = test_runtime_pro(settings)
+    preserve.engine.active_discharge_backend = .Some(clot_engine.BackendKind.GoldenGateSMC)
+    let pw2 = PendingWrite {
+        backend: clot_engine.BackendKind.PowerUI,
+        backend_code: BACKEND_POWERUI,
+        intent: clot_engine.ChargeIntent.Discharge { target: 80u8 },
+        intent_code: INTENT_DISCHARGE,
+        target: 80i32,
+        sailing_lower: 0i32,
+        current_soc: 90i32,
+    }
+    assert runtime_after_write(mut preserve, pw2, 0i32).ok
+    assert preserve.engine.active_discharge_backend
+        == .Some(clot_engine.BackendKind.GoldenGateSMC)
+}
+
+test "C3b failed release is not auto-retried during uncertain suspension" {
+    let settings = clot_pro.pro_settings_default()
+    let state = test_runtime_pro(settings)
+    runtime_apply_action(mut state, UiAction.ToggleDischarge(30u8), 0u64)
+    let start = runtime_step(
+        mut state,
+        test_charging_obs(100u64, 90u8),
+        test_clock(100u64, 0u8, 0u16),
+    )
+    let .Some(w) = start.pending else { assert false; return }
+    assert runtime_after_write(mut state, w, 0i32).ok
+    assert state.engine.active_discharge_backend
+        == .Some(clot_engine.BackendKind.GoldenGateSMC)
+    let reached = runtime_step(
+        mut state,
+        test_charging_obs(110u64, 30u8),
+        test_clock(110u64, 0u8, 0u16),
+    )
+    assert reached.release_discharge
+    assert runtime_should_attempt_release(state)
+
+    // Simulate a failed release: obligation and latch stay, writes suspend.
+    runtime_note_uncertain_write(mut state)
+    assert runtime_pending_release_discharge(state)
+    assert !runtime_should_attempt_release(state)
+    for i in 0..3u64 {
+        let tick = runtime_step(
+            mut state,
+            test_charging_obs(120u64 + i, 30u8),
+            test_clock(120u64 + i, 0u8, 0u16),
+        )
+        assert tick.pending.is_none()
+        assert runtime_pending_release_discharge(state)
+        assert state.engine.active_discharge_backend
+            == .Some(clot_engine.BackendKind.GoldenGateSMC)
+        assert state.engine.writes_suspended_uncertain
+        assert !runtime_should_attempt_release(state)
+    }
+
+    // Explicit recovery acknowledgement re-enables the pending release once.
+    runtime_apply_action(mut state, UiAction.AcknowledgeRecovery, 0u64)
+    let acked = runtime_step(
+        mut state,
+        test_charging_obs(130u64, 30u8),
+        test_clock(130u64, 0u8, 0u16),
+    )
+    assert !state.engine.writes_suspended_uncertain
+    assert runtime_pending_release_discharge(state)
+    assert runtime_should_attempt_release(state)
+    let _ = acked
+}
+
+test "M2 effective sailing lower display matches enforcement" {
+    let settings = clot_pro.pro_settings_default()
+    settings.charge_limit = 85u8
+    settings.sailing_enabled = true
+    settings.sailing_delta = 10u8
+    settings.allow_below_80 = false
+    let state = test_runtime_pro(settings)
+    let step = runtime_step(
+        mut state,
+        test_charging_obs(100u64, 82u8),
+        test_clock(100u64, 0u8, 0u16),
+    )
+    assert state.last_mode == clot_engine.ChargeModeState.Sailing
+    assert effective_sailing_lower_for(state) == 80u8
+    assert engine_telemetry(state).sailing_lower == 80i32
+    let settings_tel = runtime_settings_telemetry(state)
+    assert settings_tel.sailing_enabled == 1i32
+    assert settings_tel.sailing_delta == 10i32
+    let .Some(w) = step.pending else { assert false; return }
+    assert w.intent == clot_engine.ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .Some(80u8),
+    }
+    assert w.sailing_lower == 80i32
+
+    let allowed_settings = clot_pro.pro_settings_default()
+    allowed_settings.charge_limit = 85u8
+    allowed_settings.sailing_enabled = true
+    allowed_settings.sailing_delta = 10u8
+    allowed_settings.allow_below_80 = true
+    let allowed = test_runtime_pro(allowed_settings)
+    let astep = runtime_step(
+        mut allowed,
+        test_charging_obs(100u64, 82u8),
+        test_clock(100u64, 0u8, 0u16),
+    )
+    assert allowed.last_mode == clot_engine.ChargeModeState.Sailing
+    assert effective_sailing_lower_for(allowed) == 75u8
+    assert engine_telemetry(allowed).sailing_lower == 75i32
+    assert runtime_settings_telemetry(allowed).sailing_delta == 10i32
+    let .Some(aw) = astep.pending else { assert false; return }
+    assert aw.intent == clot_engine.ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .Some(75u8),
+    }
+    assert aw.sailing_lower == 75i32
 }
 
 test "C4 auxiliary LED and sleep uncertainty suspends writes" {

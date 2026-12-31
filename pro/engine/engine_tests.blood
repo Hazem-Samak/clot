@@ -2322,6 +2322,76 @@ test "ApplyLimitNow on AC respects HeatProtect and on battery emits immediately"
     assert applied_battery.engine.control_authorized == true
 }
 
+test "ApplyLimitNow never writes unguarded with unknown power or missing SOC" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+
+    let unknown_power = obs_at(0u64, 60u8)
+    unknown_power.power_known = false
+    unknown_power.external_power = false
+    let unknown = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        unknown_power,
+        caps,
+        EngineEvent.ApplyLimitNow(90u8),
+    )
+    assert unknown.intent == .None
+    assert unknown.config.charge_limit == 90u8
+    assert unknown.engine.saved_limit == 90u8
+    assert unknown.engine.control_authorized == true
+    assert unknown.deferred_reason == .Some(DeferredReason.StaleObservation)
+
+    let missing_soc = obs_at(1u64, 60u8)
+    missing_soc.soc = .None
+    missing_soc.external_power = false
+    let missing = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        missing_soc,
+        caps,
+        EngineEvent.ApplyLimitNow(90u8),
+    )
+    assert missing.intent == .None
+    assert missing.config.charge_limit == 90u8
+    assert missing.engine.saved_limit == 90u8
+    assert missing.engine.control_authorized == true
+    assert missing.deferred_reason == .Some(DeferredReason.MissingSoc)
+
+    let battery = obs_at(2u64, 60u8)
+    battery.external_power = false
+    let applied = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        battery,
+        caps,
+        EngineEvent.ApplyLimitNow(90u8),
+    )
+    assert applied.intent == .Some(ChargeIntent.Charge { target: 90u8 })
+    assert applied.config.charge_limit == 90u8
+
+    let hot_ac = obs_at(3u64, 65u8)
+    hot_ac.temp_centi_c = .Some(3600i64)
+    let entered = step_obs(EngineState.authorized(cfg), cfg, hot_ac, caps)
+    assert entered.state == ChargeModeState.HeatProtect
+    let hot_ac2 = obs_at(4u64, 65u8)
+    hot_ac2.temp_centi_c = .Some(3600i64)
+    let heat = step_event(
+        entered.engine.clone(),
+        entered.config,
+        hot_ac2,
+        caps,
+        EngineEvent.ApplyLimitNow(90u8),
+    )
+    assert heat.state == ChargeModeState.HeatProtect
+    assert heat.config.charge_limit == 90u8
+    assert heat.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+}
+
 test "C3 calibration discharge keeps ownership until reserve transition" {
     let caps = caps_pro()
     let cfg = EngineConfig.default(Edition.Pro)
