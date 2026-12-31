@@ -631,11 +631,16 @@ static int clot_helper_handle_release_discharge(ClotHelperContext *ctx,
     int smc_rc = clot_smc_release_discharge(&ctx->smc);
     clot_smc_close(&ctx->smc);
     if (smc_rc == CLOT_SMC_ERR_RESTORE_FAILED) {
-        ctx->restore_failed = 1;
+        ctx->discharge_restore_failed = 1;
+    }
+    if (smc_rc == CLOT_SMC_OK) {
+        // A verified retry unlocks the same helper without clearing any
+        // unrelated captured-key restoration obligation.
+        ctx->discharge_restore_failed = 0;
     }
     if (reply) {
         reply[@CLOT_XPC_KEY_MUTATED] = @(clot_helper_smc_mutated(smc_rc));
-        if (ctx->restore_failed != 0) {
+        if (ctx->restore_failed || ctx->discharge_restore_failed) {
             reply[@CLOT_XPC_KEY_RESTORE_FAILED] = @1;
         }
     }
@@ -793,7 +798,8 @@ int clot_helper_handle_request(ClotHelperContext *ctx, NSDictionary *request,
         return CLOT_HELPER_ERR_INVALID_REQUEST;
     }
     NSString *op = (NSString *)op_value;
-    if (ctx->restore_failed && clot_helper_op_is_normal_write(op)) {
+    if ((ctx->restore_failed || ctx->discharge_restore_failed) &&
+        clot_helper_op_is_normal_write(op)) {
         reply[@CLOT_XPC_KEY_ERROR] = @(CLOT_HELPER_ERR_RESTORE_FAILED);
         reply[@CLOT_XPC_KEY_RESTORE_FAILED] = @1;
         return CLOT_HELPER_ERR_RESTORE_FAILED;
@@ -817,7 +823,8 @@ int clot_helper_handle_request(ClotHelperContext *ctx, NSDictionary *request,
         rc = clot_helper_handle_release_discharge(ctx, reply);
     } else if ([op isEqualToString:@CLOT_XPC_OP_RESET]) {
         rc = clot_helper_reset(ctx);
-        reply[@CLOT_XPC_KEY_RESTORE_FAILED] = @(ctx->restore_failed);
+        reply[@CLOT_XPC_KEY_RESTORE_FAILED] =
+            @((ctx->restore_failed || ctx->discharge_restore_failed) ? 1 : 0);
     }
     reply[@CLOT_XPC_KEY_ERROR] = @(rc);
     return rc;
@@ -827,17 +834,20 @@ int clot_helper_reset(ClotHelperContext *ctx) {
     if (!ctx) {
         return CLOT_HELPER_ERR_INVALID_REQUEST;
     }
-    int was_restore_failed = ctx->restore_failed;
-    int had_entries = (ctx->smc.reset_count > 0) ? 1 : 0;
-    int smc_rc = clot_smc_restore_all(&ctx->smc);
-    if (smc_rc == CLOT_SMC_OK && was_restore_failed && !had_entries) {
-        // A replacement helper with an empty reset table must not clear the
-        // restore-failed block unless read-only hardware verification proves
-        // the discharge keys are actually released.
-        smc_rc = clot_smc_release_discharge(&ctx->smc);
+    int restore_rc = clot_smc_restore_all(&ctx->smc);
+    ctx->restore_failed = (restore_rc != CLOT_SMC_OK) ? 1 : 0;
+    int smc_rc = restore_rc;
+    if (restore_rc == CLOT_SMC_OK && ctx->discharge_restore_failed) {
+        // A discharge-restore block must only clear after independent
+        // hardware verification proves the discharge keys are released.
+        int dis_rc = clot_smc_release_discharge(&ctx->smc);
+        if (dis_rc == CLOT_SMC_OK) {
+            ctx->discharge_restore_failed = 0;
+        } else {
+            smc_rc = dis_rc;
+        }
     }
     clot_smc_close(&ctx->smc);
-    ctx->restore_failed = (smc_rc != CLOT_SMC_OK) ? 1 : 0;
     int sleep_rc = clot_sleep_restore_all(&ctx->sleep);
     if (ctx->post_notification) {
         ctx->post_notification(ctx->post_notification_ctx,

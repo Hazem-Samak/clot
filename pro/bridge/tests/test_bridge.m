@@ -1848,10 +1848,12 @@ static void test_helper_replacement_release_discharge(void) {
     CHECK_INT(smc.write_log_count, writes_before);
     CHECK_INT(fake_smc_byte(&smc, "CH0I"), 1);
     CHECK_INT(fake_smc_byte(&smc, "CHIE"), 1);
-    CHECK_INT(helper2.restore_failed, 1);
+    CHECK_INT(helper2.discharge_restore_failed, 1);
+    CHECK_INT(helper2.restore_failed, 0);
 
-    // Conflicting normal write against Helper #2 is rejected with -22 and
-    // issues zero SMC writes.
+    // Conflicting CHARGE and re-applied DISCHARGE writes on Helper #2 are
+    // rejected with -22 and issue zero SMC writes, proving Helper #2 cannot
+    // recapture the active state.
     CHECK_INT(clot_pro_apply_backend(CLOT_BACKEND_GOLDENGATE_SMC,
                                      CLOT_INTENT_CHARGE, 80, 50, 0),
               CLOT_PRO_ERR_RESTORE_FAILED);
@@ -1859,9 +1861,16 @@ static void test_helper_replacement_release_discharge(void) {
     CHECK_INT(fake_smc_byte(&smc, "bfD0"), 100);
     CHECK_INT(fake_smc_byte(&smc, "bfE0"), 0);
     CHECK_INT(fake_smc_byte(&smc, "bfF0"), 0);
+    CHECK_INT(clot_pro_apply_backend(CLOT_BACKEND_TAHOE_SMC,
+                                     CLOT_INTENT_DISCHARGE, 30, 80, 0),
+              CLOT_PRO_ERR_RESTORE_FAILED);
+    CHECK_INT(smc.write_log_count, writes_before);
+    CHECK_INT(fake_smc_byte(&smc, "CH0I"), 1);
+    CHECK_INT(fake_smc_byte(&smc, "CHIE"), 1);
+    CHECK_INT(helper2.smc.reset_count, 0);
 
-    // Hardware discharge restored externally; fresh replacement Helper #3
-    // with an empty reset table confirms release read-only with zero writes.
+    // Hardware discharge cleared externally: the SAME Helper #2 (no
+    // reconnect/replacement) confirms release read-only with zero writes.
     FakeSmcKey *ch0i = fake_smc_find(&smc, fake_key("CH0I"));
     FakeSmcKey *chie = fake_smc_find(&smc, fake_key("CHIE"));
     CHECK(ch0i != NULL);
@@ -1873,26 +1882,22 @@ static void test_helper_replacement_release_discharge(void) {
         chie->bytes[0] = 0;
     }
 
-    ClotHelperContext helper3;
-    clot_helper_context_init_with_ops(&helper3, fake_smc_ops(&smc),
-                                      fake_prefs_ops(&prefs),
-                                      fake_sleep_ops(&sleep), 27);
-    helper3.verify_peer = fake_verify;
-    helper3.verify_peer_ctx = &verify;
-    helper3.post_notification = fake_notify;
-    helper3.post_notification_ctx = &helper_notify;
-    transport.helper = &helper3;
-
-    CHECK_INT(clot_pro_client_reconnect(), CLOT_PRO_OK);
-    uint64_t gen3 = clot_pro_client_generation();
-    CHECK(gen3 > gen2);
-    CHECK_INT(clot_pro_client_is_connected(), 1);
-
-    int writes_before_release3 = smc.write_log_count;
+    int writes_before_release2 = smc.write_log_count;
     CHECK_INT(clot_pro_release_discharge(), CLOT_PRO_OK);
-    CHECK_INT(smc.write_log_count, writes_before_release3);
+    CHECK_INT(smc.write_log_count, writes_before_release2);
     CHECK_INT(fake_smc_byte(&smc, "CH0I"), 0);
     CHECK_INT(fake_smc_byte(&smc, "CHIE"), 0);
+    CHECK_INT(helper2.discharge_restore_failed, 0);
+    CHECK_INT(helper2.restore_failed, 0);
+    CHECK_INT(clot_pro_client_generation(), gen2);
+    CHECK_INT(clot_pro_client_is_connected(), 1);
+
+    // The SAME Helper #2 immediately accepts a subsequent normal write.
+    CHECK_INT(clot_pro_apply_backend(CLOT_BACKEND_GOLDENGATE_SMC,
+                                     CLOT_INTENT_CHARGE, 80, 50, 0),
+              CLOT_PRO_OK);
+    CHECK_INT(fake_smc_byte(&smc, "bfD0"), 80);
+    CHECK(smc.write_log_count > writes_before_release2);
 
     clot_pro_client_set_notification_handler(NULL, NULL);
     clot_pro_client_install_ops(NULL);

@@ -26,6 +26,7 @@ typedef struct {
     ClotSleepContext sleep;
     int macos_major;
     int restore_failed;
+    int discharge_restore_failed;
     ClotPeerVerifyFn verify_peer;
     void *verify_peer_ctx;
     ClotDarwinNotifyFn post_notification;

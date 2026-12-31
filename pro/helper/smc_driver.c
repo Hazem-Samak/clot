@@ -254,6 +254,11 @@ int clot_smc_read_raw(ClotSmcContext *ctx, uint32_t key, uint8_t *out_bytes,
     request.data8 = CLOT_SMC_CMD_READ_BYTES;
     request.key_info.data_size = size;
     rc = clot_smc_call(ctx, &request, &reply);
+    if (rc == CLOT_SMC_ERR_KEY_NOT_FOUND) {
+        // Key presence was already established by READ_KEY_INFO; a 0x84 on
+        // READ_BYTES is a contradictory response, not an absent key.
+        return CLOT_SMC_ERR_RESULT;
+    }
     if (rc != CLOT_SMC_OK) {
         return rc;
     }
@@ -448,9 +453,10 @@ int clot_smc_release_discharge(ClotSmcContext *ctx) {
         // falsely confirm that discharge was released.
         int open_rc = clot_smc_open(ctx);
         if (open_rc != CLOT_SMC_OK) {
-            return open_rc;
+            return CLOT_SMC_ERR_UNCERTAIN;
         }
         int active_found = 0;
+        int read_error = 0;
         int verified_keys = 0;
         i = 0;
         while (i < 3) {
@@ -465,10 +471,14 @@ int clot_smc_release_discharge(ClotSmcContext *ctx) {
                 continue;
             }
             if (read_rc != CLOT_SMC_OK) {
-                return CLOT_SMC_ERR_UNCERTAIN;
+                read_error = 1;
+                i += 1;
+                continue;
             }
             if (!clot_smc_key_format_valid(keys[i], type, size)) {
-                return CLOT_SMC_ERR_UNCERTAIN;
+                read_error = 1;
+                i += 1;
+                continue;
             }
             verified_keys += 1;
             uint32_t b = 0;
@@ -483,7 +493,7 @@ int clot_smc_release_discharge(ClotSmcContext *ctx) {
         if (active_found) {
             return CLOT_SMC_ERR_RESTORE_FAILED;
         }
-        if (verified_keys == 0) {
+        if (read_error || verified_keys == 0) {
             return CLOT_SMC_ERR_UNCERTAIN;
         }
         return CLOT_SMC_OK;

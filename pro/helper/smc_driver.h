@@ -168,9 +168,11 @@ int clot_smc_restore_all(ClotSmcContext *ctx);
 // byte is zero. Returns CLOT_SMC_OK only when at least one discharge key was
 // independently read and every present discharge key is all-zero. Returns
 // CLOT_SMC_ERR_RESTORE_FAILED when any present discharge key has a non-zero
-// byte (discharge still active), CLOT_SMC_ERR_UNCERTAIN when a key cannot be
-// read or fails format validation or no discharge key is present, and the
-// open error when the SMC cannot be opened.
+// byte (discharge still active); positive evidence of active discharge takes
+// priority over any subsequent key read or format error. Returns
+// CLOT_SMC_ERR_UNCERTAIN when no active discharge key was observed but a key
+// cannot be read or fails format validation, when no discharge key is
+// present, or when the SMC cannot be opened for uncaptured-key verification.
 int clot_smc_release_discharge(ClotSmcContext *ctx);
 
 // Per-key SMC type/size metadata validation. Returns 1 when the key's

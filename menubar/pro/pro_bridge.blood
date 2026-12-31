@@ -1329,8 +1329,25 @@ pub fn runtime_helper_sleep_acquired(state: RuntimeState) -> bool {
     state.applied_sleep_policy == SLEEP_POLICY_PREVENT_IDLE
 }
 
+// A confirmed SMC discharge latch belongs to the helper generation that
+// established it. When that helper disconnects or is replaced, the new helper
+// may find the SMC key still active; promote the latch to an uncertain recovery
+// obligation so the next tick forces verified release before any discharge or
+// charge write can recapture the already-active hardware value.
+priv fn promote_confirmed_discharge_on_connection_change(mut state: RuntimeState) {
+    match state.engine.active_discharge_backend {
+        .Some(kind) => {
+            state.engine.uncertain_discharge_backend = .Some(kind)
+            state.engine.active_discharge_backend = .None
+            state.release_discharge_pending = true
+        },
+        .None => {},
+    }
+}
+
 pub fn runtime_sync_connection(mut state: RuntimeState, connected: bool, generation: u64) {
     if !connected && state.caps.helper_connected {
+        promote_confirmed_discharge_on_connection_change(mut state)
         state.caps.helper_connected = false
         state.helper_status =
             helper_status_from_registration(state.helper_registration, false)
@@ -1339,6 +1356,7 @@ pub fn runtime_sync_connection(mut state: RuntimeState, connected: bool, generat
         state.refresh_requested = true
     }
     if generation != state.last_client_gen {
+        promote_confirmed_discharge_on_connection_change(mut state)
         state.last_client_gen = generation
         clear_write_tracking(mut state)
         if state.settings.magsafe_led_mode != clot_pro.ProLedMode.Auto {

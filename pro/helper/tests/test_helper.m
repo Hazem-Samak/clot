@@ -71,6 +71,9 @@ typedef struct {
     int corrupt_type_key_set;
     uint32_t corrupt_type_key;
     uint32_t corrupt_type_value;
+    int fail_open;
+    int read_bytes_not_found_key_set;
+    uint32_t read_bytes_not_found_key;
     uint32_t write_log[FAKE_SMC_MAX_LOG];
     int write_log_count;
     uint32_t last_selector;
@@ -123,6 +126,9 @@ static int fake_smc_byte(FakeSmcState *st, const char *fourcc) {
 static int fake_smc_open(void *ctx) {
     FakeSmcState *st = (FakeSmcState *)ctx;
     st->open_count += 1;
+    if (st->fail_open) {
+        return CLOT_SMC_ERR_OPEN;
+    }
     return 0;
 }
 
@@ -165,6 +171,11 @@ static int fake_smc_call(void *ctx, uint32_t selector, const void *input,
         return 0;
     }
     if (request->data8 == CLOT_SMC_CMD_READ_BYTES) {
+        if (st->read_bytes_not_found_key_set &&
+            request->key == st->read_bytes_not_found_key) {
+            reply->result = 0x84;
+            return 0;
+        }
         if (request->key_info.data_size != k->size) {
             reply->result = 0x85;
             return 0;
@@ -1834,6 +1845,68 @@ static void test_smc_release_discharge_empty_reset(void) {
     CHECK_INT(clot_smc_release_discharge(&fctx),
               CLOT_SMC_ERR_UNCERTAIN);
     CHECK_INT(bad_format.write_log_count, 0);
+
+    // Open failure on an empty reset table is uncertain, never the raw open
+    // error.
+    FakeSmcState open_fail;
+    memset(&open_fail, 0, sizeof(open_fail));
+    fake_smc_add(&open_fail, "CH0I", 1, FAKE_TYPE_UI8, 0);
+    fake_smc_add(&open_fail, "CHIE", 1, FAKE_TYPE_UI8, 0);
+    open_fail.fail_open = 1;
+    ClotSmcContext ofctx;
+    clot_smc_init(&ofctx, fake_smc_ops(&open_fail));
+    CHECK_INT(clot_smc_release_discharge(&ofctx),
+              CLOT_SMC_ERR_UNCERTAIN);
+    CHECK_INT(open_fail.write_log_count, 0);
+
+    // 0x84 on READ_BYTES after READ_KEY_INFO succeeded is a contradictory
+    // response, not an absent key: read_raw reports RESULT and release
+    // verification reports UNCERTAIN instead of skipping the present key.
+    FakeSmcState read_bytes_absent;
+    memset(&read_bytes_absent, 0, sizeof(read_bytes_absent));
+    fake_smc_add(&read_bytes_absent, "CH0I", 1, FAKE_TYPE_UI8, 0);
+    fake_smc_add(&read_bytes_absent, "CHIE", 1, FAKE_TYPE_UI8, 0);
+    read_bytes_absent.read_bytes_not_found_key_set = 1;
+    read_bytes_absent.read_bytes_not_found_key = fake_key("CH0I");
+    ClotSmcContext rbctx;
+    clot_smc_init(&rbctx, fake_smc_ops(&read_bytes_absent));
+    uint8_t rb_buf[CLOT_SMC_MAX_DATA_BYTES];
+    uint32_t rb_size = 0;
+    uint32_t rb_type = 0;
+    CHECK_INT(clot_smc_read_raw(&rbctx, fake_key("CH0I"), rb_buf,
+                                &rb_size, &rb_type),
+              CLOT_SMC_ERR_RESULT);
+    clot_smc_close(&rbctx);
+    ClotSmcContext rbctx2;
+    clot_smc_init(&rbctx2, fake_smc_ops(&read_bytes_absent));
+    CHECK_INT(clot_smc_release_discharge(&rbctx2),
+              CLOT_SMC_ERR_UNCERTAIN);
+    CHECK_INT(read_bytes_absent.write_log_count, 0);
+
+    // Positive evidence of active discharge takes priority over a subsequent
+    // key read/format failure.
+    FakeSmcState mixed;
+    memset(&mixed, 0, sizeof(mixed));
+    fake_smc_add(&mixed, "CH0I", 1, FAKE_TYPE_UI8, 1);
+    fake_smc_add(&mixed, "CHIE", 2, FAKE_TYPE_UI8, 0);
+    ClotSmcContext mctx;
+    clot_smc_init(&mctx, fake_smc_ops(&mixed));
+    CHECK_INT(clot_smc_release_discharge(&mctx),
+              CLOT_SMC_ERR_RESTORE_FAILED);
+    CHECK_INT(mixed.write_log_count, 0);
+
+    // Same priority when the later key fails READ_BYTES after key info.
+    FakeSmcState mixed_read;
+    memset(&mixed_read, 0, sizeof(mixed_read));
+    fake_smc_add(&mixed_read, "CH0I", 1, FAKE_TYPE_UI8, 1);
+    fake_smc_add(&mixed_read, "CHIE", 1, FAKE_TYPE_UI8, 0);
+    mixed_read.read_bytes_not_found_key_set = 1;
+    mixed_read.read_bytes_not_found_key = fake_key("CHIE");
+    ClotSmcContext mrctx;
+    clot_smc_init(&mrctx, fake_smc_ops(&mixed_read));
+    CHECK_INT(clot_smc_release_discharge(&mrctx),
+              CLOT_SMC_ERR_RESTORE_FAILED);
+    CHECK_INT(mixed_read.write_log_count, 0);
 }
 
 static void test_helper_replacement_release_discharge(void) {
@@ -1877,7 +1950,8 @@ static void test_helper_replacement_release_discharge(void) {
               CLOT_HELPER_ERR_RESTORE_FAILED);
     CHECK_INT([reply[@"error"] intValue], CLOT_HELPER_ERR_RESTORE_FAILED);
     CHECK_INT([reply[@"restore_failed"] intValue], 1);
-    CHECK_INT(ctx.restore_failed, 1);
+    CHECK_INT(ctx.discharge_restore_failed, 1);
+    CHECK_INT(ctx.restore_failed, 0);
     CHECK_INT(smc.write_log_count, 0);
 
     // Subsequent normal writes are blocked with -22 and zero writes.
@@ -1914,7 +1988,8 @@ static void test_helper_replacement_release_discharge(void) {
                                          reply),
               CLOT_HELPER_ERR_RESTORE_FAILED);
     CHECK_INT([reply[@"restore_failed"] intValue], 1);
-    CHECK_INT(ctx.restore_failed, 1);
+    CHECK_INT(ctx.discharge_restore_failed, 1);
+    CHECK_INT(ctx.restore_failed, 0);
     CHECK_INT(smc.write_log_count, writes_before);
 
     // Once hardware discharge keys are independently read as zero, reset
@@ -1930,8 +2005,232 @@ static void test_helper_replacement_release_discharge(void) {
                                          reply),
               CLOT_HELPER_OK);
     CHECK_INT([reply[@"restore_failed"] intValue], 0);
+    CHECK_INT(ctx.discharge_restore_failed, 0);
     CHECK_INT(ctx.restore_failed, 0);
     CHECK_INT(smc.write_log_count, writes_before);
+}
+
+static void test_helper_replacement_same_helper_recovery(void) {
+    FakeSmcState smc;
+    memset(&smc, 0, sizeof(smc));
+    fake_smc_add_goldengate(&smc);
+    fake_smc_add_tahoe(&smc, 1);
+    FakeSmcKey *ch0i = fake_smc_find(&smc, fake_key("CH0I"));
+    FakeSmcKey *chie = fake_smc_find(&smc, fake_key("CHIE"));
+    CHECK(ch0i != NULL);
+    CHECK(chie != NULL);
+    if (ch0i) {
+        ch0i->bytes[0] = 1;
+    }
+    if (chie) {
+        chie->bytes[0] = 1;
+    }
+
+    NSMutableDictionary *dict = [NSMutableDictionary dictionary];
+    dict[@"isManuallyChargeLimited"] = @YES;
+    dict[@"mclLimitValue"] = @80;
+    dict[@"MCLFeatureState"] = @1;
+    FakePrefsState prefs;
+    memset(&prefs, 0, sizeof(prefs));
+    prefs.dict = (__bridge void *)dict;
+    FakeSleepState sleep;
+    memset(&sleep, 0, sizeof(sleep));
+
+    ClotHelperContext ctx;
+    clot_helper_context_init_with_ops(&ctx, fake_smc_ops(&smc),
+                                      fake_prefs_ops(&prefs),
+                                      fake_sleep_ops(&sleep), 27);
+    NSMutableDictionary *reply = [NSMutableDictionary dictionary];
+    CHECK_INT(ctx.smc.reset_count, 0);
+
+    // Replacement Helper #2 sees active hardware discharge: release fails
+    // with -22 and sets only the discharge-restore block.
+    [reply removeAllObjects];
+    CHECK_INT(clot_helper_handle_request(
+                  &ctx, @{@"op": @"release_discharge"}, reply),
+              CLOT_HELPER_ERR_RESTORE_FAILED);
+    CHECK_INT([reply[@"error"] intValue], CLOT_HELPER_ERR_RESTORE_FAILED);
+    CHECK_INT([reply[@"restore_failed"] intValue], 1);
+    CHECK_INT(ctx.discharge_restore_failed, 1);
+    CHECK_INT(ctx.restore_failed, 0);
+    CHECK_INT(smc.write_log_count, 0);
+
+    // Normal write on the same helper is rejected with -22 and zero writes.
+    int writes_before = smc.write_log_count;
+    [reply removeAllObjects];
+    CHECK_INT(clot_helper_handle_request(
+                  &ctx,
+                  @{@"op": @"apply_goldengate",
+                    @"intent": @(CLOT_INTENT_CHARGE),
+                    @"target": @80,
+                    @"current_soc": @50,
+                    @"sailing_lower": @50},
+                  reply),
+              CLOT_HELPER_ERR_RESTORE_FAILED);
+    CHECK_INT([reply[@"error"] intValue], CLOT_HELPER_ERR_RESTORE_FAILED);
+    CHECK_INT([reply[@"restore_failed"] intValue], 1);
+    CHECK_INT(smc.write_log_count, writes_before);
+
+    // Hardware clears; a verified retry on the SAME helper succeeds without
+    // restore_failed=1 and then accepts a normal write.
+    if (ch0i) {
+        ch0i->bytes[0] = 0;
+    }
+    if (chie) {
+        chie->bytes[0] = 0;
+    }
+    [reply removeAllObjects];
+    CHECK_INT(clot_helper_handle_request(
+                  &ctx, @{@"op": @"release_discharge"}, reply),
+              CLOT_HELPER_OK);
+    CHECK_INT([reply[@"error"] intValue], CLOT_HELPER_OK);
+    CHECK([reply[@"restore_failed"] isEqual:@1] == NO);
+    CHECK_INT(ctx.discharge_restore_failed, 0);
+    CHECK_INT(ctx.restore_failed, 0);
+    CHECK_INT(smc.write_log_count, writes_before);
+
+    [reply removeAllObjects];
+    CHECK_INT(clot_helper_handle_request(
+                  &ctx,
+                  @{@"op": @"apply_goldengate",
+                    @"intent": @(CLOT_INTENT_CHARGE),
+                    @"target": @80,
+                    @"current_soc": @50,
+                    @"sailing_lower": @50},
+                  reply),
+              CLOT_HELPER_OK);
+    CHECK_INT([reply[@"error"] intValue], CLOT_HELPER_OK);
+    CHECK_INT(fake_smc_byte(&smc, "bfD0"), 80);
+    CHECK(smc.write_log_count > writes_before);
+}
+
+static void test_helper_preserves_unrelated_restore_failed(void) {
+    FakeSmcState smc;
+    memset(&smc, 0, sizeof(smc));
+    fake_smc_add_goldengate(&smc);
+    fake_smc_add(&smc, "CH0B", 1, FAKE_TYPE_UI8, 0);
+    fake_smc_add(&smc, "CH0I", 1, FAKE_TYPE_UI8, 0);
+    fake_smc_add(&smc, "CHIE", 1, FAKE_TYPE_UI8, 0);
+
+    NSMutableDictionary *dict = [NSMutableDictionary dictionary];
+    FakePrefsState prefs;
+    memset(&prefs, 0, sizeof(prefs));
+    prefs.dict = (__bridge void *)dict;
+    FakeSleepState sleep;
+    memset(&sleep, 0, sizeof(sleep));
+    ClotHelperContext ctx;
+    clot_helper_context_init_with_ops(&ctx, fake_smc_ops(&smc),
+                                      fake_prefs_ops(&prefs),
+                                      fake_sleep_ops(&sleep), 26);
+    NSMutableDictionary *reply = [NSMutableDictionary dictionary];
+
+    // Capture and mutate a non-discharge key (CH0B).
+    uint8_t one = 1;
+    CHECK_INT(clot_smc_write_raw(&ctx.smc, fake_key("CH0B"), &one, 1),
+              CLOT_SMC_OK);
+    clot_smc_close(&ctx.smc);
+    CHECK_INT(ctx.smc.reset_count, 1);
+    CHECK(ctx.smc.reset_entries[0].key == fake_key("CH0B"));
+
+    // Reset restore of CH0B fails readback verification.
+    smc.corrupt_write_key_set = 1;
+    smc.corrupt_write_key = fake_key("CH0B");
+    [reply removeAllObjects];
+    CHECK_INT(clot_helper_handle_request(&ctx, @{@"op": @"reset"},
+                                         reply),
+              CLOT_HELPER_ERR_RESTORE_FAILED);
+    CHECK_INT(ctx.restore_failed, 1);
+    CHECK_INT(ctx.discharge_restore_failed, 0);
+    CHECK_INT([reply[@"restore_failed"] intValue], 1);
+    CHECK_INT(ctx.smc.reset_count, 1);
+    smc.corrupt_write_key_set = 0;
+
+    // A verified release_discharge succeeds but must preserve the unrelated
+    // restore_failed block and still reject normal writes.
+    int writes_before = smc.write_log_count;
+    [reply removeAllObjects];
+    CHECK_INT(clot_helper_handle_request(
+                  &ctx, @{@"op": @"release_discharge"}, reply),
+              CLOT_HELPER_OK);
+    CHECK_INT([reply[@"error"] intValue], CLOT_HELPER_OK);
+    CHECK_INT([reply[@"restore_failed"] intValue], 1);
+    CHECK_INT(ctx.restore_failed, 1);
+    CHECK_INT(ctx.discharge_restore_failed, 0);
+    CHECK_INT(smc.write_log_count, writes_before);
+
+    [reply removeAllObjects];
+    CHECK_INT(clot_helper_handle_request(
+                  &ctx,
+                  @{@"op": @"apply_goldengate",
+                    @"intent": @(CLOT_INTENT_CHARGE),
+                    @"target": @80,
+                    @"current_soc": @50,
+                    @"sailing_lower": @50},
+                  reply),
+              CLOT_HELPER_ERR_RESTORE_FAILED);
+    CHECK_INT([reply[@"restore_failed"] intValue], 1);
+    CHECK_INT(smc.write_log_count, writes_before);
+
+    // Reset restores CH0B and clears the block.
+    [reply removeAllObjects];
+    CHECK_INT(clot_helper_handle_request(&ctx, @{@"op": @"reset"},
+                                         reply),
+              CLOT_HELPER_OK);
+    CHECK_INT([reply[@"restore_failed"] intValue], 0);
+    CHECK_INT(ctx.restore_failed, 0);
+    CHECK_INT(ctx.discharge_restore_failed, 0);
+    CHECK_INT(ctx.smc.reset_count, 0);
+    CHECK_INT(fake_smc_byte(&smc, "CH0B"), 0);
+}
+
+static void test_helper_release_discharge_uncertain_and_priority(void) {
+    // Open failure on an empty reset table maps to helper -21.
+    FakeSmcState open_fail;
+    memset(&open_fail, 0, sizeof(open_fail));
+    fake_smc_add(&open_fail, "CH0I", 1, FAKE_TYPE_UI8, 0);
+    fake_smc_add(&open_fail, "CHIE", 1, FAKE_TYPE_UI8, 0);
+    open_fail.fail_open = 1;
+
+    NSMutableDictionary *dict = [NSMutableDictionary dictionary];
+    FakePrefsState prefs;
+    memset(&prefs, 0, sizeof(prefs));
+    prefs.dict = (__bridge void *)dict;
+    FakeSleepState sleep;
+    memset(&sleep, 0, sizeof(sleep));
+    ClotHelperContext ctx;
+    clot_helper_context_init_with_ops(&ctx, fake_smc_ops(&open_fail),
+                                      fake_prefs_ops(&prefs),
+                                      fake_sleep_ops(&sleep), 27);
+    NSMutableDictionary *reply = [NSMutableDictionary dictionary];
+    [reply removeAllObjects];
+    CHECK_INT(clot_helper_handle_request(
+                  &ctx, @{@"op": @"release_discharge"}, reply),
+              CLOT_HELPER_ERR_UNCERTAIN);
+    CHECK_INT(CLOT_HELPER_ERR_UNCERTAIN, -21);
+    CHECK_INT([reply[@"error"] intValue], CLOT_HELPER_ERR_UNCERTAIN);
+    CHECK_INT(ctx.restore_failed, 0);
+    CHECK_INT(ctx.discharge_restore_failed, 0);
+    CHECK_INT(open_fail.write_log_count, 0);
+
+    // Mixed active key + subsequent format failure returns RESTORE_FAILED and
+    // sets discharge_restore_failed on the helper.
+    FakeSmcState mixed;
+    memset(&mixed, 0, sizeof(mixed));
+    fake_smc_add(&mixed, "CH0I", 1, FAKE_TYPE_UI8, 1);
+    fake_smc_add(&mixed, "CHIE", 2, FAKE_TYPE_UI8, 0);
+    ClotHelperContext mctx;
+    clot_helper_context_init_with_ops(&mctx, fake_smc_ops(&mixed),
+                                      fake_prefs_ops(&prefs),
+                                      fake_sleep_ops(&sleep), 27);
+    [reply removeAllObjects];
+    CHECK_INT(clot_helper_handle_request(
+                  &mctx, @{@"op": @"release_discharge"}, reply),
+              CLOT_HELPER_ERR_RESTORE_FAILED);
+    CHECK_INT([reply[@"error"] intValue], CLOT_HELPER_ERR_RESTORE_FAILED);
+    CHECK_INT([reply[@"restore_failed"] intValue], 1);
+    CHECK_INT(mctx.discharge_restore_failed, 1);
+    CHECK_INT(mctx.restore_failed, 0);
+    CHECK_INT(mixed.write_log_count, 0);
 }
 
 static void test_helper_mutation_and_restore_errors(void) {
@@ -2741,6 +3040,9 @@ int main(void) {
         test_smc_release_discharge();
         test_smc_release_discharge_empty_reset();
         test_helper_replacement_release_discharge();
+        test_helper_replacement_same_helper_recovery();
+        test_helper_preserves_unrelated_restore_failed();
+        test_helper_release_discharge_uncertain_and_priority();
         test_magsafe_led();
         test_preferences_driver();
         test_preferences_probe_dispatch();
