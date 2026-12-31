@@ -30,9 +30,9 @@ enum {
     SailLostSample, SailLateConfirm, SailExpired, SailBadSecondRead, SailEditOnResume,
     SailReversed, SailWrongFloor, SailBadTime, SailStopAndPower, SailStopAndEdit,
     SailUpperGuardStop, SailLowerGuardStop, SailThresholdLost, SailRestartsEarly,
-    SailStale, SailStartAt85
+    SailStale, SailStartAt85, SailWindowFault, SailWindowFaultBefore, SailWindowFaultAfter
 };
-_Static_assert(SailCycle == 104 && SailStartAt85 == 133, "Update Sailing scenarios");
+_Static_assert(SailCycle == 104 && SailWindowFaultAfter == 136, "Update Sailing scenarios");
 static bool stopped;
 static int seconds, lastWrite, readbacks;
 static bool windowOpen, sawStopped, sawResume;
@@ -97,7 +97,7 @@ void fixture_unlock(int fd) {
     locked = false;
 }
 void fixture_notice(int kind) {
-    CHECK(kind >= 0 && kind <= 3);
+    CHECK(kind >= 0 && kind <= 4);
     notices++;
     lastNotice = kind;
 }
@@ -123,6 +123,10 @@ void fixture_close(void) {
     CHECK(windowOpen);
     windowOpen = false;
 }
+int fixture_stop_requested(void) {
+    CHECK(windowOpen && locked);
+    return stopped;
+}
 int fixture_pump(int wait) {
     CHECK(windowOpen && locked);
     if (wait) CHECK(++seconds < 7250);
@@ -132,10 +136,12 @@ int fixture_pump(int wait) {
         stopped = true;
         if (scenario == SailStopAndPower) interrupted = true;
     }
+    if (scenario == SailStopBefore || (scenario == SailStopHolding && writes == 1 && sawStopped) ||
+        (scenario == SailStopAfter && writes == 2)) stopped = true;
     if (stopped) return 0;
-    if (scenario == SailStopBefore) return 0;
-    if (scenario == SailStopHolding && writes == 1 && sawStopped) return 0;
-    if (scenario == SailStopAfter && writes == 2) return 0;
+    if (scenario == SailWindowFaultBefore && !writes) return 0;
+    if (scenario == SailWindowFault && writes == 1 && sawStopped) return 0;
+    if (scenario == SailWindowFaultAfter && writes == 2) return 0;
     return 1;
 }
 // The clock, battery and saved setting advance independently. Deliberately
@@ -390,6 +396,18 @@ void fixture_finish(uint8_t code) {
                 break;
             case SailStopHolding: case SailLowerGuardStop:
                 CHECK(code == 7 && writes == 1 && sawStopped && readbacks >= 2);
+                CHECK(notices == 1 && lastNotice == 1);
+                break;
+            case SailWindowFault:
+                CHECK(code == 1 && writes == 1 && sawStopped && !sawResume);
+                CHECK(notices == 1 && lastNotice == 3);
+                break;
+            case SailWindowFaultBefore:
+                CHECK(!code && !writes && notices == 1 && lastNotice == 4);
+                break;
+            case SailWindowFaultAfter:
+                CHECK(code == 1 && writes == 2 && sawStopped && !sawResume);
+                CHECK(notices == 1 && lastNotice == 3);
                 break;
             case SailStopAfter:
                 CHECK(code == 8 && writes == 2 && !sawResume && readbacks >= 2);

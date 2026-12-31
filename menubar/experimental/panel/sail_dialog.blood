@@ -70,10 +70,13 @@ priv const SAIL_KEY_ENTER: u16 = 76u16
 
 /// NSModalResponseContinue.
 priv const SAIL_MODAL_CONTINUE: i64 = -1002i64
-priv const SAIL_PUMP_MAX_EVENTS: u64 = 64u64
+/// Events processed in one waiting tick before yielding to the controller.
+priv const SAIL_PUMP_BATCH: u64 = 64u64
+/// Immediate events drained by a non-wait pump before failing closed on backlog.
+priv const SAIL_PUMP_SAFETY_LIMIT: u64 = 1024u64
 
 priv fn sail_consent_detail() -> str {
-    "For one cycle of up to two hours, keep your Mac plugged in. At 85%, Clot saves an 80% limit. This may drain the battery on AC. At 80%, Clot saves 85% and checks for charging to resume.\n\nStop leaves the last limit saved. A change already underway may finish. Sleep, unplugging, a detected edit or a failed check ends the cycle without restoring your limit.\n\nThis private macOS control is unverified on hardware."
+    "Keep your Mac plugged in for one cycle, up to two hours. At 85%, Clot lowers the limit to 80%. Your battery may drain. At 80%, Clot tries to restore 85% and checks whether charging restarts.\n\nStop leaves the last limit in place. A change already underway may finish. Sleep, unplugging, another edit or a failed check can end the cycle early.\n\nExperimental: you may need to restore 85% in Battery Settings."
 }
 
 /// Explicit opt-in only. Cancel is the default Return button; true requires the
@@ -370,23 +373,49 @@ priv fn sail_display(window: SailWindow, level: u8, saved: u8, verifying: bool) 
     }
 }
 
+priv fn sail_stop_requested(window: SailWindow) -> bool needs { DialogSys } {
+    window.stop.raw != 0u64 && DialogSys.control_tag(window.stop) == SAIL_STOPPED_TAG
+}
+
 priv fn sail_window_stopped(window: SailWindow) -> bool needs { DialogSys } {
     if window.window.raw == 0u64 || window.stop.raw == 0u64 { return true }
     if DialogSys.control_tag(window.stop) != 0i64 { return true }
     !DialogSys.window_is_visible(window.window)
 }
 
-priv fn sail_stop_key(event: DialogObj) -> bool needs { DialogSys } {
+priv fn sail_event_targets_window(window: SailWindow, event: DialogObj) -> bool needs { DialogSys } {
+    let .Some(target) = DialogSys.window(event) else { return false }
+    target.raw == window.window.raw
+}
+
+priv fn sail_stop_key(window: SailWindow, event: DialogObj) -> bool needs { DialogSys } {
     if DialogSys.event_type(event) != SAIL_EVENT_KEY_DOWN { return false }
     let code = DialogSys.event_key_code(event)
-    code == SAIL_KEY_ESCAPE || code == SAIL_KEY_RETURN || code == SAIL_KEY_ENTER
+    if code != SAIL_KEY_ESCAPE && code != SAIL_KEY_RETURN && code != SAIL_KEY_ENTER { return false }
+    sail_event_targets_window(window, event)
+}
+
+/// Dispatches one queued event. Manual Escape/Return/Enter Stop is limited to
+/// events addressed to the actual Sailing window; all other events keep normal
+/// AppKit dispatch through runModalSession:. Returns true only while active.
+priv fn sail_handle_event(window: SailWindow, event: DialogObj, date: DialogObj, mode: DialogObj) -> bool needs { DialogSys } {
+    if sail_stop_key(window, event) {
+        let _ = DialogSys.next_event(window.app, SAIL_EVENT_MASK_ANY, date, mode, true)
+        DialogSys.perform_click(window.stop, window.stop)
+        return false
+    }
+    let response = DialogSys.run_modal_session(window.app, window.session)
+    if response != SAIL_MODAL_CONTINUE { return false }
+    !sail_window_stopped(window)
 }
 
 /// Pumps the modal session. Returns true only while the window is visible and no
-/// Stop action or error has occurred. With wait, blocks for events up to 1s using
-/// nextEventMatchingMask:...dequeue:NO before running the modal session, avoiding
-/// a busy loop. Escape, Return and Keypad Enter stop directly through the wired
-/// Stop button action. Any modal response, closed window or event error is false.
+/// Stop action or error has occurred. A waiting tick performs one bounded idle
+/// wait, then drains immediately available events up to SAIL_PUMP_BATCH before
+/// yielding to the controller. A non-wait pump (used before writes) drains all
+/// immediately available events; if the queue exceeds SAIL_PUMP_SAFETY_LIMIT it
+/// fails closed rather than treating an unsafe backlog as active. Any modal
+/// response, closed window or event error is false.
 priv fn sail_active(window: SailWindow, wait: bool) -> bool needs { DialogSys, std.Unsafe } {
     if window.app.raw == 0u64 || window.window.raw == 0u64 || window.stop.raw == 0u64 || window.session == 0u64 {
         return false
@@ -395,33 +424,31 @@ priv fn sail_active(window: SailWindow, wait: bool) -> bool needs { DialogSys, s
     defer dialog_pop_pool(tok)
     if sail_window_stopped(window) { return false }
     provide { std.mem.Arena } {
-        let interval = if wait { 1.0f64 } else { 0.0f64 }
-        let date = match DialogSys.date_with_interval(DialogSys.date_cls(), interval) {
-            .Some(found) => found,
-            .None => return false,
-        }
-        if date.raw == 0u64 { return false }
         let mode = dialog_nsstr(SAIL_EVENT_MODE)
         if mode.raw == 0u64 { return false }
+        let .Some(immediate) = DialogSys.date_with_interval(DialogSys.date_cls(), 0.0f64) else { return false }
+        let deadline = immediate
+        if wait {
+            let .Some(idle) = DialogSys.date_with_interval(DialogSys.date_cls(), 1.0f64) else { return false }
+            deadline = idle
+        }
+        let limit = if wait { SAIL_PUMP_BATCH } else { SAIL_PUMP_SAFETY_LIMIT }
         let pumped: u64 = 0u64
-        while pumped < SAIL_PUMP_MAX_EVENTS {
-            let pending = DialogSys.next_event(window.app, SAIL_EVENT_MASK_ANY, date, mode, false)
-            let event = match pending {
-                .Some(found) => found,
-                .None => break,
+        while pumped < limit {
+            let .Some(event) = DialogSys.next_event(window.app, SAIL_EVENT_MASK_ANY, deadline, mode, false) else {
+                return !sail_window_stopped(window)
             }
-            if event.raw == 0u64 { break }
-            if sail_stop_key(event) {
-                let _ = DialogSys.next_event(window.app, SAIL_EVENT_MASK_ANY, date, mode, true)
-                DialogSys.perform_click(window.stop, window.stop)
-                return false
-            }
-            let response = DialogSys.run_modal_session(window.app, window.session)
-            if response != SAIL_MODAL_CONTINUE { return false }
-            if sail_window_stopped(window) { return false }
+            // Never block a second time in the same tick, including dequeue.
+            deadline = immediate
+            if !sail_handle_event(window, event, immediate, mode) { return false }
             pumped += 1u64
         }
-        pumped < SAIL_PUMP_MAX_EVENTS && !sail_window_stopped(window)
+        // A full batch is ordinary activity. Before a write, however, pending
+        // input could include Stop. Never proceed with a nonempty queue.
+        if !wait && DialogSys.next_event(window.app, SAIL_EVENT_MASK_ANY, immediate, mode, false).is_some() {
+            return false
+        }
+        !sail_window_stopped(window)
     }
 }
 

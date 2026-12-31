@@ -25,8 +25,10 @@ evidence for every target through it.
 
 ## Current work
 
-Verify one authorized action from Preview through the controller to an
-independent observation, then an entire [plugged-in cycle](testing.md#supervised-sailing-cycle).
+The [first supervised Sailing trial](charge-management.md#automatic-sailing-on-ac)
+confirmed the 85% → 80% change and ended early. Verify a complete
+[plugged-in cycle](testing.md#supervised-sailing-cycle), including the
+return to 85% and actual charging resumption.
 Check cancellation, interrupted requests and outside edits. A failure
 must leave the user in control. The
 [75% trial](charge-management.md#monitoring-75) used a separate writer;

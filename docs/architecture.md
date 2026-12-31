@@ -45,7 +45,9 @@ and [Sailing loop](../controller/preview/sailing.blood). A confirmed edit and
 each authorized threshold transition consume a separate intent. The PowerUI
 adapter checks the expected baseline before the setter and checks a successful
 reply with two new clients. Sailing also observes the charging state through
-IOKit. The parent holds one recovery marker for the entire cycle.
+IOKit. The parent holds one recovery marker for the entire cycle. If the
+window becomes unavailable after a write, the panel requires recovery
+unless it observed the Stop action and verified the final setting.
 
 For popover reviews, a normal exit of 5 reports a one-time AC change and
 6 a battery change. Only a Sailing launch can return 7 (last saved 80%)

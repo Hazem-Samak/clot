@@ -55,7 +55,7 @@ pub extern service DialogSys {
     @objc("isEqualToString:") fn same_text(value: DialogObj, expected: DialogObj) -> bool
     @objc("setStringValue:") fn set_label_text(label: DialogObj, value: DialogObj)
     @objc("invalidateIntrinsicContentSize") fn invalidate_size(view: DialogObj)
-    @objc("window") fn window(alert: DialogObj) -> DialogObj
+    @objc("window") fn window(obj: DialogObj) -> Option<DialogObj>
     @objc("layout") fn layout(alert: DialogObj)
     @objc("defaultButtonCell") fn default_cell(window: DialogObj) -> u64
     @objc("cell") fn cell(button: DialogObj) -> u64
@@ -267,7 +267,8 @@ priv fn dialog_symbol_icon(symbol_name: str) -> DialogObj needs { DialogSys, std
 /// if AppKit changes its view hierarchy, leave its typography and controls alone.
 priv fn dialog_style_text(alert: DialogObj) needs { DialogSys, std.mem.Arena } {
     DialogSys.layout(alert)
-    let .Some(root) = DialogSys.alert_content(DialogSys.window(alert)) else { return }
+    let .Some(alert_window) = DialogSys.window(alert) else { return }
+    let .Some(root) = DialogSys.alert_content(alert_window) else { return }
     let children = DialogSys.child_views(root)
     let heading = DialogSys.alert_heading(alert)
     let detail = DialogSys.alert_detail(alert)
@@ -346,7 +347,7 @@ priv fn dialog_add_cancel_action(alert: DialogObj, action_title: str) -> bool ne
     dialog_apply_font(action_button, CONTROL_FONT_SEMIBOLD)
     dialog_style_text(alert)
     DialogSys.set_key(action_button, dialog_nsstr(""))
-    let window = DialogSys.window(alert)
+    let .Some(window) = DialogSys.window(alert) else { return false }
     if window.raw == 0u64 { return false }
     let cancel_cell = DialogSys.cell(cancel_button)
     if cancel_cell == 0u64 { return false }

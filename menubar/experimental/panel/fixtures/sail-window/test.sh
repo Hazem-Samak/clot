@@ -12,7 +12,16 @@ mkdir "$stage"
 cp ../../dialog.blood ../../sail_dialog.blood ../../choice.blood ../../limits.blood inspect.m "$stage/"
 cp main.blood.in "$stage/main.blood"
 sed -e 's/, "IOKit"//' -e '/symbols: \[/a\
-            "fixture_inspect",
+            "fixture_inspect",\
+            "fixture_sail_app_new",\
+            "fixture_sail_window_new",\
+            "fixture_sail_reset",\
+            "fixture_sail_queue",\
+            "fixture_sail_queue_count",\
+            "fixture_sail_processed",\
+            "fixture_sail_wait_peeks",\
+            "fixture_sail_immediate_peeks",\
+            "fixture_note",
 ' -e '/macos: Link {/a\
             c_sources: ["inspect.m"]\
             c_flags: ["-fobjc-arc", "-Wall", "-Wextra", "-Werror"]
@@ -32,4 +41,4 @@ if grep -Eq ' _(IO|dlopen|notify_|proc_|sysctlbyname|Authorization|setuid|seteui
     exit 1
 fi
 "$work/fixture"
-echo "Offscreen Sailing status and Stop ($mode): passed"
+echo "Offscreen Sailing status, pump and Stop ($mode): passed"

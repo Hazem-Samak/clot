@@ -80,10 +80,17 @@ raises used different builds. The new route still needs a live trial.
 
 ### Automatic Sailing on AC
 
-**Experimental, tested offline only.** Lowering the saved limit may cause
-the Mac to use battery power while plugged in. macOS controls when the
-battery drains and when charging starts or stops. A cycle may never reach
-the lower threshold.
+**Experimental.** Lowering the saved limit can drain the battery while the
+Mac is plugged in. A cycle may end with the limit still at 80%. To change
+it, use **System Settings → Battery → Charging**.
+
+In a supervised trial of Preview 0.14.0 build 172 (`049a501`), the battery
+was already idle at 85%. Cancel left the setting unchanged. After Start,
+independent reads confirmed the saved limit and both macOS registrations
+changed to 80%. The battery began discharging on AC. Sailing stopped
+unexpectedly before reaching 80%. The owner restored 85% in Settings;
+the saved limit, both registrations and zero battery current were verified.
+The trial did not establish cutoff from below or automatic resumption.
 
 1. Keep the adapter connected. Close other charge managers and stop any
    guide. Open Preview with the battery between 80% and 85% and wait for
@@ -104,7 +111,9 @@ the lower threshold.
    Change the limit there yourself if needed.
 
 An outside edit, an unreadable source or an unconfirmed change ends
-automation. Clot checks the expected limit immediately before each request.
+automation. If the Sailing window closes unexpectedly after a change,
+check the saved limit before dismissing the recovery warning.
+Clot checks the expected limit immediately before each request.
 PowerUI cannot make the check and change atomic. An edit between them
 or a change away and back between samples may go undetected.
 

@@ -95,6 +95,14 @@ priv fn sail_abort(window: SailWindow, attempted: bool, reason: str) -> u8 needs
 }
 
 priv fn sail_stop_now(window: SailWindow, has_written: bool, saved: u8, parent: i32, recent: HoldStart, watch: PanelWatch) -> u8 needs { DialogSys, PanelSys, SafetySys, PowerCheckSys, ProbeSys, std.Unsafe } {
+    // Losing the controls is not proof of cancellation. Keep the recovery
+    // warning after any write if the Stop action never ran.
+    if !sail_stop_requested(window) {
+        let reason = if has_written {
+            "The Sailing window closed or stopped responding. Clot last verified a ${saved}% limit and won’t restore it automatically."
+        } else { "The Sailing window closed or stopped responding." }
+        return sail_abort(window, has_written, reason)
+    }
     if !has_written { return sail_no_change(window, "You stopped the cycle.") }
     // Stop can coincide with an outside edit, sleep or an adapter change.
     // Nothing more can be sent. Only report a clean exit after a fresh check.
@@ -102,7 +110,7 @@ priv fn sail_stop_now(window: SailWindow, has_written: bool, saved: u8, parent: 
         return sail_abort(window, true, "Clot couldn’t confirm the final limit when Sailing stopped.")
     }
     let code = if saved == SAIL_LOWER { SAIL_STOPPED_80_EXIT } else { SAIL_STOPPED_85_EXIT }
-    let detail = "Clot last read back ${saved}%. Stop leaves that setting in place. Reopen Clot on AC to check the current limit."
+    let detail = "The saved limit is ${saved}%. Reopen Clot on AC to check it. To change it, use System Settings → Battery → Charging."
     sail_finish(window, code, "Sailing stopped", detail)
 }
 

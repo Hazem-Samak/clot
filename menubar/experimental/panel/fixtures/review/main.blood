@@ -10,6 +10,7 @@ priv extern service DialogSys {
     fn finish(code: u8) = "fixture_finish";
     fn window() = "fixture_window";
     fn pump(wait: i32) -> i32 = "fixture_pump";
+    fn stop_requested() -> i32 = "fixture_stop_requested";
     fn close() = "fixture_close";
 }
 priv extern service PowerCheckSys {
@@ -40,6 +41,8 @@ priv fn show_notice(title: str, detail: str) needs { DialogSys } {
         DialogSys.notice(0)
     } else if title == "Check your charge limit" {
         DialogSys.notice(3)
+    } else if title == "Sailing stopped" && detail.contains("The Sailing window closed") {
+        DialogSys.notice(4)
     }
 }
 
@@ -67,6 +70,9 @@ priv fn open_sail() -> Option<SailWindow> needs { DialogSys } {
 }
 priv fn sail_active(window: SailWindow, wait: bool) -> bool needs { DialogSys } {
     window.visible && DialogSys.pump(if wait { 1i32 } else { 0i32 }) == 1
+}
+priv fn sail_stop_requested(window: SailWindow) -> bool needs { DialogSys } {
+    window.visible && DialogSys.stop_requested() == 1
 }
 priv fn sail_display(window: SailWindow, level: u8, saved: u8, verifying: bool) {}
 priv fn close_sail(window: SailWindow) needs { DialogSys } { DialogSys.close() }
@@ -98,7 +104,7 @@ pub fn main() -> u8 {
         }
         // Enter through the actual argument decoder, including malformed
         // requests that must fail before taking the lock or reading power.
-        for scenario in 104..134 {
+        for scenario in 104..137 {
             DialogSys.begin(scenario.to_i32(), 3)
             let .Some(code) = request_mode() else { return 3u8 }
             DialogSys.finish(code)

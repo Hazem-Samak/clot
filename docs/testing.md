@@ -15,7 +15,7 @@ Run the smallest relevant check while iterating:
 | CLI formatting and policy | `./menubar/build.sh --test cli` |
 | Picker and review models | `./menubar/build.sh --test panel` |
 | Preview controller, confirmation and automatic Sailing with fake services | `sh menubar/experimental/panel/fixtures/review/test.sh dev` |
-| Offscreen Sailing status and Stop action | `sh menubar/experimental/panel/fixtures/sail-window/test.sh dev` |
+| Offscreen Sailing status, event handling and Stop action | `sh menubar/experimental/panel/fixtures/sail-window/test.sh dev` |
 | Preview models, History, alerts and schedules | `./menubar/build.sh --test preview` |
 | Simulations | `./menubar/build.sh --test policy` |
 | Diagnostic and recovery models | `./menubar/build.sh --test controller` |
@@ -85,10 +85,13 @@ Keep the Mac awake and supervised. Skip the test if prerequisites fail.
 
 1. Cancel at confirmation. Check the unchanged setting independently.
 2. With approval, start one cycle. Record percent, AC state, charging
-   state, Battery Settings and registration before and after each request.
+   state, battery current, Battery Settings and registration before and
+   after each request. During the hold, switch apps and move the pointer
+   normally. Check that Sailing stays active and Stop remains available.
    Look for a saved 80% limit at the upper crossing and charging stopped;
    then a saved 85% limit at the lower crossing and charging resumed.
-   Stay connected. A matching setting alone cannot establish either outcome.
+   Stay connected. If the battery was already idle at 85%, record that
+   separately. Only a transition from charging can demonstrate cutoff.
 3. In a separately approved cancellation case, Stop while holding 80%.
    Check that no second request occurs and verify the last setting on AC.
    Check the final registration again on reopening Preview.
