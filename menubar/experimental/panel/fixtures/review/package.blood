@@ -4,6 +4,8 @@ Package {
     entry: "limitpanel.main"
     ffi: Ffi {
         symbols: [
+            "ClotFixtureArguments", "processInfo", "arguments", "count",
+            "objectAtIndex:", "length", "characterAtIndex:",
             "fixture_ac", "fixture_wait", "fixture_lock", "fixture_unlock",
             "fixture_load", "alarm",
             "objc_getClass",
@@ -30,7 +32,8 @@ Package {
             "CFNumberGetValue",
             "fixture_clock", "fixture_register", "fixture_check", "fixture_state", "fixture_cancel",
             "fixture_begin", "fixture_parent", "fixture_battery", "fixture_pick",
-            "fixture_confirm", "fixture_finish"
+            "fixture_confirm", "fixture_notice", "fixture_finish",
+            "fixture_sample", "fixture_window", "fixture_pump", "fixture_stop_requested", "fixture_close", "fixture_session"
         ]
         macos: Link {
             c_sources: ["fake.m"]

@@ -14,3 +14,9 @@ priv extern service PowerCheckSys {
 }
 
 priv fn consent_still_valid(parent: i32, opened: u64, watch: PanelWatch) -> bool { false }
+
+priv extern service DialogSys {
+    fn noop() -> i32 = "getpid";
+}
+@derive(Copy) priv struct SailPermit { invalid: bool }
+priv fn sail_current(parent: i32, opened: u64, watch: PanelWatch, permit: SailPermit, expected: u8, target: u8) -> bool { false }

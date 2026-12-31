@@ -241,8 +241,12 @@
             <p>
               80–100% on battery on Mac16,12 with macOS 27.3 (26C62). On AC, Clot checks
               macOS registration before offering 80% → 85% when charging has stopped at 80%.
-              Changes require confirmation. Clot can monitor an existing 75% limit on AC when
-              both readings agree. It cannot set 75%.
+              An opt-in 80–85% Sailing cycle can change the saved limit twice.
+              It may drain the battery on AC. Stop leaves the last limit saved.
+              After saving, reopen Clot on the same power source to verify the setting.
+              Clot can monitor an existing 75% limit on AC when
+              both readings agree. It cannot set 75%. During recovery, open the guide on AC
+              to check the saved limit without dismissing the warning.
             </p>
           </li>
         </ul>
@@ -414,8 +418,9 @@ cd clot
               </li>
               <li>
                 <strong>Charge control is experimental:</strong> private PowerUI can change;
-                a saved limit can outlive Clot; the current AC review still needs a live trial; 100% is
-                simulated only.
+                a saved limit can outlive Clot. In a Sailing trial, charging resumed at 80%
+                after Clot restored the 85% limit. Preview timed out before it detected the
+                restart. The separate AC review still needs testing. The 100% option is simulated only.
               </li>
               <li>
                 <strong>Known gaps:</strong> built-in Launch at Login failed on the tested ad-hoc build;

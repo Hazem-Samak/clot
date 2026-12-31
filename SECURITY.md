@@ -48,9 +48,16 @@ File checks cannot protect against every same-user edit or a compromised Mac.
 
 Only Preview bundles the unprivileged limit panel and registration reader.
 The panel depends on private macOS behavior restricted to the tested host.
-A confirmed setting can persist after quit. An uncertain reply can mean that
-a change took effect. Check the setting independently before acknowledging
-the warning; avoid retrying or deleting the marker. Follow the
+A confirmed setting can persist after quit. Reopen the popover on the
+same power source to verify the saved value. On AC, Preview also requires
+matching macOS registration.
+One explicit [Sailing confirmation](docs/charge-management.md#automatic-sailing-on-ac)
+can authorize two saved-limit changes on AC. Stop revokes future requests.
+It leaves the last setting in place, and a pending change may still complete.
+An uncertain reply can mean that a change took effect. The read-only
+comparison in the recovery guide never clears the marker. Check Battery
+Settings before acknowledging the warning. Avoid retrying or deleting
+the marker. Follow the
 [recovery guide](docs/charge-management.md#if-a-change-is-unconfirmed).
 
 Treat unexpected prompts, elevation, changes without confirmation, identifier

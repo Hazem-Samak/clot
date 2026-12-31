@@ -24,6 +24,12 @@ enum {
     AcMax99, AcMax101, AcMax80,
     AcNoDescription, AcBadDescription, AcEmptyList, AcExtraSource, AcNoList, AcBadList,
     AcNoSnapshot,
+    // Sailing samples cover every integer level 0..100 with charging false
+    // then true, so threshold up/down transitions are exact.
+    AcSailFirst,
+    AcSailLast = AcSailFirst + 201,
+    AcBadChargingString, AcUnknownProvider, AcUnknownState,
+    AcNegativeCurrent, AcCurrent101, AcChargingChargedTrue,
     Count
 };
 
@@ -31,6 +37,9 @@ static uint32_t scenario, snapshots;
 static CFMutableDictionaryRef snapshot;
 
 static int is_ac_scenario(void) { return scenario >= AcValid80; }
+static int is_sail_range(void) { return scenario >= AcSailFirst && scenario <= AcSailLast; }
+static int sail_level(void) { return (int)((scenario - AcSailFirst) / 2); }
+static int sail_charging(void) { return (int)((scenario - AcSailFirst) % 2); }
 
 static CFNumberRef make_number(CFNumberType type, int64_t v) {
     switch (type) {
@@ -100,10 +109,14 @@ static void set_ac_current_capacity(CFMutableDictionaryRef d) {
         case AcFloatCurrent: value = make_number(kCFNumberFloat64Type, 80); break;
         case AcFloat32Current: value = make_number(kCFNumberFloat32Type, 80); break;
         case AcWrongCurrent: value = make_number(kCFNumberSInt64Type, 81); break;
+        case AcNegativeCurrent: value = make_number(kCFNumberSInt64Type, -1); break;
+        case AcCurrent101: value = make_number(kCFNumberSInt64Type, 101); break;
         case AcValid85: value = make_number(kCFNumberSInt32Type, 85); break;
         case AcValid90: value = make_number(kCFNumberSInt16Type, 90); break;
         case AcValid95: value = make_number(kCFNumberSInt8Type, 95); break;
-        default: value = make_number(kCFNumberSInt64Type, 80); break;
+        default:
+            value = make_number(kCFNumberSInt64Type, is_sail_range() ? sail_level() : 80);
+            break;
     }
     assert(value);
     CFDictionarySetValue(d, CFSTR("Current Capacity"), value);
@@ -146,6 +159,7 @@ static void build_ac_dictionary(CFMutableDictionaryRef d) {
         if (scenario == AcBadState) value = (CFTypeRef)wrong;
         else if (scenario == AcMismatchDictBattery) value = (CFTypeRef)CFSTR("Battery Power");
         else if (scenario == AcMismatchDictUPS) value = (CFTypeRef)CFSTR("UPS Power");
+        else if (scenario == AcUnknownState) value = (CFTypeRef)CFSTR("Unknown Power");
         else value = (CFTypeRef)CFSTR("AC Power");
         CFDictionarySetValue(d, CFSTR("Power Source State"), value);
     }
@@ -159,7 +173,10 @@ static void build_ac_dictionary(CFMutableDictionaryRef d) {
     if (scenario != AcMissingCharging) {
         CFTypeRef value;
         if (scenario == AcBadCharging) value = (CFTypeRef)wrong;
-        else if (scenario == AcCharging) value = (CFTypeRef)kCFBooleanTrue;
+        else if (scenario == AcBadChargingString) value = (CFTypeRef)CFSTR("true");
+        else if (scenario == AcCharging || scenario == AcChargingChargedTrue ||
+                 (is_sail_range() && sail_charging() == 1))
+            value = (CFTypeRef)kCFBooleanTrue;
         else value = (CFTypeRef)kCFBooleanFalse;
         CFDictionarySetValue(d, CFSTR("Is Charging"), value);
     }
@@ -169,6 +186,7 @@ static void build_ac_dictionary(CFMutableDictionaryRef d) {
             CFDictionarySetValue(d, CFSTR("Is Charged"), kCFBooleanFalse);
             break;
         case AcChargedTrue:
+        case AcChargingChargedTrue:
             CFDictionarySetValue(d, CFSTR("Is Charged"), kCFBooleanTrue);
             break;
         case AcChargedWrongTypeNumber: {
@@ -233,6 +251,7 @@ CFTypeRef IOPSGetProvidingPowerSourceType(CFTypeRef info) {
         switch (scenario) {
             case AcMismatchProviderBattery: return CFSTR("Battery Power");
             case AcProviderUPS: return CFSTR("UPS Power");
+            case AcUnknownProvider: return CFSTR("Unknown Power");
             case AcProviderWrongType: return (CFTypeRef)kCFBooleanTrue;
             case AcProviderMissing: return NULL;
             default: return CFSTR("AC Power");
@@ -281,4 +300,25 @@ void fixture_finish(void) {
     assert(snapshots == 1);
     if (snapshot) CFRelease(snapshot);
     snapshot = NULL;
+}
+
+// 1 when the scenario is a fully valid AC sailing sample, with exact level
+// and charging flag; 0 for every interrupted, missing, unknown or invalid one.
+int fixture_sail_expected(uint32_t index, int *level, int *charging) {
+    if (index >= Count) return 0;
+    if (index >= AcSailFirst && index <= AcSailLast) {
+        uint32_t offset = index - AcSailFirst;
+        *level = (int)(offset / 2);
+        *charging = (int)(offset % 2);
+        return 1;
+    }
+    switch (index) {
+        case AcValid80: *level = 80; *charging = 0; return 1;
+        case AcValid85: *level = 85; *charging = 0; return 1;
+        case AcValid90: *level = 90; *charging = 0; return 1;
+        case AcValid95: *level = 95; *charging = 0; return 1;
+        case AcCharging: *level = 80; *charging = 1; return 1;
+        case AcWrongCurrent: *level = 81; *charging = 0; return 1;
+        default: return 0;
+    }
 }

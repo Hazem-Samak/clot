@@ -4,7 +4,7 @@ Package {
     entry: "limitpanel.main"
     ffi: Ffi {
         symbols: [
-            "fixture_count", "fixture_start", "fixture_finish",
+            "fixture_count", "fixture_start", "fixture_finish", "fixture_sail_expected",
             "IOPSCopyPowerSourcesInfo", "IOPSGetProvidingPowerSourceType",
             "IOPSCopyPowerSourcesList", "IOPSGetPowerSourceDescription",
             "CFArrayGetTypeID", "CFArrayGetCount", "CFArrayGetValueAtIndex",

@@ -44,8 +44,19 @@ the upgrade backup. It leaves exports and charge-review warnings alone.
 
 Use ⌘I for the charging guide. On the supported Mac, select a value on
 battery with the picker or ⌘1–⌘5. A selection still needs review and
-confirmation. On AC the only offered change is a guarded 80% → 85% review
-after charging has stopped at 80%. The 100% choice is simulation-tested
+confirmation. After saving, [stay on battery and reopen the popover](../docs/charge-management.md#change-a-limit-on-battery)
+to verify the saved value before reconnecting power.
+
+On AC, a checked 85% setting can offer [one automatic Sailing cycle](../docs/charge-management.md#automatic-sailing-on-ac)
+between 80% and 85%. It may drain the battery while plugged in. Stop leaves
+the last limit saved. In a [supervised trial](../docs/charge-management.md#supervised-sailing-results)
+charging resumed at 80%, but Clot missed the confirmation. Check the saved
+value before responding to a warning.
+
+Preview also offers a guarded 80% → 85% review
+after charging has stopped at 80%. After saving 85% on AC, stay plugged
+in and reopen Clot to finish checking the registration. Keep the popover
+open until the result appears. The 100% choice is simulation-tested
 only. For a one-time full charge look for **Charge to Full Now** in macOS.
 
 On AC, open or refresh the popover to compare 75% or an 80–95% setting with
@@ -62,8 +73,10 @@ can outlive Clot. Neither reading establishes where charging will stop.
 
 If a change is unconfirmed, check **System Settings → Battery → Charging**
 and follow the [recovery steps](../docs/charge-management.md#if-a-change-is-unconfirmed).
-The warning survives restart. **I Checked the Limit…** acknowledges your
-check; it never writes the setting. Avoid repeating an uncertain change.
+The warning survives restart. On AC, use **⌘I → Check saved limit** to
+[compare readings](../docs/charge-management.md#compare-readings-during-recovery)
+without dismissing it. **I Checked the Limit…** acknowledges your own
+check in Battery Settings. Avoid repeating an uncertain change.
 
 ### Time to your saved limit
 

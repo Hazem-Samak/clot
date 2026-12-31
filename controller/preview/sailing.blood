@@ -1,0 +1,331 @@
+namespace limitpanel
+
+// Opt-in single AC Sailing cycle for the ClotLimit panel. The
+// controller owns confirmation, one visible Stop window and at most two saved
+// limit changes: 85% -> 80% at the upper threshold and 80% -> 85% at the lower
+// one. Physical charging is observed separately from saved-limit readback.
+// Stop leaves the last saved limit in place. Failures never retry or restore.
+
+priv const SAIL_UPPER: u8 = 85u8
+priv const SAIL_LOWER: u8 = 80u8
+priv const SAIL_WINDOW_NS: u64 = 7_200_000_000_000u64
+// macOS can take a minute to publish its next battery update. Leave time
+// for another five-second sample without extending the overall session.
+priv const SAIL_SETTLE_NS: u64 = 90_000_000_000u64
+priv const SAIL_SAMPLE_NS: u64 = 5_000_000_000u64
+priv const SAIL_STALE_GAP_NS: u64 = 15_000_000_000u64
+priv const SAIL_STOPPED_80_EXIT: u8 = 7u8
+priv const SAIL_STOPPED_85_EXIT: u8 = 8u8
+priv const SAIL_UNCERTAIN_EXIT: u8 = 1u8
+
+/// One Sailing authorization bound to the visible Stop window and the clock
+/// pair captured with the fresh sample that opened this write. The recent pair
+/// detects sleep or a stale gap immediately before the setter call.
+priv struct SailPermit {
+    window: SailWindow
+    recent: HoldStart
+}
+
+@derive(Copy, Eq)
+priv enum SailPhase {
+    WaitUpper
+    SettleStopped
+    HoldLower
+    SettleResumed
+}
+
+priv fn sail_clock_valid(clock: HoldStart) -> bool {
+    clock.elapsed != 0u64 && clock.awake != 0u64
+}
+
+/// The overall bound is monotonic elapsed time, so sleep counts toward two hours.
+priv fn sail_within_window(started: HoldStart, now: HoldStart) -> bool {
+    if !sail_clock_valid(started) || !sail_clock_valid(now) { return false }
+    if now.elapsed < started.elapsed || now.awake < started.awake { return false }
+    now.elapsed - started.elapsed < SAIL_WINDOW_NS
+}
+
+/// Adjacent samples must be continuous and not older than the stale-gap bound.
+priv fn sail_adjacent_ok(prev: HoldStart, now: HoldStart) -> bool {
+    if !uninterrupted(prev, now) { return false }
+    if now.elapsed < prev.elapsed { return false }
+    now.elapsed - prev.elapsed <= SAIL_STALE_GAP_NS
+}
+
+priv fn sail_start_level_ok(level: u8) -> bool {
+    level >= SAIL_LOWER && level <= SAIL_UPPER
+}
+
+/// The AC threshold that authorizes each persistent saved-limit change.
+priv fn sail_threshold_met(expected: u8, target: u8, sample: SailSample) -> bool {
+    if expected == SAIL_UPPER && target == SAIL_LOWER {
+        return sample.level >= SAIL_UPPER
+    }
+    if expected == SAIL_LOWER && target == SAIL_UPPER {
+        return sample.level <= SAIL_LOWER && !sample.charging
+    }
+    false
+}
+
+priv fn sail_watch_clear(watch: PanelWatch) -> bool needs { PanelSys } {
+    source_change_check_clear(watch.token) && full_signal_clear(watch.full, false)
+}
+
+priv fn sail_detail_no_change(reason: str) -> str {
+    "Clot made no change. ${reason}"
+}
+
+priv fn sail_notice_no_window(reason: str) -> u8 needs { DialogSys, std.Unsafe } {
+    show_notice("Sailing stopped", sail_detail_no_change(reason))
+    0u8
+}
+
+priv fn sail_finish(window: SailWindow, code: u8, title: str, detail: str) -> u8 needs { DialogSys, std.Unsafe } {
+    close_sail(window)
+    show_notice(title, detail)
+    code
+}
+
+priv fn sail_no_change(window: SailWindow, reason: str) -> u8 needs { DialogSys, std.Unsafe } {
+    sail_finish(window, 0u8, "Sailing stopped", sail_detail_no_change(reason))
+}
+
+priv fn sail_abort(window: SailWindow, attempted: bool, reason: str) -> u8 needs { DialogSys, std.Unsafe } {
+    if !attempted { return sail_no_change(window, reason) }
+    let detail = "${reason} Check System Settings → Battery → Charging before making another change. Clot won’t retry."
+    sail_finish(window, SAIL_UNCERTAIN_EXIT, "Check your charge limit", detail)
+}
+
+priv fn sail_timeout_reason(saved: u8) -> str {
+    let change = if saved == SAIL_LOWER { "stopped" } else { "resumed" }
+    "Clot verified a saved limit of ${saved}%, but couldn’t confirm that charging ${change} within 90 seconds."
+}
+
+priv fn sail_stop_now(window: SailWindow, has_written: bool, saved: u8, parent: i32, recent: HoldStart, watch: PanelWatch) -> u8 needs { DialogSys, PanelSys, SafetySys, PowerCheckSys, ProbeSys, std.Unsafe } {
+    // Losing the controls is not proof of cancellation. Keep the recovery
+    // warning after any write if the Stop action never ran.
+    if !sail_stop_requested(window) {
+        let reason = if has_written {
+            "The Sailing window closed or stopped responding. Clot last verified a ${saved}% limit and won’t restore it automatically."
+        } else { "The Sailing window closed or stopped responding." }
+        return sail_abort(window, has_written, reason)
+    }
+    if !has_written { return sail_no_change(window, "You stopped the cycle.") }
+    // Stop can coincide with an outside edit, sleep or an adapter change.
+    // Nothing more can be sent. Only report a clean exit after a fresh check.
+    if bounded_read() != .Some(saved) || !sail_continuous(parent, recent, watch) {
+        return sail_abort(window, true, "Clot couldn’t confirm the final limit when Sailing stopped.")
+    }
+    let code = if saved == SAIL_LOWER { SAIL_STOPPED_80_EXIT } else { SAIL_STOPPED_85_EXIT }
+    let detail = "The saved limit is ${saved}%. Reopen Clot on AC to check it. To change it, use System Settings → Battery → Charging."
+    sail_finish(window, code, "Sailing stopped", detail)
+}
+
+/// Last pre-setter guard for a Sailing write. It pumps Stop, verifies the
+/// session, source/full signals, strict AC threshold, fresh sample deadline,
+/// adjacent dual-clock continuity and the original two-hour window.
+priv fn sail_current(
+    parent: i32,
+    opened: u64,
+    watch: PanelWatch,
+    permit: SailPermit,
+    expected: u8,
+    target: u8,
+) -> bool needs { DialogSys, PanelSys, SafetySys, PowerCheckSys, std.Unsafe } {
+    if !sail_pair_allowed(expected, target) { return false }
+    if !sail_active(permit.window, false) { return false }
+    if !session_safe(parent) || !host_supported() { return false }
+    if !source_change_check_clear(watch.token) || !full_signal_clear(watch.full, false) { return false }
+    let sample = match sail_sample() {
+        .Some(value) => value,
+        .None => return false,
+    }
+    if !sail_threshold_met(expected, target, sample) || !sail_active(permit.window, false) || !sail_watch_clear(watch) { return false }
+    let now = hold_clock()
+    if !sail_clock_valid(now) || !sail_clock_valid(watch.started) || !sail_clock_valid(permit.recent) {
+        return false
+    }
+    if opened != permit.recent.elapsed || !fresh_consent(opened, now.elapsed) { return false }
+    if !sail_adjacent_ok(permit.recent, now) { return false }
+    sail_within_window(watch.started, now)
+}
+
+/// The controller invokes this immediately after both saved readbacks. Use
+/// adjacent clock pairs: the raw uptime clock can drift over a long session.
+priv fn sail_continuous(parent: i32, recent: HoldStart, watch: PanelWatch) -> bool needs { PanelSys, SafetySys, PowerCheckSys, std.Unsafe } {
+    if !session_safe(parent) || !host_supported() || sail_sample().is_none() { return false }
+    let now = hold_clock()
+    sail_adjacent_ok(recent, now) && sail_within_window(watch.started, now) && sail_watch_clear(watch)
+}
+
+priv fn run_sail(parent: i32, request: ReviewRequest, watch: PanelWatch) -> u8 needs { PanelSys, SafetySys, PowerCheckSys, ProbeSys, DialogSys, std.Unsafe } {
+    if !sail_request(request) { return REQUEST_FAIL_CODE }
+    let start_before = hold_clock()
+    if !sail_clock_valid(start_before) || !sail_clock_valid(watch.started) {
+        return sail_notice_no_window("The session clock was unavailable.")
+    }
+    if !session_safe(parent) || !host_supported() {
+        return sail_notice_no_window("Clot could not verify this session or Mac.")
+    }
+    if !sail_within_window(watch.started, start_before) || !uninterrupted(watch.started, start_before) {
+        return sail_notice_no_window("The session expired or sleep interrupted it.")
+    }
+    if !fresh_consent(request.opened, start_before.elapsed) {
+        return sail_notice_no_window("The request expired before confirmation.")
+    }
+    if !sail_watch_clear(watch) {
+        return sail_notice_no_window("A power source or full-charge signal changed before starting.")
+    }
+    let saved_first = match bounded_read() {
+        .Some(value) => value,
+        .None => return sail_notice_no_window("Clot could not read the saved limit."),
+    }
+    if saved_first != SAIL_UPPER {
+        return sail_notice_no_window("The saved limit is not 85%.")
+    }
+    let sample_first = match sail_sample() {
+        .Some(value) => value,
+        .None => return sail_notice_no_window("Clot could not verify AC power and battery state."),
+    }
+    if !sail_start_level_ok(sample_first.level) {
+        return sail_notice_no_window("Clot needs AC power with the battery between 80% and 85%.")
+    }
+    let before_confirm = hold_clock()
+    if !sail_clock_valid(before_confirm) || !sail_within_window(watch.started, before_confirm) ||
+        !uninterrupted(start_before, before_confirm) ||
+        !fresh_consent(request.opened, before_confirm.elapsed) ||
+        !session_safe(parent) || !host_supported() || !sail_watch_clear(watch) {
+        return sail_notice_no_window("The request expired or conditions changed before confirmation.")
+    }
+    if !confirm_sail() { return 0u8 }
+    let after_confirm = hold_clock()
+    if !sail_clock_valid(after_confirm) || !sail_within_window(watch.started, after_confirm) ||
+        !uninterrupted(before_confirm, after_confirm) ||
+        !fresh_consent(request.opened, after_confirm.elapsed) {
+        return sail_notice_no_window("The request expired or sleep interrupted confirmation.")
+    }
+    if !session_safe(parent) || !host_supported() || !sail_watch_clear(watch) {
+        return sail_notice_no_window("Conditions changed during confirmation.")
+    }
+    let saved_confirm = match bounded_read() {
+        .Some(value) => value,
+        .None => return sail_notice_no_window("Clot could not read the saved limit."),
+    }
+    if saved_confirm != SAIL_UPPER {
+        return sail_notice_no_window("The saved limit changed outside Clot.")
+    }
+    let sample_confirm = match sail_sample() {
+        .Some(value) => value,
+        .None => return sail_notice_no_window("Clot could not verify AC power and battery state."),
+    }
+    if !sail_start_level_ok(sample_confirm.level) {
+        return sail_notice_no_window("Clot needs AC power with the battery between 80% and 85%.")
+    }
+    let open_clock = hold_clock()
+    if !sail_clock_valid(open_clock) || !sail_within_window(watch.started, open_clock) ||
+        !uninterrupted(after_confirm, open_clock) ||
+        !fresh_consent(request.opened, open_clock.elapsed) ||
+        !session_safe(parent) || !host_supported() || !sail_watch_clear(watch) {
+        return sail_notice_no_window("The request expired or conditions changed before starting.")
+    }
+    let window = match open_sail() {
+        .Some(found) => found,
+        .None => return sail_notice_no_window("Clot could not open the Sailing window."),
+    }
+
+    let phase = SailPhase.WaitUpper
+    let saved = SAIL_UPPER
+    let sample = sample_confirm
+    let settle_start = 0u64
+    let last_clock = open_clock
+    let last_sample_at = open_clock.elapsed
+    sail_display(window, sample.level, saved, false)
+
+    loop {
+        // Only these two phases can request a transition. A successful
+        // request leaves its phase permanently; every failure ends the run.
+        let lower = phase == .WaitUpper && sample.level >= SAIL_UPPER
+        let raise = phase == .HoldLower && sample.level <= SAIL_LOWER && !sample.charging
+        if lower || raise {
+            let target = if lower { SAIL_LOWER } else { SAIL_UPPER }
+            let permit = SailPermit { window, recent: last_clock }
+            let intent = sail_intent(saved, target, parent, last_clock.elapsed, watch, move permit)
+            let result = execute_charge(mut intent)
+            if result != .Changed {
+                if result == .Unavailable && !sail_active(window, false) {
+                    return sail_stop_now(window, raise, saved, parent, last_clock, watch)
+                }
+                return sail_abort(window, phase != .WaitUpper || result == .Unconfirmed,
+                    if result == .Conflict { "The saved limit changed outside Clot." }
+                    else if result == .Unconfirmed { "Clot couldn’t verify the change." }
+                    else { "Clot stopped before sending the request." })
+            }
+            saved = target
+            phase = if lower { SailPhase.SettleStopped } else { SailPhase.SettleResumed }
+            let post = hold_clock()
+            if !sail_adjacent_ok(last_clock, post) || !sail_within_window(watch.started, post) {
+                return sail_abort(window, true, "The change was interrupted.")
+            }
+            settle_start = post.elapsed
+            last_clock = post
+            last_sample_at = post.elapsed
+            sail_display(window, sample.level, saved, true)
+        }
+
+        let active = sail_active(window, true)
+        let now = hold_clock()
+        let wrote = phase != .WaitUpper
+        if !sail_within_window(watch.started, now) || !sail_adjacent_ok(last_clock, now) {
+            return sail_abort(window, wrote, "Sailing timed out or was interrupted by sleep or a gap in readings.")
+        }
+        last_clock = now
+        if !sail_watch_clear(watch) {
+            return sail_abort(window, wrote, "A power source or full-charge signal changed.")
+        }
+        if !active { return sail_stop_now(window, wrote, saved, parent, now, watch) }
+        let settling = phase == .SettleStopped || phase == .SettleResumed
+        if settling && now.elapsed - settle_start >= SAIL_SETTLE_NS {
+            return sail_abort(window, true, sail_timeout_reason(saved))
+        }
+        if now.elapsed - last_sample_at < SAIL_SAMPLE_NS { continue }
+        if !session_safe(parent) || !host_supported() {
+            return sail_abort(window, wrote, "Clot lost the original session.")
+        }
+        if bounded_read() != .Some(saved) {
+            return sail_abort(window, wrote, "The saved limit changed or couldn’t be read.")
+        }
+        let .Some(fresh) = sail_sample() else {
+            return sail_abort(window, wrote, "Clot couldn’t verify AC power and battery state.")
+        }
+        let after = hold_clock()
+        if !sail_within_window(watch.started, after) || !sail_adjacent_ok(now, after) ||
+            after.elapsed - last_sample_at > SAIL_STALE_GAP_NS || !sail_watch_clear(watch) {
+            return sail_abort(window, wrote, "The charging check was interrupted or took too long.")
+        }
+        if settling && after.elapsed - settle_start >= SAIL_SETTLE_NS {
+            return sail_abort(window, true, sail_timeout_reason(saved))
+        }
+        if !sail_active(window, false) { return sail_stop_now(window, wrote, saved, parent, after, watch) }
+        last_clock = after
+        last_sample_at = after.elapsed
+        sample = fresh
+        match phase {
+            .WaitUpper => {}
+            .SettleStopped => {
+                if !sample.charging { phase = SailPhase.HoldLower }
+            }
+            .HoldLower => {
+                if sample.charging {
+                    return sail_abort(window, true, "Charging resumed before Clot requested 85%.")
+                }
+            }
+            .SettleResumed => {
+                if sample.charging {
+                    return sail_finish(window, SAIL_STOPPED_85_EXIT, "Sailing cycle complete",
+                        "Clot saved 85% and observed charging resume on AC. Reopen Clot on AC to check the saved limit and registration.")
+                }
+            }
+        }
+        sail_display(window, sample.level, saved, phase == .SettleStopped || phase == .SettleResumed)
+    }
+}

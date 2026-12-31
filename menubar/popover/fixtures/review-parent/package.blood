@@ -1,0 +1,26 @@
+Package {
+    name: "clot"
+    version: "0.0.0"
+    entry: "clot.main"
+    ffi: Ffi {
+        symbols: [
+            "fixture_reset", "fixture_set_now", "fixture_set_marker",
+            "fixture_set_clear_fail", "fixture_marker_present", "fixture_marker_owned",
+            "fixture_task_new", "fixture_task_set", "fixture_task_released",
+            "fixture_task_running", "fixture_termination_status", "fixture_set_shown",
+            "fixture_set_launch", "fixture_launch_count", "fixture_launch_kind",
+            "fixture_schedule_count", "fixture_scheduled_task", "fixture_cancel_count",
+            "fixture_update_count", "fixture_release_count", "fixture_clear1_calls",
+            "fixture_launch", "fixture_update", "fixture_platform_ptr",
+            "fixture_clock", "fixture_release", "fixture_sel_register",
+            "fixture_base_class", "fixture_shown", "fixture_exit_reason",
+            "fixture_review_pending", "fixture_review_finish",
+            "fixture_cancel_timer", "fixture_schedule", "fixture_noop"
+        ]
+        macos: Link {
+            c_sources: ["fake.c"]
+            c_flags: ["-UNDEBUG", "-Wall", "-Wextra", "-Werror"]
+        }
+    }
+    toolchain: "0.0.28"
+}

@@ -8,14 +8,32 @@ adds optional controls. These results apply to Mac16,12, arm64, macOS 27.3
 | Goal | What works today | What needs verification |
 | --- | --- | --- |
 | Hold a limit after quitting | macOS retains the native setting. Separate trials observed charging stopped at 75%, 80% and 85%. | Repeatability, prolonged holds, restart and other settings. |
-| Change a limit | Review an edit on battery, or check 80% → 85% on AC when offered. | Live verification of the new AC review and other AC transitions. |
-| Pick two thresholds | [Guided Sailing](../menubar/README.md#charging-sessions) estimates time to a threshold and flags lower saved limits on AC. Plug-in and unplug reminders remain independent. | Automatic pause/resume, including below 80%. |
+| Change a limit | Review an edit on battery, or check 80% → 85% on AC when offered. Reopen on the same power source to verify. | Live verification of both review paths and other AC transitions. |
+| Sail between two thresholds | [Experimental 80–85% Sailing](#automatic-sailing-on-ac) changed both limits and charging resumed on AC in a supervised trial. [Guided Sailing](../menubar/README.md#charging-sessions) supports other ranges manually. | In-app confirmation of a full cycle, mid-cycle Stop and recovery from interruption. |
 | Charge to full once | Use the macOS battery menu's **Charge to Full Now** when offered. | An in-app override with verified expiration. Choosing 100% in the picker changes the saved target and has only been simulated. |
 | Watch heat | Temperature display, optional charging alerts and a warning in the open popover. | Reliable pause and recovery under thermal pressure. |
 | Estimate time to the limit | The preview projects the recent charging rate to a checked 75% or 80–95% setting. See [time to your saved limit](../menubar/README.md#time-to-your-saved-limit). | Accuracy across adapters, changing loads and charging slowdowns. |
 | Plan charging | Three recurring [guided sessions](../menubar/README.md#scheduled-sessions), three [scheduled reminders](../menubar/README.md#schedules) and a separate [Charge Reminder](../menubar/README.md#charge-reminder) with an optional goal. | Live guide timing and scheduled changes to physical charging. |
 | Discharge while plugged in | The manual Discharge guide estimates time to the reserve on battery. Lowering a saved limit can affect battery use on AC. | A separately owned session with a safe floor, expiry and confirmed stop. |
 | Explain charging above the limit | The preview guide (⌘I) explains possible causes and how to check the saved setting. | Clot cannot identify a calibration cycle or initiate one. |
+
+### Change a limit on battery
+
+Disconnect the charger and any powered dock. Open Preview and choose
+80%, 85%, 90% or 95%, then **Review…**. Check the proposed change before
+confirming. The 100% choice changes the persistent setting and has only
+been tested in simulation. Clot cannot select 75%.
+
+**After saving, stay on battery and reopen the popover.** Keep it open
+until the reading appears. The panel checks the saved value twice after
+the request. On reopen, a new reader checks it twice again. The result
+must match your selection before Clot removes the pending review marker.
+If you connect power, quit or close the popover during verification,
+[check Battery Settings](#if-a-change-is-unconfirmed) before another edit.
+
+This checks the saved setting. macOS can withdraw its registration on
+battery. To compare an 80–95% setting with registration, connect power
+after verification and refresh (⌘R). Check charging behavior separately.
 
 ### Check 80% → 85% on AC
 
@@ -34,8 +52,16 @@ sources reporting AC, no charging, 80 of 100 capacity and the expected
 PowerUI setting. It checks again after ten seconds, around confirmation
 and immediately before the single setter call. The check expires within
 30 seconds of the first observation and never extends the original
-one-minute deadline. A second clock checks for time asleep. The panel
-reads the saved setting back with a new client.
+one-minute deadline. A second clock checks for time asleep. After asking
+macOS to save the limit, the panel checks the response and reads the
+setting with two new PowerUI clients. It never repeats the request.
+
+**After setting 85% on AC, stay plugged in and reopen Clot.** Leave the
+popover open while it checks the saved value, macOS registration and
+the saved value again. All three must agree at 85% before Clot retires
+the review marker. A delayed registration can leave a warning even if
+the change worked. If the check fails or you quit before finishing,
+[check the setting independently](#if-a-change-is-unconfirmed).
 
 The lock covers one executable. The process scan is best effort across
 copies and other managers. Neither can prevent an outside edit between
@@ -52,13 +78,71 @@ reacquisition were checked separately. These checks did not exercise a
 power transition, confirmation or write. The two earlier supervised
 raises used different builds. The new route still needs a live trial.
 
+### Automatic Sailing on AC
+
+**Experimental.** Lowering the saved limit can drain the battery while the
+Mac is plugged in. A cycle may end with the limit still at 80%. To change
+it, use **System Settings → Battery → Charging**.
+
+1. Keep the adapter connected. Close other charge managers and stop any
+   guide. Open Preview with the battery between 80% and 85% and wait for
+   **Saved 85% · macOS 85%**.
+2. Choose **Sail 80–85%…** and review the consequences. Cancel is the
+   default. Starting authorizes one cycle lasting at most two hours.
+3. At the first reading of 85% or higher, Clot requests a saved 80% limit.
+   It checks the saved value and waits for macOS to report charging stopped.
+   At 80% or below, while stopped, it requests 85%. It checks the saved
+   value again and waits to see charging resume before reporting completion.
+   Each change allows up to 90 seconds for macOS to report the expected
+   charging state. Waiting never repeats the change or extends the cycle.
+4. Choose **Stop** to end the cycle early. Click the menu bar icon to
+   bring the Sailing window forward. A request already in progress
+   can finish. **Stopping leaves the last saved limit in place**, which
+   may be 80%. Quitting, sleeping or disconnecting power won't restore 85%.
+   Clot never restarts the cycle on its own.
+5. Reopen Preview on AC to verify the last saved value and registration.
+   If interrupted or uncertain, [check Battery Settings](#if-a-change-is-unconfirmed).
+   Change the limit there yourself if needed.
+
+An outside edit, an unreadable source or an unconfirmed change ends
+automation. If the Sailing window closes unexpectedly after a change,
+check the saved limit before dismissing the recovery warning.
+Clot checks the expected limit immediately before each request.
+PowerUI cannot make the check and change atomic. An edit between them
+or a change away and back between samples may go undetected.
+
+#### Supervised Sailing results
+
+Both trials began on AC with the battery already idle at 85%.
+
+- **Build 172 (`049a501`):** Cancel left 85% unchanged. After Start, the
+  saved limit and both macOS registrations changed to 80%. The battery
+  began discharging. Sailing stopped unexpectedly before reaching 80%.
+  The owner restored 85% in Settings. Independent checks confirmed both
+  registrations, the saved value and zero current.
+- **Build 173 (`61b2b24`):** Clot saved 80% and the battery fell from 85%
+  to 80% in about 38 minutes. Clot then saved 85% automatically. Both
+  macOS registrations matched at each change. The next battery update
+  showed charging at 80% (+1,765 mA), confirmed by another update
+  (+1,666 mA). Clot timed out before it collected that first positive
+  reading, so it kept the warning. With the panel closed, the battery
+  rose to 85% on AC. Two updates a minute apart showed charging stopped
+  at 85% with zero current. The saved limit and both registrations still
+  read 85%. The warning cleared after the owner acknowledged the limit.
+
+The two battery updates on either side of the restart were a minute apart.
+An offline replay reproduced the timeout and passed with the longer
+observation window. A successful completion notice and the final in-app
+comparison still need supervised verification.
+
 ### How Preview checks a limit
 
 On AC, Preview checks 75%, 80%, 85%, 90% and 95% automatically when you open
 the popover or refresh (⌘R). **Saved 85% · macOS 85%** means the saved
 value was stable across the registration check and both sources agree.
-Clot uses this result for limit estimates and reminders. Only an eligible
-80% setting can lead to an AC review.
+Clot uses this result for limit estimates and reminders. A checked 80%
+setting can lead to the one-time AC review and a checked 85% setting
+can offer the separate Sailing confirmation.
 It hides the macOS time to full while displaying a checked lower limit.
 The ordinary battery picker uses the saved value because registration
 can disappear on battery. Refresh after a source change, stale observation
@@ -227,16 +311,32 @@ directly. Check that the limit is what you want. Close any other Clot windows
 reviewing a change. In the popover choose **I Checked the Limit…**, then
 confirm. Cancel keeps the warning. Open the popover again for a fresh reading.
 
-The popover hides the percentage and stops limit reads and reviews during
-recovery. Refresh still updates battery readings. Neither relaunch nor
-**Clear History** clears the warning. Clot relies on your confirmation and
-cannot tell what you checked in macOS. Acknowledging never writes, retries
-or restores a limit.
+#### Compare readings during recovery
+
+On the supported Mac, connect power, open the charging guide (⌘I) and
+choose **Check saved limit**. Keep the popover open during the check.
+This compares the saved value with the macOS registration, then reads
+the saved value again. The guide can show a difference, a missing
+registration or an unavailable result. If the values disagree, allow
+time for macOS to update. Avoid repeating the change.
+
+The result is for comparison only. Even a match cannot tell you who
+changed the setting or where charging will stop. It cannot clear the
+warning, supply an alert or estimate, or enable an edit. If another
+copy still holds the review file, finish that review first.
+
+The picker stays empty during recovery. Refresh still updates battery
+readings and never starts a recovery comparison. Neither relaunch nor
+**Clear History** clears the warning. Clot relies on your confirmation
+and cannot tell what you checked in macOS. Acknowledging never writes,
+retries or restores a limit.
 
 Before launching a review, Clot exclusively creates and syncs an empty
-`review.pending` file beside `history.bin`. An observed normal zero exit
-retires it, including when you cancel before a change. A crash or missing
-result can leave a warning even if nothing changed. If another copy holds
+`review.pending` file beside `history.bin`. Cancelling before a change
+normally removes it. After a change, reopen Preview on the same power
+source. Clot keeps the file until it verifies the saved limit and, on AC,
+the macOS registration. A crash or missing result can leave a warning
+even if nothing changed. If another copy holds
 the file or the panel is still running, finish that review first. If Clot
 can't verify its local files, use Battery Settings and check access to
 the preview's Application Support folder. Older builds ignore this marker.

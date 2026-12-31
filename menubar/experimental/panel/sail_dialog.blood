@@ -1,0 +1,469 @@
+namespace limitpanel
+
+// Native Sailing consent dialog and foreground Stop window for ClotLimit.
+//
+// The caller owns all charging automation and reads/writes; this module only owns
+// the explicit opt-in confirmation and the visible modal Stop window. Stop marks
+// the window stopped and never restores or rewrites a limit by itself. The caller
+// observes sail_active turning false and leaves whatever limit was last saved.
+
+@derive(Copy)
+priv struct SailWindow {
+    app: DialogObj
+    window: DialogObj
+    phase: DialogObj
+    level: DialogObj
+    saved: DialogObj
+    stop: DialogObj
+    target: DialogObj
+    session: u64
+}
+
+@derive(Copy)
+priv struct SailContent {
+    phase: DialogObj
+    level: DialogObj
+    saved: DialogObj
+    stop: DialogObj
+}
+
+priv const SAIL_CONFIRM_TITLE: str = "Start Sailing on AC?"
+priv const SAIL_CONFIRM_ACTION: str = "Start Sailing"
+priv const SAIL_SYMBOL: str = "sailboat.fill"
+priv const SAIL_WINDOW_TITLE: str = "Clot Sailing"
+priv const SAIL_HEADING: str = "Sailing · 80–85% on AC"
+priv const SAIL_NOTICE_TEXT: str = "Clot saves 80% at the upper threshold and 85% at the lower one. Your Mac may drain while plugged in."
+priv const SAIL_FOOTER_TEXT: str = "Stop leaves the last limit saved. A pending change can finish. Sleep or unplugging ends this cycle. Check Battery Settings if interrupted."
+priv const SAIL_STOP_TITLE: str = "Stop"
+priv const SAIL_STOP_A11Y: str = "Stop Sailing"
+priv const SAIL_STOP_HELP: str = "Stop Sailing. Leaves the last saved limit in place. Return or Escape also stop."
+priv const SAIL_ROOT_A11Y: str = "Sailing controls"
+priv const SAIL_INITIAL_PHASE: str = "Starting Sailing · Waiting for a fresh reading…"
+priv const SAIL_INITIAL_LEVEL: str = "Battery level: awaiting reading"
+priv const SAIL_INITIAL_SAVED: str = "Saved limit: awaiting reading"
+
+/// Window style: NSWindowStyleMaskTitled | Closable. Backing: NSBackingStoreBuffered.
+priv const SAIL_WINDOW_STYLE: u64 = 3u64
+priv const SAIL_WINDOW_BACKING: u64 = 2u64
+priv const SAIL_WINDOW_WIDTH: f64 = 460.0f64
+priv const SAIL_WINDOW_HEIGHT: f64 = 370.0f64
+priv const SAIL_MARGIN: f64 = 24.0f64
+priv const SAIL_CONTENT_WIDTH: f64 = 412.0f64
+priv const SAIL_STOP_WIDTH: f64 = 120.0f64
+priv const SAIL_STOP_HEIGHT: f64 = 32.0f64
+priv const SAIL_WRAP_LINES: i64 = 4i64
+
+/// Custom Stop target method encoding: void (self, _cmd, sender).
+priv const SAIL_ACTION_TYPES: std.ffi.CStr = c"v@:@"
+priv const SAIL_STOP_SELECTOR: std.ffi.CStr = c"clotSailStop:"
+priv const SAIL_TARGET_CLASS: std.ffi.CStr = c"ClotSailTarget"
+priv const SAIL_STOPPED_TAG: i64 = 1i64
+priv const SAIL_RETURN_KEY: str = "\r"
+priv const SAIL_EVENT_MODE: str = "NSModalPanelRunLoopMode"
+
+/// NSEventMaskAny, NSEventTypeKeyDown and Escape/Return/Keypad Enter key codes.
+priv const SAIL_EVENT_MASK_ANY: u64 = 0xffff_ffff_ffff_ffffu64
+priv const SAIL_EVENT_KEY_DOWN: u64 = 10u64
+priv const SAIL_KEY_ESCAPE: u16 = 53u16
+priv const SAIL_KEY_RETURN: u16 = 36u16
+priv const SAIL_KEY_ENTER: u16 = 76u16
+
+/// NSModalResponseContinue.
+priv const SAIL_MODAL_CONTINUE: i64 = -1002i64
+/// Events processed in one waiting tick before yielding to the controller.
+priv const SAIL_PUMP_BATCH: u64 = 64u64
+/// Immediate events drained by a non-wait pump before failing closed on backlog.
+priv const SAIL_PUMP_SAFETY_LIMIT: u64 = 1024u64
+
+priv fn sail_consent_detail() -> str {
+    "Keep your Mac plugged in for one cycle, up to two hours. At 85%, Clot lowers the limit to 80%. Your battery may drain. At 80%, Clot tries to restore 85% and checks whether charging restarts.\n\nStop leaves the last limit in place. A change already underway may finish. Sleep, unplugging, another edit or a failed check can end the cycle early.\n\nExperimental: you may need to restore 85% in Battery Settings."
+}
+
+/// Explicit opt-in only. Cancel is the default Return button; true requires the
+/// exact affirmative button response. Any failure or dismissal returns false.
+priv fn confirm_sail() -> bool needs { DialogSys, std.Unsafe } {
+    let tok = DialogSys.pool_push()
+    defer dialog_pop_pool(tok)
+    if !dialog_ensure_app() { return false }
+    provide { std.mem.Arena } {
+        let alert = match dialog_alert_new(SAIL_CONFIRM_TITLE, sail_consent_detail(), SAIL_SYMBOL) {
+            .Some(found) => found,
+            .None => return false,
+        }
+        defer DialogSys.objc_release(alert)
+        if !dialog_add_cancel_action(alert, SAIL_CONFIRM_ACTION) { return false }
+        DialogSys.run_modal(alert) == ALERT_SECOND_BUTTON_RETURN
+    }
+}
+
+@c_fn("clot_sail_stop_imp")
+fn sail_stop_imp(_this: std.ffi.Ptr<u8>, _cmd: std.ffi.Ptr<u8>, sender: DialogObj) {
+    provide { DialogSys, std.Unsafe } {
+        let tok = DialogSys.pool_push()
+        defer dialog_pop_pool(tok)
+        if sender.raw == 0u64 { return }
+        // The modal pump observes the tag after dispatching the button action.
+        // Only close_sail ends the session.
+        DialogSys.set_control_tag(sender, SAIL_STOPPED_TAG)
+    }
+}
+
+priv fn sail_create_target() -> Option<DialogObj> needs { DialogSys } {
+    let sel = DialogSys.dialog_sel_register(SAIL_STOP_SELECTOR)
+    if sel == 0u64 { return .None }
+    let cls = match DialogSys.dialog_get_class(SAIL_TARGET_CLASS) {
+        .Some(existing) => {
+            if DialogSys.dialog_class_method(existing, sel).is_none() { return .None }
+            existing
+        }
+        .None => {
+            let nsobject = DialogSys.nsobject_cls()
+            if nsobject.raw == 0u64 { return .None }
+            let created = match DialogSys.dialog_allocate_class(nsobject, SAIL_TARGET_CLASS, 0u64) {
+                .Some(found) => found,
+                .None => return .None,
+            }
+            let imp = DialogSys.sail_stop_cb().raw()
+            if imp == 0u64 || DialogSys.dialog_add_method(created, sel, imp, SAIL_ACTION_TYPES) == 0u8 {
+                DialogSys.dialog_dispose_class(created)
+                return .None
+            }
+            DialogSys.dialog_register_class(created)
+            created
+        }
+    }
+    let allocated = match DialogSys.alloc(cls) {
+        .Some(found) => found,
+        .None => return .None,
+    }
+    match DialogSys.init(allocated) {
+        .Some(target) => if target.raw == 0u64 { .None } else { .Some(target) },
+        .None => .None,
+    }
+}
+
+priv fn sail_rect(x: f64, top: f64, width: f64, height: f64) -> DialogRect {
+    DialogRect {
+        origin: DialogPoint { x: x, y: SAIL_WINDOW_HEIGHT - top - height }
+        size: DialogSize { width: width, height: height }
+    }
+}
+
+priv fn sail_add_label(
+    parent: DialogObj,
+    text: str,
+    x: f64,
+    top: f64,
+    width: f64,
+    height: f64,
+    strong: bool,
+    wrapping: bool,
+) -> Option<DialogObj> needs { DialogSys, std.mem.Arena } {
+    let value = dialog_nsstr(text)
+    if value.raw == 0u64 { return .None }
+    let cls = DialogSys.text_field_class()
+    if cls.raw == 0u64 { return .None }
+    let label = if wrapping {
+        match DialogSys.wrapping_label(cls, value) {
+            .Some(found) => found,
+            .None => return .None,
+        }
+    } else {
+        match DialogSys.label_with_string(cls, value) {
+            .Some(found) => found,
+            .None => return .None,
+        }
+    }
+    if label.raw == 0u64 { return .None }
+    if wrapping { DialogSys.set_max_lines(label, SAIL_WRAP_LINES) }
+    dialog_apply_font(label, if strong { CONTROL_FONT_SEMIBOLD } else { CONTROL_FONT_REGULAR })
+    DialogSys.set_frame(label, move sail_rect(x, top, width, height))
+    DialogSys.set_accessibility_label(label, value)
+    DialogSys.add_subview(parent, label)
+    .Some(label)
+}
+
+priv fn sail_create_window() -> Option<DialogObj> needs { DialogSys, std.mem.Arena } {
+    let cls = DialogSys.window_cls()
+    if cls.raw == 0u64 { return .None }
+    let allocated = match DialogSys.alloc(cls) {
+        .Some(found) => found,
+        .None => return .None,
+    }
+    let frame = DialogRect {
+        origin: DialogPoint { x: 0.0f64, y: 0.0f64 }
+        size: DialogSize { width: SAIL_WINDOW_WIDTH, height: SAIL_WINDOW_HEIGHT }
+    }
+    let window = match DialogSys.window_init(allocated, move frame, SAIL_WINDOW_STYLE, SAIL_WINDOW_BACKING, false) {
+        .Some(found) => found,
+        .None => return .None,
+    }
+    if window.raw == 0u64 { return .None }
+    DialogSys.set_released_when_closed(window, false)
+    let title = dialog_nsstr(SAIL_WINDOW_TITLE)
+    if title.raw != 0u64 { DialogSys.set_window_title(window, title) }
+    .Some(window)
+}
+
+priv fn sail_build_content(window: DialogObj, target: DialogObj, action_sel: u64) -> Option<SailContent> needs { DialogSys, std.mem.Arena } {
+    let view_cls = DialogSys.view_cls()
+    if view_cls.raw == 0u64 { return .None }
+    let root_alloc = match DialogSys.alloc(view_cls) {
+        .Some(found) => found,
+        .None => return .None,
+    }
+    let root_frame = DialogRect {
+        origin: DialogPoint { x: 0.0f64, y: 0.0f64 }
+        size: DialogSize { width: SAIL_WINDOW_WIDTH, height: SAIL_WINDOW_HEIGHT }
+    }
+    let root = match DialogSys.view_init_with_frame(root_alloc, move root_frame) {
+        .Some(found) => found,
+        .None => return .None,
+    }
+    if root.raw == 0u64 { return .None }
+    defer DialogSys.objc_release(root)
+    let root_a11y = dialog_nsstr(SAIL_ROOT_A11Y)
+    if root_a11y.raw != 0u64 { DialogSys.set_accessibility_label(root, root_a11y) }
+    if sail_add_label(root, SAIL_HEADING, SAIL_MARGIN, 20.0f64, SAIL_CONTENT_WIDTH, 22.0f64, true, false).is_none() { return .None }
+    if sail_add_label(root, SAIL_NOTICE_TEXT, SAIL_MARGIN, 48.0f64, SAIL_CONTENT_WIDTH, 52.0f64, false, true).is_none() { return .None }
+    let .Some(phase) = sail_add_label(root, SAIL_INITIAL_PHASE, SAIL_MARGIN, 108.0f64, SAIL_CONTENT_WIDTH, 48.0f64, true, true) else { return .None }
+    let .Some(level) = sail_add_label(root, SAIL_INITIAL_LEVEL, SAIL_MARGIN, 164.0f64, SAIL_CONTENT_WIDTH, 20.0f64, false, false) else { return .None }
+    let .Some(saved) = sail_add_label(root, SAIL_INITIAL_SAVED, SAIL_MARGIN, 188.0f64, SAIL_CONTENT_WIDTH, 20.0f64, false, false) else { return .None }
+    if sail_add_label(root, SAIL_FOOTER_TEXT, SAIL_MARGIN, 216.0f64, SAIL_CONTENT_WIDTH, 70.0f64, false, true).is_none() { return .None }
+
+    let stop_cls = DialogSys.button_cls()
+    let stop_title = dialog_nsstr(SAIL_STOP_TITLE)
+    if stop_cls.raw == 0 || stop_title.raw == 0 { return .None }
+    let .Some(stop) = DialogSys.button_with_title(stop_cls, stop_title, target, action_sel) else { return .None }
+    if stop.raw == 0 { return .None }
+    DialogSys.set_control_tag(stop, 0i64)
+    let target_ok = match DialogSys.control_target(stop) {
+        .Some(actual) => actual.raw == target.raw,
+        .None => false,
+    }
+    let wiring_ok = target_ok && DialogSys.control_action(stop) == action_sel &&
+        DialogSys.responds_to_selector(target, action_sel) && DialogSys.control_tag(stop) == 0i64
+    if !wiring_ok { return .None }
+    dialog_apply_font(stop, CONTROL_FONT_SEMIBOLD)
+    DialogSys.set_refuses_first_responder(stop, false)
+    let key = dialog_nsstr(SAIL_RETURN_KEY)
+    if key.raw != 0u64 { DialogSys.set_key(stop, key) }
+    DialogSys.set_frame(stop, move sail_rect(SAIL_WINDOW_WIDTH - SAIL_MARGIN - SAIL_STOP_WIDTH, 310.0f64, SAIL_STOP_WIDTH, SAIL_STOP_HEIGHT))
+    let stop_a11y = dialog_nsstr(SAIL_STOP_A11Y)
+    if stop_a11y.raw != 0u64 { DialogSys.set_accessibility_label(stop, stop_a11y) }
+    let stop_help = dialog_nsstr(SAIL_STOP_HELP)
+    if stop_help.raw != 0u64 { DialogSys.set_accessibility_help(stop, stop_help) }
+    DialogSys.add_subview(root, stop)
+
+    DialogSys.set_window_content(window, root)
+    let stop_cell = DialogSys.cell(stop)
+    if stop_cell != 0u64 { DialogSys.set_default(window, stop_cell) }
+    .Some(SailContent { phase: phase, level: level, saved: saved, stop: stop })
+}
+
+priv fn sail_open_inner() -> Option<SailWindow> needs { DialogSys, std.mem.Arena } {
+    let app_cls = DialogSys.nsapplication_cls()
+    if app_cls.raw == 0u64 { return .None }
+    let app = DialogSys.shared_application(app_cls)
+    if app.raw == 0u64 { return .None }
+
+    let target = match sail_create_target() {
+        .Some(found) => found,
+        .None => return .None,
+    }
+    let window = match sail_create_window() {
+        .Some(found) => found,
+        .None => {
+            DialogSys.objc_release(target)
+            return .None
+        }
+    }
+    let action_sel = DialogSys.dialog_sel_register(SAIL_STOP_SELECTOR)
+    if action_sel == 0u64 {
+        DialogSys.close_window(window)
+        DialogSys.objc_release(window)
+        DialogSys.objc_release(target)
+        return .None
+    }
+    let content = match sail_build_content(window, target, action_sel) {
+        .Some(found) => found,
+        .None => {
+            DialogSys.close_window(window)
+            DialogSys.objc_release(window)
+            DialogSys.objc_release(target)
+            return .None
+        }
+    }
+    DialogSys.center_window(window)
+    DialogSys.activate_ignoring_other_apps(app, true)
+    DialogSys.make_key_and_order_front(window, app)
+    let session = DialogSys.begin_modal_session(app, window)
+    if session == 0u64 {
+        DialogSys.close_window(window)
+        DialogSys.objc_release(window)
+        DialogSys.objc_release(target)
+        return .None
+    }
+    DialogSys.make_key_and_order_front(window, app)
+    let _ = DialogSys.make_first_responder(window, content.stop)
+    .Some(SailWindow {
+        app: app
+        window: window
+        phase: content.phase
+        level: content.level
+        saved: content.saved
+        stop: content.stop
+        target: target
+        session: session
+    })
+}
+
+/// Builds and shows the foreground Sailing Stop window and starts its modal session.
+/// Returns None on any failure, cleaning up every object it created.
+priv fn open_sail() -> Option<SailWindow> needs { DialogSys, std.Unsafe } {
+    let tok = DialogSys.pool_push()
+    defer dialog_pop_pool(tok)
+    if !dialog_ensure_app() { return .None }
+    provide { std.mem.Arena } {
+        sail_open_inner()
+    }
+}
+
+priv fn sail_phase_text(level: u8, saved: u8, verifying: bool) -> str {
+    if verifying {
+        if saved == 80 { return "Checking whether charging has stopped…" }
+        return "Checking whether charging has resumed…"
+    }
+    if saved == 80 {
+        if level <= 80 { return "At the lower threshold · Checking before saving 85%…" }
+        return "Charging stopped · Waiting for 80%"
+    }
+    if level >= 85 { return "At the upper threshold · Checking before saving 80%…" }
+    "Waiting for the battery to reach 85%"
+}
+
+priv fn sail_level_text(level: u8) -> str {
+    if level > 100u8 { return "Battery level: unavailable" }
+    "Battery level: ${level}%"
+}
+
+priv fn sail_saved_text(saved: u8) -> str {
+    if saved == 0u8 { return "Saved limit: awaiting reading" }
+    if saved > 100u8 { return "Saved limit: unavailable" }
+    "Saved limit: ${saved}%"
+}
+
+priv fn sail_set_label(label: DialogObj, text: str) needs { DialogSys, std.mem.Arena } {
+    if label.raw == 0u64 { return }
+    let value = dialog_nsstr(text)
+    if value.raw == 0u64 { return }
+    DialogSys.set_label_text(label, value)
+    DialogSys.set_accessibility_label(label, value)
+}
+
+/// Updates the visible current phase, battery percent and saved-limit status.
+priv fn sail_display(window: SailWindow, level: u8, saved: u8, verifying: bool) needs { DialogSys, std.Unsafe } {
+    if window.phase.raw == 0u64 || window.level.raw == 0u64 || window.saved.raw == 0u64 { return }
+    let tok = DialogSys.pool_push()
+    defer dialog_pop_pool(tok)
+    provide { std.mem.Arena } {
+        sail_set_label(window.phase, sail_phase_text(level, saved, verifying))
+        sail_set_label(window.level, sail_level_text(level))
+        sail_set_label(window.saved, sail_saved_text(saved))
+    }
+}
+
+priv fn sail_stop_requested(window: SailWindow) -> bool needs { DialogSys } {
+    window.stop.raw != 0u64 && DialogSys.control_tag(window.stop) == SAIL_STOPPED_TAG
+}
+
+priv fn sail_window_stopped(window: SailWindow) -> bool needs { DialogSys } {
+    if window.window.raw == 0u64 || window.stop.raw == 0u64 { return true }
+    if DialogSys.control_tag(window.stop) != 0i64 { return true }
+    !DialogSys.window_is_visible(window.window)
+}
+
+priv fn sail_event_targets_window(window: SailWindow, event: DialogObj) -> bool needs { DialogSys } {
+    let .Some(target) = DialogSys.window(event) else { return false }
+    target.raw == window.window.raw
+}
+
+priv fn sail_stop_key(window: SailWindow, event: DialogObj) -> bool needs { DialogSys } {
+    if DialogSys.event_type(event) != SAIL_EVENT_KEY_DOWN { return false }
+    let code = DialogSys.event_key_code(event)
+    if code != SAIL_KEY_ESCAPE && code != SAIL_KEY_RETURN && code != SAIL_KEY_ENTER { return false }
+    sail_event_targets_window(window, event)
+}
+
+/// Dispatches one queued event. Manual Escape/Return/Enter Stop is limited to
+/// events addressed to the actual Sailing window; all other events keep normal
+/// AppKit dispatch through runModalSession:. Returns true only while active.
+priv fn sail_handle_event(window: SailWindow, event: DialogObj, date: DialogObj, mode: DialogObj) -> bool needs { DialogSys } {
+    if sail_stop_key(window, event) {
+        let _ = DialogSys.next_event(window.app, SAIL_EVENT_MASK_ANY, date, mode, true)
+        DialogSys.perform_click(window.stop, window.stop)
+        return false
+    }
+    let response = DialogSys.run_modal_session(window.app, window.session)
+    if response != SAIL_MODAL_CONTINUE { return false }
+    !sail_window_stopped(window)
+}
+
+/// Pumps the modal session. Returns true only while the window is visible and no
+/// Stop action or error has occurred. A waiting tick performs one bounded idle
+/// wait, then drains immediately available events up to SAIL_PUMP_BATCH before
+/// yielding to the controller. A non-wait pump (used before writes) drains all
+/// immediately available events; if the queue exceeds SAIL_PUMP_SAFETY_LIMIT it
+/// fails closed rather than treating an unsafe backlog as active. Any modal
+/// response, closed window or event error is false.
+priv fn sail_active(window: SailWindow, wait: bool) -> bool needs { DialogSys, std.Unsafe } {
+    if window.app.raw == 0u64 || window.window.raw == 0u64 || window.stop.raw == 0u64 || window.session == 0u64 {
+        return false
+    }
+    let tok = DialogSys.pool_push()
+    defer dialog_pop_pool(tok)
+    if sail_window_stopped(window) { return false }
+    provide { std.mem.Arena } {
+        let mode = dialog_nsstr(SAIL_EVENT_MODE)
+        if mode.raw == 0u64 { return false }
+        let .Some(immediate) = DialogSys.date_with_interval(DialogSys.date_cls(), 0.0f64) else { return false }
+        let deadline = immediate
+        if wait {
+            let .Some(idle) = DialogSys.date_with_interval(DialogSys.date_cls(), 1.0f64) else { return false }
+            deadline = idle
+        }
+        let limit = if wait { SAIL_PUMP_BATCH } else { SAIL_PUMP_SAFETY_LIMIT }
+        let pumped: u64 = 0u64
+        while pumped < limit {
+            let .Some(event) = DialogSys.next_event(window.app, SAIL_EVENT_MASK_ANY, deadline, mode, false) else {
+                return !sail_window_stopped(window)
+            }
+            // Never block a second time in the same tick, including dequeue.
+            deadline = immediate
+            if !sail_handle_event(window, event, immediate, mode) { return false }
+            pumped += 1u64
+        }
+        // A full batch is ordinary activity. Before a write, however, pending
+        // input could include Stop. Never proceed with a nonempty queue.
+        if !wait && DialogSys.next_event(window.app, SAIL_EVENT_MASK_ANY, immediate, mode, false).is_some() {
+            return false
+        }
+        !sail_window_stopped(window)
+    }
+}
+
+/// Ends the modal session, closes and releases the window and releases its Stop target.
+priv fn close_sail(window: SailWindow) needs { DialogSys, std.Unsafe } {
+    let tok = DialogSys.pool_push()
+    defer dialog_pop_pool(tok)
+    if window.app.raw != 0u64 && window.session != 0u64 {
+        DialogSys.end_modal_session(window.app, window.session)
+    }
+    if window.window.raw != 0u64 {
+        DialogSys.close_window(window.window)
+        DialogSys.objc_release(window.window)
+    }
+    if window.target.raw != 0u64 {
+        DialogSys.objc_release(window.target)
+    }
+}

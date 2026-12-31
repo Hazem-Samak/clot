@@ -10,13 +10,30 @@ pub enum LimitResult {
     Unconfirmed
 }
 
-/// Only an ambiguous post-write result blocks future popover reviews.
-priv const REVIEW_UNCONFIRMED_EXIT: u8 = 1u8
+/// A popover change keeps the marker for a separate check on reopen.
+/// The standalone picker has no parent verification callback.
+@derive(Copy, Eq)
+priv enum ReviewRoute { Standalone, Battery, HeldAC }
 
-priv fn review_exit_code(result: LimitResult) -> u8 {
-    match result {
-        .Unconfirmed => REVIEW_UNCONFIRMED_EXIT,
-        _ => 0u8,
+priv const REVIEW_UNCONFIRMED_EXIT: u8 = 1u8
+priv const AC_CHANGED_EXIT: u8 = 5u8
+priv const BATTERY_CHANGED_EXIT: u8 = 6u8
+
+priv fn review_exit_code(result: LimitResult, route: ReviewRoute) -> u8 {
+    if result == .Unconfirmed { return REVIEW_UNCONFIRMED_EXIT }
+    if result != .Changed { return 0u8 }
+    match route {
+        .HeldAC => AC_CHANGED_EXIT,
+        .Battery => BATTERY_CHANGED_EXIT,
+        .Standalone => 0u8,
+    }
+}
+
+priv fn changed_notice_detail(route: ReviewRoute) -> str {
+    match route {
+        .HeldAC => "Clot read back the saved limit. Reopen Clot on AC to check macOS registration. If interrupted, verify the limit in System Settings → Battery → Charging before making another change.",
+        .Battery => "Clot read back the saved limit. Stay on battery and reopen Clot to finish checking. If interrupted, verify the limit in System Settings → Battery → Charging before making another change.",
+        .Standalone => "Clot read back this setting. Charging may vary. You can change it in System Settings → Battery → Charging.",
     }
 }
 
@@ -216,8 +233,9 @@ priv fn limit_guard_change(expected: u8, target: u8, current: Option<u8>) -> Lim
     .Proceed
 }
 
-/// Pure post-write verification: valid setter success with nil NSError and a fresh
-/// readback that confirms flags, exact options and target; everything else is Unconfirmed.
+/// Pure single-client post-write verification: valid setter success with nil
+/// NSError and a fresh readback that confirms all fields and target; everything
+/// else is Unconfirmed.
 priv fn limit_verify_change(
     setter_ret: u8,
     setter_err: u64,
@@ -237,6 +255,11 @@ priv fn limit_verify_change(
     }
 }
 
+/// Two separate fresh client verifications must both confirm the change.
+/// Any failed, missing or differing readback remains Unconfirmed.
+priv fn limit_verify_change_pair(first: LimitResult, second: LimitResult) -> LimitResult {
+    if first == .Changed && second == .Changed { .Changed } else { .Unconfirmed }
+}
 
 /// The notification registration is owned by this child through readback.
 /// No power evidence crosses the process boundary.
@@ -252,6 +275,16 @@ priv struct PanelWatch {
 priv struct HoldStart {
     elapsed: u64
     awake: u64
+}
+
+/// Only the fixed 80–85% band can be authorized in the Sailing confirmation.
+priv fn sail_pair_allowed(expected: u8, target: u8) -> bool {
+    (expected == 80 && target == 85) || (expected == 85 && target == 80)
+}
+
+/// Only the supervised --check-ac hold pair 80->85 can claim AC verification.
+priv fn ac_hold_change(watch: PanelWatch, current: u8, target: u8) -> bool {
+    watch.hold.is_some() && current == 80u8 && target == 85u8
 }
 
 priv fn uninterrupted(first: HoldStart, now: HoldStart) -> bool {

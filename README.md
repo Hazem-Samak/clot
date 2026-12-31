@@ -87,7 +87,11 @@ While charging, the preview can show [time to your saved limit](menubar/README.m
 
 Preview checks 75% and the 80–95% picker values against macOS registration whenever you open or refresh the popover on AC. A mismatch, empty registration or failed comparison keeps the reading view-only and disables the limit estimate, limit alert and plugged-in review. Refresh after connecting or disconnecting power.
 
-If both checks agree and charging has stopped at a saved 80% limit on AC, the preview can offer **Check 80% → 85%…**. Allow ten seconds for the checks, then confirm or cancel. This changes the saved limit and still needs a live trial in this build. For other plugged-in edits, open **System Settings → Battery → Charging**. See [charging features and verification](docs/charge-management.md).
+After [saving a limit on battery](docs/charge-management.md#change-a-limit-on-battery), stay unplugged and reopen the popover to verify the setting before reconnecting power.
+
+If both checks agree and charging has stopped at a saved 80% limit on AC, the preview can offer **Check 80% → 85%…**. Allow ten seconds for the checks, then confirm or cancel. After saving 85%, stay plugged in and reopen Clot to finish verification. This changes the saved limit and still needs a live trial in this build. For other plugged-in edits, open **System Settings → Battery → Charging**. See [charging features and verification](docs/charge-management.md).
+
+With a checked 85% limit and the battery at 80–85% on AC, Preview can offer [one automatic Sailing cycle](docs/charge-management.md#automatic-sailing-on-ac). Starting it authorizes up to two saved-limit changes. It may drain the battery while plugged in. Stop leaves the last limit saved. In a [supervised trial](docs/charge-management.md#supervised-sailing-results), charging resumed at 80%, but Preview timed out before it detected the restart.
 
 ## Choose your build
 
@@ -112,7 +116,7 @@ On 26 December 2026, we [tested the 0.12.0 preview](docs/archive/verification/ph
 
 The standard app saves no readings. The preview keeps preferences locally and stores up to 30 days of five-minute battery, load and capacity summaries in `~/Library/Application Support/local.clot.menubar.preview10/history.bin` (max 656,672 bytes). **Clear History** removes saved History and any backup Clot made (if removal fails, Clot reports an error); exported CSVs in Downloads are left alone. You can also quit Clot and delete both files when present.
 
-Before a charge-limit review, the preview saves an empty `review.pending` file beside History. If a review is interrupted, [check Battery Settings and acknowledge the warning](docs/charge-management.md#if-a-change-is-unconfirmed). The warning survives relaunch and **Clear History**.
+Before a charge-limit review, the preview saves an empty `review.pending` file beside History. If a review is interrupted, [check Battery Settings and acknowledge the warning](docs/charge-management.md#if-a-change-is-unconfirmed). The warning survives relaunch and **Clear History**. On AC, use **⌘I → Check saved limit** to [compare readings during recovery](docs/charge-management.md#compare-readings-during-recovery) without dismissing the warning.
 
 When upgrading from an older version, Clot first saves one backup of the original History as `history.v1.bin` in the same folder. That backup may stay after the 30-day History has rolled over, until you clear History or delete both files; it only holds older history and cannot restore newer readings, so keep a copy of the current file before downgrading. If the original file has changed or Clot cannot save the backup, the upgrade stops without changing either file.
 

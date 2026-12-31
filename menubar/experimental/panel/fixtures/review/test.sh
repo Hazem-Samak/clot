@@ -9,8 +9,12 @@ trap 'rm -rf "$work"' EXIT
 stage="$work/pkg"
 mkdir "$stage"
 cp ../../choice.blood ../../limits.blood ../../request_model.blood main.blood fake.m package.blood "$stage/"
+controller=../../../../../controller/preview
+cp "$controller/controller.blood" "$controller/sailing.blood" "$stage/"
 # Keep production logic intact. Replace the entry point, service bindings,
 # library path and class name in the disposable package.
+sed 's/@objc_class("NSProcessInfo")/@objc_class("ClotFixtureArguments")/' \
+    ../../request.blood > "$stage/request.blood"
 sed -e '/^pub fn main()/,$d' \
     -e 's/"sleep"/"fixture_wait"/' \
     -e 's/"notify_register_check"/"fixture_register"/' \
@@ -31,6 +35,7 @@ nm -u "$work/fixture" > "$work/imports"
 otool -L "$work/fixture" > "$work/libs"
 strings -a "$work/fixture" > "$work/strings"
 grep -q 'ClotFixtureReview' "$work/strings"
+grep -q 'ClotFixtureArguments' "$work/strings"
 # Blood's debug runtime also links generic POSIX helpers. Check the
 # production binary against the full denylist as well as both builds for
 # direct power, notification and dynamic loader bindings.
@@ -45,4 +50,16 @@ if grep -Eq '(^|[[:space:]])_(IO|notify_|dlopen|proc_|setuid|seteuid)' "$work/im
     exit 1
 fi
 "$work/fixture"
-echo "Offline confirmation guard ($mode): 219 scenarios passed"
+# Run controller unit tests with the same substituted services as the fixture.
+cp "$controller"/*_tests.blood "$stage/"
+expected=$(awk -f ../../../../test-count.awk "$controller"/*.blood)
+(
+    cd "$stage"
+    export BLOOD_OFFLINE=1 BLOOD_TOOLCHAIN_AUTO=0 BLOOD_NO_VERDICT_CACHE=1 MACOSX_DEPLOYMENT_TARGET=14.4
+    blood check
+    blood lint
+    blood test "--$mode" --engine native > "$work/results" 2>&1 || { cat "$work/results"; exit 1; }
+)
+cat "$work/results"
+grep -Eq "^ok .* passed=$expected failed=0 skipped=0 refused=0$" "$work/results"
+echo "Offline confirmation guard ($mode): passed"

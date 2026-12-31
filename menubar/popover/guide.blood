@@ -61,7 +61,15 @@ priv const GUIDE_CHECK_BODY: str = "Open Battery Settings, then Charging.\nRefre
 priv const GUIDE_RECOVERY_TITLE: str = "Did the limit change?"
 priv const GUIDE_RECOVERY_BODY: str = "The change may have taken effect.\nOpen Battery Settings and choose\nCharging to check the saved limit."
 priv const GUIDE_RECOVERY_RETRY_TITLE: str = "After checking"
-priv const GUIDE_RECOVERY_RETRY_BODY: str = "Clot won’t retry the change.\nAfter checking, choose\n“I Checked the Limit”."
+priv const GUIDE_RECOVERY_RETRY_BODY: str = "If the saved limit is right, choose\n“I Checked the Limit”.\nOtherwise, keep the warning."
+/// Read-only recovery diagnostic copy. The check is available only inside the
+/// open recovery guide while blocked on AC with an explicit recovery variant.
+priv const RECOVERY_CHECK_TITLE: str = "Check saved limit"
+priv const RECOVERY_CHECK_READY: str = "Compare with macOS registration."
+priv const RECOVERY_CHECK_READING: str = "Reading saved limit and registration…"
+priv const RECOVERY_CHECK_FAILED: str = "Couldn’t verify the saved limit."
+priv const RECOVERY_CHECK_UNAVAILABLE: str = "Saved limit unavailable."
+priv const RECOVERY_CHECK_NOTE: str = "Read-only. Won’t change the limit\nor clear the warning."
 priv const COMPARE_TITLE: str = "Compare with macOS"
 priv const COMPARE_HELP: str = "Check the saved limit against macOS registration. This won’t change charging."
 priv const GUIDE_COMPARED_TITLE: str = "What the readings mean"
@@ -127,6 +135,8 @@ priv fn relative_charge_state(reading: BatteryReading, current: u64, view_only: 
     "${state} · ${difference} ${unit} ${direction} ${current}%"
 }
 
+priv const VERIFY_LIMIT_STATUS: str = "Verifying save · Keep this open"
+
 /// One line of picker guidance: caller hints win, then loading, availability,
 /// valid change, 100% target, lowering, and other raises.
 priv fn limit_guidance(current: u64, selection: u64, hint: str) -> str {
@@ -154,13 +164,58 @@ priv fn registration_hint(current: u64, power: ExternalPower, comparison: LimitC
     registration_status(saved, comparison.registration)
 }
 
-priv fn registration_status(saved: u64, registration: Registration) -> str {
+priv fn registration_detail(saved: u64, registration: Registration) -> str {
     match registration {
-        .Unknown => REPORTED_LIMIT_STATUS,
-        .Absent => "View only · No limit registered",
+        .Unknown => "Registration unknown",
+        .Absent => "No limit registered",
         .Level(n) => {
-            if n == saved { return "View only · macOS registered ${n}%" }
-            "View only · macOS registered ${n}% instead"
+            if n == 0 || n > 99 { return "Registration unknown" }
+            if n == saved { return "macOS registered ${n}%" }
+            "macOS registered ${n}% instead"
         }
+    }
+}
+
+priv fn registration_status(saved: u64, registration: Registration) -> str {
+    "View only · ${registration_detail(saved, registration)}"
+}
+
+priv fn recovery_result_text(saved: u64, registration: Registration) -> str {
+    if saved == 0 || saved > 99 { return RECOVERY_CHECK_UNAVAILABLE }
+    "Saved ${saved}% · ${registration_detail(saved, registration)}"
+}
+
+/// Status/result line shown inside the recovery guide. Empty outside the
+/// explicit recovery diagnostic variants so normal views can never display it.
+priv fn recovery_check_status(comparison: ComparisonView) -> str {
+    match comparison {
+        .RecoveryReady => RECOVERY_CHECK_READY,
+        .RecoveryReading => RECOVERY_CHECK_READING,
+        .RecoveryFailed => RECOVERY_CHECK_FAILED,
+        .RecoveryResult(saved, registration) => recovery_result_text(saved, registration),
+        _ => "",
+    }
+}
+
+/// True only for the open recovery guide while blocked on AC with an explicit
+/// recovery diagnostic variant.
+priv fn recovery_check_visible(blocked: bool, plugged: bool, guide_open: bool, comparison: ComparisonView) -> bool {
+    if !blocked || !plugged || !guide_open { return false }
+    !recovery_check_status(comparison).is_empty()
+}
+
+/// The check button is disabled only while a read is in flight; completed and
+/// failed results can be checked again.
+priv fn recovery_check_enabled(comparison: ComparisonView) -> bool {
+    if recovery_check_status(comparison).is_empty() { return false }
+    comparison != .RecoveryReading
+}
+
+/// Tooltip/accessibility help for the read-only recovery check.
+priv fn recovery_check_help(comparison: ComparisonView) -> str {
+    if comparison == .RecoveryReading {
+        "Reading the saved limit and macOS registration. This won’t change the limit or clear the warning."
+    } else {
+        "Read the saved limit and macOS registration. You can check again. This won’t change the limit or clear the warning."
     }
 }

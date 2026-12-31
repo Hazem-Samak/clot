@@ -37,6 +37,8 @@ tar -xf "$work/source.tar" -C "$work/tree"
     ./docs/fixtures/test-idle-wakeups.sh
     sh ./docs/fixtures/test-charge-registration.sh
     python3 packaging/sync-toolchain.py
+    python3 packaging/check-preview.py
+    python3 packaging/test-check-preview.py
     python3 docs/check-links.py
     python3 site/check.py
     ./packaging/test-build-local.sh

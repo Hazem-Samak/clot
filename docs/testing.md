@@ -14,23 +14,28 @@ Run the smallest relevant check while iterating:
 | State and presentation | `./menubar/build.sh --test menu` |
 | CLI formatting and policy | `./menubar/build.sh --test cli` |
 | Picker and review models | `./menubar/build.sh --test panel` |
+| Preview controller, confirmation and automatic Sailing with fake services | `sh menubar/experimental/panel/fixtures/review/test.sh dev` |
+| Offscreen Sailing status, event handling and Stop action | `sh menubar/experimental/panel/fixtures/sail-window/test.sh dev` |
 | Preview models, History, alerts and schedules | `./menubar/build.sh --test preview` |
 | Simulations | `./menubar/build.sh --test policy` |
 | Diagnostic and recovery models | `./menubar/build.sh --test controller` |
 | Website | `python3 site/check.py` |
 | Documentation | `python3 docs/check-links.py` |
+| Preview metadata and [milestone evidence](roadmap.md#preview-milestones) | `python3 packaging/check-preview.py` |
+| Reject unsupported Preview version advances | `python3 packaging/test-check-preview.py` |
 | Compiler pins | `python3 packaging/sync-toolchain.py` |
 | Build wrapper | `./packaging/test-build-local.sh` |
 
-These Blood checks stage isolated packages and run both development and
-release tests. Add a focused native fixture when changing a bridge.
+The build script stages isolated packages and runs both development and
+release tests. Replace `dev` with `release` for the optimized native fixtures.
+Add a focused native fixture when changing a bridge.
 See [layout](../menubar/popover/fixtures/layout/README.md) for AppKit checks
 and [SMC](../smc/README.md) for the separate offline diagnostics suite.
 
 ## Full
 
 Run `./menubar/build.sh --test` for a completed app feature. This includes
-the groups above, synthetic registration, storage, panel, notification,
+the groups above, synthetic registration, storage, panel, review callbacks, notification,
 History and other native fixtures. It does not run the website, packaging
 or layout checks. For UI changes run the layout fixture in both modes.
 
@@ -70,3 +75,72 @@ Agree on a supervised plan, scope, stop conditions and independent recovery
 check first. A plan can cover a sequence of steps. Stop on an ambiguous
 result; a failed reply can follow a successful write. See
 [recovery](charge-management.md#if-a-change-is-unconfirmed).
+
+### Supervised Sailing cycle
+
+Obtain separate approval for the exact build, one cycle, any stop tests
+and the desired final setting. Start with both readings at 85%, battery
+80–85%, a connected adapter, other managers closed and no pending review.
+Keep the Mac awake and supervised. Skip the test if prerequisites fail.
+
+1. Cancel at confirmation. Check the unchanged setting independently.
+2. With approval, start one cycle. Record percent, AC state, charging
+   state, battery current, Battery Settings and registration before and
+   after each request. During the hold, switch apps and move the pointer
+   normally. Check that Sailing stays active and Stop remains available.
+   Look for a saved 80% limit at the upper crossing and charging stopped;
+   then a saved 85% limit at the lower crossing and charging resumed.
+   Record distinct battery update times. Check whether Clot reports
+   completion when a status update arrives after the first 55 seconds.
+   Compare the final saved limit and registration on reopening.
+   Stay connected. If the battery was already idle at 85%, record that
+   separately. Only a transition from charging can demonstrate cutoff.
+3. In a separately approved cancellation case, Stop while holding 80%.
+   Check that no second request occurs and verify the last setting on AC.
+   Check the final registration again on reopening Preview.
+4. Stop for unexpected drain, excessive heat, conflicting readings, an
+   outside edit or any uncertainty. Do not repeat a request. Use the
+   [recovery procedure](charge-management.md#if-a-change-is-unconfirmed)
+   and independently confirm the agreed final setting before ending.
+
+### Supervised charge review
+
+Use the exact reviewed Preview bundle on the supported model and OS build.
+Record the revision, power source, battery level, charging state, saved
+limit and macOS registration at each checkpoint. Keep owner IDs and raw
+diagnostic dumps private. Agree on the desired final setting and a way to
+check it in Battery Settings before starting. Each case needs explicit
+approval. A missing prerequisite means skip the case.
+
+1. **Observe only.** With a known saved setting on AC, open the popover,
+   compare the two percentages and refresh. Record whether the charging
+   state changes after the gauge reaches the target. With an existing 75%
+   setting, check the [75% display](charge-management.md#monitoring-75),
+   including the disabled picker. Never create a 75% setting for this check.
+2. **Cancel.** If the saved and registered limits are 80% and the battery
+   has stopped charging at 80% on AC, start the ten-second check and
+   cancel at confirmation. Reopen and verify the original setting.
+3. **Confirm one change.** Only when separately approved and the same
+   prerequisites still hold, confirm 85% once. Leave AC connected. Record
+   the panel result, reopen Clot and wait for both percentages. Compare
+   with Battery Settings and record the actual charging state separately.
+   A match does not prove cutoff. Observe a hold only within the agreed
+   time window.
+4. **Battery review.** With separate approval for a particular change
+   within 80–95%, disconnect external power, refresh and check the baseline.
+   Review and confirm once. Stay on battery, reopen the popover and compare
+   the requested and saved percentages with Battery Settings. Only after
+   verification, if approved, reconnect and refresh to check registration.
+   Keep 100% and all interruption cases synthetic.
+
+If you already have a recovery warning, skip the edit cases. With separate
+approval for observation, use **⌘I → Check saved limit** on AC and compare
+the result with Battery Settings. Check that the warning remains, the picker
+stays empty and no edit is offered. Do not manufacture a real interruption
+to exercise this flow.
+
+Stop on a new warning, a changed baseline, lost power, sleep, another manager,
+unexpected prompt or disagreement. Never repeat an ambiguous request.
+Preserve the marker. An edit in Settings, a return to the original limit,
+administrator inspection and deliberate interruption of a real change are
+separate decisions. Exercise crash and timeout cases with fakes first.

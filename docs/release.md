@@ -7,7 +7,8 @@ auto-updater, Homebrew cask or downloadable binary.
 
 ## Source checklist
 
-1. Review the diff and [compatibility claims](compatibility-security.md).
+1. Match each claimed milestone to its [required outcome and evidence](roadmap.md#preview-milestones).
+   Review the diff and [compatibility claims](compatibility-security.md).
    Describe observations by revision and hardware. Separate simulations,
    supervised experiments and unresolved risks.
 2. Check licensing, font provenance and synthetic artwork. Exclude private

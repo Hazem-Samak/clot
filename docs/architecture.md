@@ -40,6 +40,32 @@ match. `tracking_limit` converts the encoded 75% reading into a monitoring
 target only after that check. The picker and review paths retain the encoded
 value and reject it. The manual Sailing preset uses separate session thresholds.
 `review_file.m` persists an interrupted review independently of History.
+The panel stages the [Preview controller](../controller/preview/controller.blood)
+and [Sailing loop](../controller/preview/sailing.blood). A confirmed edit and
+each authorized threshold transition consume a separate intent. The PowerUI
+adapter checks the expected baseline before the setter and checks a successful
+reply with two new clients. Sailing also observes the charging state through
+IOKit. The parent holds one recovery marker for the entire cycle. If the
+window becomes unavailable after a write, the panel requires recovery
+unless it observed the Stop action and verified the final setting.
+
+For popover reviews, a normal exit of 5 reports a one-time AC change and
+6 a battery change. Only a Sailing launch can return 7 (last saved 80%)
+or 8 (last saved 85%). These codes identify the value to verify, including
+after Stop. Exit 0 covers cancellation before a write and other no-write
+outcomes. The parent binds the result to the original route and holds
+the marker through a new read on reopen. AC requires a saved–registered–saved
+match at the reported target. Battery requires a new helper's paired saved readings to
+match the selected value. A source change, stale observation, wake or
+unexpected result invalidates verification. The menu bar can still bring
+a running Sailing window forward so the user can reach Stop. Returning
+to AC does not restore verification eligibility. Quitting loses the
+in-memory request and leaves the marker for manual recovery.
+
+While blocked, a separate user action can reserve the pending marker
+and panel lock for a read-only comparison on AC. This path keeps its
+result separate from the picker and releases the reservation without
+deleting the marker. Acknowledgement remains a separate modal action.
 The optional comparison of a review goal with the next reading stays in memory.
 
 Guides, estimates, alerts and schedules have no write authority. The

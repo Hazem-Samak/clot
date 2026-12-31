@@ -299,7 +299,16 @@ priv enum PowerUIAttempt {
 
 /// Fresh read and guard in one client; if all guards pass, sends exactly one setter call.
 /// The client is released on every exit path before any post-write readback client exists.
-priv fn powerui_attempt_change(expected: u8, target: u8, parent: i32, opened: u64, watch: PanelWatch) -> PowerUIAttempt needs { PanelSys, SafetySys, PowerCheckSys, ProbeSys, std.Unsafe } {
+/// Ordinary reviews keep the existing final consent check; an optional SailPermit uses the
+/// sailing pre-setter guard instead and is only accepted for 80<->85 without a held AC context.
+priv fn powerui_attempt_change(expected: u8, target: u8, parent: i32, opened: u64, watch: PanelWatch, permit: Option<SailPermit>) -> PowerUIAttempt needs { DialogSys, PanelSys, SafetySys, PowerCheckSys, ProbeSys, std.Unsafe } {
+    if permit is .Some(_) {
+        if watch.hold.is_some() || !sail_pair_allowed(expected, target) {
+            return .Blocked(LimitResult.Unavailable)
+        }
+    } else if watch.hold.is_some() && (expected != 80u8 || target != 85u8) {
+        return .Blocked(LimitResult.Unavailable)
+    }
     let cls = match powerui_load_class() { .Some(c) => c, .None => return .Blocked(LimitResult.Unavailable) }
     let client = match powerui_new_client(cls) { .Some(c) => c, .None => return .Blocked(LimitResult.Unavailable) }
     defer { ProbeSys.objc_release(client) }
@@ -316,15 +325,19 @@ priv fn powerui_attempt_change(expected: u8, target: u8, parent: i32, opened: u6
         .Proceed => {}
     }
 
-    if !consent_still_valid(parent, opened, watch) { return .Blocked(LimitResult.Unavailable) }
+    if permit is .Some(granted) {
+        if !sail_current(parent, opened, watch, granted, expected, target) { return .Blocked(LimitResult.Unavailable) }
+    } else if !consent_still_valid(parent, opened, watch) {
+        return .Blocked(LimitResult.Unavailable)
+    }
     let setter_err: u64 = 0u64
     let setter_ret = ProbeSys.msg_send4_byte(client, setter_sel, target, mut setter_err)
     .Sent(setter_ret, setter_err)
 }
 
-/// Post-write verification always uses a new client and fresh flags/options/limit read.
-priv fn powerui_verify_fresh(setter_ret: u8, setter_err: u64, target: u8) -> LimitResult needs { ProbeSys, std.Unsafe } {
-    let cls = match powerui_load_class() { .Some(c) => c, .None => return .Unconfirmed }
+/// One fresh verification client checks every PowerUI field and the exact
+/// target. The client is released before the next verification client exists.
+priv fn powerui_verify_client(cls: std.ffi.Ptr<u8>, setter_ret: u8, setter_err: u64, target: u8) -> LimitResult needs { ProbeSys, std.Unsafe } {
     let client = match powerui_new_client(cls) { .Some(c) => c, .None => return .Unconfirmed }
     defer { ProbeSys.objc_release(client) }
     let snapshot = powerui_fetch(client)
@@ -341,21 +354,16 @@ priv fn powerui_verify_fresh(setter_ret: u8, setter_err: u64, target: u8) -> Lim
     )
 }
 
-/// Requests one supported transition. Invalid values fail closed, equal values are
-/// a no-op, stale state conflicts, and ambiguous setter/readback results are Unconfirmed.
-/// Never retries, restores, or falls back to another target.
-pub fn change_limit(expected: u8, target: u8, parent: i32, opened: u64, watch: PanelWatch) -> LimitResult needs { PanelSys, SafetySys, PowerCheckSys, ProbeSys, std.Unsafe } {
-    if watch.hold.is_some() && (expected != 80 || target != 85) { return .Unavailable }
-    match limit_change_plan(expected, target) {
-        .Noop => return .Unchanged,
-        .Invalid => return .Unavailable,
-        .Transition => {}
-    }
-    let pool = match ProbeSys.pool_push() { .Some(t) => t, .None => return .Unavailable }
-    defer { ProbeSys.pool_pop(pool) }
-    match powerui_attempt_change(expected, target, parent, opened, watch) {
-        .Blocked(result) => result,
-        .Sent(ret, err) => powerui_verify_fresh(ret, err, target),
-    }
+/// Post-write verification requires setter success and TWO separate fresh
+/// clients that both validate every field and match the target. The writer
+/// client is already released before this runs, and both verification clients
+/// share the caller's single bounded alarm deadline. No repeated write occurs.
+/// Any failure after the setter remains Unconfirmed.
+priv fn powerui_verify_fresh(setter_ret: u8, setter_err: u64, target: u8) -> LimitResult needs { ProbeSys, std.Unsafe } {
+    if setter_ret != 1u8 || setter_err != 0u64 || !selectable_limit(target) { return .Unconfirmed }
+    let cls = match powerui_load_class() { .Some(c) => c, .None => return .Unconfirmed }
+    let first = powerui_verify_client(cls, setter_ret, setter_err, target)
+    if first != .Changed { return .Unconfirmed }
+    let second = powerui_verify_client(cls, setter_ret, setter_err, target)
+    limit_verify_change_pair(first, second)
 }
-

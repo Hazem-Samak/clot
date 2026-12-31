@@ -1,5 +1,5 @@
 #!/bin/sh
-# Compile the unchanged battery guard with local IOPS fakes only.
+# Compile the production power guard with local IOPS fakes only.
 set -eu
 cd "$(dirname "$0")"
 mode=${1:-release}
@@ -26,4 +26,4 @@ fi
     echo "Unplugged power fixture failed with status $code" >&2
     exit "$code"
 }
-echo "Offline unplugged power guard ($mode): 68 scenarios passed"
+echo "Offline unplugged power guard ($mode): 276 scenarios passed"

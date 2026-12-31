@@ -346,3 +346,104 @@ test "comparison guide explains lag and avoids charging claims" {
         for line in lines { assert line.len() <= 40 }
     }
 }
+
+test "recovery check appears only in blocked plugged open recovery guide" {
+    let variants = [
+        ComparisonView.RecoveryReady,
+        ComparisonView.RecoveryReading,
+        ComparisonView.RecoveryFailed,
+        ComparisonView.RecoveryResult(80u64, .Level(85u64)),
+        ComparisonView.RecoveryResult(85u64, .Level(85u64)),
+        ComparisonView.RecoveryResult(75u64, .Absent),
+        ComparisonView.RecoveryResult(99u64, .Unknown),
+    ]
+    for comparison in variants {
+        assert recovery_check_visible(true, true, true, comparison)
+        assert !recovery_check_visible(false, true, true, comparison)
+        assert !recovery_check_visible(true, false, true, comparison)
+        assert !recovery_check_visible(true, true, false, comparison)
+    }
+    assert recovery_check_visible(true, true, true, .RecoveryResult(0u64, .Level(100u64)))
+    let ignored = [
+        ComparisonView.Hidden,
+        ComparisonView.Matched(85u64),
+        ComparisonView.Result(85u64),
+        ComparisonView.Tracking75,
+    ]
+    for comparison in ignored {
+        assert !recovery_check_visible(true, true, true, comparison)
+        assert !recovery_check_enabled(comparison)
+        assert recovery_check_status(comparison).is_empty()
+    }
+}
+
+test "recovery check state disables reading and explains no changes or clearing" {
+    assert recovery_check_enabled(.RecoveryReady)
+    assert !recovery_check_enabled(.RecoveryReading)
+    assert recovery_check_enabled(.RecoveryFailed)
+    assert recovery_check_enabled(.RecoveryResult(80u64, .Level(85u64)))
+    let enabled_help = recovery_check_help(.RecoveryResult(80u64, .Level(85u64)))
+    assert enabled_help.contains("check again")
+    assert enabled_help.contains("won’t change the limit")
+    assert enabled_help.contains("clear the warning")
+    let reading_help = recovery_check_help(.RecoveryReading)
+    assert reading_help.contains("Reading")
+    assert reading_help.contains("won’t change the limit")
+    assert reading_help.contains("clear the warning")
+    assert RECOVERY_CHECK_TITLE == "Check saved limit"
+    assert RECOVERY_CHECK_NOTE.contains("Won’t change the limit")
+    assert RECOVERY_CHECK_NOTE.contains("clear the warning")
+    for text in [RECOVERY_CHECK_READY, RECOVERY_CHECK_READING, RECOVERY_CHECK_FAILED, RECOVERY_CHECK_UNAVAILABLE] {
+        assert text.len() <= 46u64
+        assert !text.contains("\n")
+    }
+    let note_lines = RECOVERY_CHECK_NOTE.split("\n")
+    assert note_lines.len() == 2u64
+    for line in note_lines { assert line.len() <= 40u64 }
+}
+
+test "recovery result shows saved and registered values distinctly" {
+    assert recovery_check_status(.RecoveryReady) == RECOVERY_CHECK_READY
+    assert recovery_check_status(.RecoveryReading) == RECOVERY_CHECK_READING
+    assert recovery_check_status(.RecoveryFailed) == RECOVERY_CHECK_FAILED
+    assert recovery_check_status(.RecoveryResult(80u64, .Level(80u64))) == "Saved 80% · macOS registered 80%"
+    assert recovery_check_status(.RecoveryResult(80u64, .Level(85u64))) == "Saved 80% · macOS registered 85% instead"
+    assert recovery_check_status(.RecoveryResult(75u64, .Absent)) == "Saved 75% · No limit registered"
+    assert recovery_check_status(.RecoveryResult(1u64, .Unknown)) == "Saved 1% · Registration unknown"
+    assert recovery_check_status(.RecoveryResult(99u64, .Level(98u64))) == "Saved 99% · macOS registered 98% instead"
+    assert recovery_check_status(.RecoveryResult(1u64, .Level(99u64))) == "Saved 1% · macOS registered 99% instead"
+    for saved in [1u64, 2u64, 9u64, 10u64, 75u64, 80u64, 98u64, 99u64] {
+        for level in [1u64, 80u64, 85u64, 99u64] {
+            let text = recovery_check_status(.RecoveryResult(saved, .Level(level)))
+            if saved == level {
+                assert text == "Saved ${saved}% · macOS registered ${level}%"
+            } else {
+                assert text == "Saved ${saved}% · macOS registered ${level}% instead"
+            }
+            assert text.len() <= 41u64
+            assert !text.contains("\n")
+        }
+    }
+}
+
+test "recovery diagnostic never echoes out-of-range saved or registered values" {
+    for saved in [0u64, 100u64, 101u64, 1075u64, std.u64.MAX] {
+        let comparison = ComparisonView.RecoveryResult(saved, .Level(85u64))
+        assert recovery_check_visible(true, true, true, comparison)
+        assert recovery_check_enabled(comparison)
+        let text = recovery_check_status(comparison)
+        assert text == RECOVERY_CHECK_UNAVAILABLE
+        assert !text.contains("85%")
+        assert !text.contains("1075")
+    }
+    for level in [0u64, 100u64, 101u64, 1075u64, std.u64.MAX] {
+        let comparison = ComparisonView.RecoveryResult(80u64, .Level(level))
+        assert recovery_check_visible(true, true, true, comparison)
+        assert recovery_check_enabled(comparison)
+        let text = recovery_check_status(comparison)
+        assert text == "Saved 80% · Registration unknown"
+        assert !text.contains("100%")
+        assert !text.contains("101%")
+        assert !text.contains("1075")
+    }
+}
