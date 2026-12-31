@@ -3,10 +3,6 @@
 
 #include <stdint.h>
 
-#ifdef __cplusplus
-extern "C" {
-#endif
-
 // Action codes delivered to Blood via clot_pro_ui_action_fn(action, a, b, c)
 enum {
     CLOT_UI_ACTION_SET_LIMIT = 1,          // a = limit (20..100)
@@ -30,6 +26,11 @@ enum {
     CLOT_UI_ACTION_ACKNOWLEDGE_RECOVERY = 20, // user acknowledges mismatch storm / uncertain write recovery
     CLOT_UI_ACTION_STOP_DISCHARGE = 21,    // explicit stop discharge (never starts manual discharge)
     CLOT_UI_ACTION_RECONNECT_HELPER = 22,  // reconnect helper XPC transport without re-registering
+    CLOT_UI_ACTION_SET_LAUNCH_AT_LOGIN = 23, // a = enabled (0/1)
+    CLOT_UI_ACTION_SET_MENUBAR_STYLE = 24,   // a = style (0..4)
+    CLOT_UI_ACTION_SET_NOTIFICATIONS = 25,   // a = enabled (0/1), b = mask (0..15)
+    CLOT_UI_ACTION_EXPORT_HISTORY_CSV = 26,  // no args
+    CLOT_UI_ACTION_CLEAR_HISTORY = 27,       // no args
 };
 
 // Mode codes (matching ChargeModeState)
@@ -64,6 +65,41 @@ enum {
     CLOT_UI_HELPER_DISCONNECTED = 3,
     CLOT_UI_HELPER_UNSUPPORTED = 4,
 };
+
+// Menu bar display styles.
+enum {
+    CLOT_UI_MENUBAR_ICON_PERCENT = 0,
+    CLOT_UI_MENUBAR_ICON_ONLY = 1,
+    CLOT_UI_MENUBAR_PERCENT_ONLY = 2,
+    CLOT_UI_MENUBAR_ICON_PERCENT_WATTS = 3,
+    CLOT_UI_MENUBAR_ICON_PERCENT_TEMP = 4,
+};
+
+// Notification event mask flags.
+enum {
+    CLOT_UI_NOTIFY_HEAT = 1,
+    CLOT_UI_NOTIFY_CALIBRATION = 2,
+    CLOT_UI_NOTIFY_DISCHARGE = 4,
+    CLOT_UI_NOTIFY_RECOVERY = 8,
+};
+
+// ETA display kinds.
+enum {
+    CLOT_UI_ETA_NONE = 0,
+    CLOT_UI_ETA_TO_LIMIT = 1,
+    CLOT_UI_ETA_TO_FULL = 2,
+    CLOT_UI_ETA_TO_EMPTY = 3,
+    CLOT_UI_ETA_TO_TARGET = 4,
+};
+
+// Service feedback kinds delivered through clot_pro_ui_set_service_feedback.
+enum {
+    CLOT_UI_FEEDBACK_LOGIN_ITEM = 1,
+    CLOT_UI_FEEDBACK_EXPORT_CSV = 2,
+};
+
+// Maximum number of points accepted by clot_pro_ui_update_history_series.
+#define CLOT_UI_HISTORY_MAX_POINTS 60
 
 typedef void (*ClotProUIActionFn)(int32_t action, int32_t a, int32_t b, int32_t c);
 typedef void (*ClotProUIScheduleFn)(int32_t slot, int32_t enabled, int32_t weekday_mask,
@@ -111,6 +147,25 @@ void clot_pro_ui_update_caps(int32_t powerui, int32_t goldengate, int32_t tahoe,
                              int32_t preferences, int32_t magsafe_led,
                              int32_t helper_connected);
 
+void clot_pro_ui_update_preferences_v2(int32_t launch_at_login, int32_t login_status,
+                                       int32_t menubar_style, int32_t notifications_enabled,
+                                       int32_t notify_mask, int32_t notify_auth_status);
+void clot_pro_ui_update_history_summary(int32_t sample_count, int32_t min_soc,
+                                        int32_t max_soc, int32_t avg_soc,
+                                        int32_t peak_temp_centi_c, int32_t avg_system_mw,
+                                        int32_t pct_time_ge_80, int32_t adapter_mw,
+                                        int32_t eta_minutes, int32_t eta_kind);
+// Each non-NULL series must contain at least count elements. count must be in
+// [0, CLOT_UI_HISTORY_MAX_POINTS]; invalid counts or partially NULL series for
+// count > 0 are rejected without changing the existing chart series.
+void clot_pro_ui_update_history_series(int32_t count, const int32_t *soc_points,
+                                       const int32_t *power_mw_points,
+                                       const int32_t *temp_centi_points);
+
+// Displays concise inline feedback near the Launch at Login switch or the
+// Export CSV button. ok != 0 uses secondaryLabelColor; ok == 0 uses systemRedColor.
+void clot_pro_ui_set_service_feedback(int32_t kind, int32_t ok, const char *message);
+
 // Lightweight NSUserDefaults integer persistence helpers for Blood runtime.
 int32_t clot_pro_defaults_get_int(const char *key, int32_t fallback);
 void clot_pro_defaults_set_int(const char *key, int32_t value);
@@ -121,8 +176,6 @@ int32_t clot_pro_local_clock(int64_t *out_epoch_min, int32_t *out_weekday, int32
 // Optional UI inspection helpers for offline AppKit layout & callback tests.
 int32_t clot_pro_ui_test_build_views(void);
 int32_t clot_pro_ui_test_trigger_action(int32_t action, int32_t a, int32_t b, int32_t c);
+int32_t clot_pro_ui_test_render_custom_views(void);
 
-#ifdef __cplusplus
-}
-#endif
 #endif

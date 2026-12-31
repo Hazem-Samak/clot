@@ -4,8 +4,10 @@
 #import <Foundation/Foundation.h>
 #include <limits.h>
 #include <stdio.h>
+#include <string.h>
 
 #include "../pro_ui.m"
+#include "../pro_services.h"
 
 static int g_failures = 0;
 static int g_checks = 0;
@@ -121,7 +123,7 @@ static void check_all_layout(NSString *context) {
     if (g_settings_window != nil && g_settings_window.contentView != nil) {
         check_view_layout(g_settings_window.contentView, [context stringByAppendingString:@"/settings"]);
     }
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < 6; i++) {
         if (g_tab_views[i] != nil) {
             check_view_layout(g_tab_views[i], [context stringByAppendingFormat:@"/tab%d", i]);
         }
@@ -431,6 +433,17 @@ static void test_basic(void) {
                               80, 80, 100, 75, 100, 0, 1,
                               CLOT_UI_HELPER_NOT_INSTALLED, 0, 0, 0, 0);
     check([g_mode_headline.stringValue isEqualToString:@"Heat Protection · 38°C"], @"heat headline");
+    check([g_battery_ring_view.subtitle isEqualToString:@"High Temp Alert"],
+          @"basic heat ring subtitle honest alert");
+    check(![g_battery_ring_view.subtitle containsString:@"Thermal Hold"] &&
+          ![g_battery_ring_view.etaText containsString:@"Thermal Hold"] &&
+          ![g_battery_ring_view.etaText containsString:@"Thermal hold"],
+          @"basic heat ring never claims thermal hold");
+    check([g_battery_ring_view.etaText isEqualToString:@"High Temp Alert"],
+          @"basic heat ring eta label honest alert");
+    check(![g_mode_headline.stringValue localizedCaseInsensitiveContainsString:@"paused"] &&
+          ![g_mode_headline.stringValue localizedCaseInsensitiveContainsString:@"hold"],
+          @"basic heat headline never claims paused");
     check(g_control_banner.hidden && g_control_action_button.hidden, @"control banner hidden outside observing/suspended");
     check(!g_mismatch_banner.hidden && [g_mismatch_banner.stringValue containsString:@"mismatch storm"],
           @"mismatch storm banner");
@@ -738,6 +751,619 @@ static void test_pro(void) {
     clot_pro_ui_teardown();
 }
 
+
+// ---------------------------------------------------------------------------
+// v2 preferences, history, charts and service-vtable tests.
+// ---------------------------------------------------------------------------
+
+static void test_preferences_and_history(void) {
+    clot_pro_ui_init(1);
+    clot_pro_ui_set_action_handler(test_action_handler);
+    clot_pro_ui_set_schedule_handler(test_schedule_handler);
+    push_pro_state();
+    check(clot_pro_ui_test_build_views() == 1, @"v2 build views");
+    check_all_layout(@"v2");
+
+    clot_pro_ui_update_preferences_v2(1, 2, 3, 1, 15, 2);
+    check(switch_value(g_launch_login_switch) == 1, @"prefs launch switch");
+    check([g_launch_login_status_label.stringValue containsString:@"Requires approval"], @"prefs login status label");
+    check(selected_tag(g_menubar_popup) == 3, @"prefs menubar popup selection");
+    check(switch_value(g_notify_switch) == 1, @"prefs notify switch");
+    check([g_notify_status_label.stringValue containsString:@"Authorized"], @"prefs notify auth label");
+    for (int i = 0; i < 4; i++) {
+        check(g_notify_checkboxes[i].state == NSControlStateValueOn, @"prefs notify mask checkbox on");
+    }
+    check(g_notify_checkboxes[0].tag == CLOT_UI_NOTIFY_HEAT &&
+          g_notify_checkboxes[1].tag == CLOT_UI_NOTIFY_CALIBRATION &&
+          g_notify_checkboxes[2].tag == CLOT_UI_NOTIFY_DISCHARGE &&
+          g_notify_checkboxes[3].tag == CLOT_UI_NOTIFY_RECOVERY, @"notify checkbox tags match mask bits");
+
+    g_launch_login_switch.state = NSControlStateValueOff;
+    reset_action();
+    [g_controller handleLaunchAtLogin:g_launch_login_switch];
+    expect_action(CLOT_UI_ACTION_SET_LAUNCH_AT_LOGIN, 0, 0, 0, @"launch at login off action");
+
+    select_popup_tag(g_menubar_popup, 4);
+    reset_action();
+    [g_controller handleMenubarStyle:g_menubar_popup];
+    expect_action(CLOT_UI_ACTION_SET_MENUBAR_STYLE, 4, 0, 0, @"menubar style action");
+
+    g_notify_switch.state = NSControlStateValueOff;
+    reset_action();
+    [g_controller handleNotificationsToggle:g_notify_switch];
+    expect_action(CLOT_UI_ACTION_SET_NOTIFICATIONS, 0, 15, 0, @"notifications toggle off");
+
+    g_notify_checkboxes[0].state = NSControlStateValueOff;
+    reset_action();
+    [g_controller handleNotifyCheckbox:g_notify_checkboxes[0]];
+    expect_action(CLOT_UI_ACTION_SET_NOTIFICATIONS, 0, 14, 0, @"notify mask heat off");
+
+    g_notify_switch.state = NSControlStateValueOn;
+    reset_action();
+    [g_controller handleNotificationsToggle:g_notify_switch];
+    expect_action(CLOT_UI_ACTION_SET_NOTIFICATIONS, 1, 14, 0, @"notifications toggle on keeps mask");
+
+    g_notify_checkboxes[0].state = NSControlStateValueOn;
+    reset_action();
+    [g_controller handleNotifyCheckbox:g_notify_checkboxes[0]];
+    expect_action(CLOT_UI_ACTION_SET_NOTIFICATIONS, 1, 15, 0, @"notify mask heat on");
+
+    clot_pro_ui_update_telemetry(80, 1, 1, 0, 2850, 14200, 5000, 97, 132);
+    clot_pro_ui_update_engine(CLOT_UI_MODE_CHARGING, CLOT_UI_BACKEND_POWERUI, 15,
+                              80, 80, 100, 75, 100, 0, 0,
+                              CLOT_UI_HELPER_NOT_INSTALLED, 0, 0, 0, 0);
+    clot_pro_ui_update_history_summary(120, 45, 95, 72, 3850, 5200, 35, 30000, 24, CLOT_UI_ETA_TO_LIMIT);
+    check([g_hist_samples_label.stringValue isEqualToString:@"120"], @"history samples label");
+    check([g_hist_soc_label.stringValue isEqualToString:@"45 / 72 / 95%"], @"history soc label");
+    check([g_hist_temp_label.stringValue isEqualToString:@"38.5 °C"], @"history temp label");
+    check([g_hist_system_label.stringValue isEqualToString:@"5.2 W"], @"history system label");
+    check([g_hist_ge80_label.stringValue isEqualToString:@"35%"], @"history ge80 label");
+    check([g_hist_eta_label.stringValue isEqualToString:@"~24m to 80%"], @"history eta label");
+    check([g_battery_ring_view.etaText isEqualToString:@"~24m to 80%"], @"ring eta to limit");
+    check([g_adapter_value.stringValue isEqualToString:@"30.0 W"], @"flow adapter from history summary");
+    check([g_system_value.stringValue isEqualToString:@"5.0 W"], @"flow system");
+    check([g_batt_power_value.stringValue isEqualToString:@"+14.2 W"], @"flow battery");
+
+    clot_pro_ui_update_history_summary(120, 45, 95, 72, 3850, 5200, 35, 30000, 15, CLOT_UI_ETA_TO_FULL);
+    check([g_battery_ring_view.etaText isEqualToString:@"~15m to 100%"], @"ring eta to full");
+    clot_pro_ui_update_history_summary(120, 45, 95, 72, 3850, 5200, 35, 30000, 30, CLOT_UI_ETA_TO_EMPTY);
+    check([g_battery_ring_view.etaText isEqualToString:@"~30m to empty"], @"ring eta to empty");
+
+    clot_pro_ui_update_engine(CLOT_UI_MODE_DISCHARGING, CLOT_UI_BACKEND_TAHOE, 27,
+                              80, 20, 100, 60, 70, 0, 0,
+                              CLOT_UI_HELPER_ENABLED, 0, 0, 1, 0);
+    clot_pro_ui_update_history_summary(120, 45, 95, 72, 3850, 5200, 35, 30000, 15, CLOT_UI_ETA_TO_TARGET);
+    check([g_battery_ring_view.etaText isEqualToString:@"~15m to 70%"], @"ring eta to target");
+
+    clot_pro_ui_update_telemetry(85, 0, 1, 0, 2850, 0, 5000, 97, 132);
+    clot_pro_ui_update_engine(CLOT_UI_MODE_PAUSED, CLOT_UI_BACKEND_TAHOE, 27,
+                              85, 20, 100, 75, 100, 0, 0,
+                              CLOT_UI_HELPER_ENABLED, 0, 0, 0, 1);
+    clot_pro_ui_update_history_summary(120, 45, 95, 72, 3850, 5200, 35, 30000, 0, CLOT_UI_ETA_NONE);
+    check([g_battery_ring_view.etaText isEqualToString:@"Held at 85%"], @"ring eta held at limit");
+
+    clot_pro_ui_update_telemetry(50, 0, 0, 0, 2500, -6800, 5000, 97, 132);
+    check([g_adapter_value.stringValue isEqualToString:@"On Battery"], @"flow adapter on battery");
+    check([g_batt_power_value.stringValue isEqualToString:@"-6.8 W"], @"flow battery negative");
+
+    int32_t soc_pts[4] = {40, 60, 80, 90};
+    int32_t pwr_pts[4] = {1000, 2000, 3000, 4000};
+    int32_t tmp_pts[4] = {3000, 3200, 3400, 3600};
+    clot_pro_ui_update_history_series(4, soc_pts, pwr_pts, tmp_pts);
+    check(g_mini_sparkline_view.socPoints.count == 4 && g_history_chart_view.socPoints.count == 4,
+          @"history series applied");
+    check(g_mini_sparkline_view.seriesKind == 0 && g_history_chart_view.seriesKind == 0,
+          @"history default series kind");
+
+    // Bounds safety: reject oversized/invalid counts and NULL pointers without
+    // corrupting the existing chart series.
+    int32_t over_pts[CLOT_UI_HISTORY_MAX_POINTS + 1];
+    for (int i = 0; i <= CLOT_UI_HISTORY_MAX_POINTS; i++) over_pts[i] = 50 + (i % 40);
+    clot_pro_ui_update_history_series(CLOT_UI_HISTORY_MAX_POINTS + 1,
+                                      over_pts, over_pts, over_pts);
+    check(g_mini_sparkline_view.socPoints.count == 4 &&
+          g_history_chart_view.socPoints.count == 4,
+          @"history series rejects count over max preserving previous");
+    check([[g_mini_sparkline_view.socPoints objectAtIndex:0] intValue] == 40,
+          @"history series preserves previous values after oversized reject");
+    clot_pro_ui_update_history_series(-1, soc_pts, pwr_pts, tmp_pts);
+    check(g_mini_sparkline_view.socPoints.count == 4, @"history series rejects negative count");
+    clot_pro_ui_update_history_series(1000, soc_pts, pwr_pts, tmp_pts);
+    check(g_mini_sparkline_view.socPoints.count == 4, @"history series rejects huge count without reading");
+    clot_pro_ui_update_history_series(4, soc_pts, NULL, tmp_pts);
+    check(g_mini_sparkline_view.socPoints.count == 4 &&
+          [[g_mini_sparkline_view.socPoints objectAtIndex:3] intValue] == 90,
+          @"history series rejects partial NULL preserving previous");
+    clot_pro_ui_update_history_series(4, NULL, NULL, NULL);
+    check(g_mini_sparkline_view.socPoints.count == 4, @"history series rejects all NULL nonzero count");
+    int32_t max_pts[CLOT_UI_HISTORY_MAX_POINTS];
+    for (int i = 0; i < CLOT_UI_HISTORY_MAX_POINTS; i++) max_pts[i] = 40 + (i % 50);
+    clot_pro_ui_update_history_series(CLOT_UI_HISTORY_MAX_POINTS, max_pts, max_pts, max_pts);
+    check(g_mini_sparkline_view.socPoints.count == (NSUInteger)CLOT_UI_HISTORY_MAX_POINTS,
+          @"history series accepts exactly max points");
+
+    // Summary sentinels: INT32_MIN and negative power/load are unavailable.
+    clot_pro_ui_update_history_summary(10, -1, -1, -1, INT32_MIN, -5,
+                                       -1, INT32_MIN, 0, CLOT_UI_ETA_NONE);
+    check([g_hist_soc_label.stringValue isEqualToString:@"—"], @"history soc unavailable sentinel");
+    check([g_hist_temp_label.stringValue isEqualToString:@"—"], @"history temp unavailable sentinel");
+    check([g_hist_system_label.stringValue isEqualToString:@"—"], @"history system negative unavailable sentinel");
+    check([g_hist_ge80_label.stringValue isEqualToString:@"—"], @"history ge80 unavailable sentinel");
+    check(g_hist_summary.avg_system_mw == INT32_MIN && g_hist_summary.adapter_mw == INT32_MIN,
+          @"history summary normalizes negative load/adapter sentinels");
+    clot_pro_ui_update_history_summary(10, 50, 80, 65, 3000, 4500, 20, 30000, 0, CLOT_UI_ETA_NONE);
+
+    g_history_segment.selectedSegment = 1;
+    [g_controller handleHistorySeriesChange:g_history_segment];
+    check(g_mini_sparkline_view.seriesKind == 1 && g_history_chart_view.seriesKind == 1,
+          @"history series switch power");
+    check(g_spark_segment.selectedSegment == 1, @"mini segment synced to history");
+
+    g_spark_segment.selectedSegment = 2;
+    [g_controller handleSparkSeriesChange:g_spark_segment];
+    check(g_mini_sparkline_view.seriesKind == 2 && g_history_chart_view.seriesKind == 2,
+          @"mini series switch temp");
+    check(g_history_segment.selectedSegment == 2, @"history segment synced to mini");
+
+    reset_action();
+    [g_controller handleExportHistoryCSV:g_export_button];
+    expect_action(CLOT_UI_ACTION_EXPORT_HISTORY_CSV, 0, 0, 0, @"export history csv action");
+    reset_action();
+    [g_controller handleClearHistory:g_clear_button];
+    expect_action(CLOT_UI_ACTION_CLEAR_HISTORY, 0, 0, 0, @"clear history action");
+
+    clot_pro_ui_update_history_series(0, NULL, NULL, NULL);
+    check(g_mini_sparkline_view.socPoints.count == 0, @"empty history series clears points");
+    check(clot_pro_ui_test_render_custom_views() == 1, @"render custom views empty series");
+
+    clot_pro_ui_open_settings(5);
+    check(g_selected_tab == 5 && g_tab_control.selectedSegment == 5, @"open settings tab 5");
+    check(!g_tab_views[5].hidden && g_tab_views[0].hidden, @"tab 5 visibility");
+    check_all_layout(@"v2-tab5");
+    [g_settings_window orderOut:nil];
+
+    clot_pro_ui_teardown();
+    check(g_battery_ring_view == nil && g_mini_sparkline_view == nil && g_history_chart_view == nil,
+          @"teardown releases custom views");
+    clot_pro_ui_update_preferences_v2(0, 0, 0, 0, 15, -1);
+    clot_pro_ui_update_history_summary(0, -1, -1, -1, INT32_MIN, INT32_MIN, -1, -1, 0, CLOT_UI_ETA_NONE);
+    clot_pro_ui_update_history_series(2, soc_pts, pwr_pts, tmp_pts);
+    check(clot_pro_ui_test_render_custom_views() == 0, @"render custom views fails without built views");
+}
+
+static void test_custom_views_render(void) {
+    clot_pro_ui_init(1);
+    clot_pro_ui_set_action_handler(test_action_handler);
+    clot_pro_ui_set_schedule_handler(test_schedule_handler);
+    push_pro_state();
+    check(clot_pro_ui_test_build_views() == 1, @"render build views");
+    check(clot_pro_ui_test_render_custom_views() == 1, @"render custom views empty");
+
+    int32_t soc_pts[5] = {40, 55, 70, 80, 90};
+    int32_t pwr_pts[5] = {1000, 2500, 4000, 3500, 2000};
+    int32_t tmp_pts[5] = {3000, 3100, 3300, 3500, 3600};
+    clot_pro_ui_update_history_series(5, soc_pts, pwr_pts, tmp_pts);
+
+    int32_t modes[6] = {
+        CLOT_UI_MODE_IDLE,
+        CLOT_UI_MODE_CHARGING,
+        CLOT_UI_MODE_SAILING,
+        CLOT_UI_MODE_HEAT_PROTECT,
+        CLOT_UI_MODE_CALIBRATION,
+        CLOT_UI_MODE_SUSPENDED,
+    };
+    for (int i = 0; i < 6; i++) {
+        clot_pro_ui_update_engine(modes[i], CLOT_UI_BACKEND_TAHOE, 27,
+                                  80, 20, 100, 65, 70, 0, 0,
+                                  CLOT_UI_HELPER_ENABLED, (i == 4 ? 2 : 0), 0, 0, 0);
+        clot_pro_ui_update_settings(80, 1, 1, 15, 0, 20, 1, 35, 288, 15, 60, 0, 0, 0);
+        check(clot_pro_ui_test_render_custom_views() == 1, @"render custom views populated state");
+        check(g_battery_ring_view.soc == 75, @"ring soc updated");
+        check(g_battery_ring_view.mode == modes[i], @"ring mode updated");
+        if (modes[i] == CLOT_UI_MODE_HEAT_PROTECT) {
+            check([g_battery_ring_view.subtitle isEqualToString:@"Thermal Hold"],
+                  @"pro heat ring subtitle thermal hold");
+            check([g_battery_ring_view.etaText isEqualToString:@"Thermal Hold"],
+                  @"pro heat ring eta thermal hold");
+        }
+    }
+
+    check([ring_color_for_state(CLOT_UI_MODE_CHARGING, 0) isEqual:[NSColor systemGreenColor]], @"ring charging green");
+    check([ring_color_for_state(CLOT_UI_MODE_PAUSED, 0) isEqual:[NSColor systemGreenColor]], @"ring paused green");
+    check([ring_color_for_state(CLOT_UI_MODE_TOPUP, 0) isEqual:[NSColor systemGreenColor]], @"ring topup green");
+    check([ring_color_for_state(CLOT_UI_MODE_SAILING, 0) isEqual:[NSColor systemBlueColor]], @"ring sailing blue");
+    check([ring_color_for_state(CLOT_UI_MODE_DISCHARGING, 0) isEqual:[NSColor systemBlueColor]], @"ring discharging blue");
+    check([ring_color_for_state(CLOT_UI_MODE_HEAT_PROTECT, 0) isEqual:[NSColor systemOrangeColor]], @"ring heat orange");
+    check([ring_color_for_state(CLOT_UI_MODE_CALIBRATION, 0) isEqual:[NSColor systemPurpleColor]], @"ring calibration purple");
+    check([ring_color_for_state(CLOT_UI_MODE_SUSPENDED, 0) isEqual:[NSColor systemRedColor]], @"ring suspended red");
+    check([ring_color_for_state(CLOT_UI_MODE_IDLE, 1) isEqual:[NSColor systemRedColor]], @"ring mismatch red");
+    check([ring_color_for_state(CLOT_UI_MODE_OBSERVING, 0) isEqual:[NSColor systemGrayColor]], @"ring observing gray");
+
+    clot_pro_ui_update_engine(CLOT_UI_MODE_SAILING, CLOT_UI_BACKEND_TAHOE, 27,
+                              80, 20, 100, 65, 100, 0, 0,
+                              CLOT_UI_HELPER_ENABLED, 0, 0, 0, 0);
+    clot_pro_ui_update_settings(80, 1, 1, 15, 0, 20, 1, 35, 288, 15, 60, 0, 0, 0);
+    check(g_battery_ring_view.sailingEnabled == 1, @"ring sailing enabled");
+    check(g_battery_ring_view.sailingLower == 65, @"ring sailing lower");
+    check(clot_pro_ui_test_render_custom_views() == 1, @"render custom views sailing");
+
+    clot_pro_ui_update_history_series(1, soc_pts, pwr_pts, tmp_pts);
+    check(clot_pro_ui_test_render_custom_views() == 1, @"render custom views single sample placeholder");
+
+    // Mixed valid + unknown sentinel points render as clean gaps.
+    int32_t gap_soc[8] = {50, 60, INT32_MIN, INT32_MIN, 70, 80, -1, 90};
+    int32_t gap_pwr[8] = {1000, INT32_MIN, 3000, 4000, INT32_MIN, 1500, 2000, 2500};
+    int32_t gap_tmp[8] = {3000, 3200, INT32_MIN, 3400, 3500, INT32_MIN, 3600, 3700};
+    clot_pro_ui_update_history_series(8, gap_soc, gap_pwr, gap_tmp);
+    for (int32_t kind = 0; kind < 3; kind++) {
+        g_history_segment.selectedSegment = kind;
+        [g_controller handleHistorySeriesChange:g_history_segment];
+        check(clot_pro_ui_test_render_custom_views() == 1, @"render custom views gap series");
+    }
+    int32_t all_unknown[6] = {INT32_MIN, INT32_MIN, INT32_MIN, INT32_MIN, INT32_MIN, INT32_MIN};
+    clot_pro_ui_update_history_series(6, all_unknown, all_unknown, all_unknown);
+    check(clot_pro_ui_test_render_custom_views() == 1, @"render custom views all-unknown series placeholder");
+    int32_t single_valid[5] = {50, INT32_MIN, INT32_MIN, -1, INT32_MIN};
+    clot_pro_ui_update_history_series(5, single_valid, single_valid, single_valid);
+    g_history_segment.selectedSegment = 0;
+    [g_controller handleHistorySeriesChange:g_history_segment];
+    check(clot_pro_ui_test_render_custom_views() == 1, @"render custom views single valid point placeholder");
+    clot_pro_ui_teardown();
+
+    clot_pro_ui_init(0);
+    clot_pro_ui_set_action_handler(test_action_handler);
+    clot_pro_ui_set_schedule_handler(test_schedule_handler);
+    push_basic_state();
+    check(clot_pro_ui_test_build_views() == 1, @"render basic build views");
+    check(clot_pro_ui_test_render_custom_views() == 1, @"render basic custom views");
+    clot_pro_ui_teardown();
+}
+
+// ---------------------------------------------------------------------------
+// pro_services injectable vtable tests (never touch real system state).
+// ---------------------------------------------------------------------------
+
+static int32_t g_mock_login_status_value = 0;
+static int32_t g_mock_login_last_enabled = -1;
+static int32_t g_mock_login_set_result = 0;
+static int g_mock_login_set_calls = 0;
+
+static int32_t mock_login_status(void *ctx) {
+    (void)ctx;
+    return g_mock_login_status_value;
+}
+
+static int32_t mock_login_set(void *ctx, int32_t enabled) {
+    (void)ctx;
+    g_mock_login_last_enabled = enabled;
+    g_mock_login_set_calls++;
+    return g_mock_login_set_result;
+}
+
+static int32_t g_mock_notify_status_value = 2;
+static int32_t g_mock_notify_post_result = 0;
+static int g_mock_notify_refresh_calls = 0;
+static int g_mock_notify_request_calls = 0;
+static int g_mock_notify_post_calls = 0;
+static char g_mock_notify_id[64];
+static char g_mock_notify_title[128];
+static char g_mock_notify_body[128];
+
+static int32_t mock_notify_status(void *ctx) {
+    (void)ctx;
+    return g_mock_notify_status_value;
+}
+
+static void mock_notify_refresh(void *ctx) {
+    (void)ctx;
+    g_mock_notify_refresh_calls++;
+}
+
+static void mock_notify_request_auth(void *ctx) {
+    (void)ctx;
+    g_mock_notify_request_calls++;
+}
+
+static int32_t mock_notify_post(void *ctx, const char *identifier, const char *title, const char *body) {
+    (void)ctx;
+    if (g_mock_notify_status_value != 2 && g_mock_notify_status_value != 3) {
+        return -2;
+    }
+    g_mock_notify_post_calls++;
+    snprintf(g_mock_notify_id, sizeof(g_mock_notify_id), "%s", identifier ? identifier : "");
+    snprintf(g_mock_notify_title, sizeof(g_mock_notify_title), "%s", title ? title : "");
+    snprintf(g_mock_notify_body, sizeof(g_mock_notify_body), "%s", body ? body : "");
+    return g_mock_notify_post_result;
+}
+
+static int g_mock_export_calls = 0;
+static int32_t g_mock_export_result = 0;
+static char g_mock_export_csv[128];
+static char g_mock_export_name[128];
+
+static int32_t mock_export_csv(void *ctx, const char *csv_utf8, const char *suggested_name) {
+    (void)ctx;
+    g_mock_export_calls++;
+    snprintf(g_mock_export_csv, sizeof(g_mock_export_csv), "%s", csv_utf8 ? csv_utf8 : "");
+    snprintf(g_mock_export_name, sizeof(g_mock_export_name), "%s", suggested_name ? suggested_name : "");
+    return g_mock_export_result;
+}
+
+static int g_mock_export_begin_calls = 0;
+static int32_t g_mock_export_begin_result = 0;
+static ClotExportResultFn g_mock_export_completion = NULL;
+static void *g_mock_export_completion_ctx = NULL;
+static char g_mock_export_begin_csv[256];
+static char g_mock_export_begin_name[256];
+
+static int32_t mock_begin_export_deferred(void *ctx, const char *csv_utf8,
+                                          const char *suggested_name,
+                                          ClotExportResultFn completion,
+                                          void *completion_ctx) {
+    (void)ctx;
+    g_mock_export_begin_calls++;
+    snprintf(g_mock_export_begin_csv, sizeof(g_mock_export_begin_csv), "%s", csv_utf8 ? csv_utf8 : "");
+    snprintf(g_mock_export_begin_name, sizeof(g_mock_export_begin_name), "%s", suggested_name ? suggested_name : "");
+    g_mock_export_completion = completion;
+    g_mock_export_completion_ctx = completion_ctx;
+    return g_mock_export_begin_result;
+}
+
+static int32_t mock_begin_export_immediate(void *ctx, const char *csv_utf8,
+                                           const char *suggested_name,
+                                           ClotExportResultFn completion,
+                                           void *completion_ctx) {
+    g_mock_export_begin_calls++;
+    snprintf(g_mock_export_begin_csv, sizeof(g_mock_export_begin_csv), "%s", csv_utf8 ? csv_utf8 : "");
+    snprintf(g_mock_export_begin_name, sizeof(g_mock_export_begin_name), "%s", suggested_name ? suggested_name : "");
+    (void)ctx;
+    int32_t result = g_mock_export_begin_result;
+    if (completion != NULL) {
+        completion(completion_ctx, result, result < 0 ? "Immediate failure" : NULL);
+    }
+    return 0;
+}
+
+static int g_export_result_calls = 0;
+static int32_t g_export_result_value = -99;
+static char g_export_result_error[128];
+
+static void test_export_result_handler(void *ctx, int32_t result, const char *error_message) {
+    (void)ctx;
+    g_export_result_calls++;
+    g_export_result_value = result;
+    snprintf(g_export_result_error, sizeof(g_export_result_error), "%s", error_message ? error_message : "");
+}
+
+static int32_t complete_pending_mock_export(int32_t result, const char *message) {
+    if (g_mock_export_completion == NULL) return 0;
+    ClotExportResultFn completion = g_mock_export_completion;
+    void *ctx = g_mock_export_completion_ctx;
+    g_mock_export_completion = NULL;
+    g_mock_export_completion_ctx = NULL;
+    completion(ctx, result, message);
+    return 1;
+}
+
+static void test_pro_services(void) {
+    ClotLoginItemOps login_ops = { NULL, mock_login_status, mock_login_set };
+    clot_login_item_install_ops(&login_ops);
+    g_mock_login_status_value = 1;
+    check(clot_login_item_status() == 1, @"login item status enabled");
+    g_mock_login_status_value = 2;
+    check(clot_login_item_status() == 2, @"login item status requires approval");
+    g_mock_login_status_value = -1;
+    check(clot_login_item_status() == -1, @"login item status unsupported");
+    g_mock_login_set_calls = 0;
+    g_mock_login_last_enabled = -1;
+    g_mock_login_set_result = 0;
+    check(clot_login_item_set(1) == 0, @"login item set enabled ok");
+    check(g_mock_login_set_calls == 1 && g_mock_login_last_enabled == 1, @"login item set enabled args");
+    check(clot_login_item_set(0) == 0, @"login item set disabled ok");
+    check(g_mock_login_last_enabled == 0, @"login item set disabled args");
+    g_mock_login_set_result = -1;
+    check(clot_login_item_set(1) < 0, @"login item set error propagates");
+    clot_login_item_install_ops(NULL);
+
+    ClotNotifyOps notify_ops = { NULL, mock_notify_status, mock_notify_refresh, mock_notify_request_auth, mock_notify_post };
+    clot_notify_install_ops(&notify_ops);
+    g_mock_notify_status_value = 2;
+    check(clot_notify_status() == 2, @"notify status authorized");
+    g_mock_notify_status_value = 3;
+    check(clot_notify_status() == 3, @"notify status provisional");
+    g_mock_notify_refresh_calls = 0;
+    clot_notify_refresh_status();
+    check(g_mock_notify_refresh_calls == 1, @"notify refresh invokes ops");
+    g_mock_notify_request_calls = 0;
+    clot_notify_request_auth();
+    check(g_mock_notify_request_calls == 1, @"notify request auth invokes ops");
+
+    g_mock_notify_status_value = 1;
+    g_mock_notify_post_calls = 0;
+    check(clot_notify_post("heat", "Heat Protection", "Battery reached 40 C") < 0,
+          @"notify post suppressed when denied");
+    check(g_mock_notify_post_calls == 0, @"notify denied never records post");
+
+    g_mock_notify_status_value = 2;
+    g_mock_notify_post_result = 0;
+    g_mock_notify_post_calls = 0;
+    check(clot_notify_post("heat", "Heat Protection", "Battery reached 40 C") == 0, @"notify post ok");
+    check(g_mock_notify_post_calls == 1, @"notify post called");
+    check(strcmp(g_mock_notify_id, "heat") == 0 &&
+          strcmp(g_mock_notify_title, "Heat Protection") == 0 &&
+          strcmp(g_mock_notify_body, "Battery reached 40 C") == 0, @"notify post args");
+
+    g_mock_notify_post_calls = 0;
+    check(clot_notify_post(NULL, "t", "b") < 0, @"notify post null id rejected");
+    check(clot_notify_post("id", "", "b") < 0, @"notify post empty title rejected");
+    check(clot_notify_post("id", "t", NULL) < 0, @"notify post null body rejected");
+    check(g_mock_notify_post_calls == 0, @"notify post invalid never calls ops");
+    g_mock_notify_post_result = -2;
+    check(clot_notify_post("id", "t", "b") < 0, @"notify post denied error propagates");
+    clot_notify_install_ops(NULL);
+
+    ClotExportOps export_ops = { NULL, mock_export_csv, NULL };
+    clot_export_install_ops(&export_ops);
+    g_mock_export_calls = 0;
+    g_mock_export_result = 0;
+    check(clot_export_history_csv("time,soc\n0,80\n", "clot-history.csv") == 0, @"export csv ok");
+    check(g_mock_export_calls == 1, @"export callback called");
+    check(strcmp(g_mock_export_csv, "time,soc\n0,80\n") == 0 &&
+          strcmp(g_mock_export_name, "clot-history.csv") == 0, @"export args");
+    g_mock_export_calls = 0;
+    check(clot_export_history_csv(NULL, "x.csv") < 0, @"export null rejected");
+    check(clot_export_history_csv("", "x.csv") < 0, @"export empty rejected");
+    check(g_mock_export_calls == 0, @"export invalid never calls ops");
+    g_mock_export_result = 1;
+    check(clot_export_history_csv("a,b\n", "x.csv") == 1, @"export cancel propagates");
+    g_mock_export_result = -3;
+    check(clot_export_history_csv("a,b\n", "x.csv") == -3, @"export error propagates");
+
+    // Async seam: immediate completion through the result callback.
+    g_export_result_calls = 0;
+    g_export_result_value = -99;
+    g_export_result_error[0] = '\0';
+    clot_export_set_result_handler(test_export_result_handler, NULL);
+    ClotExportOps immediate_ops = { NULL, NULL, mock_begin_export_immediate };
+    clot_export_install_ops(&immediate_ops);
+    g_mock_export_begin_calls = 0;
+    g_mock_export_begin_result = 0;
+    check(clot_export_history_csv("time,soc\n0,80\n", "immediate.csv") == 0,
+          @"async immediate export returns immediately");
+    check(g_mock_export_begin_calls == 1, @"async immediate begins export once");
+    check(g_export_result_calls == 1 && g_export_result_value == 0 &&
+          g_export_result_error[0] == '\0', @"async immediate completion reports success");
+    check(strcmp(g_mock_export_begin_csv, "time,soc\n0,80\n") == 0 &&
+          strcmp(g_mock_export_begin_name, "immediate.csv") == 0, @"async immediate args");
+    check(clot_export_history_csv("a,b\n", "again.csv") == 0,
+          @"async immediate completion clears busy state");
+
+    // Async seam: deferred completion while export is in flight.
+    ClotExportOps deferred_ops = { NULL, NULL, mock_begin_export_deferred };
+    clot_export_install_ops(&deferred_ops);
+    g_mock_export_begin_calls = 0;
+    g_mock_export_begin_result = 0;
+    g_export_result_calls = 0;
+    g_mock_export_completion = NULL;
+    check(clot_export_history_csv("a,b\n", "pending.csv") == 0,
+          @"deferred export returns immediately while pending");
+    check(g_mock_export_begin_calls == 1 && g_mock_export_completion != NULL &&
+          g_export_result_calls == 0, @"deferred export stores completion and waits");
+    check(strcmp(g_mock_export_begin_csv, "a,b\n") == 0 &&
+          strcmp(g_mock_export_begin_name, "pending.csv") == 0, @"deferred export args");
+    check(clot_export_history_csv("a,b\n", "second.csv") == 1,
+          @"overlapping export returns busy");
+    check(g_mock_export_begin_calls == 1, @"busy export does not open another panel");
+    check(complete_pending_mock_export(0, NULL) == 1, @"deferred completion available");
+    check(g_export_result_calls == 1 && g_export_result_value == 0 &&
+          g_export_result_error[0] == '\0', @"deferred success delivered to handler");
+
+    g_mock_export_begin_calls = 0;
+    check(clot_export_history_csv("a,b\n", "error.csv") == 0,
+          @"new export allowed after deferred completion");
+    check(g_mock_export_begin_calls == 1 && g_mock_export_completion != NULL,
+          @"second deferred export pending");
+    check(complete_pending_mock_export(-5, "Disk full") == 1, @"deferred error completion available");
+    check(g_export_result_calls == 2 && g_export_result_value == -5 &&
+          strcmp(g_export_result_error, "Disk full") == 0,
+          @"deferred error and message delivered to handler");
+
+    g_mock_export_begin_result = -1;
+    g_mock_export_begin_calls = 0;
+    check(clot_export_history_csv("a,b\n", "fail.csv") < 0,
+          @"async export presentation failure propagates");
+    check(g_mock_export_begin_calls == 1, @"failed async export attempted once");
+    g_mock_export_begin_result = 0;
+    g_mock_export_begin_calls = 0;
+    check(clot_export_history_csv("a,b\n", "recover.csv") == 0,
+          @"busy state cleared after presentation failure");
+    check(g_mock_export_begin_calls == 1 && g_mock_export_completion != NULL,
+          @"recovered async export pending");
+    (void)complete_pending_mock_export(1, NULL);
+    check(g_export_result_calls == 3 && g_export_result_value == 1 &&
+          g_export_result_error[0] == '\0', @"deferred cancel delivered to handler");
+    clot_export_set_result_handler(NULL, NULL);
+    clot_export_install_ops(NULL);
+}
+
+static void test_service_feedback_and_async_export(void) {
+    clot_pro_ui_init(1);
+    clot_pro_ui_set_action_handler(test_action_handler);
+    clot_pro_ui_set_schedule_handler(test_schedule_handler);
+    push_pro_state();
+    check(clot_pro_ui_test_build_views() == 1, @"feedback build views");
+
+    check(g_login_feedback_label != nil &&
+          [g_login_feedback_label.accessibilityIdentifier isEqualToString:@"clot.pro.login.feedback"],
+          @"login feedback label identifier");
+    check(g_export_feedback_label != nil &&
+          [g_export_feedback_label.accessibilityIdentifier isEqualToString:@"clot.pro.history.feedback"],
+          @"history feedback label identifier");
+
+    clot_pro_ui_set_service_feedback(CLOT_UI_FEEDBACK_LOGIN_ITEM, 1,
+                                     "Launch at Login enabled");
+    check([g_login_feedback_label.stringValue isEqualToString:@"Launch at Login enabled"],
+          @"login feedback success text");
+    check(!g_login_feedback_label.hidden, @"login feedback visible");
+    check([g_login_feedback_label.textColor isEqual:[NSColor secondaryLabelColor]],
+          @"login feedback success color");
+    clot_pro_ui_set_service_feedback(CLOT_UI_FEEDBACK_LOGIN_ITEM, 0,
+                                     "Approval required in System Settings");
+    check([g_login_feedback_label.stringValue isEqualToString:@"Approval required in System Settings"],
+          @"login feedback error text");
+    check([g_login_feedback_label.textColor isEqual:[NSColor systemRedColor]],
+          @"login feedback error color");
+
+    clot_pro_ui_set_service_feedback(CLOT_UI_FEEDBACK_EXPORT_CSV, 1, "History exported");
+    check([g_export_feedback_label.stringValue isEqualToString:@"History exported"],
+          @"export feedback success text");
+    check([g_export_feedback_label.textColor isEqual:[NSColor secondaryLabelColor]],
+          @"export feedback success color");
+    clot_pro_ui_set_service_feedback(CLOT_UI_FEEDBACK_EXPORT_CSV, 0, "Disk full");
+    check([g_export_feedback_label.stringValue isEqualToString:@"Disk full"],
+          @"export feedback error text");
+    check([g_export_feedback_label.textColor isEqual:[NSColor systemRedColor]],
+          @"export feedback error color");
+
+    // Default export result handler is installed by clot_pro_ui_init and keeps
+    // the inline history feedback in sync even while ticks run during a pending panel.
+    ClotExportOps deferred_ops = { NULL, NULL, mock_begin_export_deferred };
+    clot_export_install_ops(&deferred_ops);
+    g_mock_export_begin_calls = 0;
+    g_mock_export_begin_result = 0;
+    g_mock_export_completion = NULL;
+    check(clot_export_history_csv("time,soc\n0,80\n", "history.csv") == 0,
+          @"default async export starts immediately");
+    check(g_mock_export_begin_calls == 1 && g_mock_export_completion != NULL,
+          @"default async export pending");
+    clot_pro_ui_update_telemetry(77, 1, 1, 0, 3100, 12000, 4800, 96, 130);
+    check([g_soc_label.stringValue isEqualToString:@"77%"],
+          @"telemetry ticks proceed while export panel pending");
+    clot_pro_ui_update_preferences_v2(1, 2, 1, 1, 15, 2);
+    check([g_launch_login_status_label.stringValue containsString:@"Requires approval"],
+          @"preferences refresh proceeds while export panel pending");
+    check(complete_pending_mock_export(0, NULL) == 1, @"default handler success completion");
+    check([g_export_feedback_label.stringValue containsString:@"exported"] ||
+          [g_export_feedback_label.stringValue containsString:@"Exported"],
+          @"default export success updates feedback text");
+    check([g_export_feedback_label.textColor isEqual:[NSColor secondaryLabelColor]],
+          @"default export success feedback color");
+
+    g_mock_export_begin_calls = 0;
+    check(clot_export_history_csv("time,soc\n0,81\n", "history2.csv") == 0,
+          @"second async export starts after completion");
+    check(complete_pending_mock_export(-3, "Disk full") == 1,
+          @"default handler error completion");
+    check([g_export_feedback_label.stringValue isEqualToString:@"Disk full"],
+          @"default export failure updates feedback text");
+    check([g_export_feedback_label.textColor isEqual:[NSColor systemRedColor]],
+          @"default export failure feedback color");
+
+    check(clot_pro_ui_test_render_custom_views() == 1, @"feedback test custom views render");
+    clot_pro_ui_teardown();
+    clot_export_install_ops(NULL);
+}
+
 int main(void) {
     @autoreleasepool {
         NSApplication *app = [NSApplication sharedApplication];
@@ -745,6 +1371,10 @@ int main(void) {
         test_defaults_and_clock();
         test_basic();
         test_pro();
+        test_preferences_and_history();
+        test_custom_views_render();
+        test_service_feedback_and_async_export();
+        test_pro_services();
     }
     if (g_failures != 0) {
         fprintf(stderr, "FAILED: %d of %d checks failed\n", g_failures, g_checks);
