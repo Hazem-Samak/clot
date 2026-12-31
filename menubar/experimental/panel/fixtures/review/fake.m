@@ -23,14 +23,37 @@ enum {
     SecondVerifyEnabledError, SecondVerifyOptions, SecondVerifyLimitError,
     SecondVerifyInitNil, FirstVerifyUnsupported, FirstVerifyDisabled,
     FirstVerifyEnabledError, FirstVerifyOptions, FirstVerifyLimitError,
-    FirstVerifyInitNil, SetterRefused, SetterError
+    FirstVerifyInitNil, SetterRefused, SetterError,
+    SailCycle, SailCancel, SailStopBefore, SailStopHolding, SailStopAfter,
+    SailUnplug, SailSleep, SailParentGone, SailOverride, SailOutsideEdit,
+    SailFirstAmbiguous, SailSecondAmbiguous, SailStillCharging, SailNoResume,
+    SailLostSample, SailLateConfirm, SailExpired, SailBadSecondRead, SailEditOnResume,
+    SailReversed, SailWrongFloor, SailBadTime, SailStopAndPower, SailStopAndEdit,
+    SailUpperGuardStop, SailLowerGuardStop, SailThresholdLost, SailRestartsEarly,
+    SailStale, SailStartAt85
 };
+_Static_assert(SailCycle == 104 && SailStartAt85 == 133, "Update Sailing scenarios");
+static bool stopped;
+static int seconds, lastWrite, readbacks;
+static bool windowOpen, sawStopped, sawResume;
 _Static_assert(SetterError == 103, "Update the scenario range in main.blood");
 static int scenario, inlineReview, registers, checks, cancels, snapshots;
 static int picks, confirmations, clients, live, writes, clientAttempts;
 static bool interrupted, locked;
 static int waits, fullRegistered, fullCancelled, fullChecks, fullStates;
 static int notices, lastNotice;
+
+@interface ClotFixtureArguments : NSObject
+@end
+@implementation ClotFixtureArguments
++ (id)processInfo { return [self new]; }
+- (NSArray *)arguments {
+    if (scenario == SailReversed) return @[@"fixture", @"--sail", @"80", @"85", @"1"];
+    if (scenario == SailWrongFloor) return @[@"fixture", @"--sail", @"85", @"75", @"1"];
+    if (scenario == SailBadTime) return @[@"fixture", @"--sail", @"85", @"80", @"01"];
+    return @[@"fixture", @"--sail", @"85", @"80", @"1"];
+}
+@end
 
 #define CHECK(expr) do { if (!(expr)) { \
     fprintf(stderr, "Review fixture failed at %d (scenario %d, popover %d)\n", \
@@ -40,6 +63,8 @@ static int notices, lastNotice;
 
 void fixture_begin(int test, int fromPopover) {
     CHECK(!locked);
+    seconds = lastWrite = readbacks = 0;
+    windowOpen = sawStopped = sawResume = stopped = false;
     fullRegistered = fullCancelled = fullChecks = fullStates = 0;
     waits = 0;
     scenario = test;
@@ -89,6 +114,51 @@ int fixture_ac(void) {
     return scenario != SourceAtEntry && !(scenario == LostPower && snapshots == 5);
 }
 int fixture_parent(void) { return 7; }
+int fixture_session(void) { return !(scenario == SailParentGone && writes); }
+void fixture_window(void) {
+    CHECK(locked && !windowOpen && confirmations == 1 && inlineReview == 3);
+    windowOpen = true;
+}
+void fixture_close(void) {
+    CHECK(windowOpen);
+    windowOpen = false;
+}
+int fixture_pump(int wait) {
+    CHECK(windowOpen && locked);
+    if (wait) CHECK(++seconds < 7250);
+    if (live && ((scenario == SailUpperGuardStop && !writes) ||
+                 (scenario == SailLowerGuardStop && writes == 1))) stopped = true;
+    if (sawStopped && (scenario == SailStopAndPower || scenario == SailStopAndEdit)) {
+        stopped = true;
+        if (scenario == SailStopAndPower) interrupted = true;
+    }
+    if (stopped) return 0;
+    if (scenario == SailStopBefore) return 0;
+    if (scenario == SailStopHolding && writes == 1 && sawStopped) return 0;
+    if (scenario == SailStopAfter && writes == 2) return 0;
+    return 1;
+}
+// The clock, battery and saved setting advance independently. Deliberately
+// exceed one minute before each threshold and delay physical state changes.
+int fixture_sample(void) {
+    CHECK(locked && inlineReview == 3 && !cancels);
+    snapshots++;
+    if (!writes) {
+        if (scenario == SailStartAt85) return 85;
+        if (live && scenario == SailThresholdLost) return 84;
+        return 128 + (seconds >= 70 ? 85 : 83);
+    }
+    if (scenario == SailLostSample) return -1;
+    if (writes == 1) {
+        if (seconds - lastWrite < 5 || scenario == SailStillCharging) return 128 + 85;
+        if (scenario == SailRestartsEarly && seconds - lastWrite >= 10) return 128 + 83;
+        sawStopped = true;
+        return seconds - lastWrite >= 80 ? 80 : 83;
+    }
+    if (seconds - lastWrite < 10 || scenario == SailNoResume) return 80;
+    sawResume = true;
+    return 128 + 80;
+}
 int fixture_pick(void) {
     CHECK(!inlineReview && ++picks == 1);
     return scenario != DeclinedPicker;
@@ -96,7 +166,7 @@ int fixture_pick(void) {
 int fixture_confirm(void) {
     CHECK(++confirmations == 1 && !writes && !live);
     if (scenario == SourceDuringReview) interrupted = true;
-    return scenario != Declined;
+    return scenario != Declined && scenario != SailCancel;
 }
 int fixture_battery(void) {
     CHECK(locked && inlineReview != 2 && registers == 1 && checks >= 1 && !cancels);
@@ -104,6 +174,15 @@ int fixture_battery(void) {
     return scenario != SourceAtEntry && !(scenario == LostPower && snapshots == 5);
 }
 uint64_t fixture_clock(int id) {
+    if (inlineReview == 3) {
+        CHECK(id == 6 || id == 8);
+        uint64_t t = 1 + 1000000000ULL * seconds;
+        if (scenario == SailLateConfirm && confirmations) t += 61000000000ULL;
+        if (scenario == SailSleep && writes && id == 6) t += 2000000000ULL;
+        if (scenario == SailExpired && writes) t += 7200000000000ULL;
+        if (scenario == SailStale && sawStopped) t += 16000000000ULL;
+        return t;
+    }
     if (scenario == SleepDuringWrite && writes && id == 6) return 12000000001ULL;
     if (inlineReview == 2) {
         CHECK(id == 6 || id == 8);
@@ -165,10 +244,11 @@ uint32_t fixture_check(int token, int *out) {
         int step = fullChecks++;
         if (scenario == FullInitialMissing || (scenario == FullCheckMissing && step == 4)) return 0;
         if (scenario == FullInitialError) return 1;
-        *out = !step || (scenario == FullPulse && confirmations) || (scenario == FullDuringWrite && writes);
+        *out = !step || (scenario == FullPulse && confirmations) || (scenario == FullDuringWrite && writes)
+            || (scenario == SailOverride && writes);
         return 0;
     }
-    CHECK(token == 42 && !cancels && checks < 6 + (inlineReview == 2));
+    CHECK(token == 42 && !cancels && (inlineReview == 3 || checks < 6 + (inlineReview == 2)));
     int step = checks++;
     if (writes && scenario == PostCheckFailed) return 1;
     int expected = step == 0 ? 1 : 0;
@@ -243,6 +323,14 @@ void *fixture_load(const char *path, int mode) {
 }
 - (uint8_t)getMCLLimitWithError:(NSError **)error {
     *error = nil;
+    if (inlineReview == 3) {
+        if (writes) readbacks++;
+        if (scenario == SailBadSecondRead && readbacks == 2) return 90;
+        if (scenario == SailStopAndEdit && stopped) return 90;
+        if (scenario == SailOutsideEdit && writes && seconds > lastWrite + 10) return 95;
+        if (scenario == SailEditOnResume && writes && seconds >= lastWrite + 80) return 85;
+        return writes == 1 ? 80 : 85;
+    }
     if (writes && clients == FirstVerifyClientNumber()) {
         if (scenario == FirstVerifyLimitError) { SetReviewError(error); return 85; }
     }
@@ -259,6 +347,20 @@ void *fixture_load(const char *path, int mode) {
     return 80;
 }
 - (BOOL)setMCLLimit:(uint8_t)value error:(NSError **)error {
+    if (inlineReview == 3) {
+        CHECK(locked && windowOpen && confirmations == 1 && !cancels && !fullCancelled);
+        CHECK(!stopped);
+        if (!writes) CHECK(value == 80 && (scenario == SailStartAt85 ? seconds == 0 : seconds >= 70));
+        else CHECK(writes == 1 && value == 85 && sawStopped && readbacks >= 2 && seconds >= lastWrite + 80);
+        lastWrite = seconds;
+        readbacks = 0;
+        writes++;
+        *error = nil;
+        if (scenario == SailUnplug) interrupted = true;
+        // Refusal can follow a successful saved-setting change.
+        return !((scenario == SailFirstAmbiguous && writes == 1) ||
+                 (scenario == SailSecondAmbiguous && writes == 2));
+    }
     CHECK(locked && !interrupted && checks == 5 + (inlineReview == 2) && !cancels && snapshots == 5);
     CHECK(fullRegistered && !fullCancelled && fullStates == 5 && fullChecks == 5);
     CHECK(value == 85 && confirmations == 1 && clients == WriterClientNumber());
@@ -273,6 +375,33 @@ void *fixture_load(const char *path, int mode) {
 
 void fixture_finish(uint8_t code) {
     CHECK(!live && !locked && fullRegistered == fullCancelled);
+    if (inlineReview == 3) {
+        if (scenario >= SailReversed && scenario <= SailBadTime) {
+            CHECK(code == 2 && !registers && !confirmations && !snapshots && !clients && !writes);
+            return;
+        }
+        CHECK(registers == 1 && cancels == 1 && !windowOpen && confirmations == 1);
+        switch (scenario) {
+            case SailCycle: case SailStartAt85:
+                CHECK(code == 8 && writes == 2 && sawStopped && sawResume && readbacks >= 2);
+                break;
+            case SailCancel: case SailStopBefore: case SailLateConfirm: case SailUpperGuardStop: case SailThresholdLost:
+                CHECK(!code && !writes);
+                break;
+            case SailStopHolding: case SailLowerGuardStop:
+                CHECK(code == 7 && writes == 1 && sawStopped && readbacks >= 2);
+                break;
+            case SailStopAfter:
+                CHECK(code == 8 && writes == 2 && !sawResume && readbacks >= 2);
+                break;
+            case SailSecondAmbiguous: case SailNoResume:
+                CHECK(code == 1 && writes == 2 && !sawResume);
+                break;
+            default:
+                CHECK(code == 1 && writes == 1);
+        }
+        return;
+    }
     if (scenario >= FullRegisterError && scenario <= FullStateSet) CHECK(!snapshots && !clients && !confirmations);
     if (scenario == ExternalInitial) CHECK(!confirmations);
     else if (scenario >= FullAfterConfirmation) CHECK(confirmations == 1);

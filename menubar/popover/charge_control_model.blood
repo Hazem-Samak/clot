@@ -173,26 +173,39 @@ priv fn review_observation_text(trace: ReviewTrace, reliable: bool) -> str {
 }
 
 // The panel can now confirm a changed AC review with exit status 5 or a
-// changed battery review with exit status 6 on a normal termination. Record
-// the launch source and target separately from the editable comparison, and
-// keep those confirmations distinct from an ordinary zero exit.
+// changed battery review with exit status 6 on a normal termination. Sailing
+// reports the last saved target it left behind with status 7 (80%) or 8 (85%)
+// on a normal termination. Record the route, source and target separately from
+// the editable comparison; keep those confirmations distinct from zero.
 priv const REVIEW_EXIT_AC_CHANGED: i32 = 5i32
 priv const REVIEW_EXIT_BATTERY_CHANGED: i32 = 6i32
+priv const REVIEW_EXIT_SAIL_80: i32 = 7i32
+priv const REVIEW_EXIT_SAIL_85: i32 = 8i32
 priv const REVIEW_EXIT_REASON_NORMAL: i64 = 1i64
+
+@derive(Copy, Eq)
+priv enum LaunchRoute { Review, Sail }
 
 @derive(Copy, Eq)
 priv struct ReviewLaunch {
     active: bool,
     power: ExternalPower,
     target: u64,
+    route: LaunchRoute,
 }
 
 priv fn no_review_launch() -> ReviewLaunch {
-    ReviewLaunch { active: false, power: .Unknown, target: 0 }
+    ReviewLaunch { active: false, power: .Unknown, target: 0, route: .Review }
 }
 
 priv fn review_launch(power: ExternalPower, target: u64) -> ReviewLaunch {
-    ReviewLaunch { active: true, power: power, target: target }
+    ReviewLaunch { active: true, power: power, target: target, route: .Review }
+}
+
+// Sailing has no single goal until the child reports which last saved limit it
+// left. The launch target stays zero so a normal review target cannot stand in.
+priv fn sail_launch() -> ReviewLaunch {
+    ReviewLaunch { active: true, power: .Connected, target: 0, route: .Sail }
 }
 
 priv fn review_source_current(review: ReviewLaunch, power: ExternalPower, stale: bool) -> bool {
@@ -200,8 +213,13 @@ priv fn review_source_current(review: ReviewLaunch, power: ExternalPower, stale:
         !stale && power == review.power
 }
 
+priv fn sail_source_current(review: ReviewLaunch, power: ExternalPower, stale: bool) -> bool {
+    review.active && review.route == .Sail && review.power == .Connected &&
+        review.target == 0 && !stale && power == .Connected
+}
+
 @derive(Copy, Eq)
-priv enum ReviewOutcome { Normal, AcChanged, BatteryChanged, Uncertain }
+priv enum ReviewOutcome { Normal, AcChanged, BatteryChanged, SailSaved80, SailSaved85, Uncertain }
 
 // Bind each successful save to an unobserved goal on its original source.
 // Registration cannot supply the goal and 75% remains read-only.
@@ -209,6 +227,22 @@ priv fn pending_review_target(power: ExternalPower, target: u64, trace: ReviewTr
     if trace.observed != 0 || trace.target != target { return false }
     if power == .Connected { return target == AC_CHECK_TO }
     power == .Disconnected && offered(target)
+}
+
+priv fn sail_trace_pending(trace: ReviewTrace) -> bool {
+    trace.target == 0 && trace.observed == 0
+}
+
+// The parent records the final target the child reported, but never pretends
+// to have observed it: only a completed ordinary reopen check fills observed.
+priv fn sail_review_trace(target: u64) -> ReviewTrace {
+    if target != SAIL_LOWER && target != SAIL_UPPER { return empty_review_trace() }
+    ReviewTrace { target: target, observed: 0 }
+}
+
+priv fn sail_pending_target(power: ExternalPower, target: u64, trace: ReviewTrace) -> bool {
+    power == .Connected && (target == SAIL_LOWER || target == SAIL_UPPER) &&
+        trace.target == target && trace.observed == 0
 }
 
 // Only cancellation or another no-write outcome may return zero.
@@ -224,8 +258,14 @@ priv fn review_outcome(
 ) -> ReviewOutcome {
     if prior_blocked || reason != REVIEW_EXIT_REASON_NORMAL { return .Uncertain }
     if !review_blocked(prior_blocked, code, reason) { return .Normal }
-    if !fresh || !review_source_current(review, power, stale) ||
-        !pending_review_target(power, review.target, trace) { return .Uncertain }
+    if !fresh || !review_source_current(review, power, stale) { return .Uncertain }
+    if review.route == .Sail {
+        if !sail_source_current(review, power, stale) || !sail_trace_pending(trace) { return .Uncertain }
+        if code == REVIEW_EXIT_SAIL_80 { return .SailSaved80 }
+        if code == REVIEW_EXIT_SAIL_85 { return .SailSaved85 }
+        return .Uncertain
+    }
+    if review.route != .Review || !pending_review_target(power, review.target, trace) { return .Uncertain }
     if code == REVIEW_EXIT_AC_CHANGED && power == .Connected { return .AcChanged }
     if code == REVIEW_EXIT_BATTERY_CHANGED && power == .Disconnected { return .BatteryChanged }
     .Uncertain
@@ -242,10 +282,11 @@ priv struct SaveCheck {
     phase: SaveCheckPhase,
     power: ExternalPower,
     target: u64,
+    route: LaunchRoute,
 }
 
 priv fn no_save_check() -> SaveCheck {
-    SaveCheck { phase: .None, power: .Unknown, target: 0 }
+    SaveCheck { phase: .None, power: .Unknown, target: 0, route: .Review }
 }
 
 priv fn save_check_pending(verify: SaveCheck) -> bool {
@@ -253,12 +294,22 @@ priv fn save_check_pending(verify: SaveCheck) -> bool {
 }
 
 priv fn arm_save_check(review: ReviewLaunch) -> SaveCheck {
-    SaveCheck { phase: .AwaitingOpen, power: review.power, target: review.target }
+    SaveCheck { phase: .AwaitingOpen, power: review.power, target: review.target, route: review.route }
+}
+
+priv fn arm_sail_save_check(target: u64) -> SaveCheck {
+    if target != SAIL_LOWER && target != SAIL_UPPER { return no_save_check() }
+    SaveCheck { phase: .AwaitingOpen, power: .Connected, target: target, route: .Sail }
 }
 
 priv fn save_check_source_current(verify: SaveCheck, power: ExternalPower, stale: bool) -> bool {
     save_check_pending(verify) && (verify.power == .Connected || verify.power == .Disconnected) &&
         !stale && power == verify.power
+}
+
+priv fn pending_save_target(verify: SaveCheck, power: ExternalPower, trace: ReviewTrace) -> bool {
+    if verify.route == .Sail { return sail_pending_target(power, verify.target, trace) }
+    pending_review_target(power, verify.target, trace)
 }
 
 priv fn save_check_start(
@@ -271,7 +322,7 @@ priv fn save_check_start(
     owned: bool,
 ) -> bool {
     verify.phase == .AwaitingOpen && owned && !blocked && fresh &&
-        save_check_source_current(verify, power, stale) && pending_review_target(power, verify.target, trace)
+        save_check_source_current(verify, power, stale) && pending_save_target(verify, power, trace)
 }
 
 @derive(Copy, Eq)
@@ -290,7 +341,7 @@ priv fn save_check_result(
     valid: bool,
     value: u64,
 ) -> SaveCheckStep {
-    if verify.phase != .Checking || !pending_review_target(power, verify.target, trace) || !valid ||
+    if verify.phase != .Checking || !pending_save_target(verify, power, trace) || !valid ||
         reason != REVIEW_EXIT_REASON_NORMAL || power != verify.power ||
         prior.power != verify.power || prior.manual || next.power != verify.power || next.manual {
         return .Failed

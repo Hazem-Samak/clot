@@ -1,4 +1,11 @@
-# ClotInspect — optional administrator diagnostic
+# Charging controller and diagnostics
+
+Preview stages [the controller](preview/controller.blood) and
+[automatic Sailing](preview/sailing.blood) in its unprivileged limit panel.
+The parent owns the recovery marker. See [charging architecture](../docs/architecture.md#charging)
+and [verification](../docs/testing.md#physical-tests).
+
+## ClotInspect — optional administrator diagnostic
 
 The standard and preview apps neither bundle nor launch this command.
 It has **one read operation**: `--inspect`. There is no daemon, setuid

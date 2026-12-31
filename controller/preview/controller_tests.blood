@@ -1,0 +1,129 @@
+namespace limitpanel
+
+// Pure offline controller tests only. No FFI, framework loading or live calls.
+
+priv fn controller_test_watch(hold: Option<HoldStart>) -> PanelWatch {
+    let start = HoldStart { elapsed: 100u64, awake: 100u64 }
+    PanelWatch { token: 42i32, full: 74i32, started: start, hold: hold }
+}
+
+test "charge intent binds confirmation inputs and starts unspent without a sail permit" {
+    let start = HoldStart { elapsed: 100u64, awake: 100u64 }
+    let watch = PanelWatch { token: 42i32, full: 74i32, started: start, hold: .None }
+    let intent = charge_intent(80u8, 85u8, 7i32, 123u64, watch)
+    assert intent.expected == 80u8
+    assert intent.target == 85u8
+    assert intent.parent == 7i32
+    assert intent.opened == 123u64
+    assert intent.watch.token == 42i32
+    assert intent.watch.full == 74i32
+    assert intent.watch.started.elapsed == 100u64
+    assert intent.watch.started.awake == 100u64
+    assert intent.watch.hold.is_none()
+    assert intent.permit.is_none()
+    assert !intent.spent
+}
+
+test "single-use charge claim succeeds exactly once and stays spent" {
+    let watch = controller_test_watch(.None)
+    let intent = charge_intent(80u8, 85u8, 7i32, 123u64, watch)
+    assert !intent.spent
+    assert claim_charge(mut intent)
+    assert intent.spent
+    assert !claim_charge(mut intent)
+    assert intent.spent
+    assert !claim_charge(mut intent)
+
+    let other = charge_intent(100u8, 80u8, 9i32, 456u64, watch)
+    assert claim_charge(mut other)
+    assert !claim_charge(mut other)
+    assert other.spent
+}
+
+test "ordinary route guard keeps held AC limited to 80 to 85 and plans offered transitions" {
+    let start = HoldStart { elapsed: 100u64, awake: 100u64 }
+    let held = controller_test_watch(.Some(start))
+    let free = controller_test_watch(.None)
+    let from: u64 = 0u64
+    while from < 256u64 {
+        let expected = from.to_u8()
+        let to: u64 = 0u64
+        while to < 256u64 {
+            let target = to.to_u8()
+            let valid_pair = selectable_limit(expected) && selectable_limit(target)
+            let is_same = valid_pair && expected == target
+            let is_transition = valid_pair && expected != target
+            let held_pair = expected == 80u8 && target == 85u8
+            if held_pair {
+                assert charge_route_allowed(expected, target, held, false)
+            } else {
+                assert !charge_route_allowed(expected, target, held, false)
+            }
+            assert charge_route_allowed(expected, target, free, false)
+
+            let held_gate = charge_gate(expected, target, held, false)
+            if !held_pair {
+                assert held_gate == .Stop(LimitResult.Unavailable)
+            } else if is_same {
+                assert held_gate == .Stop(LimitResult.Unchanged)
+            } else if is_transition {
+                assert held_gate == .Proceed
+            } else {
+                assert held_gate == .Stop(LimitResult.Unavailable)
+            }
+
+            let free_gate = charge_gate(expected, target, free, false)
+            if is_same {
+                assert free_gate == .Stop(LimitResult.Unchanged)
+            } else if is_transition {
+                assert free_gate == .Proceed
+            } else {
+                assert free_gate == .Stop(LimitResult.Unavailable)
+            }
+            to += 1u64
+        }
+        from += 1u64
+    }
+}
+
+test "sail guard accepts only 80 to 85 or 85 to 80 without any held AC context" {
+    let start = HoldStart { elapsed: 100u64, awake: 100u64 }
+    let held = controller_test_watch(.Some(start))
+    let free = controller_test_watch(.None)
+    let from: u64 = 0u64
+    while from < 256u64 {
+        let expected = from.to_u8()
+        let to: u64 = 0u64
+        while to < 256u64 {
+            let target = to.to_u8()
+            let pair_ok = (expected == 80u8 && target == 85u8) || (expected == 85u8 && target == 80u8)
+            assert sail_pair_allowed(expected, target) == pair_ok
+            assert charge_route_allowed(expected, target, free, true) == pair_ok
+            assert !charge_route_allowed(expected, target, held, true)
+            if pair_ok {
+                assert charge_gate(expected, target, free, true) == .Proceed
+                assert charge_gate(expected, target, free, false) == .Proceed
+            } else {
+                assert charge_gate(expected, target, free, true) == .Stop(LimitResult.Unavailable)
+            }
+            assert charge_gate(expected, target, held, true) == .Stop(LimitResult.Unavailable)
+            to += 1u64
+        }
+        from += 1u64
+    }
+}
+
+test "pre-write baseline guard proceeds only for the bound expected offered value" {
+    let watch = controller_test_watch(.None)
+    let intent = charge_intent(80u8, 85u8, 7i32, 123u64, watch)
+    assert limit_guard_change(intent.expected, intent.target, .Some(80u8)) == .Proceed
+    assert limit_guard_change(intent.expected, intent.target, .Some(85u8)) == .Conflict
+    assert limit_guard_change(intent.expected, intent.target, .Some(90u8)) == .Conflict
+    assert limit_guard_change(intent.expected, intent.target, .Some(75u8)) == .Unavailable
+    assert limit_guard_change(intent.expected, intent.target, .None) == .Unavailable
+    assert limit_guard_change(100u8, 80u8, .Some(100u8)) == .Proceed
+    assert limit_guard_change(100u8, 80u8, .Some(80u8)) == .Conflict
+    assert limit_guard_change(80u8, 80u8, .Some(80u8)) == .Unchanged
+    assert limit_guard_change(80u8, 80u8, .None) == .Unchanged
+    assert limit_guard_change(80u8, 75u8, .Some(80u8)) == .Unavailable
+}

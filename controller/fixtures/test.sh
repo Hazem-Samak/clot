@@ -7,7 +7,8 @@ mkdir "$work/pkg"
 cp main.blood.in "$work/pkg/main.blood"
 cp fake.c "$work/pkg/"
 sed 's/"CFPreferencesCopyMultiple"/"fixture_snapshot"/' ../reader.blood > "$work/pkg/reader.blood"
-sed -e 's/"CFPreferencesCopyMultiple"/"fixture_snapshot", "fixture_select"/' \
+sed -e '/^    unloaded:/d' \
+    -e 's/"CFPreferencesCopyMultiple"/"fixture_snapshot", "fixture_select"/' \
     -e '/macos: Link {/a\
             c_sources: ["fake.c"]\
             c_flags: ["-UNDEBUG", "-Wall", "-Wextra", "-Werror"]

@@ -31,6 +31,10 @@ priv extern service ClotLauncherSys {
     @objc("setArguments:") fn set_arguments(task: Obj, arguments: Obj)
     @objc("launchAndReturnError:") fn launch_and_return_error(task: Obj, error_out: u64) -> bool
     @objc("isRunning") fn is_running(task: Obj) -> bool
+    @objc("processIdentifier") fn task_pid(task: Obj) -> i32
+    @objc_class("NSRunningApplication") fn running_app_cls() -> Obj
+    @objc("runningApplicationWithProcessIdentifier:") fn running_app(cls: Obj, pid: i32) -> Option<Obj>
+    @objc("activateWithOptions:") fn activate_app(app: Obj, options: u64) -> bool
     @objc("setMessageText:") fn alert_set_message_text(alert: Obj, text: Obj)
     @objc("setInformativeText:") fn alert_set_informative_text(alert: Obj, text: Obj)
     @objc("addButtonWithTitle:") fn alert_add_button(alert: Obj, title: Obj) -> Option<Obj>

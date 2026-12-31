@@ -83,7 +83,7 @@ pub fn onboarding_body(page: OnboardingPage) -> str {
         OnboardingPage.Welcome => "Click the battery icon in your menu bar to see the battery level, charging state and power source. Monitoring is read-only. To replay this tour, choose Settings → Welcome…",
         OnboardingPage.PrivacyLocal => "Clot has no accounts, telemetry or network access. Your preferences and History stay on this Mac.",
         OnboardingPage.HistorySaved => "History fills in over time. See up to 30 days in Settings → Battery Info… → Trends. A local upgrade backup of older readings can last longer. Clear History removes both.",
-        OnboardingPage.LimitsCare => "Charge limits are experimental. On a supported Mac, unplug to choose a limit. On AC, check 80% → 85% when offered. You confirm every change; macOS decides when charging resumes.",
+        OnboardingPage.LimitsCare => "Charge limits are experimental. On a supported Mac, unplug to choose a limit. On AC, confirm 80% → 85% or one Sailing cycle. Sailing may drain the battery and saves up to two changes.",
         OnboardingPage.Ready => "Notifications are optional. Clot asks for permission only when you enable an alert or reminder. To start a local build at login, add Clot in System Settings → General → Login Items.",
     }
 }

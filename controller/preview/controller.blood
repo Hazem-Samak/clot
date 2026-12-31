@@ -1,0 +1,132 @@
+namespace limitpanel
+
+// Reliable Charge Control production controller for the ClotLimit
+// panel. A confirmed transition becomes one typed, single-use ChargeIntent.
+// The controller consumes the intent before any read or write attempt, re-reads
+// the saved baseline through the guarded PowerUI adapter, sends at most one
+// setter call, verifies with fresh readback clients and fails closed on every
+// error or interruption. No retry, restore or alternate target exists.
+
+/// One user-confirmed transition bound to its parent process, baseline, target,
+/// confirmation deadline and source/notification watch. The spent flag makes
+/// the intent single-use. Ordinary reviews carry no SailPermit; only the opt-in
+/// sailing route can supply one for the 80<->85 switch.
+priv struct ChargeIntent {
+    expected: u8
+    target: u8
+    parent: i32
+    opened: u64
+    watch: PanelWatch
+    permit: Option<SailPermit>
+    spent: bool
+}
+
+/// Binds one ordinary confirmed change to the supplied confirmation context.
+priv fn charge_intent(expected: u8, target: u8, parent: i32, opened: u64, watch: PanelWatch) -> ChargeIntent {
+    ChargeIntent {
+        expected: expected
+        target: target
+        parent: parent
+        opened: opened
+        watch: watch
+        permit: .None
+        spent: false
+    }
+}
+
+/// Binds one opt-in Sailing change to its permit and current sample deadline.
+/// The caller supplies opened as the current sample timestamp while
+/// watch.started remains the original session time. The route guard rejects
+/// any pair other than 85->80 or 80->85 and any held AC context.
+priv fn sail_intent(expected: u8, target: u8, parent: i32, opened: u64, watch: PanelWatch, move permit: SailPermit) -> ChargeIntent {
+    ChargeIntent {
+        expected: expected
+        target: target
+        parent: parent
+        opened: opened
+        watch: watch
+        permit: .Some(move permit)
+        spent: false
+    }
+}
+
+/// Consumes an intent exactly once. The spent flag is set before returning, so
+/// even a failed or interrupted execution can never be replayed. False means
+/// the intent was already spent and no attempt is permitted.
+priv fn claim_charge(mut intent: ChargeIntent) -> bool {
+    if intent.spent { return false }
+    intent.spent = true
+    true
+}
+
+@derive(Copy, Eq)
+priv enum ChargeGate {
+    Proceed
+    Stop(LimitResult)
+}
+
+priv fn charge_route_allowed(expected: u8, target: u8, watch: PanelWatch, sailing: bool) -> bool {
+    if sailing {
+        watch.hold.is_none() && sail_pair_allowed(expected, target)
+    } else if watch.hold.is_some() {
+        expected == 80u8 && target == 85u8
+    } else {
+        true
+    }
+}
+
+/// Pure pre-attempt guard: route eligibility first, then the existing offered
+/// value plan. Equal ordinary values remain a no-op; every invalid or
+/// misplaced request fails closed without a setter attempt.
+priv fn charge_gate(expected: u8, target: u8, watch: PanelWatch, sailing: bool) -> ChargeGate {
+    if !charge_route_allowed(expected, target, watch, sailing) { return .Stop(.Unavailable) }
+    match limit_change_plan(expected, target) {
+        .Noop => .Stop(.Unchanged),
+        .Invalid => .Stop(.Unavailable),
+        .Transition => .Proceed,
+    }
+}
+
+/// Existing bounded ordinary flow: one confirmation produces one intent and
+/// one controller execution, whose alarm bounds private calls (never the dialog).
+priv fn bounded_change(expected: u8, target: u8, parent: i32, opened: u64, watch: PanelWatch) -> LimitResult needs { DialogSys, PanelSys, SafetySys, PowerCheckSys, ProbeSys, std.Unsafe } {
+    let intent = charge_intent(expected, target, parent, opened, watch)
+    execute_charge(mut intent)
+}
+
+/// Consumes the intent before ANY read, guard or write attempt. The guarded
+/// PowerUI adapter re-reads the saved baseline and sends at most one setter
+/// call; two fresh clients then verify the result. A changed result always
+/// rejects a source interruption or full-charge override. Ordinary reviews
+/// keep the existing 60-second clock consent guard; sailing reviews instead
+/// require sail_continuous with the current sample deadline. Every blocked,
+/// failed, stale or interrupted path returns without retry.
+priv fn execute_charge(mut intent: ChargeIntent) -> LimitResult needs { DialogSys, PanelSys, SafetySys, PowerCheckSys, ProbeSys, std.Unsafe } {
+    if !claim_charge(mut intent) { return .Unavailable }
+    let _ = PanelSys.alarm(8u32)
+    defer { let _ = PanelSys.alarm(0u32) }
+    let sailing = intent.permit.is_some()
+    match charge_gate(intent.expected, intent.target, intent.watch, sailing) {
+        .Stop(result) => return result,
+        .Proceed => {}
+    }
+    let pool = match ProbeSys.pool_push() {
+        .Some(token) => token,
+        .None => return .Unavailable,
+    }
+    defer { ProbeSys.pool_pop(pool) }
+    let result = match powerui_attempt_change(intent.expected, intent.target, intent.parent, intent.opened, intent.watch, intent.permit) {
+        .Blocked(blocked) => blocked,
+        .Sent(ret, err) => powerui_verify_fresh(ret, err, intent.target),
+    }
+    if result == .Changed {
+        if !full_signal_clear(intent.watch.full, false) || !source_change_check_clear(intent.watch.token) { return .Unconfirmed }
+        if intent.permit is .Some(permit) {
+            if !sail_continuous(intent.parent, permit.recent, intent.watch) { return .Unconfirmed }
+        } else {
+            let now = hold_clock()
+            if !uninterrupted(intent.watch.started, now) || !fresh_consent(intent.opened, now.elapsed) { return .Unconfirmed }
+        }
+    }
+    result
+}

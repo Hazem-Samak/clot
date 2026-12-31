@@ -47,7 +47,11 @@ battery with the picker or ⌘1–⌘5. A selection still needs review and
 confirmation. After saving, [stay on battery and reopen the popover](../docs/charge-management.md#change-a-limit-on-battery)
 to verify the saved value before reconnecting power.
 
-On AC the only offered change is a guarded 80% → 85% review
+On AC, a checked 85% setting can offer [one automatic Sailing cycle](../docs/charge-management.md#automatic-sailing-on-ac)
+between 80% and 85%. It may drain the battery while plugged in. Stop leaves
+the last limit saved. This option still needs a supervised hardware test.
+
+Preview also offers a guarded 80% → 85% review
 after charging has stopped at 80%. After saving 85% on AC, stay plugged
 in and reopen Clot to finish checking the registration. Keep the popover
 open until the result appears. The 100% choice is simulation-tested

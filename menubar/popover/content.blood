@@ -8,10 +8,10 @@ namespace clot
 //
 // Layout is 354 pt wide with 12 pt side margins. The supplied overview header sits at the top
 // with a live power row, followed by the charge-limit row, an inline
-// single-select 80/85/90/95/100 picker, a Review…, Check 80% → 85%… or Open Battery
-// Settings… button, a short hint line, a hairline divider and a footer with Refresh, Power, History,
-// Settings and Quit. The paused-80% AC offer only opens the separate ClotLimit panel, which
-// observes and confirms anew; it has no Return shortcut. A blocked review replaces the
+// single-select 80/85/90/95/100 picker, a Review…, Check 80% → 85%…, Sail 80–85%… or
+// Open Battery Settings… button, a short hint line, a hairline divider and a footer with Refresh,
+// Power, History, Settings and Quit. The paused-80% AC and Sail offers only open the separate
+// ClotLimit panel, which observes and confirms anew; neither has a Return shortcut. A blocked review replaces the
 // picker/review offer with the recovery status and explicit Battery Settings path, with no
 // Return shortcut. While that guide is open on AC, an explicit recovery variant adds a
 // read-only saved-limit check inside the guide card, with no keyboard shortcut and no
@@ -70,6 +70,9 @@ priv const POP_BATTERY_SETTINGS_TAG: i64 = 11213i64
 priv const POP_COMPARE_TAG: i64 = 11216i64
 priv const POP_ACK_TAG: i64 = 11215i64
 priv const POP_AC_REVIEW_TAG: i64 = 11214i64
+/// Distinct tag for the opted-in Sailing action so a stale AC button can
+/// never launch Sailing and a stale Sailing button can never launch AC review.
+priv const POP_SAIL_REVIEW_TAG: i64 = 11231i64
 /// Unique tag for the read-only saved-limit check inside the open recovery guide.
 priv const POP_RECOVERY_TAG: i64 = 11230i64
 
@@ -78,6 +81,11 @@ priv const POP_RECOVERY_TAG: i64 = 11230i64
 /// explicit confirmation before any change.
 priv const AC_CHECK_STATUS: str = "Checks power for 10s before asking to confirm."
 priv const AC_CHECK_HELP: str = "Clot checks power for 10s, then asks you to confirm in a separate panel. Cancel leaves your limit unchanged."
+/// Sailing action copy. The sibling ClotLimit panel owns confirmation and Stop.
+priv const SAIL_ACTION_TITLE: str = "Sail 80–85%…"
+priv const SAIL_ACTION_A11Y: str = "Sail 80–85%…"
+priv const SAIL_STATUS: str = "One cycle · May drain while plugged in."
+priv const SAIL_HELP: str = "Review one cycle. At 85% Clot saves 80%, then at 80% it saves 85%. Stop leaves the last limit saved."
 /// NSSegmentSwitchTrackingSelectOne.
 priv const POP_TRACKING_SELECT_ONE: u64 = 0u64
 /// NSBezelStylePush (crimson Review…) and NSBezelStyleAccessoryBarAction (quiet footer).
@@ -381,7 +389,10 @@ priv fn add_limit_guide(page: GuidePage, root: Obj, top: f64, height: f64, dark:
 /// power values, offers no choice or Return shortcut, and shows the Battery Settings button.
 /// ac_offer: caller-validated paused 80% AC state with >15s left on the original
 /// deadlines; replaces the settings link with the separate ClotLimit AC self-check action.
-priv fn pop_content(header: Obj, target: Obj, current: u64, selection: u64, hint: str, page: GuidePage, plugged: bool, blocked: bool, ac_offer: bool, comparison: ComparisonView) -> Option<Obj> needs { ClotSys, OverviewSys, PopSys, std.mem.Arena } {
+/// sail_offer: caller-validated fresh 85% AC state with battery 80..85%, known
+/// charging/stopped, supported host and inactive guide; reuses the AC action
+/// slot with its own accessible Sailing label and distinct launch tag.
+priv fn pop_content(header: Obj, target: Obj, current: u64, selection: u64, hint: str, page: GuidePage, plugged: bool, blocked: bool, ac_offer: bool, sail_offer: bool, comparison: ComparisonView) -> Option<Obj> needs { ClotSys, OverviewSys, PopSys, std.mem.Arena } {
     if header.raw == 0u64 || target.raw == 0u64 { return .None }
     let tok = ClotSys.pool_push()
     defer pop_pool_opt(tok)
@@ -410,10 +421,11 @@ priv fn pop_content(header: Obj, target: Obj, current: u64, selection: u64, hint
     let matched = !blocked && plugged && comparable_setting(shown_current, .Connected) && comparison == .Matched(shown_current)
     let tracking = plugged && reported_limit(shown_current) == .Some(75) && comparison == .Tracking75
     let ac_check = ac_offer && matched && shown_current == AC_CHECK_FROM
-    let settings = blocked || unreadable || reported || (plugged && current_ready && !ac_check)
+    let sail_check = sail_offer && !ac_check && matched && shown_current == SAIL_UPPER
+    let settings = blocked || unreadable || reported || (plugged && current_ready && !ac_check && !sail_check)
     let picker_enabled = picker_shortcut_allowed(current_ready, has_hint, plugged)
     let review_enabled = picker_enabled && selection_valid && shown_selection != shown_current
-    let status_text = if ac_check { AC_CHECK_STATUS } else { limit_status(shown_current, shown_selection, hint, blocked) }
+    let status_text = if sail_check { SAIL_STATUS } else if ac_check { AC_CHECK_STATUS } else { limit_status(shown_current, shown_selection, hint, blocked) }
     // An open guide in recovery always shows dedicated recovery copy, never top-up copy.
     let shown_page = if blocked && page != .Closed { GuidePage.Recovery }
         else if tracking && page != .Closed { GuidePage.Tracking75 } else { page }
@@ -464,6 +476,7 @@ priv fn pop_content(header: Obj, target: Obj, current: u64, selection: u64, hint
     let picker_help = if blocked { BLOCKED_PICKER_HELP }
         else if reported { REPORTED_PICKER_HELP }
         else if unreadable { "Refresh to try again or check the limit in Battery Settings." }
+        else if sail_check { "Unplug to edit a limit. Review automatic Sailing in its own panel." }
         else if ac_check { "For other limits, unplug to use the picker or open Battery Settings → Charging." }
         else if plugged && current_ready { AC_LIMIT_HINT }
         else { pop_picker_help(picker_enabled, has_hint, shown_current, status_text) }
@@ -485,13 +498,13 @@ priv fn pop_content(header: Obj, target: Obj, current: u64, selection: u64, hint
     let button_cls = PopSys.popui_button_cls()
     if button_cls.raw == 0u64 { return .None }
     let review_action = if settings { ClotSys.sel_register_name(c"clotBatterySettings:").raw } else { ClotSys.sel_register_name(c"clotReview:").raw }
-    let label = if settings { "Open Battery Settings…" } else if ac_check { "Check ${AC_CHECK_FROM}% → ${AC_CHECK_TO}%…" } else if review_enabled { "Review ${shown_current}% → ${shown_selection}%…" } else { "Review…" }
+    let label = if settings { "Open Battery Settings…" } else if sail_check { SAIL_ACTION_TITLE } else if ac_check { "Check ${AC_CHECK_FROM}% → ${AC_CHECK_TO}%…" } else if review_enabled { "Review ${shown_current}% → ${shown_selection}%…" } else { "Review…" }
     let .Some(review_title) = pop_nsstr(label) else { return .None }
     let .Some(review) = PopSys.popui_button_with_title(button_cls, review_title, target, review_action) else { return .None }
     if review.raw == 0u64 { return .None }
-    PopSys.tag_control(review, if settings { POP_BATTERY_SETTINGS_TAG } else if ac_check { POP_AC_REVIEW_TAG } else { POP_REVIEW_TAG })
+    PopSys.tag_control(review, if settings { POP_BATTERY_SETTINGS_TAG } else if sail_check { POP_SAIL_REVIEW_TAG } else if ac_check { POP_AC_REVIEW_TAG } else { POP_REVIEW_TAG })
     PopSys.popui_set_bezel_style(review, POP_BEZEL_PUSH)
-    if review_enabled || ac_check { PopSys.popui_set_bezel_color(review, palette.clot_crimson) }
+    if review_enabled || ac_check || sail_check { PopSys.popui_set_bezel_color(review, palette.clot_crimson) }
     ClotSys.set_font(review, font_label)
     let .Some(return_key) = pop_nsstr("\r") else { return .None }
     if review_enabled {
@@ -499,13 +512,13 @@ priv fn pop_content(header: Obj, target: Obj, current: u64, selection: u64, hint
         // Match History's Done button: Return alone (no Command/Shift mask) triggers Review.
         ClotSys.set_key_modifiers(review, 0u64)
     }
-    ClotSys.set_enabled(review, review_enabled || settings || ac_check)
+    ClotSys.set_enabled(review, review_enabled || settings || ac_check || sail_check)
     // When enabled, VoiceOver hears the same from → to change as the visible title.
-    let review_a11y_text = if settings { "Open Battery Settings" } else if ac_check { "Check power for charge limit change from ${AC_CHECK_FROM}% to ${AC_CHECK_TO}%" } else if review_enabled { "Review charge limit change from ${shown_current}% to ${shown_selection}%" } else { "Review charge limit change" }
+    let review_a11y_text = if settings { "Open Battery Settings" } else if sail_check { SAIL_ACTION_A11Y } else if ac_check { "Check power for charge limit change from ${AC_CHECK_FROM}% to ${AC_CHECK_TO}%" } else if review_enabled { "Review charge limit change from ${shown_current}% to ${shown_selection}%" } else { "Review charge limit change" }
     let .Some(review_a11y) = pop_nsstr(review_a11y_text) else { return .None }
     PopSys.popui_set_accessibility_element(review, true)
     ClotSys.set_accessibility_label(review, review_a11y)
-    let review_help = if blocked { BLOCKED_SETTINGS_HELP } else if reported { REPORTED_SETTINGS_HELP } else if settings { AC_LIMIT_HELP } else if ac_check { AC_CHECK_HELP } else { pop_review_help(review_enabled, has_hint, status_text, current_ready, shown_current, selection_valid, shown_selection == shown_current) }
+    let review_help = if blocked { BLOCKED_SETTINGS_HELP } else if reported { REPORTED_SETTINGS_HELP } else if settings { AC_LIMIT_HELP } else if sail_check { SAIL_HELP } else if ac_check { AC_CHECK_HELP } else { pop_review_help(review_enabled, has_hint, status_text, current_ready, shown_current, selection_valid, shown_selection == shown_current) }
     let .Some(review_help_obj) = pop_nsstr(review_help) else { return .None }
     PopSys.popui_set_accessibility_help(review, review_help_obj)
     ClotSys.set_tooltip(review, review_help_obj)

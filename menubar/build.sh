@@ -69,7 +69,8 @@ stage_panel() {
     STAGE="$WORK/panel"; mkdir "$STAGE"
     cp "$REPO/menubar/experimental/panel/popover_package.blood" "$STAGE/package.blood"
     cp "$REPO/menubar/experimental/panel/dialog_theme.blood" "$STAGE/"
-    for f in main choice limits safety dialog power powerui request_model request; do
+    cp "$REPO/controller/preview/controller.blood" "$REPO/controller/preview/sailing.blood" "$STAGE/"
+    for f in main choice limits safety dialog sail_dialog power powerui request_model request; do
         cp "$REPO/menubar/experimental/panel/$f.blood" "$STAGE/" || die "missing panel source: $f"
     done
     run blood check
@@ -380,7 +381,9 @@ test_mode() {
     if [ "$suite" = all ] || [ "$suite" = controller ]; then
         # The standalone administrator diagnostic is never installed or run here.
         STAGE="$WORK/controller"; mkdir "$STAGE"
-        for f in package main reader reader_tests recovery recovery_tests; do
+        # The isolated diagnostic stage contains no Preview source tree.
+        sed '/^    unloaded:/d' "$REPO/controller/package.blood" > "$STAGE/package.blood"
+        for f in main reader reader_tests recovery recovery_tests; do
             cp "$REPO/controller/$f.blood" "$STAGE/"
         done
         test_suite "$REPO/controller"/*.blood
@@ -411,6 +414,7 @@ test_mode() {
         sh "$REPO/menubar/experimental/panel/fixtures/test.sh" "$mode"
         sh "$REPO/menubar/experimental/panel/fixtures/unplugged/test.sh" "$mode"
         sh "$REPO/menubar/experimental/panel/fixtures/review/test.sh" "$mode"
+        sh "$REPO/menubar/experimental/panel/fixtures/sail-window/test.sh" "$mode"
         sh "$REPO/menubar/popover/fixtures/review-parent/test.sh" "$mode"
         sh "$REPO/menubar/popover/fixtures/planner-bridge/test.sh" "$mode"
         sh "$REPO/menubar/popover/fixtures/adapter/test.sh" "$mode"
@@ -422,7 +426,7 @@ test_mode() {
 build_mode() {
     if [ "$POPOVER" = 1 ]; then
         ID=local.clot.menubar.preview10
-        VERSION=0.14.0 BUILD=171
+        VERSION=0.14.0 BUILD=172
         [ -n "$OUT" ] || OUT="$REPO/build/Phase-10/Clot.app"
     fi
     [ -n "$OUT" ] || OUT="$REPO/build/Clot.app"

@@ -122,6 +122,56 @@ pub extern service DialogSys {
     fn pool_push() -> Option<std.ffi.Ptr<u8>> = "objc_autoreleasePoolPush";
     fn pool_pop(token: std.ffi.Ptr<u8>) = "objc_autoreleasePoolPop";
     fn is_main_thread() -> i32 = "pthread_main_np";
+
+    // Sailing foreground window, modal session and event-pump AppKit bindings.
+    @objc_class("NSObject") fn nsobject_cls() -> DialogObj
+    @objc_class("NSWindow") fn window_cls() -> DialogObj
+    @objc_class("NSView") fn view_cls() -> DialogObj
+    @objc_class("NSButton") fn button_cls() -> DialogObj
+    @objc_class("NSDate") fn date_cls() -> DialogObj
+
+    @objc("labelWithString:") fn label_with_string(cls: DialogObj, text: DialogObj) -> Option<DialogObj>
+    @objc("wrappingLabelWithString:") fn wrapping_label(cls: DialogObj, text: DialogObj) -> Option<DialogObj>
+    @objc("setMaximumNumberOfLines:") fn set_max_lines(label: DialogObj, lines: i64)
+    @objc("initWithFrame:") fn view_init_with_frame(obj: DialogObj, move frame: DialogRect) -> Option<DialogObj>
+    @objc("addSubview:") fn add_subview(parent: DialogObj, child: DialogObj)
+    @objc("setRefusesFirstResponder:") fn set_refuses_first_responder(control: DialogObj, flag: bool)
+
+    @objc("buttonWithTitle:target:action:") fn button_with_title(cls: DialogObj, title: DialogObj, target: DialogObj, action: u64) -> Option<DialogObj>
+    @objc("target") fn control_target(control: DialogObj) -> Option<DialogObj>
+    @objc("action") fn control_action(control: DialogObj) -> u64
+    @objc("tag") fn control_tag(control: DialogObj) -> i64
+    @objc("setTag:") fn set_control_tag(control: DialogObj, tag: i64)
+    @objc("performClick:") fn perform_click(control: DialogObj, sender: DialogObj)
+    @objc("respondsToSelector:") fn responds_to_selector(obj: DialogObj, selector: u64) -> bool
+
+    @objc("initWithContentRect:styleMask:backing:defer:") fn window_init(window: DialogObj, move rect: DialogRect, mask: u64, backing: u64, deferred: bool) -> Option<DialogObj>
+    @objc("setReleasedWhenClosed:") fn set_released_when_closed(window: DialogObj, flag: bool)
+    @objc("setTitle:") fn set_window_title(window: DialogObj, title: DialogObj)
+    @objc("setContentView:") fn set_window_content(window: DialogObj, view: DialogObj)
+    @objc("center") fn center_window(window: DialogObj)
+    @objc("makeKeyAndOrderFront:") fn make_key_and_order_front(window: DialogObj, sender: DialogObj)
+    @objc("isVisible") fn window_is_visible(window: DialogObj) -> bool
+    @objc("close") fn close_window(window: DialogObj)
+    @objc("makeFirstResponder:") fn make_first_responder(window: DialogObj, responder: DialogObj) -> bool
+
+    @objc("dateWithTimeIntervalSinceNow:") fn date_with_interval(cls: DialogObj, seconds: f64) -> Option<DialogObj>
+    @objc("beginModalSessionForWindow:") fn begin_modal_session(app: DialogObj, window: DialogObj) -> u64
+    @objc("runModalSession:") fn run_modal_session(app: DialogObj, session: u64) -> i64
+    @objc("endModalSession:") fn end_modal_session(app: DialogObj, session: u64)
+    @objc("nextEventMatchingMask:untilDate:inMode:dequeue:") fn next_event(app: DialogObj, mask: u64, until: DialogObj, mode: DialogObj, dequeue: bool) -> Option<DialogObj>
+    @objc("type") fn event_type(event: DialogObj) -> u64
+    @objc("keyCode") fn event_key_code(event: DialogObj) -> u16
+
+    // Runtime support for the custom ClotSailTarget Stop action.
+    fn dialog_get_class(name: std.ffi.CStr) -> Option<DialogObj> = "objc_getClass";
+    fn dialog_sel_register(name: std.ffi.CStr) -> u64 = "sel_registerName";
+    fn dialog_allocate_class(superclass: DialogObj, name: std.ffi.CStr, extra: u64) -> Option<DialogObj> = "objc_allocateClassPair";
+    fn dialog_register_class(cls: DialogObj) = "objc_registerClassPair";
+    fn dialog_dispose_class(cls: DialogObj) = "objc_disposeClassPair";
+    fn dialog_add_method(cls: DialogObj, selector: u64, imp: u64, types: std.ffi.CStr) -> u8 = "class_addMethod";
+    fn dialog_class_method(cls: DialogObj, selector: u64) -> Option<std.ffi.Ptr<u8>> = "class_getInstanceMethod";
+    @c_symbol("clot_sail_stop_imp") fn sail_stop_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, std.ffi.Ptr<u8>, DialogObj) -> ()>;
 }
 
 /// NSApplicationActivationPolicyAccessory: a short-lived panel with no Dock icon or app menu bar.

@@ -14,6 +14,8 @@ Run the smallest relevant check while iterating:
 | State and presentation | `./menubar/build.sh --test menu` |
 | CLI formatting and policy | `./menubar/build.sh --test cli` |
 | Picker and review models | `./menubar/build.sh --test panel` |
+| Preview controller, confirmation and automatic Sailing with fake services | `sh menubar/experimental/panel/fixtures/review/test.sh dev` |
+| Offscreen Sailing status and Stop action | `sh menubar/experimental/panel/fixtures/sail-window/test.sh dev` |
 | Preview models, History, alerts and schedules | `./menubar/build.sh --test preview` |
 | Simulations | `./menubar/build.sh --test policy` |
 | Diagnostic and recovery models | `./menubar/build.sh --test controller` |
@@ -24,8 +26,9 @@ Run the smallest relevant check while iterating:
 | Compiler pins | `python3 packaging/sync-toolchain.py` |
 | Build wrapper | `./packaging/test-build-local.sh` |
 
-These Blood checks stage isolated packages and run both development and
-release tests. Add a focused native fixture when changing a bridge.
+The build script stages isolated packages and runs both development and
+release tests. Replace `dev` with `release` for the optimized native fixtures.
+Add a focused native fixture when changing a bridge.
 See [layout](../menubar/popover/fixtures/layout/README.md) for AppKit checks
 and [SMC](../smc/README.md) for the separate offline diagnostics suite.
 
@@ -72,6 +75,27 @@ Agree on a supervised plan, scope, stop conditions and independent recovery
 check first. A plan can cover a sequence of steps. Stop on an ambiguous
 result; a failed reply can follow a successful write. See
 [recovery](charge-management.md#if-a-change-is-unconfirmed).
+
+### Supervised Sailing cycle
+
+Obtain separate approval for the exact build, one cycle, any stop tests
+and the desired final setting. Start with both readings at 85%, battery
+80–85%, a connected adapter, other managers closed and no pending review.
+Keep the Mac awake and supervised. Skip the test if prerequisites fail.
+
+1. Cancel at confirmation. Check the unchanged setting independently.
+2. With approval, start one cycle. Record percent, AC state, charging
+   state, Battery Settings and registration before and after each request.
+   Look for a saved 80% limit at the upper crossing and charging stopped;
+   then a saved 85% limit at the lower crossing and charging resumed.
+   Stay connected. A matching setting alone cannot establish either outcome.
+3. In a separately approved cancellation case, Stop while holding 80%.
+   Check that no second request occurs and verify the last setting on AC.
+   Check the final registration again on reopening Preview.
+4. Stop for unexpected drain, excessive heat, conflicting readings, an
+   outside edit or any uncertainty. Do not repeat a request. Use the
+   [recovery procedure](charge-management.md#if-a-change-is-unconfirmed)
+   and independently confirm the agreed final setting before ending.
 
 ### Supervised charge review
 

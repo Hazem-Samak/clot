@@ -1,0 +1,35 @@
+namespace limitpanel
+
+priv extern service InspectSys {
+    fn inspect(window: DialogObj, stop: DialogObj) -> bool = "fixture_inspect";
+}
+
+priv fn dialog_theme(app: DialogObj) {}
+
+pub fn main() -> u8 {
+    provide { DialogSys, InspectSys, std.mem.Arena, std.Unsafe } {
+        let pool = DialogSys.pool_push()
+        defer dialog_pop_pool(pool)
+        let app = DialogSys.shared_application(DialogSys.nsapplication_cls())
+        let .Some(target) = sail_create_target() else { return 2u8 }
+        defer DialogSys.objc_release(target)
+        let .Some(window) = sail_create_window() else { return 3u8 }
+        defer DialogSys.objc_release(window)
+        let sel = DialogSys.dialog_sel_register(SAIL_STOP_SELECTOR)
+        let .Some(c) = sail_build_content(window, target, sel) else { return 4u8 }
+        let ui = SailWindow { app, window, phase: c.phase, level: c.level, saved: c.saved,
+            stop: c.stop, target, session: 0 }
+        if !InspectSys.inspect(window, c.stop) { return 5u8 }
+        for saved in [80u8, 85u8] {
+            for level in [80u8, 83u8, 85u8] {
+                for verifying in [true, false] {
+                    sail_display(ui, level, saved, verifying)
+                    if !InspectSys.inspect(window, c.stop) { return 6u8 }
+                }
+            }
+        }
+        DialogSys.perform_click(c.stop, c.stop)
+        if DialogSys.control_tag(c.stop) != SAIL_STOPPED_TAG { return 7u8 }
+        0u8
+    }
+}

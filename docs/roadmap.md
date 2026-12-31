@@ -17,17 +17,18 @@ Monitor stays lightweight and read-only.
 | 1.0.0 | Stable Release | Reliability and recovery checks pass on the declared support matrix, security review is complete and a clean [source distribution](release.md) builds and runs as documented. | Open |
 
 The existing Preview version **0.14.0** predates these acceptance checks.
-Charge reviews are partly implemented. Sailing is manual, heat monitoring
+The controller and opt-in [80–85% Sailing cycle](charge-management.md#automatic-sailing-on-ac)
+need supervised verification. Other Sailing ranges are manual. Heat monitoring
 warns, Top Up and Discharge give instructions, and schedules start guides.
 Use the build number for interim work. Advancing the version requires
 evidence for every target through it.
 
 ## Current work
 
-Start with the missing controller integration. Trace one authorized action
-from Preview through the controller to an independent observation. Test
-cancellation, interrupted requests and outside edits through the same path
-with offline services. A failure must leave the user in control. The
+Verify one authorized action from Preview through the controller to an
+independent observation, then an entire [plugged-in cycle](testing.md#supervised-sailing-cycle).
+Check cancellation, interrupted requests and outside edits. A failure
+must leave the user in control. The
 [75% trial](charge-management.md#monitoring-75) used a separate writer;
 Preview can monitor that setting but cannot apply it.
 

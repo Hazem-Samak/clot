@@ -4,19 +4,43 @@ priv extern service FixtureSys {
     fn count() -> u32 = "fixture_count";
     fn start(scenario: u32) = "fixture_start";
     fn finish() = "fixture_finish";
+    fn sail_expected(index: u32, mut level: i32, mut charging: i32) -> i32 = "fixture_sail_expected";
 }
 
 /// Valid AC stopped-hold scenarios occupy 24..27 for 80/85/90/95.
 priv const BATTERY_SCENARIO_COUNT: u64 = 24u64
 priv const AC_VALID_FIRST: u64 = 24u64
-priv const FIXTURE_SCENARIO_COUNT: u64 = 68u64
+/// 68 old scenarios, 202 exact sailing samples (0..100 x false/true), 6 faults.
+priv const FIXTURE_SCENARIO_COUNT: u64 = 276u64
 
-priv fn ac_should_accept(scenario: u64, expected: u8) -> bool {
-    if expected == 80u8 { return scenario == AC_VALID_FIRST }
-    if expected == 85u8 { return scenario == AC_VALID_FIRST + 1u64 }
-    if expected == 90u8 { return scenario == AC_VALID_FIRST + 2u64 }
-    if expected == 95u8 { return scenario == AC_VALID_FIRST + 3u64 }
-    false
+priv fn scenario_fail(base: u64, scenario: u64) -> u8 {
+    (base + scenario % 40u64).to_u8()
+}
+
+priv fn sail_expected(scenario: u64) -> Option<SailSample> needs { FixtureSys } {
+    let level: i32 = 0i32
+    let charging: i32 = 0i32
+    if FixtureSys.sail_expected(scenario.to_u32(), mut level, mut charging) != 1i32 { return .None }
+    .Some(SailSample { level: level.to_u8(), charging: charging == 1i32 })
+}
+
+priv fn sail_matches(actual: Option<SailSample>, expected: Option<SailSample>) -> bool {
+    match expected {
+        .Some(want) => match actual {
+            .Some(got) => got.level == want.level && got.charging == want.charging,
+            .None => false,
+        },
+        .None => actual.is_none(),
+    }
+}
+
+priv fn ac_should_accept(scenario: u64, expected: u8) -> bool needs { FixtureSys } {
+    if expected != 80u8 && expected != 85u8 && expected != 90u8 && expected != 95u8 { return false }
+    let sample = match sail_expected(scenario) {
+        .Some(value) => value,
+        .None => return false,
+    }
+    sample.level == expected && !sample.charging
 }
 
 pub fn main() -> u8 {
@@ -31,17 +55,35 @@ pub fn main() -> u8 {
                 FixtureSys.start(scenario.to_u32())
                 let accepted = on_battery()
                 FixtureSys.finish()
-                if accepted != (scenario == 0u64) { return (scenario + 1u64).to_u8() }
+                if accepted != (scenario == 0u64) { return scenario_fail(1u64, scenario) }
             }
         }
-        // Every allowed expected level must reject all fault scenarios and
-        // accept only the matching valid AC stopped-hold snapshot.
+        // Sailing sample: exact level and charging boolean for every valid AC
+        // snapshot, including all integer levels 0..100 and both charging
+        // states around the 80/85 thresholds. Every interrupted, missing,
+        // unknown or malformed scenario must fail closed, and a known-good
+        // snapshot must still work afterwards.
+        for i in 0..count {
+            FixtureSys.start(i.to_u32())
+            let sample = sail_sample()
+            FixtureSys.finish()
+            if !sail_matches(sample, sail_expected(i)) { return scenario_fail(41u64, i) }
+            FixtureSys.start(AC_VALID_FIRST.to_u32())
+            let recovered = sail_sample()
+            FixtureSys.finish()
+            if !sail_matches(recovered, .Some(SailSample { level: 80u8, charging: false })) {
+                return scenario_fail(121u64, i)
+            }
+        }
+        // Every allowed expected level must reject all fault scenarios,
+        // reject charging snapshots and accept only the matching valid AC
+        // stopped-hold snapshot.
         for i in 0..count {
             for expected in [80u8, 85u8, 90u8, 95u8] {
                 FixtureSys.start(i.to_u32())
                 let accepted = ac_stopped_at(expected)
                 FixtureSys.finish()
-                if accepted != ac_should_accept(i, expected) { return (i + 1u64).to_u8() }
+                if accepted != ac_should_accept(i, expected) { return scenario_fail(81u64, i) }
             }
         }
         // Reject every other expected value before taking a snapshot. The

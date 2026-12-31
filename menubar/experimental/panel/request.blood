@@ -1,12 +1,13 @@
 namespace limitpanel
 
-// Phase 10 request entry for the short-lived ClotLimit sibling.
+// Request entry for the ClotLimit sibling.
 //
 // NSProcessInfo.arguments includes the executable path at index 0:
 //   count 1 (no arguments)                          -> None: existing picker flow
 //   [--read]                                        -> bounded two-client read-only snapshot
 //   [--review, baseline, target, opened]            -> confirmation-only change
 //   [--check-ac, 80, 85, opened]                    -> child starts AC checks
+//   [--sail, 85, 80, opened]                        -> offer one AC cycle
 // Every other shape fails closed with exit code 2 before any UI or power read.
 // Only the existing dialog, deadline and PowerUI helpers are reused.
 
@@ -91,7 +92,7 @@ priv fn request_mode() -> Option<u8> needs { RequestSys, PanelSys, SafetySys, Po
         .Legacy => .None,
         .Invalid => .Some(REQUEST_FAIL_CODE),
         .Read => .Some(run_read_snapshot()),
-        .Review | .CheckAC => {
+        .Review | .CheckAC | .Sail => {
             let baseline = match request_arg_at(args, 2u64) {
                 .Some(v) => v,
                 .None => return .Some(REQUEST_FAIL_CODE),
@@ -107,7 +108,8 @@ priv fn request_mode() -> Option<u8> needs { RequestSys, PanelSys, SafetySys, Po
             match parse_review_request(baseline.bytes[0..baseline.len], target.bytes[0..target.len], opened.bytes[0..opened.len]) {
                 .Some(request) => {
                     if form == .CheckAC && !ac_request(request) { return .Some(REQUEST_FAIL_CODE) }
-                    .Some(run_panel(.Some(request), form == .CheckAC))
+                    if form == .Sail && !sail_request(request) { return .Some(REQUEST_FAIL_CODE) }
+                    .Some(run_panel(.Some(request), form))
                 }
                 .None => .Some(REQUEST_FAIL_CODE),
             }

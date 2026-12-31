@@ -698,7 +698,7 @@ priv fn check_charge_controls(show_guide: bool, target: Obj, sample: BatteryRead
     let middle = next_comparison(first, 200, 1, .Connected, plugged)
     let check = next_comparison(middle, 80, 1, .Connected, plugged)
     let ac_offer = checked_ac_limit(check, 80) && ac_review_eligible(80u64, false, now - 5_000_000_000u64, false, now - 10_000_000_000u64, now, sample)
-    let .Some(view) = pop_content(header, target, 80u64, 85u64, hint, page, plugged, false, ac_offer, comparison_view(80, sample.external_power, true, check)) else { return false }
+    let .Some(view) = pop_content(header, target, 80u64, 85u64, hint, page, plugged, false, ac_offer, false, comparison_view(80, sample.external_power, true, check)) else { return false }
     defer ClotSys.objc_release(view)
     let .Some(picker) = PopSys.find_tag(view, POP_PICKER_TAG) else { return false }
     if PopSys.choice_index(picker) != (if plugged { 0i64 } else { 1i64 }) { return false }
@@ -784,7 +784,7 @@ priv fn check_settings_fallback(target: Obj, blocked: bool, connected: bool, nam
     let current = if blocked && connected { 80u64 } else { 0u64 }
     let hint = if blocked { "Charging · ≈15 min to 80% at this rate" } else { "Couldn’t read charge limit · Try Refresh" }
     let page = if blocked && connected { GuidePage.General } else { GuidePage.Closed }
-    let .Some(view) = pop_content(header, target, current, 85u64, hint, page, connected, blocked, false, .Hidden) else { return false }
+    let .Some(view) = pop_content(header, target, current, 85u64, hint, page, connected, blocked, false, false, .Hidden) else { return false }
     defer ClotSys.objc_release(view)
     if !InspectSys.check_tree(view, POP_WIDTH, PopSys.surface_bounds(view).size.height) ||
         !InspectSys.expect_button(view, c"Open Battery Settings…", c"clotBatterySettings:", 1i64, c"", -1i64) ||
@@ -818,7 +818,7 @@ priv fn check_verifying(target: Obj, plugged: bool, name: std.ffi.CStr, png: std
     let frame = overview_rect(0.0f64, 0.0f64, OVERVIEW_WIDTH, 12.0f64, 12.0f64)
     let .Some(header) = OverviewSys.init_with_frame(raw, move frame) else { return false }
     defer ClotSys.objc_release(header)
-    let .Some(view) = pop_content(header, target, 1, 0, VERIFY_LIMIT_STATUS, .Closed, plugged, false, false, .Hidden) else { return false }
+    let .Some(view) = pop_content(header, target, 1, 0, VERIFY_LIMIT_STATUS, .Closed, plugged, false, false, false, .Hidden) else { return false }
     defer ClotSys.objc_release(view)
     InspectSys.check_tree(view, POP_WIDTH, PopSys.surface_bounds(view).size.height) &&
         InspectSys.expect_text_count(view, cstr(VERIFY_LIMIT_STATUS), 1) &&
@@ -851,7 +851,7 @@ priv fn check_recovery_diag(
     let .Some(header) = OverviewSys.init_with_frame(raw, move frame) else { return false }
     defer ClotSys.objc_release(header)
     let hint = "Charging · ≈15 min to 80% at this rate"
-    let .Some(view) = pop_content(header, target, 80u64, 85u64, hint, page, plugged, true, false, comparison) else { return false }
+    let .Some(view) = pop_content(header, target, 80u64, 85u64, hint, page, plugged, true, false, false, comparison) else { return false }
     defer ClotSys.objc_release(view)
     if !InspectSys.check_tree(view, POP_WIDTH, PopSys.surface_bounds(view).size.height) ||
         !InspectSys.expect_appearance(view, dark) ||
@@ -917,7 +917,7 @@ priv fn check_recovery_normal_ignored(target: Obj, name: std.ffi.CStr, png: std.
     let .Some(header) = OverviewSys.init_with_frame(raw, move frame) else { return false }
     defer ClotSys.objc_release(header)
     let hint = if plugged { AC_LIMIT_HINT } else { "" }
-    let .Some(view) = pop_content(header, target, 80u64, 85u64, hint, .AtLimit, plugged, false, false, comparison) else { return false }
+    let .Some(view) = pop_content(header, target, 80u64, 85u64, hint, .AtLimit, plugged, false, false, false, comparison) else { return false }
     defer ClotSys.objc_release(view)
     let leaked = recovery_check_status(comparison)
     if leaked.is_empty() { return false }
@@ -970,7 +970,7 @@ priv fn check_comparison(target: Obj, n: u64, registered: Registration, name: st
     let comparison = comparison_view(current, .Connected, true, last)
     if current != 0 || comparison != .Result(n) { return false }
     let hint = registration_status(n, last.registration)
-    let .Some(view) = pop_content(header, target, current, n, hint, .Compared, true, false, true, comparison) else { return false }
+    let .Some(view) = pop_content(header, target, current, n, hint, .Compared, true, false, true, false, comparison) else { return false }
     defer ClotSys.objc_release(view)
     if !InspectSys.check_tree(view, POP_WIDTH, PopSys.surface_bounds(view).size.height) ||
         !InspectSys.expect_text_count(view, cstr("Saved ${n}%"), 1i64) ||
@@ -984,6 +984,39 @@ priv fn check_comparison(target: Obj, n: u64, registered: Registration, name: st
         !InspectSys.expect_action_count(view, c"clotReview:", 0i64) ||
         !InspectSys.expect_button(view, c"Open Battery Settings…", c"clotBatterySettings:", 1i64, c"", -1i64) { return false }
     InspectSys.render(view, png)
+}
+
+priv fn check_sail_offer(target: Obj, dark: bool) -> bool needs { ClotSys, PopSys, OverviewSys, InspectSys, std.mem.Arena } {
+    InspectSys.begin_case(if dark { c"sail-stopped" } else { c"sail-charging" })
+    if !InspectSys.set_appearance(dark) { return false }
+    let .Some(raw) = ClotSys.alloc(OverviewSys.nsview_cls()) else { return false }
+    let frame = overview_rect(0.0f64, 0.0f64, OVERVIEW_WIDTH, 12.0f64, 12.0f64)
+    let .Some(header) = OverviewSys.init_with_frame(raw, move frame) else { return false }
+    defer ClotSys.objc_release(header)
+    let sample = reading(80, true)
+    if dark {
+        sample.percentage = .Some(85u64)
+        sample.charging = .NotCharging
+    }
+    let first = next_comparison(no_comparison(), 85, 1, .Connected, true)
+    let middle = next_comparison(first, 205, 1, .Connected, true)
+    let last = next_comparison(middle, 85, 1, .Connected, true)
+    let now = FIXTURE_NOW_NS
+    let offer = sail_review_eligible(85, false, now - 100, false, now - 200, now, sample, last, true, false)
+    if !offer { return false }
+    let .Some(view) = pop_content(header, target, 85, 85, ac_limit_hint(sample, 85), .Closed, true, false, false, offer,
+        comparison_view(85, .Connected, true, last)) else { return false }
+    defer ClotSys.objc_release(view)
+    InspectSys.check_tree(view, POP_WIDTH, PopSys.surface_bounds(view).size.height) &&
+        InspectSys.expect_text_count(view, c"Saved 85% · macOS 85%", 1) &&
+        InspectSys.expect_text_count(view, cstr(SAIL_STATUS), 1) &&
+        InspectSys.expect_segmented(view, c"80%|85%|90%|95%|100%", 1, 0, c"clotPick:") &&
+        InspectSys.expect_button(view, c"Sail 80–85%…", c"clotReview:", 1, c"", -1) &&
+        InspectSys.expect_tag_range(view, c"clotReview:", POP_SAIL_REVIEW_TAG, 1) &&
+        InspectSys.expect_help(view, c"clotReview:", c"Stop") &&
+        InspectSys.expect_a11y_contains(view, c"Sail 80–85%", 1) &&
+        !PopSys.find_tag(view, POP_AC_REVIEW_TAG).is_some() &&
+        InspectSys.render(view, if dark { c"sail-stopped.png" } else { c"sail-charging.png" })
 }
 
 priv fn check_tracking_75(target: Obj, charging: bool, name: std.ffi.CStr, png: std.ffi.CStr) -> bool needs { ClotSys, PopSys, OverviewSys, InspectSys, std.mem.Arena } {
@@ -1001,7 +1034,7 @@ priv fn check_tracking_75(target: Obj, charging: bool, name: std.ffi.CStr, png: 
     if !charging { sample.charging = .NotCharging }
     let page = guide_page(true, true, sample, current, false)
     let comparison = comparison_view(current, .Connected, true, last)
-    let .Some(view) = pop_content(header, target, current, 85, tracking_75_status(sample), page, true, false, true, comparison) else { return false }
+    let .Some(view) = pop_content(header, target, current, 85, tracking_75_status(sample), page, true, false, true, false, comparison) else { return false }
     defer ClotSys.objc_release(view)
     let status = if charging { "Charging · At saved 75%" } else { "Not charging · At saved 75%" }
     if !InspectSys.check_tree(view, POP_WIDTH, PopSys.surface_bounds(view).size.height) ||
@@ -1049,7 +1082,7 @@ priv fn check_reported_limit(
     let reliable = limit_context_current(false, observed, blocked, opened, now)
     let sample = if connected { reading(73u64, true) } else { reading(73u64, false) }
     let page = guide_page(show_guide, reliable, sample, shown, blocked)
-    let .Some(view) = pop_content(header, target, shown, 85u64, hint, page, connected, blocked, false, .Hidden) else { return false }
+    let .Some(view) = pop_content(header, target, shown, 85u64, hint, page, connected, blocked, false, false, .Hidden) else { return false }
     defer ClotSys.objc_release(view)
     if !InspectSys.check_tree(view, POP_WIDTH, PopSys.surface_bounds(view).size.height) ||
         !InspectSys.expect_segmented(view, c"80%|85%|90%|95%|100%", -1i64, 0i64, c"clotPick:") ||
@@ -1151,7 +1184,7 @@ priv fn check_charge_notes(target: Obj, name: std.ffi.CStr, png: std.ffi.CStr,
     let hint = if current == 1075 { registration_status(75, .Level(75)) }
         else if !notes.session.is_empty() { SESSION_LIMIT_HINT }
         else if connected { ac_limit_hint(reading(73, true), current) } else { "" }
-    let .Some(view) = pop_content(header, target, current, 90, hint, .Closed, connected, blocked, false, .Hidden) else { return false }
+    let .Some(view) = pop_content(header, target, current, 90, hint, .Closed, connected, blocked, false, false, .Hidden) else { return false }
     defer ClotSys.objc_release(view)
     if !InspectSys.check_tree(view, POP_WIDTH, PopSys.surface_bounds(view).size.height) { return false }
     if connected && (!InspectSys.expect_text_at_least(view, c"Adapter connected") || !InspectSys.expect_text_at_least(view, c"30 W")) { return false }
@@ -1411,6 +1444,7 @@ priv fn run_checks() -> bool needs { ClotSys, PopSys, OverviewSys, SettingsSys, 
     if !InspectSys.init() { return false }
     let target = ClotSys.shared_application(ClotSys.nsapplication_cls())
 
+    if !check_sail_offer(target, false) || !check_sail_offer(target, true) { return false }
     let recent = empty_history_data()
     populate_recent(mut recent)
     let full = empty_history_data()

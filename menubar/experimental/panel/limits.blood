@@ -277,6 +277,11 @@ priv struct HoldStart {
     awake: u64
 }
 
+/// Only the fixed 80–85% band can be authorized in the Sailing confirmation.
+priv fn sail_pair_allowed(expected: u8, target: u8) -> bool {
+    (expected == 80 && target == 85) || (expected == 85 && target == 80)
+}
+
 /// Only the supervised --check-ac hold pair 80->85 can claim AC verification.
 priv fn ac_hold_change(watch: PanelWatch, current: u8, target: u8) -> bool {
     watch.hold.is_some() && current == 80u8 && target == 85u8

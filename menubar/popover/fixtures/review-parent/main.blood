@@ -168,6 +168,44 @@ priv fn success_path(ptr: std.ffi.Ptr<u8>) -> bool needs { ClotSys, PopSys, Clot
     true
 }
 
+// Drive the production termination callback and every delayed read callback
+// for both possible final settings. A matching exit never retires the marker.
+priv fn sail_chain(ptr: std.ffi.Ptr<u8>, code: i32, target: u64, mismatch: bool) -> bool needs { ClotSys, PopSys, ClotLauncherSys, OverviewSys, SettingsSys, DetailSys, PowerSourcesSys, std.Unsafe, std.mem.Arena } {
+    SettingsSys.fx_reset()
+    SettingsSys.fx_set_now(FX_NOW)
+    SettingsSys.fx_set_shown(true)
+    SettingsSys.fx_set_marker(true, true)
+    let p = fixture_platform()
+    let panel = SettingsSys.fx_task_new(code, 1, false)
+    p.extension_task = fixture_obj(panel)
+    p.surface.review_held = true
+    p.surface.launch = sail_launch()
+    p.surface.review = empty_review_trace()
+    collect_review(mut p)
+    write_platform(ptr, p)
+    if !SettingsSys.fx_task_released(panel) || p.extension_task.raw != 0 { return false }
+    if target == 0 { return failed_closed(ptr) }
+    if !SettingsSys.fx_marker_owned() || !p.surface.review_held || p.surface.blocked ||
+        p.surface.save_check.phase != .AwaitingOpen || p.surface.review.observed != 0 ||
+        p.surface.review.target != target { return false }
+    let first = start_verify(ptr, target.to_i32(), 1, false)
+    if first == 0 { return false }
+    SettingsSys.fx_set_launch(true, false, if mismatch { 210i32 } else { 120i32 + target.to_i32() }, 1, false)
+    SettingsSys.fx_set_launch(false, false, target.to_i32(), 1, false)
+    run_result(ptr, first)
+    let reg = read_platform(ptr).surface.reader.raw
+    if reg == 0 || !SettingsSys.fx_marker_owned() { return false }
+    run_result(ptr, reg)
+    let fin = read_platform(ptr).surface.reader.raw
+    if fin == 0 || !SettingsSys.fx_marker_owned() { return false }
+    run_result(ptr, fin)
+    if mismatch { return failed_closed(ptr) }
+    let s = read_platform(ptr).surface
+    !s.blocked && !s.review_held && s.current == target && s.review.observed == target &&
+        s.comparison.registration == .Level(target) && s.save_check.phase == .None &&
+        !SettingsSys.fx_marker_present() && SettingsSys.fx_clear1_calls() == 1
+}
+
 priv fn battery_success(ptr: std.ffi.Ptr<u8>, target: u64) -> bool needs { ClotSys, PopSys, ClotLauncherSys, OverviewSys, SettingsSys, DetailSys, PowerSourcesSys, std.Unsafe, std.mem.Arena } {
     if !arm_battery_changed(ptr, target) { return false }
     let first = start_verify(ptr, target.to_i32(), 1i64, false)
@@ -500,6 +538,14 @@ pub fn main() -> u8 {
         if !verify_source_loss(ptr, .Disconnected, 85u64, .Connected, false) { return 37u8 }
         if !verify_source_loss(ptr, .Disconnected, 85u64, .Disconnected, true) { return 38u8 }
         if !verify_hidden_route(ptr, .Disconnected, 85u64) { return 39u8 }
+        if !sail_chain(ptr, 7, 80, false) || !sail_chain(ptr, 8, 85, false) { return 44u8 }
+        if !sail_chain(ptr, 7, 80, true) || !sail_chain(ptr, 8, 85, true) { return 45u8 }
+        for code in [1i32, 5i32, 6i32] {
+            if !sail_chain(ptr, code, 0, false) { return 46u8 }
+        }
+        for code in [7i32, 8i32] {
+            if !panel_outcome_fail(ptr, code, 1, false, .Connected, false, 85, true, false) { return 47u8 }
+        }
         // Status 5 and 6 never cross the AC/battery review routes.
         if !panel_outcome_route(ptr, 5i32, 1i64, false, .Disconnected, false, 85u64, true, false, .Disconnected, 85u64) { return 40u8 }
         if !panel_outcome_route(ptr, 6i32, 1i64, false, .Connected, false, AC_CHECK_TO, true, false, .Connected, AC_CHECK_TO) { return 41u8 }

@@ -77,21 +77,6 @@ priv fn begin_hold(request: ReviewRequest, token: i32) -> Option<HoldStart> need
     .Some(first)
 }
 
-priv fn bounded_change(expected: u8, target: u8, parent: i32, opened: u64, watch: PanelWatch) -> LimitResult needs { PanelSys, SafetySys, PowerCheckSys, ProbeSys, std.Unsafe } {
-    let _ = PanelSys.alarm(8u32)
-    defer { let _ = PanelSys.alarm(0u32) }
-    let result = change_limit(expected, target, parent, opened, watch)
-    // A source interruption, sleep or full-charge event during the setter
-    // or readback makes a matching target inconclusive. Charging itself
-    // can legitimately start here, so do not require the stopped AC hold.
-    if result == .Changed {
-        if !full_signal_clear(watch.full, false) || !source_change_check_clear(watch.token) { return .Unconfirmed }
-        let now = hold_clock()
-        if !uninterrupted(watch.started, now) || !fresh_consent(opened, now.elapsed) { return .Unconfirmed }
-    }
-    result
-}
-
 priv fn report_result(result: LimitResult, target: u8, route: ReviewRoute) needs { DialogSys, std.Unsafe } {
     match result {
         .Changed => {
@@ -113,7 +98,8 @@ priv fn monitor_unavailable() needs { DialogSys, std.Unsafe } {
     show_notice("Charging checks unavailable", "Clot could not monitor charging and power source changes. No change was requested. Refresh and try again.")
 }
 
-priv fn run_panel(inline_request: Option<ReviewRequest>, check_ac: bool) -> u8 needs { PanelSys, SafetySys, PowerCheckSys, ProbeSys, DialogSys, std.Unsafe } {
+priv fn run_panel(inline_request: Option<ReviewRequest>, form: RequestForm) -> u8 needs { PanelSys, SafetySys, PowerCheckSys, ProbeSys, DialogSys, std.Unsafe } {
+    if form == .Invalid || form == .Read || (form == .Legacy) != inline_request.is_none() { return REQUEST_FAIL_CODE }
     let parent = match launch_parent() {
         .Some(pid) => pid,
         .None => return 2u8,
@@ -166,7 +152,11 @@ priv fn run_panel(inline_request: Option<ReviewRequest>, check_ac: bool) -> u8 n
         return 0u8
     }
     let watch = PanelWatch { token, full, started, hold: .None }
-    if check_ac {
+    if form == .Sail {
+        let .Some(request) = inline_request else { return REQUEST_FAIL_CODE }
+        return run_sail(parent, request, watch)
+    }
+    if form == .CheckAC {
         let .Some(request) = inline_request else { return REQUEST_FAIL_CODE }
         let .Some(first) = begin_hold(request, token) else {
             show_notice("Limit unchanged", "Clot needs an enabled 80% limit, AC power and charging stopped at 80%. Check Battery Settings or refresh and try again.")
@@ -244,7 +234,7 @@ pub fn main() -> u8 {
         defer { PanelSys.pool_pop(token) }
         match request_mode() {
             .Some(code) => code,
-            .None => run_panel(.None, false),
+            .None => run_panel(.None, .Legacy),
         }
     }
 }

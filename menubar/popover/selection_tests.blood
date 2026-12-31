@@ -520,3 +520,110 @@ test "battery reads preserve the picker and separate non-picker encoding" {
     assert next_comparison(request_comparison(100), 100, 1, .Connected, true) == no_comparison()
     assert next_comparison(request_comparison(1075), 195, 1, .Connected, true) == no_comparison()
 }
+
+
+test "Sailing offer needs fresh paired 85 AC state, 80 to 85 battery, known state, supported host and no guide" {
+    let now = 100_000_000_000u64
+    let opened = now - 10_000_000_000u64
+    let observed = now - 5_000_000_000u64
+    let check = sail_t_offer_checked_85()
+    let charging = ac_reading(.Some(85u64), .Charging, .Connected)
+    assert sail_charging_known(.Charging)
+    assert sail_charging_known(.NotCharging)
+    assert !sail_charging_known(.Charged)
+    assert !sail_charging_known(.Discharging)
+    assert !sail_charging_known(.Unknown)
+    assert sail_review_eligible(85u64, false, observed, false, opened, now, charging, check, true, false)
+    for level in 80..=85 {
+        for state in [ChargeState.Charging, ChargeState.NotCharging] {
+            let reading = ac_reading(.Some(level), state, .Connected)
+            assert sail_review_eligible(85u64, false, observed, false, opened, now, reading, check, true, false)
+        }
+    }
+    for bad in [0u64, 1, 79, 86, 100, 200] {
+        let reading = ac_reading(.Some(bad), .Charging, .Connected)
+        assert !sail_review_eligible(85u64, false, observed, false, opened, now, reading, check, true, false)
+    }
+    for state in [ChargeState.Charged, ChargeState.Discharging, ChargeState.Unknown] {
+        let reading = ac_reading(.Some(85u64), state, .Connected)
+        assert !sail_review_eligible(85u64, false, observed, false, opened, now, reading, check, true, false)
+    }
+    for power in [ExternalPower.Disconnected, ExternalPower.Unknown] {
+        let reading = ac_reading(.Some(85u64), .Charging, power)
+        assert !sail_review_eligible(85u64, false, observed, false, opened, now, reading, check, true, false)
+    }
+    assert !sail_review_eligible(85u64, false, observed, false, opened, now,
+        ac_reading(.None, .Charging, .Connected), check, true, false)
+    assert !sail_review_eligible(80u64, false, observed, false, opened, now, charging, check, true, false)
+    assert !sail_review_eligible(0u64, false, observed, false, opened, now, charging, check, true, false)
+    assert !sail_review_eligible(85u64, true, observed, false, opened, now, charging, check, true, false)
+    assert !sail_review_eligible(85u64, false, observed, true, opened, now, charging, check, true, false)
+    assert !sail_review_eligible(85u64, false, observed, false, opened, now, charging, check, false, false)
+    assert !sail_review_eligible(85u64, false, observed, false, opened, now, charging, check, true, true)
+    // Fresh original limit and battery deadlines remain required.
+    assert sail_review_eligible(85u64, false, observed, false, opened, opened + 59_999_999_999u64, charging, check, true, false)
+    assert !sail_review_eligible(85u64, false, observed, false, opened, opened + 60_000_000_000u64, charging, check, true, false)
+    assert !sail_review_eligible(85u64, false, observed, false, 0u64, now, charging, check, true, false)
+    assert !sail_review_eligible(85u64, false, 0u64, false, opened, now, charging, check, true, false)
+    assert !sail_review_eligible(85u64, false, observed, false, opened, opened - 1u64, charging, check, true, false)
+    // The paired saved and registration comparison must be exactly 85 AC.
+    assert !sail_review_eligible(85u64, false, observed, false, opened, now, charging, no_comparison(), true, false)
+    assert !sail_review_eligible(85u64, false, observed, false, opened, now, charging, request_comparison(85), true, false)
+    assert !sail_review_eligible(85u64, false, observed, false, opened, now, charging, sail_t_offer_checked_80(), true, false)
+    let start = no_comparison()
+    start.power = .Connected
+    let first = next_comparison(start, 85, 1, .Connected, true)
+    assert !sail_review_eligible(85u64, false, observed, false, opened, now, charging, first, true, false)
+    let reg = next_comparison(first, 205, 1, .Connected, true)
+    assert !sail_review_eligible(85u64, false, observed, false, opened, now, charging, reg, true, false)
+    let wrong_saved = check
+    wrong_saved.saved = 80
+    assert !sail_review_eligible(85u64, false, observed, false, opened, now, charging, wrong_saved, true, false)
+    let wrong_reg = check
+    wrong_reg.registration = .Level(80)
+    assert !sail_review_eligible(85u64, false, observed, false, opened, now, charging, wrong_reg, true, false)
+    let absent_reg = check
+    absent_reg.registration = .Absent
+    assert !sail_review_eligible(85u64, false, observed, false, opened, now, charging, absent_reg, true, false)
+    let manual = check
+    manual.manual = true
+    assert !sail_review_eligible(85u64, false, observed, false, opened, now, charging, manual, true, false)
+    let disconnected = check
+    disconnected.power = .Disconnected
+    assert !sail_review_eligible(85u64, false, observed, false, opened, now, charging, disconnected, true, false)
+}
+
+priv fn sail_t_offer_checked_85() -> LimitComparison {
+    let start = no_comparison()
+    start.power = .Connected
+    let first = next_comparison(start, 85, 1, .Connected, true)
+    let reg = next_comparison(first, 205, 1, .Connected, true)
+    next_comparison(reg, 85, 1, .Connected, true)
+}
+
+priv fn sail_t_offer_checked_80() -> LimitComparison {
+    let start = no_comparison()
+    start.power = .Connected
+    let first = next_comparison(start, 80, 1, .Connected, true)
+    let reg = next_comparison(first, 200, 1, .Connected, true)
+    next_comparison(reg, 80, 1, .Connected, true)
+}
+
+test "Sailing picker stays disabled showing 85% and arguments use the canonical pair" {
+    assert sail_picker_matches(1i64, false)
+    assert !sail_picker_matches(1i64, true)
+    for i in [0i64, 2, 3, 4, -1, 5] {
+        assert !sail_picker_matches(i, false)
+        assert !sail_picker_matches(i, true)
+    }
+    for opened in [1u64, 60_000_000_000u64, std.u64.MAX] {
+        let args = sail_arguments(opened)
+        assert args.len() == 4
+        assert args[0] == "--sail"
+        assert args[1] == "85"
+        assert args[2] == "80"
+        assert args[3] == "${opened}"
+    }
+    assert SAIL_UPPER == 85u64
+    assert SAIL_LOWER == 80u64
+}

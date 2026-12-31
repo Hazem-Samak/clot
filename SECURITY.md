@@ -51,6 +51,9 @@ The panel depends on private macOS behavior restricted to the tested host.
 A confirmed setting can persist after quit. Reopen the popover on the
 same power source to verify the saved value. On AC, Preview also requires
 matching macOS registration.
+One explicit [Sailing confirmation](docs/charge-management.md#automatic-sailing-on-ac)
+can authorize two saved-limit changes on AC. Stop revokes future requests.
+It leaves the last setting in place, and a pending change may still complete.
 An uncertain reply can mean that a change took effect. The read-only
 comparison in the recovery guide never clears the marker. Check Battery
 Settings before acknowledging the warning. Avoid retrying or deleting

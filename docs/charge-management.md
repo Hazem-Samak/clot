@@ -9,7 +9,7 @@ adds optional controls. These results apply to Mac16,12, arm64, macOS 27.3
 | --- | --- | --- |
 | Hold a limit after quitting | macOS retains the native setting. Separate trials observed charging stopped at 75%, 80% and 85%. | Repeatability, prolonged holds, restart and other settings. |
 | Change a limit | Review an edit on battery, or check 80% → 85% on AC when offered. Reopen on the same power source to verify. | Live verification of both review paths and other AC transitions. |
-| Pick two thresholds | [Guided Sailing](../menubar/README.md#charging-sessions) estimates time to a threshold and flags lower saved limits on AC. Plug-in and unplug reminders remain independent. | Automatic pause/resume, including below 80%. |
+| Sail between two thresholds | [Experimental 80–85% Sailing](#automatic-sailing-on-ac) changes the saved limit on AC with one confirmation. [Guided Sailing](../menubar/README.md#charging-sessions) supports other ranges manually. | Actual stop, battery draw, restart, cancellation and recovery on a Mac. |
 | Charge to full once | Use the macOS battery menu's **Charge to Full Now** when offered. | An in-app override with verified expiration. Choosing 100% in the picker changes the saved target and has only been simulated. |
 | Watch heat | Temperature display, optional charging alerts and a warning in the open popover. | Reliable pause and recovery under thermal pressure. |
 | Estimate time to the limit | The preview projects the recent charging rate to a checked 75% or 80–95% setting. See [time to your saved limit](../menubar/README.md#time-to-your-saved-limit). | Accuracy across adapters, changing loads and charging slowdowns. |
@@ -78,13 +78,44 @@ reacquisition were checked separately. These checks did not exercise a
 power transition, confirmation or write. The two earlier supervised
 raises used different builds. The new route still needs a live trial.
 
+### Automatic Sailing on AC
+
+**Experimental, tested offline only.** Lowering the saved limit may cause
+the Mac to use battery power while plugged in. macOS controls when the
+battery drains and when charging starts or stops. A cycle may never reach
+the lower threshold.
+
+1. Keep the adapter connected. Close other charge managers and stop any
+   guide. Open Preview with the battery between 80% and 85% and wait for
+   **Saved 85% · macOS 85%**.
+2. Choose **Sail 80–85%…** and review the consequences. Cancel is the
+   default. Starting authorizes one cycle lasting at most two hours.
+3. At the first reading of 85% or higher, Clot requests a saved 80% limit.
+   It checks the saved value and waits for macOS to report charging stopped.
+   At 80% or below, while stopped, it requests 85%. It checks the saved
+   value again and waits to see charging resume before reporting completion.
+4. Choose **Stop** to end the cycle early. Click the menu bar icon to
+   bring the Sailing window forward. A request already in progress
+   can finish. **Stopping leaves the last saved limit in place**, which
+   may be 80%. Quitting, sleeping or disconnecting power won't restore 85%.
+   Clot never restarts the cycle on its own.
+5. Reopen Preview on AC to verify the last saved value and registration.
+   If interrupted or uncertain, [check Battery Settings](#if-a-change-is-unconfirmed).
+   Change the limit there yourself if needed.
+
+An outside edit, an unreadable source or an unconfirmed change ends
+automation. Clot checks the expected limit immediately before each request.
+PowerUI cannot make the check and change atomic. An edit between them
+or a change away and back between samples may go undetected.
+
 ### How Preview checks a limit
 
 On AC, Preview checks 75%, 80%, 85%, 90% and 95% automatically when you open
 the popover or refresh (⌘R). **Saved 85% · macOS 85%** means the saved
 value was stable across the registration check and both sources agree.
-Clot uses this result for limit estimates and reminders. Only an eligible
-80% setting can lead to an AC review.
+Clot uses this result for limit estimates and reminders. A checked 80%
+setting can lead to the one-time AC review and a checked 85% setting
+can offer the separate Sailing confirmation.
 It hides the macOS time to full while displaying a checked lower limit.
 The ordinary battery picker uses the saved value because registration
 can disappear on battery. Refresh after a source change, stale observation

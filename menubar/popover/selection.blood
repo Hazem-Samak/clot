@@ -162,7 +162,7 @@ priv fn visible_limit(current: u64, stale: bool, observed: u64, blocked: bool, o
     current
 }
 
-// The preview popover's only AC action opens the independent ClotLimit panel
+// The one-time AC action opens the independent ClotLimit panel
 // for a fixed 80% -> 85% check. It has no AC observation or consent state of
 // its own: the original popover deadline and battery observation must remain
 // live with more than 15 seconds left, and the child starts all AC watch and
@@ -187,6 +187,48 @@ priv fn ac_picker_matches(index: i64, enabled: bool) -> bool {
 
 priv fn ac_check_arguments(opened: u64) -> [str; 4] {
     ["--check-ac", "${AC_CHECK_FROM}", "${AC_CHECK_TO}", "${opened}"]
+}
+
+// Sailing is opted in only from an independently verified 85% AC state with a
+// battery level inside the 80-85% band, a known charging/stopped state, a
+// supported host and no open or active guide. The child owns confirmation and
+// Stop; this parent only launches from the checked baseline and verifies the
+// last saved target after the child exits.
+priv const SAIL_UPPER: u64 = 85u64
+priv const SAIL_LOWER: u64 = 80u64
+
+priv fn sail_charging_known(charging: ChargeState) -> bool {
+    charging == .Charging || charging == .NotCharging
+}
+
+priv fn sail_review_eligible(
+    current: u64,
+    stale: bool,
+    observed: u64,
+    blocked: bool,
+    opened: u64,
+    now: u64,
+    reading: BatteryReading,
+    check: LimitComparison,
+    supported: bool,
+    guide_active: bool,
+) -> bool {
+    if current != SAIL_UPPER || stale || blocked || !supported || guide_active { return false }
+    if !checked_ac_limit(check, SAIL_UPPER) { return false }
+    if reading.external_power != .Connected { return false }
+    let .Some(level) = reading.percentage else { return false }
+    if level < SAIL_LOWER || level > SAIL_UPPER { return false }
+    if !sail_charging_known(reading.charging) { return false }
+    limit_context_current(stale, observed, blocked, opened, now)
+}
+
+// The disabled picker must still show the verified 85% limit behind the action.
+priv fn sail_picker_matches(index: i64, enabled: bool) -> bool {
+    !enabled && picked_limit(index) == SAIL_UPPER
+}
+
+priv fn sail_arguments(opened: u64) -> [str; 4] {
+    ["--sail", "${SAIL_UPPER}", "${SAIL_LOWER}", "${opened}"]
 }
 
 priv fn reader_can_publish(initial: ExternalPower, current: ExternalPower, visible: bool, reliable: bool, timely: bool) -> bool {

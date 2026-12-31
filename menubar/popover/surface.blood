@@ -209,7 +209,7 @@ priv fn surface_focus_tag(pop: Obj) -> Option<i64> needs { PopSys } {
     if window.raw == 0u64 { return .None }
     let responder = PopSys.first_responder(window)
     if responder.raw == 0u64 { return .None }
-    for tag in [POP_PICKER_TAG, POP_REVIEW_TAG, POP_BATTERY_SETTINGS_TAG, POP_AC_REVIEW_TAG, POP_ACK_TAG, POP_COMPARE_TAG, POP_RECOVERY_TAG, POP_ENERGY_TAG] {
+    for tag in [POP_PICKER_TAG, POP_REVIEW_TAG, POP_BATTERY_SETTINGS_TAG, POP_AC_REVIEW_TAG, POP_SAIL_REVIEW_TAG, POP_ACK_TAG, POP_COMPARE_TAG, POP_RECOVERY_TAG, POP_ENERGY_TAG] {
         if PopSys.find_tag(view, tag) is .Some(control) {
             if control.raw == responder.raw { return .Some(tag) }
         }
@@ -227,6 +227,15 @@ priv fn review_ready(p: Platform, s: Surface, observed: u64, now: u64, ac: bool)
             ac_review_eligible(s.current, p.state.stale, observed, p.surface.blocked, s.opened, now, p.state.reading)
     }
     allow_review(s.current, s.choice, s.opened, now, surface_ready(p, now))
+}
+
+// Sailing launch rechecks every visible prerequisite against fresh state.
+// The guide must be closed and no charging session may be active.
+priv fn sail_ready(p: Platform, s: Surface, observed: u64, now: u64) -> bool {
+    if p.observed_ns != observed { return false }
+    sail_review_eligible(s.current, p.state.stale, observed, p.surface.blocked, s.opened, now,
+        p.state.reading, s.comparison, p.surface.pack_supported,
+        p.surface.guide || s.guide || coach_running(p.surface.coaching))
 }
 
 // The Phase 10 fallback menu is monitoring-only for charge changes; the popover owns read/review.
@@ -338,6 +347,9 @@ priv fn surface_render(ptr: std.ffi.Ptr<u8>) -> bool needs { PopSys, ClotSys, Ov
     let ac_offer = !guiding && checked_ac_limit(p.surface.comparison, shown_current) &&
         ac_review_eligible(shown_current, state.stale, p.observed_ns, p.surface.blocked,
             p.surface.opened, now, state.reading)
+    let sail_offer = sail_review_eligible(shown_current, state.stale, p.observed_ns, p.surface.blocked,
+            p.surface.opened, now, state.reading, p.surface.comparison, p.surface.pack_supported,
+            p.surface.guide || guiding)
     let tracked = tracking_limit(shown_current, state.reading.external_power, reliable, p.surface.comparison)
     let time_hint = charge_time_hint(p.surface.charge_trend, state.reading, tracked, p.observed_ns, show, reliable && !guiding)
     let fresh_power = battery_current(state.stale, p.observed_ns, now)
@@ -385,7 +397,7 @@ priv fn surface_render(ptr: std.ffi.Ptr<u8>) -> bool needs { PopSys, ClotSys, Ov
     let page = if p.surface.guide && comparison is .Result(_) {
         GuidePage.Compared
     } else { guide_page(p.surface.guide, reliable, state.reading, shown_current, p.surface.blocked) }
-    let .Some(view) = pop_content(header, p.observer, shown_current, p.surface.choice, hint, page, plugged, p.surface.blocked, ac_offer, comparison) else { return false }
+    let .Some(view) = pop_content(header, p.observer, shown_current, p.surface.choice, hint, page, plugged, p.surface.blocked, ac_offer, sail_offer, comparison) else { return false }
     defer ClotSys.objc_release(view)
     let focus_tag = surface_focus_tag(p.surface.pop)
     let .Some(vc) = surface_new(PopSys.controller_class()) else { return false }
@@ -649,6 +661,15 @@ priv fn collect_review(mut p: Platform) needs { ClotSys, PopSys, ClotLauncherSys
             p.surface.save_check = arm_save_check(launch)
             p.surface.review_held = true
         }
+        .SailSaved80 | .SailSaved85 => {
+            // Record the reported last saved target without claiming it was
+            // observed. The same durable lock requires the ordinary reopen
+            // PowerUI -> registration -> PowerUI check for either target.
+            let final = if outcome == .SailSaved80 { SAIL_LOWER } else { SAIL_UPPER }
+            p.surface.review = sail_review_trace(final)
+            p.surface.save_check = arm_sail_save_check(final)
+            p.surface.review_held = true
+        }
         .Uncertain => {
             let _ = PopSys.review_finish(0i32)
             p.surface.review_held = false
@@ -726,6 +747,17 @@ priv fn surface_open(ptr: std.ffi.Ptr<u8>, button: Obj, refresh: bool, compare_s
     // While a panel is still running it owns the marker and its launch
     // record. Do not disturb or self-block it.
     if initial.extension_task.raw != 0 && ClotLauncherSys.is_running(initial.extension_task) {
+        // The panel can outlive many foreground app changes. Clicking the
+        // menu icon brings its Stop button back without launching a new task.
+        if !refresh && initial.surface.launch.route == .Sail {
+            let task = initial.extension_task
+            let pid = ClotLauncherSys.task_pid(task)
+            if pid > 0 {
+                if ClotLauncherSys.running_app(ClotLauncherSys.running_app_cls(), pid) is .Some(app) {
+                    if ClotLauncherSys.is_running(task) { let _ = ClotLauncherSys.activate_app(app, 1) }
+                }
+            }
+        }
         return
     }
     // Refresh hides any recovery diagnostic, releases its held reservation and
@@ -881,6 +913,14 @@ priv fn surface_check_ac_arguments(s: Surface) -> Option<Obj> needs { ClotSys, O
     .Some(arr)
 }
 
+priv fn surface_sail_arguments(s: Surface) -> Option<Obj> needs { ClotSys, OverviewSys, std.mem.Arena } {
+    let .Some(arr) = surface_new(OverviewSys.ns_mutable_array_cls()) else { return .None }
+    for arg in sail_arguments(s.opened) {
+        OverviewSys.add_object(arr, nsstr(arg))
+    }
+    .Some(arr)
+}
+
 priv fn surface_review(this: std.ffi.Ptr<u8>, sender: Obj) needs { ClotSys, PopSys, ClotLauncherSys, HostCheckSys, OverviewSys, SettingsSys, DetailSys, PowerSourcesSys, std.Unsafe, std.mem.Arena } {
     let .Some(ptr) = platform_from_self(this) else { return }
     let p = read_platform(ptr)
@@ -888,8 +928,11 @@ priv fn surface_review(this: std.ffi.Ptr<u8>, sender: Obj) needs { ClotSys, PopS
     if !p.alive || p.extension_busy || p.extension_task.raw != 0 || s.reader.raw != 0 { return }
     if save_check_pending(s.save_check) || s.review_held { update_surface(ptr); return }
     let launch_power = p.state.reading.external_power
-    let ac = surface_bound_control(s.pop, POP_AC_REVIEW_TAG, sender).is_some()
-    let tag = if ac { POP_AC_REVIEW_TAG } else { POP_REVIEW_TAG }
+    // The unique bound control tag independently selects the launch route:
+    // Sailing cannot be started by the paused-80% AC button or vice versa.
+    let sail = surface_bound_control(s.pop, POP_SAIL_REVIEW_TAG, sender).is_some()
+    let ac = !sail && surface_bound_control(s.pop, POP_AC_REVIEW_TAG, sender).is_some()
+    let tag = if sail { POP_SAIL_REVIEW_TAG } else if ac { POP_AC_REVIEW_TAG } else { POP_REVIEW_TAG }
     if surface_bound_control(s.pop, tag, sender) is .None { return }
     if coach_running(s.coaching) {
         show_alert("Charging session active", "Stop the guide in Settings → Charging Sessions before reviewing a limit change.")
@@ -897,14 +940,15 @@ priv fn surface_review(this: std.ffi.Ptr<u8>, sender: Obj) needs { ClotSys, PopS
     }
     let observed = p.observed_ns
     let now = ClotSys.clock_monotonic_ns(CLOCK_MONOTONIC_ID)
-    if !review_ready(p, s, observed, now, ac) {
+    let ready = if sail { sail_ready(p, s, observed, now) } else { review_ready(p, s, observed, now, ac) }
+    if !ready {
         update_surface(ptr)
         return
     }
     // Keep the observer, whose context is cleared at teardown, across AppKit callbacks.
     let owner = ClotSys.objc_retain(p.observer)
     defer ClotSys.objc_release(owner)
-    let arguments = if ac { surface_check_ac_arguments(s) } else { surface_review_arguments(s) }
+    let arguments = if sail { surface_sail_arguments(s) } else if ac { surface_check_ac_arguments(s) } else { surface_review_arguments(s) }
     let .Some(args) = arguments else { return }
     defer ClotSys.objc_release(args)
     let .Some(active) = platform_from_self(this) else { return }
@@ -916,7 +960,9 @@ priv fn surface_review(this: std.ffi.Ptr<u8>, sender: Obj) needs { ClotSys, PopS
     let .Some(picker) = surface_control(s.pop, POP_PICKER_TAG) else { return }
     let keep_picker = ClotSys.objc_retain(picker)
     defer ClotSys.objc_release(keep_picker)
-    if ac {
+    if sail {
+        if !sail_picker_matches(PopSys.choice_index(picker), PopSys.is_enabled(picker)) { return }
+    } else if ac {
         if !ac_picker_matches(PopSys.choice_index(picker), PopSys.is_enabled(picker)) { return }
     } else if !visible_review_selection(s.choice, PopSys.choice_index(picker), PopSys.is_enabled(picker)) { return }
     if !popover_host_supported() {
@@ -927,7 +973,8 @@ priv fn surface_review(this: std.ffi.Ptr<u8>, sender: Obj) needs { ClotSys, PopS
         return
     }
     let checked = ClotSys.clock_monotonic_ns(CLOCK_MONOTONIC_ID)
-    if checked < now || !review_ready(live, s, observed, checked, ac) {
+    let live_ready = if sail { sail_ready(live, s, observed, checked) } else { review_ready(live, s, observed, checked, ac) }
+    if checked < now || !live_ready {
         update_surface(active)
         return
     }
@@ -937,14 +984,20 @@ priv fn surface_review(this: std.ffi.Ptr<u8>, sender: Obj) needs { ClotSys, PopS
     write_platform(active, live)
     PopSys.animate(s.pop, false)
     PopSys.dismiss(s.pop)
-    let intact = !ac || (popover_host_supported() && PopSys.tag_value(sender) == tag && PopSys.is_enabled(sender) &&
-        ac_picker_matches(PopSys.choice_index(keep_picker), PopSys.is_enabled(keep_picker)))
+    let intact = if sail {
+        popover_host_supported() && PopSys.tag_value(sender) == tag && PopSys.is_enabled(sender) &&
+            sail_picker_matches(PopSys.choice_index(keep_picker), PopSys.is_enabled(keep_picker))
+    } else if ac {
+        popover_host_supported() && PopSys.tag_value(sender) == tag && PopSys.is_enabled(sender) &&
+            ac_picker_matches(PopSys.choice_index(keep_picker), PopSys.is_enabled(keep_picker))
+    } else { true }
     let .Some(before) = platform_from_self(this) else { return }
     let next = read_platform(before)
     let launch_time = ClotSys.clock_monotonic_ns(CLOCK_MONOTONIC_ID)
+    let next_ready = if sail { sail_ready(next, s, observed, launch_time) } else { review_ready(next, s, observed, launch_time, ac) }
     if !next.alive || !next.extension_busy || next.extension_task.raw != 0 || next.surface.reader.raw != 0 ||
         !intact || next.surface.pop.raw != s.pop.raw || next.surface.current != 0 || next.surface.choice != 0 ||
-        next.surface.opened != 0 || launch_time < checked || !review_ready(next, s, observed, launch_time, ac) {
+        next.surface.opened != 0 || launch_time < checked || !next_ready {
         next.extension_busy = false
         write_platform(before, next)
         return
@@ -962,18 +1015,24 @@ priv fn surface_review(this: std.ffi.Ptr<u8>, sender: Obj) needs { ClotSys, PopS
     next.surface.review_held = true
     write_platform(before, next)
     let reserved = ClotSys.clock_monotonic_ns(CLOCK_MONOTONIC_ID)
-    if reserved < launch_time || !review_ready(next, s, observed, reserved, ac) {
+    let reserved_ready = if sail { sail_ready(next, s, observed, reserved) } else { review_ready(next, s, observed, reserved, ac) }
+    if reserved < launch_time || !reserved_ready {
         next.surface.blocked = PopSys.review_finish(1) != 1
         next.surface.review_held = false
         next.extension_busy = false
         write_platform(before, next)
         return
     }
-    // Record the source before launch. A wake or source change delivered
-    // during launch can invalidate this record; never recreate it on return.
-    let target = if ac { AC_CHECK_TO } else { s.choice }
-    next.surface.launch = review_launch(launch_power, target)
-    next.surface.review = ReviewTrace { target, observed: 0 }
+    // Record the route and source before launch. A wake or source change
+    // delivered during launch can invalidate this record; never recreate it.
+    if sail {
+        next.surface.launch = sail_launch()
+        next.surface.review = empty_review_trace()
+    } else {
+        let target = if ac { AC_CHECK_TO } else { s.choice }
+        next.surface.launch = review_launch(launch_power, target)
+        next.surface.review = ReviewTrace { target, observed: 0 }
+    }
     write_platform(before, next)
     let task = match limit_launch_child(.Some(args)) {
         .Some(child) => child,
@@ -1157,6 +1216,19 @@ fn surface_action_imp(this: std.ffi.Ptr<u8>, cmd: Sel, sender: Obj) {
             }
             if !p.extension_busy && p.extension_task.raw != 0 && PopSys.notification_object(sender).raw == p.extension_task.raw &&
                 !ClotLauncherSys.is_running(p.extension_task) {
+                // An entire cycle may pass without a recent parent sample.
+                // Refresh before testing source continuity. Never revive an
+                // invalidated launch or reuse a task collected reentrantly.
+                if p.surface.launch.route == .Sail {
+                    let task = p.extension_task
+                    dispatch_event(ptr, EV_MANUAL_REFRESH)
+                    let .Some(current) = platform_from_self(this) else { return }
+                    p = read_platform(current)
+                    if !p.alive || p.extension_busy || p.extension_task.raw != task.raw { return }
+                    collect_review(mut p)
+                    write_platform(current, p)
+                    return
+                }
                 collect_review(mut p)
                 write_platform(ptr, p)
             }
