@@ -18,7 +18,7 @@
 // ---------------------------------------------------------------------------
 
 static const CGFloat kPopoverWidth = 340.0;
-static const CGFloat kPopoverHeight = 476.0;
+static const CGFloat kPopoverHeight = 526.0;
 static const CGFloat kSettingsWidth = 520.0;
 static const CGFloat kSettingsHeight = 460.0;
 static const CGFloat kCardRadius = 10.0;
@@ -109,6 +109,7 @@ static ClotCapsState g_caps;
 
 static int32_t g_selected_tab = 0;
 static int32_t g_selected_slot = 0;
+static BOOL g_schedule_draft_dirty = NO;
 
 // ---------------------------------------------------------------------------
 // View references.
@@ -138,6 +139,8 @@ static NSButton *g_discharge_button = nil;
 static NSTextField *g_mode_headline = nil;
 static NSTextField *g_backend_badge = nil;
 static NSTextField *g_mismatch_banner = nil;
+static NSTextField *g_control_banner = nil;
+static NSButton *g_control_action_button = nil;
 static NSTextField *g_helper_banner = nil;
 static NSButton *g_helper_banner_button = nil;
 
@@ -319,6 +322,7 @@ static NSTextField *make_wrapping_label(NSString *text, CGFloat size, NSFontWeig
 - (void)handleTopUp:(id)sender;
 - (void)handlePause:(id)sender;
 - (void)handleDischarge:(id)sender;
+- (void)handleControlAction:(id)sender;
 - (void)handleSettingsButton:(id)sender;
 - (void)handleHelperPrimary:(id)sender;
 - (void)handleOpenLoginItems:(id)sender;
@@ -472,9 +476,9 @@ static NSString *helper_detail_text(int32_t status) {
 static NSString *backend_badge_text(int32_t backend, int32_t macos_major) {
     switch (backend) {
         case CLOT_UI_BACKEND_POWERUI:
-            return @"PowerUI (hardware verified)";
+            return @"PowerUI (macOS setting)";
         case CLOT_UI_BACKEND_GOLDENGATE:
-            return @"GoldenGate SMC (hardware verified)";
+            return @"GoldenGate SMC";
         case CLOT_UI_BACKEND_TAHOE:
             if (macos_major >= 27) return @"Tahoe SMC (discharge only)";
             return @"Tahoe SMC";
@@ -508,7 +512,7 @@ static int32_t displayed_limit_value(void) {
 
 static int32_t sailing_lower_bound_value(void) {
     int32_t limit = clamp_int(g_set.charge_limit > 0 ? g_set.charge_limit : 80, 20, 100);
-    int32_t delta = clamp_int(g_set.sailing_delta, 5, 50);
+    int32_t delta = clamp_int(g_set.sailing_delta, 5, 80);
     int32_t lowered = delta >= limit ? 0 : limit - delta;
     return lowered < 20 ? 20 : lowered;
 }
@@ -531,7 +535,7 @@ static NSString *mode_headline_text(void) {
         case CLOT_UI_MODE_TOPUP:
             return [NSString stringWithFormat:@"Top Up to %d%%", target];
         case CLOT_UI_MODE_HEAT_PROTECT: {
-            int32_t temp_c = g_tel.temp_centi_c >= 0
+            int32_t temp_c = g_tel.temp_centi_c != INT32_MIN
                 ? (int32_t)lround(g_tel.temp_centi_c / 100.0)
                 : g_set.heat_max_c;
             return [NSString stringWithFormat:@"Heat Protection · %d°C", temp_c];
@@ -542,6 +546,10 @@ static NSString *mode_headline_text(void) {
         }
         case CLOT_UI_MODE_DEFERRED_APPLE_CAL:
             return @"Apple Calibration Deferred";
+        case CLOT_UI_MODE_OBSERVING:
+            return @"Observing macOS Limit";
+        case CLOT_UI_MODE_SUSPENDED:
+            return @"Charging writes paused";
         default:
             return @"Idle";
     }
@@ -613,7 +621,7 @@ static void refreshTelemetryUI(void) {
             : [NSString stringWithFormat:@"%d%%", g_tel.soc];
     }
     if (g_temp_value != nil) {
-        g_temp_value.stringValue = g_tel.temp_centi_c < 0
+        g_temp_value.stringValue = g_tel.temp_centi_c == INT32_MIN
             ? @"—"
             : [NSString stringWithFormat:@"%.1f °C", g_tel.temp_centi_c / 100.0];
     }
@@ -740,6 +748,30 @@ static void refreshModeAndBackendUI(void) {
             g_mismatch_banner.hidden = YES;
         }
     }
+    if (g_control_banner != nil) {
+        if (g_eng.mode == CLOT_UI_MODE_OBSERVING) {
+            g_control_banner.hidden = NO;
+            g_control_banner.stringValue = @"Observing macOS Limit";
+            g_control_banner.textColor = [NSColor labelColor];
+        } else if (g_eng.mode == CLOT_UI_MODE_SUSPENDED) {
+            g_control_banner.hidden = NO;
+            g_control_banner.stringValue = @"Charging writes paused — review settings";
+            g_control_banner.textColor = clot_amber_color();
+        } else {
+            g_control_banner.hidden = YES;
+        }
+    }
+    if (g_control_action_button != nil) {
+        if (g_eng.mode == CLOT_UI_MODE_OBSERVING) {
+            g_control_action_button.hidden = NO;
+            g_control_action_button.title = @"Enable Charge Control";
+        } else if (g_eng.mode == CLOT_UI_MODE_SUSPENDED) {
+            g_control_action_button.hidden = NO;
+            g_control_action_button.title = @"Resume Control";
+        } else {
+            g_control_action_button.hidden = YES;
+        }
+    }
     if (g_helper_banner != nil) {
         BOOL show = g_is_pro && g_eng.helper_status != CLOT_UI_HELPER_ENABLED;
         g_helper_banner.hidden = !show;
@@ -802,7 +834,7 @@ static void refreshSettingsUI(void) {
     set_switch_value(g_auto_discharge_switch, g_set.auto_discharge);
     set_switch_value(g_heat_switch, g_set.heat_enabled);
 
-    int32_t delta = clamp_int(g_set.sailing_delta, 5, 50);
+    int32_t delta = clamp_int(g_set.sailing_delta, 5, 80);
     if (g_sailing_delta_slider != nil) {
         g_sailing_delta_slider.doubleValue = delta;
     }
@@ -901,7 +933,7 @@ static void load_slot_editor(int32_t slot) {
     update_schedule_arg_controls();
 }
 
-static void refreshSchedulesUI(void) {
+static void refreshSchedulesUI(BOOL reload_editor) {
     if (g_schedule_summary != nil) {
         NSMutableArray<NSString *> *lines = [NSMutableArray array];
         for (int i = 0; i < 8; i++) {
@@ -921,7 +953,7 @@ static void refreshSchedulesUI(void) {
             g_schedule_summary.stringValue = [lines componentsJoinedByString:@"\n"];
         }
     }
-    if (g_schedule_enabled_switch != nil) {
+    if (reload_editor && g_schedule_enabled_switch != nil) {
         load_slot_editor(g_selected_slot);
     }
 }
@@ -1030,7 +1062,7 @@ static void refreshAllUI(void) {
     refreshModeAndBackendUI();
     refreshCalibrationUI();
     refreshSettingsUI();
-    refreshSchedulesUI();
+    refreshSchedulesUI(!g_schedule_draft_dirty);
     refreshCapsUI();
     refreshHelperCardUI();
 }
@@ -1164,7 +1196,7 @@ static void buildPopoverIfNeeded(void) {
     g_discharge_button = discharge;
 
     // Live mode & backend transparency card.
-    ClotCardView *modeCard = [[ClotCardView alloc] initWithFrame:NSMakeRect(14, 280, 312, 140)];
+    ClotCardView *modeCard = [[ClotCardView alloc] initWithFrame:NSMakeRect(14, 280, 312, 190)];
     modeCard.accessibilityIdentifier = @"clot.pro.mode.card";
     [root addSubview:modeCard];
 
@@ -1187,15 +1219,29 @@ static void buildPopoverIfNeeded(void) {
     [modeCard addSubview:mismatch];
     g_mismatch_banner = mismatch;
 
+    NSTextField *controlBanner = make_wrapping_label(@"", 10.0, NSFontWeightMedium, [NSColor labelColor]);
+    controlBanner.frame = NSMakeRect(12, 86, 288, 32);
+    controlBanner.hidden = YES;
+    controlBanner.accessibilityIdentifier = @"clot.pro.control.banner";
+    [modeCard addSubview:controlBanner];
+    g_control_banner = controlBanner;
+
+    NSButton *controlButton = make_button(@"Enable Charge Control", @selector(handleControlAction:), NSControlSizeSmall);
+    controlButton.frame = NSMakeRect(12, 120, 180, 24);
+    controlButton.hidden = YES;
+    controlButton.accessibilityIdentifier = @"clot.pro.control.action";
+    [modeCard addSubview:controlButton];
+    g_control_action_button = controlButton;
+
     NSTextField *helperBanner = make_wrapping_label(@"", 10.0, NSFontWeightMedium, [NSColor secondaryLabelColor]);
-    helperBanner.frame = NSMakeRect(12, 88, 180, 36);
+    helperBanner.frame = NSMakeRect(12, 150, 180, 34);
     helperBanner.hidden = YES;
     helperBanner.accessibilityIdentifier = @"clot.pro.helper.banner";
     [modeCard addSubview:helperBanner];
     g_helper_banner = helperBanner;
 
     NSButton *helperButton = make_button(@"Open Settings…", @selector(handleSettingsButton:), NSControlSizeSmall);
-    helperButton.frame = NSMakeRect(196, 94, 104, 24);
+    helperButton.frame = NSMakeRect(196, 154, 104, 24);
     helperButton.tag = 4;
     helperButton.hidden = YES;
     helperButton.accessibilityIdentifier = @"clot.pro.helper.settings";
@@ -1203,7 +1249,7 @@ static void buildPopoverIfNeeded(void) {
     g_helper_banner_button = helperButton;
 
     // Footer.
-    CGFloat footerY = 432.0;
+    CGFloat footerY = 482.0;
     CGFloat footerH = 28.0;
     CGFloat footerGap = 6.0;
     CGFloat footerWidth = (312.0 - footerGap * 3.0) / 4.0;
@@ -1350,9 +1396,9 @@ static void buildTabSailingHeat(NSView *tab) {
 
     NSSlider *deltaSlider = [[NSSlider alloc] initWithFrame:NSMakeRect(0, 70, 492, 24)];
     deltaSlider.minValue = 5.0;
-    deltaSlider.maxValue = 50.0;
+    deltaSlider.maxValue = 80.0;
     deltaSlider.doubleValue = 5.0;
-    deltaSlider.numberOfTickMarks = 10;
+    deltaSlider.numberOfTickMarks = 16;
     deltaSlider.tickMarkPosition = NSTickMarkPositionBelow;
     deltaSlider.allowsTickMarkValuesOnly = NO;
     deltaSlider.continuous = YES;
@@ -1571,7 +1617,7 @@ static void buildTabSchedules(NSView *tab) {
     NSTextField *enabledLabel = make_label(@"Enabled", 12.5, NSFontWeightMedium, [NSColor labelColor]);
     enabledLabel.frame = NSMakeRect(0, 140, 300, 18);
     [tab addSubview:enabledLabel];
-    NSSwitch *enabledSwitch = make_switch(0, NULL);
+    NSSwitch *enabledSwitch = make_switch(0, @selector(handleScheduleActionChange:));
     enabledSwitch.frame = NSMakeRect(448, 136, 38, 22);
     enabledSwitch.accessibilityIdentifier = @"clot.pro.schedule.enabled";
     [tab addSubview:enabledSwitch];
@@ -1928,7 +1974,7 @@ static void reset_state(void) {
         .charging = 0,
         .external_power = 0,
         .stale = 0,
-        .temp_centi_c = -1,
+        .temp_centi_c = INT32_MIN,
         .battery_mw = 0,
         .system_mw = 0,
         .health_pct = -1,
@@ -1987,6 +2033,7 @@ static void reset_state(void) {
         .magsafe_led = 0,
         .helper_connected = 0,
     };
+    g_schedule_draft_dirty = NO;
 }
 
 // ---------------------------------------------------------------------------
@@ -2030,6 +2077,8 @@ void clot_pro_ui_teardown(void) {
     g_mode_headline = nil;
     g_backend_badge = nil;
     g_mismatch_banner = nil;
+    g_control_banner = nil;
+    g_control_action_button = nil;
     g_helper_banner = nil;
     g_helper_banner_button = nil;
 
@@ -2111,6 +2160,7 @@ void clot_pro_ui_teardown(void) {
     g_controller = nil;
     g_action_handler = NULL;
     g_schedule_handler = NULL;
+    g_schedule_draft_dirty = NO;
 }
 
 void clot_pro_ui_set_action_handler(ClotProUIActionFn fn) {
@@ -2246,7 +2296,7 @@ void clot_pro_ui_update_schedule(int32_t slot, int32_t enabled, int32_t weekday_
         .arg1 = arg1,
         .arg2 = arg2,
     };
-    refreshSchedulesUI();
+    refreshSchedulesUI(!g_schedule_draft_dirty);
 }
 
 void clot_pro_ui_update_caps(int32_t powerui, int32_t goldengate, int32_t tahoe,
@@ -2281,15 +2331,33 @@ int32_t clot_pro_ui_test_trigger_action(int32_t action, int32_t a, int32_t b, in
 // Controller implementation.
 // ---------------------------------------------------------------------------
 
-@implementation ClotProUIController
+static BOOL slider_event_is_preview(void) {
+    NSEvent *event = NSApp.currentEvent;
+    if (event == nil) return NO;
+    NSEventType type = event.type;
+    return type == NSEventTypeLeftMouseDown || type == NSEventTypeLeftMouseDragged;
+}
 
-- (void)handleLimitSlider:(id)sender {
-    NSSlider *slider = (NSSlider *)sender;
+// Dragging the charge-limit slider only previews the value locally. The intent
+// is emitted once when the drag finishes (mouse-up), preventing an XPC/PowerUI
+// write storm while the pointer moves.
+static void apply_limit_slider_value(NSSlider *slider, BOOL preview_only) {
+    if (slider == nil) return;
     int32_t value = clamp_int((int32_t)lround(slider.doubleValue), effective_slider_min(), effective_slider_max());
+    NSString *preview = [NSString stringWithFormat:@"%d%%", value];
+    if (g_limit_readout != nil) g_limit_readout.stringValue = preview;
+    if (g_settings_limit_readout != nil) g_settings_limit_readout.stringValue = preview;
+    if (preview_only) return;
     g_set.charge_limit = value;
     g_eng.effective_limit = value;
     refreshLimitUI();
     emit_action(CLOT_UI_ACTION_SET_LIMIT, value, 0, 0);
+}
+
+@implementation ClotProUIController
+
+- (void)handleLimitSlider:(id)sender {
+    apply_limit_slider_value((NSSlider *)sender, slider_event_is_preview());
 }
 
 - (void)handlePreset:(id)sender {
@@ -2313,11 +2381,24 @@ int32_t clot_pro_ui_test_trigger_action(int32_t action, int32_t a, int32_t b, in
 
 - (void)handleDischarge:(id)sender {
     (void)sender;
+    if (g_eng.discharging_active != 0) {
+        emit_action(CLOT_UI_ACTION_STOP_DISCHARGE, 0, 0, 0);
+        return;
+    }
     int32_t target = g_eng.target_pct;
     if (target < 15 || target > 95) {
         target = clamp_int(g_set.discharge_floor, 15, 95);
     }
     emit_action(CLOT_UI_ACTION_TOGGLE_DISCHARGE, target, 0, 0);
+}
+
+- (void)handleControlAction:(id)sender {
+    (void)sender;
+    if (g_eng.mode == CLOT_UI_MODE_OBSERVING) {
+        emit_action(CLOT_UI_ACTION_AUTHORIZE_CONTROL, 0, 0, 0);
+    } else if (g_eng.mode == CLOT_UI_MODE_SUSPENDED) {
+        emit_action(CLOT_UI_ACTION_ACKNOWLEDGE_RECOVERY, 0, 0, 0);
+    }
 }
 
 - (void)handleSettingsButton:(id)sender {
@@ -2328,6 +2409,10 @@ int32_t clot_pro_ui_test_trigger_action(int32_t action, int32_t a, int32_t b, in
 
 - (void)handleHelperPrimary:(id)sender {
     (void)sender;
+    if (g_eng.helper_status == CLOT_UI_HELPER_DISCONNECTED) {
+        emit_action(CLOT_UI_ACTION_RECONNECT_HELPER, 0, 0, 0);
+        return;
+    }
     emit_action(CLOT_UI_ACTION_HELPER, g_eng.helper_status, 0, 0);
 }
 
@@ -2367,12 +2452,12 @@ int32_t clot_pro_ui_test_trigger_action(int32_t action, int32_t a, int32_t b, in
 - (void)handleSailingSwitch:(id)sender {
     int32_t value = switch_value((NSSwitch *)sender);
     g_set.sailing_enabled = value;
-    emit_action(CLOT_UI_ACTION_SET_SAILING, value, clamp_int(g_set.sailing_delta, 5, 50), 0);
+    emit_action(CLOT_UI_ACTION_SET_SAILING, value, clamp_int(g_set.sailing_delta, 5, 80), 0);
 }
 
 - (void)handleSailingDelta:(id)sender {
     NSSlider *slider = (NSSlider *)sender;
-    int32_t value = clamp_int((int32_t)lround(slider.doubleValue), 5, 50);
+    int32_t value = clamp_int((int32_t)lround(slider.doubleValue), 5, 80);
     g_set.sailing_delta = value;
     refreshSettingsUI();
     emit_action(CLOT_UI_ACTION_SET_SAILING, g_set.sailing_enabled != 0 ? 1 : 0, value, 0);
@@ -2451,11 +2536,13 @@ int32_t clot_pro_ui_test_trigger_action(int32_t action, int32_t a, int32_t b, in
 - (void)handleSlotChange:(id)sender {
     NSSegmentedControl *control = (NSSegmentedControl *)sender;
     g_selected_slot = clamp_int((int32_t)control.selectedSegment, 0, 7);
+    g_schedule_draft_dirty = NO;
     load_slot_editor(g_selected_slot);
 }
 
 - (void)handleScheduleActionChange:(id)sender {
     (void)sender;
+    g_schedule_draft_dirty = YES;
     update_schedule_arg_controls();
 }
 
@@ -2480,17 +2567,9 @@ int32_t clot_pro_ui_test_trigger_action(int32_t action, int32_t a, int32_t b, in
         arg1 = clamp_int(target, 20, 95);
         arg2 = clamp_int(upper, 50, 100);
     }
-    g_sched[slot] = (ClotScheduleState){
-        .slot = slot,
-        .enabled = enabled,
-        .weekday_mask = weekday_mask,
-        .hour = hour,
-        .minute = minute,
-        .action_kind = kind,
-        .arg1 = arg1,
-        .arg2 = arg2,
-    };
-    refreshSchedulesUI();
+    // Do not mark the edited values as committed here; Blood validates the
+    // schedule and pushes the committed state back through update_schedule.
+    g_schedule_draft_dirty = NO;
     emit_schedule(slot, enabled, weekday_mask, hour, minute, kind, arg1, arg2);
 }
 

@@ -58,6 +58,12 @@ enum {
     CLOT_HELPER_ERR_SLEEP = -9,
 };
 
+// Distinct mutation/recovery error codes (do not collide with existing -1..-19)
+#define CLOT_HELPER_ERR_PARTIAL_MUTATION (-20)
+#define CLOT_HELPER_ERR_UNCERTAIN        (-21)
+#define CLOT_HELPER_ERR_RESTORE_FAILED   (-22)
+#define CLOT_HELPER_ERR_BUSY             (-23)
+
 #define CLOT_HELPER_PEER_INVALID_MESSAGE "HELPER CONNECTION IS INVALID"
 
 // XPC dictionary keys.
@@ -71,6 +77,9 @@ enum {
 #define CLOT_XPC_KEY_LED_MODE "led_mode"
 #define CLOT_XPC_KEY_ALLOW_SLEEP "allow_sleep"
 #define CLOT_XPC_KEY_PREVENT_IDLE "prevent_idle"
+#define CLOT_XPC_KEY_MUTATED "mutated"
+#define CLOT_XPC_KEY_PREVENT_SYSTEM "prevent_system"
+#define CLOT_XPC_KEY_RESTORE_FAILED "restore_failed"
 #define CLOT_XPC_KEY_ERROR "error"
 #define CLOT_XPC_KEY_MESSAGE "message"
 #define CLOT_XPC_KEY_GOLDENGATE "goldengate"
@@ -89,6 +98,7 @@ enum {
 #define CLOT_XPC_OP_READ_PREFERENCES "read_preferences"
 #define CLOT_XPC_OP_SET_MAGSAFE_LED "set_magsafe_led"
 #define CLOT_XPC_OP_SET_SLEEP_POLICY "set_sleep_policy"
+#define CLOT_XPC_OP_RELEASE_DISCHARGE "release_discharge"
 #define CLOT_XPC_OP_RESET "reset"
 
 #endif // CLOT_HELPER_PROTOCOL_H

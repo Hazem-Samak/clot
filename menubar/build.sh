@@ -505,6 +505,14 @@ check_basic_symbols() {
         clot_pro_set_sleep_policy SMAppService AppleSMC IOConnectCallStructMethod Authorization SMJob setuid seteuid; do
         if grep -Fq "$sym" "$WORK/edition-symbols"; then die "forbidden Basic symbol: $sym"; fi
     done
+    otool -L "$1" > "$WORK/basic-libs" || die "cannot inspect Basic linked libraries: $1"
+    if grep -Fq "ServiceManagement.framework" "$WORK/basic-libs"; then
+        die "forbidden Basic linked framework: ServiceManagement.framework"
+    fi
+    LC_ALL=C /usr/bin/strings -a "$1" > "$WORK/basic-strings" || die "cannot inspect Basic strings: $1"
+    for marker in local.clot.pro.helper local.clot.pro.helper.plist AppleSMC; do
+        if grep -Fq "$marker" "$WORK/basic-strings"; then die "forbidden Basic string: $marker"; fi
+    done
     for sym in clot_powerui_apply_intent clot_pro_ui_init; do
         awk -v want="_$sym" '$NF == want { ok = 1 } END { exit !ok }' "$WORK/edition-symbols" \
             || die "missing Basic symbol: $sym"
@@ -528,6 +536,7 @@ build_pro_helper() {
         "$REPO/pro/helper/sleep_driver.m" \
         "$REPO/pro/helper/smc_driver.c" \
         -framework Foundation -framework CoreFoundation -framework IOKit -framework Security \
+        -lbsm \
         || die "ClotProHelper compile failed"
     plutil -lint "$REPO/pro/helper/local.clot.pro.helper.plist" >/dev/null || die "invalid helper plist"
 }

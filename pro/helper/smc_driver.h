@@ -99,6 +99,9 @@ enum {
     CLOT_SMC_ERR_CAPTURE_FAILED = -108,
     CLOT_SMC_ERR_UNSUPPORTED_SIZE = -109,
     CLOT_SMC_ERR_RESET_FULL = -110,
+    CLOT_SMC_ERR_PARTIAL_MUTATION = -111,
+    CLOT_SMC_ERR_UNCERTAIN = -112,
+    CLOT_SMC_ERR_RESTORE_FAILED = -113,
 };
 
 // Injectable transport. Production implementations use IOKit AppleSMC;
@@ -140,13 +143,26 @@ int clot_smc_read_raw(ClotSmcContext *ctx, uint32_t key, uint8_t *out_bytes,
 int clot_smc_write_raw(ClotSmcContext *ctx, uint32_t key,
                        const uint8_t *bytes, uint32_t size);
 
-// Writes back every saved reset entry in reverse order and clears the
-// table. Attempts every entry even if one fails.
+// Writes back every saved reset entry in reverse order, independently reads
+// back and verifies each restored key, and removes only verified entries.
+// Failed entries are retained in the reset table. Returns
+// CLOT_SMC_ERR_RESTORE_FAILED if any entry could not be restored/verified.
 int clot_smc_restore_all(ClotSmcContext *ctx);
+
+// Explicitly releases active discharge keys (CH0I, CHIE and bfF0 when it was
+// captured) back to their saved reset bytes (or zero when not captured),
+// verifies each via readback, and removes verified reset entries. This is
+// permitted on macOS 27+ even though normal Tahoe writes are restricted.
+int clot_smc_release_discharge(ClotSmcContext *ctx);
+
+// Per-key SMC type/size metadata validation. Returns 1 when the key's
+// (type, size) combination is accepted, 0 otherwise.
+int clot_smc_key_format_valid(uint32_t key, uint32_t type, uint32_t size);
 
 // Returns 1 when the backend's keys are readable and usable, 0 otherwise.
 int clot_smc_probe_goldengate(ClotSmcContext *ctx);
 int clot_smc_probe_tahoe(ClotSmcContext *ctx, int macos_major);
+int clot_smc_probe_magsafe_led(ClotSmcContext *ctx);
 
 // Backend apply operations. Return CLOT_SMC_OK or a negative error.
 int clot_smc_apply_goldengate(ClotSmcContext *ctx, int intent, int target,

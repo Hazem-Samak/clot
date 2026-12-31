@@ -23,6 +23,7 @@ static dispatch_queue_t g_helper_queue = NULL;
 static dispatch_source_t g_sigterm_source = NULL;
 static dispatch_source_t g_sigint_source = NULL;
 static xpc_connection_t g_listener = NULL;
+static xpc_connection_t g_active_peer = NULL;
 
 static NSDictionary *clot_helper_dict_from_xpc(xpc_object_t message) {
     NSMutableDictionary *dict = [NSMutableDictionary dictionary];
@@ -73,6 +74,12 @@ static void clot_helper_fill_xpc_reply(xpc_object_t reply, NSDictionary *dict) {
 }
 
 static void clot_helper_handle_peer(xpc_connection_t peer) {
+    // Exclusive peer ownership: reject a second connection without touching
+    // the active peer's saved reset context.
+    if (g_active_peer != NULL) {
+        xpc_connection_cancel(peer);
+        return;
+    }
     audit_token_t token;
     memset(&token, 0, sizeof(token));
     xpc_connection_get_audit_token(peer, &token);
@@ -81,14 +88,18 @@ static void clot_helper_handle_peer(xpc_connection_t peer) {
         return;
     }
 
+    g_active_peer = peer;
     xpc_connection_set_target_queue(peer, g_helper_queue);
     xpc_connection_set_event_handler(peer, ^(xpc_object_t event) {
         xpc_type_t type = xpc_get_type(event);
         if (type == XPC_TYPE_ERROR) {
-            // RE report 7.2: peer invalidation/disconnect resets saved SMC
-            // keys and sleep state, then exits cleanly.
-            clot_helper_reset(&g_ctx);
-            exit(0);
+            if (peer == g_active_peer) {
+                // RE report 7.2: active peer invalidation/disconnect resets
+                // saved SMC keys and sleep state, then exits with reset status.
+                int rc = clot_helper_reset(&g_ctx);
+                exit(rc == CLOT_HELPER_OK ? 0 : 1);
+            }
+            return;
         }
         if (type != XPC_TYPE_DICTIONARY) {
             return;
@@ -116,8 +127,8 @@ static dispatch_source_t clot_helper_make_signal(int sig, const char *label) {
     }
     dispatch_source_set_event_handler(source, ^{
         NSLog(@"Clot Pro Helper: Trapped %s!", label);
-        clot_helper_reset(&g_ctx);
-        exit(0);
+        int rc = clot_helper_reset(&g_ctx);
+        exit(rc == CLOT_HELPER_OK ? 0 : 1);
     });
     dispatch_resume(source);
     return source;

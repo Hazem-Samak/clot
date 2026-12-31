@@ -12,6 +12,31 @@
 
 #include "../helper/clot_helper_protocol.h"
 
+// Protocol constants added by the helper worker. Guarded fallbacks keep the
+// bridge buildable independently; values must stay in sync with
+// pro/helper/clot_helper_protocol.h.
+#ifndef CLOT_HELPER_ERR_PARTIAL_MUTATION
+#define CLOT_HELPER_ERR_PARTIAL_MUTATION -20
+#endif
+#ifndef CLOT_HELPER_ERR_UNCERTAIN
+#define CLOT_HELPER_ERR_UNCERTAIN -21
+#endif
+#ifndef CLOT_HELPER_ERR_RESTORE_FAILED
+#define CLOT_HELPER_ERR_RESTORE_FAILED -22
+#endif
+#ifndef CLOT_HELPER_ERR_BUSY
+#define CLOT_HELPER_ERR_BUSY -23
+#endif
+#ifndef CLOT_XPC_OP_RELEASE_DISCHARGE
+#define CLOT_XPC_OP_RELEASE_DISCHARGE "release_discharge"
+#endif
+#ifndef CLOT_XPC_KEY_MUTATED
+#define CLOT_XPC_KEY_MUTATED "mutated"
+#endif
+#ifndef CLOT_XPC_KEY_PREVENT_SYSTEM
+#define CLOT_XPC_KEY_PREVENT_SYSTEM "prevent_system"
+#endif
+
 // Helper status values (match SMAppServiceStatus).
 #define CLOT_PRO_HELPER_STATUS_NOT_REGISTERED 0
 #define CLOT_PRO_HELPER_STATUS_ENABLED 1
@@ -28,6 +53,11 @@ enum {
     CLOT_PRO_ERR_RECONNECT_BACKOFF = -404,
     CLOT_PRO_ERR_TIMEOUT = -405,
     CLOT_PRO_ERR_NOT_REGISTERED = -406,
+    // Exact mutation/recovery codes preserved from the helper and used for
+    // uncertain client-side timeouts on mutating operations.
+    CLOT_PRO_ERR_PARTIAL_MUTATION = -20,
+    CLOT_PRO_ERR_UNCERTAIN = -21,
+    CLOT_PRO_ERR_RESTORE_FAILED = -22,
 };
 
 // Transport and daemon-management operations. send_request returns 0 when
@@ -56,6 +86,10 @@ typedef void (*ClotProNotifyFn)(void *ctx, const char *notification);
 void clot_pro_client_install_ops(const ClotProTransportOps *ops);
 void clot_pro_client_set_notification_handler(ClotProNotifyFn fn, void *ctx);
 
+// Pure generation guard used by the production XPC event handler: an event
+// from a superseded connection must not invalidate the current connection.
+int clot_pro_xpc_generation_matches(uint64_t event_gen, uint64_t current_gen);
+
 // C ABI for Blood.
 int32_t clot_pro_helper_status(void);
 int32_t clot_pro_helper_register(void);
@@ -70,5 +104,10 @@ int32_t clot_pro_apply_backend(int32_t backend_kind, int32_t intent_kind,
 int32_t clot_pro_set_magsafe_led(int32_t mode);
 int32_t clot_pro_set_sleep_policy(int32_t allow_sleep, int32_t prevent_idle);
 int32_t clot_pro_helper_reset(void);
+// Explicitly tears down any stale connection, clears reconnect backoff,
+// reconnects and performs a fresh handshake.
+int32_t clot_pro_client_reconnect(void);
+// Releases active Tahoe/GoldenGate discharge state through the helper.
+int32_t clot_pro_release_discharge(void);
 
 #endif // CLOT_PRO_CLIENT_H

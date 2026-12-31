@@ -83,25 +83,36 @@ int clot_sleep_restore_all(ClotSleepContext *ctx) {
 }
 
 int clot_sleep_set_policy(ClotSleepContext *ctx, int allow_sleep,
-                          int prevent_idle) {
+                          int prevent_idle, int prevent_system) {
     if (!ctx) {
         return CLOT_SLEEP_ERR_INVALID_ARGUMENT;
     }
     if (allow_sleep != 0) {
         return clot_sleep_restore_all(ctx);
     }
-    if (!ctx->ops.create_assertion) {
+    if ((prevent_idle != 0 || prevent_system != 0) &&
+        !ctx->ops.create_assertion) {
         return CLOT_SLEEP_ERR_CREATE;
     }
-    if (!ctx->system_held) {
-        uint32_t id = 0;
-        int rc = ctx->ops.create_assertion(
-            ctx->ops.ctx, CLOT_SLEEP_ASSERTION_SYSTEM, &id);
-        if (rc != CLOT_SLEEP_OK) {
-            return rc < 0 ? rc : CLOT_SLEEP_ERR_CREATE;
+    int acquired_system = 0;
+    if (prevent_system != 0) {
+        if (!ctx->system_held) {
+            uint32_t id = 0;
+            int rc = ctx->ops.create_assertion(
+                ctx->ops.ctx, CLOT_SLEEP_ASSERTION_SYSTEM, &id);
+            if (rc != CLOT_SLEEP_OK) {
+                return rc < 0 ? rc : CLOT_SLEEP_ERR_CREATE;
+            }
+            ctx->system_id = id;
+            ctx->system_held = 1;
+            acquired_system = 1;
         }
-        ctx->system_id = id;
-        ctx->system_held = 1;
+    } else if (ctx->system_held) {
+        if (ctx->ops.release_assertion) {
+            ctx->ops.release_assertion(ctx->ops.ctx, ctx->system_id);
+        }
+        ctx->system_held = 0;
+        ctx->system_id = 0;
     }
     if (prevent_idle != 0) {
         if (!ctx->idle_held) {
@@ -109,6 +120,14 @@ int clot_sleep_set_policy(ClotSleepContext *ctx, int allow_sleep,
             int rc = ctx->ops.create_assertion(
                 ctx->ops.ctx, CLOT_SLEEP_ASSERTION_IDLE, &id);
             if (rc != CLOT_SLEEP_OK) {
+                if (acquired_system) {
+                    if (ctx->ops.release_assertion) {
+                        ctx->ops.release_assertion(ctx->ops.ctx,
+                                                   ctx->system_id);
+                    }
+                    ctx->system_held = 0;
+                    ctx->system_id = 0;
+                }
                 return rc < 0 ? rc : CLOT_SLEEP_ERR_CREATE;
             }
             ctx->idle_id = id;

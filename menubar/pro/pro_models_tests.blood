@@ -101,8 +101,9 @@ test "setting clamping and stored parsing enforce documented bounds" {
     assert sailing_delta_clamp(4u8) == 5u8
     assert sailing_delta_clamp(5u8) == 5u8
     assert sailing_delta_clamp(50u8) == 50u8
-    assert sailing_delta_clamp(51u8) == 50u8
-    assert sailing_delta_clamp(255u8) == 50u8
+    assert sailing_delta_clamp(51u8) == 51u8
+    assert sailing_delta_clamp(80u8) == 80u8
+    assert sailing_delta_clamp(255u8) == 80u8
 
     assert discharge_floor_clamp(0u8) == 15u8
     assert discharge_floor_clamp(14u8) == 15u8
@@ -162,7 +163,8 @@ test "setting clamping and stored parsing enforce documented bounds" {
     assert charge_limit_effective(.Some(250i64)) == 100u8
     assert sailing_delta_effective(.None) == 5u8
     assert sailing_delta_effective(.Some(0i64)) == 5u8
-    assert sailing_delta_effective(.Some(80i64)) == 50u8
+    assert sailing_delta_effective(.Some(80i64)) == 80u8
+    assert sailing_delta_effective(.Some(999i64)) == 80u8
     assert discharge_floor_effective(.None) == 20u8
     assert discharge_floor_effective(.Some(0i64)) == 15u8
     assert discharge_floor_effective(.Some(200i64)) == 80u8
@@ -220,7 +222,7 @@ test "pro settings clamping and validation cover every numeric field" {
     let fixed = pro_settings_clamped(raw)
     assert pro_settings_valid(fixed)
     assert fixed.charge_limit == 20u8
-    assert fixed.sailing_delta == 50u8
+    assert fixed.sailing_delta == 80u8
     assert fixed.discharge_floor == 15u8
     assert fixed.heat_max_temp_c == 45u8
     assert fixed.heat_hysteresis_s == 60u64
@@ -325,6 +327,7 @@ test "effective slider bounds respect mode, helper, opt-in and backend" {
 test "sailing lower bound never falls below 20 percent" {
     assert sailing_lower_bound(100u8, 5u8) == 95u8
     assert sailing_lower_bound(100u8, 50u8) == 50u8
+    assert sailing_lower_bound(100u8, 80u8) == 20u8
     assert sailing_lower_bound(85u8, 5u8) == 80u8
     assert sailing_lower_bound(80u8, 5u8) == 75u8
     assert sailing_lower_bound(25u8, 5u8) == 20u8
@@ -431,6 +434,7 @@ test "schedule actions validate payloads and roundtrip string codec" {
     assert !schedule_action_valid(ProScheduleAction.StartDischarge(81u8))
     assert schedule_action_valid(ProScheduleAction.StartSailing(80u8, 85u8))
     assert schedule_action_valid(ProScheduleAction.StartSailing(20u8, 50u8))
+    assert schedule_action_valid(ProScheduleAction.StartSailing(20u8, 100u8))
     assert schedule_action_valid(ProScheduleAction.StartSailing(95u8, 100u8))
     assert !schedule_action_valid(ProScheduleAction.StartSailing(19u8, 50u8))
     assert !schedule_action_valid(ProScheduleAction.StartSailing(96u8, 100u8))
@@ -641,14 +645,14 @@ test "helper status labels, actions and banner details are distinct" {
 }
 
 test "backend badges distinguish hardware backends from software fallback" {
-    assert backend_badge_name(ProBackendBadge.PowerUI) == "PowerUI"
+    assert backend_badge_name(ProBackendBadge.PowerUI) == "PowerUI (macOS setting)"
     assert backend_badge_name(ProBackendBadge.GoldenGateSMC) == "GoldenGate SMC"
     assert backend_badge_name(ProBackendBadge.TahoeSMC) == "Tahoe SMC"
     assert backend_badge_name(ProBackendBadge.PreferencesUnverified) == "Preferences (software fallback)"
     assert backend_badge_name(ProBackendBadge.None) == "No backend"
 
-    assert backend_badge_label(ProBackendBadge.PowerUI, 15u64) == "PowerUI"
-    assert backend_badge_label(ProBackendBadge.PowerUI, 26u64) == "PowerUI"
+    assert backend_badge_label(ProBackendBadge.PowerUI, 15u64) == "PowerUI (macOS setting)"
+    assert backend_badge_label(ProBackendBadge.PowerUI, 26u64) == "PowerUI (macOS setting)"
     assert backend_badge_label(ProBackendBadge.GoldenGateSMC, 15u64) == "GoldenGate SMC"
     assert backend_badge_label(ProBackendBadge.GoldenGateSMC, 26u64) == "GoldenGate SMC"
     assert backend_badge_label(ProBackendBadge.TahoeSMC, 15u64) == "Tahoe SMC"
@@ -658,7 +662,7 @@ test "backend badges distinguish hardware backends from software fallback" {
     assert backend_badge_label(ProBackendBadge.PreferencesUnverified, 26u64) == "Preferences (software fallback)"
     assert backend_badge_label(ProBackendBadge.None, 26u64) == "No backend"
 
-    assert backend_is_hardware_verified(ProBackendBadge.PowerUI)
+    assert !backend_is_hardware_verified(ProBackendBadge.PowerUI)
     assert backend_is_hardware_verified(ProBackendBadge.GoldenGateSMC)
     assert backend_is_hardware_verified(ProBackendBadge.TahoeSMC)
     assert !backend_is_hardware_verified(ProBackendBadge.PreferencesUnverified)
@@ -679,6 +683,8 @@ test "mode headlines and details present every state transparently" {
         ProModeDisplay.HeatProtect,
         ProModeDisplay.Calibration,
         ProModeDisplay.DeferredAppleCalibration,
+        ProModeDisplay.Observing,
+        ProModeDisplay.Suspended,
     ]
     assert mode_headline(ProModeDisplay.Idle, 80u8, 75u8, 30u8, 35u8, 1u8) == "Idle · Limit 80%"
     assert mode_headline(ProModeDisplay.Charging, 80u8, 75u8, 30u8, 35u8, 1u8) == "Charging to 80%"
@@ -689,6 +695,8 @@ test "mode headlines and details present every state transparently" {
     assert mode_headline(ProModeDisplay.HeatProtect, 80u8, 75u8, 30u8, 38u8, 1u8) == "Heat Protection · 38°C"
     assert mode_headline(ProModeDisplay.Calibration, 80u8, 75u8, 30u8, 35u8, 2u8) == "Calibration · Step 2"
     assert mode_headline(ProModeDisplay.DeferredAppleCalibration, 80u8, 75u8, 30u8, 35u8, 1u8) == "Apple Calibration Deferred"
+    assert mode_headline(ProModeDisplay.Observing, 80u8, 75u8, 30u8, 35u8, 1u8) == "Observing macOS Limit"
+    assert mode_headline(ProModeDisplay.Suspended, 80u8, 75u8, 30u8, 35u8, 1u8) == "Charging writes paused"
     for i in 0..modes.len() {
         let headline = mode_headline(modes[i], 80u8, 75u8, 30u8, 35u8, 1u8)
         assert headline.len() != 0u64
@@ -699,7 +707,7 @@ test "mode headlines and details present every state transparently" {
     }
 
     let idle_detail = mode_detail(ProModeDisplay.Idle, ProBackendBadge.PowerUI, false, false)
-    assert idle_detail == "No charging control is active. Backend: PowerUI."
+    assert idle_detail == "No charging control is active. Backend: PowerUI (macOS setting)."
     let fallback_detail = mode_detail(
         ProModeDisplay.Charging,
         ProBackendBadge.PreferencesUnverified,

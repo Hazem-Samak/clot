@@ -2,26 +2,87 @@
 
 #import <Security/Security.h>
 
+#include <bsm/libbsm.h>
+#include <limits.h>
+#include <libproc.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 // ---------------------------------------------------------------------------
 // Peer verification
 // ---------------------------------------------------------------------------
 
-int clot_helper_peer_identifier_allowed(const char *identifier,
-                                        const char *client_team,
-                                        const char *helper_team) {
+int clot_helper_peer_authorized(const char *identifier,
+                                const char *client_team,
+                                const char *helper_team, int code_valid,
+                                const char *client_path,
+                                const char *helper_path) {
+    if (!code_valid) {
+        return 0;
+    }
     if (!identifier) {
         return 0;
     }
     if (strcmp(identifier, CLOT_PRO_HELPER_APP_BUNDLE_ID) != 0) {
         return 0;
     }
-    if (client_team && helper_team && client_team[0] != '\0' &&
-        helper_team[0] != '\0') {
-        if (strcmp(client_team, helper_team) != 0) {
+    if (helper_team && helper_team[0] != '\0') {
+        // Signed helper: the client must carry the exact same non-empty Team
+        // ID. Missing or mismatched client teams fail closed.
+        if (!client_team || client_team[0] == '\0') {
             return 0;
         }
+        return strcmp(client_team, helper_team) == 0 ? 1 : 0;
+    }
+    // Ad-hoc helper (local development build): require the exact sibling app
+    // executable inside the same non-empty bundle prefix.
+    if (!client_path || !helper_path || client_path[0] == '\0' ||
+        helper_path[0] == '\0') {
+        return 0;
+    }
+    static const char *const helper_suffix = "/Contents/MacOS/ClotProHelper";
+    static const char *const client_suffix = "/Contents/MacOS/Clot";
+    size_t helper_len = strlen(helper_path);
+    size_t helper_suffix_len = strlen(helper_suffix);
+    if (helper_len <= helper_suffix_len) {
+        return 0;
+    }
+    if (strcmp(helper_path + helper_len - helper_suffix_len, helper_suffix) !=
+        0) {
+        return 0;
+    }
+    size_t prefix_len = helper_len - helper_suffix_len;
+    if (prefix_len == 0 || helper_path[0] != '/') {
+        return 0;
+    }
+    size_t client_suffix_len = strlen(client_suffix);
+    if (strlen(client_path) != prefix_len + client_suffix_len) {
+        return 0;
+    }
+    if (strncmp(client_path, helper_path, prefix_len) != 0) {
+        return 0;
+    }
+    if (strcmp(client_path + prefix_len, client_suffix) != 0) {
+        return 0;
+    }
+    return 1;
+}
+
+static int clot_helper_team_string_valid(const char *team) {
+    if (!team || team[0] == '\0') {
+        return 0;
+    }
+    const char *p = team;
+    while (*p) {
+        char c = *p;
+        int ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                 (c >= '0' && c <= '9');
+        if (!ok) {
+            return 0;
+        }
+        p += 1;
     }
     return 1;
 }
@@ -31,38 +92,8 @@ int clot_helper_verify_peer_audit_token(const audit_token_t *token) {
         NSLog(@"HELPER CONNECTION IS INVALID");
         return 0;
     }
-    NSData *token_data =
-        [NSData dataWithBytes:token length:sizeof(audit_token_t)];
-    NSDictionary *attributes = @{
-        (__bridge NSString *)kSecGuestAttributeAudit : token_data
-    };
-    SecCodeRef code = NULL;
-    OSStatus status = SecCodeCopyGuestWithAttributes(
-        NULL, (__bridge CFDictionaryRef)attributes, kSecCSDefaultFlags, &code);
-    if (status != errSecSuccess || !code) {
-        NSLog(@"HELPER CONNECTION IS INVALID");
-        return 0;
-    }
-    CFDictionaryRef info = NULL;
-    status =
-        SecCodeCopySigningInformation(code, kSecCSSigningInformation, &info);
-    CFRelease(code);
-    if (status != errSecSuccess || !info) {
-        NSLog(@"HELPER CONNECTION IS INVALID");
-        return 0;
-    }
 
-    NSString *identifier = nil;
-    NSString *client_team = nil;
-    CFTypeRef id_value = CFDictionaryGetValue(info, kSecCodeInfoIdentifier);
-    if (id_value && CFGetTypeID(id_value) == CFStringGetTypeID()) {
-        identifier = (__bridge NSString *)id_value;
-    }
-    CFTypeRef team_value = CFDictionaryGetValue(info, kSecCodeInfoTeamIdentifier);
-    if (team_value && CFGetTypeID(team_value) == CFStringGetTypeID()) {
-        client_team = (__bridge NSString *)team_value;
-    }
-
+    // Determine our own Team ID first: it selects the validation policy.
     NSString *helper_team = nil;
     SecCodeRef self_code = NULL;
     if (SecCodeCopySelf(kSecCSDefaultFlags, &self_code) == errSecSuccess &&
@@ -80,12 +111,109 @@ int clot_helper_verify_peer_audit_token(const audit_token_t *token) {
         }
         CFRelease(self_code);
     }
+    const char *helper_team_c = helper_team ? helper_team.UTF8String : "";
+    if (!helper_team_c) {
+        helper_team_c = "";
+    }
+    if (helper_team_c[0] != '\0' &&
+        !clot_helper_team_string_valid(helper_team_c)) {
+        NSLog(@"HELPER CONNECTION IS INVALID");
+        return 0;
+    }
 
-    BOOL allowed = clot_helper_peer_identifier_allowed(
-                       identifier.UTF8String, client_team.UTF8String,
-                       helper_team.UTF8String)
-                       ? YES
-                       : NO;
+    NSData *token_data =
+        [NSData dataWithBytes:token length:sizeof(audit_token_t)];
+    NSDictionary *attributes = @{
+        (__bridge NSString *)kSecGuestAttributeAudit : token_data
+    };
+    SecCodeRef code = NULL;
+    OSStatus status = SecCodeCopyGuestWithAttributes(
+        NULL, (__bridge CFDictionaryRef)attributes, kSecCSDefaultFlags, &code);
+    if (status != errSecSuccess || !code) {
+        NSLog(@"HELPER CONNECTION IS INVALID");
+        return 0;
+    }
+
+    int code_valid = 0;
+    if (helper_team_c[0] != '\0') {
+        char requirement_text[512];
+        int written = snprintf(
+            requirement_text, sizeof(requirement_text),
+            "identifier \"%s\" and anchor apple generic and certificate "
+            "leaf[subject.OU] = \"%s\"",
+            CLOT_PRO_HELPER_APP_BUNDLE_ID, helper_team_c);
+        if (written > 0 && (size_t)written < sizeof(requirement_text)) {
+            CFStringRef requirement_string = CFStringCreateWithCString(
+                kCFAllocatorDefault, requirement_text, kCFStringEncodingUTF8);
+            if (requirement_string) {
+                SecRequirementRef requirement = NULL;
+                if (SecRequirementCreateWithString(requirement_string,
+                                                   kSecCSDefaultFlags,
+                                                   &requirement) ==
+                        errSecSuccess &&
+                    requirement) {
+                    code_valid =
+                        (SecCodeCheckValidity(code, kSecCSDefaultFlags,
+                                              requirement) == errSecSuccess)
+                            ? 1
+                            : 0;
+                    CFRelease(requirement);
+                }
+                CFRelease(requirement_string);
+            }
+        }
+    } else {
+        // Ad-hoc helper: validate the code signature itself (no requirement)
+        // and additionally require exact sibling bundle identity below.
+        code_valid =
+            (SecCodeCheckValidity(code, kSecCSDefaultFlags, NULL) ==
+             errSecSuccess)
+                ? 1
+                : 0;
+    }
+
+    CFDictionaryRef info = NULL;
+    status =
+        SecCodeCopySigningInformation(code, kSecCSSigningInformation, &info);
+    CFRelease(code);
+    if (status != errSecSuccess || !info) {
+        NSLog(@"HELPER CONNECTION IS INVALID");
+        return 0;
+    }
+
+    NSString *identifier = nil;
+    NSString *client_team = nil;
+    CFTypeRef id_value = CFDictionaryGetValue(info, kSecCodeInfoIdentifier);
+    if (id_value && CFGetTypeID(id_value) == CFStringGetTypeID()) {
+        identifier = (__bridge NSString *)id_value;
+    }
+    CFTypeRef team_value =
+        CFDictionaryGetValue(info, kSecCodeInfoTeamIdentifier);
+    if (team_value && CFGetTypeID(team_value) == CFStringGetTypeID()) {
+        client_team = (__bridge NSString *)team_value;
+    }
+
+    char client_real[PATH_MAX];
+    char helper_real[PATH_MAX];
+    const char *client_path = NULL;
+    const char *helper_path = NULL;
+    if (helper_team_c[0] == '\0') {
+        char path_buffer[PATH_MAX];
+        pid_t peer_pid = audit_token_to_pid(*token);
+        if (peer_pid > 0 &&
+            proc_pidpath(peer_pid, path_buffer, sizeof(path_buffer)) > 0 &&
+            realpath(path_buffer, client_real)) {
+            client_path = client_real;
+        }
+        if (proc_pidpath(getpid(), path_buffer, sizeof(path_buffer)) > 0 &&
+            realpath(path_buffer, helper_real)) {
+            helper_path = helper_real;
+        }
+    }
+
+    int allowed = clot_helper_peer_authorized(
+        identifier.UTF8String, client_team.UTF8String, helper_team_c,
+        code_valid, client_path, helper_path);
     CFRelease(info);
     if (!allowed) {
         NSLog(@"HELPER CONNECTION IS INVALID");
@@ -183,6 +311,15 @@ static int clot_helper_map_smc_error(int smc_rc) {
         smc_rc == CLOT_SMC_ERR_UNSUPPORTED_INTENT) {
         return CLOT_HELPER_ERR_INVALID_ARGUMENT;
     }
+    if (smc_rc == CLOT_SMC_ERR_PARTIAL_MUTATION) {
+        return CLOT_HELPER_ERR_PARTIAL_MUTATION;
+    }
+    if (smc_rc == CLOT_SMC_ERR_UNCERTAIN) {
+        return CLOT_HELPER_ERR_UNCERTAIN;
+    }
+    if (smc_rc == CLOT_SMC_ERR_RESTORE_FAILED) {
+        return CLOT_HELPER_ERR_RESTORE_FAILED;
+    }
     return CLOT_HELPER_ERR_SMC;
 }
 
@@ -204,24 +341,10 @@ static int clot_helper_handle_handshake(ClotHelperContext *ctx,
                                         NSMutableDictionary *reply) {
     int goldengate = clot_smc_probe_goldengate(&ctx->smc);
     int tahoe = clot_smc_probe_tahoe(&ctx->smc, ctx->macos_major);
-    uint8_t bytes[CLOT_SMC_MAX_DATA_BYTES];
-    uint32_t size = 0;
-    uint32_t type = 0;
-    int led =
-        clot_smc_read_raw(&ctx->smc, CLOT_SMC_KEY('A', 'C', 'L', 'C'), bytes,
-                          &size, &type) == CLOT_SMC_OK
-            ? 1
-            : 0;
+    int led = clot_smc_probe_magsafe_led(&ctx->smc);
     clot_smc_close(&ctx->smc);
 
-    int enabled = 0;
-    int limit = 0;
-    int feature = 0;
-    int prefs_ok =
-        clot_prefs_read_mcl(&ctx->prefs, &enabled, &limit, &feature) ==
-                CLOT_PREFS_OK
-            ? 1
-            : 0;
+    int prefs_ok = clot_prefs_probe(&ctx->prefs);
 
     reply[@CLOT_XPC_KEY_VERSION] = @(CLOT_PRO_HELPER_VERSION);
     reply[@CLOT_XPC_KEY_GOLDENGATE] = @(goldengate);
@@ -231,8 +354,16 @@ static int clot_helper_handle_handshake(ClotHelperContext *ctx,
     return CLOT_HELPER_OK;
 }
 
+static int clot_helper_smc_mutated(int smc_rc) {
+    return (smc_rc == CLOT_SMC_ERR_PARTIAL_MUTATION ||
+            smc_rc == CLOT_SMC_ERR_UNCERTAIN)
+               ? 1
+               : 0;
+}
+
 static int clot_helper_handle_apply_goldengate(ClotHelperContext *ctx,
-                                               NSDictionary *request) {
+                                               NSDictionary *request,
+                                               NSMutableDictionary *reply) {
     int intent = 0;
     int target = 0;
     int current_soc = 0;
@@ -248,11 +379,15 @@ static int clot_helper_handle_apply_goldengate(ClotHelperContext *ctx,
     int smc_rc = clot_smc_apply_goldengate(&ctx->smc, intent, target,
                                            current_soc, sailing_lower);
     clot_smc_close(&ctx->smc);
+    if (reply) {
+        reply[@CLOT_XPC_KEY_MUTATED] = @(clot_helper_smc_mutated(smc_rc));
+    }
     return clot_helper_map_smc_error(smc_rc);
 }
 
 static int clot_helper_handle_apply_tahoe(ClotHelperContext *ctx,
-                                          NSDictionary *request) {
+                                          NSDictionary *request,
+                                          NSMutableDictionary *reply) {
     int intent = 0;
     int target = 0;
     int current_soc = 0;
@@ -267,6 +402,19 @@ static int clot_helper_handle_apply_tahoe(ClotHelperContext *ctx,
     int smc_rc = clot_smc_apply_tahoe(&ctx->smc, ctx->macos_major, intent,
                                       target, current_soc);
     clot_smc_close(&ctx->smc);
+    if (reply) {
+        reply[@CLOT_XPC_KEY_MUTATED] = @(clot_helper_smc_mutated(smc_rc));
+    }
+    return clot_helper_map_smc_error(smc_rc);
+}
+
+static int clot_helper_handle_release_discharge(ClotHelperContext *ctx,
+                                                NSMutableDictionary *reply) {
+    int smc_rc = clot_smc_release_discharge(&ctx->smc);
+    clot_smc_close(&ctx->smc);
+    if (reply) {
+        reply[@CLOT_XPC_KEY_MUTATED] = @(clot_helper_smc_mutated(smc_rc));
+    }
     return clot_helper_map_smc_error(smc_rc);
 }
 
@@ -288,16 +436,24 @@ static int clot_helper_handle_apply_preferences(ClotHelperContext *ctx,
 
 static int clot_helper_handle_read_preferences(ClotHelperContext *ctx,
                                                NSMutableDictionary *reply) {
+    if (!clot_prefs_probe(&ctx->prefs)) {
+        return CLOT_HELPER_ERR_PREFERENCES;
+    }
     int enabled = 0;
     int limit = 0;
     int feature = 0;
-    int prefs_rc = clot_prefs_read_mcl(&ctx->prefs, &enabled, &limit, &feature);
+    int enabled_present = 0;
+    int limit_present = 0;
+    int feature_present = 0;
+    int prefs_rc = clot_prefs_read_mcl_ex(
+        &ctx->prefs, &enabled, &limit, &feature, &enabled_present,
+        &limit_present, &feature_present);
     if (prefs_rc != CLOT_PREFS_OK) {
         return clot_helper_map_prefs_error(prefs_rc);
     }
-    reply[@CLOT_XPC_KEY_ENABLED] = @(enabled);
-    reply[@CLOT_XPC_KEY_LIMIT] = @(limit);
-    reply[@CLOT_XPC_KEY_FEATURE_STATE] = @(feature);
+    reply[@CLOT_XPC_KEY_ENABLED] = @(enabled_present ? enabled : 0);
+    reply[@CLOT_XPC_KEY_LIMIT] = @(limit_present ? limit : 0);
+    reply[@CLOT_XPC_KEY_FEATURE_STATE] = @(feature_present ? feature : 0);
     return CLOT_HELPER_OK;
 }
 
@@ -316,18 +472,29 @@ static int clot_helper_handle_set_sleep(ClotHelperContext *ctx,
                                         NSDictionary *request) {
     int allow_sleep = 0;
     int prevent_idle = 0;
+    int prevent_system = 0;
     if (!clot_helper_dict_int(request, @CLOT_XPC_KEY_ALLOW_SLEEP,
                               &allow_sleep)) {
         return CLOT_HELPER_ERR_INVALID_REQUEST;
     }
     (void)clot_helper_dict_int(request, @CLOT_XPC_KEY_PREVENT_IDLE,
                                &prevent_idle);
-    int sleep_rc =
-        clot_sleep_set_policy(&ctx->sleep, allow_sleep, prevent_idle);
+    (void)clot_helper_dict_int(request, @CLOT_XPC_KEY_PREVENT_SYSTEM,
+                               &prevent_system);
+    int sleep_rc = clot_sleep_set_policy(&ctx->sleep, allow_sleep,
+                                         prevent_idle, prevent_system);
     if (sleep_rc != CLOT_SLEEP_OK) {
         return CLOT_HELPER_ERR_SLEEP;
     }
     return CLOT_HELPER_OK;
+}
+
+static int clot_helper_op_is_normal_write(NSString *op) {
+    return [op isEqualToString:@CLOT_XPC_OP_APPLY_GOLDENGATE] ||
+           [op isEqualToString:@CLOT_XPC_OP_APPLY_TAHOE] ||
+           [op isEqualToString:@CLOT_XPC_OP_APPLY_PREFERENCES] ||
+           [op isEqualToString:@CLOT_XPC_OP_SET_MAGSAFE_LED] ||
+           [op isEqualToString:@CLOT_XPC_OP_SET_SLEEP_POLICY];
 }
 
 int clot_helper_handle_request(ClotHelperContext *ctx, NSDictionary *request,
@@ -347,13 +514,18 @@ int clot_helper_handle_request(ClotHelperContext *ctx, NSDictionary *request,
         return CLOT_HELPER_ERR_INVALID_REQUEST;
     }
     NSString *op = (NSString *)op_value;
+    if (ctx->restore_failed && clot_helper_op_is_normal_write(op)) {
+        reply[@CLOT_XPC_KEY_ERROR] = @(CLOT_HELPER_ERR_RESTORE_FAILED);
+        reply[@CLOT_XPC_KEY_RESTORE_FAILED] = @1;
+        return CLOT_HELPER_ERR_RESTORE_FAILED;
+    }
     int rc = CLOT_HELPER_ERR_UNKNOWN_OP;
     if ([op isEqualToString:@CLOT_XPC_OP_HANDSHAKE]) {
         rc = clot_helper_handle_handshake(ctx, reply);
     } else if ([op isEqualToString:@CLOT_XPC_OP_APPLY_GOLDENGATE]) {
-        rc = clot_helper_handle_apply_goldengate(ctx, request);
+        rc = clot_helper_handle_apply_goldengate(ctx, request, reply);
     } else if ([op isEqualToString:@CLOT_XPC_OP_APPLY_TAHOE]) {
-        rc = clot_helper_handle_apply_tahoe(ctx, request);
+        rc = clot_helper_handle_apply_tahoe(ctx, request, reply);
     } else if ([op isEqualToString:@CLOT_XPC_OP_APPLY_PREFERENCES]) {
         rc = clot_helper_handle_apply_preferences(ctx, request);
     } else if ([op isEqualToString:@CLOT_XPC_OP_READ_PREFERENCES]) {
@@ -362,8 +534,11 @@ int clot_helper_handle_request(ClotHelperContext *ctx, NSDictionary *request,
         rc = clot_helper_handle_set_led(ctx, request);
     } else if ([op isEqualToString:@CLOT_XPC_OP_SET_SLEEP_POLICY]) {
         rc = clot_helper_handle_set_sleep(ctx, request);
+    } else if ([op isEqualToString:@CLOT_XPC_OP_RELEASE_DISCHARGE]) {
+        rc = clot_helper_handle_release_discharge(ctx, reply);
     } else if ([op isEqualToString:@CLOT_XPC_OP_RESET]) {
         rc = clot_helper_reset(ctx);
+        reply[@CLOT_XPC_KEY_RESTORE_FAILED] = @(ctx->restore_failed);
     }
     reply[@CLOT_XPC_KEY_ERROR] = @(rc);
     return rc;
@@ -375,13 +550,14 @@ int clot_helper_reset(ClotHelperContext *ctx) {
     }
     int smc_rc = clot_smc_restore_all(&ctx->smc);
     clot_smc_close(&ctx->smc);
+    ctx->restore_failed = (smc_rc != CLOT_SMC_OK) ? 1 : 0;
     int sleep_rc = clot_sleep_restore_all(&ctx->sleep);
     if (ctx->post_notification) {
         ctx->post_notification(ctx->post_notification_ctx,
                                CLOT_PRO_HELPER_RESET_NOTIFICATION);
     }
     if (smc_rc != CLOT_SMC_OK) {
-        return CLOT_HELPER_ERR_SMC;
+        return clot_helper_map_smc_error(smc_rc);
     }
     if (sleep_rc != CLOT_SLEEP_OK) {
         return CLOT_HELPER_ERR_SLEEP;

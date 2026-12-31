@@ -21,6 +21,7 @@ enum {
     CLOT_PREFS_ERR_SYNCHRONIZE = -204,
     CLOT_PREFS_ERR_READBACK_MISMATCH = -205,
     CLOT_PREFS_ERR_READ = -206,
+    CLOT_PREFS_ERR_MISSING = -207,
 };
 
 // read_key returns a +1 retained property list value, or NULL when the key
@@ -56,9 +57,21 @@ int clot_prefs_remove_key_locked(ClotPrefsContext *ctx, const char *domain,
 int clot_prefs_synchronize_locked(ClotPrefsContext *ctx, const char *domain);
 
 // Reads isManuallyChargeLimited, mclLimitValue and MCLFeatureState. Missing
-// keys yield zero/false. Returns CLOT_PREFS_OK on success.
+// keys are distinguished from valid zero values: the _ex form reports
+// per-key presence, while clot_prefs_read_mcl returns CLOT_PREFS_ERR_MISSING
+// when any key is absent and CLOT_PREFS_ERR_TYPE on corrupt values.
 int clot_prefs_read_mcl(ClotPrefsContext *ctx, int *out_enabled,
                         int *out_limit, int *out_feature_state);
+int clot_prefs_read_mcl_ex(ClotPrefsContext *ctx, int *out_enabled,
+                           int *out_limit, int *out_feature_state,
+                           int *out_enabled_present,
+                           int *out_limit_present,
+                           int *out_feature_present);
+
+// Returns 1 only when at least one valid, properly typed MCL key is present
+// and decodes without type errors. Never returns 1 when all three keys are
+// absent, and fails closed on corrupt values.
+int clot_prefs_probe(ClotPrefsContext *ctx);
 
 // Applies the intent to the MCL domain and verifies the readback with up
 // to three attempts. Off removes isManuallyChargeLimited and sets

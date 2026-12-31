@@ -29,6 +29,8 @@ pub const MODE_TOPUP: i32 = 5
 pub const MODE_HEAT_PROTECT: i32 = 6
 pub const MODE_CALIBRATION: i32 = 7
 pub const MODE_DEFERRED_APPLE_CAL: i32 = 8
+pub const MODE_OBSERVING: i32 = 9
+pub const MODE_SUSPENDED: i32 = 10
 
 pub const BACKEND_NONE: i32 = 0
 pub const BACKEND_POWERUI: i32 = 1
@@ -64,6 +66,10 @@ pub const ACTION_HELPER: i32 = 14
 pub const ACTION_REFRESH: i32 = 16
 pub const ACTION_QUIT: i32 = 17
 pub const ACTION_OPEN_LOGIN_ITEMS: i32 = 18
+pub const ACTION_AUTHORIZE_CONTROL: i32 = 19
+pub const ACTION_ACKNOWLEDGE_RECOVERY: i32 = 20
+pub const ACTION_STOP_DISCHARGE: i32 = 21
+pub const ACTION_RECONNECT_HELPER: i32 = 22
 
 pub const HELPER_ACTION_NONE: i32 = 0
 pub const HELPER_ACTION_REGISTER: i32 = 1
@@ -123,10 +129,13 @@ pub fn mode_code_for(
     mode: clot_engine.ChargeModeState,
     deferred: Option<clot_engine.DeferredReason>,
 ) -> i32 {
-    if deferred is .Some(clot_engine.DeferredReason.AppleCalibrationOverride) {
-        return MODE_DEFERRED_APPLE_CAL
+    match deferred {
+        .Some(clot_engine.DeferredReason.AppleCalibrationOverride) => MODE_DEFERRED_APPLE_CAL,
+        .Some(clot_engine.DeferredReason.AwaitingAuthorization) => MODE_OBSERVING,
+        .Some(clot_engine.DeferredReason.UncertainWriteRecovery) => MODE_SUSPENDED,
+        .Some(clot_engine.DeferredReason.MismatchStormPaused) => MODE_SUSPENDED,
+        _ => mode_code(mode),
     }
-    mode_code(mode)
 }
 
 pub fn backend_kind_code(kind: clot_engine.BackendKind) -> i32 {
@@ -150,6 +159,7 @@ pub fn intent_code(intent: clot_engine.ChargeIntent) -> i32 {
         .Charge { target: _ } => INTENT_CHARGE,
         .Hold { target: _, sailing_lower: _ } => INTENT_HOLD,
         .Discharge { target: _ } => INTENT_DISCHARGE,
+        .ReleaseDischarge => INTENT_OFF,
         .Off => INTENT_OFF,
     }
 }
@@ -162,6 +172,7 @@ pub fn intent_target(intent: clot_engine.ChargeIntent, current_soc: i32) -> i32 
             .None => current_soc,
         },
         .Discharge { target } => target.to_i32(),
+        .ReleaseDischarge => 100i32,
         .Off => 100i32,
     }
 }
@@ -176,13 +187,51 @@ pub fn intent_sailing_lower(intent: clot_engine.ChargeIntent) -> i32 {
     }
 }
 
+/// Legacy raw-status mapping (assumes a connected helper). Prefer
+/// helper_status_from_registration when connectivity is known.
 pub fn helper_status_ui_from_raw(raw: i32) -> i32 {
-    match raw {
+    helper_status_from_registration(raw, true)
+}
+
+/// Honest helper display status from SMAppService registration status and
+/// live XPC connectivity. Enabled but disconnected is never reported as
+/// unsupported, and NotFound is never reported as disconnected.
+pub fn helper_status_from_registration(reg_status: i32, helper_connected: bool) -> i32 {
+    match reg_status {
         0 => HELPER_NOT_INSTALLED,
-        1 => HELPER_ENABLED,
+        1 => {
+            if helper_connected {
+                HELPER_ENABLED
+            } else {
+                HELPER_DISCONNECTED
+            }
+        },
         2 => HELPER_REQUIRES_APPROVAL,
-        3 => HELPER_DISCONNECTED,
+        3 => HELPER_UNSUPPORTED,
         _ => HELPER_UNSUPPORTED,
+    }
+}
+
+pub fn helper_registration_from_ui(helper_status_ui: i32) -> i32 {
+    match helper_status_ui {
+        HELPER_NOT_INSTALLED => 0,
+        HELPER_ENABLED => 1,
+        HELPER_DISCONNECTED => 1,
+        HELPER_REQUIRES_APPROVAL => 2,
+        _ => -1,
+    }
+}
+
+/// INT32_MIN sentinel used by the native telemetry bridge for unavailable
+/// temperature. Any other integer (including valid negative centigrade
+/// values) is a real observation.
+pub const TEMP_UNKNOWN: i32 = -2147483648i32
+
+pub fn temp_opt_from_centi(value: i32) -> Option<i64> {
+    if value == TEMP_UNKNOWN {
+        .None
+    } else {
+        .Some(value.to_i64())
     }
 }
 
@@ -235,6 +284,7 @@ pub enum UiAction {
     SetLimit(u8),
     ToggleTopUp,
     ToggleDischarge(u8),
+    StopDischarge,
     TogglePause,
     ToggleCalibration,
     SetAllowBelow80(bool),
@@ -249,6 +299,9 @@ pub enum UiAction {
     Refresh,
     Quit,
     OpenLoginItems,
+    AuthorizeControl,
+    AcknowledgeRecovery,
+    ReconnectHelper,
 }
 
 pub fn decode_action(code: i32, a: i32, b: i32, c: i32) -> UiAction {
@@ -315,6 +368,10 @@ pub fn decode_action(code: i32, a: i32, b: i32, c: i32) -> UiAction {
         ACTION_REFRESH => UiAction.Refresh,
         ACTION_QUIT => UiAction.Quit,
         ACTION_OPEN_LOGIN_ITEMS => UiAction.OpenLoginItems,
+        ACTION_AUTHORIZE_CONTROL => UiAction.AuthorizeControl,
+        ACTION_ACKNOWLEDGE_RECOVERY => UiAction.AcknowledgeRecovery,
+        ACTION_STOP_DISCHARGE => UiAction.StopDischarge,
+        ACTION_RECONNECT_HELPER => UiAction.ReconnectHelper,
         _ => UiAction.None,
     }
 }
@@ -323,6 +380,7 @@ pub fn decode_action(code: i32, a: i32, b: i32, c: i32) -> UiAction {
 pub struct ProbeResult {
     pub caps: clot_engine.BackendCapabilities,
     pub helper_status: i32,
+    pub helper_registration: i32,
     pub powerui_enabled: bool,
     pub powerui_limit: u8,
 }
@@ -344,6 +402,7 @@ pub struct ProbeC {
 
 pub fn probe_result_from_c(probe: ProbeC) -> ProbeResult {
     let major = if probe.major < 0i32 { 0i32 } else { probe.major }
+    let connected = probe.helper_connected != 0i32
     ProbeResult {
         caps: clot_engine.BackendCapabilities {
             macos_major: major.to_u32(),
@@ -352,9 +411,10 @@ pub fn probe_result_from_c(probe: ProbeC) -> ProbeResult {
             tahoe_available: probe.tahoe != 0i32,
             preferences_available: probe.preferences != 0i32,
             magsafe_led_available: probe.magsafe_led != 0i32,
-            helper_connected: probe.helper_connected != 0i32,
+            helper_connected: connected,
         },
-        helper_status: helper_status_ui_from_raw(probe.helper_status),
+        helper_status: helper_status_from_registration(probe.helper_status, connected),
+        helper_registration: probe.helper_status,
         powerui_enabled: probe.powerui_enabled != 0i32,
         powerui_limit: clamp_i64_u8(probe.powerui_limit.to_i64(), 0u8, 100u8),
     }
@@ -369,7 +429,7 @@ pub fn probe_c_from_result(result: ProbeResult) -> ProbeC {
         preferences: bool_i32(result.caps.preferences_available),
         magsafe_led: bool_i32(result.caps.magsafe_led_available),
         helper_connected: bool_i32(result.caps.helper_connected),
-        helper_status: result.helper_status,
+        helper_status: result.helper_registration,
         powerui_enabled: bool_i32(result.powerui_enabled),
         powerui_limit: result.powerui_limit.to_i32(),
     }
@@ -785,6 +845,7 @@ pub struct StepResult {
     pub pending: Option<PendingWrite>,
     pub fired: u64,
     pub reexecute: bool,
+    pub release_discharge: bool,
 }
 
 @derive(Copy, Eq, Show)
@@ -860,6 +921,7 @@ pub fn config_from_settings(
         sailing_enabled: clamped.sailing_enabled,
         sailing_delta: clamped.sailing_delta,
         automatic_discharge: clamped.automatic_discharge,
+        discharge_floor: clamped.discharge_floor,
         heat_protect_enabled: clamped.heat_protect_enabled,
         max_temp_centi_c: clamped.heat_max_temp_c.to_i64() * 100i64,
         heat_hysteresis_s: clamped.heat_hysteresis_s,
@@ -867,6 +929,9 @@ pub fn config_from_settings(
         stop_charging_when_sleeping: clamped.stop_charging_when_sleeping,
         magsafe_led_mode: engine_led_mode(clamped.magsafe_led_mode),
         keep_awake_until_limit: clamped.keep_awake_until_limit,
+        allow_below_80: clamped.allow_below_80,
+        calibration_reserve: clamped.calibration_reserve,
+        calibration_hold_s: clamped.calibration_hold_minutes * 60u64,
     }
 }
 
@@ -892,6 +957,7 @@ pub struct RuntimeState {
     pub schedule: clot_engine.ScheduleState,
     pub rules: Vec<clot_pro.ProScheduleRule>,
     pub helper_status: i32,
+    pub helper_registration: i32,
     pub active_backend: Option<clot_engine.BackendKind>,
     pub active_quality: clot_engine.EnforcementQuality,
     pub active_target: Option<u8>,
@@ -916,10 +982,12 @@ pub struct RuntimeState {
     pub applied_sleep_policy: i32,
     pub helper_action: i32,
     pub refresh_requested: bool,
+    pub reconnect_requested: bool,
     pub quit_requested: bool,
     pub open_login_requested: bool,
     pub terminated: bool,
     pub woke_from_sleep: bool,
+    pub release_discharge_pending: bool,
     pub settings_dirty: bool,
     pub schedules_dirty: bool,
 }
@@ -946,13 +1014,14 @@ pub fn runtime_new(
         schedule,
         rules: normalized,
         helper_status,
+        helper_registration: helper_registration_from_ui(helper_status),
         active_backend: .None,
         active_quality: clot_engine.EnforcementQuality.None,
         active_target: .None,
         last_write: .None,
         last_write_ok: false,
         last_mode: clot_engine.ChargeModeState.Idle,
-        last_deferred: .None,
+        last_deferred: .Some(clot_engine.DeferredReason.AwaitingAuthorization),
         last_effective_limit: config.charge_limit,
         last_limit_clamped: false,
         last_mismatch_storm: false,
@@ -965,15 +1034,17 @@ pub fn runtime_new(
         pending_intent: .None,
         pending_resolution: .None,
         calibration_config: calibration_config_from_settings(clamped),
-        applied_led: led,
-        led_dirty: false,
+        applied_led: 0i32,
+        led_dirty: led != 0i32,
         applied_sleep_policy: SLEEP_POLICY_ALLOW,
         helper_action: HELPER_ACTION_NONE,
         refresh_requested: false,
+        reconnect_requested: false,
         quit_requested: false,
         open_login_requested: false,
         terminated: false,
         woke_from_sleep: false,
+        release_discharge_pending: false,
         settings_dirty: false,
         schedules_dirty: false,
     }
@@ -984,37 +1055,16 @@ priv fn clear_write_tracking(mut state: RuntimeState) {
     state.last_write_ok = false
 }
 
-priv fn apply_fired_action(mut state: RuntimeState, action: clot_engine.ScheduleAction) {
-    match action {
-        .SetLimit(limit) => {
-            state.settings.charge_limit = clot_pro.charge_limit_clamp(limit)
-            state.settings_dirty = true
-        },
-        .StartTopUp => {
-            state.engine.topup_active = true
-            state.engine.topup_reached_100 = false
-            state.engine.manual_discharge_target = .None
-        },
-        .StartDischarge(target) => {
-            state.engine.manual_discharge_target = .Some(target)
-            state.engine.topup_active = false
-        },
-        .StartSailing(limit, delta) => {
-            state.settings.charge_limit = clot_pro.charge_limit_clamp(limit)
-            state.settings.sailing_enabled = true
-            state.settings.sailing_delta = clot_pro.sailing_delta_clamp(delta)
-            state.settings_dirty = true
-        },
-        .DisableChargeLimit => {
-            state.settings.charge_limit = 100u8
-            state.settings_dirty = true
-        },
-        .RestoreLimit => {
-            state.settings.charge_limit = clot_pro.charge_limit_clamp(state.engine.saved_limit)
-            state.settings_dirty = true
-        },
+priv fn sync_settings_from_config(mut state: RuntimeState, config: clot_engine.EngineConfig) {
+    let changed = config.charge_limit != state.settings.charge_limit
+        || config.sailing_enabled != state.settings.sailing_enabled
+        || config.sailing_delta != state.settings.sailing_delta
+    if changed {
+        state.settings.charge_limit = config.charge_limit
+        state.settings.sailing_enabled = config.sailing_enabled
+        state.settings.sailing_delta = config.sailing_delta
+        state.settings_dirty = true
     }
-    clear_write_tracking(mut state)
 }
 
 pub fn runtime_apply_action(
@@ -1029,8 +1079,11 @@ pub fn runtime_apply_action(
             if next != state.settings.charge_limit {
                 state.settings.charge_limit = next
                 state.settings_dirty = true
-                clear_write_tracking(mut state)
             }
+            // An explicit slider change is an explicit control change and
+            // applies immediately, including while on battery.
+            state.pending_event = clot_engine.EngineEvent.ApplyLimitNow(next)
+            clear_write_tracking(mut state)
         },
         UiAction.ToggleTopUp => {
             if state.engine.topup_active {
@@ -1041,19 +1094,16 @@ pub fn runtime_apply_action(
             clear_write_tracking(mut state)
         },
         UiAction.ToggleDischarge(target) => {
-            match state.engine.manual_discharge_target {
-                .Some(_) => {
-                    state.pending_event = clot_engine.EngineEvent.CancelDischarge
-                },
-                .None => {
-                    let safe = if target < clot_pro.PRO_DISCHARGE_FLOOR_MIN {
-                        clot_pro.PRO_DISCHARGE_FLOOR_MIN
-                    } else {
-                        target
-                    }
-                    state.pending_event = clot_engine.EngineEvent.StartDischarge(safe)
-                },
+            let safe = if target < clot_pro.PRO_DISCHARGE_FLOOR_MIN {
+                clot_pro.PRO_DISCHARGE_FLOOR_MIN
+            } else {
+                target
             }
+            state.pending_event = clot_engine.EngineEvent.StartDischarge(safe)
+            clear_write_tracking(mut state)
+        },
+        UiAction.StopDischarge => {
+            state.pending_event = clot_engine.EngineEvent.CancelDischarge
             clear_write_tracking(mut state)
         },
         UiAction.TogglePause => {
@@ -1130,6 +1180,18 @@ pub fn runtime_apply_action(
         UiAction.OpenLoginItems => {
             state.open_login_requested = true
         },
+        UiAction.AuthorizeControl => {
+            state.pending_event = clot_engine.EngineEvent.AuthorizeControl
+            clear_write_tracking(mut state)
+        },
+        UiAction.AcknowledgeRecovery => {
+            state.pending_event = clot_engine.EngineEvent.AcknowledgeRecovery
+            state.attempts = clot_engine.BackendAttemptTable.succeed_all()
+            clear_write_tracking(mut state)
+        },
+        UiAction.ReconnectHelper => {
+            state.reconnect_requested = true
+        },
     }
 }
 
@@ -1195,13 +1257,39 @@ pub fn runtime_note_wake(mut state: RuntimeState) {
     clear_write_tracking(mut state)
 }
 
+pub fn runtime_sync_observed_limit(mut state: RuntimeState, observed: u8) {
+    state.engine.observed_macos_limit = .Some(observed)
+    if state.pending_event == clot_engine.EngineEvent.None {
+        state.pending_event = clot_engine.EngineEvent.SyncObservedLimit(observed)
+    }
+    if !state.engine.control_authorized {
+        state.last_effective_limit = observed
+    }
+}
+
+pub fn runtime_note_helper_registration(mut state: RuntimeState, registration: i32) {
+    state.helper_registration = registration
+    state.helper_status =
+        helper_status_from_registration(registration, state.caps.helper_connected)
+}
+
 pub fn runtime_update_probe(
     mut state: RuntimeState,
     caps: clot_engine.BackendCapabilities,
     helper_status: i32,
 ) {
+    runtime_update_probe_full(mut state, caps, helper_registration_from_ui(helper_status))
+}
+
+pub fn runtime_update_probe_full(
+    mut state: RuntimeState,
+    caps: clot_engine.BackendCapabilities,
+    helper_registration: i32,
+) {
     state.caps = caps
-    state.helper_status = helper_status
+    state.helper_registration = helper_registration
+    state.helper_status =
+        helper_status_from_registration(helper_registration, state.caps.helper_connected)
 }
 
 pub fn runtime_refresh_probe(
@@ -1209,7 +1297,15 @@ pub fn runtime_refresh_probe(
     caps: clot_engine.BackendCapabilities,
     helper_status: i32,
 ) {
-    runtime_apply_probe_result(mut state, caps, helper_status)
+    runtime_refresh_probe_full(mut state, caps, helper_registration_from_ui(helper_status))
+}
+
+pub fn runtime_refresh_probe_full(
+    mut state: RuntimeState,
+    caps: clot_engine.BackendCapabilities,
+    helper_registration: i32,
+) {
+    runtime_apply_probe_result_full(mut state, caps, helper_registration)
     state.attempts = clot_engine.BackendAttemptTable.succeed_all()
     state.refresh_requested = false
     clear_write_tracking(mut state)
@@ -1220,8 +1316,34 @@ pub fn runtime_note_led_applied(mut state: RuntimeState) {
     state.led_dirty = false
 }
 
+pub fn runtime_note_led_write_result(mut state: RuntimeState, rc: i32) -> bool {
+    if rc >= 0i32 {
+        runtime_note_led_applied(mut state)
+        return true
+    }
+    false
+}
+
 pub fn runtime_note_sleep_policy_applied(mut state: RuntimeState, policy: i32) {
     state.applied_sleep_policy = policy
+}
+
+pub fn runtime_note_sleep_write_result(
+    mut state: RuntimeState,
+    policy: i32,
+    rc: i32,
+) -> bool {
+    if rc >= 0i32 {
+        runtime_note_sleep_policy_applied(mut state, policy)
+        return true
+    }
+    false
+}
+
+pub fn runtime_invalidate_applied_controls(mut state: RuntimeState) {
+    state.applied_led = -1i32
+    state.led_dirty = true
+    state.applied_sleep_policy = -1i32
 }
 
 pub fn runtime_mark_settings_saved(mut state: RuntimeState) {
@@ -1242,6 +1364,41 @@ pub fn runtime_clear_quit(mut state: RuntimeState) {
 
 pub fn runtime_clear_open_login(mut state: RuntimeState) {
     state.open_login_requested = false
+}
+
+pub fn runtime_reconnect_requested(state: RuntimeState) -> bool {
+    state.reconnect_requested
+}
+
+pub fn runtime_clear_reconnect_requested(mut state: RuntimeState) {
+    state.reconnect_requested = false
+}
+
+pub fn runtime_needs_helper_reprobe(state: RuntimeState) -> bool {
+    state.helper_registration == 1i32 && !state.caps.helper_connected
+}
+
+pub fn runtime_take_release_discharge(mut state: RuntimeState) -> bool {
+    let pending = state.release_discharge_pending
+    state.release_discharge_pending = false
+    pending
+}
+
+pub fn runtime_note_discharge_released(mut state: RuntimeState) {
+    state.engine.active_discharge_backend = .None
+    if state.pending_event == clot_engine.EngineEvent.None {
+        state.pending_event = clot_engine.EngineEvent.DischargeReleased
+    }
+    clear_write_tracking(mut state)
+}
+
+pub fn runtime_note_uncertain_write(mut state: RuntimeState) {
+    state.engine.writes_suspended_uncertain = true
+    state.pending_intent = .None
+    state.pending_resolution = .None
+    state.last_write = .None
+    state.last_write_ok = false
+    state.last_deferred = .Some(clot_engine.DeferredReason.UncertainWriteRecovery)
 }
 
 pub fn runtime_keep_awake(state: RuntimeState) -> bool {
@@ -1273,8 +1430,18 @@ pub fn runtime_apply_probe_result(
     caps: clot_engine.BackendCapabilities,
     helper_status: i32,
 ) {
+    runtime_apply_probe_result_full(mut state, caps, helper_registration_from_ui(helper_status))
+}
+
+pub fn runtime_apply_probe_result_full(
+    mut state: RuntimeState,
+    caps: clot_engine.BackendCapabilities,
+    helper_registration: i32,
+) {
     state.caps = caps
-    state.helper_status = helper_status
+    state.helper_registration = helper_registration
+    state.helper_status =
+        helper_status_from_registration(helper_registration, state.caps.helper_connected)
     if !state.caps.helper_connected {
         state.attempts = clot_engine.BackendAttemptTable.succeed_all()
         clear_write_tracking(mut state)
@@ -1287,16 +1454,31 @@ pub fn runtime_step(
     clock: ScheduleClock,
 ) -> StepResult {
     if state.terminated {
-        return StepResult { pending: .None, fired: 0u64, reexecute: false }
+        return StepResult {
+            pending: .None,
+            fired: 0u64,
+            reexecute: false,
+            release_discharge: false,
+        }
     }
     state.calibration_config = calibration_config_from_settings(state.settings)
     if clot_engine.CalibrationState.is_active(state.engine.calibration) {
         state.engine.calibration.config = state.calibration_config
     }
 
+    // H12: a transient helper restart must not permanently blacklist a
+    // backend. Retry the full ordered backend set on each new step, except
+    // while writes are suspended (or when explicitly acknowledging recovery).
+    let suspended = state.engine.writes_suspended_uncertain
+        || state.engine.mismatch_storm_suspended
+    if !suspended || state.pending_event == clot_engine.EngineEvent.AcknowledgeRecovery {
+        state.attempts = clot_engine.BackendAttemptTable.succeed_all()
+    }
+
     let fired_count = 0u64
     let woke = clock.woke_from_sleep || state.woke_from_sleep
     state.woke_from_sleep = false
+    let fired_actions: Vec<clot_engine.ScheduleAction> = []
     if clock_valid(clock) {
         let schedule_input = clot_engine.ScheduleInput {
             now_epoch_minute: clock.epoch_minute,
@@ -1308,7 +1490,7 @@ pub fn runtime_step(
         state.schedule = decision.state
         for i in 0..decision.fired.len() {
             if decision.fired.get_cloned(i) is .Some(fired) {
-                apply_fired_action(mut state, fired.action)
+                fired_actions.push(fired.action)
                 fired_count += 1u64
             }
         }
@@ -1317,13 +1499,69 @@ pub fn runtime_step(
     state.config = config_from_settings(state.settings, state.edition)
     let event = state.pending_event
     state.pending_event = clot_engine.EngineEvent.None
-    let input = clot_engine.EngineInput {
-        obs,
-        caps: state.caps,
-        attempts: state.attempts,
-        event,
+
+    let engine = state.engine.clone()
+    let config = state.config
+    let ran_schedule = false
+    let last_outcome: Option<clot_engine.StepOutcome> = .None
+    let release_discharge = false
+    let release_backend: Option<clot_engine.BackendKind> = .None
+
+    for i in 0..fired_actions.len() {
+        if fired_actions.get_cloned(i) is .Some(action) {
+            let outcome = clot_engine.engine_step(
+                engine.clone(),
+                config,
+                clot_engine.EngineInput {
+                    obs,
+                    caps: state.caps,
+                    attempts: state.attempts,
+                    event: clot_engine.EngineEvent.ApplyScheduleAction(action),
+                },
+            )
+            engine = outcome.engine.clone()
+            config = outcome.config
+            if outcome.release_discharge {
+                release_discharge = true
+                release_backend = outcome.release_discharge_backend
+            }
+            last_outcome = .Some(outcome)
+            ran_schedule = true
+        }
     }
-    let outcome = clot_engine.engine_step(state.engine.clone(), state.config, input)
+
+    let outcome = if event != clot_engine.EngineEvent.None || !ran_schedule {
+        clot_engine.engine_step(
+            engine.clone(),
+            config,
+            clot_engine.EngineInput {
+                obs,
+                caps: state.caps,
+                attempts: state.attempts,
+                event,
+            },
+        )
+    } else {
+        match last_outcome {
+            .Some(found) => found,
+            .None => clot_engine.engine_step(
+                engine.clone(),
+                config,
+                clot_engine.EngineInput {
+                    obs,
+                    caps: state.caps,
+                    attempts: state.attempts,
+                    event: clot_engine.EngineEvent.None,
+                },
+            ),
+        }
+    }
+    if outcome.release_discharge {
+        release_discharge = true
+        release_backend = outcome.release_discharge_backend
+    }
+    let _ = release_backend
+
     let out_state = outcome.state
     let out_deferred = outcome.deferred_reason
     let out_effective = outcome.effective_limit
@@ -1338,6 +1576,9 @@ pub fn runtime_step(
 
     state.engine = out_engine
     state.config = out_config
+    if fired_count > 0u64 {
+        sync_settings_from_config(mut state, out_config)
+    }
     state.last_mode = out_state
     state.last_deferred = out_deferred
     state.last_effective_limit = out_effective
@@ -1359,67 +1600,96 @@ pub fn runtime_step(
     }
     match out_intent {
         .Some(intent) => {
-            state.pending_intent = .Some(intent)
-            match out_resolution.clone() {
-                .Some(resolution) => {
-                    if clot_engine.ResolveOutcome.is_resolved(resolution) {
-                        let backend = clot_engine.ResolveOutcome.backend(resolution)
-                        let quality = clot_engine.ResolveOutcome.quality(resolution)
-                        let target_opt = clot_engine.ResolveOutcome.target(resolution)
-                        state.pending_resolution = .Some(resolution)
-                        match backend {
-                            .Some(backend_kind) => {
-                                state.active_backend = .Some(backend_kind)
-                                state.active_quality = quality
-                                state.active_target = target_opt
-                                let target = match target_opt {
-                                    .Some(value) => value.to_i32(),
-                                    .None => intent_target(intent, soc_i32),
-                                }
-                                let key = AppliedWrite {
-                                    backend: backend_kind_code(backend_kind),
-                                    intent: intent_code(intent),
-                                    target,
-                                    sailing_lower: intent_sailing_lower(intent),
-                                }
-                                let same = match state.last_write {
-                                    .Some(previous) => applied_write_same(previous, key),
-                                    .None => false,
-                                }
-                                if !(state.last_write_ok && same && !out_reexecute) {
-                                    pending = .Some(PendingWrite {
-                                        backend: backend_kind,
-                                        backend_code: key.backend,
-                                        intent,
-                                        intent_code: key.intent,
-                                        target,
-                                        sailing_lower: key.sailing_lower,
-                                        current_soc: soc_i32,
-                                    })
-                                }
-                            },
-                            .None => {
-                                state.active_backend = .None
-                                state.active_quality = clot_engine.EnforcementQuality.None
-                                state.active_target = .None
-                                clear_write_tracking(mut state)
-                            },
+            if intent == clot_engine.ChargeIntent.ReleaseDischarge {
+                // Discharge release is performed by the surface through
+                // edition_release_discharge(), never as a normal backend apply.
+                state.pending_intent = .None
+                state.pending_resolution = out_resolution.clone()
+                match out_resolution.clone() {
+                    .Some(resolution) => {
+                        if clot_engine.ResolveOutcome.is_resolved(resolution) {
+                            state.active_backend =
+                                clot_engine.ResolveOutcome.backend(resolution)
+                            state.active_quality =
+                                clot_engine.ResolveOutcome.quality(resolution)
+                            state.active_target =
+                                clot_engine.ResolveOutcome.target(resolution)
+                        } else {
+                            state.active_backend = .None
+                            state.active_quality = clot_engine.EnforcementQuality.None
+                            state.active_target = .None
                         }
-                    } else {
-                        state.pending_resolution = .Some(resolution)
+                    },
+                    .None => {
+                        state.active_backend = .None
+                        state.active_quality = clot_engine.EnforcementQuality.None
+                        state.active_target = .None
+                    },
+                }
+                clear_write_tracking(mut state)
+            } else {
+                state.pending_intent = .Some(intent)
+                match out_resolution.clone() {
+                    .Some(resolution) => {
+                        if clot_engine.ResolveOutcome.is_resolved(resolution) {
+                            let backend = clot_engine.ResolveOutcome.backend(resolution)
+                            let quality = clot_engine.ResolveOutcome.quality(resolution)
+                            let target_opt = clot_engine.ResolveOutcome.target(resolution)
+                            state.pending_resolution = .Some(resolution)
+                            match backend {
+                                .Some(backend_kind) => {
+                                    state.active_backend = .Some(backend_kind)
+                                    state.active_quality = quality
+                                    state.active_target = target_opt
+                                    let target = match target_opt {
+                                        .Some(value) => value.to_i32(),
+                                        .None => intent_target(intent, soc_i32),
+                                    }
+                                    let key = AppliedWrite {
+                                        backend: backend_kind_code(backend_kind),
+                                        intent: intent_code(intent),
+                                        target,
+                                        sailing_lower: intent_sailing_lower(intent),
+                                    }
+                                    let same = match state.last_write {
+                                        .Some(previous) => applied_write_same(previous, key),
+                                        .None => false,
+                                    }
+                                    if !(state.last_write_ok && same && !out_reexecute) {
+                                        pending = .Some(PendingWrite {
+                                            backend: backend_kind,
+                                            backend_code: key.backend,
+                                            intent,
+                                            intent_code: key.intent,
+                                            target,
+                                            sailing_lower: key.sailing_lower,
+                                            current_soc: soc_i32,
+                                        })
+                                    }
+                                },
+                                .None => {
+                                    state.active_backend = .None
+                                    state.active_quality = clot_engine.EnforcementQuality.None
+                                    state.active_target = .None
+                                    clear_write_tracking(mut state)
+                                },
+                            }
+                        } else {
+                            state.pending_resolution = .Some(resolution)
+                            state.active_backend = .None
+                            state.active_quality = clot_engine.EnforcementQuality.None
+                            state.active_target = .None
+                            clear_write_tracking(mut state)
+                        }
+                    },
+                    .None => {
+                        state.pending_resolution = .None
                         state.active_backend = .None
                         state.active_quality = clot_engine.EnforcementQuality.None
                         state.active_target = .None
                         clear_write_tracking(mut state)
-                    }
-                },
-                .None => {
-                    state.pending_resolution = .None
-                    state.active_backend = .None
-                    state.active_quality = clot_engine.EnforcementQuality.None
-                    state.active_target = .None
-                    clear_write_tracking(mut state)
-                },
+                    },
+                }
             }
         },
         .None => {
@@ -1431,10 +1701,12 @@ pub fn runtime_step(
             clear_write_tracking(mut state)
         },
     }
+    state.release_discharge_pending = release_discharge
     StepResult {
         pending,
         fired: fired_count,
         reexecute: out_reexecute,
+        release_discharge,
     }
 }
 
@@ -1453,6 +1725,16 @@ pub fn runtime_after_write(
         state.last_write_ok = true
         state.active_backend = .Some(write.backend)
         WriteResult { ok: true, next: .None, rc }
+    } else if rc == -20i32 || rc == -21i32 || rc == -22i32 {
+        // C4: partial mutation, uncertain readback/timeout or failed restore.
+        // Never fall back to another backend after an ambiguous mutation.
+        state.last_write = .None
+        state.last_write_ok = false
+        state.engine.writes_suspended_uncertain = true
+        state.pending_intent = .None
+        state.pending_resolution = .None
+        state.last_deferred = .Some(clot_engine.DeferredReason.UncertainWriteRecovery)
+        WriteResult { ok: false, next: .None, rc }
     } else {
         state.last_write = .None
         state.last_write_ok = false
@@ -1508,7 +1790,12 @@ pub fn runtime_after_write(
 
 pub fn runtime_will_sleep(mut state: RuntimeState) -> StepResult {
     if state.terminated {
-        return StepResult { pending: .None, fired: 0u64, reexecute: false }
+        return StepResult {
+            pending: .None,
+            fired: 0u64,
+            reexecute: false,
+            release_discharge: false,
+        }
     }
     let obs = state.last_obs
     state.pending_event = clot_engine.EngineEvent.WillSleep
@@ -1539,8 +1826,10 @@ pub fn runtime_terminate(
     let out_intent = outcome.intent
     let out_resolution = outcome.resolution.clone()
     let out_engine = outcome.engine.clone()
+    let out_release = outcome.release_discharge
 
     state.engine = out_engine
+    state.release_discharge_pending = out_release
     state.last_mode = out_state
     state.last_deferred = out_deferred
     state.last_effective_limit = out_effective
@@ -1558,7 +1847,14 @@ pub fn runtime_terminate(
         .None => 0i32,
     }
     match out_intent {
-        .Some(intent) => match out_resolution {
+        .Some(intent) => {
+            if intent == clot_engine.ChargeIntent.ReleaseDischarge {
+                state.active_backend = .None
+                state.active_quality = clot_engine.EnforcementQuality.None
+                state.active_target = .None
+                return .None
+            }
+            match out_resolution {
             .Some(resolution) => {
                 if clot_engine.ResolveOutcome.is_resolved(resolution) {
                     let backend = clot_engine.ResolveOutcome.backend(resolution)
@@ -1603,6 +1899,7 @@ pub fn runtime_terminate(
                 state.active_target = .None
                 .None
             },
+            }
         },
         .None => {
             state.active_backend = .None
@@ -1637,7 +1934,14 @@ pub struct EngineTelemetry {
 }
 
 pub fn engine_telemetry(state: RuntimeState) -> EngineTelemetry {
-    let effective = state.last_effective_limit
+    let effective = if !state.engine.control_authorized {
+        match state.engine.observed_macos_limit {
+            .Some(observed) => observed,
+            .None => state.last_effective_limit,
+        }
+    } else {
+        state.last_effective_limit
+    }
     let is_pro = state.edition == clot_engine.Edition.Pro
     let sub80 = clot_engine.supports_below_80(state.edition, state.caps)
     let (slider_min, slider_max) = clot_pro.effective_slider_bounds(

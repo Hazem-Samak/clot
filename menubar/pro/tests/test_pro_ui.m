@@ -200,7 +200,7 @@ static void test_basic(void) {
     check(g_preset_buttons[0].tag == 80 && g_preset_buttons[1].tag == 85 &&
           g_preset_buttons[2].tag == 90 && g_preset_buttons[3].tag == 100, @"basic preset tags");
     check([g_mode_headline.stringValue isEqualToString:@"Charging to 80%"], @"basic mode headline");
-    check([g_backend_badge.stringValue containsString:@"PowerUI"], @"basic backend badge");
+    check([g_backend_badge.stringValue isEqualToString:@"PowerUI (macOS setting)"], @"basic backend badge honest");
     check(g_mismatch_banner.hidden, @"basic mismatch banner hidden");
     check(g_helper_banner.hidden && g_helper_banner_button.hidden, @"basic helper banner hidden");
     check(g_discharge_button.hidden, @"basic discharge button hidden");
@@ -225,6 +225,26 @@ static void test_basic(void) {
     [g_controller handlePreset:g_preset_buttons[3]];
     expect_action(CLOT_UI_ACTION_SET_LIMIT, 100, 0, 0, @"basic preset action");
     check([g_limit_readout.stringValue isEqualToString:@"100%"], @"basic preset readout updates");
+
+    // Dragging previews locally without emitting; the intent is sent on release.
+    g_limit_slider.doubleValue = 90.0;
+    reset_action();
+    apply_limit_slider_value(g_limit_slider, YES);
+    check(g_action_calls == 0, @"popover slider drag preview does not emit");
+    check([g_limit_readout.stringValue isEqualToString:@"90%"], @"popover slider preview readout");
+    check([g_settings_limit_readout.stringValue isEqualToString:@"90%"], @"settings slider preview readout");
+    check(g_set.charge_limit == 100, @"popover slider drag does not commit state");
+    apply_limit_slider_value(g_limit_slider, NO);
+    expect_action(CLOT_UI_ACTION_SET_LIMIT, 90, 0, 0, @"popover slider release commits once");
+    check(g_set.charge_limit == 90, @"popover slider release commits state");
+
+    g_settings_limit_slider.doubleValue = 95.0;
+    reset_action();
+    apply_limit_slider_value(g_settings_limit_slider, YES);
+    check(g_action_calls == 0, @"settings slider drag preview does not emit");
+    check([g_settings_limit_readout.stringValue isEqualToString:@"95%"], @"settings slider preview readout local");
+    apply_limit_slider_value(g_settings_limit_slider, NO);
+    expect_action(CLOT_UI_ACTION_SET_LIMIT, 95, 0, 0, @"settings slider release commits once");
 
     // Quick actions.
     reset_action();
@@ -273,6 +293,9 @@ static void test_basic(void) {
     reset_schedule();
     [g_controller handleScheduleSave:g_schedule_save_button];
     expect_schedule(0, 1, 96, 9, 15, 3, 70, 90, @"basic schedule save");
+    check([g_schedule_summary.stringValue containsString:@"Weekdays"],
+          @"schedule summary keeps committed state until Blood validates");
+    clot_pro_ui_update_schedule(0, 1, 96, 9, 15, 3, 70, 90);
     check([g_schedule_summary.stringValue containsString:@"Weekends"], @"schedule summary after save");
     check([g_schedule_summary.stringValue containsString:@"Sailing 70–90%"], @"schedule summary sailing action");
 
@@ -287,8 +310,35 @@ static void test_basic(void) {
     check([g_schedule_summary.stringValue containsString:@"Top Up to 100%"], @"schedule summary top up");
     clot_pro_ui_update_schedule(99, 1, 127, 1, 0, 1, 0, 0);
 
+    // Schedule draft protection: a refresh tick updates committed summaries but
+    // must not clobber the slot currently being edited.
+    g_slot_selector.selectedSegment = 2;
+    [g_controller handleSlotChange:g_slot_selector];
+    clot_pro_ui_update_schedule(2, 1, 127, 7, 30, 1, 0, 0);
+    select_popup_tag(g_schedule_hour_popup, 11);
+    select_popup_tag(g_schedule_action_popup, 0);
+    [g_controller handleScheduleActionChange:g_schedule_action_popup];
+    select_popup_tag(g_schedule_target_popup, 85);
+    check(g_schedule_draft_dirty, @"schedule edit marks draft dirty");
+    clot_pro_ui_update_schedule(2, 1, 31, 6, 15, 1, 0, 0);
+    check([g_schedule_summary.stringValue containsString:@"06:15"], @"refresh updates committed schedule summary");
+    check(selected_tag(g_schedule_hour_popup) == 11, @"refresh preserves draft hour");
+    check(selected_tag(g_schedule_action_popup) == 0, @"refresh preserves draft action");
+    check(selected_tag(g_schedule_target_popup) == 85, @"refresh preserves draft target");
+    check(g_schedule_draft_dirty, @"refresh does not clear draft dirty state");
+    reset_schedule();
+    [g_controller handleScheduleSave:g_schedule_save_button];
+    expect_schedule(2, 1, 127, 11, 30, 0, 85, 0, @"draft schedule save emits draft values");
+    check(!g_schedule_draft_dirty, @"schedule save clears draft dirty");
+    check([g_schedule_summary.stringValue containsString:@"06:15"],
+          @"schedule save does not overwrite committed state before validation");
+    clot_pro_ui_update_schedule(2, 1, 127, 11, 30, 0, 85, 0);
+    check([g_schedule_summary.stringValue containsString:@"11:30"], @"validated schedule push updates summary");
+    check(selected_tag(g_schedule_hour_popup) == 11 && selected_tag(g_schedule_target_popup) == 85,
+          @"validated schedule push reloads editor");
+
     // Telemetry unavailable sentinels and negative battery power.
-    clot_pro_ui_update_telemetry(-1, 0, 0, 1, -1, INT32_MIN, INT32_MIN, -1, -1);
+    clot_pro_ui_update_telemetry(-1, 0, 0, 1, INT32_MIN, INT32_MIN, INT32_MIN, -1, -1);
     check([g_soc_label.stringValue isEqualToString:@"—"], @"unavailable soc");
     check([g_temp_value.stringValue isEqualToString:@"—"], @"unavailable temperature");
     check([g_batt_power_value.stringValue isEqualToString:@"—"], @"unavailable battery power");
@@ -298,6 +348,8 @@ static void test_basic(void) {
     clot_pro_ui_update_telemetry(40, 0, 0, 0, 2850, -6800, -1000, 90, 50);
     check([g_batt_power_value.stringValue isEqualToString:@"-6.8 W"], @"negative battery power formatting");
     check([g_power_label.stringValue isEqualToString:@"On Battery"], @"battery state");
+    clot_pro_ui_update_telemetry(40, 0, 0, 0, -500, -6800, -1000, 90, 50);
+    check([g_temp_value.stringValue isEqualToString:@"-5.0 °C"], @"negative temperature formatting");
 
     // Clamped hint and backend / mode transparency.
     clot_pro_ui_update_engine(CLOT_UI_MODE_IDLE, CLOT_UI_BACKEND_POWERUI, 15,
@@ -317,6 +369,10 @@ static void test_basic(void) {
                               80, 80, 100, 75, 100, 0, 0,
                               CLOT_UI_HELPER_NOT_INSTALLED, 0, 0, 0, 0);
     check([g_backend_badge.stringValue isEqualToString:@"Tahoe SMC (discharge only)"], @"tahoe 27 badge");
+    clot_pro_ui_update_engine(CLOT_UI_MODE_IDLE, CLOT_UI_BACKEND_GOLDENGATE, 15,
+                              80, 80, 100, 75, 100, 0, 0,
+                              CLOT_UI_HELPER_NOT_INSTALLED, 0, 0, 0, 0);
+    check([g_backend_badge.stringValue isEqualToString:@"GoldenGate SMC"], @"goldengate badge");
     clot_pro_ui_update_engine(CLOT_UI_MODE_IDLE, CLOT_UI_BACKEND_PREFERENCES, 15,
                               80, 80, 100, 75, 100, 0, 0,
                               CLOT_UI_HELPER_NOT_INSTALLED, 0, 0, 0, 0);
@@ -327,11 +383,40 @@ static void test_basic(void) {
                               CLOT_UI_HELPER_NOT_INSTALLED, 0, 0, 0, 0);
     check([g_backend_badge.stringValue isEqualToString:@"No active backend"], @"no backend badge");
 
+    // Observation-only startup mode: clear banner and explicit authorization.
+    clot_pro_ui_update_engine(CLOT_UI_MODE_OBSERVING, CLOT_UI_BACKEND_TAHOE, 27,
+                              80, 80, 100, 75, 100, 0, 0,
+                              CLOT_UI_HELPER_NOT_INSTALLED, 0, 0, 0, 0);
+    check([g_mode_headline.stringValue isEqualToString:@"Observing macOS Limit"], @"observing headline");
+    check(!g_control_banner.hidden &&
+          [g_control_banner.stringValue isEqualToString:@"Observing macOS Limit"], @"observing banner");
+    check(!g_control_action_button.hidden &&
+          [g_control_action_button.title isEqualToString:@"Enable Charge Control"],
+          @"observing authorize button title");
+    reset_action();
+    [g_controller handleControlAction:g_control_action_button];
+    expect_action(CLOT_UI_ACTION_AUTHORIZE_CONTROL, 0, 0, 0, @"observing authorize action");
+
+    // Suspended recovery mode: mismatch-storm recovery banner.
+    clot_pro_ui_update_engine(CLOT_UI_MODE_SUSPENDED, CLOT_UI_BACKEND_TAHOE, 27,
+                              80, 80, 100, 75, 100, 0, 1,
+                              CLOT_UI_HELPER_NOT_INSTALLED, 0, 0, 0, 0);
+    check(!g_control_banner.hidden &&
+          [g_control_banner.stringValue isEqualToString:@"Charging writes paused — review settings"],
+          @"suspended recovery banner");
+    check(!g_control_action_button.hidden &&
+          [g_control_action_button.title isEqualToString:@"Resume Control"],
+          @"suspended resume button title");
+    reset_action();
+    [g_controller handleControlAction:g_control_action_button];
+    expect_action(CLOT_UI_ACTION_ACKNOWLEDGE_RECOVERY, 0, 0, 0, @"suspended recovery acknowledge action");
+
     clot_pro_ui_update_telemetry(80, 1, 1, 0, 3800, 14200, 5000, 97, 132);
     clot_pro_ui_update_engine(CLOT_UI_MODE_HEAT_PROTECT, CLOT_UI_BACKEND_POWERUI, 15,
                               80, 80, 100, 75, 100, 0, 1,
                               CLOT_UI_HELPER_NOT_INSTALLED, 0, 0, 0, 0);
     check([g_mode_headline.stringValue isEqualToString:@"Heat Protection · 38°C"], @"heat headline");
+    check(g_control_banner.hidden && g_control_action_button.hidden, @"control banner hidden outside observing/suspended");
     check(!g_mismatch_banner.hidden && [g_mismatch_banner.stringValue containsString:@"mismatch storm"],
           @"mismatch storm banner");
     clot_pro_ui_update_engine(CLOT_UI_MODE_CALIBRATION, CLOT_UI_BACKEND_POWERUI, 15,
@@ -417,6 +502,9 @@ static void test_pro(void) {
     check([g_cap_led_label.stringValue isEqualToString:@"Available"], @"cap led");
     check(g_led_control.enabled && g_led_control.selectedSegment == 2, @"led control state");
     check([g_sailing_lower_label.stringValue isEqualToString:@"Resume at 60%"], @"pro sailing lower");
+    check(g_sailing_delta_slider.maxValue == 80.0, @"pro sailing delta max 80");
+    check(g_limit_slider.continuous && g_settings_limit_slider.continuous,
+          @"limit sliders deliver drag preview events");
     check_all_layout(@"pro");
 
     // Calibration progress.
@@ -442,6 +530,15 @@ static void test_pro(void) {
     reset_action();
     [g_controller handleDischarge:g_discharge_button];
     expect_action(CLOT_UI_ACTION_TOGGLE_DISCHARGE, 25, 0, 0, @"pro discharge action falls back to floor");
+
+    // An active discharge can only be stopped; never start a new manual discharge.
+    clot_pro_ui_update_engine(CLOT_UI_MODE_DISCHARGING, CLOT_UI_BACKEND_TAHOE, 27,
+                              75, 20, 100, 60, 70, 0, 0,
+                              CLOT_UI_HELPER_REQUIRES_APPROVAL, 0, 0, 1, 0);
+    check([g_discharge_button.title isEqualToString:@"Stop Discharge"], @"pro stop discharge title");
+    reset_action();
+    [g_controller handleDischarge:g_discharge_button];
+    expect_action(CLOT_UI_ACTION_STOP_DISCHARGE, 0, 0, 0, @"pro explicit stop discharge action");
 
     g_allow_below_switch.state = NSControlStateValueOff;
     reset_action();
@@ -472,6 +569,12 @@ static void test_pro(void) {
     expect_action(CLOT_UI_ACTION_SET_SAILING, 1, 20, 0, @"pro sailing delta");
     check([g_sailing_delta_readout.stringValue isEqualToString:@"20%"], @"pro sailing delta readout");
     check([g_sailing_lower_label.stringValue isEqualToString:@"Resume at 55%"], @"pro sailing lower updates");
+    g_sailing_delta_slider.doubleValue = 80.0;
+    reset_action();
+    [g_controller handleSailingDelta:g_sailing_delta_slider];
+    expect_action(CLOT_UI_ACTION_SET_SAILING, 1, 80, 0, @"pro sailing delta clamps to 80");
+    check([g_sailing_delta_readout.stringValue isEqualToString:@"80%"], @"pro sailing delta 80 readout");
+    check([g_sailing_lower_label.stringValue isEqualToString:@"Resume at 20%"], @"pro sailing lower supports 20–100%");
 
     g_auto_discharge_switch.state = NSControlStateValueOn;
     reset_action();
@@ -537,6 +640,9 @@ static void test_pro(void) {
     reset_schedule();
     [g_controller handleScheduleSave:g_schedule_save_button];
     expect_schedule(0, 1, 127, 6, 0, 3, 70, 90, @"pro schedule save sailing");
+    check([g_schedule_summary.stringValue containsString:@"Discharge to 25%"],
+          @"pro schedule save keeps committed summary until validated");
+    clot_pro_ui_update_schedule(0, 1, 127, 6, 0, 3, 70, 90);
     check([g_schedule_summary.stringValue containsString:@"Sailing 70–90%"], @"pro schedule summary sailing");
 
     g_slot_selector.selectedSegment = 4;
@@ -556,6 +662,9 @@ static void test_pro(void) {
                               CLOT_UI_HELPER_DISCONNECTED, 0, 0, 0, 0);
     check(!g_helper_banner.hidden, @"helper banner visible when disconnected");
     check([g_helper_primary_button.title isEqualToString:@"Reconnect"], @"helper disconnected title");
+    reset_action();
+    [g_controller handleHelperPrimary:g_helper_primary_button];
+    expect_action(CLOT_UI_ACTION_RECONNECT_HELPER, 0, 0, 0, @"pro helper reconnect action");
     clot_pro_ui_update_engine(CLOT_UI_MODE_IDLE, CLOT_UI_BACKEND_TAHOE, 27,
                               75, 20, 100, 60, 70, 0, 0,
                               CLOT_UI_HELPER_UNSUPPORTED, 0, 0, 0, 0);

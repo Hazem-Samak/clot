@@ -363,6 +363,7 @@ Package {
             "clotPercentageSwitch:",
             "clotDetailsSwitch:",
             "clotLoginSwitch:",
+            "clotKeepAwakeSwitch:",
             "clotDone:",
             "clotPalette:",
             "clotWindowKey:",

@@ -33,6 +33,42 @@ int clot_smc_is_key_allowed(uint32_t key) {
     return 0;
 }
 
+int clot_smc_key_format_valid(uint32_t key, uint32_t type, uint32_t size) {
+    int is_ui8 = (type == CLOT_SMC_KEY('u', 'i', '8', ' ')) ? 1 : 0;
+    int is_ui16 = (type == CLOT_SMC_KEY('u', 'i', '1', '6')) ? 1 : 0;
+    int is_ui32 = (type == CLOT_SMC_KEY('u', 'i', '3', '2')) ? 1 : 0;
+    int is_hex = (type == CLOT_SMC_KEY('h', 'e', 'x', '_')) ? 1 : 0;
+    int is_flag = (type == CLOT_SMC_KEY('f', 'l', 'a', 'g')) ? 1 : 0;
+
+    if (key == CLOT_SMC_KEY('b', 'f', 'D', '0') ||
+        key == CLOT_SMC_KEY('b', 'f', 'E', '0')) {
+        return (size == 1 || size == 2) &&
+                       (is_ui8 || is_ui16 || is_hex)
+                   ? 1
+                   : 0;
+    }
+    if (key == CLOT_SMC_KEY('b', 'f', 'F', '0') ||
+        key == CLOT_SMC_KEY('C', 'H', '0', 'B') ||
+        key == CLOT_SMC_KEY('C', 'H', '0', 'C') ||
+        key == CLOT_SMC_KEY('C', 'H', '0', 'I') ||
+        key == CLOT_SMC_KEY('C', 'H', 'I', 'E') ||
+        key == CLOT_SMC_KEY('A', 'C', 'L', 'C') ||
+        key == CLOT_SMC_KEY('B', 'C', 'L', 'M') ||
+        key == CLOT_SMC_KEY('B', 'U', 'I', 'C')) {
+        return size == 1 && (is_ui8 || is_hex || is_flag) ? 1 : 0;
+    }
+    if (key == CLOT_SMC_KEY('C', 'H', 'T', 'E')) {
+        if (size == 1 && (is_ui8 || is_hex || is_flag)) {
+            return 1;
+        }
+        if (size == 4 && (is_ui32 || is_hex)) {
+            return 1;
+        }
+        return 0;
+    }
+    return 0;
+}
+
 // ---------------------------------------------------------------------------
 // Production IOKit transport (AppleSMC)
 // ---------------------------------------------------------------------------
@@ -244,6 +280,24 @@ static ClotSmcResetEntry *clot_smc_find_reset(ClotSmcContext *ctx,
     return NULL;
 }
 
+static void clot_smc_remove_reset_entry(ClotSmcContext *ctx, uint32_t key) {
+    size_t i = 0;
+    while (i < ctx->reset_count) {
+        if (ctx->reset_entries[i].key == key) {
+            size_t j = i;
+            while (j + 1 < ctx->reset_count) {
+                ctx->reset_entries[j] = ctx->reset_entries[j + 1];
+                j += 1;
+            }
+            ctx->reset_count -= 1;
+            memset(&ctx->reset_entries[ctx->reset_count], 0,
+                   sizeof(ClotSmcResetEntry));
+            return;
+        }
+        i += 1;
+    }
+}
+
 int clot_smc_write_raw(ClotSmcContext *ctx, uint32_t key,
                        const uint8_t *bytes, uint32_t size) {
     if (!ctx || !bytes) {
@@ -260,6 +314,7 @@ int clot_smc_write_raw(ClotSmcContext *ctx, uint32_t key,
         return rc;
     }
 
+    int added_entry = 0;
     if (!clot_smc_find_reset(ctx, key)) {
         if (ctx->reset_count >= CLOT_SMC_MAX_RESET_KEYS) {
             return CLOT_SMC_ERR_RESET_FULL;
@@ -277,9 +332,15 @@ int clot_smc_write_raw(ClotSmcContext *ctx, uint32_t key,
         entry.size = saved_size;
         ctx->reset_entries[ctx->reset_count] = entry;
         ctx->reset_count += 1;
+        added_entry = 1;
     }
 
-    return clot_smc_write_no_capture(ctx, key, bytes, size);
+    int write_rc = clot_smc_write_no_capture(ctx, key, bytes, size);
+    if (write_rc != CLOT_SMC_OK && added_entry) {
+        // The write did not take effect; do not retain a spurious entry.
+        clot_smc_remove_reset_entry(ctx, key);
+    }
+    return write_rc;
 }
 
 int clot_smc_restore_all(ClotSmcContext *ctx) {
@@ -291,22 +352,141 @@ int clot_smc_restore_all(ClotSmcContext *ctx) {
     }
     int rc = clot_smc_open(ctx);
     if (rc != CLOT_SMC_OK) {
-        return rc;
+        return CLOT_SMC_ERR_RESTORE_FAILED;
     }
-    int first_error = CLOT_SMC_OK;
+    int any_failed = 0;
+    int verified[CLOT_SMC_MAX_RESET_KEYS];
+    memset(verified, 0, sizeof(verified));
     size_t count = ctx->reset_count;
     size_t i = count;
     while (i > 0) {
         ClotSmcResetEntry *entry = &ctx->reset_entries[i - 1];
         int write_rc = clot_smc_write_no_capture(ctx, entry->key,
                                                  entry->bytes, entry->size);
-        if (write_rc != CLOT_SMC_OK && first_error == CLOT_SMC_OK) {
-            first_error = write_rc;
+        int ok = 0;
+        if (write_rc == CLOT_SMC_OK) {
+            uint8_t read_bytes[CLOT_SMC_MAX_DATA_BYTES];
+            uint32_t read_size = 0;
+            uint32_t read_type = 0;
+            int read_rc = clot_smc_read_raw(ctx, entry->key, read_bytes,
+                                            &read_size, &read_type);
+            if (read_rc == CLOT_SMC_OK && read_size == entry->size &&
+                memcmp(read_bytes, entry->bytes, entry->size) == 0) {
+                ok = 1;
+            }
+        }
+        verified[i - 1] = ok;
+        if (!ok) {
+            any_failed = 1;
         }
         i -= 1;
     }
-    memset(ctx->reset_entries, 0, sizeof(ctx->reset_entries));
-    ctx->reset_count = 0;
+    // Keep only entries that were not restored and verified, compacted in
+    // their original order so original bytes are never destroyed.
+    size_t write_idx = 0;
+    size_t read_idx = 0;
+    while (read_idx < count) {
+        if (!verified[read_idx]) {
+            if (write_idx != read_idx) {
+                ctx->reset_entries[write_idx] = ctx->reset_entries[read_idx];
+            }
+            write_idx += 1;
+        }
+        read_idx += 1;
+    }
+    size_t remaining = write_idx;
+    while (write_idx < CLOT_SMC_MAX_RESET_KEYS) {
+        memset(&ctx->reset_entries[write_idx], 0,
+               sizeof(ClotSmcResetEntry));
+        write_idx += 1;
+    }
+    ctx->reset_count = remaining;
+    return any_failed ? CLOT_SMC_ERR_RESTORE_FAILED : CLOT_SMC_OK;
+}
+
+int clot_smc_release_discharge(ClotSmcContext *ctx) {
+    if (!ctx) {
+        return CLOT_SMC_ERR_INVALID_ARGUMENT;
+    }
+    int open_rc = clot_smc_open(ctx);
+    if (open_rc != CLOT_SMC_OK) {
+        return open_rc;
+    }
+    const uint32_t keys[3] = {
+        CLOT_SMC_KEY('C', 'H', '0', 'I'),
+        CLOT_SMC_KEY('C', 'H', 'I', 'E'),
+        CLOT_SMC_KEY('b', 'f', 'F', '0'),
+    };
+    int first_error = CLOT_SMC_OK;
+    size_t i = 0;
+    while (i < 3) {
+        uint32_t key = keys[i];
+        ClotSmcResetEntry *entry = clot_smc_find_reset(ctx, key);
+        if (!entry && key == CLOT_SMC_KEY('b', 'f', 'F', '0')) {
+            // bfF0 is only released when it was captured for discharge.
+            i += 1;
+            continue;
+        }
+        uint8_t target[CLOT_SMC_MAX_DATA_BYTES];
+        memset(target, 0, sizeof(target));
+        uint32_t target_size = 0;
+        if (entry) {
+            memcpy(target, entry->bytes, entry->size);
+            target_size = entry->size;
+        } else {
+            uint8_t current[CLOT_SMC_MAX_DATA_BYTES];
+            uint32_t current_size = 0;
+            uint32_t current_type = 0;
+            int read_rc = clot_smc_read_raw(ctx, key, current, &current_size,
+                                            &current_type);
+            if (read_rc != CLOT_SMC_OK) {
+                if (read_rc == CLOT_SMC_ERR_RESULT) {
+                    // Key is not present on this backend.
+                    i += 1;
+                    continue;
+                }
+                if (first_error == CLOT_SMC_OK) {
+                    first_error = read_rc;
+                }
+                i += 1;
+                continue;
+            }
+            if (!clot_smc_key_format_valid(key, current_type, current_size)) {
+                if (first_error == CLOT_SMC_OK) {
+                    first_error = CLOT_SMC_ERR_UNSUPPORTED_SIZE;
+                }
+                i += 1;
+                continue;
+            }
+            target_size = current_size;
+        }
+        int write_rc =
+            clot_smc_write_no_capture(ctx, key, target, target_size);
+        if (write_rc != CLOT_SMC_OK) {
+            if (first_error == CLOT_SMC_OK) {
+                first_error = write_rc;
+            }
+            i += 1;
+            continue;
+        }
+        uint8_t verify[CLOT_SMC_MAX_DATA_BYTES];
+        uint32_t verify_size = 0;
+        uint32_t verify_type = 0;
+        int read_rc = clot_smc_read_raw(ctx, key, verify, &verify_size,
+                                        &verify_type);
+        if (read_rc != CLOT_SMC_OK || verify_size != target_size ||
+            memcmp(verify, target, target_size) != 0) {
+            if (first_error == CLOT_SMC_OK) {
+                first_error = CLOT_SMC_ERR_UNCERTAIN;
+            }
+            i += 1;
+            continue;
+        }
+        if (entry) {
+            clot_smc_remove_reset_entry(ctx, key);
+        }
+        i += 1;
+    }
     return first_error;
 }
 
@@ -324,6 +504,9 @@ static int clot_smc_write_int(ClotSmcContext *ctx, uint32_t key, int value) {
     int rc = clot_smc_read_raw(ctx, key, existing, &size, &type);
     if (rc != CLOT_SMC_OK) {
         return rc;
+    }
+    if (!clot_smc_key_format_valid(key, type, size)) {
+        return CLOT_SMC_ERR_UNSUPPORTED_SIZE;
     }
     uint32_t v = (uint32_t)value;
     uint8_t bytes[4];
@@ -347,7 +530,22 @@ static int clot_smc_write_int(ClotSmcContext *ctx, uint32_t key, int value) {
     } else {
         return CLOT_SMC_ERR_UNSUPPORTED_SIZE;
     }
-    return clot_smc_write_raw(ctx, key, bytes, size);
+    rc = clot_smc_write_raw(ctx, key, bytes, size);
+    if (rc != CLOT_SMC_OK) {
+        return rc;
+    }
+    // Independent readback verification: a transport-successful write that
+    // cannot be confirmed is an uncertain mutation, never success.
+    uint8_t verify[CLOT_SMC_MAX_DATA_BYTES];
+    uint32_t verify_size = 0;
+    uint32_t verify_type = 0;
+    int read_rc = clot_smc_read_raw(ctx, key, verify, &verify_size,
+                                    &verify_type);
+    if (read_rc != CLOT_SMC_OK || verify_size != size ||
+        memcmp(verify, bytes, size) != 0) {
+        return CLOT_SMC_ERR_UNCERTAIN;
+    }
+    return CLOT_SMC_OK;
 }
 
 // ---------------------------------------------------------------------------
@@ -362,10 +560,14 @@ static int clot_smc_probe_key(ClotSmcContext *ctx, uint32_t key) {
     if (rc != CLOT_SMC_OK) {
         return 0;
     }
-    if (size != 1 && size != 2 && size != 4) {
+    return clot_smc_key_format_valid(key, type, size);
+}
+
+int clot_smc_probe_magsafe_led(ClotSmcContext *ctx) {
+    if (!ctx) {
         return 0;
     }
-    return 1;
+    return clot_smc_probe_key(ctx, CLOT_SMC_KEY('A', 'C', 'L', 'C'));
 }
 
 int clot_smc_probe_goldengate(ClotSmcContext *ctx) {
@@ -417,6 +619,67 @@ int clot_smc_probe_tahoe(ClotSmcContext *ctx, int macos_major) {
 }
 
 // ---------------------------------------------------------------------------
+// Multi-key write sequencing with rollback
+// ---------------------------------------------------------------------------
+
+// Restores the keys successfully written earlier in the same apply operation
+// from the reset table, verifying each rollback. Verified entries are removed
+// from the reset table; failed rollbacks retain their entries.
+static void clot_smc_rollback_written(ClotSmcContext *ctx,
+                                      const uint32_t *keys, size_t count) {
+    size_t i = count;
+    while (i > 0) {
+        uint32_t key = keys[i - 1];
+        ClotSmcResetEntry *entry = clot_smc_find_reset(ctx, key);
+        if (entry) {
+            uint32_t size = entry->size;
+            uint8_t bytes[CLOT_SMC_MAX_DATA_BYTES];
+            memcpy(bytes, entry->bytes, size);
+            int write_rc = clot_smc_write_no_capture(ctx, key, bytes, size);
+            if (write_rc == CLOT_SMC_OK) {
+                uint8_t verify[CLOT_SMC_MAX_DATA_BYTES];
+                uint32_t verify_size = 0;
+                uint32_t verify_type = 0;
+                int read_rc = clot_smc_read_raw(ctx, key, verify,
+                                                &verify_size, &verify_type);
+                if (read_rc == CLOT_SMC_OK && verify_size == size &&
+                    memcmp(verify, bytes, size) == 0) {
+                    clot_smc_remove_reset_entry(ctx, key);
+                }
+            }
+        }
+        i -= 1;
+    }
+}
+
+static int clot_smc_apply_write_sequence(ClotSmcContext *ctx,
+                                         const uint32_t *keys,
+                                         const int *values, size_t count) {
+    uint32_t written[8];
+    size_t written_count = 0;
+    size_t i = 0;
+    while (i < count) {
+        int rc = clot_smc_write_int(ctx, keys[i], values[i]);
+        if (rc == CLOT_SMC_OK) {
+            if (written_count < sizeof(written) / sizeof(written[0])) {
+                written[written_count] = keys[i];
+                written_count += 1;
+            }
+            i += 1;
+            continue;
+        }
+        int uncertain = (rc == CLOT_SMC_ERR_UNCERTAIN) ? 1 : 0;
+        if (written_count > 0) {
+            clot_smc_rollback_written(ctx, written, written_count);
+            return uncertain ? CLOT_SMC_ERR_UNCERTAIN
+                             : CLOT_SMC_ERR_PARTIAL_MUTATION;
+        }
+        return rc;
+    }
+    return CLOT_SMC_OK;
+}
+
+// ---------------------------------------------------------------------------
 // GoldenGate SMC backend (bfD0 upper, bfE0 lower, bfF0 activation)
 // ---------------------------------------------------------------------------
 
@@ -464,19 +727,13 @@ int clot_smc_apply_goldengate(ClotSmcContext *ctx, int intent, int target,
         return CLOT_SMC_ERR_UNSUPPORTED_INTENT;
     }
 
-    int rc = clot_smc_write_int(ctx, CLOT_SMC_KEY('b', 'f', 'D', '0'), upper);
-    if (rc != CLOT_SMC_OK) {
-        return rc;
-    }
-    rc = clot_smc_write_int(ctx, CLOT_SMC_KEY('b', 'f', 'E', '0'), lower);
-    if (rc != CLOT_SMC_OK) {
-        return rc;
-    }
-    rc = clot_smc_write_int(ctx, CLOT_SMC_KEY('b', 'f', 'F', '0'), activation);
-    if (rc != CLOT_SMC_OK) {
-        return rc;
-    }
-    return CLOT_SMC_OK;
+    const uint32_t keys[3] = {
+        CLOT_SMC_KEY('b', 'f', 'D', '0'),
+        CLOT_SMC_KEY('b', 'f', 'E', '0'),
+        CLOT_SMC_KEY('b', 'f', 'F', '0'),
+    };
+    int values[3] = {upper, lower, activation};
+    return clot_smc_apply_write_sequence(ctx, keys, values, 3);
 }
 
 // ---------------------------------------------------------------------------
@@ -489,30 +746,27 @@ static int clot_smc_apply_tahoe_writes(ClotSmcContext *ctx, int intent,
         (intent == CLOT_INTENT_HOLD || intent == CLOT_INTENT_DISCHARGE) ? 1
                                                                        : 0;
     int discharge = (intent == CLOT_INTENT_DISCHARGE) ? 1 : 0;
-    int rc = CLOT_SMC_OK;
+    uint32_t keys[5];
+    int values[5];
+    size_t count = 0;
     if (include_charge_keys) {
-        rc = clot_smc_write_int(ctx, CLOT_SMC_KEY('C', 'H', '0', 'B'), inhibit);
-        if (rc != CLOT_SMC_OK) {
-            return rc;
-        }
-        rc = clot_smc_write_int(ctx, CLOT_SMC_KEY('C', 'H', '0', 'C'), inhibit);
-        if (rc != CLOT_SMC_OK) {
-            return rc;
-        }
-        rc = clot_smc_write_int(ctx, CLOT_SMC_KEY('C', 'H', 'T', 'E'), inhibit);
-        if (rc != CLOT_SMC_OK) {
-            return rc;
-        }
+        keys[count] = CLOT_SMC_KEY('C', 'H', '0', 'B');
+        values[count] = inhibit;
+        count += 1;
+        keys[count] = CLOT_SMC_KEY('C', 'H', '0', 'C');
+        values[count] = inhibit;
+        count += 1;
+        keys[count] = CLOT_SMC_KEY('C', 'H', 'T', 'E');
+        values[count] = inhibit;
+        count += 1;
     }
-    rc = clot_smc_write_int(ctx, CLOT_SMC_KEY('C', 'H', '0', 'I'), discharge);
-    if (rc != CLOT_SMC_OK) {
-        return rc;
-    }
-    rc = clot_smc_write_int(ctx, CLOT_SMC_KEY('C', 'H', 'I', 'E'), discharge);
-    if (rc != CLOT_SMC_OK) {
-        return rc;
-    }
-    return CLOT_SMC_OK;
+    keys[count] = CLOT_SMC_KEY('C', 'H', '0', 'I');
+    values[count] = discharge;
+    count += 1;
+    keys[count] = CLOT_SMC_KEY('C', 'H', 'I', 'E');
+    values[count] = discharge;
+    count += 1;
+    return clot_smc_apply_write_sequence(ctx, keys, values, count);
 }
 
 int clot_smc_apply_tahoe(ClotSmcContext *ctx, int macos_major, int intent,

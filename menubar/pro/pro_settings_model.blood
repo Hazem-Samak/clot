@@ -33,7 +33,7 @@ pub const PRO_BASIC_SLIDER_MIN: u8 = 80u8
 
 /// Sailing delta bounds and the hard lower floor.
 pub const PRO_SAILING_DELTA_MIN: u8 = 5u8
-pub const PRO_SAILING_DELTA_MAX: u8 = 50u8
+pub const PRO_SAILING_DELTA_MAX: u8 = 80u8
 pub const PRO_SAILING_DELTA_DEFAULT: u8 = 5u8
 pub const PRO_SAILING_FLOOR: u8 = 20u8
 
@@ -415,7 +415,7 @@ pub struct ProScheduleRule {
 }
 
 /// Validates action payloads. Sailing requires a 20..=95 lower threshold, a
-/// 50..=100 upper threshold and at least a five-point gap.
+/// 50..=100 upper threshold and at least a five-point gap (delta up to 80).
 pub fn schedule_action_valid(action: ProScheduleAction) -> bool {
     match action {
         ProScheduleAction.SetLimit(limit) => {

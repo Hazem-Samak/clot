@@ -24,6 +24,7 @@ priv fn surface_status(p: Platform) -> (BatteryReading, str, str) {
 priv fn start_surface(_ptr: std.ffi.Ptr<u8>) {}
 priv fn record_alerts(mut _s: Surface, _reading: BatteryReading, _stale: bool) {}
 
+priv fn surface_will_sleep(_p_ptr: std.ffi.Ptr<u8>) {}
 priv fn reset_after_wake(mut _s: Surface) {}
 priv fn record_surface(mut _s: Surface, _observed: u64, _wall: u64, _reading: BatteryReading) {}
 

@@ -6,6 +6,7 @@
 
 #import "clot_powerui.h"
 
+#import <CoreFoundation/CoreFoundation.h>
 #import <Foundation/Foundation.h>
 #import <dlfcn.h>
 #import <limits.h>
@@ -61,72 +62,124 @@ void clot_powerui_set_macos_major_override(int32_t major) {
     g_macos_override = major > 0 ? major : 0;
 }
 
-static int powerui_check_method(Class cls, const char *name,
-                                unsigned int expected_args,
-                                BOOL class_method, BOOL object_return) {
+// Compare the decomposed Objective-C types (return type and each argument
+// type) exactly, matching menubar/experimental/panel/powerui.blood.
+static int powerui_method_matches(Method method, const char *result,
+                                  const char *const args[],
+                                  unsigned int arg_count) {
+    if (!method || !result || !args) {
+        return 0;
+    }
+    if (method_getNumberOfArguments(method) != arg_count) {
+        return 0;
+    }
+    if (!method_getTypeEncoding(method)) {
+        return 0;
+    }
+    char ret[64];
+    ret[0] = '\0';
+    method_getReturnType(method, ret, sizeof(ret));
+    if (strcmp(ret, result) != 0) {
+        return 0;
+    }
+    unsigned int i = 0;
+    while (i < arg_count) {
+        char arg[64];
+        arg[0] = '\0';
+        method_getArgumentType(method, i, arg, sizeof(arg));
+        if (strcmp(arg, args[i]) != 0) {
+            return 0;
+        }
+        i += 1;
+    }
+    return 1;
+}
+
+static int powerui_check_required(Class cls, const char *name,
+                                  BOOL class_method, const char *result,
+                                  const char *const args[],
+                                  unsigned int arg_count) {
     SEL sel = sel_registerName(name);
+    if (!sel) {
+        return 0;
+    }
     Method method = class_method ? class_getClassMethod(cls, sel)
                                  : class_getInstanceMethod(cls, sel);
-    if (!method) {
+    return powerui_method_matches(method, result, args, arg_count);
+}
+
+static int powerui_check_enable_methods(Class cls) {
+    SEL enable_sel = sel_registerName("enableMCL");
+    Method enable = class_getInstanceMethod(cls, enable_sel);
+    if (enable) {
+        static const char *const args[] = {"@", ":"};
+        if (!powerui_method_matches(enable, "v", args, 2) &&
+            !powerui_method_matches(enable, "B", args, 2)) {
+            return 0;
+        }
+    }
+    SEL enable_error_sel = sel_registerName("enableMCLWithError:");
+    Method enable_error = class_getInstanceMethod(cls, enable_error_sel);
+    if (enable_error) {
+        static const char *const args[] = {"@", ":", "^@"};
+        if (!powerui_method_matches(enable_error, "B", args, 3)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+int clot_powerui_verify_class(Class cls) {
+    if (!cls) {
         return 0;
     }
-    if (method_getNumberOfArguments(method) != expected_args) {
+    static const char *const args_alloc[] = {"@", ":"};
+    if (!powerui_check_required(cls, "alloc", YES, "@", args_alloc, 2)) {
         return 0;
     }
-    const char *encoding = method_getTypeEncoding(method);
-    if (!encoding || encoding[0] == '\0' || encoding[0] == 'v') {
+    static const char *const args_init[] = {"@", ":", "@"};
+    if (!powerui_check_required(cls, "initWithClientName:", NO, "@",
+                                args_init, 3)) {
         return 0;
     }
-    if (object_return && encoding[0] != '@') {
+    static const char *const args_self[] = {"@", ":"};
+    if (!powerui_check_required(cls, "isMCLSupported", NO, "B", args_self,
+                                2)) {
+        return 0;
+    }
+    static const char *const args_error[] = {"@", ":", "^@"};
+    if (!powerui_check_required(cls, "availableChargeLimitsWithError:", NO,
+                                "@", args_error, 3)) {
+        return 0;
+    }
+    if (!powerui_check_required(cls, "isMCLCurrentlyEnabled:", NO, "Q",
+                                args_error, 3)) {
+        return 0;
+    }
+    if (!powerui_check_required(cls, "getMCLLimitWithError:", NO, "C",
+                                args_error, 3)) {
+        return 0;
+    }
+    static const char *const args_set[] = {"@", ":", "C", "^@"};
+    if (!powerui_check_required(cls, "setMCLLimit:error:", NO, "B",
+                                args_set, 4)) {
+        return 0;
+    }
+    if (!powerui_check_enable_methods(cls)) {
         return 0;
     }
     return 1;
 }
 
-static int powerui_verify_class(Class cls) {
+static ClotPowerUIClientProxy *powerui_create_client(Class cls) {
     if (!cls) {
-        return 0;
+        return nil;
     }
-    // alloc (class method, object return)
-    if (!powerui_check_method(cls, "alloc", 2, YES, YES)) {
-        return 0;
+    id allocated = [cls alloc];
+    if (!allocated) {
+        return nil;
     }
-    // initWithClientName: (self, _cmd, name)
-    if (!powerui_check_method(cls, "initWithClientName:", 3, NO, YES)) {
-        return 0;
-    }
-    // isMCLSupported (self, _cmd)
-    if (!powerui_check_method(cls, "isMCLSupported", 2, NO, NO)) {
-        return 0;
-    }
-    // availableChargeLimitsWithError: (self, _cmd, error)
-    if (!powerui_check_method(cls, "availableChargeLimitsWithError:", 3, NO,
-                              YES)) {
-        return 0;
-    }
-    // isMCLCurrentlyEnabled: (self, _cmd, error)
-    if (!powerui_check_method(cls, "isMCLCurrentlyEnabled:", 3, NO, NO)) {
-        return 0;
-    }
-    // getMCLLimitWithError: (self, _cmd, error)
-    if (!powerui_check_method(cls, "getMCLLimitWithError:", 3, NO, NO)) {
-        return 0;
-    }
-    // setMCLLimit:error: (self, _cmd, limit, error)
-    if (!powerui_check_method(cls, "setMCLLimit:error:", 4, NO, NO)) {
-        return 0;
-    }
-    // Optional enableMCL / enableMCLWithError:.
-    Method enable = class_getInstanceMethod(cls, sel_registerName("enableMCL"));
-    if (enable && method_getNumberOfArguments(enable) != 2) {
-        return 0;
-    }
-    Method enable_error = class_getInstanceMethod(
-        cls, sel_registerName("enableMCLWithError:"));
-    if (enable_error && method_getNumberOfArguments(enable_error) != 3) {
-        return 0;
-    }
-    return 1;
+    return [(ClotPowerUIClientProxy *)allocated initWithClientName:@"Clot"];
 }
 
 static int powerui_ensure_loaded(void) {
@@ -150,13 +203,11 @@ static int powerui_ensure_loaded(void) {
     if (!cls) {
         cls = NSClassFromString(@"PowerUISmartChargeClient");
     }
-    if (!cls || !powerui_verify_class(cls)) {
+    if (!cls || !clot_powerui_verify_class(cls)) {
         dlclose(handle);
         return CLOT_POWERUI_ERR_UNAVAILABLE;
     }
-    id allocated = [cls alloc];
-    ClotPowerUIClientProxy *client =
-        [(ClotPowerUIClientProxy *)allocated initWithClientName:@"Clot"];
+    ClotPowerUIClientProxy *client = powerui_create_client(cls);
     if (!client) {
         dlclose(handle);
         return CLOT_POWERUI_ERR_UNAVAILABLE;
@@ -182,20 +233,30 @@ static int powerui_prod_is_supported(void *ctx) {
     return [client isMCLSupported] ? 1 : 0;
 }
 
+static int powerui_read_enabled(ClotPowerUIClientProxy *client,
+                                int *out_enabled) {
+    if (!client || !out_enabled) {
+        return CLOT_POWERUI_ERR_UNAVAILABLE;
+    }
+    NSError *error = nil;
+    NSUInteger enabled = [client isMCLCurrentlyEnabled:&error];
+    if (error) {
+        return CLOT_POWERUI_ERR_UNAVAILABLE;
+    }
+    if (enabled > 1u) {
+        return CLOT_POWERUI_ERR_UNAVAILABLE;
+    }
+    *out_enabled = (enabled == 1u) ? 1 : 0;
+    return 0;
+}
+
 static int powerui_prod_is_enabled(void *ctx, int *out_enabled) {
     (void)ctx;
     if (!out_enabled || powerui_ensure_loaded() != CLOT_POWERUI_OK) {
         return -1;
     }
-    ClotPowerUIClientProxy *client =
-        (ClotPowerUIClientProxy *)g_powerui_client;
-    NSError *error = nil;
-    NSUInteger enabled = [client isMCLCurrentlyEnabled:&error];
-    if (error) {
-        return -1;
-    }
-    *out_enabled = (enabled == 1u) ? 1 : 0;
-    return 0;
+    return powerui_read_enabled((ClotPowerUIClientProxy *)g_powerui_client,
+                                out_enabled);
 }
 
 static int powerui_prod_get_limit(void *ctx, int *out_limit) {
@@ -232,23 +293,26 @@ static int powerui_prod_set_limit(void *ctx, int limit) {
 static int powerui_prod_enable(void *ctx) {
     (void)ctx;
     if (powerui_ensure_loaded() != CLOT_POWERUI_OK) {
-        return -1;
+        return CLOT_POWERUI_ERR_UNSUPPORTED;
     }
     ClotPowerUIClientProxy *client =
         (ClotPowerUIClientProxy *)g_powerui_client;
-    if ([client respondsToSelector:@selector(enableMCL)]) {
-        [client enableMCL];
-        return 0;
+    if (!client) {
+        return CLOT_POWERUI_ERR_UNSUPPORTED;
     }
     if ([client respondsToSelector:@selector(enableMCLWithError:)]) {
         NSError *error = nil;
         BOOL ok = [client enableMCLWithError:&error];
         if (!ok || error) {
-            return -1;
+            return CLOT_POWERUI_ERR_ENABLE;
         }
         return 0;
     }
-    return 0;
+    if ([client respondsToSelector:@selector(enableMCL)]) {
+        [client enableMCL];
+        return 0;
+    }
+    return CLOT_POWERUI_ERR_UNSUPPORTED;
 }
 
 static int powerui_prod_get_limit_fresh(void *ctx, int *out_limit) {
@@ -256,13 +320,7 @@ static int powerui_prod_get_limit_fresh(void *ctx, int *out_limit) {
     if (!out_limit || powerui_ensure_loaded() != CLOT_POWERUI_OK) {
         return -1;
     }
-    Class cls = g_powerui_class;
-    if (!cls) {
-        return -1;
-    }
-    id allocated = [cls alloc];
-    ClotPowerUIClientProxy *fresh =
-        [(ClotPowerUIClientProxy *)allocated initWithClientName:@"Clot"];
+    ClotPowerUIClientProxy *fresh = powerui_create_client(g_powerui_class);
     if (!fresh) {
         return -1;
     }
@@ -275,32 +333,68 @@ static int powerui_prod_get_limit_fresh(void *ctx, int *out_limit) {
     return 0;
 }
 
-static int powerui_prod_available_limits(void *ctx, int *out_min,
-                                         int *out_max) {
+static int powerui_prod_is_enabled_fresh(void *ctx, int *out_enabled) {
     (void)ctx;
-    if (powerui_ensure_loaded() != CLOT_POWERUI_OK) {
+    if (!out_enabled || powerui_ensure_loaded() != CLOT_POWERUI_OK) {
         return -1;
     }
-    ClotPowerUIClientProxy *client =
-        (ClotPowerUIClientProxy *)g_powerui_client;
+    ClotPowerUIClientProxy *fresh = powerui_create_client(g_powerui_class);
+    if (!fresh) {
+        return -1;
+    }
+    return powerui_read_enabled(fresh, out_enabled);
+}
+
+static int powerui_read_offered_limits(ClotPowerUIClientProxy *client,
+                                       NSArray **out_limits) {
+    if (!client || !out_limits) {
+        return -1;
+    }
     NSError *error = nil;
     NSArray *limits = [client availableChargeLimitsWithError:&error];
     if (error || !limits || ![limits isKindOfClass:[NSArray class]] ||
         limits.count == 0) {
         return -1;
     }
+    // Validate every element is an integer CFNumber, never a float.
+    for (id item in limits) {
+        if (![item isKindOfClass:[NSNumber class]]) {
+            return -1;
+        }
+        NSNumber *number = (NSNumber *)item;
+        if (CFNumberIsFloatType((__bridge CFNumberRef)number)) {
+            return -1;
+        }
+    }
+    *out_limits = limits;
+    return 0;
+}
+
+static int powerui_prod_available_limits(void *ctx, int *out_min,
+                                         int *out_max) {
+    (void)ctx;
+    if (powerui_ensure_loaded() != CLOT_POWERUI_OK) {
+        return -1;
+    }
+    NSArray *limits = nil;
+    if (powerui_read_offered_limits((ClotPowerUIClientProxy *)g_powerui_client,
+                                    &limits) != 0) {
+        return -1;
+    }
     int minimum = INT_MAX;
     int maximum = INT_MIN;
     for (id item in limits) {
-        if (![item isKindOfClass:[NSNumber class]]) {
-            continue;
+        NSNumber *number = (NSNumber *)item;
+        long long value = [number longLongValue];
+        if (value < INT_MIN || value > INT_MAX) {
+            return -1;
         }
-        int value = [(NSNumber *)item intValue];
-        if (value < minimum) {
-            minimum = value;
+        int int_value = (int)value;
+        if (int_value < minimum) {
+            minimum = int_value;
         }
-        if (value > maximum) {
-            maximum = value;
+        if (int_value > maximum) {
+            maximum = int_value;
         }
     }
     if (minimum == INT_MAX) {
@@ -311,6 +405,29 @@ static int powerui_prod_available_limits(void *ctx, int *out_min,
     }
     if (out_max) {
         *out_max = maximum;
+    }
+    return 0;
+}
+
+static int powerui_prod_is_limit_offered(void *ctx, int limit) {
+    (void)ctx;
+    if (powerui_ensure_loaded() != CLOT_POWERUI_OK) {
+        return -1;
+    }
+    NSArray *limits = nil;
+    if (powerui_read_offered_limits((ClotPowerUIClientProxy *)g_powerui_client,
+                                    &limits) != 0) {
+        return -1;
+    }
+    for (id item in limits) {
+        NSNumber *number = (NSNumber *)item;
+        long long value = [number longLongValue];
+        if (value < INT_MIN || value > INT_MAX) {
+            return -1;
+        }
+        if ((int)value == limit) {
+            return 1;
+        }
     }
     return 0;
 }
@@ -342,6 +459,8 @@ static int32_t powerui_resolve_ops(ClotPowerUIOps *out) {
     out->enable = powerui_prod_enable;
     out->get_limit_fresh = powerui_prod_get_limit_fresh;
     out->available_limits = powerui_prod_available_limits;
+    out->is_limit_offered = powerui_prod_is_limit_offered;
+    out->is_enabled_fresh = powerui_prod_is_enabled_fresh;
     return CLOT_POWERUI_OK;
 }
 
@@ -375,15 +494,19 @@ int32_t clot_powerui_probe(int32_t *out_supported, int32_t *out_enabled,
         return CLOT_POWERUI_OK;
     }
     int enabled = 0;
-    if (ops.is_enabled(ops.ctx, &enabled) != 0) {
-        return CLOT_POWERUI_ERR_PROBE;
+    int enabled_rc = ops.is_enabled(ops.ctx, &enabled);
+    if (enabled_rc != 0) {
+        return enabled_rc < 0 ? enabled_rc : CLOT_POWERUI_ERR_PROBE;
+    }
+    if (enabled != 0 && enabled != 1) {
+        return CLOT_POWERUI_ERR_UNAVAILABLE;
     }
     int limit = 0;
     if (ops.get_limit(ops.ctx, &limit) != 0) {
         return CLOT_POWERUI_ERR_PROBE;
     }
     if (out_enabled) {
-        *out_enabled = enabled ? 1 : 0;
+        *out_enabled = enabled;
     }
     if (out_limit) {
         *out_limit = limit;
@@ -399,7 +522,8 @@ int32_t clot_powerui_apply_intent(int32_t intent_kind, int32_t target,
         return rc;
     }
     if (!ops.is_supported || !ops.is_enabled || !ops.set_limit ||
-        (!ops.get_limit_fresh && !ops.get_limit)) {
+        (!ops.get_limit_fresh && !ops.get_limit) ||
+        (!ops.is_enabled_fresh && !ops.is_enabled)) {
         return CLOT_POWERUI_ERR_UNAVAILABLE;
     }
 
@@ -434,32 +558,66 @@ int32_t clot_powerui_apply_intent(int32_t intent_kind, int32_t target,
         return CLOT_POWERUI_ERR_UNSUPPORTED;
     }
 
-    int enabled = 0;
-    if (ops.is_enabled(ops.ctx, &enabled) != 0) {
-        return CLOT_POWERUI_ERR_PROBE;
+    // Exact membership in the offered limits: never accept arbitrary
+    // integers that macOS did not offer.
+    if (ops.is_limit_offered) {
+        int offered = ops.is_limit_offered(ops.ctx, effective);
+        if (offered < 0) {
+            return CLOT_POWERUI_ERR_PROBE;
+        }
+        if (offered == 0) {
+            return CLOT_POWERUI_ERR_TARGET_OUT_OF_RANGE;
+        }
     }
-    if (!enabled && ops.enable) {
-        if (ops.enable(ops.ctx) != 0) {
+
+    int enabled = 0;
+    int enabled_rc = ops.is_enabled(ops.ctx, &enabled);
+    if (enabled_rc != 0) {
+        return enabled_rc < 0 ? enabled_rc : CLOT_POWERUI_ERR_PROBE;
+    }
+    if (enabled != 0 && enabled != 1) {
+        return CLOT_POWERUI_ERR_UNAVAILABLE;
+    }
+    if (!enabled) {
+        if (!ops.enable) {
             return CLOT_POWERUI_ERR_ENABLE;
+        }
+        int enable_rc = ops.enable(ops.ctx);
+        if (enable_rc != 0) {
+            return enable_rc < 0 ? enable_rc : CLOT_POWERUI_ERR_ENABLE;
         }
     }
     if (ops.set_limit(ops.ctx, effective) != 0) {
         return CLOT_POWERUI_ERR_SET_LIMIT;
     }
 
-    // Verify readback with a fresh client when available.
+    // A write has been attempted. Any fresh readback failure or
+    // disagreement is an uncertain mutation, never a pre-mutation refusal.
     int readback = -1;
-    if (ops.get_limit_fresh) {
-        if (ops.get_limit_fresh(ops.ctx, &readback) != 0) {
-            return CLOT_POWERUI_ERR_READBACK;
-        }
-    } else {
-        if (ops.get_limit(ops.ctx, &readback) != 0) {
-            return CLOT_POWERUI_ERR_READBACK;
-        }
+    int readback_rc = ops.get_limit_fresh
+                          ? ops.get_limit_fresh(ops.ctx, &readback)
+                          : ops.get_limit(ops.ctx, &readback);
+    if (readback_rc != 0) {
+        return CLOT_POWERUI_ERR_UNCERTAIN;
     }
-    if (readback != effective) {
-        return CLOT_POWERUI_ERR_READBACK;
+    int readback_enabled = 0;
+    int readback_enabled_rc =
+        ops.is_enabled_fresh
+            ? ops.is_enabled_fresh(ops.ctx, &readback_enabled)
+            : ops.is_enabled(ops.ctx, &readback_enabled);
+    if (readback_enabled_rc != 0) {
+        return CLOT_POWERUI_ERR_UNCERTAIN;
+    }
+    if (readback_enabled != 0 && readback_enabled != 1) {
+        return CLOT_POWERUI_ERR_UNCERTAIN;
+    }
+
+    if (intent_kind == CLOT_INTENT_OFF) {
+        if (readback != 100 && readback_enabled != 0) {
+            return CLOT_POWERUI_ERR_UNCERTAIN;
+        }
+    } else if (readback_enabled != 1 || readback != effective) {
+        return CLOT_POWERUI_ERR_UNCERTAIN;
     }
     return CLOT_POWERUI_OK;
 }

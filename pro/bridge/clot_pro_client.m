@@ -6,6 +6,7 @@
 #import <CoreFoundation/CoreFoundation.h>
 #import <ServiceManagement/ServiceManagement.h>
 #import <xpc/xpc.h>
+#include <pthread.h>
 #include <string.h>
 #include <time.h>
 
@@ -28,13 +29,21 @@ static ClotProClient g_client;
 static int g_client_ready = 0;
 static ClotProNotifyFn g_notify_fn = NULL;
 static void *g_notify_ctx = NULL;
+static pthread_mutex_t g_client_lock = PTHREAD_MUTEX_INITIALIZER;
 
 // ---------------------------------------------------------------------------
 // Production XPC transport and SMAppService management
 // ---------------------------------------------------------------------------
 
 static xpc_connection_t g_xpc_conn = NULL;
+static uint64_t g_xpc_gen = 0;
 static int g_xpc_invalidated = 0;
+static pthread_mutex_t g_xpc_lock = PTHREAD_MUTEX_INITIALIZER;
+
+int clot_pro_xpc_generation_matches(uint64_t event_gen,
+                                    uint64_t current_gen) {
+    return event_gen == current_gen ? 1 : 0;
+}
 
 static xpc_object_t clot_pro_xpc_from_dict(NSDictionary *dict) {
     xpc_object_t message = xpc_dictionary_create(NULL, NULL, 0);
@@ -90,49 +99,78 @@ static void clot_pro_xpc_into_dict(xpc_object_t message,
 
 static int clot_pro_prod_connect(void *ctx) {
     (void)ctx;
+    pthread_mutex_lock(&g_xpc_lock);
     if (g_xpc_conn && !g_xpc_invalidated) {
+        pthread_mutex_unlock(&g_xpc_lock);
         return 0;
     }
-    if (g_xpc_conn) {
-        xpc_connection_cancel(g_xpc_conn);
-        g_xpc_conn = NULL;
+    xpc_connection_t old = g_xpc_conn;
+    g_xpc_conn = NULL;
+    g_xpc_gen += 1;
+    g_xpc_invalidated = 0;
+    pthread_mutex_unlock(&g_xpc_lock);
+    if (old) {
+        xpc_connection_cancel(old);
     }
+
     xpc_connection_t connection = xpc_connection_create_mach_service(
-        CLOT_PRO_HELPER_SERVICE_NAME, NULL, 0);
+        CLOT_PRO_HELPER_SERVICE_NAME, NULL,
+        XPC_CONNECTION_MACH_SERVICE_PRIVILEGED);
     if (!connection) {
         return CLOT_PRO_ERR_CONNECT;
     }
+
+    pthread_mutex_lock(&g_xpc_lock);
+    uint64_t gen = ++g_xpc_gen;
+    g_xpc_conn = connection;
     g_xpc_invalidated = 0;
     xpc_connection_set_event_handler(connection, ^(xpc_object_t event) {
         if (xpc_get_type(event) == XPC_TYPE_ERROR) {
-            g_xpc_invalidated = 1;
+            pthread_mutex_lock(&g_xpc_lock);
+            if (clot_pro_xpc_generation_matches(gen, g_xpc_gen)) {
+                g_xpc_invalidated = 1;
+            }
+            pthread_mutex_unlock(&g_xpc_lock);
         }
     });
     xpc_connection_resume(connection);
-    g_xpc_conn = connection;
+    pthread_mutex_unlock(&g_xpc_lock);
     return 0;
 }
 
 static void clot_pro_prod_disconnect(void *ctx) {
     (void)ctx;
-    if (g_xpc_conn) {
-        xpc_connection_cancel(g_xpc_conn);
-        g_xpc_conn = NULL;
-    }
+    pthread_mutex_lock(&g_xpc_lock);
+    xpc_connection_t old = g_xpc_conn;
+    g_xpc_conn = NULL;
+    g_xpc_gen += 1;
     g_xpc_invalidated = 0;
+    pthread_mutex_unlock(&g_xpc_lock);
+    if (old) {
+        xpc_connection_cancel(old);
+    }
 }
 
 static int clot_pro_prod_is_connected(void *ctx) {
     (void)ctx;
-    return (g_xpc_conn && !g_xpc_invalidated) ? 1 : 0;
+    pthread_mutex_lock(&g_xpc_lock);
+    int connected = (g_xpc_conn && !g_xpc_invalidated) ? 1 : 0;
+    pthread_mutex_unlock(&g_xpc_lock);
+    return connected;
 }
 
 static int clot_pro_prod_send_request(void *ctx, NSDictionary *request,
                                       NSMutableDictionary *reply) {
     (void)ctx;
+    pthread_mutex_lock(&g_xpc_lock);
     if (!g_xpc_conn || g_xpc_invalidated) {
+        pthread_mutex_unlock(&g_xpc_lock);
         return CLOT_PRO_ERR_TRANSPORT;
     }
+    xpc_connection_t connection = g_xpc_conn;
+    uint64_t gen = g_xpc_gen;
+    pthread_mutex_unlock(&g_xpc_lock);
+
     xpc_object_t message = clot_pro_xpc_from_dict(request);
     if (!message) {
         return CLOT_PRO_ERR_TRANSPORT;
@@ -140,7 +178,7 @@ static int clot_pro_prod_send_request(void *ctx, NSDictionary *request,
     dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
     __block NSMutableDictionary *response = nil;
     xpc_connection_send_message_with_reply(
-        g_xpc_conn, message,
+        connection, message,
         dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
         ^(xpc_object_t object) {
             xpc_type_t type = xpc_get_type(object);
@@ -149,7 +187,11 @@ static int clot_pro_prod_send_request(void *ctx, NSDictionary *request,
                 clot_pro_xpc_into_dict(object, dict);
                 response = dict;
             } else if (type == XPC_TYPE_ERROR) {
-                g_xpc_invalidated = 1;
+                pthread_mutex_lock(&g_xpc_lock);
+                if (clot_pro_xpc_generation_matches(gen, g_xpc_gen)) {
+                    g_xpc_invalidated = 1;
+                }
+                pthread_mutex_unlock(&g_xpc_lock);
             }
             dispatch_semaphore_signal(semaphore);
         });
@@ -244,7 +286,7 @@ static void clot_pro_client_reset_state(ClotProClient *client) {
     memset(client, 0, sizeof(*client));
 }
 
-static void clot_pro_client_ensure_init(void) {
+static void clot_pro_client_ensure_init_locked(void) {
     if (g_client_ready) {
         return;
     }
@@ -254,6 +296,7 @@ static void clot_pro_client_ensure_init(void) {
 }
 
 void clot_pro_client_install_ops(const ClotProTransportOps *ops) {
+    pthread_mutex_lock(&g_client_lock);
     g_client_ready = 1;
     clot_pro_client_reset_state(&g_client);
     if (ops) {
@@ -261,11 +304,14 @@ void clot_pro_client_install_ops(const ClotProTransportOps *ops) {
     } else {
         g_client.ops = clot_pro_production_ops();
     }
+    pthread_mutex_unlock(&g_client_lock);
 }
 
 void clot_pro_client_set_notification_handler(ClotProNotifyFn fn, void *ctx) {
+    pthread_mutex_lock(&g_client_lock);
     g_notify_fn = fn;
     g_notify_ctx = ctx;
+    pthread_mutex_unlock(&g_client_lock);
 }
 
 static uint64_t clot_pro_client_now_ms(ClotProClient *client) {
@@ -323,6 +369,9 @@ static int clot_pro_client_send_raw(ClotProClient *client,
     if (rc != 0) {
         uint64_t now = clot_pro_client_now_ms(client);
         clot_pro_client_mark_disconnected(client, now);
+        if (rc == CLOT_PRO_ERR_TIMEOUT) {
+            return CLOT_PRO_ERR_TIMEOUT;
+        }
         return CLOT_PRO_ERR_TRANSPORT;
     }
     return CLOT_PRO_OK;
@@ -334,6 +383,51 @@ static int clot_pro_client_reply_error(NSMutableDictionary *reply) {
         return CLOT_PRO_ERR_TRANSPORT;
     }
     return [(NSNumber *)value intValue];
+}
+
+static int clot_pro_reply_int(NSDictionary *reply, NSString *key,
+                              int *out_value) {
+    if (!reply || !key || !out_value) {
+        return 0;
+    }
+    id value = reply[key];
+    if (![value isKindOfClass:[NSNumber class]]) {
+        return 0;
+    }
+    NSNumber *number = (NSNumber *)value;
+    const char *type = number.objCType;
+    if (type && (type[0] == 'f' || type[0] == 'd')) {
+        return 0;
+    }
+    *out_value = [number intValue];
+    return 1;
+}
+
+static int clot_pro_reply_flag(NSDictionary *reply, NSString *key,
+                               int *out_value) {
+    int value = 0;
+    if (!clot_pro_reply_int(reply, key, &value)) {
+        return 0;
+    }
+    if (value != 0 && value != 1) {
+        return 0;
+    }
+    *out_value = value;
+    return 1;
+}
+
+static int clot_pro_op_is_mutating(id op_value) {
+    if (![op_value isKindOfClass:[NSString class]]) {
+        return 0;
+    }
+    NSString *op = (NSString *)op_value;
+    return [op isEqualToString:@CLOT_XPC_OP_APPLY_GOLDENGATE] ||
+           [op isEqualToString:@CLOT_XPC_OP_APPLY_TAHOE] ||
+           [op isEqualToString:@CLOT_XPC_OP_APPLY_PREFERENCES] ||
+           [op isEqualToString:@CLOT_XPC_OP_SET_MAGSAFE_LED] ||
+           [op isEqualToString:@CLOT_XPC_OP_SET_SLEEP_POLICY] ||
+           [op isEqualToString:@CLOT_XPC_OP_RELEASE_DISCHARGE] ||
+           [op isEqualToString:@CLOT_XPC_OP_RESET];
 }
 
 static int clot_pro_client_ensure_connected(ClotProClient *client) {
@@ -377,14 +471,30 @@ static int clot_pro_client_ensure_connected(ClotProClient *client) {
         clot_pro_client_mark_disconnected(client, now);
         return CLOT_PRO_ERR_HANDSHAKE;
     }
-    client->version = [reply[@CLOT_XPC_KEY_VERSION] intValue];
-    client->goldengate =
-        [reply[@CLOT_XPC_KEY_GOLDENGATE] intValue] != 0 ? 1 : 0;
-    client->tahoe = [reply[@CLOT_XPC_KEY_TAHOE] intValue] != 0 ? 1 : 0;
-    client->preferences =
-        [reply[@CLOT_XPC_KEY_PREFERENCES] intValue] != 0 ? 1 : 0;
-    client->magsafe_led =
-        [reply[@CLOT_XPC_KEY_MAGSAFE_LED] intValue] != 0 ? 1 : 0;
+    int version = 0;
+    if (!clot_pro_reply_int(reply, @CLOT_XPC_KEY_VERSION, &version) ||
+        version != CLOT_PRO_HELPER_VERSION) {
+        clot_pro_client_mark_disconnected(client, now);
+        return CLOT_PRO_ERR_HANDSHAKE;
+    }
+    int goldengate = 0;
+    int tahoe = 0;
+    int preferences = 0;
+    int magsafe_led = 0;
+    if (!clot_pro_reply_flag(reply, @CLOT_XPC_KEY_GOLDENGATE, &goldengate) ||
+        !clot_pro_reply_flag(reply, @CLOT_XPC_KEY_TAHOE, &tahoe) ||
+        !clot_pro_reply_flag(reply, @CLOT_XPC_KEY_PREFERENCES,
+                             &preferences) ||
+        !clot_pro_reply_flag(reply, @CLOT_XPC_KEY_MAGSAFE_LED,
+                             &magsafe_led)) {
+        clot_pro_client_mark_disconnected(client, now);
+        return CLOT_PRO_ERR_HANDSHAKE;
+    }
+    client->version = version;
+    client->goldengate = goldengate;
+    client->tahoe = tahoe;
+    client->preferences = preferences;
+    client->magsafe_led = magsafe_led;
     client->connected = 1;
     client->handshake_done = 1;
     return CLOT_PRO_OK;
@@ -398,6 +508,12 @@ static int32_t clot_pro_client_send_op(ClotProClient *client,
         return rc;
     }
     rc = clot_pro_client_send_raw(client, request, reply);
+    if (rc == CLOT_PRO_ERR_TIMEOUT) {
+        if (clot_pro_op_is_mutating(request[@CLOT_XPC_KEY_OP])) {
+            return CLOT_PRO_ERR_UNCERTAIN;
+        }
+        return CLOT_PRO_ERR_TIMEOUT;
+    }
     if (rc != CLOT_PRO_OK) {
         return rc;
     }
@@ -409,11 +525,14 @@ static int32_t clot_pro_client_send_op(ClotProClient *client,
 // ---------------------------------------------------------------------------
 
 int32_t clot_pro_helper_status(void) {
-    clot_pro_client_ensure_init();
+    pthread_mutex_lock(&g_client_lock);
+    clot_pro_client_ensure_init_locked();
     if (!g_client.ops.helper_status) {
+        pthread_mutex_unlock(&g_client_lock);
         return CLOT_PRO_HELPER_STATUS_UNSUPPORTED;
     }
     int status = g_client.ops.helper_status(g_client.ops.ctx);
+    pthread_mutex_unlock(&g_client_lock);
     if (status < 0 || status > 3) {
         return CLOT_PRO_HELPER_STATUS_UNSUPPORTED;
     }
@@ -421,11 +540,14 @@ int32_t clot_pro_helper_status(void) {
 }
 
 int32_t clot_pro_helper_register(void) {
-    clot_pro_client_ensure_init();
+    pthread_mutex_lock(&g_client_lock);
+    clot_pro_client_ensure_init_locked();
     if (!g_client.ops.helper_register) {
+        pthread_mutex_unlock(&g_client_lock);
         return -1;
     }
     int rc = g_client.ops.helper_register(g_client.ops.ctx);
+    pthread_mutex_unlock(&g_client_lock);
     if (rc != 0) {
         return rc < 0 ? rc : -1;
     }
@@ -433,11 +555,14 @@ int32_t clot_pro_helper_register(void) {
 }
 
 int32_t clot_pro_helper_unregister(void) {
-    clot_pro_client_ensure_init();
+    pthread_mutex_lock(&g_client_lock);
+    clot_pro_client_ensure_init_locked();
     if (!g_client.ops.helper_unregister) {
+        pthread_mutex_unlock(&g_client_lock);
         return -1;
     }
     int rc = g_client.ops.helper_unregister(g_client.ops.ctx);
+    pthread_mutex_unlock(&g_client_lock);
     if (rc != 0) {
         return rc < 0 ? rc : -1;
     }
@@ -448,7 +573,8 @@ int32_t clot_pro_probe_caps(int32_t *macos_major, int32_t *powerui,
                             int32_t *goldengate, int32_t *tahoe,
                             int32_t *preferences, int32_t *magsafe_led,
                             int32_t *helper_connected) {
-    clot_pro_client_ensure_init();
+    pthread_mutex_lock(&g_client_lock);
+    clot_pro_client_ensure_init_locked();
     int32_t major = clot_powerui_macos_major();
     int32_t pui_supported = 0;
     int32_t pui_enabled = 0;
@@ -470,6 +596,7 @@ int32_t clot_pro_probe_caps(int32_t *macos_major, int32_t *powerui,
         pr = g_client.preferences;
         led = g_client.magsafe_led;
     }
+    pthread_mutex_unlock(&g_client_lock);
     if (macos_major) {
         *macos_major = major;
     }
@@ -497,7 +624,6 @@ int32_t clot_pro_probe_caps(int32_t *macos_major, int32_t *powerui,
 int32_t clot_pro_apply_backend(int32_t backend_kind, int32_t intent_kind,
                                int32_t target, int32_t current_soc,
                                int32_t sailing_lower) {
-    clot_pro_client_ensure_init();
     if (backend_kind == CLOT_BACKEND_POWERUI) {
         return clot_powerui_apply_intent(intent_kind, target, current_soc);
     }
@@ -506,6 +632,8 @@ int32_t clot_pro_apply_backend(int32_t backend_kind, int32_t intent_kind,
         backend_kind != CLOT_BACKEND_PREFERENCES) {
         return CLOT_PRO_ERR_INVALID_ARGUMENT;
     }
+    pthread_mutex_lock(&g_client_lock);
+    clot_pro_client_ensure_init_locked();
     NSMutableDictionary *request = [NSMutableDictionary dictionary];
     request[@CLOT_XPC_KEY_INTENT] = @(intent_kind);
     request[@CLOT_XPC_KEY_TARGET] = @(target);
@@ -525,35 +653,73 @@ int32_t clot_pro_apply_backend(int32_t backend_kind, int32_t intent_kind,
         // helper's preferences write and verified readback succeed.
         clot_pro_client_post_notification(CLOT_PRO_MCL_NOTIFICATION);
     }
+    pthread_mutex_unlock(&g_client_lock);
     return rc;
 }
 
 int32_t clot_pro_set_magsafe_led(int32_t mode) {
-    clot_pro_client_ensure_init();
     if (mode < CLOT_LED_AUTO || mode > CLOT_LED_OFF) {
         return CLOT_PRO_ERR_INVALID_ARGUMENT;
     }
+    pthread_mutex_lock(&g_client_lock);
+    clot_pro_client_ensure_init_locked();
     NSMutableDictionary *request = [NSMutableDictionary dictionary];
     request[@CLOT_XPC_KEY_OP] = @CLOT_XPC_OP_SET_MAGSAFE_LED;
     request[@CLOT_XPC_KEY_LED_MODE] = @(mode);
     NSMutableDictionary *reply = [NSMutableDictionary dictionary];
-    return clot_pro_client_send_op(&g_client, request, reply);
+    int32_t rc = clot_pro_client_send_op(&g_client, request, reply);
+    pthread_mutex_unlock(&g_client_lock);
+    return rc;
 }
 
 int32_t clot_pro_set_sleep_policy(int32_t allow_sleep, int32_t prevent_idle) {
-    clot_pro_client_ensure_init();
+    pthread_mutex_lock(&g_client_lock);
+    clot_pro_client_ensure_init_locked();
     NSMutableDictionary *request = [NSMutableDictionary dictionary];
     request[@CLOT_XPC_KEY_OP] = @CLOT_XPC_OP_SET_SLEEP_POLICY;
     request[@CLOT_XPC_KEY_ALLOW_SLEEP] = @(allow_sleep != 0 ? 1 : 0);
     request[@CLOT_XPC_KEY_PREVENT_IDLE] = @(prevent_idle != 0 ? 1 : 0);
+    // Keep Awake until Limit holds the idle-sleep assertion only; the
+    // bridge never asks the helper for a system-sleep assertion.
+    request[@CLOT_XPC_KEY_PREVENT_SYSTEM] = @0;
     NSMutableDictionary *reply = [NSMutableDictionary dictionary];
-    return clot_pro_client_send_op(&g_client, request, reply);
+    int32_t rc = clot_pro_client_send_op(&g_client, request, reply);
+    pthread_mutex_unlock(&g_client_lock);
+    return rc;
 }
 
 int32_t clot_pro_helper_reset(void) {
-    clot_pro_client_ensure_init();
+    pthread_mutex_lock(&g_client_lock);
+    clot_pro_client_ensure_init_locked();
     NSMutableDictionary *request = [NSMutableDictionary dictionary];
     request[@CLOT_XPC_KEY_OP] = @CLOT_XPC_OP_RESET;
     NSMutableDictionary *reply = [NSMutableDictionary dictionary];
-    return clot_pro_client_send_op(&g_client, request, reply);
+    int32_t rc = clot_pro_client_send_op(&g_client, request, reply);
+    pthread_mutex_unlock(&g_client_lock);
+    return rc;
+}
+
+int32_t clot_pro_client_reconnect(void) {
+    pthread_mutex_lock(&g_client_lock);
+    clot_pro_client_ensure_init_locked();
+    ClotProTransportOps ops = g_client.ops;
+    if (ops.disconnect) {
+        ops.disconnect(ops.ctx);
+    }
+    memset(&g_client, 0, sizeof(g_client));
+    g_client.ops = ops;
+    int32_t rc = clot_pro_client_ensure_connected(&g_client);
+    pthread_mutex_unlock(&g_client_lock);
+    return rc;
+}
+
+int32_t clot_pro_release_discharge(void) {
+    pthread_mutex_lock(&g_client_lock);
+    clot_pro_client_ensure_init_locked();
+    NSMutableDictionary *request = [NSMutableDictionary dictionary];
+    request[@CLOT_XPC_KEY_OP] = @CLOT_XPC_OP_RELEASE_DISCHARGE;
+    NSMutableDictionary *reply = [NSMutableDictionary dictionary];
+    int32_t rc = clot_pro_client_send_op(&g_client, request, reply);
+    pthread_mutex_unlock(&g_client_lock);
+    return rc;
 }

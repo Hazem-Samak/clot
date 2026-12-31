@@ -933,10 +933,13 @@ fn quit_imp(this: std.ffi.Ptr<u8>, _cmd: Sel, _sender: Obj) {
 
 @c_fn("clot_menu_sleep_imp")
 fn sleep_imp(this: std.ffi.Ptr<u8>, _cmd: Sel, _note: Obj) {
-    provide { PopSys, OverviewSys, DetailSys, ClotSys, SettingsSys, StoreSys, std.Unsafe, PowerSourcesSys } {
+    provide { PopSys, OverviewSys, DetailSys, ClotSys, SettingsSys, StoreSys, std.Unsafe, PowerSourcesSys, std.mem.Arena } {
         let tok = ClotSys.pool_push()
         defer pop_pool_opt(tok)
         let .Some(p_ptr) = platform_from_self(this) else { return }
+        let p = read_platform(p_ptr)
+        if !p.alive { return }
+        surface_will_sleep(p_ptr)
         dispatch_event(p_ptr, EV_SLEEP)
     }
 }

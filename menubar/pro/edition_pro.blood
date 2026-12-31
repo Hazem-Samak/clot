@@ -18,6 +18,8 @@ extern service EditionSys {
     fn set_magsafe_led(mode: i32) -> i32 = "clot_pro_set_magsafe_led";
     fn set_sleep_policy(allow_sleep: i32, prevent_idle: i32) -> i32 = "clot_pro_set_sleep_policy";
     fn helper_reset() -> i32 = "clot_pro_helper_reset";
+    fn release_discharge() -> i32 = "clot_pro_release_discharge";
+    fn client_reconnect() -> i32 = "clot_pro_client_reconnect";
 }
 
 pub fn edition() -> clot_engine.Edition {
@@ -63,7 +65,8 @@ fn edition_probe_c() -> clot_runtime.ProbeC {
         let helper_raw = EditionSys.helper_status()
         let result = clot_runtime.ProbeResult {
             caps,
-            helper_status: clot_runtime.helper_status_ui_from_raw(helper_raw),
+            helper_status: helper_raw,
+            helper_registration: helper_raw,
             powerui_enabled: powerui_rc == 0i32 && enabled != 0i32,
             powerui_limit: if powerui_rc == 0i32 && limit >= 0i32 && limit <= 100i32 {
                 limit.to_u8()
@@ -132,5 +135,19 @@ fn edition_set_led_c(mode: i32) -> i32 {
 fn edition_set_sleep_c(allow_sleep: i32, prevent_idle: i32) -> i32 {
     provide { EditionSys } {
         EditionSys.set_sleep_policy(allow_sleep, prevent_idle)
+    }
+}
+
+@c_fn("clot_edition_release_discharge")
+fn edition_release_discharge_c() -> i32 {
+    provide { EditionSys } {
+        EditionSys.release_discharge()
+    }
+}
+
+@c_fn("clot_edition_helper_reconnect")
+fn edition_helper_reconnect_c() -> i32 {
+    provide { EditionSys } {
+        EditionSys.client_reconnect()
     }
 }

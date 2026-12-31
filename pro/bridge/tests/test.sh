@@ -23,6 +23,7 @@ ARCH=${ARCH:-arm64}
     "$HELPER_ROOT/sleep_driver.m" \
     "$HELPER_ROOT/smc_driver.c" \
     -framework Foundation \
+    -lbsm \
     -framework Security \
     -framework ServiceManagement \
     -framework IOKit \

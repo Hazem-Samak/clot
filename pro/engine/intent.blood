@@ -16,6 +16,7 @@ pub enum ChargeIntent {
     Charge { target: u8 },
     Hold { target: Option<u8>, sailing_lower: Option<u8> },
     Discharge { target: u8 },
+    ReleaseDischarge,
     Off,
 }
 
@@ -39,12 +40,13 @@ pub enum BackendKind {
     Preferences,
 }
 
-/// What a resolved intent actually proves. PreferenceUnverified means only the
-/// Apple MCL preference domain accepted the write; hardware enforcement is not
-/// verified.
+/// What a resolved intent actually proves. BackendReadback means a hardware
+/// backend accepted the setting and it can be read back; it does not claim
+/// verified physical current flow. PreferenceUnverified means only the Apple
+/// MCL preference domain accepted the write.
 @derive(Copy, Eq, Show)
 pub enum EnforcementQuality {
-    HardwareVerified,
+    BackendReadback,
     PreferenceUnverified,
     None,
 }

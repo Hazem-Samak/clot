@@ -72,7 +72,7 @@ pub enum ProBackendBadge {
 /// as a software fallback.
 pub fn backend_badge_name(badge: ProBackendBadge) -> str {
     match badge {
-        ProBackendBadge.PowerUI => "PowerUI",
+        ProBackendBadge.PowerUI => "PowerUI (macOS setting)",
         ProBackendBadge.GoldenGateSMC => "GoldenGate SMC",
         ProBackendBadge.TahoeSMC => "Tahoe SMC",
         ProBackendBadge.PreferencesUnverified => "Preferences (software fallback)",
@@ -95,11 +95,12 @@ pub fn backend_badge_label(badge: ProBackendBadge, macos_major: u64) -> str {
     }
 }
 
-/// True only for hardware-verified backends. Preferences and None are never
-/// considered verified.
+/// True only for hardware SMC backends that write and read back hardware
+/// keys. PowerUI only proves a macOS setting readback (not physical current),
+/// and Preferences is an unverified software fallback.
 pub fn backend_is_hardware_verified(badge: ProBackendBadge) -> bool {
     match badge {
-        ProBackendBadge.PowerUI => true,
+        ProBackendBadge.PowerUI => false,
         ProBackendBadge.GoldenGateSMC => true,
         ProBackendBadge.TahoeSMC => true,
         ProBackendBadge.PreferencesUnverified => false,
@@ -119,6 +120,8 @@ pub enum ProModeDisplay {
     HeatProtect,
     Calibration,
     DeferredAppleCalibration,
+    Observing,
+    Suspended,
 }
 
 /// Headline for the current mode. Unused parameters stay in the signature so
@@ -141,6 +144,8 @@ pub fn mode_headline(
         ProModeDisplay.HeatProtect => "Heat Protection · ${temp_c}°C",
         ProModeDisplay.Calibration => "Calibration · Step ${cal_step}",
         ProModeDisplay.DeferredAppleCalibration => "Apple Calibration Deferred",
+        ProModeDisplay.Observing => "Observing macOS Limit",
+        ProModeDisplay.Suspended => "Charging writes paused",
     }
 }
 
@@ -168,6 +173,12 @@ pub fn mode_detail(
         ProModeDisplay.Calibration => "Calibration runs the configured charge and hold cycle.",
         ProModeDisplay.DeferredAppleCalibration => {
             "Apple's own calibration request is deferred until Clot is idle."
+        },
+        ProModeDisplay.Observing => {
+            "Clot is observing the macOS charge limit and has not written any setting."
+        },
+        ProModeDisplay.Suspended => {
+            "Charging writes are paused until you review and resume control."
         },
     }
     let backend_text = backend_badge_name(backend)

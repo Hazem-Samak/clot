@@ -33,6 +33,7 @@ fn edition_probe_c() -> clot_runtime.ProbeC {
         let result = clot_runtime.ProbeResult {
             caps,
             helper_status: clot_runtime.HELPER_UNSUPPORTED,
+            helper_registration: -1i32,
             powerui_enabled: rc == 0i32 && enabled != 0i32,
             powerui_limit: if rc == 0i32 && limit >= 0i32 && limit <= 100i32 {
                 limit.to_u8()
@@ -91,5 +92,15 @@ fn edition_set_led_c(mode: i32) -> i32 {
 fn edition_set_sleep_c(allow_sleep: i32, prevent_idle: i32) -> i32 {
     let _ = allow_sleep
     let _ = prevent_idle
+    -3i32
+}
+
+@c_fn("clot_edition_release_discharge")
+fn edition_release_discharge_c() -> i32 {
+    -3i32
+}
+
+@c_fn("clot_edition_helper_reconnect")
+fn edition_helper_reconnect_c() -> i32 {
     -3i32
 }

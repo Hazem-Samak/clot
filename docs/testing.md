@@ -36,6 +36,12 @@ Run the smallest relevant check while iterating:
 The build script stages isolated packages and runs both development and
 release tests. Replace `dev` with `release` for the optimized native fixtures.
 Add a focused native fixture when changing a bridge.
+Both Clot Basic and Clot Pro start in observation-only mode: the runtime
+performs no write until the user clicks **Enable Charge Control** or makes
+an explicit control change (setting a limit or starting Top Up, Discharge
+or Calibration). Backend badges describe setting readback (for example
+**PowerUI (macOS setting)** or the software fallback) rather than proving
+physical current flow.
 See [layout](../menubar/popover/fixtures/layout/README.md) for AppKit checks
 and [SMC](../smc/README.md) for the separate offline diagnostics suite.
 

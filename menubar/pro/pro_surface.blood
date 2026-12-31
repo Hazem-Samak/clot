@@ -27,6 +27,13 @@ priv extern service PopSys {
     fn edition_helper_reset() -> i32 = "clot_edition_helper_reset";
     fn edition_set_led(mode: i32) -> i32 = "clot_edition_set_led";
     fn edition_set_sleep(allow_sleep: i32, prevent_idle: i32) -> i32 = "clot_edition_set_sleep";
+    fn edition_release_discharge() -> i32 = "clot_edition_release_discharge";
+    fn edition_helper_reconnect() -> i32 = "clot_edition_helper_reconnect";
+
+    // Read-only Darwin notification state for Apple's calibration override.
+    fn notify_register_check(name: std.ffi.CStr, mut out_token: i32) -> i32 = "notify_register_check";
+    fn notify_get_state(token: i32, mut out_state: u64) -> i32 = "notify_get_state";
+    fn notify_cancel(token: i32) -> i32 = "notify_cancel";
 
     // Pro UI C ABI (pro_ui.h), used by both editions.
     fn ui_init(is_pro: i32) = "clot_pro_ui_init";
@@ -67,7 +74,6 @@ priv extern service PopSys {
     @c_symbol("clot_pro_ui_schedule_cb") fn schedule_cb() -> std.ffi.CFn<fn(i32, i32, i32, i32, i32, i32, i32, i32) -> ()>;
     @c_symbol("clot_pro_tick_cb") fn tick_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, Option<std.ffi.Ptr<u8>>) -> ()>;
     @c_symbol("clot_pro_toggle_imp") fn toggle_imp_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, Sel, Obj) -> ()>;
-    @c_symbol("clot_pro_will_sleep_imp") fn will_sleep_imp_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, Sel, Obj) -> ()>;
 }
 
 // Placeholder services for platform.blood's effect lists. None is called.
@@ -162,7 +168,65 @@ priv fn rt_note_wake(raw: u64) {
 
 priv fn rt_refresh_probe(raw: u64, probe: clot_runtime.ProbeResult) {
     std.hot.with_box_mut<clot_runtime.RuntimeState, ()>(raw, |mut rt| -> () {
-        clot_runtime.runtime_refresh_probe(mut rt, probe.caps, probe.helper_status)
+        clot_runtime.runtime_refresh_probe_full(
+            mut rt,
+            probe.caps,
+            probe.helper_registration,
+        )
+    })
+}
+
+priv fn rt_take_release_discharge(raw: u64) -> bool {
+    std.hot.with_box_mut<clot_runtime.RuntimeState, bool>(raw, |mut rt| -> bool {
+        clot_runtime.runtime_take_release_discharge(mut rt)
+    })
+}
+
+priv fn rt_note_discharge_released(raw: u64) {
+    std.hot.with_box_mut<clot_runtime.RuntimeState, ()>(raw, |mut rt| -> () {
+        clot_runtime.runtime_note_discharge_released(mut rt)
+    })
+}
+
+priv fn rt_note_uncertain_write(raw: u64) {
+    std.hot.with_box_mut<clot_runtime.RuntimeState, ()>(raw, |mut rt| -> () {
+        clot_runtime.runtime_note_uncertain_write(mut rt)
+    })
+}
+
+priv fn rt_needs_helper_reprobe(raw: u64) -> bool {
+    std.hot.with_box<clot_runtime.RuntimeState, bool>(raw, |rt| -> bool {
+        clot_runtime.runtime_needs_helper_reprobe(rt)
+    })
+}
+
+priv fn rt_reconnect_requested(raw: u64) -> bool {
+    std.hot.with_box<clot_runtime.RuntimeState, bool>(raw, |rt| -> bool {
+        clot_runtime.runtime_reconnect_requested(rt)
+    })
+}
+
+priv fn rt_clear_reconnect_requested(raw: u64) {
+    std.hot.with_box_mut<clot_runtime.RuntimeState, ()>(raw, |mut rt| -> () {
+        clot_runtime.runtime_clear_reconnect_requested(mut rt)
+    })
+}
+
+priv fn rt_invalidate_applied_controls(raw: u64) {
+    std.hot.with_box_mut<clot_runtime.RuntimeState, ()>(raw, |mut rt| -> () {
+        clot_runtime.runtime_invalidate_applied_controls(mut rt)
+    })
+}
+
+priv fn rt_note_led_write_result(raw: u64, rc: i32) -> bool {
+    std.hot.with_box_mut<clot_runtime.RuntimeState, bool>(raw, |mut rt| -> bool {
+        clot_runtime.runtime_note_led_write_result(mut rt, rc)
+    })
+}
+
+priv fn rt_note_sleep_write_result(raw: u64, policy: i32, rc: i32) -> bool {
+    std.hot.with_box_mut<clot_runtime.RuntimeState, bool>(raw, |mut rt| -> bool {
+        clot_runtime.runtime_note_sleep_write_result(mut rt, policy, rc)
     })
 }
 
@@ -312,6 +376,7 @@ priv fn rt_caps_telemetry(raw: u64) -> clot_runtime.CapsTelemetry {
 // ---------------------------------------------------------------------------
 
 priv const PRO_MW_UNKNOWN: i32 = -2147483648i32
+priv const PRO_TEMP_UNKNOWN: i32 = -2147483648i32
 priv const PRO_IO_MAIN_PORT: u32 = 0u32
 
 @derive(Copy, Eq, Show)
@@ -565,6 +630,25 @@ priv fn pro_pack_temperature_centi() -> Option<i64> needs { PopSys, PowerSources
     }
 }
 
+priv fn pro_apple_calibration_override() -> bool needs { PopSys } {
+    let token = 0i32
+    let register_rc = PopSys.notify_register_check(
+        c"com.apple.system.powersources.chargingtofulloverride",
+        mut token,
+    )
+    if register_rc != 0i32 {
+        // Fail closed when the read-only notification state is unavailable.
+        return true
+    }
+    let state64 = 0u64
+    let state_rc = PopSys.notify_get_state(token, mut state64)
+    let _ = PopSys.notify_cancel(token)
+    if state_rc != 0i32 {
+        return true
+    }
+    state64 != 0u64
+}
+
 priv fn pro_read_telemetry(reading: BatteryReading, stale: bool) -> ProTelemetry needs { PopSys, PowerSourcesSys } {
     let soc: i32 = match reading.percentage {
         .Some(value) => {
@@ -601,7 +685,7 @@ priv fn pro_read_telemetry(reading: BatteryReading, stale: bool) -> ProTelemetry
             stale: stale_flag,
             temp_centi_c: match temp_centi {
                 .Some(value) => value.to_i32(),
-                .None => -1i32,
+                .None => PRO_TEMP_UNKNOWN,
             },
             battery_mw,
             system_mw,
@@ -683,7 +767,7 @@ priv fn pro_read_telemetry(reading: BatteryReading, stale: bool) -> ProTelemetry
         stale: stale_flag,
         temp_centi_c: match temp_final {
             .Some(value) => value.to_i32(),
-            .None => -1i32,
+            .None => PRO_TEMP_UNKNOWN,
         },
         battery_mw,
         system_mw,
@@ -695,6 +779,22 @@ priv fn pro_read_telemetry(reading: BatteryReading, stale: bool) -> ProTelemetry
 // ---------------------------------------------------------------------------
 // Runtime execution
 // ---------------------------------------------------------------------------
+
+priv fn pro_release_if_needed(raw: u64) -> bool needs { PopSys } {
+    if !rt_take_release_discharge(raw) {
+        return false
+    }
+    let rc = PopSys.edition_release_discharge()
+    if rc >= 0i32 {
+        rt_note_discharge_released(raw)
+        return false
+    }
+    if rc == -20i32 || rc == -21i32 || rc == -22i32 {
+        rt_note_uncertain_write(raw)
+        return true
+    }
+    false
+}
 
 priv fn pro_apply_write(raw: u64, write: clot_runtime.PendingWrite) needs { PopSys } {
     let current = write
@@ -725,6 +825,13 @@ priv fn pro_process_requests(raw: u64) needs { PopSys, ClotSys, PowerSourcesSys,
         let probe = pro_probe_state()
         rt_refresh_probe(raw, probe)
     }
+    if rt_reconnect_requested(raw) {
+        rt_clear_reconnect_requested(raw)
+        let _ = PopSys.edition_helper_reconnect()
+        let probe = pro_probe_state()
+        rt_refresh_probe(raw, probe)
+        rt_invalidate_applied_controls(raw)
+    }
     let action = rt_helper_action(raw)
     if action != clot_runtime.HELPER_ACTION_NONE {
         if action == clot_runtime.HELPER_ACTION_REGISTER {
@@ -738,6 +845,7 @@ priv fn pro_process_requests(raw: u64) needs { PopSys, ClotSys, PowerSourcesSys,
         rt_clear_helper_action(raw)
         let probe = pro_probe_state()
         rt_refresh_probe(raw, probe)
+        rt_invalidate_applied_controls(raw)
     }
     if rt_open_login_requested(raw) {
         pro_open_login_items()
@@ -833,21 +941,21 @@ priv fn pro_finish(p_ptr: std.ffi.Ptr<u8>, raw: u64, telemetry: ProTelemetry) ne
 
     if rt_led_dirty(raw) {
         if is_pro && caps.magsafe_led != 0i32 {
-            let _ = PopSys.edition_set_led(rt_desired_led(raw))
+            let led_rc = PopSys.edition_set_led(rt_desired_led(raw))
+            let _ = rt_note_led_write_result(raw, led_rc)
         }
-        rt_note_led_applied(raw)
     }
 
     let wanted = rt_sleep_policy(raw)
     if wanted != rt_applied_sleep_policy(raw) {
         if is_pro && caps.helper_connected != 0i32 {
-            if wanted == clot_runtime.SLEEP_POLICY_PREVENT_IDLE {
-                let _ = PopSys.edition_set_sleep(0i32, 1i32)
+            let sleep_rc = if wanted == clot_runtime.SLEEP_POLICY_PREVENT_IDLE {
+                PopSys.edition_set_sleep(0i32, 1i32)
             } else {
-                let _ = PopSys.edition_set_sleep(1i32, 0i32)
+                PopSys.edition_set_sleep(1i32, 0i32)
             }
+            let _ = rt_note_sleep_write_result(raw, wanted, sleep_rc)
         }
-        rt_note_sleep_policy(raw, wanted)
     }
 
     if rt_settings_dirty(raw) {
@@ -866,6 +974,7 @@ priv fn pro_reading_obs(
     stale: bool,
     temp_centi_c: Option<i64>,
     now_s: u64,
+    apple_override: bool,
 ) -> clot_engine.BatteryObservation {
     let soc: Option<u8> = match reading.percentage {
         .Some(value) => {
@@ -890,7 +999,7 @@ priv fn pro_reading_obs(
     base.temp_centi_c = temp_centi_c
     base.stale = stale
     base.asleep = false
-    base.apple_calibration_override = false
+    base.apple_calibration_override = apple_override
     base
 }
 
@@ -907,21 +1016,21 @@ priv fn pro_step_and_apply(
     pro_process_requests(raw)
 
     let telemetry = pro_read_telemetry(reading, stale)
-    let temp_opt: Option<i64> = if telemetry.temp_centi_c >= 0i32 {
-        .Some(telemetry.temp_centi_c.to_i64())
-    } else {
-        .None
-    }
+    let temp_opt = clot_runtime.temp_opt_from_centi(telemetry.temp_centi_c)
+    let apple_override = pro_apple_calibration_override()
     let now_ns = ClotSys.clock_monotonic_ns(CLOCK_MONOTONIC_ID)
     let now_s = now_ns / 1_000_000_000u64
-    let obs = pro_reading_obs(reading, stale, temp_opt, now_s)
+    let obs = pro_reading_obs(reading, stale, temp_opt, now_s, apple_override)
     let clock = pro_local_clock()
     let result = rt_step(raw, obs, clock)
-    match result.pending {
-        .Some(write) => {
-            pro_apply_write(raw, write)
-        },
-        .None => {},
+    let blocked = pro_release_if_needed(raw)
+    if !blocked {
+        match result.pending {
+            .Some(write) => {
+                pro_apply_write(raw, write)
+            },
+            .None => {},
+        }
     }
     pro_finish(p_ptr, raw, telemetry)
 }
@@ -933,11 +1042,14 @@ priv fn pro_handle_will_sleep(p_ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, P
     }
     let raw = p.surface.runtime
     let result = rt_will_sleep(raw)
-    match result.pending {
-        .Some(write) => {
-            pro_apply_write(raw, write)
-        },
-        .None => {},
+    let blocked = pro_release_if_needed(raw)
+    if !blocked {
+        match result.pending {
+            .Some(write) => {
+                pro_apply_write(raw, write)
+            },
+            .None => {},
+        }
     }
     let telemetry = pro_read_telemetry(p.state.reading, p.state.stale)
     pro_finish(p_ptr, raw, telemetry)
@@ -1042,14 +1154,6 @@ priv fn install_surface(cls: Obj) -> bool needs { PopSys, ClotSys } {
     ) == 0u8 {
         return false
     }
-    if ClotSys.class_add_method(
-        cls,
-        ClotSys.sel_register_name(c"clotProWillSleep:"),
-        PopSys.will_sleep_imp_cb().raw(),
-        METHOD_TYPES_VOID_ID,
-    ) == 0u8 {
-        return false
-    }
     true
 }
 
@@ -1067,11 +1171,14 @@ priv fn release_surface(s: Surface, _observer: Obj) needs { PopSys, ClotSys, std
     }
     if s.runtime != 0u64 {
         let restored = rt_terminate(s.runtime)
-        match restored {
-            .Some(write) => {
-                pro_apply_write(s.runtime, write)
-            },
-            .None => {},
+        let blocked = pro_release_if_needed(s.runtime)
+        if !blocked {
+            match restored {
+                .Some(write) => {
+                    pro_apply_write(s.runtime, write)
+                },
+                .None => {},
+            }
         }
         let _ = PopSys.keep_awake_set(false)
         let _ = PopSys.edition_set_sleep(1i32, 0i32)
@@ -1115,6 +1222,10 @@ priv fn start_surface(p_ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, PowerSour
     let settings = clot_runtime.load_settings(store)
     let rules = clot_runtime.load_schedule_rules(store)
     let state = clot_runtime.runtime_new(edition, probe.caps, settings, rules, probe.helper_status)
+    clot_runtime.runtime_note_helper_registration(mut state, probe.helper_registration)
+    if probe.powerui_enabled && probe.powerui_limit >= 20u8 && probe.powerui_limit <= 100u8 {
+        clot_runtime.runtime_sync_observed_limit(mut state, probe.powerui_limit)
+    }
     let raw = std.hot.box_new<clot_runtime.RuntimeState>(state)
     p.surface.runtime = raw
     p.surface.app = p.app
@@ -1123,15 +1234,6 @@ priv fn start_surface(p_ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, PowerSour
     if p.app.raw != 0u64 && p.observer.raw != 0u64 {
         ClotSys.set_delegate(p.app, p.observer.raw)
     }
-    if p.workspace_center.raw != 0u64 && p.sleep_name.raw != 0u64 && p.observer.raw != 0u64 {
-        ClotSys.add_observer(
-            p.workspace_center,
-            p.observer,
-            ClotSys.sel_register_name(c"clotProWillSleep:"),
-            p.sleep_name,
-            0u64,
-        )
-    }
     let is_pro = if edition == clot_engine.Edition.Pro { 1i32 } else { 0i32 }
     PopSys.ui_init(is_pro)
     PopSys.set_action_handler(PopSys.action_cb())
@@ -1139,6 +1241,10 @@ priv fn start_surface(p_ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, PowerSour
     pro_start_timer(p_ptr)
     let telemetry = pro_read_telemetry(p.state.reading, p.state.stale)
     pro_push_ui(raw, telemetry)
+}
+
+priv fn surface_will_sleep(p_ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, PowerSourcesSys, std.Unsafe, std.mem.Arena } {
+    pro_handle_will_sleep(p_ptr)
 }
 
 priv fn record_surface(mut _s: Surface, _observed: u64, _wall: u64, _reading: BatteryReading) {}
@@ -1199,6 +1305,13 @@ fn pro_tick_cb(timer: std.ffi.Ptr<u8>, info: Option<std.ffi.Ptr<u8>>) {
         if p.surface.timer.is_null() || p.surface.timer.raw() != timer.raw() {
             return
         }
+        if clot_edition.edition() == clot_engine.Edition.Pro
+            && p.surface.runtime != 0u64
+            && rt_needs_helper_reprobe(p.surface.runtime)
+        {
+            let probe = pro_probe_state()
+            rt_refresh_probe(p.surface.runtime, probe)
+        }
         let reading = menu_sample()
         let stale = reading.percentage.is_none()
         pro_step_and_apply(p_ptr, reading, stale)
@@ -1216,15 +1329,5 @@ fn pro_toggle_imp(this: std.ffi.Ptr<u8>, _cmd: Sel, sender: Obj) {
             return
         }
         PopSys.toggle_popover(sender)
-    }
-}
-
-@c_fn("clot_pro_will_sleep_imp")
-fn pro_will_sleep_imp(this: std.ffi.Ptr<u8>, _cmd: Sel, _note: Obj) {
-    provide { PopSys, ClotSys, PowerSourcesSys, std.Unsafe, std.mem.Arena } {
-        let tok = ClotSys.pool_push()
-        defer pop_pool_opt(tok)
-        let .Some(p_ptr) = platform_from_self(this) else { return }
-        pro_handle_will_sleep(p_ptr)
     }
 }

@@ -4,6 +4,7 @@
 // in-memory transport. No live system state is touched.
 #import <Foundation/Foundation.h>
 #import <CoreFoundation/CoreFoundation.h>
+#import <objc/runtime.h>
 
 #include <stddef.h>
 #include <stdio.h>
@@ -16,6 +17,10 @@
 
 static int g_checks = 0;
 static int g_failures = 0;
+
+// Transport test injection state (single-threaded offline tests).
+static NSMutableDictionary *g_custom_reply = nil;
+static NSDictionary *g_last_request = nil;
 
 #define CHECK(cond)                                                           \
     do {                                                                      \
@@ -55,9 +60,17 @@ typedef struct {
     int set_count;
     int last_set;
     int fresh_count;
+    int fresh_enabled_count;
     int use_readback_override;
     int readback_limit;
     int fail_set;
+    int enable_rc;
+    int fail_fresh_read;
+    int use_enabled_readback_override;
+    int readback_enabled;
+    int fail_fresh_enabled_read;
+    int offered[8];
+    int offered_count;
 } FakePowerUI;
 
 static int fake_pui_supported(void *ctx) {
@@ -97,6 +110,9 @@ static int fake_pui_set_limit(void *ctx, int limit) {
 static int fake_pui_enable(void *ctx) {
     FakePowerUI *st = (FakePowerUI *)ctx;
     st->enable_count += 1;
+    if (st->enable_rc != 0) {
+        return st->enable_rc;
+    }
     st->enabled = 1;
     return 0;
 }
@@ -104,11 +120,44 @@ static int fake_pui_enable(void *ctx) {
 static int fake_pui_get_limit_fresh(void *ctx, int *out_limit) {
     FakePowerUI *st = (FakePowerUI *)ctx;
     st->fresh_count += 1;
-    if (!out_limit) {
+    if (st->fail_fresh_read || !out_limit) {
         return -1;
     }
     *out_limit = st->use_readback_override ? st->readback_limit : st->limit;
     return 0;
+}
+
+static int fake_pui_is_enabled_fresh(void *ctx, int *out_enabled) {
+    FakePowerUI *st = (FakePowerUI *)ctx;
+    st->fresh_enabled_count += 1;
+    if (st->fail_fresh_enabled_read || !out_enabled) {
+        return -1;
+    }
+    *out_enabled = st->use_enabled_readback_override ? st->readback_enabled
+                                                     : st->enabled;
+    return 0;
+}
+
+static int fake_pui_is_limit_offered(void *ctx, int limit) {
+    FakePowerUI *st = (FakePowerUI *)ctx;
+    int i = 0;
+    while (i < st->offered_count) {
+        if (st->offered[i] == limit) {
+            return 1;
+        }
+        i += 1;
+    }
+    return 0;
+}
+
+static void fake_pui_offer_defaults(FakePowerUI *st) {
+    static const int defaults[] = {80, 85, 90, 95, 100};
+    int i = 0;
+    while (i < 5) {
+        st->offered[i] = defaults[i];
+        i += 1;
+    }
+    st->offered_count = 5;
 }
 
 static ClotPowerUIOps fake_powerui_ops(FakePowerUI *st) {
@@ -122,6 +171,8 @@ static ClotPowerUIOps fake_powerui_ops(FakePowerUI *st) {
     ops.enable = fake_pui_enable;
     ops.get_limit_fresh = fake_pui_get_limit_fresh;
     ops.available_limits = NULL;
+    ops.is_limit_offered = fake_pui_is_limit_offered;
+    ops.is_enabled_fresh = fake_pui_is_enabled_fresh;
     return ops;
 }
 
@@ -421,6 +472,10 @@ typedef struct {
     int disconnect_count;
     int send_count;
     int fail_next_send;
+    int fail_connect;
+    int next_send_rc;
+    int use_custom_reply;
+    int capture_request;
     int helper_status_value;
     int register_count;
     int unregister_count;
@@ -431,12 +486,25 @@ static int fake_transport_send(void *ctx, NSDictionary *request,
                                NSMutableDictionary *reply) {
     FakeTransport *t = (FakeTransport *)ctx;
     t->send_count += 1;
+    if (t->capture_request) {
+        g_last_request = [request copy];
+    }
     if (!t->connected) {
         return CLOT_PRO_ERR_TRANSPORT;
     }
     if (t->fail_next_send > 0) {
         t->fail_next_send -= 1;
         return CLOT_PRO_ERR_TRANSPORT;
+    }
+    if (t->next_send_rc != 0) {
+        int rc = t->next_send_rc;
+        t->next_send_rc = 0;
+        return rc;
+    }
+    if (t->use_custom_reply && g_custom_reply) {
+        [reply removeAllObjects];
+        [reply addEntriesFromDictionary:g_custom_reply];
+        return 0;
     }
     clot_helper_handle_request(t->helper, request, reply);
     return 0;
@@ -445,6 +513,9 @@ static int fake_transport_send(void *ctx, NSDictionary *request,
 static int fake_transport_connect(void *ctx) {
     FakeTransport *t = (FakeTransport *)ctx;
     t->connect_count += 1;
+    if (t->fail_connect) {
+        return CLOT_PRO_ERR_CONNECT;
+    }
     t->connected = 1;
     return 0;
 }
@@ -500,6 +571,149 @@ static ClotProTransportOps fake_transport_ops(FakeTransport *t) {
 }
 
 // ---------------------------------------------------------------------------
+// PowerUI runtime signature verification fixtures
+// ---------------------------------------------------------------------------
+
+@interface FakePowerUIRequiredClient : NSObject
+- (instancetype)initWithClientName:(NSString *)name;
+- (BOOL)isMCLSupported;
+- (NSArray *)availableChargeLimitsWithError:(NSError **)error;
+- (NSUInteger)isMCLCurrentlyEnabled:(NSError **)error;
+- (uint8_t)getMCLLimitWithError:(NSError **)error;
+- (BOOL)setMCLLimit:(uint8_t)limit error:(NSError **)error;
+@end
+
+@implementation FakePowerUIRequiredClient
+- (instancetype)initWithClientName:(NSString *)name {
+    (void)name;
+    return [super init];
+}
+- (BOOL)isMCLSupported {
+    return YES;
+}
+- (NSArray *)availableChargeLimitsWithError:(NSError **)error {
+    (void)error;
+    return @[];
+}
+- (NSUInteger)isMCLCurrentlyEnabled:(NSError **)error {
+    (void)error;
+    return 1;
+}
+- (uint8_t)getMCLLimitWithError:(NSError **)error {
+    (void)error;
+    return 100;
+}
+- (BOOL)setMCLLimit:(uint8_t)limit error:(NSError **)error {
+    (void)limit;
+    (void)error;
+    return YES;
+}
+@end
+
+static int g_dynamic_class_counter = 0;
+
+static Class make_powerui_variant(const char *tag) {
+    g_dynamic_class_counter += 1;
+    char name[128];
+    snprintf(name, sizeof(name), "ClotBridgeTest_%s_%d", tag,
+             g_dynamic_class_counter);
+    return objc_allocateClassPair([FakePowerUIRequiredClient class], name, 0);
+}
+
+static void add_powerui_method(Class cls, const char *selector_name,
+                               const char *types) {
+    SEL sel = sel_registerName(selector_name);
+    Method base_method =
+        class_getInstanceMethod([FakePowerUIRequiredClient class], sel);
+    IMP imp = NULL;
+    if (base_method) {
+        imp = method_getImplementation(base_method);
+    } else {
+        Method any = class_getInstanceMethod(
+            [FakePowerUIRequiredClient class], @selector(isMCLSupported));
+        imp = method_getImplementation(any);
+    }
+    class_addMethod(cls, sel, imp, types);
+}
+
+static void register_powerui_variant(Class cls) {
+    if (cls) {
+        objc_registerClassPair(cls);
+    }
+}
+
+static void test_powerui_signatures(void) {
+    CHECK_INT(clot_powerui_verify_class(Nil), 0);
+    // Required selectors only, no enable selectors: valid (optional).
+    CHECK_INT(clot_powerui_verify_class([FakePowerUIRequiredClient class]), 1);
+
+    // Valid optional enable signatures.
+    Class valid_void_enable = make_powerui_variant("valid_void_enable");
+    add_powerui_method(valid_void_enable, "enableMCL", "v@:");
+    register_powerui_variant(valid_void_enable);
+    CHECK_INT(clot_powerui_verify_class(valid_void_enable), 1);
+
+    Class valid_bool_enable = make_powerui_variant("valid_bool_enable");
+    add_powerui_method(valid_bool_enable, "enableMCL", "B@:");
+    register_powerui_variant(valid_bool_enable);
+    CHECK_INT(clot_powerui_verify_class(valid_bool_enable), 1);
+
+    Class valid_error_enable = make_powerui_variant("valid_error_enable");
+    add_powerui_method(valid_error_enable, "enableMCLWithError:", "B@:^@");
+    register_powerui_variant(valid_error_enable);
+    CHECK_INT(clot_powerui_verify_class(valid_error_enable), 1);
+
+    // Wrong return type: int instead of BOOL for isMCLSupported.
+    Class wrong_supported = make_powerui_variant("wrong_supported");
+    add_powerui_method(wrong_supported, "isMCLSupported", "i@:");
+    register_powerui_variant(wrong_supported);
+    CHECK_INT(clot_powerui_verify_class(wrong_supported), 0);
+
+    // Wrong return type: BOOL instead of NSUInteger for isMCLCurrentlyEnabled.
+    Class wrong_enabled = make_powerui_variant("wrong_enabled");
+    add_powerui_method(wrong_enabled, "isMCLCurrentlyEnabled:", "B@:^@");
+    register_powerui_variant(wrong_enabled);
+    CHECK_INT(clot_powerui_verify_class(wrong_enabled), 0);
+
+    // Wrong return type: int instead of uint8_t for getMCLLimitWithError.
+    Class wrong_get_limit = make_powerui_variant("wrong_get_limit");
+    add_powerui_method(wrong_get_limit, "getMCLLimitWithError:", "i@:^@");
+    register_powerui_variant(wrong_get_limit);
+    CHECK_INT(clot_powerui_verify_class(wrong_get_limit), 0);
+
+    // Wrong argument type: NSError * instead of NSError ** for available limits.
+    Class wrong_available_arg = make_powerui_variant("wrong_available_arg");
+    add_powerui_method(wrong_available_arg,
+                       "availableChargeLimitsWithError:", "@@:@");
+    register_powerui_variant(wrong_available_arg);
+    CHECK_INT(clot_powerui_verify_class(wrong_available_arg), 0);
+
+    // Wrong argument type: int instead of uint8_t for setMCLLimit:error:.
+    Class wrong_set_arg = make_powerui_variant("wrong_set_arg");
+    add_powerui_method(wrong_set_arg, "setMCLLimit:error:", "B@:i^@");
+    register_powerui_variant(wrong_set_arg);
+    CHECK_INT(clot_powerui_verify_class(wrong_set_arg), 0);
+
+    // Wrong return type for setMCLLimit:error:.
+    Class wrong_set_ret = make_powerui_variant("wrong_set_ret");
+    add_powerui_method(wrong_set_ret, "setMCLLimit:error:", "i@:C^@");
+    register_powerui_variant(wrong_set_ret);
+    CHECK_INT(clot_powerui_verify_class(wrong_set_ret), 0);
+
+    // Invalid optional enableMCL return type: int.
+    Class wrong_enable_ret = make_powerui_variant("wrong_enable_ret");
+    add_powerui_method(wrong_enable_ret, "enableMCL", "i@:");
+    register_powerui_variant(wrong_enable_ret);
+    CHECK_INT(clot_powerui_verify_class(wrong_enable_ret), 0);
+
+    // Invalid optional enableMCLWithError: argument type.
+    Class wrong_enable_arg = make_powerui_variant("wrong_enable_arg");
+    add_powerui_method(wrong_enable_arg, "enableMCLWithError:", "B@:@");
+    register_powerui_variant(wrong_enable_arg);
+    CHECK_INT(clot_powerui_verify_class(wrong_enable_arg), 0);
+}
+
+// ---------------------------------------------------------------------------
 // PowerUI tests
 // ---------------------------------------------------------------------------
 
@@ -509,6 +723,7 @@ static void test_powerui(void) {
     pui.supported = 1;
     pui.enabled = 0;
     pui.limit = 100;
+    fake_pui_offer_defaults(&pui);
     ClotPowerUIOps ops = fake_powerui_ops(&pui);
     clot_powerui_install_ops(&ops);
 
@@ -537,24 +752,46 @@ static void test_powerui(void) {
     CHECK_INT(enabled, 0);
     CHECK_INT(limit, 100);
 
-    // Charge 85 enables MCL, sets 85 and verifies with a fresh client.
+    // Only 0/1 are valid enabled states; >=2 fails closed.
+    pui.enabled = 2;
+    CHECK_INT(clot_powerui_probe(&supported, &enabled, &limit),
+              CLOT_POWERUI_ERR_UNAVAILABLE);
+    CHECK_INT(clot_powerui_apply_intent(CLOT_INTENT_CHARGE, 85, 60),
+              CLOT_POWERUI_ERR_UNAVAILABLE);
+    CHECK_INT(pui.set_count, 0);
+    CHECK_INT(pui.enable_count, 0);
+    pui.enabled = 0;
+
+    // Charge 85 enables MCL, sets 85 and verifies limit + enabled with a
+    // fresh client.
     CHECK_INT(clot_powerui_apply_intent(CLOT_INTENT_CHARGE, 85, 60),
               CLOT_POWERUI_OK);
     CHECK_INT(pui.enable_count, 1);
     CHECK_INT(pui.set_count, 1);
     CHECK_INT(pui.last_set, 85);
     CHECK_INT(pui.fresh_count, 1);
+    CHECK_INT(pui.fresh_enabled_count, 1);
 
-    // Hold with no target resolves current SoC; below 80 is refused.
+    // Unoffered limits (e.g. 83 when only 80/85/90/95/100 are offered) are
+    // refused before any write.
+    int sets_before = pui.set_count;
+    CHECK_INT(clot_powerui_apply_intent(CLOT_INTENT_CHARGE, 83, 60),
+              CLOT_POWERUI_ERR_TARGET_OUT_OF_RANGE);
+    CHECK_INT(pui.set_count, sets_before);
+
+    // Hold with no target resolves current SoC; below 80 or unoffered is
+    // refused before any write.
     CHECK_INT(clot_powerui_apply_intent(CLOT_INTENT_HOLD, 0, 75),
               CLOT_POWERUI_ERR_TARGET_OUT_OF_RANGE);
-    CHECK_INT(pui.set_count, 1);
     CHECK_INT(clot_powerui_apply_intent(CLOT_INTENT_HOLD, 0, 82),
+              CLOT_POWERUI_ERR_TARGET_OUT_OF_RANGE);
+    CHECK_INT(pui.set_count, sets_before);
+    CHECK_INT(clot_powerui_apply_intent(CLOT_INTENT_HOLD, 0, 85),
               CLOT_POWERUI_OK);
-    CHECK_INT(pui.last_set, 82);
+    CHECK_INT(pui.last_set, 85);
 
     // 80..100 is accepted; outside is refused before any write.
-    int sets_before = pui.set_count;
+    sets_before = pui.set_count;
     CHECK_INT(clot_powerui_apply_intent(CLOT_INTENT_CHARGE, 79, 60),
               CLOT_POWERUI_ERR_TARGET_OUT_OF_RANGE);
     CHECK_INT(clot_powerui_apply_intent(CLOT_INTENT_CHARGE, 101, 60),
@@ -580,12 +817,68 @@ static void test_powerui(void) {
               CLOT_POWERUI_OK);
     CHECK_INT(pui.last_set, 100);
 
-    // Readback mismatch fails closed.
+    // Readback limit mismatch after a write is uncertain, never a generic
+    // pre-mutation refusal.
     pui.use_readback_override = 1;
     pui.readback_limit = 50;
     CHECK_INT(clot_powerui_apply_intent(CLOT_INTENT_CHARGE, 85, 60),
-              CLOT_POWERUI_ERR_READBACK);
+              CLOT_POWERUI_ERR_UNCERTAIN);
     pui.use_readback_override = 0;
+
+    // Disabled-MCL fresh readback after a write is uncertain.
+    pui.use_enabled_readback_override = 1;
+    pui.readback_enabled = 0;
+    CHECK_INT(clot_powerui_apply_intent(CLOT_INTENT_CHARGE, 85, 60),
+              CLOT_POWERUI_ERR_UNCERTAIN);
+    pui.use_enabled_readback_override = 0;
+
+    // Fresh readback failures are uncertain.
+    pui.fail_fresh_read = 1;
+    CHECK_INT(clot_powerui_apply_intent(CLOT_INTENT_CHARGE, 85, 60),
+              CLOT_POWERUI_ERR_UNCERTAIN);
+    pui.fail_fresh_read = 0;
+    pui.fail_fresh_enabled_read = 1;
+    CHECK_INT(clot_powerui_apply_intent(CLOT_INTENT_CHARGE, 85, 60),
+              CLOT_POWERUI_ERR_UNCERTAIN);
+    pui.fail_fresh_enabled_read = 0;
+
+    // Off accepts either limit == 100 or disabled on the fresh readback.
+    pui.use_enabled_readback_override = 1;
+    pui.readback_enabled = 0;
+    pui.use_readback_override = 1;
+    pui.readback_limit = 95;
+    CHECK_INT(clot_powerui_apply_intent(CLOT_INTENT_OFF, 0, 50),
+              CLOT_POWERUI_OK);
+    pui.use_enabled_readback_override = 0;
+    pui.use_readback_override = 0;
+
+    // Missing enable callback refuses before set_limit (never reports OK).
+    pui.enabled = 0;
+    ClotPowerUIOps no_enable_ops = fake_powerui_ops(&pui);
+    no_enable_ops.enable = NULL;
+    clot_powerui_install_ops(&no_enable_ops);
+    sets_before = pui.set_count;
+    CHECK_INT(clot_powerui_apply_intent(CLOT_INTENT_CHARGE, 85, 60),
+              CLOT_POWERUI_ERR_ENABLE);
+    CHECK_INT(pui.set_count, sets_before);
+
+    // Enable error is reported before set_limit.
+    pui.enable_rc = CLOT_POWERUI_ERR_ENABLE;
+    ClotPowerUIOps enable_fail_ops = fake_powerui_ops(&pui);
+    clot_powerui_install_ops(&enable_fail_ops);
+    CHECK_INT(clot_powerui_apply_intent(CLOT_INTENT_CHARGE, 85, 60),
+              CLOT_POWERUI_ERR_ENABLE);
+    CHECK_INT(pui.set_count, sets_before);
+
+    // Missing enableMCL selector in production returns -1 (unsupported),
+    // never 0; verify that a negative enable result propagates.
+    pui.enable_rc = CLOT_POWERUI_ERR_UNSUPPORTED;
+    CHECK_INT(clot_powerui_apply_intent(CLOT_INTENT_CHARGE, 85, 60),
+              CLOT_POWERUI_ERR_UNSUPPORTED);
+    CHECK_INT(pui.set_count, sets_before);
+    pui.enable_rc = 0;
+    pui.enabled = 1;
+    clot_powerui_install_ops(&ops);
 
     // Unsupported runtime reports supported=0 and refuses apply.
     pui.supported = 0;
@@ -674,6 +967,7 @@ static void test_client_end_to_end(void) {
     pui.supported = 1;
     pui.enabled = 0;
     pui.limit = 100;
+    fake_pui_offer_defaults(&pui);
     ClotPowerUIOps pops = fake_powerui_ops(&pui);
     clot_powerui_install_ops(&pops);
     clot_powerui_set_macos_major_override(26);
@@ -766,9 +1060,9 @@ static void test_client_end_to_end(void) {
     CHECK_INT(clot_pro_set_magsafe_led(CLOT_LED_GREEN), CLOT_PRO_OK);
     CHECK_INT(fake_smc_byte(&smc, "ACLC"), 0x03);
 
-    // Sleep policy hold and release.
+    // Sleep policy hold and release: Keep Awake holds idle sleep only.
     CHECK_INT(clot_pro_set_sleep_policy(0, 1), CLOT_PRO_OK);
-    CHECK_INT(clot_sleep_system_held(&helper.sleep), 1);
+    CHECK_INT(clot_sleep_system_held(&helper.sleep), 0);
     CHECK_INT(clot_sleep_idle_held(&helper.sleep), 1);
     CHECK_INT(clot_pro_set_sleep_policy(1, 0), CLOT_PRO_OK);
     CHECK_INT(clot_sleep_system_held(&helper.sleep), 0);
@@ -841,10 +1135,273 @@ static void test_client_end_to_end(void) {
     clot_powerui_set_macos_major_override(0);
 }
 
+static void expect_handshake_rejected(FakeTransport *transport,
+                                     NSDictionary *reply) {
+    g_custom_reply = [reply mutableCopy];
+    transport->use_custom_reply = 1;
+    CHECK_INT(clot_pro_client_reconnect(), CLOT_PRO_ERR_HANDSHAKE);
+    int32_t connected = -1;
+    CHECK_INT(clot_pro_probe_caps(NULL, NULL, NULL, NULL, NULL, NULL,
+                                  &connected),
+              CLOT_PRO_OK);
+    CHECK_INT(connected, 0);
+    transport->use_custom_reply = 0;
+    g_custom_reply = nil;
+}
+
+static void test_client_robustness(void) {
+    FakeSmcState smc;
+    memset(&smc, 0, sizeof(smc));
+    fake_smc_add(&smc, "bfD0", 1, FAKE_TYPE_UI8, 100);
+    fake_smc_add(&smc, "bfE0", 1, FAKE_TYPE_UI8, 50);
+    fake_smc_add(&smc, "bfF0", 1, FAKE_TYPE_UI8, 0);
+    fake_smc_add(&smc, "CH0B", 1, FAKE_TYPE_UI8, 0);
+    fake_smc_add(&smc, "CH0C", 1, FAKE_TYPE_UI8, 0);
+    fake_smc_add(&smc, "CHTE", 1, FAKE_TYPE_UI8, 0);
+    fake_smc_add(&smc, "CH0I", 1, FAKE_TYPE_UI8, 0);
+    fake_smc_add(&smc, "CHIE", 1, FAKE_TYPE_UI8, 0);
+    fake_smc_add(&smc, "ACLC", 1, FAKE_TYPE_UI8, 0x02);
+
+    NSMutableDictionary *dict = [NSMutableDictionary dictionary];
+    dict[@"isManuallyChargeLimited"] = @YES;
+    dict[@"mclLimitValue"] = @80;
+    dict[@"MCLFeatureState"] = @1;
+    FakePrefsState prefs;
+    memset(&prefs, 0, sizeof(prefs));
+    prefs.dict = (__bridge void *)dict;
+
+    FakeSleepState sleep;
+    memset(&sleep, 0, sizeof(sleep));
+
+    NotifyRecorder helper_notify;
+    memset(&helper_notify, 0, sizeof(helper_notify));
+
+    VerifyState verify;
+    verify.allow = 1;
+    verify.calls = 0;
+
+    ClotHelperContext helper;
+    clot_helper_context_init_with_ops(&helper, fake_smc_ops(&smc),
+                                      fake_prefs_ops(&prefs),
+                                      fake_sleep_ops(&sleep), 26);
+    helper.verify_peer = fake_verify;
+    helper.verify_peer_ctx = &verify;
+    helper.post_notification = fake_notify;
+    helper.post_notification_ctx = &helper_notify;
+
+    FakeTransport transport;
+    memset(&transport, 0, sizeof(transport));
+    transport.helper = &helper;
+    transport.now_ms = 1000;
+    transport.helper_status_value = 0;
+    ClotProTransportOps tops = fake_transport_ops(&transport);
+    clot_pro_client_install_ops(&tops);
+
+    NotifyRecorder client_notify;
+    memset(&client_notify, 0, sizeof(client_notify));
+    clot_pro_client_set_notification_handler(fake_notify, &client_notify);
+
+    FakePowerUI pui;
+    memset(&pui, 0, sizeof(pui));
+    pui.supported = 1;
+    pui.enabled = 1;
+    pui.limit = 100;
+    fake_pui_offer_defaults(&pui);
+    ClotPowerUIOps pops = fake_powerui_ops(&pui);
+    clot_powerui_install_ops(&pops);
+    clot_powerui_set_macos_major_override(26);
+
+    // M9: helper registration status is exact SMAppService status and is
+    // independent from live XPC connection health.
+    transport.helper_status_value = 0;
+    CHECK_INT(clot_pro_helper_status(), CLOT_PRO_HELPER_STATUS_NOT_REGISTERED);
+    transport.helper_status_value = 1;
+    CHECK_INT(clot_pro_helper_status(), CLOT_PRO_HELPER_STATUS_ENABLED);
+    transport.helper_status_value = 2;
+    CHECK_INT(clot_pro_helper_status(),
+              CLOT_PRO_HELPER_STATUS_REQUIRES_APPROVAL);
+    transport.helper_status_value = 3;
+    CHECK_INT(clot_pro_helper_status(), CLOT_PRO_HELPER_STATUS_NOT_FOUND);
+    transport.helper_status_value = 9;
+    CHECK_INT(clot_pro_helper_status(), CLOT_PRO_HELPER_STATUS_UNSUPPORTED);
+
+    // Status "not registered" does not hide a live helper handshake.
+    transport.helper_status_value = 0;
+    int32_t major = -1;
+    int32_t pui_cap = -1;
+    int32_t gg_cap = -1;
+    int32_t th_cap = -1;
+    int32_t prefs_cap = -1;
+    int32_t led_cap = -1;
+    int32_t connected = -1;
+    CHECK_INT(clot_pro_probe_caps(&major, &pui_cap, &gg_cap, &th_cap,
+                                  &prefs_cap, &led_cap, &connected),
+              CLOT_PRO_OK);
+    CHECK_INT(connected, 1);
+    CHECK_INT(clot_pro_helper_status(), CLOT_PRO_HELPER_STATUS_NOT_REGISTERED);
+
+    // Status "enabled" does not imply live connectivity. The probe triggers
+    // a reconnect attempt once the 5-second backoff expires.
+    transport.helper_status_value = 1;
+    transport.connected = 0;
+    transport.fail_connect = 1;
+    clot_pro_client_install_ops(&tops);
+    int connects_before = transport.connect_count;
+    CHECK_INT(clot_pro_probe_caps(NULL, NULL, NULL, NULL, NULL, NULL,
+                                  &connected),
+              CLOT_PRO_OK);
+    CHECK_INT(connected, 0);
+    CHECK_INT(clot_pro_helper_status(), CLOT_PRO_HELPER_STATUS_ENABLED);
+    CHECK_INT(transport.connect_count, connects_before + 1);
+    CHECK_INT(clot_pro_probe_caps(NULL, NULL, NULL, NULL, NULL, NULL,
+                                  &connected),
+              CLOT_PRO_OK);
+    CHECK_INT(connected, 0);
+    CHECK_INT(transport.connect_count, connects_before + 1);
+    transport.now_ms = 1000 + 5000;
+    transport.fail_connect = 0;
+    CHECK_INT(clot_pro_probe_caps(NULL, NULL, NULL, NULL, NULL, NULL,
+                                  &connected),
+              CLOT_PRO_OK);
+    CHECK_INT(connected, 1);
+    CHECK_INT(transport.connect_count, connects_before + 2);
+    transport.helper_status_value = 0;
+
+    // H3: strict handshake version and capability validation.
+    expect_handshake_rejected(
+        &transport,
+        @{@"error" : @0, @"version" : @2, @"goldengate" : @1,
+          @"tahoe" : @1, @"preferences" : @1, @"magsafe_led" : @1});
+    expect_handshake_rejected(
+        &transport,
+        @{@"error" : @0, @"goldengate" : @1, @"tahoe" : @1,
+          @"preferences" : @1, @"magsafe_led" : @1});
+    expect_handshake_rejected(
+        &transport,
+        @{@"error" : @0, @"version" : @1, @"goldengate" : @1,
+          @"tahoe" : @1, @"preferences" : @1});
+    expect_handshake_rejected(
+        &transport,
+        @{@"error" : @0, @"version" : @1, @"goldengate" : @2,
+          @"tahoe" : @1, @"preferences" : @1, @"magsafe_led" : @1});
+    expect_handshake_rejected(
+        &transport,
+        @{@"error" : @0, @"version" : @1, @"goldengate" : @1,
+          @"tahoe" : @(1.5), @"preferences" : @1, @"magsafe_led" : @1});
+    expect_handshake_rejected(
+        &transport,
+        @{@"error" : @0, @"version" : @1, @"goldengate" : @"1",
+          @"tahoe" : @1, @"preferences" : @1, @"magsafe_led" : @1});
+
+    // Reconnect with the real in-process helper.
+    transport.use_custom_reply = 0;
+    g_custom_reply = nil;
+    CHECK_INT(clot_pro_client_reconnect(), CLOT_PRO_OK);
+    CHECK_INT(transport.connected, 1);
+
+    // H12 / M7: sleep policy sends prevent_system = 0 for Keep Awake idle
+    // sleep only.
+    transport.capture_request = 1;
+    CHECK_INT(clot_pro_set_sleep_policy(0, 1), CLOT_PRO_OK);
+    transport.capture_request = 0;
+    CHECK(g_last_request != nil);
+    CHECK([g_last_request[@"op"] isEqualToString:@"set_sleep_policy"]);
+    CHECK(g_last_request[@"prevent_system"] != nil);
+    CHECK_INT([g_last_request[@"allow_sleep"] intValue], 0);
+    CHECK_INT([g_last_request[@"prevent_idle"] intValue], 1);
+    CHECK_INT([g_last_request[@"prevent_system"] intValue], 0);
+    CHECK_INT(clot_sleep_idle_held(&helper.sleep), 1);
+    CHECK_INT(clot_sleep_system_held(&helper.sleep), 0);
+    CHECK_INT(clot_pro_set_sleep_policy(1, 0), CLOT_PRO_OK);
+    CHECK_INT(clot_sleep_idle_held(&helper.sleep), 0);
+    CHECK_INT(clot_sleep_system_held(&helper.sleep), 0);
+
+    // H12: release_discharge op and reconnect are exposed on the C ABI.
+    g_custom_reply = [@{@"error" : @0} mutableCopy];
+    transport.use_custom_reply = 1;
+    transport.capture_request = 1;
+    CHECK_INT(clot_pro_release_discharge(), CLOT_PRO_OK);
+    transport.capture_request = 0;
+    CHECK(g_last_request != nil);
+    CHECK([g_last_request[@"op"] isEqualToString:@CLOT_XPC_OP_RELEASE_DISCHARGE]);
+
+    // C4: preserve exact helper partial/uncertain/restore/busy error codes.
+    NSArray *helper_errors = @[
+        @(CLOT_HELPER_ERR_PARTIAL_MUTATION), @(CLOT_HELPER_ERR_UNCERTAIN),
+        @(CLOT_HELPER_ERR_RESTORE_FAILED), @(CLOT_HELPER_ERR_BUSY)
+    ];
+    for (NSNumber *code in helper_errors) {
+        g_custom_reply = [@{@"error" : code} mutableCopy];
+        CHECK_INT(clot_pro_set_magsafe_led(CLOT_LED_AUTO), [code intValue]);
+        CHECK_INT(clot_pro_release_discharge(), [code intValue]);
+        CHECK_INT(clot_pro_apply_backend(CLOT_BACKEND_GOLDENGATE_SMC,
+                                         CLOT_INTENT_CHARGE, 85, 70, 75),
+                  [code intValue]);
+    }
+    transport.use_custom_reply = 0;
+    g_custom_reply = nil;
+
+    // C4: a timeout on a mutating op is uncertain (-21), never generic
+    // transport failure.
+    transport.next_send_rc = CLOT_PRO_ERR_TIMEOUT;
+    CHECK_INT(clot_pro_set_magsafe_led(CLOT_LED_AMBER),
+              CLOT_PRO_ERR_UNCERTAIN);
+    CHECK_INT(transport.connected, 0);
+    CHECK_INT(clot_pro_client_reconnect(), CLOT_PRO_OK);
+
+    transport.next_send_rc = CLOT_PRO_ERR_TIMEOUT;
+    CHECK_INT(clot_pro_apply_backend(CLOT_BACKEND_GOLDENGATE_SMC,
+                                     CLOT_INTENT_CHARGE, 85, 70, 75),
+              CLOT_PRO_ERR_UNCERTAIN);
+    CHECK_INT(clot_pro_client_reconnect(), CLOT_PRO_OK);
+
+    transport.next_send_rc = CLOT_PRO_ERR_TIMEOUT;
+    CHECK_INT(clot_pro_set_sleep_policy(0, 1), CLOT_PRO_ERR_UNCERTAIN);
+    CHECK_INT(clot_pro_client_reconnect(), CLOT_PRO_OK);
+
+    transport.next_send_rc = CLOT_PRO_ERR_TIMEOUT;
+    CHECK_INT(clot_pro_release_discharge(), CLOT_PRO_ERR_UNCERTAIN);
+    CHECK_INT(clot_pro_client_reconnect(), CLOT_PRO_OK);
+
+    transport.next_send_rc = CLOT_PRO_ERR_TIMEOUT;
+    CHECK_INT(clot_pro_helper_reset(), CLOT_PRO_ERR_UNCERTAIN);
+    CHECK_INT(clot_pro_client_reconnect(), CLOT_PRO_OK);
+
+    // H12: reconnect explicitly tears down, clears backoff and handshakes.
+    transport.next_send_rc = CLOT_PRO_ERR_TIMEOUT;
+    CHECK_INT(clot_pro_set_magsafe_led(CLOT_LED_AUTO),
+              CLOT_PRO_ERR_UNCERTAIN);
+    connects_before = transport.connect_count;
+    int disconnects_before = transport.disconnect_count;
+    int sends_before = transport.send_count;
+    CHECK_INT(clot_pro_client_reconnect(), CLOT_PRO_OK);
+    CHECK_INT(transport.connect_count, connects_before + 1);
+    CHECK_INT(transport.disconnect_count, disconnects_before + 1);
+    CHECK_INT(transport.send_count, sends_before + 1);
+    CHECK_INT(clot_pro_probe_caps(NULL, NULL, NULL, NULL, NULL, NULL,
+                                  &connected),
+              CLOT_PRO_OK);
+    CHECK_INT(connected, 1);
+
+    // H12: a stale connection generation cannot invalidate a fresh one.
+    CHECK_INT(clot_pro_xpc_generation_matches(1, 1), 1);
+    CHECK_INT(clot_pro_xpc_generation_matches(1, 2), 0);
+    CHECK_INT(clot_pro_xpc_generation_matches(7, 6), 0);
+
+    clot_pro_client_set_notification_handler(NULL, NULL);
+    clot_pro_client_install_ops(NULL);
+    clot_powerui_install_ops(NULL);
+    clot_powerui_set_macos_major_override(0);
+    g_custom_reply = nil;
+    g_last_request = nil;
+}
+
 int main(void) {
     @autoreleasepool {
+        test_powerui_signatures();
         test_powerui();
         test_client_end_to_end();
+        test_client_robustness();
     }
     printf("bridge tests: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

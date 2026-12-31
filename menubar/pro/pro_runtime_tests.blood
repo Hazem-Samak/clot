@@ -39,24 +39,32 @@ priv fn test_no_rules() -> Vec<clot_pro.ProScheduleRule> {
     rules
 }
 
+priv fn test_authorize(mut state: RuntimeState) {
+    state.engine.control_authorized = true
+}
+
 priv fn test_runtime_pro(settings: clot_pro.ProSettings) -> RuntimeState {
-    runtime_new(
+    let state = runtime_new(
         clot_engine.Edition.Pro,
         test_pro_caps(),
         settings,
         test_no_rules(),
         HELPER_ENABLED,
     )
+    test_authorize(mut state)
+    state
 }
 
 priv fn test_runtime_basic(settings: clot_pro.ProSettings) -> RuntimeState {
-    runtime_new(
+    let state = runtime_new(
         clot_engine.Edition.Basic,
         test_basic_caps(),
         settings,
         test_no_rules(),
         HELPER_UNSUPPORTED,
     )
+    test_authorize(mut state)
+    state
 }
 
 priv fn test_rule(
@@ -104,6 +112,7 @@ test "mode backend intent and helper codes" {
     }) == INTENT_HOLD
     assert intent_code(clot_engine.ChargeIntent.Discharge { target: 30u8 }) == INTENT_DISCHARGE
     assert intent_code(clot_engine.ChargeIntent.Off) == INTENT_OFF
+    assert intent_code(clot_engine.ChargeIntent.ReleaseDischarge) == INTENT_OFF
     assert intent_target(clot_engine.ChargeIntent.Charge { target: 85u8 }, 70i32) == 85i32
     assert intent_target(clot_engine.ChargeIntent.Hold {
         target: .None,
@@ -128,7 +137,13 @@ test "mode backend intent and helper codes" {
     assert helper_status_ui_from_raw(0i32) == HELPER_NOT_INSTALLED
     assert helper_status_ui_from_raw(1i32) == HELPER_ENABLED
     assert helper_status_ui_from_raw(2i32) == HELPER_REQUIRES_APPROVAL
-    assert helper_status_ui_from_raw(3i32) == HELPER_DISCONNECTED
+    assert helper_status_ui_from_raw(3i32) == HELPER_UNSUPPORTED
+    assert helper_status_from_registration(0i32, false) == HELPER_NOT_INSTALLED
+    assert helper_status_from_registration(1i32, true) == HELPER_ENABLED
+    assert helper_status_from_registration(1i32, false) == HELPER_DISCONNECTED
+    assert helper_status_from_registration(2i32, false) == HELPER_REQUIRES_APPROVAL
+    assert helper_status_from_registration(3i32, true) == HELPER_UNSUPPORTED
+    assert helper_status_from_registration(-1i32, false) == HELPER_UNSUPPORTED
     assert helper_status_ui_from_raw(-1i32) == HELPER_UNSUPPORTED
     assert helper_status_ui_from_raw(99i32) == HELPER_UNSUPPORTED
     assert helper_action_for(HELPER_NOT_INSTALLED) == HELPER_ACTION_REGISTER
@@ -182,7 +197,7 @@ test "ui action decoding and clamping" {
     assert decode_action(ACTION_SET_SAILING, 1i32, 12i32, 0i32)
         == UiAction.SetSailing(true, 12u8)
     assert decode_action(ACTION_SET_SAILING, 0i32, 99i32, 0i32)
-        == UiAction.SetSailing(false, 50u8)
+        == UiAction.SetSailing(false, 80u8)
     assert decode_action(ACTION_SET_AUTO_DISCHARGE, 1i32, 25i32, 0i32)
         == UiAction.SetAutoDischarge(true, 25u8)
     assert decode_action(ACTION_SET_AUTO_DISCHARGE, 1i32, 5i32, 0i32)
@@ -206,6 +221,14 @@ test "ui action decoding and clamping" {
     assert decode_action(ACTION_QUIT, 0i32, 0i32, 0i32) == UiAction.Quit
     assert decode_action(ACTION_OPEN_LOGIN_ITEMS, 0i32, 0i32, 0i32)
         == UiAction.OpenLoginItems
+    assert decode_action(ACTION_AUTHORIZE_CONTROL, 0i32, 0i32, 0i32)
+        == UiAction.AuthorizeControl
+    assert decode_action(ACTION_ACKNOWLEDGE_RECOVERY, 0i32, 0i32, 0i32)
+        == UiAction.AcknowledgeRecovery
+    assert decode_action(ACTION_STOP_DISCHARGE, 0i32, 0i32, 0i32)
+        == UiAction.StopDischarge
+    assert decode_action(ACTION_RECONNECT_HELPER, 0i32, 0i32, 0i32)
+        == UiAction.ReconnectHelper
     assert decode_action(0i32, 0i32, 0i32, 0i32) == UiAction.None
     assert decode_action(15i32, 0i32, 0i32, 0i32) == UiAction.None
     assert decode_action(99i32, 0i32, 0i32, 0i32) == UiAction.None
@@ -272,7 +295,7 @@ test "settings defaults load and save" {
     defaults_set(mut bad, clot_pro.PRO_SETTINGS_KEY_MAGSAFE_LED_MODE, 99i64)
     let clamped = load_settings(bad)
     assert clamped.charge_limit == 20u8
-    assert clamped.sailing_delta == 50u8
+    assert clamped.sailing_delta == 80u8
     assert clamped.discharge_floor == 15u8
     assert clamped.heat_max_temp_c == 30u8
     assert clamped.heat_hysteresis_s == 60u64
@@ -446,6 +469,7 @@ test "basic edition dispatch stays on powerui" {
         test_no_rules(),
         HELPER_UNSUPPORTED,
     )
+    test_authorize(mut state)
     let obs = test_charging_obs(100u64, 70u8)
     let result = runtime_step(mut state, obs, test_clock(100u64, 0u8, 0u16))
     assert result.pending.is_some()
@@ -474,6 +498,7 @@ test "basic edition dispatch stays on powerui" {
         test_no_rules(),
         HELPER_UNSUPPORTED,
     )
+    test_authorize(mut state2)
     let result2 = runtime_step(mut state2, obs, test_clock(100u64, 0u8, 0u16))
     let .Some(write2) = result2.pending else { assert false; return }
     let failed = runtime_after_write(mut state2, write2, -8i32)
@@ -482,14 +507,18 @@ test "basic edition dispatch stays on powerui" {
     assert state2.active_backend.is_none()
     assert state2.attempts.powerui == clot_engine.BackendAttempt.Fail
 
+    // H12: the next step retries the ordered chain instead of keeping the
+    // previous failure blacklisted.
     let result3 = runtime_step(mut state2, obs, test_clock(110u64, 0u8, 0u16))
-    assert result3.pending.is_none()
-    assert state2.active_backend.is_none()
+    let .Some(retry) = result3.pending else { assert false; return }
+    assert retry.backend == clot_engine.BackendKind.PowerUI
+    assert retry.target == 80i32
 }
 
 test "pro dispatch falls back in exact backend order" {
     let settings = clot_pro.pro_settings_default()
     settings.charge_limit = 60u8
+    settings.allow_below_80 = true
     let state = runtime_new(
         clot_engine.Edition.Pro,
         test_pro_caps_26(),
@@ -497,6 +526,7 @@ test "pro dispatch falls back in exact backend order" {
         test_no_rules(),
         HELPER_ENABLED,
     )
+    test_authorize(mut state)
     let obs = test_charging_obs(200u64, 50u8)
     let result = runtime_step(mut state, obs, test_clock(200u64, 0u8, 0u16))
     let .Some(first) = result.pending else { assert false; return }
@@ -506,7 +536,7 @@ test "pro dispatch falls back in exact backend order" {
     assert first.intent == clot_engine.ChargeIntent.Charge { target: 60u8 }
     assert first.target == 60i32
     assert state.active_backend == .Some(clot_engine.BackendKind.GoldenGateSMC)
-    assert state.active_quality == clot_engine.EnforcementQuality.HardwareVerified
+    assert state.active_quality == clot_engine.EnforcementQuality.BackendReadback
 
     let r1 = runtime_after_write(mut state, first, -7i32)
     assert !r1.ok
@@ -535,9 +565,12 @@ test "pro dispatch falls back in exact backend order" {
         sailing_lower: 0i32,
     })
 
-    // Next step keeps the failed attempts and resolves directly to Preferences.
+    // H12: a new step retries the ordered backend chain instead of keeping a
+    // transient failure blacklisted, so GoldenGate is tried again.
     let result2 = runtime_step(mut state, obs, test_clock(210u64, 0u8, 0u16))
-    assert result2.pending.is_none()
+    let .Some(retry) = result2.pending else { assert false; return }
+    assert retry.backend == clot_engine.BackendKind.GoldenGateSMC
+    assert retry.target == 60i32
 
     // On macOS 27 Tahoe is discharge-only, so GoldenGate falls straight to Preferences.
     let state27 = test_runtime_pro(settings)
@@ -557,6 +590,7 @@ test "pro dispatch falls back in exact backend order" {
         test_no_rules(),
         HELPER_ENABLED,
     )
+    test_authorize(mut state2)
     let result3 = runtime_step(mut state2, obs, test_clock(200u64, 0u8, 0u16))
     let .Some(w1) = result3.pending else { assert false; return }
     let f1 = runtime_after_write(mut state2, w1, -1i32)
@@ -580,6 +614,7 @@ test "pro dispatch powerui first and full fallback chain" {
         test_no_rules(),
         HELPER_ENABLED,
     )
+    test_authorize(mut state)
     let obs = test_charging_obs(300u64, 70u8)
     let result = runtime_step(mut state, obs, test_clock(300u64, 0u8, 0u16))
     let .Some(first) = result.pending else { assert false; return }
@@ -588,7 +623,7 @@ test "pro dispatch powerui first and full fallback chain" {
     assert first.target == 85i32
     assert first.intent_code == INTENT_CHARGE
     assert state.active_backend == .Some(clot_engine.BackendKind.PowerUI)
-    assert state.active_quality == clot_engine.EnforcementQuality.HardwareVerified
+    assert state.active_quality == clot_engine.EnforcementQuality.BackendReadback
 
     let r1 = runtime_after_write(mut state, first, -7i32)
     let .Some(second) = r1.next else { assert false; return }
@@ -627,6 +662,7 @@ test "pro missing helper defers without writes" {
         test_no_rules(),
         HELPER_NOT_INSTALLED,
     )
+    test_authorize(mut state)
     let obs = test_charging_obs(400u64, 70u8)
     let result = runtime_step(mut state, obs, test_clock(400u64, 0u8, 0u16))
     assert result.pending.is_none()
@@ -678,13 +714,16 @@ test "schedule firing applies engine actions" {
     let rules: Vec<clot_pro.ProScheduleRule> = [
         test_rule(0u8, true, 127u8, 7u8, 30u8, clot_pro.ProScheduleAction.SetLimit(70u8)),
     ]
+    let set_settings = clot_pro.pro_settings_default()
+    set_settings.allow_below_80 = true
     let state = runtime_new(
         clot_engine.Edition.Pro,
         test_pro_caps(),
-        clot_pro.pro_settings_default(),
+        set_settings,
         rules,
         HELPER_ENABLED,
     )
+    test_authorize(mut state)
     let obs = test_charging_obs(1000u64, 60u8)
     let fired = runtime_step(mut state, obs, test_clock(1000u64, 0u8, 450u16))
     assert fired.fired == 1u64
@@ -715,6 +754,7 @@ test "schedule firing applies engine actions" {
         rules_wake,
         HELPER_ENABLED,
     )
+    test_authorize(mut wake_state)
     let wake_clock = ScheduleClock {
         epoch_minute: 2000u64,
         weekday: 0u8,
@@ -736,6 +776,7 @@ test "schedule firing applies engine actions" {
         topup_rules,
         HELPER_ENABLED,
     )
+    test_authorize(mut topup_state)
     let topup_step = runtime_step(
         mut topup_state,
         test_charging_obs(3000u64, 70u8),
@@ -759,6 +800,7 @@ test "schedule firing applies engine actions" {
         discharge_rules,
         HELPER_ENABLED,
     )
+    test_authorize(mut discharge_state)
     let discharge_step = runtime_step(
         mut discharge_state,
         test_charging_obs(4000u64, 75u8),
@@ -783,6 +825,7 @@ test "schedule firing applies engine actions" {
         sailing_rules,
         HELPER_ENABLED,
     )
+    test_authorize(mut sailing_state)
     let sailing_step = runtime_step(
         mut sailing_state,
         test_charging_obs(5000u64, 82u8),
@@ -809,6 +852,7 @@ test "schedule firing applies engine actions" {
         disable_rules,
         HELPER_ENABLED,
     )
+    test_authorize(mut disable_state)
     let disable_step = runtime_step(
         mut disable_state,
         test_charging_obs(6000u64, 70u8),
@@ -828,6 +872,7 @@ test "schedule firing applies engine actions" {
         restore_rules,
         HELPER_ENABLED,
     )
+    test_authorize(mut restore_state)
     // Trigger an external change first so saved_limit tracks a known value.
     restore_state.settings.charge_limit = 85u8
     let pre = runtime_step(
@@ -856,6 +901,7 @@ test "schedule firing applies engine actions" {
         off_rules,
         HELPER_ENABLED,
     )
+    test_authorize(mut off_state)
     let off_step = runtime_step(
         mut off_state,
         test_charging_obs(8000u64, 70u8),
@@ -896,6 +942,7 @@ test "sleep emits hold when stop charging when sleeping is enabled" {
 test "terminate restores limit and clears transient controls" {
     let settings = clot_pro.pro_settings_default()
     settings.charge_limit = 60u8
+    settings.allow_below_80 = true
     settings.keep_awake_until_limit = true
     let state = test_runtime_pro(settings)
     let obs = test_charging_obs(100u64, 70u8)
@@ -1093,7 +1140,7 @@ test "runtime ui actions update settings and events" {
     assert discharge_state.engine.manual_discharge_target == .Some(30u8)
     assert discharge_state.last_mode == clot_engine.ChargeModeState.Discharging
     let _ = d1
-    runtime_apply_action(mut discharge_state, UiAction.ToggleDischarge(30u8), 0u64)
+    runtime_apply_action(mut discharge_state, UiAction.StopDischarge, 0u64)
     assert discharge_state.pending_event == clot_engine.EngineEvent.CancelDischarge
     let d2 = runtime_step(mut discharge_state, obs, test_clock(110u64, 0u8, 0u16))
     assert discharge_state.engine.manual_discharge_target.is_none()
@@ -1160,16 +1207,18 @@ test "probe updates wake handling and telemetry snapshots" {
     let pro = test_runtime_pro(pro_settings)
     let p1 = runtime_step(mut pro, obs, test_clock(100u64, 0u8, 0u16))
     let pro_tel = engine_telemetry(pro)
-    assert pro_tel.effective_limit == 60i32
+    assert pro_tel.effective_limit == 80i32
     assert pro_tel.slider_min == 80i32
     assert pro_tel.slider_max == 100i32
-    assert pro_tel.backend == BACKEND_GOLDENGATE
+    assert pro_tel.backend == BACKEND_POWERUI
     let _ = p1
     pro.settings.allow_below_80 = true
     let p2 = runtime_step(mut pro, obs, test_clock(110u64, 0u8, 0u16))
     let pro_tel2 = engine_telemetry(pro)
+    assert pro_tel2.effective_limit == 60i32
     assert pro_tel2.slider_min == 20i32
     assert pro_tel2.slider_max == 100i32
+    assert pro_tel2.backend == BACKEND_GOLDENGATE
     let _ = p2
 
     // Sailing, discharging, topup and paused telemetry.
@@ -1382,6 +1431,7 @@ test "probe c conversion" {
     assert pro.caps.magsafe_led_available
     assert pro.caps.helper_connected
     assert pro.helper_status == HELPER_ENABLED
+    assert pro.helper_registration == 1i32
     assert pro.powerui_enabled
     assert pro.powerui_limit == 85u8
 
@@ -1406,6 +1456,428 @@ test "probe c conversion" {
     assert !basic.caps.magsafe_led_available
     assert !basic.caps.helper_connected
     assert basic.helper_status == HELPER_UNSUPPORTED
+    assert basic.helper_registration == 4i32
     assert !basic.powerui_enabled
     assert basic.powerui_limit == 100u8
+}
+
+test "C2 observation only startup and observed limit display" {
+    let settings = clot_pro.pro_settings_default()
+    let state = runtime_new(
+        clot_engine.Edition.Pro,
+        test_pro_caps(),
+        settings,
+        test_no_rules(),
+        HELPER_ENABLED,
+    )
+    assert !state.engine.control_authorized
+    let obs = test_charging_obs(100u64, 70u8)
+    let first = runtime_step(mut state, obs, test_clock(100u64, 0u8, 0u16))
+    assert first.pending.is_none()
+    assert state.last_deferred == .Some(clot_engine.DeferredReason.AwaitingAuthorization)
+    assert engine_telemetry(state).mode == MODE_OBSERVING
+    let second = runtime_step(mut state, obs, test_clock(110u64, 0u8, 0u16))
+    assert second.pending.is_none()
+    let restored = runtime_terminate(mut state, obs)
+    assert restored.is_none()
+    assert state.terminated
+
+    let observed = runtime_new(
+        clot_engine.Edition.Pro,
+        test_pro_caps(),
+        settings,
+        test_no_rules(),
+        HELPER_ENABLED,
+    )
+    runtime_sync_observed_limit(mut observed, 75u8)
+    assert observed.engine.observed_macos_limit == .Some(75u8)
+    let initial_tel = engine_telemetry(observed)
+    assert initial_tel.mode == MODE_OBSERVING
+    assert initial_tel.effective_limit == 75i32
+    let observe_step = runtime_step(mut observed, obs, test_clock(100u64, 0u8, 0u16))
+    assert observe_step.pending.is_none()
+    assert engine_telemetry(observed).effective_limit == 75i32
+
+    runtime_apply_action(mut observed, UiAction.AuthorizeControl, 0u64)
+    assert observed.pending_event == clot_engine.EngineEvent.AuthorizeControl
+    let authorized = runtime_step(mut observed, obs, test_clock(110u64, 0u8, 0u16))
+    assert observed.engine.control_authorized
+    let .Some(write) = authorized.pending else { assert false; return }
+    assert write.intent == clot_engine.ChargeIntent.Charge { target: 80u8 }
+}
+
+test "C4 uncertain partial mutations halt fallback and suspend writes" {
+    let codes: Vec<i32> = [-20i32, -21i32, -22i32]
+    assert codes.len() == 3u64
+    let checked = 0u64
+    for i in 0..codes.len() {
+        if codes.get_cloned(i) is .Some(code) {
+            checked += 1u64
+            let settings = clot_pro.pro_settings_default()
+            settings.charge_limit = 85u8
+            let state = test_runtime_pro(settings)
+            let obs = test_charging_obs(200u64, 70u8)
+            let step = runtime_step(mut state, obs, test_clock(200u64, 0u8, 0u16))
+            let .Some(write) = step.pending else { assert false; return }
+            assert write.backend == clot_engine.BackendKind.PowerUI
+            let result = runtime_after_write(mut state, write, code)
+            assert !result.ok
+            assert result.next.is_none()
+            assert result.rc == code
+            assert state.engine.writes_suspended_uncertain
+            assert state.pending_intent.is_none()
+            assert engine_telemetry(state).mode == MODE_SUSPENDED
+            let next = runtime_step(mut state, obs, test_clock(210u64, 0u8, 0u16))
+            assert next.pending.is_none()
+            assert state.last_deferred == .Some(clot_engine.DeferredReason.UncertainWriteRecovery)
+            assert engine_telemetry(state).mode == MODE_SUSPENDED
+            runtime_apply_action(mut state, UiAction.AcknowledgeRecovery, 0u64)
+            let resumed = runtime_step(mut state, obs, test_clock(220u64, 0u8, 0u16))
+            assert !state.engine.writes_suspended_uncertain
+            assert resumed.pending.is_some()
+        }
+    }
+    assert checked == 3u64
+}
+
+test "C3 tahoe discharge release on completion cancel and unplug" {
+    let caps = clot_engine.BackendCapabilities.pro(27u32)
+    caps.goldengate_available = false
+    caps.tahoe_available = true
+    caps.preferences_available = false
+    let settings = clot_pro.pro_settings_default()
+
+    let state = runtime_new(
+        clot_engine.Edition.Pro,
+        caps,
+        settings,
+        test_no_rules(),
+        HELPER_ENABLED,
+    )
+    test_authorize(mut state)
+    runtime_apply_action(mut state, UiAction.ToggleDischarge(30u8), 0u64)
+    let start = runtime_step(mut state, test_charging_obs(100u64, 90u8), test_clock(100u64, 0u8, 0u16))
+    assert state.last_mode == clot_engine.ChargeModeState.Discharging
+    let .Some(write) = start.pending else { assert false; return }
+    assert write.backend == clot_engine.BackendKind.TahoeSMC
+    assert write.intent == clot_engine.ChargeIntent.Discharge { target: 30u8 }
+    assert runtime_after_write(mut state, write, 0i32).ok
+    let reached = runtime_step(mut state, test_charging_obs(110u64, 30u8), test_clock(110u64, 0u8, 0u16))
+    assert reached.release_discharge
+    assert reached.pending.is_none()
+    assert runtime_take_release_discharge(mut state)
+    runtime_note_discharge_released(mut state)
+    assert state.engine.active_discharge_backend.is_none()
+
+    // Cancel releases an active SMC discharge latch too.
+    let cancel_state = runtime_new(
+        clot_engine.Edition.Pro,
+        caps,
+        settings,
+        test_no_rules(),
+        HELPER_ENABLED,
+    )
+    test_authorize(mut cancel_state)
+    runtime_apply_action(mut cancel_state, UiAction.ToggleDischarge(30u8), 0u64)
+    let cancel_start = runtime_step(mut cancel_state, test_charging_obs(100u64, 90u8), test_clock(100u64, 0u8, 0u16))
+    let .Some(cw) = cancel_start.pending else { assert false; return }
+    assert runtime_after_write(mut cancel_state, cw, 0i32).ok
+    runtime_apply_action(mut cancel_state, UiAction.StopDischarge, 0u64)
+    let cancelled = runtime_step(mut cancel_state, test_charging_obs(110u64, 85u8), test_clock(110u64, 0u8, 0u16))
+    assert cancelled.release_discharge
+    assert cancelled.pending.is_none()
+    assert runtime_take_release_discharge(mut cancel_state)
+
+    // Unplugging releases the active SMC discharge latch.
+    let unplug_state = runtime_new(
+        clot_engine.Edition.Pro,
+        caps,
+        settings,
+        test_no_rules(),
+        HELPER_ENABLED,
+    )
+    test_authorize(mut unplug_state)
+    runtime_apply_action(mut unplug_state, UiAction.ToggleDischarge(30u8), 0u64)
+    let unplug_start = runtime_step(mut unplug_state, test_charging_obs(100u64, 90u8), test_clock(100u64, 0u8, 0u16))
+    let .Some(uw) = unplug_start.pending else { assert false; return }
+    assert runtime_after_write(mut unplug_state, uw, 0i32).ok
+    let unplug_obs = test_obs(110u64, 75u8)
+    unplug_obs.external_power = false
+    let unplugged = runtime_step(mut unplug_state, unplug_obs, test_clock(110u64, 0u8, 0u16))
+    assert unplugged.release_discharge
+    assert unplugged.pending.is_none()
+    assert runtime_take_release_discharge(mut unplug_state)
+}
+
+test "H9 scheduled limit changes preserve the original saved limit" {
+    let settings = clot_pro.pro_settings_default()
+    settings.charge_limit = 80u8
+    settings.allow_below_80 = true
+    let rules: Vec<clot_pro.ProScheduleRule> = [
+        test_rule(0u8, true, 127u8, 7u8, 30u8, clot_pro.ProScheduleAction.SetLimit(70u8)),
+        test_rule(1u8, true, 127u8, 8u8, 0u8, clot_pro.ProScheduleAction.RestoreLimit),
+    ]
+    let state = runtime_new(
+        clot_engine.Edition.Pro,
+        test_pro_caps(),
+        settings,
+        rules,
+        HELPER_ENABLED,
+    )
+    test_authorize(mut state)
+    let obs = test_charging_obs(1000u64, 60u8)
+    let set = runtime_step(mut state, obs, test_clock(1000u64, 0u8, 450u16))
+    assert set.fired == 1u64
+    assert state.settings.charge_limit == 70u8
+    assert state.engine.saved_limit == 80u8
+    let .Some(w) = set.pending else { assert false; return }
+    assert w.target == 70i32
+    let restore = runtime_step(mut state, obs, test_clock(1060u64, 0u8, 480u16))
+    assert restore.fired == 1u64
+    assert state.settings.charge_limit == 80u8
+    assert state.engine.saved_limit == 80u8
+    let .Some(w2) = restore.pending else { assert false; return }
+    assert w2.target == 80i32
+
+    let disable_rules: Vec<clot_pro.ProScheduleRule> = [
+        test_rule(0u8, true, 127u8, 7u8, 30u8, clot_pro.ProScheduleAction.DisableLimit),
+        test_rule(1u8, true, 127u8, 8u8, 0u8, clot_pro.ProScheduleAction.RestoreLimit),
+    ]
+    let disable_state = runtime_new(
+        clot_engine.Edition.Pro,
+        test_pro_caps(),
+        clot_pro.pro_settings_default(),
+        disable_rules,
+        HELPER_ENABLED,
+    )
+    test_authorize(mut disable_state)
+    let disabled = runtime_step(mut disable_state, obs, test_clock(1000u64, 0u8, 450u16))
+    assert disabled.fired == 1u64
+    assert disable_state.settings.charge_limit == 100u8
+    assert disable_state.engine.saved_limit == 80u8
+    let restored = runtime_step(mut disable_state, obs, test_clock(1060u64, 0u8, 480u16))
+    assert restored.fired == 1u64
+    assert disable_state.settings.charge_limit == 80u8
+    assert disable_state.engine.saved_limit == 80u8
+}
+
+test "H10 topup completion and cancellation restore saved limit" {
+    let settings = clot_pro.pro_settings_default()
+    settings.charge_limit = 80u8
+    let state = test_runtime_pro(settings)
+    let obs70 = test_charging_obs(100u64, 70u8)
+    runtime_apply_action(mut state, UiAction.ToggleTopUp, 0u64)
+    let start = runtime_step(mut state, obs70, test_clock(100u64, 0u8, 0u16))
+    assert state.last_mode == clot_engine.ChargeModeState.Topup
+    let .Some(w) = start.pending else { assert false; return }
+    assert w.target == 100i32
+    let full = runtime_step(mut state, test_charging_obs(110u64, 100u8), test_clock(110u64, 0u8, 0u16))
+    assert !state.engine.topup_active
+    assert state.settings.charge_limit == 80u8
+    let .Some(restore) = full.pending else { assert false; return }
+    assert restore.intent == clot_engine.ChargeIntent.Charge { target: 80u8 }
+
+    let cancel_state = test_runtime_pro(settings)
+    runtime_apply_action(mut cancel_state, UiAction.ToggleTopUp, 0u64)
+    let _ = runtime_step(mut cancel_state, obs70, test_clock(100u64, 0u8, 0u16))
+    runtime_apply_action(mut cancel_state, UiAction.ToggleTopUp, 0u64)
+    assert cancel_state.pending_event == clot_engine.EngineEvent.CancelTopup
+    let cancelled = runtime_step(mut cancel_state, test_charging_obs(110u64, 90u8), test_clock(110u64, 0u8, 0u16))
+    assert !cancel_state.engine.topup_active
+    let .Some(restore2) = cancelled.pending else { assert false; return }
+    assert restore2.intent == clot_engine.ChargeIntent.Charge { target: 80u8 }
+}
+
+test "H11 stop discharge suppresses automatic discharge" {
+    let settings = clot_pro.pro_settings_default()
+    settings.charge_limit = 80u8
+    settings.automatic_discharge = true
+    settings.discharge_floor = 20u8
+    let state = test_runtime_pro(settings)
+    let obs90 = test_charging_obs(100u64, 90u8)
+    runtime_apply_action(mut state, UiAction.ToggleDischarge(30u8), 0u64)
+    let start = runtime_step(mut state, obs90, test_clock(100u64, 0u8, 0u16))
+    assert state.last_mode == clot_engine.ChargeModeState.Discharging
+    let .Some(w) = start.pending else { assert false; return }
+    assert w.target == 30i32
+    assert runtime_after_write(mut state, w, 0i32).ok
+    runtime_apply_action(mut state, UiAction.StopDischarge, 0u64)
+    assert state.pending_event == clot_engine.EngineEvent.CancelDischarge
+    let cancelled = runtime_step(mut state, test_charging_obs(110u64, 85u8), test_clock(110u64, 0u8, 0u16))
+    assert state.engine.auto_discharge_suppressed
+    assert state.last_mode == clot_engine.ChargeModeState.Pause
+    assert cancelled.pending.is_none()
+    assert cancelled.release_discharge
+    let _ = runtime_take_release_discharge(mut state)
+    runtime_note_discharge_released(mut state)
+    let still = runtime_step(mut state, obs90, test_clock(120u64, 0u8, 0u16))
+    assert state.last_mode == clot_engine.ChargeModeState.Pause
+    assert state.last_mode != clot_engine.ChargeModeState.Discharging
+    assert state.engine.auto_discharge_suppressed
+    let .Some(hold) = still.pending else { assert false; return }
+    assert hold.intent_code == INTENT_HOLD
+}
+
+test "M2 allow below 80 policy clamps scheduled and saved limits" {
+    let settings = clot_pro.pro_settings_default()
+    settings.charge_limit = 80u8
+    settings.allow_below_80 = false
+    let rules: Vec<clot_pro.ProScheduleRule> = [
+        test_rule(0u8, true, 127u8, 7u8, 30u8, clot_pro.ProScheduleAction.SetLimit(60u8)),
+    ]
+    let state = runtime_new(
+        clot_engine.Edition.Pro,
+        test_pro_caps(),
+        settings,
+        rules,
+        HELPER_ENABLED,
+    )
+    test_authorize(mut state)
+    let obs = test_charging_obs(1000u64, 50u8)
+    let step = runtime_step(mut state, obs, test_clock(1000u64, 0u8, 450u16))
+    assert step.fired == 1u64
+    assert state.last_effective_limit == 80u8
+    assert state.last_limit_clamped
+    assert state.settings.charge_limit == 80u8
+    assert state.engine.saved_limit == 80u8
+    let .Some(w) = step.pending else { assert false; return }
+    assert w.target == 80i32
+
+    let cfg_settings = clot_pro.pro_settings_default()
+    cfg_settings.allow_below_80 = true
+    cfg_settings.discharge_floor = 35u8
+    cfg_settings.calibration_reserve = 22u8
+    cfg_settings.calibration_hold_minutes = 30u64
+    let cfg = config_from_settings(cfg_settings, clot_engine.Edition.Pro)
+    assert cfg.allow_below_80
+    assert cfg.discharge_floor == 35u8
+    assert cfg.calibration_reserve == 22u8
+    assert cfg.calibration_hold_s == 1800u64
+
+    let allowed_settings = clot_pro.pro_settings_default()
+    allowed_settings.charge_limit = 60u8
+    allowed_settings.allow_below_80 = true
+    let allowed = runtime_new(
+        clot_engine.Edition.Pro,
+        test_pro_caps(),
+        allowed_settings,
+        test_no_rules(),
+        HELPER_ENABLED,
+    )
+    test_authorize(mut allowed)
+    let astep = runtime_step(mut allowed, obs, test_clock(100u64, 0u8, 0u16))
+    assert allowed.last_effective_limit == 60u8
+    assert !allowed.last_limit_clamped
+    let .Some(aw) = astep.pending else { assert false; return }
+    assert aw.target == 60i32
+    assert aw.backend == clot_engine.BackendKind.GoldenGateSMC
+}
+
+test "H14 mismatch storm pauses writes and enters suspended mode" {
+    let settings = clot_pro.pro_settings_default()
+    settings.charge_limit = 80u8
+    let state = test_runtime_pro(settings)
+    for i in 0..40u64 {
+        let obs = test_charging_obs(i, 85u8)
+        let outcome = runtime_step(mut state, obs, test_clock(i, 0u8, 0u16))
+        if i == 39u64 {
+            assert state.last_mismatch_storm
+            assert state.last_deferred == .Some(clot_engine.DeferredReason.MismatchStormPaused)
+            assert outcome.pending.is_none()
+            assert engine_telemetry(state).mode == MODE_SUSPENDED
+        }
+    }
+    assert state.engine.mismatch_storm_suspended
+    let still = runtime_step(mut state, test_charging_obs(50u64, 85u8), test_clock(50u64, 0u8, 0u16))
+    assert still.pending.is_none()
+    assert state.last_deferred == .Some(clot_engine.DeferredReason.MismatchStormPaused)
+    assert engine_telemetry(state).mode == MODE_SUSPENDED
+    runtime_apply_action(mut state, UiAction.AcknowledgeRecovery, 0u64)
+    let resumed = runtime_step(mut state, test_charging_obs(60u64, 85u8), test_clock(60u64, 0u8, 0u16))
+    assert !state.engine.mismatch_storm_suspended
+    assert resumed.pending.is_some()
+}
+
+test "M9 helper status separates enabled disconnected from not found" {
+    assert helper_status_from_registration(0i32, false) == HELPER_NOT_INSTALLED
+    assert helper_status_from_registration(1i32, true) == HELPER_ENABLED
+    assert helper_status_from_registration(1i32, false) == HELPER_DISCONNECTED
+    assert helper_status_from_registration(2i32, false) == HELPER_REQUIRES_APPROVAL
+    assert helper_status_from_registration(3i32, true) == HELPER_UNSUPPORTED
+    assert helper_status_from_registration(-1i32, true) == HELPER_UNSUPPORTED
+
+    let caps = test_pro_caps()
+    caps.helper_connected = false
+    let state = test_runtime_pro(clot_pro.pro_settings_default())
+    runtime_apply_probe_result_full(mut state, caps, 1i32)
+    assert state.helper_status == HELPER_DISCONNECTED
+    assert state.helper_registration == 1i32
+    assert runtime_needs_helper_reprobe(state)
+    runtime_apply_probe_result_full(mut state, caps, 3i32)
+    assert state.helper_status == HELPER_UNSUPPORTED
+    assert !runtime_needs_helper_reprobe(state)
+
+    runtime_apply_action(mut state, UiAction.ReconnectHelper, 0u64)
+    assert runtime_reconnect_requested(state)
+    runtime_clear_reconnect_requested(mut state)
+    assert !runtime_reconnect_requested(state)
+
+    let probe_c = ProbeC {
+        major: 27i32,
+        powerui: 1i32,
+        goldengate: 0i32,
+        tahoe: 0i32,
+        preferences: 0i32,
+        magsafe_led: 0i32,
+        helper_connected: 0i32,
+        helper_status: 1i32,
+        powerui_enabled: 1i32,
+        powerui_limit: 80i32,
+    }
+    let probe = probe_result_from_c(probe_c)
+    assert probe.helper_status == HELPER_DISCONNECTED
+    assert probe.helper_registration == 1i32
+}
+
+test "L3 negative temperature preserved and INT32_MIN is unavailable" {
+    assert temp_opt_from_centi(-2147483648i32).is_none()
+    assert temp_opt_from_centi(-4000i32) == .Some(-4000i64)
+    assert temp_opt_from_centi(-1i32) == .Some(-1i64)
+    assert temp_opt_from_centi(0i32) == .Some(0i64)
+    assert temp_opt_from_centi(3500i32) == .Some(3500i64)
+
+    let settings = clot_pro.pro_settings_default()
+    settings.charge_limit = 80u8
+    settings.heat_protect_enabled = true
+    settings.heat_max_temp_c = 35u8
+    let state = test_runtime_pro(settings)
+    let obs = test_charging_obs(100u64, 70u8)
+    obs.temp_centi_c = .Some(-2500i64)
+    let step = runtime_step(mut state, obs, test_clock(100u64, 0u8, 0u16))
+    assert state.last_mode == clot_engine.ChargeModeState.Charging
+    let _ = step
+}
+
+test "M6 failed LED and sleep writes are not marked applied" {
+    let settings = clot_pro.pro_settings_default()
+    settings.magsafe_led_mode = clot_pro.ProLedMode.Green
+    let state = test_runtime_pro(settings)
+    assert runtime_led_dirty(state)
+    assert runtime_desired_led(state) == 1i32
+    assert !runtime_note_led_write_result(mut state, -7i32)
+    assert runtime_led_dirty(state)
+    assert state.applied_led == 0i32
+    assert runtime_note_led_write_result(mut state, 0i32)
+    assert !runtime_led_dirty(state)
+    assert state.applied_led == 1i32
+
+    assert state.applied_sleep_policy == SLEEP_POLICY_ALLOW
+    assert !runtime_note_sleep_write_result(mut state, SLEEP_POLICY_PREVENT_IDLE, -9i32)
+    assert state.applied_sleep_policy == SLEEP_POLICY_ALLOW
+    assert runtime_note_sleep_write_result(mut state, SLEEP_POLICY_PREVENT_IDLE, 0i32)
+    assert state.applied_sleep_policy == SLEEP_POLICY_PREVENT_IDLE
+
+    runtime_invalidate_applied_controls(mut state)
+    assert runtime_led_dirty(state)
+    assert state.applied_sleep_policy == -1i32
 }

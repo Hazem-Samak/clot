@@ -3,6 +3,17 @@ namespace clot_engine
 pub const SCHEDULE_MAX_RULES: u64 = 8u64
 pub const SCHEDULE_MINUTES_PER_DAY: u16 = 1440u16
 pub const SCHEDULE_MISMATCH_WINDOW_S: u64 = 600u64
+/// Sailing deltas span the full 20..=100 range; with a lower floor of 20 this
+/// allows a 20-100 sailing band (delta 80 at limit 100).
+pub const SAILING_DELTA_MAX: u8 = 80u8
+
+pub fn clamp_sailing_delta(delta: u8) -> u8 {
+    if delta > SAILING_DELTA_MAX {
+        SAILING_DELTA_MAX
+    } else {
+        delta
+    }
+}
 
 /// Weekday indices: 0 = Monday through 6 = Sunday. Bit 0 is Monday.
 pub const WEEKDAY_MONDAY: u8 = 0u8

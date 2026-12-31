@@ -15,17 +15,21 @@ enum {
     CLOT_UI_ACTION_TOGGLE_PAUSE = 4,       // no args
     CLOT_UI_ACTION_TOGGLE_CALIBRATION = 5, // no args
     CLOT_UI_ACTION_SET_ALLOW_BELOW_80 = 6, // a = 0/1
-    CLOT_UI_ACTION_SET_SAILING = 7,        // a = enabled (0/1), b = delta (5..50)
+    CLOT_UI_ACTION_SET_SAILING = 7,        // a = enabled (0/1), b = delta (5..80)
     CLOT_UI_ACTION_SET_AUTO_DISCHARGE = 8, // a = enabled (0/1), b = floor (15..80)
     CLOT_UI_ACTION_SET_HEAT_PROTECT = 9,   // a = enabled (0/1), b = max_c (30..45), c = hysteresis_s (60..900)
     CLOT_UI_ACTION_SET_CALIBRATION_CFG = 10, // a = reserve (15..25), b = hold_min (15..120)
     CLOT_UI_ACTION_SET_STOP_ON_SLEEP = 11, // a = 0/1
     CLOT_UI_ACTION_SET_KEEP_AWAKE = 12,    // a = 0/1
     CLOT_UI_ACTION_SET_MAGSAFE_LED = 13,   // a = 0(auto), 1(green), 2(amber), 3(off)
-    CLOT_UI_ACTION_HELPER = 14,            // install/uninstall/open-login-items/reconnect
+    CLOT_UI_ACTION_HELPER = 14,            // install/uninstall/open-login-items
     CLOT_UI_ACTION_REFRESH = 16,           // manual refresh
     CLOT_UI_ACTION_QUIT = 17,              // quit app
     CLOT_UI_ACTION_OPEN_LOGIN_ITEMS = 18,  // open System Settings Login Items
+    CLOT_UI_ACTION_AUTHORIZE_CONTROL = 19, // user authorizes charging control from observation-only mode
+    CLOT_UI_ACTION_ACKNOWLEDGE_RECOVERY = 20, // user acknowledges mismatch storm / uncertain write recovery
+    CLOT_UI_ACTION_STOP_DISCHARGE = 21,    // explicit stop discharge (never starts manual discharge)
+    CLOT_UI_ACTION_RECONNECT_HELPER = 22,  // reconnect helper XPC transport without re-registering
 };
 
 // Mode codes (matching ChargeModeState)
@@ -39,6 +43,8 @@ enum {
     CLOT_UI_MODE_HEAT_PROTECT = 6,
     CLOT_UI_MODE_CALIBRATION = 7,
     CLOT_UI_MODE_DEFERRED_APPLE_CAL = 8,
+    CLOT_UI_MODE_OBSERVING = 9,
+    CLOT_UI_MODE_SUSPENDED = 10,
 };
 
 // Backend codes (matching BackendKind + None)

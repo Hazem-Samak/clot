@@ -20,6 +20,7 @@ MIN_VERSION=14.4
     "$ROOT/sleep_driver.m" \
     "$ROOT/smc_driver.c" \
     -framework Foundation \
+    -lbsm \
     -framework Security \
     -framework IOKit \
     -framework CoreFoundation

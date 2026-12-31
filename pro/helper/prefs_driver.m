@@ -207,7 +207,10 @@ static int clot_prefs_value_to_int(CFPropertyListRef value, int *out_value) {
 }
 
 static int clot_prefs_read_int_key(ClotPrefsContext *ctx, const char *key,
-                                   int *out_value) {
+                                   int *out_value, int *out_present) {
+    if (!out_value) {
+        return CLOT_PREFS_ERR_INVALID_ARGUMENT;
+    }
     CFPropertyListRef value = NULL;
     int rc = clot_prefs_read_key_locked(ctx, CLOT_PRO_MCL_DOMAIN, key, &value);
     if (rc != CLOT_PREFS_OK) {
@@ -215,30 +218,45 @@ static int clot_prefs_read_int_key(ClotPrefsContext *ctx, const char *key,
     }
     if (!value) {
         *out_value = 0;
+        if (out_present) {
+            *out_present = 0;
+        }
         return CLOT_PREFS_OK;
+    }
+    if (out_present) {
+        *out_present = 1;
     }
     rc = clot_prefs_value_to_int(value, out_value);
     CFRelease(value);
     return rc;
 }
 
-int clot_prefs_read_mcl(ClotPrefsContext *ctx, int *out_enabled,
-                        int *out_limit, int *out_feature_state) {
+int clot_prefs_read_mcl_ex(ClotPrefsContext *ctx, int *out_enabled,
+                           int *out_limit, int *out_feature_state,
+                           int *out_enabled_present,
+                           int *out_limit_present,
+                           int *out_feature_present) {
     if (!ctx) {
         return CLOT_PREFS_ERR_INVALID_ARGUMENT;
     }
     int enabled = 0;
     int limit = 0;
     int feature = 0;
-    int rc = clot_prefs_read_int_key(ctx, "isManuallyChargeLimited", &enabled);
+    int enabled_present = 0;
+    int limit_present = 0;
+    int feature_present = 0;
+    int rc = clot_prefs_read_int_key(ctx, "isManuallyChargeLimited",
+                                     &enabled, &enabled_present);
     if (rc != CLOT_PREFS_OK) {
         return rc;
     }
-    rc = clot_prefs_read_int_key(ctx, "mclLimitValue", &limit);
+    rc = clot_prefs_read_int_key(ctx, "mclLimitValue", &limit,
+                                 &limit_present);
     if (rc != CLOT_PREFS_OK) {
         return rc;
     }
-    rc = clot_prefs_read_int_key(ctx, "MCLFeatureState", &feature);
+    rc = clot_prefs_read_int_key(ctx, "MCLFeatureState", &feature,
+                                 &feature_present);
     if (rc != CLOT_PREFS_OK) {
         return rc;
     }
@@ -251,7 +269,80 @@ int clot_prefs_read_mcl(ClotPrefsContext *ctx, int *out_enabled,
     if (out_feature_state) {
         *out_feature_state = feature;
     }
+    if (out_enabled_present) {
+        *out_enabled_present = enabled_present;
+    }
+    if (out_limit_present) {
+        *out_limit_present = limit_present;
+    }
+    if (out_feature_present) {
+        *out_feature_present = feature_present;
+    }
     return CLOT_PREFS_OK;
+}
+
+int clot_prefs_read_mcl(ClotPrefsContext *ctx, int *out_enabled,
+                        int *out_limit, int *out_feature_state) {
+    if (!ctx) {
+        return CLOT_PREFS_ERR_INVALID_ARGUMENT;
+    }
+    int enabled = 0;
+    int limit = 0;
+    int feature = 0;
+    int enabled_present = 0;
+    int limit_present = 0;
+    int feature_present = 0;
+    int rc = clot_prefs_read_mcl_ex(ctx, &enabled, &limit, &feature,
+                                    &enabled_present, &limit_present,
+                                    &feature_present);
+    if (rc != CLOT_PREFS_OK) {
+        return rc;
+    }
+    if (!enabled_present || !limit_present || !feature_present) {
+        return CLOT_PREFS_ERR_MISSING;
+    }
+    if (out_enabled) {
+        *out_enabled = enabled;
+    }
+    if (out_limit) {
+        *out_limit = limit;
+    }
+    if (out_feature_state) {
+        *out_feature_state = feature;
+    }
+    return CLOT_PREFS_OK;
+}
+
+int clot_prefs_probe(ClotPrefsContext *ctx) {
+    if (!ctx) {
+        return 0;
+    }
+    static const char *const keys[3] = {
+        "isManuallyChargeLimited",
+        "mclLimitValue",
+        "MCLFeatureState",
+    };
+    int present_count = 0;
+    size_t i = 0;
+    while (i < 3) {
+        CFPropertyListRef value = NULL;
+        int rc = clot_prefs_read_key_locked(ctx, CLOT_PRO_MCL_DOMAIN,
+                                            keys[i], &value);
+        if (rc != CLOT_PREFS_OK) {
+            return 0;
+        }
+        if (value) {
+            int decoded = 0;
+            int type_rc = clot_prefs_value_to_int(value, &decoded);
+            CFRelease(value);
+            if (type_rc != CLOT_PREFS_OK) {
+                return 0;
+            }
+            present_count += 1;
+        }
+        i += 1;
+    }
+    return present_count > 0 ? 1 : 0;
 }
 
 static CFPropertyListRef clot_prefs_make_int(int value) {
@@ -345,13 +436,24 @@ int clot_prefs_apply_mcl(ClotPrefsContext *ctx, int intent, int target,
         int enabled = 0;
         int limit = 0;
         int feature = 0;
-        int read_rc = clot_prefs_read_mcl(ctx, &enabled, &limit, &feature);
+        int enabled_present = 0;
+        int limit_present = 0;
+        int feature_present = 0;
+        int read_rc = clot_prefs_read_mcl_ex(
+            ctx, &enabled, &limit, &feature, &enabled_present, &limit_present,
+            &feature_present);
         if (read_rc == CLOT_PREFS_OK) {
             if (is_off) {
-                if (enabled == 0 && feature == 0) {
+                // Off requires isManuallyChargeLimited absent/false and an
+                // explicit MCLFeatureState == 0 (present, not all-NULL).
+                int enabled_ok = (!enabled_present || enabled == 0) ? 1 : 0;
+                int feature_ok =
+                    (feature_present && feature == 0) ? 1 : 0;
+                if (enabled_ok && feature_ok) {
                     return CLOT_PREFS_OK;
                 }
-            } else if (enabled == 1 && limit == effective && feature == 1) {
+            } else if (enabled_present && enabled == 1 && limit_present &&
+                       limit == effective && feature_present && feature == 1) {
                 return CLOT_PREFS_OK;
             }
         }

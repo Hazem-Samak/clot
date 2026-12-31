@@ -38,10 +38,12 @@ void clot_sleep_init(ClotSleepContext *ctx, ClotSleepOps ops);
 void clot_sleep_init_production(ClotSleepContext *ctx);
 
 // allow_sleep != 0 releases all held assertions. allow_sleep == 0 holds the
-// system sleep assertion and, when prevent_idle != 0, the idle sleep
-// assertion. Releasing an assertion that is not held is a no-op.
+// system sleep assertion when prevent_system != 0 and the idle sleep
+// assertion when prevent_idle != 0. Releasing an assertion that is not held
+// is a no-op. If acquiring a later assertion fails, any assertion newly
+// acquired in the same call is released so nothing leaks.
 int clot_sleep_set_policy(ClotSleepContext *ctx, int allow_sleep,
-                          int prevent_idle);
+                          int prevent_idle, int prevent_system);
 int clot_sleep_restore_all(ClotSleepContext *ctx);
 
 int clot_sleep_idle_held(const ClotSleepContext *ctx);

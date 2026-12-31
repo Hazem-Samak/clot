@@ -61,6 +61,7 @@ pub enum BackendRefusal {
     PowerUIHoldOutOfRange,
     PowerUIDischargeOutOfRange,
     PowerUILimitOutOfRange,
+    ReleaseDischargeUnsupported,
     InvalidTarget,
     MissingSoc,
 }
@@ -203,7 +204,7 @@ priv fn powerui_eligibility(
             }
             BackendEligibility.Eligible {
                 target,
-                quality: EnforcementQuality.HardwareVerified,
+                quality: EnforcementQuality.BackendReadback,
             }
         },
         .Hold { target, sailing_lower: _ } => {
@@ -217,7 +218,7 @@ priv fn powerui_eligibility(
             }
             BackendEligibility.Eligible {
                 target: effective,
-                quality: EnforcementQuality.HardwareVerified,
+                quality: EnforcementQuality.BackendReadback,
             }
         },
         .Discharge { target } => {
@@ -228,12 +229,15 @@ priv fn powerui_eligibility(
             }
             BackendEligibility.Eligible {
                 target,
-                quality: EnforcementQuality.HardwareVerified,
+                quality: EnforcementQuality.BackendReadback,
             }
+        },
+        .ReleaseDischarge => BackendEligibility.Unsupported {
+            reason: BackendRefusal.ReleaseDischargeUnsupported,
         },
         .Off => BackendEligibility.Eligible {
             target: 100u8,
-            quality: EnforcementQuality.HardwareVerified,
+            quality: EnforcementQuality.BackendReadback,
         },
     }
 }
@@ -256,7 +260,7 @@ priv fn goldengate_eligibility(
     match intent {
         .Charge { target } => BackendEligibility.Eligible {
             target: clamp_1_100(target),
-            quality: EnforcementQuality.HardwareVerified,
+            quality: EnforcementQuality.BackendReadback,
         },
         .Hold { target, sailing_lower: _ } => {
             let .Some(effective) = resolve_hold_target(target, obs.soc) else {
@@ -264,16 +268,20 @@ priv fn goldengate_eligibility(
             }
             BackendEligibility.Eligible {
                 target: clamp_1_100(effective),
-                quality: EnforcementQuality.HardwareVerified,
+                quality: EnforcementQuality.BackendReadback,
             }
         },
         .Discharge { target } => BackendEligibility.Eligible {
             target: discharge_target(target),
-            quality: EnforcementQuality.HardwareVerified,
+            quality: EnforcementQuality.BackendReadback,
+        },
+        .ReleaseDischarge => BackendEligibility.Eligible {
+            target: 100u8,
+            quality: EnforcementQuality.BackendReadback,
         },
         .Off => BackendEligibility.Eligible {
             target: 100u8,
-            quality: EnforcementQuality.HardwareVerified,
+            quality: EnforcementQuality.BackendReadback,
         },
     }
 }
@@ -297,7 +305,11 @@ priv fn tahoe_eligibility(
         match intent {
             .Discharge { target } => BackendEligibility.Eligible {
                 target: discharge_target(target),
-                quality: EnforcementQuality.HardwareVerified,
+                quality: EnforcementQuality.BackendReadback,
+            },
+            .ReleaseDischarge => BackendEligibility.Eligible {
+                target: 100u8,
+                quality: EnforcementQuality.BackendReadback,
             },
             .Charge { target: _ } | .Hold { target: _, sailing_lower: _ } | .Off => {
                 BackendEligibility.Unsupported {
@@ -309,7 +321,7 @@ priv fn tahoe_eligibility(
         match intent {
             .Charge { target } => BackendEligibility.Eligible {
                 target: clamp_1_100(target),
-                quality: EnforcementQuality.HardwareVerified,
+                quality: EnforcementQuality.BackendReadback,
             },
             .Hold { target, sailing_lower: _ } => {
                 let .Some(effective) = resolve_hold_target(target, obs.soc) else {
@@ -317,16 +329,20 @@ priv fn tahoe_eligibility(
                 }
                 BackendEligibility.Eligible {
                     target: clamp_1_100(effective),
-                    quality: EnforcementQuality.HardwareVerified,
+                    quality: EnforcementQuality.BackendReadback,
                 }
             },
             .Discharge { target } => BackendEligibility.Eligible {
                 target: discharge_target(target),
-                quality: EnforcementQuality.HardwareVerified,
+                quality: EnforcementQuality.BackendReadback,
+            },
+            .ReleaseDischarge => BackendEligibility.Eligible {
+                target: 100u8,
+                quality: EnforcementQuality.BackendReadback,
             },
             .Off => BackendEligibility.Eligible {
                 target: 100u8,
-                quality: EnforcementQuality.HardwareVerified,
+                quality: EnforcementQuality.BackendReadback,
             },
         }
     }
@@ -364,6 +380,9 @@ priv fn preferences_eligibility(
         .Discharge { target } => BackendEligibility.Eligible {
             target: clamp_1_100(target),
             quality: EnforcementQuality.PreferenceUnverified,
+        },
+        .ReleaseDischarge => BackendEligibility.Unsupported {
+            reason: BackendRefusal.ReleaseDischargeUnsupported,
         },
         .Off => BackendEligibility.Eligible {
             target: 100u8,
@@ -459,12 +478,13 @@ pub fn supports_below_80(edition: Edition, caps: BackendCapabilities) -> bool {
         || (caps.tahoe_available && caps.macos_major < 27u32)
 }
 
-/// Clamp a requested charge limit to 20..=100 and raise it to 80 when no eligible
-/// backend supports below-80 limits. The boolean reports whether clamping
-/// changed the requested value.
-pub fn effective_limit(
+/// Clamp a requested charge limit to 20..=100 and raise it to 80 when the
+/// below-80 policy is disabled or no eligible backend supports below-80 limits.
+/// The boolean reports whether clamping changed the requested value.
+pub fn effective_limit_with_policy(
     requested_limit: u8,
     edition: Edition,
+    allow_below_80: bool,
     caps: BackendCapabilities,
 ) -> (u8, bool) {
     let limit = requested_limit
@@ -477,9 +497,18 @@ pub fn effective_limit(
         limit = 100u8
         clamped = true
     }
-    if limit < 80u8 && !supports_below_80(edition, caps) {
+    if limit < 80u8 && (!allow_below_80 || !supports_below_80(edition, caps)) {
         limit = 80u8
         clamped = true
     }
     (limit, clamped)
+}
+
+/// Default limit clamp with the below-80 user policy treated as allowed.
+pub fn effective_limit(
+    requested_limit: u8,
+    edition: Edition,
+    caps: BackendCapabilities,
+) -> (u8, bool) {
+    effective_limit_with_policy(requested_limit, edition, true, caps)
 }

@@ -186,11 +186,15 @@ Package {
             "clot_edition_helper_reset",
             "clot_edition_set_led",
             "clot_edition_set_sleep",
+            "clot_edition_release_discharge",
+            "clot_edition_helper_reconnect",
+            "notify_register_check",
+            "notify_get_state",
+            "notify_cancel",
             "clot_pro_ui_action_cb",
             "clot_pro_ui_schedule_cb",
             "clot_pro_tick_cb",
             "clot_pro_toggle_imp",
-            "clot_pro_will_sleep_imp",
             "clot_powerui_macos_major",
             "clot_powerui_probe",
             "clot_powerui_apply_intent",
@@ -202,6 +206,8 @@ Package {
             "clot_pro_set_magsafe_led",
             "clot_pro_set_sleep_policy",
             "clot_pro_helper_reset",
+            "clot_pro_release_discharge",
+            "clot_pro_client_reconnect",
         ]
         macos: Link {
             c_sources: ["bridge/clot_powerui.m", "bridge/clot_pro_client.m", "pro_ui.m", "power_assertion.m"]

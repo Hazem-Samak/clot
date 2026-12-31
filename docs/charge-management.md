@@ -364,13 +364,21 @@ the implemented offline behavior. Live hardware verification of
 
 `BackendResolver` evaluates intents in this fixed registration order:
 
+Both editions start in observation-only mode: Clot reads and displays the
+current macOS limit (and its own status) without writing anything until the
+user clicks **Enable Charge Control** or makes an explicit control change
+such as setting a limit or starting Top Up, Discharge or Calibration.
+Backend badges reflect setting readback rather than physical-current proof.
+
 1. **PowerUI** — the unprivileged runtime driver used by both editions. It
    probes macOS ≥ 26 and verifies the private Objective-C method signatures
-   at runtime. It supports 80–100% limits on AC and battery and is reported
-   as hardware-verified. Clot Basic clamps lower requests to 80% and skips
-   every helper-backed backend even if capability flags are set.
+   at runtime. It supports 80–100% limits on AC and battery and is labelled
+   **PowerUI (macOS setting)** because its readback proves the macOS setting,
+   not physical current flow. Clot Basic clamps lower requests to 80% and
+   skips every helper-backed backend even if capability flags are set.
 2. **GoldenGate SMC** — Pro with `ClotProHelper` connected. Supports
-   20–100% limits and is reported as hardware-verified.
+   20–100% limits and is reported as **backend-readback** (setting readback,
+   not physical-current proof).
 3. **Tahoe SMC** — Pro with `ClotProHelper` connected. On macOS ≥ 27 only
    discharge is eligible; charge, hold and off intents are refused with a
    discharge-only reason and resolution continues to the next backend. On
