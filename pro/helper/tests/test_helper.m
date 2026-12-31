@@ -75,6 +75,8 @@ typedef struct {
     int fail_open;
     int read_bytes_not_found_key_set;
     uint32_t read_bytes_not_found_key;
+    int transport_fail_key_set;
+    uint32_t transport_fail_key;
     uint32_t write_log[FAKE_SMC_MAX_LOG];
     int write_log_count;
     uint32_t last_selector;
@@ -156,6 +158,10 @@ static int fake_smc_call(void *ctx, uint32_t selector, const void *input,
     reply->key = request->key;
     *output_size = CLOT_SMC_KEY_DATA_SIZE;
 
+    if (st->transport_fail_key_set &&
+        request->key == st->transport_fail_key) {
+        return CLOT_SMC_ERR_TRANSPORT;
+    }
     FakeSmcKey *k = fake_smc_find(st, request->key);
     if (!k) {
         reply->result = 0x84;
@@ -873,6 +879,139 @@ static void test_tahoe_m4_chie_only(void) {
     CHECK_INT(fake_smc_byte(&st26, "CHTE"), 1);
     CHECK_INT(fake_smc_byte(&st26, "CHIE"), 1);
     CHECK_INT(ctx26.reset_count, 4);
+}
+
+static void test_tahoe_invalid_metadata_preflight(void) {
+    // macOS 27: valid 1-byte CH0I + invalid 4-byte CHIE must fail closed
+    // with zero writes; CH0I must never be mutated before CHIE validation.
+    FakeSmcState st;
+    memset(&st, 0, sizeof(st));
+    fake_smc_add(&st, "CH0I", 1, FAKE_TYPE_UI8, 0);
+    fake_smc_add(&st, "CHIE", 4, FAKE_TYPE_UI32, 0);
+    ClotSmcContext ctx;
+    clot_smc_init(&ctx, fake_smc_ops(&st));
+    CHECK_INT(clot_smc_probe_tahoe(&ctx, 27), 0);
+    CHECK_INT(clot_smc_apply_tahoe(&ctx, 27, CLOT_INTENT_DISCHARGE, 70, 90),
+              CLOT_SMC_ERR_UNSUPPORTED_SIZE);
+    CHECK_INT(st.write_log_count, 0);
+    CHECK_INT(ctx.reset_count, 0);
+    CHECK_INT(fake_smc_byte(&st, "CH0I"), 0);
+
+    // macOS 27: invalid 4-byte CH0I + valid 1-byte CHIE.
+    FakeSmcState st2;
+    memset(&st2, 0, sizeof(st2));
+    fake_smc_add(&st2, "CH0I", 4, FAKE_TYPE_UI32, 0);
+    fake_smc_add(&st2, "CHIE", 1, FAKE_TYPE_UI8, 0);
+    ClotSmcContext ctx2;
+    clot_smc_init(&ctx2, fake_smc_ops(&st2));
+    CHECK_INT(clot_smc_probe_tahoe(&ctx2, 27), 0);
+    CHECK_INT(clot_smc_apply_tahoe(&ctx2, 27, CLOT_INTENT_DISCHARGE, 70, 90),
+              CLOT_SMC_ERR_UNSUPPORTED_SIZE);
+    CHECK_INT(st2.write_log_count, 0);
+    CHECK_INT(ctx2.reset_count, 0);
+    CHECK_INT(fake_smc_byte(&st2, "CHIE"), 0);
+
+    // macOS 26: valid CH0B/CH0C/CHTE/CH0I + invalid 4-byte CHIE must fail
+    // before any of the charge keys or CH0I are written.
+    FakeSmcState st26;
+    memset(&st26, 0, sizeof(st26));
+    fake_smc_add(&st26, "CH0B", 1, FAKE_TYPE_UI8, 0);
+    fake_smc_add(&st26, "CH0C", 1, FAKE_TYPE_UI8, 0);
+    fake_smc_add(&st26, "CHTE", 1, FAKE_TYPE_UI8, 0);
+    fake_smc_add(&st26, "CH0I", 1, FAKE_TYPE_UI8, 0);
+    fake_smc_add(&st26, "CHIE", 4, FAKE_TYPE_UI32, 0);
+    ClotSmcContext ctx26;
+    clot_smc_init(&ctx26, fake_smc_ops(&st26));
+    CHECK_INT(clot_smc_probe_tahoe(&ctx26, 26), 0);
+    CHECK_INT(clot_smc_apply_tahoe(&ctx26, 26, CLOT_INTENT_HOLD, 80, 80),
+              CLOT_SMC_ERR_UNSUPPORTED_SIZE);
+    CHECK_INT(st26.write_log_count, 0);
+    CHECK_INT(ctx26.reset_count, 0);
+    CHECK_INT(fake_smc_byte(&st26, "CH0B"), 0);
+    CHECK_INT(fake_smc_byte(&st26, "CH0C"), 0);
+    CHECK_INT(fake_smc_byte(&st26, "CHTE"), 0);
+    CHECK_INT(fake_smc_byte(&st26, "CH0I"), 0);
+
+    // Contradictory READ_BYTES 0x84 after valid READ_KEY_INFO on CHIE is a
+    // failure, never an absent key, with zero writes.
+    FakeSmcState rb;
+    memset(&rb, 0, sizeof(rb));
+    fake_smc_add(&rb, "CH0I", 1, FAKE_TYPE_UI8, 0);
+    fake_smc_add(&rb, "CHIE", 1, FAKE_TYPE_HEX, 0);
+    rb.read_bytes_not_found_key_set = 1;
+    rb.read_bytes_not_found_key = fake_key("CHIE");
+    ClotSmcContext rbctx;
+    clot_smc_init(&rbctx, fake_smc_ops(&rb));
+    CHECK_INT(clot_smc_probe_tahoe(&rbctx, 27), 0);
+    CHECK_INT(clot_smc_apply_tahoe(&rbctx, 27, CLOT_INTENT_DISCHARGE, 70, 90),
+              CLOT_SMC_ERR_RESULT);
+    CHECK_INT(rb.write_log_count, 0);
+    CHECK_INT(rbctx.reset_count, 0);
+    CHECK_INT(fake_smc_byte(&rb, "CH0I"), 0);
+
+    // Transport error on CH0I or CHIE fails closed with zero writes.
+    const char *transport_keys[2] = {"CH0I", "CHIE"};
+    int ti = 0;
+    while (ti < 2) {
+        FakeSmcState tr;
+        memset(&tr, 0, sizeof(tr));
+        fake_smc_add(&tr, "CH0I", 1, FAKE_TYPE_UI8, 0);
+        fake_smc_add(&tr, "CHIE", 1, FAKE_TYPE_UI8, 0);
+        tr.transport_fail_key_set = 1;
+        tr.transport_fail_key = fake_key(transport_keys[ti]);
+        ClotSmcContext trctx;
+        clot_smc_init(&trctx, fake_smc_ops(&tr));
+        CHECK_INT(clot_smc_probe_tahoe(&trctx, 27), 0);
+        CHECK_INT(
+            clot_smc_apply_tahoe(&trctx, 27, CLOT_INTENT_DISCHARGE, 70, 90),
+            CLOT_SMC_ERR_TRANSPORT);
+        CHECK_INT(tr.write_log_count, 0);
+        CHECK_INT(trctx.reset_count, 0);
+        ti += 1;
+    }
+
+    // Open failure fails closed with zero writes.
+    FakeSmcState op;
+    memset(&op, 0, sizeof(op));
+    fake_smc_add(&op, "CH0I", 1, FAKE_TYPE_UI8, 0);
+    fake_smc_add(&op, "CHIE", 1, FAKE_TYPE_UI8, 0);
+    op.fail_open = 1;
+    ClotSmcContext opctx;
+    clot_smc_init(&opctx, fake_smc_ops(&op));
+    CHECK_INT(clot_smc_probe_tahoe(&opctx, 27), 0);
+    CHECK_INT(clot_smc_apply_tahoe(&opctx, 27, CLOT_INTENT_DISCHARGE, 70, 90),
+              CLOT_SMC_ERR_OPEN);
+    CHECK_INT(op.write_log_count, 0);
+    CHECK_INT(opctx.reset_count, 0);
+
+    // Valid CHIE-only M4 and valid CH0I+CHIE Macs still succeed cleanly.
+    FakeSmcState ok_chie;
+    memset(&ok_chie, 0, sizeof(ok_chie));
+    fake_smc_add(&ok_chie, "CHIE", 1, FAKE_TYPE_HEX, 0);
+    ClotSmcContext okc_ctx;
+    clot_smc_init(&okc_ctx, fake_smc_ops(&ok_chie));
+    CHECK_INT(clot_smc_probe_tahoe(&okc_ctx, 27), 1);
+    CHECK_INT(
+        clot_smc_apply_tahoe(&okc_ctx, 27, CLOT_INTENT_DISCHARGE, 30, 85),
+        CLOT_SMC_OK);
+    CHECK_INT(fake_smc_byte(&ok_chie, "CHIE"), 1);
+    CHECK_INT(ok_chie.write_log_count, 1);
+    CHECK_INT(okc_ctx.reset_count, 1);
+
+    FakeSmcState ok_both;
+    memset(&ok_both, 0, sizeof(ok_both));
+    fake_smc_add(&ok_both, "CH0I", 1, FAKE_TYPE_UI8, 0);
+    fake_smc_add(&ok_both, "CHIE", 1, FAKE_TYPE_HEX, 0);
+    ClotSmcContext okb_ctx;
+    clot_smc_init(&okb_ctx, fake_smc_ops(&ok_both));
+    CHECK_INT(clot_smc_probe_tahoe(&okb_ctx, 27), 1);
+    CHECK_INT(
+        clot_smc_apply_tahoe(&okb_ctx, 27, CLOT_INTENT_DISCHARGE, 30, 85),
+        CLOT_SMC_OK);
+    CHECK_INT(fake_smc_byte(&ok_both, "CH0I"), 1);
+    CHECK_INT(fake_smc_byte(&ok_both, "CHIE"), 1);
+    CHECK_INT(ok_both.write_log_count, 2);
+    CHECK_INT(okb_ctx.reset_count, 2);
 }
 
 static void test_helper_m4_chie_only(void) {
@@ -3252,6 +3391,7 @@ int main(void) {
         test_goldengate_backend();
         test_tahoe_backend();
         test_tahoe_m4_chie_only();
+        test_tahoe_invalid_metadata_preflight();
         test_helper_m4_chie_only();
         test_smc_partial_and_uncertain_mutations();
         test_smc_restore_failure_retention();

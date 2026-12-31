@@ -505,7 +505,7 @@ test_mode() {
 check_basic_symbols() {
     nm "$1" > "$WORK/edition-symbols" || die "cannot inspect Basic symbols: $1"
     for sym in clot_pro_helper_ clot_pro_apply_backend clot_pro_probe_caps clot_pro_set_magsafe_led \
-        clot_pro_set_sleep_policy clot_pro_release_discharge clot_pro_client_ \
+        clot_pro_set_sleep_policy clot_pro_release_discharge clot_pro_client_ clot_smc_ \
         daemonServiceWithPlistName agentServiceWithPlistName loginItemServiceWithIdentifier \
         AppleSMC IOConnectCallStructMethod Authorization SMJob setuid seteuid; do
         if grep -Fq "$sym" "$WORK/edition-symbols"; then die "forbidden Basic symbol: $sym"; fi
@@ -515,7 +515,7 @@ check_basic_symbols() {
     # APIs above remain forbidden.
     LC_ALL=C /usr/bin/strings -a "$1" > "$WORK/basic-strings" || die "cannot inspect Basic strings: $1"
     for marker in local.clot.pro.helper local.clot.pro.helper.plist AppleSMC \
-        daemonServiceWithPlistName agentServiceWithPlistName; do
+        daemonServiceWithPlistName agentServiceWithPlistName loginItemServiceWithIdentifier; do
         if grep -Fq "$marker" "$WORK/basic-strings"; then die "forbidden Basic string: $marker"; fi
     done
     for sym in clot_powerui_apply_intent clot_pro_ui_init clot_login_item_status clot_notify_status; do

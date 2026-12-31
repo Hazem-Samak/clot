@@ -251,38 +251,102 @@ void clot_export_install_ops(const ClotExportOps *ops) {
     }
 }
 
+static ClotExportResultFn g_export_result_fn = NULL;
+static void *g_export_result_ctx = NULL;
+static int32_t g_export_in_flight = 0;
+
+void clot_export_set_result_handler(ClotExportResultFn fn, void *ctx) {
+    g_export_result_fn = fn;
+    g_export_result_ctx = ctx;
+}
+
+static void finish_export_operation(int32_t result, const char *error_message) {
+    __atomic_store_n(&g_export_in_flight, 0, __ATOMIC_RELEASE);
+    ClotExportResultFn handler = g_export_result_fn;
+    void *handler_ctx = g_export_result_ctx;
+    if (handler != NULL) {
+        handler(handler_ctx, result, error_message);
+    }
+}
+
+static void async_export_completion(void *ctx, int32_t result, const char *error_message) {
+    (void)ctx;
+    finish_export_operation(result, error_message);
+}
+
 int32_t clot_export_history_csv(const char *csv_utf8, const char *suggested_name) {
     if (csv_utf8 == NULL || csv_utf8[0] == '\0') {
         return -1;
     }
-    if (g_export_ops.export_csv != NULL) {
-        return g_export_ops.export_csv(g_export_ops.ctx, csv_utf8, suggested_name);
+    if (__atomic_exchange_n(&g_export_in_flight, 1, __ATOMIC_ACQ_REL) != 0) {
+        return 1;
     }
+
+    if (g_export_ops.begin_export != NULL) {
+        int32_t rc = g_export_ops.begin_export(g_export_ops.ctx, csv_utf8, suggested_name,
+                                               async_export_completion, NULL);
+        if (rc < 0) {
+            int32_t expected = 1;
+            __atomic_compare_exchange_n(&g_export_in_flight, &expected, 0, NO,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+        }
+        return rc;
+    }
+    if (g_export_ops.export_csv != NULL) {
+        int32_t rc = g_export_ops.export_csv(g_export_ops.ctx, csv_utf8, suggested_name);
+        finish_export_operation(rc, rc < 0 ? "CSV export failed" : NULL);
+        return rc;
+    }
+
     @autoreleasepool {
-        NSString *csv = [NSString stringWithUTF8String:csv_utf8];
-        if (csv == nil) {
+        // Snapshot the CSV and suggested name before returning to the run loop;
+        // the caller's buffers may be released as soon as this function returns.
+        NSString *csvSnapshot = [NSString stringWithUTF8String:csv_utf8];
+        if (csvSnapshot == nil || csvSnapshot.length == 0) {
+            finish_export_operation(-1, "Invalid history CSV data");
             return -1;
         }
+        csvSnapshot = [csvSnapshot copy];
+        NSString *filename = sanitized_csv_name(suggested_name);
+
         NSSavePanel *panel = [NSSavePanel savePanel];
+        if (panel == nil || filename == nil) {
+            finish_export_operation(-1, "Unable to present save panel");
+            return -1;
+        }
         panel.title = @"Export Battery History";
         panel.prompt = @"Export";
-        panel.nameFieldStringValue = sanitized_csv_name(suggested_name);
+        panel.nameFieldStringValue = filename;
         panel.allowedContentTypes = @[UTTypeCommaSeparatedText];
         panel.canCreateDirectories = YES;
-        NSModalResponse response = [panel runModal];
-        if (response != NSModalResponseOK) {
-            return 1;
-        }
-        NSURL *url = panel.URL;
-        if (url == nil) {
-            return 1;
-        }
-        NSData *data = [csv dataUsingEncoding:NSUTF8StringEncoding];
-        if (data == nil) {
-            return -2;
-        }
-        NSError *error = nil;
-        BOOL ok = [data writeToURL:url options:NSDataWritingAtomic error:&error];
-        return ok ? 0 : -3;
+
+        [panel beginWithCompletionHandler:^(NSModalResponse response) {
+            if (response != NSModalResponseOK) {
+                finish_export_operation(1, NULL);
+                return;
+            }
+            NSURL *url = panel.URL;
+            if (url == nil) {
+                finish_export_operation(1, NULL);
+                return;
+            }
+            NSData *data = [csvSnapshot dataUsingEncoding:NSUTF8StringEncoding];
+            if (data == nil) {
+                finish_export_operation(-2, "Unable to encode history CSV as UTF-8");
+                return;
+            }
+            NSError *error = nil;
+            BOOL ok = [data writeToURL:url options:NSDataWritingAtomic error:&error];
+            if (ok) {
+                finish_export_operation(0, NULL);
+            } else {
+                NSString *message = error.localizedDescription;
+                if (message == nil || message.length == 0) {
+                    message = @"Unable to write history CSV";
+                }
+                finish_export_operation(-3, message.UTF8String);
+            }
+        }];
+        return 0;
     }
 }

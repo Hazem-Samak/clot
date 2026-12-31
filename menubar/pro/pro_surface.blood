@@ -50,6 +50,7 @@ priv extern service PopSys {
     fn update_settings(charge_limit: i32, allow_below_80: i32, sailing_enabled: i32, sailing_delta: i32, auto_discharge: i32, discharge_floor: i32, heat_enabled: i32, heat_max_c: i32, heat_hysteresis_s: i32, cal_reserve: i32, cal_hold_min: i32, stop_on_sleep: i32, keep_awake: i32, led_mode: i32) = "clot_pro_ui_update_settings";
     fn update_schedule(slot: i32, enabled: i32, weekday_mask: i32, hour: i32, minute: i32, action_kind: i32, arg1: i32, arg2: i32) = "clot_pro_ui_update_schedule";
     fn schedule_save_result(slot: i32, accepted: i32, error_msg: std.ffi.CStr) = "clot_pro_ui_schedule_save_result";
+    fn ui_set_service_feedback(kind: i32, ok: i32, message: std.ffi.CStr) = "clot_pro_ui_set_service_feedback";
     fn update_caps(powerui: i32, goldengate: i32, tahoe: i32, preferences: i32, magsafe_led: i32, helper_connected: i32) = "clot_pro_ui_update_caps";
     fn update_preferences_v2(launch_at_login: i32, login_status: i32, menubar_style: i32, notifications_enabled: i32, notify_mask: i32, notify_auth_status: i32) = "clot_pro_ui_update_preferences_v2";
     fn update_history_summary(sample_count: i32, min_soc: i32, max_soc: i32, avg_soc: i32, peak_temp_centi_c: i32, avg_system_mw: i32, pct_time_ge_80: i32, adapter_mw: i32, eta_minutes: i32, eta_kind: i32) = "clot_pro_ui_update_history_summary";
@@ -486,6 +487,12 @@ priv fn rt_preferences_v2_telemetry(raw: u64) -> clot_runtime.PreferencesV2Telem
 priv fn rt_note_login_status(raw: u64, status: i32) {
     std.hot.with_box_mut<clot_runtime.RuntimeState, ()>(raw, |mut rt| -> () {
         clot_runtime.runtime_note_login_status(mut rt, status)
+    })
+}
+
+priv fn rt_reconcile_login_status(raw: u64, actual_status: i32) {
+    std.hot.with_box_mut<clot_runtime.RuntimeState, ()>(raw, |mut rt| -> () {
+        clot_runtime.runtime_reconcile_login_status(mut rt, actual_status)
     })
 }
 
@@ -984,7 +991,60 @@ priv fn pro_sync_connection(raw: u64) needs { PopSys } {
     rt_sync_connection(raw, connected != 0i32, generation)
 }
 
-priv fn pro_process_requests(raw: u64) needs { PopSys, ClotSys, PowerSourcesSys, std.Unsafe, std.mem.Arena } {
+priv fn pro_process_login_request(raw: u64) needs { PopSys } {
+    match rt_take_login_request(raw) {
+        .Some(enabled) => {
+            let rc = PopSys.login_item_set(clot_runtime.bool_i32(enabled))
+            let actual_status = PopSys.login_item_status()
+            rt_note_login_status(raw, actual_status)
+            if rc < 0i32 {
+                rt_reconcile_login_status(raw, actual_status)
+                PopSys.ui_set_service_feedback(
+                    1i32,
+                    0i32,
+                    c"Could not update Launch at Login. Check System Settings -> Login Items.",
+                )
+            } else {
+                PopSys.ui_set_service_feedback(1i32, 1i32, c"")
+            }
+        },
+        .None => {},
+    }
+}
+
+priv fn pro_process_export_csv_request(raw: u64) needs { PopSys, std.mem.Arena } {
+    if rt_take_export_csv_request(raw) {
+        let csv = rt_export_csv_text(raw)
+        if csv.len() > 0u64 {
+            let rc = PopSys.export_history_csv(
+                pro_cstr(csv),
+                c"clot-battery-history.csv",
+            )
+            if rc < 0i32 {
+                PopSys.ui_set_service_feedback(2i32, 0i32, c"Export could not be started.")
+            }
+        }
+    }
+}
+
+/// Presentation, history and service work shared by presentation-only UI
+/// actions and the regular reconcile path. It never steps the charging engine.
+priv fn pro_process_service_requests(raw: u64) needs { PopSys, ClotSys, PowerSourcesSys, SettingsSys, std.Unsafe, std.mem.Arena } {
+    pro_process_login_request(raw)
+    if rt_take_notify_auth_request(raw) {
+        PopSys.notify_request_auth()
+    }
+    PopSys.notify_refresh_status()
+    let notify_status = PopSys.notify_status()
+    rt_note_notify_status(raw, notify_status)
+    pro_process_export_csv_request(raw)
+    if rt_open_login_requested(raw) {
+        pro_open_login_items()
+        rt_clear_open_login(raw)
+    }
+}
+
+priv fn pro_process_requests(raw: u64) needs { PopSys, ClotSys, PowerSourcesSys, SettingsSys, std.Unsafe, std.mem.Arena } {
     pro_sync_connection(raw)
     if rt_refresh_requested(raw) {
         let probe = pro_probe_state()
@@ -1016,24 +1076,11 @@ priv fn pro_process_requests(raw: u64) needs { PopSys, ClotSys, PowerSourcesSys,
         rt_invalidate_applied_controls(raw)
         pro_sync_connection(raw)
     }
-    if rt_open_login_requested(raw) {
-        pro_open_login_items()
-        rt_clear_open_login(raw)
-    }
-    match rt_take_login_request(raw) {
-        .Some(enabled) => {
-            let _ = PopSys.login_item_set(clot_runtime.bool_i32(enabled))
-            let status = PopSys.login_item_status()
-            rt_note_login_status(raw, status)
-        },
-        .None => {},
-    }
-    if rt_take_notify_auth_request(raw) {
-        PopSys.notify_request_auth()
-    }
-    PopSys.notify_refresh_status()
-    let notify_status = PopSys.notify_status()
-    rt_note_notify_status(raw, notify_status)
+    pro_process_service_requests(raw)
+}
+
+priv fn pro_refresh_status_item(p_ptr: std.ffi.Ptr<u8>) needs { SettingsSys, ClotSys, std.Unsafe } {
+    render(p_ptr)
 }
 
 priv fn pro_push_schedule(raw: u64) needs { PopSys } {
@@ -1221,15 +1268,7 @@ priv fn pro_finish(p_ptr: std.ffi.Ptr<u8>, raw: u64, telemetry: ProTelemetry) ne
         },
         .None => {},
     }
-    if rt_take_export_csv_request(raw) {
-        let csv = rt_export_csv_text(raw)
-        if csv.len() > 0u64 {
-            let _ = PopSys.export_history_csv(
-                pro_cstr(csv),
-                c"clot-battery-history.csv",
-            )
-        }
-    }
+    pro_process_export_csv_request(raw)
     pro_push_ui(raw, telemetry)
 }
 
@@ -1351,16 +1390,27 @@ priv fn pro_handle_ui_action(action: i32, a: i32, b: i32, c: i32) needs { PopSys
         ClotSys.terminate(p.app, p.app)
         return
     }
-    let reading = p.state.reading
-    let stale = p.state.stale
-    let fresh = if stale || reading.percentage.is_none() {
-        let sampled = menu_sample()
-        let sampled_stale = sampled.percentage.is_none()
-        pro_step_and_apply(p_ptr, sampled, sampled_stale)
-    } else {
-        pro_step_and_apply(p_ptr, reading, stale)
+    if !clot_runtime.ui_action_needs_reconcile(decoded) {
+        // B6: presentation/history/service actions never reconcile or alter
+        // charging control. Only service work, persistence and UI refresh run.
+        pro_process_service_requests(raw)
+        if rt_settings_dirty(raw) {
+            pro_persist_settings(rt_settings(raw))
+            rt_mark_settings_saved(raw)
+        }
+        let current = read_platform(p_ptr)
+        let telemetry = pro_read_telemetry(current.state.reading, current.state.stale)
+        pro_refresh_status_item(p_ptr)
+        pro_push_ui(raw, telemetry)
+        return
     }
-    let _ = fresh
+    let reading = menu_sample()
+    let stale = reading.percentage.is_none()
+    let updated = read_platform(p_ptr)
+    updated.state.reading = reading
+    updated.state.stale = stale
+    write_platform(p_ptr, updated)
+    pro_step_and_apply(p_ptr, reading, stale)
 }
 
 priv fn pro_handle_schedule(
@@ -1687,6 +1737,9 @@ fn pro_tick_cb(timer: std.ffi.Ptr<u8>, info: Option<std.ffi.Ptr<u8>>) {
         }
         let reading = menu_sample()
         let stale = reading.percentage.is_none()
+        p.state.reading = reading
+        p.state.stale = stale
+        write_platform(p_ptr, p)
         pro_step_and_apply(p_ptr, reading, stale)
     }
 }

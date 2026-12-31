@@ -1,6 +1,7 @@
 #import <AppKit/AppKit.h>
 #import <Foundation/Foundation.h>
 #include "pro_ui.h"
+#include "pro_services.h"
 
 #include <limits.h>
 #include <math.h>
@@ -25,7 +26,9 @@ static const CGFloat kSettingsTabWidth = 532.0;
 static const CGFloat kSettingsTabHeight = 458.0;
 static const CGFloat kCardRadius = 10.0;
 static const NSInteger kScheduleSlotCount = 8;
-enum { kHistorySeriesCapacity = 512 };
+enum { kHistorySeriesCapacity = CLOT_UI_HISTORY_MAX_POINTS };
+
+#define CLOT_UI_METRIC_UNKNOWN INT32_MIN
 
 @class ClotCardView;
 @class ClotBatteryRingView;
@@ -157,6 +160,11 @@ static int32_t g_selected_tab = 0;
 static int32_t g_selected_slot = 0;
 static BOOL g_schedule_draft_dirty = NO;
 
+static NSString *g_login_feedback_text = nil;
+static BOOL g_login_feedback_error = NO;
+static NSString *g_export_feedback_text = nil;
+static BOOL g_export_feedback_error = NO;
+
 // ---------------------------------------------------------------------------
 // View references.
 // ---------------------------------------------------------------------------
@@ -214,6 +222,7 @@ static NSSwitch *g_allow_below_switch = nil;
 static NSView *g_launch_login_row = nil;
 static NSSwitch *g_launch_login_switch = nil;
 static NSTextField *g_launch_login_status_label = nil;
+static NSTextField *g_login_feedback_label = nil;
 static NSView *g_menubar_row = nil;
 static NSPopUpButton *g_menubar_popup = nil;
 static NSView *g_keep_awake_row = nil;
@@ -273,6 +282,7 @@ static NSTextField *g_hist_ge80_label = nil;
 static NSTextField *g_hist_eta_label = nil;
 static NSButton *g_export_button = nil;
 static NSButton *g_clear_button = nil;
+static NSTextField *g_export_feedback_label = nil;
 
 static NSView *g_hardware_basic_view = nil;
 static NSView *g_hardware_pro_view = nil;
@@ -466,8 +476,10 @@ static void draw_centered_text(NSString *text, NSFont *font, NSColor *color,
     draw_centered_text(subtitle, [NSFont systemFontOfSize:10.5 weight:NSFontWeightSemibold],
                        [NSColor secondaryLabelColor], bounds, center.y + 14.0);
     NSString *eta = self.etaText ?: @"";
-    draw_centered_text(eta, [NSFont monospacedDigitSystemFontOfSize:9.5 weight:NSFontWeightMedium],
-                       [NSColor secondaryLabelColor], bounds, center.y + 29.0);
+    if (![eta isEqualToString:subtitle]) {
+        draw_centered_text(eta, [NSFont monospacedDigitSystemFontOfSize:9.5 weight:NSFontWeightMedium],
+                           [NSColor secondaryLabelColor], bounds, center.y + 29.0);
+    }
 }
 @end
 
@@ -486,10 +498,35 @@ static double sparkline_value_for_kind(int32_t kind, NSNumber *number) {
     return raw;
 }
 
+static BOOL sparkline_point_is_valid(int32_t kind, NSNumber *number) {
+    if (number == nil) return NO;
+    long long raw = number.longLongValue;
+    if (raw == (long long)CLOT_UI_METRIC_UNKNOWN) return NO;
+    if (kind == 0 && raw < 0) return NO;
+    return YES;
+}
+
 static NSColor *sparkline_color_for_kind(int32_t kind) {
     if (kind == 1) return [NSColor systemOrangeColor];
     if (kind == 2) return [NSColor systemRedColor];
     return [NSColor systemGreenColor];
+}
+
+static void sparkline_append_run(NSBezierPath *path, const NSPoint *pts,
+                                 NSUInteger start, NSUInteger end) {
+    [path moveToPoint:pts[start]];
+    if (end <= start) return;
+    if (end == start + 1) {
+        [path lineToPoint:pts[end]];
+        return;
+    }
+    for (NSUInteger i = start + 1; i < end; i++) {
+        NSPoint current = pts[i];
+        NSPoint next = pts[i + 1];
+        NSPoint mid = NSMakePoint((current.x + next.x) / 2.0, (current.y + next.y) / 2.0);
+        [path curveToPoint:mid controlPoint1:current controlPoint2:current];
+    }
+    [path lineToPoint:pts[end]];
 }
 
 @implementation ClotSparklineView
@@ -513,19 +550,24 @@ static NSColor *sparkline_color_for_kind(int32_t kind) {
     if (bounds.size.width < 40.0 || bounds.size.height < 20.0) return;
     NSArray<NSNumber *> *points = [self activePoints];
     NSUInteger count = points.count;
-    if (count < 2) {
+    if (count > (NSUInteger)kHistorySeriesCapacity) {
+        count = (NSUInteger)kHistorySeriesCapacity;
+    }
+    NSUInteger validCount = 0;
+    for (NSUInteger i = 0; i < count; i++) {
+        if (sparkline_point_is_valid(self.seriesKind, points[i])) validCount++;
+    }
+    if (validCount < 2) {
         draw_centered_text(@"Collecting samples…",
                            [NSFont systemFontOfSize:10.5 weight:NSFontWeightMedium],
                            [NSColor secondaryLabelColor], bounds, bounds.size.height / 2.0);
         return;
     }
-    if (count > (NSUInteger)kHistorySeriesCapacity) {
-        count = (NSUInteger)kHistorySeriesCapacity;
-    }
     double minValue = 0.0;
     double maxValue = 0.0;
     BOOL first = YES;
     for (NSUInteger i = 0; i < count; i++) {
+        if (!sparkline_point_is_valid(self.seriesKind, points[i])) continue;
         double value = sparkline_value_for_kind(self.seriesKind, points[i]);
         if (first) {
             minValue = value;
@@ -563,6 +605,10 @@ static NSColor *sparkline_color_for_kind(int32_t kind) {
     NSPoint *pts = (NSPoint *)calloc((size_t)count, sizeof(NSPoint));
     if (pts == NULL) return;
     for (NSUInteger i = 0; i < count; i++) {
+        if (!sparkline_point_is_valid(self.seriesKind, points[i])) {
+            pts[i] = NSMakePoint(0.0, 0.0);
+            continue;
+        }
         double value = sparkline_value_for_kind(self.seriesKind, points[i]);
         CGFloat x = plot.origin.x + plot.size.width * (CGFloat)i / (CGFloat)(count - 1);
         CGFloat y = plot.origin.y + plot.size.height *
@@ -570,31 +616,40 @@ static NSColor *sparkline_color_for_kind(int32_t kind) {
         pts[i] = NSMakePoint(x, y);
     }
 
+    CGFloat baseline = plot.origin.y + plot.size.height;
     NSBezierPath *line = [NSBezierPath bezierPath];
-    [line moveToPoint:pts[0]];
-    if (count == 2) {
-        [line lineToPoint:pts[1]];
-    } else {
-        for (NSUInteger i = 1; i + 1 < count; i++) {
-            NSPoint current = pts[i];
-            NSPoint next = pts[i + 1];
-            NSPoint mid = NSMakePoint((current.x + next.x) / 2.0, (current.y + next.y) / 2.0);
-            [line curveToPoint:mid controlPoint1:current controlPoint2:current];
+    NSBezierPath *fill = [NSBezierPath bezierPath];
+    NSUInteger runStart = NSNotFound;
+    NSUInteger lastValid = NSNotFound;
+    for (NSUInteger i = 0; i <= count; i++) {
+        BOOL valid = i < count && sparkline_point_is_valid(self.seriesKind, points[i]);
+        if (valid) {
+            if (runStart == NSNotFound) runStart = i;
+            lastValid = i;
+            continue;
         }
-        [line lineToPoint:pts[count - 1]];
+        if (runStart != NSNotFound) {
+            NSUInteger runEnd = i - 1;
+            sparkline_append_run(line, pts, runStart, runEnd);
+            if (runEnd > runStart) {
+                sparkline_append_run(fill, pts, runStart, runEnd);
+                [fill lineToPoint:NSMakePoint(pts[runEnd].x, baseline)];
+                [fill lineToPoint:NSMakePoint(pts[runStart].x, baseline)];
+                [fill closePath];
+            }
+            runStart = NSNotFound;
+        }
     }
 
-    NSBezierPath *fill = [line copy];
-    [fill lineToPoint:NSMakePoint(pts[count - 1].x, plot.origin.y + plot.size.height)];
-    [fill lineToPoint:NSMakePoint(pts[0].x, plot.origin.y + plot.size.height)];
-    [fill closePath];
-    [NSGraphicsContext saveGraphicsState];
-    [fill addClip];
-    NSGradient *gradient = [[NSGradient alloc]
-        initWithStartingColor:[color colorWithAlphaComponent:0.30]
-                 endingColor:[color colorWithAlphaComponent:0.0]];
-    [gradient drawInRect:plot angle:90.0];
-    [NSGraphicsContext restoreGraphicsState];
+    if (!fill.isEmpty) {
+        [NSGraphicsContext saveGraphicsState];
+        [fill addClip];
+        NSGradient *gradient = [[NSGradient alloc]
+            initWithStartingColor:[color colorWithAlphaComponent:0.30]
+                     endingColor:[color colorWithAlphaComponent:0.0]];
+        [gradient drawInRect:plot angle:90.0];
+        [NSGraphicsContext restoreGraphicsState];
+    }
 
     line.lineWidth = 2.0;
     line.lineJoinStyle = NSLineJoinStyleRound;
@@ -602,10 +657,12 @@ static NSColor *sparkline_color_for_kind(int32_t kind) {
     [color setStroke];
     [line stroke];
 
-    NSBezierPath *dot = [NSBezierPath bezierPathWithOvalInRect:
-        NSMakeRect(pts[count - 1].x - 2.5, pts[count - 1].y - 2.5, 5.0, 5.0)];
-    [color setFill];
-    [dot fill];
+    if (lastValid != NSNotFound) {
+        NSBezierPath *dot = [NSBezierPath bezierPathWithOvalInRect:
+            NSMakeRect(pts[lastValid].x - 2.5, pts[lastValid].y - 2.5, 5.0, 5.0)];
+        [color setFill];
+        [dot fill];
+    }
 
     NSString *maxText = nil;
     NSString *minText = nil;
@@ -1008,7 +1065,8 @@ static NSString *mode_short_text(int32_t mode) {
         case CLOT_UI_MODE_SAILING: return @"Sailing";
         case CLOT_UI_MODE_DISCHARGING: return @"Discharging";
         case CLOT_UI_MODE_TOPUP: return @"Top Up";
-        case CLOT_UI_MODE_HEAT_PROTECT: return @"Heat Protect";
+        case CLOT_UI_MODE_HEAT_PROTECT:
+            return g_is_pro ? @"Thermal Hold" : @"High Temp Alert";
         case CLOT_UI_MODE_CALIBRATION: return @"Calibrating";
         case CLOT_UI_MODE_DEFERRED_APPLE_CAL: return @"Deferred";
         case CLOT_UI_MODE_OBSERVING: return @"Observing";
@@ -1055,7 +1113,7 @@ static NSString *eta_readout_text(int32_t eta_kind, int32_t eta_minutes) {
         case CLOT_UI_MODE_TOPUP:
             return [NSString stringWithFormat:@"Topping to %d%%", target];
         case CLOT_UI_MODE_HEAT_PROTECT:
-            return @"Thermal hold";
+            return g_is_pro ? @"Thermal Hold" : @"High Temp Alert";
         case CLOT_UI_MODE_CALIBRATION:
             return @"Calibrating…";
         case CLOT_UI_MODE_OBSERVING:
@@ -1460,6 +1518,66 @@ static void refreshSettingsUI(void) {
     refreshLimitUI();
 }
 
+static void apply_feedback_label(NSTextField *label, NSString *text, BOOL isError) {
+    if (label == nil) return;
+    NSString *value = text ?: @"";
+    label.stringValue = value;
+    label.textColor = isError ? [NSColor systemRedColor] : [NSColor secondaryLabelColor];
+    label.hidden = value.length == 0;
+}
+
+static void refreshServiceFeedbackUI(void) {
+    apply_feedback_label(g_login_feedback_label, g_login_feedback_text, g_login_feedback_error);
+    apply_feedback_label(g_export_feedback_label, g_export_feedback_text, g_export_feedback_error);
+}
+
+static NSString *service_feedback_fallback_text(int32_t kind, BOOL ok) {
+    if (kind == CLOT_UI_FEEDBACK_LOGIN_ITEM) {
+        return ok ? @"Launch at Login updated" : @"Could not update Launch at Login";
+    }
+    if (kind == CLOT_UI_FEEDBACK_EXPORT_CSV) {
+        return ok ? @"History exported" : @"CSV export failed";
+    }
+    return @"";
+}
+
+void clot_pro_ui_set_service_feedback(int32_t kind, int32_t ok, const char *message) {
+    if (kind != CLOT_UI_FEEDBACK_LOGIN_ITEM && kind != CLOT_UI_FEEDBACK_EXPORT_CSV) {
+        return;
+    }
+    NSString *text = nil;
+    if (message != NULL && message[0] != '\0') {
+        text = [NSString stringWithUTF8String:message];
+    }
+    BOOL success = ok != 0;
+    if (text == nil || text.length == 0) {
+        text = service_feedback_fallback_text(kind, success);
+    }
+    if (kind == CLOT_UI_FEEDBACK_LOGIN_ITEM) {
+        g_login_feedback_text = text;
+        g_login_feedback_error = !success;
+        apply_feedback_label(g_login_feedback_label, g_login_feedback_text, g_login_feedback_error);
+    } else {
+        g_export_feedback_text = text;
+        g_export_feedback_error = !success;
+        apply_feedback_label(g_export_feedback_label, g_export_feedback_text, g_export_feedback_error);
+    }
+}
+
+static void pro_ui_export_result_handler(void *ctx, int32_t result, const char *error_message) {
+    (void)ctx;
+    if (result == 0) {
+        clot_pro_ui_set_service_feedback(CLOT_UI_FEEDBACK_EXPORT_CSV, 1, "History exported");
+    } else if (result == 1) {
+        clot_pro_ui_set_service_feedback(CLOT_UI_FEEDBACK_EXPORT_CSV, 1, "Export cancelled");
+    } else {
+        const char *message = (error_message != NULL && error_message[0] != '\0')
+            ? error_message
+            : "CSV export failed";
+        clot_pro_ui_set_service_feedback(CLOT_UI_FEEDBACK_EXPORT_CSV, 0, message);
+    }
+}
+
 static void refreshPreferencesUI(void) {
     set_switch_value(g_launch_login_switch, g_prefs.launch_at_login);
     if (g_launch_login_status_label != nil) {
@@ -1497,12 +1615,13 @@ static void refreshHistoryUI(void) {
         }
     }
     if (g_hist_temp_label != nil) {
-        g_hist_temp_label.stringValue = g_hist_summary.peak_temp_centi_c == INT32_MIN
+        g_hist_temp_label.stringValue = g_hist_summary.peak_temp_centi_c == CLOT_UI_METRIC_UNKNOWN
             ? @"—"
             : [NSString stringWithFormat:@"%.1f °C", g_hist_summary.peak_temp_centi_c / 100.0];
     }
     if (g_hist_system_label != nil) {
-        g_hist_system_label.stringValue = g_hist_summary.avg_system_mw == INT32_MIN
+        g_hist_system_label.stringValue = (g_hist_summary.avg_system_mw == CLOT_UI_METRIC_UNKNOWN ||
+                                           g_hist_summary.avg_system_mw < 0)
             ? @"—"
             : [NSString stringWithFormat:@"%.1f W", g_hist_summary.avg_system_mw / 1000.0];
     }
@@ -1749,6 +1868,7 @@ static void refreshAllUI(void) {
     refreshCalibrationUI();
     refreshSettingsUI();
     refreshPreferencesUI();
+    refreshServiceFeedbackUI();
     refreshHistoryUI();
     applyHistorySeriesToViews();
     refreshSchedulesUI(!g_schedule_draft_dirty);
@@ -2142,6 +2262,12 @@ static void buildTabGeneral(NSView *tab) {
     launchStatus.accessibilityIdentifier = @"clot.pro.settings.launch_login.status";
     [launchRow addSubview:launchStatus];
     g_launch_login_status_label = launchStatus;
+    NSTextField *loginFeedback = make_label(@"", 9.5, NSFontWeightMedium, [NSColor secondaryLabelColor]);
+    loginFeedback.frame = NSMakeRect(0, 36, 468, 12);
+    loginFeedback.hidden = YES;
+    loginFeedback.accessibilityIdentifier = @"clot.pro.login.feedback";
+    [launchRow addSubview:loginFeedback];
+    g_login_feedback_label = loginFeedback;
     NSSwitch *launchSwitch = make_switch(0, @selector(handleLaunchAtLogin:));
     launchSwitch.frame = NSMakeRect(488, 2, 38, 22);
     launchSwitch.accessibilityIdentifier = @"clot.pro.settings.launch_login.switch";
@@ -2665,7 +2791,10 @@ static void buildTabHistory(NSView *tab) {
     NSTextField *status = make_label(@"Local history only", 10.5, NSFontWeightRegular, [NSColor secondaryLabelColor]);
     status.alignment = NSTextAlignmentRight;
     status.frame = NSMakeRect(364, 374, 168, 18);
+    status.lineBreakMode = NSLineBreakByTruncatingTail;
+    status.accessibilityIdentifier = @"clot.pro.history.feedback";
     [tab addSubview:status];
+    g_export_feedback_label = status;
 
     NSTextField *info = make_wrapping_label(@"Battery history is recorded locally on this Mac. Export writes a UTF-8 CSV using the system save panel.",
                                             10.5, NSFontWeightRegular, [NSColor secondaryLabelColor]);
@@ -3019,6 +3148,10 @@ static void reset_state(void) {
     memset(g_hist_series_temp_centi, 0, sizeof(g_hist_series_temp_centi));
     g_spark_series_kind = 0;
     g_schedule_draft_dirty = NO;
+    g_login_feedback_text = nil;
+    g_login_feedback_error = NO;
+    g_export_feedback_text = @"Local history only";
+    g_export_feedback_error = NO;
 }
 
 // ---------------------------------------------------------------------------
@@ -3036,9 +3169,11 @@ void clot_pro_ui_init(int32_t is_pro) {
     g_engine_sailing_is_pro = NO;
     reset_state();
     g_controller = [[ClotProUIController alloc] init];
+    clot_export_set_result_handler(pro_ui_export_result_handler, NULL);
 }
 
 void clot_pro_ui_teardown(void) {
+    clot_export_set_result_handler(NULL, NULL);
     if (g_popover != nil) {
         if (g_popover.isShown) [g_popover close];
         g_popover = nil;
@@ -3098,6 +3233,7 @@ void clot_pro_ui_teardown(void) {
     g_launch_login_row = nil;
     g_launch_login_switch = nil;
     g_launch_login_status_label = nil;
+    g_login_feedback_label = nil;
     g_menubar_row = nil;
     g_menubar_popup = nil;
     g_keep_awake_row = nil;
@@ -3157,6 +3293,7 @@ void clot_pro_ui_teardown(void) {
     g_hist_eta_label = nil;
     g_export_button = nil;
     g_clear_button = nil;
+    g_export_feedback_label = nil;
 
     g_hardware_basic_view = nil;
     g_hardware_pro_view = nil;
@@ -3374,6 +3511,12 @@ void clot_pro_ui_update_history_summary(int32_t sample_count, int32_t min_soc,
                                         int32_t peak_temp_centi_c, int32_t avg_system_mw,
                                         int32_t pct_time_ge_80, int32_t adapter_mw,
                                         int32_t eta_minutes, int32_t eta_kind) {
+    if (avg_system_mw < 0 || avg_system_mw == CLOT_UI_METRIC_UNKNOWN) {
+        avg_system_mw = CLOT_UI_METRIC_UNKNOWN;
+    }
+    if (adapter_mw < 0 || adapter_mw == CLOT_UI_METRIC_UNKNOWN) {
+        adapter_mw = CLOT_UI_METRIC_UNKNOWN;
+    }
     g_hist_summary.sample_count = sample_count;
     g_hist_summary.min_soc = min_soc;
     g_hist_summary.max_soc = max_soc;
@@ -3392,16 +3535,23 @@ void clot_pro_ui_update_history_summary(int32_t sample_count, int32_t min_soc,
 void clot_pro_ui_update_history_series(int32_t count, const int32_t *soc_points,
                                        const int32_t *power_mw_points,
                                        const int32_t *temp_centi_points) {
-    if (count < 0) count = 0;
-    if (count > kHistorySeriesCapacity) count = kHistorySeriesCapacity;
-    if (soc_points == NULL && power_mw_points == NULL && temp_centi_points == NULL) {
-        count = 0;
+    if (count == 0) {
+        g_hist_series_count = 0;
+        applyHistorySeriesToViews();
+        refreshHistoryUI();
+        return;
+    }
+    if (count < 0 || count > CLOT_UI_HISTORY_MAX_POINTS) {
+        return;
+    }
+    if (soc_points == NULL || power_mw_points == NULL || temp_centi_points == NULL) {
+        return;
     }
     g_hist_series_count = count;
     for (int32_t i = 0; i < count; i++) {
-        g_hist_series_soc[i] = soc_points != NULL ? soc_points[i] : 0;
-        g_hist_series_power_mw[i] = power_mw_points != NULL ? power_mw_points[i] : 0;
-        g_hist_series_temp_centi[i] = temp_centi_points != NULL ? temp_centi_points[i] : 0;
+        g_hist_series_soc[i] = soc_points[i];
+        g_hist_series_power_mw[i] = power_mw_points[i];
+        g_hist_series_temp_centi[i] = temp_centi_points[i];
     }
     applyHistorySeriesToViews();
     refreshHistoryUI();

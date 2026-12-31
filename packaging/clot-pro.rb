@@ -52,9 +52,11 @@ cask "clot-pro" do
 
   # TEMPLATE: update if the public bundle identifier differs from the local
   # build. Clot Pro's optional ClotProHelper LaunchDaemon (local.clot.pro.helper)
-  # is registered from the app with SMAppService only when the user enables it;
-  # `launchctl` cleans up that registration on uninstall. Quit is best-effort;
-  # the app bundle itself is removed by the `app` stanza.
+  # is registered from the app with SMAppService only when the user enables it.
+  # `launchctl` alone does not reliably unregister an SMAppService daemon:
+  # before activating this template, unregister it in-app (or via System
+  # Settings → General → Login Items & Extensions) and verify it is removed.
+  # Quit is best-effort; the app bundle itself is removed by the `app` stanza.
   uninstall quit: "local.clot.menubar.pro",
             launchctl: "local.clot.pro.helper"
 

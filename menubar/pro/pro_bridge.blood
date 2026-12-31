@@ -398,6 +398,40 @@ pub fn decode_action(code: i32, a: i32, b: i32, c: i32) -> UiAction {
     }
 }
 
+/// Presentation, history and service actions never need a charging reconcile
+/// step. Every charging, control, helper and refresh action does.
+pub fn ui_action_needs_reconcile(action: UiAction) -> bool {
+    match action {
+        UiAction.None
+        | UiAction.SetLaunchAtLogin(_)
+        | UiAction.SetMenubarStyle(_)
+        | UiAction.SetNotifications { enabled: _, mask: _ }
+        | UiAction.ExportHistoryCsv
+        | UiAction.ClearHistory
+        | UiAction.OpenLoginItems
+        | UiAction.Quit => false,
+        UiAction.SetLimit(_)
+        | UiAction.ToggleTopUp
+        | UiAction.ToggleDischarge(_)
+        | UiAction.StopDischarge
+        | UiAction.TogglePause
+        | UiAction.ToggleCalibration
+        | UiAction.SetAllowBelow80(_)
+        | UiAction.SetSailing(_, _)
+        | UiAction.SetAutoDischarge(_, _)
+        | UiAction.SetHeatProtect(_, _, _)
+        | UiAction.SetCalibrationConfig(_, _)
+        | UiAction.SetStopOnSleep(_)
+        | UiAction.SetKeepAwake(_)
+        | UiAction.SetMagSafeLed(_)
+        | UiAction.Helper
+        | UiAction.Refresh
+        | UiAction.AuthorizeControl
+        | UiAction.AcknowledgeRecovery
+        | UiAction.ReconnectHelper => true,
+    }
+}
+
 @derive(Copy, Eq, Show)
 pub struct ProbeResult {
     pub caps: clot_engine.BackendCapabilities,
@@ -1058,8 +1092,10 @@ pub struct RuntimeState {
     pub export_csv_requested: bool,
     pub pending_notification: Option<clot_pro.ProNotificationPayload>,
     pub prev_notify_mode: clot_pro.ProModeDisplay,
-    pub prev_notify_suspended: bool,
-    pub prev_notify_storm: bool,
+    pub prev_uncertain_suspended: bool,
+    pub prev_storm_suspended: bool,
+    pub prev_discharge_target: i32,
+    pub discharge_cancelled_explicitly: bool,
     pub notify_baseline_ready: bool,
     pub last_soc: i32,
     pub last_battery_mw: i32,
@@ -1135,12 +1171,14 @@ pub fn runtime_new(
         export_csv_requested: false,
         pending_notification: .None,
         prev_notify_mode: clot_pro.ProModeDisplay.Observing,
-        prev_notify_suspended: false,
-        prev_notify_storm: false,
+        prev_uncertain_suspended: false,
+        prev_storm_suspended: false,
+        prev_discharge_target: 0i32,
+        discharge_cancelled_explicitly: false,
         notify_baseline_ready: false,
         last_soc: -1i32,
-        last_battery_mw: TEMP_UNKNOWN,
-        last_system_mw: TEMP_UNKNOWN,
+        last_battery_mw: clot_pro.HISTORY_UNKNOWN,
+        last_system_mw: clot_pro.HISTORY_UNKNOWN,
         last_temp_centi_c: TEMP_UNKNOWN,
         last_stale: true,
     }
@@ -1214,6 +1252,7 @@ pub fn runtime_apply_action(
         },
         UiAction.StopDischarge => {
             state.pending_event = clot_engine.EngineEvent.CancelDischarge
+            state.discharge_cancelled_explicitly = true
             clear_write_tracking(mut state)
         },
         UiAction.TogglePause => {
@@ -1735,6 +1774,9 @@ pub fn runtime_step(
     state.config = runtime_config(state)
     let event = state.pending_event
     state.pending_event = clot_engine.EngineEvent.None
+    if event == clot_engine.EngineEvent.CancelDischarge {
+        state.discharge_cancelled_explicitly = true
+    }
 
     let engine = state.engine.clone()
     let config = state.config
@@ -1832,6 +1874,7 @@ pub fn runtime_step(
     let out_resolution = outcome.resolution.clone()
     let out_config = outcome.config
     let out_engine = outcome.engine.clone()
+    let previous_mode = state.last_mode
 
     state.engine = out_engine
     state.config = out_config
@@ -1847,6 +1890,11 @@ pub fn runtime_step(
         state.schedule_sailing_delta_override = .Some(out_config.sailing_delta)
     }
     state.last_mode = out_state
+    if previous_mode != clot_engine.ChargeModeState.Discharging
+        && out_state == clot_engine.ChargeModeState.Discharging
+    {
+        state.discharge_cancelled_explicitly = false
+    }
     state.last_deferred = out_deferred
     state.last_effective_limit = out_effective
     state.last_limit_clamped = out_clamped
@@ -2257,6 +2305,22 @@ pub fn effective_sailing_lower_for(state: RuntimeState) -> u8 {
     }
 }
 
+pub fn runtime_discharge_target(state: RuntimeState) -> i32 {
+    match state.active_target {
+        .Some(target) => target.to_i32(),
+        .None => match state.engine.manual_discharge_target {
+            .Some(target) => target.to_i32(),
+            .None => {
+                if state.last_effective_limit > state.settings.discharge_floor {
+                    state.last_effective_limit.to_i32()
+                } else {
+                    state.settings.discharge_floor.to_i32()
+                }
+            },
+        },
+    }
+}
+
 pub fn engine_telemetry(state: RuntimeState) -> EngineTelemetry {
     let effective = telemetry_effective_limit(state)
     let is_pro = state.edition == clot_engine.Edition.Pro
@@ -2269,10 +2333,7 @@ pub fn engine_telemetry(state: RuntimeState) -> EngineTelemetry {
     )
     let sailing_lower = effective_sailing_lower_for(state).to_i32()
     let target_pct = match state.last_mode {
-        .Discharging => match state.engine.manual_discharge_target {
-            .Some(target) => target.to_i32(),
-            .None => state.settings.discharge_floor.to_i32(),
-        },
+        .Discharging => runtime_discharge_target(state),
         .Topup => 100i32,
         .Calibration => 100i32,
         _ => effective.to_i32(),
@@ -2451,6 +2512,14 @@ pub fn runtime_note_telemetry(
     state.last_stale = stale
 }
 
+priv fn history_metric_or_unknown(value: i32) -> i32 {
+    if value == TEMP_UNKNOWN {
+        clot_pro.HISTORY_UNKNOWN
+    } else {
+        value
+    }
+}
+
 pub fn runtime_record_sample(
     mut state: RuntimeState,
     now_s: u64,
@@ -2464,9 +2533,9 @@ pub fn runtime_record_sample(
     let sample = clot_pro.HistorySample {
         timestamp_s: now_s,
         soc,
-        battery_mw,
-        system_mw,
-        temp_centi_c,
+        battery_mw: history_metric_or_unknown(battery_mw),
+        system_mw: history_metric_or_unknown(system_mw),
+        temp_centi_c: history_metric_or_unknown(temp_centi_c),
         mode_code: mode,
         external_power,
     }
@@ -2482,10 +2551,7 @@ pub fn runtime_history_summary_telemetry(
 ) -> HistoryTelemetry {
     let summary = clot_pro.history_summarize(state.history)
     let target_limit = if state.last_mode == clot_engine.ChargeModeState.Discharging {
-        match state.engine.manual_discharge_target {
-            .Some(target) => target.to_i32(),
-            .None => state.settings.discharge_floor.to_i32(),
-        }
+        runtime_discharge_target(state)
     } else if state.last_mode == clot_engine.ChargeModeState.Topup
         || state.last_mode == clot_engine.ChargeModeState.Calibration
     {
@@ -2499,8 +2565,8 @@ pub fn runtime_history_summary_telemetry(
         target_limit,
         mode,
         external_power,
-        battery_mw,
-        system_mw,
+        history_metric_or_unknown(battery_mw),
+        history_metric_or_unknown(system_mw),
         0i32,
     )
     HistoryTelemetry {
@@ -2562,6 +2628,14 @@ pub fn runtime_note_login_status(mut state: RuntimeState, status: i32) {
     state.login_item_status = status
 }
 
+/// Reconciles the persisted Launch at Login switch to the actual macOS login
+/// item status after a failed service request, keeping the preference honest.
+pub fn runtime_reconcile_login_status(mut state: RuntimeState, actual_status: i32) {
+    state.login_item_status = actual_status
+    state.settings.launch_at_login = actual_status == 1i32
+    state.settings_dirty = true
+}
+
 pub fn runtime_take_login_request(mut state: RuntimeState) -> Option<bool> {
     let pending = state.login_item_pending
     state.login_item_pending = .None
@@ -2617,40 +2691,69 @@ pub fn runtime_evaluate_notification(
     temp_centi_c: i32,
 ) {
     let next_mode = mode_display_for(state)
-    let next_suspended = state.engine.writes_suspended_uncertain
-        || state.engine.mismatch_storm_suspended
+    let next_uncertain = state.engine.writes_suspended_uncertain
     let next_storm = state.engine.mismatch_storm_suspended
+    let current_target = if state.last_mode == clot_engine.ChargeModeState.Discharging {
+        runtime_discharge_target(state)
+    } else {
+        0i32
+    }
     if !state.notify_baseline_ready {
         state.prev_notify_mode = next_mode
-        state.prev_notify_suspended = next_suspended
-        state.prev_notify_storm = next_storm
+        state.prev_uncertain_suspended = next_uncertain
+        state.prev_storm_suspended = next_storm
+        state.prev_discharge_target = current_target
         state.notify_baseline_ready = true
         return
     }
-    let target_pct = if state.last_mode == clot_engine.ChargeModeState.Discharging {
-        match state.engine.manual_discharge_target {
-            .Some(target) => target.to_i32(),
-            .None => state.settings.discharge_floor.to_i32(),
-        }
-    } else {
-        telemetry_effective_limit(state).to_i32()
-    }
+    let is_pro = state.edition == clot_engine.Edition.Pro
+    let heat_paused_charging = is_pro
+        && state.last_write_ok
+        && state.last_mode == clot_engine.ChargeModeState.HeatProtect
+    let heat_cooled_and_resumed = state.prev_notify_mode
+            == clot_pro.ProModeDisplay.HeatProtect
+        && next_mode != clot_pro.ProModeDisplay.HeatProtect
+        && state.last_obs.external_power
+        && state.settings.heat_protect_enabled
+        && temp_centi_c != clot_pro.HISTORY_UNKNOWN
+        && temp_centi_c < state.settings.heat_max_temp_c.to_i32() * 100i32
+    let calibration_completed = state.engine.calibration.step
+        == clot_engine.CalibrationStep.Complete
+    let calibration_aborted = state.engine.calibration.step
+        == clot_engine.CalibrationStep.Aborted
+    let discharge_reached_target = state.prev_notify_mode
+            == clot_pro.ProModeDisplay.Discharging
+        && next_mode != clot_pro.ProModeDisplay.Discharging
+        && !state.discharge_cancelled_explicitly
+        && state.last_obs.external_power
+        && state.prev_discharge_target > 0i32
+        && soc >= 0i32
+        && soc <= state.prev_discharge_target
     let payload = clot_pro.detect_notification_transition(
-        state.settings.notifications_enabled,
-        state.settings.notify_mask,
-        state.prev_notify_mode,
-        next_mode,
-        state.prev_notify_suspended,
-        next_suspended,
-        state.prev_notify_storm,
-        next_storm,
-        soc,
-        temp_centi_c,
-        target_pct,
+        clot_pro.NotificationTransitionInput {
+            notifications_enabled: state.settings.notifications_enabled,
+            notify_mask: state.settings.notify_mask,
+            is_pro,
+            prev_mode: state.prev_notify_mode,
+            next_mode,
+            prev_uncertain_suspended: state.prev_uncertain_suspended,
+            next_uncertain_suspended: next_uncertain,
+            prev_storm_suspended: state.prev_storm_suspended,
+            next_storm_suspended: next_storm,
+            heat_paused_charging,
+            heat_cooled_and_resumed,
+            calibration_completed,
+            calibration_aborted,
+            discharge_reached_target,
+            prior_discharge_target: state.prev_discharge_target,
+            soc,
+            temp_centi_c,
+        },
     )
     state.prev_notify_mode = next_mode
-    state.prev_notify_suspended = next_suspended
-    state.prev_notify_storm = next_storm
+    state.prev_uncertain_suspended = next_uncertain
+    state.prev_storm_suspended = next_storm
+    state.prev_discharge_target = current_target
     if payload.kind != clot_pro.ProNotificationKind.None {
         state.pending_notification = .Some(payload)
     }

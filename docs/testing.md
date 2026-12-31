@@ -37,9 +37,11 @@ Run the smallest relevant check while iterating:
 The build script stages isolated packages and runs both development and
 release tests. Replace `dev` with `release` for the optimized native fixtures.
 Add a focused native fixture when changing a bridge. The Pro runtime suite
-covers menu-bar style persistence and formatting, rolling history/flow/CSV and
-notification edge transitions; the Pro UI audit compiles `pro_services.m` with
-strict warnings and verifies the Basic/Pro unprivileged service boundary.
+covers menu-bar style persistence and formatting, rolling history/flow/CSV,
+presentation-only action separation from charging reconciliation, discharge
+release, notification edge transitions and auto-discharge ETA targets; the Pro
+UI audit compiles `pro_services.m` with strict warnings and verifies the
+Basic/Pro unprivileged service boundary.
 Both Clot Basic and Clot Pro start in observation-only mode: the runtime
 performs no write until the user clicks **Enable Charge Control** or makes
 an explicit control change (setting a limit or starting Top Up, Discharge

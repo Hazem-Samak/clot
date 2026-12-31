@@ -613,32 +613,57 @@ static int clot_smc_probe_key(ClotSmcContext *ctx, uint32_t key) {
     return clot_smc_key_format_valid(key, type, size);
 }
 
-// Read-only key presence check using READ_KEY_INFO only. Returns
-// CLOT_SMC_OK when presence was determined (out_present is 0 for an absent
-// 0x84 key, 1 when present), otherwise a negative transport/SMC error.
-static int clot_smc_lookup_key_presence(ClotSmcContext *ctx, uint32_t key,
-                                        int *out_present) {
-    if (!ctx || !out_present) {
-        return CLOT_SMC_ERR_INVALID_ARGUMENT;
+typedef enum {
+    CLOT_SMC_PROBE_ABSENT = 0,
+    CLOT_SMC_PROBE_VALID = 1,
+    CLOT_SMC_PROBE_FAILED = 2,
+} ClotSmcProbeState;
+
+// Single validated key probe. Distinguishes an absent key (READ_KEY_INFO
+// reports 0x84) from a key that is present but unreadable or carries
+// invalid format metadata. clot_smc_read_raw only returns
+// CLOT_SMC_ERR_KEY_NOT_FOUND for a 0x84 from READ_KEY_INFO; a contradictory
+// 0x84 from READ_BYTES is reported as CLOT_SMC_ERR_RESULT and therefore
+// treated as FAILED, never ABSENT.
+static ClotSmcProbeState clot_smc_probe_key_state(ClotSmcContext *ctx,
+                                                  uint32_t key,
+                                                  int *out_err) {
+    if (out_err) {
+        *out_err = CLOT_SMC_OK;
     }
-    *out_present = 0;
-    int rc = clot_smc_open(ctx);
-    if (rc != CLOT_SMC_OK) {
-        return rc;
+    if (!ctx) {
+        if (out_err) {
+            *out_err = CLOT_SMC_ERR_INVALID_ARGUMENT;
+        }
+        return CLOT_SMC_PROBE_FAILED;
     }
-    ClotSmcKeyData request;
-    memset(&request, 0, sizeof(request));
-    request.key = key;
-    request.data8 = CLOT_SMC_CMD_READ_KEY_INFO;
-    rc = clot_smc_call(ctx, &request, NULL);
+    int open_rc = clot_smc_open(ctx);
+    if (open_rc != CLOT_SMC_OK) {
+        if (out_err) {
+            *out_err = open_rc;
+        }
+        return CLOT_SMC_PROBE_FAILED;
+    }
+    uint8_t bytes[CLOT_SMC_MAX_DATA_BYTES];
+    uint32_t size = 0;
+    uint32_t type = 0;
+    int rc = clot_smc_read_raw(ctx, key, bytes, &size, &type);
     if (rc == CLOT_SMC_ERR_KEY_NOT_FOUND) {
-        return CLOT_SMC_OK;
+        return CLOT_SMC_PROBE_ABSENT;
     }
     if (rc != CLOT_SMC_OK) {
-        return rc;
+        if (out_err) {
+            *out_err = rc;
+        }
+        return CLOT_SMC_PROBE_FAILED;
     }
-    *out_present = 1;
-    return CLOT_SMC_OK;
+    if (!clot_smc_key_format_valid(key, type, size)) {
+        if (out_err) {
+            *out_err = CLOT_SMC_ERR_UNSUPPORTED_SIZE;
+        }
+        return CLOT_SMC_PROBE_FAILED;
+    }
+    return CLOT_SMC_PROBE_VALID;
 }
 
 int clot_smc_probe_magsafe_led(ClotSmcContext *ctx) {
@@ -668,29 +693,42 @@ int clot_smc_probe_tahoe(ClotSmcContext *ctx, int macos_major) {
     if (!ctx) {
         return 0;
     }
-    if (macos_major >= 27) {
-        // macOS 27+ exposes discharge keys only; charge keys are gone.
-        // Classic Macs expose CH0I+CHIE; M4 (Mac16,12) exposes CHIE only.
-        int has_ch0i =
-            clot_smc_probe_key(ctx, CLOT_SMC_KEY('C', 'H', '0', 'I'));
-        int has_chie =
-            clot_smc_probe_key(ctx, CLOT_SMC_KEY('C', 'H', 'I', 'E'));
-        return (has_ch0i || has_chie) ? 1 : 0;
+    int err = CLOT_SMC_OK;
+    if (macos_major < 27) {
+        // macOS 26 and earlier require the charge inhibit keys as well.
+        if (clot_smc_probe_key_state(
+                ctx, CLOT_SMC_KEY('C', 'H', '0', 'B'), &err) !=
+            CLOT_SMC_PROBE_VALID) {
+            return 0;
+        }
+        if (clot_smc_probe_key_state(
+                ctx, CLOT_SMC_KEY('C', 'H', '0', 'C'), &err) !=
+            CLOT_SMC_PROBE_VALID) {
+            return 0;
+        }
+        if (clot_smc_probe_key_state(
+                ctx, CLOT_SMC_KEY('C', 'H', 'T', 'E'), &err) !=
+            CLOT_SMC_PROBE_VALID) {
+            return 0;
+        }
     }
-    if (!clot_smc_probe_key(ctx, CLOT_SMC_KEY('C', 'H', '0', 'B'))) {
+    // Classic Macs expose CH0I+CHIE; M4 (Mac16,12) exposes CHIE only.
+    // A present but unreadable/malformed key fails the probe rather than
+    // being masked by the other key.
+    ClotSmcProbeState ch0i = clot_smc_probe_key_state(
+        ctx, CLOT_SMC_KEY('C', 'H', '0', 'I'), &err);
+    if (ch0i == CLOT_SMC_PROBE_FAILED) {
         return 0;
     }
-    if (!clot_smc_probe_key(ctx, CLOT_SMC_KEY('C', 'H', '0', 'C'))) {
+    ClotSmcProbeState chie = clot_smc_probe_key_state(
+        ctx, CLOT_SMC_KEY('C', 'H', 'I', 'E'), &err);
+    if (chie == CLOT_SMC_PROBE_FAILED) {
         return 0;
     }
-    if (!clot_smc_probe_key(ctx, CLOT_SMC_KEY('C', 'H', 'T', 'E'))) {
+    if (ch0i != CLOT_SMC_PROBE_VALID && chie != CLOT_SMC_PROBE_VALID) {
         return 0;
     }
-    int has_ch0i =
-        clot_smc_probe_key(ctx, CLOT_SMC_KEY('C', 'H', '0', 'I'));
-    int has_chie =
-        clot_smc_probe_key(ctx, CLOT_SMC_KEY('C', 'H', 'I', 'E'));
-    return (has_ch0i || has_chie) ? 1 : 0;
+    return 1;
 }
 
 // ---------------------------------------------------------------------------
@@ -830,28 +868,45 @@ static int clot_smc_apply_tahoe_writes(ClotSmcContext *ctx, int intent,
                                                                        : 0;
     int discharge = (intent == CLOT_INTENT_DISCHARGE) ? 1 : 0;
 
-    // Read-only presence check before any mutation: M4 (Mac16,12) exposes
-    // only CHIE while classic Tahoe exposes CH0I+CHIE. A real read error
-    // (anything other than 0x84 key-not-found) fails closed with zero writes.
-    int ch0i_present = 0;
-    int chie_present = 0;
-    int presence_rc = clot_smc_lookup_key_presence(
-        ctx, CLOT_SMC_KEY('C', 'H', '0', 'I'), &ch0i_present);
-    if (presence_rc != CLOT_SMC_OK) {
-        return presence_rc;
+    // Preflight-validate every candidate key before issuing a single write.
+    // Each probe validates presence, format metadata and readability, so
+    // malformed or unreadable metadata can never leave a partial mutation.
+    int err = CLOT_SMC_OK;
+    if (include_charge_keys) {
+        const uint32_t charge_keys[3] = {
+            CLOT_SMC_KEY('C', 'H', '0', 'B'),
+            CLOT_SMC_KEY('C', 'H', '0', 'C'),
+            CLOT_SMC_KEY('C', 'H', 'T', 'E'),
+        };
+        size_t i = 0;
+        while (i < 3) {
+            ClotSmcProbeState state =
+                clot_smc_probe_key_state(ctx, charge_keys[i], &err);
+            if (state == CLOT_SMC_PROBE_FAILED) {
+                return err;
+            }
+            if (state != CLOT_SMC_PROBE_VALID) {
+                return CLOT_SMC_ERR_KEY_NOT_FOUND;
+            }
+            i += 1;
+        }
     }
-    presence_rc = clot_smc_lookup_key_presence(
-        ctx, CLOT_SMC_KEY('C', 'H', 'I', 'E'), &chie_present);
-    if (presence_rc != CLOT_SMC_OK) {
-        return presence_rc;
+
+    ClotSmcProbeState ch0i = clot_smc_probe_key_state(
+        ctx, CLOT_SMC_KEY('C', 'H', '0', 'I'), &err);
+    if (ch0i == CLOT_SMC_PROBE_FAILED) {
+        return err;
     }
-    if (!ch0i_present && !chie_present) {
-        return CLOT_SMC_ERR_KEY_NOT_FOUND;
+    ClotSmcProbeState chie = clot_smc_probe_key_state(
+        ctx, CLOT_SMC_KEY('C', 'H', 'I', 'E'), &err);
+    if (chie == CLOT_SMC_PROBE_FAILED) {
+        return err;
     }
 
     uint32_t keys[5];
     int values[5];
     size_t count = 0;
+    size_t discharge_count = 0;
     if (include_charge_keys) {
         keys[count] = CLOT_SMC_KEY('C', 'H', '0', 'B');
         values[count] = inhibit;
@@ -863,15 +918,20 @@ static int clot_smc_apply_tahoe_writes(ClotSmcContext *ctx, int intent,
         values[count] = inhibit;
         count += 1;
     }
-    if (ch0i_present) {
+    if (ch0i == CLOT_SMC_PROBE_VALID) {
         keys[count] = CLOT_SMC_KEY('C', 'H', '0', 'I');
         values[count] = discharge;
         count += 1;
+        discharge_count += 1;
     }
-    if (chie_present) {
+    if (chie == CLOT_SMC_PROBE_VALID) {
         keys[count] = CLOT_SMC_KEY('C', 'H', 'I', 'E');
         values[count] = discharge;
         count += 1;
+        discharge_count += 1;
+    }
+    if (discharge_count == 0) {
+        return CLOT_SMC_ERR_KEY_NOT_FOUND;
     }
     return clot_smc_apply_write_sequence(ctx, keys, values, count);
 }

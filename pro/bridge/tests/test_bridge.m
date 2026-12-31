@@ -46,6 +46,7 @@ static NSDictionary *g_last_request = nil;
     } while (0)
 
 #define FAKE_TYPE_UI8 0x75693820u
+#define FAKE_TYPE_UI32 0x75693332u
 #define FAKE_TYPE_HEX 0x6865785fu
 #define FAKE_SMC_MAX_KEYS 24
 #define FAKE_SMC_MAX_LOG 256
@@ -197,6 +198,11 @@ typedef struct {
     int close_count;
     int call_count;
     int fail_writes;
+    int fail_reads;
+    int read_bytes_not_found_key_set;
+    uint32_t read_bytes_not_found_key;
+    int transport_fail_key_set;
+    uint32_t transport_fail_key;
     uint32_t write_log[FAKE_SMC_MAX_LOG];
     int write_log_count;
 } FakeSmcState;
@@ -269,9 +275,17 @@ static int fake_smc_call(void *ctx, uint32_t selector, const void *input,
     reply->key = request->key;
     *output_size = CLOT_SMC_KEY_DATA_SIZE;
 
+    if (st->transport_fail_key_set &&
+        request->key == st->transport_fail_key) {
+        return CLOT_SMC_ERR_TRANSPORT;
+    }
     FakeSmcKey *k = fake_smc_find(st, request->key);
     if (!k) {
         reply->result = 0x84;
+        return 0;
+    }
+    if (st->fail_reads) {
+        reply->result = 0x85;
         return 0;
     }
     if (request->data8 == CLOT_SMC_CMD_READ_KEY_INFO) {
@@ -281,6 +295,11 @@ static int fake_smc_call(void *ctx, uint32_t selector, const void *input,
         return 0;
     }
     if (request->data8 == CLOT_SMC_CMD_READ_BYTES) {
+        if (st->read_bytes_not_found_key_set &&
+            request->key == st->read_bytes_not_found_key) {
+            reply->result = 0x84;
+            return 0;
+        }
         if (request->key_info.data_size != k->size) {
             reply->result = 0x85;
             return 0;
@@ -1992,6 +2011,157 @@ static void test_m4_chie_only_tahoe_flow(void) {
     clot_powerui_set_macos_major_override(0);
 }
 
+static void check_bridge_tahoe_fails_zero_writes(FakeSmcState *smc,
+                                                 int macos_major,
+                                                 int intent, int target,
+                                                 int current_soc) {
+    NSMutableDictionary *dict = [NSMutableDictionary dictionary];
+    dict[@"isManuallyChargeLimited"] = @YES;
+    dict[@"mclLimitValue"] = @80;
+    dict[@"MCLFeatureState"] = @1;
+    FakePrefsState prefs;
+    memset(&prefs, 0, sizeof(prefs));
+    prefs.dict = (__bridge void *)dict;
+    FakeSleepState sleep;
+    memset(&sleep, 0, sizeof(sleep));
+    VerifyState verify;
+    verify.allow = 1;
+    verify.calls = 0;
+    ClotHelperContext helper;
+    clot_helper_context_init_with_ops(&helper, fake_smc_ops(smc),
+                                      fake_prefs_ops(&prefs),
+                                      fake_sleep_ops(&sleep), macos_major);
+    helper.verify_peer = fake_verify;
+    helper.verify_peer_ctx = &verify;
+    NSMutableDictionary *reply = [NSMutableDictionary dictionary];
+    CHECK_INT(clot_helper_handle_request(&helper, @{@"op": @"handshake"},
+                                          reply),
+              CLOT_HELPER_OK);
+    CHECK_INT([reply[@"tahoe"] intValue], 0);
+    [reply removeAllObjects];
+    CHECK_INT(clot_helper_handle_request(
+                  &helper,
+                  @{@"op": @"apply_tahoe",
+                    @"intent": @(intent),
+                    @"target": @(target),
+                    @"current_soc": @(current_soc)},
+                  reply),
+              CLOT_HELPER_ERR_SMC);
+    CHECK_INT([reply[@"mutated"] intValue], 0);
+    CHECK_INT(smc->write_log_count, 0);
+    CHECK_INT(helper.smc.reset_count, 0);
+}
+
+static void test_tahoe_invalid_metadata_zero_writes(void) {
+    // macOS 27: valid CH0I + invalid 4-byte CHIE.
+    FakeSmcState smc;
+    memset(&smc, 0, sizeof(smc));
+    fake_smc_add(&smc, "CH0I", 1, FAKE_TYPE_UI8, 0);
+    fake_smc_add(&smc, "CHIE", 4, FAKE_TYPE_UI32, 0);
+    check_bridge_tahoe_fails_zero_writes(&smc, 27, CLOT_INTENT_DISCHARGE,
+                                         70, 90);
+    CHECK_INT(fake_smc_byte(&smc, "CH0I"), 0);
+
+    // macOS 27: invalid 4-byte CH0I + valid CHIE.
+    FakeSmcState smc2;
+    memset(&smc2, 0, sizeof(smc2));
+    fake_smc_add(&smc2, "CH0I", 4, FAKE_TYPE_UI32, 0);
+    fake_smc_add(&smc2, "CHIE", 1, FAKE_TYPE_UI8, 0);
+    check_bridge_tahoe_fails_zero_writes(&smc2, 27, CLOT_INTENT_DISCHARGE,
+                                         70, 90);
+    CHECK_INT(fake_smc_byte(&smc2, "CHIE"), 0);
+
+    // macOS 26: valid charge keys + CH0I, invalid 4-byte CHIE.
+    FakeSmcState smc26;
+    memset(&smc26, 0, sizeof(smc26));
+    fake_smc_add(&smc26, "CH0B", 1, FAKE_TYPE_UI8, 0);
+    fake_smc_add(&smc26, "CH0C", 1, FAKE_TYPE_UI8, 0);
+    fake_smc_add(&smc26, "CHTE", 1, FAKE_TYPE_UI8, 0);
+    fake_smc_add(&smc26, "CH0I", 1, FAKE_TYPE_UI8, 0);
+    fake_smc_add(&smc26, "CHIE", 4, FAKE_TYPE_UI32, 0);
+    check_bridge_tahoe_fails_zero_writes(&smc26, 26, CLOT_INTENT_HOLD, 80,
+                                         80);
+    CHECK_INT(fake_smc_byte(&smc26, "CH0B"), 0);
+    CHECK_INT(fake_smc_byte(&smc26, "CH0C"), 0);
+    CHECK_INT(fake_smc_byte(&smc26, "CHTE"), 0);
+    CHECK_INT(fake_smc_byte(&smc26, "CH0I"), 0);
+
+    // Contradictory READ_BYTES 0x84 after valid READ_KEY_INFO on CHIE.
+    FakeSmcState rb;
+    memset(&rb, 0, sizeof(rb));
+    fake_smc_add(&rb, "CH0I", 1, FAKE_TYPE_UI8, 0);
+    fake_smc_add(&rb, "CHIE", 1, FAKE_TYPE_HEX, 0);
+    rb.read_bytes_not_found_key_set = 1;
+    rb.read_bytes_not_found_key = fake_key("CHIE");
+    check_bridge_tahoe_fails_zero_writes(&rb, 27, CLOT_INTENT_DISCHARGE, 70,
+                                         90);
+    CHECK_INT(fake_smc_byte(&rb, "CH0I"), 0);
+
+    // Transport error on CH0I or CHIE.
+    const char *transport_keys[2] = {"CH0I", "CHIE"};
+    int ti = 0;
+    while (ti < 2) {
+        FakeSmcState tr;
+        memset(&tr, 0, sizeof(tr));
+        fake_smc_add(&tr, "CH0I", 1, FAKE_TYPE_UI8, 0);
+        fake_smc_add(&tr, "CHIE", 1, FAKE_TYPE_UI8, 0);
+        tr.transport_fail_key_set = 1;
+        tr.transport_fail_key = fake_key(transport_keys[ti]);
+        check_bridge_tahoe_fails_zero_writes(
+            &tr, 27, CLOT_INTENT_DISCHARGE, 70, 90);
+        ti += 1;
+    }
+
+    // Valid CH0I+CHIE Macs still succeed cleanly through the helper.
+    FakeSmcState ok;
+    memset(&ok, 0, sizeof(ok));
+    fake_smc_add(&ok, "CH0I", 1, FAKE_TYPE_UI8, 0);
+    fake_smc_add(&ok, "CHIE", 1, FAKE_TYPE_HEX, 0);
+    NSMutableDictionary *dict = [NSMutableDictionary dictionary];
+    dict[@"isManuallyChargeLimited"] = @YES;
+    dict[@"mclLimitValue"] = @80;
+    dict[@"MCLFeatureState"] = @1;
+    FakePrefsState prefs;
+    memset(&prefs, 0, sizeof(prefs));
+    prefs.dict = (__bridge void *)dict;
+    FakeSleepState sleep;
+    memset(&sleep, 0, sizeof(sleep));
+    VerifyState verify;
+    verify.allow = 1;
+    verify.calls = 0;
+    ClotHelperContext helper;
+    clot_helper_context_init_with_ops(&helper, fake_smc_ops(&ok),
+                                      fake_prefs_ops(&prefs),
+                                      fake_sleep_ops(&sleep), 27);
+    helper.verify_peer = fake_verify;
+    helper.verify_peer_ctx = &verify;
+    NSMutableDictionary *reply = [NSMutableDictionary dictionary];
+    CHECK_INT(clot_helper_handle_request(&helper, @{@"op": @"handshake"},
+                                          reply),
+              CLOT_HELPER_OK);
+    CHECK_INT([reply[@"tahoe"] intValue], 1);
+    [reply removeAllObjects];
+    CHECK_INT(clot_helper_handle_request(
+                  &helper,
+                  @{@"op": @"apply_tahoe",
+                    @"intent": @(CLOT_INTENT_DISCHARGE),
+                    @"target": @30,
+                    @"current_soc": @85},
+                  reply),
+              CLOT_HELPER_OK);
+    CHECK_INT(fake_smc_byte(&ok, "CH0I"), 1);
+    CHECK_INT(fake_smc_byte(&ok, "CHIE"), 1);
+    CHECK_INT(ok.write_log_count, 2);
+    CHECK_INT(helper.smc.reset_count, 2);
+    [reply removeAllObjects];
+    CHECK_INT(clot_helper_handle_request(
+                  &helper, @{@"op": @"release_discharge"}, reply),
+              CLOT_HELPER_OK);
+    CHECK_INT(fake_smc_byte(&ok, "CH0I"), 0);
+    CHECK_INT(fake_smc_byte(&ok, "CHIE"), 0);
+    CHECK_INT(helper.smc.reset_count, 0);
+}
+
 static void test_client_xpc_conversion(void) {
     // Direct conversion: unsupported XPC value types become [NSNull null],
     // never an absent key.
@@ -2121,6 +2291,7 @@ int main(void) {
         test_client_robustness();
         test_helper_replacement_release_discharge();
         test_m4_chie_only_tahoe_flow();
+        test_tahoe_invalid_metadata_zero_writes();
         test_client_xpc_conversion();
     }
     printf("bridge tests: %d checks, %d failures\n", g_checks, g_failures);

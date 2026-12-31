@@ -92,6 +92,15 @@ enum {
     CLOT_UI_ETA_TO_TARGET = 4,
 };
 
+// Service feedback kinds delivered through clot_pro_ui_set_service_feedback.
+enum {
+    CLOT_UI_FEEDBACK_LOGIN_ITEM = 1,
+    CLOT_UI_FEEDBACK_EXPORT_CSV = 2,
+};
+
+// Maximum number of points accepted by clot_pro_ui_update_history_series.
+#define CLOT_UI_HISTORY_MAX_POINTS 60
+
 typedef void (*ClotProUIActionFn)(int32_t action, int32_t a, int32_t b, int32_t c);
 typedef void (*ClotProUIScheduleFn)(int32_t slot, int32_t enabled, int32_t weekday_mask,
                                     int32_t hour, int32_t minute, int32_t action_kind,
@@ -146,9 +155,16 @@ void clot_pro_ui_update_history_summary(int32_t sample_count, int32_t min_soc,
                                         int32_t peak_temp_centi_c, int32_t avg_system_mw,
                                         int32_t pct_time_ge_80, int32_t adapter_mw,
                                         int32_t eta_minutes, int32_t eta_kind);
+// Each non-NULL series must contain at least count elements. count must be in
+// [0, CLOT_UI_HISTORY_MAX_POINTS]; invalid counts or partially NULL series for
+// count > 0 are rejected without changing the existing chart series.
 void clot_pro_ui_update_history_series(int32_t count, const int32_t *soc_points,
                                        const int32_t *power_mw_points,
                                        const int32_t *temp_centi_points);
+
+// Displays concise inline feedback near the Launch at Login switch or the
+// Export CSV button. ok != 0 uses secondaryLabelColor; ok == 0 uses systemRedColor.
+void clot_pro_ui_set_service_feedback(int32_t kind, int32_t ok, const char *message);
 
 // Lightweight NSUserDefaults integer persistence helpers for Blood runtime.
 int32_t clot_pro_defaults_get_int(const char *key, int32_t fallback);

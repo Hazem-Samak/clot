@@ -346,86 +346,122 @@ priv fn notification_none() -> ProNotificationPayload {
     }
 }
 
-priv fn notification_temp_degrees(temp_centi_c: i32) -> i32 {
-    let c = temp_centi_c.to_i64()
-    if c >= 0i64 {
-        ((c + 50i64) / 100i64).to_i32()
-    } else {
-        ((c - 50i64) / 100i64).to_i32()
+/// Structured transition observation for notification detection. Uncertain
+/// write recovery and mismatch-storm suspension are tracked separately so one
+/// can never shadow the other.
+@derive(Copy, Eq)
+pub struct NotificationTransitionInput {
+    pub notifications_enabled: bool,
+    pub notify_mask: u8,
+    pub is_pro: bool,
+    pub prev_mode: ProModeDisplay,
+    pub next_mode: ProModeDisplay,
+    pub prev_uncertain_suspended: bool,
+    pub next_uncertain_suspended: bool,
+    pub prev_storm_suspended: bool,
+    pub next_storm_suspended: bool,
+    pub heat_paused_charging: bool,
+    pub heat_cooled_and_resumed: bool,
+    pub calibration_completed: bool,
+    pub calibration_aborted: bool,
+    pub discharge_reached_target: bool,
+    pub prior_discharge_target: i32,
+    pub soc: i32,
+    pub temp_centi_c: i32,
+}
+
+priv fn notification_temp_label(temp_centi_c: i32) -> str {
+    if temp_centi_c < -4000i32 || temp_centi_c > 10000i32 {
+        return "--°C"
     }
+    let value = temp_centi_c.to_i64()
+    let negative = value < 0i64
+    let magnitude = if negative { -value } else { value }
+    let whole = magnitude / 100i64
+    let tenths = (magnitude % 100i64) / 10i64
+    let sign = if negative { "-" } else { "" }
+    "${sign}${whole}.${tenths}°C"
 }
 
 /// Detects only real transitions so repeated observations never re-notify.
-/// Priority: recovery, mismatch storm, heat, calibration, discharge.
+/// Priority: uncertain recovery, mismatch storm, heat, calibration, discharge.
+/// Wording is edition-honest: Clot Basic only alerts on high temperature and
+/// never claims charging paused, and Pro only claims a pause when the hold
+/// actually took effect.
 pub fn detect_notification_transition(
-    notifications_enabled: bool,
-    notify_mask: u8,
-    prev_mode: ProModeDisplay,
-    next_mode: ProModeDisplay,
-    prev_suspended: bool,
-    next_suspended: bool,
-    prev_storm: bool,
-    next_storm: bool,
-    soc: i32,
-    temp_centi_c: i32,
-    target_pct: i32,
+    input: NotificationTransitionInput,
 ) -> ProNotificationPayload {
-    if !notifications_enabled {
+    if !input.notifications_enabled {
         return notification_none()
     }
-    let mask = notify_mask_clamp(notify_mask)
+    let mask = notify_mask_clamp(input.notify_mask)
 
-    if !prev_suspended && next_suspended && notify_mask_has(mask, PRO_NOTIFY_RECOVERY) {
+    if !input.prev_uncertain_suspended
+        && input.next_uncertain_suspended
+        && notify_mask_has(mask, PRO_NOTIFY_RECOVERY) {
         return ProNotificationPayload {
             kind: ProNotificationKind.RecoveryRequired,
             identifier: "clot.notify.recovery",
             title: "Charging Control Paused",
-            body: "Clot paused charging writes after an uncertain state. Review and acknowledge recovery to resume.",
+            body: "An uncertain write paused charging control. Open Clot to review and resume.",
         }
     }
-    if !prev_storm && next_storm && notify_mask_has(mask, PRO_NOTIFY_RECOVERY) {
+    if !input.prev_storm_suspended
+        && input.next_storm_suspended
+        && notify_mask_has(mask, PRO_NOTIFY_RECOVERY) {
         return ProNotificationPayload {
             kind: ProNotificationKind.MismatchStorm,
             identifier: "clot.notify.storm",
             title: "Charging Mismatch Detected",
-            body: "Hardware readings and the requested setting kept diverging. Clot stopped issuing writes until readings agree.",
+            body: "Repeated charging disagreements paused automatic control. Open Clot to review.",
         }
     }
-    if prev_mode != ProModeDisplay.HeatProtect
-        && next_mode == ProModeDisplay.HeatProtect
+    if input.prev_mode != ProModeDisplay.HeatProtect
+        && input.next_mode == ProModeDisplay.HeatProtect
         && notify_mask_has(mask, PRO_NOTIFY_HEAT) {
-        let temp_text = if temp_centi_c >= -4000i32 && temp_centi_c <= 10000i32 {
-            "${notification_temp_degrees(temp_centi_c)}°C"
-        } else {
-            "--°C"
+        let temp_text = notification_temp_label(input.temp_centi_c)
+        if input.is_pro && input.heat_paused_charging {
+            return ProNotificationPayload {
+                kind: ProNotificationKind.HeatProtectActive,
+                identifier: "clot.notify.heat",
+                title: "Heat Protection Active",
+                body: "Battery reached ${temp_text}. Charging is paused until it cools.",
+            }
         }
         return ProNotificationPayload {
             kind: ProNotificationKind.HeatProtectActive,
             identifier: "clot.notify.heat",
-            title: "Heat Protection Active",
-            body: "Battery temperature reached ${temp_text}. Charging is paused until it cools.",
+            title: "High Battery Temperature",
+            body: "Battery reached ${temp_text}. Alerts only — consider unplugging or cooling.",
         }
     }
-    if prev_mode == ProModeDisplay.HeatProtect
-        && next_mode != ProModeDisplay.HeatProtect
-        && !next_suspended
+    if input.prev_mode == ProModeDisplay.HeatProtect
+        && input.next_mode != ProModeDisplay.HeatProtect
         && notify_mask_has(mask, PRO_NOTIFY_HEAT) {
+        if !input.heat_cooled_and_resumed
+            || input.next_uncertain_suspended
+            || input.next_storm_suspended {
+            return notification_none()
+        }
+        if input.is_pro {
+            return ProNotificationPayload {
+                kind: ProNotificationKind.HeatProtectCleared,
+                identifier: "clot.notify.heat.cleared",
+                title: "Heat Protection Cleared",
+                body: "Battery cooled below the threshold and charging control resumed.",
+            }
+        }
         return ProNotificationPayload {
             kind: ProNotificationKind.HeatProtectCleared,
             identifier: "clot.notify.heat.cleared",
-            title: "Heat Protection Cleared",
-            body: "Battery temperature is back within range. Charging control resumed.",
+            title: "Battery Temperature Normal",
+            body: "Battery temperature dropped below your alert threshold.",
         }
     }
-    if prev_mode == ProModeDisplay.Calibration
-        && next_mode != ProModeDisplay.Calibration
+    if input.prev_mode == ProModeDisplay.Calibration
+        && input.next_mode != ProModeDisplay.Calibration
         && notify_mask_has(mask, PRO_NOTIFY_CALIBRATION) {
-        let completed = !next_suspended
-            && (next_mode == ProModeDisplay.Paused
-                || next_mode == ProModeDisplay.Charging
-                || next_mode == ProModeDisplay.Sailing
-                || next_mode == ProModeDisplay.Idle)
-        if completed {
+        if input.calibration_completed {
             return ProNotificationPayload {
                 kind: ProNotificationKind.CalibrationComplete,
                 identifier: "clot.notify.calibration.complete",
@@ -433,24 +469,26 @@ pub fn detect_notification_transition(
                 body: "Battery calibration finished and charging control resumed.",
             }
         }
-        return ProNotificationPayload {
-            kind: ProNotificationKind.CalibrationAborted,
-            identifier: "clot.notify.calibration.aborted",
-            title: "Calibration Stopped",
-            body: "Battery calibration ended before completion.",
+        if input.calibration_aborted {
+            return ProNotificationPayload {
+                kind: ProNotificationKind.CalibrationAborted,
+                identifier: "clot.notify.calibration.aborted",
+                title: "Calibration Stopped",
+                body: "Battery calibration ended before completion.",
+            }
         }
+        return notification_none()
     }
-    if prev_mode == ProModeDisplay.Discharging
-        && next_mode != ProModeDisplay.Discharging
-        && soc >= 0i32
-        && target_pct > 0i32
-        && soc <= target_pct
+    if input.prev_mode == ProModeDisplay.Discharging
+        && input.next_mode != ProModeDisplay.Discharging
+        && input.discharge_reached_target
+        && input.prior_discharge_target > 0i32
         && notify_mask_has(mask, PRO_NOTIFY_DISCHARGE) {
         return ProNotificationPayload {
             kind: ProNotificationKind.DischargeReached,
             identifier: "clot.notify.discharge",
             title: "Discharge Target Reached",
-            body: "Battery reached ${soc}% (target ${target_pct}%).",
+            body: "Battery reached ${input.soc}% (target ${input.prior_discharge_target}%).",
         }
     }
     notification_none()

@@ -840,32 +840,30 @@ priv fn pro_test_sample(
     }
 }
 
-priv fn pro_test_notify(
-    enabled: bool,
-    mask: u8,
-    prev_mode: ProModeDisplay,
-    next_mode: ProModeDisplay,
-    prev_suspended: bool,
-    next_suspended: bool,
-    prev_storm: bool,
-    next_storm: bool,
-    soc: i32,
-    temp_centi_c: i32,
-    target_pct: i32,
-) -> ProNotificationPayload {
-    detect_notification_transition(
-        enabled,
-        mask,
-        prev_mode,
-        next_mode,
-        prev_suspended,
-        next_suspended,
-        prev_storm,
-        next_storm,
-        soc,
-        temp_centi_c,
-        target_pct,
-    )
+priv fn pro_test_notify_base() -> NotificationTransitionInput {
+    NotificationTransitionInput {
+        notifications_enabled: true,
+        notify_mask: PRO_NOTIFY_MASK_ALL,
+        is_pro: false,
+        prev_mode: ProModeDisplay.Idle,
+        next_mode: ProModeDisplay.Idle,
+        prev_uncertain_suspended: false,
+        next_uncertain_suspended: false,
+        prev_storm_suspended: false,
+        next_storm_suspended: false,
+        heat_paused_charging: false,
+        heat_cooled_and_resumed: false,
+        calibration_completed: false,
+        calibration_aborted: false,
+        discharge_reached_target: false,
+        prior_discharge_target: 0i32,
+        soc: 50i32,
+        temp_centi_c: 3000i32,
+    }
+}
+
+priv fn pro_test_notify(input: NotificationTransitionInput) -> ProNotificationPayload {
+    detect_notification_transition(input)
 }
 
 test "pro menu bar, launch and notification keys and defaults" {
@@ -1027,68 +1025,264 @@ test "notification mask helpers clamp and query bits" {
 
 test "notification transitions are edge triggered and respect preferences" {
     // Disabled suppresses everything.
-    let off = pro_test_notify(
-        false,
-        15u8,
-        ProModeDisplay.Idle,
-        ProModeDisplay.HeatProtect,
-        false,
-        false,
-        false,
-        false,
-        85i32,
-        3800i32,
-        30i32,
-    )
+    let off = pro_test_notify(NotificationTransitionInput {
+        notifications_enabled: false,
+        is_pro: true,
+        prev_mode: ProModeDisplay.Idle,
+        next_mode: ProModeDisplay.HeatProtect,
+        heat_paused_charging: true,
+        soc: 85i32,
+        temp_centi_c: 3800i32,
+        ..pro_test_notify_base()
+    })
     assert off.kind == ProNotificationKind.None
     assert off.identifier == ""
     assert off.title == ""
     assert off.body == ""
 
     // Steady state never re-fires.
-    assert pro_test_notify(true, 15u8, ProModeDisplay.Idle, ProModeDisplay.Idle, false, false, false, false, 50i32, 3000i32, 30i32).kind == ProNotificationKind.None
-    assert pro_test_notify(true, 15u8, ProModeDisplay.HeatProtect, ProModeDisplay.HeatProtect, false, false, false, false, 50i32, 3800i32, 30i32).kind == ProNotificationKind.None
-    assert pro_test_notify(true, 15u8, ProModeDisplay.Idle, ProModeDisplay.Idle, true, true, false, false, 50i32, 3000i32, 30i32).kind == ProNotificationKind.None
-    assert pro_test_notify(true, 15u8, ProModeDisplay.Idle, ProModeDisplay.Idle, false, false, true, true, 50i32, 3000i32, 30i32).kind == ProNotificationKind.None
-    assert pro_test_notify(true, 15u8, ProModeDisplay.Calibration, ProModeDisplay.Calibration, false, false, false, false, 50i32, 3000i32, 30i32).kind == ProNotificationKind.None
-    assert pro_test_notify(true, 15u8, ProModeDisplay.Discharging, ProModeDisplay.Discharging, false, false, false, false, 30i32, 3000i32, 30i32).kind == ProNotificationKind.None
+    assert pro_test_notify(pro_test_notify_base()).kind == ProNotificationKind.None
+    assert pro_test_notify(NotificationTransitionInput {
+        prev_mode: ProModeDisplay.HeatProtect,
+        next_mode: ProModeDisplay.HeatProtect,
+        temp_centi_c: 3800i32,
+        ..pro_test_notify_base()
+    }).kind == ProNotificationKind.None
+    assert pro_test_notify(NotificationTransitionInput {
+        prev_uncertain_suspended: true,
+        next_uncertain_suspended: true,
+        ..pro_test_notify_base()
+    }).kind == ProNotificationKind.None
+    assert pro_test_notify(NotificationTransitionInput {
+        prev_storm_suspended: true,
+        next_storm_suspended: true,
+        ..pro_test_notify_base()
+    }).kind == ProNotificationKind.None
+    assert pro_test_notify(NotificationTransitionInput {
+        prev_mode: ProModeDisplay.Calibration,
+        next_mode: ProModeDisplay.Calibration,
+        calibration_completed: true,
+        ..pro_test_notify_base()
+    }).kind == ProNotificationKind.None
+    assert pro_test_notify(NotificationTransitionInput {
+        prev_mode: ProModeDisplay.Discharging,
+        next_mode: ProModeDisplay.Discharging,
+        discharge_reached_target: true,
+        prior_discharge_target: 30i32,
+        soc: 30i32,
+        ..pro_test_notify_base()
+    }).kind == ProNotificationKind.None
 
-    // Recovery required wins and is edge triggered.
-    let recovery = pro_test_notify(true, 15u8, ProModeDisplay.HeatProtect, ProModeDisplay.Suspended, false, true, false, false, 50i32, 3800i32, 30i32)
+    // Recovery required wins on the uncertain-suspension edge.
+    let recovery = pro_test_notify(NotificationTransitionInput {
+        prev_mode: ProModeDisplay.HeatProtect,
+        next_mode: ProModeDisplay.Suspended,
+        next_uncertain_suspended: true,
+        temp_centi_c: 3800i32,
+        ..pro_test_notify_base()
+    })
     assert recovery.kind == ProNotificationKind.RecoveryRequired
     assert recovery.identifier == "clot.notify.recovery"
     assert recovery.title == "Charging Control Paused"
-    assert recovery.body.len() != 0u64
-    assert pro_test_notify(true, 7u8, ProModeDisplay.Idle, ProModeDisplay.Suspended, false, true, false, false, 50i32, 3000i32, 30i32).kind == ProNotificationKind.None
+    assert recovery.body == "An uncertain write paused charging control. Open Clot to review and resume."
+    assert pro_test_notify(NotificationTransitionInput {
+        notify_mask: 7u8,
+        next_mode: ProModeDisplay.Suspended,
+        next_uncertain_suspended: true,
+        ..pro_test_notify_base()
+    }).kind == ProNotificationKind.None
 
-    // Mismatch storm is edge triggered and requires the recovery bit.
-    let storm = pro_test_notify(true, 15u8, ProModeDisplay.Idle, ProModeDisplay.Idle, false, false, false, true, 50i32, 3000i32, 30i32)
+    // Mismatch storm is its own edge and requires the recovery bit.
+    let storm = pro_test_notify(NotificationTransitionInput {
+        next_storm_suspended: true,
+        ..pro_test_notify_base()
+    })
     assert storm.kind == ProNotificationKind.MismatchStorm
     assert storm.identifier == "clot.notify.storm"
     assert storm.title == "Charging Mismatch Detected"
-    assert storm.body.len() != 0u64
-    assert pro_test_notify(true, 7u8, ProModeDisplay.Idle, ProModeDisplay.Idle, false, false, false, true, 50i32, 3000i32, 30i32).kind == ProNotificationKind.None
+    assert storm.body == "Repeated charging disagreements paused automatic control. Open Clot to review."
+    assert pro_test_notify(NotificationTransitionInput {
+        notify_mask: 7u8,
+        next_storm_suspended: true,
+        ..pro_test_notify_base()
+    }).kind == ProNotificationKind.None
+    // Storm is never shadowed by an uncertain suspension already in place.
+    let storm_after_uncertain = pro_test_notify(NotificationTransitionInput {
+        prev_uncertain_suspended: true,
+        next_uncertain_suspended: true,
+        next_storm_suspended: true,
+        ..pro_test_notify_base()
+    })
+    assert storm_after_uncertain.kind == ProNotificationKind.MismatchStorm
+    // Recovery outranks storm when both edges fire together.
+    let both = pro_test_notify(NotificationTransitionInput {
+        next_uncertain_suspended: true,
+        next_storm_suspended: true,
+        ..pro_test_notify_base()
+    })
+    assert both.kind == ProNotificationKind.RecoveryRequired
     // Storm has priority over heat active.
-    let storm_over_heat = pro_test_notify(true, 15u8, ProModeDisplay.Idle, ProModeDisplay.HeatProtect, false, false, false, true, 50i32, 3800i32, 30i32)
+    let storm_over_heat = pro_test_notify(NotificationTransitionInput {
+        prev_mode: ProModeDisplay.Idle,
+        next_mode: ProModeDisplay.HeatProtect,
+        next_storm_suspended: true,
+        is_pro: true,
+        heat_paused_charging: true,
+        temp_centi_c: 3800i32,
+        ..pro_test_notify_base()
+    })
     assert storm_over_heat.kind == ProNotificationKind.MismatchStorm
 
-    // Heat protection active and cleared.
-    let heat_on = pro_test_notify(true, 15u8, ProModeDisplay.Charging, ProModeDisplay.HeatProtect, false, false, false, false, 70i32, 3800i32, 30i32)
-    assert heat_on.kind == ProNotificationKind.HeatProtectActive
-    assert heat_on.identifier == "clot.notify.heat"
-    assert heat_on.title == "Heat Protection Active"
-    assert heat_on.body.contains("38°C")
-    assert pro_test_notify(true, 14u8, ProModeDisplay.Charging, ProModeDisplay.HeatProtect, false, false, false, false, 70i32, 3800i32, 30i32).kind == ProNotificationKind.None
+    // Mask is clamped before checking bits.
+    assert pro_test_notify(NotificationTransitionInput {
+        notify_mask: 255u8,
+        is_pro: true,
+        prev_mode: ProModeDisplay.Idle,
+        next_mode: ProModeDisplay.HeatProtect,
+        heat_paused_charging: true,
+        temp_centi_c: 3800i32,
+        ..pro_test_notify_base()
+    }).kind == ProNotificationKind.HeatProtectActive
+}
 
-    let heat_off = pro_test_notify(true, 15u8, ProModeDisplay.HeatProtect, ProModeDisplay.Charging, false, false, false, false, 70i32, 3400i32, 30i32)
-    assert heat_off.kind == ProNotificationKind.HeatProtectCleared
-    assert heat_off.identifier.len() != 0u64
-    assert heat_off.title.len() != 0u64
-    assert heat_off.body.len() != 0u64
-    assert pro_test_notify(true, 14u8, ProModeDisplay.HeatProtect, ProModeDisplay.Charging, false, false, false, false, 70i32, 3400i32, 30i32).kind == ProNotificationKind.None
-    assert pro_test_notify(true, 1u8, ProModeDisplay.HeatProtect, ProModeDisplay.Suspended, false, true, false, false, 70i32, 3400i32, 30i32).kind == ProNotificationKind.None
+test "heat protection notifications are honest for Basic and Pro" {
+    let pro_paused = pro_test_notify(NotificationTransitionInput {
+        is_pro: true,
+        prev_mode: ProModeDisplay.Charging,
+        next_mode: ProModeDisplay.HeatProtect,
+        heat_paused_charging: true,
+        soc: 70i32,
+        temp_centi_c: 3800i32,
+        ..pro_test_notify_base()
+    })
+    assert pro_paused.kind == ProNotificationKind.HeatProtectActive
+    assert pro_paused.identifier == "clot.notify.heat"
+    assert pro_paused.title == "Heat Protection Active"
+    assert pro_paused.body.contains("38.0°C")
+    assert pro_paused.body.contains("Charging is paused")
+    assert !pro_paused.body.contains("Alerts only")
 
-    // Calibration complete for all resumable steady modes.
+    // Pro hold failure must not claim charging paused.
+    let pro_hold_failed = pro_test_notify(NotificationTransitionInput {
+        is_pro: true,
+        prev_mode: ProModeDisplay.Charging,
+        next_mode: ProModeDisplay.HeatProtect,
+        heat_paused_charging: false,
+        soc: 70i32,
+        temp_centi_c: 3800i32,
+        ..pro_test_notify_base()
+    })
+    assert pro_hold_failed.kind == ProNotificationKind.HeatProtectActive
+    assert pro_hold_failed.title == "High Battery Temperature"
+    assert pro_hold_failed.body.contains("Alerts only")
+    assert !pro_hold_failed.body.contains("Charging is paused")
+
+    // Basic is alert-only even if a pause flag is passed.
+    for paused in [false, true] {
+        let basic = pro_test_notify(NotificationTransitionInput {
+            is_pro: false,
+            prev_mode: ProModeDisplay.Charging,
+            next_mode: ProModeDisplay.HeatProtect,
+            heat_paused_charging: paused,
+            soc: 70i32,
+            temp_centi_c: 3800i32,
+            ..pro_test_notify_base()
+        })
+        assert basic.kind == ProNotificationKind.HeatProtectActive
+        assert basic.identifier == "clot.notify.heat"
+        assert basic.title == "High Battery Temperature"
+        assert basic.body.contains("Alerts only")
+        assert !basic.body.contains("Charging is paused")
+    }
+
+    // Unknown temperature never fabricates a reading.
+    let unknown_temp = pro_test_notify(NotificationTransitionInput {
+        prev_mode: ProModeDisplay.Charging,
+        next_mode: ProModeDisplay.HeatProtect,
+        temp_centi_c: HISTORY_UNKNOWN,
+        ..pro_test_notify_base()
+    })
+    assert unknown_temp.kind == ProNotificationKind.HeatProtectActive
+    assert unknown_temp.body.contains("--°C")
+    assert pro_test_notify(NotificationTransitionInput {
+        notify_mask: 14u8,
+        prev_mode: ProModeDisplay.Charging,
+        next_mode: ProModeDisplay.HeatProtect,
+        ..pro_test_notify_base()
+    }).kind == ProNotificationKind.None
+
+    // Heat cleared fires only after verified cooling and resume.
+    let pro_cleared = pro_test_notify(NotificationTransitionInput {
+        is_pro: true,
+        prev_mode: ProModeDisplay.HeatProtect,
+        next_mode: ProModeDisplay.Charging,
+        heat_cooled_and_resumed: true,
+        soc: 70i32,
+        temp_centi_c: 3400i32,
+        ..pro_test_notify_base()
+    })
+    assert pro_cleared.kind == ProNotificationKind.HeatProtectCleared
+    assert pro_cleared.title == "Heat Protection Cleared"
+    assert pro_cleared.body.contains("resumed")
+
+    let basic_cleared = pro_test_notify(NotificationTransitionInput {
+        is_pro: false,
+        prev_mode: ProModeDisplay.HeatProtect,
+        next_mode: ProModeDisplay.Idle,
+        heat_cooled_and_resumed: true,
+        soc: 70i32,
+        temp_centi_c: 3400i32,
+        ..pro_test_notify_base()
+    })
+    assert basic_cleared.kind == ProNotificationKind.HeatProtectCleared
+    assert basic_cleared.title == "Battery Temperature Normal"
+    assert basic_cleared.body.contains("alert threshold")
+    assert !basic_cleared.body.contains("Charging")
+
+    // Unplug, disabled heat protection and low-SOC exits never claim recovery.
+    for next_mode in [
+        ProModeDisplay.Idle,
+        ProModeDisplay.Charging,
+        ProModeDisplay.Discharging,
+        ProModeDisplay.Paused,
+    ] {
+        assert pro_test_notify(NotificationTransitionInput {
+            is_pro: true,
+            prev_mode: ProModeDisplay.HeatProtect,
+            next_mode,
+            heat_cooled_and_resumed: false,
+            ..pro_test_notify_base()
+        }).kind == ProNotificationKind.None
+    }
+    assert pro_test_notify(NotificationTransitionInput {
+        is_pro: true,
+        prev_mode: ProModeDisplay.HeatProtect,
+        next_mode: ProModeDisplay.Charging,
+        heat_cooled_and_resumed: true,
+        prev_uncertain_suspended: true,
+        next_uncertain_suspended: true,
+        ..pro_test_notify_base()
+    }).kind == ProNotificationKind.None
+    assert pro_test_notify(NotificationTransitionInput {
+        is_pro: true,
+        prev_mode: ProModeDisplay.HeatProtect,
+        next_mode: ProModeDisplay.Charging,
+        heat_cooled_and_resumed: true,
+        prev_storm_suspended: true,
+        next_storm_suspended: true,
+        ..pro_test_notify_base()
+    }).kind == ProNotificationKind.None
+    assert pro_test_notify(NotificationTransitionInput {
+        notify_mask: 14u8,
+        is_pro: true,
+        prev_mode: ProModeDisplay.HeatProtect,
+        next_mode: ProModeDisplay.Charging,
+        heat_cooled_and_resumed: true,
+        ..pro_test_notify_base()
+    }).kind == ProNotificationKind.None
+}
+
+test "calibration notifications require explicit completion or abort flags" {
     let resume_modes: Vec<ProModeDisplay> = [
         ProModeDisplay.Paused,
         ProModeDisplay.Charging,
@@ -1096,33 +1290,135 @@ test "notification transitions are edge triggered and respect preferences" {
         ProModeDisplay.Idle,
     ]
     for mode in resume_modes {
-        let done = pro_test_notify(true, 15u8, ProModeDisplay.Calibration, mode, false, false, false, false, 100i32, 3200i32, 30i32)
+        let done = pro_test_notify(NotificationTransitionInput {
+            prev_mode: ProModeDisplay.Calibration,
+            next_mode: mode,
+            calibration_completed: true,
+            soc: 100i32,
+            temp_centi_c: 3200i32,
+            ..pro_test_notify_base()
+        })
         assert done.kind == ProNotificationKind.CalibrationComplete
-        assert done.identifier.len() != 0u64
-        assert done.title.len() != 0u64
+        assert done.identifier == "clot.notify.calibration.complete"
+        assert done.title == "Calibration Complete"
         assert done.body.len() != 0u64
     }
-    let aborted = pro_test_notify(true, 15u8, ProModeDisplay.Calibration, ProModeDisplay.Discharging, false, false, false, false, 60i32, 3200i32, 30i32)
-    assert aborted.kind == ProNotificationKind.CalibrationAborted
-    assert aborted.identifier.len() != 0u64
-    assert aborted.title.len() != 0u64
-    let aborted_suspended = pro_test_notify(true, 2u8, ProModeDisplay.Calibration, ProModeDisplay.Suspended, true, true, false, false, 60i32, 3200i32, 30i32)
+
+    let cancelled = pro_test_notify(NotificationTransitionInput {
+        prev_mode: ProModeDisplay.Calibration,
+        next_mode: ProModeDisplay.Idle,
+        calibration_aborted: true,
+        soc: 60i32,
+        ..pro_test_notify_base()
+    })
+    assert cancelled.kind == ProNotificationKind.CalibrationAborted
+    assert cancelled.identifier == "clot.notify.calibration.aborted"
+    assert cancelled.title == "Calibration Stopped"
+    assert cancelled.title != "Calibration Complete"
+
+    let aborted_paused = pro_test_notify(NotificationTransitionInput {
+        prev_mode: ProModeDisplay.Calibration,
+        next_mode: ProModeDisplay.Paused,
+        calibration_aborted: true,
+        soc: 60i32,
+        ..pro_test_notify_base()
+    })
+    assert aborted_paused.kind == ProNotificationKind.CalibrationAborted
+
+    let aborted_suspended = pro_test_notify(NotificationTransitionInput {
+        notify_mask: 2u8,
+        prev_mode: ProModeDisplay.Calibration,
+        next_mode: ProModeDisplay.Suspended,
+        prev_uncertain_suspended: true,
+        next_uncertain_suspended: true,
+        calibration_aborted: true,
+        soc: 60i32,
+        ..pro_test_notify_base()
+    })
     assert aborted_suspended.kind == ProNotificationKind.CalibrationAborted
-    assert pro_test_notify(true, 13u8, ProModeDisplay.Calibration, ProModeDisplay.Idle, false, false, false, false, 100i32, 3200i32, 30i32).kind == ProNotificationKind.None
 
-    // Discharge target reached requires target bounds and mask bit.
-    let discharged = pro_test_notify(true, 15u8, ProModeDisplay.Discharging, ProModeDisplay.Paused, false, false, false, false, 30i32, 3100i32, 30i32)
+    // Leaving calibration without an explicit completion flag never announces completion.
+    for mode in resume_modes {
+        assert pro_test_notify(NotificationTransitionInput {
+            prev_mode: ProModeDisplay.Calibration,
+            next_mode: mode,
+            soc: 100i32,
+            ..pro_test_notify_base()
+        }).kind == ProNotificationKind.None
+    }
+    assert pro_test_notify(NotificationTransitionInput {
+        notify_mask: 13u8,
+        prev_mode: ProModeDisplay.Calibration,
+        next_mode: ProModeDisplay.Idle,
+        calibration_completed: true,
+        ..pro_test_notify_base()
+    }).kind == ProNotificationKind.None
+}
+
+test "discharge notifications use prior target and ignore early cancellation" {
+    let discharged = pro_test_notify(NotificationTransitionInput {
+        prev_mode: ProModeDisplay.Discharging,
+        next_mode: ProModeDisplay.Paused,
+        discharge_reached_target: true,
+        prior_discharge_target: 30i32,
+        soc: 30i32,
+        temp_centi_c: 3100i32,
+        ..pro_test_notify_base()
+    })
     assert discharged.kind == ProNotificationKind.DischargeReached
-    assert discharged.identifier.len() != 0u64
-    assert discharged.title.len() != 0u64
+    assert discharged.identifier == "clot.notify.discharge"
+    assert discharged.title == "Discharge Target Reached"
     assert discharged.body.contains("30%")
-    assert pro_test_notify(true, 15u8, ProModeDisplay.Discharging, ProModeDisplay.Paused, false, false, false, false, 31i32, 3100i32, 30i32).kind == ProNotificationKind.None
-    assert pro_test_notify(true, 15u8, ProModeDisplay.Discharging, ProModeDisplay.Paused, false, false, false, false, 0i32, 3100i32, 0i32).kind == ProNotificationKind.None
-    assert pro_test_notify(true, 15u8, ProModeDisplay.Discharging, ProModeDisplay.Paused, false, false, false, false, -1i32, 3100i32, 30i32).kind == ProNotificationKind.None
-    assert pro_test_notify(true, 11u8, ProModeDisplay.Discharging, ProModeDisplay.Paused, false, false, false, false, 30i32, 3100i32, 30i32).kind == ProNotificationKind.None
+    assert discharged.body.contains("target 30%")
 
-    // Mask is clamped before checking bits.
-    assert pro_test_notify(true, 255u8, ProModeDisplay.Idle, ProModeDisplay.HeatProtect, false, false, false, false, 70i32, 3800i32, 30i32).kind == ProNotificationKind.HeatProtectActive
+    // Reports the prior discharge target, not a charge limit.
+    let prior_target = pro_test_notify(NotificationTransitionInput {
+        prev_mode: ProModeDisplay.Discharging,
+        next_mode: ProModeDisplay.Idle,
+        discharge_reached_target: true,
+        prior_discharge_target: 25i32,
+        soc: 25i32,
+        ..pro_test_notify_base()
+    })
+    assert prior_target.kind == ProNotificationKind.DischargeReached
+    assert prior_target.body.contains("25%")
+    assert prior_target.body.contains("target 25%")
+
+    // Manual early stop at 60% never fires the target-reached notification.
+    let early_stop = pro_test_notify(NotificationTransitionInput {
+        prev_mode: ProModeDisplay.Discharging,
+        next_mode: ProModeDisplay.Paused,
+        discharge_reached_target: false,
+        prior_discharge_target: 30i32,
+        soc: 60i32,
+        ..pro_test_notify_base()
+    })
+    assert early_stop.kind == ProNotificationKind.None
+    assert pro_test_notify(NotificationTransitionInput {
+        prev_mode: ProModeDisplay.Discharging,
+        next_mode: ProModeDisplay.Paused,
+        discharge_reached_target: true,
+        prior_discharge_target: 0i32,
+        soc: 0i32,
+        ..pro_test_notify_base()
+    }).kind == ProNotificationKind.None
+    assert pro_test_notify(NotificationTransitionInput {
+        prev_mode: ProModeDisplay.Discharging,
+        next_mode: ProModeDisplay.Paused,
+        discharge_reached_target: true,
+        prior_discharge_target: -5i32,
+        soc: 30i32,
+        ..pro_test_notify_base()
+    }).kind == ProNotificationKind.None
+    assert pro_test_notify(NotificationTransitionInput {
+        notify_mask: 11u8,
+        prev_mode: ProModeDisplay.Discharging,
+        next_mode: ProModeDisplay.Paused,
+        discharge_reached_target: true,
+        prior_discharge_target: 30i32,
+        soc: 30i32,
+        ..pro_test_notify_base()
+    }).kind == ProNotificationKind.None
 }
 
 test "login item and notification authorization status labels" {
@@ -1144,7 +1440,12 @@ test "login item and notification authorization status labels" {
     assert notify_auth_status_label(99i32) == "Unknown"
 }
 
-test "history recording validates, coalesces and evicts" {
+test "history recording validates, buckets and evicts" {
+    assert HISTORY_BUCKET_S == 300u64
+    assert HISTORY_WINDOW_S == 86_400u64
+    assert HISTORY_MAX_SAMPLES == 288u64
+    assert HISTORY_UNKNOWN == -2147483648i32
+
     let log = history_new()
     assert log.samples.len() == 0u64
 
@@ -1152,54 +1453,74 @@ test "history recording validates, coalesces and evicts" {
     history_record(mut log, pro_test_sample(1000u64, 101i32, 0i32, 0i32, 3000i32, 1i32, true))
     assert log.samples.len() == 0u64
 
+    // Timestamp snaps to the fixed 5-minute bucket anchor.
     history_record(mut log, pro_test_sample(1000u64, 50i32, 1000i32, 2000i32, 3000i32, 1i32, true))
     assert log.samples.len() == 1u64
+    assert log.samples[0u64].timestamp_s == 900u64
 
-    // Same timestamp replaces.
-    history_record(mut log, pro_test_sample(1000u64, 60i32, 1100i32, 2100i32, 3100i32, 1i32, true))
+    // Same bucket replaces the sample and keeps the bucket anchor.
+    history_record(mut log, pro_test_sample(1100u64, 60i32, 1100i32, 2100i32, 3100i32, 1i32, true))
     assert log.samples.len() == 1u64
+    assert log.samples[0u64].timestamp_s == 900u64
     assert log.samples[0u64].soc == 60i32
-    // Earlier timestamp replaces.
-    history_record(mut log, pro_test_sample(999u64, 55i32, 1200i32, 2200i32, 3200i32, 1i32, true))
+    history_record(mut log, pro_test_sample(1199u64, 61i32, 1200i32, 2200i32, 3200i32, 1i32, true))
     assert log.samples.len() == 1u64
-    assert log.samples[0u64].timestamp_s == 999u64
-    assert log.samples[0u64].soc == 55i32
-    // Under 60s with same SOC and mode coalesces.
-    history_record(mut log, pro_test_sample(1050u64, 55i32, 1300i32, 2300i32, 3300i32, 1i32, true))
+    assert log.samples[0u64].timestamp_s == 900u64
+    assert log.samples[0u64].soc == 61i32
+
+    // Out-of-order older buckets are rejected.
+    history_record(mut log, pro_test_sample(899u64, 55i32, 1300i32, 2300i32, 3300i32, 1i32, true))
     assert log.samples.len() == 1u64
-    assert log.samples[0u64].timestamp_s == 1050u64
-    assert log.samples[0u64].battery_mw == 1300i32
-    // Under 60s with changed SOC appends.
-    history_record(mut log, pro_test_sample(1060u64, 56i32, 1300i32, 2300i32, 3300i32, 1i32, true))
+    assert log.samples[0u64].timestamp_s == 900u64
+    assert log.samples[0u64].soc == 61i32
+
+    // A new bucket appends.
+    history_record(mut log, pro_test_sample(1200u64, 62i32, 1400i32, 2400i32, 3400i32, 1i32, true))
     assert log.samples.len() == 2u64
-    // Under 60s with changed mode appends.
-    history_record(mut log, pro_test_sample(1070u64, 56i32, 1300i32, 2300i32, 3300i32, 2i32, true))
-    assert log.samples.len() == 3u64
-    // Exactly 60s appends even with same SOC and mode.
-    history_record(mut log, pro_test_sample(1130u64, 56i32, 1300i32, 2300i32, 3300i32, 2i32, true))
-    assert log.samples.len() == 4u64
+    assert log.samples[1u64].timestamp_s == 1200u64
 
+    // Rapid events inside a bucket never slide the anchor or starve new buckets.
     history_clear(mut log)
-    assert log.samples.len() == 0u64
+    history_record(mut log, pro_test_sample(0u64, 50i32, 0i32, 5000i32, 3000i32, 1i32, true))
+    for i in 0..100u64 {
+        history_record(
+            mut log,
+            pro_test_sample(i + 1u64, (51u64 + i).to_i32(), 500i32, 5000i32, 3000i32, 2i32, true),
+        )
+    }
+    assert log.samples.len() == 1u64
+    assert log.samples[0u64].timestamp_s == 0u64
+    history_record(mut log, pro_test_sample(300u64, 52i32, 500i32, 5000i32, 3000i32, 2i32, true))
+    assert log.samples.len() == 2u64
+    assert log.samples[1u64].timestamp_s == 300u64
 
+    // Fills 288 five-minute buckets (24 hours) then evicts the oldest.
+    history_clear(mut log)
     for i in 0..HISTORY_MAX_SAMPLES {
         history_record(
             mut log,
-            pro_test_sample(i * 60u64, 50i32, 0i32, 5000i32, 3000i32, 1i32, true),
+            pro_test_sample(i * HISTORY_BUCKET_S, 50i32, 0i32, 5000i32, 3000i32, 1i32, true),
         )
     }
     assert log.samples.len() == HISTORY_MAX_SAMPLES
-    assert log.samples.len() == 288u64
     assert log.samples[0u64].timestamp_s == 0u64
-    assert log.samples[287u64].timestamp_s == 287u64 * 60u64
+    assert log.samples[287u64].timestamp_s == 287u64 * HISTORY_BUCKET_S
 
     history_record(
         mut log,
-        pro_test_sample(288u64 * 60u64, 50i32, 0i32, 5000i32, 3000i32, 1i32, true),
+        pro_test_sample(288u64 * HISTORY_BUCKET_S, 50i32, 0i32, 5000i32, 3000i32, 1i32, true),
     )
     assert log.samples.len() == HISTORY_MAX_SAMPLES
-    assert log.samples[0u64].timestamp_s == 60u64
-    assert log.samples[287u64].timestamp_s == 288u64 * 60u64
+    assert log.samples[0u64].timestamp_s == HISTORY_BUCKET_S
+    assert log.samples[287u64].timestamp_s == 288u64 * HISTORY_BUCKET_S
+
+    // A sleep gap beyond 24 hours evicts stale leading buckets.
+    let gap = history_new()
+    history_record(mut gap, pro_test_sample(0u64, 50i32, 0i32, 5000i32, 3000i32, 1i32, true))
+    history_record(mut gap, pro_test_sample(100_000u64, 55i32, 0i32, 5000i32, 3000i32, 1i32, true))
+    assert gap.samples.len() == 1u64
+    assert gap.samples[0u64].timestamp_s == 99_900u64
+    assert gap.samples[0u64].soc == 55i32
 }
 
 test "power flow estimates adapter and eta for every direction" {
@@ -1238,7 +1559,7 @@ test "power flow estimates adapter and eta for every direction" {
 
     // Discharging to empty on battery.
     let to_empty = compute_power_flow(50i32, 30i32, 0i32, false, -10000i32, unknown, 60000i32)
-    assert to_empty.adapter_mw == -1i32
+    assert to_empty.adapter_mw == HISTORY_UNKNOWN
     assert to_empty.eta_minutes == 180i32
     assert to_empty.eta_kind == EtaKind.ToEmpty
 
@@ -1250,7 +1571,7 @@ test "power flow estimates adapter and eta for every direction" {
 
     // Unknown power.
     let unknown_power = compute_power_flow(50i32, 80i32, 1i32, true, unknown, unknown, 60000i32)
-    assert unknown_power.adapter_mw == -1i32
+    assert unknown_power.adapter_mw == HISTORY_UNKNOWN
     assert unknown_power.eta_minutes == -1i32
     assert unknown_power.eta_kind == EtaKind.None
     let unknown_battery = compute_power_flow(50i32, 80i32, 1i32, true, unknown, 5000i32, 60000i32)
@@ -1285,6 +1606,45 @@ test "power flow estimates adapter and eta for every direction" {
     let bad_soc = compute_power_flow(-1i32, 80i32, 1i32, true, 10000i32, 5000i32, 60000i32)
     assert bad_soc.eta_minutes == -1i32
     assert bad_soc.eta_kind == EtaKind.None
+
+    // Negative or unknown system draw and on-battery flows report unknown adapter.
+    let negative_system = compute_power_flow(50i32, 80i32, 1i32, true, 1000i32, -1i32, 60000i32)
+    assert negative_system.adapter_mw == HISTORY_UNKNOWN
+    let battery_only = compute_power_flow(50i32, 80i32, 1i32, false, 1000i32, 5000i32, 60000i32)
+    assert battery_only.adapter_mw == HISTORY_UNKNOWN
+
+    // Large i32 power inputs widen to i64 and clamp without overflowing.
+    let clamped_sum = compute_power_flow(
+        50i32,
+        80i32,
+        1i32,
+        true,
+        2_000_000_000i32,
+        2_000_000_000i32,
+        60000i32,
+    )
+    assert clamped_sum.adapter_mw == 2_000_000_000i32
+    assert clamped_sum.adapter_mw > 0i32
+    let clamped_max = compute_power_flow(
+        50i32,
+        80i32,
+        1i32,
+        true,
+        2_147_483_647i32,
+        1_500_000_000i32,
+        60000i32,
+    )
+    assert clamped_max.adapter_mw == 2_000_000_000i32
+    let in_range_sum = compute_power_flow(
+        50i32,
+        80i32,
+        1i32,
+        true,
+        400_000_000i32,
+        1_500_000_000i32,
+        60000i32,
+    )
+    assert in_range_sum.adapter_mw == 1_900_000_000i32
 }
 
 test "history summarize handles empty, populated and unknown values" {
@@ -1294,16 +1654,16 @@ test "history summarize handles empty, populated and unknown values" {
     assert empty_summary.min_soc == -1i32
     assert empty_summary.max_soc == -1i32
     assert empty_summary.avg_soc == -1i32
-    assert empty_summary.peak_temp_centi_c == -1i32
-    assert empty_summary.avg_system_mw == -1i32
+    assert empty_summary.peak_temp_centi_c == HISTORY_UNKNOWN
+    assert empty_summary.avg_system_mw == HISTORY_UNKNOWN
     assert empty_summary.pct_time_ge_80 == -1i32
 
     let log = history_new()
     history_record(mut log, pro_test_sample(0u64, 60i32, 0i32, 5000i32, 3000i32, 0i32, false))
-    history_record(mut log, pro_test_sample(100u64, 80i32, 0i32, 6000i32, 3200i32, 0i32, false))
-    history_record(mut log, pro_test_sample(200u64, 90i32, 0i32, 7000i32, 3800i32, 1i32, true))
-    history_record(mut log, pro_test_sample(300u64, 70i32, 0i32, 8000i32, 3100i32, 2i32, true))
-    history_record(mut log, pro_test_sample(400u64, 100i32, 0i32, 9000i32, 3500i32, 5i32, true))
+    history_record(mut log, pro_test_sample(300u64, 80i32, 0i32, 6000i32, 3200i32, 0i32, false))
+    history_record(mut log, pro_test_sample(600u64, 90i32, 0i32, 7000i32, 3800i32, 1i32, true))
+    history_record(mut log, pro_test_sample(900u64, 70i32, 0i32, 8000i32, 3100i32, 2i32, true))
+    history_record(mut log, pro_test_sample(1200u64, 100i32, 0i32, 9000i32, 3500i32, 5i32, true))
     let summary = history_summarize(log)
     assert summary.sample_count == 5i32
     assert summary.min_soc == 60i32
@@ -1314,11 +1674,10 @@ test "history summarize handles empty, populated and unknown values" {
     assert summary.pct_time_ge_80 == 60i32
 
     // Rounding and unknown-value skipping on an independent sparse log.
-    let unknown = -2147483648i32
     let sparse = history_new()
-    history_record(mut sparse, pro_test_sample(500u64, 10i32, 0i32, unknown, unknown, 0i32, false))
+    history_record(mut sparse, pro_test_sample(300u64, 10i32, 0i32, HISTORY_UNKNOWN, HISTORY_UNKNOWN, 0i32, false))
     history_record(mut sparse, pro_test_sample(600u64, 11i32, 0i32, 4000i32, 3000i32, 0i32, false))
-    history_record(mut sparse, pro_test_sample(700u64, 11i32, 0i32, 6000i32, 3400i32, 0i32, false))
+    history_record(mut sparse, pro_test_sample(900u64, 11i32, 0i32, 6000i32, 3400i32, 0i32, false))
     let rounded = history_summarize(sparse)
     assert rounded.sample_count == 3i32
     assert rounded.min_soc == 10i32
@@ -1333,21 +1692,44 @@ test "history summarize handles empty, populated and unknown values" {
     // Two of three at or above 80% rounds to 67%.
     let high = history_new()
     history_record(mut high, pro_test_sample(0u64, 80i32, 0i32, 1000i32, 3000i32, 0i32, false))
-    history_record(mut high, pro_test_sample(100u64, 90i32, 0i32, 1000i32, 3000i32, 0i32, false))
-    history_record(mut high, pro_test_sample(200u64, 50i32, 0i32, 1000i32, 3000i32, 0i32, false))
+    history_record(mut high, pro_test_sample(300u64, 90i32, 0i32, 1000i32, 3000i32, 0i32, false))
+    history_record(mut high, pro_test_sample(600u64, 50i32, 0i32, 1000i32, 3000i32, 0i32, false))
     assert history_summarize(high).pct_time_ge_80 == 67i32
 
-    // All-unknown temp/system use -1 sentinels.
+    // Duration weighting clamps long gaps to two buckets and weights the
+    // final bucket once. Weights: 300 (>=80), 600 (>=80), 300 (<80) -> 75%.
+    let weighted = history_new()
+    history_record(mut weighted, pro_test_sample(0u64, 80i32, 0i32, 1000i32, 3000i32, 0i32, false))
+    history_record(mut weighted, pro_test_sample(300u64, 80i32, 0i32, 1000i32, 3000i32, 0i32, false))
+    history_record(mut weighted, pro_test_sample(3000u64, 0i32, 0i32, 1000i32, 3000i32, 0i32, false))
+    assert history_summarize(weighted).pct_time_ge_80 == 75i32
+
+    // A single sample is 100% or 0% based solely on its own threshold.
+    let single_high = history_new()
+    history_record(mut single_high, pro_test_sample(0u64, 80i32, 0i32, 1000i32, 3000i32, 0i32, false))
+    assert history_summarize(single_high).pct_time_ge_80 == 100i32
+    let single_low = history_new()
+    history_record(mut single_low, pro_test_sample(0u64, 79i32, 0i32, 1000i32, 3000i32, 0i32, false))
+    assert history_summarize(single_low).pct_time_ge_80 == 0i32
+
+    // All-unknown temp/system use HISTORY_UNKNOWN sentinels.
     let unknown_only = history_new()
-    history_record(mut unknown_only, pro_test_sample(0u64, 50i32, 0i32, unknown, unknown, 0i32, false))
+    history_record(mut unknown_only, pro_test_sample(0u64, 50i32, 0i32, HISTORY_UNKNOWN, HISTORY_UNKNOWN, 0i32, false))
     let unknown_summary = history_summarize(unknown_only)
-    assert unknown_summary.avg_system_mw == -1i32
-    assert unknown_summary.peak_temp_centi_c == -1i32
+    assert unknown_summary.avg_system_mw == HISTORY_UNKNOWN
+    assert unknown_summary.peak_temp_centi_c == HISTORY_UNKNOWN
+
+    // Negative system draw and out-of-range low temps are ignored as unknown.
+    let invalid_metrics = history_new()
+    history_record(mut invalid_metrics, pro_test_sample(0u64, 50i32, 0i32, -5i32, -10_000i32, 0i32, false))
+    let invalid_summary = history_summarize(invalid_metrics)
+    assert invalid_summary.avg_system_mw == HISTORY_UNKNOWN
+    assert invalid_summary.peak_temp_centi_c == HISTORY_UNKNOWN
 
     history_clear(mut sparse)
     assert history_summarize(sparse).sample_count == 0i32
-    assert history_summarize(sparse).avg_system_mw == -1i32
-    assert history_summarize(sparse).peak_temp_centi_c == -1i32
+    assert history_summarize(sparse).avg_system_mw == HISTORY_UNKNOWN
+    assert history_summarize(sparse).peak_temp_centi_c == HISTORY_UNKNOWN
 }
 
 test "history chart series downsamples evenly and preserves endpoints" {
@@ -1364,7 +1746,7 @@ test "history chart series downsamples evenly and preserves endpoints" {
         history_record(
             mut small,
             pro_test_sample(
-                i * 60u64,
+                i * 300u64,
                 (50u64 + i).to_i32(),
                 (1000u64 + i * 100u64).to_i32(),
                 5000i32,
@@ -1397,7 +1779,7 @@ test "history chart series downsamples evenly and preserves endpoints" {
         history_record(
             mut big,
             pro_test_sample(
-                i * 60u64,
+                i * 300u64,
                 i.to_i32(),
                 (i * 100u64).to_i32(),
                 5000i32,
@@ -1433,13 +1815,16 @@ test "history csv export is clean, ordered and empty safe" {
     assert history_format_csv(empty) == "timestamp_s,soc_pct,battery_mw,system_mw,temp_c,mode,external_power\n"
 
     let log = history_new()
-    history_record(mut log, pro_test_sample(1700000000u64, 85i32, 12400i32, 5000i32, 3150i32, 1i32, true))
-    history_record(mut log, pro_test_sample(1700000060u64, 80i32, -5000i32, 6000i32, -50i32, 4i32, false))
-    history_record(mut log, pro_test_sample(1700000120u64, 75i32, 0i32, 7000i32, -2147483648i32, 2i32, true))
+    history_record(mut log, pro_test_sample(1700000100u64, 85i32, 12400i32, 5000i32, 3150i32, 1i32, true))
+    history_record(mut log, pro_test_sample(1700000400u64, 80i32, -5000i32, 6000i32, -50i32, 4i32, false))
+    history_record(mut log, pro_test_sample(1700000700u64, 75i32, 0i32, 7000i32, HISTORY_UNKNOWN, 2i32, true))
+    history_record(mut log, pro_test_sample(1700001000u64, 70i32, HISTORY_UNKNOWN, HISTORY_UNKNOWN, 3000i32, 0i32, false))
+    history_record(mut log, pro_test_sample(1700001300u64, 65i32, 500i32, -1i32, 3000i32, 0i32, true))
     let csv = history_format_csv(log)
-    let expected = "timestamp_s,soc_pct,battery_mw,system_mw,temp_c,mode,external_power\n1700000000,85,12400,5000,31.50,1,1\n1700000060,80,-5000,6000,-0.50,4,0\n1700000120,75,0,7000,,2,1\n"
+    let expected = "timestamp_s,soc_pct,battery_mw,system_mw,temp_c,mode,external_power\n1700000100,85,12400,5000,31.50,1,1\n1700000400,80,-5000,6000,-0.50,4,0\n1700000700,75,0,7000,,2,1\n1700001000,70,,,30.00,0,0\n1700001300,65,500,,30.00,0,1\n"
     assert csv == expected
     assert csv.ends_with("\n")
     assert csv.contains("31.50")
     assert csv.contains("-0.50")
+    assert !csv.contains("-2147483648")
 }

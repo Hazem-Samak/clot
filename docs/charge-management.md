@@ -415,16 +415,22 @@ hardware verification.
 ## Clot Basic and Clot Pro surface features
 
 Both editions share a native AppKit surface with a custom CoreGraphics Battery
-Ring, live Power Flow and rolling 24-hour History charts, UTF-8 CSV
-export through the system save panel, five menu-bar styles (Icon + %, Icon
-only, % only, Icon + % + Watts and Icon + % + Temp) and staged `ClotDrop`/
-`ClotBolt`/`ClotIdle` template icons with SF Symbol fallback. Launch at Login
-uses only the standard unprivileged `SMAppService.mainAppService`; Clot never
-requests notification permission or changes login-item state at startup.
-Notifications are opt-in and edge-triggered from real state transitions
-(heat protection, calibration completion, discharge target and recovery), and
-preference actions never alter charging intent. History is kept in memory for
-the session; exported CSVs are written only when the user chooses Export.
+Ring, live Power Flow and rolling in-memory History charts (up to 24 hours in
+5-minute buckets, kept per session), UTF-8 CSV export through the system save
+panel, five menu-bar styles (Icon + %, Icon only, % only, Icon + % + Watts and
+Icon + % + Temp) and staged `ClotDrop`/`ClotBolt`/`ClotIdle` template icons
+with SF Symbol fallback. Launch at Login uses only the standard unprivileged
+`SMAppService.mainAppService`; Clot never requests notification permission or
+changes login-item state at startup. Notifications are opt-in and
+edge-triggered from real state transitions (heat protection entry and
+verified cooling, calibration completion or abort, discharge target,
+uncertain write recovery and mismatch storms). Clot Basic heat alerts are
+alert-only and never claim charging paused. Presentation, history and service
+actions never reconcile or alter charging intent, while control and refresh
+actions always take a fresh observation. History is kept in memory for the
+session; exported CSVs are written only when the user chooses Export.
+Restart-surviving charge-limit review warnings belong to Clot Preview; Clot
+Basic and Clot Pro initialize recovery state in memory on launch.
 
 ## Readiness for automatic control
 

@@ -11,11 +11,16 @@
 # next to it. The app bundle is copied into a temporary staging directory and
 # never modified, rebuilt or launched.
 #
-# The edition is detected from the bundle basename (Clot.app, ClotBasic.app,
-# ClotPro.app) or CFBundleIdentifier (local.clot.menubar.basic,
-# local.clot.menubar.pro). Clot Pro must carry ClotProHelper and its launchd
-# plist; all other editions must not. A Clot Pro --notarize build also checks
-# ClotProHelper for Developer ID, hardened runtime and a secure timestamp.
+# The edition is detected from the bundle basename and CFBundleIdentifier
+# under strict canonical agreement: ClotBasic.app must carry
+# local.clot.menubar.basic, ClotPro.app must carry local.clot.menubar.pro, and
+# any bundle carrying one of those identifiers takes that edition. Other names
+# (including Clot.app) accept the standard identifiers. Clot Pro must carry an
+# executable ClotProHelper and a launchd plist matching the canonical service
+# contract; all other editions must not. A Clot Pro --notarize build also
+# checks ClotProHelper for Developer ID, hardened runtime, a secure timestamp
+# and the same signing TeamIdentifier as the app bundle, and rejects
+# symlinked intermediate bundle directories.
 #
 # Without --sign/--notarize the script makes a local test image only: the
 # ad-hoc preview app is not notarized and Gatekeeper blocks it on other Macs.
@@ -31,6 +36,70 @@ REPO=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd -P)
 
 APP= OUT= VERSION= SIGN_ID= NOTARIZE=0 PROFILE=clot-notary
 WORK= NEW= SUM_NEW= STAGE= TMP_DMG= OUT_DMG= SUM_FILE=
+
+# Validate the canonical Clot Pro LaunchDaemon plist contract for one app
+# bundle identifier. Returns 0 only for a regular plist whose Label,
+# BundleProgram, MachServices and AssociatedBundleIdentifiers match.
+pro_plist_contract_ok() {
+    hp=$1; want_id=$2
+    [ -f "$hp" ] && [ ! -L "$hp" ] || return 1
+    plutil -lint "$hp" >/dev/null 2>&1 || return 1
+    val=$(plutil -extract Label raw -o - "$hp" 2>/dev/null) || return 1
+    [ "$val" = local.clot.pro.helper ] || return 1
+    val=$(plutil -extract BundleProgram raw -o - "$hp" 2>/dev/null) || return 1
+    [ "$val" = Contents/MacOS/ClotProHelper ] || return 1
+    services=$(plutil -extract MachServices raw -o - "$hp" 2>/dev/null) || return 1
+    [ "$services" = local.clot.pro.helper ] || return 1
+    val=$(plutil -extract 'MachServices.local\.clot\.pro\.helper' raw -o - "$hp" 2>/dev/null) || return 1
+    [ "$val" = true ] || return 1
+    count=$(plutil -extract AssociatedBundleIdentifiers raw -o - "$hp" 2>/dev/null) || return 1
+    case $count in ''|*[!0-9]*) return 1 ;; esac
+    [ "$count" -eq 1 ] || return 1
+    val=$(plutil -extract AssociatedBundleIdentifiers.0 raw -o - "$hp" 2>/dev/null) || return 1
+    [ "$val" = "$want_id" ] || return 1
+    return 0
+}
+
+# Intermediate app-bundle directories must be real directories, not symlinks.
+bundle_dirs_valid() {
+    app=$1
+    [ -d "$app" ] && [ ! -L "$app" ] || return 1
+    [ -d "$app/Contents" ] && [ ! -L "$app/Contents" ] || return 1
+    [ -d "$app/Contents/MacOS" ] && [ ! -L "$app/Contents/MacOS" ] || return 1
+    if [ -e "$app/Contents/Library" ] || [ -L "$app/Contents/Library" ]; then
+        [ -d "$app/Contents/Library" ] && [ ! -L "$app/Contents/Library" ] || return 1
+    fi
+    if [ -e "$app/Contents/Library/LaunchDaemons" ] || [ -L "$app/Contents/Library/LaunchDaemons" ]; then
+        [ -d "$app/Contents/Library/LaunchDaemons" ] \
+            && [ ! -L "$app/Contents/Library/LaunchDaemons" ] || return 1
+    fi
+    return 0
+}
+
+# Validate edition-specific contents already laid out inside an app bundle.
+bundle_edition_contents_valid() {
+    app=$1; edition=$2; want_id=$3
+    helper="$app/Contents/MacOS/ClotProHelper"
+    daemon="$app/Contents/Library/LaunchDaemons/local.clot.pro.helper.plist"
+    case $edition in
+        pro)
+            [ -d "$app/Contents/Library" ] && [ ! -L "$app/Contents/Library" ] || return 1
+            [ -d "$app/Contents/Library/LaunchDaemons" ] \
+                && [ ! -L "$app/Contents/Library/LaunchDaemons" ] || return 1
+            [ -f "$helper" ] && [ ! -L "$helper" ] && [ -x "$helper" ] || return 1
+            pro_plist_contract_ok "$daemon" "$want_id" || return 1
+            ;;
+        *)
+            [ ! -e "$helper" ] && [ ! -L "$helper" ] || return 1
+            [ ! -e "$daemon" ] && [ ! -L "$daemon" ] || return 1
+            ;;
+    esac
+    return 0
+}
+
+team_identifier() {
+    codesign -dv --verbose=4 "$1" 2>&1 | sed -n 's/^TeamIdentifier=//p' | head -n 1
+}
 
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 warn() { printf 'warning: %s\n' "$*" >&2; }
@@ -79,21 +148,37 @@ require_developer_id() {
 
 # An existing output may only be replaced if it is a Clot disk image for the
 # target edition: attach it read-only without browsing and require the target
-# app bundle (Clot.app, ClotBasic.app or ClotPro.app), Applications ->
-# /Applications, and no other entries (so user files are never discarded).
+# app bundle (Clot.app, ClotBasic.app or ClotPro.app) with matching
+# CFBundleIdentifier and edition contents, Applications -> /Applications, no
+# symlinked intermediate directories, and no other entries (so user files are
+# never discarded).
 is_clot_image() {
-    img=$1; want_app=$2; mnt=
+    img=$1; want_app=$2; want_id=$3; want_edition=$4; mnt=
     mnt=$(mktemp -d "$WORK/existing.XXXXXX") || return 1
     if hdiutil attach -nobrowse -readonly -noautoopen -mountpoint "$mnt" "$img" >/dev/null 2>&1; then
         img_ok=1
-        [ -d "$mnt/$want_app" ] && [ ! -L "$mnt/$want_app" ] || img_ok=0
-        [ -d "$mnt/$want_app/Contents" ] && [ ! -L "$mnt/$want_app/Contents" ] || img_ok=0
-        [ -f "$mnt/$want_app/Contents/Info.plist" ] && [ ! -L "$mnt/$want_app/Contents/Info.plist" ] || img_ok=0
-        [ -f "$mnt/$want_app/Contents/MacOS/Clot" ] && [ ! -L "$mnt/$want_app/Contents/MacOS/Clot" ] \
-            && [ -x "$mnt/$want_app/Contents/MacOS/Clot" ] || img_ok=0
+        img_app="$mnt/$want_app"
+        [ -d "$img_app" ] && [ ! -L "$img_app" ] || img_ok=0
+        [ -d "$img_app/Contents" ] && [ ! -L "$img_app/Contents" ] || img_ok=0
+        [ -d "$img_app/Contents/MacOS" ] && [ ! -L "$img_app/Contents/MacOS" ] || img_ok=0
         if [ "$img_ok" = 1 ]; then
-            img_exe=$(plutil -extract CFBundleExecutable raw -o - "$mnt/$want_app/Contents/Info.plist" 2>/dev/null) || img_ok=0
-            [ "$img_exe" = Clot ] || img_ok=0
+            bundle_dirs_valid "$img_app" || img_ok=0
+        fi
+        if [ "$img_ok" = 1 ]; then
+            [ -f "$img_app/Contents/Info.plist" ] && [ ! -L "$img_app/Contents/Info.plist" ] || img_ok=0
+        fi
+        if [ "$img_ok" = 1 ]; then
+            [ -f "$img_app/Contents/MacOS/Clot" ] && [ ! -L "$img_app/Contents/MacOS/Clot" ] \
+                && [ -x "$img_app/Contents/MacOS/Clot" ] || img_ok=0
+        fi
+        if [ "$img_ok" = 1 ]; then
+            img_exe=$(plutil -extract CFBundleExecutable raw -o - "$img_app/Contents/Info.plist" 2>/dev/null) || img_ok=0
+            [ "${img_exe:-}" = Clot ] || img_ok=0
+            img_id=$(plutil -extract CFBundleIdentifier raw -o - "$img_app/Contents/Info.plist" 2>/dev/null) || img_ok=0
+            [ "${img_id:-}" = "$want_id" ] || img_ok=0
+        fi
+        if [ "$img_ok" = 1 ]; then
+            bundle_edition_contents_valid "$img_app" "$want_edition" "$want_id" || img_ok=0
         fi
         [ -L "$mnt/Applications" ] && [ "$(readlink "$mnt/Applications")" = /Applications ] || img_ok=0
         img_count=0
@@ -152,6 +237,16 @@ case ${APP##*/} in *.app) ;; *) die "app path must name a .app bundle: $APP" ;; 
 [ ! -L "$APP" ] || die "refusing symlink app bundle: $APP"
 [ -d "$APP" ] || die "app bundle is not a directory: $APP"
 [ ! -L "$APP/Contents" ] && [ -d "$APP/Contents" ] || die "not an app bundle: $APP"
+[ ! -L "$APP/Contents/MacOS" ] && [ -d "$APP/Contents/MacOS" ] \
+    || die "invalid Contents/MacOS directory (must be a real directory, not a symlink): $APP"
+if [ -L "$APP/Contents/Library" ] || [ -e "$APP/Contents/Library" ]; then
+    [ ! -L "$APP/Contents/Library" ] && [ -d "$APP/Contents/Library" ] \
+        || die "invalid Contents/Library directory (must be a real directory, not a symlink): $APP"
+fi
+if [ -L "$APP/Contents/Library/LaunchDaemons" ] || [ -e "$APP/Contents/Library/LaunchDaemons" ]; then
+    [ ! -L "$APP/Contents/Library/LaunchDaemons" ] && [ -d "$APP/Contents/Library/LaunchDaemons" ] \
+        || die "invalid Contents/Library/LaunchDaemons directory (must be a real directory, not a symlink): $APP"
+fi
 
 PLIST="$APP/Contents/Info.plist"
 [ -f "$PLIST" ] && [ ! -L "$PLIST" ] || die "missing Info.plist: $APP"
@@ -164,26 +259,29 @@ case $bundle_id in ''|*[!A-Za-z0-9.-]*) die "unexpected CFBundleIdentifier: $bun
     || die "missing or non-executable Contents/MacOS/Clot: $APP"
 
 # --- edition detection ------------------------------------------------------
+# The basename and CFBundleIdentifier must agree canonically. A named edition
+# bundle with any other identifier fails closed; anything carrying a Basic or
+# Pro identifier takes that edition regardless of its basename.
 case ${APP##*/} in
-    ClotBasic.app) name_edition=basic ;;
-    ClotPro.app) name_edition=pro ;;
-    *) name_edition=standard ;;
+    ClotBasic.app)
+        [ "$bundle_id" = local.clot.menubar.basic ] \
+            || die "conflicting edition markers: ClotBasic.app must have CFBundleIdentifier local.clot.menubar.basic, found '$bundle_id'"
+        EDITION=basic
+        ;;
+    ClotPro.app)
+        [ "$bundle_id" = local.clot.menubar.pro ] \
+            || die "conflicting edition markers: ClotPro.app must have CFBundleIdentifier local.clot.menubar.pro, found '$bundle_id'"
+        EDITION=pro
+        ;;
+    *)
+        case $bundle_id in
+            local.clot.menubar.basic) EDITION=basic ;;
+            local.clot.menubar.pro) EDITION=pro ;;
+            local.clot.menubar|local.clot.menubar.preview10) EDITION=standard ;;
+            *) EDITION=standard ;;
+        esac
+        ;;
 esac
-case $bundle_id in
-    local.clot.menubar.basic) id_edition=basic ;;
-    local.clot.menubar.pro) id_edition=pro ;;
-    *) id_edition=standard ;;
-esac
-if [ "$name_edition" != standard ] && [ "$id_edition" != standard ] && [ "$name_edition" != "$id_edition" ]; then
-    die "conflicting edition markers: ${APP##*/} has CFBundleIdentifier '$bundle_id'"
-fi
-if [ "$name_edition" != standard ]; then
-    EDITION=$name_edition
-elif [ "$id_edition" != standard ]; then
-    EDITION=$id_edition
-else
-    EDITION=standard
-fi
 case $EDITION in
     basic) APP_NAME=ClotBasic.app; DMG_BASE=ClotBasic; VOL_LABEL="Clot Basic" ;;
     pro) APP_NAME=ClotPro.app; DMG_BASE=ClotPro; VOL_LABEL="Clot Pro" ;;
@@ -208,6 +306,10 @@ VOL_NAME="$VOL_LABEL $VERSION"
 # --- edition-specific bundle contents --------------------------------------
 case $EDITION in
     pro)
+        [ ! -L "$APP/Contents/Library" ] && [ -d "$APP/Contents/Library" ] \
+            || die "Clot Pro bundle is missing Contents/Library directory: $APP"
+        [ ! -L "$APP/Contents/Library/LaunchDaemons" ] && [ -d "$APP/Contents/Library/LaunchDaemons" ] \
+            || die "Clot Pro bundle is missing Contents/Library/LaunchDaemons directory: $APP"
         helper="$APP/Contents/MacOS/ClotProHelper"
         [ -f "$helper" ] && [ ! -L "$helper" ] && [ -x "$helper" ] \
             || die "Clot Pro bundle is missing executable ClotProHelper: $APP"
@@ -216,6 +318,8 @@ case $EDITION in
             || die "Clot Pro bundle is missing Contents/Library/LaunchDaemons/local.clot.pro.helper.plist: $APP"
         plutil -lint "$daemon" >/dev/null 2>&1 \
             || die "invalid local.clot.pro.helper.plist: $daemon"
+        pro_plist_contract_ok "$daemon" "$bundle_id" \
+            || die "local.clot.pro.helper.plist does not match the canonical helper contract: $daemon"
         ;;
     *)
         [ ! -e "$APP/Contents/MacOS/ClotProHelper" ] && [ ! -L "$APP/Contents/MacOS/ClotProHelper" ] \
@@ -257,8 +361,18 @@ if [ "$NOTARIZE" = 1 ]; then
     esac
     [ "$ADHOC" = 0 ] || die "--notarize requires a Developer ID signed app, not an ad-hoc build: $APP"
     require_developer_id "app bundle" "$APP"
+    app_team=$(team_identifier "$APP")
+    case $app_team in
+        ''|'not set') die "app bundle is missing a signing TeamIdentifier: $APP" ;;
+    esac
     if [ "$EDITION" = pro ]; then
         require_developer_id "ClotProHelper" "$APP/Contents/MacOS/ClotProHelper"
+        helper_team=$(team_identifier "$APP/Contents/MacOS/ClotProHelper")
+        case $helper_team in
+            ''|'not set') die "ClotProHelper is missing a signing TeamIdentifier: $APP/Contents/MacOS/ClotProHelper" ;;
+        esac
+        [ "$app_team" = "$helper_team" ] \
+            || die "ClotProHelper TeamIdentifier '$helper_team' does not match app bundle TeamIdentifier '$app_team': $APP/Contents/MacOS/ClotProHelper"
     fi
     if [ -e "$APP/Contents/MacOS/ClotLimit" ] || [ -L "$APP/Contents/MacOS/ClotLimit" ]; then
         [ -f "$APP/Contents/MacOS/ClotLimit" ] && [ ! -L "$APP/Contents/MacOS/ClotLimit" ] \
@@ -326,8 +440,8 @@ SUM_FILE="$OUT_DMG.sha256"
 if [ -e "$OUT_DMG" ]; then
     [ -f "$OUT_DMG" ] || die "refusing foreign output path: $OUT_DMG"
     hdiutil imageinfo "$OUT_DMG" >/dev/null 2>&1 || die "refusing existing file that is not a disk image: $OUT_DMG"
-    is_clot_image "$OUT_DMG" "$APP_NAME" \
-        || die "refusing existing disk image that is not a Clot image (needs $APP_NAME and Applications -> /Applications): $OUT_DMG"
+    is_clot_image "$OUT_DMG" "$APP_NAME" "$bundle_id" "$EDITION" \
+        || die "refusing existing disk image that is not a Clot image for edition '$EDITION' (needs $APP_NAME, CFBundleIdentifier $bundle_id and Applications -> /Applications): $OUT_DMG"
 fi
 if [ -e "$SUM_FILE" ]; then
     [ -f "$SUM_FILE" ] || die "refusing foreign checksum path: $SUM_FILE"
