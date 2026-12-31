@@ -3194,3 +3194,239 @@ test "C3e silent helper generation jump promotes confirmed discharge to release"
     assert reapplied.backend == clot_engine.BackendKind.GoldenGateSMC
     assert reapplied.intent == clot_engine.ChargeIntent.Discharge { target: 30u8 }
 }
+
+test "C3f probe observed disconnect preserves confirmed discharge before reconnect" {
+    // Normal discharge variant.
+    let settings = clot_pro.pro_settings_default()
+    let state = runtime_new(
+        clot_engine.Edition.Pro,
+        test_pro_caps_26(),
+        settings,
+        test_no_rules(),
+        HELPER_ENABLED,
+    )
+    test_authorize(mut state)
+    runtime_sync_connection(mut state, true, 1u64)
+    assert state.last_client_gen == 1u64
+    runtime_apply_action(mut state, UiAction.ToggleDischarge(30u8), 0u64)
+    let start = runtime_step(
+        mut state,
+        test_charging_obs(100u64, 90u8),
+        test_clock(100u64, 0u8, 0u16),
+    )
+    let .Some(first) = start.pending else { assert false; return }
+    assert first.backend == clot_engine.BackendKind.GoldenGateSMC
+    assert first.intent == clot_engine.ChargeIntent.Discharge { target: 30u8 }
+    assert runtime_after_write(mut state, first, 0i32).ok
+    assert state.engine.active_discharge_backend
+        == .Some(clot_engine.BackendKind.GoldenGateSMC)
+    assert state.engine.uncertain_discharge_backend.is_none()
+    assert !runtime_pending_release_discharge(state)
+
+    // Helper loss is first observed by a refresh probe, without a prior
+    // runtime_sync_connection(false, ...) call.
+    let down_caps = test_pro_caps_26()
+    down_caps.helper_connected = false
+    runtime_refresh_probe_full(mut state, down_caps, HELPER_DISCONNECTED)
+    assert !state.caps.helper_connected
+    assert state.engine.active_discharge_backend.is_none()
+    assert state.engine.uncertain_discharge_backend
+        == .Some(clot_engine.BackendKind.GoldenGateSMC)
+    assert runtime_pending_release_discharge(state)
+
+    // Reconnect establishes gen 2 in production order: probe then sync.
+    runtime_refresh_probe_full(mut state, test_pro_caps_26(), HELPER_ENABLED)
+    runtime_sync_connection(mut state, true, 2u64)
+    assert state.last_client_gen == 2u64
+    assert state.caps.helper_connected
+    let tick = runtime_step(
+        mut state,
+        test_charging_obs(110u64, 70u8),
+        test_clock(110u64, 0u8, 0u16),
+    )
+    assert tick.pending.is_none()
+    assert tick.release_discharge
+    assert runtime_should_attempt_release(state)
+    assert runtime_pending_release_discharge(state)
+    assert state.engine.active_discharge_backend.is_none()
+    assert state.engine.uncertain_discharge_backend
+        == .Some(clot_engine.BackendKind.GoldenGateSMC)
+
+    // Calibration discharge variant.
+    let cal_settings = clot_pro.pro_settings_default()
+    let cal = runtime_new(
+        clot_engine.Edition.Pro,
+        test_pro_caps_26(),
+        cal_settings,
+        test_no_rules(),
+        HELPER_ENABLED,
+    )
+    test_authorize(mut cal)
+    runtime_sync_connection(mut cal, true, 1u64)
+    assert cal.last_client_gen == 1u64
+    runtime_apply_action(mut cal, UiAction.ToggleCalibration, 0u64)
+    let cal_start = runtime_step(
+        mut cal,
+        test_charging_obs(100u64, 80u8),
+        test_clock(100u64, 0u8, 0u16),
+    )
+    assert cal.engine.calibration.step == clot_engine.CalibrationStep.ChargeToFull1
+    let .Some(charge) = cal_start.pending else { assert false; return }
+    assert charge.backend == clot_engine.BackendKind.PowerUI
+    assert runtime_after_write(mut cal, charge, 0i32).ok
+    let cal_discharge = runtime_step(
+        mut cal,
+        test_charging_obs(110u64, 100u8),
+        test_clock(110u64, 0u8, 0u16),
+    )
+    assert cal.engine.calibration.step == clot_engine.CalibrationStep.DischargeToReserve
+    let .Some(first_cal) = cal_discharge.pending else { assert false; return }
+    assert first_cal.backend == clot_engine.BackendKind.GoldenGateSMC
+    assert first_cal.intent == clot_engine.ChargeIntent.Discharge { target: 15u8 }
+    assert runtime_after_write(mut cal, first_cal, 0i32).ok
+    assert cal.engine.active_discharge_backend
+        == .Some(clot_engine.BackendKind.GoldenGateSMC)
+
+    let cal_down_caps = test_pro_caps_26()
+    cal_down_caps.helper_connected = false
+    runtime_refresh_probe_full(mut cal, cal_down_caps, HELPER_DISCONNECTED)
+    assert !cal.caps.helper_connected
+    assert cal.engine.active_discharge_backend.is_none()
+    assert cal.engine.uncertain_discharge_backend
+        == .Some(clot_engine.BackendKind.GoldenGateSMC)
+    assert runtime_pending_release_discharge(cal)
+
+    runtime_refresh_probe_full(mut cal, test_pro_caps_26(), HELPER_ENABLED)
+    runtime_sync_connection(mut cal, true, 2u64)
+    assert cal.last_client_gen == 2u64
+    let cal_tick = runtime_step(
+        mut cal,
+        test_charging_obs(120u64, 90u8),
+        test_clock(120u64, 0u8, 0u16),
+    )
+    assert cal.engine.calibration.step == clot_engine.CalibrationStep.DischargeToReserve
+    assert cal_tick.pending.is_none()
+    assert cal_tick.release_discharge
+    assert runtime_should_attempt_release(cal)
+    assert runtime_pending_release_discharge(cal)
+    assert cal.engine.active_discharge_backend.is_none()
+    assert cal.engine.uncertain_discharge_backend
+        == .Some(clot_engine.BackendKind.GoldenGateSMC)
+}
+
+test "C3f fresh discharge established during reconnect is not falsely promoted" {
+    let settings = clot_pro.pro_settings_default()
+    let down_caps = test_pro_caps_26()
+    down_caps.helper_connected = false
+    let state = runtime_new(
+        clot_engine.Edition.Pro,
+        down_caps,
+        settings,
+        test_no_rules(),
+        HELPER_DISCONNECTED,
+    )
+    test_authorize(mut state)
+    runtime_sync_connection(mut state, false, 1u64)
+    assert state.last_client_gen == 1u64
+    assert !state.caps.helper_connected
+
+    // User requests 30% discharge while disconnected: deferred, no SMC write.
+    runtime_apply_action(mut state, UiAction.ToggleDischarge(30u8), 0u64)
+    let deferred_tick = runtime_step(
+        mut state,
+        test_charging_obs(100u64, 90u8),
+        test_clock(100u64, 0u8, 0u16),
+    )
+    assert deferred_tick.pending.is_none()
+    assert state.last_deferred == .Some(clot_engine.DeferredReason.HelperNotInitialized)
+    assert state.engine.active_discharge_backend.is_none()
+    assert state.engine.uncertain_discharge_backend.is_none()
+    assert !runtime_pending_release_discharge(state)
+
+    // Reconnect in exact production order: probe -> invalidate -> sync gen 2.
+    runtime_refresh_probe_full(mut state, test_pro_caps_26(), HELPER_ENABLED)
+    runtime_invalidate_applied_controls(mut state)
+    runtime_sync_connection(mut state, true, 2u64)
+    assert state.last_client_gen == 2u64
+    assert state.caps.helper_connected
+    let reconnect_tick = runtime_step(
+        mut state,
+        test_charging_obs(110u64, 90u8),
+        test_clock(110u64, 0u8, 0u16),
+    )
+    let .Some(first) = reconnect_tick.pending else { assert false; return }
+    assert first.backend == clot_engine.BackendKind.GoldenGateSMC
+    assert first.intent == clot_engine.ChargeIntent.Discharge { target: 30u8 }
+    assert runtime_after_write(mut state, first, 0i32).ok
+    assert state.engine.active_discharge_backend
+        == .Some(clot_engine.BackendKind.GoldenGateSMC)
+    assert state.engine.uncertain_discharge_backend.is_none()
+    assert !runtime_pending_release_discharge(state)
+
+    // Next ordinary tick observes the same generation 2 and must not falsely
+    // promote the brand-new confirmed discharge.
+    runtime_sync_connection(mut state, true, 2u64)
+    let steady_tick = runtime_step(
+        mut state,
+        test_charging_obs(120u64, 85u8),
+        test_clock(120u64, 0u8, 0u16),
+    )
+    assert state.last_client_gen == 2u64
+    assert state.engine.active_discharge_backend
+        == .Some(clot_engine.BackendKind.GoldenGateSMC)
+    assert state.engine.uncertain_discharge_backend.is_none()
+    assert !runtime_pending_release_discharge(state)
+    assert !runtime_should_attempt_release(state)
+    assert steady_tick.pending.is_none()
+    assert !steady_tick.release_discharge
+}
+
+test "C3f refresh reconnect generation jump promotes confirmed discharge before step" {
+    let settings = clot_pro.pro_settings_default()
+    let state = runtime_new(
+        clot_engine.Edition.Pro,
+        test_pro_caps_26(),
+        settings,
+        test_no_rules(),
+        HELPER_ENABLED,
+    )
+    test_authorize(mut state)
+    runtime_sync_connection(mut state, true, 1u64)
+    assert state.last_client_gen == 1u64
+    runtime_apply_action(mut state, UiAction.ToggleDischarge(30u8), 0u64)
+    let start = runtime_step(
+        mut state,
+        test_charging_obs(100u64, 90u8),
+        test_clock(100u64, 0u8, 0u16),
+    )
+    let .Some(first) = start.pending else { assert false; return }
+    assert first.backend == clot_engine.BackendKind.GoldenGateSMC
+    assert first.intent == clot_engine.ChargeIntent.Discharge { target: 30u8 }
+    assert runtime_after_write(mut state, first, 0i32).ok
+    assert state.engine.active_discharge_backend
+        == .Some(clot_engine.BackendKind.GoldenGateSMC)
+
+    // Reconnect replaces Helper #1 with gen 2 in production order: probe then
+    // generation sync, immediately followed by the step that may write.
+    runtime_refresh_probe_full(mut state, test_pro_caps_26(), HELPER_ENABLED)
+    runtime_sync_connection(mut state, true, 2u64)
+    assert state.last_client_gen == 2u64
+    assert state.engine.active_discharge_backend.is_none()
+    assert state.engine.uncertain_discharge_backend
+        == .Some(clot_engine.BackendKind.GoldenGateSMC)
+    assert runtime_pending_release_discharge(state)
+    assert runtime_should_attempt_release(state)
+
+    let release_tick = runtime_step(
+        mut state,
+        test_charging_obs(110u64, 70u8),
+        test_clock(110u64, 0u8, 0u16),
+    )
+    assert release_tick.pending.is_none()
+    assert release_tick.release_discharge
+    assert runtime_should_attempt_release(state)
+    assert runtime_pending_release_discharge(state)
+    assert state.engine.active_discharge_backend.is_none()
+    assert state.engine.uncertain_discharge_backend
+        == .Some(clot_engine.BackendKind.GoldenGateSMC)
+}

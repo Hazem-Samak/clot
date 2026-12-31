@@ -1385,10 +1385,14 @@ pub fn runtime_update_probe_full(
     caps: clot_engine.BackendCapabilities,
     helper_registration: i32,
 ) {
+    let was_connected = state.caps.helper_connected
     state.caps = caps
     state.helper_registration = helper_registration
     state.helper_status =
         helper_status_from_registration(helper_registration, state.caps.helper_connected)
+    if was_connected && !state.caps.helper_connected {
+        promote_confirmed_discharge_on_connection_change(mut state)
+    }
 }
 
 pub fn runtime_refresh_probe(
@@ -1556,11 +1560,15 @@ pub fn runtime_apply_probe_result_full(
     caps: clot_engine.BackendCapabilities,
     helper_registration: i32,
 ) {
+    let was_connected = state.caps.helper_connected
     state.caps = caps
     state.helper_registration = helper_registration
     state.helper_status =
         helper_status_from_registration(helper_registration, state.caps.helper_connected)
     if !state.caps.helper_connected {
+        if was_connected {
+            promote_confirmed_discharge_on_connection_change(mut state)
+        }
         state.attempts = clot_engine.BackendAttemptTable.succeed_all()
         clear_write_tracking(mut state)
     }

@@ -872,6 +872,7 @@ priv fn pro_process_requests(raw: u64) needs { PopSys, ClotSys, PowerSourcesSys,
         let probe = pro_probe_state()
         rt_refresh_probe(raw, probe)
         rt_sync_probe_observed(raw, probe)
+        pro_sync_connection(raw)
     }
     if rt_reconnect_requested(raw) {
         rt_clear_reconnect_requested(raw)
@@ -879,6 +880,7 @@ priv fn pro_process_requests(raw: u64) needs { PopSys, ClotSys, PowerSourcesSys,
         let probe = pro_probe_state()
         rt_refresh_probe(raw, probe)
         rt_invalidate_applied_controls(raw)
+        pro_sync_connection(raw)
     }
     let action = rt_helper_action(raw)
     if action != clot_runtime.HELPER_ACTION_NONE {
@@ -894,6 +896,7 @@ priv fn pro_process_requests(raw: u64) needs { PopSys, ClotSys, PowerSourcesSys,
         let probe = pro_probe_state()
         rt_refresh_probe(raw, probe)
         rt_invalidate_applied_controls(raw)
+        pro_sync_connection(raw)
     }
     if rt_open_login_requested(raw) {
         pro_open_login_items()
@@ -1242,6 +1245,7 @@ priv fn release_surface(s: Surface, _observer: Obj) needs { PopSys, ClotSys, std
         ClotSys.cf_release(s.timer)
     }
     if s.runtime != 0u64 {
+        pro_sync_connection(s.runtime)
         let override_active = pro_apple_calibration_override()
         let restored = rt_terminate(s.runtime, override_active)
         let blocked = pro_release_if_needed(s.runtime)
@@ -1307,6 +1311,7 @@ priv fn start_surface(p_ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, PowerSour
     p.surface.runtime = raw
     p.surface.app = p.app
     write_platform(p_ptr, p)
+    pro_sync_connection(raw)
 
     if p.app.raw != 0u64 && p.observer.raw != 0u64 {
         ClotSys.set_delegate(p.app, p.observer.raw)
@@ -1392,6 +1397,7 @@ fn pro_tick_cb(timer: std.ffi.Ptr<u8>, info: Option<std.ffi.Ptr<u8>>) {
                 if need_helper_reprobe {
                     rt_refresh_probe(raw, probe)
                 }
+                pro_sync_connection(raw)
                 if need_observed {
                     rt_sync_probe_observed(raw, probe)
                 }
