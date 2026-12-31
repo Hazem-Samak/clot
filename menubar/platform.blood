@@ -488,7 +488,12 @@ priv fn handle_event(p_ptr: std.ffi.Ptr<u8>, start_event: u32, start_reading: Ba
                 record_alerts(mut p.surface, p.state.reading, p.state.stale)
             }
         }
+        let keep_awake_on = keep_awake_enabled()
+        let keep_awake_ac = p.state.reading.external_power == .Connected
+        let keep_awake_charging = p.state.reading.charging == .Charging
+        let keep_awake_stale = p.state.stale
         write_platform(p_ptr, p)
+        sync_keep_awake(keep_awake_on, keep_awake_ac, keep_awake_charging, keep_awake_stale)
 
         if (action & ACT_TEARDOWN) != 0u32 {
             teardown(p_ptr)

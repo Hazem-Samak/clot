@@ -19,6 +19,16 @@ Open **Settings → Welcome…** to replay setup. Choose the system appearance,
 Light or Dark, menu display and battery details. Use System Settings for
 [manual startup](../docs/getting-started.md#find-the-app) with local builds.
 
+### Keep Awake until Limit
+
+Turn on **Keep Awake until Limit** in **Settings** (off by default). While the
+battery is charging on AC, Clot holds a public idle-sleep power assertion so
+idle system sleep does not pause a charge that is heading to your saved limit.
+It releases when charging stops at the limit, power is unplugged, the reading
+goes stale, the switch is turned off or Clot quits. This prevents idle system
+sleep only. It never changes the saved limit or charging, and manual sleep or
+lid-close sleep behavior is unchanged.
+
 ### Battery Info and History
 
 **Settings → Battery Info…** shows capacity, charging sessions, daily energy,

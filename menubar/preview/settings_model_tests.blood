@@ -39,9 +39,28 @@ test "explicit toggle flips the effective display setting" {
 test "settings keys are distinct and stable" {
     assert SETTINGS_KEY_SHOW_PERCENTAGE == "ClotShowPercentage"
     assert SETTINGS_KEY_SHOW_DETAILS == "ClotShowBatteryDetails"
+    assert SETTINGS_KEY_KEEP_AWAKE == "ClotKeepAwakeUntilLimit"
     assert SETTINGS_KEY_SHOW_PERCENTAGE != SETTINGS_KEY_SHOW_DETAILS
+    assert SETTINGS_KEY_SHOW_PERCENTAGE != SETTINGS_KEY_KEEP_AWAKE
+    assert SETTINGS_KEY_SHOW_DETAILS != SETTINGS_KEY_KEEP_AWAKE
     assert SETTINGS_KEY_SHOW_PERCENTAGE.len() != 0
     assert SETTINGS_KEY_SHOW_DETAILS.len() != 0
+    assert SETTINGS_KEY_KEEP_AWAKE.len() != 0
+}
+
+test "keep awake defaults off and holds only while charging on AC" {
+    assert !keep_awake_setting(.None)
+    assert keep_awake_setting(.Some(true))
+    assert !keep_awake_setting(.Some(false))
+
+    // Off, unplugged, not charging (including at the limit), and stale all release.
+    assert !keep_awake_hold(false, true, true, false)
+    assert keep_awake_hold(true, true, true, false)
+    assert !keep_awake_hold(true, false, true, false)
+    assert !keep_awake_hold(true, true, false, false)
+    assert !keep_awake_hold(true, false, false, false)
+    assert !keep_awake_hold(true, true, true, true)
+    assert !keep_awake_hold(true, false, true, true)
 }
 
 test "menu bar display constants are stable and distinct" {
