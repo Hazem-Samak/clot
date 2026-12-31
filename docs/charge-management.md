@@ -9,7 +9,7 @@ adds optional controls. These results apply to Mac16,12, arm64, macOS 27.3
 | --- | --- | --- |
 | Hold a limit after quitting | macOS retains the native setting. Separate trials observed charging stopped at 75%, 80% and 85%. | Repeatability, prolonged holds, restart and other settings. |
 | Change a limit | Review an edit on battery, or check 80% → 85% on AC when offered. Reopen on the same power source to verify. | Live verification of both review paths and other AC transitions. |
-| Sail between two thresholds | [Experimental 80–85% Sailing](#automatic-sailing-on-ac) changes the saved limit on AC with one confirmation. [Guided Sailing](../menubar/README.md#charging-sessions) supports other ranges manually. | Actual stop, battery draw, restart, cancellation and recovery on a Mac. |
+| Sail between two thresholds | [Experimental 80–85% Sailing](#automatic-sailing-on-ac) changed both limits and charging resumed on AC in a supervised trial. [Guided Sailing](../menubar/README.md#charging-sessions) supports other ranges manually. | In-app confirmation of a full cycle, mid-cycle Stop and recovery from interruption. |
 | Charge to full once | Use the macOS battery menu's **Charge to Full Now** when offered. | An in-app override with verified expiration. Choosing 100% in the picker changes the saved target and has only been simulated. |
 | Watch heat | Temperature display, optional charging alerts and a warning in the open popover. | Reliable pause and recovery under thermal pressure. |
 | Estimate time to the limit | The preview projects the recent charging rate to a checked 75% or 80–95% setting. See [time to your saved limit](../menubar/README.md#time-to-your-saved-limit). | Accuracy across adapters, changing loads and charging slowdowns. |
@@ -84,14 +84,6 @@ raises used different builds. The new route still needs a live trial.
 Mac is plugged in. A cycle may end with the limit still at 80%. To change
 it, use **System Settings → Battery → Charging**.
 
-In a supervised trial of Preview 0.14.0 build 172 (`049a501`), the battery
-was already idle at 85%. Cancel left the setting unchanged. After Start,
-independent reads confirmed the saved limit and both macOS registrations
-changed to 80%. The battery began discharging on AC. Sailing stopped
-unexpectedly before reaching 80%. The owner restored 85% in Settings;
-the saved limit, both registrations and zero battery current were verified.
-The trial did not establish cutoff from below or automatic resumption.
-
 1. Keep the adapter connected. Close other charge managers and stop any
    guide. Open Preview with the battery between 80% and 85% and wait for
    **Saved 85% · macOS 85%**.
@@ -101,6 +93,8 @@ The trial did not establish cutoff from below or automatic resumption.
    It checks the saved value and waits for macOS to report charging stopped.
    At 80% or below, while stopped, it requests 85%. It checks the saved
    value again and waits to see charging resume before reporting completion.
+   Each change allows up to 90 seconds for macOS to report the expected
+   charging state. Waiting never repeats the change or extends the cycle.
 4. Choose **Stop** to end the cycle early. Click the menu bar icon to
    bring the Sailing window forward. A request already in progress
    can finish. **Stopping leaves the last saved limit in place**, which
@@ -116,6 +110,27 @@ check the saved limit before dismissing the recovery warning.
 Clot checks the expected limit immediately before each request.
 PowerUI cannot make the check and change atomic. An edit between them
 or a change away and back between samples may go undetected.
+
+#### Supervised Sailing results
+
+Both trials began on AC with the battery already idle at 85%.
+
+- **Build 172 (`049a501`):** Cancel left 85% unchanged. After Start, the
+  saved limit and both macOS registrations changed to 80%. The battery
+  began discharging. Sailing stopped unexpectedly before reaching 80%.
+  The owner restored 85% in Settings. Independent checks confirmed both
+  registrations, the saved value and zero current.
+- **Build 173 (`61b2b24`):** Clot saved 80% and the battery fell from 85%
+  to 80% in about 38 minutes. Clot then saved 85% automatically. Both
+  macOS registrations matched at each change. The next battery update
+  showed charging at 80% (+1,765 mA), confirmed by another update
+  (+1,666 mA). Clot timed out before it collected that first positive
+  reading, so it kept the warning.
+
+The two battery updates on either side of the restart were a minute apart.
+An offline replay reproduced the timeout and passed with the longer
+observation window. A successful completion notice and the final in-app
+comparison still need supervised verification.
 
 ### How Preview checks a limit
 

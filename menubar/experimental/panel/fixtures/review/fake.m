@@ -30,9 +30,11 @@ enum {
     SailLostSample, SailLateConfirm, SailExpired, SailBadSecondRead, SailEditOnResume,
     SailReversed, SailWrongFloor, SailBadTime, SailStopAndPower, SailStopAndEdit,
     SailUpperGuardStop, SailLowerGuardStop, SailThresholdLost, SailRestartsEarly,
-    SailStale, SailStartAt85, SailWindowFault, SailWindowFaultBefore, SailWindowFaultAfter
+    SailStale, SailStartAt85, SailWindowFault, SailWindowFaultBefore, SailWindowFaultAfter,
+    SailResumeAt60, SailResumeDelay, SailStopDelay,
+    SailStopInExtension, SailInterruptInExtension, SailResumeAt85, SailReadCrossesDeadline
 };
-_Static_assert(SailCycle == 104 && SailWindowFaultAfter == 136, "Update Sailing scenarios");
+_Static_assert(SailCycle == 104 && SailReadCrossesDeadline == 143, "Update Sailing scenarios");
 static bool stopped;
 static int seconds, lastWrite, readbacks;
 static bool windowOpen, sawStopped, sawResume;
@@ -97,7 +99,7 @@ void fixture_unlock(int fd) {
     locked = false;
 }
 void fixture_notice(int kind) {
-    CHECK(kind >= 0 && kind <= 4);
+    CHECK(kind >= 0 && kind <= 7);
     notices++;
     lastNotice = kind;
 }
@@ -138,6 +140,8 @@ int fixture_pump(int wait) {
     }
     if (scenario == SailStopBefore || (scenario == SailStopHolding && writes == 1 && sawStopped) ||
         (scenario == SailStopAfter && writes == 2)) stopped = true;
+    if (scenario == SailStopInExtension && writes == 2 && seconds >= lastWrite + 65) stopped = true;
+    if (scenario == SailInterruptInExtension && writes == 2 && seconds >= lastWrite + 65) interrupted = true;
     if (stopped) return 0;
     if (scenario == SailWindowFaultBefore && !writes) return 0;
     if (scenario == SailWindowFault && writes == 1 && sawStopped) return 0;
@@ -145,7 +149,8 @@ int fixture_pump(int wait) {
     return 1;
 }
 // The clock, battery and saved setting advance independently. Deliberately
-// exceed one minute before each threshold and delay physical state changes.
+// exceed the 60-second request window before each threshold and delay physical
+// state changes.
 int fixture_sample(void) {
     CHECK(locked && inlineReview == 3 && !cancels);
     snapshots++;
@@ -156,12 +161,21 @@ int fixture_sample(void) {
     }
     if (scenario == SailLostSample) return -1;
     if (writes == 1) {
-        if (seconds - lastWrite < 5 || scenario == SailStillCharging) return 128 + 85;
+        int delay = scenario == SailStopDelay ? 56 : 5;
+        if (seconds - lastWrite < delay || scenario == SailStillCharging) return 128 + 85;
         if (scenario == SailRestartsEarly && seconds - lastWrite >= 10) return 128 + 83;
         sawStopped = true;
         return seconds - lastWrite >= 80 ? 80 : 83;
     }
-    if (seconds - lastWrite < 10 || scenario == SailNoResume) return 80;
+    if (scenario == SailNoResume || scenario == SailStopInExtension ||
+        scenario == SailInterruptInExtension) return 80;
+    int delay = 10;
+    if (scenario == SailResumeDelay) delay = 56;
+    if (scenario == SailResumeAt60) delay = 60;
+    if (scenario == SailResumeAt85 || scenario == SailReadCrossesDeadline) delay = 85;
+    if (seconds - lastWrite < delay) return 80;
+    // A sample that began in time but returned at the deadline is too late.
+    if (scenario == SailReadCrossesDeadline) seconds += 5;
     sawResume = true;
     return 128 + 80;
 }
@@ -388,8 +402,24 @@ void fixture_finish(uint8_t code) {
         }
         CHECK(registers == 1 && cancels == 1 && !windowOpen && confirmations == 1);
         switch (scenario) {
-            case SailCycle: case SailStartAt85:
+            case SailCycle: case SailStartAt85: case SailResumeAt85:
+            case SailResumeAt60: case SailResumeDelay: case SailStopDelay:
                 CHECK(code == 8 && writes == 2 && sawStopped && sawResume && readbacks >= 2);
+                CHECK(notices == 1 && lastNotice == 5);
+                if (scenario == SailResumeAt60 || scenario == SailResumeDelay) CHECK(seconds == lastWrite + 60);
+                if (scenario == SailResumeAt85) CHECK(seconds == lastWrite + 85);
+                break;
+            case SailStopInExtension:
+                CHECK(code == 8 && writes == 2 && !sawResume && seconds == lastWrite + 65);
+                CHECK(notices == 1 && lastNotice == 1);
+                break;
+            case SailStillCharging:
+                CHECK(code == 1 && writes == 1 && seconds == lastWrite + 90);
+                CHECK(notices == 1 && lastNotice == 6);
+                break;
+            case SailInterruptInExtension:
+                CHECK(code == 1 && writes == 2 && !sawResume && seconds == lastWrite + 65);
+                CHECK(notices == 1 && lastNotice == 3);
                 break;
             case SailCancel: case SailStopBefore: case SailLateConfirm: case SailUpperGuardStop: case SailThresholdLost:
                 CHECK(!code && !writes);
@@ -412,8 +442,13 @@ void fixture_finish(uint8_t code) {
             case SailStopAfter:
                 CHECK(code == 8 && writes == 2 && !sawResume && readbacks >= 2);
                 break;
-            case SailSecondAmbiguous: case SailNoResume:
+            case SailSecondAmbiguous:
                 CHECK(code == 1 && writes == 2 && !sawResume);
+                break;
+            case SailNoResume: case SailReadCrossesDeadline:
+                CHECK(code == 1 && writes == 2 && seconds == lastWrite + 90);
+                CHECK(sawResume == (scenario == SailReadCrossesDeadline));
+                CHECK(notices == 1 && lastNotice == 7);
                 break;
             default:
                 CHECK(code == 1 && writes == 1);

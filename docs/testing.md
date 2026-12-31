@@ -90,6 +90,9 @@ Keep the Mac awake and supervised. Skip the test if prerequisites fail.
    normally. Check that Sailing stays active and Stop remains available.
    Look for a saved 80% limit at the upper crossing and charging stopped;
    then a saved 85% limit at the lower crossing and charging resumed.
+   Record distinct battery update times. Check whether Clot reports
+   completion when a status update arrives after the first 55 seconds.
+   Compare the final saved limit and registration on reopening.
    Stay connected. If the battery was already idle at 85%, record that
    separately. Only a transition from charging can demonstrate cutoff.
 3. In a separately approved cancellation case, Stop while holding 80%.

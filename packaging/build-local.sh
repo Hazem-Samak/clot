@@ -334,7 +334,7 @@ build_variant() {
             label="standard read-only app"; want_id=local.clot.menubar; want_version=0.4.0; want_build=4
             app="$REPO/build/Clot.app"; expect_limit=0; expect_registration=0; expect_icon=1 ;;
         popover)
-            label="Clot Preview"; want_id=local.clot.menubar.preview10; want_version=0.14.0; want_build=173
+            label="Clot Preview"; want_id=local.clot.menubar.preview10; want_version=0.14.0; want_build=174
             app="$REPO/build/Phase-10/Clot.app"; expect_limit=1; expect_registration=1; expect_icon=1 ;;
         *) die "unknown build variant: $1" ;;
     esac

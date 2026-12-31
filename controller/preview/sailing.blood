@@ -9,7 +9,9 @@ namespace limitpanel
 priv const SAIL_UPPER: u8 = 85u8
 priv const SAIL_LOWER: u8 = 80u8
 priv const SAIL_WINDOW_NS: u64 = 7_200_000_000_000u64
-priv const SAIL_SETTLE_NS: u64 = 60_000_000_000u64
+// macOS can take a minute to publish its next battery update. Leave time
+// for another five-second sample without extending the overall session.
+priv const SAIL_SETTLE_NS: u64 = 90_000_000_000u64
 priv const SAIL_SAMPLE_NS: u64 = 5_000_000_000u64
 priv const SAIL_STALE_GAP_NS: u64 = 15_000_000_000u64
 priv const SAIL_STOPPED_80_EXIT: u8 = 7u8
@@ -92,6 +94,11 @@ priv fn sail_abort(window: SailWindow, attempted: bool, reason: str) -> u8 needs
     if !attempted { return sail_no_change(window, reason) }
     let detail = "${reason} Check System Settings → Battery → Charging before making another change. Clot won’t retry."
     sail_finish(window, SAIL_UNCERTAIN_EXIT, "Check your charge limit", detail)
+}
+
+priv fn sail_timeout_reason(saved: u8) -> str {
+    let change = if saved == SAIL_LOWER { "stopped" } else { "resumed" }
+    "Clot verified a saved limit of ${saved}%, but couldn’t confirm that charging ${change} within 90 seconds."
 }
 
 priv fn sail_stop_now(window: SailWindow, has_written: bool, saved: u8, parent: i32, recent: HoldStart, watch: PanelWatch) -> u8 needs { DialogSys, PanelSys, SafetySys, PowerCheckSys, ProbeSys, std.Unsafe } {
@@ -278,7 +285,7 @@ priv fn run_sail(parent: i32, request: ReviewRequest, watch: PanelWatch) -> u8 n
         if !active { return sail_stop_now(window, wrote, saved, parent, now, watch) }
         let settling = phase == .SettleStopped || phase == .SettleResumed
         if settling && now.elapsed - settle_start >= SAIL_SETTLE_NS {
-            return sail_abort(window, true, "macOS didn’t report the expected charging state within one minute.")
+            return sail_abort(window, true, sail_timeout_reason(saved))
         }
         if now.elapsed - last_sample_at < SAIL_SAMPLE_NS { continue }
         if !session_safe(parent) || !host_supported() {
@@ -292,9 +299,11 @@ priv fn run_sail(parent: i32, request: ReviewRequest, watch: PanelWatch) -> u8 n
         }
         let after = hold_clock()
         if !sail_within_window(watch.started, after) || !sail_adjacent_ok(now, after) ||
-            after.elapsed - last_sample_at > SAIL_STALE_GAP_NS ||
-            (settling && after.elapsed - settle_start >= SAIL_SETTLE_NS) || !sail_watch_clear(watch) {
+            after.elapsed - last_sample_at > SAIL_STALE_GAP_NS || !sail_watch_clear(watch) {
             return sail_abort(window, wrote, "The charging check was interrupted or took too long.")
+        }
+        if settling && after.elapsed - settle_start >= SAIL_SETTLE_NS {
+            return sail_abort(window, true, sail_timeout_reason(saved))
         }
         if !sail_active(window, false) { return sail_stop_now(window, wrote, saved, parent, after, watch) }
         last_clock = after

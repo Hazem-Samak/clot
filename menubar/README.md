@@ -49,7 +49,9 @@ to verify the saved value before reconnecting power.
 
 On AC, a checked 85% setting can offer [one automatic Sailing cycle](../docs/charge-management.md#automatic-sailing-on-ac)
 between 80% and 85%. It may drain the battery while plugged in. Stop leaves
-the last limit saved. A complete cycle still needs supervised verification.
+the last limit saved. In a [supervised trial](../docs/charge-management.md#supervised-sailing-results)
+charging resumed at 80%, but Clot missed the confirmation. Check the saved
+value before responding to a warning.
 
 Preview also offers a guarded 80% → 85% review
 after charging has stopped at 80%. After saving 85% on AC, stay plugged

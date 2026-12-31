@@ -25,10 +25,11 @@ evidence for every target through it.
 
 ## Current work
 
-The [first supervised Sailing trial](charge-management.md#automatic-sailing-on-ac)
-confirmed the 85% → 80% change and ended early. Verify a complete
-[plugged-in cycle](testing.md#supervised-sailing-cycle), including the
-return to 85% and actual charging resumption.
+The [supervised Sailing trials](charge-management.md#supervised-sailing-results)
+confirmed both limit changes and charging resumption. Preview timed out
+before it detected the restart. Verify that the next
+[plugged-in cycle](testing.md#supervised-sailing-cycle) reports completion
+and passes the independent check on reopening.
 Check cancellation, interrupted requests and outside edits. A failure
 must leave the user in control. The
 [75% trial](charge-management.md#monitoring-75) used a separate writer;

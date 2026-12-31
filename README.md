@@ -91,7 +91,7 @@ After [saving a limit on battery](docs/charge-management.md#change-a-limit-on-ba
 
 If both checks agree and charging has stopped at a saved 80% limit on AC, the preview can offer **Check 80% → 85%…**. Allow ten seconds for the checks, then confirm or cancel. After saving 85%, stay plugged in and reopen Clot to finish verification. This changes the saved limit and still needs a live trial in this build. For other plugged-in edits, open **System Settings → Battery → Charging**. See [charging features and verification](docs/charge-management.md).
 
-With a checked 85% limit and the battery at 80–85% on AC, Preview can offer [one automatic Sailing cycle](docs/charge-management.md#automatic-sailing-on-ac). Starting it authorizes up to two saved-limit changes. It may drain the battery while plugged in. Stop leaves the last limit saved. The first supervised trial ended early at a saved limit of 80%. Automatic resumption is unverified.
+With a checked 85% limit and the battery at 80–85% on AC, Preview can offer [one automatic Sailing cycle](docs/charge-management.md#automatic-sailing-on-ac). Starting it authorizes up to two saved-limit changes. It may drain the battery while plugged in. Stop leaves the last limit saved. In a [supervised trial](docs/charge-management.md#supervised-sailing-results), charging resumed at 80%, but Preview timed out before it detected the restart.
 
 ## Choose your build
 

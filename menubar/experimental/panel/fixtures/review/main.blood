@@ -33,14 +33,22 @@ priv fn host_supported() -> bool { true }
 priv fn on_battery() -> bool needs { PowerCheckSys } { PowerCheckSys.battery() == 1 }
 priv fn start_dialog() -> bool { true }
 priv fn show_notice(title: str, detail: str) needs { DialogSys } {
-    if detail.contains("Stay on battery") {
+    if title == "Sailing cycle complete" && detail.contains("observed charging resume") {
+        DialogSys.notice(5)
+    } else if detail.contains("Stay on battery") {
         DialogSys.notice(2)
     } else if detail.contains("Reopen Clot on AC") {
         DialogSys.notice(1)
     } else if detail.contains("read back this setting") {
         DialogSys.notice(0)
     } else if title == "Check your charge limit" {
-        DialogSys.notice(3)
+        if detail.contains("90 seconds") && detail.contains("saved limit of 80%") && detail.contains("charging stopped") {
+            DialogSys.notice(6)
+        } else if detail.contains("90 seconds") && detail.contains("saved limit of 85%") && detail.contains("charging resumed") {
+            DialogSys.notice(7)
+        } else {
+            DialogSys.notice(3)
+        }
     } else if title == "Sailing stopped" && detail.contains("The Sailing window closed") {
         DialogSys.notice(4)
     }
@@ -104,7 +112,7 @@ pub fn main() -> u8 {
         }
         // Enter through the actual argument decoder, including malformed
         // requests that must fail before taking the lock or reading power.
-        for scenario in 104..137 {
+        for scenario in 104..144 {
             DialogSys.begin(scenario.to_i32(), 3)
             let .Some(code) = request_mode() else { return 3u8 }
             DialogSys.finish(code)
