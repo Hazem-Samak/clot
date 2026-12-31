@@ -1,0 +1,485 @@
+namespace clot_engine
+
+/// Per-backend runtime outcome table. Capability and intent rules are evaluated
+/// by the resolver; this table lets callers and tests simulate a higher-priority
+/// backend failing during apply so exact fallback ordering is exercised.
+@derive(Copy, Eq, Show)
+pub enum BackendAttempt {
+    Succeed,
+    Fail,
+}
+
+@derive(Copy, Eq, Show)
+pub struct BackendAttemptTable {
+    pub powerui: BackendAttempt,
+    pub goldengate: BackendAttempt,
+    pub tahoe: BackendAttempt,
+    pub preferences: BackendAttempt,
+}
+
+pub fn BackendAttemptTable.succeed_all() -> BackendAttemptTable {
+    BackendAttemptTable {
+        powerui: BackendAttempt.Succeed,
+        goldengate: BackendAttempt.Succeed,
+        tahoe: BackendAttempt.Succeed,
+        preferences: BackendAttempt.Succeed,
+    }
+}
+
+pub fn BackendAttemptTable.failing(
+    table: BackendAttemptTable,
+    kind: BackendKind,
+) -> BackendAttemptTable {
+    let next = table
+    match kind {
+        .PowerUI => next.powerui = BackendAttempt.Fail,
+        .GoldenGateSMC => next.goldengate = BackendAttempt.Fail,
+        .TahoeSMC => next.tahoe = BackendAttempt.Fail,
+        .Preferences => next.preferences = BackendAttempt.Fail,
+    }
+    next
+}
+
+priv fn attempt_succeeds(table: BackendAttemptTable, kind: BackendKind) -> bool {
+    match kind {
+        .PowerUI => table.powerui == BackendAttempt.Succeed,
+        .GoldenGateSMC => table.goldengate == BackendAttempt.Succeed,
+        .TahoeSMC => table.tahoe == BackendAttempt.Succeed,
+        .Preferences => table.preferences == BackendAttempt.Succeed,
+    }
+}
+
+/// Why a backend refused an intent before any runtime apply attempt.
+@derive(Copy, Eq, Show)
+pub enum BackendRefusal {
+    EditionBasic,
+    HelperNotConnected,
+    NotAvailable,
+    RequiresMacOS26,
+    TahoeMacOS27DischargeOnly,
+    PowerUIChargeBelow80,
+    PowerUIHoldOutOfRange,
+    PowerUIDischargeOutOfRange,
+    PowerUILimitOutOfRange,
+    InvalidTarget,
+    MissingSoc,
+}
+
+/// One step of the resolver trace, preserving exact registration and fallback
+/// ordering for diagnostics and tests.
+@derive(Copy, Eq, Show)
+pub enum BackendTrace {
+    EditionGated(BackendKind),
+    Unsupported(BackendKind, BackendRefusal),
+    RuntimeFailed(BackendKind),
+    Accepted(BackendKind),
+}
+
+@derive(Copy, Eq, Show)
+pub enum BackendEligibility {
+    Eligible { target: u8, quality: EnforcementQuality },
+    Unsupported { reason: BackendRefusal },
+}
+
+@derive(Eq, Show)
+pub enum ResolveOutcome {
+    Resolved {
+        backend: BackendKind,
+        quality: EnforcementQuality,
+        target: u8,
+        trace: Vec<BackendTrace>,
+    },
+    NoBackendAvailable {
+        intent: ChargeIntent,
+        trace: Vec<BackendTrace>,
+    },
+    AllBackendsFailed {
+        intent: ChargeIntent,
+        trace: Vec<BackendTrace>,
+    },
+}
+
+pub fn ResolveOutcome.is_resolved(outcome: ResolveOutcome) -> bool {
+    match outcome {
+        .Resolved { backend: _, quality: _, target: _, trace: _ } => true,
+        .NoBackendAvailable { intent: _, trace: _ } => false,
+        .AllBackendsFailed { intent: _, trace: _ } => false,
+    }
+}
+
+pub fn ResolveOutcome.backend(outcome: ResolveOutcome) -> Option<BackendKind> {
+    match outcome {
+        .Resolved { backend, quality: _, target: _, trace: _ } => .Some(backend),
+        .NoBackendAvailable { intent: _, trace: _ } => .None,
+        .AllBackendsFailed { intent: _, trace: _ } => .None,
+    }
+}
+
+pub fn ResolveOutcome.quality(outcome: ResolveOutcome) -> EnforcementQuality {
+    match outcome {
+        .Resolved { backend: _, quality, target: _, trace: _ } => quality,
+        .NoBackendAvailable { intent: _, trace: _ } => EnforcementQuality.None,
+        .AllBackendsFailed { intent: _, trace: _ } => EnforcementQuality.None,
+    }
+}
+
+pub fn ResolveOutcome.target(outcome: ResolveOutcome) -> Option<u8> {
+    match outcome {
+        .Resolved { backend: _, quality: _, target, trace: _ } => .Some(target),
+        .NoBackendAvailable { intent: _, trace: _ } => .None,
+        .AllBackendsFailed { intent: _, trace: _ } => .None,
+    }
+}
+
+pub fn ResolveOutcome.trace(outcome: ResolveOutcome) -> Vec<BackendTrace> {
+    match outcome {
+        .Resolved { backend: _, quality: _, target: _, trace } => trace.clone(),
+        .NoBackendAvailable { intent: _, trace } => trace.clone(),
+        .AllBackendsFailed { intent: _, trace } => trace.clone(),
+    }
+}
+
+pub fn backend_order() -> Vec<BackendKind> {
+    [
+        BackendKind.PowerUI,
+        BackendKind.GoldenGateSMC,
+        BackendKind.TahoeSMC,
+        BackendKind.Preferences,
+    ]
+}
+
+priv fn clamp_1_100(value: u8) -> u8 {
+    if value < 1u8 {
+        1u8
+    } else if value > 100u8 {
+        100u8
+    } else {
+        value
+    }
+}
+
+priv fn discharge_target(value: u8) -> u8 {
+    if value == 0u8 {
+        5u8
+    } else if value > 100u8 {
+        100u8
+    } else {
+        value
+    }
+}
+
+priv fn resolve_hold_target(
+    explicit: Option<u8>,
+    soc: Option<u8>,
+) -> Option<u8> {
+    match explicit {
+        .Some(target) => .Some(target),
+        .None => soc,
+    }
+}
+
+priv fn powerui_eligibility(
+    caps: BackendCapabilities,
+    obs: BatteryObservation,
+    intent: ChargeIntent,
+) -> BackendEligibility {
+    if caps.macos_major < 26u32 {
+        return BackendEligibility.Unsupported { reason: BackendRefusal.RequiresMacOS26 }
+    }
+    if !caps.powerui_available {
+        return BackendEligibility.Unsupported { reason: BackendRefusal.NotAvailable }
+    }
+    match intent {
+        .Charge { target } => {
+            if target < 80u8 {
+                return BackendEligibility.Unsupported {
+                    reason: BackendRefusal.PowerUIChargeBelow80,
+                }
+            }
+            if target > 100u8 {
+                return BackendEligibility.Unsupported {
+                    reason: BackendRefusal.PowerUILimitOutOfRange,
+                }
+            }
+            BackendEligibility.Eligible {
+                target,
+                quality: EnforcementQuality.HardwareVerified,
+            }
+        },
+        .Hold { target, sailing_lower: _ } => {
+            let .Some(effective) = resolve_hold_target(target, obs.soc) else {
+                return BackendEligibility.Unsupported { reason: BackendRefusal.MissingSoc }
+            }
+            if effective < 80u8 || effective > 100u8 {
+                return BackendEligibility.Unsupported {
+                    reason: BackendRefusal.PowerUIHoldOutOfRange,
+                }
+            }
+            BackendEligibility.Eligible {
+                target: effective,
+                quality: EnforcementQuality.HardwareVerified,
+            }
+        },
+        .Discharge { target } => {
+            if target < 80u8 || target > 100u8 {
+                return BackendEligibility.Unsupported {
+                    reason: BackendRefusal.PowerUIDischargeOutOfRange,
+                }
+            }
+            BackendEligibility.Eligible {
+                target,
+                quality: EnforcementQuality.HardwareVerified,
+            }
+        },
+        .Off => BackendEligibility.Eligible {
+            target: 100u8,
+            quality: EnforcementQuality.HardwareVerified,
+        },
+    }
+}
+
+priv fn goldengate_eligibility(
+    edition: Edition,
+    caps: BackendCapabilities,
+    obs: BatteryObservation,
+    intent: ChargeIntent,
+) -> BackendEligibility {
+    if edition == Edition.Basic {
+        return BackendEligibility.Unsupported { reason: BackendRefusal.EditionBasic }
+    }
+    if !caps.helper_connected {
+        return BackendEligibility.Unsupported { reason: BackendRefusal.HelperNotConnected }
+    }
+    if !caps.goldengate_available {
+        return BackendEligibility.Unsupported { reason: BackendRefusal.NotAvailable }
+    }
+    match intent {
+        .Charge { target } => BackendEligibility.Eligible {
+            target: clamp_1_100(target),
+            quality: EnforcementQuality.HardwareVerified,
+        },
+        .Hold { target, sailing_lower: _ } => {
+            let .Some(effective) = resolve_hold_target(target, obs.soc) else {
+                return BackendEligibility.Unsupported { reason: BackendRefusal.MissingSoc }
+            }
+            BackendEligibility.Eligible {
+                target: clamp_1_100(effective),
+                quality: EnforcementQuality.HardwareVerified,
+            }
+        },
+        .Discharge { target } => BackendEligibility.Eligible {
+            target: discharge_target(target),
+            quality: EnforcementQuality.HardwareVerified,
+        },
+        .Off => BackendEligibility.Eligible {
+            target: 100u8,
+            quality: EnforcementQuality.HardwareVerified,
+        },
+    }
+}
+
+priv fn tahoe_eligibility(
+    edition: Edition,
+    caps: BackendCapabilities,
+    obs: BatteryObservation,
+    intent: ChargeIntent,
+) -> BackendEligibility {
+    if edition == Edition.Basic {
+        return BackendEligibility.Unsupported { reason: BackendRefusal.EditionBasic }
+    }
+    if !caps.helper_connected {
+        return BackendEligibility.Unsupported { reason: BackendRefusal.HelperNotConnected }
+    }
+    if !caps.tahoe_available {
+        return BackendEligibility.Unsupported { reason: BackendRefusal.NotAvailable }
+    }
+    if caps.macos_major >= 27u32 {
+        match intent {
+            .Discharge { target } => BackendEligibility.Eligible {
+                target: discharge_target(target),
+                quality: EnforcementQuality.HardwareVerified,
+            },
+            .Charge { target: _ } | .Hold { target: _, sailing_lower: _ } | .Off => {
+                BackendEligibility.Unsupported {
+                    reason: BackendRefusal.TahoeMacOS27DischargeOnly,
+                }
+            },
+        }
+    } else {
+        match intent {
+            .Charge { target } => BackendEligibility.Eligible {
+                target: clamp_1_100(target),
+                quality: EnforcementQuality.HardwareVerified,
+            },
+            .Hold { target, sailing_lower: _ } => {
+                let .Some(effective) = resolve_hold_target(target, obs.soc) else {
+                    return BackendEligibility.Unsupported { reason: BackendRefusal.MissingSoc }
+                }
+                BackendEligibility.Eligible {
+                    target: clamp_1_100(effective),
+                    quality: EnforcementQuality.HardwareVerified,
+                }
+            },
+            .Discharge { target } => BackendEligibility.Eligible {
+                target: discharge_target(target),
+                quality: EnforcementQuality.HardwareVerified,
+            },
+            .Off => BackendEligibility.Eligible {
+                target: 100u8,
+                quality: EnforcementQuality.HardwareVerified,
+            },
+        }
+    }
+}
+
+priv fn preferences_eligibility(
+    edition: Edition,
+    caps: BackendCapabilities,
+    obs: BatteryObservation,
+    intent: ChargeIntent,
+) -> BackendEligibility {
+    if edition == Edition.Basic {
+        return BackendEligibility.Unsupported { reason: BackendRefusal.EditionBasic }
+    }
+    if !caps.helper_connected {
+        return BackendEligibility.Unsupported { reason: BackendRefusal.HelperNotConnected }
+    }
+    if !caps.preferences_available {
+        return BackendEligibility.Unsupported { reason: BackendRefusal.NotAvailable }
+    }
+    match intent {
+        .Charge { target } => BackendEligibility.Eligible {
+            target: clamp_1_100(target),
+            quality: EnforcementQuality.PreferenceUnverified,
+        },
+        .Hold { target, sailing_lower: _ } => {
+            let .Some(effective) = resolve_hold_target(target, obs.soc) else {
+                return BackendEligibility.Unsupported { reason: BackendRefusal.MissingSoc }
+            }
+            BackendEligibility.Eligible {
+                target: clamp_1_100(effective),
+                quality: EnforcementQuality.PreferenceUnverified,
+            }
+        },
+        .Discharge { target } => BackendEligibility.Eligible {
+            target: clamp_1_100(target),
+            quality: EnforcementQuality.PreferenceUnverified,
+        },
+        .Off => BackendEligibility.Eligible {
+            target: 100u8,
+            quality: EnforcementQuality.PreferenceUnverified,
+        },
+    }
+}
+
+/// Evaluate one backend's edition gate, capability gate and intent rules.
+pub fn backend_eligibility(
+    kind: BackendKind,
+    edition: Edition,
+    caps: BackendCapabilities,
+    obs: BatteryObservation,
+    intent: ChargeIntent,
+) -> BackendEligibility {
+    match kind {
+        .PowerUI => powerui_eligibility(caps, obs, intent),
+        .GoldenGateSMC => goldengate_eligibility(edition, caps, obs, intent),
+        .TahoeSMC => tahoe_eligibility(edition, caps, obs, intent),
+        .Preferences => preferences_eligibility(edition, caps, obs, intent),
+    }
+}
+
+/// Resolve an abstract intent in registration order:
+/// PowerUI -> GoldenGateSMC -> TahoeSMC -> Preferences.
+///
+/// Edition.Basic skips every helper-backed backend even when capability flags
+/// are set. A backend that refuses the intent is traced as Unsupported; a backend
+/// that is eligible but fails its runtime attempt is traced as RuntimeFailed and
+/// resolution continues to the next candidate.
+pub fn resolve_intent(
+    edition: Edition,
+    caps: BackendCapabilities,
+    obs: BatteryObservation,
+    intent: ChargeIntent,
+    attempts: BackendAttemptTable,
+) -> ResolveOutcome {
+    let trace: Vec<BackendTrace> = []
+    let any_eligible = false
+    let resolved: Option<ResolveOutcome> = .None
+    for kind in backend_order() {
+        if resolved.is_none() {
+            if edition == Edition.Basic && kind != BackendKind.PowerUI {
+                trace.push(BackendTrace.EditionGated(kind))
+            } else {
+                let eligibility = backend_eligibility(kind, edition, caps, obs, intent)
+                match eligibility {
+                    .Unsupported { reason } => {
+                        trace.push(BackendTrace.Unsupported(kind, reason))
+                    },
+                    .Eligible { target, quality } => {
+                        any_eligible = true
+                        if attempt_succeeds(attempts, kind) {
+                            trace.push(BackendTrace.Accepted(kind))
+                            resolved = .Some(ResolveOutcome.Resolved {
+                                backend: kind,
+                                quality,
+                                target,
+                                trace: trace.clone(),
+                            })
+                        } else {
+                            trace.push(BackendTrace.RuntimeFailed(kind))
+                        }
+                    },
+                }
+            }
+        }
+    }
+    match resolved {
+        .Some(outcome) => outcome,
+        .None => {
+            if any_eligible {
+                ResolveOutcome.AllBackendsFailed { intent, trace }
+            } else {
+                ResolveOutcome.NoBackendAvailable { intent, trace }
+            }
+        },
+    }
+}
+
+/// True when the edition and capabilities expose at least one backend that can
+/// enforce charge/hold limits below 80%. Basic never supports below 80.
+pub fn supports_below_80(edition: Edition, caps: BackendCapabilities) -> bool {
+    if edition == Edition.Basic {
+        return false
+    }
+    if !caps.helper_connected {
+        return false
+    }
+    caps.goldengate_available
+        || caps.preferences_available
+        || (caps.tahoe_available && caps.macos_major < 27u32)
+}
+
+/// Clamp a requested charge limit to 20..=100 and raise it to 80 when no eligible
+/// backend supports below-80 limits. The boolean reports whether clamping
+/// changed the requested value.
+pub fn effective_limit(
+    requested_limit: u8,
+    edition: Edition,
+    caps: BackendCapabilities,
+) -> (u8, bool) {
+    let limit = requested_limit
+    let clamped = false
+    if limit < 20u8 {
+        limit = 20u8
+        clamped = true
+    }
+    if limit > 100u8 {
+        limit = 100u8
+        clamped = true
+    }
+    if limit < 80u8 && !supports_below_80(edition, caps) {
+        limit = 80u8
+        clamped = true
+    }
+    (limit, clamped)
+}

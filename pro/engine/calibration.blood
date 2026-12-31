@@ -1,0 +1,292 @@
+namespace clot_engine
+
+pub const CALIBRATION_MIN_RESERVE: u8 = 15u8
+pub const CALIBRATION_MAX_RESERVE: u8 = 25u8
+pub const CALIBRATION_DEFAULT_RESERVE: u8 = 15u8
+pub const CALIBRATION_DEFAULT_HOLD_S: u64 = 3600u64
+pub const CALIBRATION_DEFAULT_STEP_TIMEOUT_S: u64 = 7200u64
+
+/// Automated calibration configuration. Reserve is bounded to 15..=25 percent.
+@derive(Copy, Eq, Show)
+pub struct CalibrationConfig {
+    pub reserve: u8,
+    pub hold_s: u64,
+    pub step_timeout_s: u64,
+}
+
+pub fn CalibrationConfig.default() -> CalibrationConfig {
+    CalibrationConfig {
+        reserve: CALIBRATION_DEFAULT_RESERVE,
+        hold_s: CALIBRATION_DEFAULT_HOLD_S,
+        step_timeout_s: CALIBRATION_DEFAULT_STEP_TIMEOUT_S,
+    }
+}
+
+pub fn CalibrationConfig.is_valid(config: CalibrationConfig) -> bool {
+    config.reserve >= CALIBRATION_MIN_RESERVE
+        && config.reserve <= CALIBRATION_MAX_RESERVE
+        && config.hold_s > 0u64
+        && config.step_timeout_s > 0u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum CalibrationStep {
+    Inactive,
+    ChargeToFull1,
+    DischargeToReserve,
+    ChargeToFull2,
+    HoldAtFull,
+    Complete,
+    Aborted,
+}
+
+@derive(Copy, Eq, Show)
+pub enum CalibrationAbortReason {
+    Cancelled,
+    Heat,
+    Unplugged,
+    StaleReading,
+    Asleep,
+    Timeout,
+    AppleCalibrationOverride,
+    Terminated,
+}
+
+/// Calibration run state. `saved_limit` is the charge limit restored on Complete
+/// or Aborted. Terminal states never emit another intent.
+@derive(Copy, Eq, Show)
+pub struct CalibrationState {
+    pub step: CalibrationStep,
+    pub saved_limit: u8,
+    pub config: CalibrationConfig,
+    pub step_started_s: u64,
+    pub abort_reason: Option<CalibrationAbortReason>,
+}
+
+pub fn CalibrationState.inactive() -> CalibrationState {
+    CalibrationState {
+        step: CalibrationStep.Inactive,
+        saved_limit: 100u8,
+        config: CalibrationConfig.default(),
+        step_started_s: 0u64,
+        abort_reason: .None,
+    }
+}
+
+pub fn CalibrationState.is_active(state: CalibrationState) -> bool {
+    state.step == CalibrationStep.ChargeToFull1
+        || state.step == CalibrationStep.DischargeToReserve
+        || state.step == CalibrationStep.ChargeToFull2
+        || state.step == CalibrationStep.HoldAtFull
+}
+
+pub fn CalibrationState.is_terminal(state: CalibrationState) -> bool {
+    state.step == CalibrationStep.Complete || state.step == CalibrationStep.Aborted
+}
+
+/// Explicit calibration input wrapping the shared observation plus cancellation
+/// and heat bounds supplied by the caller.
+@derive(Copy, Eq, Show)
+pub struct CalibrationInput {
+    pub obs: BatteryObservation,
+    pub cancelled: bool,
+    pub heat_enabled: bool,
+    pub max_temp_centi_c: i64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct CalibrationDecision {
+    pub state: CalibrationState,
+    pub intent: Option<ChargeIntent>,
+    pub restored_limit: Option<u8>,
+    pub completed: bool,
+}
+
+pub fn calibration_start(
+    saved_limit: u8,
+    config: CalibrationConfig,
+    now_s: u64,
+) -> CalibrationState {
+    let chosen = if CalibrationConfig.is_valid(config) {
+        config
+    } else {
+        CalibrationConfig.default()
+    }
+    CalibrationState {
+        step: CalibrationStep.ChargeToFull1,
+        saved_limit,
+        config: chosen,
+        step_started_s: now_s,
+        abort_reason: .None,
+    }
+}
+
+priv fn calibration_idle_decision(state: CalibrationState) -> CalibrationDecision {
+    CalibrationDecision {
+        state,
+        intent: .None,
+        restored_limit: .None,
+        completed: false,
+    }
+}
+
+priv fn calibration_abort(
+    state: CalibrationState,
+    reason: CalibrationAbortReason,
+) -> CalibrationDecision {
+    let next = state
+    next.step = CalibrationStep.Aborted
+    next.abort_reason = .Some(reason)
+    CalibrationDecision {
+        state: next,
+        intent: .None,
+        restored_limit: .Some(state.saved_limit),
+        completed: false,
+    }
+}
+
+pub fn calibration_cancel(state: CalibrationState) -> CalibrationDecision {
+    if !CalibrationState.is_active(state) {
+        return calibration_idle_decision(state)
+    }
+    calibration_abort(state, CalibrationAbortReason.Cancelled)
+}
+
+priv fn calibration_advance(
+    state: CalibrationState,
+    next_step: CalibrationStep,
+    now_s: u64,
+    intent: ChargeIntent,
+) -> CalibrationDecision {
+    let next = state
+    next.step = next_step
+    next.step_started_s = now_s
+    CalibrationDecision {
+        state: next,
+        intent: .Some(intent),
+        restored_limit: .None,
+        completed: false,
+    }
+}
+
+/// One pure calibration step. Emits Charge(100) -> Discharge(reserve) ->
+/// Charge(100) -> Hold(100) and restores saved_limit on Complete or Aborted.
+pub fn calibration_step(
+    state: CalibrationState,
+    input: CalibrationInput,
+) -> CalibrationDecision {
+    if !CalibrationState.is_active(state) {
+        return calibration_idle_decision(state)
+    }
+    let obs = input.obs
+    if input.cancelled {
+        return calibration_abort(state, CalibrationAbortReason.Cancelled)
+    }
+    if obs.apple_calibration_override {
+        return calibration_abort(state, CalibrationAbortReason.AppleCalibrationOverride)
+    }
+    if obs.stale {
+        return calibration_abort(state, CalibrationAbortReason.StaleReading)
+    }
+    if !obs.external_power {
+        return calibration_abort(state, CalibrationAbortReason.Unplugged)
+    }
+    if obs.asleep {
+        return calibration_abort(state, CalibrationAbortReason.Asleep)
+    }
+    if input.heat_enabled {
+        if obs.temp_centi_c is .Some(temp) {
+            if temp >= input.max_temp_centi_c {
+                return calibration_abort(state, CalibrationAbortReason.Heat)
+            }
+        }
+    }
+    let .Some(soc) = obs.soc else {
+        return calibration_abort(state, CalibrationAbortReason.StaleReading)
+    }
+    if soc > 100u8 {
+        return calibration_abort(state, CalibrationAbortReason.StaleReading)
+    }
+    if obs.now_s < state.step_started_s {
+        return calibration_abort(state, CalibrationAbortReason.StaleReading)
+    }
+    let elapsed = obs.now_s - state.step_started_s
+    match state.step {
+        .ChargeToFull1 => {
+            if elapsed >= state.config.step_timeout_s {
+                return calibration_abort(state, CalibrationAbortReason.Timeout)
+            }
+            if soc >= 100u8 {
+                return calibration_advance(
+                    state,
+                    CalibrationStep.DischargeToReserve,
+                    obs.now_s,
+                    ChargeIntent.Discharge { target: state.config.reserve },
+                )
+            }
+            CalibrationDecision {
+                state,
+                intent: .Some(ChargeIntent.Charge { target: 100u8 }),
+                restored_limit: .None,
+                completed: false,
+            }
+        },
+        .DischargeToReserve => {
+            if elapsed >= state.config.step_timeout_s {
+                return calibration_abort(state, CalibrationAbortReason.Timeout)
+            }
+            if soc <= state.config.reserve {
+                return calibration_advance(
+                    state,
+                    CalibrationStep.ChargeToFull2,
+                    obs.now_s,
+                    ChargeIntent.Charge { target: 100u8 },
+                )
+            }
+            CalibrationDecision {
+                state,
+                intent: .Some(ChargeIntent.Discharge { target: state.config.reserve }),
+                restored_limit: .None,
+                completed: false,
+            }
+        },
+        .ChargeToFull2 => {
+            if elapsed >= state.config.step_timeout_s {
+                return calibration_abort(state, CalibrationAbortReason.Timeout)
+            }
+            if soc >= 100u8 {
+                return calibration_advance(
+                    state,
+                    CalibrationStep.HoldAtFull,
+                    obs.now_s,
+                    ChargeIntent.Hold { target: .Some(100u8), sailing_lower: .None },
+                )
+            }
+            CalibrationDecision {
+                state,
+                intent: .Some(ChargeIntent.Charge { target: 100u8 }),
+                restored_limit: .None,
+                completed: false,
+            }
+        },
+        .HoldAtFull => {
+            if elapsed >= state.config.hold_s {
+                let next = state
+                next.step = CalibrationStep.Complete
+                return CalibrationDecision {
+                    state: next,
+                    intent: .None,
+                    restored_limit: .Some(state.saved_limit),
+                    completed: true,
+                }
+            }
+            CalibrationDecision {
+                state,
+                intent: .Some(ChargeIntent.Hold { target: .Some(100u8), sailing_lower: .None }),
+                restored_limit: .None,
+                completed: false,
+            }
+        },
+        .Inactive | .Complete | .Aborted => calibration_idle_decision(state),
+    }
+}

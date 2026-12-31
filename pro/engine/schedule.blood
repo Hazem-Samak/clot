@@ -1,0 +1,254 @@
+namespace clot_engine
+
+pub const SCHEDULE_MAX_RULES: u64 = 8u64
+pub const SCHEDULE_MINUTES_PER_DAY: u16 = 1440u16
+pub const SCHEDULE_MISMATCH_WINDOW_S: u64 = 600u64
+
+/// Weekday indices: 0 = Monday through 6 = Sunday. Bit 0 is Monday.
+pub const WEEKDAY_MONDAY: u8 = 0u8
+pub const WEEKDAY_TUESDAY: u8 = 1u8
+pub const WEEKDAY_WEDNESDAY: u8 = 2u8
+pub const WEEKDAY_THURSDAY: u8 = 3u8
+pub const WEEKDAY_FRIDAY: u8 = 4u8
+pub const WEEKDAY_SATURDAY: u8 = 5u8
+pub const WEEKDAY_SUNDAY: u8 = 6u8
+
+pub const WEEKDAY_MASK_DAILY: u8 = 0x7Fu8
+pub const WEEKDAY_MASK_WEEKDAYS: u8 = 0x1Fu8
+pub const WEEKDAY_MASK_WEEKENDS: u8 = 0x60u8
+
+pub fn weekday_bit(weekday: u8) -> u8 {
+    match weekday {
+        0 => 1u8,
+        1 => 2u8,
+        2 => 4u8,
+        3 => 8u8,
+        4 => 16u8,
+        5 => 32u8,
+        6 => 64u8,
+        _ => 0u8,
+    }
+}
+
+pub fn weekday_mask_contains(mask: u8, weekday: u8) -> bool {
+    let bit = weekday_bit(weekday)
+    bit != 0u8 && (mask & bit) != 0u8
+}
+
+/// Action a schedule rule applies to the StateManager. All actions map to pure
+/// engine events or configuration changes; nothing touches live hardware.
+@derive(Copy, Eq, Show)
+pub enum ScheduleAction {
+    SetLimit(u8),
+    StartTopUp,
+    StartDischarge(u8),
+    StartSailing(u8, u8),
+    DisableChargeLimit,
+    RestoreLimit,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ScheduleRule {
+    pub id: u32,
+    pub enabled: bool,
+    pub weekday_mask: u8,
+    pub minute_of_day: u16,
+    pub action: ScheduleAction,
+    pub skip_if_missed: bool,
+}
+
+pub fn ScheduleRule.new(
+    id: u32,
+    weekday_mask: u8,
+    minute_of_day: u16,
+    action: ScheduleAction,
+) -> ScheduleRule {
+    ScheduleRule {
+        id,
+        enabled: true,
+        weekday_mask,
+        minute_of_day,
+        action,
+        skip_if_missed: true,
+    }
+}
+
+pub fn ScheduleRule.enabled_with(rule: ScheduleRule, enabled: bool) -> ScheduleRule {
+    let next = rule
+    next.enabled = enabled
+    next
+}
+
+pub fn ScheduleRule.with_skip_if_missed(rule: ScheduleRule, skip: bool) -> ScheduleRule {
+    let next = rule
+    next.skip_if_missed = skip
+    next
+}
+
+@derive(Copy, Eq, Show)
+pub struct ScheduleFire {
+    pub rule_id: u32,
+    pub epoch_minute: u64,
+}
+
+/// Rules plus per-rule last-fired marks. Only the last occurrence per rule is
+/// retained, so replaying the same minute never fires twice.
+@derive(Eq, Show)
+pub struct ScheduleState {
+    pub rules: Vec<ScheduleRule>,
+    pub last_fired: Vec<ScheduleFire>,
+    pub last_epoch_minute: Option<u64>,
+}
+
+pub fn ScheduleState.empty() -> ScheduleState {
+    ScheduleState {
+        rules: [],
+        last_fired: [],
+        last_epoch_minute: .None,
+    }
+}
+
+priv fn schedule_has_rule(state: ScheduleState, id: u32) -> bool {
+    for i in 0..state.rules.len() {
+        if state.rules.get_cloned(i) is .Some(rule) {
+            if rule.id == id {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Add a rule when fewer than eight exist and the id is unique.
+pub fn ScheduleState.with_rule(state: ScheduleState, rule: ScheduleRule) -> ScheduleState {
+    if state.rules.len() >= SCHEDULE_MAX_RULES || schedule_has_rule(state, rule.id) {
+        return state.clone()
+    }
+    let next = state.clone()
+    next.rules.push(rule)
+    next
+}
+
+pub fn ScheduleState.remove_rule(state: ScheduleState, id: u32) -> ScheduleState {
+    let next = ScheduleState.empty()
+    next.last_epoch_minute = state.last_epoch_minute
+    for i in 0..state.rules.len() {
+        if state.rules.get_cloned(i) is .Some(rule) {
+            if rule.id != id {
+                next.rules.push(rule)
+            }
+        }
+    }
+    for i in 0..state.last_fired.len() {
+        if state.last_fired.get_cloned(i) is .Some(fire) {
+            if fire.rule_id != id {
+                next.last_fired.push(fire)
+            }
+        }
+    }
+    next
+}
+
+priv fn schedule_last_fired_at(state: ScheduleState, id: u32) -> Option<u64> {
+    for i in 0..state.last_fired.len() {
+        if state.last_fired.get_cloned(i) is .Some(fire) {
+            if fire.rule_id == id {
+                return .Some(fire.epoch_minute)
+            }
+        }
+    }
+    .None
+}
+
+priv fn schedule_mark_fired(
+    state: ScheduleState,
+    id: u32,
+    epoch_minute: u64,
+) -> ScheduleState {
+    let next = state.clone()
+    let updated: Vec<ScheduleFire> = []
+    let found = false
+    for i in 0..state.last_fired.len() {
+        if state.last_fired.get_cloned(i) is .Some(fire) {
+            if fire.rule_id == id {
+                updated.push(ScheduleFire { rule_id: id, epoch_minute })
+                found = true
+            } else {
+                updated.push(fire)
+            }
+        }
+    }
+    if !found {
+        updated.push(ScheduleFire { rule_id: id, epoch_minute })
+    }
+    next.last_fired = updated
+    next
+}
+
+/// Explicit local-time input for one schedule evaluation.
+@derive(Copy, Eq, Show)
+pub struct ScheduleInput {
+    pub now_epoch_minute: u64,
+    pub weekday: u8,
+    pub minute_of_day: u16,
+    pub woke_from_sleep: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ScheduleFired {
+    pub rule_id: u32,
+    pub action: ScheduleAction,
+    pub epoch_minute: u64,
+}
+
+@derive(Eq, Show)
+pub struct ScheduleDecision {
+    pub state: ScheduleState,
+    pub fired: Vec<ScheduleFired>,
+}
+
+/// Pure schedule evaluation. Fires each matching rule at most once per epoch
+/// minute. When skip_if_missed is set, a rule whose exact minute is reached on
+/// wake is consumed without firing so stale actions are never replayed.
+pub fn schedule_evaluate(
+    state: ScheduleState,
+    input: ScheduleInput,
+) -> ScheduleDecision {
+    if input.weekday > 6u8 || input.minute_of_day >= SCHEDULE_MINUTES_PER_DAY {
+        return ScheduleDecision { state: state.clone(), fired: [] }
+    }
+    if state.last_epoch_minute is .Some(last) {
+        if input.now_epoch_minute < last {
+            return ScheduleDecision { state: state.clone(), fired: [] }
+        }
+    }
+    let next = state.clone()
+    next.last_epoch_minute = .Some(input.now_epoch_minute)
+    let fired: Vec<ScheduleFired> = []
+    for i in 0..state.rules.len() {
+        if state.rules.get_cloned(i) is .Some(rule) {
+            if rule.enabled
+                && rule.minute_of_day == input.minute_of_day
+                && weekday_mask_contains(rule.weekday_mask, input.weekday)
+            {
+                let already = match schedule_last_fired_at(next, rule.id) {
+                    .Some(last) => last == input.now_epoch_minute,
+                    .None => false,
+                }
+                if !already {
+                    next = schedule_mark_fired(next, rule.id, input.now_epoch_minute)
+                    if input.woke_from_sleep && rule.skip_if_missed {
+                        // Consume the occurrence without replaying the action.
+                    } else {
+                        fired.push(ScheduleFired {
+                            rule_id: rule.id,
+                            action: rule.action,
+                            epoch_minute: input.now_epoch_minute,
+                        })
+                    }
+                }
+            }
+        }
+    }
+    ScheduleDecision { state: next, fired }
+}

@@ -1,0 +1,130 @@
+namespace clot_engine
+
+/// Product edition. Basic runs unprivileged with PowerUI only (80..=100).
+/// Pro enables the full helper-backed backend stack (20..=100).
+@derive(Copy, Eq, Show)
+pub enum Edition {
+    Basic,
+    Pro,
+}
+
+/// Abstract charging intent consumed by the backend resolver. Hold with no
+/// target resolves against the current state of charge; sailing_lower is
+/// metadata carried from the Sailing state only.
+@derive(Copy, Eq, Show)
+pub enum ChargeIntent {
+    Charge { target: u8 },
+    Hold { target: Option<u8>, sailing_lower: Option<u8> },
+    Discharge { target: u8 },
+    Off,
+}
+
+/// MagSafe LED presentation mode. The pure engine stores the preference only;
+/// no live hardware write happens here.
+@derive(Copy, Eq, Show)
+pub enum MagSafeLedMode {
+    Auto,
+    Green,
+    Amber,
+    Off,
+}
+
+/// Backend identities in registration order. Resolution iterates this order,
+/// not the display priorities from the reference report.
+@derive(Copy, Eq, Show)
+pub enum BackendKind {
+    PowerUI,
+    GoldenGateSMC,
+    TahoeSMC,
+    Preferences,
+}
+
+/// What a resolved intent actually proves. PreferenceUnverified means only the
+/// Apple MCL preference domain accepted the write; hardware enforcement is not
+/// verified.
+@derive(Copy, Eq, Show)
+pub enum EnforcementQuality {
+    HardwareVerified,
+    PreferenceUnverified,
+    None,
+}
+
+/// Environment capabilities observed by the caller. The engine never probes
+/// macOS, SMC or the helper itself.
+@derive(Copy, Eq, Show)
+pub struct BackendCapabilities {
+    pub macos_major: u32,
+    pub powerui_available: bool,
+    pub goldengate_available: bool,
+    pub tahoe_available: bool,
+    pub preferences_available: bool,
+    pub magsafe_led_available: bool,
+    pub helper_connected: bool,
+}
+
+/// No capabilities available.
+pub fn BackendCapabilities.empty() -> BackendCapabilities {
+    BackendCapabilities {
+        macos_major: 0u32,
+        powerui_available: false,
+        goldengate_available: false,
+        tahoe_available: false,
+        preferences_available: false,
+        magsafe_led_available: false,
+        helper_connected: false,
+    }
+}
+
+/// Clot Basic: unprivileged, PowerUI only, no helper.
+pub fn BackendCapabilities.basic(macos_major: u32) -> BackendCapabilities {
+    BackendCapabilities {
+        macos_major,
+        powerui_available: true,
+        goldengate_available: false,
+        tahoe_available: false,
+        preferences_available: false,
+        magsafe_led_available: false,
+        helper_connected: false,
+    }
+}
+
+/// Clot Pro with every backend and the helper connected.
+pub fn BackendCapabilities.pro(macos_major: u32) -> BackendCapabilities {
+    BackendCapabilities {
+        macos_major,
+        powerui_available: true,
+        goldengate_available: true,
+        tahoe_available: true,
+        preferences_available: true,
+        magsafe_led_available: true,
+        helper_connected: true,
+    }
+}
+
+/// One battery observation supplied by the caller. Every freshness, power,
+/// charging, thermal and override field is explicit synthetic input.
+@derive(Copy, Eq, Show)
+pub struct BatteryObservation {
+    pub now_s: u64,
+    pub soc: Option<u8>,
+    pub external_power: bool,
+    pub charging: bool,
+    pub temp_centi_c: Option<i64>,
+    pub stale: bool,
+    pub asleep: bool,
+    pub apple_calibration_override: bool,
+}
+
+/// Convenience observation for a plugged-in awake battery at a given level.
+pub fn BatteryObservation.plugged(now_s: u64, soc: u8) -> BatteryObservation {
+    BatteryObservation {
+        now_s,
+        soc: .Some(soc),
+        external_power: true,
+        charging: false,
+        temp_centi_c: .Some(3000i64),
+        stale: false,
+        asleep: false,
+        apple_calibration_override: false,
+    }
+}

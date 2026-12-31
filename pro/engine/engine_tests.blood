@@ -1,0 +1,1363 @@
+namespace clot_engine
+
+priv fn obs_at(now_s: u64, soc: u8) -> BatteryObservation {
+    BatteryObservation.plugged(now_s, soc)
+}
+
+priv fn caps_pro() -> BackendCapabilities {
+    BackendCapabilities.pro(27u32)
+}
+
+priv fn caps_pro26() -> BackendCapabilities {
+    BackendCapabilities.pro(26u32)
+}
+
+priv fn caps_basic() -> BackendCapabilities {
+    BackendCapabilities.basic(27u32)
+}
+
+priv fn step_obs(
+    state: EngineState,
+    config: EngineConfig,
+    obs: BatteryObservation,
+    caps: BackendCapabilities,
+) -> StepOutcome {
+    engine_step(state, config, EngineInput {
+        obs,
+        caps,
+        attempts: BackendAttemptTable.succeed_all(),
+        event: EngineEvent.None,
+    })
+}
+
+priv fn step_event(
+    state: EngineState,
+    config: EngineConfig,
+    obs: BatteryObservation,
+    caps: BackendCapabilities,
+    event: EngineEvent,
+) -> StepOutcome {
+    engine_step(state, config, EngineInput {
+        obs,
+        caps,
+        attempts: BackendAttemptTable.succeed_all(),
+        event,
+    })
+}
+
+priv fn step_attempts(
+    state: EngineState,
+    config: EngineConfig,
+    obs: BatteryObservation,
+    caps: BackendCapabilities,
+    attempts: BackendAttemptTable,
+) -> StepOutcome {
+    engine_step(state, config, EngineInput {
+        obs,
+        caps,
+        attempts,
+        event: EngineEvent.None,
+    })
+}
+
+priv fn res_backend(outcome: StepOutcome) -> Option<BackendKind> {
+    match outcome.resolution.clone() {
+        .Some(res) => ResolveOutcome.backend(res),
+        .None => .None,
+    }
+}
+
+priv fn res_quality(outcome: StepOutcome) -> EnforcementQuality {
+    match outcome.resolution.clone() {
+        .Some(res) => ResolveOutcome.quality(res),
+        .None => EnforcementQuality.None,
+    }
+}
+
+priv fn res_target(outcome: StepOutcome) -> Option<u8> {
+    match outcome.resolution.clone() {
+        .Some(res) => ResolveOutcome.target(res),
+        .None => .None,
+    }
+}
+
+priv fn res_resolved(outcome: StepOutcome) -> bool {
+    match outcome.resolution.clone() {
+        .Some(res) => ResolveOutcome.is_resolved(res),
+        .None => false,
+    }
+}
+
+priv fn res_trace(outcome: StepOutcome) -> Vec<BackendTrace> {
+    match outcome.resolution.clone() {
+        .Some(res) => ResolveOutcome.trace(res),
+        .None => [],
+    }
+}
+
+test "scenario 1 heat protection holds at 65 with golden gate and preferences fallback" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 85u8
+    let obs = obs_at(0u64, 65u8)
+    obs.temp_centi_c = .Some(3600i64)
+    let first = step_obs(EngineState.initial(cfg), cfg, obs, caps)
+    assert first.state == ChargeModeState.HeatProtect
+    assert first.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert res_backend(first) == .Some(BackendKind.GoldenGateSMC)
+    assert res_quality(first) == EnforcementQuality.HardwareVerified
+    assert res_target(first) == .Some(65u8)
+    let trace = res_trace(first)
+    assert trace.len() == 2u64
+    assert trace.get_cloned(0u64) == .Some(BackendTrace.Unsupported(
+        BackendKind.PowerUI,
+        BackendRefusal.PowerUIHoldOutOfRange,
+    ))
+    assert trace.get_cloned(1u64) == .Some(BackendTrace.Accepted(BackendKind.GoldenGateSMC))
+    assert first.config.charge_limit == 85u8
+
+    let fallback_attempts = BackendAttemptTable.succeed_all().failing(
+        BackendKind.GoldenGateSMC,
+    )
+    let fallback = step_attempts(
+        EngineState.initial(cfg),
+        cfg,
+        obs,
+        caps,
+        fallback_attempts,
+    )
+    assert fallback.state == ChargeModeState.HeatProtect
+    assert res_backend(fallback) == .Some(BackendKind.Preferences)
+    assert res_quality(fallback) == EnforcementQuality.PreferenceUnverified
+    assert res_target(fallback) == .Some(65u8)
+    let fallback_trace = res_trace(fallback)
+    assert fallback_trace.get_cloned(1u64) == .Some(BackendTrace.RuntimeFailed(
+        BackendKind.GoldenGateSMC,
+    ))
+    assert fallback_trace.get_cloned(2u64) == .Some(BackendTrace.Unsupported(
+        BackendKind.TahoeSMC,
+        BackendRefusal.TahoeMacOS27DischargeOnly,
+    ))
+    assert fallback_trace.get_cloned(3u64) == .Some(BackendTrace.Accepted(
+        BackendKind.Preferences,
+    ))
+}
+
+test "scenario 1 heat hysteresis safety floor and missing temperature" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 85u8
+    let hot = obs_at(0u64, 65u8)
+    hot.temp_centi_c = .Some(3600i64)
+    let entered = step_obs(EngineState.initial(cfg), cfg, hot, caps)
+    assert entered.state == ChargeModeState.HeatProtect
+    assert entered.engine.heat_start_s == .Some(0u64)
+
+    let cool_early = obs_at(100u64, 65u8)
+    cool_early.temp_centi_c = .Some(3000i64)
+    let still_hot = step_obs(entered.engine.clone(), cfg, cool_early, caps)
+    assert still_hot.state == ChargeModeState.HeatProtect
+    assert still_hot.engine.heat_start_s == .Some(0u64)
+
+    let missing = obs_at(1000u64, 65u8)
+    missing.temp_centi_c = .None
+    let no_release = step_obs(still_hot.engine.clone(), cfg, missing, caps)
+    assert no_release.state == ChargeModeState.HeatProtect
+
+    let cool_exact = obs_at(288u64, 65u8)
+    cool_exact.temp_centi_c = .Some(3499i64)
+    let released = step_obs(still_hot.engine.clone(), cfg, cool_exact, caps)
+    assert released.state == ChargeModeState.Charging
+    assert released.intent == .Some(ChargeIntent.Charge { target: 85u8 })
+    assert res_backend(released) == .Some(BackendKind.PowerUI)
+    assert released.engine.heat_start_s == .None
+
+    let floor_obs = obs_at(0u64, 14u8)
+    floor_obs.temp_centi_c = .Some(4000i64)
+    let floor = step_obs(EngineState.initial(cfg), cfg, floor_obs, caps)
+    assert floor.state == ChargeModeState.Charging
+    assert floor.intent == .Some(ChargeIntent.Charge { target: 85u8 })
+    assert res_backend(floor) == .Some(BackendKind.PowerUI)
+
+    let at_limit = obs_at(0u64, 90u8)
+    at_limit.temp_centi_c = .Some(3600i64)
+    let hot_above = step_obs(EngineState.initial(cfg), cfg, at_limit, caps)
+    assert hot_above.state == ChargeModeState.HeatProtect
+    let cooled_above = obs_at(288u64, 90u8)
+    cooled_above.temp_centi_c = .Some(3000i64)
+    let paused = step_obs(hot_above.engine.clone(), cfg, cooled_above, caps)
+    assert paused.state == ChargeModeState.Pause
+    assert paused.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+}
+
+test "scenario 2 sailing band at 78 with limit 80 delta 5" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+    cfg.sailing_enabled = true
+    cfg.sailing_delta = 5u8
+    let at_78 = obs_at(0u64, 78u8)
+    let sailing = step_obs(EngineState.initial(cfg), cfg, at_78, caps)
+    assert sailing.state == ChargeModeState.Sailing
+    assert sailing.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .Some(75u8),
+    })
+    assert res_backend(sailing) == .Some(BackendKind.GoldenGateSMC)
+    assert res_target(sailing) == .Some(78u8)
+
+    let at_75 = obs_at(10u64, 75u8)
+    let lower = step_obs(sailing.engine.clone(), cfg, at_75, caps)
+    assert lower.state == ChargeModeState.Pause
+    assert lower.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert res_backend(lower) == .Some(BackendKind.GoldenGateSMC)
+
+    let resume = step_obs(lower.engine.clone(), cfg, at_75, caps)
+    assert resume.state == ChargeModeState.Charging
+    assert resume.intent == .Some(ChargeIntent.Charge { target: 80u8 })
+    assert res_backend(resume) == .Some(BackendKind.PowerUI)
+
+    let at_19 = obs_at(20u64, 19u8)
+    let low = step_obs(sailing.engine.clone(), cfg, at_19, caps)
+    assert low.state == ChargeModeState.Charging
+    assert low.intent == .Some(ChargeIntent.Charge { target: 80u8 })
+
+    let cfg_auto = cfg
+    cfg_auto.automatic_discharge = true
+    let at_90 = obs_at(30u64, 90u8)
+    let discharge = step_obs(sailing.engine.clone(), cfg_auto, at_90, caps)
+    assert discharge.state == ChargeModeState.Discharging
+    assert discharge.intent == .Some(ChargeIntent.Discharge { target: 80u8 })
+    assert res_backend(discharge) == .Some(BackendKind.PowerUI)
+
+    let at_90_no_auto = obs_at(30u64, 90u8)
+    let paused = step_obs(sailing.engine.clone(), cfg, at_90_no_auto, caps)
+    assert paused.state == ChargeModeState.Pause
+
+    assert sailing_lower_bound(80u8, 5u8) == 75u8
+    assert sailing_lower_bound(22u8, 5u8) == 20u8
+    assert sailing_lower_bound(80u8, 200u8) == 20u8
+}
+
+test "scenario 3 discharge from 90 to 70 fallback order and target completion" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+    let obs = obs_at(0u64, 90u8)
+    let start = step_event(
+        EngineState.initial(cfg),
+        cfg,
+        obs,
+        caps,
+        EngineEvent.StartDischarge(70u8),
+    )
+    assert start.state == ChargeModeState.Discharging
+    assert start.intent == .Some(ChargeIntent.Discharge { target: 70u8 })
+    assert res_backend(start) == .Some(BackendKind.GoldenGateSMC)
+    assert res_quality(start) == EnforcementQuality.HardwareVerified
+    let trace = res_trace(start)
+    assert trace.get_cloned(0u64) == .Some(BackendTrace.Unsupported(
+        BackendKind.PowerUI,
+        BackendRefusal.PowerUIDischargeOutOfRange,
+    ))
+
+    let golden_fail = BackendAttemptTable.succeed_all().failing(
+        BackendKind.GoldenGateSMC,
+    )
+    let tahoe = step_attempts(
+        start.engine.clone(),
+        cfg,
+        obs,
+        caps,
+        golden_fail,
+    )
+    assert tahoe.state == ChargeModeState.Discharging
+    assert res_backend(tahoe) == .Some(BackendKind.TahoeSMC)
+    assert res_quality(tahoe) == EnforcementQuality.HardwareVerified
+
+    let both_fail = golden_fail.failing(BackendKind.TahoeSMC)
+    let preferences = step_attempts(
+        start.engine.clone(),
+        cfg,
+        obs,
+        caps,
+        both_fail,
+    )
+    assert preferences.state == ChargeModeState.Discharging
+    assert res_backend(preferences) == .Some(BackendKind.Preferences)
+    assert res_quality(preferences) == EnforcementQuality.PreferenceUnverified
+
+    let all_fail = both_fail.failing(BackendKind.Preferences)
+    let failed = step_attempts(start.engine.clone(), cfg, obs, caps, all_fail)
+    assert failed.state == ChargeModeState.Discharging
+    assert failed.intent == .Some(ChargeIntent.Discharge { target: 70u8 })
+    assert !res_resolved(failed)
+    match failed.resolution.clone() {
+        .Some(ResolveOutcome.AllBackendsFailed { intent: _, trace: _ }) => {},
+        _ => assert false,
+    }
+
+    let reached = obs_at(10u64, 70u8)
+    let paused = step_obs(start.engine.clone(), cfg, reached, caps)
+    assert paused.state == ChargeModeState.Pause
+    assert paused.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert paused.engine.manual_discharge_target == .None
+
+    let floor_obs = obs_at(20u64, 30u8)
+    let floor = step_event(
+        EngineState.initial(cfg),
+        cfg,
+        floor_obs,
+        caps,
+        EngineEvent.StartDischarge(10u8),
+    )
+    assert floor.state == ChargeModeState.Discharging
+    assert floor.intent == .Some(ChargeIntent.Discharge { target: 15u8 })
+
+    let at_floor = obs_at(30u64, 15u8)
+    let floor_paused = step_obs(floor.engine.clone(), cfg, at_floor, caps)
+    assert floor_paused.state == ChargeModeState.Pause
+    assert floor_paused.engine.manual_discharge_target == .None
+}
+
+test "scenario 4 topup to 100 and termination restores saved limit" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+    let start = step_event(
+        EngineState.initial(cfg),
+        cfg,
+        obs_at(0u64, 60u8),
+        caps,
+        EngineEvent.StartTopup,
+    )
+    assert start.state == ChargeModeState.Topup
+    assert start.intent == .Some(ChargeIntent.Charge { target: 100u8 })
+    assert res_backend(start) == .Some(BackendKind.PowerUI)
+    assert res_quality(start) == EnforcementQuality.HardwareVerified
+
+    let full = step_obs(start.engine.clone(), cfg, obs_at(10u64, 100u8), caps)
+    assert full.engine.topup_active == false
+    assert full.engine.topup_reached_100 == true
+    assert full.state == ChargeModeState.Pause
+    assert full.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+
+    let topup_again = step_event(
+        full.engine.clone(),
+        full.config,
+        obs_at(20u64, 90u8),
+        caps,
+        EngineEvent.StartTopup,
+    )
+    assert topup_again.engine.topup_active == true
+    assert topup_again.engine.topup_reached_100 == false
+
+    let terminated = on_terminate(
+        topup_again.engine.clone(),
+        topup_again.config,
+        obs_at(30u64, 90u8),
+        caps,
+        BackendAttemptTable.succeed_all(),
+    )
+    assert terminated.engine.topup_active == false
+    assert terminated.engine.topup_reached_100 == false
+    assert terminated.engine.manual_discharge_target == .None
+    assert terminated.config.charge_limit == 80u8
+    assert terminated.state == ChargeModeState.Idle
+    assert terminated.intent == .Some(ChargeIntent.Charge { target: 80u8 })
+    assert res_backend(terminated) == .Some(BackendKind.PowerUI)
+    assert res_target(terminated) == .Some(80u8)
+    assert !CalibrationState.is_active(terminated.engine.calibration)
+}
+
+test "scenario 5 all backends fail mismatch detector and below 80 clamp" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 85u8
+    let hot = obs_at(0u64, 65u8)
+    hot.temp_centi_c = .Some(3600i64)
+    let all_fail = BackendAttemptTable.succeed_all()
+        .failing(BackendKind.GoldenGateSMC)
+        .failing(BackendKind.TahoeSMC)
+        .failing(BackendKind.Preferences)
+    let failed = step_attempts(EngineState.initial(cfg), cfg, hot, caps, all_fail)
+    assert failed.state == ChargeModeState.HeatProtect
+    assert !res_resolved(failed)
+    match failed.resolution.clone() {
+        .Some(ResolveOutcome.AllBackendsFailed { intent: _, trace: _ }) => {},
+        _ => assert false,
+    }
+
+    let basic_caps = BackendCapabilities.pro(27u32)
+    let basic_cfg = EngineConfig.default(Edition.Basic)
+    basic_cfg.charge_limit = 60u8
+    let clamped = step_obs(
+        EngineState.initial(basic_cfg),
+        basic_cfg,
+        obs_at(0u64, 70u8),
+        basic_caps,
+    )
+    assert clamped.effective_limit == 80u8
+    assert clamped.limit_clamped_to_80 == true
+    assert clamped.config.charge_limit == 80u8
+    assert clamped.state == ChargeModeState.Charging
+    assert clamped.intent == .Some(ChargeIntent.Charge { target: 80u8 })
+    assert res_backend(clamped) == .Some(BackendKind.PowerUI)
+
+    let basic_hold = obs_at(0u64, 65u8)
+    basic_hold.temp_centi_c = .Some(3600i64)
+    let no_backend = step_obs(
+        EngineState.initial(basic_cfg),
+        basic_cfg,
+        basic_hold,
+        basic_caps,
+    )
+    assert !res_resolved(no_backend)
+    match no_backend.resolution.clone() {
+        .Some(ResolveOutcome.NoBackendAvailable { intent: _, trace }) => {
+            assert trace.len() == 4u64
+            assert trace.get_cloned(1u64) == .Some(BackendTrace.EditionGated(
+                BackendKind.GoldenGateSMC,
+            ))
+            assert trace.get_cloned(2u64) == .Some(BackendTrace.EditionGated(
+                BackendKind.TahoeSMC,
+            ))
+            assert trace.get_cloned(3u64) == .Some(BackendTrace.EditionGated(
+                BackendKind.Preferences,
+            ))
+        },
+        _ => assert false,
+    }
+
+    let mismatch_cfg = EngineConfig.default(Edition.Pro)
+    mismatch_cfg.charge_limit = 80u8
+    let mut_state = EngineState.initial(mismatch_cfg)
+    for i in 0..40u64 {
+        let at = obs_at(i, 85u8)
+        at.charging = true
+        let outcome = step_obs(mut_state.clone(), mismatch_cfg, at, caps)
+        if i < 4u64 {
+            assert outcome.reexecute == false
+            assert outcome.mismatch_storm == false
+        }
+        if i == 4u64 {
+            assert outcome.reexecute == true
+            assert outcome.engine.state_mismatches == 5u32
+            assert outcome.engine.reexecute_requested == true
+        }
+        if i == 39u64 {
+            assert outcome.mismatch_storm == true
+            assert outcome.engine.mismatch_storm_alert == true
+            assert outcome.engine.charging_mismatches == 0u32
+        }
+        mut_state = outcome.engine.clone()
+    }
+
+    let matching_obs = obs_at(100u64, 85u8)
+    matching_obs.charging = false
+    let matched = step_obs(mut_state.clone(), mismatch_cfg, matching_obs, caps)
+    assert matched.reexecute == false
+    assert matched.engine.state_mismatches == 0u32
+    assert matched.engine.reexecute_requested == false
+
+    assert effective_limit(60u8, Edition.Basic, caps) == (80u8, true)
+    assert effective_limit(60u8, Edition.Pro, caps) == (60u8, false)
+    assert effective_limit(10u8, Edition.Pro, caps) == (20u8, true)
+    assert effective_limit(120u8, Edition.Pro, caps) == (100u8, true)
+    let disconnected = caps
+    disconnected.helper_connected = false
+    assert effective_limit(60u8, Edition.Pro, disconnected) == (80u8, true)
+    assert supports_below_80(Edition.Basic, caps) == false
+    assert supports_below_80(Edition.Pro, caps) == true
+    assert supports_below_80(Edition.Pro, disconnected) == false
+}
+
+test "basic edition never selects helper backends and clamps below 80" {
+    let caps = BackendCapabilities.pro(27u32)
+    let cfg = EngineConfig.default(Edition.Basic)
+    cfg.charge_limit = 75u8
+    let outcome = step_obs(
+        EngineState.initial(cfg),
+        cfg,
+        obs_at(0u64, 70u8),
+        caps,
+    )
+    assert outcome.effective_limit == 80u8
+    assert outcome.limit_clamped_to_80 == true
+    assert outcome.state == ChargeModeState.Charging
+    assert outcome.intent == .Some(ChargeIntent.Charge { target: 80u8 })
+    assert res_backend(outcome) == .Some(BackendKind.PowerUI)
+    assert res_quality(outcome) == EnforcementQuality.HardwareVerified
+
+    let hold_cfg = EngineConfig.default(Edition.Basic)
+    hold_cfg.charge_limit = 85u8
+    let hot = obs_at(0u64, 65u8)
+    hot.temp_centi_c = .Some(3600i64)
+    let hold = step_obs(
+        EngineState.initial(hold_cfg),
+        hold_cfg,
+        hot,
+        caps,
+    )
+    assert hold.state == ChargeModeState.HeatProtect
+    assert !res_resolved(hold)
+    let trace = res_trace(hold)
+    assert trace.get_cloned(0u64) == .Some(BackendTrace.Unsupported(
+        BackendKind.PowerUI,
+        BackendRefusal.PowerUIHoldOutOfRange,
+    ))
+    assert trace.get_cloned(1u64) == .Some(BackendTrace.EditionGated(
+        BackendKind.GoldenGateSMC,
+    ))
+    assert trace.get_cloned(2u64) == .Some(BackendTrace.EditionGated(
+        BackendKind.TahoeSMC,
+    ))
+    assert trace.get_cloned(3u64) == .Some(BackendTrace.EditionGated(
+        BackendKind.Preferences,
+    ))
+
+    let direct = backend_eligibility(
+        BackendKind.GoldenGateSMC,
+        Edition.Basic,
+        caps,
+        obs_at(0u64, 65u8),
+        ChargeIntent.Hold { target: .None, sailing_lower: .None },
+    )
+    assert direct == BackendEligibility.Unsupported { reason: BackendRefusal.EditionBasic }
+    let prefs = backend_eligibility(
+        BackendKind.Preferences,
+        Edition.Basic,
+        caps,
+        obs_at(0u64, 65u8),
+        ChargeIntent.Charge { target: 65u8 },
+    )
+    assert prefs == BackendEligibility.Unsupported { reason: BackendRefusal.EditionBasic }
+}
+
+test "basic edition handles 80 to 100 charge sailing topup and schedules" {
+    let caps = caps_basic()
+    let cfg = EngineConfig.default(Edition.Basic)
+    cfg.charge_limit = 90u8
+    let charging = step_obs(
+        EngineState.initial(cfg),
+        cfg,
+        obs_at(0u64, 85u8),
+        caps,
+    )
+    assert charging.state == ChargeModeState.Charging
+    assert charging.intent == .Some(ChargeIntent.Charge { target: 90u8 })
+    assert res_backend(charging) == .Some(BackendKind.PowerUI)
+
+    let sailing_cfg = EngineConfig.default(Edition.Basic)
+    sailing_cfg.charge_limit = 90u8
+    sailing_cfg.sailing_enabled = true
+    sailing_cfg.sailing_delta = 5u8
+    let sailing = step_obs(
+        EngineState.initial(sailing_cfg),
+        sailing_cfg,
+        obs_at(10u64, 88u8),
+        caps,
+    )
+    assert sailing.state == ChargeModeState.Sailing
+    assert sailing.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .Some(85u8),
+    })
+    assert res_backend(sailing) == .Some(BackendKind.PowerUI)
+    assert res_quality(sailing) == EnforcementQuality.HardwareVerified
+
+    let topup_cfg = EngineConfig.default(Edition.Basic)
+    topup_cfg.charge_limit = 80u8
+    let topup = step_event(
+        EngineState.initial(topup_cfg),
+        topup_cfg,
+        obs_at(20u64, 60u8),
+        caps,
+        EngineEvent.StartTopup,
+    )
+    assert topup.state == ChargeModeState.Topup
+    assert topup.intent == .Some(ChargeIntent.Charge { target: 100u8 })
+    assert res_backend(topup) == .Some(BackendKind.PowerUI)
+
+    let sched_cfg = EngineConfig.default(Edition.Basic)
+    sched_cfg.charge_limit = 80u8
+    let scheduled = step_event(
+        EngineState.initial(sched_cfg),
+        sched_cfg,
+        obs_at(30u64, 82u8),
+        caps,
+        EngineEvent.ApplyScheduleAction(ScheduleAction.SetLimit(85u8)),
+    )
+    assert scheduled.config.charge_limit == 85u8
+    assert scheduled.state == ChargeModeState.Charging
+    assert scheduled.intent == .Some(ChargeIntent.Charge { target: 85u8 })
+    assert res_backend(scheduled) == .Some(BackendKind.PowerUI)
+
+    let clamped_sched = step_event(
+        EngineState.initial(sched_cfg),
+        sched_cfg,
+        obs_at(40u64, 78u8),
+        caps,
+        EngineEvent.ApplyScheduleAction(ScheduleAction.SetLimit(60u8)),
+    )
+    assert clamped_sched.config.charge_limit == 80u8
+    assert clamped_sched.limit_clamped_to_80 == true
+    assert clamped_sched.intent == .Some(ChargeIntent.Charge { target: 80u8 })
+}
+
+test "tahoe smc macos 26 supports all intents and macos 27 only discharge" {
+    let caps26 = caps_pro26()
+    let caps27 = caps_pro()
+    let obs = obs_at(0u64, 65u8)
+    let hold = ChargeIntent.Hold { target: .None, sailing_lower: .None }
+    let charge = ChargeIntent.Charge { target: 70u8 }
+    let discharge = ChargeIntent.Discharge { target: 70u8 }
+    let off = ChargeIntent.Off
+
+    let charge26 = backend_eligibility(
+        BackendKind.TahoeSMC,
+        Edition.Pro,
+        caps26,
+        obs,
+        charge,
+    )
+    assert charge26 == BackendEligibility.Eligible {
+        target: 70u8,
+        quality: EnforcementQuality.HardwareVerified,
+    }
+    let hold26 = backend_eligibility(
+        BackendKind.TahoeSMC,
+        Edition.Pro,
+        caps26,
+        obs,
+        hold,
+    )
+    assert hold26 == BackendEligibility.Eligible {
+        target: 65u8,
+        quality: EnforcementQuality.HardwareVerified,
+    }
+    let discharge26 = backend_eligibility(
+        BackendKind.TahoeSMC,
+        Edition.Pro,
+        caps26,
+        obs,
+        discharge,
+    )
+    assert discharge26 == BackendEligibility.Eligible {
+        target: 70u8,
+        quality: EnforcementQuality.HardwareVerified,
+    }
+    let off26 = backend_eligibility(
+        BackendKind.TahoeSMC,
+        Edition.Pro,
+        caps26,
+        obs,
+        off,
+    )
+    assert off26 == BackendEligibility.Eligible {
+        target: 100u8,
+        quality: EnforcementQuality.HardwareVerified,
+    }
+
+    let discharge27 = backend_eligibility(
+        BackendKind.TahoeSMC,
+        Edition.Pro,
+        caps27,
+        obs,
+        discharge,
+    )
+    assert discharge27 == BackendEligibility.Eligible {
+        target: 70u8,
+        quality: EnforcementQuality.HardwareVerified,
+    }
+    let charge27 = backend_eligibility(
+        BackendKind.TahoeSMC,
+        Edition.Pro,
+        caps27,
+        obs,
+        charge,
+    )
+    assert charge27 == BackendEligibility.Unsupported {
+        reason: BackendRefusal.TahoeMacOS27DischargeOnly,
+    }
+    let hold27 = backend_eligibility(
+        BackendKind.TahoeSMC,
+        Edition.Pro,
+        caps27,
+        obs,
+        hold,
+    )
+    assert hold27 == BackendEligibility.Unsupported {
+        reason: BackendRefusal.TahoeMacOS27DischargeOnly,
+    }
+    let off27 = backend_eligibility(
+        BackendKind.TahoeSMC,
+        Edition.Pro,
+        caps27,
+        obs,
+        off,
+    )
+    assert off27 == BackendEligibility.Unsupported {
+        reason: BackendRefusal.TahoeMacOS27DischargeOnly,
+    }
+
+    let only_tahoe = BackendCapabilities.empty()
+    only_tahoe.macos_major = 27u32
+    only_tahoe.tahoe_available = true
+    only_tahoe.helper_connected = true
+    let resolved_discharge = resolve_intent(
+        Edition.Pro,
+        only_tahoe,
+        obs,
+        discharge,
+        BackendAttemptTable.succeed_all(),
+    )
+    assert ResolveOutcome.is_resolved(resolved_discharge)
+    assert ResolveOutcome.backend(resolved_discharge) == .Some(BackendKind.TahoeSMC)
+    let refused_charge = resolve_intent(
+        Edition.Pro,
+        only_tahoe,
+        obs,
+        charge,
+        BackendAttemptTable.succeed_all(),
+    )
+    assert !ResolveOutcome.is_resolved(refused_charge)
+    match refused_charge {
+        .NoBackendAvailable { intent: _, trace } => {
+            assert trace.get_cloned(0u64) == .Some(BackendTrace.Unsupported(
+                BackendKind.PowerUI,
+                BackendRefusal.NotAvailable,
+            ))
+            assert trace.get_cloned(2u64) == .Some(BackendTrace.Unsupported(
+                BackendKind.TahoeSMC,
+                BackendRefusal.TahoeMacOS27DischargeOnly,
+            ))
+        },
+        _ => assert false,
+    }
+
+    let tahoe26 = BackendCapabilities.empty()
+    tahoe26.macos_major = 26u32
+    tahoe26.tahoe_available = true
+    tahoe26.helper_connected = true
+    let charge_on_26 = resolve_intent(
+        Edition.Pro,
+        tahoe26,
+        obs,
+        charge,
+        BackendAttemptTable.succeed_all(),
+    )
+    assert ResolveOutcome.backend(charge_on_26) == .Some(BackendKind.TahoeSMC)
+}
+
+priv fn cal_input(now_s: u64, soc: u8) -> CalibrationInput {
+    CalibrationInput {
+        obs: obs_at(now_s, soc),
+        cancelled: false,
+        heat_enabled: true,
+        max_temp_centi_c: 3500i64,
+    }
+}
+
+test "calibration full lifecycle restore cancel heat and timeout" {
+    let config = CalibrationConfig.default()
+    assert config.reserve == 15u8
+    assert config.hold_s == 3600u64
+    assert CalibrationConfig.is_valid(config)
+    assert !CalibrationConfig.is_valid(CalibrationConfig { reserve: 14u8, hold_s: 3600u64, step_timeout_s: 7200u64 })
+    assert !CalibrationConfig.is_valid(CalibrationConfig { reserve: 26u8, hold_s: 3600u64, step_timeout_s: 7200u64 })
+    assert CalibrationConfig.is_valid(CalibrationConfig { reserve: 25u8, hold_s: 3600u64, step_timeout_s: 7200u64 })
+
+    let start = calibration_start(80u8, config, 0u64)
+    assert start.step == CalibrationStep.ChargeToFull1
+    let first = calibration_step(start, cal_input(1u64, 80u8))
+    assert first.state.step == CalibrationStep.ChargeToFull1
+    assert first.intent == .Some(ChargeIntent.Charge { target: 100u8 })
+    assert first.restored_limit == .None
+
+    let full1 = calibration_step(first.state, cal_input(2u64, 100u8))
+    assert full1.state.step == CalibrationStep.DischargeToReserve
+    assert full1.intent == .Some(ChargeIntent.Discharge { target: 15u8 })
+
+    let reserve = calibration_step(full1.state, cal_input(3u64, 15u8))
+    assert reserve.state.step == CalibrationStep.ChargeToFull2
+    assert reserve.intent == .Some(ChargeIntent.Charge { target: 100u8 })
+
+    let full2 = calibration_step(reserve.state, cal_input(4u64, 100u8))
+    assert full2.state.step == CalibrationStep.HoldAtFull
+    assert full2.intent == .Some(ChargeIntent.Hold {
+        target: .Some(100u8),
+        sailing_lower: .None,
+    })
+
+    let holding = calibration_step(full2.state, cal_input(4u64 + 3599u64, 100u8))
+    assert holding.state.step == CalibrationStep.HoldAtFull
+    assert holding.intent == .Some(ChargeIntent.Hold {
+        target: .Some(100u8),
+        sailing_lower: .None,
+    })
+
+    let complete = calibration_step(full2.state, cal_input(4u64 + 3600u64, 100u8))
+    assert complete.state.step == CalibrationStep.Complete
+    assert complete.completed == true
+    assert complete.restored_limit == .Some(80u8)
+    assert complete.intent == .None
+    let idle_after = calibration_step(complete.state, cal_input(5000u64, 80u8))
+    assert idle_after.intent == .None
+    assert idle_after.restored_limit == .None
+
+    let cancel = calibration_cancel(first.state)
+    assert cancel.state.step == CalibrationStep.Aborted
+    assert cancel.state.abort_reason == .Some(CalibrationAbortReason.Cancelled)
+    assert cancel.restored_limit == .Some(80u8)
+
+    let hot_input = cal_input(2u64, 80u8)
+    hot_input.obs.temp_centi_c = .Some(3600i64)
+    let hot = calibration_step(first.state, hot_input)
+    assert hot.state.step == CalibrationStep.Aborted
+    assert hot.state.abort_reason == .Some(CalibrationAbortReason.Heat)
+    assert hot.restored_limit == .Some(80u8)
+
+    let unplugged = cal_input(2u64, 80u8)
+    unplugged.obs.external_power = false
+    let unplug = calibration_step(first.state, unplugged)
+    assert unplug.state.abort_reason == .Some(CalibrationAbortReason.Unplugged)
+
+    let stale = cal_input(2u64, 80u8)
+    stale.obs.stale = true
+    let stale_abort = calibration_step(first.state, stale)
+    assert stale_abort.state.abort_reason == .Some(CalibrationAbortReason.StaleReading)
+
+    let timeout = calibration_step(first.state, cal_input(7200u64, 80u8))
+    assert timeout.state.abort_reason == .Some(CalibrationAbortReason.Timeout)
+
+    let override = cal_input(2u64, 80u8)
+    override.obs.apple_calibration_override = true
+    let override_abort = calibration_step(first.state, override)
+    assert override_abort.state.abort_reason == .Some(CalibrationAbortReason.AppleCalibrationOverride)
+}
+
+test "state manager calibration lifecycle cancel and heat abort" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+    let started = step_event(
+        EngineState.initial(cfg),
+        cfg,
+        obs_at(0u64, 80u8),
+        caps,
+        EngineEvent.StartCalibration,
+    )
+    assert started.state == ChargeModeState.Calibration
+    assert started.engine.calibration.step == CalibrationStep.ChargeToFull1
+    assert started.intent == .Some(ChargeIntent.Charge { target: 100u8 })
+    assert res_backend(started) == .Some(BackendKind.PowerUI)
+
+    let full1 = step_obs(started.engine.clone(), started.config, obs_at(1u64, 100u8), caps)
+    assert full1.state == ChargeModeState.Calibration
+    assert full1.engine.calibration.step == CalibrationStep.DischargeToReserve
+    assert full1.intent == .Some(ChargeIntent.Discharge { target: 15u8 })
+    assert res_backend(full1) == .Some(BackendKind.GoldenGateSMC)
+
+    let reserve = step_obs(full1.engine.clone(), full1.config, obs_at(2u64, 15u8), caps)
+    assert reserve.engine.calibration.step == CalibrationStep.ChargeToFull2
+    assert reserve.intent == .Some(ChargeIntent.Charge { target: 100u8 })
+
+    let full2 = step_obs(reserve.engine.clone(), reserve.config, obs_at(3u64, 100u8), caps)
+    assert full2.engine.calibration.step == CalibrationStep.HoldAtFull
+    assert full2.intent == .Some(ChargeIntent.Hold {
+        target: .Some(100u8),
+        sailing_lower: .None,
+    })
+
+    let done = step_obs(
+        full2.engine.clone(),
+        full2.config,
+        obs_at(3u64 + 3600u64, 100u8),
+        caps,
+    )
+    assert done.engine.calibration.step == CalibrationStep.Complete
+    assert done.config.charge_limit == 80u8
+    assert done.state == ChargeModeState.Pause
+    assert done.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+
+    let restart = step_event(
+        done.engine.clone(),
+        done.config,
+        obs_at(4000u64, 80u8),
+        caps,
+        EngineEvent.StartCalibration,
+    )
+    let cancelled = step_event(
+        restart.engine.clone(),
+        restart.config,
+        obs_at(4001u64, 80u8),
+        caps,
+        EngineEvent.CancelCalibration,
+    )
+    assert cancelled.engine.calibration.step == CalibrationStep.Aborted
+    assert cancelled.engine.calibration.abort_reason == .Some(CalibrationAbortReason.Cancelled)
+    assert cancelled.state == ChargeModeState.Pause
+    assert cancelled.config.charge_limit == 80u8
+
+    let hot_start = step_event(
+        done.engine.clone(),
+        done.config,
+        obs_at(5000u64, 80u8),
+        caps,
+        EngineEvent.StartCalibration,
+    )
+    let hot_obs = obs_at(5001u64, 80u8)
+    hot_obs.temp_centi_c = .Some(3600i64)
+    let heat_abort = step_obs(hot_start.engine.clone(), hot_start.config, hot_obs, caps)
+    assert heat_abort.engine.calibration.step == CalibrationStep.Aborted
+    assert heat_abort.engine.calibration.abort_reason == .Some(CalibrationAbortReason.Heat)
+    assert heat_abort.state == ChargeModeState.HeatProtect
+    assert heat_abort.config.charge_limit == 80u8
+
+    let basic_cfg = EngineConfig.default(Edition.Basic)
+    let refused = step_event(
+        EngineState.initial(basic_cfg),
+        basic_cfg,
+        obs_at(0u64, 80u8),
+        caps_basic(),
+        EngineEvent.StartCalibration,
+    )
+    assert refused.deferred_reason == .Some(DeferredReason.HelperNotInitialized)
+    assert refused.intent == .None
+    assert refused.engine.calibration.step == CalibrationStep.Inactive
+}
+
+test "schedules fire once per minute respect weekday masks and skip wake" {
+    let rules = ScheduleState.empty()
+        .with_rule(ScheduleRule.new(
+            1u32,
+            WEEKDAY_MASK_DAILY,
+            480u16,
+            ScheduleAction.SetLimit(75u8),
+        ))
+        .with_rule(ScheduleRule.new(
+            2u32,
+            WEEKDAY_MASK_WEEKDAYS,
+            600u16,
+            ScheduleAction.StartTopUp,
+        ))
+        .with_rule(ScheduleRule.new(
+            3u32,
+            WEEKDAY_MASK_WEEKENDS,
+            600u16,
+            ScheduleAction.SetLimit(90u8),
+        ))
+    assert rules.rules.len() == 3u64
+
+    let first = schedule_evaluate(rules, ScheduleInput {
+        now_epoch_minute: 1000u64,
+        weekday: WEEKDAY_MONDAY,
+        minute_of_day: 480u16,
+        woke_from_sleep: false,
+    })
+    assert first.fired.len() == 1u64
+    assert first.fired.get_cloned(0u64) == .Some(ScheduleFired {
+        rule_id: 1u32,
+        action: ScheduleAction.SetLimit(75u8),
+        epoch_minute: 1000u64,
+    })
+    let replay = schedule_evaluate(first.state, ScheduleInput {
+        now_epoch_minute: 1000u64,
+        weekday: WEEKDAY_MONDAY,
+        minute_of_day: 480u16,
+        woke_from_sleep: false,
+    })
+    assert replay.fired.len() == 0u64
+
+    let next_day = schedule_evaluate(first.state, ScheduleInput {
+        now_epoch_minute: 2440u64,
+        weekday: WEEKDAY_TUESDAY,
+        minute_of_day: 480u16,
+        woke_from_sleep: false,
+    })
+    assert next_day.fired.len() == 1u64
+
+    let weekday = schedule_evaluate(first.state, ScheduleInput {
+        now_epoch_minute: 1100u64,
+        weekday: WEEKDAY_MONDAY,
+        minute_of_day: 600u16,
+        woke_from_sleep: false,
+    })
+    assert weekday.fired.len() == 1u64
+    assert weekday.fired.get_cloned(0u64) == .Some(ScheduleFired {
+        rule_id: 2u32,
+        action: ScheduleAction.StartTopUp,
+        epoch_minute: 1100u64,
+    })
+    let saturday_weekday = schedule_evaluate(first.state, ScheduleInput {
+        now_epoch_minute: 6000u64,
+        weekday: WEEKDAY_SATURDAY,
+        minute_of_day: 600u16,
+        woke_from_sleep: false,
+    })
+    assert saturday_weekday.fired.len() == 1u64
+    assert saturday_weekday.fired.get_cloned(0u64) == .Some(ScheduleFired {
+        rule_id: 3u32,
+        action: ScheduleAction.SetLimit(90u8),
+        epoch_minute: 6000u64,
+    })
+
+    let wake_skip = schedule_evaluate(first.state, ScheduleInput {
+        now_epoch_minute: 2000u64,
+        weekday: WEEKDAY_MONDAY,
+        minute_of_day: 480u16,
+        woke_from_sleep: true,
+    })
+    assert wake_skip.fired.len() == 0u64
+    let after_wake = schedule_evaluate(wake_skip.state, ScheduleInput {
+        now_epoch_minute: 2000u64,
+        weekday: WEEKDAY_MONDAY,
+        minute_of_day: 480u16,
+        woke_from_sleep: false,
+    })
+    assert after_wake.fired.len() == 0u64
+
+    let wake_allow_rules = ScheduleState.empty().with_rule(
+        ScheduleRule.new(
+            9u32,
+            WEEKDAY_MASK_DAILY,
+            700u16,
+            ScheduleAction.RestoreLimit,
+        ).with_skip_if_missed(false),
+    )
+    let wake_allow = schedule_evaluate(wake_allow_rules, ScheduleInput {
+        now_epoch_minute: 3000u64,
+        weekday: WEEKDAY_MONDAY,
+        minute_of_day: 700u16,
+        woke_from_sleep: true,
+    })
+    assert wake_allow.fired.len() == 1u64
+
+    let many = ScheduleState.empty()
+    for i in 0..9u32 {
+        many = many.with_rule(ScheduleRule.new(
+            i + 1u32,
+            WEEKDAY_MASK_DAILY,
+            100u16,
+            ScheduleAction.SetLimit(80u8),
+        ))
+    }
+    assert many.rules.len() == 8u64
+    let duplicate = ScheduleState.empty().with_rule(
+        ScheduleRule.new(1u32, WEEKDAY_MASK_DAILY, 100u16, ScheduleAction.StartTopUp),
+    ).with_rule(
+        ScheduleRule.new(1u32, WEEKDAY_MASK_DAILY, 200u16, ScheduleAction.RestoreLimit),
+    )
+    assert duplicate.rules.len() == 1u64
+
+    let invalid = schedule_evaluate(rules, ScheduleInput {
+        now_epoch_minute: 100u64,
+        weekday: 9u8,
+        minute_of_day: 480u16,
+        woke_from_sleep: false,
+    })
+    assert invalid.fired.len() == 0u64
+    let regression = schedule_evaluate(first.state, ScheduleInput {
+        now_epoch_minute: 900u64,
+        weekday: WEEKDAY_MONDAY,
+        minute_of_day: 480u16,
+        woke_from_sleep: false,
+    })
+    assert regression.fired.len() == 0u64
+}
+
+test "schedules apply actions to state manager and restore limit" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+    let state = EngineState.initial(cfg)
+    let limit_action = ScheduleAction.SetLimit(75u8)
+    let limited = step_event(
+        state.clone(),
+        cfg,
+        obs_at(0u64, 70u8),
+        caps,
+        EngineEvent.ApplyScheduleAction(limit_action),
+    )
+    assert limited.config.charge_limit == 75u8
+    assert limited.state == ChargeModeState.Charging
+    assert limited.intent == .Some(ChargeIntent.Charge { target: 75u8 })
+    assert res_backend(limited) == .Some(BackendKind.GoldenGateSMC)
+
+    let restored = step_event(
+        limited.engine.clone(),
+        limited.config,
+        obs_at(10u64, 70u8),
+        caps,
+        EngineEvent.ApplyScheduleAction(ScheduleAction.RestoreLimit),
+    )
+    assert restored.config.charge_limit == 80u8
+    assert restored.intent == .Some(ChargeIntent.Charge { target: 80u8 })
+    assert res_backend(restored) == .Some(BackendKind.PowerUI)
+
+    let disabled = step_event(
+        restored.engine.clone(),
+        restored.config,
+        obs_at(20u64, 70u8),
+        caps,
+        EngineEvent.ApplyScheduleAction(ScheduleAction.DisableChargeLimit),
+    )
+    assert disabled.config.charge_limit == 100u8
+    assert disabled.intent == .Some(ChargeIntent.Charge { target: 100u8 })
+
+    let topup = step_event(
+        restored.engine.clone(),
+        restored.config,
+        obs_at(30u64, 70u8),
+        caps,
+        EngineEvent.ApplyScheduleAction(ScheduleAction.StartTopUp),
+    )
+    assert topup.engine.topup_active == true
+    assert topup.state == ChargeModeState.Topup
+
+    let discharge = step_event(
+        restored.engine.clone(),
+        restored.config,
+        obs_at(40u64, 90u8),
+        caps,
+        EngineEvent.ApplyScheduleAction(ScheduleAction.StartDischarge(70u8)),
+    )
+    assert discharge.engine.manual_discharge_target == .Some(70u8)
+    assert discharge.state == ChargeModeState.Discharging
+
+    let sailing = step_event(
+        restored.engine.clone(),
+        restored.config,
+        obs_at(50u64, 78u8),
+        caps,
+        EngineEvent.ApplyScheduleAction(ScheduleAction.StartSailing(80u8, 5u8)),
+    )
+    assert sailing.config.sailing_enabled == true
+    assert sailing.config.sailing_delta == 5u8
+    assert sailing.state == ChargeModeState.Sailing
+    assert sailing.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .Some(75u8),
+    })
+}
+
+test "stop charging when sleeping and apple calibration override deferral" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+    cfg.stop_charging_when_sleeping = true
+    let obs = obs_at(0u64, 70u8)
+    let sleeping = on_will_sleep(
+        EngineState.initial(cfg),
+        cfg,
+        obs,
+        caps,
+        BackendAttemptTable.succeed_all(),
+    )
+    assert sleeping.state == ChargeModeState.Pause
+    assert sleeping.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert res_backend(sleeping) == .Some(BackendKind.GoldenGateSMC)
+
+    let cfg_off = EngineConfig.default(Edition.Pro)
+    cfg_off.charge_limit = 80u8
+    cfg_off.stop_charging_when_sleeping = false
+    let awake_step = on_will_sleep(
+        EngineState.initial(cfg_off),
+        cfg_off,
+        obs_at(0u64, 70u8),
+        caps,
+        BackendAttemptTable.succeed_all(),
+    )
+    assert awake_step.state == ChargeModeState.Charging
+    assert awake_step.intent == .Some(ChargeIntent.Charge { target: 80u8 })
+
+    let unplugged_obs = obs_at(0u64, 70u8)
+    unplugged_obs.external_power = false
+    let unplugged = on_will_sleep(
+        EngineState.initial(cfg),
+        cfg,
+        unplugged_obs,
+        caps,
+        BackendAttemptTable.succeed_all(),
+    )
+    assert unplugged.state == ChargeModeState.Idle
+
+    let charging = step_obs(
+        EngineState.initial(cfg_off),
+        cfg_off,
+        obs_at(10u64, 70u8),
+        caps,
+    )
+    assert charging.state == ChargeModeState.Charging
+    let override_obs = obs_at(20u64, 75u8)
+    override_obs.apple_calibration_override = true
+    let deferred = step_obs(charging.engine.clone(), cfg_off, override_obs, caps)
+    assert deferred.state == ChargeModeState.Charging
+    assert deferred.deferred_reason == .Some(DeferredReason.AppleCalibrationOverride)
+    assert deferred.intent == .None
+    assert deferred.resolution.is_none()
+    assert deferred.status_summary.contains("apple-calibration-override")
+
+    let asleep_obs = obs_at(30u64, 75u8)
+    asleep_obs.asleep = true
+    let asleep = step_obs(charging.engine.clone(), cfg_off, asleep_obs, caps)
+    assert asleep.state == ChargeModeState.Charging
+    assert asleep.deferred_reason == .Some(DeferredReason.Asleep)
+    assert asleep.intent == .None
+
+    let stale_obs = obs_at(40u64, 75u8)
+    stale_obs.stale = true
+    let stale = step_obs(charging.engine.clone(), cfg_off, stale_obs, caps)
+    assert stale.deferred_reason == .Some(DeferredReason.StaleObservation)
+    assert stale.intent == .None
+
+    let missing_soc = obs_at(50u64, 75u8)
+    missing_soc.soc = .None
+    let missing = step_obs(charging.engine.clone(), cfg_off, missing_soc, caps)
+    assert missing.deferred_reason == .Some(DeferredReason.MissingSoc)
+    assert missing.intent == .None
+}
+
+test "helper missing defers below 80 but falls back to powerui in 80 to 100" {
+    let caps = caps_pro()
+    caps.helper_connected = false
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+    let fallback = step_obs(
+        EngineState.initial(cfg),
+        cfg,
+        obs_at(0u64, 65u8),
+        caps,
+    )
+    assert fallback.state == ChargeModeState.Charging
+    assert fallback.intent == .Some(ChargeIntent.Charge { target: 80u8 })
+    assert res_backend(fallback) == .Some(BackendKind.PowerUI)
+    assert res_quality(fallback) == EnforcementQuality.HardwareVerified
+
+    let hold_cfg = EngineConfig.default(Edition.Pro)
+    hold_cfg.charge_limit = 85u8
+    let hot = obs_at(0u64, 65u8)
+    hot.temp_centi_c = .Some(3600i64)
+    let deferred = step_obs(
+        EngineState.initial(hold_cfg),
+        hold_cfg,
+        hot,
+        caps,
+    )
+    assert deferred.deferred_reason == .Some(DeferredReason.HelperNotInitialized)
+    assert deferred.intent == .None
+    assert deferred.state == ChargeModeState.Idle
+    assert deferred.resolution.is_some()
+    match deferred.resolution.clone() {
+        .Some(ResolveOutcome.NoBackendAvailable { intent: _, trace: _ }) => {},
+        _ => assert false,
+    }
+}
+
+test "mismatch window expiry and matching state resets counter" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+    let state = EngineState.initial(cfg)
+    let engine = state
+    for i in 0..10u64 {
+        let at = obs_at(i * 200u64, 85u8)
+        at.charging = true
+        let outcome = step_obs(engine.clone(), cfg, at, caps)
+        assert outcome.mismatch_storm == false
+        if i == 4u64 {
+            assert outcome.reexecute == true
+        }
+        engine = outcome.engine.clone()
+    }
+    assert engine.mismatch_storm_alert == false
+    assert engine.charging_mismatches < 40u32
+
+    let match_obs = obs_at(3000u64, 85u8)
+    match_obs.charging = false
+    let matched = step_obs(engine.clone(), cfg, match_obs, caps)
+    assert matched.engine.state_mismatches == 0u32
+    assert matched.engine.reexecute_requested == false
+
+    let storm_engine = EngineState.initial(cfg)
+    let storm_obs = obs_at(0u64, 85u8)
+    storm_obs.charging = true
+    let storm_outcome = step_obs(storm_engine, cfg, storm_obs, caps)
+    assert storm_outcome.state == ChargeModeState.Pause
+    assert storm_outcome.engine.state_mismatches == 1u32
+}
+
+test "keep awake until limit and sailing lower bound clamp" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+    cfg.keep_awake_until_limit = true
+    let charging = step_obs(
+        EngineState.initial(cfg),
+        cfg,
+        obs_at(0u64, 70u8),
+        caps,
+    )
+    assert charging.keep_awake == true
+    let pause_obs = obs_at(10u64, 85u8)
+    let paused = step_obs(charging.engine.clone(), cfg, pause_obs, caps)
+    assert paused.state == ChargeModeState.Pause
+    assert paused.keep_awake == false
+    let unplugged_obs = obs_at(20u64, 70u8)
+    unplugged_obs.external_power = false
+    let unplugged = step_obs(charging.engine.clone(), cfg, unplugged_obs, caps)
+    assert unplugged.state == ChargeModeState.Idle
+    assert unplugged.keep_awake == false
+
+    let topup = step_event(
+        EngineState.initial(cfg),
+        cfg,
+        obs_at(30u64, 70u8),
+        caps,
+        EngineEvent.StartTopup,
+    )
+    assert topup.keep_awake == true
+    assert topup.engine.topup_active == true
+    assert topup.engine.topup_reached_100 == false
+    assert topup.config.magsafe_led_mode == MagSafeLedMode.Auto
+
+    let sailing_cfg = EngineConfig.default(Edition.Pro)
+    sailing_cfg.charge_limit = 22u8
+    sailing_cfg.sailing_enabled = true
+    sailing_cfg.sailing_delta = 5u8
+    let at_21 = step_obs(
+        EngineState.initial(sailing_cfg),
+        sailing_cfg,
+        obs_at(40u64, 21u8),
+        caps,
+    )
+    assert at_21.state == ChargeModeState.Sailing
+    assert at_21.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .Some(20u8),
+    })
+    let at_20 = step_obs(at_21.engine.clone(), sailing_cfg, obs_at(50u64, 20u8), caps)
+    assert at_20.state == ChargeModeState.Pause
+}

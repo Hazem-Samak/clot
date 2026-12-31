@@ -1,0 +1,559 @@
+// Clot Pro app-side helper client implementation.
+
+#import "clot_pro_client.h"
+#import "clot_powerui.h"
+
+#import <CoreFoundation/CoreFoundation.h>
+#import <ServiceManagement/ServiceManagement.h>
+#import <xpc/xpc.h>
+#include <string.h>
+#include <time.h>
+
+#define CLOT_PRO_RECONNECT_BACKOFF_MS 5000ull
+
+typedef struct {
+    ClotProTransportOps ops;
+    int connected;
+    int handshake_done;
+    int version;
+    int goldengate;
+    int tahoe;
+    int preferences;
+    int magsafe_led;
+    int has_attempted;
+    uint64_t last_attempt_ms;
+} ClotProClient;
+
+static ClotProClient g_client;
+static int g_client_ready = 0;
+static ClotProNotifyFn g_notify_fn = NULL;
+static void *g_notify_ctx = NULL;
+
+// ---------------------------------------------------------------------------
+// Production XPC transport and SMAppService management
+// ---------------------------------------------------------------------------
+
+static xpc_connection_t g_xpc_conn = NULL;
+static int g_xpc_invalidated = 0;
+
+static xpc_object_t clot_pro_xpc_from_dict(NSDictionary *dict) {
+    xpc_object_t message = xpc_dictionary_create(NULL, NULL, 0);
+    if (!message) {
+        return NULL;
+    }
+    for (id key in dict) {
+        if (![key isKindOfClass:[NSString class]]) {
+            continue;
+        }
+        const char *name = [(NSString *)key UTF8String];
+        if (!name) {
+            continue;
+        }
+        id value = dict[key];
+        if ([value isKindOfClass:[NSString class]]) {
+            xpc_dictionary_set_string(message, name,
+                                      [(NSString *)value UTF8String]);
+        } else if ([value isKindOfClass:[NSNumber class]]) {
+            xpc_dictionary_set_int64(message, name,
+                                     [(NSNumber *)value longLongValue]);
+        }
+    }
+    return message;
+}
+
+static void clot_pro_xpc_into_dict(xpc_object_t message,
+                                   NSMutableDictionary *out) {
+    xpc_dictionary_apply(message, ^bool(const char *key, xpc_object_t value) {
+        if (!key) {
+            return true;
+        }
+        NSString *name = [NSString stringWithUTF8String:key];
+        if (!name) {
+            return true;
+        }
+        xpc_type_t type = xpc_get_type(value);
+        if (type == XPC_TYPE_STRING) {
+            const char *text = xpc_string_get_string_ptr(value);
+            out[name] = text ? [NSString stringWithUTF8String:text] : @"";
+        } else if (type == XPC_TYPE_INT64) {
+            out[name] = @(xpc_int64_get_value(value));
+        } else if (type == XPC_TYPE_UINT64) {
+            out[name] = @(xpc_uint64_get_value(value));
+        } else if (type == XPC_TYPE_BOOL) {
+            out[name] = @(xpc_bool_get_value(value));
+        } else if (type == XPC_TYPE_DOUBLE) {
+            out[name] = @(xpc_double_get_value(value));
+        }
+        return true;
+    });
+}
+
+static int clot_pro_prod_connect(void *ctx) {
+    (void)ctx;
+    if (g_xpc_conn && !g_xpc_invalidated) {
+        return 0;
+    }
+    if (g_xpc_conn) {
+        xpc_connection_cancel(g_xpc_conn);
+        g_xpc_conn = NULL;
+    }
+    xpc_connection_t connection = xpc_connection_create_mach_service(
+        CLOT_PRO_HELPER_SERVICE_NAME, NULL, 0);
+    if (!connection) {
+        return CLOT_PRO_ERR_CONNECT;
+    }
+    g_xpc_invalidated = 0;
+    xpc_connection_set_event_handler(connection, ^(xpc_object_t event) {
+        if (xpc_get_type(event) == XPC_TYPE_ERROR) {
+            g_xpc_invalidated = 1;
+        }
+    });
+    xpc_connection_resume(connection);
+    g_xpc_conn = connection;
+    return 0;
+}
+
+static void clot_pro_prod_disconnect(void *ctx) {
+    (void)ctx;
+    if (g_xpc_conn) {
+        xpc_connection_cancel(g_xpc_conn);
+        g_xpc_conn = NULL;
+    }
+    g_xpc_invalidated = 0;
+}
+
+static int clot_pro_prod_is_connected(void *ctx) {
+    (void)ctx;
+    return (g_xpc_conn && !g_xpc_invalidated) ? 1 : 0;
+}
+
+static int clot_pro_prod_send_request(void *ctx, NSDictionary *request,
+                                      NSMutableDictionary *reply) {
+    (void)ctx;
+    if (!g_xpc_conn || g_xpc_invalidated) {
+        return CLOT_PRO_ERR_TRANSPORT;
+    }
+    xpc_object_t message = clot_pro_xpc_from_dict(request);
+    if (!message) {
+        return CLOT_PRO_ERR_TRANSPORT;
+    }
+    dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
+    __block NSMutableDictionary *response = nil;
+    xpc_connection_send_message_with_reply(
+        g_xpc_conn, message,
+        dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+        ^(xpc_object_t object) {
+            xpc_type_t type = xpc_get_type(object);
+            if (type == XPC_TYPE_DICTIONARY) {
+                NSMutableDictionary *dict = [NSMutableDictionary dictionary];
+                clot_pro_xpc_into_dict(object, dict);
+                response = dict;
+            } else if (type == XPC_TYPE_ERROR) {
+                g_xpc_invalidated = 1;
+            }
+            dispatch_semaphore_signal(semaphore);
+        });
+    long waited = dispatch_semaphore_wait(
+        semaphore, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+    if (waited != 0) {
+        return CLOT_PRO_ERR_TIMEOUT;
+    }
+    if (!response) {
+        return CLOT_PRO_ERR_TRANSPORT;
+    }
+    [reply removeAllObjects];
+    [reply addEntriesFromDictionary:response];
+    return 0;
+}
+
+static SMAppService *clot_pro_daemon_service(void) {
+    return [SMAppService
+        daemonServiceWithPlistName:@"local.clot.pro.helper.plist"];
+}
+
+static int clot_pro_prod_helper_status(void *ctx) {
+    (void)ctx;
+    SMAppService *service = clot_pro_daemon_service();
+    if (!service) {
+        return CLOT_PRO_HELPER_STATUS_UNSUPPORTED;
+    }
+    SMAppServiceStatus status = service.status;
+    if (status == SMAppServiceStatusNotRegistered) {
+        return CLOT_PRO_HELPER_STATUS_NOT_REGISTERED;
+    }
+    if (status == SMAppServiceStatusEnabled) {
+        return CLOT_PRO_HELPER_STATUS_ENABLED;
+    }
+    if (status == SMAppServiceStatusRequiresApproval) {
+        return CLOT_PRO_HELPER_STATUS_REQUIRES_APPROVAL;
+    }
+    if (status == SMAppServiceStatusNotFound) {
+        return CLOT_PRO_HELPER_STATUS_NOT_FOUND;
+    }
+    return CLOT_PRO_HELPER_STATUS_UNSUPPORTED;
+}
+
+static int clot_pro_prod_helper_register(void *ctx) {
+    (void)ctx;
+    SMAppService *service = clot_pro_daemon_service();
+    if (!service) {
+        return -1;
+    }
+    NSError *error = nil;
+    BOOL ok = [service registerAndReturnError:&error];
+    if (!ok || error) {
+        return -1;
+    }
+    return 0;
+}
+
+static int clot_pro_prod_helper_unregister(void *ctx) {
+    (void)ctx;
+    SMAppService *service = clot_pro_daemon_service();
+    if (!service) {
+        return -1;
+    }
+    NSError *error = nil;
+    BOOL ok = [service unregisterAndReturnError:&error];
+    if (!ok || error) {
+        return -1;
+    }
+    return 0;
+}
+
+static ClotProTransportOps clot_pro_production_ops(void) {
+    ClotProTransportOps ops;
+    memset(&ops, 0, sizeof(ops));
+    ops.ctx = NULL;
+    ops.send_request = clot_pro_prod_send_request;
+    ops.connect = clot_pro_prod_connect;
+    ops.disconnect = clot_pro_prod_disconnect;
+    ops.is_connected = clot_pro_prod_is_connected;
+    ops.helper_status = clot_pro_prod_helper_status;
+    ops.helper_register = clot_pro_prod_helper_register;
+    ops.helper_unregister = clot_pro_prod_helper_unregister;
+    ops.now_ms = NULL;
+    return ops;
+}
+
+// ---------------------------------------------------------------------------
+// Client state and handshake
+// ---------------------------------------------------------------------------
+
+static void clot_pro_client_reset_state(ClotProClient *client) {
+    memset(client, 0, sizeof(*client));
+}
+
+static void clot_pro_client_ensure_init(void) {
+    if (g_client_ready) {
+        return;
+    }
+    g_client_ready = 1;
+    clot_pro_client_reset_state(&g_client);
+    g_client.ops = clot_pro_production_ops();
+}
+
+void clot_pro_client_install_ops(const ClotProTransportOps *ops) {
+    g_client_ready = 1;
+    clot_pro_client_reset_state(&g_client);
+    if (ops) {
+        g_client.ops = *ops;
+    } else {
+        g_client.ops = clot_pro_production_ops();
+    }
+}
+
+void clot_pro_client_set_notification_handler(ClotProNotifyFn fn, void *ctx) {
+    g_notify_fn = fn;
+    g_notify_ctx = ctx;
+}
+
+static uint64_t clot_pro_client_now_ms(ClotProClient *client) {
+    if (client->ops.now_ms) {
+        return client->ops.now_ms(client->ops.ctx);
+    }
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ull +
+           (uint64_t)(ts.tv_nsec / 1000000l);
+}
+
+static void clot_pro_client_post_notification(const char *name) {
+    if (!name) {
+        return;
+    }
+    if (g_notify_fn) {
+        g_notify_fn(g_notify_ctx, name);
+        return;
+    }
+    CFStringRef cf_name = CFStringCreateWithCString(
+        kCFAllocatorDefault, name, kCFStringEncodingUTF8);
+    if (!cf_name) {
+        return;
+    }
+    CFNotificationCenterPostNotification(
+        CFNotificationCenterGetDarwinNotifyCenter(), cf_name, NULL, NULL, true);
+    CFRelease(cf_name);
+}
+
+static void clot_pro_client_mark_disconnected(ClotProClient *client,
+                                              uint64_t now) {
+    if (client->connected && client->ops.disconnect) {
+        client->ops.disconnect(client->ops.ctx);
+    }
+    client->connected = 0;
+    client->handshake_done = 0;
+    client->version = 0;
+    client->goldengate = 0;
+    client->tahoe = 0;
+    client->preferences = 0;
+    client->magsafe_led = 0;
+    client->has_attempted = 1;
+    client->last_attempt_ms = now;
+}
+
+static int clot_pro_client_send_raw(ClotProClient *client,
+                                    NSDictionary *request,
+                                    NSMutableDictionary *reply) {
+    if (!client->ops.send_request) {
+        return CLOT_PRO_ERR_TRANSPORT;
+    }
+    [reply removeAllObjects];
+    int rc = client->ops.send_request(client->ops.ctx, request, reply);
+    if (rc != 0) {
+        uint64_t now = clot_pro_client_now_ms(client);
+        clot_pro_client_mark_disconnected(client, now);
+        return CLOT_PRO_ERR_TRANSPORT;
+    }
+    return CLOT_PRO_OK;
+}
+
+static int clot_pro_client_reply_error(NSMutableDictionary *reply) {
+    id value = reply[@CLOT_XPC_KEY_ERROR];
+    if (![value isKindOfClass:[NSNumber class]]) {
+        return CLOT_PRO_ERR_TRANSPORT;
+    }
+    return [(NSNumber *)value intValue];
+}
+
+static int clot_pro_client_ensure_connected(ClotProClient *client) {
+    uint64_t now = clot_pro_client_now_ms(client);
+    if (client->connected) {
+        if (client->ops.is_connected &&
+            !client->ops.is_connected(client->ops.ctx)) {
+            clot_pro_client_mark_disconnected(client, now);
+        } else {
+            return CLOT_PRO_OK;
+        }
+    }
+    if (client->has_attempted) {
+        if (now >= client->last_attempt_ms &&
+            (now - client->last_attempt_ms) <
+                CLOT_PRO_RECONNECT_BACKOFF_MS) {
+            return CLOT_PRO_ERR_RECONNECT_BACKOFF;
+        }
+        if (now < client->last_attempt_ms) {
+            client->last_attempt_ms = now;
+        }
+    }
+    client->has_attempted = 1;
+    client->last_attempt_ms = now;
+
+    if (client->ops.connect) {
+        int connect_rc = client->ops.connect(client->ops.ctx);
+        if (connect_rc != 0) {
+            return connect_rc < 0 ? connect_rc : CLOT_PRO_ERR_CONNECT;
+        }
+    }
+
+    NSMutableDictionary *reply = [NSMutableDictionary dictionary];
+    int handshake_rc = clot_pro_client_send_raw(
+        client, @{@CLOT_XPC_KEY_OP : @CLOT_XPC_OP_HANDSHAKE}, reply);
+    if (handshake_rc != CLOT_PRO_OK) {
+        return CLOT_PRO_ERR_HANDSHAKE;
+    }
+    int error = clot_pro_client_reply_error(reply);
+    if (error != 0) {
+        clot_pro_client_mark_disconnected(client, now);
+        return CLOT_PRO_ERR_HANDSHAKE;
+    }
+    client->version = [reply[@CLOT_XPC_KEY_VERSION] intValue];
+    client->goldengate =
+        [reply[@CLOT_XPC_KEY_GOLDENGATE] intValue] != 0 ? 1 : 0;
+    client->tahoe = [reply[@CLOT_XPC_KEY_TAHOE] intValue] != 0 ? 1 : 0;
+    client->preferences =
+        [reply[@CLOT_XPC_KEY_PREFERENCES] intValue] != 0 ? 1 : 0;
+    client->magsafe_led =
+        [reply[@CLOT_XPC_KEY_MAGSAFE_LED] intValue] != 0 ? 1 : 0;
+    client->connected = 1;
+    client->handshake_done = 1;
+    return CLOT_PRO_OK;
+}
+
+static int32_t clot_pro_client_send_op(ClotProClient *client,
+                                       NSDictionary *request,
+                                       NSMutableDictionary *reply) {
+    int rc = clot_pro_client_ensure_connected(client);
+    if (rc != CLOT_PRO_OK) {
+        return rc;
+    }
+    rc = clot_pro_client_send_raw(client, request, reply);
+    if (rc != CLOT_PRO_OK) {
+        return rc;
+    }
+    return clot_pro_client_reply_error(reply);
+}
+
+// ---------------------------------------------------------------------------
+// C ABI
+// ---------------------------------------------------------------------------
+
+int32_t clot_pro_helper_status(void) {
+    clot_pro_client_ensure_init();
+    if (!g_client.ops.helper_status) {
+        return CLOT_PRO_HELPER_STATUS_UNSUPPORTED;
+    }
+    int status = g_client.ops.helper_status(g_client.ops.ctx);
+    if (status < 0 || status > 3) {
+        return CLOT_PRO_HELPER_STATUS_UNSUPPORTED;
+    }
+    return (int32_t)status;
+}
+
+int32_t clot_pro_helper_register(void) {
+    clot_pro_client_ensure_init();
+    if (!g_client.ops.helper_register) {
+        return -1;
+    }
+    int rc = g_client.ops.helper_register(g_client.ops.ctx);
+    if (rc != 0) {
+        return rc < 0 ? rc : -1;
+    }
+    return 0;
+}
+
+int32_t clot_pro_helper_unregister(void) {
+    clot_pro_client_ensure_init();
+    if (!g_client.ops.helper_unregister) {
+        return -1;
+    }
+    int rc = g_client.ops.helper_unregister(g_client.ops.ctx);
+    if (rc != 0) {
+        return rc < 0 ? rc : -1;
+    }
+    return 0;
+}
+
+int32_t clot_pro_probe_caps(int32_t *macos_major, int32_t *powerui,
+                            int32_t *goldengate, int32_t *tahoe,
+                            int32_t *preferences, int32_t *magsafe_led,
+                            int32_t *helper_connected) {
+    clot_pro_client_ensure_init();
+    int32_t major = clot_powerui_macos_major();
+    int32_t pui_supported = 0;
+    int32_t pui_enabled = 0;
+    int32_t pui_limit = 0;
+    int32_t probe_rc =
+        clot_powerui_probe(&pui_supported, &pui_enabled, &pui_limit);
+    int32_t powerui_ok =
+        (probe_rc == CLOT_POWERUI_OK && pui_supported != 0) ? 1 : 0;
+
+    int32_t connected = 0;
+    int32_t gg = 0;
+    int32_t th = 0;
+    int32_t pr = 0;
+    int32_t led = 0;
+    if (clot_pro_client_ensure_connected(&g_client) == CLOT_PRO_OK) {
+        connected = 1;
+        gg = g_client.goldengate;
+        th = g_client.tahoe;
+        pr = g_client.preferences;
+        led = g_client.magsafe_led;
+    }
+    if (macos_major) {
+        *macos_major = major;
+    }
+    if (powerui) {
+        *powerui = powerui_ok;
+    }
+    if (goldengate) {
+        *goldengate = gg;
+    }
+    if (tahoe) {
+        *tahoe = th;
+    }
+    if (preferences) {
+        *preferences = pr;
+    }
+    if (magsafe_led) {
+        *magsafe_led = led;
+    }
+    if (helper_connected) {
+        *helper_connected = connected;
+    }
+    return CLOT_PRO_OK;
+}
+
+int32_t clot_pro_apply_backend(int32_t backend_kind, int32_t intent_kind,
+                               int32_t target, int32_t current_soc,
+                               int32_t sailing_lower) {
+    clot_pro_client_ensure_init();
+    if (backend_kind == CLOT_BACKEND_POWERUI) {
+        return clot_powerui_apply_intent(intent_kind, target, current_soc);
+    }
+    if (backend_kind != CLOT_BACKEND_GOLDENGATE_SMC &&
+        backend_kind != CLOT_BACKEND_TAHOE_SMC &&
+        backend_kind != CLOT_BACKEND_PREFERENCES) {
+        return CLOT_PRO_ERR_INVALID_ARGUMENT;
+    }
+    NSMutableDictionary *request = [NSMutableDictionary dictionary];
+    request[@CLOT_XPC_KEY_INTENT] = @(intent_kind);
+    request[@CLOT_XPC_KEY_TARGET] = @(target);
+    request[@CLOT_XPC_KEY_CURRENT_SOC] = @(current_soc);
+    if (backend_kind == CLOT_BACKEND_GOLDENGATE_SMC) {
+        request[@CLOT_XPC_KEY_OP] = @CLOT_XPC_OP_APPLY_GOLDENGATE;
+        request[@CLOT_XPC_KEY_SAILING_LOWER] = @(sailing_lower);
+    } else if (backend_kind == CLOT_BACKEND_TAHOE_SMC) {
+        request[@CLOT_XPC_KEY_OP] = @CLOT_XPC_OP_APPLY_TAHOE;
+    } else {
+        request[@CLOT_XPC_KEY_OP] = @CLOT_XPC_OP_APPLY_PREFERENCES;
+    }
+    NSMutableDictionary *reply = [NSMutableDictionary dictionary];
+    int32_t rc = clot_pro_client_send_op(&g_client, request, reply);
+    if (rc == CLOT_PRO_OK && backend_kind == CLOT_BACKEND_PREFERENCES) {
+        // RE report 6.2: the notification post is app-side, after the
+        // helper's preferences write and verified readback succeed.
+        clot_pro_client_post_notification(CLOT_PRO_MCL_NOTIFICATION);
+    }
+    return rc;
+}
+
+int32_t clot_pro_set_magsafe_led(int32_t mode) {
+    clot_pro_client_ensure_init();
+    if (mode < CLOT_LED_AUTO || mode > CLOT_LED_OFF) {
+        return CLOT_PRO_ERR_INVALID_ARGUMENT;
+    }
+    NSMutableDictionary *request = [NSMutableDictionary dictionary];
+    request[@CLOT_XPC_KEY_OP] = @CLOT_XPC_OP_SET_MAGSAFE_LED;
+    request[@CLOT_XPC_KEY_LED_MODE] = @(mode);
+    NSMutableDictionary *reply = [NSMutableDictionary dictionary];
+    return clot_pro_client_send_op(&g_client, request, reply);
+}
+
+int32_t clot_pro_set_sleep_policy(int32_t allow_sleep, int32_t prevent_idle) {
+    clot_pro_client_ensure_init();
+    NSMutableDictionary *request = [NSMutableDictionary dictionary];
+    request[@CLOT_XPC_KEY_OP] = @CLOT_XPC_OP_SET_SLEEP_POLICY;
+    request[@CLOT_XPC_KEY_ALLOW_SLEEP] = @(allow_sleep != 0 ? 1 : 0);
+    request[@CLOT_XPC_KEY_PREVENT_IDLE] = @(prevent_idle != 0 ? 1 : 0);
+    NSMutableDictionary *reply = [NSMutableDictionary dictionary];
+    return clot_pro_client_send_op(&g_client, request, reply);
+}
+
+int32_t clot_pro_helper_reset(void) {
+    clot_pro_client_ensure_init();
+    NSMutableDictionary *request = [NSMutableDictionary dictionary];
+    request[@CLOT_XPC_KEY_OP] = @CLOT_XPC_OP_RESET;
+    NSMutableDictionary *reply = [NSMutableDictionary dictionary];
+    return clot_pro_client_send_op(&g_client, request, reply);
+}
