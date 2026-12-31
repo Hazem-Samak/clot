@@ -1,0 +1,403 @@
+namespace clot_pro
+
+// Pure, zero-FFI rolling telemetry history, power-flow estimate, ETA and CSV
+// export model for Clot Pro. Every function is deterministic and operates on
+// synthetic values only; native surfaces supply timestamps and telemetry.
+
+/// Maximum samples retained in the rolling history. 288 samples cover 24 hours
+/// at five-minute spacing or 4.8 hours at one-minute spacing.
+pub const HISTORY_MAX_SAMPLES: u64 = 288u64
+
+/// Maximum points emitted by the sparkline/chart downsampler.
+pub const HISTORY_CHART_MAX_POINTS: u64 = 60u64
+
+/// Default typical MacBook pack energy in milliwatt-hours when no estimate is
+/// supplied.
+priv const HISTORY_DEFAULT_PACK_MWH: i32 = 52_000i32
+
+/// Sentinel used by the native Pro telemetry for an unknown integer value.
+priv const HISTORY_VALUE_UNKNOWN: i32 = -2147483648i32
+
+/// Minimum and maximum ETA in minutes (1 minute to 48 hours).
+priv const HISTORY_ETA_MIN_MINUTES: i64 = 1i64
+priv const HISTORY_ETA_MAX_MINUTES: i64 = 2880i64
+
+/// Coalescing window and power noise thresholds in milliwatts.
+priv const HISTORY_MIN_SPACING_S: u64 = 60u64
+priv const HISTORY_POWER_NOISE_MW: i32 = 500i32
+
+/// One rolling telemetry sample. Kept small and Copy so the history container
+/// remains move-only and never trips large-copy-struct lints.
+@derive(Copy, Eq, Show)
+pub struct HistorySample {
+    pub timestamp_s: u64,
+    pub soc: i32,
+    pub battery_mw: i32,
+    pub system_mw: i32,
+    pub temp_centi_c: i32,
+    pub mode_code: i32,
+    pub external_power: bool,
+}
+
+/// Estimated time-to-event category. Codes: 0 None, 1 ToLimit, 2 ToFull,
+/// 3 ToEmpty, 4 ToTarget.
+@derive(Copy, Eq, Show)
+pub enum EtaKind {
+    None,
+    ToLimit,
+    ToFull,
+    ToEmpty,
+    ToTarget,
+}
+
+pub fn eta_kind_code(kind: EtaKind) -> i32 {
+    match kind {
+        EtaKind.None => 0i32,
+        EtaKind.ToLimit => 1i32,
+        EtaKind.ToFull => 2i32,
+        EtaKind.ToEmpty => 3i32,
+        EtaKind.ToTarget => 4i32,
+    }
+}
+
+/// Power-flow estimate and ETA for one observation.
+@derive(Copy, Eq, Show)
+pub struct PowerFlowEstimate {
+    pub adapter_mw: i32,
+    pub system_mw: i32,
+    pub battery_mw: i32,
+    pub eta_minutes: i32,
+    pub eta_kind: EtaKind,
+}
+
+/// Aggregate summary over a rolling history. Empty histories use -1 sentinels
+/// with sample_count = 0.
+@derive(Copy, Eq, Show)
+pub struct HistorySummary {
+    pub sample_count: i32,
+    pub min_soc: i32,
+    pub max_soc: i32,
+    pub avg_soc: i32,
+    pub peak_temp_centi_c: i32,
+    pub avg_system_mw: i32,
+    pub pct_time_ge_80: i32,
+}
+
+/// Downsampled chart series. power_mw carries battery_mw (positive charging,
+/// negative discharging).
+@derive(Eq, Show)
+pub struct HistorySeries {
+    pub soc: Vec<i32>,
+    pub power_mw: Vec<i32>,
+    pub temp_centi_c: Vec<i32>,
+}
+
+/// Rolling telemetry log. Move-only by design (no Copy derive).
+@derive(Eq, Show)
+pub struct HistoryLog {
+    pub samples: Vec<HistorySample>,
+}
+
+pub fn history_new() -> HistoryLog {
+    let samples: Vec<HistorySample> = []
+    HistoryLog { samples }
+}
+
+pub fn history_clear(mut log: HistoryLog) {
+    log.samples.clear()
+}
+
+/// Records a sample, rejecting invalid SOC. Same/earlier timestamps and
+/// sub-60-second samples with unchanged SOC and mode coalesce into the last
+/// slot; the ring is bounded to HISTORY_MAX_SAMPLES oldest-first.
+pub fn history_record(mut log: HistoryLog, sample: HistorySample) {
+    if sample.soc < 0i32 || sample.soc > 100i32 {
+        return
+    }
+    let count = log.samples.len()
+    if count > 0u64 {
+        let last = log.samples[count - 1u64]
+        if sample.timestamp_s <= last.timestamp_s {
+            log.samples[count - 1u64] = sample
+            return
+        }
+        let elapsed = sample.timestamp_s - last.timestamp_s
+        if elapsed < HISTORY_MIN_SPACING_S
+            && sample.soc == last.soc
+            && sample.mode_code == last.mode_code {
+            log.samples[count - 1u64] = sample
+            return
+        }
+    }
+    if log.samples.len() >= HISTORY_MAX_SAMPLES {
+        let kept: Vec<HistorySample> = []
+        for i in 1u64..log.samples.len() {
+            kept.push(log.samples[i])
+        }
+        log.samples = kept
+    }
+    log.samples.push(sample)
+}
+
+priv fn history_div_round(numerator: i64, denominator: i64) -> i64 {
+    if denominator <= 0i64 {
+        return 0i64
+    }
+    if numerator >= 0i64 {
+        (numerator + denominator / 2i64) / denominator
+    } else {
+        -(((-numerator) + denominator / 2i64) / denominator)
+    }
+}
+
+priv fn history_clamp_eta(minutes: i64) -> i32 {
+    if minutes < HISTORY_ETA_MIN_MINUTES {
+        return HISTORY_ETA_MIN_MINUTES.to_i32()
+    }
+    if minutes > HISTORY_ETA_MAX_MINUTES {
+        return HISTORY_ETA_MAX_MINUTES.to_i32()
+    }
+    minutes.to_i32()
+}
+
+/// Computes adapter power and a bounded ETA for the current observation.
+/// Unknown power yields adapter_mw = -1 and eta_minutes = -1.
+pub fn compute_power_flow(
+    soc: i32,
+    target_limit: i32,
+    mode_code: i32,
+    external_power: bool,
+    battery_mw: i32,
+    system_mw: i32,
+    pack_wh_est_mwh: i32,
+) -> PowerFlowEstimate {
+    let adapter_mw = if external_power
+        && system_mw != HISTORY_VALUE_UNKNOWN
+        && system_mw >= 0i32 {
+        if battery_mw != HISTORY_VALUE_UNKNOWN && battery_mw > 0i32 {
+            system_mw + battery_mw
+        } else {
+            system_mw
+        }
+    } else {
+        -1i32
+    }
+    let capacity = if pack_wh_est_mwh > 0i32 {
+        pack_wh_est_mwh.to_i64()
+    } else {
+        HISTORY_DEFAULT_PACK_MWH.to_i64()
+    }
+    let eta_minutes = -1i32
+    let eta_kind = EtaKind.None
+    if battery_mw != HISTORY_VALUE_UNKNOWN && soc >= 0i32 && soc <= 100i32 {
+        if battery_mw > HISTORY_POWER_NOISE_MW && soc < target_limit {
+            let capped_target = if target_limit > 100i32 { 100i32 } else { target_limit }
+            let diff = capped_target - soc
+            if diff > 0i32 {
+                let rate = battery_mw.to_i64()
+                let raw = history_div_round(
+                    capacity * diff.to_i64() * 60i64,
+                    100i64 * rate,
+                )
+                eta_minutes = history_clamp_eta(raw)
+                eta_kind = if target_limit >= 100i32 {
+                    EtaKind.ToFull
+                } else {
+                    EtaKind.ToLimit
+                }
+            }
+        } else if battery_mw < -HISTORY_POWER_NOISE_MW {
+            let rate = -battery_mw.to_i64()
+            if mode_code == 4i32 && target_limit >= 0i32 && soc > target_limit {
+                let diff = soc - target_limit
+                let raw = history_div_round(
+                    capacity * diff.to_i64() * 60i64,
+                    100i64 * rate,
+                )
+                eta_minutes = history_clamp_eta(raw)
+                eta_kind = EtaKind.ToTarget
+            } else if soc > 0i32 {
+                let raw = history_div_round(
+                    capacity * soc.to_i64() * 60i64,
+                    100i64 * rate,
+                )
+                eta_minutes = history_clamp_eta(raw)
+                eta_kind = EtaKind.ToEmpty
+            }
+        }
+    }
+    PowerFlowEstimate {
+        adapter_mw,
+        system_mw,
+        battery_mw,
+        eta_minutes,
+        eta_kind,
+    }
+}
+
+/// Summarizes a rolling history. Empty histories return -1 sentinels.
+pub fn history_summarize(log: HistoryLog) -> HistorySummary {
+    let count = log.samples.len()
+    if count == 0u64 {
+        return HistorySummary {
+            sample_count: 0i32,
+            min_soc: -1i32,
+            max_soc: -1i32,
+            avg_soc: -1i32,
+            peak_temp_centi_c: -1i32,
+            avg_system_mw: -1i32,
+            pct_time_ge_80: -1i32,
+        }
+    }
+    let first = log.samples[0u64]
+    let min_soc = first.soc
+    let max_soc = first.soc
+    let sum_soc = 0i64
+    let ge80 = 0i64
+    let sum_system = 0i64
+    let system_count = 0i64
+    let peak_temp = -1i32
+    let temp_seen = false
+    for i in 0..count {
+        let sample = log.samples[i]
+        if sample.soc < min_soc {
+            min_soc = sample.soc
+        }
+        if sample.soc > max_soc {
+            max_soc = sample.soc
+        }
+        sum_soc += sample.soc.to_i64()
+        if sample.soc >= 80i32 {
+            ge80 += 1i64
+        }
+        if sample.system_mw != HISTORY_VALUE_UNKNOWN {
+            sum_system += sample.system_mw.to_i64()
+            system_count += 1i64
+        }
+        if sample.temp_centi_c != HISTORY_VALUE_UNKNOWN {
+            if !temp_seen || sample.temp_centi_c > peak_temp {
+                peak_temp = sample.temp_centi_c
+                temp_seen = true
+            }
+        }
+    }
+    let avg_soc = history_div_round(sum_soc, count.to_i64()).to_i32()
+    let avg_system_mw = if system_count > 0i64 {
+        history_div_round(sum_system, system_count).to_i32()
+    } else {
+        -1i32
+    }
+    let pct_time_ge_80 = history_div_round(ge80 * 100i64, count.to_i64()).to_i32()
+    HistorySummary {
+        sample_count: count.to_i32(),
+        min_soc,
+        max_soc,
+        avg_soc,
+        peak_temp_centi_c: if temp_seen { peak_temp } else { -1i32 },
+        avg_system_mw,
+        pct_time_ge_80,
+    }
+}
+
+/// Downsamples history evenly to at most min(max_points, HISTORY_CHART_MAX_POINTS)
+/// points, always preserving the first and latest samples when at least two
+/// points fit.
+pub fn history_chart_series(log: HistoryLog, max_points: u64) -> HistorySeries {
+    let soc: Vec<i32> = []
+    let power_mw: Vec<i32> = []
+    let temp_centi_c: Vec<i32> = []
+    let count = log.samples.len()
+    if count == 0u64 || max_points == 0u64 {
+        return HistorySeries {
+            soc,
+            power_mw,
+            temp_centi_c,
+        }
+    }
+    let limit = if max_points < HISTORY_CHART_MAX_POINTS {
+        max_points
+    } else {
+        HISTORY_CHART_MAX_POINTS
+    }
+    if limit == 1u64 {
+        let last = log.samples[count - 1u64]
+        soc.push(last.soc)
+        power_mw.push(last.battery_mw)
+        temp_centi_c.push(last.temp_centi_c)
+        return HistorySeries {
+            soc,
+            power_mw,
+            temp_centi_c,
+        }
+    }
+    if count <= limit {
+        for i in 0..count {
+            let sample = log.samples[i]
+            soc.push(sample.soc)
+            power_mw.push(sample.battery_mw)
+            temp_centi_c.push(sample.temp_centi_c)
+        }
+        return HistorySeries {
+            soc,
+            power_mw,
+            temp_centi_c,
+        }
+    }
+    for j in 0..limit {
+        let index = (j * (count - 1u64)) / (limit - 1u64)
+        let sample = log.samples[index]
+        soc.push(sample.soc)
+        power_mw.push(sample.battery_mw)
+        temp_centi_c.push(sample.temp_centi_c)
+    }
+    HistorySeries {
+        soc,
+        power_mw,
+        temp_centi_c,
+    }
+}
+
+priv fn history_append_temp_c(mut b: std.bytes.Bytes, temp_centi_c: i32) {
+    if temp_centi_c == HISTORY_VALUE_UNKNOWN {
+        return
+    }
+    let value = temp_centi_c.to_i64()
+    if value < 0i64 {
+        b.push_byte(45u8)
+    }
+    let magnitude = if value < 0i64 { -value } else { value }
+    let whole = magnitude / 100i64
+    let fraction = magnitude % 100i64
+    b.push_i64(whole)
+    b.push_byte(46u8)
+    if fraction < 10i64 {
+        b.push_byte(48u8)
+    }
+    b.push_i64(fraction)
+}
+
+/// RFC-4180-safe CSV export. Always emits the header; each valid sample emits
+/// one row in chronological order. external_power is 1/0 and temp_c uses two
+/// decimal places (empty when unknown).
+pub fn history_format_csv(log: HistoryLog) -> str {
+    let b = std.bytes.Bytes.with_capacity(16_384u64)
+    b.push_str("timestamp_s,soc_pct,battery_mw,system_mw,temp_c,mode,external_power\n")
+    for i in 0..log.samples.len() {
+        let sample = log.samples[i]
+        b.push_u64(sample.timestamp_s)
+        b.push_byte(44u8)
+        b.push_i64(sample.soc.to_i64())
+        b.push_byte(44u8)
+        b.push_i64(sample.battery_mw.to_i64())
+        b.push_byte(44u8)
+        b.push_i64(sample.system_mw.to_i64())
+        b.push_byte(44u8)
+        history_append_temp_c(mut b, sample.temp_centi_c)
+        b.push_byte(44u8)
+        b.push_i64(sample.mode_code.to_i64())
+        b.push_byte(44u8)
+        b.push_byte(if sample.external_power { 49u8 } else { 48u8 })
+        b.push_byte(10u8)
+    }
+    b.into_str() ?? ""
+}

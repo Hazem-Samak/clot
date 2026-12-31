@@ -24,6 +24,19 @@ pub const PRO_SETTINGS_KEY_KEEP_AWAKE_UNTIL_LIMIT: str = "ClotProKeepAwakeUntilL
 pub const PRO_SETTINGS_KEY_MAGSAFE_LED_MODE: str = "ClotProMagSafeLedMode"
 pub const PRO_SETTINGS_KEY_SCHEDULES: str = "ClotProSchedules"
 
+/// Pro menu bar, launch and notification preference keys.
+pub const PRO_SETTINGS_KEY_LAUNCH_AT_LOGIN: str = "clot.pro.launchAtLogin"
+pub const PRO_SETTINGS_KEY_MENUBAR_STYLE: str = "clot.pro.menubarStyle"
+pub const PRO_SETTINGS_KEY_NOTIFICATIONS_ENABLED: str = "clot.pro.notificationsEnabled"
+pub const PRO_SETTINGS_KEY_NOTIFY_MASK: str = "clot.pro.notifyMask"
+
+/// Notification category bits stored in PRO_SETTINGS_KEY_NOTIFY_MASK.
+pub const PRO_NOTIFY_HEAT: u8 = 1u8
+pub const PRO_NOTIFY_CALIBRATION: u8 = 2u8
+pub const PRO_NOTIFY_DISCHARGE: u8 = 4u8
+pub const PRO_NOTIFY_RECOVERY: u8 = 8u8
+pub const PRO_NOTIFY_MASK_ALL: u8 = 15u8
+
 /// Charge-limit bounds. Basic Clot and Pro without a sub-80 backend stay on
 /// the native 80..=100 range; Pro can opt in to 20..=100.
 pub const PRO_CHARGE_LIMIT_MIN: u8 = 20u8
@@ -87,6 +100,170 @@ pub enum ProLedMode {
     Green,
     Amber,
     Off,
+}
+
+/// Menu bar title presentation style for Clot Pro. Codes match pro_ui.h:
+/// 0 IconAndPercent, 1 IconOnly, 2 PercentOnly, 3 IconPercentWatts, 4 IconPercentTemp.
+@derive(Copy, Eq, Show)
+pub enum ProMenubarStyle {
+    IconAndPercent,
+    IconOnly,
+    PercentOnly,
+    IconPercentWatts,
+    IconPercentTemp,
+}
+
+priv const PRO_MENUBAR_NAME_ICON_AND_PERCENT: str = "icon_and_percent"
+priv const PRO_MENUBAR_NAME_ICON_ONLY: str = "icon_only"
+priv const PRO_MENUBAR_NAME_PERCENT_ONLY: str = "percent_only"
+priv const PRO_MENUBAR_NAME_ICON_PERCENT_WATTS: str = "icon_percent_watts"
+priv const PRO_MENUBAR_NAME_ICON_PERCENT_TEMP: str = "icon_percent_temp"
+
+/// Telemetry sentinels used by the native Pro surface.
+priv const PRO_MENUBAR_VALUE_UNKNOWN: i32 = -2147483648i32
+priv const PRO_MENUBAR_TEMP_MIN_CENTI: i32 = -4000i32
+priv const PRO_MENUBAR_TEMP_MAX_CENTI: i32 = 10000i32
+
+pub fn menubar_style_from_code(code: i32) -> ProMenubarStyle {
+    match code {
+        1i32 => ProMenubarStyle.IconOnly,
+        2i32 => ProMenubarStyle.PercentOnly,
+        3i32 => ProMenubarStyle.IconPercentWatts,
+        4i32 => ProMenubarStyle.IconPercentTemp,
+        _ => ProMenubarStyle.IconAndPercent,
+    }
+}
+
+pub fn menubar_style_code(style: ProMenubarStyle) -> i32 {
+    match style {
+        ProMenubarStyle.IconAndPercent => 0i32,
+        ProMenubarStyle.IconOnly => 1i32,
+        ProMenubarStyle.PercentOnly => 2i32,
+        ProMenubarStyle.IconPercentWatts => 3i32,
+        ProMenubarStyle.IconPercentTemp => 4i32,
+    }
+}
+
+pub fn menubar_style_label(style: ProMenubarStyle) -> str {
+    match style {
+        ProMenubarStyle.IconAndPercent => "Icon + %",
+        ProMenubarStyle.IconOnly => "Icon only",
+        ProMenubarStyle.PercentOnly => "% only",
+        ProMenubarStyle.IconPercentWatts => "Icon + % + W",
+        ProMenubarStyle.IconPercentTemp => "Icon + % + °C",
+    }
+}
+
+pub fn menubar_style_stored_name(style: ProMenubarStyle) -> str {
+    match style {
+        ProMenubarStyle.IconAndPercent => PRO_MENUBAR_NAME_ICON_AND_PERCENT,
+        ProMenubarStyle.IconOnly => PRO_MENUBAR_NAME_ICON_ONLY,
+        ProMenubarStyle.PercentOnly => PRO_MENUBAR_NAME_PERCENT_ONLY,
+        ProMenubarStyle.IconPercentWatts => PRO_MENUBAR_NAME_ICON_PERCENT_WATTS,
+        ProMenubarStyle.IconPercentTemp => PRO_MENUBAR_NAME_ICON_PERCENT_TEMP,
+    }
+}
+
+pub fn menubar_style_from_stored(raw: str) -> ProMenubarStyle {
+    if raw == PRO_MENUBAR_NAME_ICON_ONLY {
+        return ProMenubarStyle.IconOnly
+    }
+    if raw == PRO_MENUBAR_NAME_PERCENT_ONLY {
+        return ProMenubarStyle.PercentOnly
+    }
+    if raw == PRO_MENUBAR_NAME_ICON_PERCENT_WATTS {
+        return ProMenubarStyle.IconPercentWatts
+    }
+    if raw == PRO_MENUBAR_NAME_ICON_PERCENT_TEMP {
+        return ProMenubarStyle.IconPercentTemp
+    }
+    ProMenubarStyle.IconAndPercent
+}
+
+pub fn menubar_style_effective(stored: Option<str>) -> ProMenubarStyle {
+    match stored {
+        .Some(name) => menubar_style_from_stored(name),
+        .None => ProMenubarStyle.IconAndPercent,
+    }
+}
+
+priv fn menubar_format_watts(magnitude_mw: i64, prefix: str) -> str {
+    let tenths = (magnitude_mw + 50i64) / 100i64
+    let whole = tenths / 10i64
+    let fraction = tenths % 10i64
+    "${prefix}${whole}.${fraction}W"
+}
+
+priv fn menubar_power_text(battery_mw: i32, system_mw: i32) -> str {
+    if battery_mw != PRO_MENUBAR_VALUE_UNKNOWN {
+        let b = battery_mw.to_i64()
+        if b > 0i64 && (b + 50i64) / 100i64 > 0i64 {
+            return menubar_format_watts(b, "+")
+        }
+        if b < 0i64 && (-b + 50i64) / 100i64 > 0i64 {
+            return menubar_format_watts(-b, "-")
+        }
+    }
+    if system_mw != PRO_MENUBAR_VALUE_UNKNOWN && system_mw > 0i32 {
+        let s = system_mw.to_i64()
+        if (s + 50i64) / 100i64 > 0i64 {
+            return menubar_format_watts(s, "")
+        }
+    }
+    ""
+}
+
+priv fn menubar_temp_text(temp_centi_c: i32) -> str {
+    if temp_centi_c < PRO_MENUBAR_TEMP_MIN_CENTI || temp_centi_c > PRO_MENUBAR_TEMP_MAX_CENTI {
+        return ""
+    }
+    let c = temp_centi_c.to_i64()
+    let degrees = if c >= 0i64 { (c + 50i64) / 100i64 } else { (c - 50i64) / 100i64 }
+    "${degrees}°C"
+}
+
+/// Formats a compact menu bar title for the selected style. Unknown or stale
+/// state renders "--" for percentage styles and never fabricates a value.
+pub fn format_menubar_title(
+    style: ProMenubarStyle,
+    soc: i32,
+    battery_mw: i32,
+    system_mw: i32,
+    temp_centi_c: i32,
+    stale: bool,
+) -> str {
+    if style == ProMenubarStyle.IconOnly {
+        return ""
+    }
+    if stale || soc < 0i32 {
+        return "--"
+    }
+    let percent = "${soc}%"
+    if style == ProMenubarStyle.IconAndPercent || style == ProMenubarStyle.PercentOnly {
+        return percent
+    }
+    if style == ProMenubarStyle.IconPercentWatts {
+        let power = menubar_power_text(battery_mw, system_mw)
+        if power.len() == 0u64 {
+            return percent
+        }
+        return "${percent} · ${power}"
+    }
+    let temp = menubar_temp_text(temp_centi_c)
+    if temp.len() == 0u64 {
+        return percent
+    }
+    "${percent} · ${temp}"
+}
+
+/// Clamps a stored notification bitmask to the known categories.
+pub fn notify_mask_clamp(raw: u8) -> u8 {
+    raw & PRO_NOTIFY_MASK_ALL
+}
+
+/// True when the bit is set in the mask.
+pub fn notify_mask_has(mask: u8, bit: u8) -> bool {
+    (mask & bit) != 0u8
 }
 
 /// Parses the exact stored LED string. Missing, unknown and differently-cased
@@ -297,6 +474,21 @@ pub fn keep_awake_until_limit_effective(stored: Option<bool>) -> bool {
     bool_setting_effective(stored, false)
 }
 
+pub fn launch_at_login_effective(stored: Option<bool>) -> bool {
+    bool_setting_effective(stored, false)
+}
+
+pub fn notifications_enabled_effective(stored: Option<bool>) -> bool {
+    bool_setting_effective(stored, false)
+}
+
+pub fn notify_mask_effective(stored: Option<i64>) -> u8 {
+    match stored {
+        .Some(value) => notify_mask_clamp(clamp_i64_to_u8(value, 0u8, PRO_NOTIFY_MASK_ALL)),
+        .None => PRO_NOTIFY_MASK_ALL,
+    }
+}
+
 /// Effective slider bounds. Basic Clot, Pro without a connected helper, Pro
 /// with the below-80 opt-in off, and Pro without a sub-80 backend all stay on
 /// the native 80..=100 range. Only Pro with a connected helper, the explicit
@@ -331,6 +523,10 @@ pub struct ProSettings {
     pub stop_charging_when_sleeping: bool,
     pub keep_awake_until_limit: bool,
     pub magsafe_led_mode: ProLedMode,
+    pub launch_at_login: bool = false,
+    pub menubar_style: ProMenubarStyle = ProMenubarStyle.IconAndPercent,
+    pub notifications_enabled: bool = false,
+    pub notify_mask: u8 = PRO_NOTIFY_MASK_ALL,
 }
 
 pub fn pro_settings_default() -> ProSettings {
@@ -349,6 +545,10 @@ pub fn pro_settings_default() -> ProSettings {
         stop_charging_when_sleeping: false,
         keep_awake_until_limit: false,
         magsafe_led_mode: ProLedMode.Auto,
+        launch_at_login: false,
+        menubar_style: ProMenubarStyle.IconAndPercent,
+        notifications_enabled: false,
+        notify_mask: PRO_NOTIFY_MASK_ALL,
     }
 }
 
@@ -370,6 +570,10 @@ pub fn pro_settings_clamped(settings: ProSettings) -> ProSettings {
         stop_charging_when_sleeping: settings.stop_charging_when_sleeping,
         keep_awake_until_limit: settings.keep_awake_until_limit,
         magsafe_led_mode: settings.magsafe_led_mode,
+        launch_at_login: settings.launch_at_login,
+        menubar_style: settings.menubar_style,
+        notifications_enabled: settings.notifications_enabled,
+        notify_mask: notify_mask_clamp(settings.notify_mask),
     }
 }
 
@@ -389,6 +593,7 @@ pub fn pro_settings_valid(settings: ProSettings) -> bool {
         && settings.calibration_reserve <= PRO_CALIBRATION_RESERVE_MAX
         && settings.calibration_hold_minutes >= PRO_CALIBRATION_HOLD_MINUTES_MIN
         && settings.calibration_hold_minutes <= PRO_CALIBRATION_HOLD_MINUTES_MAX
+        && settings.notify_mask == notify_mask_clamp(settings.notify_mask)
 }
 
 /// One scheduled Pro action. Payload percentages carry the same safety bounds

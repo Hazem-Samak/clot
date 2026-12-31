@@ -314,3 +314,167 @@ pub fn popover_primary_actions(
         pause,
     }
 }
+
+/// Edge-triggered notification category. Steady state always yields None.
+@derive(Copy, Eq, Show)
+pub enum ProNotificationKind {
+    None,
+    HeatProtectActive,
+    HeatProtectCleared,
+    CalibrationComplete,
+    CalibrationAborted,
+    DischargeReached,
+    RecoveryRequired,
+    MismatchStorm,
+}
+
+/// One notification candidate produced from a state transition.
+@derive(Eq, Show)
+pub struct ProNotificationPayload {
+    pub kind: ProNotificationKind,
+    pub identifier: str,
+    pub title: str,
+    pub body: str,
+}
+
+priv fn notification_none() -> ProNotificationPayload {
+    ProNotificationPayload {
+        kind: ProNotificationKind.None,
+        identifier: "",
+        title: "",
+        body: "",
+    }
+}
+
+priv fn notification_temp_degrees(temp_centi_c: i32) -> i32 {
+    let c = temp_centi_c.to_i64()
+    if c >= 0i64 {
+        ((c + 50i64) / 100i64).to_i32()
+    } else {
+        ((c - 50i64) / 100i64).to_i32()
+    }
+}
+
+/// Detects only real transitions so repeated observations never re-notify.
+/// Priority: recovery, mismatch storm, heat, calibration, discharge.
+pub fn detect_notification_transition(
+    notifications_enabled: bool,
+    notify_mask: u8,
+    prev_mode: ProModeDisplay,
+    next_mode: ProModeDisplay,
+    prev_suspended: bool,
+    next_suspended: bool,
+    prev_storm: bool,
+    next_storm: bool,
+    soc: i32,
+    temp_centi_c: i32,
+    target_pct: i32,
+) -> ProNotificationPayload {
+    if !notifications_enabled {
+        return notification_none()
+    }
+    let mask = notify_mask_clamp(notify_mask)
+
+    if !prev_suspended && next_suspended && notify_mask_has(mask, PRO_NOTIFY_RECOVERY) {
+        return ProNotificationPayload {
+            kind: ProNotificationKind.RecoveryRequired,
+            identifier: "clot.notify.recovery",
+            title: "Charging Control Paused",
+            body: "Clot paused charging writes after an uncertain state. Review and acknowledge recovery to resume.",
+        }
+    }
+    if !prev_storm && next_storm && notify_mask_has(mask, PRO_NOTIFY_RECOVERY) {
+        return ProNotificationPayload {
+            kind: ProNotificationKind.MismatchStorm,
+            identifier: "clot.notify.storm",
+            title: "Charging Mismatch Detected",
+            body: "Hardware readings and the requested setting kept diverging. Clot stopped issuing writes until readings agree.",
+        }
+    }
+    if prev_mode != ProModeDisplay.HeatProtect
+        && next_mode == ProModeDisplay.HeatProtect
+        && notify_mask_has(mask, PRO_NOTIFY_HEAT) {
+        let temp_text = if temp_centi_c >= -4000i32 && temp_centi_c <= 10000i32 {
+            "${notification_temp_degrees(temp_centi_c)}°C"
+        } else {
+            "--°C"
+        }
+        return ProNotificationPayload {
+            kind: ProNotificationKind.HeatProtectActive,
+            identifier: "clot.notify.heat",
+            title: "Heat Protection Active",
+            body: "Battery temperature reached ${temp_text}. Charging is paused until it cools.",
+        }
+    }
+    if prev_mode == ProModeDisplay.HeatProtect
+        && next_mode != ProModeDisplay.HeatProtect
+        && !next_suspended
+        && notify_mask_has(mask, PRO_NOTIFY_HEAT) {
+        return ProNotificationPayload {
+            kind: ProNotificationKind.HeatProtectCleared,
+            identifier: "clot.notify.heat.cleared",
+            title: "Heat Protection Cleared",
+            body: "Battery temperature is back within range. Charging control resumed.",
+        }
+    }
+    if prev_mode == ProModeDisplay.Calibration
+        && next_mode != ProModeDisplay.Calibration
+        && notify_mask_has(mask, PRO_NOTIFY_CALIBRATION) {
+        let completed = !next_suspended
+            && (next_mode == ProModeDisplay.Paused
+                || next_mode == ProModeDisplay.Charging
+                || next_mode == ProModeDisplay.Sailing
+                || next_mode == ProModeDisplay.Idle)
+        if completed {
+            return ProNotificationPayload {
+                kind: ProNotificationKind.CalibrationComplete,
+                identifier: "clot.notify.calibration.complete",
+                title: "Calibration Complete",
+                body: "Battery calibration finished and charging control resumed.",
+            }
+        }
+        return ProNotificationPayload {
+            kind: ProNotificationKind.CalibrationAborted,
+            identifier: "clot.notify.calibration.aborted",
+            title: "Calibration Stopped",
+            body: "Battery calibration ended before completion.",
+        }
+    }
+    if prev_mode == ProModeDisplay.Discharging
+        && next_mode != ProModeDisplay.Discharging
+        && soc >= 0i32
+        && target_pct > 0i32
+        && soc <= target_pct
+        && notify_mask_has(mask, PRO_NOTIFY_DISCHARGE) {
+        return ProNotificationPayload {
+            kind: ProNotificationKind.DischargeReached,
+            identifier: "clot.notify.discharge",
+            title: "Discharge Target Reached",
+            body: "Battery reached ${soc}% (target ${target_pct}%).",
+        }
+    }
+    notification_none()
+}
+
+/// Human-readable SMAppService.Status label for the Launch at Login row.
+pub fn login_item_status_label(status: i32) -> str {
+    match status {
+        0i32 => "Not Registered",
+        1i32 => "Enabled",
+        2i32 => "Requires Approval",
+        3i32 => "Not Found",
+        _ => "Unknown",
+    }
+}
+
+/// Human-readable UNAuthorizationStatus label for the Notifications row.
+pub fn notify_auth_status_label(status: i32) -> str {
+    match status {
+        0i32 => "Not Determined",
+        1i32 => "Denied",
+        2i32 => "Authorized",
+        3i32 => "Provisional",
+        4i32 => "Ephemeral",
+        _ => "Unknown",
+    }
+}

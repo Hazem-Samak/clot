@@ -815,3 +815,631 @@ test "popover primary actions expose active stop titles and disabled states" {
     assert no_helper.discharge.enabled
     assert !no_helper.pause.enabled
 }
+
+// ---------------------------------------------------------------------------
+// Pro menu bar, notifications, history, power flow and CSV model tests.
+// ---------------------------------------------------------------------------
+
+priv fn pro_test_sample(
+    timestamp_s: u64,
+    soc: i32,
+    battery_mw: i32,
+    system_mw: i32,
+    temp_centi_c: i32,
+    mode_code: i32,
+    external_power: bool,
+) -> HistorySample {
+    HistorySample {
+        timestamp_s,
+        soc,
+        battery_mw,
+        system_mw,
+        temp_centi_c,
+        mode_code,
+        external_power,
+    }
+}
+
+priv fn pro_test_notify(
+    enabled: bool,
+    mask: u8,
+    prev_mode: ProModeDisplay,
+    next_mode: ProModeDisplay,
+    prev_suspended: bool,
+    next_suspended: bool,
+    prev_storm: bool,
+    next_storm: bool,
+    soc: i32,
+    temp_centi_c: i32,
+    target_pct: i32,
+) -> ProNotificationPayload {
+    detect_notification_transition(
+        enabled,
+        mask,
+        prev_mode,
+        next_mode,
+        prev_suspended,
+        next_suspended,
+        prev_storm,
+        next_storm,
+        soc,
+        temp_centi_c,
+        target_pct,
+    )
+}
+
+test "pro menu bar, launch and notification keys and defaults" {
+    assert PRO_SETTINGS_KEY_LAUNCH_AT_LOGIN == "clot.pro.launchAtLogin"
+    assert PRO_SETTINGS_KEY_MENUBAR_STYLE == "clot.pro.menubarStyle"
+    assert PRO_SETTINGS_KEY_NOTIFICATIONS_ENABLED == "clot.pro.notificationsEnabled"
+    assert PRO_SETTINGS_KEY_NOTIFY_MASK == "clot.pro.notifyMask"
+    let extra_keys: Vec<str> = [
+        PRO_SETTINGS_KEY_LAUNCH_AT_LOGIN,
+        PRO_SETTINGS_KEY_MENUBAR_STYLE,
+        PRO_SETTINGS_KEY_NOTIFICATIONS_ENABLED,
+        PRO_SETTINGS_KEY_NOTIFY_MASK,
+    ]
+    for i in 0..extra_keys.len() {
+        assert extra_keys[i].len() != 0u64
+        assert extra_keys[i].starts_with("clot.pro.")
+        for j in (i + 1u64)..extra_keys.len() {
+            assert extra_keys[i] != extra_keys[j]
+        }
+    }
+
+    let defaults = pro_settings_default()
+    assert !defaults.launch_at_login
+    assert defaults.menubar_style == ProMenubarStyle.IconAndPercent
+    assert !defaults.notifications_enabled
+    assert defaults.notify_mask == PRO_NOTIFY_MASK_ALL
+    assert defaults.notify_mask == 15u8
+    assert pro_settings_valid(defaults)
+    assert pro_settings_clamped(defaults) == defaults
+
+    assert !launch_at_login_effective(.None)
+    assert launch_at_login_effective(.Some(true))
+    assert !launch_at_login_effective(.Some(false))
+    assert !notifications_enabled_effective(.None)
+    assert notifications_enabled_effective(.Some(true))
+    assert !notifications_enabled_effective(.Some(false))
+
+    assert notify_mask_effective(.None) == 15u8
+    assert notify_mask_effective(.Some(0i64)) == 0u8
+    assert notify_mask_effective(.Some(4i64)) == 4u8
+    assert notify_mask_effective(.Some(15i64)) == 15u8
+    assert notify_mask_effective(.Some(255i64)) == 15u8
+    assert notify_mask_effective(.Some(-5i64)) == 0u8
+
+    assert menubar_style_effective(.None) == ProMenubarStyle.IconAndPercent
+    assert menubar_style_effective(.Some("icon_only")) == ProMenubarStyle.IconOnly
+    assert menubar_style_effective(.Some("bogus")) == ProMenubarStyle.IconAndPercent
+
+    let raw_mask = ProSettings {
+        notify_mask: 255u8,
+        launch_at_login: true,
+        menubar_style: ProMenubarStyle.PercentOnly,
+        notifications_enabled: true,
+        ..pro_settings_default()
+    }
+    assert !pro_settings_valid(raw_mask)
+    let fixed_mask = pro_settings_clamped(raw_mask)
+    assert pro_settings_valid(fixed_mask)
+    assert fixed_mask.notify_mask == 15u8
+    assert fixed_mask.launch_at_login
+    assert fixed_mask.menubar_style == ProMenubarStyle.PercentOnly
+    assert fixed_mask.notifications_enabled
+}
+
+test "menu bar style codes, labels and stored names roundtrip" {
+    let styles: Vec<ProMenubarStyle> = [
+        ProMenubarStyle.IconAndPercent,
+        ProMenubarStyle.IconOnly,
+        ProMenubarStyle.PercentOnly,
+        ProMenubarStyle.IconPercentWatts,
+        ProMenubarStyle.IconPercentTemp,
+    ]
+    for i in 0..styles.len() {
+        let style = styles[i]
+        let code = menubar_style_code(style)
+        assert code == i.to_i32()
+        assert menubar_style_from_code(code) == style
+        let name = menubar_style_stored_name(style)
+        assert name.len() != 0u64
+        assert menubar_style_from_stored(name) == style
+        let label = menubar_style_label(style)
+        assert label.len() != 0u64
+        for j in (i + 1u64)..styles.len() {
+            assert styles[i] != styles[j]
+            assert menubar_style_label(styles[i]) != menubar_style_label(styles[j])
+            assert menubar_style_stored_name(styles[i]) != menubar_style_stored_name(styles[j])
+        }
+    }
+    assert menubar_style_from_code(-1i32) == ProMenubarStyle.IconAndPercent
+    assert menubar_style_from_code(5i32) == ProMenubarStyle.IconAndPercent
+    assert menubar_style_from_code(99i32) == ProMenubarStyle.IconAndPercent
+    assert menubar_style_from_stored("") == ProMenubarStyle.IconAndPercent
+    assert menubar_style_from_stored("unknown") == ProMenubarStyle.IconAndPercent
+    assert menubar_style_from_stored("Icon_Only") == ProMenubarStyle.IconAndPercent
+    assert menubar_style_stored_name(ProMenubarStyle.IconAndPercent) == "icon_and_percent"
+    assert menubar_style_stored_name(ProMenubarStyle.IconOnly) == "icon_only"
+    assert menubar_style_stored_name(ProMenubarStyle.PercentOnly) == "percent_only"
+    assert menubar_style_stored_name(ProMenubarStyle.IconPercentWatts) == "icon_percent_watts"
+    assert menubar_style_stored_name(ProMenubarStyle.IconPercentTemp) == "icon_percent_temp"
+}
+
+test "menu bar title formatting covers every style and fallback" {
+    let unknown = -2147483648i32
+    assert format_menubar_title(ProMenubarStyle.IconOnly, 85i32, 12400i32, 5000i32, 3100i32, false) == ""
+    assert format_menubar_title(ProMenubarStyle.IconOnly, -1i32, unknown, unknown, unknown, true) == ""
+
+    assert format_menubar_title(ProMenubarStyle.IconAndPercent, 85i32, 12400i32, 5000i32, 3100i32, false) == "85%"
+    assert format_menubar_title(ProMenubarStyle.PercentOnly, 85i32, 12400i32, 5000i32, 3100i32, false) == "85%"
+    assert format_menubar_title(ProMenubarStyle.IconAndPercent, 0i32, 0i32, 0i32, 0i32, false) == "0%"
+    assert format_menubar_title(ProMenubarStyle.PercentOnly, 100i32, 0i32, 0i32, 0i32, false) == "100%"
+    assert format_menubar_title(ProMenubarStyle.IconAndPercent, 85i32, 12400i32, 5000i32, 3100i32, true) == "--"
+    assert format_menubar_title(ProMenubarStyle.PercentOnly, -1i32, 12400i32, 5000i32, 3100i32, false) == "--"
+
+    assert format_menubar_title(ProMenubarStyle.IconPercentWatts, 85i32, 12400i32, 5000i32, 3100i32, false) == "85% · +12.4W"
+    assert format_menubar_title(ProMenubarStyle.IconPercentWatts, 85i32, -9500i32, 5000i32, 3100i32, false) == "85% · -9.5W"
+    assert format_menubar_title(ProMenubarStyle.IconPercentWatts, 85i32, 0i32, 8200i32, 3100i32, false) == "85% · 8.2W"
+    assert format_menubar_title(ProMenubarStyle.IconPercentWatts, 85i32, unknown, 5000i32, 3100i32, false) == "85% · 5.0W"
+    assert format_menubar_title(ProMenubarStyle.IconPercentWatts, 85i32, unknown, unknown, 3100i32, false) == "85%"
+    assert format_menubar_title(ProMenubarStyle.IconPercentWatts, 85i32, 0i32, 0i32, 3100i32, false) == "85%"
+    assert format_menubar_title(ProMenubarStyle.IconPercentWatts, 85i32, 12450i32, 5000i32, 3100i32, false) == "85% · +12.5W"
+    assert format_menubar_title(ProMenubarStyle.IconPercentWatts, 85i32, 12400i32, 5000i32, 3100i32, true) == "--"
+    assert format_menubar_title(ProMenubarStyle.IconPercentWatts, -1i32, 12400i32, 5000i32, 3100i32, false) == "--"
+
+    assert format_menubar_title(ProMenubarStyle.IconPercentTemp, 85i32, 12400i32, 5000i32, 3100i32, false) == "85% · 31°C"
+    assert format_menubar_title(ProMenubarStyle.IconPercentTemp, 85i32, 12400i32, 5000i32, 3800i32, false) == "85% · 38°C"
+    assert format_menubar_title(ProMenubarStyle.IconPercentTemp, 85i32, 12400i32, 5000i32, 0i32, false) == "85% · 0°C"
+    assert format_menubar_title(ProMenubarStyle.IconPercentTemp, 85i32, 12400i32, 5000i32, -500i32, false) == "85% · -5°C"
+    assert format_menubar_title(ProMenubarStyle.IconPercentTemp, 85i32, 12400i32, 5000i32, unknown, false) == "85%"
+    assert format_menubar_title(ProMenubarStyle.IconPercentTemp, 85i32, 12400i32, 5000i32, 20000i32, false) == "85%"
+    assert format_menubar_title(ProMenubarStyle.IconPercentTemp, 85i32, 12400i32, 5000i32, 3100i32, true) == "--"
+}
+
+test "notification mask helpers clamp and query bits" {
+    assert PRO_NOTIFY_HEAT == 1u8
+    assert PRO_NOTIFY_CALIBRATION == 2u8
+    assert PRO_NOTIFY_DISCHARGE == 4u8
+    assert PRO_NOTIFY_RECOVERY == 8u8
+    assert PRO_NOTIFY_MASK_ALL == 15u8
+
+    assert notify_mask_clamp(0u8) == 0u8
+    assert notify_mask_clamp(15u8) == 15u8
+    assert notify_mask_clamp(16u8) == 0u8
+    assert notify_mask_clamp(7u8) == 7u8
+    assert notify_mask_clamp(255u8) == 15u8
+
+    assert notify_mask_has(15u8, PRO_NOTIFY_HEAT)
+    assert notify_mask_has(15u8, PRO_NOTIFY_CALIBRATION)
+    assert notify_mask_has(15u8, PRO_NOTIFY_DISCHARGE)
+    assert notify_mask_has(15u8, PRO_NOTIFY_RECOVERY)
+    assert notify_mask_has(5u8, PRO_NOTIFY_HEAT)
+    assert notify_mask_has(5u8, PRO_NOTIFY_DISCHARGE)
+    assert !notify_mask_has(5u8, PRO_NOTIFY_CALIBRATION)
+    assert !notify_mask_has(5u8, PRO_NOTIFY_RECOVERY)
+    assert !notify_mask_has(0u8, PRO_NOTIFY_HEAT)
+    assert notify_mask_has(3u8, PRO_NOTIFY_HEAT)
+    assert notify_mask_has(3u8, PRO_NOTIFY_CALIBRATION)
+    assert !notify_mask_has(3u8, PRO_NOTIFY_DISCHARGE)
+}
+
+test "notification transitions are edge triggered and respect preferences" {
+    // Disabled suppresses everything.
+    let off = pro_test_notify(
+        false,
+        15u8,
+        ProModeDisplay.Idle,
+        ProModeDisplay.HeatProtect,
+        false,
+        false,
+        false,
+        false,
+        85i32,
+        3800i32,
+        30i32,
+    )
+    assert off.kind == ProNotificationKind.None
+    assert off.identifier == ""
+    assert off.title == ""
+    assert off.body == ""
+
+    // Steady state never re-fires.
+    assert pro_test_notify(true, 15u8, ProModeDisplay.Idle, ProModeDisplay.Idle, false, false, false, false, 50i32, 3000i32, 30i32).kind == ProNotificationKind.None
+    assert pro_test_notify(true, 15u8, ProModeDisplay.HeatProtect, ProModeDisplay.HeatProtect, false, false, false, false, 50i32, 3800i32, 30i32).kind == ProNotificationKind.None
+    assert pro_test_notify(true, 15u8, ProModeDisplay.Idle, ProModeDisplay.Idle, true, true, false, false, 50i32, 3000i32, 30i32).kind == ProNotificationKind.None
+    assert pro_test_notify(true, 15u8, ProModeDisplay.Idle, ProModeDisplay.Idle, false, false, true, true, 50i32, 3000i32, 30i32).kind == ProNotificationKind.None
+    assert pro_test_notify(true, 15u8, ProModeDisplay.Calibration, ProModeDisplay.Calibration, false, false, false, false, 50i32, 3000i32, 30i32).kind == ProNotificationKind.None
+    assert pro_test_notify(true, 15u8, ProModeDisplay.Discharging, ProModeDisplay.Discharging, false, false, false, false, 30i32, 3000i32, 30i32).kind == ProNotificationKind.None
+
+    // Recovery required wins and is edge triggered.
+    let recovery = pro_test_notify(true, 15u8, ProModeDisplay.HeatProtect, ProModeDisplay.Suspended, false, true, false, false, 50i32, 3800i32, 30i32)
+    assert recovery.kind == ProNotificationKind.RecoveryRequired
+    assert recovery.identifier == "clot.notify.recovery"
+    assert recovery.title == "Charging Control Paused"
+    assert recovery.body.len() != 0u64
+    assert pro_test_notify(true, 7u8, ProModeDisplay.Idle, ProModeDisplay.Suspended, false, true, false, false, 50i32, 3000i32, 30i32).kind == ProNotificationKind.None
+
+    // Mismatch storm is edge triggered and requires the recovery bit.
+    let storm = pro_test_notify(true, 15u8, ProModeDisplay.Idle, ProModeDisplay.Idle, false, false, false, true, 50i32, 3000i32, 30i32)
+    assert storm.kind == ProNotificationKind.MismatchStorm
+    assert storm.identifier == "clot.notify.storm"
+    assert storm.title == "Charging Mismatch Detected"
+    assert storm.body.len() != 0u64
+    assert pro_test_notify(true, 7u8, ProModeDisplay.Idle, ProModeDisplay.Idle, false, false, false, true, 50i32, 3000i32, 30i32).kind == ProNotificationKind.None
+    // Storm has priority over heat active.
+    let storm_over_heat = pro_test_notify(true, 15u8, ProModeDisplay.Idle, ProModeDisplay.HeatProtect, false, false, false, true, 50i32, 3800i32, 30i32)
+    assert storm_over_heat.kind == ProNotificationKind.MismatchStorm
+
+    // Heat protection active and cleared.
+    let heat_on = pro_test_notify(true, 15u8, ProModeDisplay.Charging, ProModeDisplay.HeatProtect, false, false, false, false, 70i32, 3800i32, 30i32)
+    assert heat_on.kind == ProNotificationKind.HeatProtectActive
+    assert heat_on.identifier == "clot.notify.heat"
+    assert heat_on.title == "Heat Protection Active"
+    assert heat_on.body.contains("38°C")
+    assert pro_test_notify(true, 14u8, ProModeDisplay.Charging, ProModeDisplay.HeatProtect, false, false, false, false, 70i32, 3800i32, 30i32).kind == ProNotificationKind.None
+
+    let heat_off = pro_test_notify(true, 15u8, ProModeDisplay.HeatProtect, ProModeDisplay.Charging, false, false, false, false, 70i32, 3400i32, 30i32)
+    assert heat_off.kind == ProNotificationKind.HeatProtectCleared
+    assert heat_off.identifier.len() != 0u64
+    assert heat_off.title.len() != 0u64
+    assert heat_off.body.len() != 0u64
+    assert pro_test_notify(true, 14u8, ProModeDisplay.HeatProtect, ProModeDisplay.Charging, false, false, false, false, 70i32, 3400i32, 30i32).kind == ProNotificationKind.None
+    assert pro_test_notify(true, 1u8, ProModeDisplay.HeatProtect, ProModeDisplay.Suspended, false, true, false, false, 70i32, 3400i32, 30i32).kind == ProNotificationKind.None
+
+    // Calibration complete for all resumable steady modes.
+    let resume_modes: Vec<ProModeDisplay> = [
+        ProModeDisplay.Paused,
+        ProModeDisplay.Charging,
+        ProModeDisplay.Sailing,
+        ProModeDisplay.Idle,
+    ]
+    for mode in resume_modes {
+        let done = pro_test_notify(true, 15u8, ProModeDisplay.Calibration, mode, false, false, false, false, 100i32, 3200i32, 30i32)
+        assert done.kind == ProNotificationKind.CalibrationComplete
+        assert done.identifier.len() != 0u64
+        assert done.title.len() != 0u64
+        assert done.body.len() != 0u64
+    }
+    let aborted = pro_test_notify(true, 15u8, ProModeDisplay.Calibration, ProModeDisplay.Discharging, false, false, false, false, 60i32, 3200i32, 30i32)
+    assert aborted.kind == ProNotificationKind.CalibrationAborted
+    assert aborted.identifier.len() != 0u64
+    assert aborted.title.len() != 0u64
+    let aborted_suspended = pro_test_notify(true, 2u8, ProModeDisplay.Calibration, ProModeDisplay.Suspended, true, true, false, false, 60i32, 3200i32, 30i32)
+    assert aborted_suspended.kind == ProNotificationKind.CalibrationAborted
+    assert pro_test_notify(true, 13u8, ProModeDisplay.Calibration, ProModeDisplay.Idle, false, false, false, false, 100i32, 3200i32, 30i32).kind == ProNotificationKind.None
+
+    // Discharge target reached requires target bounds and mask bit.
+    let discharged = pro_test_notify(true, 15u8, ProModeDisplay.Discharging, ProModeDisplay.Paused, false, false, false, false, 30i32, 3100i32, 30i32)
+    assert discharged.kind == ProNotificationKind.DischargeReached
+    assert discharged.identifier.len() != 0u64
+    assert discharged.title.len() != 0u64
+    assert discharged.body.contains("30%")
+    assert pro_test_notify(true, 15u8, ProModeDisplay.Discharging, ProModeDisplay.Paused, false, false, false, false, 31i32, 3100i32, 30i32).kind == ProNotificationKind.None
+    assert pro_test_notify(true, 15u8, ProModeDisplay.Discharging, ProModeDisplay.Paused, false, false, false, false, 0i32, 3100i32, 0i32).kind == ProNotificationKind.None
+    assert pro_test_notify(true, 15u8, ProModeDisplay.Discharging, ProModeDisplay.Paused, false, false, false, false, -1i32, 3100i32, 30i32).kind == ProNotificationKind.None
+    assert pro_test_notify(true, 11u8, ProModeDisplay.Discharging, ProModeDisplay.Paused, false, false, false, false, 30i32, 3100i32, 30i32).kind == ProNotificationKind.None
+
+    // Mask is clamped before checking bits.
+    assert pro_test_notify(true, 255u8, ProModeDisplay.Idle, ProModeDisplay.HeatProtect, false, false, false, false, 70i32, 3800i32, 30i32).kind == ProNotificationKind.HeatProtectActive
+}
+
+test "login item and notification authorization status labels" {
+    assert login_item_status_label(0i32) == "Not Registered"
+    assert login_item_status_label(1i32) == "Enabled"
+    assert login_item_status_label(2i32) == "Requires Approval"
+    assert login_item_status_label(3i32) == "Not Found"
+    assert login_item_status_label(-1i32) == "Unknown"
+    assert login_item_status_label(4i32) == "Unknown"
+    assert login_item_status_label(99i32) == "Unknown"
+
+    assert notify_auth_status_label(0i32) == "Not Determined"
+    assert notify_auth_status_label(1i32) == "Denied"
+    assert notify_auth_status_label(2i32) == "Authorized"
+    assert notify_auth_status_label(3i32) == "Provisional"
+    assert notify_auth_status_label(4i32) == "Ephemeral"
+    assert notify_auth_status_label(-1i32) == "Unknown"
+    assert notify_auth_status_label(5i32) == "Unknown"
+    assert notify_auth_status_label(99i32) == "Unknown"
+}
+
+test "history recording validates, coalesces and evicts" {
+    let log = history_new()
+    assert log.samples.len() == 0u64
+
+    history_record(mut log, pro_test_sample(1000u64, -1i32, 0i32, 0i32, 3000i32, 1i32, true))
+    history_record(mut log, pro_test_sample(1000u64, 101i32, 0i32, 0i32, 3000i32, 1i32, true))
+    assert log.samples.len() == 0u64
+
+    history_record(mut log, pro_test_sample(1000u64, 50i32, 1000i32, 2000i32, 3000i32, 1i32, true))
+    assert log.samples.len() == 1u64
+
+    // Same timestamp replaces.
+    history_record(mut log, pro_test_sample(1000u64, 60i32, 1100i32, 2100i32, 3100i32, 1i32, true))
+    assert log.samples.len() == 1u64
+    assert log.samples[0u64].soc == 60i32
+    // Earlier timestamp replaces.
+    history_record(mut log, pro_test_sample(999u64, 55i32, 1200i32, 2200i32, 3200i32, 1i32, true))
+    assert log.samples.len() == 1u64
+    assert log.samples[0u64].timestamp_s == 999u64
+    assert log.samples[0u64].soc == 55i32
+    // Under 60s with same SOC and mode coalesces.
+    history_record(mut log, pro_test_sample(1050u64, 55i32, 1300i32, 2300i32, 3300i32, 1i32, true))
+    assert log.samples.len() == 1u64
+    assert log.samples[0u64].timestamp_s == 1050u64
+    assert log.samples[0u64].battery_mw == 1300i32
+    // Under 60s with changed SOC appends.
+    history_record(mut log, pro_test_sample(1060u64, 56i32, 1300i32, 2300i32, 3300i32, 1i32, true))
+    assert log.samples.len() == 2u64
+    // Under 60s with changed mode appends.
+    history_record(mut log, pro_test_sample(1070u64, 56i32, 1300i32, 2300i32, 3300i32, 2i32, true))
+    assert log.samples.len() == 3u64
+    // Exactly 60s appends even with same SOC and mode.
+    history_record(mut log, pro_test_sample(1130u64, 56i32, 1300i32, 2300i32, 3300i32, 2i32, true))
+    assert log.samples.len() == 4u64
+
+    history_clear(mut log)
+    assert log.samples.len() == 0u64
+
+    for i in 0..HISTORY_MAX_SAMPLES {
+        history_record(
+            mut log,
+            pro_test_sample(i * 60u64, 50i32, 0i32, 5000i32, 3000i32, 1i32, true),
+        )
+    }
+    assert log.samples.len() == HISTORY_MAX_SAMPLES
+    assert log.samples.len() == 288u64
+    assert log.samples[0u64].timestamp_s == 0u64
+    assert log.samples[287u64].timestamp_s == 287u64 * 60u64
+
+    history_record(
+        mut log,
+        pro_test_sample(288u64 * 60u64, 50i32, 0i32, 5000i32, 3000i32, 1i32, true),
+    )
+    assert log.samples.len() == HISTORY_MAX_SAMPLES
+    assert log.samples[0u64].timestamp_s == 60u64
+    assert log.samples[287u64].timestamp_s == 288u64 * 60u64
+}
+
+test "power flow estimates adapter and eta for every direction" {
+    assert eta_kind_code(EtaKind.None) == 0i32
+    assert eta_kind_code(EtaKind.ToLimit) == 1i32
+    assert eta_kind_code(EtaKind.ToFull) == 2i32
+    assert eta_kind_code(EtaKind.ToEmpty) == 3i32
+    assert eta_kind_code(EtaKind.ToTarget) == 4i32
+
+    let unknown = -2147483648i32
+
+    // Charging to limit: 60% -> 80% at 10W with a 60Wh pack = 72 minutes.
+    let to_limit = compute_power_flow(60i32, 80i32, 1i32, true, 10000i32, 5000i32, 60000i32)
+    assert to_limit.adapter_mw == 15000i32
+    assert to_limit.system_mw == 5000i32
+    assert to_limit.battery_mw == 10000i32
+    assert to_limit.eta_minutes == 72i32
+    assert to_limit.eta_kind == EtaKind.ToLimit
+
+    // Charging to full.
+    let to_full = compute_power_flow(80i32, 100i32, 5i32, true, 10000i32, 5000i32, 60000i32)
+    assert to_full.adapter_mw == 15000i32
+    assert to_full.eta_minutes == 72i32
+    assert to_full.eta_kind == EtaKind.ToFull
+
+    // Target above 100 caps at full.
+    let over_target = compute_power_flow(90i32, 120i32, 5i32, true, 10000i32, 5000i32, 60000i32)
+    assert over_target.eta_minutes == 36i32
+    assert over_target.eta_kind == EtaKind.ToFull
+
+    // Active discharge to target: 80% -> 30% at 10W with 60Wh = 180 minutes.
+    let to_target = compute_power_flow(80i32, 30i32, 4i32, true, -10000i32, 5000i32, 60000i32)
+    assert to_target.adapter_mw == 5000i32
+    assert to_target.eta_minutes == 180i32
+    assert to_target.eta_kind == EtaKind.ToTarget
+
+    // Discharging to empty on battery.
+    let to_empty = compute_power_flow(50i32, 30i32, 0i32, false, -10000i32, unknown, 60000i32)
+    assert to_empty.adapter_mw == -1i32
+    assert to_empty.eta_minutes == 180i32
+    assert to_empty.eta_kind == EtaKind.ToEmpty
+
+    // Held/paused on AC has no ETA but reports adapter power.
+    let held = compute_power_flow(80i32, 80i32, 2i32, true, 0i32, 8000i32, 60000i32)
+    assert held.adapter_mw == 8000i32
+    assert held.eta_minutes == -1i32
+    assert held.eta_kind == EtaKind.None
+
+    // Unknown power.
+    let unknown_power = compute_power_flow(50i32, 80i32, 1i32, true, unknown, unknown, 60000i32)
+    assert unknown_power.adapter_mw == -1i32
+    assert unknown_power.eta_minutes == -1i32
+    assert unknown_power.eta_kind == EtaKind.None
+    let unknown_battery = compute_power_flow(50i32, 80i32, 1i32, true, unknown, 5000i32, 60000i32)
+    assert unknown_battery.adapter_mw == 5000i32
+    assert unknown_battery.eta_minutes == -1i32
+    assert unknown_battery.eta_kind == EtaKind.None
+
+    // Noise threshold suppresses ETA.
+    let charging_noise = compute_power_flow(50i32, 80i32, 1i32, true, 400i32, 5000i32, 60000i32)
+    assert charging_noise.adapter_mw == 5400i32
+    assert charging_noise.eta_minutes == -1i32
+    assert charging_noise.eta_kind == EtaKind.None
+    let discharging_noise = compute_power_flow(50i32, 30i32, 4i32, true, -400i32, 5000i32, 60000i32)
+    assert discharging_noise.eta_minutes == -1i32
+    assert discharging_noise.eta_kind == EtaKind.None
+
+    // Missing pack estimate falls back to 52Wh: 52*20*60/1000 = 62 minutes.
+    let default_pack = compute_power_flow(60i32, 80i32, 1i32, true, 10000i32, 5000i32, 0i32)
+    assert default_pack.eta_minutes == 62i32
+    let negative_pack = compute_power_flow(60i32, 80i32, 1i32, true, 10000i32, 5000i32, -5i32)
+    assert negative_pack.eta_minutes == 62i32
+
+    // ETA is clamped to 1..=2880 minutes.
+    let long_eta = compute_power_flow(0i32, 100i32, 1i32, true, 501i32, 5000i32, 60000i32)
+    assert long_eta.eta_minutes == 2880i32
+    assert long_eta.eta_kind == EtaKind.ToFull
+    let short_eta = compute_power_flow(99i32, 100i32, 1i32, true, 200000i32, 5000i32, 1000i32)
+    assert short_eta.eta_minutes == 1i32
+    assert short_eta.eta_kind == EtaKind.ToFull
+
+    // Unknown SOC yields no ETA.
+    let bad_soc = compute_power_flow(-1i32, 80i32, 1i32, true, 10000i32, 5000i32, 60000i32)
+    assert bad_soc.eta_minutes == -1i32
+    assert bad_soc.eta_kind == EtaKind.None
+}
+
+test "history summarize handles empty, populated and unknown values" {
+    let empty = history_new()
+    let empty_summary = history_summarize(empty)
+    assert empty_summary.sample_count == 0i32
+    assert empty_summary.min_soc == -1i32
+    assert empty_summary.max_soc == -1i32
+    assert empty_summary.avg_soc == -1i32
+    assert empty_summary.peak_temp_centi_c == -1i32
+    assert empty_summary.avg_system_mw == -1i32
+    assert empty_summary.pct_time_ge_80 == -1i32
+
+    let log = history_new()
+    history_record(mut log, pro_test_sample(0u64, 60i32, 0i32, 5000i32, 3000i32, 0i32, false))
+    history_record(mut log, pro_test_sample(100u64, 80i32, 0i32, 6000i32, 3200i32, 0i32, false))
+    history_record(mut log, pro_test_sample(200u64, 90i32, 0i32, 7000i32, 3800i32, 1i32, true))
+    history_record(mut log, pro_test_sample(300u64, 70i32, 0i32, 8000i32, 3100i32, 2i32, true))
+    history_record(mut log, pro_test_sample(400u64, 100i32, 0i32, 9000i32, 3500i32, 5i32, true))
+    let summary = history_summarize(log)
+    assert summary.sample_count == 5i32
+    assert summary.min_soc == 60i32
+    assert summary.max_soc == 100i32
+    assert summary.avg_soc == 80i32
+    assert summary.peak_temp_centi_c == 3800i32
+    assert summary.avg_system_mw == 7000i32
+    assert summary.pct_time_ge_80 == 60i32
+
+    // Rounding and unknown-value skipping on an independent sparse log.
+    let unknown = -2147483648i32
+    let sparse = history_new()
+    history_record(mut sparse, pro_test_sample(500u64, 10i32, 0i32, unknown, unknown, 0i32, false))
+    history_record(mut sparse, pro_test_sample(600u64, 11i32, 0i32, 4000i32, 3000i32, 0i32, false))
+    history_record(mut sparse, pro_test_sample(700u64, 11i32, 0i32, 6000i32, 3400i32, 0i32, false))
+    let rounded = history_summarize(sparse)
+    assert rounded.sample_count == 3i32
+    assert rounded.min_soc == 10i32
+    assert rounded.max_soc == 11i32
+    // (10 + 11 + 11) / 3 = 10.67 -> 11.
+    assert rounded.avg_soc == 11i32
+    // (4000 + 6000) / 2 = 5000, unknown system_mw skipped.
+    assert rounded.avg_system_mw == 5000i32
+    assert rounded.peak_temp_centi_c == 3400i32
+    assert rounded.pct_time_ge_80 == 0i32
+
+    // Two of three at or above 80% rounds to 67%.
+    let high = history_new()
+    history_record(mut high, pro_test_sample(0u64, 80i32, 0i32, 1000i32, 3000i32, 0i32, false))
+    history_record(mut high, pro_test_sample(100u64, 90i32, 0i32, 1000i32, 3000i32, 0i32, false))
+    history_record(mut high, pro_test_sample(200u64, 50i32, 0i32, 1000i32, 3000i32, 0i32, false))
+    assert history_summarize(high).pct_time_ge_80 == 67i32
+
+    // All-unknown temp/system use -1 sentinels.
+    let unknown_only = history_new()
+    history_record(mut unknown_only, pro_test_sample(0u64, 50i32, 0i32, unknown, unknown, 0i32, false))
+    let unknown_summary = history_summarize(unknown_only)
+    assert unknown_summary.avg_system_mw == -1i32
+    assert unknown_summary.peak_temp_centi_c == -1i32
+
+    history_clear(mut sparse)
+    assert history_summarize(sparse).sample_count == 0i32
+    assert history_summarize(sparse).avg_system_mw == -1i32
+    assert history_summarize(sparse).peak_temp_centi_c == -1i32
+}
+
+test "history chart series downsamples evenly and preserves endpoints" {
+    let empty = history_new()
+    let empty_series = history_chart_series(empty, 60u64)
+    assert empty_series.soc.len() == 0u64
+    assert empty_series.power_mw.len() == 0u64
+    assert empty_series.temp_centi_c.len() == 0u64
+    let zero_limit = history_chart_series(empty, 0u64)
+    assert zero_limit.soc.len() == 0u64
+
+    let small = history_new()
+    for i in 0..5u64 {
+        history_record(
+            mut small,
+            pro_test_sample(
+                i * 60u64,
+                (50u64 + i).to_i32(),
+                (1000u64 + i * 100u64).to_i32(),
+                5000i32,
+                (3000u64 + i * 10u64).to_i32(),
+                1i32,
+                true,
+            ),
+        )
+    }
+    let all = history_chart_series(small, 60u64)
+    assert all.soc.len() == 5u64
+    assert all.power_mw.len() == 5u64
+    assert all.temp_centi_c.len() == 5u64
+    assert all.soc[0u64] == 50i32
+    assert all.soc[4u64] == 54i32
+    assert all.power_mw[2u64] == 1200i32
+    assert all.temp_centi_c[4u64] == 3040i32
+    let exact = history_chart_series(small, 5u64)
+    assert exact.soc.len() == 5u64
+    let two = history_chart_series(small, 2u64)
+    assert two.soc.len() == 2u64
+    assert two.soc[0u64] == 50i32
+    assert two.soc[1u64] == 54i32
+    let one = history_chart_series(small, 1u64)
+    assert one.soc.len() == 1u64
+    assert one.soc[0u64] == 54i32
+
+    let big = history_new()
+    for i in 0..100u64 {
+        history_record(
+            mut big,
+            pro_test_sample(
+                i * 60u64,
+                i.to_i32(),
+                (i * 100u64).to_i32(),
+                5000i32,
+                (3000u64 + i).to_i32(),
+                (i % 4u64).to_i32(),
+                true,
+            ),
+        )
+    }
+    assert big.samples.len() == 100u64
+    let capped = history_chart_series(big, 1000u64)
+    assert capped.soc.len() == HISTORY_CHART_MAX_POINTS
+    assert capped.soc.len() == 60u64
+    assert capped.power_mw.len() == 60u64
+    assert capped.temp_centi_c.len() == 60u64
+    assert capped.soc[0u64] == 0i32
+    assert capped.soc[59u64] == 99i32
+    assert capped.power_mw[0u64] == 0i32
+    assert capped.power_mw[59u64] == 9900i32
+    assert capped.temp_centi_c[59u64] == 3099i32
+
+    let ten = history_chart_series(big, 10u64)
+    assert ten.soc.len() == 10u64
+    assert ten.soc[0u64] == 0i32
+    assert ten.soc[9u64] == 99i32
+    // Indices floor(j * 99 / 9) = 11*j.
+    assert ten.soc[1u64] == 11i32
+    assert ten.soc[8u64] == 88i32
+}
+
+test "history csv export is clean, ordered and empty safe" {
+    let empty = history_new()
+    assert history_format_csv(empty) == "timestamp_s,soc_pct,battery_mw,system_mw,temp_c,mode,external_power\n"
+
+    let log = history_new()
+    history_record(mut log, pro_test_sample(1700000000u64, 85i32, 12400i32, 5000i32, 3150i32, 1i32, true))
+    history_record(mut log, pro_test_sample(1700000060u64, 80i32, -5000i32, 6000i32, -50i32, 4i32, false))
+    history_record(mut log, pro_test_sample(1700000120u64, 75i32, 0i32, 7000i32, -2147483648i32, 2i32, true))
+    let csv = history_format_csv(log)
+    let expected = "timestamp_s,soc_pct,battery_mw,system_mw,temp_c,mode,external_power\n1700000000,85,12400,5000,31.50,1,1\n1700000060,80,-5000,6000,-0.50,4,0\n1700000120,75,0,7000,,2,1\n"
+    assert csv == expected
+    assert csv.ends_with("\n")
+    assert csv.contains("31.50")
+    assert csv.contains("-0.50")
+}
