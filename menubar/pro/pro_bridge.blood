@@ -70,6 +70,11 @@ pub const ACTION_AUTHORIZE_CONTROL: i32 = 19
 pub const ACTION_ACKNOWLEDGE_RECOVERY: i32 = 20
 pub const ACTION_STOP_DISCHARGE: i32 = 21
 pub const ACTION_RECONNECT_HELPER: i32 = 22
+pub const ACTION_SET_LAUNCH_AT_LOGIN: i32 = 23
+pub const ACTION_SET_MENUBAR_STYLE: i32 = 24
+pub const ACTION_SET_NOTIFICATIONS: i32 = 25
+pub const ACTION_EXPORT_HISTORY_CSV: i32 = 26
+pub const ACTION_CLEAR_HISTORY: i32 = 27
 
 pub const HELPER_ACTION_NONE: i32 = 0
 pub const HELPER_ACTION_REGISTER: i32 = 1
@@ -302,6 +307,11 @@ pub enum UiAction {
     AuthorizeControl,
     AcknowledgeRecovery,
     ReconnectHelper,
+    SetLaunchAtLogin(bool),
+    SetMenubarStyle(i32),
+    SetNotifications { enabled: bool, mask: u8 },
+    ExportHistoryCsv,
+    ClearHistory,
 }
 
 pub fn decode_action(code: i32, a: i32, b: i32, c: i32) -> UiAction {
@@ -372,6 +382,18 @@ pub fn decode_action(code: i32, a: i32, b: i32, c: i32) -> UiAction {
         ACTION_ACKNOWLEDGE_RECOVERY => UiAction.AcknowledgeRecovery,
         ACTION_STOP_DISCHARGE => UiAction.StopDischarge,
         ACTION_RECONNECT_HELPER => UiAction.ReconnectHelper,
+        ACTION_SET_LAUNCH_AT_LOGIN => UiAction.SetLaunchAtLogin(a != 0i32),
+        ACTION_SET_MENUBAR_STYLE => UiAction.SetMenubarStyle(a),
+        ACTION_SET_NOTIFICATIONS => UiAction.SetNotifications {
+            enabled: a != 0i32,
+            mask: clot_pro.notify_mask_clamp(clamp_i64_u8(
+                b.to_i64(),
+                0u8,
+                clot_pro.PRO_NOTIFY_MASK_ALL,
+            )),
+        },
+        ACTION_EXPORT_HISTORY_CSV => UiAction.ExportHistoryCsv,
+        ACTION_CLEAR_HISTORY => UiAction.ClearHistory,
         _ => UiAction.None,
     }
 }
@@ -487,6 +509,13 @@ pub fn load_settings(store: DefaultsStore) -> clot_pro.ProSettings {
         .Some(value) => led_mode_code(led_mode_from_code(value.to_i32())),
         .None => 0i32,
     }
+    let menubar_raw = match defaults_get(store, clot_pro.PRO_SETTINGS_KEY_MENUBAR_STYLE) {
+        .Some(value) => value.to_i32(),
+        .None => 0i32,
+    }
+    let menubar_name = clot_pro.menubar_style_stored_name(
+        clot_pro.menubar_style_from_code(menubar_raw),
+    )
     clot_pro.ProSettings {
         charge_limit: clot_pro.charge_limit_effective(
             defaults_get(store, clot_pro.PRO_SETTINGS_KEY_CHARGE_LIMIT),
@@ -528,6 +557,16 @@ pub fn load_settings(store: DefaultsStore) -> clot_pro.ProSettings {
             store_bool(store, clot_pro.PRO_SETTINGS_KEY_KEEP_AWAKE_UNTIL_LIMIT),
         ),
         magsafe_led_mode: led_mode_from_code(led_raw),
+        launch_at_login: clot_pro.launch_at_login_effective(
+            store_bool(store, clot_pro.PRO_SETTINGS_KEY_LAUNCH_AT_LOGIN),
+        ),
+        menubar_style: clot_pro.menubar_style_effective(.Some(menubar_name)),
+        notifications_enabled: clot_pro.notifications_enabled_effective(
+            store_bool(store, clot_pro.PRO_SETTINGS_KEY_NOTIFICATIONS_ENABLED),
+        ),
+        notify_mask: clot_pro.notify_mask_effective(
+            defaults_get(store, clot_pro.PRO_SETTINGS_KEY_NOTIFY_MASK),
+        ),
     }
 }
 
@@ -589,6 +628,22 @@ pub fn settings_entries(settings: clot_pro.ProSettings) -> Vec<DefaultsEntry> {
     out.push(DefaultsEntry {
         key: clot_pro.PRO_SETTINGS_KEY_MAGSAFE_LED_MODE,
         value: led_mode_code(clamped.magsafe_led_mode).to_i64(),
+    })
+    out.push(DefaultsEntry {
+        key: clot_pro.PRO_SETTINGS_KEY_LAUNCH_AT_LOGIN,
+        value: bool_i32(clamped.launch_at_login).to_i64(),
+    })
+    out.push(DefaultsEntry {
+        key: clot_pro.PRO_SETTINGS_KEY_MENUBAR_STYLE,
+        value: clot_pro.menubar_style_code(clamped.menubar_style).to_i64(),
+    })
+    out.push(DefaultsEntry {
+        key: clot_pro.PRO_SETTINGS_KEY_NOTIFICATIONS_ENABLED,
+        value: bool_i32(clamped.notifications_enabled).to_i64(),
+    })
+    out.push(DefaultsEntry {
+        key: clot_pro.PRO_SETTINGS_KEY_NOTIFY_MASK,
+        value: clamped.notify_mask.to_i64(),
     })
     out
 }
@@ -995,6 +1050,22 @@ pub struct RuntimeState {
     pub schedule_limit_override: Option<u8>,
     pub schedule_sailing_enabled_override: Option<bool>,
     pub schedule_sailing_delta_override: Option<u8>,
+    pub history: clot_pro.HistoryLog,
+    pub login_item_status: i32,
+    pub login_item_pending: Option<bool>,
+    pub notify_auth_status: i32,
+    pub notify_auth_requested: bool,
+    pub export_csv_requested: bool,
+    pub pending_notification: Option<clot_pro.ProNotificationPayload>,
+    pub prev_notify_mode: clot_pro.ProModeDisplay,
+    pub prev_notify_suspended: bool,
+    pub prev_notify_storm: bool,
+    pub notify_baseline_ready: bool,
+    pub last_soc: i32,
+    pub last_battery_mw: i32,
+    pub last_system_mw: i32,
+    pub last_temp_centi_c: i32,
+    pub last_stale: bool,
 }
 
 pub fn runtime_new(
@@ -1056,6 +1127,22 @@ pub fn runtime_new(
         schedule_limit_override: .None,
         schedule_sailing_enabled_override: .None,
         schedule_sailing_delta_override: .None,
+        history: clot_pro.history_new(),
+        login_item_status: 0i32,
+        login_item_pending: .None,
+        notify_auth_status: 0i32,
+        notify_auth_requested: false,
+        export_csv_requested: false,
+        pending_notification: .None,
+        prev_notify_mode: clot_pro.ProModeDisplay.Observing,
+        prev_notify_suspended: false,
+        prev_notify_storm: false,
+        notify_baseline_ready: false,
+        last_soc: -1i32,
+        last_battery_mw: TEMP_UNKNOWN,
+        last_system_mw: TEMP_UNKNOWN,
+        last_temp_centi_c: TEMP_UNKNOWN,
+        last_stale: true,
     }
 }
 
@@ -1216,6 +1303,29 @@ pub fn runtime_apply_action(
         },
         UiAction.ReconnectHelper => {
             state.reconnect_requested = true
+        },
+        UiAction.SetLaunchAtLogin(enabled) => {
+            state.settings.launch_at_login = enabled
+            state.settings_dirty = true
+            state.login_item_pending = .Some(enabled)
+        },
+        UiAction.SetMenubarStyle(code) => {
+            state.settings.menubar_style = clot_pro.menubar_style_from_code(code)
+            state.settings_dirty = true
+        },
+        UiAction.SetNotifications { enabled, mask } => {
+            if enabled && !state.settings.notifications_enabled {
+                state.notify_auth_requested = true
+            }
+            state.settings.notifications_enabled = enabled
+            state.settings.notify_mask = clot_pro.notify_mask_clamp(mask)
+            state.settings_dirty = true
+        },
+        UiAction.ExportHistoryCsv => {
+            state.export_csv_requested = true
+        },
+        UiAction.ClearHistory => {
+            clot_pro.history_clear(mut state.history)
         },
     }
 }
@@ -2295,5 +2405,266 @@ pub fn caps_telemetry(state: RuntimeState) -> CapsTelemetry {
         preferences: bool_i32(state.caps.preferences_available),
         magsafe_led: bool_i32(state.caps.magsafe_led_available),
         helper_connected: bool_i32(state.caps.helper_connected),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Menu bar, preferences v2, history and notification runtime helpers
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct PreferencesV2Telemetry {
+    pub launch_at_login: bool,
+    pub login_item_status: i32,
+    pub menubar_style_code: i32,
+    pub notifications_enabled: bool,
+    pub notify_mask: u8,
+    pub notify_auth_status: i32,
+}
+
+@derive(Copy, Eq, Show)
+pub struct HistoryTelemetry {
+    pub sample_count: i32,
+    pub min_soc: i32,
+    pub max_soc: i32,
+    pub avg_soc: i32,
+    pub peak_temp_centi_c: i32,
+    pub avg_system_mw: i32,
+    pub pct_time_ge_80: i32,
+    pub adapter_mw: i32,
+    pub eta_minutes: i32,
+    pub eta_kind: i32,
+}
+
+pub fn runtime_note_telemetry(
+    mut state: RuntimeState,
+    soc: i32,
+    battery_mw: i32,
+    system_mw: i32,
+    temp_centi_c: i32,
+    stale: bool,
+) {
+    state.last_soc = soc
+    state.last_battery_mw = battery_mw
+    state.last_system_mw = system_mw
+    state.last_temp_centi_c = temp_centi_c
+    state.last_stale = stale
+}
+
+pub fn runtime_record_sample(
+    mut state: RuntimeState,
+    now_s: u64,
+    soc: i32,
+    battery_mw: i32,
+    system_mw: i32,
+    temp_centi_c: i32,
+    external_power: bool,
+) {
+    let mode = mode_code_for(state.last_mode, state.last_deferred)
+    let sample = clot_pro.HistorySample {
+        timestamp_s: now_s,
+        soc,
+        battery_mw,
+        system_mw,
+        temp_centi_c,
+        mode_code: mode,
+        external_power,
+    }
+    clot_pro.history_record(mut state.history, sample)
+}
+
+pub fn runtime_history_summary_telemetry(
+    state: RuntimeState,
+    soc: i32,
+    external_power: bool,
+    battery_mw: i32,
+    system_mw: i32,
+) -> HistoryTelemetry {
+    let summary = clot_pro.history_summarize(state.history)
+    let target_limit = if state.last_mode == clot_engine.ChargeModeState.Discharging {
+        match state.engine.manual_discharge_target {
+            .Some(target) => target.to_i32(),
+            .None => state.settings.discharge_floor.to_i32(),
+        }
+    } else if state.last_mode == clot_engine.ChargeModeState.Topup
+        || state.last_mode == clot_engine.ChargeModeState.Calibration
+    {
+        100i32
+    } else {
+        telemetry_effective_limit(state).to_i32()
+    }
+    let mode = mode_code_for(state.last_mode, state.last_deferred)
+    let flow = clot_pro.compute_power_flow(
+        soc,
+        target_limit,
+        mode,
+        external_power,
+        battery_mw,
+        system_mw,
+        0i32,
+    )
+    HistoryTelemetry {
+        sample_count: summary.sample_count,
+        min_soc: summary.min_soc,
+        max_soc: summary.max_soc,
+        avg_soc: summary.avg_soc,
+        peak_temp_centi_c: summary.peak_temp_centi_c,
+        avg_system_mw: summary.avg_system_mw,
+        pct_time_ge_80: summary.pct_time_ge_80,
+        adapter_mw: flow.adapter_mw,
+        eta_minutes: flow.eta_minutes,
+        eta_kind: clot_pro.eta_kind_code(flow.eta_kind),
+    }
+}
+
+pub fn runtime_history_series(state: RuntimeState) -> clot_pro.HistorySeries {
+    clot_pro.history_chart_series(state.history, 60u64)
+}
+
+pub fn runtime_export_csv_text(state: RuntimeState) -> str {
+    clot_pro.history_format_csv(state.history)
+}
+
+pub fn runtime_menubar_title(
+    state: RuntimeState,
+    soc: i32,
+    battery_mw: i32,
+    system_mw: i32,
+    temp_centi_c: i32,
+    stale: bool,
+) -> str {
+    clot_pro.format_menubar_title(
+        state.settings.menubar_style,
+        soc,
+        battery_mw,
+        system_mw,
+        temp_centi_c,
+        stale,
+    )
+}
+
+pub fn runtime_menubar_show_icon(state: RuntimeState) -> bool {
+    state.settings.menubar_style != clot_pro.ProMenubarStyle.PercentOnly
+}
+
+pub fn runtime_preferences_v2_telemetry(state: RuntimeState) -> PreferencesV2Telemetry {
+    PreferencesV2Telemetry {
+        launch_at_login: state.settings.launch_at_login,
+        login_item_status: state.login_item_status,
+        menubar_style_code: clot_pro.menubar_style_code(state.settings.menubar_style),
+        notifications_enabled: state.settings.notifications_enabled,
+        notify_mask: state.settings.notify_mask,
+        notify_auth_status: state.notify_auth_status,
+    }
+}
+
+pub fn runtime_note_login_status(mut state: RuntimeState, status: i32) {
+    state.login_item_status = status
+}
+
+pub fn runtime_take_login_request(mut state: RuntimeState) -> Option<bool> {
+    let pending = state.login_item_pending
+    state.login_item_pending = .None
+    pending
+}
+
+pub fn runtime_note_notify_status(mut state: RuntimeState, status: i32) {
+    state.notify_auth_status = status
+}
+
+pub fn runtime_take_notify_auth_request(mut state: RuntimeState) -> bool {
+    let requested = state.notify_auth_requested
+    state.notify_auth_requested = false
+    requested
+}
+
+pub fn runtime_take_export_csv_request(mut state: RuntimeState) -> bool {
+    let requested = state.export_csv_requested
+    state.export_csv_requested = false
+    requested
+}
+
+priv fn mode_display_for(state: RuntimeState) -> clot_pro.ProModeDisplay {
+    match state.last_deferred {
+        .Some(clot_engine.DeferredReason.AppleCalibrationOverride) => {
+            clot_pro.ProModeDisplay.DeferredAppleCalibration
+        },
+        .Some(clot_engine.DeferredReason.AwaitingAuthorization) => {
+            clot_pro.ProModeDisplay.Observing
+        },
+        .Some(clot_engine.DeferredReason.UncertainWriteRecovery) => {
+            clot_pro.ProModeDisplay.Suspended
+        },
+        .Some(clot_engine.DeferredReason.MismatchStormPaused) => {
+            clot_pro.ProModeDisplay.Suspended
+        },
+        _ => match state.last_mode {
+            clot_engine.ChargeModeState.Idle => clot_pro.ProModeDisplay.Idle,
+            clot_engine.ChargeModeState.Charging => clot_pro.ProModeDisplay.Charging,
+            clot_engine.ChargeModeState.Pause => clot_pro.ProModeDisplay.Paused,
+            clot_engine.ChargeModeState.Sailing => clot_pro.ProModeDisplay.Sailing,
+            clot_engine.ChargeModeState.Discharging => clot_pro.ProModeDisplay.Discharging,
+            clot_engine.ChargeModeState.Topup => clot_pro.ProModeDisplay.TopUp,
+            clot_engine.ChargeModeState.HeatProtect => clot_pro.ProModeDisplay.HeatProtect,
+            clot_engine.ChargeModeState.Calibration => clot_pro.ProModeDisplay.Calibration,
+        },
+    }
+}
+
+pub fn runtime_evaluate_notification(
+    mut state: RuntimeState,
+    soc: i32,
+    temp_centi_c: i32,
+) {
+    let next_mode = mode_display_for(state)
+    let next_suspended = state.engine.writes_suspended_uncertain
+        || state.engine.mismatch_storm_suspended
+    let next_storm = state.engine.mismatch_storm_suspended
+    if !state.notify_baseline_ready {
+        state.prev_notify_mode = next_mode
+        state.prev_notify_suspended = next_suspended
+        state.prev_notify_storm = next_storm
+        state.notify_baseline_ready = true
+        return
+    }
+    let target_pct = if state.last_mode == clot_engine.ChargeModeState.Discharging {
+        match state.engine.manual_discharge_target {
+            .Some(target) => target.to_i32(),
+            .None => state.settings.discharge_floor.to_i32(),
+        }
+    } else {
+        telemetry_effective_limit(state).to_i32()
+    }
+    let payload = clot_pro.detect_notification_transition(
+        state.settings.notifications_enabled,
+        state.settings.notify_mask,
+        state.prev_notify_mode,
+        next_mode,
+        state.prev_notify_suspended,
+        next_suspended,
+        state.prev_notify_storm,
+        next_storm,
+        soc,
+        temp_centi_c,
+        target_pct,
+    )
+    state.prev_notify_mode = next_mode
+    state.prev_notify_suspended = next_suspended
+    state.prev_notify_storm = next_storm
+    if payload.kind != clot_pro.ProNotificationKind.None {
+        state.pending_notification = .Some(payload)
+    }
+}
+
+pub fn runtime_take_notification(
+    mut state: RuntimeState,
+) -> Option<clot_pro.ProNotificationPayload> {
+    match state.pending_notification {
+        .Some(payload) => {
+            let owned = payload.clone()
+            state.pending_notification = .None
+            .Some(owned)
+        },
+        .None => .None,
     }
 }

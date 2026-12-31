@@ -305,7 +305,7 @@ test "settings defaults load and save" {
 
     // Save and reload round-trip.
     let entries = settings_entries(loaded)
-    assert entries.len() == 14u64
+    assert entries.len() == 18u64
     let saved = defaults_empty()
     let saw_limit = false
     let saw_led = false
@@ -1406,7 +1406,7 @@ test "defaults helpers and entry lists" {
     let settings = clot_pro.pro_settings_default()
     let saved = defaults_empty()
     let entries = settings_entries(settings)
-    assert entries.len() == 14u64
+    assert entries.len() == 18u64
     for i in 0..entries.len() {
         if entries.get_view(i) is .Some(entry) {
             defaults_set(mut saved, entry.key.clone(), entry.value)
@@ -3429,4 +3429,355 @@ test "C3f refresh reconnect generation jump promotes confirmed discharge before 
     assert state.engine.active_discharge_backend.is_none()
     assert state.engine.uncertain_discharge_backend
         == .Some(clot_engine.BackendKind.GoldenGateSMC)
+}
+
+test "menu bar preferences persistence roundtrip" {
+    let empty = defaults_empty()
+    let defaults = load_settings(empty)
+    assert !defaults.launch_at_login
+    assert defaults.menubar_style == clot_pro.ProMenubarStyle.IconAndPercent
+    assert !defaults.notifications_enabled
+    assert defaults.notify_mask == clot_pro.PRO_NOTIFY_MASK_ALL
+
+    let store = defaults_empty()
+    defaults_set(mut store, clot_pro.PRO_SETTINGS_KEY_LAUNCH_AT_LOGIN, 1i64)
+    defaults_set(mut store, clot_pro.PRO_SETTINGS_KEY_MENUBAR_STYLE, 3i64)
+    defaults_set(mut store, clot_pro.PRO_SETTINGS_KEY_NOTIFICATIONS_ENABLED, 1i64)
+    defaults_set(mut store, clot_pro.PRO_SETTINGS_KEY_NOTIFY_MASK, 5i64)
+    let loaded = load_settings(store)
+    assert loaded.launch_at_login
+    assert loaded.menubar_style == clot_pro.ProMenubarStyle.IconPercentWatts
+    assert loaded.notifications_enabled
+    assert loaded.notify_mask == 5u8
+
+    let entries = settings_entries(loaded)
+    assert entries.len() == 18u64
+    let saved = defaults_empty()
+    let saw_login = false
+    let saw_style = false
+    let saw_notifications = false
+    let saw_mask = false
+    for i in 0..entries.len() {
+        if entries.get_view(i) is .Some(entry) {
+            defaults_set(mut saved, entry.key.clone(), entry.value)
+            if entry.key == clot_pro.PRO_SETTINGS_KEY_LAUNCH_AT_LOGIN {
+                assert entry.value == 1i64
+                saw_login = true
+            }
+            if entry.key == clot_pro.PRO_SETTINGS_KEY_MENUBAR_STYLE {
+                assert entry.value == 3i64
+                saw_style = true
+            }
+            if entry.key == clot_pro.PRO_SETTINGS_KEY_NOTIFICATIONS_ENABLED {
+                assert entry.value == 1i64
+                saw_notifications = true
+            }
+            if entry.key == clot_pro.PRO_SETTINGS_KEY_NOTIFY_MASK {
+                assert entry.value == 5i64
+                saw_mask = true
+            }
+        }
+    }
+    assert saw_login
+    assert saw_style
+    assert saw_notifications
+    assert saw_mask
+    assert load_settings(saved) == loaded
+
+    // Unknown style codes and out-of-range masks clamp to safe defaults.
+    let bad = defaults_empty()
+    defaults_set(mut bad, clot_pro.PRO_SETTINGS_KEY_MENUBAR_STYLE, 99i64)
+    defaults_set(mut bad, clot_pro.PRO_SETTINGS_KEY_NOTIFY_MASK, 255i64)
+    let clamped = load_settings(bad)
+    assert clamped.menubar_style == clot_pro.ProMenubarStyle.IconAndPercent
+    assert clamped.notify_mask == 15u8
+}
+
+test "history recording summary flow series csv and clear" {
+    let settings = clot_pro.pro_settings_default()
+    settings.charge_limit = 80u8
+    let state = test_runtime_pro(settings)
+    let step = runtime_step(
+        mut state,
+        test_charging_obs(100u64, 70u8),
+        test_clock(100u64, 0u8, 0u16),
+    )
+    let .Some(write) = step.pending else { assert false; return }
+    assert runtime_after_write(mut state, write, 0i32).ok
+
+    // Invalid SOC is ignored; valid samples are recorded and coalesced.
+    runtime_record_sample(mut state, 100u64, -1i32, 12000i32, 5000i32, 3100i32, true)
+    assert state.history.samples.len() == 0u64
+    runtime_record_sample(mut state, 100u64, 70i32, 12000i32, 5000i32, 3100i32, true)
+    runtime_record_sample(mut state, 110u64, 70i32, 12000i32, 5000i32, 3100i32, true)
+    assert state.history.samples.len() == 1u64
+
+    runtime_record_sample(mut state, 200u64, 75i32, 10000i32, 6000i32, 3200i32, true)
+    runtime_record_sample(mut state, 300u64, 80i32, 8000i32, 6000i32, 3300i32, true)
+    runtime_record_sample(mut state, 400u64, 82i32, 0i32, 5500i32, 3350i32, true)
+    assert state.history.samples.len() == 4u64
+
+    let summary = runtime_history_summary_telemetry(state, 82i32, true, 0i32, 5500i32)
+    assert summary.sample_count == 4i32
+    assert summary.min_soc == 70i32
+    assert summary.max_soc == 82i32
+    assert summary.peak_temp_centi_c == 3350i32
+    assert summary.adapter_mw == 5500i32
+    let series = runtime_history_series(state)
+    assert series.soc.len() == 4u64
+    assert series.soc.get_cloned(0u64) == .Some(70i32)
+    assert series.soc.get_cloned(3u64) == .Some(82i32)
+
+    let csv = runtime_export_csv_text(state)
+    assert csv.starts_with("timestamp_s,soc_pct,battery_mw,system_mw,temp_c,mode,external_power\n")
+    assert csv.contains("110,70,12000,5000,31.00,")
+    assert csv.contains("400,82,0,5500,33.50,")
+
+    runtime_apply_action(mut state, UiAction.ExportHistoryCsv, 0u64)
+    assert state.export_csv_requested
+    assert runtime_take_export_csv_request(mut state)
+    assert !runtime_take_export_csv_request(mut state)
+
+    runtime_apply_action(mut state, UiAction.ClearHistory, 0u64)
+    assert state.history.samples.len() == 0u64
+    let empty_summary = runtime_history_summary_telemetry(state, 50i32, false, -6800i32, 5000i32)
+    assert empty_summary.sample_count == 0i32
+    assert empty_summary.min_soc == -1i32
+    let empty_series = runtime_history_series(state)
+    assert empty_series.soc.len() == 0u64
+    let empty_csv = runtime_export_csv_text(state)
+    assert empty_csv == "timestamp_s,soc_pct,battery_mw,system_mw,temp_c,mode,external_power\n"
+
+    // Flow and ETA directions for charging, discharge and battery.
+    let charging_down = runtime_history_summary_telemetry(state, 82i32, true, -6800i32, 5000i32)
+    assert charging_down.adapter_mw == 5000i32
+    assert charging_down.eta_kind == clot_pro.eta_kind_code(clot_pro.EtaKind.ToEmpty)
+    runtime_apply_action(mut state, UiAction.ToggleDischarge(30u8), 0u64)
+    let _ = runtime_step(
+        mut state,
+        test_charging_obs(500u64, 60u8),
+        test_clock(500u64, 0u8, 0u16),
+    )
+    let discharge_flow = runtime_history_summary_telemetry(state, 60i32, true, -6800i32, 5000i32)
+    assert discharge_flow.eta_kind == clot_pro.eta_kind_code(clot_pro.EtaKind.ToTarget)
+    assert discharge_flow.eta_minutes > 0i32
+}
+
+test "runtime menu bar title styles and icon visibility" {
+    let settings = clot_pro.pro_settings_default()
+    let state = test_runtime_pro(settings)
+    assert runtime_menubar_title(state, 85i32, 12400i32, 5000i32, 3100i32, false) == "85%"
+    assert runtime_menubar_show_icon(state)
+
+    runtime_apply_action(mut state, UiAction.SetMenubarStyle(1i32), 0u64)
+    assert state.settings.menubar_style == clot_pro.ProMenubarStyle.IconOnly
+    assert runtime_menubar_title(state, 85i32, 12400i32, 5000i32, 3100i32, false) == ""
+    assert runtime_menubar_show_icon(state)
+
+    runtime_apply_action(mut state, UiAction.SetMenubarStyle(2i32), 0u64)
+    assert state.settings.menubar_style == clot_pro.ProMenubarStyle.PercentOnly
+    assert runtime_menubar_title(state, 85i32, 12400i32, 5000i32, 3100i32, false) == "85%"
+    assert !runtime_menubar_show_icon(state)
+
+    runtime_apply_action(mut state, UiAction.SetMenubarStyle(3i32), 0u64)
+    assert state.settings.menubar_style == clot_pro.ProMenubarStyle.IconPercentWatts
+    assert runtime_menubar_title(state, 85i32, 12400i32, 5000i32, 3100i32, false)
+        == "85% · +12.4W"
+    assert runtime_menubar_show_icon(state)
+
+    runtime_apply_action(mut state, UiAction.SetMenubarStyle(4i32), 0u64)
+    assert state.settings.menubar_style == clot_pro.ProMenubarStyle.IconPercentTemp
+    assert runtime_menubar_title(state, 85i32, 12400i32, 5000i32, 3100i32, false)
+        == "85% · 31°C"
+    assert runtime_menubar_title(state, 85i32, 12400i32, 5000i32, 3100i32, true) == "--"
+
+    runtime_apply_action(mut state, UiAction.SetMenubarStyle(99i32), 0u64)
+    assert state.settings.menubar_style == clot_pro.ProMenubarStyle.IconAndPercent
+    assert state.settings_dirty
+
+    let telemetry = runtime_preferences_v2_telemetry(state)
+    assert !telemetry.launch_at_login
+    assert telemetry.login_item_status == 0i32
+    assert telemetry.menubar_style_code == 0i32
+    assert !telemetry.notifications_enabled
+    assert telemetry.notify_mask == 15u8
+}
+
+test "runtime preferences actions queue login and auth requests safely" {
+    let settings = clot_pro.pro_settings_default()
+    settings.charge_limit = 80u8
+    let state = test_runtime_pro(settings)
+    // Establish a control write state so we can prove preference actions do
+    // not alter charging behavior.
+    let obs = test_charging_obs(100u64, 70u8)
+    let step = runtime_step(mut state, obs, test_clock(100u64, 0u8, 0u16))
+    let .Some(write) = step.pending else { assert false; return }
+    assert runtime_after_write(mut state, write, 0i32).ok
+    let before_mode = state.last_mode
+    let before_backend = state.active_backend
+    let before_limit = state.settings.charge_limit
+
+    runtime_apply_action(mut state, UiAction.SetLaunchAtLogin(true), 0u64)
+    assert state.settings.launch_at_login
+    assert state.settings_dirty
+    assert state.login_item_pending == .Some(true)
+    assert runtime_take_login_request(mut state) == .Some(true)
+    assert runtime_take_login_request(mut state).is_none()
+    runtime_note_login_status(mut state, 1i32)
+    assert runtime_preferences_v2_telemetry(state).login_item_status == 1i32
+
+    // Disabling notifications while already off never requests authorization.
+    runtime_apply_action(mut state, UiAction.SetNotifications {
+        enabled: false,
+        mask: 15u8,
+    }, 0u64)
+    assert !state.settings.notifications_enabled
+    assert !state.notify_auth_requested
+    assert !runtime_take_notify_auth_request(mut state)
+
+    // Enabling notifications requests authorization exactly once.
+    runtime_apply_action(mut state, UiAction.SetNotifications {
+        enabled: true,
+        mask: 20u8,
+    }, 0u64)
+    assert state.settings.notifications_enabled
+    assert state.settings.notify_mask == 4u8
+    assert state.notify_auth_requested
+    assert runtime_take_notify_auth_request(mut state)
+    assert !runtime_take_notify_auth_request(mut state)
+
+    // Updating the mask without an OFF -> ON edge does not request auth again.
+    runtime_apply_action(mut state, UiAction.SetNotifications {
+        enabled: true,
+        mask: 15u8,
+    }, 0u64)
+    assert state.settings.notify_mask == 15u8
+    assert !state.notify_auth_requested
+    runtime_note_notify_status(mut state, 2i32)
+    assert runtime_preferences_v2_telemetry(state).notify_auth_status == 2i32
+
+    // Charging permission and active control remain unchanged.
+    assert state.settings.charge_limit == before_limit
+    assert state.last_mode == before_mode
+    assert state.active_backend == before_backend
+}
+
+test "runtime notification transitions are edge triggered and masked" {
+    let settings = clot_pro.pro_settings_default()
+    settings.notifications_enabled = true
+    settings.notify_mask = clot_pro.PRO_NOTIFY_MASK_ALL
+    let state = test_runtime_pro(settings)
+
+    // Baseline capture never emits startup notifications, even when already
+    // in a notifiable state.
+    state.engine.writes_suspended_uncertain = true
+    runtime_evaluate_notification(mut state, 80i32, 3100i32)
+    assert state.notify_baseline_ready
+    assert !runtime_take_notification(mut state).is_some()
+
+    // Recovery transition fires once.
+    state.engine.writes_suspended_uncertain = false
+    runtime_evaluate_notification(mut state, 80i32, 3100i32)
+    assert runtime_take_notification(mut state).is_none()
+    state.engine.writes_suspended_uncertain = true
+    runtime_evaluate_notification(mut state, 80i32, 3100i32)
+    let recovery = match runtime_take_notification(mut state) {
+        .Some(payload) => payload,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert recovery.kind == clot_pro.ProNotificationKind.RecoveryRequired
+    // Repeated evaluation in the same state does not re-notify.
+    runtime_evaluate_notification(mut state, 80i32, 3100i32)
+    assert runtime_take_notification(mut state).is_none()
+
+    // Heat Protect transition fires at the edge and Heat Protect Cleared fires
+    // when leaving it.
+    let heat_state = test_runtime_pro(settings)
+    heat_state.last_mode = clot_engine.ChargeModeState.Charging
+    heat_state.last_deferred = .None
+    runtime_evaluate_notification(mut heat_state, 80i32, 3100i32)
+    assert runtime_take_notification(mut heat_state).is_none()
+    heat_state.last_mode = clot_engine.ChargeModeState.HeatProtect
+    runtime_evaluate_notification(mut heat_state, 80i32, 4000i32)
+    let heat = match runtime_take_notification(mut heat_state) {
+        .Some(payload) => payload,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert heat.kind == clot_pro.ProNotificationKind.HeatProtectActive
+    assert heat.identifier == "clot.notify.heat"
+    heat_state.last_mode = clot_engine.ChargeModeState.Charging
+    runtime_evaluate_notification(mut heat_state, 80i32, 3000i32)
+    let cleared = match runtime_take_notification(mut heat_state) {
+        .Some(payload) => payload,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert cleared.kind == clot_pro.ProNotificationKind.HeatProtectCleared
+
+    // Disabled notifications and masked categories suppress events.
+    let quiet = test_runtime_pro(clot_pro.pro_settings_default())
+    quiet.last_mode = clot_engine.ChargeModeState.Charging
+    quiet.last_deferred = .None
+    runtime_evaluate_notification(mut quiet, 80i32, 3000i32)
+    quiet.last_mode = clot_engine.ChargeModeState.HeatProtect
+    runtime_evaluate_notification(mut quiet, 80i32, 4000i32)
+    assert runtime_take_notification(mut quiet).is_none()
+
+    let masked_settings = clot_pro.pro_settings_default()
+    masked_settings.notifications_enabled = true
+    masked_settings.notify_mask = clot_pro.PRO_NOTIFY_DISCHARGE
+    let masked = test_runtime_pro(masked_settings)
+    masked.last_mode = clot_engine.ChargeModeState.Charging
+    masked.last_deferred = .None
+    runtime_evaluate_notification(mut masked, 80i32, 3000i32)
+    masked.last_mode = clot_engine.ChargeModeState.HeatProtect
+    runtime_evaluate_notification(mut masked, 80i32, 4000i32)
+    assert runtime_take_notification(mut masked).is_none()
+
+    // Calibration completion (unmasked) fires at the end edge.
+    let cal_settings = clot_pro.pro_settings_default()
+    cal_settings.notifications_enabled = true
+    cal_settings.notify_mask = clot_pro.PRO_NOTIFY_CALIBRATION
+    let cal_state = test_runtime_pro(cal_settings)
+    cal_state.last_mode = clot_engine.ChargeModeState.Calibration
+    cal_state.last_deferred = .None
+    runtime_evaluate_notification(mut cal_state, 80i32, 3000i32)
+    cal_state.last_mode = clot_engine.ChargeModeState.Pause
+    runtime_evaluate_notification(mut cal_state, 80i32, 3000i32)
+    let cal = match runtime_take_notification(mut cal_state) {
+        .Some(payload) => payload,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert cal.kind == clot_pro.ProNotificationKind.CalibrationComplete
+
+    // Discharge reached fires when leaving discharge at or under target.
+    let dis_settings = clot_pro.pro_settings_default()
+    dis_settings.notifications_enabled = true
+    dis_settings.notify_mask = clot_pro.PRO_NOTIFY_DISCHARGE
+    let dis_state = test_runtime_pro(dis_settings)
+    dis_state.last_mode = clot_engine.ChargeModeState.Discharging
+    dis_state.last_deferred = .None
+    dis_state.engine.manual_discharge_target = .Some(30u8)
+    runtime_evaluate_notification(mut dis_state, 60i32, 3000i32)
+    dis_state.last_mode = clot_engine.ChargeModeState.Pause
+    runtime_evaluate_notification(mut dis_state, 30i32, 3000i32)
+    let dis = match runtime_take_notification(mut dis_state) {
+        .Some(payload) => payload,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert dis.kind == clot_pro.ProNotificationKind.DischargeReached
 }

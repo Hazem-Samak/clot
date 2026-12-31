@@ -51,9 +51,21 @@ priv extern service PopSys {
     fn update_schedule(slot: i32, enabled: i32, weekday_mask: i32, hour: i32, minute: i32, action_kind: i32, arg1: i32, arg2: i32) = "clot_pro_ui_update_schedule";
     fn schedule_save_result(slot: i32, accepted: i32, error_msg: std.ffi.CStr) = "clot_pro_ui_schedule_save_result";
     fn update_caps(powerui: i32, goldengate: i32, tahoe: i32, preferences: i32, magsafe_led: i32, helper_connected: i32) = "clot_pro_ui_update_caps";
+    fn update_preferences_v2(launch_at_login: i32, login_status: i32, menubar_style: i32, notifications_enabled: i32, notify_mask: i32, notify_auth_status: i32) = "clot_pro_ui_update_preferences_v2";
+    fn update_history_summary(sample_count: i32, min_soc: i32, max_soc: i32, avg_soc: i32, peak_temp_centi_c: i32, avg_system_mw: i32, pct_time_ge_80: i32, adapter_mw: i32, eta_minutes: i32, eta_kind: i32) = "clot_pro_ui_update_history_summary";
+    fn update_history_series(count: i32, @ptr soc_points: Option<[i32]>, @ptr power_mw_points: Option<[i32]>, @ptr temp_centi_points: Option<[i32]>) = "clot_pro_ui_update_history_series";
     fn defaults_get_int(key: std.ffi.CStr, fallback: i32) -> i32 = "clot_pro_defaults_get_int";
     fn defaults_set_int(key: std.ffi.CStr, value: i32) = "clot_pro_defaults_set_int";
     fn local_clock(mut out_epoch_minute: i64, mut out_weekday: i32, mut out_minute_of_day: i32) -> i32 = "clot_pro_local_clock";
+
+    // Unprivileged user services shared by Clot Basic and Clot Pro (pro_services.m).
+    fn login_item_status() -> i32 = "clot_login_item_status";
+    fn login_item_set(enabled: i32) -> i32 = "clot_login_item_set";
+    fn notify_status() -> i32 = "clot_notify_status";
+    fn notify_refresh_status() = "clot_notify_refresh_status";
+    fn notify_request_auth() = "clot_notify_request_auth";
+    fn notify_post(identifier: std.ffi.CStr, title: std.ffi.CStr, body: std.ffi.CStr) -> i32 = "clot_notify_post";
+    fn export_history_csv(csv_utf8: std.ffi.CStr, suggested_name: std.ffi.CStr) -> i32 = "clot_export_history_csv";
 
     // Public IOKit idle-sleep assertion (power_assertion.m).
     fn keep_awake_set(want: bool) -> i32 = "clot_keep_awake_set";
@@ -79,9 +91,16 @@ priv extern service PopSys {
     @c_symbol("clot_pro_toggle_imp") fn toggle_imp_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, Sel, Obj) -> ()>;
 }
 
-// Placeholder services for platform.blood's effect lists. None is called.
+// Service roles required by platform.blood. StoreSys, HostCheckSys, OverviewSys
+// and DetailSys are placeholders. SettingsSys reads the persisted menu-bar
+// style so platform.blood can choose icon and percentage visibility.
 priv extern service StoreSys { fn unused(o: Obj) = "objc_release"; }
 priv extern service HostCheckSys { fn unused(o: Obj) = "objc_release"; }
+priv extern service OverviewSys { fn unused(o: Obj) = "objc_release"; }
+priv extern service DetailSys { fn unused(o: Obj) = "objc_release"; }
+priv extern service SettingsSys {
+    fn defaults_get_int(key: std.ffi.CStr, fallback: i32) -> i32 = "clot_pro_defaults_get_int";
+}
 
 // ---------------------------------------------------------------------------
 // Surface state
@@ -404,6 +423,105 @@ priv fn rt_settings_telemetry(raw: u64) -> clot_runtime.SettingsTelemetry {
 priv fn rt_caps_telemetry(raw: u64) -> clot_runtime.CapsTelemetry {
     std.hot.with_box<clot_runtime.RuntimeState, clot_runtime.CapsTelemetry>(raw, |rt| -> clot_runtime.CapsTelemetry {
         clot_runtime.caps_telemetry(rt)
+    })
+}
+
+priv fn rt_note_telemetry(raw: u64, soc: i32, battery_mw: i32, system_mw: i32, temp_centi_c: i32, stale: bool) {
+    std.hot.with_box_mut<clot_runtime.RuntimeState, ()>(raw, |mut rt| -> () {
+        clot_runtime.runtime_note_telemetry(mut rt, soc, battery_mw, system_mw, temp_centi_c, stale)
+    })
+}
+
+priv fn rt_record_sample(raw: u64, now_s: u64, soc: i32, battery_mw: i32, system_mw: i32, temp_centi_c: i32, external_power: bool) {
+    std.hot.with_box_mut<clot_runtime.RuntimeState, ()>(raw, |mut rt| -> () {
+        clot_runtime.runtime_record_sample(
+            mut rt,
+            now_s,
+            soc,
+            battery_mw,
+            system_mw,
+            temp_centi_c,
+            external_power,
+        )
+    })
+}
+
+priv fn rt_history_summary_telemetry(raw: u64, soc: i32, external_power: bool, battery_mw: i32, system_mw: i32) -> clot_runtime.HistoryTelemetry {
+    std.hot.with_box<clot_runtime.RuntimeState, clot_runtime.HistoryTelemetry>(raw, |rt| -> clot_runtime.HistoryTelemetry {
+        clot_runtime.runtime_history_summary_telemetry(rt, soc, external_power, battery_mw, system_mw)
+    })
+}
+
+priv fn rt_history_series(raw: u64) -> clot_pro.HistorySeries {
+    std.hot.with_box<clot_runtime.RuntimeState, clot_pro.HistorySeries>(raw, |rt| -> clot_pro.HistorySeries {
+        clot_runtime.runtime_history_series(rt)
+    })
+}
+
+priv fn rt_export_csv_text(raw: u64) -> str {
+    std.hot.with_box<clot_runtime.RuntimeState, str>(raw, |rt| -> str {
+        clot_runtime.runtime_export_csv_text(rt)
+    })
+}
+
+priv fn rt_menubar_title(raw: u64) -> str {
+    std.hot.with_box<clot_runtime.RuntimeState, str>(raw, |rt| -> str {
+        clot_runtime.runtime_menubar_title(
+            rt,
+            rt.last_soc,
+            rt.last_battery_mw,
+            rt.last_system_mw,
+            rt.last_temp_centi_c,
+            rt.last_stale,
+        )
+    })
+}
+
+priv fn rt_preferences_v2_telemetry(raw: u64) -> clot_runtime.PreferencesV2Telemetry {
+    std.hot.with_box<clot_runtime.RuntimeState, clot_runtime.PreferencesV2Telemetry>(raw, |rt| -> clot_runtime.PreferencesV2Telemetry {
+        clot_runtime.runtime_preferences_v2_telemetry(rt)
+    })
+}
+
+priv fn rt_note_login_status(raw: u64, status: i32) {
+    std.hot.with_box_mut<clot_runtime.RuntimeState, ()>(raw, |mut rt| -> () {
+        clot_runtime.runtime_note_login_status(mut rt, status)
+    })
+}
+
+priv fn rt_take_login_request(raw: u64) -> Option<bool> {
+    std.hot.with_box_mut<clot_runtime.RuntimeState, Option<bool>>(raw, |mut rt| -> Option<bool> {
+        clot_runtime.runtime_take_login_request(mut rt)
+    })
+}
+
+priv fn rt_note_notify_status(raw: u64, status: i32) {
+    std.hot.with_box_mut<clot_runtime.RuntimeState, ()>(raw, |mut rt| -> () {
+        clot_runtime.runtime_note_notify_status(mut rt, status)
+    })
+}
+
+priv fn rt_take_notify_auth_request(raw: u64) -> bool {
+    std.hot.with_box_mut<clot_runtime.RuntimeState, bool>(raw, |mut rt| -> bool {
+        clot_runtime.runtime_take_notify_auth_request(mut rt)
+    })
+}
+
+priv fn rt_take_export_csv_request(raw: u64) -> bool {
+    std.hot.with_box_mut<clot_runtime.RuntimeState, bool>(raw, |mut rt| -> bool {
+        clot_runtime.runtime_take_export_csv_request(mut rt)
+    })
+}
+
+priv fn rt_evaluate_notification(raw: u64, soc: i32, temp_centi_c: i32) {
+    std.hot.with_box_mut<clot_runtime.RuntimeState, ()>(raw, |mut rt| -> () {
+        clot_runtime.runtime_evaluate_notification(mut rt, soc, temp_centi_c)
+    })
+}
+
+priv fn rt_take_notification(raw: u64) -> Option<clot_pro.ProNotificationPayload> {
+    std.hot.with_box_mut<clot_runtime.RuntimeState, Option<clot_pro.ProNotificationPayload>>(raw, |mut rt| -> Option<clot_pro.ProNotificationPayload> {
+        clot_runtime.runtime_take_notification(mut rt)
     })
 }
 
@@ -902,6 +1020,20 @@ priv fn pro_process_requests(raw: u64) needs { PopSys, ClotSys, PowerSourcesSys,
         pro_open_login_items()
         rt_clear_open_login(raw)
     }
+    match rt_take_login_request(raw) {
+        .Some(enabled) => {
+            let _ = PopSys.login_item_set(clot_runtime.bool_i32(enabled))
+            let status = PopSys.login_item_status()
+            rt_note_login_status(raw, status)
+        },
+        .None => {},
+    }
+    if rt_take_notify_auth_request(raw) {
+        PopSys.notify_request_auth()
+    }
+    PopSys.notify_refresh_status()
+    let notify_status = PopSys.notify_status()
+    rt_note_notify_status(raw, notify_status)
 }
 
 priv fn pro_push_schedule(raw: u64) needs { PopSys } {
@@ -922,6 +1054,14 @@ priv fn pro_push_schedule(raw: u64) needs { PopSys } {
 }
 
 priv fn pro_push_ui(raw: u64, telemetry: ProTelemetry) needs { PopSys } {
+    rt_note_telemetry(
+        raw,
+        telemetry.soc,
+        telemetry.battery_mw,
+        telemetry.system_mw,
+        telemetry.temp_centi_c,
+        telemetry.stale != 0i32,
+    )
     PopSys.update_telemetry(
         telemetry.soc,
         telemetry.charging,
@@ -933,6 +1073,49 @@ priv fn pro_push_ui(raw: u64, telemetry: ProTelemetry) needs { PopSys } {
         telemetry.health_pct,
         telemetry.cycles,
     )
+    let prefs = rt_preferences_v2_telemetry(raw)
+    PopSys.update_preferences_v2(
+        clot_runtime.bool_i32(prefs.launch_at_login),
+        prefs.login_item_status,
+        prefs.menubar_style_code,
+        clot_runtime.bool_i32(prefs.notifications_enabled),
+        prefs.notify_mask.to_i32(),
+        prefs.notify_auth_status,
+    )
+    let summary = rt_history_summary_telemetry(
+        raw,
+        telemetry.soc,
+        telemetry.external_power != 0i32,
+        telemetry.battery_mw,
+        telemetry.system_mw,
+    )
+    PopSys.update_history_summary(
+        summary.sample_count,
+        summary.min_soc,
+        summary.max_soc,
+        summary.avg_soc,
+        summary.peak_temp_centi_c,
+        summary.avg_system_mw,
+        summary.pct_time_ge_80,
+        summary.adapter_mw,
+        summary.eta_minutes,
+        summary.eta_kind,
+    )
+    let series = rt_history_series(raw)
+    let count = series.soc.len().to_i32()
+    if count <= 0i32 {
+        PopSys.update_history_series(0i32, .None, .None, .None)
+    } else {
+        let soc_slice = series.soc.view_of()
+        let power_slice = series.power_mw.view_of()
+        let temp_slice = series.temp_centi_c.view_of()
+        PopSys.update_history_series(
+            count,
+            .Some(soc_slice),
+            .Some(power_slice),
+            .Some(temp_slice),
+        )
+    }
     let settings = rt_settings_telemetry(raw)
     PopSys.update_settings(
         settings.charge_limit,
@@ -1024,6 +1207,29 @@ priv fn pro_finish(p_ptr: std.ffi.Ptr<u8>, raw: u64, telemetry: ProTelemetry) ne
         pro_persist_rules(pro_collect_rules(raw))
         rt_mark_schedules_saved(raw)
     }
+    rt_evaluate_notification(raw, telemetry.soc, telemetry.temp_centi_c)
+    match rt_take_notification(raw) {
+        .Some(payload) => {
+            let identifier = payload.identifier.clone()
+            let title = payload.title.clone()
+            let body = payload.body.clone()
+            let _ = PopSys.notify_post(
+                pro_cstr(identifier),
+                pro_cstr(title),
+                pro_cstr(body),
+            )
+        },
+        .None => {},
+    }
+    if rt_take_export_csv_request(raw) {
+        let csv = rt_export_csv_text(raw)
+        if csv.len() > 0u64 {
+            let _ = PopSys.export_history_csv(
+                pro_cstr(csv),
+                c"clot-battery-history.csv",
+            )
+        }
+    }
     pro_push_ui(raw, telemetry)
 }
 
@@ -1066,7 +1272,7 @@ priv fn pro_step_and_apply(
     p_ptr: std.ffi.Ptr<u8>,
     reading: BatteryReading,
     stale: bool,
-) needs { PopSys, ClotSys, PowerSourcesSys, std.Unsafe, std.mem.Arena } {
+) needs { PopSys, ClotSys, PowerSourcesSys, SettingsSys, std.Unsafe, std.mem.Arena } {
     let p = read_platform(p_ptr)
     if !p.alive || p.surface.runtime == 0u64 {
         return
@@ -1091,7 +1297,17 @@ priv fn pro_step_and_apply(
             .None => {},
         }
     }
+    rt_record_sample(
+        raw,
+        now_s,
+        telemetry.soc,
+        telemetry.battery_mw,
+        telemetry.system_mw,
+        telemetry.temp_centi_c,
+        telemetry.external_power != 0i32,
+    )
     pro_finish(p_ptr, raw, telemetry)
+    render(p_ptr)
 }
 
 priv fn pro_handle_will_sleep(p_ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, PowerSourcesSys, std.Unsafe, std.mem.Arena } {
@@ -1116,7 +1332,7 @@ priv fn pro_handle_will_sleep(p_ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, P
     pro_finish(p_ptr, raw, telemetry)
 }
 
-priv fn pro_handle_ui_action(action: i32, a: i32, b: i32, c: i32) needs { PopSys, ClotSys, PowerSourcesSys, std.Unsafe, std.mem.Arena } {
+priv fn pro_handle_ui_action(action: i32, a: i32, b: i32, c: i32) needs { PopSys, ClotSys, PowerSourcesSys, SettingsSys, std.Unsafe, std.mem.Arena } {
     let .Some(p_ptr) = pro_platform_from_app() else { return }
     let p = read_platform(p_ptr)
     if !p.alive || p.surface.runtime == 0u64 {
@@ -1270,7 +1486,7 @@ priv fn release_surface(s: Surface, _observer: Obj) needs { PopSys, ClotSys, std
     }
 }
 
-priv fn update_surface(p_ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, PowerSourcesSys, std.Unsafe } {
+priv fn update_surface(p_ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, PowerSourcesSys, SettingsSys, std.Unsafe } {
     let p = read_platform(p_ptr)
     if !p.alive || p.surface.runtime == 0u64 {
         return
@@ -1283,11 +1499,72 @@ priv fn update_surface(p_ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, PowerSou
 }
 
 priv fn surface_icon(name: str, description: str) -> Obj needs { ClotSys, std.mem.Arena } {
-    symbol_image(name, description)
+    let asset = if name == "bolt.fill" {
+        "ClotBolt"
+    } else if name == "drop" {
+        "ClotDrop"
+    } else {
+        "ClotIdle"
+    }
+    if ClotSys.status_asset(ClotSys.nsimage_cls(), nsstr(asset)) is .Some(image) {
+        ClotSys.set_template(image, true)
+        return image
+    }
+    let fallback = if name == "bolt.fill" {
+        "bolt.fill"
+    } else if name == "drop" {
+        "battery.50"
+    } else {
+        "battery.100"
+    }
+    symbol_image(fallback, description)
 }
 
 priv fn surface_status(p: Platform) -> (BatteryReading, str, str) {
-    (p.state.reading, "", "")
+    if p.surface.runtime == 0u64 {
+        return (p.state.reading, "", "")
+    }
+    let raw = p.surface.runtime
+    let title = rt_menubar_title(raw)
+    (p.state.reading, title, "")
+}
+
+// ---------------------------------------------------------------------------
+// Menu-bar shell hooks required by platform.blood
+// ---------------------------------------------------------------------------
+
+// Plain-variant hook stubs for the Basic/Pro shell.
+priv fn hide_percentage() -> bool { false }
+priv fn keep_awake_enabled() -> bool { false }
+priv fn sync_keep_awake(_enabled: bool, _connected: bool, _charging: bool, _stale: bool) {}
+priv fn install_settings(_cls: Obj) -> bool { true }
+priv fn add_settings(_menu: Obj, _target: Obj) {}
+priv fn add_menu_overview(_menu: Obj, _text: MenuText, _percent: Option<u64>, _updated: str) -> bool { false }
+priv fn menu_action_icon(_item: Obj, _symbol: str) {}
+
+// Keep the status item monochrome. "Not charging" does not establish why charging stopped.
+priv fn status_symbol(move symbol: str, charging: ChargeState, stale: bool) -> str {
+    if stale {
+        return symbol
+    }
+    match charging {
+        ChargeState.Charging => "bolt.fill",
+        ChargeState.Discharging => "drop",
+        _ => symbol,
+    }
+}
+
+priv fn stored_menubar_style_code() -> i32 needs { SettingsSys } {
+    let raw = SettingsSys.defaults_get_int(c"clot.pro.menubarStyle", 0i32)
+    if raw < 0i32 || raw > 4i32 { 0i32 } else { raw }
+}
+
+priv fn menu_bar_shows_icon() -> bool needs { SettingsSys } {
+    stored_menubar_style_code() != 2i32
+}
+
+priv fn menu_bar_shows_percentage() -> bool needs { SettingsSys } {
+    stored_menubar_style_code() != 1i32
 }
 
 priv fn start_surface(p_ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, PowerSourcesSys, std.Unsafe, std.mem.Arena } {
@@ -1312,6 +1589,11 @@ priv fn start_surface(p_ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, PowerSour
     p.surface.app = p.app
     write_platform(p_ptr, p)
     pro_sync_connection(raw)
+    let initial_login_status = PopSys.login_item_status()
+    rt_note_login_status(raw, initial_login_status)
+    PopSys.notify_refresh_status()
+    let initial_notify_status = PopSys.notify_status()
+    rt_note_notify_status(raw, initial_notify_status)
 
     if p.app.raw != 0u64 && p.observer.raw != 0u64 {
         ClotSys.set_delegate(p.app, p.observer.raw)
@@ -1349,7 +1631,7 @@ priv fn legacy_limit_menu() -> bool {
 
 @c_fn("clot_pro_ui_action_cb")
 fn pro_ui_action_cb(action: i32, a: i32, b: i32, c: i32) {
-    provide { PopSys, ClotSys, PowerSourcesSys, std.Unsafe, std.mem.Arena } {
+    provide { PopSys, ClotSys, PowerSourcesSys, SettingsSys, std.Unsafe, std.mem.Arena } {
         let tok = ClotSys.pool_push()
         defer pop_pool_opt(tok)
         pro_handle_ui_action(action, a, b, c)
@@ -1376,7 +1658,7 @@ fn pro_ui_schedule_cb(
 
 @c_fn("clot_pro_tick_cb")
 fn pro_tick_cb(timer: std.ffi.Ptr<u8>, info: Option<std.ffi.Ptr<u8>>) {
-    provide { PopSys, ClotSys, PowerSourcesSys, std.Unsafe, std.mem.Arena } {
+    provide { PopSys, ClotSys, PowerSourcesSys, SettingsSys, std.Unsafe, std.mem.Arena } {
         let tok = ClotSys.pool_push()
         defer pop_pool_opt(tok)
         let .Some(p_ptr) = info else { return }

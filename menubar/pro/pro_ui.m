@@ -17,14 +17,22 @@
 // runtime; state is rendered from the update functions in pro_ui.h.
 // ---------------------------------------------------------------------------
 
-static const CGFloat kPopoverWidth = 340.0;
-static const CGFloat kPopoverHeight = 526.0;
-static const CGFloat kSettingsWidth = 520.0;
-static const CGFloat kSettingsHeight = 460.0;
+static const CGFloat kPopoverWidth = 360.0;
+static const CGFloat kPopoverHeight = 768.0;
+static const CGFloat kSettingsWidth = 560.0;
+static const CGFloat kSettingsHeight = 520.0;
+static const CGFloat kSettingsTabWidth = 532.0;
+static const CGFloat kSettingsTabHeight = 458.0;
 static const CGFloat kCardRadius = 10.0;
 static const NSInteger kScheduleSlotCount = 8;
+enum { kHistorySeriesCapacity = 512 };
 
 @class ClotCardView;
+@class ClotBatteryRingView;
+@class ClotSparklineView;
+@class ClotProUIController;
+
+static int32_t clamp_int(int32_t value, int32_t lo, int32_t hi);
 
 // ---------------------------------------------------------------------------
 // State mirrored from the Blood runtime.
@@ -97,15 +105,46 @@ typedef struct {
     int32_t helper_connected;
 } ClotCapsState;
 
+typedef struct {
+    int32_t launch_at_login;
+    int32_t login_status;
+    int32_t menubar_style;
+    int32_t notifications_enabled;
+    int32_t notify_mask;
+    int32_t notify_auth_status;
+} ClotPrefsState;
+
+typedef struct {
+    int32_t sample_count;
+    int32_t min_soc;
+    int32_t max_soc;
+    int32_t avg_soc;
+    int32_t peak_temp_centi_c;
+    int32_t avg_system_mw;
+    int32_t pct_time_ge_80;
+    int32_t adapter_mw;
+    int32_t eta_minutes;
+    int32_t eta_kind;
+} ClotHistorySummary;
+
 static BOOL g_is_pro = NO;
 static ClotProUIActionFn g_action_handler = NULL;
 static ClotProUIScheduleFn g_schedule_handler = NULL;
+static ClotProUIController *g_controller = nil;
 
 static ClotTelemetryState g_tel;
 static ClotEngineState g_eng;
 static ClotSettingsState g_set;
 static ClotScheduleState g_sched[8];
 static ClotCapsState g_caps;
+static ClotPrefsState g_prefs;
+static ClotHistorySummary g_hist_summary;
+
+static int32_t g_hist_series_count = 0;
+static int32_t g_hist_series_soc[kHistorySeriesCapacity];
+static int32_t g_hist_series_power_mw[kHistorySeriesCapacity];
+static int32_t g_hist_series_temp_centi[kHistorySeriesCapacity];
+static int32_t g_spark_series_kind = 0;
 
 // Snapshot of the settings/limit used for the last engine telemetry push.
 // When it still matches local state, g_eng.sailing_lower is authoritative.
@@ -133,6 +172,8 @@ static NSTextField *g_temp_value = nil;
 static NSTextField *g_batt_power_value = nil;
 static NSTextField *g_health_value = nil;
 static NSTextField *g_cycles_value = nil;
+static NSTextField *g_adapter_value = nil;
+static NSTextField *g_system_value = nil;
 
 static NSTextField *g_limit_readout = nil;
 static NSTextField *g_limit_hint = nil;
@@ -156,9 +197,13 @@ static NSButton *g_footer_schedules_button = nil;
 static NSButton *g_refresh_button = nil;
 static NSButton *g_quit_button = nil;
 
+static ClotBatteryRingView *g_battery_ring_view = nil;
+static ClotSparklineView *g_mini_sparkline_view = nil;
+static NSSegmentedControl *g_spark_segment = nil;
+
 static NSWindow *g_settings_window = nil;
 static NSSegmentedControl *g_tab_control = nil;
-static NSView *g_tab_views[5] = { nil, nil, nil, nil, nil };
+static NSView *g_tab_views[6] = { nil, nil, nil, nil, nil, nil };
 
 static NSTextField *g_settings_limit_readout = nil;
 static NSTextField *g_settings_limit_hint = nil;
@@ -166,10 +211,18 @@ static NSSlider *g_settings_limit_slider = nil;
 
 static NSView *g_allow_below_row = nil;
 static NSSwitch *g_allow_below_switch = nil;
+static NSView *g_launch_login_row = nil;
+static NSSwitch *g_launch_login_switch = nil;
+static NSTextField *g_launch_login_status_label = nil;
+static NSView *g_menubar_row = nil;
+static NSPopUpButton *g_menubar_popup = nil;
 static NSView *g_keep_awake_row = nil;
 static NSSwitch *g_keep_awake_switch = nil;
 static NSView *g_stop_sleep_row = nil;
 static NSSwitch *g_stop_sleep_switch = nil;
+static NSSwitch *g_notify_switch = nil;
+static NSTextField *g_notify_status_label = nil;
+static NSButton *g_notify_checkboxes[4] = { nil, nil, nil, nil };
 
 static NSSwitch *g_sailing_switch = nil;
 static NSSlider *g_sailing_delta_slider = nil;
@@ -210,6 +263,17 @@ static NSTextField *g_schedule_upper_label = nil;
 static NSButton *g_schedule_save_button = nil;
 static NSTextField *g_schedule_error_label = nil;
 
+static NSSegmentedControl *g_history_segment = nil;
+static ClotSparklineView *g_history_chart_view = nil;
+static NSTextField *g_hist_samples_label = nil;
+static NSTextField *g_hist_soc_label = nil;
+static NSTextField *g_hist_temp_label = nil;
+static NSTextField *g_hist_system_label = nil;
+static NSTextField *g_hist_ge80_label = nil;
+static NSTextField *g_hist_eta_label = nil;
+static NSButton *g_export_button = nil;
+static NSButton *g_clear_button = nil;
+
 static NSView *g_hardware_basic_view = nil;
 static NSView *g_hardware_pro_view = nil;
 static NSTextField *g_basic_edition_summary = nil;
@@ -223,6 +287,347 @@ static NSTextField *g_cap_tahoe_label = nil;
 static NSTextField *g_cap_preferences_label = nil;
 static NSTextField *g_cap_led_label = nil;
 static NSSegmentedControl *g_led_control = nil;
+
+// ---------------------------------------------------------------------------
+// Custom views.
+// ---------------------------------------------------------------------------
+
+@interface ClotCardView : NSView
+@property (strong, nonatomic) NSColor *fillOverride;
+@property (strong, nonatomic) NSColor *borderOverride;
+@end
+
+@implementation ClotCardView
+- (BOOL)isFlipped {
+    return YES;
+}
+- (void)viewDidChangeEffectiveAppearance {
+    [super viewDidChangeEffectiveAppearance];
+    [self setNeedsDisplay:YES];
+}
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    NSRect bounds = self.bounds;
+    if (bounds.size.width <= 0.0 || bounds.size.height <= 0.0) return;
+    NSRect rect = NSInsetRect(bounds, 0.5, 0.5);
+    NSBezierPath *path = [NSBezierPath bezierPathWithRoundedRect:rect
+                                                         xRadius:kCardRadius
+                                                         yRadius:kCardRadius];
+    NSColor *fill = self.fillOverride ?: [NSColor controlBackgroundColor];
+    [fill setFill];
+    [path fill];
+    NSColor *border = self.borderOverride ?: [NSColor separatorColor];
+    [border setStroke];
+    [path setLineWidth:1.0];
+    [path stroke];
+}
+@end
+
+@interface ClotFlippedView : NSView
+@end
+
+@implementation ClotFlippedView
+- (BOOL)isFlipped {
+    return YES;
+}
+@end
+
+@interface ClotVisualEffectView : NSVisualEffectView
+@end
+
+@implementation ClotVisualEffectView
+- (BOOL)isFlipped {
+    return YES;
+}
+@end
+
+@interface ClotBatteryRingView : NSView
+@property (assign, nonatomic) int32_t soc;
+@property (assign, nonatomic) int32_t mode;
+@property (assign, nonatomic) int32_t limit;
+@property (assign, nonatomic) int32_t sailingEnabled;
+@property (assign, nonatomic) int32_t sailingLower;
+@property (assign, nonatomic) int32_t mismatch;
+@property (assign, nonatomic) int32_t stale;
+@property (copy, nonatomic) NSString *subtitle;
+@property (copy, nonatomic) NSString *etaText;
+@end
+
+static NSColor *ring_color_for_state(int32_t mode, int32_t mismatch) {
+    if (mismatch != 0) return [NSColor systemRedColor];
+    switch (mode) {
+        case CLOT_UI_MODE_CHARGING:
+        case CLOT_UI_MODE_PAUSED:
+        case CLOT_UI_MODE_TOPUP:
+            return [NSColor systemGreenColor];
+        case CLOT_UI_MODE_SAILING:
+        case CLOT_UI_MODE_DISCHARGING:
+            return [NSColor systemBlueColor];
+        case CLOT_UI_MODE_HEAT_PROTECT:
+            return [NSColor systemOrangeColor];
+        case CLOT_UI_MODE_CALIBRATION:
+        case CLOT_UI_MODE_DEFERRED_APPLE_CAL:
+            return [NSColor systemPurpleColor];
+        case CLOT_UI_MODE_SUSPENDED:
+            return [NSColor systemRedColor];
+        case CLOT_UI_MODE_OBSERVING:
+        case CLOT_UI_MODE_IDLE:
+        default:
+            return [NSColor systemGrayColor];
+    }
+}
+
+static void draw_centered_text(NSString *text, NSFont *font, NSColor *color,
+                               NSRect bounds, CGFloat centerY) {
+    if (text == nil || text.length == 0) return;
+    NSDictionary<NSAttributedStringKey, id> *attrs = @{
+        NSFontAttributeName: font,
+        NSForegroundColorAttributeName: color,
+    };
+    NSSize size = [text sizeWithAttributes:attrs];
+    NSPoint point = NSMakePoint(round(bounds.size.width / 2.0 - size.width / 2.0),
+                                round(centerY - size.height / 2.0));
+    [text drawAtPoint:point withAttributes:attrs];
+}
+
+@implementation ClotBatteryRingView
+- (BOOL)isFlipped {
+    return YES;
+}
+- (void)viewDidChangeEffectiveAppearance {
+    [super viewDidChangeEffectiveAppearance];
+    [self setNeedsDisplay:YES];
+}
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    NSRect bounds = self.bounds;
+    if (bounds.size.width < 40.0 || bounds.size.height < 40.0) return;
+    NSPoint center = NSMakePoint(bounds.size.width / 2.0, bounds.size.height / 2.0);
+    CGFloat radius = MIN(bounds.size.width, bounds.size.height) / 2.0 - 12.0;
+    if (radius < 20.0) radius = 20.0;
+    CGFloat lineWidth = 10.0;
+
+    NSBezierPath *track = [NSBezierPath bezierPath];
+    [track appendBezierPathWithArcWithCenter:center radius:radius
+                                  startAngle:135.0 endAngle:405.0 clockwise:NO];
+    track.lineWidth = lineWidth;
+    track.lineCapStyle = NSLineCapStyleRound;
+    [[[NSColor labelColor] colorWithAlphaComponent:0.10] setStroke];
+    [track stroke];
+
+    int32_t limit = clamp_int(self.limit, 0, 100);
+    int32_t lower = clamp_int(self.sailingLower, 0, 100);
+    if (self.sailingEnabled != 0 && lower < limit) {
+        CGFloat start = 135.0 + 270.0 * (CGFloat)lower / 100.0;
+        CGFloat end = 135.0 + 270.0 * (CGFloat)limit / 100.0;
+        NSBezierPath *band = [NSBezierPath bezierPath];
+        [band appendBezierPathWithArcWithCenter:center radius:radius
+                                     startAngle:start endAngle:end clockwise:NO];
+        band.lineWidth = lineWidth + 2.0;
+        band.lineCapStyle = NSLineCapStyleRound;
+        [[[NSColor systemBlueColor] colorWithAlphaComponent:0.26] setStroke];
+        [band stroke];
+    }
+
+    if (self.soc >= 0) {
+        int32_t soc = clamp_int(self.soc, 0, 100);
+        if (soc > 0) {
+            CGFloat end = 135.0 + 270.0 * (CGFloat)soc / 100.0;
+            NSBezierPath *progress = [NSBezierPath bezierPath];
+            [progress appendBezierPathWithArcWithCenter:center radius:radius
+                                            startAngle:135.0 endAngle:end clockwise:NO];
+            progress.lineWidth = lineWidth;
+            progress.lineCapStyle = NSLineCapStyleRound;
+            [ring_color_for_state(self.mode, self.mismatch) setStroke];
+            [progress stroke];
+        }
+    }
+
+    if (limit > 0) {
+        CGFloat angle = 135.0 + 270.0 * (CGFloat)limit / 100.0;
+        CGFloat radians = angle * (CGFloat)M_PI / 180.0;
+        CGFloat inner = radius - lineWidth / 2.0 - 2.0;
+        CGFloat outer = radius + lineWidth / 2.0 + 2.0;
+        NSPoint p1 = NSMakePoint(center.x + cos(radians) * inner, center.y + sin(radians) * inner);
+        NSPoint p2 = NSMakePoint(center.x + cos(radians) * outer, center.y + sin(radians) * outer);
+        NSBezierPath *marker = [NSBezierPath bezierPath];
+        [marker moveToPoint:p1];
+        [marker lineToPoint:p2];
+        marker.lineWidth = 2.5;
+        marker.lineCapStyle = NSLineCapStyleRound;
+        [[[NSColor labelColor] colorWithAlphaComponent:0.72] setStroke];
+        [marker stroke];
+    }
+
+    NSString *socText = self.soc < 0 ? @"—" : [NSString stringWithFormat:@"%d%%", self.soc];
+    NSFont *socFont = [NSFont monospacedDigitSystemFontOfSize:28.0 weight:NSFontWeightBold];
+    draw_centered_text(socText, socFont, [NSColor labelColor], bounds, center.y - 14.0);
+    NSString *subtitle = self.subtitle ?: @"";
+    draw_centered_text(subtitle, [NSFont systemFontOfSize:10.5 weight:NSFontWeightSemibold],
+                       [NSColor secondaryLabelColor], bounds, center.y + 14.0);
+    NSString *eta = self.etaText ?: @"";
+    draw_centered_text(eta, [NSFont monospacedDigitSystemFontOfSize:9.5 weight:NSFontWeightMedium],
+                       [NSColor secondaryLabelColor], bounds, center.y + 29.0);
+}
+@end
+
+@interface ClotSparklineView : NSView
+@property (assign, nonatomic) int32_t seriesKind;
+@property (copy, nonatomic) NSArray<NSNumber *> *socPoints;
+@property (copy, nonatomic) NSArray<NSNumber *> *powerMwPoints;
+@property (copy, nonatomic) NSArray<NSNumber *> *tempCentiPoints;
+@end
+
+static double sparkline_value_for_kind(int32_t kind, NSNumber *number) {
+    if (number == nil) return 0.0;
+    double raw = number.doubleValue;
+    if (kind == 1) return raw / 1000.0;
+    if (kind == 2) return raw / 100.0;
+    return raw;
+}
+
+static NSColor *sparkline_color_for_kind(int32_t kind) {
+    if (kind == 1) return [NSColor systemOrangeColor];
+    if (kind == 2) return [NSColor systemRedColor];
+    return [NSColor systemGreenColor];
+}
+
+@implementation ClotSparklineView
+- (BOOL)isFlipped {
+    return YES;
+}
+- (void)viewDidChangeEffectiveAppearance {
+    [super viewDidChangeEffectiveAppearance];
+    [self setNeedsDisplay:YES];
+}
+- (NSArray<NSNumber *> *)activePoints {
+    switch (self.seriesKind) {
+        case 1: return self.powerMwPoints;
+        case 2: return self.tempCentiPoints;
+        default: return self.socPoints;
+    }
+}
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    NSRect bounds = self.bounds;
+    if (bounds.size.width < 40.0 || bounds.size.height < 20.0) return;
+    NSArray<NSNumber *> *points = [self activePoints];
+    NSUInteger count = points.count;
+    if (count < 2) {
+        draw_centered_text(@"Collecting samples…",
+                           [NSFont systemFontOfSize:10.5 weight:NSFontWeightMedium],
+                           [NSColor secondaryLabelColor], bounds, bounds.size.height / 2.0);
+        return;
+    }
+    if (count > (NSUInteger)kHistorySeriesCapacity) {
+        count = (NSUInteger)kHistorySeriesCapacity;
+    }
+    double minValue = 0.0;
+    double maxValue = 0.0;
+    BOOL first = YES;
+    for (NSUInteger i = 0; i < count; i++) {
+        double value = sparkline_value_for_kind(self.seriesKind, points[i]);
+        if (first) {
+            minValue = value;
+            maxValue = value;
+            first = NO;
+        } else {
+            if (value < minValue) minValue = value;
+            if (value > maxValue) maxValue = value;
+        }
+    }
+    if (maxValue - minValue < 0.0001) {
+        maxValue += 1.0;
+        minValue -= 1.0;
+    } else {
+        double pad = (maxValue - minValue) * 0.08;
+        maxValue += pad;
+        minValue -= pad;
+    }
+
+    NSRect plot = NSMakeRect(34.0, 6.0, MAX(10.0, bounds.size.width - 42.0),
+                             MAX(10.0, bounds.size.height - 26.0));
+    NSColor *color = sparkline_color_for_kind(self.seriesKind);
+
+    for (int i = 0; i < 3; i++) {
+        CGFloat frac = (CGFloat)i / 2.0;
+        CGFloat y = plot.origin.y + plot.size.height * frac;
+        NSBezierPath *grid = [NSBezierPath bezierPath];
+        [grid moveToPoint:NSMakePoint(plot.origin.x, y)];
+        [grid lineToPoint:NSMakePoint(plot.origin.x + plot.size.width, y)];
+        grid.lineWidth = 1.0;
+        [[[NSColor separatorColor] colorWithAlphaComponent:0.35] setStroke];
+        [grid stroke];
+    }
+
+    NSPoint *pts = (NSPoint *)calloc((size_t)count, sizeof(NSPoint));
+    if (pts == NULL) return;
+    for (NSUInteger i = 0; i < count; i++) {
+        double value = sparkline_value_for_kind(self.seriesKind, points[i]);
+        CGFloat x = plot.origin.x + plot.size.width * (CGFloat)i / (CGFloat)(count - 1);
+        CGFloat y = plot.origin.y + plot.size.height *
+            (1.0 - (CGFloat)((value - minValue) / (maxValue - minValue)));
+        pts[i] = NSMakePoint(x, y);
+    }
+
+    NSBezierPath *line = [NSBezierPath bezierPath];
+    [line moveToPoint:pts[0]];
+    if (count == 2) {
+        [line lineToPoint:pts[1]];
+    } else {
+        for (NSUInteger i = 1; i + 1 < count; i++) {
+            NSPoint current = pts[i];
+            NSPoint next = pts[i + 1];
+            NSPoint mid = NSMakePoint((current.x + next.x) / 2.0, (current.y + next.y) / 2.0);
+            [line curveToPoint:mid controlPoint1:current controlPoint2:current];
+        }
+        [line lineToPoint:pts[count - 1]];
+    }
+
+    NSBezierPath *fill = [line copy];
+    [fill lineToPoint:NSMakePoint(pts[count - 1].x, plot.origin.y + plot.size.height)];
+    [fill lineToPoint:NSMakePoint(pts[0].x, plot.origin.y + plot.size.height)];
+    [fill closePath];
+    [NSGraphicsContext saveGraphicsState];
+    [fill addClip];
+    NSGradient *gradient = [[NSGradient alloc]
+        initWithStartingColor:[color colorWithAlphaComponent:0.30]
+                 endingColor:[color colorWithAlphaComponent:0.0]];
+    [gradient drawInRect:plot angle:90.0];
+    [NSGraphicsContext restoreGraphicsState];
+
+    line.lineWidth = 2.0;
+    line.lineJoinStyle = NSLineJoinStyleRound;
+    line.lineCapStyle = NSLineCapStyleRound;
+    [color setStroke];
+    [line stroke];
+
+    NSBezierPath *dot = [NSBezierPath bezierPathWithOvalInRect:
+        NSMakeRect(pts[count - 1].x - 2.5, pts[count - 1].y - 2.5, 5.0, 5.0)];
+    [color setFill];
+    [dot fill];
+
+    NSString *maxText = nil;
+    NSString *minText = nil;
+    if (self.seriesKind == 1) {
+        maxText = [NSString stringWithFormat:@"%.1fW", maxValue];
+        minText = [NSString stringWithFormat:@"%.1fW", minValue];
+    } else if (self.seriesKind == 2) {
+        maxText = [NSString stringWithFormat:@"%.1f°C", maxValue];
+        minText = [NSString stringWithFormat:@"%.1f°C", minValue];
+    } else {
+        maxText = [NSString stringWithFormat:@"%.0f%%", maxValue];
+        minText = [NSString stringWithFormat:@"%.0f%%", minValue];
+    }
+    NSDictionary<NSAttributedStringKey, id> *labelAttrs = @{
+        NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:9.0 weight:NSFontWeightMedium],
+        NSForegroundColorAttributeName: [NSColor secondaryLabelColor],
+    };
+    [maxText drawAtPoint:NSMakePoint(2.0, 2.0) withAttributes:labelAttrs];
+    [minText drawAtPoint:NSMakePoint(2.0, bounds.size.height - 14.0) withAttributes:labelAttrs];
+    free(pts);
+}
+@end
 
 // ---------------------------------------------------------------------------
 // Small helpers.
@@ -247,6 +652,24 @@ static NSColor *clot_accent_color(void) {
 
 static NSColor *clot_amber_color(void) {
     return [NSColor systemOrangeColor];
+}
+
+static NSImage *clot_symbol_image(NSString *name) {
+    if (name == nil || name.length == 0) return nil;
+    NSImage *image = [NSImage imageWithSystemSymbolName:name accessibilityDescription:name];
+    if (image != nil) {
+        image.size = NSMakeSize(13.0, 13.0);
+    }
+    return image;
+}
+
+static void apply_button_symbol(NSButton *button, NSString *symbolName) {
+    if (button == nil) return;
+    NSImage *image = clot_symbol_image(symbolName);
+    if (image == nil) return;
+    button.image = image;
+    button.imagePosition = NSImageLeading;
+    button.imageHugsTitle = YES;
 }
 
 static void emit_action(int32_t action, int32_t a, int32_t b, int32_t c) {
@@ -310,6 +733,12 @@ static NSTextField *make_label(NSString *text, CGFloat size, NSFontWeight weight
     return label;
 }
 
+static NSTextField *make_mono_label(NSString *text, CGFloat size, NSFontWeight weight, NSColor *color) {
+    NSTextField *label = make_label(text, size, weight, color);
+    label.font = [NSFont monospacedDigitSystemFontOfSize:size weight:weight];
+    return label;
+}
+
 static NSTextField *make_wrapping_label(NSString *text, CGFloat size, NSFontWeight weight, NSColor *color) {
     NSTextField *label = make_label(text, size, weight, color);
     label.lineBreakMode = NSLineBreakByWordWrapping;
@@ -318,6 +747,51 @@ static NSTextField *make_wrapping_label(NSString *text, CGFloat size, NSFontWeig
     cell.wraps = YES;
     cell.usesSingleLineMode = NO;
     return label;
+}
+
+static NSButton *make_button(NSString *title, SEL action, NSControlSize size) {
+    NSButton *button = [NSButton buttonWithTitle:title target:g_controller action:action];
+    button.bezelStyle = NSBezelStyleRounded;
+    button.controlSize = size;
+    button.font = [NSFont systemFontOfSize:(size == NSControlSizeSmall ? 11.0 : 12.0)
+                                    weight:NSFontWeightMedium];
+    button.translatesAutoresizingMaskIntoConstraints = YES;
+    return button;
+}
+
+static NSSwitch *make_switch(int32_t on, SEL action) {
+    NSSwitch *control = [[NSSwitch alloc] initWithFrame:NSMakeRect(0, 0, 38, 22)];
+    control.state = on != 0 ? NSControlStateValueOn : NSControlStateValueOff;
+    control.target = g_controller;
+    control.action = action;
+    control.controlSize = NSControlSizeSmall;
+    control.translatesAutoresizingMaskIntoConstraints = YES;
+    return control;
+}
+
+static NSButton *make_checkbox(NSString *title, int32_t on, SEL action) {
+    NSButton *button = [NSButton checkboxWithTitle:title target:g_controller action:action];
+    button.controlSize = NSControlSizeSmall;
+    button.font = [NSFont systemFontOfSize:11.0 weight:NSFontWeightRegular];
+    button.state = on != 0 ? NSControlStateValueOn : NSControlStateValueOff;
+    button.translatesAutoresizingMaskIntoConstraints = YES;
+    return button;
+}
+
+static NSPopUpButton *make_popup(NSArray<NSString *> *titles, NSArray<NSNumber *> *tags, SEL action) {
+    NSPopUpButton *popup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 0, 120, 26) pullsDown:NO];
+    popup.controlSize = NSControlSizeSmall;
+    popup.font = [NSFont systemFontOfSize:11.0 weight:NSFontWeightRegular];
+    popup.target = g_controller;
+    popup.action = action;
+    popup.autoenablesItems = NO;
+    popup.translatesAutoresizingMaskIntoConstraints = YES;
+    for (NSUInteger i = 0; i < titles.count; i++) {
+        [popup addItemWithTitle:titles[i]];
+        NSMenuItem *item = popup.lastItem;
+        item.tag = i < tags.count ? tags[i].integerValue : 0;
+    }
+    return popup;
 }
 
 // ---------------------------------------------------------------------------
@@ -354,89 +828,15 @@ static NSTextField *make_wrapping_label(NSString *text, CGFloat size, NSFontWeig
 - (void)handleSlotChange:(id)sender;
 - (void)handleScheduleActionChange:(id)sender;
 - (void)handleScheduleSave:(id)sender;
+- (void)handleLaunchAtLogin:(id)sender;
+- (void)handleMenubarStyle:(id)sender;
+- (void)handleNotificationsToggle:(id)sender;
+- (void)handleNotifyCheckbox:(id)sender;
+- (void)handleExportHistoryCSV:(id)sender;
+- (void)handleClearHistory:(id)sender;
+- (void)handleSparkSeriesChange:(id)sender;
+- (void)handleHistorySeriesChange:(id)sender;
 @end
-
-static ClotProUIController *g_controller = nil;
-
-// ---------------------------------------------------------------------------
-// Custom card view with rounded semantic background.
-// ---------------------------------------------------------------------------
-
-@interface ClotCardView : NSView
-@property (strong, nonatomic) NSColor *fillOverride;
-@property (strong, nonatomic) NSColor *borderOverride;
-@end
-
-@implementation ClotCardView
-- (BOOL)isFlipped {
-    return YES;
-}
-- (void)viewDidChangeEffectiveAppearance {
-    [super viewDidChangeEffectiveAppearance];
-    [self setNeedsDisplay:YES];
-}
-- (void)drawRect:(NSRect)dirtyRect {
-    (void)dirtyRect;
-    NSRect bounds = self.bounds;
-    if (bounds.size.width <= 0.0 || bounds.size.height <= 0.0) return;
-    NSRect rect = NSInsetRect(bounds, 0.5, 0.5);
-    NSBezierPath *path = [NSBezierPath bezierPathWithRoundedRect:rect
-                                                         xRadius:kCardRadius
-                                                         yRadius:kCardRadius];
-    NSColor *fill = self.fillOverride ?: [NSColor controlBackgroundColor];
-    [fill setFill];
-    [path fill];
-    NSColor *border = self.borderOverride ?: [NSColor separatorColor];
-    [border setStroke];
-    [path setLineWidth:1.0];
-    [path stroke];
-}
-@end
-
-@interface ClotFlippedView : NSView
-@end
-
-@implementation ClotFlippedView
-- (BOOL)isFlipped {
-    return YES;
-}
-@end
-
-static NSButton *make_button(NSString *title, SEL action, NSControlSize size) {
-    NSButton *button = [NSButton buttonWithTitle:title target:g_controller action:action];
-    button.bezelStyle = NSBezelStyleRounded;
-    button.controlSize = size;
-    button.font = [NSFont systemFontOfSize:(size == NSControlSizeSmall ? 11.0 : 12.0)
-                                    weight:NSFontWeightMedium];
-    button.translatesAutoresizingMaskIntoConstraints = YES;
-    return button;
-}
-
-static NSSwitch *make_switch(int32_t on, SEL action) {
-    NSSwitch *control = [[NSSwitch alloc] initWithFrame:NSMakeRect(0, 0, 38, 22)];
-    control.state = on != 0 ? NSControlStateValueOn : NSControlStateValueOff;
-    control.target = g_controller;
-    control.action = action;
-    control.controlSize = NSControlSizeSmall;
-    control.translatesAutoresizingMaskIntoConstraints = YES;
-    return control;
-}
-
-static NSPopUpButton *make_popup(NSArray<NSString *> *titles, NSArray<NSNumber *> *tags, SEL action) {
-    NSPopUpButton *popup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 0, 120, 26) pullsDown:NO];
-    popup.controlSize = NSControlSizeSmall;
-    popup.font = [NSFont systemFontOfSize:11.0 weight:NSFontWeightRegular];
-    popup.target = g_controller;
-    popup.action = action;
-    popup.autoenablesItems = NO;
-    popup.translatesAutoresizingMaskIntoConstraints = YES;
-    for (NSUInteger i = 0; i < titles.count; i++) {
-        [popup addItemWithTitle:titles[i]];
-        NSMenuItem *item = popup.lastItem;
-        item.tag = i < tags.count ? tags[i].integerValue : 0;
-    }
-    return popup;
-}
 
 // ---------------------------------------------------------------------------
 // Label helpers.
@@ -478,6 +878,28 @@ static NSString *helper_detail_text(int32_t status) {
             return @"The Clot Pro Helper is not supported on this Mac or macOS version.";
         default:
             return @"Helper status is unavailable.";
+    }
+}
+
+static NSString *login_status_text(int32_t status) {
+    switch (status) {
+        case 0: return @"Not registered";
+        case 1: return @"Enabled";
+        case 2: return @"Requires approval";
+        case 3: return @"Not found";
+        case -1: return @"Unsupported";
+        default: return @"Unknown";
+    }
+}
+
+static NSString *notify_auth_status_text(int32_t status) {
+    switch (status) {
+        case 0: return @"Not determined";
+        case 1: return @"Denied";
+        case 2: return @"Authorized";
+        case 3: return @"Provisional";
+        case -1: return @"Unknown";
+        default: return @"Unknown";
     }
 }
 
@@ -579,6 +1001,72 @@ static NSString *mode_headline_text(void) {
     }
 }
 
+static NSString *mode_short_text(int32_t mode) {
+    switch (mode) {
+        case CLOT_UI_MODE_CHARGING: return @"Charging";
+        case CLOT_UI_MODE_PAUSED: return @"Paused";
+        case CLOT_UI_MODE_SAILING: return @"Sailing";
+        case CLOT_UI_MODE_DISCHARGING: return @"Discharging";
+        case CLOT_UI_MODE_TOPUP: return @"Top Up";
+        case CLOT_UI_MODE_HEAT_PROTECT: return @"Heat Protect";
+        case CLOT_UI_MODE_CALIBRATION: return @"Calibrating";
+        case CLOT_UI_MODE_DEFERRED_APPLE_CAL: return @"Deferred";
+        case CLOT_UI_MODE_OBSERVING: return @"Observing";
+        case CLOT_UI_MODE_SUSPENDED: return @"Suspended";
+        case CLOT_UI_MODE_IDLE:
+        default: return @"Idle";
+    }
+}
+
+static NSString *eta_readout_text(int32_t eta_kind, int32_t eta_minutes) {
+    int32_t limit = displayed_limit_value();
+    int32_t target = g_eng.target_pct > 0 ? g_eng.target_pct : 100;
+    int32_t lower = sailing_lower_bound_value();
+    switch (eta_kind) {
+        case CLOT_UI_ETA_TO_LIMIT:
+            if (eta_minutes > 0) return [NSString stringWithFormat:@"~%dm to %d%%", eta_minutes, limit];
+            break;
+        case CLOT_UI_ETA_TO_FULL:
+            if (eta_minutes > 0) return [NSString stringWithFormat:@"~%dm to 100%%", eta_minutes];
+            break;
+        case CLOT_UI_ETA_TO_EMPTY:
+            if (eta_minutes > 0) return [NSString stringWithFormat:@"~%dm to empty", eta_minutes];
+            break;
+        case CLOT_UI_ETA_TO_TARGET:
+            if (eta_minutes > 0) return [NSString stringWithFormat:@"~%dm to %d%%", eta_minutes, target];
+            break;
+        case CLOT_UI_ETA_NONE:
+        default:
+            break;
+    }
+    switch (g_eng.mode) {
+        case CLOT_UI_MODE_PAUSED:
+        case CLOT_UI_MODE_IDLE:
+            if (g_tel.soc >= 0 && g_tel.soc >= limit) {
+                return [NSString stringWithFormat:@"Held at %d%%", limit];
+            }
+            return @"";
+        case CLOT_UI_MODE_CHARGING:
+            return [NSString stringWithFormat:@"Charging to %d%%", limit];
+        case CLOT_UI_MODE_SAILING:
+            return [NSString stringWithFormat:@"Sailing %d–%d%%", lower, limit];
+        case CLOT_UI_MODE_DISCHARGING:
+            return [NSString stringWithFormat:@"Discharging to %d%%", target];
+        case CLOT_UI_MODE_TOPUP:
+            return [NSString stringWithFormat:@"Topping to %d%%", target];
+        case CLOT_UI_MODE_HEAT_PROTECT:
+            return @"Thermal hold";
+        case CLOT_UI_MODE_CALIBRATION:
+            return @"Calibrating…";
+        case CLOT_UI_MODE_OBSERVING:
+            return @"Read-only";
+        case CLOT_UI_MODE_SUSPENDED:
+            return @"Writes paused";
+        default:
+            return @"";
+    }
+}
+
 static NSString *weekday_mask_label_text(int32_t mask) {
     if (mask == 127) return @"Daily";
     if (mask == 31) return @"Weekdays";
@@ -636,6 +1124,83 @@ static void refreshPowerStateUI(void) {
         state = [state stringByAppendingString:@" · Stale"];
     }
     g_power_label.stringValue = state;
+    if (g_tel.stale != 0) {
+        g_power_label.textColor = clot_amber_color();
+    } else if (g_eng.discharging_active != 0 || g_eng.mode == CLOT_UI_MODE_DISCHARGING) {
+        g_power_label.textColor = [NSColor systemBlueColor];
+    } else if (g_tel.external_power == 0) {
+        g_power_label.textColor = [NSColor secondaryLabelColor];
+    } else if (g_tel.charging != 0) {
+        g_power_label.textColor = [NSColor systemGreenColor];
+    } else {
+        g_power_label.textColor = [NSColor secondaryLabelColor];
+    }
+}
+
+static void refreshPowerFlowUI(void) {
+    if (g_adapter_value != nil) {
+        if (g_tel.external_power == 0) {
+            g_adapter_value.stringValue = @"On Battery";
+            g_adapter_value.textColor = [NSColor secondaryLabelColor];
+        } else if (g_hist_summary.adapter_mw > 0) {
+            g_adapter_value.stringValue = [NSString stringWithFormat:@"%.1f W",
+                                           g_hist_summary.adapter_mw / 1000.0];
+            g_adapter_value.textColor = [NSColor systemBlueColor];
+        } else if (g_tel.system_mw != INT32_MIN) {
+            long long adapter = (long long)g_tel.system_mw;
+            if (g_tel.battery_mw != INT32_MIN && g_tel.battery_mw > 0) {
+                adapter += (long long)g_tel.battery_mw;
+            }
+            g_adapter_value.stringValue = [NSString stringWithFormat:@"%.1f W", adapter / 1000.0];
+            g_adapter_value.textColor = [NSColor systemBlueColor];
+        } else {
+            g_adapter_value.stringValue = @"—";
+            g_adapter_value.textColor = [NSColor secondaryLabelColor];
+        }
+    }
+    if (g_system_value != nil) {
+        if (g_tel.system_mw == INT32_MIN) {
+            g_system_value.stringValue = @"—";
+            g_system_value.textColor = [NSColor secondaryLabelColor];
+        } else {
+            g_system_value.stringValue = [NSString stringWithFormat:@"%.1f W", g_tel.system_mw / 1000.0];
+            g_system_value.textColor = [NSColor labelColor];
+        }
+    }
+    if (g_batt_power_value != nil) {
+        if (g_tel.battery_mw == INT32_MIN) {
+            g_batt_power_value.stringValue = @"—";
+            g_batt_power_value.textColor = [NSColor secondaryLabelColor];
+        } else {
+            g_batt_power_value.stringValue = [NSString stringWithFormat:@"%+.1f W", g_tel.battery_mw / 1000.0];
+            if (g_tel.battery_mw > 0) {
+                g_batt_power_value.textColor = [NSColor systemGreenColor];
+            } else if (g_tel.battery_mw < 0) {
+                g_batt_power_value.textColor = [NSColor systemOrangeColor];
+            } else {
+                g_batt_power_value.textColor = [NSColor labelColor];
+            }
+        }
+        if (g_tel.system_mw == INT32_MIN) {
+            g_batt_power_value.toolTip = @"System power: —";
+        } else {
+            g_batt_power_value.toolTip = [NSString stringWithFormat:@"System power: %+.1f W", g_tel.system_mw / 1000.0];
+        }
+    }
+}
+
+static void refreshRingUI(void) {
+    if (g_battery_ring_view == nil) return;
+    g_battery_ring_view.soc = g_tel.soc;
+    g_battery_ring_view.mode = g_eng.mode;
+    g_battery_ring_view.limit = displayed_limit_value();
+    g_battery_ring_view.sailingEnabled = g_set.sailing_enabled;
+    g_battery_ring_view.sailingLower = sailing_lower_bound_value();
+    g_battery_ring_view.mismatch = g_eng.mismatch_storm;
+    g_battery_ring_view.stale = g_tel.stale;
+    g_battery_ring_view.subtitle = mode_short_text(g_eng.mode);
+    g_battery_ring_view.etaText = eta_readout_text(g_hist_summary.eta_kind, g_hist_summary.eta_minutes);
+    [g_battery_ring_view setNeedsDisplay:YES];
 }
 
 static void refreshTelemetryUI(void) {
@@ -649,18 +1214,6 @@ static void refreshTelemetryUI(void) {
             ? @"—"
             : [NSString stringWithFormat:@"%.1f °C", g_tel.temp_centi_c / 100.0];
     }
-    if (g_batt_power_value != nil) {
-        if (g_tel.battery_mw == INT32_MIN) {
-            g_batt_power_value.stringValue = @"—";
-        } else {
-            g_batt_power_value.stringValue = [NSString stringWithFormat:@"%+.1f W", g_tel.battery_mw / 1000.0];
-        }
-        if (g_tel.system_mw == INT32_MIN) {
-            g_batt_power_value.toolTip = @"System power: —";
-        } else {
-            g_batt_power_value.toolTip = [NSString stringWithFormat:@"System power: %+.1f W", g_tel.system_mw / 1000.0];
-        }
-    }
     if (g_health_value != nil) {
         g_health_value.stringValue = g_tel.health_pct < 0
             ? @"—"
@@ -672,6 +1225,8 @@ static void refreshTelemetryUI(void) {
             : [NSString stringWithFormat:@"%d", g_tel.cycles];
     }
     refreshPowerStateUI();
+    refreshPowerFlowUI();
+    refreshRingUI();
 }
 
 static void refreshLimitUI(void) {
@@ -730,21 +1285,25 @@ static void refreshLimitUI(void) {
             button.enabled = YES;
         }
     }
+    refreshRingUI();
 }
 
 static void refreshQuickActionsUI(void) {
     if (g_topup_button != nil) {
         g_topup_button.title = g_eng.topup_active != 0 ? @"Stop Top Up" : @"Top Up";
         g_topup_button.enabled = g_eng.topup_active != 0 || g_eng.mode != CLOT_UI_MODE_CALIBRATION;
+        apply_button_symbol(g_topup_button, @"bolt.fill");
     }
     if (g_pause_button != nil) {
         g_pause_button.title = g_eng.paused_active != 0 ? @"Resume" : @"Pause";
         g_pause_button.enabled = g_eng.mode != CLOT_UI_MODE_CALIBRATION;
+        apply_button_symbol(g_pause_button, g_eng.paused_active != 0 ? @"play.fill" : @"pause.fill");
     }
     if (g_discharge_button != nil) {
         g_discharge_button.title = g_eng.discharging_active != 0 ? @"Stop Discharge" : @"Discharge";
         g_discharge_button.enabled = g_eng.discharging_active != 0 || g_eng.mode != CLOT_UI_MODE_CALIBRATION;
         g_discharge_button.hidden = !g_is_pro;
+        apply_button_symbol(g_discharge_button, @"arrow.down.circle.fill");
     }
 }
 
@@ -808,6 +1367,7 @@ static void refreshModeAndBackendUI(void) {
     if (g_helper_banner_button != nil) {
         g_helper_banner_button.hidden = !(g_is_pro && g_eng.helper_status != CLOT_UI_HELPER_ENABLED);
     }
+    refreshRingUI();
 }
 
 static void refreshCalibrationUI(void) {
@@ -898,6 +1458,105 @@ static void refreshSettingsUI(void) {
         g_led_control.selectedSegment = clamp_int(g_set.led_mode, 0, 3);
     }
     refreshLimitUI();
+}
+
+static void refreshPreferencesUI(void) {
+    set_switch_value(g_launch_login_switch, g_prefs.launch_at_login);
+    if (g_launch_login_status_label != nil) {
+        g_launch_login_status_label.stringValue = [NSString stringWithFormat:@"Status: %@",
+                                                   login_status_text(g_prefs.login_status)];
+    }
+    if (g_menubar_popup != nil) {
+        select_popup_tag(g_menubar_popup, clamp_int(g_prefs.menubar_style, 0, 4));
+    }
+    set_switch_value(g_notify_switch, g_prefs.notifications_enabled);
+    if (g_notify_status_label != nil) {
+        g_notify_status_label.stringValue = [NSString stringWithFormat:@"Authorization: %@",
+                                             notify_auth_status_text(g_prefs.notify_auth_status)];
+    }
+    for (int i = 0; i < 4; i++) {
+        NSButton *box = g_notify_checkboxes[i];
+        if (box == nil) continue;
+        int32_t bit = 1 << i;
+        box.state = (g_prefs.notify_mask & bit) != 0 ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+}
+
+static void refreshHistoryUI(void) {
+    if (g_hist_samples_label != nil) {
+        g_hist_samples_label.stringValue = g_hist_summary.sample_count < 0
+            ? @"—"
+            : [NSString stringWithFormat:@"%d", g_hist_summary.sample_count];
+    }
+    if (g_hist_soc_label != nil) {
+        if (g_hist_summary.min_soc < 0 || g_hist_summary.max_soc < 0 || g_hist_summary.avg_soc < 0) {
+            g_hist_soc_label.stringValue = @"—";
+        } else {
+            g_hist_soc_label.stringValue = [NSString stringWithFormat:@"%d / %d / %d%%",
+                g_hist_summary.min_soc, g_hist_summary.avg_soc, g_hist_summary.max_soc];
+        }
+    }
+    if (g_hist_temp_label != nil) {
+        g_hist_temp_label.stringValue = g_hist_summary.peak_temp_centi_c == INT32_MIN
+            ? @"—"
+            : [NSString stringWithFormat:@"%.1f °C", g_hist_summary.peak_temp_centi_c / 100.0];
+    }
+    if (g_hist_system_label != nil) {
+        g_hist_system_label.stringValue = g_hist_summary.avg_system_mw == INT32_MIN
+            ? @"—"
+            : [NSString stringWithFormat:@"%.1f W", g_hist_summary.avg_system_mw / 1000.0];
+    }
+    if (g_hist_ge80_label != nil) {
+        g_hist_ge80_label.stringValue = g_hist_summary.pct_time_ge_80 < 0
+            ? @"—"
+            : [NSString stringWithFormat:@"%d%%", g_hist_summary.pct_time_ge_80];
+    }
+    if (g_hist_eta_label != nil) {
+        NSString *eta = eta_readout_text(g_hist_summary.eta_kind, g_hist_summary.eta_minutes);
+        g_hist_eta_label.stringValue = eta.length > 0 ? eta : @"—";
+    }
+    if (g_spark_segment != nil) {
+        g_spark_segment.selectedSegment = clamp_int(g_spark_series_kind, 0, 2);
+    }
+    if (g_history_segment != nil) {
+        g_history_segment.selectedSegment = clamp_int(g_spark_series_kind, 0, 2);
+    }
+    if (g_mini_sparkline_view != nil) {
+        g_mini_sparkline_view.seriesKind = g_spark_series_kind;
+        [g_mini_sparkline_view setNeedsDisplay:YES];
+    }
+    if (g_history_chart_view != nil) {
+        g_history_chart_view.seriesKind = g_spark_series_kind;
+        [g_history_chart_view setNeedsDisplay:YES];
+    }
+}
+
+static void applyHistorySeriesToViews(void) {
+    NSMutableArray<NSNumber *> *soc = [NSMutableArray arrayWithCapacity:(NSUInteger)g_hist_series_count];
+    NSMutableArray<NSNumber *> *power = [NSMutableArray arrayWithCapacity:(NSUInteger)g_hist_series_count];
+    NSMutableArray<NSNumber *> *temp = [NSMutableArray arrayWithCapacity:(NSUInteger)g_hist_series_count];
+    for (int32_t i = 0; i < g_hist_series_count; i++) {
+        [soc addObject:@(g_hist_series_soc[i])];
+        [power addObject:@(g_hist_series_power_mw[i])];
+        [temp addObject:@(g_hist_series_temp_centi[i])];
+    }
+    NSArray<NSNumber *> *socCopy = [soc copy];
+    NSArray<NSNumber *> *powerCopy = [power copy];
+    NSArray<NSNumber *> *tempCopy = [temp copy];
+    if (g_mini_sparkline_view != nil) {
+        g_mini_sparkline_view.socPoints = socCopy;
+        g_mini_sparkline_view.powerMwPoints = powerCopy;
+        g_mini_sparkline_view.tempCentiPoints = tempCopy;
+        g_mini_sparkline_view.seriesKind = g_spark_series_kind;
+        [g_mini_sparkline_view setNeedsDisplay:YES];
+    }
+    if (g_history_chart_view != nil) {
+        g_history_chart_view.socPoints = socCopy;
+        g_history_chart_view.powerMwPoints = powerCopy;
+        g_history_chart_view.tempCentiPoints = tempCopy;
+        g_history_chart_view.seriesKind = g_spark_series_kind;
+        [g_history_chart_view setNeedsDisplay:YES];
+    }
 }
 
 static void update_schedule_arg_controls(void) {
@@ -1039,6 +1698,9 @@ static void applyEditionUI(void) {
     if (g_settings_window != nil) {
         g_settings_window.title = g_is_pro ? @"Clot Pro Settings" : @"Clot Basic Settings";
     }
+    if (g_tab_control != nil) {
+        [g_tab_control setLabel:(g_is_pro ? @"Hardware" : @"Safety") forSegment:5];
+    }
     if (g_discharge_button != nil) {
         g_discharge_button.hidden = !g_is_pro;
     }
@@ -1086,9 +1748,13 @@ static void refreshAllUI(void) {
     refreshModeAndBackendUI();
     refreshCalibrationUI();
     refreshSettingsUI();
+    refreshPreferencesUI();
+    refreshHistoryUI();
+    applyHistorySeriesToViews();
     refreshSchedulesUI(!g_schedule_draft_dirty);
     refreshCapsUI();
     refreshHelperCardUI();
+    refreshRingUI();
 }
 
 // ---------------------------------------------------------------------------
@@ -1101,71 +1767,160 @@ static void buildPopoverIfNeeded(void) {
         (void)[NSApplication sharedApplication];
     }
 
-    NSView *root = [[ClotFlippedView alloc] initWithFrame:NSMakeRect(0, 0, kPopoverWidth, kPopoverHeight)];
+    ClotVisualEffectView *root = [[ClotVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, kPopoverWidth, kPopoverHeight)];
+    root.material = NSVisualEffectMaterialPopover;
+    root.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+    root.state = NSVisualEffectStateActive;
     root.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
 
-    // Header row.
     NSTextField *title = make_label(g_is_pro ? @"Clot Pro" : @"Clot Basic", 17.0, NSFontWeightBold, [NSColor labelColor]);
-    title.frame = NSMakeRect(14, 12, 190, 22);
+    title.frame = NSMakeRect(14, 10, 190, 22);
     title.accessibilityIdentifier = @"clot.pro.title";
     [root addSubview:title];
     g_title_label = title;
 
-    NSTextField *soc = make_label(@"—", 22.0, NSFontWeightBold, clot_accent_color());
+    NSTextField *soc = make_mono_label(@"—", 22.0, NSFontWeightBold, clot_accent_color());
     soc.alignment = NSTextAlignmentRight;
-    soc.frame = NSMakeRect(kPopoverWidth - 14 - 110, 10, 110, 26);
+    soc.frame = NSMakeRect(212, 8, 82, 26);
     soc.accessibilityIdentifier = @"clot.pro.soc";
     [root addSubview:soc];
     g_soc_label = soc;
 
+    NSButton *headerSettings = make_button(@"", @selector(handleSettingsButton:), NSControlSizeSmall);
+    headerSettings.frame = NSMakeRect(300, 10, 22, 22);
+    headerSettings.tag = 0;
+    headerSettings.accessibilityIdentifier = @"clot.pro.header.settings";
+    apply_button_symbol(headerSettings, @"gearshape");
+    if (headerSettings.image == nil) headerSettings.title = @"…";
+    [root addSubview:headerSettings];
+
+    NSButton *headerRefresh = make_button(@"", @selector(handleRefresh:), NSControlSizeSmall);
+    headerRefresh.frame = NSMakeRect(326, 10, 20, 22);
+    headerRefresh.accessibilityIdentifier = @"clot.pro.header.refresh";
+    apply_button_symbol(headerRefresh, @"arrow.clockwise");
+    if (headerRefresh.image == nil) headerRefresh.title = @"↻";
+    [root addSubview:headerRefresh];
+
     NSTextField *power = make_label(@"—", 12.0, NSFontWeightMedium, [NSColor secondaryLabelColor]);
-    power.frame = NSMakeRect(14, 36, kPopoverWidth - 28, 16);
+    power.frame = NSMakeRect(14, 34, 332, 16);
     power.accessibilityIdentifier = @"clot.pro.power";
     [root addSubview:power];
     g_power_label = power;
 
-    // Live metrics strip.
-    ClotCardView *metricsCard = [[ClotCardView alloc] initWithFrame:NSMakeRect(14, 58, 312, 48)];
+    ClotCardView *ringCard = [[ClotCardView alloc] initWithFrame:NSMakeRect(14, 52, 332, 132)];
+    ringCard.accessibilityIdentifier = @"clot.pro.ring.card";
+    [root addSubview:ringCard];
+
+    ClotBatteryRingView *ring = [[ClotBatteryRingView alloc] initWithFrame:NSMakeRect(0, 4, 332, 124)];
+    ring.accessibilityIdentifier = @"clot.pro.ring";
+    [ringCard addSubview:ring];
+    g_battery_ring_view = ring;
+
+    ClotCardView *metricsCard = [[ClotCardView alloc] initWithFrame:NSMakeRect(14, 190, 332, 42)];
     metricsCard.accessibilityIdentifier = @"clot.pro.metrics";
     [root addSubview:metricsCard];
 
-    NSArray<NSString *> *metricCaptions = @[@"Temperature", @"Battery Power", @"Health", @"Cycles"];
-    NSTextField *__strong *metricTargets[4] = { &g_temp_value, &g_batt_power_value, &g_health_value, &g_cycles_value };
-    for (int i = 0; i < 4; i++) {
-        CGFloat x = 8.0 + (CGFloat)i * 74.0;
+    NSArray<NSString *> *metricCaptions = @[@"Temperature", @"Health", @"Cycles"];
+    CGFloat metricX[3] = {10.0, 116.0, 222.0};
+    NSTextField *__strong *metricTargets[3] = { &g_temp_value, &g_health_value, &g_cycles_value };
+    for (int i = 0; i < 3; i++) {
         NSTextField *caption = make_label(metricCaptions[(NSUInteger)i], 9.0, NSFontWeightMedium, [NSColor secondaryLabelColor]);
-        caption.frame = NSMakeRect(x, 7, 70, 12);
+        caption.frame = NSMakeRect(metricX[i], 6, 100, 12);
         [metricsCard addSubview:caption];
-        NSTextField *value = make_label(@"—", 12.0, NSFontWeightSemibold, [NSColor labelColor]);
-        value.frame = NSMakeRect(x, 21, 70, 17);
-        value.accessibilityIdentifier = [NSString stringWithFormat:@"clot.pro.metric.%d", i];
-        [metricsCard addSubview:value];
+        NSTextField *value = make_mono_label(@"—", 12.0, NSFontWeightSemibold, [NSColor labelColor]);
+        value.frame = NSMakeRect(metricX[i], 19, 100, 17);
         *metricTargets[i] = value;
     }
+    g_temp_value.accessibilityIdentifier = @"clot.pro.metric.0";
+    g_health_value.accessibilityIdentifier = @"clot.pro.metric.2";
+    g_cycles_value.accessibilityIdentifier = @"clot.pro.metric.3";
 
-    // Charge limiter card.
-    ClotCardView *limitCard = [[ClotCardView alloc] initWithFrame:NSMakeRect(14, 114, 312, 118)];
+    ClotCardView *flowCard = [[ClotCardView alloc] initWithFrame:NSMakeRect(14, 238, 332, 52)];
+    flowCard.accessibilityIdentifier = @"clot.pro.flow.card";
+    [root addSubview:flowCard];
+
+    NSArray<NSString *> *flowCaptions = @[@"Adapter", @"MacBook", @"Battery"];
+    NSArray<NSString *> *flowArrows = @[@"→", @"↔"];
+    CGFloat captionX[3] = {10.0, 130.0, 242.0};
+    CGFloat captionW[3] = {94.0, 86.0, 80.0};
+    NSTextField *__strong *flowTargets[3] = { &g_adapter_value, &g_system_value, &g_batt_power_value };
+    for (int i = 0; i < 3; i++) {
+        NSTextField *caption = make_label(flowCaptions[(NSUInteger)i], 9.0, NSFontWeightMedium, [NSColor secondaryLabelColor]);
+        caption.frame = NSMakeRect(captionX[i], 7, captionW[i], 12);
+        [flowCard addSubview:caption];
+        NSTextField *value = make_mono_label(@"—", 11.5, NSFontWeightSemibold, [NSColor labelColor]);
+        value.frame = NSMakeRect(captionX[i], 22, captionW[i], 18);
+        if (i == 0) value.accessibilityIdentifier = @"clot.pro.flow.adapter";
+        else if (i == 1) value.accessibilityIdentifier = @"clot.pro.flow.system";
+        else value.accessibilityIdentifier = @"clot.pro.metric.1";
+        [flowCard addSubview:value];
+        *flowTargets[i] = value;
+    }
+    for (int i = 0; i < 2; i++) {
+        NSTextField *arrow = make_label(flowArrows[(NSUInteger)i], 12.0, NSFontWeightSemibold, [NSColor secondaryLabelColor]);
+        arrow.alignment = NSTextAlignmentCenter;
+        arrow.frame = NSMakeRect(i == 0 ? 108.0 : 220.0, 20, 18, 18);
+        [flowCard addSubview:arrow];
+    }
+
+    CGFloat actionY = 298.0;
+    CGFloat actionH = 30.0;
+    CGFloat actionGap = 8.0;
+    CGFloat actionWidth = (332.0 - actionGap * 2.0) / 3.0;
+    CGFloat actionX = 14.0;
+
+    NSButton *topup = make_button(@"Top Up", @selector(handleTopUp:), NSControlSizeRegular);
+    topup.frame = NSMakeRect(actionX, actionY, actionWidth, actionH);
+    topup.accessibilityIdentifier = @"clot.pro.topup";
+    apply_button_symbol(topup, @"bolt.fill");
+    [root addSubview:topup];
+    g_topup_button = topup;
+    actionX += actionWidth + actionGap;
+
+    NSButton *pause = make_button(@"Pause", @selector(handlePause:), NSControlSizeRegular);
+    pause.frame = NSMakeRect(actionX, actionY, actionWidth, actionH);
+    pause.accessibilityIdentifier = @"clot.pro.pause";
+    apply_button_symbol(pause, @"pause.fill");
+    [root addSubview:pause];
+    g_pause_button = pause;
+    actionX += actionWidth + actionGap;
+
+    NSButton *discharge = make_button(@"Discharge", @selector(handleDischarge:), NSControlSizeRegular);
+    discharge.frame = NSMakeRect(actionX, actionY, actionWidth, actionH);
+    discharge.accessibilityIdentifier = @"clot.pro.discharge";
+    apply_button_symbol(discharge, @"arrow.down.circle.fill");
+    discharge.hidden = !g_is_pro;
+    [root addSubview:discharge];
+    g_discharge_button = discharge;
+
+    ClotCardView *limitCard = [[ClotCardView alloc] initWithFrame:NSMakeRect(14, 334, 332, 104)];
     limitCard.accessibilityIdentifier = @"clot.pro.limit.card";
     [root addSubview:limitCard];
 
+    NSImageView *limitSymbol = [[NSImageView alloc] initWithFrame:NSMakeRect(12, 8, 16, 16)];
+    limitSymbol.image = clot_symbol_image(@"gauge.with.dots.needle.67percent");
+    limitSymbol.imageScaling = NSImageScaleProportionallyUpOrDown;
+    limitSymbol.accessibilityIdentifier = @"clot.pro.limit.symbol";
+    [limitCard addSubview:limitSymbol];
+
     NSTextField *limitTitle = make_label(@"Charge Limit", 12.0, NSFontWeightSemibold, [NSColor secondaryLabelColor]);
-    limitTitle.frame = NSMakeRect(12, 10, 160, 16);
+    limitTitle.frame = NSMakeRect(32, 8, 160, 16);
     [limitCard addSubview:limitTitle];
 
-    NSTextField *limitReadout = make_label(@"80%", 17.0, NSFontWeightBold, [NSColor labelColor]);
+    NSTextField *limitReadout = make_mono_label(@"80%", 17.0, NSFontWeightBold, [NSColor labelColor]);
     limitReadout.alignment = NSTextAlignmentRight;
-    limitReadout.frame = NSMakeRect(188, 8, 112, 22);
+    limitReadout.frame = NSMakeRect(212, 4, 108, 22);
     limitReadout.accessibilityIdentifier = @"clot.pro.limit.readout";
     [limitCard addSubview:limitReadout];
     g_limit_readout = limitReadout;
 
     NSTextField *limitHint = make_label(@"Clamped to 80%", 10.0, NSFontWeightMedium, clot_amber_color());
-    limitHint.frame = NSMakeRect(12, 29, 288, 13);
+    limitHint.frame = NSMakeRect(12, 26, 308, 13);
     limitHint.hidden = YES;
     [limitCard addSubview:limitHint];
     g_limit_hint = limitHint;
 
-    NSSlider *slider = [[NSSlider alloc] initWithFrame:NSMakeRect(12, 46, 288, 24)];
+    NSSlider *slider = [[NSSlider alloc] initWithFrame:NSMakeRect(12, 40, 308, 22)];
     slider.minValue = 80.0;
     slider.maxValue = 100.0;
     slider.doubleValue = 80.0;
@@ -1182,102 +1937,101 @@ static void buildPopoverIfNeeded(void) {
 
     for (int i = 0; i < 4; i++) {
         NSButton *button = make_button(@"80%", @selector(handlePreset:), NSControlSizeSmall);
-        button.frame = NSMakeRect(12.0 + (CGFloat)i * 74.0, 80, 66, 24);
+        button.frame = NSMakeRect(12.0 + (CGFloat)i * 76.0, 72, 70, 22);
         button.tag = 80;
         button.accessibilityIdentifier = [NSString stringWithFormat:@"clot.pro.preset.%d", i];
         [limitCard addSubview:button];
         g_preset_buttons[i] = button;
     }
 
-    // Quick actions.
-    CGFloat actionY = 240.0;
-    CGFloat actionH = 32.0;
-    CGFloat actionGap = 8.0;
-    int actionCount = g_is_pro ? 3 : 2;
-    CGFloat actionWidth = (312.0 - actionGap * (CGFloat)(actionCount - 1)) / (CGFloat)actionCount;
-    CGFloat actionX = 14.0;
+    ClotCardView *sparkCard = [[ClotCardView alloc] initWithFrame:NSMakeRect(14, 444, 332, 104)];
+    sparkCard.accessibilityIdentifier = @"clot.pro.spark.card";
+    [root addSubview:sparkCard];
 
-    NSButton *topup = make_button(@"Top Up", @selector(handleTopUp:), NSControlSizeRegular);
-    topup.frame = NSMakeRect(actionX, actionY, actionWidth, actionH);
-    topup.accessibilityIdentifier = @"clot.pro.topup";
-    [root addSubview:topup];
-    g_topup_button = topup;
-    actionX += actionWidth + actionGap;
+    NSTextField *sparkTitle = make_label(@"Live History", 11.5, NSFontWeightSemibold, [NSColor secondaryLabelColor]);
+    sparkTitle.frame = NSMakeRect(12, 8, 100, 16);
+    [sparkCard addSubview:sparkTitle];
 
-    NSButton *pause = make_button(@"Pause", @selector(handlePause:), NSControlSizeRegular);
-    pause.frame = NSMakeRect(actionX, actionY, actionWidth, actionH);
-    pause.accessibilityIdentifier = @"clot.pro.pause";
-    [root addSubview:pause];
-    g_pause_button = pause;
-    actionX += actionWidth + actionGap;
+    NSSegmentedControl *sparkSeg = [[NSSegmentedControl alloc] initWithFrame:NSMakeRect(128, 6, 192, 22)];
+    sparkSeg.segmentCount = 3;
+    sparkSeg.trackingMode = NSSegmentSwitchTrackingSelectOne;
+    sparkSeg.controlSize = NSControlSizeSmall;
+    sparkSeg.font = [NSFont systemFontOfSize:10.0 weight:NSFontWeightMedium];
+    NSArray<NSString *> *seriesTitles = @[@"Charge %", @"Power W", @"Temp °C"];
+    for (int i = 0; i < 3; i++) {
+        [sparkSeg setLabel:seriesTitles[(NSUInteger)i] forSegment:i];
+        [sparkSeg setWidth:62.0 forSegment:i];
+    }
+    sparkSeg.selectedSegment = 0;
+    sparkSeg.target = g_controller;
+    sparkSeg.action = @selector(handleSparkSeriesChange:);
+    sparkSeg.accessibilityIdentifier = @"clot.pro.spark.series";
+    [sparkCard addSubview:sparkSeg];
+    g_spark_segment = sparkSeg;
 
-    NSButton *discharge = make_button(@"Discharge", @selector(handleDischarge:), NSControlSizeRegular);
-    CGFloat dischargeX = g_is_pro ? actionX : 14.0;
-    discharge.frame = NSMakeRect(dischargeX, actionY, actionWidth, actionH);
-    discharge.accessibilityIdentifier = @"clot.pro.discharge";
-    discharge.hidden = !g_is_pro;
-    [root addSubview:discharge];
-    g_discharge_button = discharge;
+    ClotSparklineView *miniSpark = [[ClotSparklineView alloc] initWithFrame:NSMakeRect(12, 32, 308, 62)];
+    miniSpark.accessibilityIdentifier = @"clot.pro.spark.chart";
+    [sparkCard addSubview:miniSpark];
+    g_mini_sparkline_view = miniSpark;
 
-    // Live mode & backend transparency card.
-    ClotCardView *modeCard = [[ClotCardView alloc] initWithFrame:NSMakeRect(14, 280, 312, 190)];
+    ClotCardView *modeCard = [[ClotCardView alloc] initWithFrame:NSMakeRect(14, 554, 332, 168)];
     modeCard.accessibilityIdentifier = @"clot.pro.mode.card";
     [root addSubview:modeCard];
 
     NSTextField *headline = make_label(@"Idle", 13.0, NSFontWeightSemibold, [NSColor labelColor]);
-    headline.frame = NSMakeRect(12, 10, 288, 18);
+    headline.frame = NSMakeRect(12, 8, 308, 18);
     headline.accessibilityIdentifier = @"clot.pro.mode.headline";
     [modeCard addSubview:headline];
     g_mode_headline = headline;
 
     NSTextField *badge = make_label(@"No active backend", 11.0, NSFontWeightMedium, [NSColor secondaryLabelColor]);
-    badge.frame = NSMakeRect(12, 31, 288, 16);
+    badge.frame = NSMakeRect(12, 27, 308, 16);
     badge.accessibilityIdentifier = @"clot.pro.backend.badge";
     [modeCard addSubview:badge];
     g_backend_badge = badge;
 
     NSTextField *mismatch = make_wrapping_label(@"", 10.0, NSFontWeightMedium, clot_amber_color());
-    mismatch.frame = NSMakeRect(12, 52, 288, 32);
+    mismatch.frame = NSMakeRect(12, 46, 308, 26);
     mismatch.hidden = YES;
     mismatch.accessibilityIdentifier = @"clot.pro.mismatch.banner";
     [modeCard addSubview:mismatch];
     g_mismatch_banner = mismatch;
 
     NSTextField *controlBanner = make_wrapping_label(@"", 10.0, NSFontWeightMedium, [NSColor labelColor]);
-    controlBanner.frame = NSMakeRect(12, 86, 288, 32);
+    controlBanner.frame = NSMakeRect(12, 74, 308, 24);
     controlBanner.hidden = YES;
     controlBanner.accessibilityIdentifier = @"clot.pro.control.banner";
     [modeCard addSubview:controlBanner];
     g_control_banner = controlBanner;
 
     NSButton *controlButton = make_button(@"Enable Charge Control", @selector(handleControlAction:), NSControlSizeSmall);
-    controlButton.frame = NSMakeRect(12, 120, 180, 24);
+    controlButton.frame = NSMakeRect(12, 100, 190, 24);
     controlButton.hidden = YES;
     controlButton.accessibilityIdentifier = @"clot.pro.control.action";
     [modeCard addSubview:controlButton];
     g_control_action_button = controlButton;
 
     NSTextField *helperBanner = make_wrapping_label(@"", 10.0, NSFontWeightMedium, [NSColor secondaryLabelColor]);
-    helperBanner.frame = NSMakeRect(12, 150, 180, 34);
+    helperBanner.frame = NSMakeRect(12, 128, 180, 34);
     helperBanner.hidden = YES;
     helperBanner.accessibilityIdentifier = @"clot.pro.helper.banner";
     [modeCard addSubview:helperBanner];
     g_helper_banner = helperBanner;
 
     NSButton *helperButton = make_button(@"Open Settings…", @selector(handleSettingsButton:), NSControlSizeSmall);
-    helperButton.frame = NSMakeRect(196, 154, 104, 24);
+    helperButton.frame = NSMakeRect(196, 132, 124, 24);
     helperButton.tag = 4;
     helperButton.hidden = YES;
     helperButton.accessibilityIdentifier = @"clot.pro.helper.settings";
     [modeCard addSubview:helperButton];
     g_helper_banner_button = helperButton;
 
-    // Footer.
-    CGFloat footerY = 482.0;
+    CGFloat footerY = 728.0;
     CGFloat footerH = 28.0;
     CGFloat footerGap = 6.0;
-    CGFloat footerWidth = (312.0 - footerGap * 3.0) / 4.0;
+    CGFloat footerWidth = (332.0 - footerGap * 3.0) / 4.0;
     NSArray<NSString *> *footerTitles = @[@"Settings…", @"Schedules…", @"Refresh", @"Quit"];
+    NSArray<NSString *> *footerSymbols = @[@"gearshape", @"calendar", @"arrow.clockwise", @"power"];
     SEL footerActions[4] = { @selector(handleSettingsButton:), @selector(handleSettingsButton:),
                              @selector(handleRefresh:), @selector(handleQuit:) };
     NSInteger footerTags[4] = { 0, 3, 0, 0 };
@@ -1288,6 +2042,7 @@ static void buildPopoverIfNeeded(void) {
         button.frame = NSMakeRect(14.0 + (CGFloat)i * (footerWidth + footerGap), footerY, footerWidth, footerH);
         button.tag = footerTags[i];
         button.accessibilityIdentifier = [NSString stringWithFormat:@"clot.pro.footer.%d", i];
+        apply_button_symbol(button, footerSymbols[(NSUInteger)i]);
         [root addSubview:button];
         *footerTargets[i] = button;
     }
@@ -1323,7 +2078,7 @@ static NSView *make_row_container(NSRect frame, NSString *title, NSString *detai
 
     if (detail != nil) {
         NSTextField *detailLabel = make_wrapping_label(detail, 10.5, NSFontWeightRegular, [NSColor secondaryLabelColor]);
-        detailLabel.frame = NSMakeRect(0, 20, frame.size.width - 64, 30);
+        detailLabel.frame = NSMakeRect(0, 20, frame.size.width - 64, 26);
         [row addSubview:detailLabel];
     }
 
@@ -1334,25 +2089,25 @@ static NSView *make_row_container(NSRect frame, NSString *title, NSString *detai
     return row;
 }
 
-static void buildTabLimiter(NSView *tab) {
+static void buildTabGeneral(NSView *tab) {
     NSTextField *section = make_label(@"Charge Limit", 13.0, NSFontWeightSemibold, [NSColor labelColor]);
     section.frame = NSMakeRect(0, 0, 240, 18);
     [tab addSubview:section];
 
-    NSTextField *readout = make_label(@"80%", 17.0, NSFontWeightBold, [NSColor labelColor]);
+    NSTextField *readout = make_mono_label(@"80%", 17.0, NSFontWeightBold, [NSColor labelColor]);
     readout.alignment = NSTextAlignmentRight;
-    readout.frame = NSMakeRect(372, 0, 120, 22);
+    readout.frame = NSMakeRect(412, 0, 120, 22);
     readout.accessibilityIdentifier = @"clot.pro.settings.limit.readout";
     [tab addSubview:readout];
     g_settings_limit_readout = readout;
 
     NSTextField *hint = make_label(@"Clamped to 80%", 10.0, NSFontWeightMedium, clot_amber_color());
-    hint.frame = NSMakeRect(0, 22, 492, 14);
+    hint.frame = NSMakeRect(0, 22, 532, 14);
     hint.hidden = YES;
     [tab addSubview:hint];
     g_settings_limit_hint = hint;
 
-    NSSlider *slider = [[NSSlider alloc] initWithFrame:NSMakeRect(0, 44, 492, 24)];
+    NSSlider *slider = [[NSSlider alloc] initWithFrame:NSMakeRect(0, 40, 532, 24)];
     slider.minValue = 80.0;
     slider.maxValue = 100.0;
     slider.doubleValue = 80.0;
@@ -1367,7 +2122,7 @@ static void buildTabLimiter(NSView *tab) {
     [tab addSubview:slider];
     g_settings_limit_slider = slider;
 
-    NSView *allowRow = make_row_container(NSMakeRect(0, 84, 492, 54),
+    NSView *allowRow = make_row_container(NSMakeRect(0, 74, 532, 48),
                                           @"Allow limits below 80%",
                                           @"Unlocks 20–100% when the Pro helper and a verified sub-80 backend are active.",
                                           &g_allow_below_switch,
@@ -1376,7 +2131,45 @@ static void buildTabLimiter(NSView *tab) {
     [tab addSubview:allowRow];
     g_allow_below_row = allowRow;
 
-    NSView *keepAwakeRow = make_row_container(NSMakeRect(0, 150, 492, 54),
+    ClotFlippedView *launchRow = [[ClotFlippedView alloc] initWithFrame:NSMakeRect(0, 128, 532, 48)];
+    launchRow.autoresizingMask = NSViewWidthSizable;
+    launchRow.accessibilityIdentifier = @"clot.pro.settings.launch_login.row";
+    NSTextField *launchTitle = make_label(@"Launch at Login", 12.5, NSFontWeightMedium, [NSColor labelColor]);
+    launchTitle.frame = NSMakeRect(0, 0, 468, 18);
+    [launchRow addSubview:launchTitle];
+    NSTextField *launchStatus = make_label(@"Status: Not registered", 10.5, NSFontWeightRegular, [NSColor secondaryLabelColor]);
+    launchStatus.frame = NSMakeRect(0, 20, 468, 16);
+    launchStatus.accessibilityIdentifier = @"clot.pro.settings.launch_login.status";
+    [launchRow addSubview:launchStatus];
+    g_launch_login_status_label = launchStatus;
+    NSSwitch *launchSwitch = make_switch(0, @selector(handleLaunchAtLogin:));
+    launchSwitch.frame = NSMakeRect(488, 2, 38, 22);
+    launchSwitch.accessibilityIdentifier = @"clot.pro.settings.launch_login.switch";
+    [launchRow addSubview:launchSwitch];
+    g_launch_login_switch = launchSwitch;
+    [tab addSubview:launchRow];
+    g_launch_login_row = launchRow;
+
+    ClotFlippedView *menubarRow = [[ClotFlippedView alloc] initWithFrame:NSMakeRect(0, 182, 532, 46)];
+    menubarRow.autoresizingMask = NSViewWidthSizable;
+    menubarRow.accessibilityIdentifier = @"clot.pro.settings.menubar.row";
+    NSTextField *menubarTitle = make_label(@"Menu Bar Display", 12.5, NSFontWeightMedium, [NSColor labelColor]);
+    menubarTitle.frame = NSMakeRect(0, 0, 230, 18);
+    [menubarRow addSubview:menubarTitle];
+    NSTextField *menubarDetail = make_label(@"Choose what the status item shows.", 10.5, NSFontWeightRegular, [NSColor secondaryLabelColor]);
+    menubarDetail.frame = NSMakeRect(0, 20, 230, 16);
+    [menubarRow addSubview:menubarDetail];
+    NSPopUpButton *menubarPopup = make_popup(@[@"Icon + %", @"Icon Only", @"% Only", @"Icon + % + Watts", @"Icon + % + Temp"],
+                                             @[@0, @1, @2, @3, @4],
+                                             @selector(handleMenubarStyle:));
+    menubarPopup.frame = NSMakeRect(248, 10, 284, 26);
+    menubarPopup.accessibilityIdentifier = @"clot.pro.settings.menubar.popup";
+    [menubarRow addSubview:menubarPopup];
+    g_menubar_popup = menubarPopup;
+    [tab addSubview:menubarRow];
+    g_menubar_row = menubarRow;
+
+    NSView *keepAwakeRow = make_row_container(NSMakeRect(0, 234, 532, 48),
                                               @"Keep Awake until Limit",
                                               @"Prevents idle sleep while charging to the saved limit.",
                                               &g_keep_awake_switch,
@@ -1385,7 +2178,7 @@ static void buildTabLimiter(NSView *tab) {
     [tab addSubview:keepAwakeRow];
     g_keep_awake_row = keepAwakeRow;
 
-    NSView *stopSleepRow = make_row_container(NSMakeRect(0, 216, 492, 54),
+    NSView *stopSleepRow = make_row_container(NSMakeRect(0, 288, 532, 48),
                                               @"Stop Charging When Sleeping",
                                               @"Pauses charging when the Mac goes to sleep (Clot Pro).",
                                               &g_stop_sleep_switch,
@@ -1393,18 +2186,48 @@ static void buildTabLimiter(NSView *tab) {
     stopSleepRow.accessibilityIdentifier = @"clot.pro.settings.stop_sleep.row";
     [tab addSubview:stopSleepRow];
     g_stop_sleep_row = stopSleepRow;
+
+    ClotCardView *notifyCard = [[ClotCardView alloc] initWithFrame:NSMakeRect(0, 342, 532, 112)];
+    notifyCard.accessibilityIdentifier = @"clot.pro.settings.notify.card";
+    [tab addSubview:notifyCard];
+
+    NSTextField *notifyTitle = make_label(@"Notifications", 12.5, NSFontWeightMedium, [NSColor labelColor]);
+    notifyTitle.frame = NSMakeRect(14, 10, 300, 18);
+    [notifyCard addSubview:notifyTitle];
+    NSTextField *notifyStatus = make_label(@"Authorization: Unknown", 10.5, NSFontWeightRegular, [NSColor secondaryLabelColor]);
+    notifyStatus.frame = NSMakeRect(14, 30, 300, 16);
+    notifyStatus.accessibilityIdentifier = @"clot.pro.settings.notify.status";
+    [notifyCard addSubview:notifyStatus];
+    g_notify_status_label = notifyStatus;
+    NSSwitch *notifySwitch = make_switch(0, @selector(handleNotificationsToggle:));
+    notifySwitch.frame = NSMakeRect(480, 10, 38, 22);
+    notifySwitch.accessibilityIdentifier = @"clot.pro.settings.notify.switch";
+    [notifyCard addSubview:notifySwitch];
+    g_notify_switch = notifySwitch;
+
+    NSArray<NSString *> *notifyTitles = @[@"Heat Protection", @"Calibration", @"Discharge Reached", @"Safety & Recovery"];
+    CGFloat notifyX[4] = {14.0, 266.0, 14.0, 266.0};
+    CGFloat notifyY[4] = {56.0, 56.0, 80.0, 80.0};
+    for (int i = 0; i < 4; i++) {
+        NSButton *box = make_checkbox(notifyTitles[(NSUInteger)i], 0, @selector(handleNotifyCheckbox:));
+        box.frame = NSMakeRect(notifyX[i], notifyY[i], 240, 20);
+        box.tag = 1 << i;
+        box.accessibilityIdentifier = [NSString stringWithFormat:@"clot.pro.settings.notify.mask.%d", i];
+        [notifyCard addSubview:box];
+        g_notify_checkboxes[i] = box;
+    }
 }
 
-static void buildTabSailingHeat(NSView *tab) {
+static void buildTabProtection(NSView *tab) {
     NSTextField *sailingTitle = make_label(@"Sailing Mode", 13.0, NSFontWeightSemibold, [NSColor labelColor]);
     sailingTitle.frame = NSMakeRect(0, 0, 240, 18);
     [tab addSubview:sailingTitle];
 
     NSTextField *sailingLabel = make_label(@"Enable Sailing", 12.5, NSFontWeightMedium, [NSColor labelColor]);
-    sailingLabel.frame = NSMakeRect(0, 24, 380, 18);
+    sailingLabel.frame = NSMakeRect(0, 24, 400, 18);
     [tab addSubview:sailingLabel];
     NSSwitch *sailingSwitch = make_switch(0, @selector(handleSailingSwitch:));
-    sailingSwitch.frame = NSMakeRect(448, 20, 38, 22);
+    sailingSwitch.frame = NSMakeRect(494, 20, 38, 22);
     sailingSwitch.accessibilityIdentifier = @"clot.pro.settings.sailing.switch";
     [tab addSubview:sailingSwitch];
     g_sailing_switch = sailingSwitch;
@@ -1412,13 +2235,13 @@ static void buildTabSailingHeat(NSView *tab) {
     NSTextField *deltaLabel = make_label(@"Sailing Delta", 11.5, NSFontWeightMedium, [NSColor secondaryLabelColor]);
     deltaLabel.frame = NSMakeRect(0, 50, 220, 16);
     [tab addSubview:deltaLabel];
-    NSTextField *deltaReadout = make_label(@"5%", 12.0, NSFontWeightSemibold, [NSColor labelColor]);
+    NSTextField *deltaReadout = make_mono_label(@"5%", 12.0, NSFontWeightSemibold, [NSColor labelColor]);
     deltaReadout.alignment = NSTextAlignmentRight;
-    deltaReadout.frame = NSMakeRect(372, 48, 120, 18);
+    deltaReadout.frame = NSMakeRect(412, 48, 120, 18);
     [tab addSubview:deltaReadout];
     g_sailing_delta_readout = deltaReadout;
 
-    NSSlider *deltaSlider = [[NSSlider alloc] initWithFrame:NSMakeRect(0, 70, 492, 24)];
+    NSSlider *deltaSlider = [[NSSlider alloc] initWithFrame:NSMakeRect(0, 70, 532, 24)];
     deltaSlider.minValue = 5.0;
     deltaSlider.maxValue = 80.0;
     deltaSlider.doubleValue = 5.0;
@@ -1434,22 +2257,21 @@ static void buildTabSailingHeat(NSView *tab) {
     g_sailing_delta_slider = deltaSlider;
 
     NSTextField *lowerLabel = make_label(@"Resume at 75%", 11.0, NSFontWeightMedium, [NSColor secondaryLabelColor]);
-    lowerLabel.frame = NSMakeRect(0, 96, 492, 16);
+    lowerLabel.frame = NSMakeRect(0, 98, 532, 16);
     [tab addSubview:lowerLabel];
     g_sailing_lower_label = lowerLabel;
 
-    // Automatic discharge (Pro only).
-    NSView *autoRow = [[ClotFlippedView alloc] initWithFrame:NSMakeRect(0, 122, 492, 102)];
+    NSView *autoRow = [[ClotFlippedView alloc] initWithFrame:NSMakeRect(0, 122, 532, 102)];
     autoRow.accessibilityIdentifier = @"clot.pro.settings.auto_discharge.row";
     NSTextField *autoTitle = make_label(@"Automatic Discharge (Pro)", 13.0, NSFontWeightSemibold, [NSColor labelColor]);
     autoTitle.frame = NSMakeRect(0, 0, 300, 18);
     [autoRow addSubview:autoTitle];
 
     NSTextField *autoLabel = make_label(@"Discharge above limit", 12.5, NSFontWeightMedium, [NSColor labelColor]);
-    autoLabel.frame = NSMakeRect(0, 24, 380, 18);
+    autoLabel.frame = NSMakeRect(0, 24, 400, 18);
     [autoRow addSubview:autoLabel];
     NSSwitch *autoSwitch = make_switch(0, @selector(handleAutoDischargeSwitch:));
-    autoSwitch.frame = NSMakeRect(448, 20, 38, 22);
+    autoSwitch.frame = NSMakeRect(494, 20, 38, 22);
     autoSwitch.accessibilityIdentifier = @"clot.pro.settings.auto_discharge.switch";
     [autoRow addSubview:autoSwitch];
     g_auto_discharge_switch = autoSwitch;
@@ -1457,13 +2279,13 @@ static void buildTabSailingHeat(NSView *tab) {
     NSTextField *floorLabel = make_label(@"Discharge Floor", 11.5, NSFontWeightMedium, [NSColor secondaryLabelColor]);
     floorLabel.frame = NSMakeRect(0, 50, 220, 16);
     [autoRow addSubview:floorLabel];
-    NSTextField *floorReadout = make_label(@"20%", 12.0, NSFontWeightSemibold, [NSColor labelColor]);
+    NSTextField *floorReadout = make_mono_label(@"20%", 12.0, NSFontWeightSemibold, [NSColor labelColor]);
     floorReadout.alignment = NSTextAlignmentRight;
-    floorReadout.frame = NSMakeRect(372, 48, 120, 18);
+    floorReadout.frame = NSMakeRect(412, 48, 120, 18);
     [autoRow addSubview:floorReadout];
     g_discharge_floor_readout = floorReadout;
 
-    NSSlider *floorSlider = [[NSSlider alloc] initWithFrame:NSMakeRect(0, 70, 492, 24)];
+    NSSlider *floorSlider = [[NSSlider alloc] initWithFrame:NSMakeRect(0, 70, 532, 24)];
     floorSlider.minValue = 15.0;
     floorSlider.maxValue = 80.0;
     floorSlider.doubleValue = 20.0;
@@ -1481,16 +2303,15 @@ static void buildTabSailingHeat(NSView *tab) {
     [tab addSubview:autoRow];
     g_auto_discharge_row = autoRow;
 
-    // Heat protection.
     NSTextField *heatTitle = make_label(@"Heat Protection", 13.0, NSFontWeightSemibold, [NSColor labelColor]);
     heatTitle.frame = NSMakeRect(0, 232, 300, 18);
     [tab addSubview:heatTitle];
 
     NSTextField *heatLabel = make_label(@"Enable Heat Protection", 12.5, NSFontWeightMedium, [NSColor labelColor]);
-    heatLabel.frame = NSMakeRect(0, 256, 380, 18);
+    heatLabel.frame = NSMakeRect(0, 256, 400, 18);
     [tab addSubview:heatLabel];
     NSSwitch *heatSwitch = make_switch(1, @selector(handleHeatSwitch:));
-    heatSwitch.frame = NSMakeRect(448, 252, 38, 22);
+    heatSwitch.frame = NSMakeRect(494, 252, 38, 22);
     heatSwitch.accessibilityIdentifier = @"clot.pro.settings.heat.switch";
     [tab addSubview:heatSwitch];
     g_heat_switch = heatSwitch;
@@ -1498,13 +2319,13 @@ static void buildTabSailingHeat(NSView *tab) {
     NSTextField *tempLabel = make_label(@"Max Temperature", 11.5, NSFontWeightMedium, [NSColor secondaryLabelColor]);
     tempLabel.frame = NSMakeRect(0, 282, 220, 16);
     [tab addSubview:tempLabel];
-    NSTextField *tempReadout = make_label(@"35°C", 12.0, NSFontWeightSemibold, [NSColor labelColor]);
+    NSTextField *tempReadout = make_mono_label(@"35°C", 12.0, NSFontWeightSemibold, [NSColor labelColor]);
     tempReadout.alignment = NSTextAlignmentRight;
-    tempReadout.frame = NSMakeRect(372, 280, 120, 18);
+    tempReadout.frame = NSMakeRect(412, 280, 120, 18);
     [tab addSubview:tempReadout];
     g_heat_temp_readout = tempReadout;
 
-    NSSlider *tempSlider = [[NSSlider alloc] initWithFrame:NSMakeRect(0, 302, 492, 24)];
+    NSSlider *tempSlider = [[NSSlider alloc] initWithFrame:NSMakeRect(0, 302, 532, 24)];
     tempSlider.minValue = 30.0;
     tempSlider.maxValue = 45.0;
     tempSlider.doubleValue = 35.0;
@@ -1526,42 +2347,40 @@ static void buildTabSailingHeat(NSView *tab) {
     NSPopUpButton *hystPopup = make_popup(@[@"1 min", @"3 min", @"5 min (288s)", @"10 min", @"15 min"],
                                           @[@60, @180, @288, @600, @900],
                                           @selector(handleHeatHysteresis:));
-    hystPopup.frame = NSMakeRect(300, 326, 192, 26);
+    hystPopup.frame = NSMakeRect(340, 326, 192, 26);
     hystPopup.accessibilityIdentifier = @"clot.pro.settings.heat.hysteresis";
     [tab addSubview:hystPopup];
     g_heat_hysteresis_popup = hystPopup;
 
     NSTextField *detail = make_wrapping_label(@"Pauses charging when the battery exceeds the temperature limit.",
                                               10.5, NSFontWeightRegular, [NSColor secondaryLabelColor]);
-    detail.frame = NSMakeRect(0, 360, 492, 32);
+    detail.frame = NSMakeRect(0, 360, 532, 32);
     [tab addSubview:detail];
     g_heat_detail_label = detail;
 }
 
 static void buildTabCalibration(NSView *tab) {
-    // Basic note.
-    NSView *basicNote = [[ClotFlippedView alloc] initWithFrame:NSMakeRect(0, 0, 492, 398)];
+    NSView *basicNote = [[ClotFlippedView alloc] initWithFrame:NSMakeRect(0, 0, 532, 458)];
     NSTextField *basicTitle = make_label(@"Automated Calibration requires Clot Pro", 15.0, NSFontWeightSemibold, [NSColor labelColor]);
     basicTitle.alignment = NSTextAlignmentCenter;
-    basicTitle.frame = NSMakeRect(20, 112, 452, 24);
+    basicTitle.frame = NSMakeRect(20, 112, 492, 24);
     [basicNote addSubview:basicTitle];
     NSTextField *basicDetail = make_wrapping_label(@"Clot Basic remains an unprivileged charge limiter and never runs a full charge, discharge and hold calibration cycle.",
                                                    11.5, NSFontWeightRegular, [NSColor secondaryLabelColor]);
     basicDetail.alignment = NSTextAlignmentCenter;
-    basicDetail.frame = NSMakeRect(46, 148, 400, 60);
+    basicDetail.frame = NSMakeRect(46, 148, 440, 60);
     [basicNote addSubview:basicDetail];
     [tab addSubview:basicNote];
     g_cal_basic_note = basicNote;
 
-    // Pro calibration view.
-    NSView *pro = [[ClotFlippedView alloc] initWithFrame:NSMakeRect(0, 0, 492, 398)];
+    NSView *pro = [[ClotFlippedView alloc] initWithFrame:NSMakeRect(0, 0, 532, 458)];
     NSTextField *title = make_label(@"Battery Calibration", 13.0, NSFontWeightSemibold, [NSColor labelColor]);
     title.frame = NSMakeRect(0, 0, 300, 18);
     [pro addSubview:title];
 
     NSArray<NSString *> *stepTitles = @[@"1\nCharge 100%", @"2\nDischarge to reserve", @"3\nCharge 100%", @"4\nHold at 100%"];
     for (int i = 0; i < 4; i++) {
-        ClotCardView *box = [[ClotCardView alloc] initWithFrame:NSMakeRect((CGFloat)i * 125.0, 28, 117, 58)];
+        ClotCardView *box = [[ClotCardView alloc] initWithFrame:NSMakeRect((CGFloat)i * 136.0, 28, 124, 58)];
         box.fillOverride = [NSColor controlBackgroundColor];
         box.borderOverride = [NSColor separatorColor];
         box.accessibilityIdentifier = [NSString stringWithFormat:@"clot.pro.cal.step.%d", i];
@@ -1569,13 +2388,13 @@ static void buildTabCalibration(NSView *tab) {
         g_cal_step_boxes[i] = box;
         NSTextField *label = make_wrapping_label(stepTitles[(NSUInteger)i], 10.5, NSFontWeightSemibold, [NSColor secondaryLabelColor]);
         label.alignment = NSTextAlignmentCenter;
-        label.frame = NSMakeRect(6, 8, 105, 42);
+        label.frame = NSMakeRect(6, 8, 112, 42);
         [box addSubview:label];
         g_cal_step_labels[i] = label;
     }
 
     NSTextField *status = make_label(@"Calibration idle", 11.0, NSFontWeightMedium, [NSColor secondaryLabelColor]);
-    status.frame = NSMakeRect(0, 98, 492, 16);
+    status.frame = NSMakeRect(0, 98, 532, 16);
     status.accessibilityIdentifier = @"clot.pro.cal.status";
     [pro addSubview:status];
     g_cal_status_label = status;
@@ -1590,10 +2409,10 @@ static void buildTabCalibration(NSView *tab) {
     g_cal_reserve_popup = reservePopup;
 
     NSTextField *holdLabel = make_label(@"Hold Duration", 11.5, NSFontWeightMedium, [NSColor secondaryLabelColor]);
-    holdLabel.frame = NSMakeRect(252, 132, 240, 16);
+    holdLabel.frame = NSMakeRect(272, 132, 240, 16);
     [pro addSubview:holdLabel];
     NSPopUpButton *holdPopup = make_popup(@[@"30 min", @"60 min", @"90 min", @"120 min"], @[@30, @60, @90, @120], @selector(handleCalHold:));
-    holdPopup.frame = NSMakeRect(252, 152, 220, 26);
+    holdPopup.frame = NSMakeRect(272, 152, 220, 26);
     holdPopup.accessibilityIdentifier = @"clot.pro.cal.hold";
     [pro addSubview:holdPopup];
     g_cal_hold_popup = holdPopup;
@@ -1606,7 +2425,7 @@ static void buildTabCalibration(NSView *tab) {
 
     NSTextField *detail = make_wrapping_label(@"Calibration charges to 100%, discharges to the configured reserve, charges to 100% again, then holds for the selected duration.",
                                              10.5, NSFontWeightRegular, [NSColor secondaryLabelColor]);
-    detail.frame = NSMakeRect(0, 246, 492, 48);
+    detail.frame = NSMakeRect(0, 246, 532, 48);
     [pro addSubview:detail];
 
     [tab addSubview:pro];
@@ -1614,14 +2433,14 @@ static void buildTabCalibration(NSView *tab) {
 }
 
 static void buildTabSchedules(NSView *tab) {
-    NSSegmentedControl *slots = [[NSSegmentedControl alloc] initWithFrame:NSMakeRect(0, 0, 492, 26)];
+    NSSegmentedControl *slots = [[NSSegmentedControl alloc] initWithFrame:NSMakeRect(0, 0, 532, 26)];
     slots.segmentCount = kScheduleSlotCount;
     slots.trackingMode = NSSegmentSwitchTrackingSelectOne;
     slots.controlSize = NSControlSizeSmall;
     slots.font = [NSFont systemFontOfSize:11.0 weight:NSFontWeightMedium];
     for (NSInteger i = 0; i < kScheduleSlotCount; i++) {
         [slots setLabel:[NSString stringWithFormat:@"%ld", (long)(i + 1)] forSegment:i];
-        [slots setWidth:61.0 forSegment:i];
+        [slots setWidth:66.0 forSegment:i];
     }
     slots.selectedSegment = 0;
     slots.target = g_controller;
@@ -1630,10 +2449,10 @@ static void buildTabSchedules(NSView *tab) {
     [tab addSubview:slots];
     g_slot_selector = slots;
 
-    ClotCardView *summaryCard = [[ClotCardView alloc] initWithFrame:NSMakeRect(0, 34, 492, 92)];
+    ClotCardView *summaryCard = [[ClotCardView alloc] initWithFrame:NSMakeRect(0, 34, 532, 92)];
     [tab addSubview:summaryCard];
     NSTextField *summary = make_wrapping_label(@"No enabled schedules.", 10.5, NSFontWeightRegular, [NSColor labelColor]);
-    summary.frame = NSMakeRect(10, 8, 472, 76);
+    summary.frame = NSMakeRect(10, 8, 512, 76);
     summary.accessibilityIdentifier = @"clot.pro.schedule.summary";
     [summaryCard addSubview:summary];
     g_schedule_summary = summary;
@@ -1642,7 +2461,7 @@ static void buildTabSchedules(NSView *tab) {
     enabledLabel.frame = NSMakeRect(0, 140, 300, 18);
     [tab addSubview:enabledLabel];
     NSSwitch *enabledSwitch = make_switch(0, @selector(handleScheduleActionChange:));
-    enabledSwitch.frame = NSMakeRect(448, 136, 38, 22);
+    enabledSwitch.frame = NSMakeRect(494, 136, 38, 22);
     enabledSwitch.accessibilityIdentifier = @"clot.pro.schedule.enabled";
     [tab addSubview:enabledSwitch];
     g_schedule_enabled_switch = enabledSwitch;
@@ -1653,13 +2472,13 @@ static void buildTabSchedules(NSView *tab) {
     NSPopUpButton *weekdayPopup = make_popup(@[@"Daily", @"Weekdays", @"Weekends", @"Mon", @"Tue", @"Wed", @"Thu", @"Fri", @"Sat", @"Sun"],
                                              @[@127, @31, @96, @1, @2, @4, @8, @16, @32, @64],
                                              @selector(handleScheduleActionChange:));
-    weekdayPopup.frame = NSMakeRect(0, 190, 220, 26);
+    weekdayPopup.frame = NSMakeRect(0, 190, 240, 26);
     weekdayPopup.accessibilityIdentifier = @"clot.pro.schedule.weekday";
     [tab addSubview:weekdayPopup];
     g_schedule_weekday_popup = weekdayPopup;
 
     NSTextField *hourLabel = make_label(@"Hour", 11.5, NSFontWeightMedium, [NSColor secondaryLabelColor]);
-    hourLabel.frame = NSMakeRect(236, 172, 100, 16);
+    hourLabel.frame = NSMakeRect(256, 172, 100, 16);
     [tab addSubview:hourLabel];
     NSMutableArray<NSString *> *hourTitles = [NSMutableArray array];
     NSMutableArray<NSNumber *> *hourTags = [NSMutableArray array];
@@ -1668,13 +2487,13 @@ static void buildTabSchedules(NSView *tab) {
         [hourTags addObject:@(h)];
     }
     NSPopUpButton *hourPopup = make_popup(hourTitles, hourTags, @selector(handleScheduleActionChange:));
-    hourPopup.frame = NSMakeRect(236, 190, 110, 26);
+    hourPopup.frame = NSMakeRect(256, 190, 120, 26);
     hourPopup.accessibilityIdentifier = @"clot.pro.schedule.hour";
     [tab addSubview:hourPopup];
     g_schedule_hour_popup = hourPopup;
 
     NSTextField *minuteLabel = make_label(@"Minute", 11.5, NSFontWeightMedium, [NSColor secondaryLabelColor]);
-    minuteLabel.frame = NSMakeRect(362, 172, 130, 16);
+    minuteLabel.frame = NSMakeRect(392, 172, 140, 16);
     [tab addSubview:minuteLabel];
     NSMutableArray<NSString *> *minuteTitles = [NSMutableArray array];
     NSMutableArray<NSNumber *> *minuteTags = [NSMutableArray array];
@@ -1683,7 +2502,7 @@ static void buildTabSchedules(NSView *tab) {
         [minuteTags addObject:@(m)];
     }
     NSPopUpButton *minutePopup = make_popup(minuteTitles, minuteTags, @selector(handleScheduleActionChange:));
-    minutePopup.frame = NSMakeRect(362, 190, 130, 26);
+    minutePopup.frame = NSMakeRect(392, 190, 140, 26);
     minutePopup.accessibilityIdentifier = @"clot.pro.schedule.minute";
     [tab addSubview:minutePopup];
     g_schedule_minute_popup = minutePopup;
@@ -1701,13 +2520,13 @@ static void buildTabSchedules(NSView *tab) {
     [actionTitles addObjectsFromArray:@[@"Start Sailing", @"Disable Limit", @"Restore Limit"]];
     [actionTags addObjectsFromArray:@[@3, @4, @5]];
     NSPopUpButton *actionPopup = make_popup(actionTitles, actionTags, @selector(handleScheduleActionChange:));
-    actionPopup.frame = NSMakeRect(0, 242, 250, 26);
+    actionPopup.frame = NSMakeRect(0, 242, 270, 26);
     actionPopup.accessibilityIdentifier = @"clot.pro.schedule.action";
     [tab addSubview:actionPopup];
     g_schedule_action_popup = actionPopup;
 
     NSTextField *targetLabel = make_label(@"Target %", 11.5, NSFontWeightMedium, [NSColor secondaryLabelColor]);
-    targetLabel.frame = NSMakeRect(266, 224, 100, 16);
+    targetLabel.frame = NSMakeRect(286, 224, 110, 16);
     [tab addSubview:targetLabel];
     g_schedule_target_label = targetLabel;
 
@@ -1718,13 +2537,13 @@ static void buildTabSchedules(NSView *tab) {
         [targetTags addObject:@(value)];
     }
     NSPopUpButton *targetPopup = make_popup(targetTitles, targetTags, @selector(handleScheduleActionChange:));
-    targetPopup.frame = NSMakeRect(266, 242, 100, 26);
+    targetPopup.frame = NSMakeRect(286, 242, 110, 26);
     targetPopup.accessibilityIdentifier = @"clot.pro.schedule.target";
     [tab addSubview:targetPopup];
     g_schedule_target_popup = targetPopup;
 
     NSTextField *upperLabel = make_label(@"Upper %", 11.5, NSFontWeightMedium, [NSColor secondaryLabelColor]);
-    upperLabel.frame = NSMakeRect(382, 224, 110, 16);
+    upperLabel.frame = NSMakeRect(412, 224, 120, 16);
     [tab addSubview:upperLabel];
     g_schedule_upper_label = upperLabel;
 
@@ -1735,7 +2554,7 @@ static void buildTabSchedules(NSView *tab) {
         [upperTags addObject:@(value)];
     }
     NSPopUpButton *upperPopup = make_popup(upperTitles, upperTags, @selector(handleScheduleActionChange:));
-    upperPopup.frame = NSMakeRect(382, 242, 110, 26);
+    upperPopup.frame = NSMakeRect(412, 242, 120, 26);
     upperPopup.accessibilityIdentifier = @"clot.pro.schedule.upper";
     [tab addSubview:upperPopup];
     g_schedule_upper_popup = upperPopup;
@@ -1747,7 +2566,7 @@ static void buildTabSchedules(NSView *tab) {
     g_schedule_save_button = save;
 
     NSTextField *scheduleError = make_wrapping_label(@"", 10.5, NSFontWeightRegular, [NSColor systemRedColor]);
-    scheduleError.frame = NSMakeRect(182, 288, 310, 32);
+    scheduleError.frame = NSMakeRect(182, 288, 350, 32);
     scheduleError.hidden = YES;
     scheduleError.accessibilityIdentifier = @"clot.pro.schedule.error";
     [tab addSubview:scheduleError];
@@ -1755,68 +2574,168 @@ static void buildTabSchedules(NSView *tab) {
 
     NSTextField *info = make_wrapping_label(@"Schedules run in local time using up to eight weekly slots. Changes are applied by the Clot Pro runtime when you save.",
                                             10.5, NSFontWeightRegular, [NSColor secondaryLabelColor]);
-    info.frame = NSMakeRect(0, 334, 492, 40);
+    info.frame = NSMakeRect(0, 334, 532, 40);
     [tab addSubview:info];
 
     update_schedule_arg_controls();
 }
 
+static ClotCardView *make_stat_card(NSRect frame, NSString *caption, NSString *identifier,
+                                    NSTextField *__strong *valueOut) {
+    ClotCardView *card = [[ClotCardView alloc] initWithFrame:frame];
+    card.accessibilityIdentifier = identifier;
+    NSTextField *captionLabel = make_label(caption, 9.5, NSFontWeightMedium, [NSColor secondaryLabelColor]);
+    captionLabel.frame = NSMakeRect(10, 8, 150, 12);
+    [card addSubview:captionLabel];
+    NSTextField *value = make_mono_label(@"—", 14.0, NSFontWeightSemibold, [NSColor labelColor]);
+    value.frame = NSMakeRect(10, 24, 150, 24);
+    value.accessibilityIdentifier = [identifier stringByAppendingString:@".value"];
+    [card addSubview:value];
+    if (valueOut != NULL) *valueOut = value;
+    return card;
+}
+
+static void buildTabHistory(NSView *tab) {
+    NSTextField *title = make_label(@"History & Charts", 13.0, NSFontWeightSemibold, [NSColor labelColor]);
+    title.frame = NSMakeRect(0, 0, 240, 18);
+    [tab addSubview:title];
+
+    NSSegmentedControl *series = [[NSSegmentedControl alloc] initWithFrame:NSMakeRect(300, 0, 232, 24)];
+    series.segmentCount = 3;
+    series.trackingMode = NSSegmentSwitchTrackingSelectOne;
+    series.controlSize = NSControlSizeSmall;
+    series.font = [NSFont systemFontOfSize:10.5 weight:NSFontWeightMedium];
+    NSArray<NSString *> *seriesTitles = @[@"Charge %", @"Power W", @"Temp °C"];
+    for (int i = 0; i < 3; i++) {
+        [series setLabel:seriesTitles[(NSUInteger)i] forSegment:i];
+        [series setWidth:74.0 forSegment:i];
+    }
+    series.selectedSegment = 0;
+    series.target = g_controller;
+    series.action = @selector(handleHistorySeriesChange:);
+    series.accessibilityIdentifier = @"clot.pro.history.series";
+    [tab addSubview:series];
+    g_history_segment = series;
+
+    ClotCardView *chartCard = [[ClotCardView alloc] initWithFrame:NSMakeRect(0, 32, 532, 180)];
+    chartCard.accessibilityIdentifier = @"clot.pro.history.chart.card";
+    [tab addSubview:chartCard];
+    ClotSparklineView *chart = [[ClotSparklineView alloc] initWithFrame:NSMakeRect(12, 12, 508, 156)];
+    chart.accessibilityIdentifier = @"clot.pro.history.chart";
+    [chartCard addSubview:chart];
+    g_history_chart_view = chart;
+
+    CGFloat cardW = (532.0 - 20.0) / 3.0;
+    CGFloat row1Y = 222.0;
+    CGFloat row2Y = 294.0;
+    CGFloat cardH = 62.0;
+
+    ClotCardView *samplesCard = make_stat_card(NSMakeRect(0, row1Y, cardW, cardH),
+                                               @"Samples", @"clot.pro.history.samples", &g_hist_samples_label);
+    [tab addSubview:samplesCard];
+    ClotCardView *socCard = make_stat_card(NSMakeRect(cardW + 10.0, row1Y, cardW, cardH),
+                                           @"Min / Avg / Max %", @"clot.pro.history.soc", &g_hist_soc_label);
+    [tab addSubview:socCard];
+    ClotCardView *tempCard = make_stat_card(NSMakeRect((cardW + 10.0) * 2.0, row1Y, cardW, cardH),
+                                            @"Peak Temp", @"clot.pro.history.temp", &g_hist_temp_label);
+    [tab addSubview:tempCard];
+    ClotCardView *systemCard = make_stat_card(NSMakeRect(0, row2Y, cardW, cardH),
+                                              @"Avg System Load", @"clot.pro.history.system", &g_hist_system_label);
+    [tab addSubview:systemCard];
+    ClotCardView *geCard = make_stat_card(NSMakeRect(cardW + 10.0, row2Y, cardW, cardH),
+                                          @"Time ≥ 80%", @"clot.pro.history.ge80", &g_hist_ge80_label);
+    [tab addSubview:geCard];
+    ClotCardView *etaCard = make_stat_card(NSMakeRect((cardW + 10.0) * 2.0, row2Y, cardW, cardH),
+                                           @"ETA", @"clot.pro.history.eta", &g_hist_eta_label);
+    [tab addSubview:etaCard];
+
+    NSButton *exportButton = make_button(@"Export CSV…", @selector(handleExportHistoryCSV:), NSControlSizeRegular);
+    exportButton.frame = NSMakeRect(0, 368, 180, 30);
+    exportButton.accessibilityIdentifier = @"clot.pro.history.export";
+    apply_button_symbol(exportButton, @"square.and.arrow.up");
+    [tab addSubview:exportButton];
+    g_export_button = exportButton;
+
+    NSButton *clearButton = make_button(@"Clear History", @selector(handleClearHistory:), NSControlSizeRegular);
+    clearButton.frame = NSMakeRect(192, 368, 160, 30);
+    clearButton.accessibilityIdentifier = @"clot.pro.history.clear";
+    [tab addSubview:clearButton];
+    g_clear_button = clearButton;
+
+    NSTextField *status = make_label(@"Local history only", 10.5, NSFontWeightRegular, [NSColor secondaryLabelColor]);
+    status.alignment = NSTextAlignmentRight;
+    status.frame = NSMakeRect(364, 374, 168, 18);
+    [tab addSubview:status];
+
+    NSTextField *info = make_wrapping_label(@"Battery history is recorded locally on this Mac. Export writes a UTF-8 CSV using the system save panel.",
+                                            10.5, NSFontWeightRegular, [NSColor secondaryLabelColor]);
+    info.frame = NSMakeRect(0, 408, 532, 32);
+    [tab addSubview:info];
+}
+
 static void buildTabHardware(NSView *tab) {
-    // Basic edition summary.
-    NSView *basic = [[ClotFlippedView alloc] initWithFrame:NSMakeRect(0, 0, 492, 398)];
-    ClotCardView *basicCard = [[ClotCardView alloc] initWithFrame:NSMakeRect(0, 0, 492, 150)];
+    NSView *basic = [[ClotFlippedView alloc] initWithFrame:NSMakeRect(0, 0, 532, 458)];
+    ClotCardView *basicCard = [[ClotCardView alloc] initWithFrame:NSMakeRect(0, 0, 532, 150)];
     [basic addSubview:basicCard];
     NSTextField *summary = make_wrapping_label(@"Clot Basic — Unprivileged PowerUI, zero admin helper",
                                                15.0, NSFontWeightSemibold, [NSColor labelColor]);
-    summary.frame = NSMakeRect(20, 22, 452, 30);
+    summary.frame = NSMakeRect(20, 22, 492, 30);
     summary.accessibilityIdentifier = @"clot.pro.basic.summary";
     [basicCard addSubview:summary];
     g_basic_edition_summary = summary;
     NSTextField *detail = make_wrapping_label(@"Basic runs without an administrator helper and uses only unprivileged PowerUI controls. Hardware SMC backends, MagSafe LED control and automated calibration live in Clot Pro.",
                                               11.5, NSFontWeightRegular, [NSColor secondaryLabelColor]);
-    detail.frame = NSMakeRect(20, 62, 452, 68);
+    detail.frame = NSMakeRect(20, 62, 492, 68);
     [basicCard addSubview:detail];
+
+    ClotCardView *localCard = [[ClotCardView alloc] initWithFrame:NSMakeRect(0, 162, 532, 150)];
+    [basic addSubview:localCard];
+    NSTextField *localTitle = make_label(@"Safety & About", 13.0, NSFontWeightSemibold, [NSColor labelColor]);
+    localTitle.frame = NSMakeRect(20, 18, 492, 20);
+    [localCard addSubview:localTitle];
+    NSTextField *localDetail = make_wrapping_label(@"Local-only and zero-telemetry: Clot never sends battery data off this Mac, never uses the network, and only changes charging when you explicitly ask it to.",
+                                                   11.5, NSFontWeightRegular, [NSColor secondaryLabelColor]);
+    localDetail.frame = NSMakeRect(20, 46, 492, 80);
+    [localCard addSubview:localDetail];
     [tab addSubview:basic];
     g_hardware_basic_view = basic;
 
-    // Pro helper and hardware view.
-    NSView *pro = [[ClotFlippedView alloc] initWithFrame:NSMakeRect(0, 0, 492, 398)];
+    NSView *pro = [[ClotFlippedView alloc] initWithFrame:NSMakeRect(0, 0, 532, 458)];
 
-    ClotCardView *helperCard = [[ClotCardView alloc] initWithFrame:NSMakeRect(0, 0, 492, 126)];
+    ClotCardView *helperCard = [[ClotCardView alloc] initWithFrame:NSMakeRect(0, 0, 532, 120)];
     [pro addSubview:helperCard];
     NSTextField *helperTitle = make_label(@"Clot Pro Helper", 13.0, NSFontWeightSemibold, [NSColor labelColor]);
-    helperTitle.frame = NSMakeRect(14, 12, 300, 18);
+    helperTitle.frame = NSMakeRect(14, 10, 300, 18);
     [helperCard addSubview:helperTitle];
 
     NSTextField *helperStatus = make_label(@"Helper not installed", 12.0, NSFontWeightMedium, [NSColor labelColor]);
-    helperStatus.frame = NSMakeRect(14, 34, 464, 18);
+    helperStatus.frame = NSMakeRect(14, 30, 504, 18);
     helperStatus.accessibilityIdentifier = @"clot.pro.helper.status";
     [helperCard addSubview:helperStatus];
     g_helper_status_label = helperStatus;
 
     NSTextField *helperDetail = make_wrapping_label(@"", 10.5, NSFontWeightRegular, [NSColor secondaryLabelColor]);
-    helperDetail.frame = NSMakeRect(14, 54, 464, 30);
+    helperDetail.frame = NSMakeRect(14, 50, 504, 28);
     helperDetail.accessibilityIdentifier = @"clot.pro.helper.detail";
     [helperCard addSubview:helperDetail];
     g_helper_detail_label = helperDetail;
 
     NSButton *helperPrimary = make_button(@"Install Helper…", @selector(handleHelperPrimary:), NSControlSizeRegular);
-    helperPrimary.frame = NSMakeRect(14, 88, 170, 28);
+    helperPrimary.frame = NSMakeRect(14, 84, 170, 28);
     helperPrimary.accessibilityIdentifier = @"clot.pro.helper.primary";
     [helperCard addSubview:helperPrimary];
     g_helper_primary_button = helperPrimary;
 
     NSButton *loginItems = make_button(@"Open Login Items…", @selector(handleOpenLoginItems:), NSControlSizeSmall);
-    loginItems.frame = NSMakeRect(192, 90, 150, 24);
+    loginItems.frame = NSMakeRect(192, 86, 150, 24);
     loginItems.accessibilityIdentifier = @"clot.pro.helper.login_items";
     [helperCard addSubview:loginItems];
     g_open_login_items_button = loginItems;
 
-    // Capability matrix.
-    ClotCardView *capsCard = [[ClotCardView alloc] initWithFrame:NSMakeRect(0, 138, 492, 156)];
+    ClotCardView *capsCard = [[ClotCardView alloc] initWithFrame:NSMakeRect(0, 130, 532, 146)];
     [pro addSubview:capsCard];
     NSTextField *capsTitle = make_label(@"Hardware Capabilities", 13.0, NSFontWeightSemibold, [NSColor labelColor]);
-    capsTitle.frame = NSMakeRect(14, 12, 300, 18);
+    capsTitle.frame = NSMakeRect(14, 10, 300, 18);
     [capsCard addSubview:capsTitle];
 
     NSArray<NSString *> *capNames = @[@"PowerUI", @"GoldenGate SMC", @"Tahoe SMC", @"Preferences", @"MagSafe LED"];
@@ -1824,32 +2743,31 @@ static void buildTabHardware(NSView *tab) {
                                              &g_cap_tahoe_label, &g_cap_preferences_label,
                                              &g_cap_led_label };
     for (int i = 0; i < 5; i++) {
-        CGFloat y = 38.0 + (CGFloat)i * 22.0;
+        CGFloat y = 36.0 + (CGFloat)i * 20.0;
         NSTextField *name = make_label(capNames[(NSUInteger)i], 11.5, NSFontWeightMedium, [NSColor labelColor]);
-        name.frame = NSMakeRect(14, y, 220, 16);
+        name.frame = NSMakeRect(14, y, 260, 16);
         [capsCard addSubview:name];
         NSTextField *value = make_label(@"Not available", 11.5, NSFontWeightRegular, [NSColor secondaryLabelColor]);
         value.alignment = NSTextAlignmentRight;
-        value.frame = NSMakeRect(250, y, 228, 16);
+        value.frame = NSMakeRect(290, y, 228, 16);
         value.accessibilityIdentifier = [NSString stringWithFormat:@"clot.pro.cap.%d", i];
         [capsCard addSubview:value];
         *capTargets[i] = value;
     }
 
-    // MagSafe LED.
-    ClotCardView *ledCard = [[ClotCardView alloc] initWithFrame:NSMakeRect(0, 306, 492, 82)];
+    ClotCardView *ledCard = [[ClotCardView alloc] initWithFrame:NSMakeRect(0, 286, 532, 78)];
     [pro addSubview:ledCard];
     NSTextField *ledTitle = make_label(@"MagSafe LED", 13.0, NSFontWeightSemibold, [NSColor labelColor]);
-    ledTitle.frame = NSMakeRect(14, 12, 300, 18);
+    ledTitle.frame = NSMakeRect(14, 10, 300, 18);
     [ledCard addSubview:ledTitle];
-    NSSegmentedControl *led = [[NSSegmentedControl alloc] initWithFrame:NSMakeRect(14, 38, 464, 28)];
+    NSSegmentedControl *led = [[NSSegmentedControl alloc] initWithFrame:NSMakeRect(14, 34, 504, 28)];
     led.segmentCount = 4;
     led.trackingMode = NSSegmentSwitchTrackingSelectOne;
     led.controlSize = NSControlSizeSmall;
     NSArray<NSString *> *ledTitles = @[@"Auto", @"Green", @"Amber", @"Off"];
     for (int i = 0; i < 4; i++) {
         [led setLabel:ledTitles[(NSUInteger)i] forSegment:i];
-        [led setWidth:116.0 forSegment:i];
+        [led setWidth:122.0 forSegment:i];
     }
     led.selectedSegment = 0;
     led.target = g_controller;
@@ -1857,6 +2775,16 @@ static void buildTabHardware(NSView *tab) {
     led.accessibilityIdentifier = @"clot.pro.hardware.led";
     [ledCard addSubview:led];
     g_led_control = led;
+
+    ClotCardView *proLocalCard = [[ClotCardView alloc] initWithFrame:NSMakeRect(0, 374, 532, 72)];
+    [pro addSubview:proLocalCard];
+    NSTextField *proLocalTitle = make_label(@"Local-only, zero telemetry", 11.5, NSFontWeightSemibold, [NSColor labelColor]);
+    proLocalTitle.frame = NSMakeRect(14, 8, 504, 18);
+    [proLocalCard addSubview:proLocalTitle];
+    NSTextField *proLocalDetail = make_wrapping_label(@"No network access. Hardware backends are probed locally and all charging writes are explicit, audited and recoverable.",
+                                                   10.5, NSFontWeightRegular, [NSColor secondaryLabelColor]);
+    proLocalDetail.frame = NSMakeRect(14, 28, 504, 34);
+    [proLocalCard addSubview:proLocalDetail];
 
     [tab addSubview:pro];
     g_hardware_pro_view = pro;
@@ -1882,15 +2810,15 @@ static void buildSettingsWindowIfNeeded(void) {
     root.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     window.contentView = root;
 
-    NSSegmentedControl *tabs = [[NSSegmentedControl alloc] initWithFrame:NSMakeRect(14, 12, 492, 28)];
-    tabs.segmentCount = 5;
+    NSSegmentedControl *tabs = [[NSSegmentedControl alloc] initWithFrame:NSMakeRect(14, 12, 532, 28)];
+    tabs.segmentCount = 6;
     tabs.trackingMode = NSSegmentSwitchTrackingSelectOne;
     tabs.controlSize = NSControlSizeSmall;
     tabs.font = [NSFont systemFontOfSize:10.5 weight:NSFontWeightMedium];
-    NSArray<NSString *> *tabTitles = @[@"Limiter & Sleep", @"Sailing & Heat", @"Calibration", @"Schedules", @"Hardware & Helper"];
-    for (int i = 0; i < 5; i++) {
+    NSArray<NSString *> *tabTitles = @[@"General", @"Protection", @"Calibration", @"Schedules", @"History", @"Hardware"];
+    for (int i = 0; i < 6; i++) {
         [tabs setLabel:tabTitles[(NSUInteger)i] forSegment:i];
-        [tabs setWidth:98.0 forSegment:i];
+        [tabs setWidth:88.0 forSegment:i];
     }
     tabs.selectedSegment = 0;
     tabs.target = g_controller;
@@ -1899,22 +2827,23 @@ static void buildSettingsWindowIfNeeded(void) {
     [root addSubview:tabs];
     g_tab_control = tabs;
 
-    NSView *container = [[ClotFlippedView alloc] initWithFrame:NSMakeRect(14, 48, 492, 398)];
+    NSView *container = [[ClotFlippedView alloc] initWithFrame:NSMakeRect(14, 48, 532, 458)];
     container.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     [root addSubview:container];
 
-    for (int i = 0; i < 5; i++) {
-        NSView *tab = make_tab_view(NSMakeRect(0, 0, 492, 398));
+    for (int i = 0; i < 6; i++) {
+        NSView *tab = make_tab_view(NSMakeRect(0, 0, kSettingsTabWidth, kSettingsTabHeight));
         tab.hidden = i != 0;
         [container addSubview:tab];
         g_tab_views[i] = tab;
     }
 
-    buildTabLimiter(g_tab_views[0]);
-    buildTabSailingHeat(g_tab_views[1]);
+    buildTabGeneral(g_tab_views[0]);
+    buildTabProtection(g_tab_views[1]);
     buildTabCalibration(g_tab_views[2]);
     buildTabSchedules(g_tab_views[3]);
-    buildTabHardware(g_tab_views[4]);
+    buildTabHistory(g_tab_views[4]);
+    buildTabHardware(g_tab_views[5]);
 
     g_settings_window = window;
     positionSettingsWindow(window);
@@ -1931,8 +2860,8 @@ static void positionSettingsWindow(NSWindow *window) {
         NSRect visible = screen.visibleFrame;
         if (visible.size.width > 0.0 && visible.size.height > 0.0) {
             NSRect frame = window.frame;
-            frame.origin.x = roundf(visible.origin.x + (visible.size.width - frame.size.width) / 2.0);
-            frame.origin.y = roundf(visible.origin.y + (visible.size.height - frame.size.height) / 2.0);
+            frame.origin.x = roundf((float)(visible.origin.x + (visible.size.width - frame.size.width) / 2.0));
+            frame.origin.y = roundf((float)(visible.origin.y + (visible.size.height - frame.size.height) / 2.0));
             [window setFrame:frame display:NO];
             return;
         }
@@ -1941,7 +2870,7 @@ static void positionSettingsWindow(NSWindow *window) {
 }
 
 static void apply_tab_visibility(void) {
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < 6; i++) {
         NSView *tab = g_tab_views[i];
         if (tab != nil) {
             tab.hidden = i != g_selected_tab;
@@ -1980,7 +2909,7 @@ int32_t clot_pro_local_clock(int64_t *out_epoch_min, int32_t *out_weekday, int32
         NSCalendar *calendar = [NSCalendar currentCalendar];
         NSDateComponents *parts = [calendar components:(NSCalendarUnitWeekday | NSCalendarUnitHour | NSCalendarUnitMinute)
                                               fromDate:now];
-        NSInteger weekday = parts.weekday; // 1 = Sunday, 2 = Monday, ... 7 = Saturday.
+        NSInteger weekday = parts.weekday;
         int32_t monday_based = 0;
         if (weekday == 1) {
             monday_based = 6;
@@ -2064,6 +2993,31 @@ static void reset_state(void) {
         .magsafe_led = 0,
         .helper_connected = 0,
     };
+    g_prefs = (ClotPrefsState){
+        .launch_at_login = 0,
+        .login_status = 0,
+        .menubar_style = 0,
+        .notifications_enabled = 0,
+        .notify_mask = 15,
+        .notify_auth_status = -1,
+    };
+    g_hist_summary = (ClotHistorySummary){
+        .sample_count = 0,
+        .min_soc = -1,
+        .max_soc = -1,
+        .avg_soc = -1,
+        .peak_temp_centi_c = INT32_MIN,
+        .avg_system_mw = INT32_MIN,
+        .pct_time_ge_80 = -1,
+        .adapter_mw = -1,
+        .eta_minutes = 0,
+        .eta_kind = CLOT_UI_ETA_NONE,
+    };
+    g_hist_series_count = 0;
+    memset(g_hist_series_soc, 0, sizeof(g_hist_series_soc));
+    memset(g_hist_series_power_mw, 0, sizeof(g_hist_series_power_mw));
+    memset(g_hist_series_temp_centi, 0, sizeof(g_hist_series_temp_centi));
+    g_spark_series_kind = 0;
     g_schedule_draft_dirty = NO;
 }
 
@@ -2099,6 +3053,8 @@ void clot_pro_ui_teardown(void) {
     g_batt_power_value = nil;
     g_health_value = nil;
     g_cycles_value = nil;
+    g_adapter_value = nil;
+    g_system_value = nil;
 
     g_limit_readout = nil;
     g_limit_hint = nil;
@@ -2122,23 +3078,35 @@ void clot_pro_ui_teardown(void) {
     g_refresh_button = nil;
     g_quit_button = nil;
 
+    g_battery_ring_view = nil;
+    g_mini_sparkline_view = nil;
+    g_spark_segment = nil;
+
     if (g_settings_window != nil) {
         [g_settings_window orderOut:nil];
         [g_settings_window close];
         g_settings_window = nil;
     }
     g_tab_control = nil;
-    for (int i = 0; i < 5; i++) g_tab_views[i] = nil;
+    for (int i = 0; i < 6; i++) g_tab_views[i] = nil;
 
     g_settings_limit_readout = nil;
     g_settings_limit_hint = nil;
     g_settings_limit_slider = nil;
     g_allow_below_row = nil;
     g_allow_below_switch = nil;
+    g_launch_login_row = nil;
+    g_launch_login_switch = nil;
+    g_launch_login_status_label = nil;
+    g_menubar_row = nil;
+    g_menubar_popup = nil;
     g_keep_awake_row = nil;
     g_keep_awake_switch = nil;
     g_stop_sleep_row = nil;
     g_stop_sleep_switch = nil;
+    g_notify_switch = nil;
+    g_notify_status_label = nil;
+    for (int i = 0; i < 4; i++) g_notify_checkboxes[i] = nil;
 
     g_sailing_switch = nil;
     g_sailing_delta_slider = nil;
@@ -2178,6 +3146,17 @@ void clot_pro_ui_teardown(void) {
     g_schedule_upper_label = nil;
     g_schedule_save_button = nil;
     g_schedule_error_label = nil;
+
+    g_history_segment = nil;
+    g_history_chart_view = nil;
+    g_hist_samples_label = nil;
+    g_hist_soc_label = nil;
+    g_hist_temp_label = nil;
+    g_hist_system_label = nil;
+    g_hist_ge80_label = nil;
+    g_hist_eta_label = nil;
+    g_export_button = nil;
+    g_clear_button = nil;
 
     g_hardware_basic_view = nil;
     g_hardware_pro_view = nil;
@@ -2230,7 +3209,7 @@ void clot_pro_ui_close_popover(void) {
 void clot_pro_ui_open_settings(int32_t tab_index) {
     buildSettingsWindowIfNeeded();
     if (g_settings_window == nil) return;
-    g_selected_tab = clamp_int(tab_index, 0, 4);
+    g_selected_tab = clamp_int(tab_index, 0, 5);
     apply_tab_visibility();
     [g_settings_window makeKeyAndOrderFront:nil];
 }
@@ -2251,6 +3230,8 @@ void clot_pro_ui_update_telemetry(int32_t soc, int32_t charging, int32_t externa
     if (g_mode_headline != nil) {
         g_mode_headline.stringValue = mode_headline_text();
     }
+    refreshHistoryUI();
+    refreshRingUI();
 }
 
 void clot_pro_ui_update_engine(int32_t mode, int32_t backend, int32_t macos_major,
@@ -2290,6 +3271,8 @@ void clot_pro_ui_update_engine(int32_t mode, int32_t backend, int32_t macos_majo
     refreshCalibrationUI();
     refreshHelperCardUI();
     refreshSettingsUI();
+    refreshHistoryUI();
+    refreshRingUI();
 }
 
 void clot_pro_ui_update_settings(int32_t charge_limit, int32_t allow_below_80,
@@ -2320,6 +3303,8 @@ void clot_pro_ui_update_settings(int32_t charge_limit, int32_t allow_below_80,
 
     refreshSettingsUI();
     refreshModeAndBackendUI();
+    refreshHistoryUI();
+    refreshRingUI();
 }
 
 void clot_pro_ui_update_schedule(int32_t slot, int32_t enabled, int32_t weekday_mask,
@@ -2372,6 +3357,56 @@ void clot_pro_ui_update_caps(int32_t powerui, int32_t goldengate, int32_t tahoe,
     refreshCapsUI();
 }
 
+void clot_pro_ui_update_preferences_v2(int32_t launch_at_login, int32_t login_status,
+                                       int32_t menubar_style, int32_t notifications_enabled,
+                                       int32_t notify_mask, int32_t notify_auth_status) {
+    g_prefs.launch_at_login = launch_at_login != 0 ? 1 : 0;
+    g_prefs.login_status = login_status;
+    g_prefs.menubar_style = clamp_int(menubar_style, 0, 4);
+    g_prefs.notifications_enabled = notifications_enabled != 0 ? 1 : 0;
+    g_prefs.notify_mask = clamp_int(notify_mask, 0, 15);
+    g_prefs.notify_auth_status = notify_auth_status;
+    refreshPreferencesUI();
+}
+
+void clot_pro_ui_update_history_summary(int32_t sample_count, int32_t min_soc,
+                                        int32_t max_soc, int32_t avg_soc,
+                                        int32_t peak_temp_centi_c, int32_t avg_system_mw,
+                                        int32_t pct_time_ge_80, int32_t adapter_mw,
+                                        int32_t eta_minutes, int32_t eta_kind) {
+    g_hist_summary.sample_count = sample_count;
+    g_hist_summary.min_soc = min_soc;
+    g_hist_summary.max_soc = max_soc;
+    g_hist_summary.avg_soc = avg_soc;
+    g_hist_summary.peak_temp_centi_c = peak_temp_centi_c;
+    g_hist_summary.avg_system_mw = avg_system_mw;
+    g_hist_summary.pct_time_ge_80 = pct_time_ge_80;
+    g_hist_summary.adapter_mw = adapter_mw;
+    g_hist_summary.eta_minutes = eta_minutes;
+    g_hist_summary.eta_kind = eta_kind;
+    refreshHistoryUI();
+    refreshPowerFlowUI();
+    refreshRingUI();
+}
+
+void clot_pro_ui_update_history_series(int32_t count, const int32_t *soc_points,
+                                       const int32_t *power_mw_points,
+                                       const int32_t *temp_centi_points) {
+    if (count < 0) count = 0;
+    if (count > kHistorySeriesCapacity) count = kHistorySeriesCapacity;
+    if (soc_points == NULL && power_mw_points == NULL && temp_centi_points == NULL) {
+        count = 0;
+    }
+    g_hist_series_count = count;
+    for (int32_t i = 0; i < count; i++) {
+        g_hist_series_soc[i] = soc_points != NULL ? soc_points[i] : 0;
+        g_hist_series_power_mw[i] = power_mw_points != NULL ? power_mw_points[i] : 0;
+        g_hist_series_temp_centi[i] = temp_centi_points != NULL ? temp_centi_points[i] : 0;
+    }
+    applyHistorySeriesToViews();
+    refreshHistoryUI();
+}
+
 int32_t clot_pro_ui_test_build_views(void) {
     if (NSApp == nil) {
         (void)[NSApplication sharedApplication];
@@ -2386,6 +3421,44 @@ int32_t clot_pro_ui_test_build_views(void) {
 int32_t clot_pro_ui_test_trigger_action(int32_t action, int32_t a, int32_t b, int32_t c) {
     emit_action(action, a, b, c);
     return 1;
+}
+
+int32_t clot_pro_ui_test_render_custom_views(void) {
+    if (g_battery_ring_view == nil || g_mini_sparkline_view == nil || g_history_chart_view == nil) {
+        return 0;
+    }
+    @try {
+        NSArray<NSView *> *views = @[g_battery_ring_view, g_mini_sparkline_view, g_history_chart_view];
+        for (NSView *view in views) {
+            NSRect bounds = view.bounds;
+            if (bounds.size.width <= 0.0 || bounds.size.height <= 0.0) return 0;
+            NSInteger width = (NSInteger)ceil(bounds.size.width);
+            NSInteger height = (NSInteger)ceil(bounds.size.height);
+            NSBitmapImageRep *rep = [[NSBitmapImageRep alloc]
+                initWithBitmapDataPlanes:NULL
+                              pixelsWide:width
+                              pixelsHigh:height
+                           bitsPerSample:8
+                         samplesPerPixel:4
+                                hasAlpha:YES
+                                isPlanar:NO
+                          colorSpaceName:NSCalibratedRGBColorSpace
+                             bytesPerRow:0
+                            bitsPerPixel:0];
+            if (rep == nil) return 0;
+            NSGraphicsContext *context = [NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
+            if (context == nil) return 0;
+            [NSGraphicsContext saveGraphicsState];
+            [NSGraphicsContext setCurrentContext:context];
+            [view drawRect:bounds];
+            [context flushGraphics];
+            [NSGraphicsContext restoreGraphicsState];
+        }
+        return 1;
+    } @catch (NSException *exception) {
+        (void)exception;
+        return 0;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2452,7 +3525,7 @@ static void apply_limit_slider_value(NSSlider *slider) {
 
 - (void)handleSettingsButton:(id)sender {
     NSButton *button = (NSButton *)sender;
-    int32_t tab = clamp_int((int32_t)button.tag, 0, 4);
+    int32_t tab = clamp_int((int32_t)button.tag, 0, 5);
     clot_pro_ui_open_settings(tab);
 }
 
@@ -2581,7 +3654,7 @@ static void apply_limit_slider_value(NSSlider *slider) {
 
 - (void)handleTabChange:(id)sender {
     NSSegmentedControl *control = (NSSegmentedControl *)sender;
-    g_selected_tab = clamp_int((int32_t)control.selectedSegment, 0, 4);
+    g_selected_tab = clamp_int((int32_t)control.selectedSegment, 0, 5);
     apply_tab_visibility();
 }
 
@@ -2623,9 +3696,60 @@ static void apply_limit_slider_value(NSSlider *slider) {
         arg1 = clamp_int(target, 20, 95);
         arg2 = clamp_int(upper, 50, 100);
     }
-    // Keep the draft dirty until Blood validates the save through
-    // clot_pro_ui_schedule_save_result(); rejected saves must preserve it.
     emit_schedule(slot, enabled, weekday_mask, hour, minute, kind, arg1, arg2);
+}
+
+- (void)handleLaunchAtLogin:(id)sender {
+    int32_t value = switch_value((NSSwitch *)sender);
+    g_prefs.launch_at_login = value;
+    emit_action(CLOT_UI_ACTION_SET_LAUNCH_AT_LOGIN, value, 0, 0);
+}
+
+- (void)handleMenubarStyle:(id)sender {
+    int32_t style = clamp_int(selected_tag((NSPopUpButton *)sender), 0, 4);
+    g_prefs.menubar_style = style;
+    emit_action(CLOT_UI_ACTION_SET_MENUBAR_STYLE, style, 0, 0);
+}
+
+- (void)handleNotificationsToggle:(id)sender {
+    int32_t value = switch_value((NSSwitch *)sender);
+    g_prefs.notifications_enabled = value;
+    emit_action(CLOT_UI_ACTION_SET_NOTIFICATIONS, value, clamp_int(g_prefs.notify_mask, 0, 15), 0);
+}
+
+- (void)handleNotifyCheckbox:(id)sender {
+    (void)sender;
+    int32_t mask = 0;
+    for (int i = 0; i < 4; i++) {
+        NSButton *box = g_notify_checkboxes[i];
+        if (box != nil && box.state == NSControlStateValueOn) {
+            mask |= (1 << i);
+        }
+    }
+    g_prefs.notify_mask = mask;
+    emit_action(CLOT_UI_ACTION_SET_NOTIFICATIONS, g_prefs.notifications_enabled != 0 ? 1 : 0, mask, 0);
+}
+
+- (void)handleExportHistoryCSV:(id)sender {
+    (void)sender;
+    emit_action(CLOT_UI_ACTION_EXPORT_HISTORY_CSV, 0, 0, 0);
+}
+
+- (void)handleClearHistory:(id)sender {
+    (void)sender;
+    emit_action(CLOT_UI_ACTION_CLEAR_HISTORY, 0, 0, 0);
+}
+
+- (void)handleSparkSeriesChange:(id)sender {
+    NSSegmentedControl *control = (NSSegmentedControl *)sender;
+    g_spark_series_kind = clamp_int((int32_t)control.selectedSegment, 0, 2);
+    refreshHistoryUI();
+}
+
+- (void)handleHistorySeriesChange:(id)sender {
+    NSSegmentedControl *control = (NSSegmentedControl *)sender;
+    g_spark_series_kind = clamp_int((int32_t)control.selectedSegment, 0, 2);
+    refreshHistoryUI();
 }
 
 @end

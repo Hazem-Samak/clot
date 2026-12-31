@@ -53,10 +53,11 @@ stage_build() {
         edition=basic pkg=basic_package
         if [ "$PRO" = 1 ]; then edition=pro pkg=pro_package; fi
         for f in battery.blood power_sources.blood menubar/main.blood menubar/platform.blood \
-            menubar/presentation.blood menubar/state.blood menubar/standard.blood menubar/classic.blood \
+            menubar/presentation.blood menubar/state.blood menubar/standard.blood \
             pro/engine/intent.blood pro/engine/resolver.blood pro/engine/state_manager.blood \
             pro/engine/schedule.blood pro/engine/calibration.blood \
             menubar/pro/pro_settings_model.blood menubar/pro/pro_status_model.blood \
+            menubar/pro/pro_history_model.blood \
             menubar/pro/pro_bridge.blood menubar/pro/pro_surface.blood \
             "menubar/pro/edition_$edition.blood"; do
             cp "$REPO/$f" "$STAGE/" || die "missing source: $f"
@@ -66,6 +67,7 @@ stage_build() {
         cp "$REPO/pro/bridge/clot_powerui.h" "$REPO/pro/bridge/clot_powerui.m" "$STAGE/bridge/" || die "missing PowerUI bridge"
         cp "$REPO/pro/helper/clot_helper_protocol.h" "$STAGE/helper/" || die "missing helper protocol"
         cp "$REPO/menubar/pro/pro_ui.h" "$REPO/menubar/pro/pro_ui.m" \
+            "$REPO/menubar/pro/pro_services.h" "$REPO/menubar/pro/pro_services.m" \
             "$REPO/menubar/popover/power_assertion.m" "$STAGE/" || die "missing Pro UI sources"
         if [ "$PRO" = 1 ]; then
             cp "$REPO/pro/bridge/clot_pro_client.h" "$REPO/pro/bridge/clot_pro_client.m" "$STAGE/bridge/" || die "missing Pro helper client"
@@ -258,7 +260,7 @@ install() {
     plutil -insert ClotSourceRevision -string "$revision" "$NEW/Contents/Info.plist"
     plutil -insert CFBundleGetInfoString -string "Clot $VERSION ($revision)" "$NEW/Contents/Info.plist"
     printf 'source revision: %s\n' "$revision"
-    if [ "$POPOVER" = 1 ]; then stage_icons; fi
+    if [ "$POPOVER" = 1 ] || [ "$BASIC" = 1 ] || [ "$PRO" = 1 ]; then stage_icons; fi
     chmod 755 "$NEW/Contents/MacOS/Clot"
     if [ "$POPOVER" = 1 ]; then
         panel="$NEW/Contents/MacOS/ClotLimit"
@@ -449,7 +451,7 @@ test_mode() {
         for f in intent resolver state_manager schedule calibration package; do
             cp "$REPO/pro/engine/$f.blood" "$STAGE/" || die "missing engine source: $f"
         done
-        for f in pro_settings_model pro_status_model pro_bridge pro_models_tests pro_runtime_tests; do
+        for f in pro_settings_model pro_status_model pro_history_model pro_bridge pro_models_tests pro_runtime_tests; do
             cp "$REPO/menubar/pro/$f.blood" "$STAGE/" || die "missing Pro model source: $f"
         done
         cp "$REPO/menubar/pro/blood-lint.json" "$STAGE/" || die "missing Pro lint config"
@@ -457,6 +459,7 @@ test_mode() {
             "$REPO/pro/engine/package.blood" "$REPO/pro/engine/resolver.blood" \
             "$REPO/pro/engine/schedule.blood" "$REPO/pro/engine/state_manager.blood" \
             "$REPO/menubar/pro/pro_settings_model.blood" "$REPO/menubar/pro/pro_status_model.blood" \
+            "$REPO/menubar/pro/pro_history_model.blood" \
             "$REPO/menubar/pro/pro_bridge.blood" "$REPO/menubar/pro/pro_models_tests.blood" \
             "$REPO/menubar/pro/pro_runtime_tests.blood"
         sh "$REPO/pro/helper/tests/test.sh" || die "Pro helper tests failed"
@@ -502,18 +505,20 @@ test_mode() {
 check_basic_symbols() {
     nm "$1" > "$WORK/edition-symbols" || die "cannot inspect Basic symbols: $1"
     for sym in clot_pro_helper_ clot_pro_apply_backend clot_pro_probe_caps clot_pro_set_magsafe_led \
-        clot_pro_set_sleep_policy SMAppService AppleSMC IOConnectCallStructMethod Authorization SMJob setuid seteuid; do
+        clot_pro_set_sleep_policy clot_pro_release_discharge clot_pro_client_ \
+        daemonServiceWithPlistName agentServiceWithPlistName loginItemServiceWithIdentifier \
+        AppleSMC IOConnectCallStructMethod Authorization SMJob setuid seteuid; do
         if grep -Fq "$sym" "$WORK/edition-symbols"; then die "forbidden Basic symbol: $sym"; fi
     done
-    otool -L "$1" > "$WORK/basic-libs" || die "cannot inspect Basic linked libraries: $1"
-    if grep -Fq "ServiceManagement.framework" "$WORK/basic-libs"; then
-        die "forbidden Basic linked framework: ServiceManagement.framework"
-    fi
+    # Basic links ServiceManagement solely for the unprivileged
+    # SMAppService.mainAppService Launch at Login. The privileged daemon/agent
+    # APIs above remain forbidden.
     LC_ALL=C /usr/bin/strings -a "$1" > "$WORK/basic-strings" || die "cannot inspect Basic strings: $1"
-    for marker in local.clot.pro.helper local.clot.pro.helper.plist AppleSMC; do
+    for marker in local.clot.pro.helper local.clot.pro.helper.plist AppleSMC \
+        daemonServiceWithPlistName agentServiceWithPlistName; do
         if grep -Fq "$marker" "$WORK/basic-strings"; then die "forbidden Basic string: $marker"; fi
     done
-    for sym in clot_powerui_apply_intent clot_pro_ui_init; do
+    for sym in clot_powerui_apply_intent clot_pro_ui_init clot_login_item_status clot_notify_status; do
         awk -v want="_$sym" '$NF == want { ok = 1 } END { exit !ok }' "$WORK/edition-symbols" \
             || die "missing Basic symbol: $sym"
     done

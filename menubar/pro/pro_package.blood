@@ -180,6 +180,16 @@ Package {
             "clot_pro_client_is_connected",
             "clot_pro_client_generation",
             "clot_pro_ui_update_caps",
+            "clot_pro_ui_update_preferences_v2",
+            "clot_pro_ui_update_history_summary",
+            "clot_pro_ui_update_history_series",
+            "clot_login_item_status",
+            "clot_login_item_set",
+            "clot_notify_status",
+            "clot_notify_refresh_status",
+            "clot_notify_request_auth",
+            "clot_notify_post",
+            "clot_export_history_csv",
             "clot_pro_defaults_get_int",
             "clot_pro_defaults_set_int",
             "clot_pro_local_clock",
@@ -215,9 +225,9 @@ Package {
             "clot_pro_client_reconnect",
         ]
         macos: Link {
-            c_sources: ["bridge/clot_powerui.m", "bridge/clot_pro_client.m", "pro_ui.m", "power_assertion.m"]
+            c_sources: ["bridge/clot_powerui.m", "bridge/clot_pro_client.m", "pro_services.m", "pro_ui.m", "power_assertion.m"]
             c_flags: ["-fobjc-arc"]
-            frameworks: ["AppKit", "Foundation", "IOKit", "CoreFoundation", "ServiceManagement"]
+            frameworks: ["AppKit", "Foundation", "IOKit", "CoreFoundation", "ServiceManagement", "UserNotifications", "UniformTypeIdentifiers"]
         }
     }
     toolchain: "0.0.28"
