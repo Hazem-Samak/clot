@@ -4422,6 +4422,71 @@ test "R3 B3 heat protect apple calibration override after hysteresis never notif
     assert cleared.body.contains("resumed")
 }
 
+test "R3 B3 uncertain initial heat protect hold recovers and notifies active" {
+    let settings = clot_pro.pro_settings_default()
+    settings.notifications_enabled = true
+    settings.notify_mask = clot_pro.PRO_NOTIFY_MASK_ALL
+    settings.heat_protect_enabled = true
+    settings.heat_max_temp_c = 35u8
+    settings.heat_hysteresis_s = 60u64
+    settings.charge_limit = 80u8
+    let state = test_runtime_pro(settings)
+
+    // Establish a normal charging baseline on Pro.
+    let cool = test_charging_obs(100u64, 60u8)
+    cool.temp_centi_c = .Some(3000i64)
+    let _ = runtime_step(mut state, cool, test_clock(100u64, 0u8, 0u16))
+    assert state.last_mode == clot_engine.ChargeModeState.Charging
+    runtime_evaluate_notification(mut state, 60i32, 3000i32)
+    assert runtime_take_notification(mut state).is_none()
+
+    // The first HeatProtect hold write fails uncertain (-21): RecoveryRequired
+    // fires and the displayed mode is Suspended, not HeatProtect.
+    let hot = test_charging_obs(110u64, 60u8)
+    hot.temp_centi_c = .Some(4000i64)
+    let hot_step = runtime_step(mut state, hot, test_clock(110u64, 0u8, 0u16))
+    assert state.last_mode == clot_engine.ChargeModeState.HeatProtect
+    let .Some(first_hold) = hot_step.pending else { assert false; return }
+    assert intent_code(first_hold.intent) == INTENT_HOLD
+    let uncertain = runtime_after_write(mut state, first_hold, -21i32)
+    assert !uncertain.ok
+    assert state.engine.writes_suspended_uncertain
+    assert state.last_deferred == .Some(clot_engine.DeferredReason.UncertainWriteRecovery)
+    runtime_evaluate_notification(mut state, 60i32, 4000i32)
+    let recovery = match runtime_take_notification(mut state) {
+        .Some(payload) => payload,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert recovery.kind == clot_pro.ProNotificationKind.RecoveryRequired
+    assert state.prev_notify_mode == clot_pro.ProModeDisplay.Suspended
+
+    // Acknowledge recovery while the battery remains hot; the retried hold
+    // succeeds and the first legitimate HeatProtectActive fires.
+    runtime_apply_action(mut state, UiAction.AcknowledgeRecovery, 0u64)
+    let retry = runtime_step(
+        mut state,
+        test_charging_obs(120u64, 60u8),
+        test_clock(120u64, 0u8, 0u16),
+    )
+    assert state.last_mode == clot_engine.ChargeModeState.HeatProtect
+    assert state.last_deferred.is_none()
+    let .Some(retry_hold) = retry.pending else { assert false; return }
+    assert intent_code(retry_hold.intent) == INTENT_HOLD
+    assert runtime_after_write(mut state, retry_hold, 0i32).ok
+    runtime_evaluate_notification(mut state, 60i32, 4000i32)
+    let alert = match runtime_take_notification(mut state) {
+        .Some(payload) => payload,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert alert.kind == clot_pro.ProNotificationKind.HeatProtectActive
+}
+
 test "R2 cancelled calibration notifies aborted never complete" {
     let settings = clot_pro.pro_settings_default()
     settings.notifications_enabled = true

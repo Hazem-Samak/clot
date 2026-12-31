@@ -2708,16 +2708,7 @@ pub fn runtime_evaluate_notification(
         0i32
     }
     if !state.notify_baseline_ready {
-        // While the engine is still in HeatProtect, keep the HeatProtect edge
-        // even if a deferral (such as Apple calibration override) temporarily
-        // masks the displayed mode.
-        state.prev_notify_mode = if state.last_mode
-                == clot_engine.ChargeModeState.HeatProtect
-        {
-            clot_pro.ProModeDisplay.HeatProtect
-        } else {
-            next_mode
-        }
+        state.prev_notify_mode = next_mode
         state.prev_uncertain_suspended = next_uncertain
         state.prev_storm_suspended = next_storm
         state.prev_discharge_target = current_target
@@ -2786,12 +2777,14 @@ pub fn runtime_evaluate_notification(
             temp_centi_c,
         },
     )
-    // Keep the HeatProtect edge alive while the engine itself is still in
-    // HeatProtect, even when Apple calibration override or another deferral
-    // masks the displayed mode. This avoids a second HeatProtectActive when
-    // the deferral clears and still catches the real engine exit later.
+    // Keep the HeatProtect edge alive across deferrals (such as Apple
+    // calibration override) only once HeatProtect was already established.
+    let heat_established = state.prev_notify_mode
+            == clot_pro.ProModeDisplay.HeatProtect
+        || next_mode == clot_pro.ProModeDisplay.HeatProtect
     state.prev_notify_mode = if state.last_mode
             == clot_engine.ChargeModeState.HeatProtect
+        && heat_established
     {
         clot_pro.ProModeDisplay.HeatProtect
     } else {
