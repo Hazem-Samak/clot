@@ -2668,10 +2668,20 @@ pub fn runtime_take_export_csv_request(mut state: RuntimeState) -> bool {
 }
 
 priv fn mode_display_for(state: RuntimeState) -> clot_pro.ProModeDisplay {
+    if state.last_deferred
+            == .Some(clot_engine.DeferredReason.AppleCalibrationOverride)
+    {
+        return clot_pro.ProModeDisplay.DeferredAppleCalibration
+    }
+    if !state.engine.control_authorized {
+        return clot_pro.ProModeDisplay.Observing
+    }
+    if state.engine.writes_suspended_uncertain
+        || state.engine.mismatch_storm_suspended
+    {
+        return clot_pro.ProModeDisplay.Suspended
+    }
     match state.last_deferred {
-        .Some(clot_engine.DeferredReason.AppleCalibrationOverride) => {
-            clot_pro.ProModeDisplay.DeferredAppleCalibration
-        },
         .Some(clot_engine.DeferredReason.AwaitingAuthorization) => {
             clot_pro.ProModeDisplay.Observing
         },

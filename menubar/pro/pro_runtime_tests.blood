@@ -4463,12 +4463,26 @@ test "R3 B3 uncertain initial heat protect hold recovers and notifies active" {
     assert recovery.kind == clot_pro.ProNotificationKind.RecoveryRequired
     assert state.prev_notify_mode == clot_pro.ProModeDisplay.Suspended
 
+    // An intervening stale observation must not make the still-suspended
+    // engine look like HeatProtect or announce HeatProtectActive.
+    let stale = test_charging_obs(115u64, 60u8)
+    stale.stale = true
+    stale.temp_centi_c = .Some(4000i64)
+    let _ = runtime_step(mut state, stale, test_clock(115u64, 0u8, 0u16))
+    assert state.last_deferred == .Some(clot_engine.DeferredReason.StaleObservation)
+    assert state.engine.writes_suspended_uncertain
+    runtime_evaluate_notification(mut state, 60i32, 4000i32)
+    assert runtime_take_notification(mut state).is_none()
+    assert state.prev_notify_mode == clot_pro.ProModeDisplay.Suspended
+
     // Acknowledge recovery while the battery remains hot; the retried hold
     // succeeds and the first legitimate HeatProtectActive fires.
     runtime_apply_action(mut state, UiAction.AcknowledgeRecovery, 0u64)
+    let retry_obs = test_charging_obs(120u64, 60u8)
+    retry_obs.temp_centi_c = .Some(4000i64)
     let retry = runtime_step(
         mut state,
-        test_charging_obs(120u64, 60u8),
+        retry_obs,
         test_clock(120u64, 0u8, 0u16),
     )
     assert state.last_mode == clot_engine.ChargeModeState.HeatProtect
@@ -4485,6 +4499,7 @@ test "R3 B3 uncertain initial heat protect hold recovers and notifies active" {
         },
     }
     assert alert.kind == clot_pro.ProNotificationKind.HeatProtectActive
+    assert alert.body.contains("Charging is paused")
 }
 
 test "R2 cancelled calibration notifies aborted never complete" {
