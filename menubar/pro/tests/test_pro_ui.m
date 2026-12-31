@@ -193,6 +193,8 @@ static void test_basic(void) {
     check([g_limit_readout.stringValue isEqualToString:@"80%"], @"basic limit readout");
     check(g_limit_slider.minValue == 80.0 && g_limit_slider.maxValue == 100.0, @"basic slider bounds");
     check(g_limit_slider.doubleValue == 80.0, @"basic slider value");
+    check(!g_limit_slider.continuous && !g_settings_limit_slider.continuous,
+          @"limit sliders are non-continuous");
     check([g_preset_buttons[0].title isEqualToString:@"80%"] &&
           [g_preset_buttons[1].title isEqualToString:@"85%"] &&
           [g_preset_buttons[2].title isEqualToString:@"90%"] &&
@@ -226,25 +228,20 @@ static void test_basic(void) {
     expect_action(CLOT_UI_ACTION_SET_LIMIT, 100, 0, 0, @"basic preset action");
     check([g_limit_readout.stringValue isEqualToString:@"100%"], @"basic preset readout updates");
 
-    // Dragging previews locally without emitting; the intent is sent on release.
+    // Non-continuous sliders deliver their action only on tracking completion.
     g_limit_slider.doubleValue = 90.0;
     reset_action();
-    apply_limit_slider_value(g_limit_slider, YES);
-    check(g_action_calls == 0, @"popover slider drag preview does not emit");
-    check([g_limit_readout.stringValue isEqualToString:@"90%"], @"popover slider preview readout");
-    check([g_settings_limit_readout.stringValue isEqualToString:@"90%"], @"settings slider preview readout");
-    check(g_set.charge_limit == 100, @"popover slider drag does not commit state");
-    apply_limit_slider_value(g_limit_slider, NO);
-    expect_action(CLOT_UI_ACTION_SET_LIMIT, 90, 0, 0, @"popover slider release commits once");
-    check(g_set.charge_limit == 90, @"popover slider release commits state");
+    [g_limit_slider sendAction:g_limit_slider.action to:g_limit_slider.target];
+    expect_action(CLOT_UI_ACTION_SET_LIMIT, 90, 0, 0, @"popover slider sendAction commits once");
+    check([g_limit_readout.stringValue isEqualToString:@"90%"], @"popover slider readout updates");
+    check([g_settings_limit_readout.stringValue isEqualToString:@"90%"], @"settings slider readout mirrors");
+    check(g_set.charge_limit == 90, @"popover slider commit updates state");
 
     g_settings_limit_slider.doubleValue = 95.0;
     reset_action();
-    apply_limit_slider_value(g_settings_limit_slider, YES);
-    check(g_action_calls == 0, @"settings slider drag preview does not emit");
-    check([g_settings_limit_readout.stringValue isEqualToString:@"95%"], @"settings slider preview readout local");
-    apply_limit_slider_value(g_settings_limit_slider, NO);
-    expect_action(CLOT_UI_ACTION_SET_LIMIT, 95, 0, 0, @"settings slider release commits once");
+    [g_settings_limit_slider sendAction:g_settings_limit_slider.action to:g_settings_limit_slider.target];
+    expect_action(CLOT_UI_ACTION_SET_LIMIT, 95, 0, 0, @"settings slider sendAction commits once");
+    check([g_settings_limit_readout.stringValue isEqualToString:@"95%"], @"settings slider readout updates");
 
     // Quick actions.
     reset_action();
@@ -293,11 +290,27 @@ static void test_basic(void) {
     reset_schedule();
     [g_controller handleScheduleSave:g_schedule_save_button];
     expect_schedule(0, 1, 96, 9, 15, 3, 70, 90, @"basic schedule save");
+    check(g_schedule_draft_dirty, @"save keeps draft dirty until Blood validates");
     check([g_schedule_summary.stringValue containsString:@"Weekdays"],
           @"schedule summary keeps committed state until Blood validates");
+    clot_pro_ui_schedule_save_result(0, 0, "Invalid schedule range or time");
+    check(g_schedule_draft_dirty, @"rejected save keeps draft dirty");
+    check(!g_schedule_error_label.hidden &&
+          [g_schedule_error_label.stringValue isEqualToString:@"Invalid schedule range or time"],
+          @"rejected save shows inline error");
+    check(selected_tag(g_schedule_hour_popup) == 9 && selected_tag(g_schedule_target_popup) == 70 &&
+          selected_tag(g_schedule_upper_popup) == 90, @"rejected save preserves draft editor");
     clot_pro_ui_update_schedule(0, 1, 96, 9, 15, 3, 70, 90);
     check([g_schedule_summary.stringValue containsString:@"Weekends"], @"schedule summary after save");
     check([g_schedule_summary.stringValue containsString:@"Sailing 70–90%"], @"schedule summary sailing action");
+    check(selected_tag(g_schedule_hour_popup) == 9 && g_schedule_draft_dirty,
+          @"refresh keeps rejected draft editor");
+    clot_pro_ui_schedule_save_result(0, 1, NULL);
+    check(!g_schedule_draft_dirty, @"accepted save clears draft dirty");
+    check(g_schedule_error_label.hidden && [g_schedule_error_label.stringValue isEqualToString:@""],
+          @"accepted save clears inline error");
+    check(selected_tag(g_schedule_hour_popup) == 9 && selected_tag(g_schedule_action_popup) == 3 &&
+          selected_tag(g_schedule_target_popup) == 70, @"accepted save reloads committed editor");
 
     g_slot_selector.selectedSegment = 2;
     [g_controller handleSlotChange:g_slot_selector];
@@ -329,11 +342,13 @@ static void test_basic(void) {
     reset_schedule();
     [g_controller handleScheduleSave:g_schedule_save_button];
     expect_schedule(2, 1, 127, 11, 30, 0, 85, 0, @"draft schedule save emits draft values");
-    check(!g_schedule_draft_dirty, @"schedule save clears draft dirty");
+    check(g_schedule_draft_dirty, @"schedule save keeps draft dirty until validation");
     check([g_schedule_summary.stringValue containsString:@"06:15"],
           @"schedule save does not overwrite committed state before validation");
     clot_pro_ui_update_schedule(2, 1, 127, 11, 30, 0, 85, 0);
     check([g_schedule_summary.stringValue containsString:@"11:30"], @"validated schedule push updates summary");
+    clot_pro_ui_schedule_save_result(2, 1, NULL);
+    check(!g_schedule_draft_dirty, @"accepted save clears draft dirty");
     check(selected_tag(g_schedule_hour_popup) == 11 && selected_tag(g_schedule_target_popup) == 85,
           @"validated schedule push reloads editor");
 
@@ -503,8 +518,12 @@ static void test_pro(void) {
     check(g_led_control.enabled && g_led_control.selectedSegment == 2, @"led control state");
     check([g_sailing_lower_label.stringValue isEqualToString:@"Resume at 60%"], @"pro sailing lower");
     check(g_sailing_delta_slider.maxValue == 80.0, @"pro sailing delta max 80");
-    check(g_limit_slider.continuous && g_settings_limit_slider.continuous,
-          @"limit sliders deliver drag preview events");
+    check(!g_limit_slider.continuous && !g_settings_limit_slider.continuous,
+          @"pro limit sliders are non-continuous");
+    g_settings_limit_slider.doubleValue = 80.0;
+    reset_action();
+    [g_settings_limit_slider sendAction:g_settings_limit_slider.action to:g_settings_limit_slider.target];
+    expect_action(CLOT_UI_ACTION_SET_LIMIT, 80, 0, 0, @"pro settings slider sendAction commits");
     check_all_layout(@"pro");
 
     // Calibration progress.
@@ -640,10 +659,13 @@ static void test_pro(void) {
     reset_schedule();
     [g_controller handleScheduleSave:g_schedule_save_button];
     expect_schedule(0, 1, 127, 6, 0, 3, 70, 90, @"pro schedule save sailing");
+    check(g_schedule_draft_dirty, @"pro save keeps draft dirty until validation");
     check([g_schedule_summary.stringValue containsString:@"Discharge to 25%"],
           @"pro schedule save keeps committed summary until validated");
     clot_pro_ui_update_schedule(0, 1, 127, 6, 0, 3, 70, 90);
     check([g_schedule_summary.stringValue containsString:@"Sailing 70–90%"], @"pro schedule summary sailing");
+    clot_pro_ui_schedule_save_result(0, 1, NULL);
+    check(!g_schedule_draft_dirty, @"pro accepted save clears draft dirty");
 
     g_slot_selector.selectedSegment = 4;
     [g_controller handleSlotChange:g_slot_selector];

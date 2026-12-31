@@ -67,6 +67,9 @@ typedef struct {
     uint32_t fail_write_key;
     int corrupt_write_key_set;
     uint32_t corrupt_write_key;
+    int corrupt_type_key_set;
+    uint32_t corrupt_type_key;
+    uint32_t corrupt_type_value;
     uint32_t write_log[FAKE_SMC_MAX_LOG];
     int write_log_count;
     uint32_t last_selector;
@@ -182,6 +185,10 @@ static int fake_smc_call(void *ctx, uint32_t selector, const void *input,
             request->key == st->corrupt_write_key && k->size > 0) {
             k->bytes[0] = (uint8_t)(k->bytes[0] ^ 0xFFu);
         }
+        if (st->corrupt_type_key_set &&
+            request->key == st->corrupt_type_key) {
+            k->type = st->corrupt_type_value;
+        }
         if (st->write_log_count < FAKE_SMC_MAX_LOG) {
             st->write_log[st->write_log_count] = request->key;
             st->write_log_count += 1;
@@ -231,6 +238,9 @@ typedef struct {
     int domain_violation;
     int stale_reads;
     int force_null_reads;
+    int fail_write_key_set;
+    char fail_write_key[64];
+    int fail_synchronize;
 } FakePrefsState;
 
 static CFPropertyListRef fake_prefs_read(void *ctx, const char *domain,
@@ -270,6 +280,10 @@ static int fake_prefs_write(void *ctx, const char *domain, const char *key,
         st->domain_violation = 1;
         return CLOT_PREFS_ERR_DOMAIN;
     }
+    if (st->fail_write_key_set &&
+        strcmp(key, st->fail_write_key) == 0) {
+        return CLOT_PREFS_ERR_WRITE;
+    }
     NSMutableDictionary *dict = (__bridge NSMutableDictionary *)st->dict;
     id obj = (__bridge id)value;
     if (!obj) {
@@ -297,6 +311,9 @@ static int fake_prefs_synchronize(void *ctx, const char *domain) {
     if (!clot_prefs_domain_is_locked(domain)) {
         st->domain_violation = 1;
         return CLOT_PREFS_ERR_DOMAIN;
+    }
+    if (st->fail_synchronize) {
+        return CLOT_PREFS_ERR_SYNCHRONIZE;
     }
     return CLOT_PREFS_OK;
 }
@@ -787,10 +804,10 @@ static void test_preferences_driver(void) {
     CHECK_INT(fake_prefs_int(&st, "mclLimitValue"), 85);
     CHECK_INT(fake_prefs_int(&st, "isManuallyChargeLimited"), 1);
 
-    // Fail after three readback attempts (9 reads).
+    // Fail after three readback attempts (9 reads): uncertain.
     st.stale_reads = 100;
     CHECK_INT(clot_prefs_apply_mcl(&ctx, CLOT_INTENT_CHARGE, 85, 80),
-              CLOT_PREFS_ERR_READBACK_MISMATCH);
+              CLOT_PREFS_ERR_UNCERTAIN);
     CHECK_INT(st.stale_reads, 91);
 
     // Invalid intent.
@@ -859,7 +876,67 @@ static void test_preferences_driver(void) {
     ClotPrefsContext off_ctx;
     clot_prefs_init(&off_ctx, fake_prefs_ops(&off_st));
     CHECK_INT(clot_prefs_apply_mcl(&off_ctx, CLOT_INTENT_OFF, 0, 0),
-              CLOT_PREFS_ERR_READBACK_MISMATCH);
+              CLOT_PREFS_ERR_UNCERTAIN);
+
+    // Failure of a later key write after an earlier mutation is
+    // PARTIAL_MUTATION.
+    NSMutableDictionary *pm_dict = [NSMutableDictionary dictionary];
+    FakePrefsState pm_st;
+    memset(&pm_st, 0, sizeof(pm_st));
+    pm_st.dict = (__bridge void *)pm_dict;
+    pm_st.fail_write_key_set = 1;
+    snprintf(pm_st.fail_write_key, sizeof(pm_st.fail_write_key),
+             "mclLimitValue");
+    ClotPrefsContext pm_ctx;
+    clot_prefs_init(&pm_ctx, fake_prefs_ops(&pm_st));
+    CHECK_INT(clot_prefs_apply_mcl(&pm_ctx, CLOT_INTENT_CHARGE, 80, 50),
+              CLOT_PREFS_ERR_PARTIAL_MUTATION);
+    CHECK_INT(fake_prefs_int(&pm_st, "isManuallyChargeLimited"), 1);
+    CHECK_INT(fake_prefs_has(&pm_st, "mclLimitValue"), 0);
+
+    // Off path: failure after removing isManuallyChargeLimited is
+    // PARTIAL_MUTATION.
+    NSMutableDictionary *offpm_dict = [NSMutableDictionary dictionary];
+    offpm_dict[@"isManuallyChargeLimited"] = @YES;
+    FakePrefsState offpm_st;
+    memset(&offpm_st, 0, sizeof(offpm_st));
+    offpm_st.dict = (__bridge void *)offpm_dict;
+    offpm_st.fail_write_key_set = 1;
+    snprintf(offpm_st.fail_write_key, sizeof(offpm_st.fail_write_key),
+             "MCLFeatureState");
+    ClotPrefsContext offpm_ctx;
+    clot_prefs_init(&offpm_ctx, fake_prefs_ops(&offpm_st));
+    CHECK_INT(clot_prefs_apply_mcl(&offpm_ctx, CLOT_INTENT_OFF, 0, 0),
+              CLOT_PREFS_ERR_PARTIAL_MUTATION);
+    CHECK_INT(fake_prefs_has(&offpm_st, "isManuallyChargeLimited"), 0);
+
+    // Failure of the first write is reported directly, not as partial.
+    NSMutableDictionary *fw_dict = [NSMutableDictionary dictionary];
+    FakePrefsState fw_st;
+    memset(&fw_st, 0, sizeof(fw_st));
+    fw_st.dict = (__bridge void *)fw_dict;
+    fw_st.fail_write_key_set = 1;
+    snprintf(fw_st.fail_write_key, sizeof(fw_st.fail_write_key),
+             "isManuallyChargeLimited");
+    ClotPrefsContext fw_ctx;
+    clot_prefs_init(&fw_ctx, fake_prefs_ops(&fw_st));
+    CHECK_INT(clot_prefs_apply_mcl(&fw_ctx, CLOT_INTENT_CHARGE, 80, 50),
+              CLOT_PREFS_ERR_WRITE);
+    CHECK_INT(fake_prefs_has(&fw_st, "isManuallyChargeLimited"), 0);
+    CHECK_INT(fake_prefs_has(&fw_st, "mclLimitValue"), 0);
+
+    // Synchronize failure after writes is UNCERTAIN.
+    NSMutableDictionary *sync_dict = [NSMutableDictionary dictionary];
+    FakePrefsState sync_st;
+    memset(&sync_st, 0, sizeof(sync_st));
+    sync_st.dict = (__bridge void *)sync_dict;
+    sync_st.fail_synchronize = 1;
+    ClotPrefsContext sync_ctx;
+    clot_prefs_init(&sync_ctx, fake_prefs_ops(&sync_st));
+    CHECK_INT(clot_prefs_apply_mcl(&sync_ctx, CLOT_INTENT_CHARGE, 80, 50),
+              CLOT_PREFS_ERR_UNCERTAIN);
+    CHECK_INT(fake_prefs_int(&sync_st, "mclLimitValue"), 80);
+    CHECK_INT(fake_prefs_int(&sync_st, "MCLFeatureState"), 1);
 }
 
 static void test_sleep_driver(void) {
@@ -949,60 +1026,83 @@ static void test_peer_validation(void) {
     const char *client_path =
         "/Applications/Clot Pro.app/Contents/MacOS/Clot";
 
-    // Team-signed helper: client Team ID must be present and identical.
-    CHECK_INT(clot_helper_peer_authorized(app, "TEAM1", "TEAM1", 1, NULL,
-                                          NULL),
+    // Team-signed helper (helper_is_adhoc == 0): client Team ID must be
+    // present and identical.
+    CHECK_INT(clot_helper_peer_authorized(app, "TEAM1", "TEAM1", 0, 1,
+                                          NULL, NULL),
               1);
-    CHECK_INT(clot_helper_peer_authorized(app, "TEAM2", "TEAM1", 1, NULL,
+    CHECK_INT(clot_helper_peer_authorized(app, "TEAM2", "TEAM1", 0, 1,
+                                          NULL, NULL),
+              0);
+    CHECK_INT(clot_helper_peer_authorized(app, NULL, "TEAM1", 0, 1, NULL,
                                           NULL),
               0);
-    CHECK_INT(clot_helper_peer_authorized(app, NULL, "TEAM1", 1, NULL,
+    CHECK_INT(clot_helper_peer_authorized(app, "", "TEAM1", 0, 1, NULL,
                                           NULL),
               0);
-    CHECK_INT(clot_helper_peer_authorized(app, "", "TEAM1", 1, NULL,
-                                          NULL),
+    // Signed helper with missing/empty helper Team ID must fail closed even
+    // when a matching sibling path is supplied (never downgrade to ad-hoc).
+    CHECK_INT(clot_helper_peer_authorized(app, "TEAM1", NULL, 0, 1,
+                                          client_path, helper_path),
+              0);
+    CHECK_INT(clot_helper_peer_authorized(app, "TEAM1", "", 0, 1,
+                                          client_path, helper_path),
+              0);
+    CHECK_INT(clot_helper_peer_authorized(app, "", "", 0, 1, client_path,
+                                          helper_path),
+              0);
+    CHECK_INT(clot_helper_peer_authorized(app, NULL, NULL, 0, 1, client_path,
+                                          helper_path),
               0);
     // Invalid signature always fails.
-    CHECK_INT(clot_helper_peer_authorized(app, "TEAM1", "TEAM1", 0, NULL,
-                                          NULL),
+    CHECK_INT(clot_helper_peer_authorized(app, "TEAM1", "TEAM1", 0, 0,
+                                          NULL, NULL),
               0);
-    CHECK_INT(clot_helper_peer_authorized(app, "", "", 0, client_path,
+    CHECK_INT(clot_helper_peer_authorized(app, "", "", 1, 0, client_path,
                                           helper_path),
               0);
 
-    // Ad-hoc helper: exact sibling executable inside the same bundle.
-    CHECK_INT(clot_helper_peer_authorized(app, "", "", 1, client_path,
+    // Ad-hoc helper (helper_is_adhoc == 1, empty team): exact sibling
+    // executable inside the same bundle.
+    CHECK_INT(clot_helper_peer_authorized(app, "", "", 1, 1, client_path,
                                           helper_path),
               1);
-    CHECK_INT(clot_helper_peer_authorized(app, NULL, NULL, 1, client_path,
+    CHECK_INT(clot_helper_peer_authorized(app, NULL, NULL, 1, 1, client_path,
                                           helper_path),
               1);
+    // Contradictory ad-hoc state with a helper Team ID fails closed.
+    CHECK_INT(clot_helper_peer_authorized(app, "", "TEAM1", 1, 1,
+                                          client_path, helper_path),
+              0);
     // Rejects ad-hoc binary with matching identifier elsewhere.
-    CHECK_INT(clot_helper_peer_authorized(app, "", "", 1, "/tmp/evil",
+    CHECK_INT(clot_helper_peer_authorized(app, "", "", 1, 1, "/tmp/evil",
                                           helper_path),
               0);
     CHECK_INT(clot_helper_peer_authorized(
-                  app, "", "", 1,
+                  app, "", "", 1, 1,
                   "/Applications/Other.app/Contents/MacOS/Clot",
                   helper_path),
               0);
-    CHECK_INT(clot_helper_peer_authorized(app, "", "", 1, "", helper_path),
+    CHECK_INT(clot_helper_peer_authorized(app, "", "", 1, 1, "",
+                                          helper_path),
               0);
-    CHECK_INT(clot_helper_peer_authorized(app, "", "", 1, client_path, ""),
+    CHECK_INT(clot_helper_peer_authorized(app, "", "", 1, 1, client_path,
+                                          ""),
               0);
-    CHECK_INT(clot_helper_peer_authorized(app, "", "", 1, NULL, NULL), 0);
-    CHECK_INT(clot_helper_peer_authorized(app, "", "", 1, client_path,
+    CHECK_INT(clot_helper_peer_authorized(app, "", "", 1, 1, NULL, NULL),
+              0);
+    CHECK_INT(clot_helper_peer_authorized(app, "", "", 1, 1, client_path,
                                           "/Contents/MacOS/ClotProHelper"),
               0);
     // Identifier mismatch fails for both modes.
     CHECK_INT(clot_helper_peer_authorized("com.evil.app", "TEAM1", "TEAM1",
-                                          1, NULL, NULL),
+                                          0, 1, NULL, NULL),
               0);
-    CHECK_INT(clot_helper_peer_authorized("com.evil.app", "", "", 1,
+    CHECK_INT(clot_helper_peer_authorized("com.evil.app", "", "", 1, 1,
                                           client_path, helper_path),
               0);
-    CHECK_INT(clot_helper_peer_authorized(NULL, "TEAM1", "TEAM1", 1, NULL,
-                                          NULL),
+    CHECK_INT(clot_helper_peer_authorized(NULL, "TEAM1", "TEAM1", 0, 1,
+                                          NULL, NULL),
               0);
     CHECK_INT(clot_helper_verify_peer_audit_token(NULL), 0);
 }
@@ -1215,9 +1315,28 @@ static void test_request_dispatch(void) {
                   &ctx, @{@"op": @"apply_goldengate", @"intent": @(99)},
                   reply),
               CLOT_HELPER_ERR_INVALID_ARGUMENT);
+    // Floating-point and out-of-int-range NSNumber arguments are rejected.
+    [reply removeAllObjects];
+    CHECK_INT(clot_helper_handle_request(
+                  &ctx, @{@"op": @"apply_goldengate", @"intent": @85.5},
+                  reply),
+              CLOT_HELPER_ERR_INVALID_REQUEST);
+    [reply removeAllObjects];
+    CHECK_INT(clot_helper_handle_request(
+                  &ctx,
+                  @{@"op": @"apply_goldengate",
+                    @"intent": @(5000000000LL)},
+                  reply),
+              CLOT_HELPER_ERR_INVALID_REQUEST);
+    [reply removeAllObjects];
+    CHECK_INT(clot_helper_handle_request(
+                  &ctx, @{@"op": @"apply_tahoe", @"intent": @85.0},
+                  reply),
+              CLOT_HELPER_ERR_INVALID_REQUEST);
 }
 
 static void test_protocol_constants(void) {
+    CHECK_INT(CLOT_PRO_HELPER_VERSION, 2);
     CHECK_INT(CLOT_HELPER_ERR_PARTIAL_MUTATION, -20);
     CHECK_INT(CLOT_HELPER_ERR_UNCERTAIN, -21);
     CHECK_INT(CLOT_HELPER_ERR_RESTORE_FAILED, -22);
@@ -1237,9 +1356,15 @@ static void test_smc_key_format_validation(void) {
 
     CHECK_INT(clot_smc_key_format_valid(fake_key("bfD0"), ui8, 1), 1);
     CHECK_INT(clot_smc_key_format_valid(fake_key("bfD0"), ui16, 2), 1);
+    CHECK_INT(clot_smc_key_format_valid(fake_key("bfD0"), hex, 1), 1);
     CHECK_INT(clot_smc_key_format_valid(fake_key("bfD0"), hex, 2), 1);
     CHECK_INT(clot_smc_key_format_valid(fake_key("bfD0"), ui32, 4), 0);
     CHECK_INT(clot_smc_key_format_valid(fake_key("bfD0"), flag, 1), 0);
+    // Contradictory (type, size) pairs are rejected.
+    CHECK_INT(clot_smc_key_format_valid(fake_key("bfD0"), ui8, 2), 0);
+    CHECK_INT(clot_smc_key_format_valid(fake_key("bfD0"), ui16, 1), 0);
+    CHECK_INT(clot_smc_key_format_valid(fake_key("bfE0"), ui8, 2), 0);
+    CHECK_INT(clot_smc_key_format_valid(fake_key("bfE0"), ui16, 1), 0);
     CHECK_INT(clot_smc_key_format_valid(fake_key("bfE0"), ui16, 2), 1);
     CHECK_INT(clot_smc_key_format_valid(fake_key("bfF0"), ui8, 1), 1);
     CHECK_INT(clot_smc_key_format_valid(fake_key("bfF0"), hex, 1), 1);
@@ -1315,16 +1440,57 @@ static void test_smc_key_format_validation(void) {
     CHECK_INT(clot_smc_set_magsafe_led(&lbad_ctx, CLOT_LED_GREEN),
               CLOT_SMC_ERR_UNSUPPORTED_SIZE);
     CHECK_INT(led_bad.write_log_count, 0);
+
+    // Readback data-type mismatch is an uncertain mutation and keeps the
+    // captured entry.
+    FakeSmcState type_bad;
+    memset(&type_bad, 0, sizeof(type_bad));
+    fake_smc_add_goldengate(&type_bad);
+    type_bad.corrupt_type_key_set = 1;
+    type_bad.corrupt_type_key = fake_key("bfD0");
+    type_bad.corrupt_type_value = ui32;
+    ClotSmcContext tb_ctx;
+    clot_smc_init(&tb_ctx, fake_smc_ops(&type_bad));
+    CHECK_INT(clot_smc_apply_goldengate(&tb_ctx, CLOT_INTENT_CHARGE, 90, 80,
+                                        70),
+              CLOT_SMC_ERR_UNCERTAIN);
+    CHECK_INT(tb_ctx.reset_count, 1);
+    CHECK(tb_ctx.reset_entries[0].key == fake_key("bfD0"));
+    CHECK_INT(tb_ctx.reset_entries[0].data_type, ui8);
+
+    // Restore verification also requires the captured data type.
+    FakeSmcState restore_type;
+    memset(&restore_type, 0, sizeof(restore_type));
+    fake_smc_add_goldengate(&restore_type);
+    ClotSmcContext rt_ctx;
+    clot_smc_init(&rt_ctx, fake_smc_ops(&restore_type));
+    CHECK_INT(clot_smc_apply_goldengate(&rt_ctx, CLOT_INTENT_CHARGE, 90, 80,
+                                        70),
+              CLOT_SMC_OK);
+    CHECK_INT(rt_ctx.reset_count, 3);
+    FakeSmcKey *rt_bfd0 = fake_smc_find(&restore_type, fake_key("bfD0"));
+    CHECK(rt_bfd0 != NULL);
+    if (rt_bfd0) {
+        rt_bfd0->type = ui32;
+    }
+    CHECK_INT(clot_smc_restore_all(&rt_ctx), CLOT_SMC_ERR_RESTORE_FAILED);
+    CHECK_INT(rt_ctx.reset_count, 1);
+    CHECK(rt_ctx.reset_entries[0].key == fake_key("bfD0"));
+    CHECK_INT(rt_ctx.reset_entries[0].data_type, ui8);
 }
 
 static void test_smc_partial_and_uncertain_mutations(void) {
-    // GoldenGate: second key write fails after the first succeeded; the first
-    // key is rolled back and the result is PARTIAL_MUTATION.
+    // GoldenGate: second key fails pre-transport format validation after the
+    // first succeeded; the first key is rolled back and the result is
+    // PARTIAL_MUTATION.
     FakeSmcState st;
     memset(&st, 0, sizeof(st));
     fake_smc_add_goldengate(&st);
-    st.fail_write_key_set = 1;
-    st.fail_write_key = fake_key("bfE0");
+    FakeSmcKey *st_bfe0 = fake_smc_find(&st, fake_key("bfE0"));
+    CHECK(st_bfe0 != NULL);
+    if (st_bfe0) {
+        st_bfe0->type = fake_key("ui16");
+    }
     ClotSmcContext ctx;
     clot_smc_init(&ctx, fake_smc_ops(&st));
     CHECK_INT(clot_smc_apply_goldengate(&ctx, CLOT_INTENT_CHARGE, 90, 80, 70),
@@ -1334,7 +1500,8 @@ static void test_smc_partial_and_uncertain_mutations(void) {
     CHECK_INT(fake_smc_byte(&st, "bfF0"), 0);
     CHECK_INT(ctx.reset_count, 0);
 
-    // Tahoe: partial mutation rolls back earlier keys too.
+    // Tahoe: a write returning an SMC status error is uncertain, rolls back
+    // earlier keys, and retains the uncertain key's captured entry.
     FakeSmcState tahoe;
     memset(&tahoe, 0, sizeof(tahoe));
     fake_smc_add_tahoe(&tahoe, 1);
@@ -1343,10 +1510,34 @@ static void test_smc_partial_and_uncertain_mutations(void) {
     ClotSmcContext tctx;
     clot_smc_init(&tctx, fake_smc_ops(&tahoe));
     CHECK_INT(clot_smc_apply_tahoe(&tctx, 26, CLOT_INTENT_HOLD, 80, 80),
-              CLOT_SMC_ERR_PARTIAL_MUTATION);
+              CLOT_SMC_ERR_UNCERTAIN);
     CHECK_INT(fake_smc_byte(&tahoe, "CH0B"), 0);
     CHECK_INT(fake_smc_byte(&tahoe, "CH0C"), 0);
     CHECK_INT(fake_smc_byte(&tahoe, "CHTE"), 0);
+    CHECK_INT(tctx.reset_count, 1);
+    CHECK(tctx.reset_entries[0].key == fake_key("CH0C"));
+    CHECK_INT(tctx.reset_entries[0].bytes[0], 0);
+
+    // GoldenGate: status-error write failure retains the captured original
+    // bytes so recovery can restore the key later.
+    FakeSmcState failst;
+    memset(&failst, 0, sizeof(failst));
+    fake_smc_add_goldengate(&failst);
+    failst.fail_write_key_set = 1;
+    failst.fail_write_key = fake_key("bfE0");
+    ClotSmcContext fctx;
+    clot_smc_init(&fctx, fake_smc_ops(&failst));
+    CHECK_INT(clot_smc_apply_goldengate(&fctx, CLOT_INTENT_CHARGE, 90, 80, 70),
+              CLOT_SMC_ERR_UNCERTAIN);
+    CHECK_INT(fake_smc_byte(&failst, "bfD0"), 100);
+    CHECK_INT(fctx.reset_count, 1);
+    CHECK(fctx.reset_entries[0].key == fake_key("bfE0"));
+    CHECK_INT(fctx.reset_entries[0].bytes[0], 50);
+    CHECK_INT(fctx.reset_entries[0].data_type, FAKE_TYPE_UI8);
+    failst.fail_write_key_set = 0;
+    CHECK_INT(clot_smc_restore_all(&fctx), CLOT_SMC_OK);
+    CHECK_INT(fctx.reset_count, 0);
+    CHECK_INT(fake_smc_byte(&failst, "bfE0"), 50);
 
     // Write succeeds at transport but readback disagrees: UNCERTAIN.
     FakeSmcState unc;
@@ -1399,6 +1590,7 @@ static void test_smc_restore_failure_retention(void) {
     CHECK_INT(ctx.reset_count, 1);
     CHECK(ctx.reset_entries[0].key == fake_key("bfD0"));
     CHECK_INT(ctx.reset_entries[0].size, 1);
+    CHECK_INT(ctx.reset_entries[0].data_type, FAKE_TYPE_UI8);
     CHECK_INT(ctx.reset_entries[0].bytes[0], 100);
     st.corrupt_write_key_set = 0;
 
@@ -1410,10 +1602,12 @@ static void test_smc_restore_failure_retention(void) {
 }
 
 static void test_smc_release_discharge(void) {
-    // macOS 27 Tahoe discharge release.
+    // macOS 27 Tahoe discharge release restores captured keys only; an
+    // uncaptured bfF0 stays untouched.
     FakeSmcState st;
     memset(&st, 0, sizeof(st));
     fake_smc_add_tahoe(&st, 0);
+    fake_smc_add(&st, "bfF0", 1, FAKE_TYPE_UI8, 1);
     ClotSmcContext ctx;
     clot_smc_init(&ctx, fake_smc_ops(&st));
     CHECK_INT(clot_smc_apply_tahoe(&ctx, 27, CLOT_INTENT_DISCHARGE, 70, 90),
@@ -1424,20 +1618,29 @@ static void test_smc_release_discharge(void) {
     CHECK_INT(clot_smc_release_discharge(&ctx), CLOT_SMC_OK);
     CHECK_INT(fake_smc_byte(&st, "CH0I"), 0);
     CHECK_INT(fake_smc_byte(&st, "CHIE"), 0);
+    CHECK_INT(fake_smc_byte(&st, "bfF0"), 1);
     CHECK_INT(ctx.reset_count, 0);
 
-    // GoldenGate: captured bfF0 is restored, absent CH0I/CHIE skipped.
+    // GoldenGate-only run: captured bfF0 is restored, uncaptured Tahoe
+    // discharge keys stay untouched and are never written.
     FakeSmcState gg;
     memset(&gg, 0, sizeof(gg));
     fake_smc_add_goldengate(&gg);
+    fake_smc_add(&gg, "CH0I", 1, FAKE_TYPE_UI8, 1);
+    fake_smc_add(&gg, "CHIE", 1, FAKE_TYPE_UI8, 1);
     ClotSmcContext gctx;
     clot_smc_init(&gctx, fake_smc_ops(&gg));
     CHECK_INT(clot_smc_apply_goldengate(&gctx, CLOT_INTENT_DISCHARGE, 0, 90,
                                         0),
               CLOT_SMC_OK);
     CHECK_INT(fake_smc_byte(&gg, "bfF0"), 1);
+    int gg_writes_before = gg.write_log_count;
     CHECK_INT(clot_smc_release_discharge(&gctx), CLOT_SMC_OK);
     CHECK_INT(fake_smc_byte(&gg, "bfF0"), 0);
+    CHECK_INT(fake_smc_byte(&gg, "CH0I"), 1);
+    CHECK_INT(fake_smc_byte(&gg, "CHIE"), 1);
+    CHECK_INT(gg.write_log_count, gg_writes_before + 1);
+    CHECK(gg.write_log[gg.write_log_count - 1] == fake_key("bfF0"));
     CHECK_INT(gctx.reset_count, 2);
     int found_bfF0 = 0;
     size_t i = 0;
@@ -1449,7 +1652,8 @@ static void test_smc_release_discharge(void) {
     }
     CHECK_INT(found_bfF0, 0);
 
-    // Present but uncaptured discharge keys are reset to zero.
+    // Present but uncaptured discharge keys are untouched and release issues
+    // no SMC write at all when nothing is captured.
     FakeSmcState nc;
     memset(&nc, 0, sizeof(nc));
     fake_smc_add(&nc, "CH0I", 1, FAKE_TYPE_UI8, 1);
@@ -1457,8 +1661,10 @@ static void test_smc_release_discharge(void) {
     ClotSmcContext nctx;
     clot_smc_init(&nctx, fake_smc_ops(&nc));
     CHECK_INT(clot_smc_release_discharge(&nctx), CLOT_SMC_OK);
-    CHECK_INT(fake_smc_byte(&nc, "CH0I"), 0);
-    CHECK_INT(fake_smc_byte(&nc, "CHIE"), 0);
+    CHECK_INT(fake_smc_byte(&nc, "CH0I"), 1);
+    CHECK_INT(fake_smc_byte(&nc, "CHIE"), 1);
+    CHECK_INT(nc.write_log_count, 0);
+    CHECK_INT(nc.call_count, 0);
     CHECK_INT(nctx.reset_count, 0);
 }
 
@@ -1489,9 +1695,13 @@ static void test_helper_mutation_and_restore_errors(void) {
     ctx.post_notification_ctx = &notify;
     NSMutableDictionary *reply = [NSMutableDictionary dictionary];
 
-    // Partial mutation maps to -20 with mutated=1.
-    smc.fail_write_key_set = 1;
-    smc.fail_write_key = fake_key("bfE0");
+    // Partial mutation (pre-transport validation failure after the first
+    // key was written) maps to -20 with mutated=1.
+    FakeSmcKey *smc_bfe0 = fake_smc_find(&smc, fake_key("bfE0"));
+    CHECK(smc_bfe0 != NULL);
+    if (smc_bfe0) {
+        smc_bfe0->type = fake_key("ui16");
+    }
     [reply removeAllObjects];
     CHECK_INT(clot_helper_handle_request(
                   &ctx,
@@ -1505,9 +1715,11 @@ static void test_helper_mutation_and_restore_errors(void) {
     CHECK_INT([reply[@"error"] intValue], CLOT_HELPER_ERR_PARTIAL_MUTATION);
     CHECK_INT([reply[@"mutated"] intValue], 1);
     CHECK_INT(fake_smc_byte(&smc, "bfD0"), 100);
-    smc.fail_write_key_set = 0;
+    if (smc_bfe0) {
+        smc_bfe0->type = FAKE_TYPE_UI8;
+    }
 
-    // Uncertain mutation maps to -21 with mutated=1.
+    // Uncertain SMC mutation (readback mismatch) maps to -21 with mutated=1.
     smc.corrupt_write_key_set = 1;
     smc.corrupt_write_key = fake_key("bfD0");
     [reply removeAllObjects];
@@ -1525,6 +1737,28 @@ static void test_helper_mutation_and_restore_errors(void) {
     smc.corrupt_write_key_set = 0;
     CHECK_INT(clot_helper_reset(&ctx), CLOT_HELPER_OK);
     CHECK_INT(ctx.restore_failed, 0);
+
+    // SMC status-error write failure is uncertain and maps to -21 with
+    // mutated=1, with the captured entry retained for recovery.
+    smc.fail_write_key_set = 1;
+    smc.fail_write_key = fake_key("bfE0");
+    [reply removeAllObjects];
+    CHECK_INT(clot_helper_handle_request(
+                  &ctx,
+                  @{@"op": @"apply_goldengate",
+                    @"intent": @(CLOT_INTENT_CHARGE),
+                    @"target": @85,
+                    @"current_soc": @70,
+                    @"sailing_lower": @75},
+                  reply),
+              CLOT_HELPER_ERR_UNCERTAIN);
+    CHECK_INT([reply[@"error"] intValue], CLOT_HELPER_ERR_UNCERTAIN);
+    CHECK_INT([reply[@"mutated"] intValue], 1);
+    CHECK_INT(ctx.smc.reset_count, 1);
+    CHECK(ctx.smc.reset_entries[0].key == fake_key("bfE0"));
+    smc.fail_write_key_set = 0;
+    CHECK_INT(clot_helper_reset(&ctx), CLOT_HELPER_OK);
+    CHECK_INT(ctx.smc.reset_count, 0);
 
     // Cause a restore failure, then verify normal writes are blocked until a
     // reset succeeds.
@@ -1634,6 +1868,55 @@ static void test_preferences_probe_dispatch(void) {
               CLOT_HELPER_ERR_PREFERENCES);
 }
 
+static void test_preferences_helper_error_mapping(void) {
+    FakeSmcState smc;
+    memset(&smc, 0, sizeof(smc));
+    NSMutableDictionary *dict = [NSMutableDictionary dictionary];
+    FakePrefsState prefs;
+    memset(&prefs, 0, sizeof(prefs));
+    prefs.dict = (__bridge void *)dict;
+    FakeSleepState sleep;
+    memset(&sleep, 0, sizeof(sleep));
+    ClotHelperContext ctx;
+    clot_helper_context_init_with_ops(&ctx, fake_smc_ops(&smc),
+                                      fake_prefs_ops(&prefs),
+                                      fake_sleep_ops(&sleep), 26);
+    NSMutableDictionary *reply = [NSMutableDictionary dictionary];
+
+    // Partial preferences mutation maps to -20 with mutated=1.
+    prefs.fail_write_key_set = 1;
+    snprintf(prefs.fail_write_key, sizeof(prefs.fail_write_key),
+             "mclLimitValue");
+    [reply removeAllObjects];
+    CHECK_INT(clot_helper_handle_request(
+                  &ctx,
+                  @{@"op": @"apply_preferences",
+                    @"intent": @(CLOT_INTENT_CHARGE),
+                    @"target": @80,
+                    @"current_soc": @50},
+                  reply),
+              CLOT_HELPER_ERR_PARTIAL_MUTATION);
+    CHECK_INT([reply[@"error"] intValue], CLOT_HELPER_ERR_PARTIAL_MUTATION);
+    CHECK_INT([reply[@"mutated"] intValue], 1);
+    prefs.fail_write_key_set = 0;
+
+    // Uncertain preferences mutation (synchronize failure) maps to -21 with
+    // mutated=1.
+    prefs.fail_synchronize = 1;
+    [reply removeAllObjects];
+    CHECK_INT(clot_helper_handle_request(
+                  &ctx,
+                  @{@"op": @"apply_preferences",
+                    @"intent": @(CLOT_INTENT_CHARGE),
+                    @"target": @80,
+                    @"current_soc": @50},
+                  reply),
+              CLOT_HELPER_ERR_UNCERTAIN);
+    CHECK_INT([reply[@"error"] intValue], CLOT_HELPER_ERR_UNCERTAIN);
+    CHECK_INT([reply[@"mutated"] intValue], 1);
+    prefs.fail_synchronize = 0;
+}
+
 int main(void) {
     @autoreleasepool {
         test_protocol_constants();
@@ -1649,6 +1932,7 @@ int main(void) {
         test_magsafe_led();
         test_preferences_driver();
         test_preferences_probe_dispatch();
+        test_preferences_helper_error_mapping();
         test_sleep_driver();
         test_peer_validation();
         test_request_dispatch();

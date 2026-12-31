@@ -610,6 +610,60 @@ static ClotProTransportOps fake_transport_ops(FakeTransport *t) {
 }
 @end
 
+@interface FakePowerUIBoolEnableNOClient : NSObject
+- (BOOL)enableMCL;
+@end
+
+@implementation FakePowerUIBoolEnableNOClient
+- (BOOL)enableMCL {
+    return NO;
+}
+@end
+
+@interface FakePowerUIBoolEnableYESClient : NSObject
+- (BOOL)enableMCL;
+@end
+
+@implementation FakePowerUIBoolEnableYESClient
+- (BOOL)enableMCL {
+    return YES;
+}
+@end
+
+@interface FakePowerUIVoidEnableClient : NSObject
+- (void)enableMCL;
+@end
+
+@implementation FakePowerUIVoidEnableClient
+- (void)enableMCL {
+}
+@end
+
+@interface FakePowerUIErrorEnableNOClient : NSObject
+- (BOOL)enableMCLWithError:(NSError **)error;
+@end
+
+@implementation FakePowerUIErrorEnableNOClient
+- (BOOL)enableMCLWithError:(NSError **)error {
+    if (error) {
+        *error = [NSError errorWithDomain:@"ClotBridgeTest" code:1
+                                  userInfo:nil];
+    }
+    return NO;
+}
+@end
+
+@interface FakePowerUIErrorEnableYESClient : NSObject
+- (BOOL)enableMCLWithError:(NSError **)error;
+@end
+
+@implementation FakePowerUIErrorEnableYESClient
+- (BOOL)enableMCLWithError:(NSError **)error {
+    (void)error;
+    return YES;
+}
+@end
+
 static int g_dynamic_class_counter = 0;
 
 static Class make_powerui_variant(const char *tag) {
@@ -711,6 +765,66 @@ static void test_powerui_signatures(void) {
     add_powerui_method(wrong_enable_arg, "enableMCLWithError:", "B@:@");
     register_powerui_variant(wrong_enable_arg);
     CHECK_INT(clot_powerui_verify_class(wrong_enable_arg), 0);
+}
+
+static void test_powerui_enable_invocation(void) {
+    @autoreleasepool {
+        CHECK_INT(CLOT_POWERUI_ERR_PARTIAL_MUTATION, -20);
+        // H5: exact enableMCL invocation matching the verified ABI.
+        FakePowerUIBoolEnableNOClient *no_client =
+            [[FakePowerUIBoolEnableNOClient alloc] init];
+        CHECK_INT(clot_powerui_enable_client(no_client),
+                  CLOT_POWERUI_ERR_ENABLE);
+        FakePowerUIBoolEnableYESClient *yes_client =
+            [[FakePowerUIBoolEnableYESClient alloc] init];
+        CHECK_INT(clot_powerui_enable_client(yes_client), CLOT_POWERUI_OK);
+        FakePowerUIVoidEnableClient *void_client =
+            [[FakePowerUIVoidEnableClient alloc] init];
+        CHECK_INT(clot_powerui_enable_client(void_client), CLOT_POWERUI_OK);
+        FakePowerUIErrorEnableNOClient *error_no =
+            [[FakePowerUIErrorEnableNOClient alloc] init];
+        CHECK_INT(clot_powerui_enable_client(error_no),
+                  CLOT_POWERUI_ERR_ENABLE);
+        FakePowerUIErrorEnableYESClient *error_yes =
+            [[FakePowerUIErrorEnableYESClient alloc] init];
+        CHECK_INT(clot_powerui_enable_client(error_yes), CLOT_POWERUI_OK);
+        CHECK_INT(clot_powerui_enable_client(nil),
+                  CLOT_POWERUI_ERR_UNSUPPORTED);
+
+        // A runtime-verified class whose BOOL enableMCL returns NO.
+        Class bool_no = make_powerui_variant("bool_no_enable");
+        Method no_method = class_getInstanceMethod(
+            [FakePowerUIBoolEnableNOClient class], @selector(enableMCL));
+        class_addMethod(bool_no, @selector(enableMCL),
+                        method_getImplementation(no_method), "B@:");
+        register_powerui_variant(bool_no);
+        CHECK_INT(clot_powerui_verify_class(bool_no), 1);
+        id bool_no_client = [[bool_no alloc] init];
+        CHECK_INT(clot_powerui_enable_client(bool_no_client),
+                  CLOT_POWERUI_ERR_ENABLE);
+
+        // enableMCLWithError: is preferred over enableMCL when both exist.
+        Class both = make_powerui_variant("both_enable");
+        Method err_method = class_getInstanceMethod(
+            [FakePowerUIErrorEnableYESClient class],
+            @selector(enableMCLWithError:));
+        class_addMethod(both, @selector(enableMCLWithError:),
+                        method_getImplementation(err_method), "B@:^@");
+        class_addMethod(both, @selector(enableMCL),
+                        method_getImplementation(no_method), "B@:");
+        register_powerui_variant(both);
+        CHECK_INT(clot_powerui_verify_class(both), 1);
+        id both_client = [[both alloc] init];
+        CHECK_INT(clot_powerui_enable_client(both_client), CLOT_POWERUI_OK);
+
+        // Wrong enableMCL return type is refused without invocation.
+        Class wrong_ret = make_powerui_variant("wrong_enable_invocation");
+        add_powerui_method(wrong_ret, "enableMCL", "i@:");
+        register_powerui_variant(wrong_ret);
+        id wrong_client = [[wrong_ret alloc] init];
+        CHECK_INT(clot_powerui_enable_client(wrong_client),
+                  CLOT_POWERUI_ERR_UNSUPPORTED);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -870,6 +984,30 @@ static void test_powerui(void) {
               CLOT_POWERUI_ERR_ENABLE);
     CHECK_INT(pui.set_count, sets_before);
 
+    // C4: enable succeeds (disabled -> enabled) then set_limit fails:
+    // partial mutation (-20), never a pre-mutation refusal like -7.
+    pui.enabled = 0;
+    pui.enable_rc = 0;
+    pui.fail_set = 1;
+    int enable_before = pui.enable_count;
+    sets_before = pui.set_count;
+    CHECK_INT(clot_powerui_apply_intent(CLOT_INTENT_CHARGE, 85, 60),
+              CLOT_POWERUI_ERR_PARTIAL_MUTATION);
+    CHECK_INT(pui.enable_count, enable_before + 1);
+    CHECK_INT(pui.set_count, sets_before + 1);
+    CHECK_INT(pui.enabled, 1);
+    pui.fail_set = 0;
+    // Already-enabled set_limit failure stays a pre-mutation SET_LIMIT.
+    pui.enabled = 1;
+    pui.fail_set = 1;
+    sets_before = pui.set_count;
+    CHECK_INT(clot_powerui_apply_intent(CLOT_INTENT_CHARGE, 85, 60),
+              CLOT_POWERUI_ERR_SET_LIMIT);
+    CHECK_INT(pui.set_count, sets_before + 1);
+    pui.fail_set = 0;
+    pui.enabled = 0;
+    sets_before = pui.set_count;
+
     // Missing enableMCL selector in production returns -1 (unsupported),
     // never 0; verify that a negative enable result propagates.
     pui.enable_rc = CLOT_POWERUI_ERR_UNSUPPORTED;
@@ -911,6 +1049,9 @@ static void test_powerui(void) {
 // ---------------------------------------------------------------------------
 
 static void test_client_end_to_end(void) {
+    CHECK_INT(CLOT_PRO_ERR_UNCERTAIN, -21);
+    CHECK_INT(CLOT_PRO_ERR_PARTIAL_MUTATION, -20);
+    CHECK_INT(CLOT_PRO_ERR_RESTORE_FAILED, -22);
     FakeSmcState smc;
     memset(&smc, 0, sizeof(smc));
     fake_smc_add(&smc, "bfD0", 1, FAKE_TYPE_UI8, 100);
@@ -984,6 +1125,8 @@ static void test_client_end_to_end(void) {
               CLOT_PRO_HELPER_STATUS_NOT_REGISTERED);
 
     // Capability probe triggers connect + version handshake.
+    CHECK_INT(clot_pro_client_is_connected(), 0);
+    CHECK_INT(clot_pro_client_generation(), 0);
     int32_t major = -1;
     int32_t pui_cap = -1;
     int32_t gg_cap = -1;
@@ -1004,6 +1147,20 @@ static void test_client_end_to_end(void) {
     CHECK_INT(transport.connect_count, 1);
     CHECK_INT(transport.send_count, 1);
     CHECK_INT(verify.calls, 1);
+    CHECK_INT(clot_pro_client_is_connected(), 1);
+    CHECK_INT(clot_pro_client_generation(), 1);
+    // Native transport invalidation is visible immediately without waiting
+    // for the cached client flag to turn false.
+    transport.connected = 0;
+    CHECK_INT(clot_pro_client_is_connected(), 0);
+    transport.connected = 1;
+    CHECK_INT(clot_pro_client_is_connected(), 1);
+    // Probing again while connected keeps the same generation.
+    CHECK_INT(clot_pro_probe_caps(NULL, NULL, NULL, NULL, NULL, NULL,
+                                  &connected),
+              CLOT_PRO_OK);
+    CHECK_INT(clot_pro_client_generation(), 1);
+    CHECK_INT(transport.send_count, 1);
 
     // PowerUI backend runs locally without touching the helper.
     int helper_sends_before = transport.send_count;
@@ -1048,12 +1205,18 @@ static void test_client_end_to_end(void) {
     CHECK(strcmp(client_notify.last,
                  "com.apple.smartcharging.defaultschanged") == 0);
 
-    // Preferences failure (readback mismatch) does not post the notification.
+    // Preferences failure (readback mismatch) is uncertain (-21), posts no
+    // notification, and never falls back to another backend.
     prefs.stale_reads = 100;
+    int sends_before_prefs_fail = transport.send_count;
+    int smc_limit_before = fake_smc_byte(&smc, "bfD0");
     CHECK_INT(clot_pro_apply_backend(CLOT_BACKEND_PREFERENCES,
                                      CLOT_INTENT_CHARGE, 85, 80, 0),
-              CLOT_HELPER_ERR_PREFERENCES);
+              CLOT_HELPER_ERR_UNCERTAIN);
+    CHECK_INT(CLOT_PRO_ERR_UNCERTAIN, CLOT_HELPER_ERR_UNCERTAIN);
     CHECK_INT(client_notify.count, 1);
+    CHECK_INT(transport.send_count, sends_before_prefs_fail + 1);
+    CHECK_INT(fake_smc_byte(&smc, "bfD0"), smc_limit_before);
     prefs.stale_reads = 0;
 
     // MagSafe LED dispatch.
@@ -1093,7 +1256,7 @@ static void test_client_end_to_end(void) {
     int sends_before = transport.send_count;
     transport.fail_next_send = 1;
     CHECK_INT(clot_pro_set_magsafe_led(CLOT_LED_AMBER),
-              CLOT_PRO_ERR_TRANSPORT);
+              CLOT_PRO_ERR_UNCERTAIN);
     CHECK_INT(transport.connected, 0);
     CHECK_INT(transport.disconnect_count, 1);
     CHECK_INT(transport.connect_count, connects_before);
@@ -1109,10 +1272,14 @@ static void test_client_end_to_end(void) {
     CHECK_INT(transport.connect_count, connects_before);
 
     // After 5 seconds the client reconnects, re-handshakes and applies.
+    CHECK_INT(clot_pro_client_is_connected(), 0);
+    CHECK_INT(clot_pro_client_generation(), 1);
     transport.now_ms = 1000 + 5000;
     CHECK_INT(clot_pro_set_magsafe_led(CLOT_LED_AMBER), CLOT_PRO_OK);
     CHECK_INT(transport.connect_count, connects_before + 1);
     CHECK_INT(transport.connected, 1);
+    CHECK_INT(clot_pro_client_is_connected(), 1);
+    CHECK_INT(clot_pro_client_generation(), 2);
     CHECK_INT(fake_smc_byte(&smc, "ACLC"), 0x04);
     // Reconnect performed handshake + set_magsafe_led.
     CHECK_INT(transport.send_count, sends_before + 3);
@@ -1267,31 +1434,80 @@ static void test_client_robustness(void) {
     CHECK_INT(transport.connect_count, connects_before + 2);
     transport.helper_status_value = 0;
 
-    // H3: strict handshake version and capability validation.
+    // H3: strict protocol version 2 and exact integer/capability decoding.
+    CHECK_INT(CLOT_PRO_HELPER_VERSION, 2);
+    // Version 1 is rejected.
     expect_handshake_rejected(
         &transport,
-        @{@"error" : @0, @"version" : @2, @"goldengate" : @1,
+        @{@"error" : @0, @"version" : @1, @"goldengate" : @1,
           @"tahoe" : @1, @"preferences" : @1, @"magsafe_led" : @1});
+    // Missing version is rejected.
     expect_handshake_rejected(
         &transport,
         @{@"error" : @0, @"goldengate" : @1, @"tahoe" : @1,
           @"preferences" : @1, @"magsafe_led" : @1});
+    // 64-bit value whose low 32 bits equal 2 must not truncate to 2.
     expect_handshake_rejected(
         &transport,
-        @{@"error" : @0, @"version" : @1, @"goldengate" : @1,
+        @{@"error" : @0, @"version" : @(0x100000002LL),
+          @"goldengate" : @1, @"tahoe" : @1, @"preferences" : @1,
+          @"magsafe_led" : @1});
+    // Float version is rejected even when numerically equal to 2.
+    expect_handshake_rejected(
+        &transport,
+        @{@"error" : @0, @"version" : @2.0, @"goldengate" : @1,
+          @"tahoe" : @1, @"preferences" : @1, @"magsafe_led" : @1});
+    // Missing capability flag.
+    expect_handshake_rejected(
+        &transport,
+        @{@"error" : @0, @"version" : @2, @"goldengate" : @1,
           @"tahoe" : @1, @"preferences" : @1});
+    // Capability flag outside {0,1}.
     expect_handshake_rejected(
         &transport,
-        @{@"error" : @0, @"version" : @1, @"goldengate" : @2,
+        @{@"error" : @0, @"version" : @2, @"goldengate" : @2,
           @"tahoe" : @1, @"preferences" : @1, @"magsafe_led" : @1});
+    // Float capability flag.
     expect_handshake_rejected(
         &transport,
-        @{@"error" : @0, @"version" : @1, @"goldengate" : @1,
+        @{@"error" : @0, @"version" : @2, @"goldengate" : @1,
           @"tahoe" : @(1.5), @"preferences" : @1, @"magsafe_led" : @1});
+    // String capability flag.
     expect_handshake_rejected(
         &transport,
-        @{@"error" : @0, @"version" : @1, @"goldengate" : @"1",
+        @{@"error" : @0, @"version" : @2, @"goldengate" : @"1",
           @"tahoe" : @1, @"preferences" : @1, @"magsafe_led" : @1});
+    // 64-bit capability value whose low 32 bits equal 1 must not truncate.
+    expect_handshake_rejected(
+        &transport,
+        @{@"error" : @0, @"version" : @2,
+          @"goldengate" : @(0x100000001LL), @"tahoe" : @1,
+          @"preferences" : @1, @"magsafe_led" : @1});
+    // Malformed and out-of-range error fields are rejected.
+    expect_handshake_rejected(
+        &transport,
+        @{@"error" : @(0.5), @"version" : @2, @"goldengate" : @1,
+          @"tahoe" : @1, @"preferences" : @1, @"magsafe_led" : @1});
+    expect_handshake_rejected(
+        &transport,
+        @{@"error" : @(0x100000000LL), @"version" : @2,
+          @"goldengate" : @1, @"tahoe" : @1, @"preferences" : @1,
+          @"magsafe_led" : @1});
+    expect_handshake_rejected(
+        &transport,
+        @{@"error" : @1, @"version" : @2, @"goldengate" : @1,
+          @"tahoe" : @1, @"preferences" : @1, @"magsafe_led" : @1});
+
+    // Version 2 handshake with exact integer fields is accepted.
+    g_custom_reply = [@{@"error" : @0, @"version" : @2,
+                        @"goldengate" : @1, @"tahoe" : @1,
+                        @"preferences" : @1, @"magsafe_led" : @1}
+        mutableCopy];
+    transport.use_custom_reply = 1;
+    CHECK_INT(clot_pro_client_reconnect(), CLOT_PRO_OK);
+    CHECK_INT(clot_pro_client_is_connected(), 1);
+    transport.use_custom_reply = 0;
+    g_custom_reply = nil;
 
     // Reconnect with the real in-process helper.
     transport.use_custom_reply = 0;
@@ -1367,6 +1583,26 @@ static void test_client_robustness(void) {
     CHECK_INT(clot_pro_helper_reset(), CLOT_PRO_ERR_UNCERTAIN);
     CHECK_INT(clot_pro_client_reconnect(), CLOT_PRO_OK);
 
+    // C4: malformed/missing/out-of-range error fields on mutating ops are
+    // post-submission uncertainty (-21), never success or fallback.
+    transport.use_custom_reply = 1;
+    g_custom_reply = [@{} mutableCopy];
+    CHECK_INT(clot_pro_set_magsafe_led(CLOT_LED_AUTO),
+              CLOT_PRO_ERR_UNCERTAIN);
+    g_custom_reply = [@{@"error" : @"0"} mutableCopy];
+    CHECK_INT(clot_pro_set_sleep_policy(0, 1), CLOT_PRO_ERR_UNCERTAIN);
+    g_custom_reply = [@{@"error" : @(1.5)} mutableCopy];
+    CHECK_INT(clot_pro_apply_backend(CLOT_BACKEND_GOLDENGATE_SMC,
+                                     CLOT_INTENT_CHARGE, 85, 70, 75),
+              CLOT_PRO_ERR_UNCERTAIN);
+    g_custom_reply = [@{@"error" : @(0x100000001LL)} mutableCopy];
+    CHECK_INT(clot_pro_release_discharge(), CLOT_PRO_ERR_UNCERTAIN);
+    g_custom_reply = [@{@"error" : @1} mutableCopy];
+    CHECK_INT(clot_pro_set_magsafe_led(CLOT_LED_AUTO),
+              CLOT_PRO_ERR_UNCERTAIN);
+    transport.use_custom_reply = 0;
+    g_custom_reply = nil;
+
     // H12: reconnect explicitly tears down, clears backoff and handshakes.
     transport.next_send_rc = CLOT_PRO_ERR_TIMEOUT;
     CHECK_INT(clot_pro_set_magsafe_led(CLOT_LED_AUTO),
@@ -1399,6 +1635,7 @@ static void test_client_robustness(void) {
 int main(void) {
     @autoreleasepool {
         test_powerui_signatures();
+        test_powerui_enable_invocation();
         test_powerui();
         test_client_end_to_end();
         test_client_robustness();

@@ -10,6 +10,7 @@
 #import <Foundation/Foundation.h>
 #import <dlfcn.h>
 #import <limits.h>
+#import <objc/message.h>
 #import <objc/runtime.h>
 #include <string.h>
 
@@ -22,7 +23,6 @@
 - (NSUInteger)isMCLCurrentlyEnabled:(NSError **)error;
 - (uint8_t)getMCLLimitWithError:(NSError **)error;
 - (BOOL)setMCLLimit:(uint8_t)limit error:(NSError **)error;
-- (void)enableMCL;
 - (BOOL)enableMCLWithError:(NSError **)error;
 @end
 
@@ -171,6 +171,51 @@ int clot_powerui_verify_class(Class cls) {
     return 1;
 }
 
+int32_t clot_powerui_enable_client(id client) {
+    if (!client) {
+        return CLOT_POWERUI_ERR_UNSUPPORTED;
+    }
+    Class cls = object_getClass(client);
+    if (!cls) {
+        return CLOT_POWERUI_ERR_UNSUPPORTED;
+    }
+    static const char *const args_error[] = {"@", ":", "^@"};
+    SEL enable_error_sel = sel_registerName("enableMCLWithError:");
+    Method enable_error = class_getInstanceMethod(cls, enable_error_sel);
+    if (enable_error) {
+        if (!powerui_method_matches(enable_error, "B", args_error, 3)) {
+            return CLOT_POWERUI_ERR_UNSUPPORTED;
+        }
+        NSError *error = nil;
+        BOOL ok = [(ClotPowerUIClientProxy *)client
+            enableMCLWithError:&error];
+        if (!ok || error) {
+            return CLOT_POWERUI_ERR_ENABLE;
+        }
+        return CLOT_POWERUI_OK;
+    }
+    static const char *const args_self[] = {"@", ":"};
+    SEL enable_sel = sel_registerName("enableMCL");
+    Method enable = class_getInstanceMethod(cls, enable_sel);
+    if (!enable) {
+        return CLOT_POWERUI_ERR_UNSUPPORTED;
+    }
+    if (powerui_method_matches(enable, "B", args_self, 2)) {
+        // Exact BOOL-returning ABI: propagate NO as an enable failure.
+        BOOL ok = ((BOOL (*)(id, SEL))objc_msgSend)(client, enable_sel);
+        if (!ok) {
+            return CLOT_POWERUI_ERR_ENABLE;
+        }
+        return CLOT_POWERUI_OK;
+    }
+    if (powerui_method_matches(enable, "v", args_self, 2)) {
+        // Exact void-returning ABI.
+        ((void (*)(id, SEL))objc_msgSend)(client, enable_sel);
+        return CLOT_POWERUI_OK;
+    }
+    return CLOT_POWERUI_ERR_UNSUPPORTED;
+}
+
 static ClotPowerUIClientProxy *powerui_create_client(Class cls) {
     if (!cls) {
         return nil;
@@ -295,24 +340,7 @@ static int powerui_prod_enable(void *ctx) {
     if (powerui_ensure_loaded() != CLOT_POWERUI_OK) {
         return CLOT_POWERUI_ERR_UNSUPPORTED;
     }
-    ClotPowerUIClientProxy *client =
-        (ClotPowerUIClientProxy *)g_powerui_client;
-    if (!client) {
-        return CLOT_POWERUI_ERR_UNSUPPORTED;
-    }
-    if ([client respondsToSelector:@selector(enableMCLWithError:)]) {
-        NSError *error = nil;
-        BOOL ok = [client enableMCLWithError:&error];
-        if (!ok || error) {
-            return CLOT_POWERUI_ERR_ENABLE;
-        }
-        return 0;
-    }
-    if ([client respondsToSelector:@selector(enableMCL)]) {
-        [client enableMCL];
-        return 0;
-    }
-    return CLOT_POWERUI_ERR_UNSUPPORTED;
+    return clot_powerui_enable_client(g_powerui_client);
 }
 
 static int powerui_prod_get_limit_fresh(void *ctx, int *out_limit) {
@@ -578,6 +606,7 @@ int32_t clot_powerui_apply_intent(int32_t intent_kind, int32_t target,
     if (enabled != 0 && enabled != 1) {
         return CLOT_POWERUI_ERR_UNAVAILABLE;
     }
+    int did_enable = 0;
     if (!enabled) {
         if (!ops.enable) {
             return CLOT_POWERUI_ERR_ENABLE;
@@ -586,9 +615,14 @@ int32_t clot_powerui_apply_intent(int32_t intent_kind, int32_t target,
         if (enable_rc != 0) {
             return enable_rc < 0 ? enable_rc : CLOT_POWERUI_ERR_ENABLE;
         }
+        // MCL state was mutated disabled -> enabled.
+        did_enable = 1;
     }
     if (ops.set_limit(ops.ctx, effective) != 0) {
-        return CLOT_POWERUI_ERR_SET_LIMIT;
+        // After a successful enable, a failed limit write is a partial
+        // mutation and must never be reported as a pre-mutation refusal.
+        return did_enable ? CLOT_POWERUI_ERR_PARTIAL_MUTATION
+                          : CLOT_POWERUI_ERR_SET_LIMIT;
     }
 
     // A write has been attempted. Any fresh readback failure or

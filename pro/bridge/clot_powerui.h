@@ -46,6 +46,10 @@ enum {
     CLOT_POWERUI_ERR_ENABLE = -6,
     CLOT_POWERUI_ERR_SET_LIMIT = -7,
     CLOT_POWERUI_ERR_READBACK = -8,
+    // MCL was enabled (disabled -> enabled mutation) and the subsequent
+    // setMCLLimit write failed. The caller must halt/suspend instead of
+    // treating this as a pre-mutation refusal or falling back.
+    CLOT_POWERUI_ERR_PARTIAL_MUTATION = -20,
     // A write was attempted and the fresh post-write readback failed or
     // disagreed. The caller must not treat this as a pre-mutation refusal.
     CLOT_POWERUI_ERR_UNCERTAIN = -21,
@@ -81,6 +85,11 @@ void clot_powerui_set_macos_major_override(int32_t major);
 // decomposed Objective-C return/argument type encodings and any optional
 // enable selector that exists also has an exact valid signature.
 int clot_powerui_verify_class(Class cls);
+
+// Test/integration hook: invokes the exact verified enable path against a
+// PowerUISmartChargeClient-compatible object without loading PowerUI.
+// Production callers use clot_powerui_apply_intent.
+int32_t clot_powerui_enable_client(id client);
 
 // C ABI for Blood.
 int32_t clot_powerui_macos_major(void);

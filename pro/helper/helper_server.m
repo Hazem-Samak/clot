@@ -16,8 +16,8 @@
 
 int clot_helper_peer_authorized(const char *identifier,
                                 const char *client_team,
-                                const char *helper_team, int code_valid,
-                                const char *client_path,
+                                const char *helper_team, int helper_is_adhoc,
+                                int code_valid, const char *client_path,
                                 const char *helper_path) {
     if (!code_valid) {
         return 0;
@@ -28,16 +28,25 @@ int clot_helper_peer_authorized(const char *identifier,
     if (strcmp(identifier, CLOT_PRO_HELPER_APP_BUNDLE_ID) != 0) {
         return 0;
     }
-    if (helper_team && helper_team[0] != '\0') {
-        // Signed helper: the client must carry the exact same non-empty Team
-        // ID. Missing or mismatched client teams fail closed.
+    int helper_has_team =
+        (helper_team && helper_team[0] != '\0') ? 1 : 0;
+    if (!helper_is_adhoc) {
+        // Signed helper: require a non-empty helper Team ID and an identical
+        // non-empty client Team ID. Missing teams fail closed.
+        if (!helper_has_team) {
+            return 0;
+        }
         if (!client_team || client_team[0] == '\0') {
             return 0;
         }
         return strcmp(client_team, helper_team) == 0 ? 1 : 0;
     }
-    // Ad-hoc helper (local development build): require the exact sibling app
+    // Ad-hoc helper (local development build): contradictory ad-hoc state
+    // with a Team ID fails closed. Otherwise require the exact sibling app
     // executable inside the same non-empty bundle prefix.
+    if (helper_has_team) {
+        return 0;
+    }
     if (!client_path || !helper_path || client_path[0] == '\0' ||
         helper_path[0] == '\0') {
         return 0;
@@ -93,30 +102,69 @@ int clot_helper_verify_peer_audit_token(const audit_token_t *token) {
         return 0;
     }
 
-    // Determine our own Team ID first: it selects the validation policy.
+    // Determine our own signing identity first: it selects the validation
+    // policy. Any lookup failure fails closed; never default to ad-hoc.
     NSString *helper_team = nil;
+    int helper_is_adhoc = 0;
     SecCodeRef self_code = NULL;
-    if (SecCodeCopySelf(kSecCSDefaultFlags, &self_code) == errSecSuccess &&
-        self_code) {
-        CFDictionaryRef self_info = NULL;
-        if (SecCodeCopySigningInformation(self_code, kSecCSSigningInformation,
-                                          &self_info) == errSecSuccess &&
-            self_info) {
-            CFTypeRef self_team =
-                CFDictionaryGetValue(self_info, kSecCodeInfoTeamIdentifier);
-            if (self_team && CFGetTypeID(self_team) == CFStringGetTypeID()) {
-                helper_team = (__bridge NSString *)self_team;
-            }
-            CFRelease(self_info);
-        }
-        CFRelease(self_code);
+    if (SecCodeCopySelf(kSecCSDefaultFlags, &self_code) != errSecSuccess ||
+        !self_code) {
+        NSLog(@"HELPER CONNECTION IS INVALID");
+        return 0;
     }
+    CFDictionaryRef self_info = NULL;
+    if (SecCodeCopySigningInformation(self_code, kSecCSSigningInformation,
+                                      &self_info) != errSecSuccess ||
+        !self_info) {
+        CFRelease(self_code);
+        NSLog(@"HELPER CONNECTION IS INVALID");
+        return 0;
+    }
+    CFTypeRef self_flags = CFDictionaryGetValue(self_info, kSecCodeInfoFlags);
+    if (!self_flags || CFGetTypeID(self_flags) != CFNumberGetTypeID()) {
+        CFRelease(self_info);
+        CFRelease(self_code);
+        NSLog(@"HELPER CONNECTION IS INVALID");
+        return 0;
+    }
+    long long self_flags_value = 0;
+    if (!CFNumberGetValue((CFNumberRef)self_flags, kCFNumberLongLongType,
+                          &self_flags_value)) {
+        CFRelease(self_info);
+        CFRelease(self_code);
+        NSLog(@"HELPER CONNECTION IS INVALID");
+        return 0;
+    }
+    helper_is_adhoc =
+        (((uint64_t)self_flags_value & (uint64_t)kSecCodeSignatureAdhoc) != 0)
+            ? 1
+            : 0;
+    CFTypeRef self_team =
+        CFDictionaryGetValue(self_info, kSecCodeInfoTeamIdentifier);
+    if (self_team) {
+        if (CFGetTypeID(self_team) != CFStringGetTypeID()) {
+            CFRelease(self_info);
+            CFRelease(self_code);
+            NSLog(@"HELPER CONNECTION IS INVALID");
+            return 0;
+        }
+        helper_team = [(__bridge NSString *)self_team copy];
+    }
+    CFRelease(self_info);
+    CFRelease(self_code);
+
     const char *helper_team_c = helper_team ? helper_team.UTF8String : "";
     if (!helper_team_c) {
         helper_team_c = "";
     }
-    if (helper_team_c[0] != '\0' &&
-        !clot_helper_team_string_valid(helper_team_c)) {
+    if (helper_is_adhoc) {
+        // Ad-hoc helper must not carry a Team ID; contradictory state fails.
+        if (helper_team_c[0] != '\0') {
+            NSLog(@"HELPER CONNECTION IS INVALID");
+            return 0;
+        }
+    } else if (!clot_helper_team_string_valid(helper_team_c)) {
+        // Signed helper requires a valid non-empty Team ID.
         NSLog(@"HELPER CONNECTION IS INVALID");
         return 0;
     }
@@ -135,7 +183,7 @@ int clot_helper_verify_peer_audit_token(const audit_token_t *token) {
     }
 
     int code_valid = 0;
-    if (helper_team_c[0] != '\0') {
+    if (!helper_is_adhoc) {
         char requirement_text[512];
         int written = snprintf(
             requirement_text, sizeof(requirement_text),
@@ -197,7 +245,7 @@ int clot_helper_verify_peer_audit_token(const audit_token_t *token) {
     char helper_real[PATH_MAX];
     const char *client_path = NULL;
     const char *helper_path = NULL;
-    if (helper_team_c[0] == '\0') {
+    if (helper_is_adhoc) {
         char path_buffer[PATH_MAX];
         pid_t peer_pid = audit_token_to_pid(*token);
         if (peer_pid > 0 &&
@@ -211,8 +259,10 @@ int clot_helper_verify_peer_audit_token(const audit_token_t *token) {
         }
     }
 
+    const char *identifier_c = identifier ? identifier.UTF8String : NULL;
+    const char *client_team_c = client_team ? client_team.UTF8String : NULL;
     int allowed = clot_helper_peer_authorized(
-        identifier.UTF8String, client_team.UTF8String, helper_team_c,
+        identifier_c, client_team_c, helper_team_c, helper_is_adhoc,
         code_valid, client_path, helper_path);
     CFRelease(info);
     if (!allowed) {
@@ -296,7 +346,15 @@ static int clot_helper_dict_int(NSDictionary *dict, NSString *key,
     if (!value || ![value isKindOfClass:[NSNumber class]]) {
         return 0;
     }
-    *out_value = [(NSNumber *)value intValue];
+    NSNumber *number = (NSNumber *)value;
+    if (CFNumberIsFloatType((__bridge CFNumberRef)number)) {
+        return 0;
+    }
+    long long wide_value = number.longLongValue;
+    if (wide_value < INT_MIN || wide_value > INT_MAX) {
+        return 0;
+    }
+    *out_value = (int)wide_value;
     return 1;
 }
 
@@ -329,6 +387,12 @@ static int clot_helper_map_prefs_error(int prefs_rc) {
     }
     if (prefs_rc == CLOT_PREFS_ERR_INVALID_ARGUMENT) {
         return CLOT_HELPER_ERR_INVALID_ARGUMENT;
+    }
+    if (prefs_rc == CLOT_PREFS_ERR_PARTIAL_MUTATION) {
+        return CLOT_HELPER_ERR_PARTIAL_MUTATION;
+    }
+    if (prefs_rc == CLOT_PREFS_ERR_UNCERTAIN) {
+        return CLOT_HELPER_ERR_UNCERTAIN;
     }
     return CLOT_HELPER_ERR_PREFERENCES;
 }
@@ -418,8 +482,16 @@ static int clot_helper_handle_release_discharge(ClotHelperContext *ctx,
     return clot_helper_map_smc_error(smc_rc);
 }
 
+static int clot_helper_prefs_mutated(int prefs_rc) {
+    return (prefs_rc == CLOT_PREFS_ERR_PARTIAL_MUTATION ||
+            prefs_rc == CLOT_PREFS_ERR_UNCERTAIN)
+               ? 1
+               : 0;
+}
+
 static int clot_helper_handle_apply_preferences(ClotHelperContext *ctx,
-                                                NSDictionary *request) {
+                                                NSDictionary *request,
+                                                NSMutableDictionary *reply) {
     int intent = 0;
     int target = 0;
     int current_soc = 0;
@@ -431,6 +503,9 @@ static int clot_helper_handle_apply_preferences(ClotHelperContext *ctx,
                                &current_soc);
     int prefs_rc = clot_prefs_apply_mcl(&ctx->prefs, intent, target,
                                         current_soc);
+    if (reply) {
+        reply[@CLOT_XPC_KEY_MUTATED] = @(clot_helper_prefs_mutated(prefs_rc));
+    }
     return clot_helper_map_prefs_error(prefs_rc);
 }
 
@@ -527,7 +602,7 @@ int clot_helper_handle_request(ClotHelperContext *ctx, NSDictionary *request,
     } else if ([op isEqualToString:@CLOT_XPC_OP_APPLY_TAHOE]) {
         rc = clot_helper_handle_apply_tahoe(ctx, request, reply);
     } else if ([op isEqualToString:@CLOT_XPC_OP_APPLY_PREFERENCES]) {
-        rc = clot_helper_handle_apply_preferences(ctx, request);
+        rc = clot_helper_handle_apply_preferences(ctx, request, reply);
     } else if ([op isEqualToString:@CLOT_XPC_OP_READ_PREFERENCES]) {
         rc = clot_helper_handle_read_preferences(ctx, reply);
     } else if ([op isEqualToString:@CLOT_XPC_OP_SET_MAGSAFE_LED]) {

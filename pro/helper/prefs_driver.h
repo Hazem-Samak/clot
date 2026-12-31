@@ -22,6 +22,8 @@ enum {
     CLOT_PREFS_ERR_READBACK_MISMATCH = -205,
     CLOT_PREFS_ERR_READ = -206,
     CLOT_PREFS_ERR_MISSING = -207,
+    CLOT_PREFS_ERR_PARTIAL_MUTATION = -208,
+    CLOT_PREFS_ERR_UNCERTAIN = -209,
 };
 
 // read_key returns a +1 retained property list value, or NULL when the key
@@ -76,7 +78,10 @@ int clot_prefs_probe(ClotPrefsContext *ctx);
 // Applies the intent to the MCL domain and verifies the readback with up
 // to three attempts. Off removes isManuallyChargeLimited and sets
 // MCLFeatureState to 0. Charge/Hold/Discharge set the enabled flag, the
-// clamped 1..100 limit and MCLFeatureState to 1.
+// clamped 1..100 limit and MCLFeatureState to 1. Failing a mutation after a
+// prior key write returns CLOT_PREFS_ERR_PARTIAL_MUTATION; a synchronize
+// failure after writes or an unverifiable readback returns
+// CLOT_PREFS_ERR_UNCERTAIN.
 int clot_prefs_apply_mcl(ClotPrefsContext *ctx, int intent, int target,
                          int current_soc);
 

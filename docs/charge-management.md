@@ -390,10 +390,16 @@ Backend badges reflect setting readback rather than physical-current proof.
    **preference-unverified** and shown with the software-fallback honesty
    badge.
 
-A backend that refuses an intent is traced as unsupported; an eligible
-backend whose runtime apply fails is traced as failed and resolution
-continues to the next candidate. Only when no backend is eligible or all
-eligible backends fail does the engine report no resolution.
+A backend that refuses an intent before mutating anything is traced as
+unsupported, and an eligible backend whose runtime apply fails before
+mutating anything is traced as failed; only after such a confirmed
+pre-mutation refusal or pre-mutation failure does resolution continue to
+the next candidate. A partial or ambiguous mutation (including helper
+`-20`/`-21`/`-22` results and client timeouts on mutating operations) never
+falls back: automatic writes halt and the engine enters recovery
+suspension until the user acknowledges recovery. Only when no backend is
+eligible or all eligible backends fail cleanly does the engine report no
+resolution.
 
 `ClotProHelper` is an on-demand Mach service. It verifies the connecting
 peer's audit token and signing identifier before accepting a message, allows

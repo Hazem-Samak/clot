@@ -201,6 +201,7 @@ static NSPopUpButton *g_schedule_upper_popup = nil;
 static NSTextField *g_schedule_target_label = nil;
 static NSTextField *g_schedule_upper_label = nil;
 static NSButton *g_schedule_save_button = nil;
+static NSTextField *g_schedule_error_label = nil;
 
 static NSView *g_hardware_basic_view = nil;
 static NSView *g_hardware_pro_view = nil;
@@ -1148,7 +1149,7 @@ static void buildPopoverIfNeeded(void) {
     slider.numberOfTickMarks = 9;
     slider.tickMarkPosition = NSTickMarkPositionBelow;
     slider.allowsTickMarkValuesOnly = NO;
-    slider.continuous = YES;
+    slider.continuous = NO;
     slider.controlSize = NSControlSizeSmall;
     slider.target = g_controller;
     slider.action = @selector(handleLimitSlider:);
@@ -1335,7 +1336,7 @@ static void buildTabLimiter(NSView *tab) {
     slider.numberOfTickMarks = 9;
     slider.tickMarkPosition = NSTickMarkPositionBelow;
     slider.allowsTickMarkValuesOnly = NO;
-    slider.continuous = YES;
+    slider.continuous = NO;
     slider.controlSize = NSControlSizeSmall;
     slider.target = g_controller;
     slider.action = @selector(handleLimitSlider:);
@@ -1721,6 +1722,13 @@ static void buildTabSchedules(NSView *tab) {
     save.accessibilityIdentifier = @"clot.pro.schedule.save";
     [tab addSubview:save];
     g_schedule_save_button = save;
+
+    NSTextField *scheduleError = make_wrapping_label(@"", 10.5, NSFontWeightRegular, [NSColor systemRedColor]);
+    scheduleError.frame = NSMakeRect(182, 288, 310, 32);
+    scheduleError.hidden = YES;
+    scheduleError.accessibilityIdentifier = @"clot.pro.schedule.error";
+    [tab addSubview:scheduleError];
+    g_schedule_error_label = scheduleError;
 
     NSTextField *info = make_wrapping_label(@"Schedules run in local time using up to eight weekly slots. Changes are applied by the Clot Pro runtime when you save.",
                                             10.5, NSFontWeightRegular, [NSColor secondaryLabelColor]);
@@ -2142,6 +2150,7 @@ void clot_pro_ui_teardown(void) {
     g_schedule_target_label = nil;
     g_schedule_upper_label = nil;
     g_schedule_save_button = nil;
+    g_schedule_error_label = nil;
 
     g_hardware_basic_view = nil;
     g_hardware_pro_view = nil;
@@ -2299,6 +2308,27 @@ void clot_pro_ui_update_schedule(int32_t slot, int32_t enabled, int32_t weekday_
     refreshSchedulesUI(!g_schedule_draft_dirty);
 }
 
+void clot_pro_ui_schedule_save_result(int32_t slot, int32_t accepted, const char *error_msg) {
+    (void)slot;
+    if (g_schedule_error_label != nil) {
+        if (accepted != 0) {
+            g_schedule_error_label.stringValue = @"";
+            g_schedule_error_label.hidden = YES;
+        } else {
+            NSString *message = error_msg != NULL ? [NSString stringWithUTF8String:error_msg] : nil;
+            if (message == nil || message.length == 0) {
+                message = @"Invalid schedule range or time";
+            }
+            g_schedule_error_label.stringValue = message;
+            g_schedule_error_label.hidden = NO;
+        }
+    }
+    if (accepted != 0) {
+        g_schedule_draft_dirty = NO;
+        refreshSchedulesUI(YES);
+    }
+}
+
 void clot_pro_ui_update_caps(int32_t powerui, int32_t goldengate, int32_t tahoe,
                              int32_t preferences, int32_t magsafe_led,
                              int32_t helper_connected) {
@@ -2331,23 +2361,11 @@ int32_t clot_pro_ui_test_trigger_action(int32_t action, int32_t a, int32_t b, in
 // Controller implementation.
 // ---------------------------------------------------------------------------
 
-static BOOL slider_event_is_preview(void) {
-    NSEvent *event = NSApp.currentEvent;
-    if (event == nil) return NO;
-    NSEventType type = event.type;
-    return type == NSEventTypeLeftMouseDown || type == NSEventTypeLeftMouseDragged;
-}
-
-// Dragging the charge-limit slider only previews the value locally. The intent
-// is emitted once when the drag finishes (mouse-up), preventing an XPC/PowerUI
-// write storm while the pointer moves.
-static void apply_limit_slider_value(NSSlider *slider, BOOL preview_only) {
+// The charge-limit sliders are non-continuous, so AppKit delivers the action
+// only when tracking completes (mouse-up or keyboard commit).
+static void apply_limit_slider_value(NSSlider *slider) {
     if (slider == nil) return;
     int32_t value = clamp_int((int32_t)lround(slider.doubleValue), effective_slider_min(), effective_slider_max());
-    NSString *preview = [NSString stringWithFormat:@"%d%%", value];
-    if (g_limit_readout != nil) g_limit_readout.stringValue = preview;
-    if (g_settings_limit_readout != nil) g_settings_limit_readout.stringValue = preview;
-    if (preview_only) return;
     g_set.charge_limit = value;
     g_eng.effective_limit = value;
     refreshLimitUI();
@@ -2357,7 +2375,7 @@ static void apply_limit_slider_value(NSSlider *slider, BOOL preview_only) {
 @implementation ClotProUIController
 
 - (void)handleLimitSlider:(id)sender {
-    apply_limit_slider_value((NSSlider *)sender, slider_event_is_preview());
+    apply_limit_slider_value((NSSlider *)sender);
 }
 
 - (void)handlePreset:(id)sender {
@@ -2537,6 +2555,10 @@ static void apply_limit_slider_value(NSSlider *slider, BOOL preview_only) {
     NSSegmentedControl *control = (NSSegmentedControl *)sender;
     g_selected_slot = clamp_int((int32_t)control.selectedSegment, 0, 7);
     g_schedule_draft_dirty = NO;
+    if (g_schedule_error_label != nil) {
+        g_schedule_error_label.stringValue = @"";
+        g_schedule_error_label.hidden = YES;
+    }
     load_slot_editor(g_selected_slot);
 }
 
@@ -2567,9 +2589,8 @@ static void apply_limit_slider_value(NSSlider *slider, BOOL preview_only) {
         arg1 = clamp_int(target, 20, 95);
         arg2 = clamp_int(upper, 50, 100);
     }
-    // Do not mark the edited values as committed here; Blood validates the
-    // schedule and pushes the committed state back through update_schedule.
-    g_schedule_draft_dirty = NO;
+    // Keep the draft dirty until Blood validates the save through
+    // clot_pro_ui_schedule_save_result(); rejected saves must preserve it.
     emit_schedule(slot, enabled, weekday_mask, hour, minute, kind, arg1, arg2);
 }
 

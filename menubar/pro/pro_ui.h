@@ -102,6 +102,11 @@ void clot_pro_ui_update_schedule(int32_t slot, int32_t enabled, int32_t weekday_
                                  int32_t hour, int32_t minute, int32_t action_kind,
                                  int32_t arg1, int32_t arg2);
 
+// Delivers the Blood validation result for a schedule save. Accepted saves
+// clear the draft dirty flag and refresh the committed list; rejected saves
+// keep the draft and show the inline error message.
+void clot_pro_ui_schedule_save_result(int32_t slot, int32_t accepted, const char *error_msg);
+
 void clot_pro_ui_update_caps(int32_t powerui, int32_t goldengate, int32_t tahoe,
                              int32_t preferences, int32_t magsafe_led,
                              int32_t helper_connected);

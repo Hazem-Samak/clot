@@ -109,5 +109,13 @@ int32_t clot_pro_helper_reset(void);
 int32_t clot_pro_client_reconnect(void);
 // Releases active Tahoe/GoldenGate discharge state through the helper.
 int32_t clot_pro_release_discharge(void);
+// Live native connection state: 1 only while the client is connected,
+// the production XPC connection is not invalidated, and the transport
+// reports connected. Lets Blood see native invalidations immediately.
+int32_t clot_pro_client_is_connected(void);
+// Monotonic connection generation, incremented on every new connection,
+// reconnect or successful handshake. Blood invalidates cached backend
+// state whenever this value changes.
+uint64_t clot_pro_client_generation(void);
 
 #endif // CLOT_PRO_CLIENT_H

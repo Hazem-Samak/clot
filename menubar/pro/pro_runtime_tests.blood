@@ -706,7 +706,7 @@ test "write dedup and mismatch reexecute" {
     let r2 = runtime_step(mut state2, test_charging_obs(610u64, 86u8), test_clock(610u64, 0u8, 0u16))
     let .Some(w2) = r2.pending else { assert false; return }
     assert w2.intent_code == INTENT_HOLD
-    assert w2.target == 86i32
+    assert w2.target == 80i32
 }
 
 test "schedule firing applies engine actions" {
@@ -727,11 +727,22 @@ test "schedule firing applies engine actions" {
     let obs = test_charging_obs(1000u64, 60u8)
     let fired = runtime_step(mut state, obs, test_clock(1000u64, 0u8, 450u16))
     assert fired.fired == 1u64
-    assert state.settings.charge_limit == 70u8
-    assert state.settings_dirty
+    assert state.settings.charge_limit == 80u8
+    assert !state.settings_dirty
+    assert state.last_effective_limit == 70u8
     let .Some(write) = fired.pending else { assert false; return }
     assert write.backend_code == BACKEND_GOLDENGATE
     assert write.target == 70i32
+
+    // The in-memory scheduled override persists across later steps without
+    // changing the user's persisted preference.
+    let held = runtime_step(mut state, obs, test_clock(1010u64, 0u8, 0u16))
+    assert held.fired == 0u64
+    assert state.settings.charge_limit == 80u8
+    assert state.last_effective_limit == 70u8
+    assert state.schedule_limit_override == .Some(70u8)
+    let .Some(hold_write) = held.pending else { assert false; return }
+    assert hold_write.target == 70i32
 
     // Same minute is not replayed.
     let again = runtime_step(mut state, obs, test_clock(1000u64, 0u8, 450u16))
@@ -832,9 +843,13 @@ test "schedule firing applies engine actions" {
         test_clock(5000u64, 0u8, 600u16),
     )
     assert sailing_step.fired == 1u64
-    assert sailing_state.settings.sailing_enabled
-    assert sailing_state.settings.charge_limit == 85u8
-    assert sailing_state.settings.sailing_delta == 5u8
+    assert !sailing_state.settings.sailing_enabled
+    assert sailing_state.settings.charge_limit == 80u8
+    assert !sailing_state.settings_dirty
+    assert sailing_state.last_effective_limit == 85u8
+    assert sailing_state.schedule_limit_override == .Some(85u8)
+    assert sailing_state.schedule_sailing_enabled_override == .Some(true)
+    assert sailing_state.schedule_sailing_delta_override == .Some(5u8)
     assert sailing_state.last_mode == clot_engine.ChargeModeState.Sailing
     let .Some(sailing_write) = sailing_step.pending else { assert false; return }
     assert sailing_write.intent_code == INTENT_HOLD
@@ -859,7 +874,10 @@ test "schedule firing applies engine actions" {
         test_clock(6000u64, 0u8, 660u16),
     )
     assert disable_step.fired == 1u64
-    assert disable_state.settings.charge_limit == 100u8
+    assert disable_state.settings.charge_limit == 80u8
+    assert !disable_state.settings_dirty
+    assert disable_state.last_effective_limit == 100u8
+    assert disable_state.schedule_limit_override == .Some(100u8)
 
     // Restore Limit rule restores the engine's saved limit.
     let restore_rules: Vec<clot_pro.ProScheduleRule> = [
@@ -888,6 +906,8 @@ test "schedule firing applies engine actions" {
     )
     assert restore_step.fired == 1u64
     assert restore_state.settings.charge_limit == 85u8
+    assert restore_state.last_effective_limit == 85u8
+    assert restore_state.schedule_limit_override.is_none()
 
     // Disabled rules never fire; wrong weekday never fires.
     let off_rules: Vec<clot_pro.ProScheduleRule> = [
@@ -921,7 +941,7 @@ test "sleep emits hold when stop charging when sleeping is enabled" {
     assert runtime_after_write(mut state, write, 0i32).ok
     assert state.last_mode == clot_engine.ChargeModeState.Charging
 
-    let sleep_step = runtime_will_sleep(mut state)
+    let sleep_step = runtime_will_sleep(mut state, false)
     assert state.last_mode == clot_engine.ChargeModeState.Pause
     let .Some(hold) = sleep_step.pending else { assert false; return }
     assert hold.intent_code == INTENT_HOLD
@@ -934,7 +954,7 @@ test "sleep emits hold when stop charging when sleeping is enabled" {
     let off_first = runtime_step(mut off, obs, test_clock(100u64, 0u8, 0u16))
     let .Some(off_write) = off_first.pending else { assert false; return }
     assert runtime_after_write(mut off, off_write, 0i32).ok
-    let off_sleep = runtime_will_sleep(mut off)
+    let off_sleep = runtime_will_sleep(mut off, false)
     assert off.last_mode == clot_engine.ChargeModeState.Charging
     assert off_sleep.pending.is_none()
 }
@@ -958,7 +978,7 @@ test "terminate restores limit and clears transient controls" {
     assert topup_write.target == 100i32
     assert runtime_after_write(mut state, topup_write, 0i32).ok
 
-    let restored = runtime_terminate(mut state, obs)
+    let restored = runtime_terminate(mut state, false)
     assert state.terminated
     assert !state.engine.topup_active
     assert !state.engine.topup_reached_100
@@ -991,7 +1011,7 @@ test "terminate restores limit and clears transient controls" {
     assert discharge_write.intent_code == INTENT_DISCHARGE
     assert discharge_write.target == 30i32
     assert runtime_after_write(mut state2, discharge_write, 0i32).ok
-    let restored2 = runtime_terminate(mut state2, obs)
+    let restored2 = runtime_terminate(mut state2, false)
     assert state2.engine.manual_discharge_target.is_none()
     let .Some(restore2) = restored2 else { assert false; return }
     assert restore2.intent == clot_engine.ChargeIntent.Charge { target: 80u8 }
@@ -1006,7 +1026,7 @@ test "terminate restores limit and clears transient controls" {
     assert state3.last_mode == clot_engine.ChargeModeState.Calibration
     assert clot_engine.CalibrationState.is_active(state3.engine.calibration)
     let _ = cal
-    let restored3 = runtime_terminate(mut state3, obs)
+    let restored3 = runtime_terminate(mut state3, false)
     assert !clot_engine.CalibrationState.is_active(state3.engine.calibration)
     assert state3.engine.calibration.step == clot_engine.CalibrationStep.Aborted
     assert restored3.is_some()
@@ -1478,7 +1498,7 @@ test "C2 observation only startup and observed limit display" {
     assert engine_telemetry(state).mode == MODE_OBSERVING
     let second = runtime_step(mut state, obs, test_clock(110u64, 0u8, 0u16))
     assert second.pending.is_none()
-    let restored = runtime_terminate(mut state, obs)
+    let restored = runtime_terminate(mut state, false)
     assert restored.is_none()
     assert state.terminated
 
@@ -1628,13 +1648,16 @@ test "H9 scheduled limit changes preserve the original saved limit" {
     let obs = test_charging_obs(1000u64, 60u8)
     let set = runtime_step(mut state, obs, test_clock(1000u64, 0u8, 450u16))
     assert set.fired == 1u64
-    assert state.settings.charge_limit == 70u8
+    assert state.settings.charge_limit == 80u8
+    assert !state.settings_dirty
+    assert state.last_effective_limit == 70u8
     assert state.engine.saved_limit == 80u8
     let .Some(w) = set.pending else { assert false; return }
     assert w.target == 70i32
     let restore = runtime_step(mut state, obs, test_clock(1060u64, 0u8, 480u16))
     assert restore.fired == 1u64
     assert state.settings.charge_limit == 80u8
+    assert state.last_effective_limit == 80u8
     assert state.engine.saved_limit == 80u8
     let .Some(w2) = restore.pending else { assert false; return }
     assert w2.target == 80i32
@@ -1653,11 +1676,14 @@ test "H9 scheduled limit changes preserve the original saved limit" {
     test_authorize(mut disable_state)
     let disabled = runtime_step(mut disable_state, obs, test_clock(1000u64, 0u8, 450u16))
     assert disabled.fired == 1u64
-    assert disable_state.settings.charge_limit == 100u8
+    assert disable_state.settings.charge_limit == 80u8
+    assert !disable_state.settings_dirty
+    assert disable_state.last_effective_limit == 100u8
     assert disable_state.engine.saved_limit == 80u8
     let restored = runtime_step(mut disable_state, obs, test_clock(1060u64, 0u8, 480u16))
     assert restored.fired == 1u64
     assert disable_state.settings.charge_limit == 80u8
+    assert disable_state.last_effective_limit == 80u8
     assert disable_state.engine.saved_limit == 80u8
 }
 
@@ -1856,6 +1882,284 @@ test "L3 negative temperature preserved and INT32_MIN is unavailable" {
     let step = runtime_step(mut state, obs, test_clock(100u64, 0u8, 0u16))
     assert state.last_mode == clot_engine.ChargeModeState.Charging
     let _ = step
+}
+
+test "C2 observation blocks auxiliary writes and refreshes observed limit" {
+    let settings = clot_pro.pro_settings_default()
+    settings.magsafe_led_mode = clot_pro.ProLedMode.Green
+    let state = runtime_new(
+        clot_engine.Edition.Pro,
+        test_pro_caps(),
+        settings,
+        test_no_rules(),
+        HELPER_ENABLED,
+    )
+    assert !state.engine.control_authorized
+    assert runtime_led_dirty(state)
+    assert !runtime_writes_allowed(state)
+    assert !runtime_control_authorized(state)
+
+    // Observation-only mode never clears pending LED dirtiness by writing.
+    runtime_apply_action(mut state, UiAction.SetMagSafeLed(clot_pro.ProLedMode.Amber), 0u64)
+    assert runtime_led_dirty(state)
+
+    // Observed macOS limit refreshes from probes and clears when unavailable.
+    runtime_sync_probe_observed_limit(mut state, true, 75u8)
+    assert state.engine.observed_macos_limit == .Some(75u8)
+    assert engine_telemetry(state).effective_limit == 75i32
+    runtime_sync_probe_observed_limit(mut state, false, 75u8)
+    assert state.engine.observed_macos_limit.is_none()
+    assert engine_telemetry(state).effective_limit == 80i32
+    runtime_sync_probe_observed_limit(mut state, true, 0u8)
+    assert state.engine.observed_macos_limit.is_none()
+    runtime_sync_probe_observed_limit(mut state, true, 101u8)
+    assert state.engine.observed_macos_limit.is_none()
+    runtime_sync_probe_observed_limit(mut state, true, 85u8)
+    assert state.engine.observed_macos_limit == .Some(85u8)
+
+    // Explicit authorization unlocks writes; both suspension states re-lock.
+    runtime_apply_action(mut state, UiAction.AuthorizeControl, 0u64)
+    let obs = test_charging_obs(100u64, 70u8)
+    let _ = runtime_step(mut state, obs, test_clock(100u64, 0u8, 0u16))
+    assert runtime_writes_allowed(state)
+    assert runtime_control_authorized(state)
+    runtime_note_uncertain_write(mut state)
+    assert !runtime_writes_allowed(state)
+    let storm = test_runtime_pro(settings)
+    storm.engine.mismatch_storm_suspended = true
+    assert !runtime_writes_allowed(storm)
+
+    // Helper sleep assertions are tracked so termination only releases one
+    // that this session actually acquired.
+    let sleep_state = test_runtime_pro(settings)
+    assert !runtime_helper_sleep_acquired(sleep_state)
+    assert runtime_note_sleep_write_result(mut sleep_state, SLEEP_POLICY_PREVENT_IDLE, 0i32)
+    assert runtime_helper_sleep_acquired(sleep_state)
+    assert runtime_note_sleep_write_result(mut sleep_state, SLEEP_POLICY_ALLOW, 0i32)
+    assert !runtime_helper_sleep_acquired(sleep_state)
+    runtime_note_sleep_policy_applied(mut sleep_state, SLEEP_POLICY_PREVENT_IDLE)
+    runtime_invalidate_applied_controls(mut sleep_state)
+    assert !runtime_helper_sleep_acquired(sleep_state)
+}
+
+test "C3 fallback discharge confirms backend and failed release blocks writes" {
+    let settings = clot_pro.pro_settings_default()
+    let state = test_runtime_pro(settings)
+    runtime_apply_action(mut state, UiAction.ToggleDischarge(30u8), 0u64)
+    let obs = test_charging_obs(100u64, 90u8)
+    let start = runtime_step(mut state, obs, test_clock(100u64, 0u8, 0u16))
+    let .Some(first) = start.pending else { assert false; return }
+    assert first.backend == clot_engine.BackendKind.GoldenGateSMC
+    assert first.intent == clot_engine.ChargeIntent.Discharge { target: 30u8 }
+    let failed = runtime_after_write(mut state, first, -7i32)
+    assert !failed.ok
+    let .Some(second) = failed.next else { assert false; return }
+    assert second.backend == clot_engine.BackendKind.TahoeSMC
+    assert runtime_after_write(mut state, second, 0i32).ok
+    assert state.engine.active_discharge_backend
+        == .Some(clot_engine.BackendKind.TahoeSMC)
+
+    let reached = runtime_step(
+        mut state,
+        test_charging_obs(110u64, 30u8),
+        test_clock(110u64, 0u8, 0u16),
+    )
+    assert reached.release_discharge
+    assert runtime_pending_release_discharge(state)
+
+    // A failed release keeps the obligation and ownership latched, and blocks
+    // follow-up writes through uncertain-write suspension.
+    runtime_note_uncertain_write(mut state)
+    assert runtime_pending_release_discharge(state)
+    assert state.engine.active_discharge_backend
+        == .Some(clot_engine.BackendKind.TahoeSMC)
+    assert state.engine.writes_suspended_uncertain
+    let blocked = runtime_step(
+        mut state,
+        test_charging_obs(120u64, 30u8),
+        test_clock(120u64, 0u8, 0u16),
+    )
+    assert blocked.pending.is_none()
+    assert engine_telemetry(state).mode == MODE_SUSPENDED
+    assert runtime_pending_release_discharge(state)
+
+    runtime_note_discharge_released(mut state)
+    assert !runtime_pending_release_discharge(state)
+    assert state.engine.active_discharge_backend.is_none()
+    assert state.pending_event == clot_engine.EngineEvent.DischargeReleased
+}
+
+test "C4 auxiliary LED and sleep uncertainty suspends writes" {
+    let codes: Vec<i32> = [-20i32, -21i32, -22i32]
+    let settings = clot_pro.pro_settings_default()
+    settings.magsafe_led_mode = clot_pro.ProLedMode.Green
+    for i in 0..codes.len() {
+        if codes.get_cloned(i) is .Some(code) {
+            let led_state = test_runtime_pro(settings)
+            assert runtime_led_dirty(led_state)
+            assert !runtime_note_led_write_result(mut led_state, code)
+            assert led_state.engine.writes_suspended_uncertain
+            assert runtime_led_dirty(led_state)
+            assert led_state.applied_led == 0i32
+            assert engine_telemetry(led_state).mode == MODE_SUSPENDED
+
+            let sleep_state = test_runtime_pro(settings)
+            assert !runtime_note_sleep_write_result(
+                mut sleep_state,
+                SLEEP_POLICY_PREVENT_IDLE,
+                code,
+            )
+            assert sleep_state.engine.writes_suspended_uncertain
+            assert sleep_state.applied_sleep_policy == SLEEP_POLICY_ALLOW
+            assert engine_telemetry(sleep_state).mode == MODE_SUSPENDED
+        }
+    }
+
+    // An ordinary negative failure is not an ambiguous mutation.
+    let normal = test_runtime_pro(settings)
+    assert !runtime_note_led_write_result(mut normal, -7i32)
+    assert !normal.engine.writes_suspended_uncertain
+    assert runtime_led_dirty(normal)
+}
+
+test "H4 fresh apple calibration override blocks sleep and terminate writes" {
+    let settings = clot_pro.pro_settings_default()
+    settings.stop_charging_when_sleeping = true
+    let state = test_runtime_pro(settings)
+    let obs = test_charging_obs(100u64, 70u8)
+    let first = runtime_step(mut state, obs, test_clock(100u64, 0u8, 0u16))
+    let .Some(w) = first.pending else { assert false; return }
+    assert runtime_after_write(mut state, w, 0i32).ok
+    let override_sleep = runtime_will_sleep(mut state, true)
+    assert override_sleep.pending.is_none()
+    assert state.last_deferred == .Some(clot_engine.DeferredReason.AppleCalibrationOverride)
+
+    let normal = test_runtime_pro(settings)
+    let n1 = runtime_step(mut normal, obs, test_clock(100u64, 0u8, 0u16))
+    let .Some(nw) = n1.pending else { assert false; return }
+    assert runtime_after_write(mut normal, nw, 0i32).ok
+    let sleep = runtime_will_sleep(mut normal, false)
+    assert sleep.pending.is_some()
+
+    let term = test_runtime_pro(settings)
+    let t1 = runtime_step(mut term, obs, test_clock(100u64, 0u8, 0u16))
+    let .Some(tw) = t1.pending else { assert false; return }
+    assert runtime_after_write(mut term, tw, 0i32).ok
+    let restored = runtime_terminate(mut term, true)
+    assert restored.is_none()
+    assert term.last_deferred == .Some(clot_engine.DeferredReason.AppleCalibrationOverride)
+
+    let normal_term = test_runtime_pro(settings)
+    let nt1 = runtime_step(mut normal_term, obs, test_clock(100u64, 0u8, 0u16))
+    let .Some(ntw) = nt1.pending else { assert false; return }
+    assert runtime_after_write(mut normal_term, ntw, 0i32).ok
+    assert runtime_terminate(mut normal_term, false).is_some()
+}
+
+test "H9 scheduled disable does not persist across simulated restart" {
+    let settings = clot_pro.pro_settings_default()
+    settings.charge_limit = 80u8
+    let rules: Vec<clot_pro.ProScheduleRule> = [
+        test_rule(0u8, true, 127u8, 7u8, 30u8, clot_pro.ProScheduleAction.DisableLimit),
+    ]
+    let state = runtime_new(
+        clot_engine.Edition.Pro,
+        test_pro_caps(),
+        settings,
+        rules,
+        HELPER_ENABLED,
+    )
+    test_authorize(mut state)
+    let obs = test_charging_obs(1000u64, 70u8)
+    let step = runtime_step(mut state, obs, test_clock(1000u64, 0u8, 450u16))
+    assert step.fired == 1u64
+    assert state.settings.charge_limit == 80u8
+    assert !state.settings_dirty
+    assert state.last_effective_limit == 100u8
+    let .Some(w) = step.pending else { assert false; return }
+    assert w.target == 100i32
+
+    // Persist user settings and reload as a fresh app launch would.
+    let store = defaults_empty()
+    let entries = settings_entries(state.settings)
+    for i in 0..entries.len() {
+        if entries.get_view(i) is .Some(entry) {
+            defaults_set(mut store, entry.key.clone(), entry.value)
+        }
+    }
+    let reloaded = load_settings(store)
+    assert reloaded.charge_limit == 80u8
+    let restarted = runtime_new(
+        clot_engine.Edition.Pro,
+        test_pro_caps(),
+        reloaded,
+        test_no_rules(),
+        HELPER_ENABLED,
+    )
+    test_authorize(mut restarted)
+    let restart_step = runtime_step(mut restarted, obs, test_clock(1100u64, 0u8, 0u16))
+    assert restarted.last_effective_limit == 80u8
+    assert restarted.schedule_limit_override.is_none()
+    let .Some(rw) = restart_step.pending else { assert false; return }
+    assert rw.target == 80i32
+}
+
+test "H12 live connection drop and generation change invalidate caches" {
+    let settings = clot_pro.pro_settings_default()
+    settings.charge_limit = 80u8
+    settings.magsafe_led_mode = clot_pro.ProLedMode.Green
+    let state = test_runtime_pro(settings)
+    let obs = test_charging_obs(100u64, 70u8)
+    let step = runtime_step(mut state, obs, test_clock(100u64, 0u8, 0u16))
+    let .Some(w) = step.pending else { assert false; return }
+    assert runtime_after_write(mut state, w, 0i32).ok
+    assert runtime_note_led_write_result(mut state, 0i32)
+    assert runtime_note_sleep_write_result(mut state, SLEEP_POLICY_PREVENT_IDLE, 0i32)
+    assert !runtime_led_dirty(state)
+    assert state.last_write_ok
+    assert state.caps.helper_connected
+    state.last_client_gen = 1u64
+
+    runtime_sync_connection(mut state, false, 1u64)
+    assert !state.caps.helper_connected
+    assert state.helper_status == HELPER_DISCONNECTED
+    assert !state.last_write_ok
+    assert state.last_write.is_none()
+    assert runtime_led_dirty(state)
+    assert state.applied_sleep_policy == -1i32
+    assert state.refresh_requested
+
+    let conn = test_runtime_pro(settings)
+    conn.last_client_gen = 1u64
+    let c1 = runtime_step(mut conn, obs, test_clock(100u64, 0u8, 0u16))
+    let .Some(cw) = c1.pending else { assert false; return }
+    assert runtime_after_write(mut conn, cw, 0i32).ok
+    assert runtime_note_led_write_result(mut conn, 0i32)
+    assert !runtime_led_dirty(conn)
+    assert conn.last_write_ok
+    runtime_sync_connection(mut conn, true, 2u64)
+    assert conn.last_client_gen == 2u64
+    assert !conn.last_write_ok
+    assert conn.last_write.is_none()
+    assert runtime_led_dirty(conn)
+    assert conn.applied_sleep_policy == -1i32
+
+    let auto = test_runtime_pro(clot_pro.pro_settings_default())
+    auto.last_client_gen = 1u64
+    runtime_note_led_applied(mut auto)
+    assert !runtime_led_dirty(auto)
+    runtime_sync_connection(mut auto, true, 2u64)
+    assert auto.last_client_gen == 2u64
+    assert !runtime_led_dirty(auto)
+
+    let stable = test_runtime_pro(settings)
+    stable.last_client_gen = 5u64
+    let s1 = runtime_step(mut stable, obs, test_clock(100u64, 0u8, 0u16))
+    let .Some(sw) = s1.pending else { assert false; return }
+    assert runtime_after_write(mut stable, sw, 0i32).ok
+    runtime_sync_connection(mut stable, true, 5u64)
+    assert stable.last_write_ok
+    assert !stable.refresh_requested
 }
 
 test "M6 failed LED and sleep writes are not marked applied" {

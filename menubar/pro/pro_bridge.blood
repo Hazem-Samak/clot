@@ -990,6 +990,10 @@ pub struct RuntimeState {
     pub release_discharge_pending: bool,
     pub settings_dirty: bool,
     pub schedules_dirty: bool,
+    pub last_client_gen: u64,
+    pub schedule_limit_override: Option<u8>,
+    pub schedule_sailing_enabled_override: Option<bool>,
+    pub schedule_sailing_delta_override: Option<u8>,
 }
 
 pub fn runtime_new(
@@ -1047,6 +1051,10 @@ pub fn runtime_new(
         release_discharge_pending: false,
         settings_dirty: false,
         schedules_dirty: false,
+        last_client_gen: 0u64,
+        schedule_limit_override: .None,
+        schedule_sailing_enabled_override: .None,
+        schedule_sailing_delta_override: .None,
     }
 }
 
@@ -1055,16 +1063,27 @@ priv fn clear_write_tracking(mut state: RuntimeState) {
     state.last_write_ok = false
 }
 
-priv fn sync_settings_from_config(mut state: RuntimeState, config: clot_engine.EngineConfig) {
-    let changed = config.charge_limit != state.settings.charge_limit
-        || config.sailing_enabled != state.settings.sailing_enabled
-        || config.sailing_delta != state.settings.sailing_delta
-    if changed {
-        state.settings.charge_limit = config.charge_limit
-        state.settings.sailing_enabled = config.sailing_enabled
-        state.settings.sailing_delta = config.sailing_delta
-        state.settings_dirty = true
+priv fn runtime_config(state: RuntimeState) -> clot_engine.EngineConfig {
+    let config = config_from_settings(state.settings, state.edition)
+    match state.schedule_limit_override {
+        .Some(limit) => {
+            config.charge_limit = limit
+        },
+        .None => {},
     }
+    match state.schedule_sailing_enabled_override {
+        .Some(enabled) => {
+            config.sailing_enabled = enabled
+        },
+        .None => {},
+    }
+    match state.schedule_sailing_delta_override {
+        .Some(delta) => {
+            config.sailing_delta = delta
+        },
+        .None => {},
+    }
+    config
 }
 
 pub fn runtime_apply_action(
@@ -1080,6 +1099,9 @@ pub fn runtime_apply_action(
                 state.settings.charge_limit = next
                 state.settings_dirty = true
             }
+            // Explicit user control takes over from any in-memory schedule
+            // override; the saved preference is the new user value.
+            state.schedule_limit_override = .None
             // An explicit slider change is an explicit control change and
             // applies immediately, including while on battery.
             state.pending_event = clot_engine.EngineEvent.ApplyLimitNow(next)
@@ -1128,6 +1150,8 @@ pub fn runtime_apply_action(
             state.settings.sailing_enabled = enabled
             state.settings.sailing_delta = clot_pro.sailing_delta_clamp(delta)
             state.settings_dirty = true
+            state.schedule_sailing_enabled_override = .None
+            state.schedule_sailing_delta_override = .None
             clear_write_tracking(mut state)
         },
         UiAction.SetAutoDischarge(enabled, floor) => {
@@ -1267,6 +1291,62 @@ pub fn runtime_sync_observed_limit(mut state: RuntimeState, observed: u8) {
     }
 }
 
+pub fn runtime_sync_probe_observed_limit(
+    mut state: RuntimeState,
+    enabled: bool,
+    limit: u8,
+) {
+    if enabled && limit >= 20u8 && limit <= 100u8 {
+        runtime_sync_observed_limit(mut state, limit)
+        return
+    }
+    // Disabled or unavailable macOS setting: clear the observed value so the
+    // UI does not mistake a default or stale reading for a real limit.
+    state.engine.observed_macos_limit = .None
+    match state.pending_event {
+        .SyncObservedLimit(_) => {
+            state.pending_event = clot_engine.EngineEvent.None
+        },
+        _ => {},
+    }
+    if !state.engine.control_authorized {
+        state.last_effective_limit = state.settings.charge_limit
+    }
+}
+
+pub fn runtime_writes_allowed(state: RuntimeState) -> bool {
+    state.engine.control_authorized
+        && !state.engine.writes_suspended_uncertain
+        && !state.engine.mismatch_storm_suspended
+}
+
+pub fn runtime_control_authorized(state: RuntimeState) -> bool {
+    state.engine.control_authorized
+}
+
+pub fn runtime_helper_sleep_acquired(state: RuntimeState) -> bool {
+    state.applied_sleep_policy == SLEEP_POLICY_PREVENT_IDLE
+}
+
+pub fn runtime_sync_connection(mut state: RuntimeState, connected: bool, generation: u64) {
+    if !connected && state.caps.helper_connected {
+        state.caps.helper_connected = false
+        state.helper_status =
+            helper_status_from_registration(state.helper_registration, false)
+        clear_write_tracking(mut state)
+        runtime_invalidate_applied_controls(mut state)
+        state.refresh_requested = true
+    }
+    if generation != state.last_client_gen {
+        state.last_client_gen = generation
+        clear_write_tracking(mut state)
+        if state.settings.magsafe_led_mode != clot_pro.ProLedMode.Auto {
+            state.led_dirty = true
+        }
+        state.applied_sleep_policy = -1i32
+    }
+}
+
 pub fn runtime_note_helper_registration(mut state: RuntimeState, registration: i32) {
     state.helper_registration = registration
     state.helper_status =
@@ -1321,6 +1401,9 @@ pub fn runtime_note_led_write_result(mut state: RuntimeState, rc: i32) -> bool {
         runtime_note_led_applied(mut state)
         return true
     }
+    if rc == -20i32 || rc == -21i32 || rc == -22i32 {
+        runtime_note_uncertain_write(mut state)
+    }
     false
 }
 
@@ -1336,6 +1419,9 @@ pub fn runtime_note_sleep_write_result(
     if rc >= 0i32 {
         runtime_note_sleep_policy_applied(mut state, policy)
         return true
+    }
+    if rc == -20i32 || rc == -21i32 || rc == -22i32 {
+        runtime_note_uncertain_write(mut state)
     }
     false
 }
@@ -1378,6 +1464,10 @@ pub fn runtime_needs_helper_reprobe(state: RuntimeState) -> bool {
     state.helper_registration == 1i32 && !state.caps.helper_connected
 }
 
+pub fn runtime_pending_release_discharge(state: RuntimeState) -> bool {
+    state.release_discharge_pending
+}
+
 pub fn runtime_take_release_discharge(mut state: RuntimeState) -> bool {
     let pending = state.release_discharge_pending
     state.release_discharge_pending = false
@@ -1385,6 +1475,7 @@ pub fn runtime_take_release_discharge(mut state: RuntimeState) -> bool {
 }
 
 pub fn runtime_note_discharge_released(mut state: RuntimeState) {
+    state.release_discharge_pending = false
     state.engine.active_discharge_backend = .None
     if state.pending_event == clot_engine.EngineEvent.None {
         state.pending_event = clot_engine.EngineEvent.DischargeReleased
@@ -1496,7 +1587,7 @@ pub fn runtime_step(
         }
     }
 
-    state.config = config_from_settings(state.settings, state.edition)
+    state.config = runtime_config(state)
     let event = state.pending_event
     state.pending_event = clot_engine.EngineEvent.None
 
@@ -1506,9 +1597,32 @@ pub fn runtime_step(
     let last_outcome: Option<clot_engine.StepOutcome> = .None
     let release_discharge = false
     let release_backend: Option<clot_engine.BackendKind> = .None
+    let schedule_set_limit = false
+    let schedule_restore_limit = false
+    let schedule_sailing = false
 
     for i in 0..fired_actions.len() {
         if fired_actions.get_cloned(i) is .Some(action) {
+            match action {
+                .SetLimit(_) => {
+                    schedule_set_limit = true
+                    schedule_restore_limit = false
+                },
+                .DisableChargeLimit => {
+                    schedule_set_limit = true
+                    schedule_restore_limit = false
+                },
+                .StartSailing(_, _) => {
+                    schedule_set_limit = true
+                    schedule_restore_limit = false
+                    schedule_sailing = true
+                },
+                .RestoreLimit => {
+                    schedule_restore_limit = true
+                    schedule_set_limit = false
+                },
+                _ => {},
+            }
             let outcome = clot_engine.engine_step(
                 engine.clone(),
                 config,
@@ -1576,8 +1690,16 @@ pub fn runtime_step(
 
     state.engine = out_engine
     state.config = out_config
-    if fired_count > 0u64 {
-        sync_settings_from_config(mut state, out_config)
+    // H9: scheduled overrides stay in memory for this session only. They never
+    // overwrite the user's persisted settings preference.
+    if schedule_restore_limit {
+        state.schedule_limit_override = .None
+    } else if schedule_set_limit {
+        state.schedule_limit_override = .Some(out_config.charge_limit)
+    }
+    if schedule_sailing {
+        state.schedule_sailing_enabled_override = .Some(out_config.sailing_enabled)
+        state.schedule_sailing_delta_override = .Some(out_config.sailing_delta)
     }
     state.last_mode = out_state
     state.last_deferred = out_deferred
@@ -1701,7 +1823,7 @@ pub fn runtime_step(
             clear_write_tracking(mut state)
         },
     }
-    state.release_discharge_pending = release_discharge
+    state.release_discharge_pending = state.release_discharge_pending || release_discharge
     StepResult {
         pending,
         fired: fired_count,
@@ -1724,6 +1846,14 @@ pub fn runtime_after_write(
         })
         state.last_write_ok = true
         state.active_backend = .Some(write.backend)
+        // C3: the backend that actually accepted the discharge owns the latch,
+        // including when fallback moved the write off the first candidate.
+        match write.intent {
+            .Discharge { target: _ } => {
+                state.engine.active_discharge_backend = .Some(write.backend)
+            },
+            _ => {},
+        }
         WriteResult { ok: true, next: .None, rc }
     } else if rc == -20i32 || rc == -21i32 || rc == -22i32 {
         // C4: partial mutation, uncertain readback/timeout or failed restore.
@@ -1788,7 +1918,7 @@ pub fn runtime_after_write(
     }
 }
 
-pub fn runtime_will_sleep(mut state: RuntimeState) -> StepResult {
+pub fn runtime_will_sleep(mut state: RuntimeState, apple_override: bool) -> StepResult {
     if state.terminated {
         return StepResult {
             pending: .None,
@@ -1798,20 +1928,23 @@ pub fn runtime_will_sleep(mut state: RuntimeState) -> StepResult {
         }
     }
     let obs = state.last_obs
+    obs.apple_calibration_override = apple_override
     state.pending_event = clot_engine.EngineEvent.WillSleep
     runtime_step(mut state, obs, invalid_clock())
 }
 
 pub fn runtime_terminate(
     mut state: RuntimeState,
-    obs: clot_engine.BatteryObservation,
+    apple_override: bool,
 ) -> Option<PendingWrite> {
+    let obs = state.last_obs
+    obs.apple_calibration_override = apple_override
     state.terminated = true
     state.pending_event = clot_engine.EngineEvent.None
     // Retry every eligible backend once for the restored limit; the native
     // apply loop re-resolves through failures in exact order.
     state.attempts = clot_engine.BackendAttemptTable.succeed_all()
-    state.config = config_from_settings(state.settings, state.edition)
+    state.config = runtime_config(state)
     let outcome = clot_engine.on_terminate(
         state.engine.clone(),
         state.config,
@@ -1829,7 +1962,7 @@ pub fn runtime_terminate(
     let out_release = outcome.release_discharge
 
     state.engine = out_engine
-    state.release_discharge_pending = out_release
+    state.release_discharge_pending = state.release_discharge_pending || out_release
     state.last_mode = out_state
     state.last_deferred = out_deferred
     state.last_effective_limit = out_effective

@@ -17,7 +17,7 @@
 #define CLOT_PRO_HELPER_RESET_NOTIFICATION "local.clot.pro.helper.reset"
 #define CLOT_PRO_MCL_DOMAIN "com.apple.smartcharging.topoffprotection"
 #define CLOT_PRO_MCL_NOTIFICATION "com.apple.smartcharging.defaultschanged"
-#define CLOT_PRO_HELPER_VERSION 1
+#define CLOT_PRO_HELPER_VERSION 2
 
 // Abstract charging intent (matches the RE report raw intent byte model).
 enum {

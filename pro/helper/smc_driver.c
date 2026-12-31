@@ -42,10 +42,16 @@ int clot_smc_key_format_valid(uint32_t key, uint32_t type, uint32_t size) {
 
     if (key == CLOT_SMC_KEY('b', 'f', 'D', '0') ||
         key == CLOT_SMC_KEY('b', 'f', 'E', '0')) {
-        return (size == 1 || size == 2) &&
-                       (is_ui8 || is_ui16 || is_hex)
-                   ? 1
-                   : 0;
+        if (is_ui8 && size == 1) {
+            return 1;
+        }
+        if (is_ui16 && size == 2) {
+            return 1;
+        }
+        if (is_hex && (size == 1 || size == 2)) {
+            return 1;
+        }
+        return 0;
     }
     if (key == CLOT_SMC_KEY('b', 'f', 'F', '0') ||
         key == CLOT_SMC_KEY('C', 'H', '0', 'B') ||
@@ -330,15 +336,25 @@ int clot_smc_write_raw(ClotSmcContext *ctx, uint32_t key,
             return CLOT_SMC_ERR_CAPTURE_FAILED;
         }
         entry.size = saved_size;
+        entry.data_type = saved_type;
         ctx->reset_entries[ctx->reset_count] = entry;
         ctx->reset_count += 1;
         added_entry = 1;
     }
 
     int write_rc = clot_smc_write_no_capture(ctx, key, bytes, size);
-    if (write_rc != CLOT_SMC_OK && added_entry) {
-        // The write did not take effect; do not retain a spurious entry.
-        clot_smc_remove_reset_entry(ctx, key);
+    if (write_rc != CLOT_SMC_OK) {
+        if (write_rc == CLOT_SMC_ERR_TRANSPORT ||
+            write_rc == CLOT_SMC_ERR_RESULT ||
+            write_rc == CLOT_SMC_ERR_INVALID_RESPONSE) {
+            // The write may have reached the SMC: keep the captured original
+            // bytes in the reset table and report the outcome as uncertain.
+            return CLOT_SMC_ERR_UNCERTAIN;
+        }
+        if (added_entry) {
+            // Pre-transport validation failure; no write was attempted.
+            clot_smc_remove_reset_entry(ctx, key);
+        }
     }
     return write_rc;
 }
@@ -370,7 +386,8 @@ int clot_smc_restore_all(ClotSmcContext *ctx) {
             uint32_t read_type = 0;
             int read_rc = clot_smc_read_raw(ctx, entry->key, read_bytes,
                                             &read_size, &read_type);
-            if (read_rc == CLOT_SMC_OK && read_size == entry->size &&
+            if (read_rc == CLOT_SMC_OK && read_type == entry->data_type &&
+                read_size == entry->size &&
                 memcmp(read_bytes, entry->bytes, entry->size) == 0) {
                 ok = 1;
             }
@@ -408,60 +425,38 @@ int clot_smc_release_discharge(ClotSmcContext *ctx) {
     if (!ctx) {
         return CLOT_SMC_ERR_INVALID_ARGUMENT;
     }
-    int open_rc = clot_smc_open(ctx);
-    if (open_rc != CLOT_SMC_OK) {
-        return open_rc;
-    }
     const uint32_t keys[3] = {
         CLOT_SMC_KEY('C', 'H', '0', 'I'),
         CLOT_SMC_KEY('C', 'H', 'I', 'E'),
         CLOT_SMC_KEY('b', 'f', 'F', '0'),
     };
-    int first_error = CLOT_SMC_OK;
+    int any_captured = 0;
     size_t i = 0;
+    while (i < 3) {
+        if (clot_smc_find_reset(ctx, keys[i])) {
+            any_captured = 1;
+        }
+        i += 1;
+    }
+    if (!any_captured) {
+        // Never write uncaptured keys on release.
+        return CLOT_SMC_OK;
+    }
+    int open_rc = clot_smc_open(ctx);
+    if (open_rc != CLOT_SMC_OK) {
+        return open_rc;
+    }
+    int first_error = CLOT_SMC_OK;
+    i = 0;
     while (i < 3) {
         uint32_t key = keys[i];
         ClotSmcResetEntry *entry = clot_smc_find_reset(ctx, key);
-        if (!entry && key == CLOT_SMC_KEY('b', 'f', 'F', '0')) {
-            // bfF0 is only released when it was captured for discharge.
+        if (!entry) {
             i += 1;
             continue;
         }
-        uint8_t target[CLOT_SMC_MAX_DATA_BYTES];
-        memset(target, 0, sizeof(target));
-        uint32_t target_size = 0;
-        if (entry) {
-            memcpy(target, entry->bytes, entry->size);
-            target_size = entry->size;
-        } else {
-            uint8_t current[CLOT_SMC_MAX_DATA_BYTES];
-            uint32_t current_size = 0;
-            uint32_t current_type = 0;
-            int read_rc = clot_smc_read_raw(ctx, key, current, &current_size,
-                                            &current_type);
-            if (read_rc != CLOT_SMC_OK) {
-                if (read_rc == CLOT_SMC_ERR_RESULT) {
-                    // Key is not present on this backend.
-                    i += 1;
-                    continue;
-                }
-                if (first_error == CLOT_SMC_OK) {
-                    first_error = read_rc;
-                }
-                i += 1;
-                continue;
-            }
-            if (!clot_smc_key_format_valid(key, current_type, current_size)) {
-                if (first_error == CLOT_SMC_OK) {
-                    first_error = CLOT_SMC_ERR_UNSUPPORTED_SIZE;
-                }
-                i += 1;
-                continue;
-            }
-            target_size = current_size;
-        }
-        int write_rc =
-            clot_smc_write_no_capture(ctx, key, target, target_size);
+        int write_rc = clot_smc_write_no_capture(ctx, key, entry->bytes,
+                                                 entry->size);
         if (write_rc != CLOT_SMC_OK) {
             if (first_error == CLOT_SMC_OK) {
                 first_error = write_rc;
@@ -474,17 +469,16 @@ int clot_smc_release_discharge(ClotSmcContext *ctx) {
         uint32_t verify_type = 0;
         int read_rc = clot_smc_read_raw(ctx, key, verify, &verify_size,
                                         &verify_type);
-        if (read_rc != CLOT_SMC_OK || verify_size != target_size ||
-            memcmp(verify, target, target_size) != 0) {
+        if (read_rc != CLOT_SMC_OK || verify_type != entry->data_type ||
+            verify_size != entry->size ||
+            memcmp(verify, entry->bytes, entry->size) != 0) {
             if (first_error == CLOT_SMC_OK) {
                 first_error = CLOT_SMC_ERR_UNCERTAIN;
             }
             i += 1;
             continue;
         }
-        if (entry) {
-            clot_smc_remove_reset_entry(ctx, key);
-        }
+        clot_smc_remove_reset_entry(ctx, key);
         i += 1;
     }
     return first_error;
@@ -541,8 +535,8 @@ static int clot_smc_write_int(ClotSmcContext *ctx, uint32_t key, int value) {
     uint32_t verify_type = 0;
     int read_rc = clot_smc_read_raw(ctx, key, verify, &verify_size,
                                     &verify_type);
-    if (read_rc != CLOT_SMC_OK || verify_size != size ||
-        memcmp(verify, bytes, size) != 0) {
+    if (read_rc != CLOT_SMC_OK || verify_type != type ||
+        verify_size != size || memcmp(verify, bytes, size) != 0) {
         return CLOT_SMC_ERR_UNCERTAIN;
     }
     return CLOT_SMC_OK;
@@ -642,7 +636,9 @@ static void clot_smc_rollback_written(ClotSmcContext *ctx,
                 uint32_t verify_type = 0;
                 int read_rc = clot_smc_read_raw(ctx, key, verify,
                                                 &verify_size, &verify_type);
-                if (read_rc == CLOT_SMC_OK && verify_size == size &&
+                if (read_rc == CLOT_SMC_OK &&
+                    verify_type == entry->data_type &&
+                    verify_size == size &&
                     memcmp(verify, bytes, size) == 0) {
                     clot_smc_remove_reset_entry(ctx, key);
                 }

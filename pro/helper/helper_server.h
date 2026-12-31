@@ -39,15 +39,17 @@ void clot_helper_context_init_with_ops(ClotHelperContext *ctx, ClotSmcOps smc_op
                                        int macos_major);
 
 // Pure peer authorization policy. A valid code signature (code_valid != 0)
-// and the expected bundle identifier are always required. When the helper
-// carries a Team ID, the client must carry the same non-empty Team ID. When
-// the helper is ad-hoc (empty helper_team), the client executable must be the
-// exact sibling .../Contents/MacOS/Clot of .../Contents/MacOS/ClotProHelper
-// inside the same non-empty .app bundle prefix.
+// and the expected bundle identifier are always required. A helper is either
+// signed with a non-empty Team ID (helper_is_adhoc == 0), in which case the
+// client must carry the exact same non-empty Team ID, or explicitly ad-hoc
+// (helper_is_adhoc == 1 with an empty helper_team), in which case the client
+// executable must be the exact sibling .../Contents/MacOS/Clot of
+// .../Contents/MacOS/ClotProHelper inside the same non-empty .app bundle
+// prefix. Every other combination fails closed.
 int clot_helper_peer_authorized(const char *identifier,
                                 const char *client_team,
-                                const char *helper_team, int code_valid,
-                                const char *client_path,
+                                const char *helper_team, int helper_is_adhoc,
+                                int code_valid, const char *client_path,
                                 const char *helper_path);
 
 // Production peer verification via the client's XPC audit token. Enforces

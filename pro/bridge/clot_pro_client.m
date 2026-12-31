@@ -6,11 +6,18 @@
 #import <CoreFoundation/CoreFoundation.h>
 #import <ServiceManagement/ServiceManagement.h>
 #import <xpc/xpc.h>
+#include <limits.h>
 #include <pthread.h>
 #include <string.h>
 #include <time.h>
 
 #define CLOT_PRO_RECONNECT_BACKOFF_MS 5000ull
+
+// Internal transport result: the request never reached
+// xpc_connection_send_message_with_reply, so no mutation could occur.
+// Distinct from post-submission transport failures, which are uncertain
+// for mutating operations.
+#define CLOT_PRO_SEND_NOT_SUBMITTED (-407)
 
 typedef struct {
     ClotProTransportOps ops;
@@ -23,6 +30,7 @@ typedef struct {
     int magsafe_led;
     int has_attempted;
     uint64_t last_attempt_ms;
+    uint64_t generation;
 } ClotProClient;
 
 static ClotProClient g_client;
@@ -165,7 +173,7 @@ static int clot_pro_prod_send_request(void *ctx, NSDictionary *request,
     pthread_mutex_lock(&g_xpc_lock);
     if (!g_xpc_conn || g_xpc_invalidated) {
         pthread_mutex_unlock(&g_xpc_lock);
-        return CLOT_PRO_ERR_TRANSPORT;
+        return CLOT_PRO_SEND_NOT_SUBMITTED;
     }
     xpc_connection_t connection = g_xpc_conn;
     uint64_t gen = g_xpc_gen;
@@ -173,9 +181,12 @@ static int clot_pro_prod_send_request(void *ctx, NSDictionary *request,
 
     xpc_object_t message = clot_pro_xpc_from_dict(request);
     if (!message) {
-        return CLOT_PRO_ERR_TRANSPORT;
+        return CLOT_PRO_SEND_NOT_SUBMITTED;
     }
     dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
+    if (!semaphore) {
+        return CLOT_PRO_SEND_NOT_SUBMITTED;
+    }
     __block NSMutableDictionary *response = nil;
     xpc_connection_send_message_with_reply(
         connection, message,
@@ -360,7 +371,11 @@ static void clot_pro_client_mark_disconnected(ClotProClient *client,
 
 static int clot_pro_client_send_raw(ClotProClient *client,
                                     NSDictionary *request,
-                                    NSMutableDictionary *reply) {
+                                    NSMutableDictionary *reply,
+                                    int *out_submitted) {
+    if (out_submitted) {
+        *out_submitted = 0;
+    }
     if (!client->ops.send_request) {
         return CLOT_PRO_ERR_TRANSPORT;
     }
@@ -369,44 +384,69 @@ static int clot_pro_client_send_raw(ClotProClient *client,
     if (rc != 0) {
         uint64_t now = clot_pro_client_now_ms(client);
         clot_pro_client_mark_disconnected(client, now);
+        if (rc == CLOT_PRO_SEND_NOT_SUBMITTED) {
+            // The request was never handed to the transport, so no remote
+            // mutation could have occurred.
+            return CLOT_PRO_ERR_TRANSPORT;
+        }
+        if (out_submitted) {
+            *out_submitted = 1;
+        }
         if (rc == CLOT_PRO_ERR_TIMEOUT) {
             return CLOT_PRO_ERR_TIMEOUT;
         }
+        if (rc == CLOT_PRO_ERR_UNCERTAIN) {
+            return CLOT_PRO_ERR_UNCERTAIN;
+        }
         return CLOT_PRO_ERR_TRANSPORT;
+    }
+    if (out_submitted) {
+        *out_submitted = 1;
     }
     return CLOT_PRO_OK;
 }
 
-static int clot_pro_client_reply_error(NSMutableDictionary *reply) {
-    id value = reply[@CLOT_XPC_KEY_ERROR];
-    if (![value isKindOfClass:[NSNumber class]]) {
-        return CLOT_PRO_ERR_TRANSPORT;
+// Exact integer decoding for XPC replies: reject non-numbers, floats and
+// values outside the int range instead of silently truncating via intValue.
+static int clot_pro_dict_exact_int(NSDictionary *dict, NSString *key,
+                                   int *out_value) {
+    if (!dict || !key || !out_value) {
+        return 0;
     }
-    return [(NSNumber *)value intValue];
+    id value = dict[key];
+    if (![value isKindOfClass:[NSNumber class]]) {
+        return 0;
+    }
+    if (CFNumberIsFloatType((__bridge CFNumberRef)value)) {
+        return 0;
+    }
+    long long raw = [(NSNumber *)value longLongValue];
+    if (raw < INT_MIN || raw > INT_MAX) {
+        return 0;
+    }
+    *out_value = (int)raw;
+    return 1;
 }
 
-static int clot_pro_reply_int(NSDictionary *reply, NSString *key,
-                              int *out_value) {
-    if (!reply || !key || !out_value) {
+// Helper error codes are zero (success) or negative. Returns 1 only when
+// the reply carries a cleanly decoded valid helper error code.
+static int clot_pro_client_decode_error(NSDictionary *reply,
+                                        int *out_error) {
+    int value = 0;
+    if (!clot_pro_dict_exact_int(reply, @CLOT_XPC_KEY_ERROR, &value)) {
         return 0;
     }
-    id value = reply[key];
-    if (![value isKindOfClass:[NSNumber class]]) {
+    if (value > 0) {
         return 0;
     }
-    NSNumber *number = (NSNumber *)value;
-    const char *type = number.objCType;
-    if (type && (type[0] == 'f' || type[0] == 'd')) {
-        return 0;
-    }
-    *out_value = [number intValue];
+    *out_error = value;
     return 1;
 }
 
 static int clot_pro_reply_flag(NSDictionary *reply, NSString *key,
                                int *out_value) {
     int value = 0;
-    if (!clot_pro_reply_int(reply, key, &value)) {
+    if (!clot_pro_dict_exact_int(reply, key, &value)) {
         return 0;
     }
     if (value != 0 && value != 1) {
@@ -462,17 +502,17 @@ static int clot_pro_client_ensure_connected(ClotProClient *client) {
 
     NSMutableDictionary *reply = [NSMutableDictionary dictionary];
     int handshake_rc = clot_pro_client_send_raw(
-        client, @{@CLOT_XPC_KEY_OP : @CLOT_XPC_OP_HANDSHAKE}, reply);
+        client, @{@CLOT_XPC_KEY_OP : @CLOT_XPC_OP_HANDSHAKE}, reply, NULL);
     if (handshake_rc != CLOT_PRO_OK) {
         return CLOT_PRO_ERR_HANDSHAKE;
     }
-    int error = clot_pro_client_reply_error(reply);
-    if (error != 0) {
+    int error = 0;
+    if (!clot_pro_client_decode_error(reply, &error) || error != 0) {
         clot_pro_client_mark_disconnected(client, now);
         return CLOT_PRO_ERR_HANDSHAKE;
     }
     int version = 0;
-    if (!clot_pro_reply_int(reply, @CLOT_XPC_KEY_VERSION, &version) ||
+    if (!clot_pro_dict_exact_int(reply, @CLOT_XPC_KEY_VERSION, &version) ||
         version != CLOT_PRO_HELPER_VERSION) {
         clot_pro_client_mark_disconnected(client, now);
         return CLOT_PRO_ERR_HANDSHAKE;
@@ -497,6 +537,7 @@ static int clot_pro_client_ensure_connected(ClotProClient *client) {
     client->magsafe_led = magsafe_led;
     client->connected = 1;
     client->handshake_done = 1;
+    client->generation += 1;
     return CLOT_PRO_OK;
 }
 
@@ -507,17 +548,21 @@ static int32_t clot_pro_client_send_op(ClotProClient *client,
     if (rc != CLOT_PRO_OK) {
         return rc;
     }
-    rc = clot_pro_client_send_raw(client, request, reply);
-    if (rc == CLOT_PRO_ERR_TIMEOUT) {
-        if (clot_pro_op_is_mutating(request[@CLOT_XPC_KEY_OP])) {
+    int mutating = clot_pro_op_is_mutating(request[@CLOT_XPC_KEY_OP]);
+    int submitted = 0;
+    rc = clot_pro_client_send_raw(client, request, reply, &submitted);
+    if (rc != CLOT_PRO_OK) {
+        if (mutating && submitted) {
             return CLOT_PRO_ERR_UNCERTAIN;
         }
-        return CLOT_PRO_ERR_TIMEOUT;
-    }
-    if (rc != CLOT_PRO_OK) {
         return rc;
     }
-    return clot_pro_client_reply_error(reply);
+    int helper_error = 0;
+    if (!clot_pro_client_decode_error(reply, &helper_error)) {
+        // Malformed/missing/out-of-range error field after submission.
+        return mutating ? CLOT_PRO_ERR_UNCERTAIN : CLOT_PRO_ERR_TRANSPORT;
+    }
+    return helper_error;
 }
 
 // ---------------------------------------------------------------------------
@@ -706,11 +751,38 @@ int32_t clot_pro_client_reconnect(void) {
     if (ops.disconnect) {
         ops.disconnect(ops.ctx);
     }
+    uint64_t generation = g_client.generation;
     memset(&g_client, 0, sizeof(g_client));
     g_client.ops = ops;
+    g_client.generation = generation;
     int32_t rc = clot_pro_client_ensure_connected(&g_client);
     pthread_mutex_unlock(&g_client_lock);
     return rc;
+}
+
+int32_t clot_pro_client_is_connected(void) {
+    pthread_mutex_lock(&g_client_lock);
+    clot_pro_client_ensure_init_locked();
+    pthread_mutex_lock(&g_xpc_lock);
+    int xpc_invalidated = g_xpc_invalidated;
+    pthread_mutex_unlock(&g_xpc_lock);
+    int connected = 0;
+    if (g_client.connected && !xpc_invalidated) {
+        if (!g_client.ops.is_connected ||
+            g_client.ops.is_connected(g_client.ops.ctx)) {
+            connected = 1;
+        }
+    }
+    pthread_mutex_unlock(&g_client_lock);
+    return connected;
+}
+
+uint64_t clot_pro_client_generation(void) {
+    pthread_mutex_lock(&g_client_lock);
+    clot_pro_client_ensure_init_locked();
+    uint64_t generation = g_client.generation;
+    pthread_mutex_unlock(&g_client_lock);
+    return generation;
 }
 
 int32_t clot_pro_release_discharge(void) {

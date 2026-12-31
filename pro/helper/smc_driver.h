@@ -118,6 +118,7 @@ typedef struct {
 typedef struct {
     uint32_t key;
     uint32_t size;
+    uint32_t data_type;
     uint8_t bytes[CLOT_SMC_MAX_DATA_BYTES];
 } ClotSmcResetEntry;
 
@@ -149,10 +150,12 @@ int clot_smc_write_raw(ClotSmcContext *ctx, uint32_t key,
 // CLOT_SMC_ERR_RESTORE_FAILED if any entry could not be restored/verified.
 int clot_smc_restore_all(ClotSmcContext *ctx);
 
-// Explicitly releases active discharge keys (CH0I, CHIE and bfF0 when it was
-// captured) back to their saved reset bytes (or zero when not captured),
-// verifies each via readback, and removes verified reset entries. This is
-// permitted on macOS 27+ even though normal Tahoe writes are restricted.
+// Explicitly releases discharge keys (CH0I, CHIE and bfF0) only when they are
+// present in the reset table (captured and modified by this helper session):
+// restores each captured key's saved bytes, verifies each via readback
+// including data type, and removes verified reset entries. Uncaptured keys
+// are never written. This is permitted on macOS 27+ even though normal Tahoe
+// writes are restricted.
 int clot_smc_release_discharge(ClotSmcContext *ctx);
 
 // Per-key SMC type/size metadata validation. Returns 1 when the key's

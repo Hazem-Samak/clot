@@ -362,6 +362,7 @@ int clot_prefs_apply_mcl(ClotPrefsContext *ctx, int intent, int target,
     int rc = CLOT_PREFS_OK;
     int is_off = 0;
     int effective = 0;
+    int mutated = 0;
 
     if (intent == CLOT_INTENT_OFF) {
         is_off = 1;
@@ -372,15 +373,16 @@ int clot_prefs_apply_mcl(ClotPrefsContext *ctx, int intent, int target,
         if (rc != CLOT_PREFS_OK) {
             return rc;
         }
+        mutated = 1;
         CFPropertyListRef state = clot_prefs_make_int(0);
         if (!state) {
-            return CLOT_PREFS_ERR_WRITE;
+            return CLOT_PREFS_ERR_PARTIAL_MUTATION;
         }
         rc = clot_prefs_write_key_locked(ctx, CLOT_PRO_MCL_DOMAIN,
                                          "MCLFeatureState", state);
         CFRelease(state);
         if (rc != CLOT_PREFS_OK) {
-            return rc;
+            return CLOT_PREFS_ERR_PARTIAL_MUTATION;
         }
     } else {
         if (intent != CLOT_INTENT_CHARGE && intent != CLOT_INTENT_HOLD &&
@@ -403,31 +405,35 @@ int clot_prefs_apply_mcl(ClotPrefsContext *ctx, int intent, int target,
         if (rc != CLOT_PREFS_OK) {
             return rc;
         }
+        mutated = 1;
         CFPropertyListRef limit_value = clot_prefs_make_int(effective);
         if (!limit_value) {
-            return CLOT_PREFS_ERR_WRITE;
+            return CLOT_PREFS_ERR_PARTIAL_MUTATION;
         }
         rc = clot_prefs_write_key_locked(ctx, CLOT_PRO_MCL_DOMAIN,
                                          "mclLimitValue", limit_value);
         CFRelease(limit_value);
         if (rc != CLOT_PREFS_OK) {
-            return rc;
+            return CLOT_PREFS_ERR_PARTIAL_MUTATION;
         }
         CFPropertyListRef state = clot_prefs_make_int(1);
         if (!state) {
-            return CLOT_PREFS_ERR_WRITE;
+            return CLOT_PREFS_ERR_PARTIAL_MUTATION;
         }
         rc = clot_prefs_write_key_locked(ctx, CLOT_PRO_MCL_DOMAIN,
                                          "MCLFeatureState", state);
         CFRelease(state);
         if (rc != CLOT_PREFS_OK) {
-            return rc;
+            return CLOT_PREFS_ERR_PARTIAL_MUTATION;
         }
+    }
+    if (!mutated) {
+        return CLOT_PREFS_ERR_PARTIAL_MUTATION;
     }
 
     rc = clot_prefs_synchronize_locked(ctx, CLOT_PRO_MCL_DOMAIN);
     if (rc != CLOT_PREFS_OK) {
-        return rc;
+        return CLOT_PREFS_ERR_UNCERTAIN;
     }
 
     // RE report 6.4: readback is retried up to three attempts.
@@ -459,5 +465,5 @@ int clot_prefs_apply_mcl(ClotPrefsContext *ctx, int intent, int target,
         }
         attempt += 1;
     }
-    return CLOT_PREFS_ERR_READBACK_MISMATCH;
+    return CLOT_PREFS_ERR_UNCERTAIN;
 }
