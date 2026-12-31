@@ -1,28 +1,56 @@
 # Clot roadmap
 
-Keep Monitor small and read-only. Build Preview into a free, private,
-standalone battery manager. See the [feature guide](../menubar/README.md)
-and [charging capability table](charge-management.md) for what ships.
+The table defines the Preview milestones. The [feature guide](../menubar/README.md)
+and [charging capability table](charge-management.md) describe what works today.
+Monitor stays lightweight and read-only.
 
-## Next decisions
+## Preview milestones
 
-1. **Reliable charge control.** Validate [verification and recovery on both power sources](testing.md#supervised-charge-review)
-   before widening the guarded AC change. The [75% trial](charge-management.md#monitoring-75)
-   showed cutoff and manual recovery on one Mac. Validate Preview monitoring
-   separately. Setting 75% in the app still needs a safe authorization path,
-   crash recovery and repeatable independent checks. No automatic restore.
-2. **Useful automation.** Keep guided sessions usable while investigating
-   ownership, cancellation and OS-enforced expiry for a true one-time Top Up,
-   pause/resume, thermal intervention and bounded discharge. Tie simulations
-   to a concrete integration decision. Preserve manual controls when capability
-   is uncertain.
-3. **Daily use.** Evaluate Power Flow overhead, session timing, reminder
-   delivery, sleep/wake, accessibility and a full 24-hour stability window.
-   Record missed observations. See [idle wakeups](idle-wakeups.md).
-4. **Compatibility.** Expand the [evidence matrix](compatibility-security.md)
-   and obtain an independent security review before broader support claims.
+| Target | Milestone | Observable result required | Evidence |
+| --- | --- | --- | --- |
+| 0.13.0 | Reliable Charge Control | Preview uses the controller to apply a confirmed limit, checks it independently, and recovers safely after interruption without repeating a write or overriding an outside edit. | Open |
+| 0.14.0 | Sailing Mode | With power connected and the user's consent, charging stops at the upper threshold and resumes at the lower one. Cancelling ends control safely. | Open |
+| 0.15.0 | Heat Protection | Charging pauses when the selected temperature is exceeded and resumes only after verified cooling when other limits allow it. Missing readings cannot trigger a resume. | Open |
+| 0.16.0 | Top Up & Discharge | A one-time full charge expires and preserves the user's limit. Controlled discharge on AC stops at the chosen reserve. Both modes support cancellation and safe interruption. | Open |
+| 0.17.0 | Smart Scheduling | An enabled routine controls charging toward a departure target, handles sleep and missed starts, and yields to cancellation, manual changes and heat protection. | Open |
+| 0.18.0 | Performance & Polish | Measured memory and energy use meet agreed budgets over a 24-hour run. Core flows pass keyboard, VoiceOver and layout checks. | Open |
+| 1.0.0 | Stable Release | Reliability and recovery checks pass on the declared support matrix, security review is complete and a clean [source distribution](release.md) builds and runs as documented. | Open |
 
-Use [offline verification](testing.md) during development. Arrange physical
-sessions separately. Distribution remains [source only](release.md).
-Completed work lives in Git history; [archived trials](archive/README.md)
+The existing Preview version **0.14.0** predates these acceptance checks.
+Charge reviews are partly implemented. Sailing is manual, heat monitoring
+warns, Top Up and Discharge give instructions, and schedules start guides.
+Use the build number for interim work. Advancing the version requires
+evidence for every target through it.
+
+## Current work
+
+Start with the missing controller integration. Trace one authorized action
+from Preview through the controller to an independent observation. Test
+cancellation, interrupted requests and outside edits through the same path
+with offline services. A failure must leave the user in control. The
+[75% trial](charge-management.md#monitoring-75) used a separate writer;
+Preview can monitor that setting but cannot apply it.
+
+Use that path for threshold, temperature and schedule decisions. If a
+hardware capability is blocked, continue independent work on the requested
+feature and record the exact missing capability. Keep existing manual aids
+available. A guide, notification or isolated policy test leaves the
+corresponding automation milestone open.
+
+## Accepting a milestone
+
+For each result above, link the implementation and an end-to-end check
+showing the requested outcome and its failure path. Record the revision,
+expected and observed behavior, limitations and independent review.
+Charging claims also require [supervised evidence](testing.md#physical-tests)
+on a supported Mac, including readback and recovery. Keep private identifiers
+out of reports. A successful offline suite alone leaves physical behavior
+unverified.
+
+Once reviewed, replace `Open` with a `Verified` link to that target's
+`acceptance/VERSION.md` report. The [version check](testing.md#quick) checks
+order and report presence. Reviewers assess the evidence itself.
+
+See [idle wakeups](idle-wakeups.md) and the [compatibility matrix](compatibility-security.md)
+for measurement and support gaps. [Archived trials](archive/README.md)
 are evidence for specific revisions.

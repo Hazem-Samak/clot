@@ -83,7 +83,7 @@ On the tested M4 Air, **Settings → Notifications → Battery Temperature** can
 
 While charging, the preview can show [time to your saved limit](menubar/README.md#time-to-your-saved-limit), such as **≈15 min to 80% at this rate**. It uses recent readings from this session. A reminder below your saved limit gets its own estimate. Charging may slow down or stop early.
 
-**Preview 0.17.0** can [monitor a saved 75% limit](docs/charge-management.md#monitoring-75) on AC when macOS registration agrees. Clot cannot set 75%. For manual reminders with your existing limit, choose **Charging Sessions → Sailing → Use 70–75% → Start**.
+**Preview 0.14.0** can [monitor a saved 75% limit](docs/charge-management.md#monitoring-75) on AC when macOS registration agrees. Clot cannot set 75%. For manual reminders with your existing limit, choose **Charging Sessions → Sailing → Use 70–75% → Start**.
 
 Preview checks 75% and the 80–95% picker values against macOS registration whenever you open or refresh the popover on AC. A mismatch, empty registration or failed comparison keeps the reading view-only and disables the limit estimate, limit alert and plugged-in review. Refresh after connecting or disconnecting power.
 
@@ -95,7 +95,7 @@ If both checks agree and charging has stopped at a saved 80% limit on AC, the pr
 
 | | Clot Monitor | Clot Preview (`--popover`) |
 | --- | --- | --- |
-| **Build** | `./packaging/build-local.sh` → `build/Clot.app` | `./packaging/build-local.sh --popover` → 0.17.0, `build/Phase-10/Clot.app` |
+| **Build** | `./packaging/build-local.sh` → `build/Clot.app` | `./packaging/build-local.sh --popover` → 0.14.0, `build/Phase-10/Clot.app` |
 | **Shows** | Level, charging, power source, last update | Plus health, cycles, temperature, Power Flow, live menu readings, History, Battery Info, alerts |
 | **Changes** | Nothing: read-only, no helper, login item or admin | Optional charge limit (80–100%) via private PowerUI and an unprivileged helper on Mac16,12 / macOS 27.3 only |
 | **Saves** | Nothing | Local settings and up to 30 days of History (max 656,672 bytes), plus one older-version backup until cleared; CSV only on click |

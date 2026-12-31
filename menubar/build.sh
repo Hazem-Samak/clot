@@ -422,7 +422,7 @@ test_mode() {
 build_mode() {
     if [ "$POPOVER" = 1 ]; then
         ID=local.clot.menubar.preview10
-        VERSION=0.17.0 BUILD=170
+        VERSION=0.14.0 BUILD=171
         [ -n "$OUT" ] || OUT="$REPO/build/Phase-10/Clot.app"
     fi
     [ -n "$OUT" ] || OUT="$REPO/build/Clot.app"

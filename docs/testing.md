@@ -19,7 +19,8 @@ Run the smallest relevant check while iterating:
 | Diagnostic and recovery models | `./menubar/build.sh --test controller` |
 | Website | `python3 site/check.py` |
 | Documentation | `python3 docs/check-links.py` |
-| Preview version and build number | `python3 packaging/check-preview.py` |
+| Preview metadata and [milestone evidence](roadmap.md#preview-milestones) | `python3 packaging/check-preview.py` |
+| Reject unsupported Preview version advances | `python3 packaging/test-check-preview.py` |
 | Compiler pins | `python3 packaging/sync-toolchain.py` |
 | Build wrapper | `./packaging/test-build-local.sh` |
 

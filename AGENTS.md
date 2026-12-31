@@ -23,6 +23,19 @@ native macOS integration and user control.
 - Preserve unrelated user changes, installations and personal data.
 - Never claim verification that was not performed.
 
+## Milestone work
+
+- Before planning, delegating or resuming a version request, read
+  [Preview milestones](docs/roadmap.md#preview-milestones). Name the
+  requested outcome and the end-to-end check that would demonstrate it.
+  Preserve both in worker assignments and handoffs. Resolve missing or
+  conflicting scope with the user before assigning a new meaning to a version.
+- Compare the integrated result with each requested outcome before
+  advancing or reporting completion. Record evidence or name the missing
+  behavior and continue any unblocked work toward it. Report supporting
+  changes separately. Use the [acceptance rules](docs/roadmap.md#accepting-a-milestone)
+  for version changes; run `python3 packaging/check-preview.py`.
+
 ## Technology
 
 - Blood 0.0.28 is the primary implementation language.
@@ -119,7 +132,6 @@ Avoid unnecessary repetition of identical successful verification.
 Read only documentation relevant to the task.
 
 - docs/architecture.md — current implementation boundaries.
-- docs/roadmap.md — active priorities.
 - docs/charge-management.md — charging behavior and recovery.
 - docs/testing.md — verification procedures.
 - SECURITY.md — privacy and security expectations.

@@ -108,8 +108,8 @@ priv const PREFS_LINE_WRAP: u64 = 0u64
 // --- Copy -----------------------------------------------------------------------------------
 
 priv const PREFS_TITLE: str = "Clot"
-priv const PREFS_VERSION_LABEL: str = "Version 0.17.0"
-priv const PREFS_VERSION_HELP: str = "Clot version 0.17.0"
+priv const PREFS_VERSION_LABEL: str = "Version 0.14.0"
+priv const PREFS_VERSION_HELP: str = "Clot version 0.14.0"
 priv const PREFS_APPEARANCE_LABEL: str = "Appearance"
 priv const PREFS_APPEARANCE_TIP: str = "Choose how Clot looks."
 priv const PREFS_APPEARANCE_HELP: str = "Choose whether Clot follows the system appearance or always uses light or dark."
