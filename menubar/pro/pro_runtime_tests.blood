@@ -2719,3 +2719,217 @@ test "C3c uncertain calibration SMC discharge survives reserve completion and re
     assert state.engine.active_discharge_backend.is_none()
     assert !runtime_pending_release_discharge(state)
 }
+
+test "C3d helper replacement preserves uncertain Tahoe discharge and failed release blocks writes" {
+    let caps = clot_engine.BackendCapabilities.pro(27u32)
+    caps.goldengate_available = false
+    caps.tahoe_available = true
+    caps.preferences_available = false
+    let settings = clot_pro.pro_settings_default()
+    let state = runtime_new(
+        clot_engine.Edition.Pro,
+        caps,
+        settings,
+        test_no_rules(),
+        HELPER_ENABLED,
+    )
+    test_authorize(mut state)
+    runtime_sync_connection(mut state, true, 1u64)
+    assert state.last_client_gen == 1u64
+    runtime_apply_action(mut state, UiAction.ToggleDischarge(30u8), 0u64)
+    let start = runtime_step(
+        mut state,
+        test_charging_obs(100u64, 90u8),
+        test_clock(100u64, 0u8, 0u16),
+    )
+    let .Some(first) = start.pending else { assert false; return }
+    assert first.backend == clot_engine.BackendKind.TahoeSMC
+    assert first.intent == clot_engine.ChargeIntent.Discharge { target: 30u8 }
+
+    let uncertain = runtime_after_write(mut state, first, -21i32)
+    assert !uncertain.ok
+    assert uncertain.next.is_none()
+    assert state.engine.writes_suspended_uncertain
+    assert state.engine.uncertain_discharge_backend
+        == .Some(clot_engine.BackendKind.TahoeSMC)
+    assert state.engine.active_discharge_backend.is_none()
+    assert runtime_pending_release_discharge(state)
+    assert !runtime_should_attempt_release(state)
+
+    // Helper disconnect and replacement reconnect at generation 2 must keep
+    // the uncertain discharge obligation intact.
+    runtime_sync_connection(mut state, false, 1u64)
+    assert !state.caps.helper_connected
+    runtime_sync_connection(mut state, true, 2u64)
+    assert state.last_client_gen == 2u64
+    let reconnect_caps = clot_engine.BackendCapabilities.pro(27u32)
+    reconnect_caps.goldengate_available = false
+    reconnect_caps.tahoe_available = true
+    reconnect_caps.preferences_available = false
+    reconnect_caps.helper_connected = true
+    runtime_apply_probe_result_full(mut state, reconnect_caps, 1i32)
+    assert state.caps.helper_connected
+    assert state.engine.uncertain_discharge_backend
+        == .Some(clot_engine.BackendKind.TahoeSMC)
+    assert runtime_pending_release_discharge(state)
+    assert state.engine.writes_suspended_uncertain
+    assert state.engine.active_discharge_backend.is_none()
+    assert !runtime_should_attempt_release(state)
+
+    // Cancel during suspension keeps the obligation but never auto-releases.
+    runtime_apply_action(mut state, UiAction.StopDischarge, 0u64)
+    let cancelled = runtime_step(
+        mut state,
+        test_charging_obs(110u64, 85u8),
+        test_clock(110u64, 0u8, 0u16),
+    )
+    assert cancelled.pending.is_none()
+    assert !runtime_should_attempt_release(state)
+
+    // Acknowledge recovery while a conflicting Charge target is pending: the
+    // surface must verify the release before applying result.pending.
+    runtime_apply_action(mut state, UiAction.AcknowledgeRecovery, 0u64)
+    let acked = runtime_step(
+        mut state,
+        test_charging_obs(120u64, 50u8),
+        test_clock(120u64, 0u8, 0u16),
+    )
+    assert runtime_should_attempt_release(state)
+    assert acked.release_discharge
+    let .Some(conflicting) = acked.pending else { assert false; return }
+    assert conflicting.intent == clot_engine.ChargeIntent.Charge { target: 80u8 }
+    assert state.engine.uncertain_discharge_backend
+        == .Some(clot_engine.BackendKind.TahoeSMC)
+
+    // Replacement helper returns -22 (RESTORE_FAILED) while the SMC key is
+    // still active: keep the obligation and block conflicting writes.
+    runtime_note_uncertain_write(mut state)
+    assert state.engine.writes_suspended_uncertain
+    assert !runtime_writes_allowed(state)
+    assert !runtime_should_attempt_release(state)
+    assert state.engine.uncertain_discharge_backend
+        == .Some(clot_engine.BackendKind.TahoeSMC)
+    assert runtime_pending_release_discharge(state)
+    let blocked = runtime_step(
+        mut state,
+        test_charging_obs(130u64, 50u8),
+        test_clock(130u64, 0u8, 0u16),
+    )
+    assert blocked.pending.is_none()
+    assert !runtime_should_attempt_release(state)
+    assert runtime_pending_release_discharge(state)
+
+    // Acknowledge again, then let the replacement helper verify hardware is
+    // clear; the next AC tick resumes ordinary charging.
+    runtime_apply_action(mut state, UiAction.AcknowledgeRecovery, 0u64)
+    let reacked = runtime_step(
+        mut state,
+        test_charging_obs(140u64, 50u8),
+        test_clock(140u64, 0u8, 0u16),
+    )
+    assert runtime_should_attempt_release(state)
+    assert reacked.release_discharge
+    assert !state.engine.writes_suspended_uncertain
+    runtime_note_discharge_released(mut state)
+    assert state.engine.uncertain_discharge_backend.is_none()
+    assert state.engine.active_discharge_backend.is_none()
+    assert !runtime_pending_release_discharge(state)
+    let resumed = runtime_step(
+        mut state,
+        test_charging_obs(150u64, 50u8),
+        test_clock(150u64, 0u8, 0u16),
+    )
+    let .Some(charge) = resumed.pending else { assert false; return }
+    assert charge.intent == clot_engine.ChargeIntent.Charge { target: 80u8 }
+}
+
+test "C3d helper replacement preserves confirmed GoldenGate discharge and failed release blocks writes" {
+    let settings = clot_pro.pro_settings_default()
+    let state = runtime_new(
+        clot_engine.Edition.Pro,
+        test_pro_caps_26(),
+        settings,
+        test_no_rules(),
+        HELPER_ENABLED,
+    )
+    test_authorize(mut state)
+    runtime_sync_connection(mut state, true, 1u64)
+    assert state.last_client_gen == 1u64
+    runtime_apply_action(mut state, UiAction.ToggleDischarge(30u8), 0u64)
+    let start = runtime_step(
+        mut state,
+        test_charging_obs(100u64, 90u8),
+        test_clock(100u64, 0u8, 0u16),
+    )
+    let .Some(first) = start.pending else { assert false; return }
+    assert first.backend == clot_engine.BackendKind.GoldenGateSMC
+    assert first.intent == clot_engine.ChargeIntent.Discharge { target: 30u8 }
+    assert runtime_after_write(mut state, first, 0i32).ok
+    assert state.engine.active_discharge_backend
+        == .Some(clot_engine.BackendKind.GoldenGateSMC)
+    assert !runtime_pending_release_discharge(state)
+
+    runtime_sync_connection(mut state, false, 1u64)
+    assert !state.caps.helper_connected
+    runtime_sync_connection(mut state, true, 2u64)
+    assert state.last_client_gen == 2u64
+    let reconnect_caps = test_pro_caps_26()
+    reconnect_caps.helper_connected = true
+    runtime_apply_probe_result_full(mut state, reconnect_caps, 1i32)
+    assert state.caps.helper_connected
+    assert state.engine.active_discharge_backend
+        == .Some(clot_engine.BackendKind.GoldenGateSMC)
+
+    runtime_apply_action(mut state, UiAction.StopDischarge, 0u64)
+    let cancelled = runtime_step(
+        mut state,
+        test_charging_obs(110u64, 85u8),
+        test_clock(110u64, 0u8, 0u16),
+    )
+    assert cancelled.release_discharge
+    assert cancelled.pending.is_none()
+    assert runtime_pending_release_discharge(state)
+    assert runtime_should_attempt_release(state)
+    assert state.engine.active_discharge_backend
+        == .Some(clot_engine.BackendKind.GoldenGateSMC)
+
+    // Replacement helper fails the release with -22 (RESTORE_FAILED): keep
+    // ownership and the release obligation, block conflicting Charge writes.
+    runtime_note_uncertain_write(mut state)
+    assert state.engine.writes_suspended_uncertain
+    assert !runtime_writes_allowed(state)
+    assert !runtime_should_attempt_release(state)
+    assert runtime_pending_release_discharge(state)
+    assert state.engine.active_discharge_backend
+        == .Some(clot_engine.BackendKind.GoldenGateSMC)
+    let blocked = runtime_step(
+        mut state,
+        test_charging_obs(120u64, 50u8),
+        test_clock(120u64, 0u8, 0u16),
+    )
+    assert blocked.pending.is_none()
+    assert !runtime_should_attempt_release(state)
+    assert runtime_pending_release_discharge(state)
+    assert state.engine.active_discharge_backend
+        == .Some(clot_engine.BackendKind.GoldenGateSMC)
+
+    runtime_apply_action(mut state, UiAction.AcknowledgeRecovery, 0u64)
+    let acked = runtime_step(
+        mut state,
+        test_charging_obs(130u64, 50u8),
+        test_clock(130u64, 0u8, 0u16),
+    )
+    assert runtime_should_attempt_release(state)
+    assert acked.release_discharge
+    runtime_note_discharge_released(mut state)
+    assert state.engine.active_discharge_backend.is_none()
+    assert state.engine.uncertain_discharge_backend.is_none()
+    assert !runtime_pending_release_discharge(state)
+    let resumed = runtime_step(
+        mut state,
+        test_charging_obs(140u64, 50u8),
+        test_clock(140u64, 0u8, 0u16),
+    )
+    let .Some(charge) = resumed.pending else { assert false; return }
+    assert charge.intent == clot_engine.ChargeIntent.Charge { target: 80u8 }
+}

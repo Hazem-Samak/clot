@@ -63,6 +63,7 @@ typedef struct {
     int close_count;
     int call_count;
     int fail_writes;
+    int fail_reads;
     int fail_write_key_set;
     uint32_t fail_write_key;
     int corrupt_write_key_set;
@@ -151,6 +152,10 @@ static int fake_smc_call(void *ctx, uint32_t selector, const void *input,
     FakeSmcKey *k = fake_smc_find(st, request->key);
     if (!k) {
         reply->result = 0x84;
+        return 0;
+    }
+    if (st->fail_reads) {
+        reply->result = 0x85;
         return 0;
     }
     if (request->data8 == CLOT_SMC_CMD_READ_KEY_INFO) {
@@ -1741,20 +1746,192 @@ static void test_smc_release_discharge(void) {
     }
     CHECK_INT(found_bfF0, 0);
 
-    // Present but uncaptured discharge keys are untouched and release issues
-    // no SMC write at all when nothing is captured.
+    // Present but uncaptured discharge keys: a replacement helper with an
+    // empty reset table must read the hardware and refuse to confirm release
+    // while discharge is still active, with zero writes.
     FakeSmcState nc;
     memset(&nc, 0, sizeof(nc));
     fake_smc_add(&nc, "CH0I", 1, FAKE_TYPE_UI8, 1);
     fake_smc_add(&nc, "CHIE", 1, FAKE_TYPE_UI8, 1);
     ClotSmcContext nctx;
     clot_smc_init(&nctx, fake_smc_ops(&nc));
-    CHECK_INT(clot_smc_release_discharge(&nctx), CLOT_SMC_OK);
+    CHECK_INT(clot_smc_release_discharge(&nctx),
+              CLOT_SMC_ERR_RESTORE_FAILED);
     CHECK_INT(fake_smc_byte(&nc, "CH0I"), 1);
     CHECK_INT(fake_smc_byte(&nc, "CHIE"), 1);
     CHECK_INT(nc.write_log_count, 0);
-    CHECK_INT(nc.call_count, 0);
+    CHECK(nc.call_count > 0);
     CHECK_INT(nctx.reset_count, 0);
+}
+
+static void test_smc_release_discharge_empty_reset(void) {
+    // Hardware confirmed inactive: CH0I=0, CHIE=0 and read-only verification
+    // succeeds with zero writes.
+    FakeSmcState inactive;
+    memset(&inactive, 0, sizeof(inactive));
+    fake_smc_add(&inactive, "CH0I", 1, FAKE_TYPE_UI8, 0);
+    fake_smc_add(&inactive, "CHIE", 1, FAKE_TYPE_UI8, 0);
+    ClotSmcContext ictx;
+    clot_smc_init(&ictx, fake_smc_ops(&inactive));
+    CHECK_INT(clot_smc_release_discharge(&ictx), CLOT_SMC_OK);
+    CHECK_INT(inactive.write_log_count, 0);
+    CHECK(inactive.call_count > 0);
+    CHECK_INT(ictx.reset_count, 0);
+
+    // GoldenGate bfF0=0 only: Tahoe keys absent (0x84) are skipped, bfF0=0
+    // confirms inactive with zero writes.
+    FakeSmcState bff0_zero;
+    memset(&bff0_zero, 0, sizeof(bff0_zero));
+    fake_smc_add(&bff0_zero, "bfF0", 1, FAKE_TYPE_UI8, 0);
+    ClotSmcContext zctx;
+    clot_smc_init(&zctx, fake_smc_ops(&bff0_zero));
+    CHECK_INT(clot_smc_release_discharge(&zctx), CLOT_SMC_OK);
+    CHECK_INT(bff0_zero.write_log_count, 0);
+    CHECK(bff0_zero.call_count > 0);
+
+    // GoldenGate bfF0=1 only: uncaptured discharge still active.
+    FakeSmcState bff0_active;
+    memset(&bff0_active, 0, sizeof(bff0_active));
+    fake_smc_add(&bff0_active, "bfF0", 1, FAKE_TYPE_UI8, 1);
+    ClotSmcContext actx;
+    clot_smc_init(&actx, fake_smc_ops(&bff0_active));
+    CHECK_INT(clot_smc_release_discharge(&actx),
+              CLOT_SMC_ERR_RESTORE_FAILED);
+    CHECK_INT(bff0_active.write_log_count, 0);
+    CHECK(bff0_active.call_count > 0);
+
+    // No discharge keys present at all (0x84 for all three): cannot establish
+    // restoration evidence.
+    FakeSmcState none;
+    memset(&none, 0, sizeof(none));
+    fake_smc_add(&none, "bfD0", 1, FAKE_TYPE_UI8, 100);
+    ClotSmcContext none_ctx;
+    clot_smc_init(&none_ctx, fake_smc_ops(&none));
+    CHECK_INT(clot_smc_release_discharge(&none_ctx),
+              CLOT_SMC_ERR_UNCERTAIN);
+    CHECK_INT(none.write_log_count, 0);
+    CHECK(none.call_count > 0);
+
+    // Read/SMC error on an empty reset table is uncertain, never success.
+    FakeSmcState read_err;
+    memset(&read_err, 0, sizeof(read_err));
+    fake_smc_add(&read_err, "CH0I", 1, FAKE_TYPE_UI8, 0);
+    fake_smc_add(&read_err, "CHIE", 1, FAKE_TYPE_UI8, 0);
+    read_err.fail_reads = 1;
+    ClotSmcContext ectx;
+    clot_smc_init(&ectx, fake_smc_ops(&read_err));
+    CHECK_INT(clot_smc_release_discharge(&ectx),
+              CLOT_SMC_ERR_UNCERTAIN);
+    CHECK_INT(read_err.write_log_count, 0);
+    CHECK(read_err.call_count > 0);
+
+    // Unexpected key metadata on an empty reset table is uncertain.
+    FakeSmcState bad_format;
+    memset(&bad_format, 0, sizeof(bad_format));
+    fake_smc_add(&bad_format, "CH0I", 2, FAKE_TYPE_UI8, 0);
+    ClotSmcContext fctx;
+    clot_smc_init(&fctx, fake_smc_ops(&bad_format));
+    CHECK_INT(clot_smc_release_discharge(&fctx),
+              CLOT_SMC_ERR_UNCERTAIN);
+    CHECK_INT(bad_format.write_log_count, 0);
+}
+
+static void test_helper_replacement_release_discharge(void) {
+    FakeSmcState smc;
+    memset(&smc, 0, sizeof(smc));
+    fake_smc_add_goldengate(&smc);
+    fake_smc_add_tahoe(&smc, 1);
+    FakeSmcKey *ch0i = fake_smc_find(&smc, fake_key("CH0I"));
+    FakeSmcKey *chie = fake_smc_find(&smc, fake_key("CHIE"));
+    CHECK(ch0i != NULL);
+    CHECK(chie != NULL);
+    if (ch0i) {
+        ch0i->bytes[0] = 1;
+    }
+    if (chie) {
+        chie->bytes[0] = 1;
+    }
+
+    NSMutableDictionary *dict = [NSMutableDictionary dictionary];
+    dict[@"isManuallyChargeLimited"] = @YES;
+    dict[@"mclLimitValue"] = @80;
+    dict[@"MCLFeatureState"] = @1;
+    FakePrefsState prefs;
+    memset(&prefs, 0, sizeof(prefs));
+    prefs.dict = (__bridge void *)dict;
+    FakeSleepState sleep;
+    memset(&sleep, 0, sizeof(sleep));
+
+    ClotHelperContext ctx;
+    clot_helper_context_init_with_ops(&ctx, fake_smc_ops(&smc),
+                                      fake_prefs_ops(&prefs),
+                                      fake_sleep_ops(&sleep), 27);
+    NSMutableDictionary *reply = [NSMutableDictionary dictionary];
+    CHECK_INT(ctx.smc.reset_count, 0);
+
+    // Replacement helper with an empty reset table sees active hardware
+    // discharge: release must fail with -22 and set restore_failed.
+    [reply removeAllObjects];
+    CHECK_INT(clot_helper_handle_request(
+                  &ctx, @{@"op": @"release_discharge"}, reply),
+              CLOT_HELPER_ERR_RESTORE_FAILED);
+    CHECK_INT([reply[@"error"] intValue], CLOT_HELPER_ERR_RESTORE_FAILED);
+    CHECK_INT([reply[@"restore_failed"] intValue], 1);
+    CHECK_INT(ctx.restore_failed, 1);
+    CHECK_INT(smc.write_log_count, 0);
+
+    // Subsequent normal writes are blocked with -22 and zero writes.
+    int writes_before = smc.write_log_count;
+    int prefs_writes_before = prefs.write_count;
+    [reply removeAllObjects];
+    CHECK_INT(clot_helper_handle_request(
+                  &ctx,
+                  @{@"op": @"apply_goldengate",
+                    @"intent": @(CLOT_INTENT_CHARGE),
+                    @"target": @80,
+                    @"current_soc": @50,
+                    @"sailing_lower": @50},
+                  reply),
+              CLOT_HELPER_ERR_RESTORE_FAILED);
+    CHECK_INT([reply[@"restore_failed"] intValue], 1);
+    CHECK_INT(smc.write_log_count, writes_before);
+    [reply removeAllObjects];
+    CHECK_INT(clot_helper_handle_request(
+                  &ctx,
+                  @{@"op": @"apply_preferences",
+                    @"intent": @(CLOT_INTENT_CHARGE),
+                    @"target": @80,
+                    @"current_soc": @50},
+                  reply),
+              CLOT_HELPER_ERR_RESTORE_FAILED);
+    CHECK_INT(prefs.write_count, prefs_writes_before);
+    CHECK_INT(smc.write_log_count, writes_before);
+
+    // Reset on the replacement helper must not clear restore_failed while
+    // hardware discharge keys remain non-zero.
+    [reply removeAllObjects];
+    CHECK_INT(clot_helper_handle_request(&ctx, @{@"op": @"reset"},
+                                         reply),
+              CLOT_HELPER_ERR_RESTORE_FAILED);
+    CHECK_INT([reply[@"restore_failed"] intValue], 1);
+    CHECK_INT(ctx.restore_failed, 1);
+    CHECK_INT(smc.write_log_count, writes_before);
+
+    // Once hardware discharge keys are independently read as zero, reset
+    // clears the block without writing anything.
+    if (ch0i) {
+        ch0i->bytes[0] = 0;
+    }
+    if (chie) {
+        chie->bytes[0] = 0;
+    }
+    [reply removeAllObjects];
+    CHECK_INT(clot_helper_handle_request(&ctx, @{@"op": @"reset"},
+                                         reply),
+              CLOT_HELPER_OK);
+    CHECK_INT([reply[@"restore_failed"] intValue], 0);
+    CHECK_INT(ctx.restore_failed, 0);
+    CHECK_INT(smc.write_log_count, writes_before);
 }
 
 static void test_helper_mutation_and_restore_errors(void) {
@@ -2562,6 +2739,8 @@ int main(void) {
         test_smc_partial_and_uncertain_mutations();
         test_smc_restore_failure_retention();
         test_smc_release_discharge();
+        test_smc_release_discharge_empty_reset();
+        test_helper_replacement_release_discharge();
         test_magsafe_led();
         test_preferences_driver();
         test_preferences_probe_dispatch();

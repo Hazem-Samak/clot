@@ -205,6 +205,9 @@ static int clot_smc_call(ClotSmcContext *ctx, ClotSmcKeyData *request,
         return CLOT_SMC_ERR_INVALID_RESPONSE;
     }
     if (output.result != 0) {
+        if (output.result == CLOT_SMC_RESULT_KEY_NOT_FOUND) {
+            return CLOT_SMC_ERR_KEY_NOT_FOUND;
+        }
         return CLOT_SMC_ERR_RESULT;
     }
     if (reply) {
@@ -346,6 +349,7 @@ int clot_smc_write_raw(ClotSmcContext *ctx, uint32_t key,
     if (write_rc != CLOT_SMC_OK) {
         if (write_rc == CLOT_SMC_ERR_TRANSPORT ||
             write_rc == CLOT_SMC_ERR_RESULT ||
+            write_rc == CLOT_SMC_ERR_KEY_NOT_FOUND ||
             write_rc == CLOT_SMC_ERR_INVALID_RESPONSE) {
             // The write may have reached the SMC: keep the captured original
             // bytes in the reset table and report the outcome as uncertain.
@@ -439,7 +443,49 @@ int clot_smc_release_discharge(ClotSmcContext *ctx) {
         i += 1;
     }
     if (!any_captured) {
-        // Never write uncaptured keys on release.
+        // Never write uncaptured keys on release. Verify the hardware state
+        // read-only so a replacement helper with an empty reset table cannot
+        // falsely confirm that discharge was released.
+        int open_rc = clot_smc_open(ctx);
+        if (open_rc != CLOT_SMC_OK) {
+            return open_rc;
+        }
+        int active_found = 0;
+        int verified_keys = 0;
+        i = 0;
+        while (i < 3) {
+            uint8_t buf[CLOT_SMC_MAX_DATA_BYTES];
+            uint32_t size = 0;
+            uint32_t type = 0;
+            memset(buf, 0, sizeof(buf));
+            int read_rc =
+                clot_smc_read_raw(ctx, keys[i], buf, &size, &type);
+            if (read_rc == CLOT_SMC_ERR_KEY_NOT_FOUND) {
+                i += 1;
+                continue;
+            }
+            if (read_rc != CLOT_SMC_OK) {
+                return CLOT_SMC_ERR_UNCERTAIN;
+            }
+            if (!clot_smc_key_format_valid(keys[i], type, size)) {
+                return CLOT_SMC_ERR_UNCERTAIN;
+            }
+            verified_keys += 1;
+            uint32_t b = 0;
+            while (b < size) {
+                if (buf[b] != 0) {
+                    active_found = 1;
+                }
+                b += 1;
+            }
+            i += 1;
+        }
+        if (active_found) {
+            return CLOT_SMC_ERR_RESTORE_FAILED;
+        }
+        if (verified_keys == 0) {
+            return CLOT_SMC_ERR_UNCERTAIN;
+        }
         return CLOT_SMC_OK;
     }
     int open_rc = clot_smc_open(ctx);

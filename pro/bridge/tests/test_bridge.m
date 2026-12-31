@@ -195,6 +195,7 @@ typedef struct {
     int open_count;
     int close_count;
     int call_count;
+    int fail_writes;
     uint32_t write_log[FAKE_SMC_MAX_LOG];
     int write_log_count;
 } FakeSmcState;
@@ -290,6 +291,10 @@ static int fake_smc_call(void *ctx, uint32_t selector, const void *input,
         return 0;
     }
     if (request->data8 == CLOT_SMC_CMD_WRITE_BYTES) {
+        if (st->fail_writes) {
+            reply->result = 0x86;
+            return 0;
+        }
         if (request->key_info.data_size != k->size) {
             reply->result = 0x87;
             return 0;
@@ -473,6 +478,7 @@ typedef struct {
     int disconnect_count;
     int send_count;
     int fail_next_send;
+    int deliver_then_timeout_next;
     int fail_connect;
     int next_send_rc;
     int use_custom_reply;
@@ -492,6 +498,11 @@ static int fake_transport_send(void *ctx, NSDictionary *request,
     }
     if (!t->connected) {
         return CLOT_PRO_ERR_TRANSPORT;
+    }
+    if (t->deliver_then_timeout_next) {
+        t->deliver_then_timeout_next = 0;
+        clot_helper_handle_request(t->helper, request, reply);
+        return CLOT_PRO_ERR_TIMEOUT;
     }
     if (t->fail_next_send > 0) {
         t->fail_next_send -= 1;
@@ -1744,6 +1755,150 @@ static void test_client_robustness(void) {
     g_last_request = nil;
 }
 
+static void test_helper_replacement_release_discharge(void) {
+    FakeSmcState smc;
+    memset(&smc, 0, sizeof(smc));
+    fake_smc_add(&smc, "bfD0", 1, FAKE_TYPE_UI8, 100);
+    fake_smc_add(&smc, "bfE0", 1, FAKE_TYPE_UI8, 0);
+    fake_smc_add(&smc, "bfF0", 1, FAKE_TYPE_UI8, 0);
+    fake_smc_add(&smc, "CH0I", 1, FAKE_TYPE_UI8, 0);
+    fake_smc_add(&smc, "CHIE", 1, FAKE_TYPE_UI8, 0);
+
+    NSMutableDictionary *dict = [NSMutableDictionary dictionary];
+    dict[@"isManuallyChargeLimited"] = @YES;
+    dict[@"mclLimitValue"] = @80;
+    dict[@"MCLFeatureState"] = @1;
+    FakePrefsState prefs;
+    memset(&prefs, 0, sizeof(prefs));
+    prefs.dict = (__bridge void *)dict;
+    FakeSleepState sleep;
+    memset(&sleep, 0, sizeof(sleep));
+    NotifyRecorder helper_notify;
+    memset(&helper_notify, 0, sizeof(helper_notify));
+    VerifyState verify;
+    verify.allow = 1;
+    verify.calls = 0;
+
+    ClotHelperContext helper1;
+    clot_helper_context_init_with_ops(&helper1, fake_smc_ops(&smc),
+                                      fake_prefs_ops(&prefs),
+                                      fake_sleep_ops(&sleep), 27);
+    helper1.verify_peer = fake_verify;
+    helper1.verify_peer_ctx = &verify;
+    helper1.post_notification = fake_notify;
+    helper1.post_notification_ctx = &helper_notify;
+
+    FakeTransport transport;
+    memset(&transport, 0, sizeof(transport));
+    transport.helper = &helper1;
+    transport.now_ms = 1000;
+    transport.helper_status_value = 0;
+    ClotProTransportOps tops = fake_transport_ops(&transport);
+    clot_pro_client_install_ops(&tops);
+
+    NotifyRecorder client_notify;
+    memset(&client_notify, 0, sizeof(client_notify));
+    clot_pro_client_set_notification_handler(fake_notify, &client_notify);
+
+    // Helper #1 connects and captures/writes CH0I=1, CHIE=1, then the
+    // transport times out before the reply reaches the client.
+    CHECK_INT(clot_pro_client_reconnect(), CLOT_PRO_OK);
+    uint64_t gen1 = clot_pro_client_generation();
+    CHECK_INT(gen1, 1);
+    CHECK_INT(clot_pro_client_is_connected(), 1);
+
+    transport.deliver_then_timeout_next = 1;
+    CHECK_INT(clot_pro_apply_backend(CLOT_BACKEND_TAHOE_SMC,
+                                     CLOT_INTENT_DISCHARGE, 30, 80, 0),
+              CLOT_PRO_ERR_UNCERTAIN);
+    CHECK_INT(CLOT_PRO_ERR_UNCERTAIN, -21);
+    CHECK_INT(clot_pro_client_is_connected(), 0);
+    CHECK_INT(fake_smc_byte(&smc, "CH0I"), 1);
+    CHECK_INT(fake_smc_byte(&smc, "CHIE"), 1);
+    CHECK_INT(helper1.smc.reset_count, 2);
+
+    // Helper #1's disconnect reset fails; hardware discharge stays latched.
+    smc.fail_writes = 1;
+    CHECK_INT(clot_helper_reset(&helper1),
+              CLOT_HELPER_ERR_RESTORE_FAILED);
+    CHECK_INT(fake_smc_byte(&smc, "CH0I"), 1);
+    CHECK_INT(fake_smc_byte(&smc, "CHIE"), 1);
+    smc.fail_writes = 0;
+
+    // Replacement Helper #2 with an empty reset table sees active hardware.
+    ClotHelperContext helper2;
+    clot_helper_context_init_with_ops(&helper2, fake_smc_ops(&smc),
+                                      fake_prefs_ops(&prefs),
+                                      fake_sleep_ops(&sleep), 27);
+    helper2.verify_peer = fake_verify;
+    helper2.verify_peer_ctx = &verify;
+    helper2.post_notification = fake_notify;
+    helper2.post_notification_ctx = &helper_notify;
+    CHECK_INT(helper2.smc.reset_count, 0);
+    transport.helper = &helper2;
+
+    CHECK_INT(clot_pro_client_reconnect(), CLOT_PRO_OK);
+    uint64_t gen2 = clot_pro_client_generation();
+    CHECK(gen2 > gen1);
+    CHECK_INT(clot_pro_client_is_connected(), 1);
+
+    int writes_before = smc.write_log_count;
+    CHECK_INT(clot_pro_release_discharge(), CLOT_PRO_ERR_RESTORE_FAILED);
+    CHECK_INT(CLOT_PRO_ERR_RESTORE_FAILED, -22);
+    CHECK_INT(smc.write_log_count, writes_before);
+    CHECK_INT(fake_smc_byte(&smc, "CH0I"), 1);
+    CHECK_INT(fake_smc_byte(&smc, "CHIE"), 1);
+    CHECK_INT(helper2.restore_failed, 1);
+
+    // Conflicting normal write against Helper #2 is rejected with -22 and
+    // issues zero SMC writes.
+    CHECK_INT(clot_pro_apply_backend(CLOT_BACKEND_GOLDENGATE_SMC,
+                                     CLOT_INTENT_CHARGE, 80, 50, 0),
+              CLOT_PRO_ERR_RESTORE_FAILED);
+    CHECK_INT(smc.write_log_count, writes_before);
+    CHECK_INT(fake_smc_byte(&smc, "bfD0"), 100);
+    CHECK_INT(fake_smc_byte(&smc, "bfE0"), 0);
+    CHECK_INT(fake_smc_byte(&smc, "bfF0"), 0);
+
+    // Hardware discharge restored externally; fresh replacement Helper #3
+    // with an empty reset table confirms release read-only with zero writes.
+    FakeSmcKey *ch0i = fake_smc_find(&smc, fake_key("CH0I"));
+    FakeSmcKey *chie = fake_smc_find(&smc, fake_key("CHIE"));
+    CHECK(ch0i != NULL);
+    CHECK(chie != NULL);
+    if (ch0i) {
+        ch0i->bytes[0] = 0;
+    }
+    if (chie) {
+        chie->bytes[0] = 0;
+    }
+
+    ClotHelperContext helper3;
+    clot_helper_context_init_with_ops(&helper3, fake_smc_ops(&smc),
+                                      fake_prefs_ops(&prefs),
+                                      fake_sleep_ops(&sleep), 27);
+    helper3.verify_peer = fake_verify;
+    helper3.verify_peer_ctx = &verify;
+    helper3.post_notification = fake_notify;
+    helper3.post_notification_ctx = &helper_notify;
+    transport.helper = &helper3;
+
+    CHECK_INT(clot_pro_client_reconnect(), CLOT_PRO_OK);
+    uint64_t gen3 = clot_pro_client_generation();
+    CHECK(gen3 > gen2);
+    CHECK_INT(clot_pro_client_is_connected(), 1);
+
+    int writes_before_release3 = smc.write_log_count;
+    CHECK_INT(clot_pro_release_discharge(), CLOT_PRO_OK);
+    CHECK_INT(smc.write_log_count, writes_before_release3);
+    CHECK_INT(fake_smc_byte(&smc, "CH0I"), 0);
+    CHECK_INT(fake_smc_byte(&smc, "CHIE"), 0);
+
+    clot_pro_client_set_notification_handler(NULL, NULL);
+    clot_pro_client_install_ops(NULL);
+    clot_powerui_set_macos_major_override(0);
+}
+
 static void test_client_xpc_conversion(void) {
     // Direct conversion: unsupported XPC value types become [NSNull null],
     // never an absent key.
@@ -1871,6 +2026,7 @@ int main(void) {
         test_powerui();
         test_client_end_to_end();
         test_client_robustness();
+        test_helper_replacement_release_discharge();
         test_client_xpc_conversion();
     }
     printf("bridge tests: %d checks, %d failures\n", g_checks, g_failures);

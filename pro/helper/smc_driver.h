@@ -22,6 +22,7 @@
 #define CLOT_SMC_KEY_DATA_SIZE 80u
 #define CLOT_SMC_MAX_DATA_BYTES 32u
 #define CLOT_SMC_MAX_RESET_KEYS 16u
+#define CLOT_SMC_RESULT_KEY_NOT_FOUND 0x84u
 
 // Big-endian FourCC key encoding (matches smc/codec.blood).
 #define CLOT_SMC_KEY(a, b, c, d)                                              \
@@ -102,6 +103,7 @@ enum {
     CLOT_SMC_ERR_PARTIAL_MUTATION = -111,
     CLOT_SMC_ERR_UNCERTAIN = -112,
     CLOT_SMC_ERR_RESTORE_FAILED = -113,
+    CLOT_SMC_ERR_KEY_NOT_FOUND = -114,
 };
 
 // Injectable transport. Production implementations use IOKit AppleSMC;
@@ -150,12 +152,25 @@ int clot_smc_write_raw(ClotSmcContext *ctx, uint32_t key,
 // CLOT_SMC_ERR_RESTORE_FAILED if any entry could not be restored/verified.
 int clot_smc_restore_all(ClotSmcContext *ctx);
 
-// Explicitly releases discharge keys (CH0I, CHIE and bfF0) only when they are
-// present in the reset table (captured and modified by this helper session):
-// restores each captured key's saved bytes, verifies each via readback
-// including data type, and removes verified reset entries. Uncaptured keys
-// are never written. This is permitted on macOS 27+ even though normal Tahoe
-// writes are restricted.
+// Explicitly releases discharge keys (CH0I, CHIE and bfF0).
+//
+// When one or more discharge keys are present in the reset table (captured
+// and modified by this helper session), restores each captured key's saved
+// bytes, verifies each via independent readback including type/size/bytes,
+// and removes only verified reset entries. Uncaptured keys are never written.
+// This is permitted on macOS 27+ even though normal Tahoe writes are
+// restricted.
+//
+// When no discharge key is captured (for example a replacement helper with
+// an empty reset table), performs read-only hardware verification with zero
+// writes: opens the SMC, reads CH0I, CHIE and bfF0, skips keys reported as
+// not found (0x84), validates each present key's format, and confirms every
+// byte is zero. Returns CLOT_SMC_OK only when at least one discharge key was
+// independently read and every present discharge key is all-zero. Returns
+// CLOT_SMC_ERR_RESTORE_FAILED when any present discharge key has a non-zero
+// byte (discharge still active), CLOT_SMC_ERR_UNCERTAIN when a key cannot be
+// read or fails format validation or no discharge key is present, and the
+// open error when the SMC cannot be opened.
 int clot_smc_release_discharge(ClotSmcContext *ctx);
 
 // Per-key SMC type/size metadata validation. Returns 1 when the key's
