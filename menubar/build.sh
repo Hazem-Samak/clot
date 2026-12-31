@@ -1,8 +1,8 @@
 #!/bin/sh
 # Clot menu-bar packaging (macOS).
 #   menubar/build.sh [--output /absolute/path/Clot.app]
-#   menubar/build.sh --test
-#   menubar/build.sh --popover [--output /absolute/path/Clot.app]
+#   menubar/build.sh --test [all|menu|cli|panel|preview|policy|controller|engine|pro]
+#   menubar/build.sh [--popover|--basic|--pro] [--output /absolute/path/Clot.app]
 set -eu
 umask 022
 ID=local.clot.menubar
@@ -12,11 +12,13 @@ REPO=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd -P)
 BLOOD=$BLOOD_VERSION
 MACOS=$MACOS_TARGET
 POPOVER=0
+BASIC=0
+PRO=0
 VERSION=0.4.0
 OUT= WORK= STAGE= NEW= BACKUP= PARENT=
 
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
-usage() { printf 'usage: %s [--popover] [--output /absolute/path/Clot.app] | %s --test [menu|cli|panel|preview|policy|controller]\n' "$0" "$0" >&2; exit 2; }
+usage() { printf 'usage: %s [--popover|--basic|--pro] [--output /absolute/path/Clot.app] | %s --test [all|menu|cli|panel|preview|policy|controller|engine|pro]\n' "$0" "$0" >&2; exit 2; }
 signals() { trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; }
 cleanup() {
     s=$?; trap - EXIT HUP INT TERM
@@ -47,12 +49,33 @@ check_blood() {
 run() { (cd "$STAGE" && BLOOD_OFFLINE=1 BLOOD_TOOLCHAIN_AUTO=0 BLOOD_NO_VERDICT_CACHE=1 MACOSX_DEPLOYMENT_TARGET="$MACOS" "$@"); }
 stage_build() {
     STAGE="$WORK/src"; mkdir "$STAGE"
-    if [ "$POPOVER" = 1 ]; then
+    if [ "$BASIC" = 1 ] || [ "$PRO" = 1 ]; then
+        edition=basic pkg=basic_package
+        if [ "$PRO" = 1 ]; then edition=pro pkg=pro_package; fi
+        for f in battery.blood power_sources.blood menubar/main.blood menubar/platform.blood \
+            menubar/presentation.blood menubar/state.blood menubar/standard.blood menubar/classic.blood \
+            pro/engine/intent.blood pro/engine/resolver.blood pro/engine/state_manager.blood \
+            pro/engine/schedule.blood pro/engine/calibration.blood \
+            menubar/pro/pro_settings_model.blood menubar/pro/pro_status_model.blood \
+            menubar/pro/pro_bridge.blood menubar/pro/pro_surface.blood \
+            "menubar/pro/edition_$edition.blood"; do
+            cp "$REPO/$f" "$STAGE/" || die "missing source: $f"
+        done
+        cp "$REPO/menubar/pro/$pkg.blood" "$STAGE/package.blood" || die "missing package: $pkg"
+        mkdir -p "$STAGE/bridge" "$STAGE/helper"
+        cp "$REPO/pro/bridge/clot_powerui.h" "$REPO/pro/bridge/clot_powerui.m" "$STAGE/bridge/" || die "missing PowerUI bridge"
+        cp "$REPO/pro/helper/clot_helper_protocol.h" "$STAGE/helper/" || die "missing helper protocol"
+        cp "$REPO/menubar/pro/pro_ui.h" "$REPO/menubar/pro/pro_ui.m" \
+            "$REPO/menubar/popover/power_assertion.m" "$STAGE/" || die "missing Pro UI sources"
+        if [ "$PRO" = 1 ]; then
+            cp "$REPO/pro/bridge/clot_pro_client.h" "$REPO/pro/bridge/clot_pro_client.m" "$STAGE/bridge/" || die "missing Pro helper client"
+        fi
+    elif [ "$POPOVER" = 1 ]; then
         variant="menubar/experimental/launcher.blood"
         for unit in dashboard header design settings settings_model details details_model estimate estimate_model; do
             variant="$variant menubar/preview/$unit.blood"
         done
-        cp "$REPO/menubar/popover/notifications.m" "$REPO/menubar/popover/history_file.m" "$REPO/menubar/popover/review_file.m" "$STAGE/"
+        cp "$REPO/menubar/popover/notifications.m" "$REPO/menubar/popover/history_file.m" "$REPO/menubar/popover/review_file.m" "$REPO/menubar/popover/power_assertion.m" "$STAGE/"
         variant="$variant menubar/preview/onboarding_model.blood"
         for unit in package content surface meter meter_model energy_model energy_view coach coach_model session_pace_model coach_view routine_model routine_time_model routine_view routine planner_model planner planner_view raw_level_model selection charge_control_model limit_watch_model guide controls preferences preferences_view window_presentation appearance appearance_model history history_model health_model insights_model history_store history_io history_protection history_navigation history_view insights insights_view trends_model trends_view load_model runtime_model charge_time_model charge_time power power_model pack_service pack_temperature pack_temperature_model capacity_reader live_power power_view departure_model cycles_model flow_model alerts alerts_model heat_model alerts_view reminder reminder_view reminder_model onboarding_view onboarding; do
             variant="$variant menubar/popover/$unit.blood"
@@ -60,10 +83,12 @@ stage_build() {
     else
         variant="menubar/package.blood menubar/standard.blood menubar/classic.blood"
     fi
-    if [ "$POPOVER" = 0 ]; then variant="$variant menubar/plain.blood"; fi
-    for f in battery.blood power_sources.blood menubar/main.blood menubar/platform.blood menubar/presentation.blood menubar/state.blood $variant; do
-        cp "$REPO/$f" "$STAGE/" || die "missing source: $f"
-    done
+    if [ "$BASIC" = 0 ] && [ "$PRO" = 0 ]; then
+        if [ "$POPOVER" = 0 ]; then variant="$variant menubar/plain.blood"; fi
+        for f in battery.blood power_sources.blood menubar/main.blood menubar/platform.blood menubar/presentation.blood menubar/state.blood $variant; do
+            cp "$REPO/$f" "$STAGE/" || die "missing source: $f"
+        done
+    fi
 }
 stage_panel() {
     STAGE="$WORK/panel"; mkdir "$STAGE"
@@ -182,6 +207,7 @@ check_imports() {
     done
     bad=$(awk -v popover="$POPOVER" '
         BEGIN { ok = "^(IOPSCopyPowerSourcesInfo|IOPSCopyPowerSourcesList|IOPSGetPowerSourceDescription|IOPSGetProvidingPowerSourceType|IOPSNotificationCreateRunLoopSource)$" }
+        popover && /^(IOPMAssertionCreateWithName|IOPMAssertionRelease)$/ { next }
         popover && /^(IOServiceMatching|IOServiceGetMatchingService|IORegistryEntryCreateCFProperty|IOObjectRelease)$/ { next }
         popover && /^(IOPSCopyExternalPowerAdapterDetails|IOServiceGetMatchingServices|IOIteratorNext|IOIteratorIsValid)$/ { next }
         $0 ~ /^IO/ && $0 !~ ok { print; next }
@@ -249,6 +275,29 @@ install() {
         chmod 755 "$registration"
         codesign --force --sign - --identifier "$ID.registration" --timestamp=none "$registration"
         codesign --verify --strict "$registration"
+    elif [ "$BASIC" = 1 ] || [ "$PRO" = 1 ]; then
+        plutil -replace CFBundleIdentifier -string "$ID" "$NEW/Contents/Info.plist"
+        if [ "$PRO" = 1 ]; then
+            plutil -replace CFBundleDisplayName -string "Clot Pro" "$NEW/Contents/Info.plist"
+        else
+            plutil -replace CFBundleDisplayName -string "Clot Basic" "$NEW/Contents/Info.plist"
+        fi
+        plutil -replace CFBundleShortVersionString -string "$VERSION" "$NEW/Contents/Info.plist"
+        plutil -replace CFBundleVersion -string "$BUILD" "$NEW/Contents/Info.plist"
+        if [ "$PRO" = 1 ]; then
+            helper="$NEW/Contents/MacOS/ClotProHelper"
+            cp "$WORK/out/ClotProHelper" "$helper" || die "cannot copy ClotProHelper"
+            chmod 755 "$helper"
+            codesign --force --sign - --identifier local.clot.pro.helper --timestamp=none "$helper" \
+                || die "ClotProHelper ad-hoc codesign failed"
+            codesign --verify --strict "$helper" || die "ClotProHelper codesign verify failed"
+            daemon_dir="$NEW/Contents/Library/LaunchDaemons"
+            mkdir -p "$daemon_dir" || die "cannot create LaunchDaemons directory"
+            cp "$REPO/pro/helper/local.clot.pro.helper.plist" "$daemon_dir/local.clot.pro.helper.plist" \
+                || die "cannot copy helper plist"
+            chmod 644 "$daemon_dir/local.clot.pro.helper.plist"
+            plutil -lint "$daemon_dir/local.clot.pro.helper.plist" >/dev/null || die "invalid helper plist"
+        fi
     else
         plutil -replace CFBundleDisplayName -string "Clot Monitor" "$NEW/Contents/Info.plist"
     fi
@@ -388,10 +437,37 @@ test_mode() {
         done
         test_suite "$REPO/controller"/*.blood
     fi
+    if [ "$suite" = all ] || [ "$suite" = engine ]; then
+        STAGE="$WORK/engine-tests"; mkdir "$STAGE"
+        for f in intent resolver state_manager schedule calibration engine_tests package; do
+            cp "$REPO/pro/engine/$f.blood" "$STAGE/" || die "missing engine source: $f"
+        done
+        test_suite "$REPO/pro/engine"/*.blood
+    fi
+    if [ "$suite" = all ] || [ "$suite" = pro ]; then
+        STAGE="$WORK/pro-tests"; mkdir "$STAGE"
+        for f in intent resolver state_manager schedule calibration package; do
+            cp "$REPO/pro/engine/$f.blood" "$STAGE/" || die "missing engine source: $f"
+        done
+        for f in pro_settings_model pro_status_model pro_bridge pro_models_tests pro_runtime_tests; do
+            cp "$REPO/menubar/pro/$f.blood" "$STAGE/" || die "missing Pro model source: $f"
+        done
+        cp "$REPO/menubar/pro/blood-lint.json" "$STAGE/" || die "missing Pro lint config"
+        test_suite "$REPO/pro/engine/calibration.blood" "$REPO/pro/engine/intent.blood" \
+            "$REPO/pro/engine/package.blood" "$REPO/pro/engine/resolver.blood" \
+            "$REPO/pro/engine/schedule.blood" "$REPO/pro/engine/state_manager.blood" \
+            "$REPO/menubar/pro/pro_settings_model.blood" "$REPO/menubar/pro/pro_status_model.blood" \
+            "$REPO/menubar/pro/pro_bridge.blood" "$REPO/menubar/pro/pro_models_tests.blood" \
+            "$REPO/menubar/pro/pro_runtime_tests.blood"
+        sh "$REPO/pro/helper/tests/test.sh" || die "Pro helper tests failed"
+        sh "$REPO/pro/bridge/tests/test.sh" || die "Pro bridge tests failed"
+        sh "$REPO/menubar/pro/tests/test_ui.sh" || die "Pro UI tests failed"
+    fi
     [ "$suite" = all ] || return 0
     sh "$REPO/menubar/experimental/registration/fixtures/test.sh"
     sh "$REPO/controller/fixtures/test.sh"
     sh "$REPO/controller/fixtures/record-store/test.sh"
+    STAGE="$WORK/controller"
     run blood build --release -o "$WORK/ClotInspect"
     nm -u "$WORK/ClotInspect" > "$WORK/inspect-imports"
     grep -q '_CFPreferencesCopyMultiple$' "$WORK/inspect-imports" || die "missing diagnostic reader"
@@ -423,11 +499,53 @@ test_mode() {
         sh "$REPO/menubar/popover/fixtures/history-io/test.sh" "$mode"
     done
 }
+check_basic_symbols() {
+    nm "$1" > "$WORK/edition-symbols" || die "cannot inspect Basic symbols: $1"
+    for sym in clot_pro_helper_ clot_pro_apply_backend clot_pro_probe_caps clot_pro_set_magsafe_led \
+        clot_pro_set_sleep_policy SMAppService AppleSMC IOConnectCallStructMethod Authorization SMJob setuid seteuid; do
+        if grep -Fq "$sym" "$WORK/edition-symbols"; then die "forbidden Basic symbol: $sym"; fi
+    done
+    for sym in clot_powerui_apply_intent clot_pro_ui_init; do
+        awk -v want="_$sym" '$NF == want { ok = 1 } END { exit !ok }' "$WORK/edition-symbols" \
+            || die "missing Basic symbol: $sym"
+    done
+}
+check_pro_symbols() {
+    nm "$1" > "$WORK/edition-symbols" || die "cannot inspect Pro symbols: $1"
+    for sym in clot_powerui_apply_intent clot_pro_apply_backend; do
+        awk -v want="_$sym" '$NF == want { ok = 1 } END { exit !ok }' "$WORK/edition-symbols" \
+            || die "missing Pro symbol: $sym"
+    done
+}
+build_pro_helper() {
+    sdk=$(xcrun --show-sdk-path) || die "cannot locate macOS SDK"
+    xcrun clang -arch arm64 -mmacosx-version-min="$MACOS" -isysroot "$sdk" \
+        -fobjc-arc -Wall -Wextra -Werror -O2 \
+        -o "$WORK/out/ClotProHelper" \
+        "$REPO/pro/helper/main.m" \
+        "$REPO/pro/helper/helper_server.m" \
+        "$REPO/pro/helper/prefs_driver.m" \
+        "$REPO/pro/helper/sleep_driver.m" \
+        "$REPO/pro/helper/smc_driver.c" \
+        -framework Foundation -framework CoreFoundation -framework IOKit -framework Security \
+        || die "ClotProHelper compile failed"
+    plutil -lint "$REPO/pro/helper/local.clot.pro.helper.plist" >/dev/null || die "invalid helper plist"
+}
 build_mode() {
     if [ "$POPOVER" = 1 ]; then
         ID=local.clot.menubar.preview10
         VERSION=0.14.0 BUILD=175
         [ -n "$OUT" ] || OUT="$REPO/build/Phase-10/Clot.app"
+    elif [ "$BASIC" = 1 ]; then
+        ID=local.clot.menubar.basic
+        VERSION=1.0.0
+        BUILD=1
+        [ -n "$OUT" ] || OUT="$REPO/build/ClotBasic.app"
+    elif [ "$PRO" = 1 ]; then
+        ID=local.clot.menubar.pro
+        VERSION=1.0.0
+        BUILD=1
+        [ -n "$OUT" ] || OUT="$REPO/build/ClotPro.app"
     fi
     [ -n "$OUT" ] || OUT="$REPO/build/Clot.app"
     case $OUT in /*) ;; *) die "output must be absolute: $OUT" ;; esac
@@ -436,9 +554,20 @@ build_mode() {
     check_dest; check_plist; make_work; check_blood; stage_build; mkdir "$WORK/out"
     run blood check
     run blood build --release -o "$WORK/out/Clot"
-    check_imports "$WORK/out/Clot"
-    check_local_only "$WORK/out/Clot" "$POPOVER"
-    check_charge_boundary parent "$WORK/out/Clot"
+    if [ "$BASIC" = 1 ] || [ "$PRO" = 1 ]; then
+        check_local_only "$WORK/out/Clot" 0
+        if [ "$BASIC" = 1 ]; then
+            check_basic_symbols "$WORK/out/Clot"
+        else
+            check_pro_symbols "$WORK/out/Clot"
+            build_pro_helper
+            check_local_only "$WORK/out/ClotProHelper" 0
+        fi
+    else
+        check_imports "$WORK/out/Clot"
+        check_local_only "$WORK/out/Clot" "$POPOVER"
+        check_charge_boundary parent "$WORK/out/Clot"
+    fi
     if [ "$POPOVER" = 1 ]; then stage_panel; stage_registration; fi
     install "$WORK/out/Clot"
     printf 'built: %s\n' "$OUT"
@@ -448,12 +577,16 @@ suite=all
 if [ "${1:-}" = --test ]; then
     [ "$#" -le 2 ] || usage
     suite=${2-all}
-    case $suite in all|menu|cli|panel|preview|policy|controller) ;; *) usage ;; esac
+    case $suite in all|menu|cli|panel|preview|policy|controller|engine|pro) ;; *) usage ;; esac
     test_mode
     exit 0
 fi
 if [ "${1:-}" = --popover ]; then
     POPOVER=1; shift
+elif [ "${1:-}" = --basic ]; then
+    BASIC=1; shift
+elif [ "${1:-}" = --pro ]; then
+    PRO=1; shift
 fi
 case $# in
     0) ;;

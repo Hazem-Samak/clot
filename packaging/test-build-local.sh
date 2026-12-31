@@ -22,8 +22,12 @@ pass "syntax and executable bit"
 
 "$BUILD" --help >"$WORK/help.log" 2>&1 || fail "--help should exit 0"
 grep -q -- '--doctor' "$WORK/help.log" || fail "--help should document --doctor"
+grep -q -- '--basic' "$WORK/help.log" || fail "--help should document --basic"
+grep -q -- '--pro' "$WORK/help.log" || fail "--help should document --pro"
 if "$BUILD" --bogus >/dev/null 2>&1; then fail "unknown argument should fail"; fi
-if "$BUILD" --ci --popover >/dev/null 2>&1; then fail "--ci --popover should fail"; fi
+for pair in '--ci --popover' '--ci --basic' '--ci --pro' '--popover --basic' '--popover --pro' '--basic --pro'; do
+    if "$BUILD" $pair >/dev/null 2>&1; then fail "$pair should fail"; fi
+done
 if "$BUILD" --ci --doctor >"$WORK/ci-doctor.log" 2>&1; then fail "--ci --doctor should fail"; fi
 grep -q 'cannot be combined' "$WORK/ci-doctor.log" || fail "--ci --doctor error message missing"
 if "$BUILD" --doctor --ci >/dev/null 2>&1; then fail "--doctor --ci should fail"; fi
@@ -76,6 +80,7 @@ case ${2##*/} in
     Clot) file=${FIXTURE_MAIN_OTOOL_FILE:-}; rc=${FIXTURE_MAIN_OTOOL_EXIT:-0} ;;
     ClotLimit) file=${FIXTURE_LIMIT_OTOOL_FILE:-}; rc=${FIXTURE_LIMIT_OTOOL_EXIT:-0} ;;
     ClotRegistration) file=${FIXTURE_REGISTRATION_OTOOL_FILE:-}; rc=${FIXTURE_REGISTRATION_OTOOL_EXIT:-0} ;;
+    ClotProHelper) file=${FIXTURE_HELPER_OTOOL_FILE:-}; rc=${FIXTURE_HELPER_OTOOL_EXIT:-0} ;;
     *) exit 96 ;;
 esac
 cat "${file:-${0%/*}/valid}" || exit 96
@@ -146,11 +151,15 @@ chmod +x "$TOOLS/blood" "$REPO2/tools with spaces/blood" "$REPO2/packaging/build
 cat > "$REPO2/menubar/build.sh" <<'EOF'
 #!/bin/sh
 [ "$(command -v blood)" = "$EXPECT_BLOOD" ] || { printf 'wrong blood on PATH: %s\n' "$(command -v blood)" >&2; exit 97; }
-registration=0
+registration=0 helper=0 daemon=0
 case " $* " in
     *" --test "*) exit 0 ;;
     *" --popover "*)
         app=build/Phase-10/Clot.app id=local.clot.menubar.preview10 ver=0.14.0 bld=175 limit=1 icon=1 registration=1 ;;
+    *" --basic "*)
+        app=build/ClotBasic.app id=local.clot.menubar.basic ver=1.0.0 bld=1 limit=0 icon=1 ;;
+    *" --pro "*)
+        app=build/ClotPro.app id=local.clot.menubar.pro ver=1.0.0 bld=1 limit=0 icon=1 helper=1 daemon=1 ;;
     *)
         app=build/Clot.app id=local.clot.menubar ver=0.4.0 bld=4 limit=0 icon=1 ;;
 esac
@@ -158,6 +167,9 @@ case " $* " in
     *" --popover "*) ;;
     *) [ "${FIXTURE_REGISTRATION_OUTSIDE-}" = 1 ] && registration=1 ;;
 esac
+[ "${FIXTURE_LIMIT_OUTSIDE-}" = 1 ] && limit=1
+[ "${FIXTURE_HELPER_OUTSIDE-}" = 1 ] && helper=1
+[ "${FIXTURE_DAEMON_OUTSIDE-}" = 1 ] && daemon=1
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/Fonts"
 plist="$app/Contents/Info.plist"
@@ -214,6 +226,57 @@ if [ "$registration" = 1 ]; then
         } > "$rp.sig"
     fi
 fi
+if [ "$helper" = 1 ]; then
+    hp="$app/Contents/MacOS/ClotProHelper"
+    if [ "${FIXTURE_HELPER_MISSING-}" != 1 ]; then
+        case "${FIXTURE_HELPER_KIND-regular}" in
+            symlink) ln -s Clot "$hp" ;;
+            directory) mkdir "$hp" ;;
+            non-exec)
+                printf '#!/bin/sh\nexit 0\n' > "$hp"
+                chmod 644 "$hp" ;;
+            *)
+                printf '#!/bin/sh\nexit 0\n' > "$hp"
+                chmod 755 "$hp" ;;
+        esac
+        printf '%s\n' "${FIXTURE_HELPER_ARCH-arm64}" > "$hp.arch"
+        {
+            printf 'Identifier=%s\n' "${FIXTURE_HELPER_ID-local.clot.pro.helper}"
+            printf '%s\n' "${FIXTURE_HELPER_SIG-Signature=adhoc}"
+        } > "$hp.sig"
+    fi
+fi
+if [ "$daemon" = 1 ]; then
+    dp="$app/Contents/Library/LaunchDaemons/local.clot.pro.helper.plist"
+    if [ "${FIXTURE_DAEMON_MISSING-}" != 1 ]; then
+        mkdir -p "$app/Contents/Library/LaunchDaemons"
+        if [ "${FIXTURE_DAEMON_INVALID-}" = 1 ]; then
+            printf 'not a property list\n' > "$dp"
+        else
+            cat > "$dp" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>local.clot.pro.helper</string>
+	<key>BundleProgram</key>
+	<string>Contents/MacOS/ClotProHelper</string>
+	<key>MachServices</key>
+	<dict>
+		<key>local.clot.pro.helper</key>
+		<true/>
+	</dict>
+	<key>AssociatedBundleIdentifiers</key>
+	<array>
+		<string>local.clot.menubar.pro</string>
+	</array>
+</dict>
+</plist>
+PLIST
+        fi
+    fi
+fi
 exit 0
 EOF
 chmod +x "$REPO2/menubar/build.sh"
@@ -240,11 +303,12 @@ fixture_env() {
 }
 verify_fail() {
     label=$1 pattern=$2 variant=$3; shift 3
-    if [ "$variant" = popover ]; then
-        set -- "$@" "$REPO2/packaging/build-local.sh" --offline --popover
-    else
-        set -- "$@" "$REPO2/packaging/build-local.sh" --offline
-    fi
+    case $variant in
+        popover) set -- "$@" "$REPO2/packaging/build-local.sh" --offline --popover ;;
+        basic) set -- "$@" "$REPO2/packaging/build-local.sh" --offline --basic ;;
+        pro) set -- "$@" "$REPO2/packaging/build-local.sh" --offline --pro ;;
+        *) set -- "$@" "$REPO2/packaging/build-local.sh" --offline ;;
+    esac
     if fixture_env "$@" >"$WORK/verify.log" 2>&1; then
         fail "$label should fail verification"
     fi
@@ -269,6 +333,22 @@ grep -q 'local.clot.menubar.preview10 0.14.0/175, arm64, limit=1, registration=1
     || fail "popover verification summary missing"
 pass "popover bundle verifies exact arm64-only arch, identifiers and registration helper"
 
+if ! fixture_env "$REPO2/packaging/build-local.sh" --offline --basic >"$WORK/basic.log" 2>&1; then
+    cat "$WORK/basic.log" >&2
+    fail "basic fixture should verify"
+fi
+grep -q 'local.clot.menubar.basic 1.0.0/1, arm64, limit=0, registration=0, icon=1, helper=0' "$WORK/basic.log" \
+    || fail "basic verification summary missing"
+pass "basic bundle verifies identifier, version and absence of Pro helpers"
+
+if ! fixture_env "$REPO2/packaging/build-local.sh" --offline --pro >"$WORK/pro.log" 2>&1; then
+    cat "$WORK/pro.log" >&2
+    fail "pro fixture should verify"
+fi
+grep -q 'local.clot.menubar.pro 1.0.0/1, arm64, limit=0, registration=0, icon=1, helper=1' "$WORK/pro.log" \
+    || fail "pro verification summary missing"
+pass "pro bundle verifies identifier, version, helper binary and LaunchDaemon plist"
+
 verify_fail "main identifier suffix" "unexpected Clot signature identifier" standard \
     FIXTURE_MAIN_ID=local.clot.menubar.extra
 verify_fail "ClotLimit identifier suffix" "unexpected ClotLimit signature identifier" popover \
@@ -285,6 +365,12 @@ verify_fail "registration signature" "expected ClotRegistration to be ad-hoc sig
     FIXTURE_REGISTRATION_SIG="Signature=adhoc-extra"
 verify_fail "panel signature" "expected ClotLimit to be ad-hoc signed" popover \
     FIXTURE_LIMIT_SIG="Signature=adhoc-extra"
+verify_fail "helper identifier" "unexpected ClotProHelper signature identifier" pro \
+    FIXTURE_HELPER_ID=local.clot.pro.helper.extra
+verify_fail "helper signature" "expected ClotProHelper to be ad-hoc signed" pro \
+    FIXTURE_HELPER_SIG="Signature=adhoc-extra"
+verify_fail "universal helper" "ClotProHelper is not arm64-only" pro \
+    FIXTURE_HELPER_ARCH="arm64 x86_64"
 pass "exact identifiers, arm64-only architecture and ad-hoc signature enforced for all helpers"
 
 # ClotRegistration is mandatory in --popover and forbidden in every other variant.
@@ -296,17 +382,43 @@ for kind in symlink directory non-exec; do
 done
 verify_fail "standard bundle with ClotRegistration" "must not contain ClotRegistration" standard \
     FIXTURE_REGISTRATION_OUTSIDE=1
+verify_fail "basic bundle with ClotRegistration" "must not contain ClotRegistration" basic \
+    FIXTURE_REGISTRATION_OUTSIDE=1
+verify_fail "pro bundle with ClotRegistration" "must not contain ClotRegistration" pro \
+    FIXTURE_REGISTRATION_OUTSIDE=1
+verify_fail "basic bundle with ClotLimit" "must not contain ClotLimit" basic \
+    FIXTURE_LIMIT_OUTSIDE=1
+verify_fail "pro bundle with ClotLimit" "must not contain ClotLimit" pro \
+    FIXTURE_LIMIT_OUTSIDE=1
+verify_fail "standard bundle with ClotProHelper" "must not contain ClotProHelper" standard \
+    FIXTURE_HELPER_OUTSIDE=1
+verify_fail "basic bundle with ClotProHelper" "must not contain ClotProHelper" basic \
+    FIXTURE_HELPER_OUTSIDE=1
+verify_fail "basic bundle with helper plist" "must not contain local.clot.pro.helper.plist" basic \
+    FIXTURE_DAEMON_OUTSIDE=1
+verify_fail "missing pro ClotProHelper" "missing executable ClotProHelper" pro \
+    FIXTURE_HELPER_MISSING=1
+for kind in symlink directory non-exec; do
+    verify_fail "pro ClotProHelper $kind" "missing executable ClotProHelper" pro \
+        FIXTURE_HELPER_KIND="$kind"
+done
+verify_fail "missing pro helper plist" "missing LaunchDaemons/local.clot.pro.helper.plist" pro \
+    FIXTURE_DAEMON_MISSING=1
+verify_fail "invalid pro helper plist" "invalid local.clot.pro.helper.plist" pro \
+    FIXTURE_DAEMON_INVALID=1
 if ! fixture_env "$REPO2/packaging/build-local.sh" --offline --ci >"$WORK/ci-positive.log" 2>&1; then
     cat "$WORK/ci-positive.log" >&2
-    fail "--ci should verify both variants without stray ClotRegistration"
+    fail "--ci should verify all four variants without stray ClotRegistration"
 fi
-[ "$(grep -c '^verified local ad-hoc bundle:' "$WORK/ci-positive.log")" = 2 ] || fail "expected exactly two bundles"
+[ "$(grep -c '^verified local ad-hoc bundle:' "$WORK/ci-positive.log")" = 4 ] || fail "expected exactly four bundles"
 for summary in \
     'local.clot.menubar 0.4.0/4, arm64, limit=0, registration=0, icon=1' \
-    'local.clot.menubar.preview10 0.14.0/175, arm64, limit=1, registration=1, icon=1'; do
+    'local.clot.menubar.preview10 0.14.0/175, arm64, limit=1, registration=1, icon=1' \
+    'local.clot.menubar.basic 1.0.0/1, arm64, limit=0, registration=0, icon=1, helper=0' \
+    'local.clot.menubar.pro 1.0.0/1, arm64, limit=0, registration=0, icon=1, helper=1'; do
     grep -Fq "$summary" "$WORK/ci-positive.log" || { cat "$WORK/ci-positive.log" >&2; fail "--ci summary missing: $summary"; }
 done
-pass "ClotRegistration mandatory only in popover and forbidden in standard"
+pass "ClotRegistration mandatory only in popover and forbidden in standard, basic and pro"
 
 # Use the same complete command as the numeric positive fixture; vary one
 # property at a time, including output from a tool that exits unsuccessfully.
@@ -355,6 +467,8 @@ for name in missing duplicate ios newer split; do
         FIXTURE_LIMIT_OTOOL_FILE="$cases/$name"
     verify_fail "ClotRegistration $name" "ClotRegistration requires one macOS LC_BUILD_VERSION" popover \
         FIXTURE_REGISTRATION_OTOOL_FILE="$cases/$name"
+    verify_fail "ClotProHelper $name" "ClotProHelper requires one macOS LC_BUILD_VERSION" pro \
+        FIXTURE_HELPER_OTOOL_FILE="$cases/$name"
 done
 verify_fail "invalid Clot with valid ClotLimit" "Clot requires one macOS LC_BUILD_VERSION" popover \
     FIXTURE_MAIN_OTOOL_FILE="$cases/newer"
@@ -363,7 +477,8 @@ verify_fail "invalid ClotRegistration with valid Clot and ClotLimit" "ClotRegist
 verify_fail "Clot otool exit" "otool -l failed for Clot" standard FIXTURE_MAIN_OTOOL_EXIT=7
 verify_fail "ClotLimit otool exit" "otool -l failed for ClotLimit" popover FIXTURE_LIMIT_OTOOL_EXIT=9
 verify_fail "ClotRegistration otool exit" "otool -l failed for ClotRegistration" popover FIXTURE_REGISTRATION_OTOOL_EXIT=11
-pass "Clot, ClotLimit and ClotRegistration require independent macOS 14.4 deployment targets"
+verify_fail "ClotProHelper otool exit" "otool -l failed for ClotProHelper" pro FIXTURE_HELPER_OTOOL_EXIT=13
+pass "Clot, ClotLimit, ClotRegistration and ClotProHelper require independent macOS 14.4 deployment targets"
 
 # Private PATH: only the selected tools can be called, and every attempted
 # build, download or staging command leaves a marker even if it fails.
@@ -429,6 +544,8 @@ doctor_case() {
 doc="$root/packaging/build-local.sh"
 doctor_case 0 'next: ./packaging/build-local.sh' "$doc" --doctor
 doctor_case 0 'next: ./packaging/build-local.sh --popover --offline' OS=27.3.1 "$doc" --popover --doctor --offline
+doctor_case 0 'next: ./packaging/build-local.sh --basic --offline' OS=27.3.1 "$doc" --basic --doctor --offline
+doctor_case 0 'next: ./packaging/build-local.sh --pro --offline' OS=27.3.1 "$doc" --pro --doctor --offline
 doctor_case 1 'macOS required' SYSTEM=PRIVATESECRET "$doc" --doctor
 doctor_case 1 'Apple silicon required' ARCH=x86_64 "$doc" --doctor
 doctor_case 1 '15 or later required' OS=14.4 "$doc" --doctor
@@ -446,6 +563,8 @@ for t in $tools iconutil sips; do
     case $t in iconutil|sips) doctor_case 0 'doctor: ready' "$doc" --doctor ;; esac
     ln -s stub "$bin/$t"
 done
+doctor_case 0 'doctor: ready' "$doc" --doctor --basic
+doctor_case 0 'doctor: ready' "$doc" --doctor --pro
 pass "doctor checks platform, macOS target, Command Line Tools and variant tools"
 
 doctor_case 0 'verify its SHA-256' VERSION='blood 0.0.21 PRIVATESECRET' "$doc" --doctor
