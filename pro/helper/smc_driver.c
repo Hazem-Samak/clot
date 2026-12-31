@@ -613,6 +613,34 @@ static int clot_smc_probe_key(ClotSmcContext *ctx, uint32_t key) {
     return clot_smc_key_format_valid(key, type, size);
 }
 
+// Read-only key presence check using READ_KEY_INFO only. Returns
+// CLOT_SMC_OK when presence was determined (out_present is 0 for an absent
+// 0x84 key, 1 when present), otherwise a negative transport/SMC error.
+static int clot_smc_lookup_key_presence(ClotSmcContext *ctx, uint32_t key,
+                                        int *out_present) {
+    if (!ctx || !out_present) {
+        return CLOT_SMC_ERR_INVALID_ARGUMENT;
+    }
+    *out_present = 0;
+    int rc = clot_smc_open(ctx);
+    if (rc != CLOT_SMC_OK) {
+        return rc;
+    }
+    ClotSmcKeyData request;
+    memset(&request, 0, sizeof(request));
+    request.key = key;
+    request.data8 = CLOT_SMC_CMD_READ_KEY_INFO;
+    rc = clot_smc_call(ctx, &request, NULL);
+    if (rc == CLOT_SMC_ERR_KEY_NOT_FOUND) {
+        return CLOT_SMC_OK;
+    }
+    if (rc != CLOT_SMC_OK) {
+        return rc;
+    }
+    *out_present = 1;
+    return CLOT_SMC_OK;
+}
+
 int clot_smc_probe_magsafe_led(ClotSmcContext *ctx) {
     if (!ctx) {
         return 0;
@@ -642,13 +670,12 @@ int clot_smc_probe_tahoe(ClotSmcContext *ctx, int macos_major) {
     }
     if (macos_major >= 27) {
         // macOS 27+ exposes discharge keys only; charge keys are gone.
-        if (!clot_smc_probe_key(ctx, CLOT_SMC_KEY('C', 'H', '0', 'I'))) {
-            return 0;
-        }
-        if (!clot_smc_probe_key(ctx, CLOT_SMC_KEY('C', 'H', 'I', 'E'))) {
-            return 0;
-        }
-        return 1;
+        // Classic Macs expose CH0I+CHIE; M4 (Mac16,12) exposes CHIE only.
+        int has_ch0i =
+            clot_smc_probe_key(ctx, CLOT_SMC_KEY('C', 'H', '0', 'I'));
+        int has_chie =
+            clot_smc_probe_key(ctx, CLOT_SMC_KEY('C', 'H', 'I', 'E'));
+        return (has_ch0i || has_chie) ? 1 : 0;
     }
     if (!clot_smc_probe_key(ctx, CLOT_SMC_KEY('C', 'H', '0', 'B'))) {
         return 0;
@@ -659,13 +686,11 @@ int clot_smc_probe_tahoe(ClotSmcContext *ctx, int macos_major) {
     if (!clot_smc_probe_key(ctx, CLOT_SMC_KEY('C', 'H', 'T', 'E'))) {
         return 0;
     }
-    if (!clot_smc_probe_key(ctx, CLOT_SMC_KEY('C', 'H', '0', 'I'))) {
-        return 0;
-    }
-    if (!clot_smc_probe_key(ctx, CLOT_SMC_KEY('C', 'H', 'I', 'E'))) {
-        return 0;
-    }
-    return 1;
+    int has_ch0i =
+        clot_smc_probe_key(ctx, CLOT_SMC_KEY('C', 'H', '0', 'I'));
+    int has_chie =
+        clot_smc_probe_key(ctx, CLOT_SMC_KEY('C', 'H', 'I', 'E'));
+    return (has_ch0i || has_chie) ? 1 : 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -804,6 +829,26 @@ static int clot_smc_apply_tahoe_writes(ClotSmcContext *ctx, int intent,
         (intent == CLOT_INTENT_HOLD || intent == CLOT_INTENT_DISCHARGE) ? 1
                                                                        : 0;
     int discharge = (intent == CLOT_INTENT_DISCHARGE) ? 1 : 0;
+
+    // Read-only presence check before any mutation: M4 (Mac16,12) exposes
+    // only CHIE while classic Tahoe exposes CH0I+CHIE. A real read error
+    // (anything other than 0x84 key-not-found) fails closed with zero writes.
+    int ch0i_present = 0;
+    int chie_present = 0;
+    int presence_rc = clot_smc_lookup_key_presence(
+        ctx, CLOT_SMC_KEY('C', 'H', '0', 'I'), &ch0i_present);
+    if (presence_rc != CLOT_SMC_OK) {
+        return presence_rc;
+    }
+    presence_rc = clot_smc_lookup_key_presence(
+        ctx, CLOT_SMC_KEY('C', 'H', 'I', 'E'), &chie_present);
+    if (presence_rc != CLOT_SMC_OK) {
+        return presence_rc;
+    }
+    if (!ch0i_present && !chie_present) {
+        return CLOT_SMC_ERR_KEY_NOT_FOUND;
+    }
+
     uint32_t keys[5];
     int values[5];
     size_t count = 0;
@@ -818,12 +863,16 @@ static int clot_smc_apply_tahoe_writes(ClotSmcContext *ctx, int intent,
         values[count] = inhibit;
         count += 1;
     }
-    keys[count] = CLOT_SMC_KEY('C', 'H', '0', 'I');
-    values[count] = discharge;
-    count += 1;
-    keys[count] = CLOT_SMC_KEY('C', 'H', 'I', 'E');
-    values[count] = discharge;
-    count += 1;
+    if (ch0i_present) {
+        keys[count] = CLOT_SMC_KEY('C', 'H', '0', 'I');
+        values[count] = discharge;
+        count += 1;
+    }
+    if (chie_present) {
+        keys[count] = CLOT_SMC_KEY('C', 'H', 'I', 'E');
+        values[count] = discharge;
+        count += 1;
+    }
     return clot_smc_apply_write_sequence(ctx, keys, values, count);
 }
 

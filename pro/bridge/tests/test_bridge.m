@@ -46,6 +46,7 @@ static NSDictionary *g_last_request = nil;
     } while (0)
 
 #define FAKE_TYPE_UI8 0x75693820u
+#define FAKE_TYPE_HEX 0x6865785fu
 #define FAKE_SMC_MAX_KEYS 24
 #define FAKE_SMC_MAX_LOG 256
 
@@ -1904,6 +1905,93 @@ static void test_helper_replacement_release_discharge(void) {
     clot_powerui_set_macos_major_override(0);
 }
 
+static void test_m4_chie_only_tahoe_flow(void) {
+    // M4 (Mac16,12) on macOS 27 exposes only CHIE (hex_, 1 byte); CH0I,
+    // CH0B, CH0C and CHTE are absent (0x84).
+    FakeSmcState smc;
+    memset(&smc, 0, sizeof(smc));
+    fake_smc_add(&smc, "CHIE", 1, FAKE_TYPE_HEX, 0x00);
+
+    NSMutableDictionary *dict = [NSMutableDictionary dictionary];
+    dict[@"isManuallyChargeLimited"] = @YES;
+    dict[@"mclLimitValue"] = @80;
+    dict[@"MCLFeatureState"] = @1;
+    FakePrefsState prefs;
+    memset(&prefs, 0, sizeof(prefs));
+    prefs.dict = (__bridge void *)dict;
+    FakeSleepState sleep;
+    memset(&sleep, 0, sizeof(sleep));
+    NotifyRecorder helper_notify;
+    memset(&helper_notify, 0, sizeof(helper_notify));
+    VerifyState verify;
+    verify.allow = 1;
+    verify.calls = 0;
+
+    ClotHelperContext helper;
+    clot_helper_context_init_with_ops(&helper, fake_smc_ops(&smc),
+                                      fake_prefs_ops(&prefs),
+                                      fake_sleep_ops(&sleep), 27);
+    helper.verify_peer = fake_verify;
+    helper.verify_peer_ctx = &verify;
+    helper.post_notification = fake_notify;
+    helper.post_notification_ctx = &helper_notify;
+
+    FakeTransport transport;
+    memset(&transport, 0, sizeof(transport));
+    transport.helper = &helper;
+    transport.now_ms = 1000;
+    transport.helper_status_value = 0;
+    ClotProTransportOps tops = fake_transport_ops(&transport);
+    clot_pro_client_install_ops(&tops);
+
+    NotifyRecorder client_notify;
+    memset(&client_notify, 0, sizeof(client_notify));
+    clot_pro_client_set_notification_handler(fake_notify, &client_notify);
+    clot_powerui_set_macos_major_override(27);
+
+    // Connect + handshake advertises Tahoe support via CHIE alone.
+    CHECK_INT(clot_pro_client_reconnect(), CLOT_PRO_OK);
+    CHECK_INT(verify.calls, 1);
+    CHECK_INT(clot_pro_client_is_connected(), 1);
+    int32_t th_cap = -1;
+    int32_t connected = -1;
+    CHECK_INT(clot_pro_probe_caps(NULL, NULL, NULL, &th_cap, NULL, NULL,
+                                  &connected),
+              CLOT_PRO_OK);
+    CHECK_INT(th_cap, 1);
+    CHECK_INT(connected, 1);
+
+    // Non-discharge intents remain rejected on macOS 27 with zero writes.
+    int writes_before = smc.write_log_count;
+    CHECK_INT(clot_pro_apply_backend(CLOT_BACKEND_TAHOE_SMC,
+                                     CLOT_INTENT_CHARGE, 80, 80, 0),
+              CLOT_HELPER_ERR_UNSUPPORTED);
+    CHECK_INT(clot_pro_apply_backend(CLOT_BACKEND_TAHOE_SMC,
+                                     CLOT_INTENT_HOLD, 80, 80, 0),
+              CLOT_HELPER_ERR_UNSUPPORTED);
+    CHECK_INT(smc.write_log_count, writes_before);
+    CHECK_INT(helper.smc.reset_count, 0);
+
+    // Tahoe discharge writes only the present CHIE key and captures it.
+    CHECK_INT(clot_pro_apply_backend(CLOT_BACKEND_TAHOE_SMC,
+                                     CLOT_INTENT_DISCHARGE, 30, 85, 0),
+              CLOT_PRO_OK);
+    CHECK_INT(fake_smc_byte(&smc, "CHIE"), 1);
+    CHECK_INT(fake_smc_byte(&smc, "CH0I"), -1);
+    CHECK_INT(helper.smc.reset_count, 1);
+    CHECK_INT(smc.write_log_count, writes_before + 1);
+    CHECK(smc.write_log[smc.write_log_count - 1] == fake_key("CHIE"));
+
+    // Release restores the captured CHIE value and verifies readback.
+    CHECK_INT(clot_pro_release_discharge(), CLOT_PRO_OK);
+    CHECK_INT(fake_smc_byte(&smc, "CHIE"), 0);
+    CHECK_INT(helper.smc.reset_count, 0);
+
+    clot_pro_client_set_notification_handler(NULL, NULL);
+    clot_pro_client_install_ops(NULL);
+    clot_powerui_set_macos_major_override(0);
+}
+
 static void test_client_xpc_conversion(void) {
     // Direct conversion: unsupported XPC value types become [NSNull null],
     // never an absent key.
@@ -2032,6 +2120,7 @@ int main(void) {
         test_client_end_to_end();
         test_client_robustness();
         test_helper_replacement_release_discharge();
+        test_m4_chie_only_tahoe_flow();
         test_client_xpc_conversion();
     }
     printf("bridge tests: %d checks, %d failures\n", g_checks, g_failures);
