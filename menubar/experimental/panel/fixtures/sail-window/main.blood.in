@@ -52,8 +52,41 @@ priv fn pump_expect_stop(ui: SailWindow, wait: bool) -> bool needs { DialogSys, 
     !sail_active(ui, wait) && sail_stop_requested(ui)
 }
 
+priv fn sail_origin_inside(origin: DialogPoint, vx: f64, vy: f64, vw: f64, vh: f64, ww: f64, wh: f64) -> bool {
+    origin.x >= vx && origin.y >= vy && origin.x + ww <= vx + vw && origin.y + wh <= vy + vh
+}
+
+priv fn sail_geometry_checks() -> bool {
+    // Normal display: centered inside the visible frame.
+    let normal = sail_centered_origin(0.0f64, 0.0f64, 1440.0f64, 875.0f64, 460.0f64, 398.0f64)
+    if normal.x != 490.0f64 || normal.y != 238.5f64 { return false }
+    if !sail_origin_inside(normal, 0.0f64, 0.0f64, 1440.0f64, 875.0f64, 460.0f64, 398.0f64) { return false }
+    // Multi-monitor display with negative visible-frame coordinates.
+    let negative = sail_centered_origin(-1920.0f64, -180.0f64, 1920.0f64, 1055.0f64, 460.0f64, 398.0f64)
+    if negative.x != -1190.0f64 || negative.y != 148.5f64 { return false }
+    if !sail_origin_inside(negative, -1920.0f64, -180.0f64, 1920.0f64, 1055.0f64, 460.0f64, 398.0f64) { return false }
+    // Narrow display: clamped to the left visible edge.
+    let narrow = sail_centered_origin(0.0f64, 0.0f64, 400.0f64, 875.0f64, 460.0f64, 398.0f64)
+    if narrow.x != 0.0f64 || narrow.y != 238.5f64 { return false }
+    // Short display: clamped to the bottom visible edge.
+    let short = sail_centered_origin(0.0f64, 0.0f64, 1440.0f64, 300.0f64, 460.0f64, 398.0f64)
+    if short.x != 490.0f64 || short.y != 0.0f64 { return false }
+    // Oversized window on a small visible frame still aligns to its origin.
+    let oversized = sail_centered_origin(-50.0f64, 20.0f64, 300.0f64, 250.0f64, 460.0f64, 398.0f64)
+    if oversized.x != -50.0f64 || oversized.y != 20.0f64 { return false }
+    // Non-positive dimensions fall back to the origin.
+    let zero_screen = sail_centered_origin(100.0f64, 50.0f64, 0.0f64, 875.0f64, 460.0f64, 398.0f64)
+    if zero_screen.x != 0.0f64 || zero_screen.y != 0.0f64 { return false }
+    let zero_height = sail_centered_origin(100.0f64, 50.0f64, 1440.0f64, 0.0f64, 460.0f64, 398.0f64)
+    if zero_height.x != 0.0f64 || zero_height.y != 0.0f64 { return false }
+    let zero_window = sail_centered_origin(100.0f64, 50.0f64, 1440.0f64, 875.0f64, 0.0f64, 398.0f64)
+    if zero_window.x != 0.0f64 || zero_window.y != 0.0f64 { return false }
+    true
+}
+
 pub fn main() -> u8 {
     provide { DialogSys, InspectSys, std.mem.Arena, std.Unsafe } {
+        if !sail_geometry_checks() { return 9u8 }
         let pool = DialogSys.pool_push()
         defer dialog_pop_pool(pool)
         let app = DialogSys.shared_application(DialogSys.nsapplication_cls())

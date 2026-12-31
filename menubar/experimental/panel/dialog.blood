@@ -129,6 +129,14 @@ pub extern service DialogSys {
     @objc_class("NSView") fn view_cls() -> DialogObj
     @objc_class("NSButton") fn button_cls() -> DialogObj
     @objc_class("NSDate") fn date_cls() -> DialogObj
+    @objc_class("NSScreen") fn screen_cls() -> DialogObj
+
+    // NSScreen placement for the Sailing foreground window.
+    @objc("mainScreen") fn main_screen(cls: DialogObj) -> Option<DialogObj>
+    @objc("screens") fn screens(cls: DialogObj) -> DialogObj
+    @objc("firstObject") fn first_object(array: DialogObj) -> Option<DialogObj>
+    @objc("visibleFrame") fn visible_frame(screen: DialogObj) -> DialogRect
+    @objc("setFrame:display:") fn set_window_frame(window: DialogObj, move rect: DialogRect, display: bool)
 
     @objc("labelWithString:") fn label_with_string(cls: DialogObj, text: DialogObj) -> Option<DialogObj>
     @objc("wrappingLabelWithString:") fn wrapping_label(cls: DialogObj, text: DialogObj) -> Option<DialogObj>

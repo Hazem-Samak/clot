@@ -142,6 +142,68 @@ priv fn sail_create_target() -> Option<DialogObj> needs { DialogSys } {
     }
 }
 
+/// Pure: clamps one axis so a window of win_size stays inside
+/// [origin, origin + extent] whenever it fits; otherwise aligns to origin.
+priv fn sail_clamp_axis(candidate: f64, origin: f64, extent: f64, win_size: f64) -> f64 {
+    if win_size > extent { return origin }
+    let limit = origin + extent - win_size
+    if candidate < origin { return origin }
+    if candidate > limit { return limit }
+    candidate
+}
+
+/// Pure: centered window origin inside a screen's visible frame, clamped so the
+/// whole window lies inside the frame whenever the display is large enough.
+/// Degenerate (non-positive or NaN) dimensions fall back to (0, 0).
+priv fn sail_centered_origin(vis_x: f64, vis_y: f64, vis_w: f64, vis_h: f64, win_w: f64, win_h: f64) -> DialogPoint {
+    if !(vis_x == vis_x) || !(vis_y == vis_y) || !(vis_w > 0.0f64) || !(vis_h > 0.0f64) ||
+        !(win_w > 0.0f64) || !(win_h > 0.0f64) {
+        return DialogPoint { x: 0.0f64, y: 0.0f64 }
+    }
+    let cx = vis_x + (vis_w - win_w) / 2.0f64
+    let cy = vis_y + (vis_h - win_h) / 2.0f64
+    DialogPoint {
+        x: sail_clamp_axis(cx, vis_x, vis_w, win_w)
+        y: sail_clamp_axis(cy, vis_y, vis_h, win_h)
+    }
+}
+
+/// Active screen for the Sailing window: mainScreen, or the first screen when
+/// mainScreen is nil (for example before any key window exists).
+priv fn sail_target_screen() -> Option<DialogObj> needs { DialogSys } {
+    let cls = DialogSys.screen_cls()
+    if cls.raw == 0u64 { return .None }
+    match DialogSys.main_screen(cls) {
+        .Some(screen) => if screen.raw != 0u64 { return .Some(screen) },
+        .None => {}
+    }
+    let screens = DialogSys.screens(cls)
+    if screens.raw == 0u64 { return .None }
+    match DialogSys.first_object(screens) {
+        .Some(screen) => if screen.raw != 0u64 { .Some(screen) } else { .None },
+        .None => .None,
+    }
+}
+
+/// Explicitly centers the window inside the active screen's visible frame,
+/// clamping so the entire window stays on-screen. Never relies on NSWindow
+/// center, which can place an accessory app's unparented window off-screen.
+priv fn sail_place_window(window: DialogObj) -> bool needs { DialogSys } {
+    if window.raw == 0u64 { return false }
+    let .Some(screen) = sail_target_screen() else { return false }
+    let area = DialogSys.visible_frame(screen)
+    let current = DialogSys.frame(window)
+    let win_w = if current.size.width > 0.0f64 { current.size.width } else { SAIL_WINDOW_WIDTH }
+    let win_h = if current.size.height > 0.0f64 { current.size.height } else { SAIL_WINDOW_HEIGHT }
+    let origin = sail_centered_origin(area.origin.x, area.origin.y, area.size.width, area.size.height, win_w, win_h)
+    let frame = DialogRect {
+        origin: origin
+        size: DialogSize { width: win_w, height: win_h }
+    }
+    DialogSys.set_window_frame(window, move frame, true)
+    true
+}
+
 priv fn sail_rect(x: f64, top: f64, width: f64, height: f64) -> DialogRect {
     DialogRect {
         origin: DialogPoint { x: x, y: SAIL_WINDOW_HEIGHT - top - height }
@@ -202,6 +264,11 @@ priv fn sail_create_window() -> Option<DialogObj> needs { DialogSys, std.mem.Are
     DialogSys.set_released_when_closed(window, false)
     let title = dialog_nsstr(SAIL_WINDOW_TITLE)
     if title.raw != 0u64 { DialogSys.set_window_title(window, title) }
+    if !sail_place_window(window) {
+        DialogSys.close_window(window)
+        DialogSys.objc_release(window)
+        return .None
+    }
     .Some(window)
 }
 
@@ -294,8 +361,8 @@ priv fn sail_open_inner() -> Option<SailWindow> needs { DialogSys, std.mem.Arena
             return .None
         }
     }
-    DialogSys.center_window(window)
     DialogSys.activate_ignoring_other_apps(app, true)
+    let _ = sail_place_window(window)
     DialogSys.make_key_and_order_front(window, app)
     let session = DialogSys.begin_modal_session(app, window)
     if session == 0u64 {
@@ -304,6 +371,9 @@ priv fn sail_open_inner() -> Option<SailWindow> needs { DialogSys, std.mem.Arena
         DialogSys.objc_release(target)
         return .None
     }
+    // AppKit may reposition an accessory app's first window while starting the
+    // modal session; restore the explicit on-screen placement.
+    let _ = sail_place_window(window)
     DialogSys.make_key_and_order_front(window, app)
     let _ = DialogSys.make_first_responder(window, content.stop)
     .Some(SailWindow {
