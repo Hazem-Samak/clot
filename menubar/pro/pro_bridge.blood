@@ -1,0 +1,2299 @@
+namespace clot_runtime
+
+// Pure unified runtime bridge for Clot Basic and Clot Pro.
+//
+// This file contains no FFI, no native calls, no clocks and no services. It
+// maps between the pure engine/settings models and the integer codes used by
+// the native UI and the C bridge, and it owns the deterministic decision loop:
+//
+//   * schedule evaluation and action application
+//   * engine step dispatch with edition-gated backend resolution
+//   * ordered fallback when a backend apply returns an error (< 0)
+//   * write deduplication unless the mismatch detector requests re-execution
+//   * Keep Awake / sleep policy / MagSafe LED desired-state computation
+//   * terminate restoration, wake handling and UI telemetry snapshots
+//   * persisted settings and schedule rule codecs over an integer defaults map
+//
+// The native surface performs the actual FFI calls and feeds results back.
+
+// ---------------------------------------------------------------------------
+// C / UI integer codes
+// ---------------------------------------------------------------------------
+
+pub const MODE_IDLE: i32 = 0
+pub const MODE_CHARGING: i32 = 1
+pub const MODE_PAUSED: i32 = 2
+pub const MODE_SAILING: i32 = 3
+pub const MODE_DISCHARGING: i32 = 4
+pub const MODE_TOPUP: i32 = 5
+pub const MODE_HEAT_PROTECT: i32 = 6
+pub const MODE_CALIBRATION: i32 = 7
+pub const MODE_DEFERRED_APPLE_CAL: i32 = 8
+pub const MODE_OBSERVING: i32 = 9
+pub const MODE_SUSPENDED: i32 = 10
+
+pub const BACKEND_NONE: i32 = 0
+pub const BACKEND_POWERUI: i32 = 1
+pub const BACKEND_GOLDENGATE: i32 = 2
+pub const BACKEND_TAHOE: i32 = 3
+pub const BACKEND_PREFERENCES: i32 = 4
+
+pub const INTENT_CHARGE: i32 = 1
+pub const INTENT_HOLD: i32 = 2
+pub const INTENT_DISCHARGE: i32 = 3
+pub const INTENT_OFF: i32 = 4
+
+pub const HELPER_NOT_INSTALLED: i32 = 0
+pub const HELPER_ENABLED: i32 = 1
+pub const HELPER_REQUIRES_APPROVAL: i32 = 2
+pub const HELPER_DISCONNECTED: i32 = 3
+pub const HELPER_UNSUPPORTED: i32 = 4
+
+pub const ACTION_SET_LIMIT: i32 = 1
+pub const ACTION_TOGGLE_TOPUP: i32 = 2
+pub const ACTION_TOGGLE_DISCHARGE: i32 = 3
+pub const ACTION_TOGGLE_PAUSE: i32 = 4
+pub const ACTION_TOGGLE_CALIBRATION: i32 = 5
+pub const ACTION_SET_ALLOW_BELOW_80: i32 = 6
+pub const ACTION_SET_SAILING: i32 = 7
+pub const ACTION_SET_AUTO_DISCHARGE: i32 = 8
+pub const ACTION_SET_HEAT_PROTECT: i32 = 9
+pub const ACTION_SET_CALIBRATION_CFG: i32 = 10
+pub const ACTION_SET_STOP_ON_SLEEP: i32 = 11
+pub const ACTION_SET_KEEP_AWAKE: i32 = 12
+pub const ACTION_SET_MAGSAFE_LED: i32 = 13
+pub const ACTION_HELPER: i32 = 14
+pub const ACTION_REFRESH: i32 = 16
+pub const ACTION_QUIT: i32 = 17
+pub const ACTION_OPEN_LOGIN_ITEMS: i32 = 18
+pub const ACTION_AUTHORIZE_CONTROL: i32 = 19
+pub const ACTION_ACKNOWLEDGE_RECOVERY: i32 = 20
+pub const ACTION_STOP_DISCHARGE: i32 = 21
+pub const ACTION_RECONNECT_HELPER: i32 = 22
+
+pub const HELPER_ACTION_NONE: i32 = 0
+pub const HELPER_ACTION_REGISTER: i32 = 1
+pub const HELPER_ACTION_UNREGISTER: i32 = 2
+pub const HELPER_ACTION_OPEN_LOGIN_ITEMS: i32 = 3
+
+pub const SCHEDULE_ACTION_SET_LIMIT: i32 = 0
+pub const SCHEDULE_ACTION_TOPUP: i32 = 1
+pub const SCHEDULE_ACTION_DISCHARGE: i32 = 2
+pub const SCHEDULE_ACTION_SAILING: i32 = 3
+pub const SCHEDULE_ACTION_DISABLE: i32 = 4
+pub const SCHEDULE_ACTION_RESTORE: i32 = 5
+
+pub const SLEEP_POLICY_ALLOW: i32 = 0
+pub const SLEEP_POLICY_PREVENT_IDLE: i32 = 2
+
+// ---------------------------------------------------------------------------
+// Small numeric helpers
+// ---------------------------------------------------------------------------
+
+pub fn clamp_i64_u8(value: i64, min: u8, max: u8) -> u8 {
+    if value <= min.to_i64() {
+        min
+    } else if value >= max.to_i64() {
+        max
+    } else {
+        value.to_u8()
+    }
+}
+
+pub fn bool_i32(value: bool) -> i32 {
+    if value {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Conversion helpers
+// ---------------------------------------------------------------------------
+
+pub fn mode_code(mode: clot_engine.ChargeModeState) -> i32 {
+    match mode {
+        .Idle => MODE_IDLE,
+        .Charging => MODE_CHARGING,
+        .Pause => MODE_PAUSED,
+        .Sailing => MODE_SAILING,
+        .Discharging => MODE_DISCHARGING,
+        .Topup => MODE_TOPUP,
+        .HeatProtect => MODE_HEAT_PROTECT,
+        .Calibration => MODE_CALIBRATION,
+    }
+}
+
+pub fn mode_code_for(
+    mode: clot_engine.ChargeModeState,
+    deferred: Option<clot_engine.DeferredReason>,
+) -> i32 {
+    match deferred {
+        .Some(clot_engine.DeferredReason.AppleCalibrationOverride) => MODE_DEFERRED_APPLE_CAL,
+        .Some(clot_engine.DeferredReason.AwaitingAuthorization) => MODE_OBSERVING,
+        .Some(clot_engine.DeferredReason.UncertainWriteRecovery) => MODE_SUSPENDED,
+        .Some(clot_engine.DeferredReason.MismatchStormPaused) => MODE_SUSPENDED,
+        _ => mode_code(mode),
+    }
+}
+
+pub fn backend_kind_code(kind: clot_engine.BackendKind) -> i32 {
+    match kind {
+        .PowerUI => BACKEND_POWERUI,
+        .GoldenGateSMC => BACKEND_GOLDENGATE,
+        .TahoeSMC => BACKEND_TAHOE,
+        .Preferences => BACKEND_PREFERENCES,
+    }
+}
+
+pub fn backend_code(kind: Option<clot_engine.BackendKind>) -> i32 {
+    match kind {
+        .Some(found) => backend_kind_code(found),
+        .None => BACKEND_NONE,
+    }
+}
+
+pub fn intent_code(intent: clot_engine.ChargeIntent) -> i32 {
+    match intent {
+        .Charge { target: _ } => INTENT_CHARGE,
+        .Hold { target: _, sailing_lower: _ } => INTENT_HOLD,
+        .Discharge { target: _ } => INTENT_DISCHARGE,
+        .ReleaseDischarge => INTENT_OFF,
+        .Off => INTENT_OFF,
+    }
+}
+
+pub fn intent_target(intent: clot_engine.ChargeIntent, current_soc: i32) -> i32 {
+    match intent {
+        .Charge { target } => target.to_i32(),
+        .Hold { target, sailing_lower: _ } => match target {
+            .Some(value) => value.to_i32(),
+            .None => current_soc,
+        },
+        .Discharge { target } => target.to_i32(),
+        .ReleaseDischarge => 100i32,
+        .Off => 100i32,
+    }
+}
+
+pub fn intent_sailing_lower(intent: clot_engine.ChargeIntent) -> i32 {
+    match intent {
+        .Hold { target: _, sailing_lower } => match sailing_lower {
+            .Some(lower) => lower.to_i32(),
+            .None => 0i32,
+        },
+        _ => 0i32,
+    }
+}
+
+/// Legacy raw-status mapping (assumes a connected helper). Prefer
+/// helper_status_from_registration when connectivity is known.
+pub fn helper_status_ui_from_raw(raw: i32) -> i32 {
+    helper_status_from_registration(raw, true)
+}
+
+/// Honest helper display status from SMAppService registration status and
+/// live XPC connectivity. Enabled but disconnected is never reported as
+/// unsupported, and NotFound is never reported as disconnected.
+pub fn helper_status_from_registration(reg_status: i32, helper_connected: bool) -> i32 {
+    match reg_status {
+        0 => HELPER_NOT_INSTALLED,
+        1 => {
+            if helper_connected {
+                HELPER_ENABLED
+            } else {
+                HELPER_DISCONNECTED
+            }
+        },
+        2 => HELPER_REQUIRES_APPROVAL,
+        3 => HELPER_UNSUPPORTED,
+        _ => HELPER_UNSUPPORTED,
+    }
+}
+
+pub fn helper_registration_from_ui(helper_status_ui: i32) -> i32 {
+    match helper_status_ui {
+        HELPER_NOT_INSTALLED => 0,
+        HELPER_ENABLED => 1,
+        HELPER_DISCONNECTED => 1,
+        HELPER_REQUIRES_APPROVAL => 2,
+        _ => -1,
+    }
+}
+
+/// INT32_MIN sentinel used by the native telemetry bridge for unavailable
+/// temperature. Any other integer (including valid negative centigrade
+/// values) is a real observation.
+pub const TEMP_UNKNOWN: i32 = -2147483648i32
+
+pub fn temp_opt_from_centi(value: i32) -> Option<i64> {
+    if value == TEMP_UNKNOWN {
+        .None
+    } else {
+        .Some(value.to_i64())
+    }
+}
+
+pub fn led_mode_code(mode: clot_pro.ProLedMode) -> i32 {
+    match mode {
+        clot_pro.ProLedMode.Auto => 0i32,
+        clot_pro.ProLedMode.Green => 1i32,
+        clot_pro.ProLedMode.Amber => 2i32,
+        clot_pro.ProLedMode.Off => 3i32,
+    }
+}
+
+pub fn led_mode_from_code(code: i32) -> clot_pro.ProLedMode {
+    match code {
+        1 => clot_pro.ProLedMode.Green,
+        2 => clot_pro.ProLedMode.Amber,
+        3 => clot_pro.ProLedMode.Off,
+        _ => clot_pro.ProLedMode.Auto,
+    }
+}
+
+pub fn engine_led_mode(mode: clot_pro.ProLedMode) -> clot_engine.MagSafeLedMode {
+    match mode {
+        clot_pro.ProLedMode.Auto => clot_engine.MagSafeLedMode.Auto,
+        clot_pro.ProLedMode.Green => clot_engine.MagSafeLedMode.Green,
+        clot_pro.ProLedMode.Amber => clot_engine.MagSafeLedMode.Amber,
+        clot_pro.ProLedMode.Off => clot_engine.MagSafeLedMode.Off,
+    }
+}
+
+pub fn cal_step_code(step: clot_engine.CalibrationStep) -> i32 {
+    match step {
+        .Inactive => 0i32,
+        .ChargeToFull1 => 1i32,
+        .DischargeToReserve => 2i32,
+        .ChargeToFull2 => 3i32,
+        .HoldAtFull => 4i32,
+        .Complete => 5i32,
+        .Aborted => 6i32,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// UI action decoding
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum UiAction {
+    None,
+    SetLimit(u8),
+    ToggleTopUp,
+    ToggleDischarge(u8),
+    StopDischarge,
+    TogglePause,
+    ToggleCalibration,
+    SetAllowBelow80(bool),
+    SetSailing(bool, u8),
+    SetAutoDischarge(bool, u8),
+    SetHeatProtect(bool, u8, u64),
+    SetCalibrationConfig(u8, u64),
+    SetStopOnSleep(bool),
+    SetKeepAwake(bool),
+    SetMagSafeLed(clot_pro.ProLedMode),
+    Helper,
+    Refresh,
+    Quit,
+    OpenLoginItems,
+    AuthorizeControl,
+    AcknowledgeRecovery,
+    ReconnectHelper,
+}
+
+pub fn decode_action(code: i32, a: i32, b: i32, c: i32) -> UiAction {
+    match code {
+        ACTION_SET_LIMIT => UiAction.SetLimit(clamp_i64_u8(
+            a.to_i64(),
+            clot_pro.PRO_CHARGE_LIMIT_MIN,
+            clot_pro.PRO_CHARGE_LIMIT_MAX,
+        )),
+        ACTION_TOGGLE_TOPUP => UiAction.ToggleTopUp,
+        ACTION_TOGGLE_DISCHARGE => UiAction.ToggleDischarge(clamp_i64_u8(
+            a.to_i64(),
+            clot_pro.PRO_DISCHARGE_FLOOR_MIN,
+            100u8,
+        )),
+        ACTION_TOGGLE_PAUSE => UiAction.TogglePause,
+        ACTION_TOGGLE_CALIBRATION => UiAction.ToggleCalibration,
+        ACTION_SET_ALLOW_BELOW_80 => UiAction.SetAllowBelow80(a != 0i32),
+        ACTION_SET_SAILING => UiAction.SetSailing(
+            a != 0i32,
+            clamp_i64_u8(
+                b.to_i64(),
+                clot_pro.PRO_SAILING_DELTA_MIN,
+                clot_pro.PRO_SAILING_DELTA_MAX,
+            ),
+        ),
+        ACTION_SET_AUTO_DISCHARGE => UiAction.SetAutoDischarge(
+            a != 0i32,
+            clamp_i64_u8(
+                b.to_i64(),
+                clot_pro.PRO_DISCHARGE_FLOOR_MIN,
+                clot_pro.PRO_DISCHARGE_FLOOR_MAX,
+            ),
+        ),
+        ACTION_SET_HEAT_PROTECT => UiAction.SetHeatProtect(
+            a != 0i32,
+            clamp_i64_u8(
+                b.to_i64(),
+                clot_pro.PRO_HEAT_MAX_TEMP_MIN_C,
+                clot_pro.PRO_HEAT_MAX_TEMP_MAX_C,
+            ),
+            clot_pro.clamp_i64_to_u64(
+                c.to_i64(),
+                clot_pro.PRO_HEAT_HYSTERESIS_MIN_S,
+                clot_pro.PRO_HEAT_HYSTERESIS_MAX_S,
+            ),
+        ),
+        ACTION_SET_CALIBRATION_CFG => UiAction.SetCalibrationConfig(
+            clamp_i64_u8(
+                a.to_i64(),
+                clot_pro.PRO_CALIBRATION_RESERVE_MIN,
+                clot_pro.PRO_CALIBRATION_RESERVE_MAX,
+            ),
+            clot_pro.clamp_i64_to_u64(
+                b.to_i64(),
+                clot_pro.PRO_CALIBRATION_HOLD_MINUTES_MIN,
+                clot_pro.PRO_CALIBRATION_HOLD_MINUTES_MAX,
+            ),
+        ),
+        ACTION_SET_STOP_ON_SLEEP => UiAction.SetStopOnSleep(a != 0i32),
+        ACTION_SET_KEEP_AWAKE => UiAction.SetKeepAwake(a != 0i32),
+        ACTION_SET_MAGSAFE_LED => UiAction.SetMagSafeLed(led_mode_from_code(a)),
+        ACTION_HELPER => UiAction.Helper,
+        ACTION_REFRESH => UiAction.Refresh,
+        ACTION_QUIT => UiAction.Quit,
+        ACTION_OPEN_LOGIN_ITEMS => UiAction.OpenLoginItems,
+        ACTION_AUTHORIZE_CONTROL => UiAction.AuthorizeControl,
+        ACTION_ACKNOWLEDGE_RECOVERY => UiAction.AcknowledgeRecovery,
+        ACTION_STOP_DISCHARGE => UiAction.StopDischarge,
+        ACTION_RECONNECT_HELPER => UiAction.ReconnectHelper,
+        _ => UiAction.None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ProbeResult {
+    pub caps: clot_engine.BackendCapabilities,
+    pub helper_status: i32,
+    pub helper_registration: i32,
+    pub powerui_enabled: bool,
+    pub powerui_limit: u8,
+}
+
+/// C ABI view returned by the compile-time edition adapter.
+@repr(C) @derive(Copy, Eq, Show)
+pub struct ProbeC {
+    pub major: i32,
+    pub powerui: i32,
+    pub goldengate: i32,
+    pub tahoe: i32,
+    pub preferences: i32,
+    pub magsafe_led: i32,
+    pub helper_connected: i32,
+    pub helper_status: i32,
+    pub powerui_enabled: i32,
+    pub powerui_limit: i32,
+}
+
+pub fn probe_result_from_c(probe: ProbeC) -> ProbeResult {
+    let major = if probe.major < 0i32 { 0i32 } else { probe.major }
+    let connected = probe.helper_connected != 0i32
+    ProbeResult {
+        caps: clot_engine.BackendCapabilities {
+            macos_major: major.to_u32(),
+            powerui_available: probe.powerui != 0i32,
+            goldengate_available: probe.goldengate != 0i32,
+            tahoe_available: probe.tahoe != 0i32,
+            preferences_available: probe.preferences != 0i32,
+            magsafe_led_available: probe.magsafe_led != 0i32,
+            helper_connected: connected,
+        },
+        helper_status: helper_status_from_registration(probe.helper_status, connected),
+        helper_registration: probe.helper_status,
+        powerui_enabled: probe.powerui_enabled != 0i32,
+        powerui_limit: clamp_i64_u8(probe.powerui_limit.to_i64(), 0u8, 100u8),
+    }
+}
+
+pub fn probe_c_from_result(result: ProbeResult) -> ProbeC {
+    ProbeC {
+        major: result.caps.macos_major.to_i32(),
+        powerui: bool_i32(result.caps.powerui_available),
+        goldengate: bool_i32(result.caps.goldengate_available),
+        tahoe: bool_i32(result.caps.tahoe_available),
+        preferences: bool_i32(result.caps.preferences_available),
+        magsafe_led: bool_i32(result.caps.magsafe_led_available),
+        helper_connected: bool_i32(result.caps.helper_connected),
+        helper_status: result.helper_registration,
+        powerui_enabled: bool_i32(result.powerui_enabled),
+        powerui_limit: result.powerui_limit.to_i32(),
+    }
+}
+
+pub fn helper_action_for(helper_status_ui: i32) -> i32 {
+    match helper_status_ui {
+        HELPER_NOT_INSTALLED => HELPER_ACTION_REGISTER,
+        HELPER_ENABLED => HELPER_ACTION_UNREGISTER,
+        HELPER_REQUIRES_APPROVAL => HELPER_ACTION_OPEN_LOGIN_ITEMS,
+        HELPER_DISCONNECTED => HELPER_ACTION_REGISTER,
+        _ => HELPER_ACTION_NONE,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Persisted defaults store and settings codecs
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct DefaultsStore {
+    pub map: Map<str, i64>,
+}
+
+@derive(Eq, Show)
+pub struct DefaultsEntry {
+    pub key: str,
+    pub value: i64,
+}
+
+pub fn defaults_empty() -> DefaultsStore {
+    DefaultsStore { map: Map.new<str, i64>() }
+}
+
+pub fn defaults_get(store: DefaultsStore, key: str) -> Option<i64> {
+    match store.map.lookup(key) {
+        .Some(value) => .Some(value),
+        .None => .None,
+    }
+}
+
+pub fn defaults_set(mut store: DefaultsStore, key: str, value: i64) {
+    store.map.insert(key.clone(), value)
+}
+
+priv fn store_bool(store: DefaultsStore, key: str) -> Option<bool> {
+    match defaults_get(store, key) {
+        .Some(value) => .Some(value != 0i64),
+        .None => .None,
+    }
+}
+
+pub fn load_settings(store: DefaultsStore) -> clot_pro.ProSettings {
+    let led_raw = match defaults_get(store, clot_pro.PRO_SETTINGS_KEY_MAGSAFE_LED_MODE) {
+        .Some(value) => led_mode_code(led_mode_from_code(value.to_i32())),
+        .None => 0i32,
+    }
+    clot_pro.ProSettings {
+        charge_limit: clot_pro.charge_limit_effective(
+            defaults_get(store, clot_pro.PRO_SETTINGS_KEY_CHARGE_LIMIT),
+        ),
+        allow_below_80: clot_pro.allow_below_80_effective(
+            store_bool(store, clot_pro.PRO_SETTINGS_KEY_ALLOW_BELOW_80),
+        ),
+        sailing_enabled: clot_pro.sailing_enabled_effective(
+            store_bool(store, clot_pro.PRO_SETTINGS_KEY_SAILING_ENABLED),
+        ),
+        sailing_delta: clot_pro.sailing_delta_effective(
+            defaults_get(store, clot_pro.PRO_SETTINGS_KEY_SAILING_DELTA),
+        ),
+        automatic_discharge: clot_pro.automatic_discharge_effective(
+            store_bool(store, clot_pro.PRO_SETTINGS_KEY_AUTOMATIC_DISCHARGE),
+        ),
+        discharge_floor: clot_pro.discharge_floor_effective(
+            defaults_get(store, clot_pro.PRO_SETTINGS_KEY_DISCHARGE_FLOOR),
+        ),
+        heat_protect_enabled: clot_pro.heat_protect_enabled_effective(
+            store_bool(store, clot_pro.PRO_SETTINGS_KEY_HEAT_PROTECT_ENABLED),
+        ),
+        heat_max_temp_c: clot_pro.heat_max_temp_effective(
+            defaults_get(store, clot_pro.PRO_SETTINGS_KEY_HEAT_MAX_TEMP_C),
+        ),
+        heat_hysteresis_s: clot_pro.heat_hysteresis_effective(
+            defaults_get(store, clot_pro.PRO_SETTINGS_KEY_HEAT_HYSTERESIS_S),
+        ),
+        calibration_reserve: clot_pro.calibration_reserve_effective(
+            defaults_get(store, clot_pro.PRO_SETTINGS_KEY_CALIBRATION_RESERVE),
+        ),
+        calibration_hold_minutes: clot_pro.calibration_hold_minutes_effective(
+            defaults_get(store, clot_pro.PRO_SETTINGS_KEY_CALIBRATION_HOLD_MINUTES),
+        ),
+        stop_charging_when_sleeping: clot_pro.stop_charging_when_sleeping_effective(
+            store_bool(store, clot_pro.PRO_SETTINGS_KEY_STOP_CHARGING_WHEN_SLEEPING),
+        ),
+        keep_awake_until_limit: clot_pro.keep_awake_until_limit_effective(
+            store_bool(store, clot_pro.PRO_SETTINGS_KEY_KEEP_AWAKE_UNTIL_LIMIT),
+        ),
+        magsafe_led_mode: led_mode_from_code(led_raw),
+    }
+}
+
+pub fn settings_entries(settings: clot_pro.ProSettings) -> Vec<DefaultsEntry> {
+    let clamped = clot_pro.pro_settings_clamped(settings)
+    let out: Vec<DefaultsEntry> = []
+    out.push(DefaultsEntry {
+        key: clot_pro.PRO_SETTINGS_KEY_CHARGE_LIMIT,
+        value: clamped.charge_limit.to_i64(),
+    })
+    out.push(DefaultsEntry {
+        key: clot_pro.PRO_SETTINGS_KEY_ALLOW_BELOW_80,
+        value: bool_i32(clamped.allow_below_80).to_i64(),
+    })
+    out.push(DefaultsEntry {
+        key: clot_pro.PRO_SETTINGS_KEY_SAILING_ENABLED,
+        value: bool_i32(clamped.sailing_enabled).to_i64(),
+    })
+    out.push(DefaultsEntry {
+        key: clot_pro.PRO_SETTINGS_KEY_SAILING_DELTA,
+        value: clamped.sailing_delta.to_i64(),
+    })
+    out.push(DefaultsEntry {
+        key: clot_pro.PRO_SETTINGS_KEY_AUTOMATIC_DISCHARGE,
+        value: bool_i32(clamped.automatic_discharge).to_i64(),
+    })
+    out.push(DefaultsEntry {
+        key: clot_pro.PRO_SETTINGS_KEY_DISCHARGE_FLOOR,
+        value: clamped.discharge_floor.to_i64(),
+    })
+    out.push(DefaultsEntry {
+        key: clot_pro.PRO_SETTINGS_KEY_HEAT_PROTECT_ENABLED,
+        value: bool_i32(clamped.heat_protect_enabled).to_i64(),
+    })
+    out.push(DefaultsEntry {
+        key: clot_pro.PRO_SETTINGS_KEY_HEAT_MAX_TEMP_C,
+        value: clamped.heat_max_temp_c.to_i64(),
+    })
+    out.push(DefaultsEntry {
+        key: clot_pro.PRO_SETTINGS_KEY_HEAT_HYSTERESIS_S,
+        value: clamped.heat_hysteresis_s.to_i64(),
+    })
+    out.push(DefaultsEntry {
+        key: clot_pro.PRO_SETTINGS_KEY_CALIBRATION_RESERVE,
+        value: clamped.calibration_reserve.to_i64(),
+    })
+    out.push(DefaultsEntry {
+        key: clot_pro.PRO_SETTINGS_KEY_CALIBRATION_HOLD_MINUTES,
+        value: clamped.calibration_hold_minutes.to_i64(),
+    })
+    out.push(DefaultsEntry {
+        key: clot_pro.PRO_SETTINGS_KEY_STOP_CHARGING_WHEN_SLEEPING,
+        value: bool_i32(clamped.stop_charging_when_sleeping).to_i64(),
+    })
+    out.push(DefaultsEntry {
+        key: clot_pro.PRO_SETTINGS_KEY_KEEP_AWAKE_UNTIL_LIMIT,
+        value: bool_i32(clamped.keep_awake_until_limit).to_i64(),
+    })
+    out.push(DefaultsEntry {
+        key: clot_pro.PRO_SETTINGS_KEY_MAGSAFE_LED_MODE,
+        value: led_mode_code(clamped.magsafe_led_mode).to_i64(),
+    })
+    out
+}
+
+pub fn schedule_lo_key(slot: u8) -> str {
+    "${clot_pro.PRO_SETTINGS_KEY_SCHEDULES}.${slot}.lo"
+}
+
+pub fn schedule_hi_key(slot: u8) -> str {
+    "${clot_pro.PRO_SETTINGS_KEY_SCHEDULES}.${slot}.hi"
+}
+
+pub fn normalize_rules(rules: Vec<clot_pro.ProScheduleRule>) -> Vec<clot_pro.ProScheduleRule> {
+    let out: Vec<clot_pro.ProScheduleRule> = []
+    for slot in 0..8u64 {
+        let chosen = clot_pro.pro_schedule_rule_default(slot.to_u8())
+        for i in 0..rules.len() {
+            if rules.get_cloned(i) is .Some(candidate) {
+                if candidate.slot.to_u64() == slot && clot_pro.schedule_rule_valid(candidate) {
+                    chosen = candidate
+                }
+            }
+        }
+        out.push(chosen)
+    }
+    out
+}
+
+pub fn load_schedule_rules(store: DefaultsStore) -> Vec<clot_pro.ProScheduleRule> {
+    let out: Vec<clot_pro.ProScheduleRule> = []
+    for slot in 0..8u64 {
+        let safe_slot = slot.to_u8()
+        let default_rule = clot_pro.pro_schedule_rule_default(safe_slot)
+        let lo = match defaults_get(store, schedule_lo_key(safe_slot)) {
+            .Some(value) => value,
+            .None => 0i64,
+        }
+        let hi = match defaults_get(store, schedule_hi_key(safe_slot)) {
+            .Some(value) => value,
+            .None => 0i64,
+        }
+        let has_lo = defaults_get(store, schedule_lo_key(safe_slot)).is_some()
+        let has_hi = defaults_get(store, schedule_hi_key(safe_slot)).is_some()
+        if has_lo && has_hi && lo >= 0i64 && hi >= 0i64 {
+            let code = (hi.to_u64() << 31u64) | lo.to_u64()
+            match clot_pro.schedule_rule_decode(code) {
+                .Some(rule) => {
+                    if rule.slot == safe_slot {
+                        out.push(rule)
+                    } else {
+                        out.push(default_rule)
+                    }
+                },
+                .None => out.push(default_rule),
+            }
+        } else {
+            out.push(default_rule)
+        }
+    }
+    out
+}
+
+pub fn schedule_entries(
+    rules: Vec<clot_pro.ProScheduleRule>,
+) -> Vec<DefaultsEntry> {
+    let normalized = normalize_rules(rules)
+    let out: Vec<DefaultsEntry> = []
+    for i in 0..normalized.len() {
+        if normalized.get_cloned(i) is .Some(rule) {
+            match clot_pro.schedule_rule_encode(rule) {
+                .Some(code) => {
+                    let lo = (code & 0x7FFF_FFFFu64).to_i64()
+                    let hi = (code >> 31u64).to_i64()
+                    out.push(DefaultsEntry { key: schedule_lo_key(rule.slot), value: lo })
+                    out.push(DefaultsEntry { key: schedule_hi_key(rule.slot), value: hi })
+                },
+                .None => {
+                    out.push(DefaultsEntry { key: schedule_lo_key(rule.slot), value: 0i64 })
+                    out.push(DefaultsEntry { key: schedule_hi_key(rule.slot), value: 0i64 })
+                },
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Schedule conversion and application
+// ---------------------------------------------------------------------------
+
+pub fn engine_schedule_action(
+    action: clot_pro.ProScheduleAction,
+) -> clot_engine.ScheduleAction {
+    match action {
+        clot_pro.ProScheduleAction.SetLimit(limit) => {
+            clot_engine.ScheduleAction.SetLimit(limit)
+        },
+        clot_pro.ProScheduleAction.StartTopUp => clot_engine.ScheduleAction.StartTopUp,
+        clot_pro.ProScheduleAction.StartDischarge(target) => {
+            clot_engine.ScheduleAction.StartDischarge(target)
+        },
+        clot_pro.ProScheduleAction.StartSailing(lower, upper) => {
+            let raw_delta = if upper > lower { upper - lower } else { 0u8 }
+            let delta = clot_pro.sailing_delta_clamp(raw_delta)
+            clot_engine.ScheduleAction.StartSailing(upper, delta)
+        },
+        clot_pro.ProScheduleAction.DisableLimit => {
+            clot_engine.ScheduleAction.DisableChargeLimit
+        },
+        clot_pro.ProScheduleAction.RestoreLimit => clot_engine.ScheduleAction.RestoreLimit,
+    }
+}
+
+pub fn engine_schedule_rules(
+    rules: Vec<clot_pro.ProScheduleRule>,
+) -> Vec<clot_engine.ScheduleRule> {
+    let normalized = normalize_rules(rules)
+    let out: Vec<clot_engine.ScheduleRule> = []
+    for i in 0..normalized.len() {
+        if normalized.get_cloned(i) is .Some(rule) {
+            if clot_pro.schedule_rule_valid(rule) {
+                let minute = (rule.hour.to_u64() * 60u64 + rule.minute.to_u64()).to_u16()
+                let engine_rule = clot_engine.ScheduleRule.new(
+                    rule.slot.to_u32(),
+                    rule.weekday_mask,
+                    minute,
+                    engine_schedule_action(rule.action),
+                )
+                out.push(engine_rule.enabled_with(rule.enabled))
+            }
+        }
+    }
+    out
+}
+
+pub fn build_schedule_state(
+    rules: Vec<clot_pro.ProScheduleRule>,
+    last_epoch_minute: Option<u64>,
+) -> clot_engine.ScheduleState {
+    let state = clot_engine.ScheduleState.empty()
+    state.last_epoch_minute = last_epoch_minute
+    let converted = engine_schedule_rules(rules)
+    for i in 0..converted.len() {
+        if converted.get_cloned(i) is .Some(rule) {
+            state = state.with_rule(rule)
+        }
+    }
+    state
+}
+
+pub fn schedule_action_kind(action: clot_pro.ProScheduleAction) -> i32 {
+    match action {
+        clot_pro.ProScheduleAction.SetLimit(_) => SCHEDULE_ACTION_SET_LIMIT,
+        clot_pro.ProScheduleAction.StartTopUp => SCHEDULE_ACTION_TOPUP,
+        clot_pro.ProScheduleAction.StartDischarge(_) => SCHEDULE_ACTION_DISCHARGE,
+        clot_pro.ProScheduleAction.StartSailing(_, _) => SCHEDULE_ACTION_SAILING,
+        clot_pro.ProScheduleAction.DisableLimit => SCHEDULE_ACTION_DISABLE,
+        clot_pro.ProScheduleAction.RestoreLimit => SCHEDULE_ACTION_RESTORE,
+    }
+}
+
+pub fn schedule_action_arg1(action: clot_pro.ProScheduleAction) -> i32 {
+    match action {
+        clot_pro.ProScheduleAction.SetLimit(limit) => limit.to_i32(),
+        clot_pro.ProScheduleAction.StartDischarge(target) => target.to_i32(),
+        clot_pro.ProScheduleAction.StartSailing(lower, _) => lower.to_i32(),
+        _ => 0i32,
+    }
+}
+
+pub fn schedule_action_arg2(action: clot_pro.ProScheduleAction) -> i32 {
+    match action {
+        clot_pro.ProScheduleAction.StartSailing(_, upper) => upper.to_i32(),
+        _ => 0i32,
+    }
+}
+
+pub fn schedule_action_from_ui(
+    action_kind: i32,
+    arg1: i32,
+    arg2: i32,
+) -> Option<clot_pro.ProScheduleAction> {
+    let action = match action_kind {
+        SCHEDULE_ACTION_SET_LIMIT => {
+            if arg1 < clot_pro.PRO_CHARGE_LIMIT_MIN.to_i32()
+                || arg1 > clot_pro.PRO_CHARGE_LIMIT_MAX.to_i32()
+            {
+                return .None
+            }
+            clot_pro.ProScheduleAction.SetLimit(arg1.to_u8())
+        },
+        SCHEDULE_ACTION_TOPUP => clot_pro.ProScheduleAction.StartTopUp,
+        SCHEDULE_ACTION_DISCHARGE => {
+            if arg1 < clot_pro.PRO_DISCHARGE_FLOOR_MIN.to_i32()
+                || arg1 > clot_pro.PRO_DISCHARGE_FLOOR_MAX.to_i32()
+            {
+                return .None
+            }
+            clot_pro.ProScheduleAction.StartDischarge(arg1.to_u8())
+        },
+        SCHEDULE_ACTION_SAILING => {
+            if arg1 < clot_pro.PRO_SAILING_FLOOR.to_i32()
+                || arg1 > 95i32
+                || arg2 < 50i32
+                || arg2 > clot_pro.PRO_CHARGE_LIMIT_MAX.to_i32()
+                || arg2 < arg1 + 5i32
+            {
+                return .None
+            }
+            clot_pro.ProScheduleAction.StartSailing(arg1.to_u8(), arg2.to_u8())
+        },
+        SCHEDULE_ACTION_DISABLE => clot_pro.ProScheduleAction.DisableLimit,
+        SCHEDULE_ACTION_RESTORE => clot_pro.ProScheduleAction.RestoreLimit,
+        _ => return .None,
+    }
+    if !clot_pro.schedule_action_valid(action) {
+        return .None
+    }
+    .Some(action)
+}
+
+// ---------------------------------------------------------------------------
+// Runtime state
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct AppliedWrite {
+    pub backend: i32,
+    pub intent: i32,
+    pub target: i32,
+    pub sailing_lower: i32,
+}
+
+pub fn applied_write_same(a: AppliedWrite, b: AppliedWrite) -> bool {
+    a.backend == b.backend
+        && a.intent == b.intent
+        && a.target == b.target
+        && a.sailing_lower == b.sailing_lower
+}
+
+@derive(Copy, Eq, Show)
+pub struct PendingWrite {
+    pub backend: clot_engine.BackendKind,
+    pub backend_code: i32,
+    pub intent: clot_engine.ChargeIntent,
+    pub intent_code: i32,
+    pub target: i32,
+    pub sailing_lower: i32,
+    pub current_soc: i32,
+}
+
+@derive(Copy, Eq, Show)
+pub struct StepResult {
+    pub pending: Option<PendingWrite>,
+    pub fired: u64,
+    pub reexecute: bool,
+    pub release_discharge: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub struct WriteResult {
+    pub ok: bool,
+    pub next: Option<PendingWrite>,
+    pub rc: i32,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ScheduleClock {
+    pub epoch_minute: u64,
+    pub weekday: u8,
+    pub minute_of_day: u16,
+    pub woke_from_sleep: bool,
+}
+
+pub fn invalid_clock() -> ScheduleClock {
+    ScheduleClock {
+        epoch_minute: 0u64,
+        weekday: 7u8,
+        minute_of_day: 1440u16,
+        woke_from_sleep: false,
+    }
+}
+
+pub fn clock_from_parts(
+    epoch_minute: i64,
+    weekday: i32,
+    minute_of_day: i32,
+) -> ScheduleClock {
+    if epoch_minute < 0i64
+        || weekday < 0i32
+        || weekday > 6i32
+        || minute_of_day < 0i32
+        || minute_of_day >= 1440i32
+    {
+        return invalid_clock()
+    }
+    ScheduleClock {
+        epoch_minute: epoch_minute.to_u64(),
+        weekday: weekday.to_u8(),
+        minute_of_day: minute_of_day.to_u16(),
+        woke_from_sleep: false,
+    }
+}
+
+pub fn clock_valid(clock: ScheduleClock) -> bool {
+    clock.weekday <= 6u8 && clock.minute_of_day < 1440u16
+}
+
+pub fn empty_observation() -> clot_engine.BatteryObservation {
+    clot_engine.BatteryObservation {
+        now_s: 0u64,
+        soc: .None,
+        power_known: false,
+        external_power: false,
+        charging: false,
+        temp_centi_c: .None,
+        stale: true,
+        asleep: false,
+        apple_calibration_override: false,
+    }
+}
+
+pub fn config_from_settings(
+    settings: clot_pro.ProSettings,
+    edition: clot_engine.Edition,
+) -> clot_engine.EngineConfig {
+    let clamped = clot_pro.pro_settings_clamped(settings)
+    clot_engine.EngineConfig {
+        edition,
+        charge_limit: clamped.charge_limit,
+        sailing_enabled: clamped.sailing_enabled,
+        sailing_delta: clamped.sailing_delta,
+        automatic_discharge: clamped.automatic_discharge,
+        discharge_floor: clamped.discharge_floor,
+        heat_protect_enabled: clamped.heat_protect_enabled,
+        max_temp_centi_c: clamped.heat_max_temp_c.to_i64() * 100i64,
+        heat_hysteresis_s: clamped.heat_hysteresis_s,
+        heat_min_soc: 15u8,
+        stop_charging_when_sleeping: clamped.stop_charging_when_sleeping,
+        magsafe_led_mode: engine_led_mode(clamped.magsafe_led_mode),
+        keep_awake_until_limit: clamped.keep_awake_until_limit,
+        allow_below_80: clamped.allow_below_80,
+        calibration_reserve: clamped.calibration_reserve,
+        calibration_hold_s: clamped.calibration_hold_minutes * 60u64,
+    }
+}
+
+pub fn calibration_config_from_settings(
+    settings: clot_pro.ProSettings,
+) -> clot_engine.CalibrationConfig {
+    let clamped = clot_pro.pro_settings_clamped(settings)
+    clot_engine.CalibrationConfig {
+        reserve: clamped.calibration_reserve,
+        hold_s: clamped.calibration_hold_minutes * 60u64,
+        step_timeout_s: clot_engine.CALIBRATION_DEFAULT_STEP_TIMEOUT_S,
+    }
+}
+
+@derive(Eq, Show)
+pub struct RuntimeState {
+    pub edition: clot_engine.Edition,
+    pub caps: clot_engine.BackendCapabilities,
+    pub settings: clot_pro.ProSettings,
+    pub engine: clot_engine.EngineState,
+    pub config: clot_engine.EngineConfig,
+    pub attempts: clot_engine.BackendAttemptTable,
+    pub schedule: clot_engine.ScheduleState,
+    pub rules: Vec<clot_pro.ProScheduleRule>,
+    pub helper_status: i32,
+    pub helper_registration: i32,
+    pub active_backend: Option<clot_engine.BackendKind>,
+    pub active_quality: clot_engine.EnforcementQuality,
+    pub active_target: Option<u8>,
+    pub last_write: Option<AppliedWrite>,
+    pub last_write_ok: bool,
+    pub last_mode: clot_engine.ChargeModeState,
+    pub last_deferred: Option<clot_engine.DeferredReason>,
+    pub last_effective_limit: u8,
+    pub last_limit_clamped: bool,
+    pub last_mismatch_storm: bool,
+    pub last_keep_awake: bool,
+    pub keep_awake: bool,
+    pub last_reexecute: bool,
+    pub last_obs: clot_engine.BatteryObservation,
+    pub last_now_s: u64,
+    pub pending_event: clot_engine.EngineEvent,
+    pub pending_intent: Option<clot_engine.ChargeIntent>,
+    pub pending_resolution: Option<clot_engine.ResolveOutcome>,
+    pub calibration_config: clot_engine.CalibrationConfig,
+    pub applied_led: i32,
+    pub led_dirty: bool,
+    pub applied_sleep_policy: i32,
+    pub helper_action: i32,
+    pub refresh_requested: bool,
+    pub reconnect_requested: bool,
+    pub quit_requested: bool,
+    pub open_login_requested: bool,
+    pub terminated: bool,
+    pub woke_from_sleep: bool,
+    pub release_discharge_pending: bool,
+    pub settings_dirty: bool,
+    pub schedules_dirty: bool,
+    pub last_client_gen: u64,
+    pub schedule_limit_override: Option<u8>,
+    pub schedule_sailing_enabled_override: Option<bool>,
+    pub schedule_sailing_delta_override: Option<u8>,
+}
+
+pub fn runtime_new(
+    edition: clot_engine.Edition,
+    caps: clot_engine.BackendCapabilities,
+    settings: clot_pro.ProSettings,
+    rules: Vec<clot_pro.ProScheduleRule>,
+    helper_status: i32,
+) -> RuntimeState {
+    let clamped = clot_pro.pro_settings_clamped(settings)
+    let config = config_from_settings(clamped, edition)
+    let normalized = normalize_rules(rules)
+    let schedule = build_schedule_state(normalized, .None)
+    let led = led_mode_code(clamped.magsafe_led_mode)
+    RuntimeState {
+        edition,
+        caps,
+        settings: clamped,
+        engine: clot_engine.EngineState.initial(config),
+        config,
+        attempts: clot_engine.BackendAttemptTable.succeed_all(),
+        schedule,
+        rules: normalized,
+        helper_status,
+        helper_registration: helper_registration_from_ui(helper_status),
+        active_backend: .None,
+        active_quality: clot_engine.EnforcementQuality.None,
+        active_target: .None,
+        last_write: .None,
+        last_write_ok: false,
+        last_mode: clot_engine.ChargeModeState.Idle,
+        last_deferred: .Some(clot_engine.DeferredReason.AwaitingAuthorization),
+        last_effective_limit: config.charge_limit,
+        last_limit_clamped: false,
+        last_mismatch_storm: false,
+        last_keep_awake: false,
+        keep_awake: false,
+        last_reexecute: false,
+        last_obs: empty_observation(),
+        last_now_s: 0u64,
+        pending_event: clot_engine.EngineEvent.None,
+        pending_intent: .None,
+        pending_resolution: .None,
+        calibration_config: calibration_config_from_settings(clamped),
+        applied_led: 0i32,
+        led_dirty: led != 0i32,
+        applied_sleep_policy: SLEEP_POLICY_ALLOW,
+        helper_action: HELPER_ACTION_NONE,
+        refresh_requested: false,
+        reconnect_requested: false,
+        quit_requested: false,
+        open_login_requested: false,
+        terminated: false,
+        woke_from_sleep: false,
+        release_discharge_pending: false,
+        settings_dirty: false,
+        schedules_dirty: false,
+        last_client_gen: 0u64,
+        schedule_limit_override: .None,
+        schedule_sailing_enabled_override: .None,
+        schedule_sailing_delta_override: .None,
+    }
+}
+
+priv fn clear_write_tracking(mut state: RuntimeState) {
+    state.last_write = .None
+    state.last_write_ok = false
+}
+
+priv fn runtime_config(state: RuntimeState) -> clot_engine.EngineConfig {
+    let config = config_from_settings(state.settings, state.edition)
+    match state.schedule_limit_override {
+        .Some(limit) => {
+            config.charge_limit = limit
+        },
+        .None => {},
+    }
+    match state.schedule_sailing_enabled_override {
+        .Some(enabled) => {
+            config.sailing_enabled = enabled
+        },
+        .None => {},
+    }
+    match state.schedule_sailing_delta_override {
+        .Some(delta) => {
+            config.sailing_delta = delta
+        },
+        .None => {},
+    }
+    config
+}
+
+pub fn runtime_apply_action(
+    mut state: RuntimeState,
+    action: UiAction,
+    _now_s: u64,
+) {
+    match action {
+        UiAction.None => {},
+        UiAction.SetLimit(limit) => {
+            let next = clot_pro.charge_limit_clamp(limit)
+            if next != state.settings.charge_limit {
+                state.settings.charge_limit = next
+                state.settings_dirty = true
+            }
+            // Explicit user control takes over from any in-memory schedule
+            // override; the saved preference is the new user value.
+            state.schedule_limit_override = .None
+            // An explicit slider change is an explicit control change and
+            // applies immediately, including while on battery.
+            state.pending_event = clot_engine.EngineEvent.ApplyLimitNow(next)
+            clear_write_tracking(mut state)
+        },
+        UiAction.ToggleTopUp => {
+            if state.engine.topup_active {
+                state.pending_event = clot_engine.EngineEvent.CancelTopup
+            } else {
+                state.pending_event = clot_engine.EngineEvent.StartTopup
+            }
+            clear_write_tracking(mut state)
+        },
+        UiAction.ToggleDischarge(target) => {
+            let safe = if target < clot_pro.PRO_DISCHARGE_FLOOR_MIN {
+                clot_pro.PRO_DISCHARGE_FLOOR_MIN
+            } else {
+                target
+            }
+            state.pending_event = clot_engine.EngineEvent.StartDischarge(safe)
+            clear_write_tracking(mut state)
+        },
+        UiAction.StopDischarge => {
+            state.pending_event = clot_engine.EngineEvent.CancelDischarge
+            clear_write_tracking(mut state)
+        },
+        UiAction.TogglePause => {
+            let next = !state.engine.manual_pause
+            state.pending_event = clot_engine.EngineEvent.SetPause(next)
+            clear_write_tracking(mut state)
+        },
+        UiAction.ToggleCalibration => {
+            if clot_engine.CalibrationState.is_active(state.engine.calibration) {
+                state.pending_event = clot_engine.EngineEvent.CancelCalibration
+            } else {
+                state.pending_event = clot_engine.EngineEvent.StartCalibration
+            }
+            clear_write_tracking(mut state)
+        },
+        UiAction.SetAllowBelow80(enabled) => {
+            state.settings.allow_below_80 = enabled
+            state.settings_dirty = true
+            clear_write_tracking(mut state)
+        },
+        UiAction.SetSailing(enabled, delta) => {
+            state.settings.sailing_enabled = enabled
+            state.settings.sailing_delta = clot_pro.sailing_delta_clamp(delta)
+            state.settings_dirty = true
+            state.schedule_sailing_enabled_override = .None
+            state.schedule_sailing_delta_override = .None
+            clear_write_tracking(mut state)
+        },
+        UiAction.SetAutoDischarge(enabled, floor) => {
+            state.settings.automatic_discharge = enabled
+            state.settings.discharge_floor = clot_pro.discharge_floor_clamp(floor)
+            state.settings_dirty = true
+            clear_write_tracking(mut state)
+        },
+        UiAction.SetHeatProtect(enabled, max_c, hysteresis_s) => {
+            state.settings.heat_protect_enabled = enabled
+            state.settings.heat_max_temp_c = clot_pro.heat_max_temp_clamp(max_c)
+            state.settings.heat_hysteresis_s = clot_pro.heat_hysteresis_clamp(hysteresis_s)
+            state.settings_dirty = true
+            clear_write_tracking(mut state)
+        },
+        UiAction.SetCalibrationConfig(reserve, hold_minutes) => {
+            state.settings.calibration_reserve = clot_pro.calibration_reserve_clamp(reserve)
+            state.settings.calibration_hold_minutes =
+                clot_pro.calibration_hold_minutes_clamp(hold_minutes)
+            state.settings_dirty = true
+            state.calibration_config = calibration_config_from_settings(state.settings)
+            if clot_engine.CalibrationState.is_active(state.engine.calibration) {
+                state.engine.calibration.config = state.calibration_config
+            }
+        },
+        UiAction.SetStopOnSleep(enabled) => {
+            state.settings.stop_charging_when_sleeping = enabled
+            state.settings_dirty = true
+        },
+        UiAction.SetKeepAwake(enabled) => {
+            state.settings.keep_awake_until_limit = enabled
+            state.settings_dirty = true
+        },
+        UiAction.SetMagSafeLed(mode) => {
+            state.settings.magsafe_led_mode = mode
+            state.settings_dirty = true
+            state.led_dirty = led_mode_code(mode) != state.applied_led
+        },
+        UiAction.Helper => {
+            state.helper_action = helper_action_for(state.helper_status)
+        },
+        UiAction.Refresh => {
+            state.refresh_requested = true
+            state.attempts = clot_engine.BackendAttemptTable.succeed_all()
+            clear_write_tracking(mut state)
+        },
+        UiAction.Quit => {
+            state.quit_requested = true
+        },
+        UiAction.OpenLoginItems => {
+            state.open_login_requested = true
+        },
+        UiAction.AuthorizeControl => {
+            state.pending_event = clot_engine.EngineEvent.AuthorizeControl
+            clear_write_tracking(mut state)
+        },
+        UiAction.AcknowledgeRecovery => {
+            state.pending_event = clot_engine.EngineEvent.AcknowledgeRecovery
+            state.attempts = clot_engine.BackendAttemptTable.succeed_all()
+            clear_write_tracking(mut state)
+        },
+        UiAction.ReconnectHelper => {
+            state.reconnect_requested = true
+        },
+    }
+}
+
+pub fn runtime_apply_schedule(
+    mut state: RuntimeState,
+    slot: i32,
+    enabled: i32,
+    weekday_mask: i32,
+    hour: i32,
+    minute: i32,
+    action_kind: i32,
+    arg1: i32,
+    arg2: i32,
+) -> bool {
+    if slot < 0i32 || slot > 7i32 {
+        return false
+    }
+    if weekday_mask < 1i32 || weekday_mask > 127i32 {
+        return false
+    }
+    if hour < 0i32 || hour > 23i32 || minute < 0i32 || minute > 59i32 {
+        return false
+    }
+    let action = match schedule_action_from_ui(action_kind, arg1, arg2) {
+        .Some(found) => found,
+        .None => return false,
+    }
+    let safe_slot = slot.to_u8()
+    let rule = clot_pro.ProScheduleRule {
+        slot: safe_slot,
+        enabled: enabled != 0i32,
+        weekday_mask: weekday_mask.to_u8(),
+        hour: hour.to_u8(),
+        minute: minute.to_u8(),
+        action,
+    }
+    if !clot_pro.schedule_rule_valid(rule) {
+        return false
+    }
+    let previous_last = state.schedule.last_epoch_minute
+    let previous_fired = state.schedule.last_fired.clone()
+    let updated: Vec<clot_pro.ProScheduleRule> = []
+    for i in 0..state.rules.len() {
+        if state.rules.get_cloned(i) is .Some(existing) {
+            if existing.slot == safe_slot {
+                updated.push(rule)
+            } else {
+                updated.push(existing)
+            }
+        }
+    }
+    let normalized = normalize_rules(updated)
+    let rebuilt = build_schedule_state(normalized, previous_last)
+    rebuilt.last_fired = previous_fired
+    state.rules = normalized
+    state.schedule = rebuilt
+    state.schedules_dirty = true
+    true
+}
+
+pub fn runtime_note_wake(mut state: RuntimeState) {
+    state.woke_from_sleep = true
+    clear_write_tracking(mut state)
+}
+
+pub fn runtime_sync_observed_limit(mut state: RuntimeState, observed: u8) {
+    state.engine.observed_macos_limit = .Some(observed)
+    if state.pending_event == clot_engine.EngineEvent.None {
+        state.pending_event = clot_engine.EngineEvent.SyncObservedLimit(observed)
+    }
+    if !state.engine.control_authorized {
+        state.last_effective_limit = observed
+    }
+}
+
+pub fn runtime_sync_probe_observed_limit(
+    mut state: RuntimeState,
+    enabled: bool,
+    limit: u8,
+) {
+    if enabled && limit >= 20u8 && limit <= 100u8 {
+        runtime_sync_observed_limit(mut state, limit)
+        return
+    }
+    // Disabled or unavailable macOS setting: clear the observed value so the
+    // UI does not mistake a default or stale reading for a real limit.
+    state.engine.observed_macos_limit = .None
+    match state.pending_event {
+        .SyncObservedLimit(_) => {
+            state.pending_event = clot_engine.EngineEvent.None
+        },
+        _ => {},
+    }
+    if !state.engine.control_authorized {
+        state.last_effective_limit = state.settings.charge_limit
+    }
+}
+
+pub fn runtime_writes_allowed(state: RuntimeState) -> bool {
+    state.engine.control_authorized
+        && !state.engine.writes_suspended_uncertain
+        && !state.engine.mismatch_storm_suspended
+}
+
+pub fn runtime_control_authorized(state: RuntimeState) -> bool {
+    state.engine.control_authorized
+}
+
+pub fn runtime_helper_sleep_acquired(state: RuntimeState) -> bool {
+    state.applied_sleep_policy == SLEEP_POLICY_PREVENT_IDLE
+}
+
+// A confirmed SMC discharge latch belongs to the helper generation that
+// established it. When that helper disconnects or is replaced, the new helper
+// may find the SMC key still active; promote the latch to an uncertain recovery
+// obligation so the next tick forces verified release before any discharge or
+// charge write can recapture the already-active hardware value.
+priv fn promote_confirmed_discharge_on_connection_change(mut state: RuntimeState) {
+    match state.engine.active_discharge_backend {
+        .Some(kind) => {
+            state.engine.uncertain_discharge_backend = .Some(kind)
+            state.engine.active_discharge_backend = .None
+            state.release_discharge_pending = true
+        },
+        .None => {},
+    }
+}
+
+pub fn runtime_sync_connection(mut state: RuntimeState, connected: bool, generation: u64) {
+    if !connected && state.caps.helper_connected {
+        promote_confirmed_discharge_on_connection_change(mut state)
+        state.caps.helper_connected = false
+        state.helper_status =
+            helper_status_from_registration(state.helper_registration, false)
+        clear_write_tracking(mut state)
+        runtime_invalidate_applied_controls(mut state)
+        state.refresh_requested = true
+    }
+    if generation != state.last_client_gen {
+        promote_confirmed_discharge_on_connection_change(mut state)
+        state.last_client_gen = generation
+        clear_write_tracking(mut state)
+        if state.settings.magsafe_led_mode != clot_pro.ProLedMode.Auto {
+            state.led_dirty = true
+        }
+        state.applied_sleep_policy = -1i32
+    }
+}
+
+pub fn runtime_note_helper_registration(mut state: RuntimeState, registration: i32) {
+    state.helper_registration = registration
+    state.helper_status =
+        helper_status_from_registration(registration, state.caps.helper_connected)
+}
+
+pub fn runtime_update_probe(
+    mut state: RuntimeState,
+    caps: clot_engine.BackendCapabilities,
+    helper_status: i32,
+) {
+    runtime_update_probe_full(mut state, caps, helper_registration_from_ui(helper_status))
+}
+
+pub fn runtime_update_probe_full(
+    mut state: RuntimeState,
+    caps: clot_engine.BackendCapabilities,
+    helper_registration: i32,
+) {
+    let was_connected = state.caps.helper_connected
+    state.caps = caps
+    state.helper_registration = helper_registration
+    state.helper_status =
+        helper_status_from_registration(helper_registration, state.caps.helper_connected)
+    if was_connected && !state.caps.helper_connected {
+        promote_confirmed_discharge_on_connection_change(mut state)
+    }
+}
+
+pub fn runtime_refresh_probe(
+    mut state: RuntimeState,
+    caps: clot_engine.BackendCapabilities,
+    helper_status: i32,
+) {
+    runtime_refresh_probe_full(mut state, caps, helper_registration_from_ui(helper_status))
+}
+
+pub fn runtime_refresh_probe_full(
+    mut state: RuntimeState,
+    caps: clot_engine.BackendCapabilities,
+    helper_registration: i32,
+) {
+    runtime_apply_probe_result_full(mut state, caps, helper_registration)
+    state.attempts = clot_engine.BackendAttemptTable.succeed_all()
+    state.refresh_requested = false
+    clear_write_tracking(mut state)
+}
+
+pub fn runtime_note_led_applied(mut state: RuntimeState) {
+    state.applied_led = led_mode_code(state.settings.magsafe_led_mode)
+    state.led_dirty = false
+}
+
+pub fn runtime_note_led_write_result(mut state: RuntimeState, rc: i32) -> bool {
+    if rc >= 0i32 {
+        runtime_note_led_applied(mut state)
+        return true
+    }
+    if rc == -20i32 || rc == -21i32 || rc == -22i32 {
+        runtime_note_uncertain_write(mut state)
+    }
+    false
+}
+
+pub fn runtime_note_sleep_policy_applied(mut state: RuntimeState, policy: i32) {
+    state.applied_sleep_policy = policy
+}
+
+pub fn runtime_note_sleep_write_result(
+    mut state: RuntimeState,
+    policy: i32,
+    rc: i32,
+) -> bool {
+    if rc >= 0i32 {
+        runtime_note_sleep_policy_applied(mut state, policy)
+        return true
+    }
+    if rc == -20i32 || rc == -21i32 || rc == -22i32 {
+        runtime_note_uncertain_write(mut state)
+    }
+    false
+}
+
+pub fn runtime_invalidate_applied_controls(mut state: RuntimeState) {
+    state.applied_led = -1i32
+    state.led_dirty = true
+    state.applied_sleep_policy = -1i32
+}
+
+pub fn runtime_mark_settings_saved(mut state: RuntimeState) {
+    state.settings_dirty = false
+}
+
+pub fn runtime_mark_schedules_saved(mut state: RuntimeState) {
+    state.schedules_dirty = false
+}
+
+pub fn runtime_clear_helper_action(mut state: RuntimeState) {
+    state.helper_action = HELPER_ACTION_NONE
+}
+
+pub fn runtime_clear_quit(mut state: RuntimeState) {
+    state.quit_requested = false
+}
+
+pub fn runtime_clear_open_login(mut state: RuntimeState) {
+    state.open_login_requested = false
+}
+
+pub fn runtime_reconnect_requested(state: RuntimeState) -> bool {
+    state.reconnect_requested
+}
+
+pub fn runtime_clear_reconnect_requested(mut state: RuntimeState) {
+    state.reconnect_requested = false
+}
+
+pub fn runtime_needs_helper_reprobe(state: RuntimeState) -> bool {
+    state.helper_registration == 1i32 && !state.caps.helper_connected
+}
+
+pub fn runtime_pending_release_discharge(state: RuntimeState) -> bool {
+    state.release_discharge_pending
+}
+
+/// C3b: a pending discharge release may only be submitted while ordinary
+/// writes are allowed. A failed release suspends writes, so automatic ticks
+/// must not resubmit it until recovery is explicitly acknowledged.
+pub fn runtime_should_attempt_release(state: RuntimeState) -> bool {
+    state.release_discharge_pending && runtime_writes_allowed(state)
+}
+
+pub fn runtime_take_release_discharge(mut state: RuntimeState) -> bool {
+    let pending = state.release_discharge_pending
+    state.release_discharge_pending = false
+    pending
+}
+
+pub fn runtime_note_discharge_released(mut state: RuntimeState) {
+    state.release_discharge_pending = false
+    state.engine.active_discharge_backend = .None
+    state.engine.uncertain_discharge_backend = .None
+    if state.pending_event == clot_engine.EngineEvent.None {
+        state.pending_event = clot_engine.EngineEvent.DischargeReleased
+    }
+    clear_write_tracking(mut state)
+}
+
+pub fn runtime_note_uncertain_write(mut state: RuntimeState) {
+    state.engine.writes_suspended_uncertain = true
+    state.pending_intent = .None
+    state.pending_resolution = .None
+    state.last_write = .None
+    state.last_write_ok = false
+    state.last_deferred = .Some(clot_engine.DeferredReason.UncertainWriteRecovery)
+}
+
+pub fn runtime_keep_awake(state: RuntimeState) -> bool {
+    state.keep_awake
+}
+
+pub fn runtime_led_dirty(state: RuntimeState) -> bool {
+    state.led_dirty
+}
+
+pub fn runtime_desired_led(state: RuntimeState) -> i32 {
+    led_mode_code(state.settings.magsafe_led_mode)
+}
+
+pub fn sleep_policy_wanted(state: RuntimeState) -> i32 {
+    if state.edition == clot_engine.Edition.Pro
+        && state.caps.helper_connected
+        && state.settings.keep_awake_until_limit
+        && state.keep_awake
+    {
+        SLEEP_POLICY_PREVENT_IDLE
+    } else {
+        SLEEP_POLICY_ALLOW
+    }
+}
+
+pub fn runtime_apply_probe_result(
+    mut state: RuntimeState,
+    caps: clot_engine.BackendCapabilities,
+    helper_status: i32,
+) {
+    runtime_apply_probe_result_full(mut state, caps, helper_registration_from_ui(helper_status))
+}
+
+pub fn runtime_apply_probe_result_full(
+    mut state: RuntimeState,
+    caps: clot_engine.BackendCapabilities,
+    helper_registration: i32,
+) {
+    let was_connected = state.caps.helper_connected
+    state.caps = caps
+    state.helper_registration = helper_registration
+    state.helper_status =
+        helper_status_from_registration(helper_registration, state.caps.helper_connected)
+    if !state.caps.helper_connected {
+        if was_connected {
+            promote_confirmed_discharge_on_connection_change(mut state)
+        }
+        state.attempts = clot_engine.BackendAttemptTable.succeed_all()
+        clear_write_tracking(mut state)
+    }
+}
+
+pub fn runtime_step(
+    mut state: RuntimeState,
+    obs: clot_engine.BatteryObservation,
+    clock: ScheduleClock,
+) -> StepResult {
+    if state.terminated {
+        return StepResult {
+            pending: .None,
+            fired: 0u64,
+            reexecute: false,
+            release_discharge: false,
+        }
+    }
+    state.calibration_config = calibration_config_from_settings(state.settings)
+    if clot_engine.CalibrationState.is_active(state.engine.calibration) {
+        state.engine.calibration.config = state.calibration_config
+    }
+
+    // H12: a transient helper restart must not permanently blacklist a
+    // backend. Retry the full ordered backend set on each new step, except
+    // while writes are suspended (or when explicitly acknowledging recovery).
+    let suspended = state.engine.writes_suspended_uncertain
+        || state.engine.mismatch_storm_suspended
+    if !suspended || state.pending_event == clot_engine.EngineEvent.AcknowledgeRecovery {
+        state.attempts = clot_engine.BackendAttemptTable.succeed_all()
+    }
+
+    let fired_count = 0u64
+    let woke = clock.woke_from_sleep || state.woke_from_sleep
+    state.woke_from_sleep = false
+    let fired_actions: Vec<clot_engine.ScheduleAction> = []
+    if clock_valid(clock) {
+        let schedule_input = clot_engine.ScheduleInput {
+            now_epoch_minute: clock.epoch_minute,
+            weekday: clock.weekday,
+            minute_of_day: clock.minute_of_day,
+            woke_from_sleep: woke,
+        }
+        let decision = clot_engine.schedule_evaluate(state.schedule.clone(), schedule_input)
+        state.schedule = decision.state
+        for i in 0..decision.fired.len() {
+            if decision.fired.get_cloned(i) is .Some(fired) {
+                fired_actions.push(fired.action)
+                fired_count += 1u64
+            }
+        }
+    }
+
+    state.config = runtime_config(state)
+    let event = state.pending_event
+    state.pending_event = clot_engine.EngineEvent.None
+
+    let engine = state.engine.clone()
+    let config = state.config
+    let ran_schedule = false
+    let last_outcome: Option<clot_engine.StepOutcome> = .None
+    let release_discharge = false
+    let release_backend: Option<clot_engine.BackendKind> = .None
+    let schedule_set_limit = false
+    let schedule_restore_limit = false
+    let schedule_sailing = false
+
+    for i in 0..fired_actions.len() {
+        if fired_actions.get_cloned(i) is .Some(action) {
+            match action {
+                .SetLimit(_) => {
+                    schedule_set_limit = true
+                    schedule_restore_limit = false
+                },
+                .DisableChargeLimit => {
+                    schedule_set_limit = true
+                    schedule_restore_limit = false
+                },
+                .StartSailing(_, _) => {
+                    schedule_set_limit = true
+                    schedule_restore_limit = false
+                    schedule_sailing = true
+                },
+                .RestoreLimit => {
+                    schedule_restore_limit = true
+                    schedule_set_limit = false
+                },
+                _ => {},
+            }
+            let outcome = clot_engine.engine_step(
+                engine.clone(),
+                config,
+                clot_engine.EngineInput {
+                    obs,
+                    caps: state.caps,
+                    attempts: state.attempts,
+                    event: clot_engine.EngineEvent.ApplyScheduleAction(action),
+                },
+            )
+            engine = outcome.engine.clone()
+            config = outcome.config
+            if outcome.release_discharge {
+                release_discharge = true
+                release_backend = outcome.release_discharge_backend
+            }
+            last_outcome = .Some(outcome)
+            ran_schedule = true
+        }
+    }
+
+    let outcome = if event != clot_engine.EngineEvent.None || !ran_schedule {
+        clot_engine.engine_step(
+            engine.clone(),
+            config,
+            clot_engine.EngineInput {
+                obs,
+                caps: state.caps,
+                attempts: state.attempts,
+                event,
+            },
+        )
+    } else {
+        match last_outcome {
+            .Some(found) => found,
+            .None => clot_engine.engine_step(
+                engine.clone(),
+                config,
+                clot_engine.EngineInput {
+                    obs,
+                    caps: state.caps,
+                    attempts: state.attempts,
+                    event: clot_engine.EngineEvent.None,
+                },
+            ),
+        }
+    }
+    if outcome.release_discharge {
+        release_discharge = true
+        release_backend = outcome.release_discharge_backend
+    }
+    let _ = release_backend
+
+    let out_state = outcome.state
+    let out_deferred = outcome.deferred_reason
+    let out_effective = outcome.effective_limit
+    let out_clamped = outcome.limit_clamped_to_80
+    let out_storm = outcome.mismatch_storm
+    let out_keep_awake = outcome.keep_awake
+    let out_reexecute = outcome.reexecute
+    let out_intent = outcome.intent
+    let out_resolution = outcome.resolution.clone()
+    let out_config = outcome.config
+    let out_engine = outcome.engine.clone()
+
+    state.engine = out_engine
+    state.config = out_config
+    // H9: scheduled overrides stay in memory for this session only. They never
+    // overwrite the user's persisted settings preference.
+    if schedule_restore_limit {
+        state.schedule_limit_override = .None
+    } else if schedule_set_limit {
+        state.schedule_limit_override = .Some(out_config.charge_limit)
+    }
+    if schedule_sailing {
+        state.schedule_sailing_enabled_override = .Some(out_config.sailing_enabled)
+        state.schedule_sailing_delta_override = .Some(out_config.sailing_delta)
+    }
+    state.last_mode = out_state
+    state.last_deferred = out_deferred
+    state.last_effective_limit = out_effective
+    state.last_limit_clamped = out_clamped
+    state.last_mismatch_storm = out_storm
+    state.last_keep_awake = out_keep_awake
+    state.last_reexecute = out_reexecute
+    state.keep_awake = out_keep_awake
+    state.last_obs = obs
+    state.last_now_s = obs.now_s
+    if clot_engine.CalibrationState.is_active(state.engine.calibration) {
+        state.engine.calibration.config = state.calibration_config
+    }
+
+    let pending: Option<PendingWrite> = .None
+    let soc_i32 = match obs.soc {
+        .Some(value) => value.to_i32(),
+        .None => 0i32,
+    }
+    match out_intent {
+        .Some(intent) => {
+            if intent == clot_engine.ChargeIntent.ReleaseDischarge {
+                // Discharge release is performed by the surface through
+                // edition_release_discharge(), never as a normal backend apply.
+                state.pending_intent = .None
+                state.pending_resolution = out_resolution.clone()
+                match out_resolution.clone() {
+                    .Some(resolution) => {
+                        if clot_engine.ResolveOutcome.is_resolved(resolution) {
+                            state.active_backend =
+                                clot_engine.ResolveOutcome.backend(resolution)
+                            state.active_quality =
+                                clot_engine.ResolveOutcome.quality(resolution)
+                            state.active_target =
+                                clot_engine.ResolveOutcome.target(resolution)
+                        } else {
+                            state.active_backend = .None
+                            state.active_quality = clot_engine.EnforcementQuality.None
+                            state.active_target = .None
+                        }
+                    },
+                    .None => {
+                        state.active_backend = .None
+                        state.active_quality = clot_engine.EnforcementQuality.None
+                        state.active_target = .None
+                    },
+                }
+                clear_write_tracking(mut state)
+            } else {
+                state.pending_intent = .Some(intent)
+                match out_resolution.clone() {
+                    .Some(resolution) => {
+                        if clot_engine.ResolveOutcome.is_resolved(resolution) {
+                            let backend = clot_engine.ResolveOutcome.backend(resolution)
+                            let quality = clot_engine.ResolveOutcome.quality(resolution)
+                            let target_opt = clot_engine.ResolveOutcome.target(resolution)
+                            state.pending_resolution = .Some(resolution)
+                            match backend {
+                                .Some(backend_kind) => {
+                                    state.active_backend = .Some(backend_kind)
+                                    state.active_quality = quality
+                                    state.active_target = target_opt
+                                    let target = match target_opt {
+                                        .Some(value) => value.to_i32(),
+                                        .None => intent_target(intent, soc_i32),
+                                    }
+                                    let key = AppliedWrite {
+                                        backend: backend_kind_code(backend_kind),
+                                        intent: intent_code(intent),
+                                        target,
+                                        sailing_lower: intent_sailing_lower(intent),
+                                    }
+                                    let same = match state.last_write {
+                                        .Some(previous) => applied_write_same(previous, key),
+                                        .None => false,
+                                    }
+                                    if !(state.last_write_ok && same && !out_reexecute) {
+                                        pending = .Some(PendingWrite {
+                                            backend: backend_kind,
+                                            backend_code: key.backend,
+                                            intent,
+                                            intent_code: key.intent,
+                                            target,
+                                            sailing_lower: key.sailing_lower,
+                                            current_soc: soc_i32,
+                                        })
+                                    }
+                                },
+                                .None => {
+                                    state.active_backend = .None
+                                    state.active_quality = clot_engine.EnforcementQuality.None
+                                    state.active_target = .None
+                                    clear_write_tracking(mut state)
+                                },
+                            }
+                        } else {
+                            state.pending_resolution = .Some(resolution)
+                            state.active_backend = .None
+                            state.active_quality = clot_engine.EnforcementQuality.None
+                            state.active_target = .None
+                            clear_write_tracking(mut state)
+                        }
+                    },
+                    .None => {
+                        state.pending_resolution = .None
+                        state.active_backend = .None
+                        state.active_quality = clot_engine.EnforcementQuality.None
+                        state.active_target = .None
+                        clear_write_tracking(mut state)
+                    },
+                }
+            }
+        },
+        .None => {
+            state.pending_intent = .None
+            state.pending_resolution = out_resolution
+            state.active_backend = .None
+            state.active_quality = clot_engine.EnforcementQuality.None
+            state.active_target = .None
+            clear_write_tracking(mut state)
+        },
+    }
+    state.release_discharge_pending = state.release_discharge_pending || release_discharge
+    StepResult {
+        pending,
+        fired: fired_count,
+        reexecute: out_reexecute,
+        release_discharge,
+    }
+}
+
+pub fn runtime_after_write(
+    mut state: RuntimeState,
+    write: PendingWrite,
+    rc: i32,
+) -> WriteResult {
+    if rc >= 0i32 {
+        state.last_write = .Some(AppliedWrite {
+            backend: write.backend_code,
+            intent: write.intent_code,
+            target: write.target,
+            sailing_lower: write.sailing_lower,
+        })
+        state.last_write_ok = true
+        state.active_backend = .Some(write.backend)
+        // C3a: only SMC backends own a discharge latch that requires an
+        // explicit SMC release. PowerUI and Preferences never own it, and any
+        // pre-existing SMC latch stays intact until it is released.
+        match write.intent {
+            .Discharge { target: _ } => {
+                if write.backend == clot_engine.BackendKind.GoldenGateSMC
+                    || write.backend == clot_engine.BackendKind.TahoeSMC
+                {
+                    state.engine.active_discharge_backend = .Some(write.backend)
+                }
+            },
+            _ => {},
+        }
+        WriteResult { ok: true, next: .None, rc }
+    } else if rc == -20i32 || rc == -21i32 || rc == -22i32 {
+        // C4: partial mutation, uncertain readback/timeout or failed restore.
+        // Never fall back to another backend after an ambiguous mutation.
+        state.last_write = .None
+        state.last_write_ok = false
+        state.engine.writes_suspended_uncertain = true
+        // An uncertain SMC discharge attempt may have left the activation key
+        // set on hardware. Keep a recovery obligation distinct from confirmed
+        // ownership so a later AcknowledgeRecovery still forces verified
+        // release before any conflicting or retry write.
+        match write.intent {
+            .Discharge { target: _ } => {
+                if write.backend == clot_engine.BackendKind.GoldenGateSMC
+                    || write.backend == clot_engine.BackendKind.TahoeSMC
+                {
+                    state.engine.uncertain_discharge_backend = .Some(write.backend)
+                    state.release_discharge_pending = true
+                }
+            },
+            _ => {},
+        }
+        state.pending_intent = .None
+        state.pending_resolution = .None
+        state.last_deferred = .Some(clot_engine.DeferredReason.UncertainWriteRecovery)
+        WriteResult { ok: false, next: .None, rc }
+    } else {
+        state.last_write = .None
+        state.last_write_ok = false
+        state.attempts = clot_engine.BackendAttemptTable.failing(state.attempts, write.backend)
+        match state.pending_intent {
+            .Some(intent) => {
+                let resolution = clot_engine.resolve_intent(
+                    state.edition,
+                    state.caps,
+                    state.last_obs,
+                    intent,
+                    state.attempts,
+                )
+                if clot_engine.ResolveOutcome.is_resolved(resolution) {
+                    let backend = clot_engine.ResolveOutcome.backend(resolution)
+                    let quality = clot_engine.ResolveOutcome.quality(resolution)
+                    let target_opt = clot_engine.ResolveOutcome.target(resolution)
+                    state.pending_resolution = .Some(resolution)
+                    match backend {
+                        .Some(backend_kind) => {
+                            state.active_backend = .Some(backend_kind)
+                            state.active_quality = quality
+                            state.active_target = target_opt
+                            let target = match target_opt {
+                                .Some(value) => value.to_i32(),
+                                .None => intent_target(intent, write.current_soc),
+                            }
+                            let next = PendingWrite {
+                                backend: backend_kind,
+                                backend_code: backend_kind_code(backend_kind),
+                                intent,
+                                intent_code: intent_code(intent),
+                                target,
+                                sailing_lower: intent_sailing_lower(intent),
+                                current_soc: write.current_soc,
+                            }
+                            WriteResult { ok: false, next: .Some(next), rc }
+                        },
+                        .None => WriteResult { ok: false, next: .None, rc },
+                    }
+                } else {
+                    state.pending_resolution = .Some(resolution)
+                    state.active_backend = .None
+                    state.active_quality = clot_engine.EnforcementQuality.None
+                    state.active_target = .None
+                    WriteResult { ok: false, next: .None, rc }
+                }
+            },
+            .None => WriteResult { ok: false, next: .None, rc },
+        }
+    }
+}
+
+pub fn runtime_will_sleep(mut state: RuntimeState, apple_override: bool) -> StepResult {
+    if state.terminated {
+        return StepResult {
+            pending: .None,
+            fired: 0u64,
+            reexecute: false,
+            release_discharge: false,
+        }
+    }
+    let obs = state.last_obs
+    obs.apple_calibration_override = apple_override
+    state.pending_event = clot_engine.EngineEvent.WillSleep
+    runtime_step(mut state, obs, invalid_clock())
+}
+
+pub fn runtime_terminate(
+    mut state: RuntimeState,
+    apple_override: bool,
+) -> Option<PendingWrite> {
+    let obs = state.last_obs
+    obs.apple_calibration_override = apple_override
+    state.terminated = true
+    state.pending_event = clot_engine.EngineEvent.None
+    // Retry every eligible backend once for the restored limit; the native
+    // apply loop re-resolves through failures in exact order.
+    state.attempts = clot_engine.BackendAttemptTable.succeed_all()
+    state.config = runtime_config(state)
+    let outcome = clot_engine.on_terminate(
+        state.engine.clone(),
+        state.config,
+        obs,
+        state.caps,
+        state.attempts,
+    )
+    let out_state = outcome.state
+    let out_deferred = outcome.deferred_reason
+    let out_effective = outcome.effective_limit
+    let out_clamped = outcome.limit_clamped_to_80
+    let out_intent = outcome.intent
+    let out_resolution = outcome.resolution.clone()
+    let out_engine = outcome.engine.clone()
+    let out_release = outcome.release_discharge
+
+    state.engine = out_engine
+    state.release_discharge_pending = state.release_discharge_pending || out_release
+    state.last_mode = out_state
+    state.last_deferred = out_deferred
+    state.last_effective_limit = out_effective
+    state.last_limit_clamped = out_clamped
+    state.last_mismatch_storm = false
+    state.last_keep_awake = false
+    state.last_reexecute = false
+    state.keep_awake = false
+    state.pending_intent = out_intent
+    state.pending_resolution = out_resolution.clone()
+    clear_write_tracking(mut state)
+
+    let soc_i32 = match obs.soc {
+        .Some(value) => value.to_i32(),
+        .None => 0i32,
+    }
+    match out_intent {
+        .Some(intent) => {
+            if intent == clot_engine.ChargeIntent.ReleaseDischarge {
+                state.active_backend = .None
+                state.active_quality = clot_engine.EnforcementQuality.None
+                state.active_target = .None
+                return .None
+            }
+            match out_resolution {
+            .Some(resolution) => {
+                if clot_engine.ResolveOutcome.is_resolved(resolution) {
+                    let backend = clot_engine.ResolveOutcome.backend(resolution)
+                    let quality = clot_engine.ResolveOutcome.quality(resolution)
+                    let target_opt = clot_engine.ResolveOutcome.target(resolution)
+                    match backend {
+                        .Some(backend_kind) => {
+                            state.active_backend = .Some(backend_kind)
+                            state.active_quality = quality
+                            state.active_target = target_opt
+                            let target = match target_opt {
+                                .Some(value) => value.to_i32(),
+                                .None => intent_target(intent, soc_i32),
+                            }
+                            .Some(PendingWrite {
+                                backend: backend_kind,
+                                backend_code: backend_kind_code(backend_kind),
+                                intent,
+                                intent_code: intent_code(intent),
+                                target,
+                                sailing_lower: intent_sailing_lower(intent),
+                                current_soc: soc_i32,
+                            })
+                        },
+                        .None => {
+                            state.active_backend = .None
+                            state.active_quality = clot_engine.EnforcementQuality.None
+                            state.active_target = .None
+                            .None
+                        },
+                    }
+                } else {
+                    state.active_backend = .None
+                    state.active_quality = clot_engine.EnforcementQuality.None
+                    state.active_target = .None
+                    .None
+                }
+            },
+            .None => {
+                state.active_backend = .None
+                state.active_quality = clot_engine.EnforcementQuality.None
+                state.active_target = .None
+                .None
+            },
+            }
+        },
+        .None => {
+            state.active_backend = .None
+            state.active_quality = clot_engine.EnforcementQuality.None
+            state.active_target = .None
+            .None
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Telemetry snapshots for the native UI
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct EngineTelemetry {
+    pub mode: i32,
+    pub backend: i32,
+    pub macos_major: i32,
+    pub effective_limit: i32,
+    pub slider_min: i32,
+    pub slider_max: i32,
+    pub sailing_lower: i32,
+    pub target_pct: i32,
+    pub limit_clamped: i32,
+    pub mismatch_storm: i32,
+    pub helper_status: i32,
+    pub cal_step: i32,
+    pub topup_active: i32,
+    pub discharging_active: i32,
+    pub paused_active: i32,
+}
+
+priv fn telemetry_effective_limit(state: RuntimeState) -> u8 {
+    if !state.engine.control_authorized {
+        match state.engine.observed_macos_limit {
+            .Some(observed) => observed,
+            .None => state.last_effective_limit,
+        }
+    } else {
+        state.last_effective_limit
+    }
+}
+
+/// M2: effective Sailing lower bound after applying the runtime limit, the
+/// effective Sailing delta (including scheduled overrides) and the below-80
+/// policy. Matches the engine's Sailing enforcement clamp exactly.
+pub fn effective_sailing_lower_for(state: RuntimeState) -> u8 {
+    let effective = telemetry_effective_limit(state)
+    let lower = clot_pro.sailing_lower_bound(effective, state.config.sailing_delta)
+    if (!state.config.allow_below_80 || state.edition == clot_engine.Edition.Basic)
+        && lower < 80u8
+    {
+        80u8
+    } else {
+        lower
+    }
+}
+
+pub fn engine_telemetry(state: RuntimeState) -> EngineTelemetry {
+    let effective = telemetry_effective_limit(state)
+    let is_pro = state.edition == clot_engine.Edition.Pro
+    let sub80 = clot_engine.supports_below_80(state.edition, state.caps)
+    let (slider_min, slider_max) = clot_pro.effective_slider_bounds(
+        is_pro,
+        state.caps.helper_connected,
+        state.settings.allow_below_80,
+        sub80,
+    )
+    let sailing_lower = effective_sailing_lower_for(state).to_i32()
+    let target_pct = match state.last_mode {
+        .Discharging => match state.engine.manual_discharge_target {
+            .Some(target) => target.to_i32(),
+            .None => state.settings.discharge_floor.to_i32(),
+        },
+        .Topup => 100i32,
+        .Calibration => 100i32,
+        _ => effective.to_i32(),
+    }
+    let discharging_active = if state.last_mode == clot_engine.ChargeModeState.Discharging {
+        1i32
+    } else {
+        0i32
+    }
+    EngineTelemetry {
+        mode: mode_code_for(state.last_mode, state.last_deferred),
+        backend: backend_code(state.active_backend),
+        macos_major: state.caps.macos_major.to_i32(),
+        effective_limit: effective.to_i32(),
+        slider_min: slider_min.to_i32(),
+        slider_max: slider_max.to_i32(),
+        sailing_lower,
+        target_pct,
+        limit_clamped: bool_i32(state.last_limit_clamped),
+        mismatch_storm: bool_i32(state.last_mismatch_storm),
+        helper_status: state.helper_status,
+        cal_step: cal_step_code(state.engine.calibration.step),
+        topup_active: bool_i32(state.engine.topup_active),
+        discharging_active,
+        paused_active: bool_i32(state.engine.manual_pause),
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct SettingsTelemetry {
+    pub charge_limit: i32,
+    pub allow_below_80: i32,
+    pub sailing_enabled: i32,
+    pub sailing_delta: i32,
+    pub auto_discharge: i32,
+    pub discharge_floor: i32,
+    pub heat_enabled: i32,
+    pub heat_max_c: i32,
+    pub heat_hysteresis_s: i32,
+    pub cal_reserve: i32,
+    pub cal_hold_min: i32,
+    pub stop_on_sleep: i32,
+    pub keep_awake: i32,
+    pub led_mode: i32,
+}
+
+pub fn settings_telemetry(settings: clot_pro.ProSettings) -> SettingsTelemetry {
+    let clamped = clot_pro.pro_settings_clamped(settings)
+    SettingsTelemetry {
+        charge_limit: clamped.charge_limit.to_i32(),
+        allow_below_80: bool_i32(clamped.allow_below_80),
+        sailing_enabled: bool_i32(clamped.sailing_enabled),
+        sailing_delta: clamped.sailing_delta.to_i32(),
+        auto_discharge: bool_i32(clamped.automatic_discharge),
+        discharge_floor: clamped.discharge_floor.to_i32(),
+        heat_enabled: bool_i32(clamped.heat_protect_enabled),
+        heat_max_c: clamped.heat_max_temp_c.to_i32(),
+        heat_hysteresis_s: clamped.heat_hysteresis_s.to_i32(),
+        cal_reserve: clamped.calibration_reserve.to_i32(),
+        cal_hold_min: clamped.calibration_hold_minutes.to_i32(),
+        stop_on_sleep: bool_i32(clamped.stop_charging_when_sleeping),
+        keep_awake: bool_i32(clamped.keep_awake_until_limit),
+        led_mode: led_mode_code(clamped.magsafe_led_mode),
+    }
+}
+
+/// Settings telemetry with the effective runtime Sailing enabled/delta values
+/// (including any active scheduled Sailing override) so the settings readout
+/// can never contradict enforcement.
+pub fn runtime_settings_telemetry(state: RuntimeState) -> SettingsTelemetry {
+    let clamped = clot_pro.pro_settings_clamped(state.settings)
+    SettingsTelemetry {
+        charge_limit: clamped.charge_limit.to_i32(),
+        allow_below_80: bool_i32(clamped.allow_below_80),
+        sailing_enabled: bool_i32(state.config.sailing_enabled),
+        sailing_delta: state.config.sailing_delta.to_i32(),
+        auto_discharge: bool_i32(clamped.automatic_discharge),
+        discharge_floor: clamped.discharge_floor.to_i32(),
+        heat_enabled: bool_i32(clamped.heat_protect_enabled),
+        heat_max_c: clamped.heat_max_temp_c.to_i32(),
+        heat_hysteresis_s: clamped.heat_hysteresis_s.to_i32(),
+        cal_reserve: clamped.calibration_reserve.to_i32(),
+        cal_hold_min: clamped.calibration_hold_minutes.to_i32(),
+        stop_on_sleep: bool_i32(clamped.stop_charging_when_sleeping),
+        keep_awake: bool_i32(clamped.keep_awake_until_limit),
+        led_mode: led_mode_code(clamped.magsafe_led_mode),
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ScheduleTelemetry {
+    pub slot: i32,
+    pub enabled: i32,
+    pub weekday_mask: i32,
+    pub hour: i32,
+    pub minute: i32,
+    pub action_kind: i32,
+    pub arg1: i32,
+    pub arg2: i32,
+}
+
+pub fn schedule_telemetry(rule: clot_pro.ProScheduleRule) -> ScheduleTelemetry {
+    ScheduleTelemetry {
+        slot: rule.slot.to_i32(),
+        enabled: bool_i32(rule.enabled),
+        weekday_mask: rule.weekday_mask.to_i32(),
+        hour: rule.hour.to_i32(),
+        minute: rule.minute.to_i32(),
+        action_kind: schedule_action_kind(rule.action),
+        arg1: schedule_action_arg1(rule.action),
+        arg2: schedule_action_arg2(rule.action),
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct CapsTelemetry {
+    pub powerui: i32,
+    pub goldengate: i32,
+    pub tahoe: i32,
+    pub preferences: i32,
+    pub magsafe_led: i32,
+    pub helper_connected: i32,
+}
+
+pub fn caps_telemetry(state: RuntimeState) -> CapsTelemetry {
+    CapsTelemetry {
+        powerui: bool_i32(state.caps.powerui_available),
+        goldengate: bool_i32(state.caps.goldengate_available),
+        tahoe: bool_i32(state.caps.tahoe_available),
+        preferences: bool_i32(state.caps.preferences_available),
+        magsafe_led: bool_i32(state.caps.magsafe_led_available),
+        helper_connected: bool_i32(state.caps.helper_connected),
+    }
+}

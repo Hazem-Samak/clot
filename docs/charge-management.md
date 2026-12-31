@@ -129,11 +129,24 @@ Both trials began on AC with the battery already idle at 85%.
   rose to 85% on AC. Two updates a minute apart showed charging stopped
   at 85% with zero current. The saved limit and both registrations still
   read 85%. The warning cleared after the owner acknowledged the limit.
+- **Build 175 (`17d6a55`):** Started on AC at 85% with 85% saved and
+  registered. Within four seconds Clot saved 80% and both registrations
+  matched. The battery fell from 85% to 80% in about 21 minutes. At 80%
+  Clot saved 85% and both registrations matched. Charging resumed about
+  60 seconds later (+1,286 mA; a later update showed +1,499 mA at 80%).
+  Clot displayed **Sailing cycle complete** and reported that it saved 85%
+  and observed charging resume on AC. Reopening Clot on AC cleared the
+  pending-review marker and showed **Saved 85% · macOS 85%**; the
+  registration script independently matched 85%. On this run the Sailing
+  status window opened mostly off-screen (about 359 pt past the left
+  edge); its labels updated while the cycle was active. The window
+  placement bug was fixed afterward.
 
-The two battery updates on either side of the restart were a minute apart.
-An offline replay reproduced the timeout and passed with the longer
-observation window. A successful completion notice and the final in-app
-comparison still need supervised verification.
+The two battery updates on either side of the build 173 restart were a
+minute apart. An offline replay reproduced the timeout and passed with the
+longer observation window; build 175 confirmed that window in this
+supervised cycle. Cancellation, interrupted requests and outside edits
+still need separate supervised verification.
 
 ### How Preview checks a limit
 
@@ -340,6 +353,62 @@ even if nothing changed. If another copy holds
 the file or the panel is still running, finish that review first. If Clot
 can't verify its local files, use Battery Settings and check access to
 the preview's Application Support folder. Older builds ignore this marker.
+
+## Clot Basic and Clot Pro backend resolution
+
+The open-source editions replace the Preview panel writer with one unified
+engine and an ordered backend resolver. Clot Basic uses only unprivileged
+PowerUI; Clot Pro may use the opt-in `ClotProHelper` daemon. This describes
+the implemented offline behavior. Live hardware verification of
+`ClotProHelper` remains a supervised step for the Mac owner.
+
+`BackendResolver` evaluates intents in this fixed registration order:
+
+Both editions start in observation-only mode: Clot reads and displays the
+current macOS limit (and its own status) without writing anything until the
+user clicks **Enable Charge Control** or makes an explicit control change
+such as setting a limit or starting Top Up, Discharge or Calibration.
+Backend badges reflect setting readback rather than physical-current proof.
+
+1. **PowerUI** — the unprivileged runtime driver used by both editions. It
+   probes macOS ≥ 26 and verifies the private Objective-C method signatures
+   at runtime. It supports 80–100% limits on AC and battery and is labelled
+   **PowerUI (macOS setting)** because its readback proves the macOS setting,
+   not physical current flow. Clot Basic clamps lower requests to 80% and
+   skips every helper-backed backend even if capability flags are set.
+2. **GoldenGate SMC** — Pro with `ClotProHelper` connected. Supports
+   20–100% limits and is reported as **backend-readback** (setting readback,
+   not physical-current proof).
+3. **Tahoe SMC** — Pro with `ClotProHelper` connected. On macOS ≥ 27 only
+   discharge is eligible; charge, hold and off intents are refused with a
+   discharge-only reason and resolution continues to the next backend. On
+   earlier supported systems it supports the full 20–100% range.
+4. **Preferences** — Pro with `ClotProHelper` connected. Writes the
+   domain-locked `com.apple.smartcharging.topoffprotection` preference and
+   verifies the write with up to three readback attempts. Because a
+   preference write does not prove hardware enforcement, it is reported as
+   **preference-unverified** and shown with the software-fallback honesty
+   badge.
+
+A backend that refuses an intent before mutating anything is traced as
+unsupported, and an eligible backend whose runtime apply fails before
+mutating anything is traced as failed; only after such a confirmed
+pre-mutation refusal or pre-mutation failure does resolution continue to
+the next candidate. A partial or ambiguous mutation (including helper
+`-20`/`-21`/`-22` results and client timeouts on mutating operations) never
+falls back: automatic writes halt and the engine enters recovery
+suspension until the user acknowledges recovery. Only when no backend is
+eligible or all eligible backends fail cleanly does the engine report no
+resolution.
+
+`ClotProHelper` is an on-demand Mach service. It verifies the connecting
+peer's audit token and signing identifier before accepting a message, allows
+only 11 SMC keys, and saves each key's original bytes before its first
+write. On peer invalidation or `SIGTERM`/`SIGINT` it restores those saved SMC
+bytes, releases IOPM sleep assertions and resets transient state. Transient
+controls are never persisted, and termination restores the saved charge
+limit. Crash recovery and live helper writes still require supervised
+hardware verification.
 
 ## Readiness for automatic control
 

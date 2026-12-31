@@ -12,6 +12,7 @@ namespace clot
 pub const SETTINGS_KEY_SHOW_PERCENTAGE: str = "ClotShowPercentage"
 pub const SETTINGS_KEY_SHOW_DETAILS: str = "ClotShowBatteryDetails"
 pub const SETTINGS_KEY_MENU_BAR_DISPLAY: str = "ClotMenuBarDisplay"
+pub const SETTINGS_KEY_KEEP_AWAKE: str = "ClotKeepAwakeUntilLimit"
 
 /// Exact stored strings for MenuBarDisplay. Only these values are accepted.
 pub const MENU_BAR_DISPLAY_NAME_ICON_PERCENTAGE: str = "icon_percentage"
@@ -46,6 +47,23 @@ pub fn hide_percentage_from(stored: Option<bool>) -> bool {
 /// True when the menu must hide the battery detail rows.
 pub fn hide_details_from(stored: Option<bool>) -> bool {
     !setting_enabled(stored)
+}
+
+/// Effective value of the "Keep Awake until Limit" toggle. Missing or wrong-typed
+/// stored values default off. The setting only controls an idle-sleep power assertion;
+/// it never changes charging.
+priv fn keep_awake_setting(stored: Option<bool>) -> bool {
+    match stored {
+        .Some(value) => value,
+        .None => false,
+    }
+}
+
+/// True only when the idle-sleep assertion should be held: the toggle is on, the
+/// reading is fresh, external power is connected and the battery is charging.
+/// Reaching the limit, unplugging, going stale or disabling all release it.
+priv fn keep_awake_hold(enabled: bool, connected: bool, charging: bool, stale: bool) -> bool {
+    enabled && connected && charging && !stale
 }
 
 /// Menu-bar display mode. The persisted string under SETTINGS_KEY_MENU_BAR_DISPLAY is

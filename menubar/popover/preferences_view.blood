@@ -6,7 +6,7 @@ namespace clot
 // --- Geometry -------------------------------------------------------------------------------
 
 priv const PREFS_WIDTH: f64 = 440.0f64
-priv const PREFS_HEIGHT: f64 = 630.0f64
+priv const PREFS_HEIGHT: f64 = 698.0f64
 priv const PREFS_CARD_X: f64 = 24.0f64
 priv const PREFS_CARD_W: f64 = 392.0f64
 priv const PREFS_TEXT_X: f64 = 42.0f64
@@ -51,14 +51,15 @@ priv const PREFS_POWER_SEGMENT_W: f64 = 54.0f64
 priv const PREFS_SEGMENT_FALLBACK_W: f64 = 216.0f64
 priv const PREFS_SEGMENT_FALLBACK_H: f64 = 24.0f64
 
-/// Menu bar, details and login card (258..490 normal, 258..519 with login guidance): three rows
-/// with two hairline separators and an optional guidance band. The first row is taller because
-/// its 252 pt three-segment picker sits on its own line below the title and description:
-/// title 15..33, description 34..49, picker 56..80, bottom padding 16 (96 pt row). The other two
-/// rows keep the 68 pt switch layout: row 2 354..422, row 3 frame 422..490 with its title and
-/// description ending at 471. Guidance text/button band 475..507 (4 pt below row 3 text; open
-/// button 167 x 24 leaves a 177 pt wrapping column); card bottom pad 12 -> 519. Footer top is
-/// 540, leaving 21 pt in the guidance state and 50 pt in the normal state.
+/// Menu bar, details, login and sleep card (258..558 normal, 258..587 with login guidance):
+/// four rows with three hairline separators and an optional guidance band. The first row is
+/// taller because its 252 pt three-segment picker sits on its own line below the title and
+/// description: title 15..33, description 34..49, picker 56..80, bottom padding 16 (96 pt row).
+/// The other three rows keep the 68 pt switch layout: row 2 354..422, row 3 422..490, row 4
+/// 490..558 with its title and description ending at 539. Guidance text/button band 543..575
+/// (4 pt below row 4 text; open button 167 x 24 leaves a 177 pt wrapping column); card bottom
+/// pad 12 -> 587. The sessions row starts at 608, leaving 21 pt in the guidance state and 50 pt
+/// in the normal state.
 priv const PREFS_CLUSTER_TOP: f64 = 258.0f64
 priv const PREFS_MENU_ROW_H: f64 = 96.0f64
 priv const PREFS_MENU_PICKER_OFFSET: f64 = 56.0f64
@@ -126,6 +127,9 @@ priv const PREFS_DETAILS_HELP: str = "Show health, cycles, temperature and avail
 priv const PREFS_LOGIN_TITLE: str = "Launch at Login"
 priv const PREFS_LOGIN_DESC: str = "Open Clot when you sign in to this Mac."
 priv const PREFS_LOGIN_HELP: str = "Open Clot automatically when you sign in to this Mac."
+priv const PREFS_KEEP_AWAKE_TITLE: str = "Keep Awake until Limit"
+priv const PREFS_KEEP_AWAKE_DESC: str = "Stay awake while charging on AC."
+priv const PREFS_KEEP_AWAKE_HELP: str = "Prevent idle sleep while charging on AC until charging stops, the limit is reached or power is disconnected. Never changes charging."
 priv const PREFS_OPEN_TITLE: str = "Open Login Items…"
 priv const PREFS_OPEN_A11Y: str = "Open Login Items in System Settings"
 priv const PREFS_OPEN_HELP: str = "Open Login Items in System Settings to manage Clot."
@@ -473,7 +477,7 @@ priv fn pref_done_button(target: Obj, font: Obj, accent: Obj) -> Option<Obj> nee
 /// interval_index: 0 = 1s, 1 = 2s, 2 = 5s, 3 = 10s (anything else renders as 5s).
 ///
 /// Caller holds an autorelease pool. This function never reads or writes preferences.
-priv fn preferences_view(target: Obj, theme: i64, menu_display: MenuBarDisplay, details: bool, login: LoginStatus, interval_index: i64) -> Option<Obj> needs { ClotSys, PopSys, OverviewSys, SettingsSys, std.mem.Arena } {
+priv fn preferences_view(target: Obj, theme: i64, menu_display: MenuBarDisplay, details: bool, login: LoginStatus, keep_awake: bool, interval_index: i64) -> Option<Obj> needs { ClotSys, PopSys, OverviewSys, SettingsSys, std.mem.Arena } {
     if target.raw == 0u64 { return .None }
     let tok = ClotSys.pool_push()
     defer pop_pool_opt(tok)
@@ -523,8 +527,9 @@ priv fn preferences_view(target: Obj, theme: i64, menu_display: MenuBarDisplay, 
     let row1_top = PREFS_CLUSTER_TOP
     let row2_top = row1_top + PREFS_MENU_ROW_H
     let row3_top = row2_top + PREFS_ROW_H
-    let rows_bottom = row3_top + PREFS_ROW_H
-    let guidance_base = row3_top + PREFS_GUIDANCE_OFFSET
+    let row4_top = row3_top + PREFS_ROW_H
+    let rows_bottom = row4_top + PREFS_ROW_H
+    let guidance_base = row4_top + PREFS_GUIDANCE_OFFSET
     let guidance_band_h = if guidance_needed && open_h > PREFS_GUIDANCE_H { open_h } else { PREFS_GUIDANCE_H }
     let guidance_bottom = guidance_base + guidance_band_h
     let cards_bottom = if guidance_needed { guidance_bottom + PREFS_CARD_BOTTOM_PAD } else { rows_bottom }
@@ -674,6 +679,11 @@ priv fn preferences_view(target: Obj, theme: i64, menu_display: MenuBarDisplay, 
         ClotSys.objc_release(root)
         return .None
     }
+    let sep3_frame = overview_rect(PREFS_TEXT_X, row4_top, PREFS_TEXT_W, PREFS_SEPARATOR_H, PREFS_HEIGHT)
+    if !overview_add_box(root, move sep3_frame, pal.separator, pal.separator, 0.0f64, false, null_obj()) {
+        ClotSys.objc_release(root)
+        return .None
+    }
 
     // Menu bar row: full-width title and description, then the three-segment display picker
     // right-aligned on its own line (x = 398 - 252 = 146, top = row1_top + 56 = 314).
@@ -697,7 +707,8 @@ priv fn preferences_view(target: Obj, theme: i64, menu_display: MenuBarDisplay, 
 
     let login_tip = if guidance_needed { pref_login_guidance(login) } else { PREFS_LOGIN_HELP }
     if !preference_row(root, row2_top, PREFS_DETAILS_TITLE, PREFS_DETAILS_DESC, PREFS_DETAILS_HELP, font_label, font_body, pal, details, true, target, ClotSys.sel_register_name(c"clotDetailsSwitch:")) ||
-        !preference_row(root, row3_top, PREFS_LOGIN_TITLE, PREFS_LOGIN_DESC, login_tip, font_label, font_body, pal, login_checked, login_enabled, target, ClotSys.sel_register_name(c"clotLoginSwitch:")) {
+        !preference_row(root, row3_top, PREFS_LOGIN_TITLE, PREFS_LOGIN_DESC, login_tip, font_label, font_body, pal, login_checked, login_enabled, target, ClotSys.sel_register_name(c"clotLoginSwitch:")) ||
+        !preference_row(root, row4_top, PREFS_KEEP_AWAKE_TITLE, PREFS_KEEP_AWAKE_DESC, PREFS_KEEP_AWAKE_HELP, font_label, font_body, pal, keep_awake, true, target, ClotSys.sel_register_name(c"clotKeepAwakeSwitch:")) {
         ClotSys.objc_release(root)
         return .None
     }

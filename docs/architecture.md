@@ -74,6 +74,26 @@ recovery. [Policy](../policy/README.md) is a disconnected simulation.
 [Controller](../controller/README.md) and [SMC](../smc/README.md) diagnostics
 remain outside both bundles.
 
+## Clot Basic & Clot Pro unified architecture
+
+The open-source editions share one pure Blood 0.0.28 engine and one menu-bar
+surface, split at compile time by edition:
+
+| Area | Entry points and responsibility |
+| --- | --- |
+| Engine | `pro/engine/` contains the pure `Intent` model, edition-gated `BackendResolver`, unified `StateManager`, `Calibration` state machine and `Schedules` evaluator. It performs no I/O and probes nothing. |
+| Helper | `pro/helper/` builds `ClotProHelper`, an on-demand raw-XPC Mach service (`local.clot.pro.helper`). It verifies every peer's audit token, enforces an 11-key SMC allowlist and saves each key's original bytes in a reset dictionary restored on peer invalidation and `SIGTERM`/`SIGINT`. Its `com.apple.smartcharging.topoffprotection` CFPreferences driver is domain-locked and verifies writes with up to three readback attempts. It also owns IOPM sleep assertions and MagSafe LED (`ACLC`). |
+| Bridge | `pro/bridge/` holds `clot_powerui.m`, the unprivileged runtime PowerUI driver used by both editions, and `clot_pro_client.m`, the Pro-only XPC client and `SMAppService` wrapper. Both expose injectable operations so offline tests never load private frameworks, launchd or AppleSMC. |
+| Menu bar | `menubar/pro/` holds the compile-time edition split (`edition_basic.blood` and `edition_pro.blood`), the pure runtime bridge (`pro_bridge.blood`), the shared surface (`pro_surface.blood`) and the native AppKit interface (`pro_ui.m`). |
+
+The Basic/Pro security boundary is enforced at compile time. `ClotBasic.app`
+stages only `edition_basic.blood`, `clot_powerui.m`, `pro_ui.m` and
+`power_assertion.m`; it links no helper client, `ServiceManagement`, SMC or
+root symbols. The build verifies that absence, and `edition_basic.blood` never
+names a helper symbol. `ClotPro.app` adds `edition_pro.blood` and
+`clot_pro_client.m`; the helper itself is installed only by explicit user
+registration from Clot Pro.
+
 ## Changing a boundary
 
 Review the staged file list, package manifest, native imports, child identities

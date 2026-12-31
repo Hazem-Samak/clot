@@ -1,14 +1,15 @@
 #!/bin/sh
 # Clot reviewed-source local build (macOS arm64).
 #
-#   packaging/build-local.sh [--popover] [--offline]
-#   packaging/build-local.sh --doctor [--popover] [--offline]
+#   packaging/build-local.sh [--popover|--basic|--pro] [--offline]
+#   packaging/build-local.sh --doctor [--popover|--basic|--pro] [--offline]
 #   packaging/build-local.sh --ci [--offline]
 #
 # Builds Clot from this checkout with the same menubar/build.sh used by the
-# project. The default is the Clot Monitor; --popover is an explicit
-# opt-in for the Clot Preview. The result is a local ad-hoc bundle: it is
-# verified, but never installed, launched, registered at login or published.
+# project. The default is the Clot Monitor; --popover, --basic and --pro are
+# explicit opt-ins for Clot Preview, Clot Basic and Clot Pro. The result is a
+# local ad-hoc bundle: it is verified, but never installed, launched,
+# registered at login or published.
 #
 # Toolchain network access is confined to this script: if the pinned Blood compiler is not
 # already installed, the official release archive is downloaded into a
@@ -28,21 +29,23 @@ BLOOD=$BLOOD_VERSION
 BLOOD_ARCHIVE="blood-$BLOOD-macos-arm64.tar.gz"
 BLOOD_URL="https://github.com/anomalyco/blood/releases/download/v$BLOOD/$BLOOD_ARCHIVE"
 
-POPOVER=0 OFFLINE=0 CI=0 DOCTOR=0
+POPOVER=0 BASIC=0 PRO=0 OFFLINE=0 CI=0 DOCTOR=0
 WORK= BLOOD_DIR=
 
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 has_line() { printf '%s\n' "$1" | grep -Fx -- "$2" >/dev/null 2>&1; }
 usage() {
     cat >&2 <<EOF
-usage: $0 [--popover] [--offline]
-       $0 --doctor [--popover] [--offline]
+usage: $0 [--popover|--basic|--pro] [--offline]
+       $0 --doctor [--popover|--basic|--pro] [--offline]
        $0 --ci [--offline]
   (default)     build the standard read-only app -> build/Clot.app
   --popover     build Clot Preview (explicit opt-in) -> build/Phase-10/Clot.app
+  --basic       build Clot Basic (explicit opt-in) -> build/ClotBasic.app
+  --pro         build Clot Pro (explicit opt-in) -> build/ClotPro.app
   --offline     never download Blood; require an installed Blood $BLOOD
   --doctor      read-only setup check; no build, download, install or temp files
-  --ci          run the offline suite and both local builds with one toolchain
+  --ci          run the offline suite and all four local builds with one toolchain
   --help        show this help
 EOF
     exit "${1:-2}"
@@ -140,6 +143,8 @@ doctor() {
     fi
     next="./packaging/build-local.sh"
     [ "$POPOVER" = 0 ] || next="$next --popover"
+    [ "$BASIC" = 0 ] || next="$next --basic"
+    [ "$PRO" = 0 ] || next="$next --pro"
     [ "$OFFLINE" = 0 ] || next="$next --offline"
     printf 'doctor: ready\nnext: %s\n' "$next"
     exit 0
@@ -148,6 +153,8 @@ doctor() {
 while [ $# -gt 0 ]; do
     case $1 in
         --popover) POPOVER=1; shift ;;
+        --basic) BASIC=1; shift ;;
+        --pro) PRO=1; shift ;;
         --offline) OFFLINE=1; shift ;;
         --doctor) DOCTOR=1; shift ;;
         --ci) CI=1; shift ;;
@@ -157,6 +164,11 @@ while [ $# -gt 0 ]; do
 done
 [ "$CI" = 0 ] || [ "$DOCTOR" = 0 ] || die "--ci and --doctor cannot be combined"
 [ "$CI" = 0 ] || [ "$POPOVER" = 0 ] || die "--ci and --popover cannot be combined"
+[ "$CI" = 0 ] || [ "$BASIC" = 0 ] || die "--ci and --basic cannot be combined"
+[ "$CI" = 0 ] || [ "$PRO" = 0 ] || die "--ci and --pro cannot be combined"
+[ "$POPOVER" = 0 ] || [ "$BASIC" = 0 ] || die "--popover and --basic cannot be combined"
+[ "$POPOVER" = 0 ] || [ "$PRO" = 0 ] || die "--popover and --pro cannot be combined"
+[ "$BASIC" = 0 ] || [ "$PRO" = 0 ] || die "--basic and --pro cannot be combined"
 BUILD_TOOLS="codesign plutil nm lipo otool shasum tar mktemp cmp"
 if [ "$CI" = 1 ] || [ "$POPOVER" = 1 ]; then
     BUILD_TOOLS="$BUILD_TOOLS iconutil sips"
@@ -250,7 +262,7 @@ verify_build_version() {
 }
 
 verify_bundle() {
-    app=$1 label=$2 want_id=$3 want_version=$4 want_build=$5 expect_limit=$6 expect_registration=$7 expect_icon=$8
+    app=$1 label=$2 want_id=$3 want_version=$4 want_build=$5 expect_limit=$6 expect_registration=$7 expect_icon=$8 expect_helper=$9
     [ -d "$app" ] && [ ! -L "$app" ] || die "$label: bundle missing or symlinked: $app"
     plist="$app/Contents/Info.plist"
     exe="$app/Contents/MacOS/Clot"
@@ -297,6 +309,22 @@ verify_bundle() {
         [ ! -e "$registration" ] && [ ! -L "$registration" ] || die "$label: bundle outside the popover preview must not contain ClotRegistration"
     fi
 
+    helper="$app/Contents/MacOS/ClotProHelper"
+    daemon="$app/Contents/Library/LaunchDaemons/local.clot.pro.helper.plist"
+    if [ "$expect_helper" = 1 ]; then
+        [ -f "$helper" ] && [ ! -L "$helper" ] && [ -x "$helper" ] || die "$label: missing executable ClotProHelper"
+        helper_archs=$(lipo -archs "$helper" 2>/dev/null) || die "$label: cannot read ClotProHelper architecture"
+        [ "$helper_archs" = arm64 ] || die "$label: ClotProHelper is not arm64-only ($helper_archs)"
+        verify_build_version "$helper" ClotProHelper
+        codesign --verify --strict "$helper" >/dev/null 2>&1 || die "$label: strict codesign verification failed for ClotProHelper"
+        verify_signature "$helper" ClotProHelper local.clot.pro.helper
+        [ -f "$daemon" ] && [ ! -L "$daemon" ] || die "$label: missing LaunchDaemons/local.clot.pro.helper.plist"
+        plutil -lint "$daemon" >/dev/null 2>&1 || die "$label: invalid local.clot.pro.helper.plist"
+    else
+        [ ! -e "$helper" ] && [ ! -L "$helper" ] || die "$label: bundle must not contain ClotProHelper"
+        [ ! -e "$daemon" ] && [ ! -L "$daemon" ] || die "$label: bundle must not contain local.clot.pro.helper.plist"
+    fi
+
     if [ "$expect_icon" = 1 ]; then
         icon="$app/Contents/Resources/Clot.icns"
         [ -f "$icon" ] && [ ! -L "$icon" ] || die "$label: missing bundled Clot.icns"
@@ -324,24 +352,30 @@ verify_bundle() {
         [ -f "$src" ] && [ ! -L "$src" ] || die "$label: missing source resource $rel"
         cmp -s "$src" "$dest" || die "$label: bundled resource differs from source: $rel"
     done
-    printf 'verified local ad-hoc bundle: %s (%s %s/%s, arm64, limit=%s, registration=%s, icon=%s)\n' \
-        "$app" "$got_id" "$got_version" "$got_build" "$expect_limit" "$expect_registration" "$expect_icon"
+    printf 'verified local ad-hoc bundle: %s (%s %s/%s, arm64, limit=%s, registration=%s, icon=%s, helper=%s)\n' \
+        "$app" "$got_id" "$got_version" "$got_build" "$expect_limit" "$expect_registration" "$expect_icon" "$expect_helper"
 }
 
 build_variant() {
     case $1 in
         standard)
             label="standard read-only app"; want_id=local.clot.menubar; want_version=0.4.0; want_build=4
-            app="$REPO/build/Clot.app"; expect_limit=0; expect_registration=0; expect_icon=1 ;;
+            app="$REPO/build/Clot.app"; expect_limit=0; expect_registration=0; expect_icon=1; expect_helper=0 ;;
         popover)
             label="Clot Preview"; want_id=local.clot.menubar.preview10; want_version=0.14.0; want_build=175
-            app="$REPO/build/Phase-10/Clot.app"; expect_limit=1; expect_registration=1; expect_icon=1 ;;
+            app="$REPO/build/Phase-10/Clot.app"; expect_limit=1; expect_registration=1; expect_icon=1; expect_helper=0 ;;
+        basic)
+            label="Clot Basic"; want_id=local.clot.menubar.basic; want_version=1.0.0; want_build=1
+            app="$REPO/build/ClotBasic.app"; expect_limit=0; expect_registration=0; expect_icon=1; expect_helper=0 ;;
+        pro)
+            label="Clot Pro"; want_id=local.clot.menubar.pro; want_version=1.0.0; want_build=1
+            app="$REPO/build/ClotPro.app"; expect_limit=0; expect_registration=0; expect_icon=1; expect_helper=1 ;;
         *) die "unknown build variant: $1" ;;
     esac
     shift
     printf '==> building %s\n' "$label"
     (cd "$REPO" && PATH="$BLOOD_DIR:$PATH" TMPDIR="$WORK" ./menubar/build.sh "$@") || die "$label build failed"
-    verify_bundle "$app" "$label" "$want_id" "$want_version" "$want_build" "$expect_limit" "$expect_registration" "$expect_icon"
+    verify_bundle "$app" "$label" "$want_id" "$want_version" "$want_build" "$expect_limit" "$expect_registration" "$expect_icon" "$expect_helper"
 }
 
 if [ "$CI" = 1 ]; then
@@ -349,8 +383,14 @@ if [ "$CI" = 1 ]; then
     (cd "$REPO" && PATH="$BLOOD_DIR:$PATH" TMPDIR="$WORK" ./menubar/build.sh --test) || die "offline test suite failed"
     build_variant standard
     build_variant popover --popover
+    build_variant basic --basic
+    build_variant pro --pro
 elif [ "$POPOVER" = 1 ]; then
     build_variant popover --popover
+elif [ "$BASIC" = 1 ]; then
+    build_variant basic --basic
+elif [ "$PRO" = 1 ]; then
+    build_variant pro --pro
 else
     build_variant standard
 fi

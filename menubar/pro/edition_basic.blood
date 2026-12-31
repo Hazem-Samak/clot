@@ -1,0 +1,116 @@
+namespace clot_edition
+
+// Compile-time Clot Basic adapter.
+//
+// Basic is unprivileged and uses PowerUI only. This file must never reference
+// the helper client or any helper C symbol; the build links only
+// clot_powerui.m, pro_ui.m and power_assertion.m for this edition.
+//
+// The adapter exposes C-ABI wrapper roots so the shared surface can call the
+// edition-specific backend without naming any edition-only effect service.
+
+extern service EditionSys {
+    fn powerui_macos_major() -> i32 = "clot_powerui_macos_major";
+    fn powerui_probe(mut out_supported: i32, mut out_enabled: i32, mut out_limit: i32) -> i32 = "clot_powerui_probe";
+    fn powerui_apply_intent(intent_kind: i32, target: i32, current_soc: i32) -> i32 = "clot_powerui_apply_intent";
+}
+
+pub fn edition() -> clot_engine.Edition {
+    clot_engine.Edition.Basic
+}
+
+@c_fn("clot_edition_probe")
+fn edition_probe_c() -> clot_runtime.ProbeC {
+    provide { EditionSys } {
+        let major = EditionSys.powerui_macos_major()
+        let supported = 0i32
+        let enabled = 0i32
+        let limit = 0i32
+        let rc = EditionSys.powerui_probe(mut supported, mut enabled, mut limit)
+        let safe_major = if major < 0i32 { 0i32 } else { major }
+        let caps = clot_engine.BackendCapabilities.basic(safe_major.to_u32())
+        caps.powerui_available = rc == 0i32 && supported != 0i32
+        let result = clot_runtime.ProbeResult {
+            caps,
+            helper_status: clot_runtime.HELPER_UNSUPPORTED,
+            helper_registration: -1i32,
+            powerui_enabled: rc == 0i32 && enabled != 0i32,
+            powerui_limit: if rc == 0i32 && limit >= 0i32 && limit <= 100i32 {
+                limit.to_u8()
+            } else {
+                0u8
+            },
+        }
+        clot_runtime.probe_c_from_result(result)
+    }
+}
+
+@c_fn("clot_edition_apply")
+fn edition_apply_c(
+    backend_code: i32,
+    intent_code: i32,
+    target: i32,
+    current_soc: i32,
+    sailing_lower: i32,
+) -> i32 {
+    let _ = sailing_lower
+    if backend_code == clot_runtime.BACKEND_POWERUI {
+        return provide { EditionSys } {
+            EditionSys.powerui_apply_intent(intent_code, target, current_soc)
+        }
+    }
+    -3i32
+}
+
+@c_fn("clot_edition_helper_status")
+fn edition_helper_status_c() -> i32 {
+    -1i32
+}
+
+@c_fn("clot_edition_helper_register")
+fn edition_helper_register_c() -> i32 {
+    -3i32
+}
+
+@c_fn("clot_edition_helper_unregister")
+fn edition_helper_unregister_c() -> i32 {
+    -3i32
+}
+
+@c_fn("clot_edition_helper_reset")
+fn edition_helper_reset_c() -> i32 {
+    -3i32
+}
+
+@c_fn("clot_edition_set_led")
+fn edition_set_led_c(mode: i32) -> i32 {
+    let _ = mode
+    -3i32
+}
+
+@c_fn("clot_edition_set_sleep")
+fn edition_set_sleep_c(allow_sleep: i32, prevent_idle: i32) -> i32 {
+    let _ = allow_sleep
+    let _ = prevent_idle
+    -3i32
+}
+
+@c_fn("clot_edition_release_discharge")
+fn edition_release_discharge_c() -> i32 {
+    -3i32
+}
+
+@c_fn("clot_edition_helper_reconnect")
+fn edition_helper_reconnect_c() -> i32 {
+    -3i32
+}
+
+@c_fn("clot_edition_client_connected")
+fn edition_client_connected_c() -> i32 {
+    0i32
+}
+
+@c_fn("clot_edition_client_generation")
+fn edition_client_generation_c() -> u64 {
+    0u64
+}

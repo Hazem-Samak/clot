@@ -17,6 +17,13 @@ Run the smallest relevant check while iterating:
 | Preview controller, confirmation and automatic Sailing with fake services | `sh menubar/experimental/panel/fixtures/review/test.sh dev` |
 | Offscreen Sailing status, event handling and Stop action | `sh menubar/experimental/panel/fixtures/sail-window/test.sh dev` |
 | Preview models, History, alerts and schedules | `./menubar/build.sh --test preview` |
+| Unified engine, resolver, calibration and schedules | `./menubar/build.sh --test engine` |
+| Clot Basic / Pro models and runtime | `./menubar/build.sh --test pro` |
+| Clot Pro helper (mock transport) | `sh pro/helper/tests/test.sh` |
+| Pro bridge, runtime PowerUI and XPC client | `sh pro/bridge/tests/test.sh` |
+| Pro AppKit UI and import guard | `sh menubar/pro/tests/test_ui.sh` |
+| Local Clot Basic bundle | `./packaging/build-local.sh --basic --offline` |
+| Local Clot Pro bundle | `./packaging/build-local.sh --pro --offline` |
 | Simulations | `./menubar/build.sh --test policy` |
 | Diagnostic and recovery models | `./menubar/build.sh --test controller` |
 | Website | `python3 site/check.py` |
@@ -29,6 +36,12 @@ Run the smallest relevant check while iterating:
 The build script stages isolated packages and runs both development and
 release tests. Replace `dev` with `release` for the optimized native fixtures.
 Add a focused native fixture when changing a bridge.
+Both Clot Basic and Clot Pro start in observation-only mode: the runtime
+performs no write until the user clicks **Enable Charge Control** or makes
+an explicit control change (setting a limit or starting Top Up, Discharge
+or Calibration). Backend badges describe setting readback (for example
+**PowerUI (macOS setting)** or the software fallback) rather than proving
+physical current flow.
 See [layout](../menubar/popover/fixtures/layout/README.md) for AppKit checks
 and [SMC](../smc/README.md) for the separate offline diagnostics suite.
 
@@ -102,6 +115,35 @@ Keep the Mac awake and supervised. Skip the test if prerequisites fail.
    outside edit or any uncertainty. Do not repeat a request. Use the
    [recovery procedure](charge-management.md#if-a-change-is-unconfirmed)
    and independently confirm the agreed final setting before ending.
+
+### Supervised Clot Pro Helper checklist
+
+Use the exact reviewed Pro bundle with owner approval for each case. Keep
+the adapter connected, other charge managers closed and a recovery plan
+ready. These checks have not been run on hardware yet. Stop on an
+ambiguous reply, unexpected prompt, conflicting reading or heat.
+
+1. **Register and observe.** Register `ClotProHelper` from Clot Pro only
+   when approved. Confirm the helper status and Login Items entry. Leave
+   the adapter connected and record the initial saved limit, active
+   backend badge and power state without changing anything.
+2. **One helper-backed change.** With separate approval, apply one
+   helper-backed limit change (for example below 80%). Record the helper
+   reply, the in-app badge, Battery Settings and independent registration
+   or readback. Confirm the active backend matches the resolver order.
+3. **Discharge-only Tahoe rule.** On macOS ≥ 27, confirm the Tahoe SMC
+   backend refuses charge and hold intents and falls through to the next
+   eligible backend; verify discharge is the only intent it accepts.
+4. **Preferences honesty badge.** When only the Preferences backend is
+   eligible, confirm the app shows the preference-unverified software
+   fallback badge and does not claim hardware verification.
+5. **Termination reset.** With approval, quit or terminate the helper
+   after a helper-backed write. Confirm saved SMC bytes are restored,
+   sleep assertions are released and the saved charge limit is restored.
+   Verify the final setting independently in Battery Settings.
+6. **Unregister.** Unregister the helper when done and confirm no daemon
+   or transient state remains. Restore the agreed final limit and verify
+   it independently.
 
 ### Supervised charge review
 

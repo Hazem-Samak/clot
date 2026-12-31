@@ -73,7 +73,7 @@ priv fn utility_window(title: str, width: f64, height: f64) -> Option<Obj> needs
 }
 
 priv fn paint_settings(p: Platform) -> bool needs { PopSys, ClotSys, OverviewSys, SettingsSys, std.mem.Arena } {
-    let .Some(view) = preferences_view(p.observer, read_theme(), read_menu_bar_display(), !hide_details(), current_login_status(), read_power_index()) else { return false }
+    let .Some(view) = preferences_view(p.observer, read_theme(), read_menu_bar_display(), !hide_details(), current_login_status(), keep_awake_enabled(), read_power_index()) else { return false }
     defer ClotSys.objc_release(view)
     PopSys.window_content(p.surface.settings, view)
     true
@@ -183,6 +183,20 @@ priv fn preference_action(this: std.ffi.Ptr<u8>, cmd: Sel, sender: Obj) needs { 
         // the observer context in case the app terminated in the meantime.
         if platform_from_self(this) is .Some(live) {
             let _ = paint_settings(read_platform(live))
+        }
+        return
+    }
+    if cmd.raw == ClotSys.sel_register_name(c"clotKeepAwakeSwitch:").raw {
+        let saved = write_setting(SETTINGS_KEY_KEEP_AWAKE, state == 1)
+        if saved {
+            sync_keep_awake(keep_awake_enabled(),
+                p.state.reading.external_power == .Connected,
+                p.state.reading.charging == .Charging,
+                p.state.stale)
+        }
+        let _ = paint_settings(p)
+        if !saved {
+            show_alert("Could not save Keep Awake", "Reopen Settings to check Keep Awake until Limit.")
         }
         return
     }

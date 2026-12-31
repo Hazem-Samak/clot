@@ -66,6 +66,9 @@ priv extern service SettingsSys {
     @c_symbol("clot_settings_details_imp") fn details_imp_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, Sel, Obj) -> ()>;
     @c_symbol("clot_settings_login_imp") fn login_imp_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, Sel, Obj) -> ()>;
     @c_symbol("clot_settings_open_login_imp") fn open_login_imp_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, Sel, Obj) -> ()>;
+
+    // Public IOKit idle-sleep assertion for Keep Awake until Limit (power_assertion.m).
+    fn keep_awake_set(want: bool) -> i32 = "clot_keep_awake_set";
 }
 
 priv const SETTINGS_METHOD_TYPES: std.ffi.CStr = c"v@:@"
@@ -203,6 +206,18 @@ priv fn hide_percentage() -> bool needs { ClotSys, SettingsSys } {
 /// True when the menu must hide the battery detail rows. Missing values keep them visible.
 priv fn hide_details() -> bool needs { ClotSys, SettingsSys } {
     hide_details_from(read_setting(SETTINGS_KEY_SHOW_DETAILS))
+}
+
+/// True when Keep Awake until Limit is enabled. Missing values default off.
+priv fn keep_awake_enabled() -> bool needs { ClotSys, SettingsSys } {
+    keep_awake_setting(read_setting(SETTINGS_KEY_KEEP_AWAKE))
+}
+
+/// Synchronizes the process's idle-sleep assertion with the toggle and reading.
+/// Safe to call on every state transition: the native bridge is idempotent.
+priv fn sync_keep_awake(enabled: bool, connected: bool, charging: bool, stale: bool) needs { SettingsSys } {
+    let want = keep_awake_hold(enabled, connected, charging, stale)
+    let _ = SettingsSys.keep_awake_set(want)
 }
 
 // --- ServiceManagement query and explicit writes --------------------------------------------

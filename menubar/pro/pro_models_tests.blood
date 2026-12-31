@@ -1,0 +1,817 @@
+namespace clot_pro
+
+// Offline synthetic tests for the pure Clot Pro settings, codec and status
+// models. No test touches NSUserDefaults, AppKit, the helper or hardware.
+
+priv fn pro_test_replace_field(code: u64, mask: u64, value: u64) -> u64 {
+    (code ^ (code & mask)) | (value & mask)
+}
+
+priv fn pro_test_rule(
+    slot: u8,
+    enabled: bool,
+    mask: u8,
+    hour: u8,
+    minute: u8,
+    action: ProScheduleAction,
+) -> ProScheduleRule {
+    ProScheduleRule {
+        slot,
+        enabled,
+        weekday_mask: mask,
+        hour,
+        minute,
+        action,
+    }
+}
+
+test "settings keys are distinct and stable" {
+    let keys: Vec<str> = [
+        PRO_SETTINGS_KEY_CHARGE_LIMIT,
+        PRO_SETTINGS_KEY_ALLOW_BELOW_80,
+        PRO_SETTINGS_KEY_SAILING_ENABLED,
+        PRO_SETTINGS_KEY_SAILING_DELTA,
+        PRO_SETTINGS_KEY_AUTOMATIC_DISCHARGE,
+        PRO_SETTINGS_KEY_DISCHARGE_FLOOR,
+        PRO_SETTINGS_KEY_HEAT_PROTECT_ENABLED,
+        PRO_SETTINGS_KEY_HEAT_MAX_TEMP_C,
+        PRO_SETTINGS_KEY_HEAT_HYSTERESIS_S,
+        PRO_SETTINGS_KEY_CALIBRATION_RESERVE,
+        PRO_SETTINGS_KEY_CALIBRATION_HOLD_MINUTES,
+        PRO_SETTINGS_KEY_STOP_CHARGING_WHEN_SLEEPING,
+        PRO_SETTINGS_KEY_KEEP_AWAKE_UNTIL_LIMIT,
+        PRO_SETTINGS_KEY_MAGSAFE_LED_MODE,
+        PRO_SETTINGS_KEY_SCHEDULES,
+    ]
+    assert keys.len() == 15u64
+    assert PRO_SETTINGS_KEY_CHARGE_LIMIT == "ClotProChargeLimit"
+    assert PRO_SETTINGS_KEY_ALLOW_BELOW_80 == "ClotProAllowBelow80"
+    assert PRO_SETTINGS_KEY_SAILING_ENABLED == "ClotProSailingEnabled"
+    assert PRO_SETTINGS_KEY_SAILING_DELTA == "ClotProSailingDelta"
+    assert PRO_SETTINGS_KEY_AUTOMATIC_DISCHARGE == "ClotProAutomaticDischarge"
+    assert PRO_SETTINGS_KEY_DISCHARGE_FLOOR == "ClotProDischargeFloor"
+    assert PRO_SETTINGS_KEY_HEAT_PROTECT_ENABLED == "ClotProHeatProtectEnabled"
+    assert PRO_SETTINGS_KEY_HEAT_MAX_TEMP_C == "ClotProHeatMaxTempC"
+    assert PRO_SETTINGS_KEY_HEAT_HYSTERESIS_S == "ClotProHeatHysteresisSeconds"
+    assert PRO_SETTINGS_KEY_CALIBRATION_RESERVE == "ClotProCalibrationReserve"
+    assert PRO_SETTINGS_KEY_CALIBRATION_HOLD_MINUTES == "ClotProCalibrationHoldMinutes"
+    assert PRO_SETTINGS_KEY_STOP_CHARGING_WHEN_SLEEPING == "ClotProStopChargingWhenSleeping"
+    assert PRO_SETTINGS_KEY_KEEP_AWAKE_UNTIL_LIMIT == "ClotProKeepAwakeUntilLimit"
+    assert PRO_SETTINGS_KEY_MAGSAFE_LED_MODE == "ClotProMagSafeLedMode"
+    assert PRO_SETTINGS_KEY_SCHEDULES == "ClotProSchedules"
+    for i in 0..keys.len() {
+        assert keys[i].len() != 0u64
+        assert keys[i].starts_with("ClotPro")
+        for j in (i + 1u64)..keys.len() {
+            assert keys[i] != keys[j]
+        }
+    }
+}
+
+test "default settings match documented values" {
+    let defaults = pro_settings_default()
+    assert defaults.charge_limit == 80u8
+    assert !defaults.allow_below_80
+    assert !defaults.sailing_enabled
+    assert defaults.sailing_delta == 5u8
+    assert !defaults.automatic_discharge
+    assert defaults.discharge_floor == 20u8
+    assert defaults.heat_protect_enabled
+    assert defaults.heat_max_temp_c == 35u8
+    assert defaults.heat_hysteresis_s == 288u64
+    assert defaults.calibration_reserve == 15u8
+    assert defaults.calibration_hold_minutes == 60u64
+    assert !defaults.stop_charging_when_sleeping
+    assert !defaults.keep_awake_until_limit
+    assert defaults.magsafe_led_mode == ProLedMode.Auto
+    assert pro_settings_valid(defaults)
+    assert pro_settings_clamped(defaults) == defaults
+}
+
+test "setting clamping and stored parsing enforce documented bounds" {
+    assert charge_limit_clamp(0u8) == 20u8
+    assert charge_limit_clamp(19u8) == 20u8
+    assert charge_limit_clamp(20u8) == 20u8
+    assert charge_limit_clamp(80u8) == 80u8
+    assert charge_limit_clamp(100u8) == 100u8
+    assert charge_limit_clamp(101u8) == 100u8
+    assert charge_limit_clamp(255u8) == 100u8
+
+    assert sailing_delta_clamp(0u8) == 5u8
+    assert sailing_delta_clamp(4u8) == 5u8
+    assert sailing_delta_clamp(5u8) == 5u8
+    assert sailing_delta_clamp(50u8) == 50u8
+    assert sailing_delta_clamp(51u8) == 51u8
+    assert sailing_delta_clamp(80u8) == 80u8
+    assert sailing_delta_clamp(255u8) == 80u8
+
+    assert discharge_floor_clamp(0u8) == 15u8
+    assert discharge_floor_clamp(14u8) == 15u8
+    assert discharge_floor_clamp(15u8) == 15u8
+    assert discharge_floor_clamp(80u8) == 80u8
+    assert discharge_floor_clamp(81u8) == 80u8
+    assert discharge_floor_clamp(255u8) == 80u8
+
+    assert heat_max_temp_clamp(0u8) == 30u8
+    assert heat_max_temp_clamp(29u8) == 30u8
+    assert heat_max_temp_clamp(30u8) == 30u8
+    assert heat_max_temp_clamp(45u8) == 45u8
+    assert heat_max_temp_clamp(46u8) == 45u8
+    assert heat_max_temp_clamp(255u8) == 45u8
+
+    assert heat_hysteresis_clamp(0u64) == 60u64
+    assert heat_hysteresis_clamp(59u64) == 60u64
+    assert heat_hysteresis_clamp(60u64) == 60u64
+    assert heat_hysteresis_clamp(900u64) == 900u64
+    assert heat_hysteresis_clamp(901u64) == 900u64
+    assert heat_hysteresis_clamp(std.u64.MAX) == 900u64
+
+    assert calibration_reserve_clamp(0u8) == 15u8
+    assert calibration_reserve_clamp(14u8) == 15u8
+    assert calibration_reserve_clamp(15u8) == 15u8
+    assert calibration_reserve_clamp(25u8) == 25u8
+    assert calibration_reserve_clamp(26u8) == 25u8
+    assert calibration_reserve_clamp(255u8) == 25u8
+
+    assert calibration_hold_minutes_clamp(0u64) == 15u64
+    assert calibration_hold_minutes_clamp(14u64) == 15u64
+    assert calibration_hold_minutes_clamp(15u64) == 15u64
+    assert calibration_hold_minutes_clamp(120u64) == 120u64
+    assert calibration_hold_minutes_clamp(121u64) == 120u64
+    assert calibration_hold_minutes_clamp(std.u64.MAX) == 120u64
+
+    assert clamp_u8(10u8, 20u8, 30u8) == 20u8
+    assert clamp_u8(25u8, 20u8, 30u8) == 25u8
+    assert clamp_u8(40u8, 20u8, 30u8) == 30u8
+    assert clamp_u64(10u64, 20u64, 30u64) == 20u64
+    assert clamp_u64(25u64, 20u64, 30u64) == 25u64
+    assert clamp_u64(40u64, 20u64, 30u64) == 30u64
+    assert clamp_i64_to_u8(-5i64, 20u8, 100u8) == 20u8
+    assert clamp_i64_to_u8(0i64, 20u8, 100u8) == 20u8
+    assert clamp_i64_to_u8(20i64, 20u8, 100u8) == 20u8
+    assert clamp_i64_to_u8(85i64, 20u8, 100u8) == 85u8
+    assert clamp_i64_to_u8(100i64, 20u8, 100u8) == 100u8
+    assert clamp_i64_to_u8(1000i64, 20u8, 100u8) == 100u8
+    assert clamp_i64_to_u64(-1i64, 60u64, 900u64) == 60u64
+    assert clamp_i64_to_u64(288i64, 60u64, 900u64) == 288u64
+    assert clamp_i64_to_u64(1000i64, 60u64, 900u64) == 900u64
+
+    assert charge_limit_effective(.None) == 80u8
+    assert charge_limit_effective(.Some(-1i64)) == 20u8
+    assert charge_limit_effective(.Some(19i64)) == 20u8
+    assert charge_limit_effective(.Some(100i64)) == 100u8
+    assert charge_limit_effective(.Some(250i64)) == 100u8
+    assert sailing_delta_effective(.None) == 5u8
+    assert sailing_delta_effective(.Some(0i64)) == 5u8
+    assert sailing_delta_effective(.Some(80i64)) == 80u8
+    assert sailing_delta_effective(.Some(999i64)) == 80u8
+    assert discharge_floor_effective(.None) == 20u8
+    assert discharge_floor_effective(.Some(0i64)) == 15u8
+    assert discharge_floor_effective(.Some(200i64)) == 80u8
+    assert heat_max_temp_effective(.None) == 35u8
+    assert heat_max_temp_effective(.Some(0i64)) == 30u8
+    assert heat_max_temp_effective(.Some(99i64)) == 45u8
+    assert heat_hysteresis_effective(.None) == 288u64
+    assert heat_hysteresis_effective(.Some(-5i64)) == 60u64
+    assert heat_hysteresis_effective(.Some(5000i64)) == 900u64
+    assert calibration_reserve_effective(.None) == 15u8
+    assert calibration_reserve_effective(.Some(0i64)) == 15u8
+    assert calibration_reserve_effective(.Some(99i64)) == 25u8
+    assert calibration_hold_minutes_effective(.None) == 60u64
+    assert calibration_hold_minutes_effective(.Some(-1i64)) == 15u64
+    assert calibration_hold_minutes_effective(.Some(500i64)) == 120u64
+}
+
+test "boolean settings use documented defaults" {
+    assert !allow_below_80_effective(.None)
+    assert allow_below_80_effective(.Some(true))
+    assert !allow_below_80_effective(.Some(false))
+    assert !sailing_enabled_effective(.None)
+    assert sailing_enabled_effective(.Some(true))
+    assert !automatic_discharge_effective(.None)
+    assert automatic_discharge_effective(.Some(true))
+    assert heat_protect_enabled_effective(.None)
+    assert !heat_protect_enabled_effective(.Some(false))
+    assert !stop_charging_when_sleeping_effective(.None)
+    assert stop_charging_when_sleeping_effective(.Some(true))
+    assert !keep_awake_until_limit_effective(.None)
+    assert keep_awake_until_limit_effective(.Some(true))
+    assert bool_setting_effective(.None, true)
+    assert !bool_setting_effective(.None, false)
+    assert bool_setting_effective(.Some(false), true) == false
+}
+
+test "pro settings clamping and validation cover every numeric field" {
+    let raw = ProSettings {
+        charge_limit: 5u8,
+        allow_below_80: true,
+        sailing_enabled: true,
+        sailing_delta: 99u8,
+        automatic_discharge: true,
+        discharge_floor: 1u8,
+        heat_protect_enabled: false,
+        heat_max_temp_c: 99u8,
+        heat_hysteresis_s: 1u64,
+        calibration_reserve: 99u8,
+        calibration_hold_minutes: 1u64,
+        stop_charging_when_sleeping: true,
+        keep_awake_until_limit: true,
+        magsafe_led_mode: ProLedMode.Green,
+    }
+    assert !pro_settings_valid(raw)
+    let fixed = pro_settings_clamped(raw)
+    assert pro_settings_valid(fixed)
+    assert fixed.charge_limit == 20u8
+    assert fixed.sailing_delta == 80u8
+    assert fixed.discharge_floor == 15u8
+    assert fixed.heat_max_temp_c == 45u8
+    assert fixed.heat_hysteresis_s == 60u64
+    assert fixed.calibration_reserve == 25u8
+    assert fixed.calibration_hold_minutes == 15u64
+    assert fixed.allow_below_80
+    assert fixed.sailing_enabled
+    assert fixed.automatic_discharge
+    assert !fixed.heat_protect_enabled
+    assert fixed.stop_charging_when_sleeping
+    assert fixed.keep_awake_until_limit
+    assert fixed.magsafe_led_mode == ProLedMode.Green
+
+    let high = ProSettings {
+        charge_limit: 255u8,
+        sailing_delta: 0u8,
+        discharge_floor: 255u8,
+        heat_max_temp_c: 0u8,
+        heat_hysteresis_s: 9999u64,
+        calibration_reserve: 0u8,
+        calibration_hold_minutes: 999u64,
+        ..pro_settings_default()
+    }
+    assert !pro_settings_valid(high)
+    let low_fixed = pro_settings_clamped(high)
+    assert pro_settings_valid(low_fixed)
+    assert low_fixed.charge_limit == 100u8
+    assert low_fixed.sailing_delta == 5u8
+    assert low_fixed.discharge_floor == 80u8
+    assert low_fixed.heat_max_temp_c == 30u8
+    assert low_fixed.heat_hysteresis_s == 900u64
+    assert low_fixed.calibration_reserve == 15u8
+    assert low_fixed.calibration_hold_minutes == 120u64
+}
+
+test "MagSafe LED string codec roundtrips and rejects unknown values" {
+    let modes: Vec<ProLedMode> = [
+        ProLedMode.Auto,
+        ProLedMode.Green,
+        ProLedMode.Amber,
+        ProLedMode.Off,
+    ]
+    for mode in modes {
+        let name = led_mode_stored_name(mode)
+        assert name.len() != 0u64
+        assert led_mode_from_stored(.Some(name.clone())) == .Some(mode)
+        assert led_mode_effective(.Some(name.clone())) == mode
+    }
+    assert led_mode_stored_name(ProLedMode.Auto) == "auto"
+    assert led_mode_stored_name(ProLedMode.Green) == "green"
+    assert led_mode_stored_name(ProLedMode.Amber) == "amber"
+    assert led_mode_stored_name(ProLedMode.Off) == "off"
+    assert led_mode_from_stored(.None).is_none()
+    assert led_mode_from_stored(.Some("auto")) == .Some(ProLedMode.Auto)
+    assert led_mode_from_stored(.Some("green")) == .Some(ProLedMode.Green)
+    assert led_mode_from_stored(.Some("amber")) == .Some(ProLedMode.Amber)
+    assert led_mode_from_stored(.Some("off")) == .Some(ProLedMode.Off)
+    let rejected = [
+        "",
+        " ",
+        "Auto",
+        "GREEN",
+        "Amber",
+        "off ",
+        " off",
+        "red",
+        "white",
+        "auto\n",
+    ]
+    for name in rejected {
+        assert led_mode_from_stored(.Some(name.clone())).is_none()
+        assert led_mode_effective(.Some(name.clone())) == ProLedMode.Auto
+    }
+    assert led_mode_effective(.None) == ProLedMode.Auto
+}
+
+test "effective slider bounds respect mode, helper, opt-in and backend" {
+    let (basic_min, basic_max) = effective_slider_bounds(false, false, false, false)
+    assert basic_min == 80u8
+    assert basic_max == 100u8
+    let (basic_optin_min, basic_optin_max) = effective_slider_bounds(false, true, true, true)
+    assert basic_optin_min == 80u8
+    assert basic_optin_max == 100u8
+
+    let (no_helper_min, no_helper_max) = effective_slider_bounds(true, false, true, true)
+    assert no_helper_min == 80u8
+    assert no_helper_max == 100u8
+
+    let (pro_default_min, pro_default_max) = effective_slider_bounds(true, true, false, true)
+    assert pro_default_min == 80u8
+    assert pro_default_max == 100u8
+
+    let (no_backend_min, no_backend_max) = effective_slider_bounds(true, true, true, false)
+    assert no_backend_min == 80u8
+    assert no_backend_max == 100u8
+
+    let (pro_sub80_min, pro_sub80_max) = effective_slider_bounds(true, true, true, true)
+    assert pro_sub80_min == 20u8
+    assert pro_sub80_max == 100u8
+}
+
+test "sailing lower bound never falls below 20 percent" {
+    assert sailing_lower_bound(100u8, 5u8) == 95u8
+    assert sailing_lower_bound(100u8, 50u8) == 50u8
+    assert sailing_lower_bound(100u8, 80u8) == 20u8
+    assert sailing_lower_bound(85u8, 5u8) == 80u8
+    assert sailing_lower_bound(80u8, 5u8) == 75u8
+    assert sailing_lower_bound(25u8, 5u8) == 20u8
+    assert sailing_lower_bound(20u8, 5u8) == 20u8
+    assert sailing_lower_bound(20u8, 50u8) == 20u8
+    assert sailing_lower_bound(10u8, 5u8) == 20u8
+    assert sailing_lower_bound(0u8, 0u8) == 20u8
+    assert sailing_lower_bound(80u8, 0u8) == 80u8
+    assert sailing_lower_bound(22u8, 2u8) == 20u8
+    assert sailing_lower_bound(22u8, 3u8) == 20u8
+    assert sailing_lower_bound(23u8, 3u8) == 20u8
+    assert sailing_lower_bound(24u8, 3u8) == 21u8
+}
+
+test "weekday masks have readable labels and canonical string codec" {
+    assert PRO_WEEKDAY_MASK_DAILY == 127u8
+    assert PRO_WEEKDAY_MASK_WEEKDAYS == 31u8
+    assert PRO_WEEKDAY_MASK_WEEKENDS == 96u8
+    assert PRO_WEEKDAY_MONDAY == 1u8
+    assert PRO_WEEKDAY_TUESDAY == 2u8
+    assert PRO_WEEKDAY_WEDNESDAY == 4u8
+    assert PRO_WEEKDAY_THURSDAY == 8u8
+    assert PRO_WEEKDAY_FRIDAY == 16u8
+    assert PRO_WEEKDAY_SATURDAY == 32u8
+    assert PRO_WEEKDAY_SUNDAY == 64u8
+
+    assert weekday_mask_valid(1u8)
+    assert weekday_mask_valid(127u8)
+    assert !weekday_mask_valid(0u8)
+    assert !weekday_mask_valid(128u8)
+    assert !weekday_mask_valid(255u8)
+
+    assert weekday_mask_label(PRO_WEEKDAY_MASK_DAILY) == "Daily"
+    assert weekday_mask_label(PRO_WEEKDAY_MASK_WEEKDAYS) == "Weekdays"
+    assert weekday_mask_label(PRO_WEEKDAY_MASK_WEEKENDS) == "Weekends"
+    assert weekday_mask_label(PRO_WEEKDAY_MONDAY) == "Mon"
+    assert weekday_mask_label(PRO_WEEKDAY_SUNDAY) == "Sun"
+    assert weekday_mask_label(0u8) == "None"
+    assert weekday_mask_label(128u8) == "Invalid"
+    assert weekday_mask_label(255u8) == "Invalid"
+    assert weekday_mask_label(21u8) == "Mon, Wed, Fri"
+    assert weekday_mask_label(65u8) == "Mon, Sun"
+
+    let masks: Vec<u8> = [
+        PRO_WEEKDAY_MASK_DAILY,
+        PRO_WEEKDAY_MASK_WEEKDAYS,
+        PRO_WEEKDAY_MASK_WEEKENDS,
+        PRO_WEEKDAY_MONDAY,
+        PRO_WEEKDAY_SUNDAY,
+        21u8,
+        65u8,
+        3u8,
+    ]
+    for mask in masks {
+        let .Some(code) = weekday_mask_stored_name(mask) else {
+            assert false
+            return
+        }
+        assert weekday_mask_from_stored(.Some(code.clone())) == .Some(mask)
+    }
+    assert weekday_mask_stored_name(PRO_WEEKDAY_MASK_DAILY) == .Some("daily")
+    assert weekday_mask_stored_name(PRO_WEEKDAY_MASK_WEEKDAYS) == .Some("weekdays")
+    assert weekday_mask_stored_name(PRO_WEEKDAY_MASK_WEEKENDS) == .Some("weekends")
+    assert weekday_mask_stored_name(21u8) == .Some("mon,wed,fri")
+    assert weekday_mask_stored_name(65u8) == .Some("mon,sun")
+    assert weekday_mask_stored_name(0u8).is_none()
+    assert weekday_mask_stored_name(128u8).is_none()
+    assert weekday_mask_from_stored(.None).is_none()
+    assert weekday_mask_from_stored(.Some("daily")) == .Some(PRO_WEEKDAY_MASK_DAILY)
+    assert weekday_mask_from_stored(.Some("weekdays")) == .Some(PRO_WEEKDAY_MASK_WEEKDAYS)
+    assert weekday_mask_from_stored(.Some("weekends")) == .Some(PRO_WEEKDAY_MASK_WEEKENDS)
+    assert weekday_mask_from_stored(.Some("mon,wed,fri")) == .Some(21u8)
+    assert weekday_mask_from_stored(.Some("fri,mon")) == .Some(17u8)
+    let rejected = [
+        "",
+        ",",
+        "mon,",
+        ",mon",
+        "mon,,wed",
+        "mon,mon",
+        "monday",
+        "Mon",
+        "daily ",
+        " daily",
+        "DAILY",
+        "mon,tue,wed,thu,fri,sat,sun,mon",
+        "mon,red",
+    ]
+    for code in rejected {
+        assert weekday_mask_from_stored(.Some(code.clone())).is_none()
+    }
+}
+
+test "schedule actions validate payloads and roundtrip string codec" {
+    assert schedule_action_valid(ProScheduleAction.SetLimit(20u8))
+    assert schedule_action_valid(ProScheduleAction.SetLimit(80u8))
+    assert schedule_action_valid(ProScheduleAction.SetLimit(100u8))
+    assert !schedule_action_valid(ProScheduleAction.SetLimit(19u8))
+    assert !schedule_action_valid(ProScheduleAction.SetLimit(101u8))
+    assert schedule_action_valid(ProScheduleAction.StartTopUp)
+    assert schedule_action_valid(ProScheduleAction.StartDischarge(15u8))
+    assert schedule_action_valid(ProScheduleAction.StartDischarge(80u8))
+    assert !schedule_action_valid(ProScheduleAction.StartDischarge(14u8))
+    assert !schedule_action_valid(ProScheduleAction.StartDischarge(81u8))
+    assert schedule_action_valid(ProScheduleAction.StartSailing(80u8, 85u8))
+    assert schedule_action_valid(ProScheduleAction.StartSailing(20u8, 50u8))
+    assert schedule_action_valid(ProScheduleAction.StartSailing(20u8, 100u8))
+    assert schedule_action_valid(ProScheduleAction.StartSailing(95u8, 100u8))
+    assert !schedule_action_valid(ProScheduleAction.StartSailing(19u8, 50u8))
+    assert !schedule_action_valid(ProScheduleAction.StartSailing(96u8, 100u8))
+    assert !schedule_action_valid(ProScheduleAction.StartSailing(50u8, 49u8))
+    assert !schedule_action_valid(ProScheduleAction.StartSailing(50u8, 54u8))
+    assert !schedule_action_valid(ProScheduleAction.StartSailing(50u8, 101u8))
+    assert !schedule_action_valid(ProScheduleAction.StartSailing(20u8, 25u8))
+    assert schedule_action_valid(ProScheduleAction.DisableLimit)
+    assert schedule_action_valid(ProScheduleAction.RestoreLimit)
+
+    assert schedule_action_label(ProScheduleAction.SetLimit(80u8)) == "Limit 80%"
+    assert schedule_action_label(ProScheduleAction.StartTopUp) == "Top Up to 100%"
+    assert schedule_action_label(ProScheduleAction.StartDischarge(30u8)) == "Discharge to 30%"
+    assert schedule_action_label(ProScheduleAction.StartSailing(80u8, 85u8)) == "Sailing 80–85%"
+    assert schedule_action_label(ProScheduleAction.DisableLimit) == "Disable Limit"
+    assert schedule_action_label(ProScheduleAction.RestoreLimit) == "Restore Limit"
+
+    let actions: Vec<ProScheduleAction> = [
+        ProScheduleAction.SetLimit(80u8),
+        ProScheduleAction.StartTopUp,
+        ProScheduleAction.StartDischarge(30u8),
+        ProScheduleAction.StartSailing(80u8, 85u8),
+        ProScheduleAction.DisableLimit,
+        ProScheduleAction.RestoreLimit,
+    ]
+    for action in actions {
+        let name = schedule_action_stored_name(action)
+        assert name.len() != 0u64
+        assert schedule_action_from_stored(.Some(name.clone())) == .Some(action)
+    }
+    assert schedule_action_stored_name(ProScheduleAction.SetLimit(80u8)) == "set_limit:80"
+    assert schedule_action_stored_name(ProScheduleAction.StartTopUp) == "start_top_up"
+    assert schedule_action_stored_name(ProScheduleAction.StartDischarge(30u8)) == "start_discharge:30"
+    assert schedule_action_stored_name(ProScheduleAction.StartSailing(80u8, 85u8)) == "start_sailing:80:85"
+    assert schedule_action_stored_name(ProScheduleAction.DisableLimit) == "disable_limit"
+    assert schedule_action_stored_name(ProScheduleAction.RestoreLimit) == "restore_limit"
+    assert schedule_action_from_stored(.Some("set_limit:80")) == .Some(ProScheduleAction.SetLimit(80u8))
+    assert schedule_action_from_stored(.Some("start_top_up")) == .Some(ProScheduleAction.StartTopUp)
+    assert schedule_action_from_stored(.Some("start_discharge:30")) == .Some(ProScheduleAction.StartDischarge(30u8))
+    assert schedule_action_from_stored(.Some("start_sailing:80:85")) == .Some(ProScheduleAction.StartSailing(80u8, 85u8))
+    assert schedule_action_from_stored(.Some("disable_limit")) == .Some(ProScheduleAction.DisableLimit)
+    assert schedule_action_from_stored(.Some("restore_limit")) == .Some(ProScheduleAction.RestoreLimit)
+
+    assert schedule_action_from_stored(.None).is_none()
+    let rejected = [
+        "",
+        "set_limit",
+        "set_limit:",
+        "set_limit:080",
+        "set_limit:19",
+        "set_limit:101",
+        "set_limit:80:1",
+        "start_discharge:14",
+        "start_discharge:81",
+        "start_sailing:80",
+        "start_sailing:80:84",
+        "start_sailing:19:50",
+        "start_sailing:80:101",
+        "start_top_up:1",
+        "Start_Top_Up",
+        "disable_limit ",
+        "unknown",
+    ]
+    for text in rejected {
+        assert schedule_action_from_stored(.Some(text.clone())).is_none()
+    }
+}
+
+test "schedule rules validate fields and format readable text" {
+    let morning_topup = pro_test_rule(
+        0u8,
+        true,
+        PRO_WEEKDAY_MASK_WEEKDAYS,
+        7u8,
+        30u8,
+        ProScheduleAction.StartTopUp,
+    )
+    assert schedule_rule_valid(morning_topup)
+    assert schedule_rule_format(morning_topup) == "Weekdays · 07:30 · Top Up to 100%"
+
+    let evening_limit = pro_test_rule(
+        3u8,
+        true,
+        PRO_WEEKDAY_MASK_DAILY,
+        22u8,
+        0u8,
+        ProScheduleAction.SetLimit(80u8),
+    )
+    assert schedule_rule_valid(evening_limit)
+    assert schedule_rule_format(evening_limit) == "Daily · 22:00 · Limit 80%"
+
+    let midnight = pro_test_rule(
+        7u8,
+        false,
+        PRO_WEEKDAY_MASK_WEEKENDS,
+        0u8,
+        5u8,
+        ProScheduleAction.StartSailing(80u8, 85u8),
+    )
+    assert schedule_rule_valid(midnight)
+    assert schedule_rule_format(midnight) == "Weekends · 00:05 · Sailing 80–85%"
+
+    let late = pro_test_rule(
+        1u8,
+        true,
+        PRO_WEEKDAY_MONDAY,
+        23u8,
+        59u8,
+        ProScheduleAction.StartDischarge(30u8),
+    )
+    assert schedule_rule_valid(late)
+    assert schedule_rule_format(late) == "Mon · 23:59 · Discharge to 30%"
+
+    assert !schedule_rule_valid(pro_test_rule(8u8, true, 127u8, 7u8, 30u8, ProScheduleAction.StartTopUp))
+    assert !schedule_rule_valid(pro_test_rule(0u8, true, 0u8, 7u8, 30u8, ProScheduleAction.StartTopUp))
+    assert !schedule_rule_valid(pro_test_rule(0u8, true, 128u8, 7u8, 30u8, ProScheduleAction.StartTopUp))
+    assert !schedule_rule_valid(pro_test_rule(0u8, true, 127u8, 24u8, 0u8, ProScheduleAction.StartTopUp))
+    assert !schedule_rule_valid(pro_test_rule(0u8, true, 127u8, 0u8, 60u8, ProScheduleAction.StartTopUp))
+    assert !schedule_rule_valid(pro_test_rule(0u8, true, 127u8, 7u8, 30u8, ProScheduleAction.SetLimit(10u8)))
+
+    for slot in 0u8..8u8 {
+        let rule = pro_schedule_rule_default(slot)
+        assert schedule_rule_valid(rule)
+        assert rule.slot == slot
+        assert !rule.enabled
+        assert schedule_rule_format(rule) == "Daily · 07:30 · Top Up to 100%"
+    }
+    assert pro_schedule_rule_default(8u8).slot == 0u8
+    assert pro_schedule_rule_default(255u8).slot == 0u8
+}
+
+test "schedule rule integer codec roundtrips and rejects malformed codes" {
+    let rules: Vec<ProScheduleRule> = [
+        pro_test_rule(0u8, true, PRO_WEEKDAY_MASK_WEEKDAYS, 7u8, 30u8, ProScheduleAction.StartTopUp),
+        pro_test_rule(1u8, false, PRO_WEEKDAY_MASK_DAILY, 22u8, 0u8, ProScheduleAction.SetLimit(80u8)),
+        pro_test_rule(2u8, true, PRO_WEEKDAY_MASK_WEEKENDS, 9u8, 15u8, ProScheduleAction.StartDischarge(30u8)),
+        pro_test_rule(3u8, true, 21u8, 12u8, 45u8, ProScheduleAction.StartSailing(80u8, 85u8)),
+        pro_test_rule(4u8, false, PRO_WEEKDAY_SUNDAY, 0u8, 0u8, ProScheduleAction.DisableLimit),
+        pro_test_rule(5u8, true, PRO_WEEKDAY_MONDAY, 23u8, 59u8, ProScheduleAction.RestoreLimit),
+        pro_test_rule(7u8, true, 127u8, 6u8, 5u8, ProScheduleAction.SetLimit(20u8)),
+        pro_test_rule(6u8, false, 65u8, 18u8, 30u8, ProScheduleAction.StartSailing(20u8, 50u8)),
+    ]
+    for rule in rules {
+        let .Some(code) = schedule_rule_encode(rule) else {
+            assert false
+            return
+        }
+        assert schedule_rule_decode(code) == .Some(rule)
+    }
+    let invalid_rule = pro_test_rule(8u8, true, 127u8, 7u8, 30u8, ProScheduleAction.StartTopUp)
+    assert schedule_rule_encode(invalid_rule).is_none()
+    let invalid_action = pro_test_rule(0u8, true, 127u8, 7u8, 30u8, ProScheduleAction.SetLimit(10u8))
+    assert schedule_rule_encode(invalid_action).is_none()
+
+    let topup = pro_test_rule(0u8, true, 127u8, 7u8, 30u8, ProScheduleAction.StartTopUp)
+    let .Some(topup_code) = schedule_rule_encode(topup) else {
+        assert false
+        return
+    }
+    assert schedule_rule_decode(topup_code | (1u64 << 25u64)).is_none()
+    assert schedule_rule_decode(topup_code | (1u64 << 32u64)).is_none()
+    assert schedule_rule_decode(topup_code | (1u64 << 39u64)).is_none()
+    assert schedule_rule_decode(pro_test_replace_field(topup_code, 7u64 << 22u64, 6u64 << 22u64)).is_none()
+    assert schedule_rule_decode(pro_test_replace_field(topup_code, 7u64 << 22u64, 7u64 << 22u64)).is_none()
+    assert schedule_rule_decode(pro_test_replace_field(topup_code, 127u64 << 4u64, 0u64)).is_none()
+    assert schedule_rule_decode(pro_test_replace_field(topup_code, 31u64 << 11u64, 24u64 << 11u64)).is_none()
+    assert schedule_rule_decode(pro_test_replace_field(topup_code, 63u64 << 16u64, 60u64 << 16u64)).is_none()
+}
+
+test "helper status labels, actions and banner details are distinct" {
+    let statuses: Vec<ProHelperStatus> = [
+        ProHelperStatus.NotInstalled,
+        ProHelperStatus.Enabled,
+        ProHelperStatus.RequiresApproval,
+        ProHelperStatus.Disconnected,
+        ProHelperStatus.Unsupported,
+    ]
+    assert helper_status_label(ProHelperStatus.NotInstalled) == "Helper not installed"
+    assert helper_status_label(ProHelperStatus.Enabled) == "Helper enabled"
+    assert helper_status_label(ProHelperStatus.RequiresApproval) == "Approval required"
+    assert helper_status_label(ProHelperStatus.Disconnected) == "Helper disconnected"
+    assert helper_status_label(ProHelperStatus.Unsupported) == "Helper unsupported"
+
+    assert helper_action_title(ProHelperStatus.NotInstalled) == "Install Helper…"
+    assert helper_action_title(ProHelperStatus.Enabled) == "Uninstall Helper…"
+    assert helper_action_title(ProHelperStatus.RequiresApproval) == "Open Login Items…"
+    assert helper_action_title(ProHelperStatus.Disconnected) == "Reconnect"
+    assert helper_action_title(ProHelperStatus.Unsupported) == "Unavailable"
+
+    assert helper_banner_detail(ProHelperStatus.NotInstalled).len() != 0u64
+    assert helper_banner_detail(ProHelperStatus.Enabled).len() != 0u64
+    assert helper_banner_detail(ProHelperStatus.RequiresApproval).len() != 0u64
+    assert helper_banner_detail(ProHelperStatus.Disconnected).len() != 0u64
+    assert helper_banner_detail(ProHelperStatus.Unsupported).len() != 0u64
+    assert helper_banner_detail(ProHelperStatus.RequiresApproval).contains("Login Items")
+    assert helper_banner_detail(ProHelperStatus.NotInstalled).contains("Install")
+    assert helper_banner_detail(ProHelperStatus.Disconnected).contains("Reconnect")
+    assert helper_banner_detail(ProHelperStatus.Unsupported).contains("not supported")
+
+    for i in 0..statuses.len() {
+        for j in (i + 1u64)..statuses.len() {
+            assert statuses[i] != statuses[j]
+            assert helper_status_label(statuses[i]) != helper_status_label(statuses[j])
+            assert helper_action_title(statuses[i]) != helper_action_title(statuses[j])
+            assert helper_banner_detail(statuses[i]) != helper_banner_detail(statuses[j])
+        }
+    }
+}
+
+test "backend badges distinguish hardware backends from software fallback" {
+    assert backend_badge_name(ProBackendBadge.PowerUI) == "PowerUI (macOS setting)"
+    assert backend_badge_name(ProBackendBadge.GoldenGateSMC) == "GoldenGate SMC"
+    assert backend_badge_name(ProBackendBadge.TahoeSMC) == "Tahoe SMC"
+    assert backend_badge_name(ProBackendBadge.PreferencesUnverified) == "Preferences (software fallback)"
+    assert backend_badge_name(ProBackendBadge.None) == "No backend"
+
+    assert backend_badge_label(ProBackendBadge.PowerUI, 15u64) == "PowerUI (macOS setting)"
+    assert backend_badge_label(ProBackendBadge.PowerUI, 26u64) == "PowerUI (macOS setting)"
+    assert backend_badge_label(ProBackendBadge.GoldenGateSMC, 15u64) == "GoldenGate SMC"
+    assert backend_badge_label(ProBackendBadge.GoldenGateSMC, 26u64) == "GoldenGate SMC"
+    assert backend_badge_label(ProBackendBadge.TahoeSMC, 15u64) == "Tahoe SMC"
+    assert backend_badge_label(ProBackendBadge.TahoeSMC, 25u64) == "Tahoe SMC"
+    assert backend_badge_label(ProBackendBadge.TahoeSMC, 26u64) == "Tahoe SMC"
+    assert backend_badge_label(ProBackendBadge.TahoeSMC, 27u64) == "Tahoe SMC (discharge only)"
+    assert backend_badge_label(ProBackendBadge.PreferencesUnverified, 26u64) == "Preferences (software fallback)"
+    assert backend_badge_label(ProBackendBadge.None, 26u64) == "No backend"
+
+    assert !backend_is_hardware_verified(ProBackendBadge.PowerUI)
+    assert backend_is_hardware_verified(ProBackendBadge.GoldenGateSMC)
+    assert backend_is_hardware_verified(ProBackendBadge.TahoeSMC)
+    assert !backend_is_hardware_verified(ProBackendBadge.PreferencesUnverified)
+    assert !backend_is_hardware_verified(ProBackendBadge.None)
+    assert backend_badge_label(ProBackendBadge.PreferencesUnverified, 26u64) != backend_badge_label(ProBackendBadge.PowerUI, 26u64)
+    assert backend_badge_label(ProBackendBadge.PreferencesUnverified, 26u64) != backend_badge_label(ProBackendBadge.GoldenGateSMC, 26u64)
+    assert backend_badge_label(ProBackendBadge.PreferencesUnverified, 26u64) != backend_badge_label(ProBackendBadge.TahoeSMC, 26u64)
+}
+
+test "mode headlines and details present every state transparently" {
+    let modes: Vec<ProModeDisplay> = [
+        ProModeDisplay.Idle,
+        ProModeDisplay.Charging,
+        ProModeDisplay.Paused,
+        ProModeDisplay.Sailing,
+        ProModeDisplay.Discharging,
+        ProModeDisplay.TopUp,
+        ProModeDisplay.HeatProtect,
+        ProModeDisplay.Calibration,
+        ProModeDisplay.DeferredAppleCalibration,
+        ProModeDisplay.Observing,
+        ProModeDisplay.Suspended,
+    ]
+    assert mode_headline(ProModeDisplay.Idle, 80u8, 75u8, 30u8, 35u8, 1u8) == "Idle · Limit 80%"
+    assert mode_headline(ProModeDisplay.Charging, 80u8, 75u8, 30u8, 35u8, 1u8) == "Charging to 80%"
+    assert mode_headline(ProModeDisplay.Paused, 80u8, 75u8, 30u8, 35u8, 1u8) == "Paused at 80%"
+    assert mode_headline(ProModeDisplay.Sailing, 85u8, 80u8, 30u8, 35u8, 1u8) == "Sailing 80–85%"
+    assert mode_headline(ProModeDisplay.Discharging, 80u8, 75u8, 30u8, 35u8, 1u8) == "Discharging to 30%"
+    assert mode_headline(ProModeDisplay.TopUp, 80u8, 75u8, 100u8, 35u8, 1u8) == "Top Up to 100%"
+    assert mode_headline(ProModeDisplay.HeatProtect, 80u8, 75u8, 30u8, 38u8, 1u8) == "Heat Protection · 38°C"
+    assert mode_headline(ProModeDisplay.Calibration, 80u8, 75u8, 30u8, 35u8, 2u8) == "Calibration · Step 2"
+    assert mode_headline(ProModeDisplay.DeferredAppleCalibration, 80u8, 75u8, 30u8, 35u8, 1u8) == "Apple Calibration Deferred"
+    assert mode_headline(ProModeDisplay.Observing, 80u8, 75u8, 30u8, 35u8, 1u8) == "Observing macOS Limit"
+    assert mode_headline(ProModeDisplay.Suspended, 80u8, 75u8, 30u8, 35u8, 1u8) == "Charging writes paused"
+    for i in 0..modes.len() {
+        let headline = mode_headline(modes[i], 80u8, 75u8, 30u8, 35u8, 1u8)
+        assert headline.len() != 0u64
+        for j in (i + 1u64)..modes.len() {
+            assert modes[i] != modes[j]
+            assert headline != mode_headline(modes[j], 80u8, 75u8, 30u8, 35u8, 1u8)
+        }
+    }
+
+    let idle_detail = mode_detail(ProModeDisplay.Idle, ProBackendBadge.PowerUI, false, false)
+    assert idle_detail == "No charging control is active. Backend: PowerUI (macOS setting)."
+    let fallback_detail = mode_detail(
+        ProModeDisplay.Charging,
+        ProBackendBadge.PreferencesUnverified,
+        false,
+        false,
+    )
+    assert fallback_detail.contains("Preferences (software fallback)")
+    let clamped_detail = mode_detail(ProModeDisplay.Charging, ProBackendBadge.PowerUI, true, false)
+    assert clamped_detail.contains("clamped")
+    let storm_detail = mode_detail(ProModeDisplay.Sailing, ProBackendBadge.GoldenGateSMC, false, true)
+    assert storm_detail.contains("mismatch storm")
+    assert storm_detail.contains("GoldenGate SMC")
+    assert storm_detail.contains("writes are paused")
+    let storm_and_clamped = mode_detail(ProModeDisplay.TopUp, ProBackendBadge.TahoeSMC, true, true)
+    assert storm_and_clamped.contains("mismatch storm")
+
+    let banner = mismatch_storm_banner(ProBackendBadge.PreferencesUnverified)
+    assert banner.contains("mismatch storm")
+    assert banner.contains("Preferences (software fallback)")
+    assert banner.contains("stopped issuing writes")
+    assert mismatch_storm_banner(ProBackendBadge.PowerUI) != banner
+}
+
+test "quick action enablement covers power, state and floor edge cases" {
+    assert can_start_topup(true, 50u8, false, false)
+    assert can_start_topup(true, 99u8, false, false)
+    assert can_start_topup(true, 0u8, false, false)
+    assert !can_start_topup(false, 50u8, false, false)
+    assert !can_start_topup(true, 100u8, false, false)
+    assert !can_start_topup(true, 101u8, false, false)
+    assert !can_start_topup(true, 255u8, false, false)
+    assert !can_start_topup(true, 50u8, true, false)
+    assert !can_start_topup(true, 50u8, false, true)
+
+    assert can_start_discharge(true, 80u8, 30u8, 20u8, false, false)
+    assert can_start_discharge(true, 80u8, 20u8, 20u8, false, false)
+    assert !can_start_discharge(false, 80u8, 30u8, 20u8, false, false)
+    assert !can_start_discharge(true, 80u8, 30u8, 20u8, true, false)
+    assert !can_start_discharge(true, 80u8, 30u8, 20u8, false, true)
+    assert !can_start_discharge(true, 80u8, 30u8, 31u8, false, false)
+    assert !can_start_discharge(true, 30u8, 30u8, 20u8, false, false)
+    assert !can_start_discharge(true, 25u8, 30u8, 20u8, false, false)
+    assert !can_start_discharge(true, 80u8, 30u8, 14u8, false, false)
+    assert !can_start_discharge(true, 80u8, 30u8, 81u8, false, false)
+    assert !can_start_discharge(true, 101u8, 30u8, 20u8, false, false)
+
+    assert can_start_calibration(true, false, true)
+    assert !can_start_calibration(false, false, true)
+    assert !can_start_calibration(true, true, true)
+    assert !can_start_calibration(true, false, false)
+    assert !can_start_calibration(false, true, false)
+}
+
+test "popover primary actions expose active stop titles and disabled states" {
+    let ready = popover_primary_actions(true, 50u8, 30u8, 20u8, false, false, false, false, true)
+    assert ready.topup.title == "Top Up"
+    assert ready.topup.enabled
+    assert !ready.topup.active
+    assert ready.discharge.title == "Discharge"
+    assert ready.discharge.enabled
+    assert !ready.discharge.active
+    assert ready.pause.title == "Pause"
+    assert ready.pause.enabled
+    assert !ready.pause.active
+
+    let topup_running = popover_primary_actions(true, 100u8, 30u8, 20u8, true, false, false, true, false)
+    assert topup_running.topup.title == "Stop Top Up"
+    assert topup_running.topup.enabled
+    assert topup_running.topup.active
+    assert topup_running.discharge.title == "Discharge"
+    assert !topup_running.discharge.enabled
+    assert !topup_running.discharge.active
+    assert topup_running.pause.title == "Pause"
+    assert !topup_running.pause.enabled
+
+    let discharge_running = popover_primary_actions(true, 80u8, 30u8, 20u8, false, true, false, false, true)
+    assert discharge_running.topup.title == "Top Up"
+    assert discharge_running.topup.enabled
+    assert discharge_running.discharge.title == "Stop Discharge"
+    assert discharge_running.discharge.enabled
+    assert discharge_running.discharge.active
+    assert discharge_running.pause.enabled
+
+    let paused = popover_primary_actions(true, 80u8, 30u8, 20u8, false, false, true, false, true)
+    assert paused.pause.title == "Resume"
+    assert paused.pause.enabled
+    assert paused.pause.active
+
+    let on_battery = popover_primary_actions(false, 80u8, 30u8, 20u8, false, false, false, false, true)
+    assert !on_battery.topup.enabled
+    assert !on_battery.discharge.enabled
+    assert on_battery.pause.enabled
+
+    let calibrating = popover_primary_actions(true, 80u8, 30u8, 20u8, false, false, false, true, true)
+    assert !calibrating.topup.enabled
+    assert !calibrating.discharge.enabled
+    assert !calibrating.pause.enabled
+
+    let invalid_target = popover_primary_actions(true, 80u8, 10u8, 20u8, false, false, false, false, true)
+    assert !invalid_target.discharge.enabled
+    assert invalid_target.discharge.title == "Discharge"
+
+    let no_helper = popover_primary_actions(true, 80u8, 30u8, 20u8, false, false, false, false, false)
+    assert no_helper.topup.enabled
+    assert no_helper.discharge.enabled
+    assert !no_helper.pause.enabled
+}

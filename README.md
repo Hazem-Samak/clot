@@ -45,6 +45,8 @@ The offline setup check (`--doctor`) runs first. Once the build succeeds, open `
 
 For the **experimental preview**, add `--popover` to both commands on the last line. Open `build/Phase-10/Clot.app` and click the menu-bar battery. [Back up existing preview History](docs/getting-started.md#update-clot) before changing versions.
 
+For the open-source **Clot Basic** or **Clot Pro** editions, pass `--basic` or `--pro` instead. Basic builds `build/ClotBasic.app` without any privileged helper; Pro builds `build/ClotPro.app` with the opt-in `ClotProHelper` daemon. Add `--offline` to require an installed Blood 0.0.28 compiler.
+
 The [build script](packaging/README.md) reuses Blood 0.0.28 or downloads a temporary copy and verifies its SHA-256 before extraction. Add `--offline` to require an installed compiler. The script signs locally and verifies the app. It leaves installation and launch to you.
 
 **Start at login:** Move your local build to Applications, open it once, then add it in **System Settings → General → Login Items**. The preview’s built-in switch can’t register a locally signed copy.
@@ -79,6 +81,8 @@ Open [**Settings → Charging Sessions**](menubar/README.md#charging-sessions) f
 
 Use **Charge Reminder** to review a planned limit daily, on weekdays, on weekends or once a week. For example, set a Monday 08:30 reminder for 85%. macOS can deliver it while Clot is closed. With battery details on, open Clot to compare your current charge with the next reminder. You decide whether to change the limit.
 
+**Settings → Keep Awake until Limit** (off by default) prevents idle system sleep while charging on AC until charging stops, power is unplugged or the reading goes stale. It never changes charging and does not block manual or lid-close sleep.
+
 On the tested M4 Air, **Settings → Notifications → Battery Temperature** can warn you while charging at a threshold you choose (35–45 °C, off by default). This alert can miss changes between readings and never pauses charging.
 
 While charging, the preview can show [time to your saved limit](menubar/README.md#time-to-your-saved-limit), such as **≈15 min to 80% at this rate**. It uses recent readings from this session. A reminder below your saved limit gets its own estimate. Charging may slow down or stop early.
@@ -91,16 +95,25 @@ After [saving a limit on battery](docs/charge-management.md#change-a-limit-on-ba
 
 If both checks agree and charging has stopped at a saved 80% limit on AC, the preview can offer **Check 80% → 85%…**. Allow ten seconds for the checks, then confirm or cancel. After saving 85%, stay plugged in and reopen Clot to finish verification. This changes the saved limit and still needs a live trial in this build. For other plugged-in edits, open **System Settings → Battery → Charging**. See [charging features and verification](docs/charge-management.md).
 
-With a checked 85% limit and the battery at 80–85% on AC, Preview can offer [one automatic Sailing cycle](docs/charge-management.md#automatic-sailing-on-ac). Starting it authorizes up to two saved-limit changes. It may drain the battery while plugged in. Stop leaves the last limit saved. In a [supervised trial](docs/charge-management.md#supervised-sailing-results), charging resumed at 80%, but Preview timed out before it detected the restart.
+With a checked 85% limit and the battery at 80–85% on AC, Preview can offer [one automatic Sailing cycle](docs/charge-management.md#automatic-sailing-on-ac). Starting it authorizes up to two saved-limit changes. It may drain the battery while plugged in. Stop leaves the last limit saved. In a [supervised trial](docs/charge-management.md#supervised-sailing-results), build 175 confirmed both limit changes, charging resumption at 80% and the **Sailing cycle complete** notice.
+
+## Clot Basic & Clot Pro (Open Source)
+
+Clot also ships two open-source editions built from the same Blood core:
+
+- **Clot Basic** — no privileged helper and no administrator password. An unprivileged runtime PowerUI driver supports 80–100% limits on AC and battery on any supported macOS ≥ 26 Apple silicon Mac, continuous 80–100% Sailing, Top Up with automatic restore, automatic 80–100% Schedules and Keep Awake until Limit.
+- **Clot Pro** — a full open-source AlDente Pro replacement with an opt-in `ClotProHelper` daemon (`local.clot.pro.helper`). It adds a unified 7-state `StateManager` (`Charging`, `Pause`, `Sailing`, `Discharging`, `Topup`, `HeatProtect`, `Calibration`), an ordered 4-backend `BackendResolver` (`PowerUI → GoldenGate SMC → Tahoe SMC → Preferences`), 20–100% limits, arbitrary Sailing ranges, Top Up, active Discharge, real Heat Protection pause and cooldown, automated Calibration, automatic Schedules, MagSafe LED (`ACLC`), Stop Charging When Sleeping and transparent active-backend status badges.
+
+Both editions are verified offline with pure Blood engine tests, helper mocks, bridge mocks, AppKit UI tests and signed local bundles. Live hardware verification of `ClotProHelper` remains a supervised step for the Mac owner; see [testing](docs/testing.md#physical-tests) and [charge management](docs/charge-management.md#clot-basic-and-clot-pro-backend-resolution).
 
 ## Choose your build
 
-| | Clot Monitor | Clot Preview (`--popover`) |
-| --- | --- | --- |
-| **Build** | `./packaging/build-local.sh` → `build/Clot.app` | `./packaging/build-local.sh --popover` → 0.14.0, `build/Phase-10/Clot.app` |
-| **Shows** | Level, charging, power source, last update | Plus health, cycles, temperature, Power Flow, live menu readings, History, Battery Info, alerts |
-| **Changes** | Nothing: read-only, no helper, login item or admin | Optional charge limit (80–100%) via private PowerUI and an unprivileged helper on Mac16,12 / macOS 27.3 only |
-| **Saves** | Nothing | Local settings and up to 30 days of History (max 656,672 bytes), plus one older-version backup until cleared; CSV only on click |
+| | Clot Monitor | Clot Basic (`--basic`) | Clot Pro (`--pro`) | Clot Preview (`--popover`) |
+| --- | --- | --- | --- | --- |
+| **Build** | `./packaging/build-local.sh` → `build/Clot.app` | `./packaging/build-local.sh --basic` → `build/ClotBasic.app` | `./packaging/build-local.sh --pro` → `build/ClotPro.app` | `./packaging/build-local.sh --popover` → 0.14.0, `build/Phase-10/Clot.app` |
+| **Shows** | Level, charging, power source, last update | Plus battery status, Sailing, Top Up, Schedules and Keep Awake state | Plus state, active backend badge, helper status, Heat Protection, Calibration and Discharge controls | Plus health, cycles, temperature, Power Flow, live menu readings, History, Battery Info, alerts |
+| **Changes** | Nothing: read-only, no helper, login item or admin | 80–100% limits on AC and battery via unprivileged runtime PowerUI; Sailing, Top Up and Schedules; no helper or admin password | Full AlDente Pro replacement: 20–100% limits, arbitrary Sailing, Top Up, active Discharge, Heat Protection, Calibration, MagSafe LED and sleep control via opt-in `ClotProHelper` | Optional charge limit (80–100%) via private PowerUI and an unprivileged helper on Mac16,12 / macOS 27.3 only |
+| **Saves** | Nothing | Local settings and schedules | Local settings and schedules | Local settings and up to 30 days of History (max 656,672 bytes), plus one older-version backup until cleared; CSV only on click |
 
 ## Tested on one Mac
 

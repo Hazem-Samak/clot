@@ -1,0 +1,1684 @@
+namespace clot_engine
+
+/// Unified charging state machine states matching the reference StateManager.
+@derive(Copy, Eq, Show)
+pub enum ChargeModeState {
+    Idle,
+    Charging,
+    Pause,
+    Sailing,
+    Discharging,
+    Topup,
+    HeatProtect,
+    Calibration,
+}
+
+/// Explicit reasons a state change was deferred without emitting an intent.
+@derive(Copy, Eq, Show)
+pub enum DeferredReason {
+    AppleCalibrationOverride,
+    AwaitingAuthorization,
+    UncertainWriteRecovery,
+    MismatchStormPaused,
+    HelperNotInitialized,
+    StaleObservation,
+    Asleep,
+    MissingSoc,
+}
+
+pub const DISCHARGE_FLOOR_MIN: u8 = 15u8
+pub const DISCHARGE_FLOOR_MAX: u8 = 80u8
+pub const DISCHARGE_FLOOR_DEFAULT: u8 = 20u8
+
+/// Immutable engine configuration. `charge_limit` is auto-clamped through
+/// resolver.effective_limit_with_policy on every step.
+@derive(Copy, Eq, Show)
+pub struct EngineConfig {
+    pub edition: Edition,
+    pub charge_limit: u8,
+    pub sailing_enabled: bool,
+    pub sailing_delta: u8,
+    pub automatic_discharge: bool,
+    pub discharge_floor: u8,
+    pub heat_protect_enabled: bool,
+    pub max_temp_centi_c: i64,
+    pub heat_hysteresis_s: u64,
+    pub heat_min_soc: u8,
+    pub stop_charging_when_sleeping: bool,
+    pub magsafe_led_mode: MagSafeLedMode,
+    pub keep_awake_until_limit: bool,
+    pub allow_below_80: bool,
+    pub calibration_reserve: u8,
+    pub calibration_hold_s: u64,
+}
+
+pub fn EngineConfig.default(edition: Edition) -> EngineConfig {
+    EngineConfig {
+        edition,
+        charge_limit: 80u8,
+        sailing_enabled: false,
+        sailing_delta: 5u8,
+        automatic_discharge: false,
+        discharge_floor: DISCHARGE_FLOOR_DEFAULT,
+        heat_protect_enabled: true,
+        max_temp_centi_c: 3500i64,
+        heat_hysteresis_s: 288u64,
+        heat_min_soc: 15u8,
+        stop_charging_when_sleeping: false,
+        magsafe_led_mode: MagSafeLedMode.Auto,
+        keep_awake_until_limit: false,
+        allow_below_80: false,
+        calibration_reserve: CALIBRATION_DEFAULT_RESERVE,
+        calibration_hold_s: CALIBRATION_DEFAULT_HOLD_S,
+    }
+}
+
+/// Runtime transient controls, authorization, recovery and mismatch tracking.
+/// Transient fields are never persisted; on_terminate() explicitly clears them.
+@derive(Eq, Show)
+pub struct EngineState {
+    pub mode: ChargeModeState,
+    pub topup_active: bool,
+    pub topup_reached_100: bool,
+    pub manual_discharge_target: Option<u8>,
+    pub manual_pause: bool,
+    pub calibration: CalibrationState,
+    pub heat_start_s: Option<u64>,
+    pub state_mismatches: u32,
+    pub charging_mismatches: u32,
+    pub mismatch_window_start_s: Option<u64>,
+    pub reexecute_requested: bool,
+    pub mismatch_storm_alert: bool,
+    pub mismatch_storm_suspended: bool,
+    pub writes_suspended_uncertain: bool,
+    pub control_authorized: bool,
+    pub observed_macos_limit: Option<u8>,
+    pub active_discharge_backend: Option<BackendKind>,
+    pub uncertain_discharge_backend: Option<BackendKind>,
+    pub needs_limit_restore: bool,
+    pub auto_discharge_suppressed: bool,
+    pub saved_limit: u8,
+    pub last_limit: u8,
+}
+
+/// Observation-only initial state. No write may be emitted until authorization.
+pub fn EngineState.initial(config: EngineConfig) -> EngineState {
+    EngineState {
+        mode: ChargeModeState.Idle,
+        topup_active: false,
+        topup_reached_100: false,
+        manual_discharge_target: .None,
+        manual_pause: false,
+        calibration: CalibrationState.inactive(),
+        heat_start_s: .None,
+        state_mismatches: 0u32,
+        charging_mismatches: 0u32,
+        mismatch_window_start_s: .None,
+        reexecute_requested: false,
+        mismatch_storm_alert: false,
+        mismatch_storm_suspended: false,
+        writes_suspended_uncertain: false,
+        control_authorized: false,
+        observed_macos_limit: .None,
+        active_discharge_backend: .None,
+        uncertain_discharge_backend: .None,
+        needs_limit_restore: false,
+        auto_discharge_suppressed: false,
+        saved_limit: config.charge_limit,
+        last_limit: config.charge_limit,
+    }
+}
+
+/// Test convenience: initial state that is already explicitly authorized.
+pub fn EngineState.authorized(config: EngineConfig) -> EngineState {
+    let state = EngineState.initial(config)
+    state.control_authorized = true
+    state
+}
+
+/// Explicit event applied on this step. Schedule actions are mapped here so the
+/// scheduler remains a pure evaluator.
+@derive(Copy, Eq, Show)
+pub enum EngineEvent {
+    None,
+    WillSleep,
+    Terminate,
+    StartTopup,
+    CancelTopup,
+    StartDischarge(u8),
+    CancelDischarge,
+    SetPause(bool),
+    StartCalibration,
+    CancelCalibration,
+    ApplyScheduleAction(ScheduleAction),
+    AuthorizeControl,
+    RevokeControl,
+    SyncObservedLimit(u8),
+    RecordUncertainWrite,
+    RecordUncertainDischarge(BackendKind),
+    AcknowledgeRecovery,
+    DischargeReleased,
+    DischargeBackendConfirmed(BackendKind),
+    ApplyLimitNow(u8),
+}
+
+@derive(Copy, Eq, Show)
+pub struct EngineInput {
+    pub obs: BatteryObservation,
+    pub caps: BackendCapabilities,
+    pub attempts: BackendAttemptTable,
+    pub event: EngineEvent,
+}
+
+@derive(Eq, Show)
+pub struct StepOutcome {
+    pub engine: EngineState,
+    pub config: EngineConfig,
+    pub state: ChargeModeState,
+    pub intent: Option<ChargeIntent>,
+    pub resolution: Option<ResolveOutcome>,
+    pub effective_limit: u8,
+    pub limit_clamped_to_80: bool,
+    pub reexecute: bool,
+    pub mismatch_storm: bool,
+    pub keep_awake: bool,
+    pub release_discharge: bool,
+    pub release_discharge_backend: Option<BackendKind>,
+    pub deferred_reason: Option<DeferredReason>,
+    pub status_summary: str,
+}
+
+pub fn sailing_lower_bound(limit: u8, delta: u8) -> u8 {
+    let use_delta = clamp_sailing_delta(delta)
+    let raw = if limit > use_delta { limit - use_delta } else { 0u8 }
+    if raw < 20u8 {
+        20u8
+    } else {
+        raw
+    }
+}
+
+priv fn clamp_discharge_floor(value: u8) -> u8 {
+    if value < DISCHARGE_FLOOR_MIN {
+        DISCHARGE_FLOOR_MIN
+    } else if value > DISCHARGE_FLOOR_MAX {
+        DISCHARGE_FLOOR_MAX
+    } else {
+        value
+    }
+}
+
+priv fn clamp_calibration_reserve(value: u8) -> u8 {
+    if value < CALIBRATION_MIN_RESERVE {
+        CALIBRATION_MIN_RESERVE
+    } else if value > CALIBRATION_MAX_RESERVE {
+        CALIBRATION_MAX_RESERVE
+    } else {
+        value
+    }
+}
+
+priv fn clamp_calibration_hold(value: u64) -> u64 {
+    if value < 900u64 {
+        900u64
+    } else if value > 7200u64 {
+        7200u64
+    } else {
+        value
+    }
+}
+
+priv fn auto_discharge_target(limit: u8, floor: u8) -> u8 {
+    let safe_floor = clamp_discharge_floor(floor)
+    if limit > safe_floor {
+        limit
+    } else {
+        safe_floor
+    }
+}
+
+priv fn smc_discharge_backend(backend: BackendKind) -> bool {
+    backend == BackendKind.GoldenGateSMC || backend == BackendKind.TahoeSMC
+}
+
+/// Recovery obligation for a discharge that may be active on hardware: a
+/// confirmed SMC latch takes precedence, otherwise an uncertain SMC discharge
+/// write still requires verified release before any follow-up write.
+priv fn effective_discharge_recovery(state: EngineState) -> Option<BackendKind> {
+    match state.active_discharge_backend {
+        .Some(kind) => .Some(kind),
+        .None => state.uncertain_discharge_backend,
+    }
+}
+
+/// True once an uncertain SMC discharge obligation may be released (i.e.
+/// recovery was acknowledged and writes are no longer suspended).
+priv fn uncertain_discharge_release_ready(state: EngineState) -> bool {
+    match state.uncertain_discharge_backend {
+        .Some(_) => !state.writes_suspended_uncertain,
+        .None => false,
+    }
+}
+
+priv fn mode_name(mode: ChargeModeState) -> str {
+    match mode {
+        .Idle => "idle",
+        .Charging => "charging",
+        .Pause => "pause",
+        .Sailing => "sailing",
+        .Discharging => "discharging",
+        .Topup => "topup",
+        .HeatProtect => "heat-protect",
+        .Calibration => "calibration",
+    }
+}
+
+priv fn deferral_name(reason: DeferredReason) -> str {
+    match reason {
+        .AppleCalibrationOverride => "apple-calibration-override",
+        .AwaitingAuthorization => "awaiting-authorization",
+        .UncertainWriteRecovery => "uncertain-write-recovery",
+        .MismatchStormPaused => "mismatch-storm-paused",
+        .HelperNotInitialized => "helper-not-initialized",
+        .StaleObservation => "stale-observation",
+        .Asleep => "asleep",
+        .MissingSoc => "missing-soc",
+    }
+}
+
+priv fn status_summary(
+    mode: ChargeModeState,
+    limit: u8,
+    quality: EnforcementQuality,
+    deferred: Option<DeferredReason>,
+) -> str {
+    let base = "${mode_name(mode)} limit=${limit}"
+    if deferred is .Some(reason) {
+        return "${base} deferred=${deferral_name(reason)}"
+    }
+    match quality {
+        .BackendReadback => "${base} backend-readback",
+        .PreferenceUnverified => "${base} preference-unverified",
+        .None => base,
+    }
+}
+
+priv fn outcome_from(
+    engine: EngineState,
+    config: EngineConfig,
+    mode: ChargeModeState,
+    intent: Option<ChargeIntent>,
+    resolution: Option<ResolveOutcome>,
+    limit_clamped: bool,
+    reexecute: bool,
+    mismatch_storm: bool,
+    keep_awake: bool,
+    deferred: Option<DeferredReason>,
+) -> StepOutcome {
+    let quality = match resolution {
+        .Some(res) => ResolveOutcome.quality(res),
+        .None => EnforcementQuality.None,
+    }
+    let summary = status_summary(mode, config.charge_limit, quality, deferred)
+    StepOutcome {
+        engine: engine.clone(),
+        config,
+        state: mode,
+        intent,
+        resolution: resolution.clone(),
+        effective_limit: config.charge_limit,
+        limit_clamped_to_80: limit_clamped,
+        reexecute,
+        mismatch_storm,
+        keep_awake,
+        release_discharge: false,
+        release_discharge_backend: .None,
+        deferred_reason: deferred,
+        status_summary: summary,
+    }
+}
+
+priv fn mark_release(
+    move outcome: StepOutcome,
+    release_backend: Option<BackendKind>,
+) -> StepOutcome {
+    let next = outcome
+    if release_backend is .Some(kind) {
+        next.release_discharge = true
+        next.release_discharge_backend = .Some(kind)
+    }
+    next
+}
+
+/// One pure deterministic StateManager step.
+///
+/// Precedence: configuration normalization, control authorization/recovery
+/// events, terminate/override/sleep handling, active calibration, stale/asleep
+/// deferral, unplug clearing, heat protection (Basic is alert-only, Pro writes
+/// a hold with a 15% safety floor and 288s hysteresis), topup restore, manual
+/// and automatic discharge (with configurable floor), manual pause, sailing
+/// band, then normal charge/pause. Every emitted intent is resolved through the
+/// edition-gated backend resolver and suppressed while writes are uncertain or
+/// a mismatch storm is active.
+pub fn engine_step(
+    state: EngineState,
+    config: EngineConfig,
+    input: EngineInput,
+) -> StepOutcome {
+    let obs = input.obs
+    let caps = input.caps
+    let attempts = input.attempts
+    let event = input.event
+    let next = state.clone()
+    let cfg = config
+
+    // Normalize configuration bounds on the working copy.
+    cfg.discharge_floor = clamp_discharge_floor(cfg.discharge_floor)
+    cfg.calibration_reserve = clamp_calibration_reserve(cfg.calibration_reserve)
+    cfg.calibration_hold_s = clamp_calibration_hold(cfg.calibration_hold_s)
+    cfg.sailing_delta = clamp_sailing_delta(cfg.sailing_delta)
+
+    // Detect an external charge-limit change and keep the restore baseline.
+    if cfg.charge_limit != next.last_limit {
+        next.saved_limit = cfg.charge_limit
+        next.last_limit = cfg.charge_limit
+    }
+    let (initial_limit, initial_clamped) = effective_limit_with_policy(
+        cfg.charge_limit,
+        cfg.edition,
+        cfg.allow_below_80,
+        caps,
+    )
+    cfg.charge_limit = initial_limit
+    let limit_clamped = initial_clamped
+    if initial_limit != next.last_limit {
+        next.last_limit = initial_limit
+        next.saved_limit = initial_limit
+    }
+
+    // Explicit control and recovery metadata events.
+    if event == EngineEvent.AuthorizeControl {
+        next.control_authorized = true
+    }
+    if event == EngineEvent.RevokeControl {
+        next.control_authorized = false
+    }
+    if event == EngineEvent.RecordUncertainWrite {
+        next.writes_suspended_uncertain = true
+    }
+    if event is .RecordUncertainDischarge(kind) {
+        next.writes_suspended_uncertain = true
+        if smc_discharge_backend(kind) {
+            next.uncertain_discharge_backend = .Some(kind)
+        }
+    }
+    if event == EngineEvent.AcknowledgeRecovery {
+        next.writes_suspended_uncertain = false
+        next.mismatch_storm_suspended = false
+        next.mismatch_storm_alert = false
+        next.state_mismatches = 0u32
+        next.charging_mismatches = 0u32
+        next.mismatch_window_start_s = .None
+        next.reexecute_requested = false
+    }
+    if event == EngineEvent.DischargeReleased {
+        next.active_discharge_backend = .None
+        next.uncertain_discharge_backend = .None
+    }
+    if event is .DischargeBackendConfirmed(kind) {
+        // C3a: only SMC backends own a discharge latch that requires an
+        // explicit SMC release. Non-SMC confirmations never create or clear it.
+        if smc_discharge_backend(kind) {
+            next.active_discharge_backend = .Some(kind)
+        }
+    }
+    if event is .SyncObservedLimit(observed) {
+        next.observed_macos_limit = .Some(observed)
+    }
+
+    // Explicit user control actions authorize control for this step.
+    if event is .ApplyLimitNow(_)
+        || event == EngineEvent.StartTopup
+        || event is .StartDischarge(_)
+        || event == EngineEvent.StartCalibration
+        || event is .SetPause(paused) && paused
+    {
+        next.control_authorized = true
+    }
+
+    // Termination clears all transient controls and restores the saved limit.
+    // Apple calibration override still clears local state but never writes.
+    if event == EngineEvent.Terminate {
+        next.topup_active = false
+        next.topup_reached_100 = false
+        next.manual_discharge_target = .None
+        next.manual_pause = false
+        next.needs_limit_restore = false
+        if CalibrationState.is_active(next.calibration) {
+            let aborted = calibration_cancel(next.calibration)
+            next.calibration = aborted.state
+            next.calibration.abort_reason = .Some(CalibrationAbortReason.Terminated)
+        }
+        let restored = next.saved_limit
+        let (restored_effective, restored_clamped) = effective_limit_with_policy(
+            restored,
+            cfg.edition,
+            cfg.allow_below_80,
+            caps,
+        )
+        cfg.charge_limit = restored_effective
+        next.last_limit = restored_effective
+        next.mode = ChargeModeState.Idle
+        let terminated_clamped = limit_clamped || restored_clamped
+        let release_backend = effective_discharge_recovery(next)
+        if obs.apple_calibration_override {
+            let outcome = outcome_from(
+                next,
+                cfg,
+                ChargeModeState.Idle,
+                .None,
+                .None,
+                terminated_clamped,
+                false,
+                false,
+                false,
+                .Some(DeferredReason.AppleCalibrationOverride),
+            )
+            return mark_release(outcome, release_backend)
+        }
+        if !next.control_authorized {
+            let deferred: Option<DeferredReason> = if obs.external_power {
+                Option.Some(DeferredReason.AwaitingAuthorization)
+            } else {
+                Option.None
+            }
+            let outcome = outcome_from(
+                next,
+                cfg,
+                ChargeModeState.Idle,
+                .None,
+                .None,
+                terminated_clamped,
+                false,
+                false,
+                false,
+                deferred,
+            )
+            return mark_release(outcome, release_backend)
+        }
+        if next.writes_suspended_uncertain {
+            let outcome = outcome_from(
+                next,
+                cfg,
+                ChargeModeState.Idle,
+                .None,
+                .None,
+                terminated_clamped,
+                false,
+                false,
+                false,
+                .Some(DeferredReason.UncertainWriteRecovery),
+            )
+            return mark_release(outcome, release_backend)
+        }
+        if next.mismatch_storm_suspended {
+            let outcome = outcome_from(
+                next,
+                cfg,
+                ChargeModeState.Idle,
+                .None,
+                .None,
+                terminated_clamped,
+                false,
+                false,
+                false,
+                .Some(DeferredReason.MismatchStormPaused),
+            )
+            return mark_release(outcome, release_backend)
+        }
+        let restore_intent = ChargeIntent.Charge { target: restored_effective }
+        let resolution = resolve_intent(cfg.edition, caps, obs, restore_intent, attempts)
+        let outcome = outcome_from(
+            next,
+            cfg,
+            ChargeModeState.Idle,
+            .Some(restore_intent),
+            .Some(resolution),
+            terminated_clamped,
+            false,
+            false,
+            false,
+            .None,
+        )
+        return mark_release(outcome, release_backend)
+    }
+
+    // Apple's calibration override blocks every write, including sleep holds.
+    // Termination above has already cleared transient local state. Local
+    // cancellations still take effect so nothing resumes after the override.
+    if obs.apple_calibration_override {
+        if event == EngineEvent.CancelTopup {
+            next.topup_active = false
+            next.needs_limit_restore = false
+            let (restored_effective, restored_clamped) = effective_limit_with_policy(
+                next.saved_limit,
+                cfg.edition,
+                cfg.allow_below_80,
+                caps,
+            )
+            cfg.charge_limit = restored_effective
+            next.last_limit = restored_effective
+            limit_clamped = limit_clamped || restored_clamped
+        }
+        if event == EngineEvent.CancelDischarge {
+            next.manual_discharge_target = .None
+            next.auto_discharge_suppressed = true
+        }
+        if event is .SetPause(paused) {
+            next.manual_pause = paused
+        }
+        if event == EngineEvent.CancelCalibration {
+            if CalibrationState.is_active(next.calibration) {
+                let cancelled = calibration_cancel(next.calibration)
+                next.calibration = cancelled.state
+                if cancelled.restored_limit is .Some(restored) {
+                    let (restored_effective, restored_clamped) = effective_limit_with_policy(
+                        restored,
+                        cfg.edition,
+                        cfg.allow_below_80,
+                        caps,
+                    )
+                    cfg.charge_limit = restored_effective
+                    next.last_limit = restored_effective
+                    limit_clamped = limit_clamped || restored_clamped
+                    next.needs_limit_restore = false
+                }
+                next.mode = ChargeModeState.Pause
+            }
+        }
+        if event is .ApplyLimitNow(requested) {
+            let (applied, applied_clamped) = effective_limit_with_policy(
+                requested,
+                cfg.edition,
+                cfg.allow_below_80,
+                caps,
+            )
+            cfg.charge_limit = applied
+            next.last_limit = applied
+            next.saved_limit = applied
+            next.needs_limit_restore = false
+            next.auto_discharge_suppressed = false
+            next.manual_discharge_target = .None
+            limit_clamped = limit_clamped || applied_clamped
+        }
+        let release_backend = effective_discharge_recovery(next)
+        let outcome = outcome_from(
+            next,
+            cfg,
+            next.mode,
+            .None,
+            .None,
+            limit_clamped,
+            false,
+            false,
+            false,
+            .Some(DeferredReason.AppleCalibrationOverride),
+        )
+        return mark_release(outcome, release_backend)
+    }
+
+    // Observation-only startup: no write until explicit authorization.
+    if !next.control_authorized {
+        if !obs.external_power {
+            next.topup_active = false
+            next.topup_reached_100 = false
+            next.manual_discharge_target = .None
+            next.heat_start_s = .None
+            next.mode = ChargeModeState.Idle
+        }
+        let deferred: Option<DeferredReason> = if obs.external_power {
+            Option.Some(DeferredReason.AwaitingAuthorization)
+        } else {
+            Option.None
+        }
+        let release_backend = effective_discharge_recovery(next)
+        let outcome = outcome_from(
+            next,
+            cfg,
+            next.mode,
+            .None,
+            .None,
+            limit_clamped,
+            false,
+            false,
+            false,
+            deferred,
+        )
+        return mark_release(outcome, release_backend)
+    }
+
+    // Stop charging when sleeping emits a hold immediately when enabled.
+    if event == EngineEvent.WillSleep {
+        if cfg.stop_charging_when_sleeping && obs.external_power {
+            next.mode = ChargeModeState.Pause
+            let release_backend = effective_discharge_recovery(next)
+            if next.writes_suspended_uncertain {
+                let outcome = outcome_from(
+                    next,
+                    cfg,
+                    ChargeModeState.Pause,
+                    .None,
+                    .None,
+                    limit_clamped,
+                    false,
+                    false,
+                    false,
+                    .Some(DeferredReason.UncertainWriteRecovery),
+                )
+                return mark_release(outcome, release_backend)
+            }
+            if next.mismatch_storm_suspended {
+                let outcome = outcome_from(
+                    next,
+                    cfg,
+                    ChargeModeState.Pause,
+                    .None,
+                    .None,
+                    limit_clamped,
+                    false,
+                    false,
+                    false,
+                    .Some(DeferredReason.MismatchStormPaused),
+                )
+                return mark_release(outcome, release_backend)
+            }
+            let hold_intent = ChargeIntent.Hold { target: .None, sailing_lower: .None }
+            let resolution = resolve_intent(cfg.edition, caps, obs, hold_intent, attempts)
+            let outcome = outcome_from(
+                next,
+                cfg,
+                ChargeModeState.Pause,
+                .Some(hold_intent),
+                .Some(resolution),
+                limit_clamped,
+                false,
+                false,
+                false,
+                .None,
+            )
+            return mark_release(outcome, release_backend)
+        }
+    }
+
+    // Apply non-immediate events before evaluating the state machine.
+    let forced_restore: Option<u8> = .None
+    let apply_limit_target: Option<u8> = .None
+
+    if event == EngineEvent.StartTopup {
+        next.topup_active = true
+        next.topup_reached_100 = false
+        next.manual_discharge_target = .None
+        next.needs_limit_restore = true
+    }
+    if event == EngineEvent.CancelTopup {
+        next.topup_active = false
+        next.needs_limit_restore = false
+        let (restored_effective, restored_clamped) = effective_limit_with_policy(
+            next.saved_limit,
+            cfg.edition,
+            cfg.allow_below_80,
+            caps,
+        )
+        cfg.charge_limit = restored_effective
+        next.last_limit = restored_effective
+        limit_clamped = limit_clamped || restored_clamped
+        forced_restore = .Some(restored_effective)
+    }
+    if event is .StartDischarge(target) {
+        next.manual_discharge_target = .Some(target)
+        next.topup_active = false
+        next.auto_discharge_suppressed = false
+    }
+    if event == EngineEvent.CancelDischarge {
+        next.manual_discharge_target = .None
+        next.auto_discharge_suppressed = true
+    }
+    if event is .SetPause(paused) {
+        next.manual_pause = paused
+    }
+    if event == EngineEvent.CancelCalibration {
+        if CalibrationState.is_active(next.calibration) {
+            let cancelled = calibration_cancel(next.calibration)
+            next.calibration = cancelled.state
+            if cancelled.restored_limit is .Some(restored) {
+                let (restored_effective, restored_clamped) = effective_limit_with_policy(
+                    restored,
+                    cfg.edition,
+                    cfg.allow_below_80,
+                    caps,
+                )
+                cfg.charge_limit = restored_effective
+                next.last_limit = restored_effective
+                limit_clamped = limit_clamped || restored_clamped
+                next.needs_limit_restore = false
+                forced_restore = .Some(restored_effective)
+            }
+            next.mode = ChargeModeState.Pause
+        }
+    }
+    if event is .ApplyLimitNow(requested) {
+        let (applied, applied_clamped) = effective_limit_with_policy(
+            requested,
+            cfg.edition,
+            cfg.allow_below_80,
+            caps,
+        )
+        cfg.charge_limit = applied
+        next.last_limit = applied
+        next.saved_limit = applied
+        next.needs_limit_restore = false
+        next.auto_discharge_suppressed = false
+        next.manual_discharge_target = .None
+        limit_clamped = limit_clamped || applied_clamped
+        apply_limit_target = .Some(applied)
+    }
+    if event is .ApplyScheduleAction(action) {
+        match action {
+            .SetLimit(limit) => {
+                cfg.charge_limit = limit
+                next.last_limit = limit
+            },
+            .StartTopUp => {
+                next.topup_active = true
+                next.topup_reached_100 = false
+                next.manual_discharge_target = .None
+                next.needs_limit_restore = true
+            },
+            .StartDischarge(target) => {
+                next.manual_discharge_target = .Some(target)
+                next.topup_active = false
+                next.auto_discharge_suppressed = false
+            },
+            .StartSailing(limit, delta) => {
+                cfg.charge_limit = limit
+                cfg.sailing_enabled = true
+                cfg.sailing_delta = clamp_sailing_delta(delta)
+                next.last_limit = limit
+            },
+            .DisableChargeLimit => {
+                cfg.charge_limit = 100u8
+                next.last_limit = 100u8
+            },
+            .RestoreLimit => {
+                cfg.charge_limit = next.saved_limit
+                next.last_limit = next.saved_limit
+            },
+        }
+        let (scheduled_limit, scheduled_clamped) = effective_limit_with_policy(
+            cfg.charge_limit,
+            cfg.edition,
+            cfg.allow_below_80,
+            caps,
+        )
+        cfg.charge_limit = scheduled_limit
+        if scheduled_limit != next.last_limit {
+            next.last_limit = scheduled_limit
+        }
+        limit_clamped = limit_clamped || scheduled_clamped
+    }
+    if event == EngineEvent.StartCalibration {
+        if cfg.edition != Edition.Pro || !caps.helper_connected {
+            let outcome = outcome_from(
+                next,
+                cfg,
+                next.mode,
+                .None,
+                .None,
+                limit_clamped,
+                false,
+                false,
+                false,
+                .Some(DeferredReason.HelperNotInitialized),
+            )
+            return outcome
+        }
+        let cal_config = CalibrationConfig {
+            reserve: cfg.calibration_reserve,
+            hold_s: cfg.calibration_hold_s,
+            step_timeout_s: CALIBRATION_DEFAULT_STEP_TIMEOUT_S,
+        }
+        next.calibration = calibration_start(cfg.charge_limit, cal_config, obs.now_s)
+        next.mode = ChargeModeState.Calibration
+        next.topup_active = false
+        next.manual_discharge_target = .None
+        next.needs_limit_restore = true
+    }
+
+    // Explicit on-battery limit application: emits a targeted charge write
+    // once while staying Idle so the preference is applied immediately. On AC
+    // the limit update falls through to the normal safety-priority path.
+    if apply_limit_target is .Some(applied_limit) {
+        let release_backend = effective_discharge_recovery(next)
+        if next.writes_suspended_uncertain {
+            let outcome = outcome_from(
+                next,
+                cfg,
+                ChargeModeState.Idle,
+                .None,
+                .None,
+                limit_clamped,
+                false,
+                false,
+                false,
+                .Some(DeferredReason.UncertainWriteRecovery),
+            )
+            return mark_release(outcome, release_backend)
+        }
+        if next.mismatch_storm_suspended {
+            let outcome = outcome_from(
+                next,
+                cfg,
+                ChargeModeState.Idle,
+                .None,
+                .None,
+                limit_clamped,
+                false,
+                false,
+                false,
+                .Some(DeferredReason.MismatchStormPaused),
+            )
+            return mark_release(outcome, release_backend)
+        }
+        if obs.stale {
+            let outcome = outcome_from(
+                next,
+                cfg,
+                next.mode,
+                .None,
+                .None,
+                limit_clamped,
+                false,
+                false,
+                false,
+                .Some(DeferredReason.StaleObservation),
+            )
+            return mark_release(outcome, release_backend)
+        }
+        if obs.asleep {
+            let outcome = outcome_from(
+                next,
+                cfg,
+                next.mode,
+                .None,
+                .None,
+                limit_clamped,
+                false,
+                false,
+                false,
+                .Some(DeferredReason.Asleep),
+            )
+            return mark_release(outcome, release_backend)
+        }
+        // Unknown power source or missing state of charge must never trigger
+        // an unguarded immediate write; the saved limit is still updated.
+        if !obs.power_known {
+            let outcome = outcome_from(
+                next,
+                cfg,
+                next.mode,
+                .None,
+                .None,
+                limit_clamped,
+                false,
+                false,
+                false,
+                .Some(DeferredReason.StaleObservation),
+            )
+            return mark_release(outcome, release_backend)
+        }
+        if !obs.external_power {
+            if obs.soc.is_none() {
+                let outcome = outcome_from(
+                    next,
+                    cfg,
+                    next.mode,
+                    .None,
+                    .None,
+                    limit_clamped,
+                    false,
+                    false,
+                    false,
+                    .Some(DeferredReason.MissingSoc),
+                )
+                return mark_release(outcome, release_backend)
+            }
+            let requested = ChargeIntent.Charge { target: applied_limit }
+            let resolution = resolve_intent(cfg.edition, caps, obs, requested, attempts)
+            let resolved_ok = ResolveOutcome.is_resolved(resolution)
+            let final_intent: Option<ChargeIntent> = if resolved_ok {
+                .Some(requested)
+            } else {
+                .None
+            }
+            let deferred: Option<DeferredReason> = if cfg.edition == Edition.Pro
+                && !caps.helper_connected
+                && !resolved_ok
+            {
+                .Some(DeferredReason.HelperNotInitialized)
+            } else {
+                .None
+            }
+            next.mode = ChargeModeState.Idle
+            let outcome = outcome_from(
+                next,
+                cfg,
+                ChargeModeState.Idle,
+                final_intent,
+                .Some(resolution),
+                limit_clamped,
+                false,
+                false,
+                false,
+                deferred,
+            )
+            return mark_release(outcome, release_backend)
+        }
+    }
+
+    // Active calibration runs its own step machine. A terminal result restores
+    // the saved limit and falls through to normal evaluation on this step.
+    if CalibrationState.is_active(next.calibration) {
+        let cal_input = CalibrationInput {
+            obs,
+            cancelled: false,
+            heat_enabled: cfg.heat_protect_enabled,
+            max_temp_centi_c: cfg.max_temp_centi_c,
+        }
+        let decision = calibration_step(next.calibration, cal_input)
+        next.calibration = decision.state
+        if CalibrationState.is_active(decision.state) {
+            next.mode = ChargeModeState.Calibration
+            let intent = decision.intent
+            let is_discharge_request = intent is .Some(ChargeIntent.Discharge { target: _ })
+            let uncertain_release = uncertain_discharge_release_ready(next)
+            let release_on_leave: Option<BackendKind> = if is_discharge_request {
+                match next.uncertain_discharge_backend {
+                    .Some(_) => effective_discharge_recovery(next),
+                    .None => Option.None,
+                }
+            } else {
+                effective_discharge_recovery(next)
+            }
+            if intent is .Some(requested) {
+                let effective_intent = if is_discharge_request && uncertain_release {
+                    ChargeIntent.ReleaseDischarge
+                } else {
+                    requested
+                }
+                let resolution = resolve_intent(
+                    cfg.edition,
+                    caps,
+                    obs,
+                    effective_intent,
+                    attempts,
+                )
+                let resolved_ok = ResolveOutcome.is_resolved(resolution)
+                if cfg.edition == Edition.Pro && !caps.helper_connected && !resolved_ok {
+                    let outcome = outcome_from(
+                        next,
+                        cfg,
+                        ChargeModeState.Calibration,
+                        .None,
+                        .Some(resolution),
+                        limit_clamped,
+                        false,
+                        false,
+                        false,
+                        .Some(DeferredReason.HelperNotInitialized),
+                    )
+                    return mark_release(outcome, release_on_leave)
+                }
+                if next.writes_suspended_uncertain {
+                    let outcome = outcome_from(
+                        next,
+                        cfg,
+                        ChargeModeState.Calibration,
+                        .None,
+                        .None,
+                        limit_clamped,
+                        false,
+                        false,
+                        false,
+                        .Some(DeferredReason.UncertainWriteRecovery),
+                    )
+                    return mark_release(outcome, release_on_leave)
+                }
+                if next.mismatch_storm_suspended {
+                    let outcome = outcome_from(
+                        next,
+                        cfg,
+                        ChargeModeState.Calibration,
+                        .None,
+                        .None,
+                        limit_clamped,
+                        false,
+                        false,
+                        false,
+                        .Some(DeferredReason.MismatchStormPaused),
+                    )
+                    return mark_release(outcome, release_on_leave)
+                }
+                let keep_awake = cfg.keep_awake_until_limit && obs.external_power
+                let outcome = outcome_from(
+                    next,
+                    cfg,
+                    ChargeModeState.Calibration,
+                    .Some(effective_intent),
+                    .Some(resolution),
+                    limit_clamped,
+                    false,
+                    false,
+                    keep_awake,
+                    .None,
+                )
+                return mark_release(outcome, release_on_leave)
+            }
+            if next.writes_suspended_uncertain {
+                let outcome = outcome_from(
+                    next,
+                    cfg,
+                    ChargeModeState.Calibration,
+                    .None,
+                    .None,
+                    limit_clamped,
+                    false,
+                    false,
+                    false,
+                    .Some(DeferredReason.UncertainWriteRecovery),
+                )
+                return mark_release(outcome, release_on_leave)
+            }
+            if next.mismatch_storm_suspended {
+                let outcome = outcome_from(
+                    next,
+                    cfg,
+                    ChargeModeState.Calibration,
+                    .None,
+                    .None,
+                    limit_clamped,
+                    false,
+                    false,
+                    false,
+                    .Some(DeferredReason.MismatchStormPaused),
+                )
+                return mark_release(outcome, release_on_leave)
+            }
+            let outcome = outcome_from(
+                next,
+                cfg,
+                ChargeModeState.Calibration,
+                .None,
+                .None,
+                limit_clamped,
+                false,
+                false,
+                cfg.keep_awake_until_limit && obs.external_power,
+                .None,
+            )
+            return mark_release(outcome, release_on_leave)
+        }
+        if decision.restored_limit is .Some(restored) {
+            let (restored_effective, restored_clamped) = effective_limit_with_policy(
+                restored,
+                cfg.edition,
+                cfg.allow_below_80,
+                caps,
+            )
+            cfg.charge_limit = restored_effective
+            next.last_limit = restored_effective
+            limit_clamped = limit_clamped || restored_clamped
+            next.needs_limit_restore = false
+            forced_restore = .Some(restored_effective)
+        }
+        next.mode = ChargeModeState.Pause
+    }
+
+    if obs.stale {
+        let release_backend = effective_discharge_recovery(next)
+        let outcome = outcome_from(
+            next,
+            cfg,
+            next.mode,
+            .None,
+            .None,
+            limit_clamped,
+            false,
+            false,
+            false,
+            .Some(DeferredReason.StaleObservation),
+        )
+        return mark_release(outcome, release_backend)
+    }
+    if obs.asleep {
+        let release_backend = effective_discharge_recovery(next)
+        let outcome = outcome_from(
+            next,
+            cfg,
+            next.mode,
+            .None,
+            .None,
+            limit_clamped,
+            false,
+            false,
+            false,
+            .Some(DeferredReason.Asleep),
+        )
+        return mark_release(outcome, release_backend)
+    }
+
+    // Unplug clears all transient controls and returns to Idle. Active
+    // discharge latches are still explicitly released for the runtime.
+    if !obs.external_power {
+        next.topup_active = false
+        next.topup_reached_100 = false
+        next.manual_discharge_target = .None
+        next.heat_start_s = .None
+        next.mode = ChargeModeState.Idle
+        let release_backend = effective_discharge_recovery(next)
+        if next.writes_suspended_uncertain {
+            let outcome = outcome_from(
+                next,
+                cfg,
+                ChargeModeState.Idle,
+                .None,
+                .None,
+                limit_clamped,
+                false,
+                false,
+                false,
+                .Some(DeferredReason.UncertainWriteRecovery),
+            )
+            return mark_release(outcome, release_backend)
+        }
+        if next.mismatch_storm_suspended {
+            let outcome = outcome_from(
+                next,
+                cfg,
+                ChargeModeState.Idle,
+                .None,
+                .None,
+                limit_clamped,
+                false,
+                false,
+                false,
+                .Some(DeferredReason.MismatchStormPaused),
+            )
+            return mark_release(outcome, release_backend)
+        }
+        if forced_restore is .Some(restored_target) {
+            let restore_intent = ChargeIntent.Charge { target: restored_target }
+            let resolution = resolve_intent(cfg.edition, caps, obs, restore_intent, attempts)
+            let outcome = outcome_from(
+                next,
+                cfg,
+                ChargeModeState.Idle,
+                .Some(restore_intent),
+                .Some(resolution),
+                limit_clamped,
+                false,
+                false,
+                false,
+                .None,
+            )
+            return mark_release(outcome, release_backend)
+        }
+        if release_backend is .Some(_) {
+            let release_intent = ChargeIntent.ReleaseDischarge
+            let resolution = resolve_intent(cfg.edition, caps, obs, release_intent, attempts)
+            let outcome = outcome_from(
+                next,
+                cfg,
+                ChargeModeState.Idle,
+                .Some(release_intent),
+                .Some(resolution),
+                limit_clamped,
+                false,
+                false,
+                false,
+                .None,
+            )
+            return mark_release(outcome, release_backend)
+        }
+        let outcome = outcome_from(
+            next,
+            cfg,
+            ChargeModeState.Idle,
+            .None,
+            .None,
+            limit_clamped,
+            false,
+            false,
+            false,
+            .None,
+        )
+        return outcome
+    }
+
+    let .Some(soc) = obs.soc else {
+        let release_backend = effective_discharge_recovery(next)
+        let outcome = outcome_from(
+            next,
+            cfg,
+            next.mode,
+            .None,
+            .None,
+            limit_clamped,
+            false,
+            false,
+            false,
+            .Some(DeferredReason.MissingSoc),
+        )
+        return mark_release(outcome, release_backend)
+    }
+    if soc > 100u8 {
+        let release_backend = effective_discharge_recovery(next)
+        let outcome = outcome_from(
+            next,
+            cfg,
+            next.mode,
+            .None,
+            .None,
+            limit_clamped,
+            false,
+            false,
+            false,
+            .Some(DeferredReason.StaleObservation),
+        )
+        return mark_release(outcome, release_backend)
+    }
+
+    let limit = cfg.charge_limit
+    if soc <= limit {
+        next.auto_discharge_suppressed = false
+    }
+    let previous_mode = next.mode
+    let desired_mode = next.mode
+    let intent: Option<ChargeIntent> = .None
+    let handled = false
+
+    if !cfg.heat_protect_enabled && next.mode == ChargeModeState.HeatProtect {
+        next.heat_start_s = .None
+    }
+
+    // Heat protection: triggers at >= max_temp, releases only on a fresh
+    // temperature below max after hysteresis. Missing temperature never releases.
+    // Basic heat protection is alert-only and never emits a hold write.
+    if cfg.heat_protect_enabled {
+        if next.mode == ChargeModeState.HeatProtect {
+            let temp_ok = match obs.temp_centi_c {
+                .Some(temp) => temp < cfg.max_temp_centi_c,
+                .None => false,
+            }
+            let elapsed_ok = match next.heat_start_s {
+                .Some(start) => {
+                    obs.now_s >= start
+                        && obs.now_s - start >= cfg.heat_hysteresis_s
+                },
+                .None => false,
+            }
+            if soc < cfg.heat_min_soc {
+                next.heat_start_s = .None
+                desired_mode = ChargeModeState.Charging
+                intent = .Some(ChargeIntent.Charge { target: limit })
+                handled = true
+            } else if temp_ok && elapsed_ok {
+                next.heat_start_s = .None
+                if soc < limit {
+                    desired_mode = ChargeModeState.Charging
+                    intent = .Some(ChargeIntent.Charge { target: limit })
+                } else {
+                    desired_mode = ChargeModeState.Pause
+                    intent = .Some(ChargeIntent.Hold {
+                        target: .None,
+                        sailing_lower: .None,
+                    })
+                }
+                handled = true
+            } else {
+                desired_mode = ChargeModeState.HeatProtect
+                if cfg.edition != Edition.Basic {
+                    intent = .Some(ChargeIntent.Hold { target: .None, sailing_lower: .None })
+                }
+                handled = true
+            }
+        } else {
+            let hot = match obs.temp_centi_c {
+                .Some(temp) => temp >= cfg.max_temp_centi_c,
+                .None => false,
+            }
+            if hot {
+                if soc < cfg.heat_min_soc {
+                    desired_mode = ChargeModeState.Charging
+                    intent = .Some(ChargeIntent.Charge { target: limit })
+                } else {
+                    next.heat_start_s = .Some(obs.now_s)
+                    desired_mode = ChargeModeState.HeatProtect
+                    if cfg.edition != Edition.Basic {
+                        intent = .Some(ChargeIntent.Hold {
+                            target: .None,
+                            sailing_lower: .None,
+                        })
+                    }
+                }
+                handled = true
+            }
+        }
+    }
+
+    // Topup charges to 100, then explicitly restores the saved limit target.
+    if !handled && next.topup_active {
+        if soc >= 100u8 {
+            next.topup_active = false
+            next.topup_reached_100 = true
+            next.needs_limit_restore = false
+            let (restored_effective, restored_clamped) = effective_limit_with_policy(
+                next.saved_limit,
+                cfg.edition,
+                cfg.allow_below_80,
+                caps,
+            )
+            cfg.charge_limit = restored_effective
+            next.last_limit = restored_effective
+            limit_clamped = limit_clamped || restored_clamped
+            forced_restore = .Some(restored_effective)
+            desired_mode = ChargeModeState.Pause
+            intent = .Some(ChargeIntent.Hold { target: .None, sailing_lower: .None })
+            handled = true
+        } else {
+            desired_mode = ChargeModeState.Topup
+            intent = .Some(ChargeIntent.Charge { target: 100u8 })
+            handled = true
+        }
+    }
+
+    // Manual discharge or automatic discharge above the charge limit.
+    if !handled {
+        if next.manual_discharge_target is .Some(requested_target) {
+            let safe_target = if requested_target < 15u8 {
+                15u8
+            } else if requested_target > 100u8 {
+                100u8
+            } else {
+                requested_target
+            }
+            if soc <= safe_target || soc <= 15u8 {
+                next.manual_discharge_target = .None
+                desired_mode = ChargeModeState.Pause
+                intent = .Some(ChargeIntent.Hold { target: .None, sailing_lower: .None })
+            } else {
+                desired_mode = ChargeModeState.Discharging
+                intent = .Some(ChargeIntent.Discharge { target: safe_target })
+            }
+            handled = true
+        } else if cfg.automatic_discharge && !next.auto_discharge_suppressed {
+            let auto_target = auto_discharge_target(limit, cfg.discharge_floor)
+            if soc > auto_target {
+                desired_mode = ChargeModeState.Discharging
+                intent = .Some(ChargeIntent.Discharge { target: auto_target })
+                handled = true
+            }
+        }
+    }
+
+    if !handled && next.manual_pause {
+        desired_mode = ChargeModeState.Pause
+        intent = .Some(ChargeIntent.Hold { target: .None, sailing_lower: .None })
+        handled = true
+    }
+
+    // Sailing band: lower = max(20, limit - delta), delta accepts up to 80.
+    // Below-80 sailing targets are only allowed when the user policy permits.
+    if !handled && cfg.sailing_enabled {
+        let raw_lower = sailing_lower_bound(limit, cfg.sailing_delta)
+        let lower = if (!cfg.allow_below_80 || cfg.edition == Edition.Basic)
+            && raw_lower < 80u8
+        {
+            80u8
+        } else {
+            raw_lower
+        }
+        if soc < 20u8 {
+            desired_mode = ChargeModeState.Charging
+            intent = .Some(ChargeIntent.Charge { target: limit })
+            handled = true
+        } else if (!cfg.allow_below_80 || cfg.edition == Edition.Basic) && soc < 80u8 {
+            desired_mode = ChargeModeState.Charging
+            intent = .Some(ChargeIntent.Charge { target: limit })
+            handled = true
+        } else if soc > lower && soc <= limit {
+            desired_mode = ChargeModeState.Sailing
+            intent = .Some(ChargeIntent.Hold {
+                target: .None,
+                sailing_lower: .Some(lower),
+            })
+            handled = true
+        } else if soc <= lower && next.mode == ChargeModeState.Sailing {
+            desired_mode = ChargeModeState.Pause
+            intent = .Some(ChargeIntent.Hold { target: .None, sailing_lower: .None })
+            handled = true
+        }
+    }
+
+    if !handled {
+        if soc < limit {
+            desired_mode = ChargeModeState.Charging
+            intent = .Some(ChargeIntent.Charge { target: limit })
+        } else {
+            desired_mode = ChargeModeState.Pause
+            intent = .Some(ChargeIntent.Hold {
+                target: .Some(limit),
+                sailing_lower: .None,
+            })
+        }
+    }
+
+    let final_mode_initial = desired_mode
+    let chosen_intent: Option<ChargeIntent> = if forced_restore is .Some(restored_target) {
+        .Some(ChargeIntent.Charge { target: restored_target })
+    } else {
+        intent
+    }
+
+    let resolution: Option<ResolveOutcome> = .None
+    let deferred: Option<DeferredReason> = .None
+    let final_intent = chosen_intent
+    let final_mode = final_mode_initial
+    if chosen_intent is .Some(requested) {
+        let res = resolve_intent(cfg.edition, caps, obs, requested, attempts)
+        let resolved_ok = ResolveOutcome.is_resolved(res)
+        resolution = .Some(res)
+        if cfg.edition == Edition.Pro && !caps.helper_connected && !resolved_ok {
+            deferred = .Some(DeferredReason.HelperNotInitialized)
+            final_mode = previous_mode
+            final_intent = .None
+        }
+    }
+
+    // Surface SMC hardware discharge release obligations when leaving
+    // discharge, even when another recovery intent has priority. The latch
+    // itself is only set by a confirmed SMC write, never by resolution.
+    let continuing_discharge = final_mode == ChargeModeState.Discharging
+        && final_intent is .Some(ChargeIntent.Discharge { target: _ })
+    let release_backend = effective_discharge_recovery(next)
+    let uncertain_release = uncertain_discharge_release_ready(next)
+    if release_backend is .Some(_) {
+        // Release when the next action carries no higher-priority recovery.
+        // Ownership stays latched until the runtime confirms DischargeReleased.
+        let can_replace = deferred.is_none()
+            && !next.writes_suspended_uncertain
+            && !next.mismatch_storm_suspended
+            && (final_intent is .None
+                || final_intent is .Some(ChargeIntent.Hold { target: _, sailing_lower: _ })
+                || final_intent is .Some(ChargeIntent.Off))
+        if (!continuing_discharge && can_replace)
+            || (continuing_discharge && uncertain_release)
+        {
+            let release_intent = ChargeIntent.ReleaseDischarge
+            let release_res = resolve_intent(
+                cfg.edition,
+                caps,
+                obs,
+                release_intent,
+                attempts,
+            )
+            resolution = .Some(release_res)
+            final_intent = .Some(release_intent)
+        }
+    }
+
+    // Mismatch detection: charging disagreement within 600s windows drives
+    // reexecute requests and a mismatch storm that suspends automatic writes.
+    let reexecute = false
+    let mismatch_storm = false
+    let expected_charging = match final_mode {
+        .Charging => true,
+        .Topup => true,
+        .Pause => false,
+        .Sailing => false,
+        .HeatProtect => false,
+        .Discharging => false,
+        .Idle => false,
+        .Calibration => false,
+    }
+    let near_full = soc >= 100u8
+    let mismatch = if expected_charging && near_full {
+        false
+    } else {
+        obs.charging != expected_charging
+    }
+    if next.mismatch_storm_suspended && !mismatch {
+        next.mismatch_storm_suspended = false
+    }
+    let basic_heat_alert = cfg.edition == Edition.Basic
+        && final_mode == ChargeModeState.HeatProtect
+    if deferred.is_none()
+        && event != EngineEvent.AcknowledgeRecovery
+        && final_mode != ChargeModeState.Idle
+        && final_mode != ChargeModeState.Calibration
+        && !basic_heat_alert
+    {
+        if mismatch {
+            next.state_mismatches += 1u32
+            let window_open = match next.mismatch_window_start_s {
+                .Some(start) => {
+                    obs.now_s >= start
+                        && obs.now_s - start <= SCHEDULE_MISMATCH_WINDOW_S
+                },
+                .None => false,
+            }
+            if window_open {
+                next.charging_mismatches += 1u32
+            } else {
+                next.charging_mismatches = 1u32
+                next.mismatch_window_start_s = .Some(obs.now_s)
+            }
+            if next.charging_mismatches >= 40u32 {
+                next.mismatch_storm_alert = true
+                next.mismatch_storm_suspended = true
+                next.charging_mismatches = 0u32
+                next.mismatch_window_start_s = .Some(obs.now_s)
+                mismatch_storm = true
+            }
+            if next.state_mismatches >= 5u32 {
+                next.reexecute_requested = true
+                reexecute = true
+            }
+        } else {
+            next.state_mismatches = 0u32
+            next.reexecute_requested = false
+        }
+    }
+
+    // Recovery gates suppress persisted/automatic writes after an ambiguous
+    // mutation or while a mismatch storm remains unacknowledged.
+    if next.writes_suspended_uncertain {
+        final_intent = .None
+        resolution = .None
+        deferred = .Some(DeferredReason.UncertainWriteRecovery)
+    } else if next.mismatch_storm_suspended {
+        final_intent = .None
+        resolution = .None
+        deferred = .Some(DeferredReason.MismatchStormPaused)
+    }
+
+    next.mode = final_mode
+    let final_quality = match resolution {
+        .Some(res) => ResolveOutcome.quality(res),
+        .None => EnforcementQuality.None,
+    }
+    let keep_awake = cfg.keep_awake_until_limit
+        && obs.external_power
+        && (next.mode == ChargeModeState.Charging || next.mode == ChargeModeState.Topup)
+    let summary = status_summary(final_mode, cfg.charge_limit, final_quality, deferred)
+    let outcome = StepOutcome {
+        engine: next,
+        config: cfg,
+        state: final_mode,
+        intent: final_intent,
+        resolution: resolution.clone(),
+        effective_limit: cfg.charge_limit,
+        limit_clamped_to_80: limit_clamped,
+        reexecute,
+        mismatch_storm,
+        keep_awake,
+        release_discharge: false,
+        release_discharge_backend: .None,
+        deferred_reason: deferred,
+        status_summary: summary,
+    }
+    if release_backend is .Some(_) && (!continuing_discharge || uncertain_release) {
+        return mark_release(outcome, release_backend)
+    }
+    outcome
+}
+
+/// Convenience hook: termination disables transient controls and restores the
+/// saved charge limit.
+pub fn on_terminate(
+    state: EngineState,
+    config: EngineConfig,
+    obs: BatteryObservation,
+    caps: BackendCapabilities,
+    attempts: BackendAttemptTable,
+) -> StepOutcome {
+    engine_step(
+        state,
+        config,
+        EngineInput {
+            obs,
+            caps,
+            attempts,
+            event: EngineEvent.Terminate,
+        },
+    )
+}
+
+/// Convenience hook: sleep emits a hold when stop_charging_when_sleeping is set.
+pub fn on_will_sleep(
+    state: EngineState,
+    config: EngineConfig,
+    obs: BatteryObservation,
+    caps: BackendCapabilities,
+    attempts: BackendAttemptTable,
+) -> StepOutcome {
+    engine_step(
+        state,
+        config,
+        EngineInput {
+            obs,
+            caps,
+            attempts,
+            event: EngineEvent.WillSleep,
+        },
+    )
+}

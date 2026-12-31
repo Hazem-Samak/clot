@@ -7,6 +7,20 @@ bool fixture_inspect(NSWindow *window, NSButton *stop) {
     if (window.visible || stop.tag || !stop.enabled || window.defaultButtonCell != stop.cell ||
         ![stop.keyEquivalent isEqual:@"\r"] || ![stop.accessibilityLabel isEqual:@"Stop Sailing"] ||
         ![stop.accessibilityHelp containsString:@"last saved limit"]) return false;
+    NSScreen *screen = NSScreen.mainScreen;
+    if (screen == nil) screen = NSScreen.screens.firstObject;
+    if (screen == nil) return false;
+    NSRect visible = screen.visibleFrame;
+    NSRect frame = window.frame;
+    if (visible.size.width <= 0 || visible.size.height <= 0 ||
+        frame.size.width <= 0 || frame.size.height <= 0) return false;
+    if (visible.size.width >= frame.size.width && visible.size.height >= frame.size.height &&
+        !NSContainsRect(visible, frame)) {
+        NSLog(@"Sailing window off-screen: frame %@ visible %@",
+              NSStringFromRect(frame), NSStringFromRect(visible));
+        return false;
+    }
+    if (frame.origin.x < visible.origin.x || frame.origin.y < visible.origin.y) return false;
     int labels = 0;
     for (NSView *view in window.contentView.subviews) {
         if (!NSContainsRect(window.contentView.bounds, view.frame)) return false;

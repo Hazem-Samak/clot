@@ -27,12 +27,11 @@ evidence for every target through it.
 
 The [supervised Sailing trials](charge-management.md#supervised-sailing-results)
 confirmed both limit changes, charging resumption at 80% and cutoff at
-85% under the saved macOS limit. Preview timed out
-before it detected the restart. Verify that the next
-[plugged-in cycle](testing.md#supervised-sailing-cycle) reports completion
-and passes the independent check on reopening.
+85% under the saved macOS limit. Build 175 reported completion and passed
+the independent check on reopening.
 Check cancellation, interrupted requests and outside edits. A failure
-must leave the user in control. The
+must leave the user in control. The Sailing status window placement bug
+reported in the build 175 trial has been fixed. The
 [75% trial](charge-management.md#monitoring-75) used a separate writer;
 Preview can monitor that setting but cannot apply it.
 
@@ -41,6 +40,22 @@ hardware capability is blocked, continue independent work on the requested
 feature and record the exact missing capability. Keep existing manual aids
 available. A guide, notification or isolated policy test leaves the
 corresponding automation milestone open.
+
+## Dual-Edition Track (Clot Basic & Clot Pro)
+
+The open-source editions are implemented and packaged alongside the Preview
+track: **Clot Basic** (`./packaging/build-local.sh --basic` →
+`build/ClotBasic.app`, no helper) and **Clot Pro**
+(`./packaging/build-local.sh --pro` → `build/ClotPro.app`, opt-in
+`ClotProHelper`). Both share the pure Blood engine, ordered four-backend
+resolver, unified state manager, schedules and AppKit surface described in
+[architecture](architecture.md#clot-basic--clot-pro-unified-architecture).
+Offline implementation and packaging of both editions are complete and
+verified by the offline engine, helper, bridge, UI and local-build suites.
+Live supervised hardware validation of `ClotProHelper` is the next step; see
+the [supervised checklist](testing.md#supervised-clot-pro-helper-checklist).
+This track does not advance the Preview milestones above, which remain open
+until their own evidence is recorded.
 
 ## Accepting a milestone
 

@@ -140,7 +140,7 @@ priv fn release_surface(s: Surface, observer: Obj) needs { PopSys, ClotSys } {
 
 priv fn install_surface(cls: Obj) -> bool needs { PopSys, ClotSys } {
     for name in [c"clotOpen:", c"clotCompareLimit:", c"clotCheckedLimit:", c"clotRecoveryCheck:", c"clotReviewFinished:", c"clotPick:", c"clotPickShortcut:", c"clotLimitGuide:", c"clotReview:", c"clotRefreshPop:", c"clotSettingsPop:", c"clotReadFinished:", c"clotExpire:",
-        c"clotTheme:", c"clotMenuBarDisplay:", c"clotPercentageSwitch:", c"clotDetailsSwitch:", c"clotLoginSwitch:", c"clotDone:", c"clotPalette:", c"clotWindowKey:",
+        c"clotTheme:", c"clotMenuBarDisplay:", c"clotPercentageSwitch:", c"clotDetailsSwitch:", c"clotLoginSwitch:", c"clotKeepAwakeSwitch:", c"clotDone:", c"clotPalette:", c"clotWindowKey:",
         c"clotEnergyOpen:", c"clotEnergyTick:", c"clotEnergyMetric:", c"clotEnergyClose:", c"clotEnergyDone:",
         c"clotPowerInterval:", c"clotPowerTick:", c"clotPowerStop:",
         c"clotAlerts:", c"clotAlertKey:", c"clotAlertStatus:", c"clotLowAlert:", c"clotLimitAlert:",
@@ -1331,6 +1331,7 @@ fn surface_action_imp(this: std.ffi.Ptr<u8>, cmd: Sel, sender: Obj) {
                 cmd.raw == ClotSys.sel_register_name(c"clotPercentageSwitch:").raw ||
                 cmd.raw == ClotSys.sel_register_name(c"clotDetailsSwitch:").raw ||
                 cmd.raw == ClotSys.sel_register_name(c"clotLoginSwitch:").raw ||
+                cmd.raw == ClotSys.sel_register_name(c"clotKeepAwakeSwitch:").raw ||
                 cmd.raw == ClotSys.sel_register_name(c"clotDone:").raw {
             preference_action(this, cmd, sender)
         } else if p.surface.pop.raw != 0 && PopSys.shown(p.surface.pop) {
@@ -1404,6 +1405,8 @@ fn surface_action_imp(this: std.ffi.Ptr<u8>, cmd: Sel, sender: Obj) {
         }
     }
 }
+
+priv fn surface_will_sleep(_p_ptr: std.ffi.Ptr<u8>) {}
 
 /// A monochrome template; AppKit chooses the actual color for each menu bar.
 priv fn surface_icon(name: str, description: str) -> Obj needs { ClotSys, std.mem.Arena } {

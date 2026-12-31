@@ -73,6 +73,7 @@ priv fn check_settings(
     display: MenuBarDisplay,
     details: bool,
     login: LoginStatus,
+    keep_awake: bool,
     interval: i64,
     theme_sel: i64,
     menu_sel: i64,
@@ -84,10 +85,10 @@ priv fn check_settings(
 ) -> bool needs { ClotSys, PopSys, OverviewSys, SettingsSys, InspectSys, std.mem.Arena } {
     InspectSys.begin_case(name)
     if !InspectSys.set_appearance(appearance_dark) { return false }
-    let .Some(view) = preferences_view(target, theme, display, details, login, interval) else { return false }
+    let .Some(view) = preferences_view(target, theme, display, details, login, keep_awake, interval) else { return false }
     defer ClotSys.objc_release(view)
     let guidance_expected = !guidance.is_empty()
-    if !InspectSys.check_tree(view, 440.0f64, 630.0f64) { return false }
+    if !InspectSys.check_tree(view, 440.0f64, 698.0f64) { return false }
     if !InspectSys.expect_appearance(view, appearance_dark) { return false }
     if !InspectSys.expect_a11y(view, c"Clot settings") ||
         !InspectSys.expect_help(view, c"", c"⌘B") ||
@@ -104,7 +105,9 @@ priv fn check_settings(
         !InspectSys.expect_text_at_least(view, c"Show Battery Details") ||
         !InspectSys.expect_text_at_least(view, c"Show extra metrics and time estimates.") ||
         !InspectSys.expect_text_at_least(view, c"Launch at Login") ||
-        !InspectSys.expect_text_at_least(view, c"Open Clot when you sign in to this Mac.") {
+        !InspectSys.expect_text_at_least(view, c"Open Clot when you sign in to this Mac.") ||
+        !InspectSys.expect_text_at_least(view, c"Keep Awake until Limit") ||
+        !InspectSys.expect_text_at_least(view, c"Stay awake while charging on AC.") {
         return false
     }
     if guidance_expected {
@@ -123,7 +126,9 @@ priv fn check_settings(
         return false
     }
     if !InspectSys.expect_switch(view, c"Show Battery Details", details_on, 1i64, c"clotDetailsSwitch:") ||
-        !InspectSys.expect_switch(view, c"Launch at Login", login_on, login_enabled, c"clotLoginSwitch:") {
+        !InspectSys.expect_switch(view, c"Launch at Login", login_on, login_enabled, c"clotLoginSwitch:") ||
+        !InspectSys.expect_switch(view, c"Keep Awake until Limit", if keep_awake { 1i64 } else { 0i64 }, 1i64, c"clotKeepAwakeSwitch:") ||
+        !InspectSys.expect_help(view, c"clotKeepAwakeSwitch:", c"Never changes charging") {
         return false
     }
     if !InspectSys.expect_segmented(view, c"System|Light|Dark", theme_sel, 1i64, c"clotTheme:") ||
@@ -1596,11 +1601,11 @@ priv fn run_checks() -> bool needs { ClotSys, PopSys, OverviewSys, SettingsSys, 
             read_result(195, 1), LIMIT_BLOCKED_STATUS, true, true, false, true, "", "") { return false }
 
     // Settings: all Launch at Login states, both appearances, guidance and switches.
-    if !check_settings(c"settings-light-normal", c"settings-light-normal.png", target, 1i64, false, MenuBarDisplay.IconAndPercentage, true, LoginStatus.NotRegistered, 2i64, 1i64, 0i64, 2i64, 1i64, 0i64, 1i64, "") { return false }
-    if !check_settings(c"settings-dark-guidance", c"settings-dark-guidance.png", target, 2i64, true, MenuBarDisplay.PercentageOnly, false, LoginStatus.RequiresApproval, 0i64, 2i64, 2i64, 0i64, 0i64, 0i64, 0i64, "Approve Clot in Login Items to turn it on.") { return false }
-    if !check_settings(c"settings-light-enabled-system", c"settings-light-enabled-system.png", target, 0i64, false, MenuBarDisplay.IconOnly, false, LoginStatus.Enabled, 3i64, 0i64, 1i64, 3i64, 0i64, 1i64, 1i64, "") { return false }
-    if !check_settings(c"settings-dark-notfound", c"settings-dark-notfound.png", target, 2i64, true, MenuBarDisplay.IconAndPercentage, true, LoginStatus.NotFound, 1i64, 2i64, 0i64, 1i64, 1i64, 0i64, 0i64, "Add Clot manually in Login Items.") { return false }
-    if !check_settings(c"settings-light-unknown", c"settings-light-unknown.png", target, 1i64, false, MenuBarDisplay.IconOnly, true, LoginStatus.Unknown(9i64), 2i64, 1i64, 1i64, 2i64, 1i64, 0i64, 0i64, "Check the status in Login Items.") { return false }
+    if !check_settings(c"settings-light-normal", c"settings-light-normal.png", target, 1i64, false, MenuBarDisplay.IconAndPercentage, true, LoginStatus.NotRegistered, false, 2i64, 1i64, 0i64, 2i64, 1i64, 0i64, 1i64, "") { return false }
+    if !check_settings(c"settings-dark-guidance", c"settings-dark-guidance.png", target, 2i64, true, MenuBarDisplay.PercentageOnly, false, LoginStatus.RequiresApproval, true, 0i64, 2i64, 2i64, 0i64, 0i64, 0i64, 0i64, "Approve Clot in Login Items to turn it on.") { return false }
+    if !check_settings(c"settings-light-enabled-system", c"settings-light-enabled-system.png", target, 0i64, false, MenuBarDisplay.IconOnly, false, LoginStatus.Enabled, true, 3i64, 0i64, 1i64, 3i64, 0i64, 1i64, 1i64, "") { return false }
+    if !check_settings(c"settings-dark-notfound", c"settings-dark-notfound.png", target, 2i64, true, MenuBarDisplay.IconAndPercentage, true, LoginStatus.NotFound, false, 1i64, 2i64, 0i64, 1i64, 1i64, 0i64, 0i64, "Add Clot manually in Login Items.") { return false }
+    if !check_settings(c"settings-light-unknown", c"settings-light-unknown.png", target, 1i64, false, MenuBarDisplay.IconOnly, true, LoginStatus.Unknown(9i64), true, 2i64, 1i64, 1i64, 2i64, 1i64, 0i64, 0i64, "Check the status in Login Items.") { return false }
 
     // Notification preferences use synthetic inputs only, including the permission label.
     // Default-light exercises the default disabled 30/80 Charge Range and disabled 35°C

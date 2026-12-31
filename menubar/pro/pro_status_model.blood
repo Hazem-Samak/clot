@@ -1,0 +1,316 @@
+namespace clot_pro
+
+// Pure presentation and transparency models for the Clot Pro popover and Pro
+// Settings window. No AppKit, FFI, clocks or services live here; native views
+// pass observed values in and render the returned strings and button states.
+
+/// Helper installation and connection state shown in Pro Settings and banners.
+@derive(Copy, Eq, Show)
+pub enum ProHelperStatus {
+    NotInstalled,
+    Enabled,
+    RequiresApproval,
+    Disconnected,
+    Unsupported,
+}
+
+/// Short status line for the helper row.
+pub fn helper_status_label(status: ProHelperStatus) -> str {
+    match status {
+        ProHelperStatus.NotInstalled => "Helper not installed",
+        ProHelperStatus.Enabled => "Helper enabled",
+        ProHelperStatus.RequiresApproval => "Approval required",
+        ProHelperStatus.Disconnected => "Helper disconnected",
+        ProHelperStatus.Unsupported => "Helper unsupported",
+    }
+}
+
+/// Primary button title for the helper row.
+pub fn helper_action_title(status: ProHelperStatus) -> str {
+    match status {
+        ProHelperStatus.NotInstalled => "Install Helper…",
+        ProHelperStatus.Enabled => "Uninstall Helper…",
+        ProHelperStatus.RequiresApproval => "Open Login Items…",
+        ProHelperStatus.Disconnected => "Reconnect",
+        ProHelperStatus.Unsupported => "Unavailable",
+    }
+}
+
+/// Explanatory banner text for the helper row. Approval guidance points at
+/// System Settings without opening anything from this pure model.
+pub fn helper_banner_detail(status: ProHelperStatus) -> str {
+    match status {
+        ProHelperStatus.NotInstalled => {
+            "Install the Clot Pro Helper to unlock charging controls and hardware features."
+        },
+        ProHelperStatus.Enabled => "The Clot Pro Helper is enabled and ready.",
+        ProHelperStatus.RequiresApproval => {
+            "Approve the Clot Pro Helper in System Settings → General → Login Items & Extensions."
+        },
+        ProHelperStatus.Disconnected => {
+            "The Clot Pro Helper is not connected. Reconnect to resume charging control."
+        },
+        ProHelperStatus.Unsupported => {
+            "The Clot Pro Helper is not supported on this Mac or macOS version."
+        },
+    }
+}
+
+/// Which backend currently owns charging control. Hardware-verified backends
+/// are named explicitly so Clot never hides hardware divergence behind a
+/// generic label.
+@derive(Copy, Eq, Show)
+pub enum ProBackendBadge {
+    PowerUI,
+    GoldenGateSMC,
+    TahoeSMC,
+    PreferencesUnverified,
+    None,
+}
+
+/// Backend name independent of macOS version. Preferences is always labelled
+/// as a software fallback.
+pub fn backend_badge_name(badge: ProBackendBadge) -> str {
+    match badge {
+        ProBackendBadge.PowerUI => "PowerUI (macOS setting)",
+        ProBackendBadge.GoldenGateSMC => "GoldenGate SMC",
+        ProBackendBadge.TahoeSMC => "Tahoe SMC",
+        ProBackendBadge.PreferencesUnverified => "Preferences (software fallback)",
+        ProBackendBadge.None => "No backend",
+    }
+}
+
+/// Version-aware backend badge label. Tahoe SMC supports full charge/hold/discharge
+/// on macOS < 27 ("Tahoe and before SMC"), and discharge-only on macOS >= 27.
+pub fn backend_badge_label(badge: ProBackendBadge, macos_major: u64) -> str {
+    match badge {
+        ProBackendBadge.TahoeSMC => {
+            if macos_major >= 27u64 {
+                "Tahoe SMC (discharge only)"
+            } else {
+                "Tahoe SMC"
+            }
+        },
+        _ => backend_badge_name(badge),
+    }
+}
+
+/// True only for hardware SMC backends that write and read back hardware
+/// keys. PowerUI only proves a macOS setting readback (not physical current),
+/// and Preferences is an unverified software fallback.
+pub fn backend_is_hardware_verified(badge: ProBackendBadge) -> bool {
+    match badge {
+        ProBackendBadge.PowerUI => false,
+        ProBackendBadge.GoldenGateSMC => true,
+        ProBackendBadge.TahoeSMC => true,
+        ProBackendBadge.PreferencesUnverified => false,
+        ProBackendBadge.None => false,
+    }
+}
+
+/// Current high-level charging mode displayed by the Pro popover.
+@derive(Copy, Eq, Show)
+pub enum ProModeDisplay {
+    Idle,
+    Charging,
+    Paused,
+    Sailing,
+    Discharging,
+    TopUp,
+    HeatProtect,
+    Calibration,
+    DeferredAppleCalibration,
+    Observing,
+    Suspended,
+}
+
+/// Headline for the current mode. Unused parameters stay in the signature so
+/// the native view can call one stable formatter for every state.
+pub fn mode_headline(
+    mode: ProModeDisplay,
+    limit: u8,
+    lower: u8,
+    target: u8,
+    temp_c: u8,
+    cal_step: u8,
+) -> str {
+    match mode {
+        ProModeDisplay.Idle => "Idle · Limit ${limit}%",
+        ProModeDisplay.Charging => "Charging to ${limit}%",
+        ProModeDisplay.Paused => "Paused at ${limit}%",
+        ProModeDisplay.Sailing => "Sailing ${lower}–${limit}%",
+        ProModeDisplay.Discharging => "Discharging to ${target}%",
+        ProModeDisplay.TopUp => "Top Up to ${target}%",
+        ProModeDisplay.HeatProtect => "Heat Protection · ${temp_c}°C",
+        ProModeDisplay.Calibration => "Calibration · Step ${cal_step}",
+        ProModeDisplay.DeferredAppleCalibration => "Apple Calibration Deferred",
+        ProModeDisplay.Observing => "Observing macOS Limit",
+        ProModeDisplay.Suspended => "Charging writes paused",
+    }
+}
+
+/// Detail line below the headline. Always names the active backend so a
+/// software fallback is visible; clamped limits and mismatch storms are
+/// surfaced in the same line instead of being hidden.
+pub fn mode_detail(
+    mode: ProModeDisplay,
+    backend: ProBackendBadge,
+    limit_clamped: bool,
+    mismatch_storm: bool,
+) -> str {
+    let base = match mode {
+        ProModeDisplay.Idle => "No charging control is active.",
+        ProModeDisplay.Charging => "Charging is allowed up to the configured limit.",
+        ProModeDisplay.Paused => "Charging is paused.",
+        ProModeDisplay.Sailing => "Sailing alternates between the lower and upper thresholds.",
+        ProModeDisplay.Discharging => {
+            "The battery is discharging to the configured target while connected to power."
+        },
+        ProModeDisplay.TopUp => "Top Up charges the battery to 100%.",
+        ProModeDisplay.HeatProtect => {
+            "Charging pauses while the battery is above the temperature limit."
+        },
+        ProModeDisplay.Calibration => "Calibration runs the configured charge and hold cycle.",
+        ProModeDisplay.DeferredAppleCalibration => {
+            "Apple's own calibration request is deferred until Clot is idle."
+        },
+        ProModeDisplay.Observing => {
+            "Clot is observing the macOS charge limit and has not written any setting."
+        },
+        ProModeDisplay.Suspended => {
+            "Charging writes are paused until you review and resume control."
+        },
+    }
+    let backend_text = backend_badge_name(backend)
+    if mismatch_storm {
+        return "${base} Backend: ${backend_text}. Readback mismatch storm: writes are paused until readings agree."
+    }
+    if limit_clamped {
+        return "${base} Backend: ${backend_text}. The requested limit was clamped to the supported range."
+    }
+    "${base} Backend: ${backend_text}."
+}
+
+/// Explicit mismatch-storm banner. It names the backend and states that Clot
+/// stopped issuing writes so hardware divergence is never hidden.
+pub fn mismatch_storm_banner(backend: ProBackendBadge) -> str {
+    let backend_text = backend_badge_name(backend)
+    "Readback mismatch storm: hardware readings and the requested setting keep diverging on ${backend_text}. Clot stopped issuing writes until readings agree."
+}
+
+/// Whether a Top Up can start from the current state. An already active Top Up
+/// is stopped through its own Stop button rather than started again.
+pub fn can_start_topup(
+    external_power: bool,
+    soc: u8,
+    topup_active: bool,
+    calibration_active: bool,
+) -> bool {
+    external_power && soc < 100u8 && !topup_active && !calibration_active
+}
+
+/// Whether a Discharge can start. Requires external power, a target at or
+/// above the configured safety floor, a battery above the target and no other
+/// active charging workflow.
+pub fn can_start_discharge(
+    external_power: bool,
+    soc: u8,
+    target: u8,
+    floor: u8,
+    discharging: bool,
+    calibration_active: bool,
+) -> bool {
+    external_power
+        && soc <= 100u8
+        && !discharging
+        && !calibration_active
+        && floor >= PRO_DISCHARGE_FLOOR_MIN
+        && floor <= PRO_DISCHARGE_FLOOR_MAX
+        && target >= floor
+        && soc > target
+}
+
+/// Calibration needs the helper, external power and no calibration already
+/// running.
+pub fn can_start_calibration(
+    external_power: bool,
+    calibration_active: bool,
+    helper_connected: bool,
+) -> bool {
+    external_power && !calibration_active && helper_connected
+}
+
+/// One primary popover action button state.
+@derive(Eq, Show)
+pub struct ProActionButton {
+    pub title: str,
+    pub enabled: bool,
+    pub active: bool,
+}
+
+/// The three primary Pro popover actions.
+@derive(Eq, Show)
+pub struct ProPopoverActions {
+    pub topup: ProActionButton,
+    pub discharge: ProActionButton,
+    pub pause: ProActionButton,
+}
+
+/// Builds the primary popover button states and titles. Active operations keep
+/// their Stop action enabled so the user can always cancel, even when starting
+/// a new action would be refused.
+pub fn popover_primary_actions(
+    external_power: bool,
+    soc: u8,
+    target: u8,
+    floor: u8,
+    topup_active: bool,
+    discharging: bool,
+    paused: bool,
+    calibration_active: bool,
+    helper_connected: bool,
+) -> ProPopoverActions {
+    let topup_title = if topup_active { "Stop Top Up" } else { "Top Up" }
+    let topup_enabled = if topup_active {
+        true
+    } else {
+        can_start_topup(external_power, soc, topup_active, calibration_active)
+    }
+    let topup = ProActionButton {
+        title: topup_title,
+        enabled: topup_enabled,
+        active: topup_active,
+    }
+
+    let discharge_title = if discharging { "Stop Discharge" } else { "Discharge" }
+    let discharge_enabled = if discharging {
+        true
+    } else {
+        can_start_discharge(
+            external_power,
+            soc,
+            target,
+            floor,
+            discharging,
+            calibration_active,
+        )
+    }
+    let discharge = ProActionButton {
+        title: discharge_title,
+        enabled: discharge_enabled,
+        active: discharging,
+    }
+
+    let pause_title = if paused { "Resume" } else { "Pause" }
+    let pause_enabled = helper_connected && !calibration_active
+    let pause = ProActionButton {
+        title: pause_title,
+        enabled: pause_enabled,
+        active: paused,
+    }
+    ProPopoverActions {
+        topup,
+        discharge,
+        pause,
+    }
+}

@@ -1,0 +1,169 @@
+namespace clot_edition
+
+// Compile-time Clot Pro adapter.
+//
+// Pro links both the unprivileged PowerUI backend and the helper-backed
+// GoldenGate SMC, Tahoe SMC and Preferences backends through the Pro client.
+
+extern service EditionSys {
+    fn powerui_macos_major() -> i32 = "clot_powerui_macos_major";
+    fn powerui_probe(mut out_supported: i32, mut out_enabled: i32, mut out_limit: i32) -> i32 = "clot_powerui_probe";
+    fn powerui_apply_intent(intent_kind: i32, target: i32, current_soc: i32) -> i32 = "clot_powerui_apply_intent";
+
+    fn helper_status() -> i32 = "clot_pro_helper_status";
+    fn helper_register() -> i32 = "clot_pro_helper_register";
+    fn helper_unregister() -> i32 = "clot_pro_helper_unregister";
+    fn probe_caps(mut out_major: i32, mut out_powerui: i32, mut out_goldengate: i32, mut out_tahoe: i32, mut out_preferences: i32, mut out_magsafe: i32, mut out_helper: i32) -> i32 = "clot_pro_probe_caps";
+    fn apply_backend(backend_kind: i32, intent_kind: i32, target: i32, current_soc: i32, sailing_lower: i32) -> i32 = "clot_pro_apply_backend";
+    fn set_magsafe_led(mode: i32) -> i32 = "clot_pro_set_magsafe_led";
+    fn set_sleep_policy(allow_sleep: i32, prevent_idle: i32) -> i32 = "clot_pro_set_sleep_policy";
+    fn helper_reset() -> i32 = "clot_pro_helper_reset";
+    fn release_discharge() -> i32 = "clot_pro_release_discharge";
+    fn client_reconnect() -> i32 = "clot_pro_client_reconnect";
+    fn client_connected() -> i32 = "clot_pro_client_is_connected";
+    fn client_generation() -> u64 = "clot_pro_client_generation";
+}
+
+pub fn edition() -> clot_engine.Edition {
+    clot_engine.Edition.Pro
+}
+
+@c_fn("clot_edition_probe")
+fn edition_probe_c() -> clot_runtime.ProbeC {
+    provide { EditionSys } {
+        let major = EditionSys.powerui_macos_major()
+        let supported = 0i32
+        let enabled = 0i32
+        let limit = 0i32
+        let powerui_rc = EditionSys.powerui_probe(mut supported, mut enabled, mut limit)
+        let powerui_ok = powerui_rc == 0i32 && supported != 0i32
+
+        let cap_major = 0i32
+        let cap_powerui = 0i32
+        let goldengate = 0i32
+        let tahoe = 0i32
+        let preferences = 0i32
+        let magsafe = 0i32
+        let connected = 0i32
+        let caps_rc = EditionSys.probe_caps(
+            mut cap_major,
+            mut cap_powerui,
+            mut goldengate,
+            mut tahoe,
+            mut preferences,
+            mut magsafe,
+            mut connected,
+        )
+        let caps_ok = caps_rc == 0i32
+        let chosen_major = if caps_ok && cap_major > 0i32 { cap_major } else { major }
+        let safe_major = if chosen_major < 0i32 { 0i32 } else { chosen_major }
+        let caps = clot_engine.BackendCapabilities.pro(safe_major.to_u32())
+        caps.powerui_available = powerui_ok || (caps_ok && cap_powerui != 0i32)
+        caps.goldengate_available = caps_ok && goldengate != 0i32
+        caps.tahoe_available = caps_ok && tahoe != 0i32
+        caps.preferences_available = caps_ok && preferences != 0i32
+        caps.magsafe_led_available = caps_ok && magsafe != 0i32
+        caps.helper_connected = caps_ok && connected != 0i32
+        let helper_raw = EditionSys.helper_status()
+        let result = clot_runtime.ProbeResult {
+            caps,
+            helper_status: helper_raw,
+            helper_registration: helper_raw,
+            powerui_enabled: powerui_rc == 0i32 && enabled != 0i32,
+            powerui_limit: if powerui_rc == 0i32 && limit >= 0i32 && limit <= 100i32 {
+                limit.to_u8()
+            } else {
+                0u8
+            },
+        }
+        clot_runtime.probe_c_from_result(result)
+    }
+}
+
+@c_fn("clot_edition_apply")
+fn edition_apply_c(
+    backend_code: i32,
+    intent_code: i32,
+    target: i32,
+    current_soc: i32,
+    sailing_lower: i32,
+) -> i32 {
+    if backend_code == clot_runtime.BACKEND_POWERUI {
+        return provide { EditionSys } {
+            EditionSys.powerui_apply_intent(intent_code, target, current_soc)
+        }
+    }
+    provide { EditionSys } {
+        EditionSys.apply_backend(backend_code, intent_code, target, current_soc, sailing_lower)
+    }
+}
+
+@c_fn("clot_edition_helper_status")
+fn edition_helper_status_c() -> i32 {
+    provide { EditionSys } {
+        EditionSys.helper_status()
+    }
+}
+
+@c_fn("clot_edition_helper_register")
+fn edition_helper_register_c() -> i32 {
+    provide { EditionSys } {
+        EditionSys.helper_register()
+    }
+}
+
+@c_fn("clot_edition_helper_unregister")
+fn edition_helper_unregister_c() -> i32 {
+    provide { EditionSys } {
+        EditionSys.helper_unregister()
+    }
+}
+
+@c_fn("clot_edition_helper_reset")
+fn edition_helper_reset_c() -> i32 {
+    provide { EditionSys } {
+        EditionSys.helper_reset()
+    }
+}
+
+@c_fn("clot_edition_set_led")
+fn edition_set_led_c(mode: i32) -> i32 {
+    provide { EditionSys } {
+        EditionSys.set_magsafe_led(mode)
+    }
+}
+
+@c_fn("clot_edition_set_sleep")
+fn edition_set_sleep_c(allow_sleep: i32, prevent_idle: i32) -> i32 {
+    provide { EditionSys } {
+        EditionSys.set_sleep_policy(allow_sleep, prevent_idle)
+    }
+}
+
+@c_fn("clot_edition_release_discharge")
+fn edition_release_discharge_c() -> i32 {
+    provide { EditionSys } {
+        EditionSys.release_discharge()
+    }
+}
+
+@c_fn("clot_edition_helper_reconnect")
+fn edition_helper_reconnect_c() -> i32 {
+    provide { EditionSys } {
+        EditionSys.client_reconnect()
+    }
+}
+
+@c_fn("clot_edition_client_connected")
+fn edition_client_connected_c() -> i32 {
+    provide { EditionSys } {
+        EditionSys.client_connected()
+    }
+}
+
+@c_fn("clot_edition_client_generation")
+fn edition_client_generation_c() -> u64 {
+    provide { EditionSys } {
+        EditionSys.client_generation()
+    }
+}

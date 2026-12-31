@@ -298,6 +298,7 @@ Package {
             "clot_alert_status",
             "clot_alert_check",
             "clot_alert_send",
+            "clot_keep_awake_set",
             "clot_alert_settings",
             "clot_reminder_set",
             "clot_reminder_status",
@@ -362,6 +363,7 @@ Package {
             "clotPercentageSwitch:",
             "clotDetailsSwitch:",
             "clotLoginSwitch:",
+            "clotKeepAwakeSwitch:",
             "clotDone:",
             "clotPalette:",
             "clotWindowKey:",
@@ -428,7 +430,7 @@ Package {
             "setAnimationBehavior:",
         ]
         macos: Link {
-            c_sources: ["notifications.m", "history_file.m", "review_file.m"]
+            c_sources: ["notifications.m", "history_file.m", "review_file.m", "power_assertion.m"]
             c_flags: ["-fobjc-arc"]
             frameworks: ["AppKit", "Foundation", "IOKit", "CoreFoundation", "ServiceManagement", "UserNotifications"]
         }
