@@ -18,10 +18,10 @@ xcrun clang -arch arm64 -fobjc-arc -Wall -Wextra -Werror -mmacosx-version-min=14
 
 xcrun clang -arch arm64 -fobjc-arc -Wall -Wextra -Werror -mmacosx-version-min=14.4 \
     -I "$pro" -framework AppKit -framework Foundation -framework ServiceManagement \
-    -framework UserNotifications -framework UniformTypeIdentifiers \
+    -framework UserNotifications -framework UniformTypeIdentifiers -framework CoreText \
     "$work/pro_services.o" "$tests/test_pro_ui.m" -o "$work/test_pro_ui"
 
-"$work/test_pro_ui"
+CLOT_PRO_FONTS="$pro/../fonts" "$work/test_pro_ui"
 
 nm -u "$work/pro_ui.o" > "$work/imports-ui"
 nm -u "$work/pro_services.o" > "$work/imports-services"

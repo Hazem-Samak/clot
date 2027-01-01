@@ -1,72 +1,70 @@
 # Clot design palette
 
-Palette derived from the original logo
-(glass battery, crimson fill, held blood drop, thick dark-chrome frame).
-Rule across modes: the crimson family never changes hue, only depth;
-backgrounds flip burgundy-black <-> ivory; the chrome frame flips
-gunmetal <-> light silver. Dark and light should feel like the same
-app at night and day.
+The crimson gauge takes its colors from the Clot logo. The background
+changes from ivory to dark burgundy. Use at most one crimson primary
+button per view.
 
-## Dark mode
+The tables give sRGB colors from the [Basic and Pro interface](../menubar/pro/pro_ui.m)
+and [Preview overview](../menubar/preview/design.blood).
 
-| Name | Hex | Use |
+## Shared colors and surfaces
+
+| Role | Light | Dark |
 | --- | --- | --- |
-| Clot Crimson | `#C8102E` | Primary, liquid fill, buttons, active states |
-| Glow Red | `#FF2E3F` | The drop, holding/clotted indicator, alerts (use sparingly) |
-| Deep Blood | `#6E0814` | Liquid gradient bottom, pressed states |
-| Burgundy Black | `#1A0D12` | App and dropdown background (warm black) |
-| Gunmetal | `#2A2D31` | Panels, tracks, secondary buttons, borders |
-| Chrome Silver | `#C7CCD1` | Highlights, hairline borders, icons on dark |
-| Bone White | `#F5F2F0` | Main text |
-| Ash Mauve | `#9A8F94` | Secondary text, labels |
+| Clot Crimson | `#B80D28` | `#C8102E` |
+| Glow Red | `#E81F33` | `#FF2E3F` |
+| Deep Blood | `#6E0814` | `#6E0814` |
+| Canvas | `#FAF5F2` | `#1A0D12` |
+| Basic and Pro panels | `#FFFFFF` | `#24151B` |
+| Preview overview card | `#FFFFFF` | `#1A0D12` |
+| Track | `#F3E4E6` | `#2F1C24` |
+| Border | `#D8DCE0` | `#3D2730` |
+| Primary text | `#241318` | `#F5F2F0` |
+| Basic and Pro secondary text | `#6B5A60` | `#9A8F94` |
+| Preview secondary text | `#7A6A70` | `#9A8F94` |
 
-Fill bar gradient: Deep Blood -> Clot Crimson -> Glow Red at the
-surface line, like the logo.
+The Preview bar and the Basic and Pro ring progress from Deep Blood
+through Clot Crimson to Glow Red. In dark mode, Preview's
+[History](../menubar/popover/history_view.blood) and
+[Preferences](../menubar/popover/preferences_view.blood) cards use the track
+color with a silver border (`#C7CCD1` at 18% opacity). In light mode
+they use white cards and the standard border. Preview uses `#3FB96B`
+for charging samples in History.
 
-## Light mode
+## Basic and Pro details
 
-| Name | Hex | Use |
+| Role | Light | Dark |
 | --- | --- | --- |
-| Clot Crimson | `#B80D28` | Primary (deepened for contrast on white) |
-| Glow Red | `#E81F33` | The drop, active states |
-| Ivory Blush | `#FAF5F2` | App background |
-| Panel White | `#FFFFFF` | Cards, dropdown |
-| Pale Plasma | `#F3E4E6` | Tracks, tints, hover states |
-| Light Chrome | `#D8DCE0` | Borders, frame |
-| Burgundy Ink | `#241318` | Main text |
-| Ash Mauve | `#7A6A70` | Secondary text, labels |
+| Alternate panel | `#FFFCFB` | `#2D1B23` |
+| Hairline | `#EADEE1` | `#36222B` |
+| Charging | `#167A43` | `#4CC97A` |
+| Warning | `#8A5200` | `#F5A524` |
+| Temperature chart | `#E09212` | `#F5A524` |
+| Alert text | `#9A0A21` | `#FF6B78` |
+| Information and power chart | `#1F5FA8` | `#7FB3EE` |
 
 ## Menu bar icon
 
-Prefer a monochrome template glyph (battery outline + drop silhouette,
-black with alpha) so macOS tints it for light/dark menu bars. States:
+macOS tints the monochrome menu bar images. Monitor uses native symbols.
+Preview, Basic and Pro use a bolt for charging, a drop for discharging
+or stale readings, and a battery outline for other fresh readings with
+a percentage. A menu bar drop alone does not indicate a charge hold.
 
-- Drop visible: holding at the charge limit.
-- Drop gone, bolt shown: charging.
-- Hollow outline: discharging / no current reading.
+## Holding signal in Basic and Pro
 
-If a colored glyph is used instead, the signature is a Glow Red drop
-on transparent.
+The drop beside the gauge status and the **Held at N%** text in the
+popover and History share one rule. The engine must be paused and the
+battery percentage must equal the current engine limit within the slider
+range. A fresh reading must show external power and a charge state of
+`Charged` or `NotCharging`.
 
-## Dropdown
-
-- Dark: Burgundy Black glass, Gunmetal tracks, crimson gradient fill
-  bar, Bone White numbers, Ash Mauve labels.
-- Light: Panel White on Ivory Blush, Pale Plasma tracks, same crimson
-  gradient fill bar, Burgundy Ink numbers, Ash Mauve labels.
-- One crimson (primary) button maximum per view.
-
-## Semantic extras
-
-Muted so they do not fight the red:
-
-| Meaning | Hex |
-| --- | --- |
-| Heat warning | `#F5A524` |
-| Healthy / charge complete | `#3FB96B` |
+A mismatch storm, active Top Up or Discharge, or a conflicting time
+estimate hides the signal. If battery power is available, the reading
+must be within ±500 mW, the same noise threshold used by History.
+These checks describe the observed state. They cannot identify what
+stopped charging.
 
 ## Popover previews
 
-Synthetic native renders: [dark](popover-dark.png) · [light](popover-light.png).
-The original dropdown references remain local. Their “Holding” example is a
-design concept; Clot displays only observed power state and verified settings.
+See the synthetic [dark](popover-dark.png) and [light](popover-light.png)
+renders. The original “Holding” example illustrates the design only.

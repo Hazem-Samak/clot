@@ -542,6 +542,15 @@ priv const PRO_MW_UNKNOWN: i32 = -2147483648i32
 priv const PRO_TEMP_UNKNOWN: i32 = -2147483648i32
 priv const PRO_IO_MAIN_PORT: u32 = 0u32
 
+// Presentation-only charge-state codes (mirroring pro_ui.h). Unknown and
+// Discharging must not collapse into 0 alongside NotCharging/Charged, or the
+// UI could mistake them for affirmative not-charging hold evidence. Engine
+// observations and history inputs still use their own bool from the reading.
+priv const CHARGE_UI_UNKNOWN: i32 = -2i32
+priv const CHARGE_UI_DISCHARGING: i32 = -1i32
+priv const CHARGE_UI_NOT_CHARGING: i32 = 0i32
+priv const CHARGE_UI_CHARGING: i32 = 1i32
+
 @derive(Copy, Eq, Show)
 priv struct ProTelemetry {
     soc: i32,
@@ -823,7 +832,13 @@ priv fn pro_read_telemetry(reading: BatteryReading, stale: bool) -> ProTelemetry
         },
         .None => -1i32,
     }
-    let charging = if reading.charging == ChargeState.Charging { 1i32 } else { 0i32 }
+    let charging = match reading.charging {
+        ChargeState.Charging => CHARGE_UI_CHARGING,
+        ChargeState.Charged => CHARGE_UI_NOT_CHARGING,
+        ChargeState.NotCharging => CHARGE_UI_NOT_CHARGING,
+        ChargeState.Discharging => CHARGE_UI_DISCHARGING,
+        ChargeState.Unknown => CHARGE_UI_UNKNOWN,
+    }
     let external = if reading.external_power == ExternalPower.Connected { 1i32 } else { 0i32 }
     let stale_flag = if stale { 1i32 } else { 0i32 }
 
@@ -1593,8 +1608,6 @@ priv fn sync_keep_awake(_enabled: bool, _connected: bool, _charging: bool, _stal
 priv fn install_settings(_cls: Obj) -> bool { true }
 priv fn add_settings(_menu: Obj, _target: Obj) {}
 priv fn add_menu_overview(_menu: Obj, _text: MenuText, _percent: Option<u64>, _updated: str) -> bool { false }
-priv fn menu_action_icon(_item: Obj, _symbol: str) {}
-
 // Keep the status item monochrome. "Not charging" does not establish why charging stopped.
 priv fn status_symbol(move symbol: str, charging: ChargeState, stale: bool) -> str {
     if stale {

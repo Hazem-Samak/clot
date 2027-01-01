@@ -289,7 +289,7 @@ priv fn overview_populate(root: Obj, height: f64, text: MenuText, percent: Optio
     let power_frame = overview_rect(166.0f64, 38.0f64, 146.0f64, 15.0f64, height)
     if !overview_add_label(root, move power_frame, nsstr(power_text), font_power, palette.text_secondary, OVERVIEW_ALIGN_RIGHT, nsstr(text.power), .None) { return false }
 
-    // 9 pt rounded Gunmetal / Pale Plasma track, full inner width, then the gradient fill bar at
+    // 9 pt rounded track, full inner width, then the gradient fill bar at
     // the exact percentage width. Unavailable or 0% leaves the track empty.
     let gauge_label = nsstr(percent_a11y)
     if gauge_label.raw == 0u64 { return false }

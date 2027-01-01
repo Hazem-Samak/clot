@@ -313,6 +313,12 @@ priv fn symbol_image(name: str, description: str) -> Obj needs { ClotSys, std.me
     image
 }
 
+/// Applies a shared monochrome SF Symbol template image to a menu item.
+priv fn menu_action_icon(item: Obj, symbol: str) needs { ClotSys, std.mem.Arena } {
+    let icon = symbol_image(symbol, "")
+    if icon.raw != 0u64 { ClotSys.set_image(item, icon.raw) }
+}
+
 priv fn add_info_row(menu: Obj, row_text: str, icon_name: str, empty_key: Obj) needs { ClotSys, std.mem.Arena } {
     let item = match ClotSys.menu_add_item_with_title(menu, nsstr(row_text), 0u64, empty_key) {
         .Some(found) => found,
@@ -369,12 +375,15 @@ priv fn render_button(p_ptr: std.ffi.Ptr<u8>) needs { SettingsSys, ClotSys, std.
 
 priv fn add_plain_summary(menu: Obj, text: MenuText, empty_key: Obj) needs { ClotSys, std.mem.Arena } {
     let item_cls = ClotSys.nsmenuitem_cls()
+    // Subtle Clot drop identity on the native heading; AppKit may omit images on section headers.
+    let drop = symbol_image("drop.fill", "")
     // Native section header on macOS 14+, plain no-action heading before that.
     let header_sel = ClotSys.sel_register_name(c"sectionHeaderWithTitle:")
     let header_added = false
     if ClotSys.responds_to_selector(item_cls, header_sel) {
         match ClotSys.section_header(item_cls, nsstr("Clot")) {
             .Some(heading) => {
+                if drop.raw != 0u64 { ClotSys.set_image(heading, drop.raw) }
                 ClotSys.menu_add_item(menu, heading)
                 header_added = true
             }
@@ -382,7 +391,12 @@ priv fn add_plain_summary(menu: Obj, text: MenuText, empty_key: Obj) needs { Clo
         }
     }
     if !header_added {
-        let _ = ClotSys.menu_add_item_with_title(menu, nsstr("Clot"), 0u64, empty_key)
+        match ClotSys.menu_add_item_with_title(menu, nsstr("Clot"), 0u64, empty_key) {
+            .Some(heading) => {
+                if drop.raw != 0u64 { ClotSys.set_image(heading, drop.raw) }
+            }
+            .None => {}
+        }
     }
 
     add_info_row(menu, text.battery, "battery.100", empty_key)

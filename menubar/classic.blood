@@ -16,5 +16,4 @@ priv fn menu_bar_shows_percentage() -> bool { true }
 priv fn install_settings(_cls: Obj) -> bool { true }
 priv fn add_settings(_menu: Obj, _target: Obj) {}
 priv fn add_menu_overview(_menu: Obj, _text: MenuText, _percent: Option<u64>, _updated: str) -> bool { false }
-priv fn menu_action_icon(_item: Obj, _symbol: str) {}
 priv fn status_symbol(move symbol: str, _charging: ChargeState, _stale: bool) -> str { symbol }

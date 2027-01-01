@@ -83,6 +83,17 @@ enum {
     CLOT_UI_NOTIFY_RECOVERY = 8,
 };
 
+// Charge-state values delivered to the presentation layer. Discharging and
+// Unknown stay distinct from the affirmative NotCharging/Charged state so
+// neither can be mistaken for a hold. Engine policy and history input remain
+// unchanged and derive their own boolean from the reading.
+enum {
+    CLOT_UI_CHARGE_UNKNOWN = -2,
+    CLOT_UI_CHARGE_DISCHARGING = -1,
+    CLOT_UI_CHARGE_NOT_CHARGING = 0,
+    CLOT_UI_CHARGE_CHARGING = 1,
+};
+
 // ETA display kinds.
 enum {
     CLOT_UI_ETA_NONE = 0,
@@ -163,7 +174,7 @@ void clot_pro_ui_update_history_series(int32_t count, const int32_t *soc_points,
                                        const int32_t *temp_centi_points);
 
 // Displays concise inline feedback near the Launch at Login switch or the
-// Export CSV button. ok != 0 uses secondaryLabelColor; ok == 0 uses systemRedColor.
+// Export CSV button. Success uses secondary text and failure uses alert text.
 void clot_pro_ui_set_service_feedback(int32_t kind, int32_t ok, const char *message);
 
 // Marks whether the active helper is a legacy local LaunchDaemon rather than

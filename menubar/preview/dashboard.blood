@@ -10,11 +10,6 @@ priv fn add_menu_overview(menu: Obj, text: MenuText, percent: Option<u64>, updat
     add_overview(menu, text, percent, updated, details, show)
 }
 
-priv fn menu_action_icon(item: Obj, symbol: str) needs { ClotSys, std.mem.Arena } {
-    let icon = symbol_image(symbol, "")
-    if icon.raw != 0u64 { ClotSys.set_image(item, icon.raw) }
-}
-
 // Keep the status item monochrome. "Not charging" does not establish why charging stopped.
 priv fn status_symbol(move symbol: str, charging: ChargeState, stale: bool) -> str {
     if stale { return symbol }
