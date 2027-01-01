@@ -233,26 +233,58 @@ static SMAppService *clot_pro_daemon_service(void) {
         daemonServiceWithPlistName:@"local.clot.pro.helper.plist"];
 }
 
+static int clot_pro_map_sm_status(SMAppServiceStatus status) {
+    switch (status) {
+    case SMAppServiceStatusNotRegistered:
+        return CLOT_PRO_HELPER_STATUS_NOT_REGISTERED;
+    case SMAppServiceStatusEnabled:
+        return CLOT_PRO_HELPER_STATUS_ENABLED;
+    case SMAppServiceStatusRequiresApproval:
+        return CLOT_PRO_HELPER_STATUS_REQUIRES_APPROVAL;
+    case SMAppServiceStatusNotFound:
+        return CLOT_PRO_HELPER_STATUS_NOT_FOUND;
+    default:
+        return CLOT_PRO_HELPER_STATUS_UNSUPPORTED;
+    }
+}
+
+int clot_pro_resolve_helper_status(int bundle_status, int legacy_status) {
+    if (bundle_status == CLOT_PRO_HELPER_STATUS_ENABLED) {
+        return CLOT_PRO_HELPER_STATUS_ENABLED;
+    }
+    if (bundle_status == CLOT_PRO_HELPER_STATUS_REQUIRES_APPROVAL) {
+        return CLOT_PRO_HELPER_STATUS_REQUIRES_APPROVAL;
+    }
+    if (bundle_status == CLOT_PRO_HELPER_STATUS_NOT_REGISTERED) {
+        return CLOT_PRO_HELPER_STATUS_NOT_REGISTERED;
+    }
+    if (bundle_status == CLOT_PRO_HELPER_STATUS_NOT_FOUND) {
+        if (legacy_status == CLOT_PRO_HELPER_STATUS_ENABLED) {
+            return CLOT_PRO_HELPER_STATUS_ENABLED;
+        }
+        if (legacy_status == CLOT_PRO_HELPER_STATUS_REQUIRES_APPROVAL) {
+            return CLOT_PRO_HELPER_STATUS_REQUIRES_APPROVAL;
+        }
+        return CLOT_PRO_HELPER_STATUS_NOT_FOUND;
+    }
+    return CLOT_PRO_HELPER_STATUS_UNSUPPORTED;
+}
+
 static int clot_pro_prod_helper_status(void *ctx) {
     (void)ctx;
     SMAppService *service = clot_pro_daemon_service();
     if (!service) {
         return CLOT_PRO_HELPER_STATUS_UNSUPPORTED;
     }
-    SMAppServiceStatus status = service.status;
-    if (status == SMAppServiceStatusNotRegistered) {
-        return CLOT_PRO_HELPER_STATUS_NOT_REGISTERED;
+    int bundle_status = clot_pro_map_sm_status(service.status);
+    int legacy_status = CLOT_PRO_HELPER_STATUS_UNSUPPORTED;
+    if (bundle_status == CLOT_PRO_HELPER_STATUS_NOT_FOUND) {
+        NSURL *legacyURL = [NSURL
+            fileURLWithPath:@"/Library/LaunchDaemons/local.clot.pro.helper.plist"];
+        legacy_status =
+            clot_pro_map_sm_status([SMAppService statusForLegacyURL:legacyURL]);
     }
-    if (status == SMAppServiceStatusEnabled) {
-        return CLOT_PRO_HELPER_STATUS_ENABLED;
-    }
-    if (status == SMAppServiceStatusRequiresApproval) {
-        return CLOT_PRO_HELPER_STATUS_REQUIRES_APPROVAL;
-    }
-    if (status == SMAppServiceStatusNotFound) {
-        return CLOT_PRO_HELPER_STATUS_NOT_FOUND;
-    }
-    return CLOT_PRO_HELPER_STATUS_UNSUPPORTED;
+    return clot_pro_resolve_helper_status(bundle_status, legacy_status);
 }
 
 static int clot_pro_prod_helper_register(void *ctx) {

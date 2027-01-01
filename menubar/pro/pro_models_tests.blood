@@ -1552,10 +1552,27 @@ test "power flow estimates adapter and eta for every direction" {
     assert over_target.eta_kind == EtaKind.ToFull
 
     // Active discharge to target: 80% -> 30% at 10W with 60Wh = 180 minutes.
+    // The 10W battery discharge exceeds the 5W system load, so the adapter
+    // supplies nothing.
     let to_target = compute_power_flow(80i32, 30i32, 4i32, true, -10000i32, 5000i32, 60000i32)
-    assert to_target.adapter_mw == 5000i32
+    assert to_target.adapter_mw == 0i32
     assert to_target.eta_minutes == 180i32
     assert to_target.eta_kind == EtaKind.ToTarget
+
+    // Discharging on AC with a partially offsetting battery: the adapter only
+    // supplies the uncovered system load (3.6W system - 3.3W battery = 0.3W).
+    let partial_ac_discharge = compute_power_flow(50i32, 80i32, 1i32, true, -3300i32, 3600i32, 60000i32)
+    assert partial_ac_discharge.adapter_mw == 300i32
+    assert partial_ac_discharge.system_mw == 3600i32
+    assert partial_ac_discharge.battery_mw == -3300i32
+
+    // Full-battery AC discharge: battery covers the whole load, adapter 0.0W.
+    let full_ac_discharge = compute_power_flow(50i32, 80i32, 1i32, true, -4000i32, 3600i32, 60000i32)
+    assert full_ac_discharge.adapter_mw == 0i32
+
+    // Charging on AC: adapter covers system load plus charging draw.
+    let fast_charge = compute_power_flow(50i32, 80i32, 1i32, true, 21200i32, 4100i32, 60000i32)
+    assert fast_charge.adapter_mw == 25300i32
 
     // Discharging to empty on battery.
     let to_empty = compute_power_flow(50i32, 30i32, 0i32, false, -10000i32, unknown, 60000i32)
@@ -1585,6 +1602,7 @@ test "power flow estimates adapter and eta for every direction" {
     assert charging_noise.eta_minutes == -1i32
     assert charging_noise.eta_kind == EtaKind.None
     let discharging_noise = compute_power_flow(50i32, 30i32, 4i32, true, -400i32, 5000i32, 60000i32)
+    assert discharging_noise.adapter_mw == 4600i32
     assert discharging_noise.eta_minutes == -1i32
     assert discharging_noise.eta_kind == EtaKind.None
 

@@ -2282,6 +2282,50 @@ static void test_client_xpc_conversion(void) {
     clot_powerui_set_macos_major_override(0);
 }
 
+static void test_helper_status_resolution(void) {
+    // Bundle-level statuses win regardless of legacy status.
+    CHECK_INT(clot_pro_resolve_helper_status(
+                  CLOT_PRO_HELPER_STATUS_ENABLED,
+                  CLOT_PRO_HELPER_STATUS_NOT_FOUND),
+              CLOT_PRO_HELPER_STATUS_ENABLED);
+    CHECK_INT(clot_pro_resolve_helper_status(
+                  CLOT_PRO_HELPER_STATUS_ENABLED,
+                  CLOT_PRO_HELPER_STATUS_ENABLED),
+              CLOT_PRO_HELPER_STATUS_ENABLED);
+    CHECK_INT(clot_pro_resolve_helper_status(
+                  CLOT_PRO_HELPER_STATUS_REQUIRES_APPROVAL,
+                  CLOT_PRO_HELPER_STATUS_ENABLED),
+              CLOT_PRO_HELPER_STATUS_REQUIRES_APPROVAL);
+    CHECK_INT(clot_pro_resolve_helper_status(
+                  CLOT_PRO_HELPER_STATUS_NOT_REGISTERED,
+                  CLOT_PRO_HELPER_STATUS_ENABLED),
+              CLOT_PRO_HELPER_STATUS_NOT_REGISTERED);
+
+    // Legacy fallback only applies when the bundle reports NOT_FOUND.
+    CHECK_INT(clot_pro_resolve_helper_status(
+                  CLOT_PRO_HELPER_STATUS_NOT_FOUND,
+                  CLOT_PRO_HELPER_STATUS_ENABLED),
+              CLOT_PRO_HELPER_STATUS_ENABLED);
+    CHECK_INT(clot_pro_resolve_helper_status(
+                  CLOT_PRO_HELPER_STATUS_NOT_FOUND,
+                  CLOT_PRO_HELPER_STATUS_REQUIRES_APPROVAL),
+              CLOT_PRO_HELPER_STATUS_REQUIRES_APPROVAL);
+    CHECK_INT(clot_pro_resolve_helper_status(
+                  CLOT_PRO_HELPER_STATUS_NOT_FOUND,
+                  CLOT_PRO_HELPER_STATUS_NOT_FOUND),
+              CLOT_PRO_HELPER_STATUS_NOT_FOUND);
+    CHECK_INT(clot_pro_resolve_helper_status(
+                  CLOT_PRO_HELPER_STATUS_NOT_FOUND,
+                  CLOT_PRO_HELPER_STATUS_NOT_REGISTERED),
+              CLOT_PRO_HELPER_STATUS_NOT_FOUND);
+
+    // Unsupported bundle status is never upgraded by a legacy status.
+    CHECK_INT(clot_pro_resolve_helper_status(
+                  CLOT_PRO_HELPER_STATUS_UNSUPPORTED,
+                  CLOT_PRO_HELPER_STATUS_ENABLED),
+              CLOT_PRO_HELPER_STATUS_UNSUPPORTED);
+}
+
 int main(void) {
     @autoreleasepool {
         test_powerui_signatures();
@@ -2293,6 +2337,7 @@ int main(void) {
         test_m4_chie_only_tahoe_flow();
         test_tahoe_invalid_metadata_zero_writes();
         test_client_xpc_conversion();
+        test_helper_status_resolution();
     }
     printf("bridge tests: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

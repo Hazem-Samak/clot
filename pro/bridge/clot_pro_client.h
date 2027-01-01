@@ -91,6 +91,10 @@ void clot_pro_client_set_notification_handler(ClotProNotifyFn fn, void *ctx);
 // from a superseded connection must not invalidate the current connection.
 int clot_pro_xpc_generation_matches(uint64_t event_gen, uint64_t current_gen);
 
+// Resolves the bundle SMAppService daemon status with the legacy
+// LaunchDaemon status fallback used for local ad-hoc signed builds.
+int clot_pro_resolve_helper_status(int bundle_status, int legacy_status);
+
 // Converts a raw XPC message dictionary into `out`. Unsupported XPC value
 // types (data, array, dictionary, null, fd, date, uuid, ...) and invalid
 // UTF-8 strings are preserved as [NSNull null] rather than silently omitted,

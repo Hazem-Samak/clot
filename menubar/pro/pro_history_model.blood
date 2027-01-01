@@ -201,12 +201,14 @@ pub fn compute_power_flow(
     let adapter_mw = if external_power
         && is_known_metric(system_mw)
         && system_mw >= 0i32 {
-        let charge_mw = if is_known_metric(battery_mw) && battery_mw > 0i32 {
+        // Signed battery power: positive adds charging draw on the adapter,
+        // negative subtracts the battery's contribution to the system load.
+        let delta_mw = if is_known_metric(battery_mw) {
             battery_mw
         } else {
             0i32
         }
-        let sum: i64 = system_mw.to_i64() + charge_mw.to_i64()
+        let sum: i64 = system_mw.to_i64() + delta_mw.to_i64()
         let clamped = if sum < 0i64 {
             0i64
         } else if sum > HISTORY_ADAPTER_MAX_MW {

@@ -73,6 +73,10 @@ typedef struct {
     uint32_t corrupt_type_key;
     uint32_t corrupt_type_value;
     int fail_open;
+    int aclc_auto_readback_set;
+    uint8_t aclc_auto_readback_byte;
+    int fail_read_after_write_key_set;
+    uint32_t fail_read_after_write_key;
     int read_bytes_not_found_key_set;
     uint32_t read_bytes_not_found_key;
     int transport_fail_key_set;
@@ -171,6 +175,14 @@ static int fake_smc_call(void *ctx, uint32_t selector, const void *input,
         reply->result = 0x85;
         return 0;
     }
+    if (st->fail_read_after_write_key_set &&
+        request->key == st->fail_read_after_write_key &&
+        st->write_log_count > 0 &&
+        (request->data8 == CLOT_SMC_CMD_READ_KEY_INFO ||
+         request->data8 == CLOT_SMC_CMD_READ_BYTES)) {
+        reply->result = 0x85;
+        return 0;
+    }
     if (request->data8 == CLOT_SMC_CMD_READ_KEY_INFO) {
         reply->key_info.data_size = k->size;
         reply->key_info.data_type = k->type;
@@ -204,6 +216,11 @@ static int fake_smc_call(void *ctx, uint32_t selector, const void *input,
             return 0;
         }
         memcpy(k->bytes, request->bytes, k->size);
+        if (st->aclc_auto_readback_set &&
+            request->key == fake_key("ACLC") && k->size == 1 &&
+            k->bytes[0] == 0x00) {
+            k->bytes[0] = st->aclc_auto_readback_byte;
+        }
         if (st->corrupt_write_key_set &&
             request->key == st->corrupt_write_key && k->size > 0) {
             k->bytes[0] = (uint8_t)(k->bytes[0] ^ 0xFFu);
@@ -1138,6 +1155,114 @@ static void test_magsafe_led(void) {
     CHECK_INT(clot_smc_restore_all(&ctx), CLOT_SMC_OK);
     CHECK_INT(fake_smc_byte(&st, "ACLC"), 0x02);
     CHECK_INT(ctx.reset_count, 0);
+
+    // Auto readback accepts the active hardware LED state (Auto, Off, Green,
+    // Amber) that AppleSMC substitutes for 0x00, and rejects any other byte
+    // or a readback failure.
+    const uint8_t auto_states[] = {0x00, 0x01, 0x03, 0x04};
+    size_t ai = 0;
+    while (ai < sizeof(auto_states) / sizeof(auto_states[0])) {
+        FakeSmcState auto_st;
+        memset(&auto_st, 0, sizeof(auto_st));
+        fake_smc_add(&auto_st, "ACLC", 1, FAKE_TYPE_UI8, 0x03);
+        auto_st.aclc_auto_readback_set = 1;
+        auto_st.aclc_auto_readback_byte = auto_states[ai];
+        ClotSmcContext auto_ctx;
+        clot_smc_init(&auto_ctx, fake_smc_ops(&auto_st));
+        CHECK_INT(clot_smc_set_magsafe_led(&auto_ctx, CLOT_LED_AUTO),
+                  CLOT_SMC_OK);
+        CHECK_INT(fake_smc_byte(&auto_st, "ACLC"), auto_states[ai]);
+        CHECK_INT(auto_ctx.reset_count, 1);
+        CHECK_INT(auto_st.write_log_count, 1);
+        CHECK(auto_st.write_log[0] == fake_key("ACLC"));
+        ai += 1;
+    }
+
+    FakeSmcState auto_invalid;
+    memset(&auto_invalid, 0, sizeof(auto_invalid));
+    fake_smc_add(&auto_invalid, "ACLC", 1, FAKE_TYPE_UI8, 0x03);
+    auto_invalid.aclc_auto_readback_set = 1;
+    auto_invalid.aclc_auto_readback_byte = 0xFF;
+    ClotSmcContext invalid_ctx;
+    clot_smc_init(&invalid_ctx, fake_smc_ops(&auto_invalid));
+    CHECK_INT(clot_smc_set_magsafe_led(&invalid_ctx, CLOT_LED_AUTO),
+              CLOT_SMC_ERR_UNCERTAIN);
+    CHECK_INT(fake_smc_byte(&auto_invalid, "ACLC"), 0xFF);
+    CHECK_INT(invalid_ctx.reset_count, 1);
+
+    FakeSmcState auto_read_fail;
+    memset(&auto_read_fail, 0, sizeof(auto_read_fail));
+    fake_smc_add(&auto_read_fail, "ACLC", 1, FAKE_TYPE_UI8, 0x03);
+    auto_read_fail.fail_read_after_write_key_set = 1;
+    auto_read_fail.fail_read_after_write_key = fake_key("ACLC");
+    ClotSmcContext readfail_ctx;
+    clot_smc_init(&readfail_ctx, fake_smc_ops(&auto_read_fail));
+    CHECK_INT(clot_smc_set_magsafe_led(&readfail_ctx, CLOT_LED_AUTO),
+              CLOT_SMC_ERR_UNCERTAIN);
+    CHECK_INT(readfail_ctx.reset_count, 1);
+
+    // Explicit colors still require exact readback verification.
+    const int explicit_modes[] = {CLOT_LED_GREEN, CLOT_LED_AMBER,
+                                  CLOT_LED_OFF};
+    const uint8_t explicit_bytes[] = {0x03, 0x04, 0x01};
+    size_t ei = 0;
+    while (ei < sizeof(explicit_modes) / sizeof(explicit_modes[0])) {
+        FakeSmcState exact;
+        memset(&exact, 0, sizeof(exact));
+        fake_smc_add(&exact, "ACLC", 1, FAKE_TYPE_UI8, 0x00);
+        ClotSmcContext exact_ctx;
+        clot_smc_init(&exact_ctx, fake_smc_ops(&exact));
+        CHECK_INT(clot_smc_set_magsafe_led(&exact_ctx, explicit_modes[ei]),
+                  CLOT_SMC_OK);
+        CHECK_INT(fake_smc_byte(&exact, "ACLC"), explicit_bytes[ei]);
+
+        FakeSmcState mismatch;
+        memset(&mismatch, 0, sizeof(mismatch));
+        fake_smc_add(&mismatch, "ACLC", 1, FAKE_TYPE_UI8, 0x00);
+        mismatch.corrupt_write_key_set = 1;
+        mismatch.corrupt_write_key = fake_key("ACLC");
+        ClotSmcContext mismatch_ctx;
+        clot_smc_init(&mismatch_ctx, fake_smc_ops(&mismatch));
+        CHECK_INT(clot_smc_set_magsafe_led(&mismatch_ctx, explicit_modes[ei]),
+                  CLOT_SMC_ERR_UNCERTAIN);
+        CHECK_INT(mismatch_ctx.reset_count, 1);
+        ei += 1;
+    }
+
+    // Reset restores ACLC to system Auto (0x00) rather than the stale
+    // captured color, and accepts the active hardware readback AppleSMC
+    // reports (Amber 0x04 or Green 0x03).
+    const uint8_t reset_states[] = {0x04, 0x03};
+    size_t ri = 0;
+    while (ri < sizeof(reset_states) / sizeof(reset_states[0])) {
+        FakeSmcState reset_st;
+        memset(&reset_st, 0, sizeof(reset_st));
+        fake_smc_add(&reset_st, "ACLC", 1, FAKE_TYPE_UI8, 0x03);
+        ClotSmcContext reset_ctx;
+        clot_smc_init(&reset_ctx, fake_smc_ops(&reset_st));
+        CHECK_INT(clot_smc_set_magsafe_led(&reset_ctx, CLOT_LED_AMBER),
+                  CLOT_SMC_OK);
+        CHECK_INT(reset_ctx.reset_count, 1);
+        reset_st.aclc_auto_readback_set = 1;
+        reset_st.aclc_auto_readback_byte = reset_states[ri];
+        CHECK_INT(clot_smc_restore_all(&reset_ctx), CLOT_SMC_OK);
+        CHECK_INT(fake_smc_byte(&reset_st, "ACLC"), reset_states[ri]);
+        CHECK_INT(reset_ctx.reset_count, 0);
+        ri += 1;
+    }
+
+    FakeSmcState reset_invalid;
+    memset(&reset_invalid, 0, sizeof(reset_invalid));
+    fake_smc_add(&reset_invalid, "ACLC", 1, FAKE_TYPE_UI8, 0x03);
+    ClotSmcContext reset_invalid_ctx;
+    clot_smc_init(&reset_invalid_ctx, fake_smc_ops(&reset_invalid));
+    CHECK_INT(clot_smc_set_magsafe_led(&reset_invalid_ctx, CLOT_LED_GREEN),
+              CLOT_SMC_OK);
+    reset_invalid.aclc_auto_readback_set = 1;
+    reset_invalid.aclc_auto_readback_byte = 0xFF;
+    CHECK_INT(clot_smc_restore_all(&reset_invalid_ctx),
+              CLOT_SMC_ERR_RESTORE_FAILED);
+    CHECK_INT(reset_invalid_ctx.reset_count, 1);
 }
 
 static void test_preferences_driver(void) {
