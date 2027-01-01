@@ -40,7 +40,9 @@ charging reconciliation, discharge release and notification edge transitions;
 the Pro UI audit compiles `pro_services.m` and `pro_storage.m` with strict
 warnings and verifies the Basic/Pro unprivileged service boundary. The
 storage suite covers private directory and file permissions, atomic saves,
-external-change conflict detection, clear and fail-closed recovery markers.
+external-change conflict detection, clear, fail-closed recovery markers,
+Pro discharge-obligation markers, flock-serialized concurrent writers,
+injected parent-fsync rollback and damaged History byte preservation.
 
 Both Clot Basic and Clot Pro start in observation-only mode: the runtime
 performs no write until the user clicks **Enable Charge Control** or makes

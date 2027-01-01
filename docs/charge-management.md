@@ -21,7 +21,7 @@ to supervised verification.
 | Watch heat | Temperature display and everyday high-temperature alerts in both editions. Pro can pause charging and resume after cooldown; Basic is alert-only. | Live thermal pause and cooldown on Pro hardware. |
 | Discharge while plugged in | Clot Pro offers active **Discharge** and Automatic Discharge with a floor; Clot Basic has no helper-backed discharge backend. | Supervised discharge with safe floor, expiry and confirmed stop. |
 | Plan charging | Both editions support up to eight weekly schedule slots with set-limit, Top Up, Sailing, disable and restore actions; Pro adds Discharge. | Live schedule timing across sleep and missed starts. |
-| Recover an uncertain change | `recovery.pending` survives relaunch and suspends writes until you acknowledge recovery. | Supervised interruption and restart recovery on current editions. |
+| Recover an uncertain change | `recovery.pending` is written before any charging write and survives relaunch, suspending writes until you acknowledge recovery; Pro also persists `recovery.discharge.pending` for an unresolved SMC discharge release. | Supervised interruption and restart recovery on current editions. |
 
 Both editions keep the **History** tab, persistent local History, telemetry,
 appearance override, keyboard shortcuts and opt-in everyday notifications
@@ -96,23 +96,29 @@ is asleep. Only active control work requests battery refreshes.
 
 ## If a change is unconfirmed
 
-Before any charging write Clot latches `recovery.pending` in the edition’s
-Application Support folder. A partial or ambiguous write, readback
-mismatch storm, failed discharge release or startup with a leftover marker
-suspends automatic writes. The marker survives relaunch and **Clear
-History**; it is cleared only by explicit acknowledgment.
+Before any charging write Clot writes and verifies the durable
+`recovery.pending` marker in the edition’s Application Support folder. On
+Clot Pro, SMC discharge writes and discharge releases also write the companion
+`recovery.discharge.pending` obligation marker first. A partial or ambiguous
+write, readback mismatch storm, failed discharge release or startup with a
+leftover marker suspends automatic writes. The markers survive relaunch and
+**Clear History**; they are cleared only by explicit acknowledgment or a
+verified discharge release.
 
 1. Open **System Settings → Battery → Charging** and check the saved limit.
    If the pane is unavailable, open **System Settings → Battery** directly.
 2. Close any other copy or charge manager reviewing a change.
 3. In Clot choose **Resume Control** only after you have checked the setting.
-   Acknowledgment clears the persisted marker first and applies only when
-   that succeeds. If clearing fails, writes stay suspended.
+   Acknowledgment clears the persisted `recovery.pending` marker first and
+   applies only when that succeeds. If clearing fails, writes stay suspended.
+   Acknowledging returns Clot to observation-only mode and never writes,
+   retries or restores a limit; a later explicit control action is required to
+   resume writes. A pending Pro discharge-release obligation stays latched
+   until a verified helper release clears `recovery.discharge.pending`.
 
 Clot relies on your confirmation and cannot tell what you checked in macOS.
-Acknowledging never writes, retries or restores a limit. Avoid deleting the
-marker by hand or repeating an uncertain request. **Clear History** removes
-only `history.bin`, not `recovery.pending`.
+Avoid deleting the markers by hand or repeating an uncertain request.
+**Clear History** removes only `history.bin`, not the recovery markers.
 
 ## Clot Basic and Clot Pro backend resolution
 
@@ -188,9 +194,12 @@ Presentation-only actions such as menu-bar style, appearance,
 notifications, Launch at Login, CSV export, Clear History and popover
 visibility skip charging reconciliation; control and refresh actions always
 take a fresh observation first. `history.bin` uses a private 0700 folder and
-0600 file with checked atomic saves and external-change detection. When a
-conflict pauses auto-save, **Clear History** deletes `history.bin` and
-resumes saving; `recovery.pending` remains until recovery is acknowledged.
+0600 file with checked atomic saves, advisory `flock` serialization between
+cooperating Clot writers and external-change detection. A missing file starts
+clean with auto-save enabled; an unreadable, damaged or unsupported file is
+preserved byte-for-byte and pauses auto-save with a persistent History
+warning until **Clear History** deletes `history.bin` and resumes saving. The
+recovery markers remain until recovery is acknowledged or released.
 
 ## Checking a registration
 

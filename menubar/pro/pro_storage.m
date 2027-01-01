@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/stdio.h>
 #include <sys/types.h>
@@ -37,11 +38,13 @@
 
 static const char kHistoryName[] = "history.bin";
 static const char kRecoveryName[] = "recovery.pending";
+static const char kRecoveryDischargeName[] = "recovery.discharge.pending";
+static const char kStorageLockName[] = ".storage.lock";
 
-// Optional test seam (absolute path). When set, the app directory is exactly
-// this directory; otherwise it is resolved once under Application Support.
+// Optional test seams: absolute app directory and injected dir-fsync failure.
 static char g_test_dir[PATH_MAX];
 static bool g_test_dir_set = false;
+static int32_t g_test_fail_dir_fsync = 0;
 
 static char g_history_path[PATH_MAX];
 static bool g_history_path_resolved = false;
@@ -218,6 +221,18 @@ static bool storage_resolve_app_dir(char *out, size_t cap) {
     }
 }
 
+void clot_pro_storage_set_test_fail_dir_fsync(int32_t fail) {
+    g_test_fail_dir_fsync = fail;
+}
+
+static int storage_fsync_dir(int fd) {
+    if (g_test_fail_dir_fsync != 0) {
+        errno = EIO;
+        return -1;
+    }
+    return fsync(fd);
+}
+
 void clot_pro_storage_set_test_dir(const char *dir) {
     g_history_path_resolved = false;
     g_history_path[0] = '\0';
@@ -315,6 +330,52 @@ static int storage_open_app_directory(const char *appdir, bool create) {
         if (storage_ensure_directory(copy) != CLOT_PRO_STORAGE_OK) return -1;
     }
     return open(appdir, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+}
+
+// Serialize cooperating Clot writers with an exclusive advisory flock on the
+// private .storage.lock entry inside the hardened app directory. The lock file
+// itself is opened O_NOFOLLOW and verified regular, single-linked, 0600 and
+// owned by the app-directory owner before use. Returns the locked fd or -1.
+static int storage_acquire_lock(int dirfd) {
+    if (dirfd < 0) return -1;
+    int fd = -1;
+    for (unsigned attempt = 0; attempt < 16u; attempt++) {
+        fd = openat(dirfd, kStorageLockName,
+                    O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (fd >= 0) break;
+        // A freshly created sibling lock file can briefly report ENOENT on
+        // macOS while another process is publishing the directory entry.
+        if (errno != ENOENT && errno != EINTR) break;
+        usleep(1000);
+    }
+    if (fd < 0) return -1;
+    if (fchmod(fd, 0600) != 0) {
+        (void)close(fd);
+        return -1;
+    }
+    struct stat status;
+    struct stat parent;
+    if (fstat(fd, &status) != 0 || fstat(dirfd, &parent) != 0 ||
+        !S_ISREG(status.st_mode) || status.st_uid != parent.st_uid ||
+        status.st_nlink != 1 ||
+        (status.st_mode & (mode_t)07777) != (mode_t)0600) {
+        (void)close(fd);
+        errno = EPERM;
+        return -1;
+    }
+    while (flock(fd, LOCK_EX) != 0) {
+        if (errno == EINTR) continue;
+        (void)close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static void storage_release_lock(int lockfd) {
+    if (lockfd >= 0) {
+        (void)flock(lockfd, LOCK_UN);
+        (void)close(lockfd);
+    }
 }
 
 static int64_t storage_verify_baseline(int parentfd, const char *base,
@@ -549,7 +610,7 @@ static int64_t storage_publish_bytes(int parentfd, const char *path, size_t pref
     if (outPublishedStatus != NULL && havePublishedStatus) {
         *outPublishedStatus = publishedStatus;
     }
-    (void)fsync(parentfd);
+    (void)storage_fsync_dir(parentfd);
     return CLOT_PRO_STORAGE_OK;
 
 cleanup:
@@ -588,8 +649,15 @@ int64_t clot_pro_history_save_checked(const char *path, const uint8_t *bytes, si
         }
     }
 
+    int lockfd = storage_acquire_lock(parentfd);
+    if (lockfd < 0) {
+        (void)close(parentfd);
+        return CLOT_PRO_STORAGE_ERR_WRITE;
+    }
+
     int64_t verified = storage_verify_baseline(parentfd, dest.base, &expected);
     if (verified != CLOT_PRO_STORAGE_OK) {
+        storage_release_lock(lockfd);
         (void)close(parentfd);
         return verified;
     }
@@ -599,10 +667,12 @@ int64_t clot_pro_history_save_checked(const char *path, const uint8_t *bytes, si
     int64_t result = storage_publish_bytes(parentfd, path, dest.prefixLength,
                                            dest.base, dest.baseLength,
                                            bytes, len, &expected, &publishedStatus);
+    if (result == CLOT_PRO_STORAGE_OK) {
+        storage_track_set_present(path, &publishedStatus);
+    }
+    storage_release_lock(lockfd);
     (void)close(parentfd);
-    if (result != CLOT_PRO_STORAGE_OK) return result;
-    storage_track_set_present(path, &publishedStatus);
-    return CLOT_PRO_STORAGE_OK;
+    return result;
 }
 
 int64_t clot_pro_history_clear(const char *path) {
@@ -623,10 +693,16 @@ int64_t clot_pro_history_clear(const char *path) {
         }
         return CLOT_PRO_STORAGE_ERR_CLEAR;
     }
+    int lockfd = storage_acquire_lock(parentfd);
+    if (lockfd < 0) {
+        (void)close(parentfd);
+        return CLOT_PRO_STORAGE_ERR_CLEAR;
+    }
     int64_t result = CLOT_PRO_STORAGE_OK;
     if (unlinkat(parentfd, base, 0) != 0 && errno != ENOENT) {
         result = CLOT_PRO_STORAGE_ERR_CLEAR;
     }
+    storage_release_lock(lockfd);
     (void)close(parentfd);
     if (result == CLOT_PRO_STORAGE_OK) {
         storage_track_set_missing(path);
@@ -655,7 +731,7 @@ static bool storage_marker_valid(int dirfd, const struct stat *status) {
         status->st_size == 0;
 }
 
-int32_t clot_pro_recovery_is_pending(void) {
+static int32_t storage_marker_is_pending_named(const char *name) {
     char appdir[PATH_MAX];
     if (!storage_resolve_app_dir(appdir, sizeof(appdir))) return 1;
     int dirfd = storage_open_app_directory(appdir, false);
@@ -663,36 +739,35 @@ int32_t clot_pro_recovery_is_pending(void) {
         return errno == ENOENT ? 0 : 1;
     }
     struct stat status;
-    bool absent = fstatat(dirfd, kRecoveryName, &status, AT_SYMLINK_NOFOLLOW) != 0 &&
+    bool absent = fstatat(dirfd, name, &status, AT_SYMLINK_NOFOLLOW) != 0 &&
         errno == ENOENT;
     bool close_failed = close(dirfd) != 0;
     return (absent && !close_failed) ? 0 : 1;
 }
 
-int32_t clot_pro_recovery_mark(void) {
-    char appdir[PATH_MAX];
-    if (!storage_resolve_app_dir(appdir, sizeof(appdir))) return -1;
-    int dirfd = storage_open_app_directory(appdir, true);
-    if (dirfd < 0) return -6;
+static int32_t storage_marker_mark_named(int dirfd, const char *name) {
+    if (dirfd < 0 || name == NULL) return -1;
+    int lockfd = storage_acquire_lock(dirfd);
+    if (lockfd < 0) return -7;
 
     int32_t result = -7;
     struct stat existing;
-    if (fstatat(dirfd, kRecoveryName, &existing, AT_SYMLINK_NOFOLLOW) == 0) {
+    if (fstatat(dirfd, name, &existing, AT_SYMLINK_NOFOLLOW) == 0) {
         if (!storage_marker_valid(dirfd, &existing)) goto done;
-        if (fsync(dirfd) != 0) goto done;
+        if (storage_fsync_dir(dirfd) != 0) goto done;
         result = 0;
         goto done;
     } else if (errno != ENOENT) {
         goto done;
     }
 
-    int fd = openat(dirfd, kRecoveryName,
+    int fd = openat(dirfd, name,
                     O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) {
         if (errno == EEXIST) {
             struct stat raced;
-            if (fstatat(dirfd, kRecoveryName, &raced, AT_SYMLINK_NOFOLLOW) == 0 &&
-                storage_marker_valid(dirfd, &raced) && fsync(dirfd) == 0) {
+            if (fstatat(dirfd, name, &raced, AT_SYMLINK_NOFOLLOW) == 0 &&
+                storage_marker_valid(dirfd, &raced) && storage_fsync_dir(dirfd) == 0) {
                 result = 0;
             }
         }
@@ -705,23 +780,97 @@ int32_t clot_pro_recovery_mark(void) {
     if (close(fd) != 0) ok = false;
     if (ok) {
         struct stat created;
-        if (fstatat(dirfd, kRecoveryName, &created, AT_SYMLINK_NOFOLLOW) != 0 ||
+        if (fstatat(dirfd, name, &created, AT_SYMLINK_NOFOLLOW) != 0 ||
             !storage_marker_valid(dirfd, &created)) {
             ok = false;
         }
     }
-    if (ok && fsync(dirfd) != 0) ok = false;
+    if (ok && storage_fsync_dir(dirfd) != 0) ok = false;
     if (ok) {
         result = 0;
     } else {
         struct stat cleanup;
-        if (fstatat(dirfd, kRecoveryName, &cleanup, AT_SYMLINK_NOFOLLOW) == 0 &&
+        if (fstatat(dirfd, name, &cleanup, AT_SYMLINK_NOFOLLOW) == 0 &&
             S_ISREG(cleanup.st_mode)) {
-            (void)unlinkat(dirfd, kRecoveryName, 0);
+            (void)unlinkat(dirfd, name, 0);
         }
     }
 
 done:
+    storage_release_lock(lockfd);
+    return result;
+}
+
+// Recreate a hardened zero-byte 0600 marker before releasing the storage lock
+// after a failed post-unlink parent fsync. The caller already verified the
+// marker existed, so a plain O_EXCL create is sufficient for restart visibility.
+static bool storage_marker_restore_named(int dirfd, const char *name) {
+    int fd = openat(dirfd, name,
+                    O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) {
+        if (errno != EEXIST) return false;
+        struct stat existing;
+        if (fstatat(dirfd, name, &existing, AT_SYMLINK_NOFOLLOW) != 0) return false;
+        return storage_marker_valid(dirfd, &existing);
+    }
+    bool ok = true;
+    if (fchmod(fd, 0600) != 0) ok = false;
+    (void)fsync(fd);
+    if (close(fd) != 0) ok = false;
+    if (!ok) return false;
+    struct stat created;
+    if (fstatat(dirfd, name, &created, AT_SYMLINK_NOFOLLOW) != 0) return false;
+    return storage_marker_valid(dirfd, &created);
+}
+
+static int32_t storage_marker_clear_named(int dirfd, const char *name) {
+    if (dirfd < 0 || name == NULL) return -9;
+    int lockfd = storage_acquire_lock(dirfd);
+    if (lockfd < 0) return -9;
+
+    int32_t result = -9;
+    int fd = openat(dirfd, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) {
+        if (errno == ENOENT) result = 0;
+        goto done;
+    }
+    struct stat opened;
+    struct stat named;
+    bool valid = fstat(fd, &opened) == 0 && storage_marker_valid(dirfd, &opened);
+    if (valid) {
+        if (fstatat(dirfd, name, &named, AT_SYMLINK_NOFOLLOW) != 0 ||
+            named.st_dev != opened.st_dev || named.st_ino != opened.st_ino ||
+            !storage_marker_valid(dirfd, &named)) {
+            valid = false;
+        }
+    }
+    if (close(fd) != 0) valid = false;
+    if (!valid) goto done;
+    if (unlinkat(dirfd, name, 0) != 0 && errno != ENOENT) goto done;
+    if (storage_fsync_dir(dirfd) != 0) {
+        // Fail closed: recreate the pending marker before releasing the lock so
+        // a restart still observes the recovery obligation.
+        bool restored = storage_marker_restore_named(dirfd, name);
+        if (!restored) goto done;
+        goto done;
+    }
+    result = 0;
+
+done:
+    storage_release_lock(lockfd);
+    return result;
+}
+
+int32_t clot_pro_recovery_is_pending(void) {
+    return storage_marker_is_pending_named(kRecoveryName);
+}
+
+int32_t clot_pro_recovery_mark(void) {
+    char appdir[PATH_MAX];
+    if (!storage_resolve_app_dir(appdir, sizeof(appdir))) return -1;
+    int dirfd = storage_open_app_directory(appdir, true);
+    if (dirfd < 0) return -6;
+    int32_t result = storage_marker_mark_named(dirfd, kRecoveryName);
     (void)close(dirfd);
     return result;
 }
@@ -733,22 +882,33 @@ int32_t clot_pro_recovery_clear(void) {
     if (dirfd < 0) {
         return errno == ENOENT ? 0 : -9;
     }
+    int32_t result = storage_marker_clear_named(dirfd, kRecoveryName);
+    (void)close(dirfd);
+    return result;
+}
 
-    int32_t result = -9;
-    int fd = openat(dirfd, kRecoveryName, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-    if (fd < 0) {
-        if (errno == ENOENT) result = 0;
-        goto done;
+int32_t clot_pro_recovery_discharge_is_pending(void) {
+    return storage_marker_is_pending_named(kRecoveryDischargeName);
+}
+
+int32_t clot_pro_recovery_discharge_mark(void) {
+    char appdir[PATH_MAX];
+    if (!storage_resolve_app_dir(appdir, sizeof(appdir))) return -1;
+    int dirfd = storage_open_app_directory(appdir, true);
+    if (dirfd < 0) return -6;
+    int32_t result = storage_marker_mark_named(dirfd, kRecoveryDischargeName);
+    (void)close(dirfd);
+    return result;
+}
+
+int32_t clot_pro_recovery_discharge_clear(void) {
+    char appdir[PATH_MAX];
+    if (!storage_resolve_app_dir(appdir, sizeof(appdir))) return -1;
+    int dirfd = storage_open_app_directory(appdir, false);
+    if (dirfd < 0) {
+        return errno == ENOENT ? 0 : -9;
     }
-    struct stat status;
-    bool valid = fstat(fd, &status) == 0 && storage_marker_valid(dirfd, &status);
-    if (close(fd) != 0) valid = false;
-    if (!valid) goto done;
-    if (unlinkat(dirfd, kRecoveryName, 0) != 0 && errno != ENOENT) goto done;
-    if (fsync(dirfd) != 0) goto done;
-    result = 0;
-
-done:
+    int32_t result = storage_marker_clear_named(dirfd, kRecoveryDischargeName);
     (void)close(dirfd);
     return result;
 }

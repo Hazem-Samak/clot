@@ -1506,6 +1506,59 @@ static void test_service_feedback_and_async_export(void) {
     clot_export_install_ops(NULL);
 }
 
+static void check_text_fits(NSView *view, NSString *path);
+
+static void test_history_persistence_feedback_precedence(void) {
+    for (int pro = 0; pro <= 1; pro++) {
+        clot_pro_ui_init(pro);
+        clot_pro_ui_set_action_handler(test_action_handler);
+        clot_pro_ui_set_schedule_handler(test_schedule_handler);
+        if (pro) push_pro_state(); else push_basic_state();
+        check(clot_pro_ui_test_build_views() == 1, @"persistence precedence build views");
+        g_selected_tab = 4;
+        apply_tab_visibility();
+        NSString *edition = pro ? @"pro" : @"basic";
+        NSTextField *label = g_export_feedback_label;
+        const char *warning = "History changed on disk — auto-save paused. Clear History to resume.";
+
+        clot_pro_ui_set_service_feedback(CLOT_UI_FEEDBACK_HISTORY_SAVE, 0, warning);
+        check([label.stringValue isEqualToString:[NSString stringWithUTF8String:warning]],
+              [edition stringByAppendingString:@"/persistence conflict warning visible"]);
+        check([label.textColor isEqual:clot_alert_text_color()],
+              [edition stringByAppendingString:@"/persistence warning alert color"]);
+
+        // CSV export success/cancel and export errors must never hide a paused
+        // History persistence warning.
+        clot_pro_ui_set_service_feedback(CLOT_UI_FEEDBACK_EXPORT_CSV, 1, "History exported");
+        check([label.stringValue containsString:@"auto-save paused"] &&
+              [label.textColor isEqual:clot_alert_text_color()],
+              [edition stringByAppendingString:@"/export success preserves persistence warning"]);
+        clot_pro_ui_set_service_feedback(CLOT_UI_FEEDBACK_EXPORT_CSV, 1, "Export cancelled");
+        check([label.stringValue containsString:@"auto-save paused"] &&
+              [label.textColor isEqual:clot_alert_text_color()],
+              [edition stringByAppendingString:@"/export cancel preserves persistence warning"]);
+        // A full UI refresh recomputes the combined state without dropping it.
+        check(clot_pro_ui_test_build_views() == 1, [edition stringByAppendingString:@"/refresh build views"]);
+        check([label.stringValue containsString:@"auto-save paused"] &&
+              !label.hidden &&
+              [label.textColor isEqual:clot_alert_text_color()],
+              [edition stringByAppendingString:@"/persistence warning survives UI refresh"]);
+        check_text_fits(g_tab_views[4],
+                        [edition stringByAppendingString:@"/history/persistence-warning"]);
+        check_all_layout([edition stringByAppendingString:@"/history-persistence-warning"]);
+        check_visible_overlaps(g_tab_views[4],
+                               [edition stringByAppendingString:@"/history-persistence-warning"]);
+
+        // Only an explicit HISTORY_SAVE success clears the persistence warning.
+        clot_pro_ui_set_service_feedback(CLOT_UI_FEEDBACK_HISTORY_SAVE, 1, "Local history only");
+        check(![label.stringValue containsString:@"auto-save paused"],
+              [edition stringByAppendingString:@"/persistence warning cleared by explicit ok"]);
+        check([label.textColor isEqual:clot_text_secondary_color()],
+              [edition stringByAppendingString:@"/persistence cleared uses secondary color"]);
+        clot_pro_ui_teardown();
+    }
+}
+
 static void test_visual_layout_regressions(void) {
     // Lazy popover creation must immediately refresh telemetry, layout and edition UI.
     clot_pro_ui_init(0);
@@ -2653,6 +2706,7 @@ int main(void) {
         test_preferences_and_history();
         test_custom_views_render();
         test_service_feedback_and_async_export();
+        test_history_persistence_feedback_precedence();
         test_visual_layout_regressions();
         test_hero_geometry_and_contrast();
         test_holding_evidence_and_eta();

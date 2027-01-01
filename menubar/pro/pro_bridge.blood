@@ -32,6 +32,14 @@ pub const MODE_DEFERRED_APPLE_CAL: i32 = 8
 pub const MODE_OBSERVING: i32 = 9
 pub const MODE_SUSPENDED: i32 = 10
 
+// History load classifications returned by runtime_load_history.
+pub const HISTORY_LOAD_OK: i32 = 0
+pub const HISTORY_LOAD_RESTORED: i32 = 1
+pub const HISTORY_LOAD_UNREADABLE: i32 = 2
+pub const HISTORY_LOAD_DAMAGED: i32 = 3
+// Mirrors CLOT_PRO_STORAGE_READ_MISSING in pro_storage.h.
+priv const RUNTIME_STORAGE_READ_MISSING: i64 = -20i64
+
 pub const BACKEND_NONE: i32 = 0
 pub const BACKEND_POWERUI: i32 = 1
 pub const BACKEND_GOLDENGATE: i32 = 2
@@ -427,6 +435,7 @@ pub fn ui_action_needs_reconcile(action: UiAction) -> bool {
         | UiAction.PopoverVisibility(_)
         | UiAction.SetAppearance(_)
         | UiAction.OpenLoginItems
+        | UiAction.AcknowledgeRecovery
         | UiAction.Quit => false,
         UiAction.SetLimit(_)
         | UiAction.ToggleTopUp
@@ -445,7 +454,6 @@ pub fn ui_action_needs_reconcile(action: UiAction) -> bool {
         | UiAction.Helper
         | UiAction.Refresh
         | UiAction.AuthorizeControl
-        | UiAction.AcknowledgeRecovery
         | UiAction.ReconnectHelper => true,
     }
 }
@@ -1125,6 +1133,7 @@ pub struct RuntimeState {
     pub schedule_sailing_delta_override: Option<u8>,
     pub history: clot_pro.HistoryLog,
     pub history_save_paused: bool,
+    pub recovery_ack_required: bool,
     pub login_item_status: i32,
     pub login_item_pending: Option<bool>,
     pub notify_auth_status: i32,
@@ -1208,6 +1217,7 @@ pub fn runtime_new(
         schedule_sailing_delta_override: .None,
         history: clot_pro.history_new(),
         history_save_paused: false,
+        recovery_ack_required: false,
         login_item_status: 0i32,
         login_item_pending: .None,
         notify_auth_status: 0i32,
@@ -1383,7 +1393,24 @@ pub fn runtime_apply_action(
             clear_write_tracking(mut state)
         },
         UiAction.AcknowledgeRecovery => {
-            state.pending_event = clot_engine.EngineEvent.AcknowledgeRecovery
+            // Acknowledging recovery only clears the suspension latches. It
+            // never authorizes control and never queues a step, so no write,
+            // retry or restore can be issued by the acknowledgment itself.
+            state.engine.writes_suspended_uncertain = false
+            state.engine.mismatch_storm_suspended = false
+            state.engine.mismatch_storm_alert = false
+            state.engine.state_mismatches = 0u32
+            state.engine.charging_mismatches = 0u32
+            state.engine.mismatch_window_start_s = .None
+            state.engine.reexecute_requested = false
+            state.engine.control_authorized = false
+            state.recovery_ack_required = false
+            state.pending_event = clot_engine.EngineEvent.None
+            state.pending_intent = .None
+            state.pending_resolution = .None
+            state.last_mismatch_storm = false
+            state.last_deferred =
+                .Some(clot_engine.DeferredReason.AwaitingAuthorization)
             state.attempts = clot_engine.BackendAttemptTable.succeed_all()
             clear_write_tracking(mut state)
         },
@@ -1531,10 +1558,28 @@ pub fn runtime_sync_probe_observed_limit(
     }
 }
 
+pub fn runtime_recovery_latched(state: RuntimeState) -> bool {
+    state.engine.writes_suspended_uncertain
+        || state.engine.mismatch_storm_suspended
+        || state.recovery_ack_required
+}
+
+/// Control has been explicitly authorized and no recovery suspension latch is
+/// active. A pending SMC discharge release may still block ordinary writes.
+pub fn runtime_control_unlocked(state: RuntimeState) -> bool {
+    state.engine.control_authorized && !runtime_recovery_latched(state)
+}
+
 pub fn runtime_writes_allowed(state: RuntimeState) -> bool {
-    state.engine.control_authorized
-        && !state.engine.writes_suspended_uncertain
-        && !state.engine.mismatch_storm_suspended
+    runtime_control_unlocked(state) && !state.release_discharge_pending
+}
+
+pub fn runtime_mode_code(state: RuntimeState) -> i32 {
+    if runtime_recovery_latched(state) {
+        MODE_SUSPENDED
+    } else {
+        mode_code_for(state.last_mode, state.last_deferred)
+    }
 }
 
 pub fn runtime_control_authorized(state: RuntimeState) -> bool {
@@ -1708,11 +1753,18 @@ pub fn runtime_pending_release_discharge(state: RuntimeState) -> bool {
     state.release_discharge_pending
 }
 
-/// C3b: a pending discharge release may only be submitted while ordinary
-/// writes are allowed. A failed release suspends writes, so automatic ticks
-/// must not resubmit it until recovery is explicitly acknowledged.
+/// C3b: a pending discharge release may only be submitted after explicit
+/// control authorization and while no recovery latch is active. Ordinary
+/// writes stay blocked until the release is verified and its marker cleared.
 pub fn runtime_should_attempt_release(state: RuntimeState) -> bool {
-    state.release_discharge_pending && runtime_writes_allowed(state)
+    state.release_discharge_pending && runtime_control_unlocked(state)
+}
+
+/// Pro discharge release requires a connected helper. While the helper is
+/// unavailable the obligation is preserved and conflicting writes stay blocked
+/// without consuming the acknowledgment latch.
+pub fn runtime_release_helper_ready(state: RuntimeState) -> bool {
+    state.edition != clot_engine.Edition.Pro || state.caps.helper_connected
 }
 
 pub fn runtime_take_release_discharge(mut state: RuntimeState) -> bool {
@@ -1738,6 +1790,123 @@ pub fn runtime_note_uncertain_write(mut state: RuntimeState) {
     state.last_write = .None
     state.last_write_ok = false
     state.last_deferred = .Some(clot_engine.DeferredReason.UncertainWriteRecovery)
+}
+
+priv fn runtime_is_smc_backend(kind: clot_engine.BackendKind) -> bool {
+    kind == clot_engine.BackendKind.GoldenGateSMC
+        || kind == clot_engine.BackendKind.TahoeSMC
+}
+
+/// True when this pending write requires the Pro SMC discharge-release
+/// obligation marker in addition to the transient recovery marker.
+pub fn runtime_write_needs_discharge_marker(
+    state: RuntimeState,
+    write: PendingWrite,
+) -> bool {
+    if state.edition != clot_engine.Edition.Pro {
+        return false
+    }
+    if !runtime_is_smc_backend(write.backend) {
+        return false
+    }
+    match write.intent {
+        .Discharge { target: _ } => true,
+        _ => false,
+    }
+}
+
+pub fn runtime_release_needs_discharge_marker(state: RuntimeState) -> bool {
+    state.edition == clot_engine.Edition.Pro
+}
+
+/// Write-ahead preflight gate. Both the transient recovery marker and, for
+/// Pro SMC discharge writes, the discharge-obligation marker must be durable
+/// before any backend mutation. Any failure refuses the write and latches
+/// uncertain recovery.
+pub fn runtime_begin_write(
+    mut state: RuntimeState,
+    write: PendingWrite,
+    marker_ok: bool,
+    discharge_marker_ok: bool,
+) -> bool {
+    let needs_discharge = runtime_write_needs_discharge_marker(state, write)
+    if !marker_ok || (needs_discharge && !discharge_marker_ok) {
+        runtime_note_uncertain_write(mut state)
+        return false
+    }
+    true
+}
+
+pub fn runtime_begin_release(
+    mut state: RuntimeState,
+    marker_ok: bool,
+    discharge_marker_ok: bool,
+) -> bool {
+    let needs_discharge = runtime_release_needs_discharge_marker(state)
+    if !marker_ok || (needs_discharge && !discharge_marker_ok) {
+        runtime_note_uncertain_write(mut state)
+        return false
+    }
+    true
+}
+
+/// An uncertain backend reply or an already-latched recovery suspension keeps
+/// the persisted marker on disk. Only confirmed non-uncertain outcomes may
+/// clear the transient pre-write marker.
+pub fn runtime_write_marker_clearable(state: RuntimeState, backend_rc: i32) -> bool {
+    if backend_rc == -20i32 || backend_rc == -21i32 || backend_rc == -22i32 {
+        return false
+    }
+    !runtime_recovery_latched(state)
+}
+
+pub fn runtime_write_marker_result(
+    mut state: RuntimeState,
+    backend_rc: i32,
+    clear_ok: bool,
+) -> bool {
+    if backend_rc == -20i32 || backend_rc == -21i32 || backend_rc == -22i32 {
+        return false
+    }
+    if runtime_recovery_latched(state) {
+        return false
+    }
+    if !clear_ok {
+        runtime_note_uncertain_write(mut state)
+        return false
+    }
+    true
+}
+
+pub fn runtime_release_result(
+    mut state: RuntimeState,
+    release_rc: i32,
+    discharge_clear_ok: bool,
+    marker_clear_ok: bool,
+) -> bool {
+    if release_rc < 0i32 {
+        runtime_note_uncertain_write(mut state)
+        return false
+    }
+    if runtime_release_needs_discharge_marker(state) && !discharge_clear_ok {
+        runtime_note_uncertain_write(mut state)
+        return false
+    }
+    if !marker_clear_ok {
+        runtime_note_uncertain_write(mut state)
+        return false
+    }
+    runtime_note_discharge_released(mut state)
+    true
+}
+
+pub fn runtime_has_discharge_obligation(state: RuntimeState) -> bool {
+    if state.edition != clot_engine.Edition.Pro {
+        return false
+    }
+    state.release_discharge_pending
+        || state.engine.active_discharge_backend.is_some()
+        || state.engine.uncertain_discharge_backend.is_some()
 }
 
 pub fn runtime_keep_awake(state: RuntimeState) -> bool {
@@ -1812,8 +1981,7 @@ pub fn runtime_step(
     // H12: a transient helper restart must not permanently blacklist a
     // backend. Retry the full ordered backend set on each new step, except
     // while writes are suspended (or when explicitly acknowledging recovery).
-    let suspended = state.engine.writes_suspended_uncertain
-        || state.engine.mismatch_storm_suspended
+    let suspended = runtime_recovery_latched(state)
     if !suspended || state.pending_event == clot_engine.EngineEvent.AcknowledgeRecovery {
         state.attempts = clot_engine.BackendAttemptTable.succeed_all()
     }
@@ -1943,8 +2111,15 @@ pub fn runtime_step(
     let out_config = outcome.config
     let out_engine = outcome.engine.clone()
     let previous_mode = state.last_mode
+    let had_storm = state.engine.mismatch_storm_suspended
 
     state.engine = out_engine
+    // A mismatch storm stays latched in the runtime until an explicit
+    // acknowledgment, even when an agreeing observation clears the engine's
+    // transient mismatch_storm_suspended flag.
+    if had_storm || out_storm || state.engine.mismatch_storm_suspended {
+        state.recovery_ack_required = true
+    }
     state.config = out_config
     // H9: scheduled overrides stay in memory for this session only. They never
     // overwrite the user's persisted settings preference.
@@ -2089,6 +2264,27 @@ pub fn runtime_step(
         },
     }
     state.release_discharge_pending = state.release_discharge_pending || release_discharge
+    if runtime_recovery_latched(state) || state.release_discharge_pending {
+        // No charge/hold write may be emitted while recovery is latched or
+        // while a Pro SMC discharge-release obligation must be verified first.
+        pending = .None
+    }
+    if runtime_recovery_latched(state) {
+        state.pending_intent = .None
+        state.pending_resolution = .None
+        if state.last_deferred.is_none()
+            || state.last_deferred
+                == .Some(clot_engine.DeferredReason.AwaitingAuthorization)
+        {
+            if state.engine.writes_suspended_uncertain {
+                state.last_deferred =
+                    .Some(clot_engine.DeferredReason.UncertainWriteRecovery)
+            } else if state.recovery_ack_required || state.engine.mismatch_storm_suspended {
+                state.last_deferred =
+                    .Some(clot_engine.DeferredReason.MismatchStormPaused)
+            }
+        }
+    }
     StepResult {
         pending,
         fired: fired_count,
@@ -2416,7 +2612,7 @@ pub fn engine_telemetry(state: RuntimeState) -> EngineTelemetry {
         0i32
     }
     EngineTelemetry {
-        mode: mode_code_for(state.last_mode, state.last_deferred),
+        mode: runtime_mode_code(state),
         backend: backend_code(state.active_backend),
         macos_major: state.caps.macos_major.to_i32(),
         effective_limit: effective.to_i32(),
@@ -2605,7 +2801,7 @@ pub fn runtime_record_sample_event(
     temp_centi_c: i32,
     external_power: bool,
 ) -> bool {
-    let mode = mode_code_for(state.last_mode, state.last_deferred)
+    let mode = runtime_mode_code(state)
     let sample = clot_pro.HistorySample {
         timestamp_s: now_s,
         soc,
@@ -2650,6 +2846,40 @@ pub fn runtime_history_save_paused(state: RuntimeState) -> bool {
     state.history_save_paused
 }
 
+pub fn runtime_history_should_save(state: RuntimeState) -> bool {
+    !state.history_save_paused
+}
+
+/// Pure history load decision shared by the native surface and offline tests.
+/// Only a positively missing entry (-20) starts clean with auto-save enabled.
+/// Any other read failure pauses saving; a present file whose codec decode
+/// fails is preserved untouched and also pauses saving until explicit Clear
+/// History resets the stored file through the storage bridge.
+pub fn runtime_load_history(
+    mut state: RuntimeState,
+    read_rc: i64,
+    bytes: [u8],
+    now_s: u64,
+) -> i32 {
+    if read_rc == RUNTIME_STORAGE_READ_MISSING {
+        return HISTORY_LOAD_OK
+    }
+    if read_rc < 0i64 {
+        runtime_pause_history_save(mut state)
+        return HISTORY_LOAD_UNREADABLE
+    }
+    match clot_pro.history_decode_pruned(bytes, now_s) {
+        .Some(log) => {
+            runtime_set_history(mut state, log)
+            HISTORY_LOAD_RESTORED
+        },
+        .None => {
+            runtime_pause_history_save(mut state)
+            HISTORY_LOAD_DAMAGED
+        },
+    }
+}
+
 pub fn runtime_pause_history_save(mut state: RuntimeState) {
     state.history_save_paused = true
 }
@@ -2660,10 +2890,13 @@ pub fn runtime_resume_history_save(mut state: RuntimeState) {
 
 /// Restart-surviving recovery initialization: a pending marker latches the
 /// uncertain-write suspension before any charging step runs so no write can be
-/// issued until the user explicitly acknowledges recovery.
+/// issued until the user explicitly acknowledges recovery. Authorization always
+/// stays false (observation-only) across this restore.
 pub fn runtime_restore_recovery_latch(mut state: RuntimeState) {
-    state.engine.control_authorized = true
+    state.engine.control_authorized = false
     state.engine.writes_suspended_uncertain = true
+    state.recovery_ack_required = true
+    state.pending_event = clot_engine.EngineEvent.None
     state.pending_intent = .None
     state.pending_resolution = .None
     state.last_write = .None
@@ -2671,12 +2904,30 @@ pub fn runtime_restore_recovery_latch(mut state: RuntimeState) {
     state.last_deferred = .Some(clot_engine.DeferredReason.UncertainWriteRecovery)
 }
 
-pub fn runtime_recovery_latched(state: RuntimeState) -> bool {
-    state.engine.writes_suspended_uncertain || state.engine.mismatch_storm_suspended
+/// Restart-surviving Pro discharge obligation restore. The conservative
+/// uncertain backend is chosen from probed capabilities so a later verified
+/// edition_release_discharge() is still required before any conflicting write.
+pub fn runtime_restore_discharge_obligation(mut state: RuntimeState) {
+    if state.edition != clot_engine.Edition.Pro {
+        return
+    }
+    state.release_discharge_pending = true
+    state.engine.active_discharge_backend = .None
+    let backend = if state.caps.goldengate_available {
+        clot_engine.BackendKind.GoldenGateSMC
+    } else if state.caps.tahoe_available {
+        clot_engine.BackendKind.TahoeSMC
+    } else {
+        clot_engine.BackendKind.GoldenGateSMC
+    }
+    state.engine.uncertain_discharge_backend = .Some(backend)
+    runtime_restore_recovery_latch(mut state)
 }
 
 /// Fail-closed recovery acknowledgment: only applies AcknowledgeRecovery when
-/// clearing the persisted marker succeeded. Returns true when applied.
+/// clearing the persisted marker succeeded. Returns true when applied. The
+/// action never authorizes control and never emits a write; it clears only the
+/// recovery suspension latches and returns to observation-only mode.
 pub fn runtime_acknowledge_recovery(mut state: RuntimeState, cleared: bool) -> bool {
     if !cleared { return false }
     runtime_apply_action(mut state, UiAction.AcknowledgeRecovery, 0u64)
@@ -2700,7 +2951,7 @@ pub fn runtime_history_summary_telemetry(
     } else {
         telemetry_effective_limit(state).to_i32()
     }
-    let mode = mode_code_for(state.last_mode, state.last_deferred)
+    let mode = runtime_mode_code(state)
     let flow = clot_pro.compute_power_flow(
         soc,
         target_limit,
@@ -2814,13 +3065,11 @@ priv fn mode_display_for(state: RuntimeState) -> clot_pro.ProModeDisplay {
     {
         return clot_pro.ProModeDisplay.DeferredAppleCalibration
     }
+    if runtime_recovery_latched(state) {
+        return clot_pro.ProModeDisplay.Suspended
+    }
     if !state.engine.control_authorized {
         return clot_pro.ProModeDisplay.Observing
-    }
-    if state.engine.writes_suspended_uncertain
-        || state.engine.mismatch_storm_suspended
-    {
-        return clot_pro.ProModeDisplay.Suspended
     }
     match state.last_deferred {
         .Some(clot_engine.DeferredReason.AwaitingAuthorization) => {

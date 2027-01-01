@@ -197,7 +197,10 @@ void clot_pro_ui_update_history_series(int32_t count, const int32_t *soc_points,
                                        const int32_t *temp_centi_points);
 
 // Displays concise inline feedback near the Launch at Login switch or the
-// Export CSV button. Success uses secondary text and failure uses alert text.
+// History tab inline status line. Success uses secondary text and failure uses
+// alert text. History persistence warnings take visual precedence over CSV
+// export success/cancellation feedback until CLOT_UI_FEEDBACK_HISTORY_SAVE is
+// updated with ok == 1.
 void clot_pro_ui_set_service_feedback(int32_t kind, int32_t ok, const char *message);
 
 // Marks whether the active helper is a legacy local LaunchDaemon rather than

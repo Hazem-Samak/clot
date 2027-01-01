@@ -10,14 +10,24 @@
 // ~/Library/Application Support/<safe-bundle-id>/ (fallback
 // local.clot.menubar.basic or local.clot.menubar.pro):
 //
-//   history.bin        persisted rolling telemetry history (Blood codec owns
-//                      the byte format; this bridge only does safe POSIX I/O)
-//   recovery.pending   zero-byte restart-surviving recovery marker
+//   history.bin                 persisted rolling telemetry history (Blood
+//                               codec owns the byte format; this bridge only
+//                               does safe POSIX I/O)
+//   recovery.pending            zero-byte restart-surviving recovery marker
+//   recovery.discharge.pending  zero-byte restart-surviving SMC
+//                               discharge-release obligation marker (Pro)
+//   .storage.lock               private 0600 advisory flock lock file
 //
 // The directory is created 0700 (existing directories are never chmod'ed) and
 // opened with O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW. Leaves are
 // opened relative to that directory with O_NOFOLLOW and regular-file checks.
 // No network, hardware, helper, keychain or privileged API is used here.
+//
+// Mutating history and recovery-marker operations are serialized between
+// cooperating Clot processes with an advisory flock(LOCK_EX) on the private
+// .storage.lock entry. Uncoordinated external writers cannot take that lock;
+// they are detected through the metadata identity baseline recorded for
+// history.bin.
 
 #define CLOT_PRO_STORAGE_OK 0
 #define CLOT_PRO_STORAGE_ERR_ARGUMENT (-1)
@@ -44,6 +54,11 @@
 // offline tests never touch the real Application Support directory. Passing
 // NULL or an empty string restores normal Application Support resolution.
 void clot_pro_storage_set_test_dir(const char *dir);
+
+// Test-only seam: when fail is non-zero, directory fsync calls in this bridge
+// fail deterministically with EIO. Used by offline storage tests to verify
+// fail-closed marker-clear rollback. Passing 0 restores normal fsync behavior.
+void clot_pro_storage_set_test_fail_dir_fsync(int32_t fail);
 
 // Returns "<app-dir>/history.bin" in a static buffer valid until process exit
 // or the next clot_pro_storage_set_test_dir call. Returns "" (never NULL) when
@@ -94,8 +109,27 @@ int32_t clot_pro_recovery_mark(void);
 
 // Verifies the marker is a zero-byte regular 0600 non-symlink single-linked
 // file owned by the app directory owner, unlinks it and fsyncs the parent.
-// Missing app folder/marker returns 0 idempotently; any unsafe or invalid
-// entry returns <0 and is left untouched.
+// Under the storage lock, openat + fstat + fstatat share the same inode before
+// unlinkat. If the post-unlink parent fsync fails the marker is recreated
+// before releasing the lock and failure is returned. Missing app
+// folder/marker returns 0 idempotently; any unsafe or invalid entry returns
+// <0 and is left untouched.
 int32_t clot_pro_recovery_clear(void);
+
+// Companion restart-surviving SMC discharge-release obligation marker
+// (recovery.discharge.pending, same hardened zero-byte 0600 non-symlink rules).
+//
+// clot_pro_recovery_discharge_is_pending fails closed: returns 1 when the
+// marker exists or on any lookup error other than a positively missing app
+// folder/marker; returns 0 only when positively absent.
+int32_t clot_pro_recovery_discharge_is_pending(void);
+
+// Atomically creates or verifies recovery.discharge.pending under the storage
+// lock and fsyncs the parent directory. Returns 0 on success, <0 on failure.
+int32_t clot_pro_recovery_discharge_mark(void);
+
+// Verifies and clears recovery.discharge.pending with the same inode-checked,
+// flock-serialized, fsync-rollback semantics as clot_pro_recovery_clear.
+int32_t clot_pro_recovery_discharge_clear(void);
 
 #endif

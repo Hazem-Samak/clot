@@ -15,6 +15,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static int g_failures = 0;
@@ -311,6 +312,241 @@ static void test_recovery_marker(const char *root) {
     CHECK(clot_pro_recovery_mark() < 0, "mark refuses symlink marker");
 }
 
+static void test_recovery_discharge_marker(const char *root) {
+    char app[PATH_MAX];
+    CHECK(join_path(app, sizeof(app), root, "discharge"), "join discharge");
+    clot_pro_storage_set_test_dir(app);
+    CHECK(clot_pro_recovery_discharge_is_pending() == 0,
+          "discharge marker missing app dir is positively absent");
+    CHECK(clot_pro_recovery_discharge_clear() == 0,
+          "discharge marker clear missing app dir is idempotent");
+    CHECK(clot_pro_recovery_discharge_mark() == 0,
+          "discharge marker mark creates app dir and marker");
+    char marker[PATH_MAX];
+    CHECK(join_path(marker, sizeof(marker), app, "recovery.discharge.pending"),
+          "join discharge marker");
+    struct stat st;
+    CHECK(stat(marker, &st) == 0 && S_ISREG(st.st_mode), "discharge marker regular");
+    CHECK((st.st_mode & 0777) == 0600, "discharge marker mode is 0600");
+    CHECK(st.st_size == 0 && st.st_nlink == 1, "discharge marker zero-byte single link");
+    CHECK(clot_pro_recovery_discharge_is_pending() == 1, "discharge marker pending after mark");
+    CHECK(clot_pro_recovery_discharge_mark() == 0, "discharge mark idempotent");
+    CHECK(clot_pro_recovery_discharge_clear() == 0, "discharge clear removes marker");
+    CHECK(clot_pro_recovery_discharge_is_pending() == 0, "discharge marker absent after clear");
+    CHECK(lstat(marker, &st) != 0 && errno == ENOENT, "discharge marker file removed");
+    CHECK(clot_pro_recovery_discharge_clear() == 0, "discharge clear absent idempotent");
+
+    // Non-zero-byte and permissive discharge markers fail closed.
+    const uint8_t byte = 1;
+    CHECK(write_bytes(marker, &byte, 1u, 0600), "write non-zero discharge marker");
+    CHECK(clot_pro_recovery_discharge_is_pending() == 1,
+          "non-zero discharge marker is pending");
+    CHECK(clot_pro_recovery_discharge_mark() < 0,
+          "discharge mark refuses non-zero marker");
+    CHECK(clot_pro_recovery_discharge_clear() < 0,
+          "discharge clear refuses non-zero marker");
+    CHECK(write_bytes(marker, &byte, 0u, 0644), "write permissive discharge marker");
+    CHECK(clot_pro_recovery_discharge_is_pending() == 1,
+          "permissive discharge marker is pending");
+    CHECK(clot_pro_recovery_discharge_clear() < 0,
+          "discharge clear refuses permissive marker");
+    CHECK(clot_pro_recovery_discharge_mark() < 0,
+          "discharge mark refuses permissive marker");
+    CHECK(unlink(marker) == 0, "cleanup discharge marker");
+}
+
+static void test_recovery_clear_fsync_rollback(const char *root) {
+    char app[PATH_MAX];
+    CHECK(join_path(app, sizeof(app), root, "fsync"), "join fsync");
+    clot_pro_storage_set_test_dir(app);
+    CHECK(clot_pro_recovery_mark() == 0, "fsync test mark creates marker");
+    char marker[PATH_MAX];
+    CHECK(join_path(marker, sizeof(marker), app, "recovery.pending"), "join fsync marker");
+
+    // Inject a parent-directory fsync failure after unlink. Clear must fail
+    // and immediately recreate the hardened marker before releasing the lock.
+    clot_pro_storage_set_test_fail_dir_fsync(1);
+    CHECK(clot_pro_recovery_clear() < 0, "clear fails on injected dir fsync failure");
+    CHECK(clot_pro_recovery_is_pending() == 1,
+          "pending marker visible after fsync failure rollback");
+    struct stat st;
+    CHECK(stat(marker, &st) == 0 && S_ISREG(st.st_mode), "rolled-back marker exists");
+    CHECK((st.st_mode & 0777) == 0600, "rolled-back marker mode is 0600");
+    CHECK(st.st_size == 0 && st.st_nlink == 1, "rolled-back marker zero-byte single link");
+
+    // Discharge marker clear uses the same rollback path.
+    clot_pro_storage_set_test_fail_dir_fsync(0);
+    CHECK(clot_pro_recovery_clear() == 0, "clean clear after clearing seam");
+    CHECK(clot_pro_recovery_is_pending() == 0, "marker absent after clean clear");
+    CHECK(clot_pro_recovery_discharge_mark() == 0, "mark discharge for fsync rollback");
+    clot_pro_storage_set_test_fail_dir_fsync(1);
+    CHECK(clot_pro_recovery_discharge_clear() < 0,
+          "discharge clear fails on injected dir fsync failure");
+    CHECK(clot_pro_recovery_discharge_is_pending() == 1,
+          "discharge marker visible after fsync rollback");
+    clot_pro_storage_set_test_fail_dir_fsync(0);
+    CHECK(clot_pro_recovery_discharge_clear() == 0, "discharge clear recovers after seam reset");
+    CHECK(clot_pro_recovery_discharge_is_pending() == 0,
+          "discharge marker absent after clean clear");
+
+    // The private serialization lock exists as a 0600 regular file.
+    char lockpath[PATH_MAX];
+    CHECK(join_path(lockpath, sizeof(lockpath), app, ".storage.lock"), "join storage lock");
+    CHECK(stat(lockpath, &st) == 0 && S_ISREG(st.st_mode), "storage lock regular");
+    CHECK((st.st_mode & 0777) == 0600 && st.st_uid == getuid(), "storage lock is private");
+}
+
+static void test_concurrent_writers_serialized(const char *root) {
+    char app[PATH_MAX];
+    CHECK(join_path(app, sizeof(app), root, "concurrent"), "join concurrent");
+    clot_pro_storage_set_test_dir(app);
+    const char *path = clot_pro_storage_history_path();
+    uint8_t buf[64];
+    CHECK(clot_pro_history_read_detailed(path, buf, sizeof(buf)) == CLOT_PRO_STORAGE_READ_MISSING,
+          "concurrent initial missing baseline");
+
+    int go[2];
+    int result[2];
+    CHECK(pipe(go) == 0, "create go pipe");
+    CHECK(pipe(result) == 0, "create result pipe");
+    const uint8_t parent_payload[] = "parent-writer-data";
+    const uint8_t child_payload[] = "child-writer-data!";
+    const size_t parent_len = sizeof(parent_payload) - 1u;
+    const size_t child_len = sizeof(child_payload) - 1u;
+    pid_t pid = fork();
+    CHECK(pid >= 0, "fork concurrent writer");
+    if (pid == 0) {
+        (void)close(go[1]);
+        (void)close(result[0]);
+        char token = 0;
+        ssize_t got = read(go[0], &token, 1u);
+        (void)got;
+        int64_t child_rc = clot_pro_history_save_checked(path, child_payload, child_len);
+        ssize_t wrote = write(result[1], &child_rc, sizeof(child_rc));
+        (void)wrote;
+        (void)close(go[0]);
+        (void)close(result[1]);
+        _exit(0);
+    }
+    (void)close(go[0]);
+    (void)close(result[1]);
+    char token = 1;
+    ssize_t sent = write(go[1], &token, 1u);
+    (void)sent;
+    int64_t parent_rc = clot_pro_history_save_checked(path, parent_payload, parent_len);
+    (void)close(go[1]);
+    int64_t child_rc = -999;
+    ssize_t received = read(result[0], &child_rc, sizeof(child_rc));
+    (void)received;
+    (void)close(result[0]);
+    int status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "concurrent child exited cleanly");
+    if (!((parent_rc == 0 && child_rc == CLOT_PRO_STORAGE_ERR_CONFLICT) ||
+          (parent_rc == CLOT_PRO_STORAGE_ERR_CONFLICT && child_rc == 0))) {
+        fprintf(stderr, "concurrent-writer detail: parent_rc=%lld child_rc=%lld\n",
+                (long long)parent_rc, (long long)child_rc);
+    }
+    CHECK((parent_rc == 0 && child_rc == CLOT_PRO_STORAGE_ERR_CONFLICT) ||
+          (parent_rc == CLOT_PRO_STORAGE_ERR_CONFLICT && child_rc == 0),
+          "exactly one cooperating writer wins and the other conflicts");
+    uint8_t after[64];
+    int64_t got_len = read_whole(path, after, sizeof(after));
+    if (parent_rc == 0) {
+        CHECK(got_len == (int64_t)parent_len &&
+              memcmp(after, parent_payload, parent_len) == 0,
+              "parent winner data preserved without clobber");
+    } else {
+        CHECK(got_len == (int64_t)child_len &&
+              memcmp(after, child_payload, child_len) == 0,
+              "child winner data preserved without clobber");
+    }
+}
+
+static uint32_t test_crc32_update(uint32_t crc, const uint8_t *bytes, size_t len) {
+    uint32_t state = crc;
+    for (size_t i = 0; i < len; i++) {
+        state ^= (uint32_t)bytes[i];
+        for (int bit = 0; bit < 8; bit++) {
+            uint32_t mask = (state & 1u) != 0u ? 0xEDB88320u : 0u;
+            state = (state >> 1u) ^ mask;
+        }
+    }
+    return state;
+}
+
+static void test_fix_history_crc(uint8_t *bytes, size_t len) {
+    if (len < 24u) return;
+    uint32_t state = test_crc32_update(0xFFFFFFFFu, bytes, 20u);
+    if (len > 24u) state = test_crc32_update(state, bytes + 24u, len - 24u);
+    uint32_t crc = state ^ 0xFFFFFFFFu;
+    bytes[20] = (uint8_t)(crc & 0xFFu);
+    bytes[21] = (uint8_t)((crc >> 8u) & 0xFFu);
+    bytes[22] = (uint8_t)((crc >> 16u) & 0xFFu);
+    bytes[23] = (uint8_t)((crc >> 24u) & 0xFFu);
+}
+
+static void test_damaged_history_preserved(const char *root) {
+    // Corrupted CRC, unsupported version (with a valid CRC) and truncated
+    // payloads must be preserved byte-for-byte across load attempts until an
+    // explicit Clear History resets the stored file. The Blood runtime layer
+    // pauses saves on these decode failures (covered by pro_runtime_tests).
+    const uint8_t base[24] = {
+        'C', 'L', 'O', 'T', 'P', 'H', '0', '1',
+        1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+        0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+    };
+    uint8_t fixtures[3][24];
+    memset(fixtures, 0, sizeof(fixtures));
+    memcpy(fixtures[0], base, 24u);
+    test_fix_history_crc(fixtures[0], 24u);
+    fixtures[0][23] ^= 0xFFu;  // corrupted CRC
+    memcpy(fixtures[1], base, 24u);
+    fixtures[1][8] = 2u;  // unsupported version with valid CRC
+    test_fix_history_crc(fixtures[1], 24u);
+    memcpy(fixtures[2], base, 10u);  // truncated payload
+    const size_t lengths[3] = { 24u, 24u, 10u };
+    const char *names[3] = { "badcrc", "badversion", "truncated" };
+
+    for (int i = 0; i < 3; i++) {
+        char app[PATH_MAX];
+        CHECK(snprintf(app, sizeof(app), "%s/damaged-%s", root, names[i]) > 0,
+              "build damaged fixture path");
+        CHECK(mkdir(app, 0700) == 0, "create damaged fixture dir");
+        char path[PATH_MAX];
+        CHECK(join_path(path, sizeof(path), app, "history.bin"), "join damaged history");
+        CHECK(write_bytes(path, fixtures[i], lengths[i], 0600), "write damaged fixture");
+        clot_pro_storage_set_test_dir(app);
+        uint8_t readbuf[64];
+        int64_t loaded = clot_pro_history_read_detailed(path, readbuf, sizeof(readbuf));
+        CHECK(loaded == (int64_t)lengths[i], "damaged fixture read length preserved");
+        CHECK(memcmp(readbuf, fixtures[i], lengths[i]) == 0,
+              "damaged fixture bytes returned untouched");
+        uint8_t disk[64];
+        int64_t disk_len = read_whole(path, disk, sizeof(disk));
+        CHECK(disk_len == (int64_t)lengths[i] &&
+              memcmp(disk, fixtures[i], lengths[i]) == 0,
+              "damaged fixture preserved byte-for-byte on disk after load");
+        // Repeated load/read attempts still never rewrite the file.
+        CHECK(clot_pro_history_read_detailed(path, readbuf, sizeof(readbuf)) ==
+              (int64_t)lengths[i], "damaged fixture reload length");
+        disk_len = read_whole(path, disk, sizeof(disk));
+        CHECK(disk_len == (int64_t)lengths[i] &&
+              memcmp(disk, fixtures[i], lengths[i]) == 0,
+              "damaged fixture unchanged after repeated load");
+        // Explicit Clear History removes the protected file and permits saving.
+        CHECK(clot_pro_history_clear(path) == 0, "explicit clear removes damaged fixture");
+        struct stat st;
+        CHECK(lstat(path, &st) != 0 && errno == ENOENT, "damaged fixture unlinked");
+        const uint8_t fresh[] = "fresh-history";
+        CHECK(clot_pro_history_save_checked(path, fresh, sizeof(fresh) - 1u) == 0,
+              "save resumes only after explicit clear");
+        CHECK(read_whole(path, disk, sizeof(disk)) == (int64_t)(sizeof(fresh) - 1u) &&
+              memcmp(disk, fresh, sizeof(fresh) - 1u) == 0,
+              "post-clear history contains fresh data");
+    }
+}
+
 int main(void) {
     @autoreleasepool {
         const char *tmp = getenv("TMPDIR");
@@ -327,6 +563,10 @@ int main(void) {
         test_history_conflict_and_clear(root);
         test_history_symlinks_and_errors(root);
         test_recovery_marker(root);
+        test_recovery_discharge_marker(root);
+        test_recovery_clear_fsync_rollback(root);
+        test_concurrent_writers_serialized(root);
+        test_damaged_history_preserved(root);
 
         int64_t now = clot_pro_wall_clock_s();
         CHECK(now > 1000000000LL, "wall clock returns Unix epoch seconds");

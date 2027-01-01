@@ -82,6 +82,9 @@ priv extern service PopSys {
     fn recovery_is_pending() -> i32 = "clot_pro_recovery_is_pending";
     fn recovery_mark() -> i32 = "clot_pro_recovery_mark";
     fn recovery_clear() -> i32 = "clot_pro_recovery_clear";
+    fn recovery_discharge_is_pending() -> i32 = "clot_pro_recovery_discharge_is_pending";
+    fn recovery_discharge_mark() -> i32 = "clot_pro_recovery_discharge_mark";
+    fn recovery_discharge_clear() -> i32 = "clot_pro_recovery_discharge_clear";
     fn iops_copy_external_power_adapter_details() -> Option<std.ffi.Ptr<u8>> = "IOPSCopyExternalPowerAdapterDetails";
 
     // Public IOKit idle-sleep assertion (power_assertion.m).
@@ -266,6 +269,76 @@ priv fn rt_note_discharge_released(raw: u64) {
 priv fn rt_note_uncertain_write(raw: u64) {
     std.hot.with_box_mut<clot_runtime.RuntimeState, ()>(raw, |mut rt| -> () {
         clot_runtime.runtime_note_uncertain_write(mut rt)
+    })
+}
+
+priv fn rt_write_needs_discharge_marker(raw: u64, write: clot_runtime.PendingWrite) -> bool {
+    std.hot.with_box<clot_runtime.RuntimeState, bool>(raw, |rt| -> bool {
+        clot_runtime.runtime_write_needs_discharge_marker(rt, write)
+    })
+}
+
+priv fn rt_begin_write(
+    raw: u64,
+    write: clot_runtime.PendingWrite,
+    marker_ok: bool,
+    discharge_marker_ok: bool,
+) -> bool {
+    std.hot.with_box_mut<clot_runtime.RuntimeState, bool>(raw, |mut rt| -> bool {
+        clot_runtime.runtime_begin_write(mut rt, write, marker_ok, discharge_marker_ok)
+    })
+}
+
+priv fn rt_write_marker_clearable(raw: u64, rc: i32) -> bool {
+    std.hot.with_box<clot_runtime.RuntimeState, bool>(raw, |rt| -> bool {
+        clot_runtime.runtime_write_marker_clearable(rt, rc)
+    })
+}
+
+priv fn rt_write_marker_result(raw: u64, rc: i32, clear_ok: bool) -> bool {
+    std.hot.with_box_mut<clot_runtime.RuntimeState, bool>(raw, |mut rt| -> bool {
+        clot_runtime.runtime_write_marker_result(mut rt, rc, clear_ok)
+    })
+}
+
+priv fn rt_release_needs_discharge_marker(raw: u64) -> bool {
+    std.hot.with_box<clot_runtime.RuntimeState, bool>(raw, |rt| -> bool {
+        clot_runtime.runtime_release_needs_discharge_marker(rt)
+    })
+}
+
+priv fn rt_begin_release(raw: u64, marker_ok: bool, discharge_marker_ok: bool) -> bool {
+    std.hot.with_box_mut<clot_runtime.RuntimeState, bool>(raw, |mut rt| -> bool {
+        clot_runtime.runtime_begin_release(mut rt, marker_ok, discharge_marker_ok)
+    })
+}
+
+priv fn rt_release_helper_ready(raw: u64) -> bool {
+    std.hot.with_box<clot_runtime.RuntimeState, bool>(raw, |rt| -> bool {
+        clot_runtime.runtime_release_helper_ready(rt)
+    })
+}
+
+priv fn rt_release_result(
+    raw: u64,
+    rc: i32,
+    discharge_clear_ok: bool,
+    marker_clear_ok: bool,
+) -> bool {
+    std.hot.with_box_mut<clot_runtime.RuntimeState, bool>(raw, |mut rt| -> bool {
+        clot_runtime.runtime_release_result(mut rt, rc, discharge_clear_ok, marker_clear_ok)
+    })
+}
+
+priv fn rt_discharge_obligation_pending(raw: u64) -> bool {
+    std.hot.with_box<clot_runtime.RuntimeState, bool>(raw, |rt| -> bool {
+        clot_runtime.runtime_has_discharge_obligation(rt)
+    })
+}
+
+priv fn rt_apply_history_load(raw: u64, read_rc: i64, bytes: [u8], now_s: u64) -> i32 {
+    std.hot.with_box_mut<clot_runtime.RuntimeState, i32>(raw, |mut rt| -> i32 {
+        clot_runtime.runtime_load_history(mut rt, read_rc, bytes, now_s)
     })
 }
 
@@ -463,12 +536,6 @@ priv fn rt_record_sample_event(raw: u64, now_s: u64, soc: i32, battery_mw: i32, 
             temp_centi_c,
             external_power,
         )
-    })
-}
-
-priv fn rt_restore_history(raw: u64, log: clot_pro.HistoryLog) {
-    std.hot.with_box_mut<clot_runtime.RuntimeState, ()>(raw, |mut rt| -> () {
-        clot_runtime.runtime_set_history(mut rt, log)
     })
 }
 
@@ -1096,15 +1163,41 @@ priv fn pro_release_if_needed(raw: u64) -> bool needs { PopSys } {
     if !rt_should_attempt_release(raw) {
         return false
     }
-    let rc = PopSys.edition_release_discharge()
-    if rc >= 0i32 {
-        rt_note_discharge_released(raw)
-        return false
+    // Keep the release obligation and block conflicting writes while the Pro
+    // helper is unavailable, without consuming the recovery latch.
+    if !rt_release_helper_ready(raw) {
+        return true
     }
-    // Fail closed: keep the release obligation and discharge ownership
-    // latched, and block conflicting follow-up writes until recovery.
-    rt_note_uncertain_write(raw)
-    true
+    // Write-ahead durable markers must exist before mutating hardware.
+    let needs_discharge = rt_release_needs_discharge_marker(raw)
+    let marker_ok = PopSys.recovery_mark() == 0i32
+    let discharge_ok = if !needs_discharge {
+        true
+    } else if marker_ok {
+        PopSys.recovery_discharge_mark() == 0i32
+    } else {
+        false
+    }
+    if !rt_begin_release(raw, marker_ok, discharge_ok) {
+        return true
+    }
+    let rc = PopSys.edition_release_discharge()
+    let discharge_clear_ok = if rc >= 0i32 && needs_discharge {
+        PopSys.recovery_discharge_clear() == 0i32
+    } else if rc >= 0i32 {
+        true
+    } else {
+        false
+    }
+    let marker_clear_ok = if rc >= 0i32 && discharge_clear_ok {
+        PopSys.recovery_clear() == 0i32
+    } else {
+        false
+    }
+    if !rt_release_result(raw, rc, discharge_clear_ok, marker_clear_ok) {
+        return true
+    }
+    false
 }
 
 priv fn pro_apply_write(raw: u64, write: clot_runtime.PendingWrite) needs { PopSys } {
@@ -1112,6 +1205,20 @@ priv fn pro_apply_write(raw: u64, write: clot_runtime.PendingWrite) needs { PopS
     let attempts = 0u64
     while attempts < 4u64 {
         attempts += 1u64
+        // Write-ahead marker preflight: refuse the mutation unless the durable
+        // evidence (and any Pro discharge obligation marker) is confirmed.
+        let needs_discharge = rt_write_needs_discharge_marker(raw, current)
+        let marker_ok = PopSys.recovery_mark() == 0i32
+        let discharge_ok = if !needs_discharge {
+            true
+        } else if marker_ok {
+            PopSys.recovery_discharge_mark() == 0i32
+        } else {
+            false
+        }
+        if !rt_begin_write(raw, current, marker_ok, discharge_ok) {
+            break
+        }
         let rc = PopSys.edition_apply(
             current.backend_code,
             current.intent_code,
@@ -1120,6 +1227,15 @@ priv fn pro_apply_write(raw: u64, write: clot_runtime.PendingWrite) needs { PopS
             current.sailing_lower,
         )
         let result = rt_after_write(raw, current, rc)
+        let clearable = rt_write_marker_clearable(raw, rc)
+        let clear_ok = if clearable {
+            PopSys.recovery_clear() == 0i32
+        } else {
+            true
+        }
+        if !rt_write_marker_result(raw, rc, clear_ok) {
+            break
+        }
         match result.next {
             .Some(next) => {
                 current = next
@@ -1253,17 +1369,34 @@ priv fn pro_load_history(raw: u64) needs { PopSys, std.mem.Arena } {
         path,
         mut buffer.slice_mut(0u64, PRO_HISTORY_STORE_MAX_BYTES),
     )
-    if read < 0i64 { return }
-    let length = read.to_u64()
-    if length > PRO_HISTORY_STORE_MAX_BYTES { return }
+    let length = if read > 0i64 {
+        let value = read.to_u64()
+        if value > PRO_HISTORY_STORE_MAX_BYTES {
+            PRO_HISTORY_STORE_MAX_BYTES
+        } else {
+            value
+        }
+    } else {
+        0u64
+    }
     let bytes = buffer.view_range(0u64, length)
     let now_s = match pro_wall_clock_s() {
         .Some(value) => value,
         .None => 0u64,
     }
-    match clot_pro.history_decode_pruned(bytes, now_s) {
-        .Some(log) => rt_restore_history(raw, log),
-        .None => {},
+    let status = rt_apply_history_load(raw, read, bytes, now_s)
+    if status == clot_runtime.HISTORY_LOAD_UNREADABLE {
+        PopSys.ui_set_service_feedback(
+            PRO_FEEDBACK_HISTORY_SAVE,
+            0i32,
+            c"Saved History could not be read safely — auto-save paused. Clear History to reset.",
+        )
+    } else if status == clot_runtime.HISTORY_LOAD_DAMAGED {
+        PopSys.ui_set_service_feedback(
+            PRO_FEEDBACK_HISTORY_SAVE,
+            0i32,
+            c"Saved History is damaged or unsupported — auto-save paused. Clear History to reset.",
+        )
     }
 }
 
@@ -1323,6 +1456,9 @@ priv fn pro_clear_history(raw: u64) needs { PopSys, std.mem.Arena } {
 priv fn pro_sync_recovery_marker(raw: u64) needs { PopSys } {
     if rt_recovery_latched(raw) {
         let _ = PopSys.recovery_mark()
+    }
+    if rt_discharge_obligation_pending(raw) {
+        let _ = PopSys.recovery_discharge_mark()
     }
 }
 
@@ -2011,6 +2147,8 @@ priv fn start_surface(p_ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, PowerSour
     let settings = clot_runtime.load_settings(store)
     let rules = clot_runtime.load_schedule_rules(store)
     let recovery_pending = PopSys.recovery_is_pending() != 0i32
+    let discharge_pending = edition == clot_engine.Edition.Pro
+        && PopSys.recovery_discharge_is_pending() != 0i32
     let state = clot_runtime.runtime_new(edition, probe.caps, settings, rules, probe.helper_status)
     clot_runtime.runtime_note_helper_registration(mut state, probe.helper_registration)
     clot_runtime.runtime_sync_probe_observed_limit(
@@ -2021,11 +2159,13 @@ priv fn start_surface(p_ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, PowerSour
     if recovery_pending {
         clot_runtime.runtime_restore_recovery_latch(mut state)
     }
+    if discharge_pending {
+        clot_runtime.runtime_restore_discharge_obligation(mut state)
+    }
     let raw = std.hot.box_new<clot_runtime.RuntimeState>(state)
     p.surface.runtime = raw
     p.surface.app = p.app
     write_platform(p_ptr, p)
-    pro_load_history(raw)
     pro_sync_connection(raw)
     let initial_login_status = PopSys.login_item_status()
     rt_note_login_status(raw, initial_login_status)
@@ -2040,6 +2180,7 @@ priv fn start_surface(p_ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, PowerSour
     PopSys.ui_init(is_pro)
     PopSys.set_action_handler(PopSys.action_cb())
     PopSys.set_schedule_handler(PopSys.schedule_cb())
+    pro_load_history(raw)
     pro_start_timer(p_ptr)
     let telemetry = pro_read_telemetry(p.state.reading, p.state.stale)
     pro_push_ui(raw, telemetry)

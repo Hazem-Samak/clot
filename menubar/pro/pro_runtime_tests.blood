@@ -67,6 +67,52 @@ priv fn test_runtime_basic(settings: clot_pro.ProSettings) -> RuntimeState {
     state
 }
 
+priv fn test_history_crc32_update(crc: u32, bytes: [u8]) -> u32 {
+    let state = crc
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        state ^= bytes[i].to_u32()
+        let bit: u64 = 0u64
+        while bit < 8u64 {
+            let mask: u32 = if (state & 1u32) != 0u32 { 0xEDB88320u32 } else { 0u32 }
+            state = (state >> 1u32) ^ mask
+            bit += 1u64
+        }
+        i += 1u64
+    }
+    state
+}
+
+priv fn test_history_fix_crc(mut bytes: Vec<u8>) {
+    let partial = bytes.view_range(0u64, clot_pro.HISTORY_STORE_CRC_OFFSET)
+    let state = test_history_crc32_update(0xFFFFFFFFu32, partial)
+    let final_state = if bytes.len() > clot_pro.HISTORY_STORE_HEADER_BYTES {
+        let records = bytes.view_range(
+            clot_pro.HISTORY_STORE_HEADER_BYTES,
+            bytes.len(),
+        )
+        test_history_crc32_update(state, records)
+    } else {
+        state
+    }
+    bytes.put_u32_le(
+        clot_pro.HISTORY_STORE_CRC_OFFSET,
+        final_state ^ 0xFFFFFFFFu32,
+    )
+}
+
+priv fn test_history_sample(ts: u64, soc: i32) -> clot_pro.HistorySample {
+    clot_pro.HistorySample {
+        timestamp_s: ts,
+        soc,
+        battery_mw: 500i32,
+        system_mw: 5000i32,
+        temp_centi_c: 3000i32,
+        mode_code: 1i32,
+        external_power: true,
+    }
+}
+
 priv fn test_rule(
     slot: u8,
     enabled: bool,
@@ -1583,8 +1629,14 @@ test "C4 uncertain partial mutations halt fallback and suspend writes" {
             assert state.last_deferred == .Some(clot_engine.DeferredReason.UncertainWriteRecovery)
             assert engine_telemetry(state).mode == MODE_SUSPENDED
             runtime_apply_action(mut state, UiAction.AcknowledgeRecovery, 0u64)
-            let resumed = runtime_step(mut state, obs, test_clock(220u64, 0u8, 0u16))
             assert !state.engine.writes_suspended_uncertain
+            assert !state.engine.control_authorized
+            assert engine_telemetry(state).mode == MODE_OBSERVING
+            let observing = runtime_step(mut state, obs, test_clock(220u64, 0u8, 0u16))
+            assert observing.pending.is_none()
+            assert !runtime_writes_allowed(state)
+            runtime_apply_action(mut state, UiAction.AuthorizeControl, 0u64)
+            let resumed = runtime_step(mut state, obs, test_clock(230u64, 0u8, 0u16))
             assert resumed.pending.is_some()
         }
     }
@@ -1850,8 +1902,13 @@ test "H14 mismatch storm pauses writes and enters suspended mode" {
     assert state.last_deferred == .Some(clot_engine.DeferredReason.MismatchStormPaused)
     assert engine_telemetry(state).mode == MODE_SUSPENDED
     runtime_apply_action(mut state, UiAction.AcknowledgeRecovery, 0u64)
-    let resumed = runtime_step(mut state, test_charging_obs(60u64, 85u8), test_clock(60u64, 0u8, 0u16))
     assert !state.engine.mismatch_storm_suspended
+    assert !state.engine.control_authorized
+    assert engine_telemetry(state).mode == MODE_OBSERVING
+    let observing = runtime_step(mut state, test_charging_obs(60u64, 85u8), test_clock(60u64, 0u8, 0u16))
+    assert observing.pending.is_none()
+    runtime_apply_action(mut state, UiAction.AuthorizeControl, 0u64)
+    let resumed = runtime_step(mut state, test_charging_obs(70u64, 85u8), test_clock(70u64, 0u8, 0u16))
     assert resumed.pending.is_some()
 }
 
@@ -2276,14 +2333,19 @@ test "C3b failed release is not auto-retried during uncertain suspension" {
         assert !runtime_should_attempt_release(state)
     }
 
-    // Explicit recovery acknowledgement re-enables the pending release once.
+    // Explicit recovery acknowledgement clears suspension into observation-only
+    // mode; a later explicit authorization re-enables the pending release once.
     runtime_apply_action(mut state, UiAction.AcknowledgeRecovery, 0u64)
+    assert !state.engine.writes_suspended_uncertain
+    assert !state.engine.control_authorized
+    assert runtime_pending_release_discharge(state)
+    assert !runtime_should_attempt_release(state)
+    runtime_apply_action(mut state, UiAction.AuthorizeControl, 0u64)
     let acked = runtime_step(
         mut state,
         test_charging_obs(130u64, 30u8),
         test_clock(130u64, 0u8, 0u16),
     )
-    assert !state.engine.writes_suspended_uncertain
     assert runtime_pending_release_discharge(state)
     assert runtime_should_attempt_release(state)
     let _ = acked
@@ -2593,14 +2655,19 @@ test "C3c uncertain first GoldenGate discharge survives cancel recovery and fail
     assert state.engine.uncertain_discharge_backend
         == .Some(clot_engine.BackendKind.GoldenGateSMC)
 
-    // Recovery acknowledgement makes the pending release eligible again.
+    // Recovery acknowledgement returns to observation-only mode; a later
+    // explicit authorization makes the pending release eligible again.
     runtime_apply_action(mut state, UiAction.AcknowledgeRecovery, 0u64)
+    assert !state.engine.writes_suspended_uncertain
+    assert !state.engine.control_authorized
+    assert runtime_pending_release_discharge(state)
+    assert !runtime_should_attempt_release(state)
+    runtime_apply_action(mut state, UiAction.AuthorizeControl, 0u64)
     let acked = runtime_step(
         mut state,
         test_charging_obs(120u64, 85u8),
         test_clock(120u64, 0u8, 0u16),
     )
-    assert !state.engine.writes_suspended_uncertain
     assert runtime_should_attempt_release(state)
     assert acked.pending.is_none()
     assert acked.release_discharge
@@ -2622,8 +2689,9 @@ test "C3c uncertain first GoldenGate discharge survives cancel recovery and fail
     assert blocked.pending.is_none()
     assert !runtime_should_attempt_release(state)
 
-    // Acknowledge again, then verified release clears the obligation.
+    // Acknowledge again and re-authorize, then verified release clears the obligation.
     runtime_apply_action(mut state, UiAction.AcknowledgeRecovery, 0u64)
+    runtime_apply_action(mut state, UiAction.AuthorizeControl, 0u64)
     let _ = runtime_step(
         mut state,
         test_charging_obs(140u64, 85u8),
@@ -2693,6 +2761,10 @@ test "C3c uncertain first Tahoe discharge survives target completion and release
         == .Some(clot_engine.BackendKind.TahoeSMC)
 
     runtime_apply_action(mut state, UiAction.AcknowledgeRecovery, 0u64)
+    assert !state.engine.control_authorized
+    assert runtime_pending_release_discharge(state)
+    assert !runtime_should_attempt_release(state)
+    runtime_apply_action(mut state, UiAction.AuthorizeControl, 0u64)
     let acked = runtime_step(
         mut state,
         test_charging_obs(120u64, 30u8),
@@ -2757,6 +2829,10 @@ test "C3c uncertain calibration SMC discharge survives reserve completion and re
         == .Some(clot_engine.BackendKind.GoldenGateSMC)
 
     runtime_apply_action(mut state, UiAction.AcknowledgeRecovery, 0u64)
+    assert !state.engine.control_authorized
+    assert runtime_pending_release_discharge(state)
+    assert !runtime_should_attempt_release(state)
+    runtime_apply_action(mut state, UiAction.AuthorizeControl, 0u64)
     let acked = runtime_step(
         mut state,
         test_charging_obs(130u64, 15u8),
@@ -2840,9 +2916,13 @@ test "C3d helper replacement preserves uncertain Tahoe discharge and failed rele
     assert cancelled.pending.is_none()
     assert !runtime_should_attempt_release(state)
 
-    // Acknowledge recovery while a conflicting Charge target is pending: the
-    // surface must verify the release before applying result.pending.
+    // Acknowledge recovery into observation-only mode, then explicitly
+    // authorize control: the runtime suppresses conflicting charge writes
+    // until the release verification is complete.
     runtime_apply_action(mut state, UiAction.AcknowledgeRecovery, 0u64)
+    assert !state.engine.control_authorized
+    assert runtime_pending_release_discharge(state)
+    runtime_apply_action(mut state, UiAction.AuthorizeControl, 0u64)
     let acked = runtime_step(
         mut state,
         test_charging_obs(120u64, 50u8),
@@ -2850,8 +2930,7 @@ test "C3d helper replacement preserves uncertain Tahoe discharge and failed rele
     )
     assert runtime_should_attempt_release(state)
     assert acked.release_discharge
-    let .Some(conflicting) = acked.pending else { assert false; return }
-    assert conflicting.intent == clot_engine.ChargeIntent.Charge { target: 80u8 }
+    assert acked.pending.is_none()
     assert state.engine.uncertain_discharge_backend
         == .Some(clot_engine.BackendKind.TahoeSMC)
 
@@ -2873,9 +2952,11 @@ test "C3d helper replacement preserves uncertain Tahoe discharge and failed rele
     assert !runtime_should_attempt_release(state)
     assert runtime_pending_release_discharge(state)
 
-    // Acknowledge again, then let the replacement helper verify hardware is
-    // clear; the next AC tick resumes ordinary charging.
+    // Acknowledge again, explicitly re-authorize, then let the replacement
+    // helper verify hardware is clear; the next AC tick resumes ordinary charging.
     runtime_apply_action(mut state, UiAction.AcknowledgeRecovery, 0u64)
+    assert !state.engine.control_authorized
+    runtime_apply_action(mut state, UiAction.AuthorizeControl, 0u64)
     let reacked = runtime_step(
         mut state,
         test_charging_obs(140u64, 50u8),
@@ -2883,6 +2964,7 @@ test "C3d helper replacement preserves uncertain Tahoe discharge and failed rele
     )
     assert runtime_should_attempt_release(state)
     assert reacked.release_discharge
+    assert reacked.pending.is_none()
     assert !state.engine.writes_suspended_uncertain
     runtime_note_discharge_released(mut state)
     assert state.engine.uncertain_discharge_backend.is_none()
@@ -2974,6 +3056,8 @@ test "C3d helper replacement preserves confirmed GoldenGate discharge and failed
         == .Some(clot_engine.BackendKind.GoldenGateSMC)
 
     runtime_apply_action(mut state, UiAction.AcknowledgeRecovery, 0u64)
+    assert !state.engine.control_authorized
+    runtime_apply_action(mut state, UiAction.AuthorizeControl, 0u64)
     let acked = runtime_step(
         mut state,
         test_charging_obs(130u64, 50u8),
@@ -2981,6 +3065,7 @@ test "C3d helper replacement preserves confirmed GoldenGate discharge and failed
     )
     assert runtime_should_attempt_release(state)
     assert acked.release_discharge
+    assert acked.pending.is_none()
     runtime_note_discharge_released(mut state)
     assert state.engine.active_discharge_backend.is_none()
     assert state.engine.uncertain_discharge_backend.is_none()
@@ -3069,6 +3154,10 @@ test "C3e confirmed discharge releases before reapply across helper replacement"
         == .Some(clot_engine.BackendKind.GoldenGateSMC)
 
     runtime_apply_action(mut state, UiAction.AcknowledgeRecovery, 0u64)
+    assert !state.engine.control_authorized
+    assert runtime_pending_release_discharge(state)
+    assert !runtime_should_attempt_release(state)
+    runtime_apply_action(mut state, UiAction.AuthorizeControl, 0u64)
     let acked = runtime_step(
         mut state,
         test_charging_obs(130u64, 70u8),
@@ -3170,6 +3259,10 @@ test "C3e confirmed calibration discharge releases before reapply across helper 
         == .Some(clot_engine.BackendKind.GoldenGateSMC)
 
     runtime_apply_action(mut state, UiAction.AcknowledgeRecovery, 0u64)
+    assert !state.engine.control_authorized
+    assert runtime_pending_release_discharge(state)
+    assert !runtime_should_attempt_release(state)
+    runtime_apply_action(mut state, UiAction.AuthorizeControl, 0u64)
     let acked = runtime_step(
         mut state,
         test_charging_obs(140u64, 90u8),
@@ -3899,7 +3992,7 @@ test "R2 B6 presentation actions skip charging reconciliation" {
     assert ui_action_needs_reconcile(UiAction.Helper)
     assert ui_action_needs_reconcile(UiAction.Refresh)
     assert ui_action_needs_reconcile(UiAction.AuthorizeControl)
-    assert ui_action_needs_reconcile(UiAction.AcknowledgeRecovery)
+    assert !ui_action_needs_reconcile(UiAction.AcknowledgeRecovery)
     assert ui_action_needs_reconcile(UiAction.ReconnectHelper)
 
     // Starting from a fresh observation during active auto-discharge, every
@@ -4548,9 +4641,13 @@ test "R3 B3 uncertain initial heat protect hold recovers and notifies active" {
     assert runtime_take_notification(mut state).is_none()
     assert state.prev_notify_mode == clot_pro.ProModeDisplay.Suspended
 
-    // Acknowledge recovery while the battery remains hot; the retried hold
-    // succeeds and the first legitimate HeatProtectActive fires.
+    // Acknowledge recovery while the battery remains hot: acknowledgment returns
+    // to observation-only mode and only a later explicit authorization retries
+    // the hold, after which the first legitimate HeatProtectActive fires.
     runtime_apply_action(mut state, UiAction.AcknowledgeRecovery, 0u64)
+    assert !state.engine.control_authorized
+    assert engine_telemetry(state).mode == MODE_OBSERVING
+    runtime_apply_action(mut state, UiAction.AuthorizeControl, 0u64)
     let retry_obs = test_charging_obs(120u64, 60u8)
     retry_obs.temp_centi_c = .Some(4000i64)
     let retry = runtime_step(
@@ -4847,11 +4944,12 @@ test "restart recovery latch blocks writes and acknowledgment fails closed" {
     )
     assert !runtime_writes_allowed(state)
     runtime_restore_recovery_latch(mut state)
-    assert state.engine.control_authorized
+    assert !state.engine.control_authorized
     assert state.engine.writes_suspended_uncertain
     assert state.last_deferred == .Some(clot_engine.DeferredReason.UncertainWriteRecovery)
     assert runtime_recovery_latched(state)
     assert !runtime_writes_allowed(state)
+    assert engine_telemetry(state).mode == MODE_SUSPENDED
 
     // No charging write may be emitted while the latch is active.
     let blocked = runtime_step(
@@ -4875,32 +4973,416 @@ test "restart recovery latch blocks writes and acknowledgment fails closed" {
     )
     assert still_blocked.pending.is_none()
 
-    // Successful clear allows acknowledgment and resumes normal writes.
+    // Successful clear acknowledges into observation-only mode with zero writes.
     assert runtime_acknowledge_recovery(mut state, true)
-    assert state.pending_event == clot_engine.EngineEvent.AcknowledgeRecovery
-    let resumed = runtime_step(
+    assert state.pending_event == clot_engine.EngineEvent.None
+    assert !state.engine.control_authorized
+    assert !runtime_recovery_latched(state)
+    assert engine_telemetry(state).mode == MODE_OBSERVING
+    let observing = runtime_step(
         mut state,
         test_charging_obs(120u64, 70u8),
         test_clock(120u64, 0u8, 0u16),
+    )
+    assert observing.pending.is_none()
+    assert !runtime_writes_allowed(state)
+
+    // A subsequent explicit authorization resumes writes.
+    runtime_apply_action(mut state, UiAction.AuthorizeControl, 0u64)
+    let resumed = runtime_step(
+        mut state,
+        test_charging_obs(130u64, 70u8),
+        test_clock(130u64, 0u8, 0u16),
     )
     assert runtime_writes_allowed(state)
     assert !state.engine.writes_suspended_uncertain
     assert resumed.pending.is_some()
 
-    // Mismatch-storm suspension follows the same fail-closed acknowledgment.
+    // Mismatch-storm suspension follows the same fail-closed observation-only
+    // acknowledgment and requires explicit re-authorization.
     let storm_state = test_runtime_pro(settings)
     storm_state.engine.mismatch_storm_suspended = true
     assert runtime_recovery_latched(storm_state)
     assert !runtime_acknowledge_recovery(mut storm_state, false)
     assert storm_state.engine.mismatch_storm_suspended
     assert runtime_acknowledge_recovery(mut storm_state, true)
-    let _ = runtime_step(
+    assert !storm_state.engine.mismatch_storm_suspended
+    assert !storm_state.engine.control_authorized
+    assert engine_telemetry(storm_state).mode == MODE_OBSERVING
+    let storm_observing = runtime_step(
         mut storm_state,
         test_obs(200u64, 70u8),
         test_clock(200u64, 0u8, 0u16),
     )
-    assert !storm_state.engine.mismatch_storm_suspended
+    assert storm_observing.pending.is_none()
+    assert !runtime_writes_allowed(storm_state)
+    runtime_apply_action(mut storm_state, UiAction.AuthorizeControl, 0u64)
+    let storm_resumed = runtime_step(
+        mut storm_state,
+        test_obs(210u64, 70u8),
+        test_clock(210u64, 0u8, 0u16),
+    )
     assert runtime_writes_allowed(storm_state)
+    assert storm_resumed.pending.is_some()
+}
+
+test "write-ahead recovery marker orchestrates crash and storage failures" {
+    let settings = clot_pro.pro_settings_default()
+    settings.charge_limit = 85u8
+    let obs = test_charging_obs(300u64, 70u8)
+
+    // Marker-write failure refuses the mutation and latches uncertain recovery.
+    let state = test_runtime_pro(settings)
+    let step = runtime_step(mut state, obs, test_clock(300u64, 0u8, 0u16))
+    let .Some(write) = step.pending else { assert false; return }
+    assert !runtime_write_needs_discharge_marker(state, write)
+    assert !runtime_begin_write(mut state, write, false, true)
+    assert state.engine.writes_suspended_uncertain
+    assert !runtime_writes_allowed(state)
+    assert engine_telemetry(state).mode == MODE_SUSPENDED
+
+    // Mid-write crash: a persisted marker restores the latch on restart with
+    // observation-only authorization and zero writes.
+    let crashed = runtime_new(
+        clot_engine.Edition.Pro,
+        test_pro_caps(),
+        settings,
+        test_no_rules(),
+        HELPER_ENABLED,
+    )
+    runtime_restore_recovery_latch(mut crashed)
+    assert !crashed.engine.control_authorized
+    assert runtime_recovery_latched(crashed)
+    assert !runtime_writes_allowed(crashed)
+    let crash_tick = runtime_step(mut crashed, obs, test_clock(310u64, 0u8, 0u16))
+    assert crash_tick.pending.is_none()
+
+    // Uncertain backend reply keeps the marker pending and suspends writes.
+    let uncertain_state = test_runtime_pro(settings)
+    let ute = runtime_step(mut uncertain_state, obs, test_clock(320u64, 0u8, 0u16))
+    let .Some(uwrite) = ute.pending else { assert false; return }
+    let uncertain = runtime_after_write(mut uncertain_state, uwrite, -21i32)
+    assert !uncertain.ok
+    assert uncertain_state.engine.writes_suspended_uncertain
+    assert !runtime_write_marker_clearable(uncertain_state, -21i32)
+    assert !runtime_write_marker_result(mut uncertain_state, -21i32, true)
+    assert uncertain_state.engine.writes_suspended_uncertain
+    assert !runtime_writes_allowed(uncertain_state)
+
+    // Post-write marker clear failure fails closed and suspends writes.
+    let clear_state = test_runtime_pro(settings)
+    let cst = runtime_step(mut clear_state, obs, test_clock(330u64, 0u8, 0u16))
+    let .Some(cwrite) = cst.pending else { assert false; return }
+    assert runtime_after_write(mut clear_state, cwrite, 0i32).ok
+    assert runtime_write_marker_clearable(clear_state, 0i32)
+    assert !runtime_write_marker_result(mut clear_state, 0i32, false)
+    assert clear_state.engine.writes_suspended_uncertain
+    assert !runtime_writes_allowed(clear_state)
+    assert engine_telemetry(clear_state).mode == MODE_SUSPENDED
+
+    // Pro SMC discharge preflight requires the discharge obligation marker too.
+    let disc_state = test_runtime_pro(clot_pro.pro_settings_default())
+    runtime_apply_action(mut disc_state, UiAction.ToggleDischarge(30u8), 0u64)
+    let dstep = runtime_step(
+        mut disc_state,
+        test_charging_obs(340u64, 90u8),
+        test_clock(340u64, 0u8, 0u16),
+    )
+    let .Some(dwrite) = dstep.pending else { assert false; return }
+    assert runtime_write_needs_discharge_marker(disc_state, dwrite)
+    assert !runtime_begin_write(mut disc_state, dwrite, true, false)
+    assert disc_state.engine.writes_suspended_uncertain
+    assert !runtime_writes_allowed(disc_state)
+}
+
+test "acknowledgment returns to observing with zero writes and requires explicit control" {
+    let settings = clot_pro.pro_settings_default()
+    settings.charge_limit = 85u8
+    assert !ui_action_needs_reconcile(UiAction.AcknowledgeRecovery)
+    let state = test_runtime_pro(settings)
+    let obs = test_charging_obs(100u64, 70u8)
+    let step = runtime_step(mut state, obs, test_clock(100u64, 0u8, 0u16))
+    let .Some(write) = step.pending else { assert false; return }
+    let _ = runtime_after_write(mut state, write, -21i32)
+    assert state.engine.writes_suspended_uncertain
+
+    // Acknowledgment clears suspension, de-authorizes control, and issues no
+    // write, retry, or restore during the acknowledgment itself.
+    assert runtime_acknowledge_recovery(mut state, true)
+    assert !state.engine.writes_suspended_uncertain
+    assert !state.engine.control_authorized
+    assert !runtime_recovery_latched(state)
+    assert engine_telemetry(state).mode == MODE_OBSERVING
+    assert !runtime_writes_allowed(state)
+    let observing = runtime_step(mut state, obs, test_clock(110u64, 0u8, 0u16))
+    assert observing.pending.is_none()
+    assert observing.release_discharge == false
+    assert !runtime_writes_allowed(state)
+
+    // A subsequent explicit control action resumes writes.
+    runtime_apply_action(mut state, UiAction.SetLimit(90u8), 0u64)
+    let resumed = runtime_step(mut state, obs, test_clock(120u64, 0u8, 0u16))
+    assert runtime_writes_allowed(state)
+    let .Some(next) = resumed.pending else { assert false; return }
+    assert next.intent == clot_engine.ChargeIntent.Charge { target: 90u8 }
+}
+
+test "Pro discharge obligation survives restart blocks conflicts and releases first" {
+    let caps = clot_engine.BackendCapabilities.pro(27u32)
+    caps.helper_connected = false
+    let state = runtime_new(
+        clot_engine.Edition.Pro,
+        caps,
+        clot_pro.pro_settings_default(),
+        test_no_rules(),
+        HELPER_DISCONNECTED,
+    )
+    assert !runtime_recovery_latched(state)
+    runtime_restore_discharge_obligation(mut state)
+    assert runtime_recovery_latched(state)
+    assert !state.engine.control_authorized
+    assert runtime_pending_release_discharge(state)
+    assert state.engine.uncertain_discharge_backend
+        == .Some(clot_engine.BackendKind.GoldenGateSMC)
+    assert !runtime_writes_allowed(state)
+    assert engine_telemetry(state).mode == MODE_SUSPENDED
+
+    // Acknowledgment clears only the suspension; the discharge obligation and
+    // conservative uncertain backend survive.
+    assert runtime_acknowledge_recovery(mut state, true)
+    assert !runtime_recovery_latched(state)
+    assert state.release_discharge_pending
+    assert state.engine.uncertain_discharge_backend
+        == .Some(clot_engine.BackendKind.GoldenGateSMC)
+    assert !state.engine.control_authorized
+    assert engine_telemetry(state).mode == MODE_OBSERVING
+
+    // Explicitly re-enable control while the helper is unavailable: conflicting
+    // writes stay blocked and no pending write is emitted.
+    runtime_apply_action(mut state, UiAction.AuthorizeControl, 0u64)
+    let blocked = runtime_step(
+        mut state,
+        test_charging_obs(100u64, 50u8),
+        test_clock(100u64, 0u8, 0u16),
+    )
+    assert blocked.pending.is_none()
+    assert runtime_should_attempt_release(state)
+    assert !runtime_release_helper_ready(state)
+    assert !runtime_writes_allowed(state)
+
+    // Helper reconnects; preflight succeeds and the verified release clears the
+    // obligation before any conflicting charge write is allowed.
+    let reconnect = clot_engine.BackendCapabilities.pro(27u32)
+    reconnect.helper_connected = true
+    runtime_apply_probe_result_full(mut state, reconnect, 1i32)
+    assert runtime_release_helper_ready(state)
+    assert runtime_begin_release(mut state, true, true)
+    assert runtime_release_result(mut state, 0i32, true, true)
+    assert !runtime_pending_release_discharge(state)
+    assert state.engine.uncertain_discharge_backend.is_none()
+    assert runtime_writes_allowed(state)
+    let allowed = runtime_step(
+        mut state,
+        test_charging_obs(110u64, 50u8),
+        test_clock(110u64, 0u8, 0u16),
+    )
+    let .Some(charge) = allowed.pending else { assert false; return }
+    assert charge.intent == clot_engine.ChargeIntent.Charge { target: 80u8 }
+
+    // Marker preflight failure also refuses release and latches recovery.
+    let marker_fail_state = runtime_new(
+        clot_engine.Edition.Pro,
+        reconnect,
+        clot_pro.pro_settings_default(),
+        test_no_rules(),
+        HELPER_ENABLED,
+    )
+    test_authorize(mut marker_fail_state)
+    runtime_restore_discharge_obligation(mut marker_fail_state)
+    let _ = runtime_acknowledge_recovery(mut marker_fail_state, true)
+    assert runtime_pending_release_discharge(marker_fail_state)
+    assert !runtime_begin_release(mut marker_fail_state, true, false)
+    assert marker_fail_state.engine.writes_suspended_uncertain
+}
+
+test "mismatch storm stays latched until explicit acknowledgment" {
+    let settings = clot_pro.pro_settings_default()
+    settings.charge_limit = 80u8
+    let state = test_runtime_pro(settings)
+    for i in 0..40u64 {
+        let obs = test_charging_obs(i, 85u8)
+        let outcome = runtime_step(mut state, obs, test_clock(i, 0u8, 0u16))
+        if i == 39u64 {
+            assert state.last_mismatch_storm
+            assert outcome.pending.is_none()
+        }
+    }
+    assert state.engine.mismatch_storm_suspended
+    assert state.recovery_ack_required
+    assert !state.engine.writes_suspended_uncertain
+    assert runtime_recovery_latched(state)
+    assert !runtime_writes_allowed(state)
+    assert engine_telemetry(state).mode == MODE_SUSPENDED
+
+    // An agreeing observation clears the engine's transient storm flag but the
+    // runtime acknowledgment latch keeps every write refused.
+    let agreeing = test_obs(50u64, 80u8)
+    let agree_step = runtime_step(mut state, agreeing, test_clock(50u64, 0u8, 0u16))
+    assert !state.engine.mismatch_storm_suspended
+    assert state.recovery_ack_required
+    assert runtime_recovery_latched(state)
+    assert agree_step.pending.is_none()
+    assert !runtime_writes_allowed(state)
+    assert state.last_deferred == .Some(clot_engine.DeferredReason.MismatchStormPaused)
+    assert engine_telemetry(state).mode == MODE_SUSPENDED
+
+    // Later ticks still produce zero writes.
+    let later = runtime_step(mut state, agreeing, test_clock(60u64, 0u8, 0u16))
+    assert later.pending.is_none()
+    assert !runtime_writes_allowed(state)
+
+    // Failed acknowledgment stays blocked.
+    assert !runtime_acknowledge_recovery(mut state, false)
+    assert state.recovery_ack_required
+    assert !runtime_writes_allowed(state)
+    let still = runtime_step(mut state, agreeing, test_clock(70u64, 0u8, 0u16))
+    assert still.pending.is_none()
+
+    // Restart with the marker pending stays blocked too.
+    let restart = runtime_new(
+        clot_engine.Edition.Pro,
+        test_pro_caps(),
+        settings,
+        test_no_rules(),
+        HELPER_ENABLED,
+    )
+    runtime_restore_recovery_latch(mut restart)
+    assert runtime_recovery_latched(restart)
+    assert !runtime_writes_allowed(restart)
+    let restart_tick = runtime_step(mut restart, agreeing, test_clock(80u64, 0u8, 0u16))
+    assert restart_tick.pending.is_none()
+
+    // Successful acknowledgment returns to observing with zero writes.
+    assert runtime_acknowledge_recovery(mut state, true)
+    assert !runtime_recovery_latched(state)
+    assert !state.recovery_ack_required
+    assert !state.engine.control_authorized
+    assert engine_telemetry(state).mode == MODE_OBSERVING
+    let observing = runtime_step(mut state, agreeing, test_clock(90u64, 0u8, 0u16))
+    assert observing.pending.is_none()
+    assert !runtime_writes_allowed(state)
+}
+
+test "history load pauses on corrupted unsupported and truncated files" {
+    let base_log = clot_pro.history_new()
+    clot_pro.history_record(mut base_log, test_history_sample(1_700_000_100u64, 70i32))
+    let valid = clot_pro.history_encode(base_log)
+    assert valid.len() > clot_pro.HISTORY_STORE_HEADER_BYTES
+
+    let good_state = test_runtime_pro(clot_pro.pro_settings_default())
+    let loaded = runtime_load_history(
+        mut good_state,
+        valid.len().to_i64(),
+        valid.view_of(),
+        0u64,
+    )
+    assert loaded == HISTORY_LOAD_RESTORED
+    assert good_state.history.samples.len() == 1u64
+    assert !runtime_history_save_paused(good_state)
+    assert runtime_history_should_save(good_state)
+
+    let bad_crc = valid.clone()
+    bad_crc[valid.len() - 1u64] = bad_crc[valid.len() - 1u64] ^ 0xFFu8
+    let bad_version = valid.clone()
+    bad_version.put_u32_le(8u64, 2u32)
+    test_history_fix_crc(mut bad_version)
+    let truncated = valid.view_range(0u64, valid.len() - 1u64)
+    let empty: Vec<u8> = []
+
+    assert clot_pro.history_decode_pruned(bad_crc.view_of(), 0u64).is_none()
+    assert clot_pro.history_decode_pruned(bad_version.view_of(), 0u64).is_none()
+    assert clot_pro.history_decode_pruned(truncated, 0u64).is_none()
+
+    let damaged_state = test_runtime_pro(clot_pro.pro_settings_default())
+    let crc_status = runtime_load_history(
+        mut damaged_state,
+        bad_crc.len().to_i64(),
+        bad_crc.view_of(),
+        0u64,
+    )
+    assert crc_status == HISTORY_LOAD_DAMAGED
+    assert runtime_history_save_paused(damaged_state)
+    assert !runtime_history_should_save(damaged_state)
+    assert damaged_state.history.samples.len() == 0u64
+    assert runtime_record_sample_event(
+        mut damaged_state, 1_700_000_400u64, 71i32, 1000i32, 4000i32, 3000i32, true)
+    assert damaged_state.history.samples.len() == 1u64
+    assert !runtime_history_should_save(damaged_state)
+
+    let version_state = test_runtime_pro(clot_pro.pro_settings_default())
+    let version_status = runtime_load_history(
+        mut version_state,
+        bad_version.len().to_i64(),
+        bad_version.view_of(),
+        0u64,
+    )
+    assert version_status == HISTORY_LOAD_DAMAGED
+    assert runtime_history_save_paused(version_state)
+    assert !runtime_history_should_save(version_state)
+
+    let truncated_state = test_runtime_pro(clot_pro.pro_settings_default())
+    let truncated_status = runtime_load_history(
+        mut truncated_state,
+        truncated.len().to_i64(),
+        truncated,
+        0u64,
+    )
+    assert truncated_status == HISTORY_LOAD_DAMAGED
+    assert runtime_history_save_paused(truncated_state)
+    assert !runtime_history_should_save(truncated_state)
+
+    let zero_state = test_runtime_pro(clot_pro.pro_settings_default())
+    let zero_status = runtime_load_history(mut zero_state, 0i64, empty.view_of(), 0u64)
+    assert zero_status == HISTORY_LOAD_DAMAGED
+    assert runtime_history_save_paused(zero_state)
+    assert !runtime_history_should_save(zero_state)
+
+    // Only a positively missing entry starts clean with auto-save enabled.
+    let missing_state = test_runtime_pro(clot_pro.pro_settings_default())
+    let missing_status = runtime_load_history(
+        mut missing_state,
+        -20i64,
+        empty.view_of(),
+        0u64,
+    )
+    assert missing_status == HISTORY_LOAD_OK
+    assert !runtime_history_save_paused(missing_state)
+    assert runtime_history_should_save(missing_state)
+
+    // Every other read failure pauses saving fail-closed.
+    let error_codes: Vec<i64> = [-21i64, -22i64, -2i64, -4i64, -5i64]
+    for i in 0..error_codes.len() {
+        if error_codes.get_cloned(i) is .Some(code) {
+            let error_state = test_runtime_pro(clot_pro.pro_settings_default())
+            let status = runtime_load_history(
+                mut error_state,
+                code,
+                empty.view_of(),
+                0u64,
+            )
+            assert status == HISTORY_LOAD_UNREADABLE
+            assert runtime_history_save_paused(error_state)
+            assert !runtime_history_should_save(error_state)
+        }
+    }
+
+    // Explicit Clear History clears the in-memory log; only a successful storage
+    // clear resumes persistence.
+    runtime_apply_action(mut damaged_state, UiAction.ClearHistory, 0u64)
+    assert damaged_state.history.samples.len() == 0u64
+    assert runtime_history_save_paused(damaged_state)
+    runtime_resume_history_save(mut damaged_state)
+    assert runtime_history_should_save(damaged_state)
 }
 
 test "adaptive fast telemetry cadence and presentation preference actions" {

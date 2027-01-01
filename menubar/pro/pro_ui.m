@@ -365,6 +365,8 @@ static BOOL g_schedule_draft_dirty = NO;
 
 static NSString *g_login_feedback_text = nil;
 static BOOL g_login_feedback_error = NO;
+static NSString *g_history_persistence_text = nil;
+static BOOL g_history_persistence_error = NO;
 static NSString *g_export_feedback_text = nil;
 static BOOL g_export_feedback_error = NO;
 
@@ -2378,9 +2380,27 @@ static void apply_feedback_label(NSTextField *label, NSString *text, BOOL isErro
     label.hidden = value.length == 0;
 }
 
+static void refreshHistoryFeedbackLabel(void) {
+    NSString *text = nil;
+    BOOL isError = NO;
+    if (g_history_persistence_error) {
+        // A paused/damaged History persistence warning always remains visible
+        // in alert color until CLOT_UI_FEEDBACK_HISTORY_SAVE clears it with ok=1.
+        text = g_history_persistence_text;
+        isError = YES;
+    } else if (g_export_feedback_text.length > 0) {
+        text = g_export_feedback_text;
+        isError = g_export_feedback_error;
+    } else {
+        text = g_history_persistence_text;
+        isError = g_history_persistence_error;
+    }
+    apply_feedback_label(g_export_feedback_label, text, isError);
+}
+
 static void refreshServiceFeedbackUI(void) {
     apply_feedback_label(g_login_feedback_label, g_login_feedback_text, g_login_feedback_error);
-    apply_feedback_label(g_export_feedback_label, g_export_feedback_text, g_export_feedback_error);
+    refreshHistoryFeedbackLabel();
 }
 
 static NSString *service_feedback_fallback_text(int32_t kind, BOOL ok) {
@@ -2413,10 +2433,14 @@ void clot_pro_ui_set_service_feedback(int32_t kind, int32_t ok, const char *mess
         g_login_feedback_text = text;
         g_login_feedback_error = !success;
         apply_feedback_label(g_login_feedback_label, g_login_feedback_text, g_login_feedback_error);
+    } else if (kind == CLOT_UI_FEEDBACK_HISTORY_SAVE) {
+        g_history_persistence_text = text;
+        g_history_persistence_error = !success;
+        refreshHistoryFeedbackLabel();
     } else {
         g_export_feedback_text = text;
         g_export_feedback_error = !success;
-        apply_feedback_label(g_export_feedback_label, g_export_feedback_text, g_export_feedback_error);
+        refreshHistoryFeedbackLabel();
     }
 }
 
@@ -4197,7 +4221,9 @@ static void reset_state(void) {
     g_schedule_draft_dirty = NO;
     g_login_feedback_text = nil;
     g_login_feedback_error = NO;
-    g_export_feedback_text = @"Local history only";
+    g_history_persistence_text = @"Local history only";
+    g_history_persistence_error = NO;
+    g_export_feedback_text = nil;
     g_export_feedback_error = NO;
     g_helper_is_legacy = NO;
 }
