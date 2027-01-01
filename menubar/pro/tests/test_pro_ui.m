@@ -130,6 +130,16 @@ static void check_all_layout(NSString *context) {
     }
 }
 
+static NSView *find_view_by_identifier(NSView *root, NSString *identifier) {
+    if (root == nil) return nil;
+    if ([root.accessibilityIdentifier isEqualToString:identifier]) return root;
+    for (NSView *subview in root.subviews) {
+        NSView *match = find_view_by_identifier(subview, identifier);
+        if (match != nil) return match;
+    }
+    return nil;
+}
+
 static void push_basic_state(void) {
     clot_pro_ui_update_telemetry(80, 1, 1, 0, 2850, 14200, 5000, 97, 132);
     clot_pro_ui_update_engine(CLOT_UI_MODE_CHARGING, CLOT_UI_BACKEND_POWERUI, 15,
@@ -148,6 +158,49 @@ static void push_pro_state(void) {
     clot_pro_ui_update_settings(75, 1, 1, 15, 1, 25, 1, 42, 600, 20, 90, 1, 1, 2);
     clot_pro_ui_update_schedule(0, 1, 127, 7, 30, 2, 20, 0);
     clot_pro_ui_update_caps(1, 1, 1, 0, 1, 1);
+}
+
+static void test_sparkline_axis_bounds(void) {
+    double minValue = -1.0;
+    double maxValue = -1.0;
+
+    sparkline_compute_axis_bounds(0, @[@100], &minValue, &maxValue);
+    check(fabs(minValue - 99.0) < 0.0001 && fabs(maxValue - 100.0) < 0.0001,
+          @"sparkline constant 100% bounds are 99..100");
+
+    sparkline_compute_axis_bounds(0, @[@0], &minValue, &maxValue);
+    check(fabs(minValue - 0.0) < 0.0001 && fabs(maxValue - 1.0) < 0.0001,
+          @"sparkline constant 0% bounds are 0..1");
+
+    sparkline_compute_axis_bounds(0, @[@98, @100], &minValue, &maxValue);
+    check(maxValue <= 100.0 && minValue >= 0.0,
+          @"sparkline [98, 100] bounds stay within 0..100");
+}
+
+static void test_helper_legacy_ui(void) {
+    clot_pro_ui_init(1);
+    push_pro_state();
+    check(clot_pro_ui_test_build_views() == 1, @"helper legacy build views");
+
+    clot_pro_ui_update_engine(CLOT_UI_MODE_IDLE, CLOT_UI_BACKEND_TAHOE, 27,
+                              75, 20, 100, 60, 70, 0, 0,
+                              CLOT_UI_HELPER_ENABLED, 0, 0, 0, 0);
+    clot_pro_ui_set_helper_legacy(1);
+    check([g_helper_primary_button.title isEqualToString:@"Managed Locally"],
+          @"legacy helper button title");
+    check(!g_helper_primary_button.enabled, @"legacy helper button disabled");
+    check([g_helper_detail_label.stringValue isEqualToString:
+           @"Running as a local LaunchDaemon. Uninstall with: sudo packaging/uninstall-pro-helper.sh"],
+          @"legacy helper detail explains local uninstall");
+
+    clot_pro_ui_set_helper_legacy(0);
+    check([g_helper_primary_button.title isEqualToString:@"Uninstall Helper…"],
+          @"bundle helper button title restored");
+    check(g_helper_primary_button.enabled, @"bundle helper button enabled restored");
+    check([g_helper_detail_label.stringValue isEqualToString:@"The Clot Pro Helper is enabled and ready."],
+          @"bundle helper detail restored");
+    clot_pro_ui_teardown();
+    check(!g_helper_is_legacy, @"teardown clears legacy helper flag");
 }
 
 static void test_defaults_and_clock(void) {
@@ -518,7 +571,10 @@ static void test_pro(void) {
     check(g_hardware_basic_view.hidden && !g_hardware_pro_view.hidden, @"pro hardware view");
     check([g_heat_detail_label.stringValue containsString:@"Pauses"], @"pro heat detail");
     check(!g_helper_banner.hidden && !g_helper_banner_button.hidden, @"pro helper banner visible");
-    check([g_helper_banner.stringValue containsString:@"Approval required"], @"pro helper banner text");
+    check([g_helper_banner.stringValue isEqualToString:@"Approval required\nEnable in Login Items."],
+          @"pro helper banner concise approval text");
+    check(![g_helper_banner.stringValue containsString:@"not supported on this Mac"],
+          @"pro helper banner omits stale unsupported claim");
     check([g_helper_status_label.stringValue isEqualToString:@"Approval required"], @"pro helper status");
     check([g_helper_primary_button.title isEqualToString:@"Open Login Items…"], @"pro helper action title");
     check([g_backend_badge.stringValue isEqualToString:@"Tahoe SMC (discharge only)"], @"pro tahoe 27 badge");
@@ -696,6 +752,10 @@ static void test_pro(void) {
                               75, 20, 100, 60, 70, 0, 0,
                               CLOT_UI_HELPER_DISCONNECTED, 0, 0, 0, 0);
     check(!g_helper_banner.hidden, @"helper banner visible when disconnected");
+    check([g_helper_banner.stringValue isEqualToString:@"Helper disconnected\nReconnect in Hardware settings."],
+          @"helper disconnected concise banner");
+    check(![g_helper_banner.stringValue containsString:@"not supported on this Mac"],
+          @"helper disconnected banner omits stale unsupported claim");
     check([g_helper_primary_button.title isEqualToString:@"Reconnect"], @"helper disconnected title");
     reset_action();
     [g_controller handleHelperPrimary:g_helper_primary_button];
@@ -703,11 +763,25 @@ static void test_pro(void) {
     clot_pro_ui_update_engine(CLOT_UI_MODE_IDLE, CLOT_UI_BACKEND_TAHOE, 27,
                               75, 20, 100, 60, 70, 0, 0,
                               CLOT_UI_HELPER_UNSUPPORTED, 0, 0, 0, 0);
+    check([g_helper_banner.stringValue isEqualToString:@"Helper not active\nSee Hardware settings."],
+          @"helper unsupported concise banner");
+    check(![g_helper_banner.stringValue containsString:@"not supported on this Mac"],
+          @"helper unsupported banner omits stale unsupported claim");
+    check([g_helper_status_label.stringValue isEqualToString:@"Helper unavailable"],
+          @"helper unsupported status label");
+    check([g_helper_detail_label.stringValue containsString:@"install-pro-helper.sh"],
+          @"helper unsupported detail mentions local helper install script");
+    check(![g_helper_detail_label.stringValue containsString:@"not supported on this Mac"],
+          @"helper unsupported detail omits stale unsupported claim");
     check([g_helper_primary_button.title isEqualToString:@"Unavailable"], @"helper unsupported title");
     check(!g_helper_primary_button.enabled, @"helper unsupported disabled");
     clot_pro_ui_update_engine(CLOT_UI_MODE_IDLE, CLOT_UI_BACKEND_TAHOE, 27,
                               75, 20, 100, 60, 70, 0, 0,
                               CLOT_UI_HELPER_NOT_INSTALLED, 0, 0, 0, 0);
+    check([g_helper_banner.stringValue isEqualToString:@"Helper not installed\nInstall in Hardware settings."],
+          @"helper not installed concise banner");
+    check(![g_helper_banner.stringValue containsString:@"not supported on this Mac"],
+          @"helper not installed banner omits stale unsupported claim");
     check([g_helper_primary_button.title isEqualToString:@"Install Helper…"], @"helper not installed title");
 
     // M2: policy-aware Sailing lower bound display matches enforcement in both
@@ -827,7 +901,43 @@ static void test_preferences_and_history(void) {
     clot_pro_ui_update_history_summary(120, 45, 95, 72, 3850, 5200, 35, 30000, 15, CLOT_UI_ETA_TO_FULL);
     check([g_battery_ring_view.etaText isEqualToString:@"~15m to 100%"], @"ring eta to full");
     clot_pro_ui_update_history_summary(120, 45, 95, 72, 3850, 5200, 35, 30000, 30, CLOT_UI_ETA_TO_EMPTY);
-    check([g_battery_ring_view.etaText isEqualToString:@"~30m to empty"], @"ring eta to empty");
+    check([g_battery_ring_view.etaText isEqualToString:@"~30m left"], @"ring eta to empty");
+    clot_pro_ui_update_history_summary(120, 45, 95, 72, 3850, 5200, 35, 30000, 120, CLOT_UI_ETA_TO_LIMIT);
+    check([g_battery_ring_view.etaText isEqualToString:@"~2h to 80%"], @"ring eta exact hours");
+    clot_pro_ui_update_history_summary(120, 45, 95, 72, 3850, 5200, 35, 30000, 354, CLOT_UI_ETA_TO_EMPTY);
+    check([g_battery_ring_view.etaText isEqualToString:@"~5h 54m left"],
+          @"ring eta hours and minutes to empty");
+
+    // Energy-conserving adapter wattage during AC discharge.
+    clot_pro_ui_update_history_summary(120, 45, 95, 72, 3850, 5200, 35, 300, 0, CLOT_UI_ETA_NONE);
+    check([g_adapter_value.stringValue isEqualToString:@"0.3 W"],
+          @"flow adapter partial AC discharge");
+    check([g_adapter_value.textColor isEqual:[NSColor systemBlueColor]],
+          @"flow adapter positive color");
+    clot_pro_ui_update_history_summary(120, 45, 95, 72, 3850, 5200, 35, 0, 0, CLOT_UI_ETA_NONE);
+    check([g_adapter_value.stringValue isEqualToString:@"0.0 W"],
+          @"flow adapter zero AC discharge");
+    check([g_adapter_value.textColor isEqual:[NSColor secondaryLabelColor]],
+          @"flow adapter zero color");
+    clot_pro_ui_update_telemetry(80, 0, 1, 0, 2850, -3300, 3600, 97, 132);
+    clot_pro_ui_update_history_summary(120, 45, 95, 72, 3850, 5200, 35, INT32_MIN, 0, CLOT_UI_ETA_NONE);
+    check([g_adapter_value.stringValue isEqualToString:@"0.3 W"],
+          @"flow adapter fallback AC discharge");
+
+    // Adapter summary and fallback paths both clamp above 300 W and reject negative system power.
+    clot_pro_ui_update_telemetry(80, 0, 1, 0, 2850, 0, 10000, 97, 132);
+    clot_pro_ui_update_history_summary(120, 45, 95, 72, 3850, 5200, 35, 450000, 0, CLOT_UI_ETA_NONE);
+    check([g_adapter_value.stringValue isEqualToString:@"300.0 W"],
+          @"flow adapter summary clamps above 300 W");
+    clot_pro_ui_update_telemetry(80, 0, 1, 0, 2850, 0, 400000, 97, 132);
+    clot_pro_ui_update_history_summary(120, 45, 95, 72, 3850, 5200, 35, INT32_MIN, 0, CLOT_UI_ETA_NONE);
+    check([g_adapter_value.stringValue isEqualToString:@"300.0 W"],
+          @"flow adapter fallback clamps above 300 W");
+    clot_pro_ui_update_telemetry(80, 0, 1, 0, 2850, 0, -1000, 97, 132);
+    check([g_adapter_value.stringValue isEqualToString:@"—"],
+          @"flow adapter fallback rejects negative system power");
+    check([g_adapter_value.textColor isEqual:[NSColor secondaryLabelColor]],
+          @"flow adapter negative system power uses secondary color");
 
     clot_pro_ui_update_engine(CLOT_UI_MODE_DISCHARGING, CLOT_UI_BACKEND_TAHOE, 27,
                               80, 20, 100, 60, 70, 0, 0,
@@ -1364,16 +1474,179 @@ static void test_service_feedback_and_async_export(void) {
     clot_export_install_ops(NULL);
 }
 
+static void test_visual_layout_regressions(void) {
+    // Lazy popover creation must immediately refresh telemetry, layout and edition UI.
+    clot_pro_ui_init(0);
+    clot_pro_ui_set_action_handler(test_action_handler);
+    clot_pro_ui_set_schedule_handler(test_schedule_handler);
+    push_basic_state();
+    clot_pro_ui_toggle_popover(NULL);
+    check(g_popover != nil, @"lazy popover built");
+    check([g_title_label.stringValue isEqualToString:@"Clot Basic"], @"lazy popover applies basic title");
+    check([g_soc_label.stringValue isEqualToString:@"80%"], @"lazy popover applies telemetry");
+    check([g_mode_headline.stringValue isEqualToString:@"Charging to 80%"], @"lazy popover applies mode state");
+
+    // Temperature / Health / Cycles metric values must be inside the metrics card.
+    NSView *metricsCard = find_view_by_identifier(g_popover_root, @"clot.pro.metrics");
+    check(metricsCard != nil, @"metrics card exists");
+    check(g_temp_value != nil && g_temp_value.superview == metricsCard,
+          @"temperature metric added to metrics card");
+    check(g_health_value != nil && g_health_value.superview == metricsCard,
+          @"health metric added to metrics card");
+    check(g_cycles_value != nil && g_cycles_value.superview == metricsCard,
+          @"cycles metric added to metrics card");
+    check([g_temp_value.accessibilityIdentifier isEqualToString:@"clot.pro.metric.0"],
+          @"temperature metric identifier");
+    check([g_health_value.accessibilityIdentifier isEqualToString:@"clot.pro.metric.2"],
+          @"health metric identifier");
+    check([g_cycles_value.accessibilityIdentifier isEqualToString:@"clot.pro.metric.3"],
+          @"cycles metric identifier");
+
+    // Footer titles must not truncate with ellipsis; helper settings opens Hardware (tab 5).
+    check([g_footer_settings_button.title isEqualToString:@"Settings"], @"footer settings title");
+    check([g_footer_schedules_button.title isEqualToString:@"Schedules"], @"footer schedules title");
+    check([g_refresh_button.title isEqualToString:@"Refresh"], @"footer refresh title");
+    check([g_quit_button.title isEqualToString:@"Quit"], @"footer quit title");
+    check(![g_footer_settings_button.title containsString:@"…"] &&
+          ![g_footer_schedules_button.title containsString:@"…"] &&
+          ![g_refresh_button.title containsString:@"…"] &&
+          ![g_quit_button.title containsString:@"…"], @"footer titles have no ellipsis");
+    check(g_helper_banner_button != nil && g_helper_banner_button.tag == 5,
+          @"helper settings button targets Hardware tab 5");
+
+    // Basic quick actions: Top Up and Pause span the full 332pt content width.
+    check(g_discharge_button.hidden, @"basic discharge hidden in regression");
+    check(fabs(NSMinX(g_topup_button.frame) - 14.0) < 0.5, @"basic topup starts at 14");
+    check(fabs(g_topup_button.frame.size.width - 162.0) < 0.5, @"basic topup width 162");
+    check(fabs(NSMinX(g_pause_button.frame) - 184.0) < 0.5, @"basic pause starts at 184");
+    check(fabs(NSMaxX(g_pause_button.frame) - 346.0) < 0.5, @"basic pause ends at 346");
+
+    // Mode card compacts with no banners and popover height tracks it.
+    check(g_mode_card != nil && g_mode_card.frame.size.height < 80.0,
+          @"mode card compacts when no banners are visible");
+    check(fabs(g_popover.contentSize.height - (g_mode_card.frame.size.height + 602.0)) < 0.5,
+          @"popover height tracks compact mode card");
+
+    // Top-right SOC readout color states.
+    clot_pro_ui_update_telemetry(89, 1, 1, 0, 2850, 14200, 5000, 97, 132);
+    clot_pro_ui_update_engine(CLOT_UI_MODE_CHARGING, CLOT_UI_BACKEND_POWERUI, 15,
+                              80, 80, 100, 75, 100, 0, 0,
+                              CLOT_UI_HELPER_NOT_INSTALLED, 0, 0, 0, 0);
+    check([g_soc_label.textColor isEqual:[NSColor labelColor]],
+          @"soc label is label color at normal charging 89%");
+    clot_pro_ui_update_engine(CLOT_UI_MODE_HEAT_PROTECT, CLOT_UI_BACKEND_POWERUI, 15,
+                              80, 80, 100, 75, 100, 0, 0,
+                              CLOT_UI_HELPER_NOT_INSTALLED, 0, 0, 0, 0);
+    check([g_soc_label.textColor isEqual:clot_amber_color()],
+          @"soc label is amber in HeatProtect");
+    clot_pro_ui_update_telemetry(15, 1, 1, 0, 2850, 14200, 5000, 97, 132);
+    check([g_soc_label.textColor isEqual:clot_accent_color()],
+          @"soc label is red at low soc");
+    clot_pro_ui_update_telemetry(89, 1, 1, 0, 2850, 14200, 5000, 97, 132);
+    clot_pro_ui_update_engine(CLOT_UI_MODE_SUSPENDED, CLOT_UI_BACKEND_POWERUI, 15,
+                              80, 80, 100, 75, 100, 0, 0,
+                              CLOT_UI_HELPER_NOT_INSTALLED, 0, 0, 0, 0);
+    check([g_soc_label.textColor isEqual:clot_accent_color()],
+          @"soc label is red when suspended");
+
+    // Mismatch + control banners expand the mode card and popover content height.
+    clot_pro_ui_update_engine(CLOT_UI_MODE_SUSPENDED, CLOT_UI_BACKEND_POWERUI, 15,
+                              80, 80, 100, 75, 100, 0, 1,
+                              CLOT_UI_HELPER_NOT_INSTALLED, 0, 0, 0, 0);
+    check(g_mode_card.frame.size.height > 100.0,
+          @"mode card expands when banners are visible");
+    check(fabs(g_popover.contentSize.height - (g_mode_card.frame.size.height + 602.0)) < 0.5,
+          @"popover height tracks expanded mode card");
+    check_all_layout(@"regression-basic");
+    clot_pro_ui_teardown();
+
+    // Lazy settings in Basic without calling clot_pro_ui_test_build_views first.
+    clot_pro_ui_init(0);
+    clot_pro_ui_set_action_handler(test_action_handler);
+    clot_pro_ui_set_schedule_handler(test_schedule_handler);
+    push_basic_state();
+    clot_pro_ui_open_settings(2);
+    check(g_settings_window != nil, @"lazy settings window created in basic");
+    check(g_cal_basic_note != nil && !g_cal_basic_note.hidden,
+          @"basic lazy calibration note visible");
+    check(g_cal_pro_view != nil && g_cal_pro_view.hidden,
+          @"basic lazy calibration pro view hidden");
+    check(g_hardware_basic_view != nil && !g_hardware_basic_view.hidden,
+          @"basic lazy hardware basic view visible");
+    check(g_hardware_pro_view != nil && g_hardware_pro_view.hidden,
+          @"basic lazy hardware pro view hidden");
+    check([[g_tab_control labelForSegment:5] isEqualToString:@"Safety"],
+          @"basic lazy tab 5 labeled Safety");
+    check(g_selected_tab == 2 && !g_tab_views[2].hidden && g_tab_views[0].hidden,
+          @"basic lazy settings tab visibility");
+    [g_settings_window orderOut:nil];
+    clot_pro_ui_teardown();
+
+    // Lazy settings in Pro, then built popover checks.
+    clot_pro_ui_init(1);
+    clot_pro_ui_set_action_handler(test_action_handler);
+    clot_pro_ui_set_schedule_handler(test_schedule_handler);
+    push_pro_state();
+    clot_pro_ui_open_settings(2);
+    check(g_settings_window != nil, @"lazy settings window created in pro");
+    check(g_cal_basic_note != nil && g_cal_basic_note.hidden,
+          @"pro lazy calibration note hidden");
+    check(g_cal_pro_view != nil && !g_cal_pro_view.hidden,
+          @"pro lazy calibration pro view visible");
+    check(g_hardware_basic_view != nil && g_hardware_basic_view.hidden,
+          @"pro lazy hardware basic view hidden");
+    check(g_hardware_pro_view != nil && !g_hardware_pro_view.hidden,
+          @"pro lazy hardware pro view visible");
+    check([[g_tab_control labelForSegment:5] isEqualToString:@"Hardware"],
+          @"pro lazy tab 5 labeled Hardware");
+    [g_settings_window orderOut:nil];
+
+    check(clot_pro_ui_test_build_views() == 1, @"pro regression build views");
+    check(g_helper_banner_button != nil && g_helper_banner_button.tag == 5,
+          @"pro helper settings tag 5");
+    [g_controller handleSettingsButton:g_helper_banner_button];
+    check(g_selected_tab == 5 && g_tab_control.selectedSegment == 5,
+          @"helper settings button opens Hardware tab");
+    [g_settings_window orderOut:nil];
+    check(!g_discharge_button.hidden, @"pro discharge visible in regression");
+    check(fabs(NSMinX(g_topup_button.frame) - 14.0) < 0.5, @"pro topup starts at 14");
+    check(fabs(g_topup_button.frame.size.width - g_pause_button.frame.size.width) < 0.5 &&
+          fabs(g_pause_button.frame.size.width - g_discharge_button.frame.size.width) < 0.5,
+          @"pro quick action buttons share equal widths");
+    check(fabs(NSMaxX(g_discharge_button.frame) - 346.0) < 0.5,
+          @"pro quick actions span to 346");
+    // Resizing popover content must preserve AppKit's popover frame origin inset
+    // so content stays horizontally centered inside _NSPopoverFrame.
+    NSRect insetFrame = g_popover_root.frame;
+    insetFrame.origin = NSMakePoint(13.0, 13.0);
+    g_popover_root.frame = insetFrame;
+    clot_pro_ui_update_engine(CLOT_UI_MODE_SUSPENDED, CLOT_UI_BACKEND_TAHOE, 27,
+                              75, 20, 100, 60, 70, 0, 1,
+                              CLOT_UI_HELPER_REQUIRES_APPROVAL, 0, 0, 0, 0);
+    check(fabs(g_popover_root.frame.origin.x - 13.0) < 0.5 &&
+          fabs(g_popover_root.frame.origin.y - 13.0) < 0.5,
+          @"popover resize preserves root frame origin inset");
+    check(g_mode_card.frame.size.height > 100.0,
+          @"pro control/helper/mismatch banners expand mode card");
+    check(fabs(g_popover.contentSize.height - (g_mode_card.frame.size.height + 602.0)) < 0.5,
+          @"pro popover height tracks mode card");
+    check_all_layout(@"regression-pro");
+    clot_pro_ui_teardown();
+}
+
 int main(void) {
     @autoreleasepool {
         NSApplication *app = [NSApplication sharedApplication];
         [app setActivationPolicy:NSApplicationActivationPolicyProhibited];
+        test_sparkline_axis_bounds();
         test_defaults_and_clock();
         test_basic();
+        test_helper_legacy_ui();
         test_pro();
         test_preferences_and_history();
         test_custom_views_render();
         test_service_feedback_and_async_export();
+        test_visual_layout_regressions();
         test_pro_services();
     }
     if (g_failures != 0) {

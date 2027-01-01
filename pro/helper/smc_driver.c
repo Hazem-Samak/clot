@@ -22,6 +22,14 @@ static const uint32_t clot_smc_allowed_keys[] = {
 #define CLOT_SMC_ALLOWED_KEY_COUNT \
     (sizeof(clot_smc_allowed_keys) / sizeof(clot_smc_allowed_keys[0]))
 
+// AppleSMC replaces an Auto (0x00) ACLC write with the active hardware LED
+// state: 0x00 (Auto), 0x01 (Off), 0x03 (Green) or 0x04 (Amber).
+static int clot_smc_aclc_auto_readback_ok(uint8_t byte) {
+    return (byte == 0x00 || byte == 0x01 || byte == 0x03 || byte == 0x04)
+               ? 1
+               : 0;
+}
+
 int clot_smc_is_key_allowed(uint32_t key) {
     size_t i = 0;
     while (i < CLOT_SMC_ALLOWED_KEY_COUNT) {
@@ -386,8 +394,17 @@ int clot_smc_restore_all(ClotSmcContext *ctx) {
     size_t i = count;
     while (i > 0) {
         ClotSmcResetEntry *entry = &ctx->reset_entries[i - 1];
-        int write_rc = clot_smc_write_no_capture(ctx, entry->key,
-                                                 entry->bytes, entry->size);
+        int aclc_auto =
+            (entry->key == CLOT_SMC_KEY('A', 'C', 'L', 'C') &&
+             entry->size == 1 &&
+             clot_smc_aclc_auto_readback_ok(entry->bytes[0]))
+                ? 1
+                : 0;
+        uint8_t auto_zero = 0x00;
+        const uint8_t *write_bytes =
+            aclc_auto ? &auto_zero : entry->bytes;
+        int write_rc = clot_smc_write_no_capture(
+            ctx, entry->key, write_bytes, entry->size);
         int ok = 0;
         if (write_rc == CLOT_SMC_OK) {
             uint8_t read_bytes[CLOT_SMC_MAX_DATA_BYTES];
@@ -396,9 +413,18 @@ int clot_smc_restore_all(ClotSmcContext *ctx) {
             int read_rc = clot_smc_read_raw(ctx, entry->key, read_bytes,
                                             &read_size, &read_type);
             if (read_rc == CLOT_SMC_OK && read_type == entry->data_type &&
-                read_size == entry->size &&
-                memcmp(read_bytes, entry->bytes, entry->size) == 0) {
-                ok = 1;
+                read_size == entry->size) {
+                if (aclc_auto) {
+                    // AppleSMC immediately replaces Auto (0x00) with the
+                    // active hardware LED state (Green/Amber/Off), so verify
+                    // the restored Auto state by its valid readback set.
+                    if (clot_smc_aclc_auto_readback_ok(read_bytes[0])) {
+                        ok = 1;
+                    }
+                } else if (memcmp(read_bytes, entry->bytes, entry->size) ==
+                           0) {
+                    ok = 1;
+                }
             }
         }
         verified[i - 1] = ok;
@@ -980,11 +1006,40 @@ int clot_smc_set_magsafe_led(ClotSmcContext *ctx, int mode) {
     if (!ctx) {
         return CLOT_SMC_ERR_INVALID_ARGUMENT;
     }
+    uint32_t key = CLOT_SMC_KEY('A', 'C', 'L', 'C');
+    if (mode == CLOT_LED_AUTO) {
+        uint8_t existing[CLOT_SMC_MAX_DATA_BYTES];
+        uint32_t size = 0;
+        uint32_t type = 0;
+        int rc = clot_smc_read_raw(ctx, key, existing, &size, &type);
+        if (rc != CLOT_SMC_OK) {
+            return rc;
+        }
+        if (!clot_smc_key_format_valid(key, type, size) || size != 1) {
+            return CLOT_SMC_ERR_UNSUPPORTED_SIZE;
+        }
+        uint8_t zero = 0x00;
+        rc = clot_smc_write_raw(ctx, key, &zero, 1);
+        if (rc != CLOT_SMC_OK) {
+            return rc;
+        }
+        // Writing Auto hands LED control back to firmware, which immediately
+        // replaces 0x00 with the active hardware LED state. Accept those
+        // valid states instead of demanding an exact 0x00 readback.
+        uint8_t verify[CLOT_SMC_MAX_DATA_BYTES];
+        uint32_t verify_size = 0;
+        uint32_t verify_type = 0;
+        int read_rc =
+            clot_smc_read_raw(ctx, key, verify, &verify_size, &verify_type);
+        if (read_rc != CLOT_SMC_OK || verify_type != type ||
+            verify_size != size ||
+            !clot_smc_aclc_auto_readback_ok(verify[0])) {
+            return CLOT_SMC_ERR_UNCERTAIN;
+        }
+        return CLOT_SMC_OK;
+    }
     int value = 0;
     switch (mode) {
-    case CLOT_LED_AUTO:
-        value = 0x00;
-        break;
     case CLOT_LED_GREEN:
         value = 0x03;
         break;
@@ -997,5 +1052,5 @@ int clot_smc_set_magsafe_led(ClotSmcContext *ctx, int mode) {
     default:
         return CLOT_SMC_ERR_INVALID_ARGUMENT;
     }
-    return clot_smc_write_int(ctx, CLOT_SMC_KEY('A', 'C', 'L', 'C'), value);
+    return clot_smc_write_int(ctx, key, value);
 }

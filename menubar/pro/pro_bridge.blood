@@ -1320,7 +1320,7 @@ pub fn runtime_apply_action(
         UiAction.SetMagSafeLed(mode) => {
             state.settings.magsafe_led_mode = mode
             state.settings_dirty = true
-            state.led_dirty = led_mode_code(mode) != state.applied_led
+            state.led_dirty = true
         },
         UiAction.Helper => {
             state.helper_action = helper_action_for(state.helper_status)
@@ -1578,9 +1578,10 @@ pub fn runtime_note_led_write_result(mut state: RuntimeState, rc: i32) -> bool {
         runtime_note_led_applied(mut state)
         return true
     }
-    if rc == -20i32 || rc == -21i32 || rc == -22i32 {
-        runtime_note_uncertain_write(mut state)
-    }
+    // MagSafe LED is purely cosmetic: never suspend battery charging control
+    // over an LED write error, and clear led_dirty so background ticks do not
+    // spin-retry until the user selects a mode again.
+    state.led_dirty = false
     false
 }
 

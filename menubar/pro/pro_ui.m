@@ -131,6 +131,7 @@ typedef struct {
 } ClotHistorySummary;
 
 static BOOL g_is_pro = NO;
+static BOOL g_helper_is_legacy = NO;
 static ClotProUIActionFn g_action_handler = NULL;
 static ClotProUIScheduleFn g_schedule_handler = NULL;
 static ClotProUIController *g_controller = nil;
@@ -199,6 +200,7 @@ static NSTextField *g_control_banner = nil;
 static NSButton *g_control_action_button = nil;
 static NSTextField *g_helper_banner = nil;
 static NSButton *g_helper_banner_button = nil;
+static ClotCardView *g_mode_card = nil;
 
 static NSButton *g_footer_settings_button = nil;
 static NSButton *g_footer_schedules_button = nil;
@@ -512,6 +514,53 @@ static NSColor *sparkline_color_for_kind(int32_t kind) {
     return [NSColor systemGreenColor];
 }
 
+static void sparkline_compute_axis_bounds(int32_t seriesKind, NSArray<NSNumber *> *points,
+                                          double *outMin, double *outMax) {
+    NSUInteger count = points.count;
+    if (count > (NSUInteger)kHistorySeriesCapacity) {
+        count = (NSUInteger)kHistorySeriesCapacity;
+    }
+    double minValue = 0.0;
+    double maxValue = 0.0;
+    BOOL first = YES;
+    for (NSUInteger i = 0; i < count; i++) {
+        if (!sparkline_point_is_valid(seriesKind, points[i])) continue;
+        double value = sparkline_value_for_kind(seriesKind, points[i]);
+        if (first) {
+            minValue = value;
+            maxValue = value;
+            first = NO;
+        } else {
+            if (value < minValue) minValue = value;
+            if (value > maxValue) maxValue = value;
+        }
+    }
+    if (!first) {
+        if (maxValue - minValue < 0.0001) {
+            maxValue += 1.0;
+            minValue -= 1.0;
+        } else {
+            double pad = (maxValue - minValue) * 0.08;
+            maxValue += pad;
+            minValue -= pad;
+        }
+        if (seriesKind == 0) {
+            if (minValue < 0.0) minValue = 0.0;
+            if (maxValue > 100.0) maxValue = 100.0;
+            if (maxValue - minValue < 1.0) {
+                if (maxValue >= 99.0) {
+                    minValue = 99.0;
+                    maxValue = 100.0;
+                } else {
+                    maxValue = MIN(100.0, minValue + 1.0);
+                }
+            }
+        }
+    }
+    if (outMin != NULL) *outMin = minValue;
+    if (outMax != NULL) *outMax = maxValue;
+}
+
 static void sparkline_append_run(NSBezierPath *path, const NSPoint *pts,
                                  NSUInteger start, NSUInteger end) {
     [path moveToPoint:pts[start]];
@@ -565,27 +614,7 @@ static void sparkline_append_run(NSBezierPath *path, const NSPoint *pts,
     }
     double minValue = 0.0;
     double maxValue = 0.0;
-    BOOL first = YES;
-    for (NSUInteger i = 0; i < count; i++) {
-        if (!sparkline_point_is_valid(self.seriesKind, points[i])) continue;
-        double value = sparkline_value_for_kind(self.seriesKind, points[i]);
-        if (first) {
-            minValue = value;
-            maxValue = value;
-            first = NO;
-        } else {
-            if (value < minValue) minValue = value;
-            if (value > maxValue) maxValue = value;
-        }
-    }
-    if (maxValue - minValue < 0.0001) {
-        maxValue += 1.0;
-        minValue -= 1.0;
-    } else {
-        double pad = (maxValue - minValue) * 0.08;
-        maxValue += pad;
-        minValue -= pad;
-    }
+    sparkline_compute_axis_bounds(self.seriesKind, points, &minValue, &maxValue);
 
     NSRect plot = NSMakeRect(34.0, 6.0, MAX(10.0, bounds.size.width - 42.0),
                              MAX(10.0, bounds.size.height - 26.0));
@@ -905,7 +934,7 @@ static NSString *helper_status_label_text(int32_t status) {
         case CLOT_UI_HELPER_ENABLED: return @"Helper enabled";
         case CLOT_UI_HELPER_REQUIRES_APPROVAL: return @"Approval required";
         case CLOT_UI_HELPER_DISCONNECTED: return @"Helper disconnected";
-        case CLOT_UI_HELPER_UNSUPPORTED: return @"Helper unsupported";
+        case CLOT_UI_HELPER_UNSUPPORTED: return @"Helper unavailable";
         default: return @"Helper unknown";
     }
 }
@@ -932,9 +961,24 @@ static NSString *helper_detail_text(int32_t status) {
         case CLOT_UI_HELPER_DISCONNECTED:
             return @"The Clot Pro Helper is not connected. Reconnect to resume charging control.";
         case CLOT_UI_HELPER_UNSUPPORTED:
-            return @"The Clot Pro Helper is not supported on this Mac or macOS version.";
+            return @"Sign Clot Pro with an Apple certificate for Login Items, or install the local helper via packaging/install-pro-helper.sh.";
         default:
             return @"Helper status is unavailable.";
+    }
+}
+
+static NSString *helper_banner_short_text(int32_t status) {
+    switch (status) {
+        case CLOT_UI_HELPER_NOT_INSTALLED:
+            return @"Helper not installed\nInstall in Hardware settings.";
+        case CLOT_UI_HELPER_REQUIRES_APPROVAL:
+            return @"Approval required\nEnable in Login Items.";
+        case CLOT_UI_HELPER_DISCONNECTED:
+            return @"Helper disconnected\nReconnect in Hardware settings.";
+        case CLOT_UI_HELPER_UNSUPPORTED:
+            return @"Helper not active\nSee Hardware settings.";
+        default:
+            return @"Helper unavailable\nSee Hardware settings.";
     }
 }
 
@@ -1076,22 +1120,44 @@ static NSString *mode_short_text(int32_t mode) {
     }
 }
 
+static NSString *format_eta_duration(int32_t minutes) {
+    if (minutes < 60) {
+        return [NSString stringWithFormat:@"%dm", minutes];
+    }
+    if (minutes % 60 == 0) {
+        return [NSString stringWithFormat:@"%dh", minutes / 60];
+    }
+    return [NSString stringWithFormat:@"%dh %dm", minutes / 60, minutes % 60];
+}
+
 static NSString *eta_readout_text(int32_t eta_kind, int32_t eta_minutes) {
     int32_t limit = displayed_limit_value();
     int32_t target = g_eng.target_pct > 0 ? g_eng.target_pct : 100;
     int32_t lower = sailing_lower_bound_value();
     switch (eta_kind) {
         case CLOT_UI_ETA_TO_LIMIT:
-            if (eta_minutes > 0) return [NSString stringWithFormat:@"~%dm to %d%%", eta_minutes, limit];
+            if (eta_minutes > 0) {
+                return [NSString stringWithFormat:@"~%@ to %d%%",
+                        format_eta_duration(eta_minutes), limit];
+            }
             break;
         case CLOT_UI_ETA_TO_FULL:
-            if (eta_minutes > 0) return [NSString stringWithFormat:@"~%dm to 100%%", eta_minutes];
+            if (eta_minutes > 0) {
+                return [NSString stringWithFormat:@"~%@ to 100%%",
+                        format_eta_duration(eta_minutes)];
+            }
             break;
         case CLOT_UI_ETA_TO_EMPTY:
-            if (eta_minutes > 0) return [NSString stringWithFormat:@"~%dm to empty", eta_minutes];
+            if (eta_minutes > 0) {
+                return [NSString stringWithFormat:@"~%@ left",
+                        format_eta_duration(eta_minutes)];
+            }
             break;
         case CLOT_UI_ETA_TO_TARGET:
-            if (eta_minutes > 0) return [NSString stringWithFormat:@"~%dm to %d%%", eta_minutes, target];
+            if (eta_minutes > 0) {
+                return [NSString stringWithFormat:@"~%@ to %d%%",
+                        format_eta_duration(eta_minutes), target];
+            }
             break;
         case CLOT_UI_ETA_NONE:
         default:
@@ -1200,17 +1266,24 @@ static void refreshPowerFlowUI(void) {
         if (g_tel.external_power == 0) {
             g_adapter_value.stringValue = @"On Battery";
             g_adapter_value.textColor = [NSColor secondaryLabelColor];
-        } else if (g_hist_summary.adapter_mw > 0) {
+        } else if (g_hist_summary.adapter_mw != CLOT_UI_METRIC_UNKNOWN &&
+                   g_hist_summary.adapter_mw >= 0) {
+            int32_t summary_adapter = g_hist_summary.adapter_mw > 300000
+                ? 300000 : g_hist_summary.adapter_mw;
             g_adapter_value.stringValue = [NSString stringWithFormat:@"%.1f W",
-                                           g_hist_summary.adapter_mw / 1000.0];
-            g_adapter_value.textColor = [NSColor systemBlueColor];
-        } else if (g_tel.system_mw != INT32_MIN) {
+                                           summary_adapter / 1000.0];
+            g_adapter_value.textColor = summary_adapter > 0
+                ? [NSColor systemBlueColor] : [NSColor secondaryLabelColor];
+        } else if (g_tel.system_mw != INT32_MIN && g_tel.system_mw >= 0) {
             long long adapter = (long long)g_tel.system_mw;
-            if (g_tel.battery_mw != INT32_MIN && g_tel.battery_mw > 0) {
+            if (g_tel.battery_mw != INT32_MIN) {
                 adapter += (long long)g_tel.battery_mw;
             }
+            if (adapter < 0) adapter = 0;
+            if (adapter > 300000) adapter = 300000;
             g_adapter_value.stringValue = [NSString stringWithFormat:@"%.1f W", adapter / 1000.0];
-            g_adapter_value.textColor = [NSColor systemBlueColor];
+            g_adapter_value.textColor = adapter > 0
+                ? [NSColor systemBlueColor] : [NSColor secondaryLabelColor];
         } else {
             g_adapter_value.stringValue = @"—";
             g_adapter_value.textColor = [NSColor secondaryLabelColor];
@@ -1261,12 +1334,25 @@ static void refreshRingUI(void) {
     [g_battery_ring_view setNeedsDisplay:YES];
 }
 
+static void refreshSocLabelColor(void) {
+    if (g_soc_label == nil) return;
+    if (g_eng.mode == CLOT_UI_MODE_SUSPENDED || g_eng.mismatch_storm != 0 ||
+        (g_tel.soc >= 0 && g_tel.soc <= 15)) {
+        g_soc_label.textColor = clot_accent_color();
+    } else if (g_eng.mode == CLOT_UI_MODE_HEAT_PROTECT) {
+        g_soc_label.textColor = clot_amber_color();
+    } else {
+        g_soc_label.textColor = [NSColor labelColor];
+    }
+}
+
 static void refreshTelemetryUI(void) {
     if (g_soc_label != nil) {
         g_soc_label.stringValue = g_tel.soc < 0
             ? @"—"
             : [NSString stringWithFormat:@"%d%%", g_tel.soc];
     }
+    refreshSocLabelColor();
     if (g_temp_value != nil) {
         g_temp_value.stringValue = g_tel.temp_centi_c == INT32_MIN
             ? @"—"
@@ -1346,6 +1432,98 @@ static void refreshLimitUI(void) {
     refreshRingUI();
 }
 
+static void layoutQuickActionButtons(void) {
+    if (g_topup_button == nil || g_pause_button == nil) return;
+    const CGFloat actionY = 298.0;
+    const CGFloat actionH = 30.0;
+    const CGFloat actionGap = 8.0;
+    if (g_is_pro) {
+        const CGFloat actionWidth = (332.0 - actionGap * 2.0) / 3.0;
+        g_topup_button.frame = NSMakeRect(14.0, actionY, actionWidth, actionH);
+        g_pause_button.frame = NSMakeRect(14.0 + actionWidth + actionGap, actionY, actionWidth, actionH);
+        if (g_discharge_button != nil) {
+            g_discharge_button.frame = NSMakeRect(14.0 + 2.0 * (actionWidth + actionGap), actionY, actionWidth, actionH);
+            g_discharge_button.hidden = NO;
+        }
+    } else {
+        const CGFloat actionWidth = (332.0 - actionGap) / 2.0;
+        g_topup_button.frame = NSMakeRect(14.0, actionY, actionWidth, actionH);
+        g_pause_button.frame = NSMakeRect(14.0 + actionWidth + actionGap, actionY, actionWidth, actionH);
+        if (g_discharge_button != nil) {
+            g_discharge_button.hidden = YES;
+        }
+    }
+}
+
+static void layoutPopoverModeCardAndFooter(void) {
+    if (g_mode_card == nil || g_popover_root == nil || g_popover == nil) return;
+    if (g_mode_headline != nil) {
+        g_mode_headline.frame = NSMakeRect(12, 8, 308, 18);
+    }
+    if (g_backend_badge != nil) {
+        g_backend_badge.frame = NSMakeRect(12, 27, 308, 16);
+    }
+    CGFloat cursorY = 48.0;
+    if (g_mismatch_banner != nil) {
+        if (!g_mismatch_banner.hidden) {
+            g_mismatch_banner.frame = NSMakeRect(12, cursorY, 308, 28);
+            cursorY += 32.0;
+        } else {
+            g_mismatch_banner.frame = NSMakeRect(12, 0, 308, 28);
+        }
+    }
+    if (g_control_banner != nil) {
+        if (!g_control_banner.hidden) {
+            g_control_banner.frame = NSMakeRect(12, cursorY, 308, 20);
+            cursorY += 24.0;
+        } else {
+            g_control_banner.frame = NSMakeRect(12, 0, 308, 20);
+        }
+    }
+    if (g_control_action_button != nil) {
+        if (!g_control_action_button.hidden) {
+            g_control_action_button.frame = NSMakeRect(12, cursorY, 190, 24);
+            cursorY += 30.0;
+        } else {
+            g_control_action_button.frame = NSMakeRect(12, 0, 190, 24);
+        }
+    }
+    if (g_helper_banner != nil) {
+        if (!g_helper_banner.hidden) {
+            g_helper_banner.frame = NSMakeRect(12, cursorY, 180, 34);
+            if (g_helper_banner_button != nil) {
+                g_helper_banner_button.frame = NSMakeRect(196, cursorY + 4.0, 124, 24);
+            }
+            cursorY += 40.0;
+        } else {
+            g_helper_banner.frame = NSMakeRect(12, 0, 180, 34);
+            if (g_helper_banner_button != nil) {
+                g_helper_banner_button.frame = NSMakeRect(196, 0, 124, 24);
+            }
+        }
+    }
+    CGFloat modeH = cursorY + 6.0;
+    g_mode_card.frame = NSMakeRect(14, 554, 332, modeH);
+    CGFloat footerY = 554.0 + modeH + 8.0;
+    NSButton *footerButtons[4] = { g_footer_settings_button, g_footer_schedules_button,
+                                   g_refresh_button, g_quit_button };
+    for (int i = 0; i < 4; i++) {
+        NSButton *button = footerButtons[i];
+        if (button == nil) continue;
+        NSRect frame = button.frame;
+        frame.origin.y = footerY;
+        button.frame = frame;
+    }
+    CGFloat popH = footerY + 28.0 + 12.0;
+    NSRect rootFrame = g_popover_root.frame;
+    rootFrame.size = NSMakeSize(kPopoverWidth, popH);
+    g_popover_root.frame = rootFrame;
+    if (g_popover_vc != nil) {
+        g_popover_vc.preferredContentSize = NSMakeSize(kPopoverWidth, popH);
+    }
+    g_popover.contentSize = NSMakeSize(kPopoverWidth, popH);
+}
+
 static void refreshQuickActionsUI(void) {
     if (g_topup_button != nil) {
         g_topup_button.title = g_eng.topup_active != 0 ? @"Stop Top Up" : @"Top Up";
@@ -1363,6 +1541,7 @@ static void refreshQuickActionsUI(void) {
         g_discharge_button.hidden = !g_is_pro;
         apply_button_symbol(g_discharge_button, @"arrow.down.circle.fill");
     }
+    layoutQuickActionButtons();
 }
 
 static void refreshModeAndBackendUI(void) {
@@ -1417,15 +1596,15 @@ static void refreshModeAndBackendUI(void) {
         BOOL show = g_is_pro && g_eng.helper_status != CLOT_UI_HELPER_ENABLED;
         g_helper_banner.hidden = !show;
         if (show) {
-            g_helper_banner.stringValue = [NSString stringWithFormat:@"%@ — %@",
-                helper_status_label_text(g_eng.helper_status),
-                helper_detail_text(g_eng.helper_status)];
+            g_helper_banner.stringValue = helper_banner_short_text(g_eng.helper_status);
         }
     }
     if (g_helper_banner_button != nil) {
         g_helper_banner_button.hidden = !(g_is_pro && g_eng.helper_status != CLOT_UI_HELPER_ENABLED);
     }
+    refreshSocLabelColor();
     refreshRingUI();
+    layoutPopoverModeCardAndFooter();
 }
 
 static void refreshCalibrationUI(void) {
@@ -1795,15 +1974,23 @@ static void refreshCapsUI(void) {
 }
 
 static void refreshHelperCardUI(void) {
+    BOOL legacy_enabled = g_helper_is_legacy && g_eng.helper_status == CLOT_UI_HELPER_ENABLED;
     if (g_helper_status_label != nil) {
         g_helper_status_label.stringValue = helper_status_label_text(g_eng.helper_status);
     }
     if (g_helper_detail_label != nil) {
-        g_helper_detail_label.stringValue = helper_detail_text(g_eng.helper_status);
+        g_helper_detail_label.stringValue = legacy_enabled
+            ? @"Running as a local LaunchDaemon. Uninstall with: sudo packaging/uninstall-pro-helper.sh"
+            : helper_detail_text(g_eng.helper_status);
     }
     if (g_helper_primary_button != nil) {
-        g_helper_primary_button.title = helper_action_title_text(g_eng.helper_status);
-        g_helper_primary_button.enabled = g_eng.helper_status != CLOT_UI_HELPER_UNSUPPORTED;
+        if (legacy_enabled) {
+            g_helper_primary_button.title = @"Managed Locally";
+            g_helper_primary_button.enabled = NO;
+        } else {
+            g_helper_primary_button.title = helper_action_title_text(g_eng.helper_status);
+            g_helper_primary_button.enabled = g_eng.helper_status != CLOT_UI_HELPER_UNSUPPORTED;
+        }
     }
     if (g_open_login_items_button != nil) {
         g_open_login_items_button.enabled = g_is_pro;
@@ -1899,7 +2086,7 @@ static void buildPopoverIfNeeded(void) {
     [root addSubview:title];
     g_title_label = title;
 
-    NSTextField *soc = make_mono_label(@"—", 22.0, NSFontWeightBold, clot_accent_color());
+    NSTextField *soc = make_mono_label(@"—", 22.0, NSFontWeightBold, [NSColor labelColor]);
     soc.alignment = NSTextAlignmentRight;
     soc.frame = NSMakeRect(212, 8, 82, 26);
     soc.accessibilityIdentifier = @"clot.pro.soc";
@@ -1949,6 +2136,7 @@ static void buildPopoverIfNeeded(void) {
         [metricsCard addSubview:caption];
         NSTextField *value = make_mono_label(@"—", 12.0, NSFontWeightSemibold, [NSColor labelColor]);
         value.frame = NSMakeRect(metricX[i], 19, 100, 17);
+        [metricsCard addSubview:value];
         *metricTargets[i] = value;
     }
     g_temp_value.accessibilityIdentifier = @"clot.pro.metric.0";
@@ -2097,6 +2285,7 @@ static void buildPopoverIfNeeded(void) {
     ClotCardView *modeCard = [[ClotCardView alloc] initWithFrame:NSMakeRect(14, 554, 332, 168)];
     modeCard.accessibilityIdentifier = @"clot.pro.mode.card";
     [root addSubview:modeCard];
+    g_mode_card = modeCard;
 
     NSTextField *headline = make_label(@"Idle", 13.0, NSFontWeightSemibold, [NSColor labelColor]);
     headline.frame = NSMakeRect(12, 8, 308, 18);
@@ -2140,7 +2329,7 @@ static void buildPopoverIfNeeded(void) {
 
     NSButton *helperButton = make_button(@"Open Settings…", @selector(handleSettingsButton:), NSControlSizeSmall);
     helperButton.frame = NSMakeRect(196, 132, 124, 24);
-    helperButton.tag = 4;
+    helperButton.tag = 5;
     helperButton.hidden = YES;
     helperButton.accessibilityIdentifier = @"clot.pro.helper.settings";
     [modeCard addSubview:helperButton];
@@ -2148,23 +2337,24 @@ static void buildPopoverIfNeeded(void) {
 
     CGFloat footerY = 728.0;
     CGFloat footerH = 28.0;
-    CGFloat footerGap = 6.0;
-    CGFloat footerWidth = (332.0 - footerGap * 3.0) / 4.0;
-    NSArray<NSString *> *footerTitles = @[@"Settings…", @"Schedules…", @"Refresh", @"Quit"];
+    CGFloat footerWidths[4] = { 84.0, 94.0, 78.0, 58.0 };
+    NSArray<NSString *> *footerTitles = @[@"Settings", @"Schedules", @"Refresh", @"Quit"];
     NSArray<NSString *> *footerSymbols = @[@"gearshape", @"calendar", @"arrow.clockwise", @"power"];
     SEL footerActions[4] = { @selector(handleSettingsButton:), @selector(handleSettingsButton:),
                              @selector(handleRefresh:), @selector(handleQuit:) };
     NSInteger footerTags[4] = { 0, 3, 0, 0 };
     NSButton *__strong *footerTargets[4] = { &g_footer_settings_button, &g_footer_schedules_button,
                                              &g_refresh_button, &g_quit_button };
+    CGFloat footerX = 14.0;
     for (int i = 0; i < 4; i++) {
         NSButton *button = make_button(footerTitles[(NSUInteger)i], footerActions[i], NSControlSizeSmall);
-        button.frame = NSMakeRect(14.0 + (CGFloat)i * (footerWidth + footerGap), footerY, footerWidth, footerH);
+        button.frame = NSMakeRect(footerX, footerY, footerWidths[i], footerH);
         button.tag = footerTags[i];
         button.accessibilityIdentifier = [NSString stringWithFormat:@"clot.pro.footer.%d", i];
         apply_button_symbol(button, footerSymbols[(NSUInteger)i]);
         [root addSubview:button];
         *footerTargets[i] = button;
+        footerX += footerWidths[i] + 6.0;
     }
 
     NSViewController *vc = [[NSViewController alloc] init];
@@ -2176,6 +2366,8 @@ static void buildPopoverIfNeeded(void) {
     g_popover = pop;
     g_popover_vc = vc;
     g_popover_root = root;
+    layoutQuickActionButtons();
+    layoutPopoverModeCardAndFooter();
 }
 
 // ---------------------------------------------------------------------------
@@ -2556,6 +2748,8 @@ static void buildTabCalibration(NSView *tab) {
 
     [tab addSubview:pro];
     g_cal_pro_view = pro;
+    basicNote.hidden = g_is_pro;
+    pro.hidden = !g_is_pro;
 }
 
 static void buildTabSchedules(NSView *tab) {
@@ -2917,6 +3111,8 @@ static void buildTabHardware(NSView *tab) {
 
     [tab addSubview:pro];
     g_hardware_pro_view = pro;
+    basic.hidden = g_is_pro;
+    pro.hidden = !g_is_pro;
 }
 
 static void positionSettingsWindow(NSWindow *window);
@@ -3152,6 +3348,7 @@ static void reset_state(void) {
     g_login_feedback_error = NO;
     g_export_feedback_text = @"Local history only";
     g_export_feedback_error = NO;
+    g_helper_is_legacy = NO;
 }
 
 // ---------------------------------------------------------------------------
@@ -3207,6 +3404,7 @@ void clot_pro_ui_teardown(void) {
     g_control_action_button = nil;
     g_helper_banner = nil;
     g_helper_banner_button = nil;
+    g_mode_card = nil;
 
     g_footer_settings_button = nil;
     g_footer_schedules_button = nil;
@@ -3313,10 +3511,16 @@ void clot_pro_ui_teardown(void) {
     g_action_handler = NULL;
     g_schedule_handler = NULL;
     g_schedule_draft_dirty = NO;
+    g_helper_is_legacy = NO;
 }
 
 void clot_pro_ui_set_action_handler(ClotProUIActionFn fn) {
     g_action_handler = fn;
+}
+
+void clot_pro_ui_set_helper_legacy(int32_t is_legacy) {
+    g_helper_is_legacy = is_legacy != 0;
+    refreshHelperCardUI();
 }
 
 void clot_pro_ui_set_schedule_handler(ClotProUIScheduleFn fn) {
@@ -3330,6 +3534,7 @@ void clot_pro_ui_toggle_popover(void *status_button_objc) {
         [g_popover close];
         return;
     }
+    refreshAllUI();
     id object = (__bridge id)status_button_objc;
     if (object != nil && [object isKindOfClass:[NSView class]]) {
         NSView *view = (NSView *)object;
@@ -3348,7 +3553,14 @@ void clot_pro_ui_open_settings(int32_t tab_index) {
     if (g_settings_window == nil) return;
     g_selected_tab = clamp_int(tab_index, 0, 5);
     apply_tab_visibility();
+    refreshAllUI();
+    // LSUIElement menu bar apps are usually inactive; activate before
+    // ordering the Settings window so it opens above the focused app.
+    if (NSApp != nil) {
+        [NSApp activate];
+    }
     [g_settings_window makeKeyAndOrderFront:nil];
+    [g_settings_window orderFrontRegardless];
 }
 
 void clot_pro_ui_update_telemetry(int32_t soc, int32_t charging, int32_t external_power,

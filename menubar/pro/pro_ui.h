@@ -166,6 +166,10 @@ void clot_pro_ui_update_history_series(int32_t count, const int32_t *soc_points,
 // Export CSV button. ok != 0 uses secondaryLabelColor; ok == 0 uses systemRedColor.
 void clot_pro_ui_set_service_feedback(int32_t kind, int32_t ok, const char *message);
 
+// Marks whether the active helper is a legacy local LaunchDaemon rather than
+// a bundle SMAppService registration. Refreshes the Hardware helper card.
+void clot_pro_ui_set_helper_legacy(int32_t is_legacy);
+
 // Lightweight NSUserDefaults integer persistence helpers for Blood runtime.
 int32_t clot_pro_defaults_get_int(const char *key, int32_t fallback);
 void clot_pro_defaults_set_int(const char *key, int32_t value);

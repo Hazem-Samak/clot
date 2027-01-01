@@ -2306,7 +2306,7 @@ test "M2 effective sailing lower display matches enforcement" {
     assert aw.sailing_lower == 75i32
 }
 
-test "C4 auxiliary LED and sleep uncertainty suspends writes" {
+test "C4 LED failures are cosmetic while sleep uncertainty suspends writes" {
     let codes: Vec<i32> = [-20i32, -21i32, -22i32]
     let settings = clot_pro.pro_settings_default()
     settings.magsafe_led_mode = clot_pro.ProLedMode.Green
@@ -2315,10 +2315,29 @@ test "C4 auxiliary LED and sleep uncertainty suspends writes" {
             let led_state = test_runtime_pro(settings)
             assert runtime_led_dirty(led_state)
             assert !runtime_note_led_write_result(mut led_state, code)
-            assert led_state.engine.writes_suspended_uncertain
-            assert runtime_led_dirty(led_state)
+            assert !led_state.engine.writes_suspended_uncertain
+            assert runtime_writes_allowed(led_state)
+            assert !runtime_led_dirty(led_state)
             assert led_state.applied_led == 0i32
-            assert engine_telemetry(led_state).mode == MODE_SUSPENDED
+            assert engine_telemetry(led_state).mode != MODE_SUSPENDED
+
+            // A subsequent click retries cleanly after an LED error.
+            runtime_apply_action(
+                mut led_state,
+                UiAction.SetMagSafeLed(clot_pro.ProLedMode.Green),
+                0u64,
+            )
+            assert runtime_led_dirty(led_state)
+            assert runtime_note_led_write_result(mut led_state, 0i32)
+            assert !runtime_led_dirty(led_state)
+            assert led_state.applied_led == 1i32
+            // Clicking an already-applied mode still re-arms a write.
+            runtime_apply_action(
+                mut led_state,
+                UiAction.SetMagSafeLed(clot_pro.ProLedMode.Green),
+                0u64,
+            )
+            assert runtime_led_dirty(led_state)
 
             let sleep_state = test_runtime_pro(settings)
             assert !runtime_note_sleep_write_result(
@@ -2332,11 +2351,13 @@ test "C4 auxiliary LED and sleep uncertainty suspends writes" {
         }
     }
 
-    // An ordinary negative failure is not an ambiguous mutation.
+    // An ordinary negative LED failure is not an ambiguous mutation and
+    // clears pending LED dirtiness without touching charging control.
     let normal = test_runtime_pro(settings)
     assert !runtime_note_led_write_result(mut normal, -7i32)
     assert !normal.engine.writes_suspended_uncertain
-    assert runtime_led_dirty(normal)
+    assert runtime_writes_allowed(normal)
+    assert !runtime_led_dirty(normal)
 }
 
 test "H4 fresh apple calibration override blocks sleep and terminate writes" {
@@ -2486,8 +2507,10 @@ test "M6 failed LED and sleep writes are not marked applied" {
     assert runtime_led_dirty(state)
     assert runtime_desired_led(state) == 1i32
     assert !runtime_note_led_write_result(mut state, -7i32)
-    assert runtime_led_dirty(state)
+    assert !runtime_led_dirty(state)
     assert state.applied_led == 0i32
+    runtime_apply_action(mut state, UiAction.SetMagSafeLed(clot_pro.ProLedMode.Green), 0u64)
+    assert runtime_led_dirty(state)
     assert runtime_note_led_write_result(mut state, 0i32)
     assert !runtime_led_dirty(state)
     assert state.applied_led == 1i32
@@ -3551,7 +3574,9 @@ test "history recording summary flow series csv and clear" {
 
     // Flow and ETA directions for charging, discharge and battery.
     let charging_down = runtime_history_summary_telemetry(state, 82i32, true, -6800i32, 5000i32)
-    assert charging_down.adapter_mw == 5000i32
+    // Battery discharge (-6.8W) exceeds the 5W system load, so the adapter
+    // supplies nothing while discharging on AC.
+    assert charging_down.adapter_mw == 0i32
     assert charging_down.eta_kind == clot_pro.eta_kind_code(clot_pro.EtaKind.ToEmpty)
     runtime_apply_action(mut state, UiAction.ToggleDischarge(30u8), 0u64)
     let _ = runtime_step(

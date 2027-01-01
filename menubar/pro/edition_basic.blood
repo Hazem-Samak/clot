@@ -67,6 +67,11 @@ fn edition_helper_status_c() -> i32 {
     -1i32
 }
 
+@c_fn("clot_edition_helper_is_legacy")
+fn edition_helper_is_legacy_c() -> i32 {
+    0i32
+}
+
 @c_fn("clot_edition_helper_register")
 fn edition_helper_register_c() -> i32 {
     -3i32

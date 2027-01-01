@@ -22,6 +22,7 @@ priv extern service PopSys {
     fn edition_probe() -> clot_runtime.ProbeC = "clot_edition_probe";
     fn edition_apply(backend_code: i32, intent_code: i32, target: i32, current_soc: i32, sailing_lower: i32) -> i32 = "clot_edition_apply";
     fn edition_helper_status() -> i32 = "clot_edition_helper_status";
+    fn edition_helper_is_legacy() -> i32 = "clot_edition_helper_is_legacy";
     fn edition_helper_register() -> i32 = "clot_edition_helper_register";
     fn edition_helper_unregister() -> i32 = "clot_edition_helper_unregister";
     fn edition_helper_reset() -> i32 = "clot_edition_helper_reset";
@@ -51,6 +52,7 @@ priv extern service PopSys {
     fn update_schedule(slot: i32, enabled: i32, weekday_mask: i32, hour: i32, minute: i32, action_kind: i32, arg1: i32, arg2: i32) = "clot_pro_ui_update_schedule";
     fn schedule_save_result(slot: i32, accepted: i32, error_msg: std.ffi.CStr) = "clot_pro_ui_schedule_save_result";
     fn ui_set_service_feedback(kind: i32, ok: i32, message: std.ffi.CStr) = "clot_pro_ui_set_service_feedback";
+    fn ui_set_helper_legacy(is_legacy: i32) = "clot_pro_ui_set_helper_legacy";
     fn update_caps(powerui: i32, goldengate: i32, tahoe: i32, preferences: i32, magsafe_led: i32, helper_connected: i32) = "clot_pro_ui_update_caps";
     fn update_preferences_v2(launch_at_login: i32, login_status: i32, menubar_style: i32, notifications_enabled: i32, notify_mask: i32, notify_auth_status: i32) = "clot_pro_ui_update_preferences_v2";
     fn update_history_summary(sample_count: i32, min_soc: i32, max_soc: i32, avg_soc: i32, peak_temp_centi_c: i32, avg_system_mw: i32, pct_time_ge_80: i32, adapter_mw: i32, eta_minutes: i32, eta_kind: i32) = "clot_pro_ui_update_history_summary";
@@ -1189,6 +1191,7 @@ priv fn pro_push_ui(raw: u64, telemetry: ProTelemetry) needs { PopSys } {
         caps.magsafe_led,
         caps.helper_connected,
     )
+    PopSys.ui_set_helper_legacy(PopSys.edition_helper_is_legacy())
     pro_push_schedule(raw)
     let engine = rt_engine_telemetry(raw)
     PopSys.update_engine(
@@ -1231,7 +1234,7 @@ priv fn pro_finish(p_ptr: std.ffi.Ptr<u8>, raw: u64, telemetry: ProTelemetry) ne
         }
     }
 
-    // Re-check: an ambiguous LED result may have just suspended writes.
+    // Sleep-policy writes still require rt_writes_allowed.
     if rt_writes_allowed(raw) {
         let wanted = rt_sleep_policy(raw)
         if wanted != rt_applied_sleep_policy(raw) {

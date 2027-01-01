@@ -11,6 +11,7 @@ extern service EditionSys {
     fn powerui_apply_intent(intent_kind: i32, target: i32, current_soc: i32) -> i32 = "clot_powerui_apply_intent";
 
     fn helper_status() -> i32 = "clot_pro_helper_status";
+    fn helper_is_legacy() -> i32 = "clot_pro_helper_is_legacy";
     fn helper_register() -> i32 = "clot_pro_helper_register";
     fn helper_unregister() -> i32 = "clot_pro_helper_unregister";
     fn probe_caps(mut out_major: i32, mut out_powerui: i32, mut out_goldengate: i32, mut out_tahoe: i32, mut out_preferences: i32, mut out_magsafe: i32, mut out_helper: i32) -> i32 = "clot_pro_probe_caps";
@@ -102,6 +103,13 @@ fn edition_apply_c(
 fn edition_helper_status_c() -> i32 {
     provide { EditionSys } {
         EditionSys.helper_status()
+    }
+}
+
+@c_fn("clot_edition_helper_is_legacy")
+fn edition_helper_is_legacy_c() -> i32 {
+    provide { EditionSys } {
+        EditionSys.helper_is_legacy()
     }
 }
 
