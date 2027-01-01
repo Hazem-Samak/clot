@@ -2694,6 +2694,87 @@ static void test_everyday_alerts_appearance_and_shortcuts(void) {
     NSApp.appearance = nil;
 }
 
+static void test_recovery_feedback_banner_for_both_editions(void) {
+    NSString *feedback = @"Newer charging event detected — recheck Battery Settings before resuming";
+    NSString *defaultSuspended = @"Charging writes paused — review settings";
+    NSAppearance *light = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+    NSAppearance *dark = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    for (int pro = 0; pro <= 1; pro++) {
+        clot_pro_ui_init(pro);
+        clot_pro_ui_set_action_handler(test_action_handler);
+        clot_pro_ui_set_schedule_handler(test_schedule_handler);
+        if (pro) push_pro_state(); else push_basic_state();
+        check(clot_pro_ui_test_build_views() == 1, @"recovery feedback build views");
+        NSString *edition = pro ? @"pro" : @"basic";
+        for (int darkMode = 0; darkMode <= 1; darkMode++) {
+            NSAppearance *appearance = darkMode ? dark : light;
+            NSApp.appearance = appearance;
+            NSString *modeName = darkMode ? @"dark" : @"light";
+            NSString *context = [NSString stringWithFormat:@"%@/%@", edition, modeName];
+            clot_pro_ui_update_engine(CLOT_UI_MODE_SUSPENDED, CLOT_UI_BACKEND_TAHOE, 27,
+                                      80, 80, 100, 75, 100, 0, 0,
+                                      pro ? CLOT_UI_HELPER_REQUIRES_APPROVAL : CLOT_UI_HELPER_NOT_INSTALLED,
+                                      0, 0, 0, 0);
+            check(!g_control_banner.hidden &&
+                  [g_control_banner.stringValue isEqualToString:defaultSuspended],
+                  [context stringByAppendingString:@"/default suspended banner"]);
+
+            clot_pro_ui_set_service_feedback(CLOT_UI_FEEDBACK_RECOVERY, 0, feedback.UTF8String);
+            check(!g_control_banner.hidden &&
+                  [g_control_banner.stringValue isEqualToString:feedback],
+                  [context stringByAppendingString:@"/recovery feedback shown"]);
+            check([g_control_banner.textColor isEqual:clot_amber_color()],
+                  [context stringByAppendingString:@"/recovery feedback amber"]);
+            NSSize want = [g_control_banner.cell
+                cellSizeForBounds:NSMakeRect(0, 0, g_control_banner.bounds.size.width, 10000)];
+            check(g_control_banner.bounds.size.height >= 20.0 &&
+                  want.height <= g_control_banner.bounds.size.height + 1.0,
+                  [NSString stringWithFormat:@"%@/recovery feedback wraps without clipping: %.1f in %.1f",
+                   context, want.height, g_control_banner.bounds.size.height]);
+            check(NSMaxY(g_control_banner.frame) <=
+                  NSMinY(g_control_action_button.frame) + 0.5,
+                  [context stringByAppendingString:@"/recovery feedback above Resume Control"]);
+            check(!g_control_action_button.hidden &&
+                  [g_control_action_button.title isEqualToString:@"Resume Control"],
+                  [context stringByAppendingString:@"/resume control remains visible"]);
+            check_text_fits(g_popover_root,
+                            [context stringByAppendingString:@"/recovery feedback popover"]);
+            check_all_layout([context stringByAppendingString:@"/recovery feedback layout"]);
+            check_visible_overlaps(g_popover_root,
+                                   [context stringByAppendingString:@"/recovery feedback overlap"]);
+
+            // ok == 1 clears the conflict feedback back to the normal banner.
+            clot_pro_ui_set_service_feedback(CLOT_UI_FEEDBACK_RECOVERY, 1, "");
+            check(!g_control_banner.hidden &&
+                  [g_control_banner.stringValue isEqualToString:defaultSuspended],
+                  [context stringByAppendingString:@"/ok clears recovery feedback"]);
+
+            // Leaving suspended mode clears feedback and a later suspended
+            // transition shows the default banner, never stale feedback.
+            clot_pro_ui_set_service_feedback(CLOT_UI_FEEDBACK_RECOVERY, 0, feedback.UTF8String);
+            check([g_control_banner.stringValue isEqualToString:feedback],
+                  [context stringByAppendingString:@"/feedback shown before mode change"]);
+            clot_pro_ui_update_engine(CLOT_UI_MODE_OBSERVING, CLOT_UI_BACKEND_TAHOE, 27,
+                                      80, 80, 100, 75, 100, 0, 0,
+                                      pro ? CLOT_UI_HELPER_REQUIRES_APPROVAL : CLOT_UI_HELPER_NOT_INSTALLED,
+                                      0, 0, 0, 0);
+            check(!g_control_banner.hidden &&
+                  [g_control_banner.stringValue isEqualToString:@"Observing macOS Limit"],
+                  [context stringByAppendingString:@"/observing clears recovery feedback"]);
+            clot_pro_ui_update_engine(CLOT_UI_MODE_SUSPENDED, CLOT_UI_BACKEND_TAHOE, 27,
+                                      80, 80, 100, 75, 100, 0, 0,
+                                      pro ? CLOT_UI_HELPER_REQUIRES_APPROVAL : CLOT_UI_HELPER_NOT_INSTALLED,
+                                      0, 0, 0, 0);
+            check(!g_control_banner.hidden &&
+                  [g_control_banner.stringValue isEqualToString:defaultSuspended],
+                  [context stringByAppendingString:@"/re-suspended banner not stale"]);
+            check_all_layout([context stringByAppendingString:@"/recovery feedback reset layout"]);
+        }
+        NSApp.appearance = nil;
+        clot_pro_ui_teardown();
+    }
+}
+
 static void test_notify_mask_basic_hidden_checkboxes(void) {
     clot_pro_ui_init(0);
     clot_pro_ui_set_action_handler(test_action_handler);
@@ -2734,6 +2815,7 @@ int main(void) {
         test_typography_palette_and_layout();
         test_telemetry_details_rendering();
         test_everyday_alerts_appearance_and_shortcuts();
+        test_recovery_feedback_banner_for_both_editions();
         test_notify_mask_basic_hidden_checkboxes();
         test_pro_services();
     }

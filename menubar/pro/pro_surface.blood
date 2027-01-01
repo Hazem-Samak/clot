@@ -67,6 +67,7 @@ priv extern service PopSys {
     fn recovery_state() -> i32 = "clot_pro_recovery_state";
     fn recovery_mark() -> i32 = "clot_pro_recovery_mark";
     fn recovery_clear() -> i32 = "clot_pro_recovery_clear";
+    fn recovery_sync_observed() -> i32 = "clot_pro_recovery_sync_observed";
     fn recovery_begin_tx(tx_mode: i32, mut out_provisional_discharge: i32) -> i32 = "clot_pro_recovery_begin_tx";
     fn recovery_end_tx(clear_marker: i32, clear_provisional_discharge: i32) -> i32 = "clot_pro_recovery_end_tx";
     fn recovery_discharge_is_pending() -> i32 = "clot_pro_recovery_discharge_is_pending";
@@ -300,6 +301,24 @@ priv fn rt_should_persist_recovery_marker(raw: u64) -> bool {
 priv fn rt_note_recovery_marker_persisted(raw: u64) {
     std.hot.with_box_mut<clot_runtime.RuntimeState, ()>(raw, |mut rt| -> () {
         clot_runtime.runtime_note_recovery_marker_persisted(mut rt)
+    })
+}
+
+priv fn rt_should_sync_recovery_marker(raw: u64) -> bool {
+    std.hot.with_box<clot_runtime.RuntimeState, bool>(raw, |rt| -> bool {
+        clot_runtime.runtime_should_sync_recovery_marker(rt)
+    })
+}
+
+priv fn rt_note_recovery_marker_unsynced(raw: u64) {
+    std.hot.with_box_mut<clot_runtime.RuntimeState, ()>(raw, |mut rt| -> () {
+        clot_runtime.runtime_note_recovery_marker_unsynced(mut rt)
+    })
+}
+
+priv fn rt_note_recovery_marker_synced(raw: u64) {
+    std.hot.with_box_mut<clot_runtime.RuntimeState, ()>(raw, |mut rt| -> () {
+        clot_runtime.runtime_note_recovery_marker_synced(mut rt)
     })
 }
 
@@ -1244,15 +1263,18 @@ priv fn pro_release_if_needed(raw: u64) -> bool needs { PopSys, clot_edition.Edi
         PopSys.recovery_end_tx(0i32, 0i32)
     }
     let marker_clear_ok = attempted_clear && end_rc == 0i32
-    let retained_ok = (!attempted_clear && end_rc == 0i32)
-        || (attempted_clear && end_rc == -10i32)
     if !rt_release_result(raw, rc, discharge_clear_ok, marker_clear_ok) {
-        if retained_ok {
+        if (!attempted_clear && end_rc == 0i32)
+            || (attempted_clear && end_rc == -10i32) {
             // The release failed but end_tx verified the durable marker is
             // retained on disk (including a verified restore after a failed
             // post-unlink fsync). Do not republish it after .control.lock is
             // released; genuine retention/clear failures keep retry armed.
             rt_note_recovery_marker_persisted(raw)
+        } else if attempted_clear && end_rc == -11i32 {
+            // The marker was restored on disk but durability sync did not
+            // verify. Retry only the durability sync, never recovery_mark().
+            rt_note_recovery_marker_unsynced(raw)
         }
         return true
     }
@@ -1314,13 +1336,16 @@ priv fn pro_apply_write(raw: u64, write: clot_runtime.PendingWrite) needs { PopS
             clot_runtime.bool_i32(clear_provisional),
         )
         let clear_ok = end_rc == 0i32
-        let restored_ok = end_rc == -10i32
         if !rt_write_marker_result(raw, rc, clear_ok) {
-            if restored_ok {
+            if end_rc == -10i32 {
                 // Verified restored marker remains durably persisted on disk:
                 // stay suspended in MODE_SUSPENDED without republishing
                 // recovery.pending. Genuine -9 failures keep retry armed.
                 rt_note_recovery_marker_persisted(raw)
+            } else if end_rc == -11i32 {
+                // Restored marker exists on disk but durability sync did not
+                // verify: retry durability only, never recovery_mark().
+                rt_note_recovery_marker_unsynced(raw)
             }
             break
         }
@@ -1434,6 +1459,7 @@ priv fn pro_process_requests(raw: u64) needs { PopSys, ClotSys, PowerSourcesSys,
 priv const PRO_HISTORY_PATH_MAX: u64 = 1024u64
 priv const PRO_HISTORY_STORE_MAX_BYTES: u64 = 9240u64
 priv const PRO_FEEDBACK_HISTORY_SAVE: i32 = 3i32
+priv const PRO_FEEDBACK_RECOVERY: i32 = 4i32
 
 priv fn pro_history_path() -> Option<std.ffi.CStr> needs { PopSys, std.mem.Arena } {
     let raw = PopSys.storage_history_path()
@@ -1545,6 +1571,11 @@ priv fn pro_sync_recovery_marker(raw: u64) needs { PopSys } {
         let rc = PopSys.recovery_mark()
         if rc == 0i32 {
             rt_note_recovery_marker_persisted(raw)
+        }
+    } else if rt_should_sync_recovery_marker(raw) {
+        let rc = PopSys.recovery_sync_observed()
+        if rc == 0i32 {
+            rt_note_recovery_marker_synced(raw)
         }
     }
     if rt_discharge_obligation_pending(raw) {
@@ -1961,7 +1992,20 @@ priv fn pro_handle_ui_action(action: i32, a: i32, b: i32, c: i32) needs { PopSys
                 // Another live process still owns the discharge obligation, or
                 // the adoption probe failed. Stay suspended in memory only;
                 // never clear suspension, claim the obligation, or write shared
-                // markers.
+                // markers. Tell the user why Resume Control was refused.
+                if adopted == 2i32 {
+                    PopSys.ui_set_service_feedback(
+                        PRO_FEEDBACK_RECOVERY,
+                        0i32,
+                        c"Another Clot process owns an active discharge — close it and recheck Battery Settings",
+                    )
+                } else {
+                    PopSys.ui_set_service_feedback(
+                        PRO_FEEDBACK_RECOVERY,
+                        0i32,
+                        c"Could not verify discharge recovery marker — recheck Battery Settings",
+                    )
+                }
                 rt_note_foreign_preflight_conflict(raw)
                 let current = read_platform(p_ptr)
                 let telemetry = pro_read_telemetry(current.state.reading, current.state.stale)
@@ -1973,8 +2017,26 @@ priv fn pro_handle_ui_action(action: i32, a: i32, b: i32, c: i32) needs { PopSys
                 adopted_discharge = true
             }
         }
-        let cleared = PopSys.recovery_clear() == 0i32
-        if !cleared {
+        let clear_rc = PopSys.recovery_clear()
+        if clear_rc != 0i32 {
+            if clear_rc == -30i32 {
+                PopSys.ui_set_service_feedback(
+                    PRO_FEEDBACK_RECOVERY,
+                    0i32,
+                    c"Newer charging event detected — recheck Battery Settings before resuming",
+                )
+            } else {
+                if clear_rc == -11i32 {
+                    // Clear's rollback restored recovery.pending on disk, but
+                    // its durability sync failed; arm durability-only sync retry.
+                    rt_note_recovery_marker_unsynced(raw)
+                }
+                PopSys.ui_set_service_feedback(
+                    PRO_FEEDBACK_RECOVERY,
+                    0i32,
+                    c"Could not clear recovery marker — recheck Battery Settings",
+                )
+            }
             if adopted_discharge {
                 // Keep in-memory discharge ownership synchronized with the
                 // exclusive .discharge.lock just retained without clearing
@@ -1989,6 +2051,7 @@ priv fn pro_handle_ui_action(action: i32, a: i32, b: i32, c: i32) needs { PopSys
             pro_push_ui(raw, telemetry)
             return
         }
+        PopSys.ui_set_service_feedback(PRO_FEEDBACK_RECOVERY, 1i32, c"")
     }
     let now_ns = ClotSys.clock_monotonic_ns(CLOCK_MONOTONIC_ID)
     rt_apply_action(raw, decoded, now_ns / 1_000_000_000u64)

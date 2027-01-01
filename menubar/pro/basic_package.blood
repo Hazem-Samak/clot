@@ -200,6 +200,7 @@ Package {
             "clot_pro_recovery_state",
             "clot_pro_recovery_mark",
             "clot_pro_recovery_clear",
+            "clot_pro_recovery_sync_observed",
             "clot_pro_recovery_begin_tx",
             "clot_pro_recovery_end_tx",
             "clot_pro_recovery_discharge_is_pending",

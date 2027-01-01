@@ -125,6 +125,7 @@ enum {
     CLOT_UI_FEEDBACK_LOGIN_ITEM = 1,
     CLOT_UI_FEEDBACK_EXPORT_CSV = 2,
     CLOT_UI_FEEDBACK_HISTORY_SAVE = 3,
+    CLOT_UI_FEEDBACK_RECOVERY = 4,
 };
 
 // Maximum number of points accepted by clot_pro_ui_update_history_series.
@@ -204,7 +205,9 @@ void clot_pro_ui_update_history_series(int32_t count, const int32_t *soc_points,
 // History tab inline status line. Success uses secondary text and failure uses
 // alert text. History persistence warnings take visual precedence over CSV
 // export success/cancellation feedback until CLOT_UI_FEEDBACK_HISTORY_SAVE is
-// updated with ok == 1.
+// updated with ok == 1. CLOT_UI_FEEDBACK_RECOVERY displays the failure message
+// in the suspended-mode control banner (wrapping as needed) and clears it when
+// ok != 0, the message is empty, or the UI leaves suspended mode.
 void clot_pro_ui_set_service_feedback(int32_t kind, int32_t ok, const char *message);
 
 #if CLOT_PRO

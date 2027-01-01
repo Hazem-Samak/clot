@@ -6961,3 +6961,43 @@ test "restored marker result stays suspended without republishing" {
     assert engine_telemetry(state).mode == MODE_SUSPENDED
     assert !runtime_should_persist_recovery_marker(state)
 }
+
+test "unsynced restored marker retries durability without republishing" {
+    let settings = clot_pro.pro_settings_default()
+    let unsynced = test_runtime_pro(settings)
+    runtime_note_uncertain_write(mut unsynced)
+    assert runtime_should_persist_recovery_marker(unsynced)
+    assert !runtime_should_sync_recovery_marker(unsynced)
+    // Simulates end_tx(1, 0) returning CLOT_PRO_STORAGE_ERR_UNSYNCED (-11):
+    // the marker exists on disk with a recorded identity, but durability sync
+    // did not verify. Stop republishing and keep the suspension latch while
+    // the surface retries clot_pro_recovery_sync_observed().
+    runtime_note_recovery_marker_unsynced(mut unsynced)
+    assert unsynced.engine.writes_suspended_uncertain
+    assert !unsynced.persist_recovery_marker
+    assert !runtime_should_persist_recovery_marker(unsynced)
+    assert unsynced.sync_recovery_marker
+    assert runtime_should_sync_recovery_marker(unsynced)
+    assert runtime_recovery_latched(unsynced)
+    assert !runtime_writes_allowed(unsynced)
+    assert engine_telemetry(unsynced).mode == MODE_SUSPENDED
+    runtime_note_recovery_marker_synced(mut unsynced)
+    assert !unsynced.sync_recovery_marker
+    assert !runtime_should_sync_recovery_marker(unsynced)
+    assert runtime_recovery_latched(unsynced)
+    assert !runtime_writes_allowed(unsynced)
+    assert engine_telemetry(unsynced).mode == MODE_SUSPENDED
+
+    // Acknowledgment clears both publication and durability-sync latches.
+    let acked = test_runtime_pro(settings)
+    runtime_note_uncertain_write(mut acked)
+    runtime_note_recovery_marker_unsynced(mut acked)
+    assert runtime_should_sync_recovery_marker(acked)
+    runtime_apply_action(mut acked, UiAction.AcknowledgeRecovery, 0u64)
+    assert !acked.persist_recovery_marker
+    assert !acked.sync_recovery_marker
+    assert !runtime_should_persist_recovery_marker(acked)
+    assert !runtime_should_sync_recovery_marker(acked)
+    assert !acked.recovery_ack_required
+    assert !runtime_recovery_latched(acked)
+}

@@ -120,8 +120,14 @@ verified discharge release.
    clears `recovery.pending` only if the marker still matches the observed
    recovery identity, failing closed (while preserving any newly adopted
    discharge ownership) if clearing fails or a newer uncertain write replaced
-   the marker. Acknowledging returns Clot to observation-only mode and never
-   writes, retries or restores a limit; a later explicit control action is
+   the marker. When acknowledgment is refused (for example because a newer
+   charging event replaced the marker or another live process still owns a
+   discharge), Clot stays suspended and shows a banner telling you to recheck
+   Battery Settings before resuming. If a restored marker could not verify its
+   file or parent-directory durability sync, Clot retries only that durability
+   sync without republishing or replacing the marker. Acknowledging returns
+   Clot to observation-only mode and never writes, retries or restores a limit;
+   a later explicit control action is
    required to resume writes. A pending Pro discharge-release obligation stays
    latched until a verified helper release clears `recovery.discharge.pending`.
 

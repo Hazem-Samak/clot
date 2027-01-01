@@ -373,6 +373,7 @@ static NSString *g_history_persistence_text = nil;
 static BOOL g_history_persistence_error = NO;
 static NSString *g_export_feedback_text = nil;
 static BOOL g_export_feedback_error = NO;
+static NSString *g_recovery_feedback = nil;
 
 // ---------------------------------------------------------------------------
 // View references.
@@ -2114,8 +2115,14 @@ static void layoutPopoverModeCardAndFooter(void) {
     }
     if (g_control_banner != nil) {
         if (!g_control_banner.hidden) {
-            g_control_banner.frame = NSMakeRect(12, cursorY, 308, 20);
-            cursorY += 24.0;
+            CGFloat bannerH = 20.0;
+            if (g_control_banner.stringValue.length > 0) {
+                NSSize want = [g_control_banner.cell
+                    cellSizeForBounds:NSMakeRect(0, 0, 308, 10000)];
+                if (want.height > bannerH) bannerH = ceil(want.height);
+            }
+            g_control_banner.frame = NSMakeRect(12, cursorY, 308, bannerH);
+            cursorY += bannerH + 4.0;
         } else {
             g_control_banner.frame = NSMakeRect(12, 0, 308, 20);
         }
@@ -2205,6 +2212,9 @@ static void refreshQuickActionsUI(void) {
 }
 
 static void refreshModeAndBackendUI(void) {
+    if (g_eng.mode != CLOT_UI_MODE_SUSPENDED) {
+        g_recovery_feedback = nil;
+    }
     if (g_mode_headline != nil) {
         g_mode_headline.stringValue = mode_headline_text();
     }
@@ -2235,7 +2245,11 @@ static void refreshModeAndBackendUI(void) {
             g_control_banner.textColor = clot_text_primary_color();
         } else if (g_eng.mode == CLOT_UI_MODE_SUSPENDED) {
             g_control_banner.hidden = NO;
-            g_control_banner.stringValue = @"Charging writes paused — review settings";
+            if (g_recovery_feedback.length > 0) {
+                g_control_banner.stringValue = g_recovery_feedback;
+            } else {
+                g_control_banner.stringValue = @"Charging writes paused — review settings";
+            }
             g_control_banner.textColor = clot_amber_color();
         } else {
             g_control_banner.hidden = YES;
@@ -2454,6 +2468,17 @@ static NSString *service_feedback_fallback_text(int32_t kind, BOOL ok) {
 }
 
 void clot_pro_ui_set_service_feedback(int32_t kind, int32_t ok, const char *message) {
+    if (kind == CLOT_UI_FEEDBACK_RECOVERY) {
+        if (ok != 0 || message == NULL || message[0] == '\0') {
+            g_recovery_feedback = nil;
+        } else {
+            NSString *text = [NSString stringWithUTF8String:message];
+            g_recovery_feedback = (text.length > 0) ? text : nil;
+        }
+        refreshModeAndBackendUI();
+        layoutPopoverModeCardAndFooter();
+        return;
+    }
     if (kind != CLOT_UI_FEEDBACK_LOGIN_ITEM && kind != CLOT_UI_FEEDBACK_EXPORT_CSV &&
         kind != CLOT_UI_FEEDBACK_HISTORY_SAVE) {
         return;
@@ -4280,6 +4305,7 @@ static void reset_state(void) {
     g_history_persistence_error = NO;
     g_export_feedback_text = nil;
     g_export_feedback_error = NO;
+    g_recovery_feedback = nil;
 #if CLOT_PRO
     g_helper_is_legacy = NO;
 #endif

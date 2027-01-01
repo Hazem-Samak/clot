@@ -48,9 +48,16 @@
 #define CLOT_PRO_STORAGE_ERR_CLEAR (-9)
 // A marker was verified present on disk after an unlink/fsync failure: either
 // an unlink refusal left the owned marker in place, or a failed post-unlink
-// parent fsync recreated (restored) the marker and recorded its identity.
-// Callers must treat the marker as durably persisted rather than missing.
+// parent fsync recreated (restored) the marker and recorded its identity, and
+// both the file fsync and parent-directory fsync were verified. Callers must
+// treat the marker as durably persisted rather than missing.
 #define CLOT_PRO_STORAGE_ERR_RESTORED (-10)
+// A marker was recreated and recorded on disk after a failed post-unlink
+// parent fsync, but the restored marker's file fsync or parent-directory
+// fsync did not verify, so durability is not yet established. Callers must
+// retry durability synchronization through clot_pro_recovery_sync_observed()
+// (never by calling clot_pro_recovery_mark()).
+#define CLOT_PRO_STORAGE_ERR_UNSYNCED (-11)
 
 // Detailed read classifications (the popover uses the same numbering).
 #define CLOT_PRO_STORAGE_READ_MISSING (-20)
@@ -87,9 +94,15 @@
 // NULL or an empty string restores normal Application Support resolution.
 void clot_pro_storage_set_test_dir(const char *dir);
 
-// Test-only seam: when fail is non-zero, directory fsync calls in this bridge
-// fail deterministically with EIO. Used by offline storage tests to verify
-// fail-closed marker-clear rollback. Passing 0 restores normal fsync behavior.
+// Test-only seam for deterministic directory-fsync failures in this bridge:
+//   fail == 0: normal fsync behavior (succeeds).
+//   fail > 0: fail the next `fail` calls to the directory fsync path with EIO,
+//     decrementing the counter on each failed call. A value of 1 is a
+//     one-shot failure (for example on the unlink fsync, allowing the
+//     rollback-restore fsync to succeed).
+//   fail < 0: persistent failure (every directory fsync call fails with EIO)
+//     until reset to 0.
+// Passing 0 restores normal fsync behavior.
 void clot_pro_storage_set_test_fail_dir_fsync(int32_t fail);
 
 // Test-only seam: invoked inside the .storage.lock acquisition path right
@@ -174,9 +187,34 @@ int32_t clot_pro_recovery_mark(void);
 // observed before lock acquisition; a mismatch leaves the newer marker
 // untouched, records it, and returns -30. If the post-unlink parent fsync fails
 // the marker is recreated (and its restored identity recorded) before releasing
-// the lock and failure is returned. Missing app folder/marker returns 0
+// the lock and failure is returned. A verified durable restore after a failed
+// post-unlink parent fsync returns CLOT_PRO_STORAGE_ERR_RESTORED (-10); a
+// restored marker whose file or parent-directory fsync did not verify returns
+// CLOT_PRO_STORAGE_ERR_UNSYNCED (-11) so the caller retries durability through
+// clot_pro_recovery_sync_observed(). Missing app folder/marker returns 0
 // idempotently; any unsafe or invalid entry returns <0 and is left untouched.
 int32_t clot_pro_recovery_clear(void);
+
+// Retry durability synchronization for a recovery.pending marker this process
+// previously observed but whose file fsync or parent-directory fsync did not
+// verify (for example a restored marker returned as
+// CLOT_PRO_STORAGE_ERR_UNSYNCED). Never creates the app directory or the
+// marker and never adopts a replacement marker identity. Opens the hardened
+// app directory without creating anything; if the app folder or recorded
+// observation is missing it clears any stale observation and returns 0. A
+// lock-free preliminary fstatat then returns 0 without touching any lock when
+// the marker is already gone (acknowledged by another process) or when a
+// different marker identity is present (leaving the recorded observation
+// untouched). Otherwise it follows the universal lock order
+// .discharge.lock (LOCK_NB) -> .control.lock (LOCK_NB) -> .storage.lock
+// (LOCK_EX), skipping locks already owned by this process (returning -31/-30
+// on EWOULDBLOCK), re-opens and validates recovery.pending under the storage
+// lock, and requires the same marker identity before syncing. Returns 0 when
+// the marker is absent, already different from the recorded observation, or
+// verified durable; returns CLOT_PRO_STORAGE_ERR_UNSYNCED (-11) when the file
+// or directory fsync still fails; returns another negative code on lookup,
+// lock, or validation failure.
+int32_t clot_pro_recovery_sync_observed(void);
 
 // Companion restart-surviving SMC discharge-release obligation marker
 // (recovery.discharge.pending, same hardened zero-byte 0600 non-symlink rules).
@@ -301,8 +339,11 @@ int32_t clot_pro_recovery_begin_tx(int32_t tx_mode, int32_t *out_provisional_dis
 // Unlinks are followed by an app-directory fsync. If an owned recovery.pending
 // unlink refuses or the post-unlink fsync fails and the marker is verified
 // present/restored (recording its restored observed identity), end_tx returns
-// CLOT_PRO_STORAGE_ERR_RESTORED (-10) so callers know the marker remains
-// durably persisted; an unverified retention/restore failure returns -9. A
+// CLOT_PRO_STORAGE_ERR_RESTORED (-10) when both the restored marker's file
+// fsync and parent-directory fsync verified, or CLOT_PRO_STORAGE_ERR_UNSYNCED
+// (-11) when the marker exists on disk but durability sync still needs a retry
+// through clot_pro_recovery_sync_observed(); an unverified retention/restore
+// failure returns -9. A
 // successful provisional-discharge retirement also releases the
 // process-lifetime .discharge.lock; otherwise that lock stays open while
 // discharge remains active. Always clears the in-process transaction state

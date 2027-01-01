@@ -289,7 +289,12 @@ void clot_pro_storage_set_test_lock_hook(void (*hook)(int32_t stage)) {
 }
 
 static int storage_fsync_dir(int fd) {
-    if (g_test_fail_dir_fsync != 0) {
+    if (g_test_fail_dir_fsync > 0) {
+        g_test_fail_dir_fsync--;
+        errno = EIO;
+        return -1;
+    }
+    if (g_test_fail_dir_fsync < 0) {
         errno = EIO;
         return -1;
     }
@@ -1001,7 +1006,12 @@ static int32_t storage_marker_mark_named(int dirfd, const char *name) {
 // Recreate a hardened zero-byte 0600 marker before releasing the storage lock
 // after a failed post-unlink parent fsync. The caller already verified the
 // marker existed, so a plain O_EXCL create is sufficient for restart visibility.
-static bool storage_marker_restore_named(int dirfd, const char *name) {
+// Returns true when a valid marker is present on disk (even if durability could
+// not be verified), and reports in *out_durable whether both the file fsync and
+// parent-directory fsync verified.
+static bool storage_marker_restore_named(int dirfd, const char *name,
+                                         bool *out_durable) {
+    if (out_durable != NULL) *out_durable = false;
     bool restore_recovery = strcmp(name, kRecoveryName) == 0;
     int fd = openat(dirfd, name,
                     O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
@@ -1013,18 +1023,24 @@ static bool storage_marker_restore_named(int dirfd, const char *name) {
         if (restore_recovery) {
             (void)storage_observed_recovery_record(dirfd, &existing);
         }
+        bool dir_synced = (storage_fsync_dir(dirfd) == 0);
+        if (out_durable != NULL) *out_durable = dir_synced;
         return true;
     }
-    bool ok = true;
-    if (fchmod(fd, 0600) != 0) ok = false;
-    (void)fsync(fd);
-    if (close(fd) != 0) ok = false;
-    if (!ok) return false;
+    bool fchmod_ok = (fchmod(fd, 0600) == 0);
+    bool file_synced = (fsync(fd) == 0);
+    bool closed = (close(fd) == 0);
     struct stat created;
-    if (fstatat(dirfd, name, &created, AT_SYMLINK_NOFOLLOW) != 0) return false;
-    if (!storage_marker_valid(dirfd, &created)) return false;
+    if (fstatat(dirfd, name, &created, AT_SYMLINK_NOFOLLOW) != 0 ||
+        !storage_marker_valid(dirfd, &created)) {
+        return false;
+    }
     if (restore_recovery) {
         (void)storage_observed_recovery_record(dirfd, &created);
+    }
+    bool dir_synced = (storage_fsync_dir(dirfd) == 0);
+    if (out_durable != NULL) {
+        *out_durable = fchmod_ok && file_synced && closed && dir_synced;
     }
     return true;
 }
@@ -1056,8 +1072,7 @@ static int32_t storage_marker_clear_named(int dirfd, const char *name) {
     if (storage_fsync_dir(dirfd) != 0) {
         // Fail closed: recreate the pending marker before releasing the lock so
         // a restart still observes the recovery obligation.
-        bool restored = storage_marker_restore_named(dirfd, name);
-        if (!restored) goto done;
+        if (!storage_marker_restore_named(dirfd, name, NULL)) goto done;
         goto done;
     }
     result = 0;
@@ -1109,9 +1124,19 @@ static int32_t storage_marker_clear_named_expected(int dirfd, const char *name,
     if (unlinkat(dirfd, name, 0) != 0 && errno != ENOENT) goto done;
     if (storage_fsync_dir(dirfd) != 0) {
         // Fail closed: recreate the pending marker before releasing the lock so
-        // a restart still observes the recovery obligation.
-        bool restored = storage_marker_restore_named(dirfd, name);
-        if (!restored) goto done;
+        // a restart still observes the recovery obligation. Report verified
+        // durability (-10) only when the restored file and parent directory
+        // fsync both succeeded; otherwise the caller must retry durability
+        // through clot_pro_recovery_sync_observed() (-11).
+        bool durable = false;
+        bool restored = storage_marker_restore_named(dirfd, name, &durable);
+        if (!restored) {
+            result = CLOT_PRO_STORAGE_ERR_CLEAR;
+        } else if (durable) {
+            result = CLOT_PRO_STORAGE_ERR_RESTORED;
+        } else {
+            result = CLOT_PRO_STORAGE_ERR_UNSYNCED;
+        }
         goto done;
     }
     if (update_observed) storage_observed_recovery_clear();
@@ -1437,7 +1462,9 @@ int32_t clot_pro_recovery_end_tx(int32_t clear_marker,
             goto done_locked;
         }
         if (storage_fsync_dir(dirfd) != 0) {
-            if (!storage_marker_restore_named(dirfd, kRecoveryDischargeName)) {
+            bool discharge_durable = false;
+            if (!storage_marker_restore_named(dirfd, kRecoveryDischargeName,
+                                              &discharge_durable)) {
                 result = -9;
                 goto done_locked;
             }
@@ -1453,11 +1480,16 @@ int32_t clot_pro_recovery_end_tx(int32_t clear_marker,
             goto done_locked;
         }
         if (storage_fsync_dir(dirfd) != 0) {
-            if (!storage_marker_restore_named(dirfd, kRecoveryName)) {
-                result = -9;
-                goto done_locked;
+            bool durable = false;
+            bool restored = storage_marker_restore_named(dirfd, kRecoveryName,
+                                                         &durable);
+            if (!restored) {
+                result = CLOT_PRO_STORAGE_ERR_CLEAR;
+            } else if (durable) {
+                result = CLOT_PRO_STORAGE_ERR_RESTORED;
+            } else {
+                result = CLOT_PRO_STORAGE_ERR_UNSYNCED;
             }
-            result = CLOT_PRO_STORAGE_ERR_RESTORED;
             goto done_locked;
         }
         storage_observed_recovery_clear();
@@ -1618,6 +1650,127 @@ int32_t clot_pro_recovery_clear(void) {
     if (discharge_fd >= 0) {
         storage_release_lock(discharge_fd);
     }
+    (void)close(dirfd);
+    return result;
+}
+
+int32_t clot_pro_recovery_sync_observed(void) {
+    storage_discard_inherited_locks();
+    char appdir[PATH_MAX];
+    if (!storage_resolve_app_dir(appdir, sizeof(appdir))) return -1;
+    int dirfd = storage_open_app_directory(appdir, false);
+    if (dirfd < 0) {
+        if (errno == ENOENT) {
+            storage_observed_recovery_clear();
+            return 0;
+        }
+        return -6;
+    }
+    struct stat dir_st;
+    bool same_directory = fstat(dirfd, &dir_st) == 0 &&
+        g_observed_recovery.valid &&
+        g_observed_recovery.owner_pid == getpid() &&
+        g_observed_recovery.dir_dev == dir_st.st_dev &&
+        g_observed_recovery.dir_ino == dir_st.st_ino;
+    if (!same_directory) {
+        (void)close(dirfd);
+        return 0;
+    }
+    // Lock-free preliminary check: a positively missing marker was already
+    // acknowledged by another process and a different marker identity is a
+    // newer replacement that this call must neither touch nor adopt.
+    struct stat current;
+    if (fstatat(dirfd, kRecoveryName, &current, AT_SYMLINK_NOFOLLOW) != 0) {
+        if (errno == ENOENT) {
+            storage_observed_recovery_clear();
+            (void)close(dirfd);
+            return 0;
+        }
+        (void)close(dirfd);
+        return -9;
+    }
+    if (!storage_stat_same_marker(&current, &g_observed_recovery.marker)) {
+        (void)close(dirfd);
+        return 0;
+    }
+    bool owns_tx = g_tx.active && g_tx.owner_pid == getpid() &&
+        g_tx_control_lock_fd >= 0;
+    bool owned_discharge = storage_discharge_lock_owned();
+    int discharge_fd = -1;
+    if (!owns_tx && !owned_discharge) {
+        if (g_test_lock_hook != NULL) g_test_lock_hook(4);
+        discharge_fd = storage_acquire_discharge_lock(dirfd);
+        if (discharge_fd < 0) {
+            int lock_error = errno;
+            (void)close(dirfd);
+            return (lock_error == EWOULDBLOCK || lock_error == EAGAIN)
+                ? CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION : -9;
+        }
+    }
+    int control_fd = -1;
+    if (!owns_tx) {
+        control_fd = storage_acquire_control_lock(dirfd);
+        if (control_fd < 0) {
+            int lock_error = errno;
+            if (discharge_fd >= 0) storage_release_lock(discharge_fd);
+            (void)close(dirfd);
+            return (lock_error == EWOULDBLOCK || lock_error == EAGAIN)
+                ? CLOT_PRO_STORAGE_ERR_CONFLICT : -9;
+        }
+        if (g_test_lock_hook != NULL) g_test_lock_hook(5);
+    }
+    int lockfd = storage_acquire_lock(dirfd);
+    if (lockfd < 0) {
+        if (control_fd >= 0) storage_release_lock(control_fd);
+        if (discharge_fd >= 0) storage_release_lock(discharge_fd);
+        (void)close(dirfd);
+        return -9;
+    }
+
+    int32_t result = 0;
+    int fd = openat(dirfd, kRecoveryName,
+                    O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) {
+        if (errno == ENOENT) {
+            storage_observed_recovery_clear();
+            result = 0;
+        } else {
+            result = -9;
+        }
+        goto done_locked;
+    }
+    struct stat opened;
+    struct stat named;
+    bool valid = fstat(fd, &opened) == 0 && storage_marker_valid(dirfd, &opened);
+    if (valid) {
+        if (fstatat(dirfd, kRecoveryName, &named, AT_SYMLINK_NOFOLLOW) != 0 ||
+            named.st_dev != opened.st_dev || named.st_ino != opened.st_ino ||
+            !storage_marker_valid(dirfd, &named)) {
+            valid = false;
+        }
+    }
+    if (!valid) {
+        (void)close(fd);
+        result = -9;
+        goto done_locked;
+    }
+    if (!storage_stat_same_marker(&named, &g_observed_recovery.marker)) {
+        // A replacement marker appeared after the preliminary check. Leave
+        // the recorded observation untouched (still the older identity).
+        (void)close(fd);
+        result = 0;
+        goto done_locked;
+    }
+    bool synced = (fsync(fd) == 0);
+    bool closed = (close(fd) == 0);
+    bool dir_synced = (storage_fsync_dir(dirfd) == 0);
+    result = (synced && closed && dir_synced)
+        ? 0 : CLOT_PRO_STORAGE_ERR_UNSYNCED;
+
+ done_locked:
+    storage_release_lock(lockfd);
+    if (control_fd >= 0) storage_release_lock(control_fd);
+    if (discharge_fd >= 0) storage_release_lock(discharge_fd);
     (void)close(dirfd);
     return result;
 }

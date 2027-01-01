@@ -3364,6 +3364,207 @@ static void test_fsync_rollback_restored_code_and_mark_preserves_identity(
           "process A never recreates acknowledged M1");
 }
 
+static void test_recovery_restored_marker_durability_sync(const char *root) {
+    // One-shot parent-directory fsync failure: the unlink fsync fails once,
+    // then the rollback restore's own file fsync and parent-directory fsync
+    // both succeed, so the restored marker is verified durable (-10).
+    char oneshot[PATH_MAX];
+    CHECK(join_path(oneshot, sizeof(oneshot), root, "durabilityoneshot"),
+          "join durabilityoneshot");
+    clot_pro_storage_set_test_dir(oneshot);
+    int32_t provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_ORDINARY, &provisional) == 0,
+          "one-shot durability transaction begins");
+    clot_pro_storage_set_test_fail_dir_fsync(1);
+    int32_t end_rc = clot_pro_recovery_end_tx(1, 0);
+    clot_pro_storage_set_test_fail_dir_fsync(0);
+    CHECK(end_rc == CLOT_PRO_STORAGE_ERR_RESTORED,
+          "one-shot dir fsync failure returns verified RESTORED (-10)");
+    CHECK(clot_pro_recovery_is_pending() == 1,
+          "one-shot restored marker present after -10");
+    CHECK(clot_pro_recovery_clear() == 0,
+          "one-shot restored marker clears cleanly");
+
+    // Persistent parent-directory fsync failure: restore succeeds on disk but
+    // its own dir fsync also fails, so end_tx reports UNSYNCED (-11).
+    char app[PATH_MAX];
+    CHECK(join_path(app, sizeof(app), root, "durabilitypersistent"),
+          "join durabilitypersistent");
+    clot_pro_storage_set_test_dir(app);
+    provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_ORDINARY, &provisional) == 0,
+          "persistent durability transaction begins");
+    clot_pro_storage_set_test_fail_dir_fsync(-1);
+    end_rc = clot_pro_recovery_end_tx(1, 0);
+    CHECK(end_rc == CLOT_PRO_STORAGE_ERR_UNSYNCED,
+          "persistent dir fsync failure returns UNSYNCED (-11)");
+    CHECK(clot_pro_recovery_is_pending() == 1,
+          "persistent restored marker present after -11");
+
+    // Outcome 1: while the dir fsync seam persistently fails, sync retries
+    // stay UNSYNCED.
+    CHECK(clot_pro_recovery_sync_observed() == CLOT_PRO_STORAGE_ERR_UNSYNCED,
+          "sync_observed returns UNSYNCED while dir fsync fails persistently");
+
+    // Outcome 2: once dir fsync recovers with M1 still present, sync succeeds
+    // and M1 stays present and clearable.
+    clot_pro_storage_set_test_fail_dir_fsync(0);
+    CHECK(clot_pro_recovery_sync_observed() == 0,
+          "sync_observed succeeds after dir fsync recovers");
+    CHECK(clot_pro_recovery_is_pending() == 1,
+          "M1 remains present after successful sync");
+    CHECK(clot_pro_recovery_clear() == 0,
+          "M1 clearable after successful sync");
+    CHECK(clot_pro_recovery_is_pending() == 0,
+          "M1 absent after clear");
+
+    // Outcome 3: process B acknowledges M1 before retry. sync_observed must
+    // return 0 without touching locks and never recreate the marker.
+    char ack_app[PATH_MAX];
+    CHECK(join_path(ack_app, sizeof(ack_app), root, "durabilityack"),
+          "join durabilityack");
+    clot_pro_storage_set_test_dir(ack_app);
+    provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_ORDINARY, &provisional) == 0,
+          "ack durability transaction begins");
+    clot_pro_storage_set_test_fail_dir_fsync(-1);
+    end_rc = clot_pro_recovery_end_tx(1, 0);
+    clot_pro_storage_set_test_fail_dir_fsync(0);
+    CHECK(end_rc == CLOT_PRO_STORAGE_ERR_UNSYNCED,
+          "ack durability end_tx returns UNSYNCED (-11)");
+    int result[2];
+    CHECK(pipe(result) == 0, "create ack durability child pipe");
+    pid_t pid = fork();
+    CHECK(pid >= 0, "fork ack durability process B");
+    if (pid == 0) {
+        (void)close(result[0]);
+        clot_pro_storage_set_test_dir(ack_app);
+        int32_t observed = clot_pro_recovery_state();
+        int32_t clear_rc = (observed == 1) ? clot_pro_recovery_clear() : -99;
+        int32_t outcome[2] = { observed, clear_rc };
+        ssize_t wrote = write(result[1], outcome, sizeof(outcome));
+        (void)wrote;
+        (void)close(result[1]);
+        _exit(0);
+    }
+    (void)close(result[1]);
+    int32_t outcome[2] = { -1, -1 };
+    ssize_t got = read(result[0], outcome, sizeof(outcome));
+    (void)got;
+    (void)close(result[0]);
+    int status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
+          WEXITSTATUS(status) == 0, "ack durability process B exited cleanly");
+    CHECK(outcome[0] == 1 && outcome[1] == 0,
+          "process B observes and acknowledges M1");
+    CHECK(clot_pro_recovery_is_pending() == 0,
+          "M1 absent after process B acknowledgment");
+
+    int control[2];
+    CHECK(pipe(control) == 0, "create ack durability control token pipe");
+    g_control_token_fd = control[1];
+    clot_pro_storage_set_test_lock_hook(multi_stage_lock_hook);
+    int32_t sync_rc = clot_pro_recovery_sync_observed();
+    clot_pro_storage_set_test_lock_hook(NULL);
+    g_control_token_fd = -1;
+    (void)close(control[1]);
+    char control_seen = 0;
+    ssize_t control_bytes = read(control[0], &control_seen, 1u);
+    (void)close(control[0]);
+    CHECK(sync_rc == 0,
+          "sync_observed is lock-free no-op when M1 already acknowledged");
+    CHECK(control_bytes == 0,
+          "sync_observed never touched .control.lock for absent marker");
+    CHECK(clot_pro_recovery_is_pending() == 0,
+          "sync_observed never recreates acknowledged M1");
+
+    // Outcome 4: process B acknowledges M1 and leaves a newer M2. sync_observed
+    // must return 0 without touching locks or adopting M2, leaving process A's
+    // recorded observation on M1 so its first clear still refuses with -30.
+    char m2_app[PATH_MAX];
+    CHECK(join_path(m2_app, sizeof(m2_app), root, "durabilitym2"),
+          "join durabilitym2");
+    clot_pro_storage_set_test_dir(m2_app);
+    provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_ORDINARY, &provisional) == 0,
+          "M2 durability transaction begins");
+    clot_pro_storage_set_test_fail_dir_fsync(-1);
+    end_rc = clot_pro_recovery_end_tx(1, 0);
+    clot_pro_storage_set_test_fail_dir_fsync(0);
+    CHECK(end_rc == CLOT_PRO_STORAGE_ERR_UNSYNCED,
+          "M2 durability end_tx returns UNSYNCED (-11)");
+    int m2_result[2];
+    CHECK(pipe(m2_result) == 0, "create M2 durability child pipe");
+    pid = fork();
+    CHECK(pid >= 0, "fork M2 durability process B");
+    if (pid == 0) {
+        (void)close(m2_result[0]);
+        clot_pro_storage_set_test_dir(m2_app);
+        int32_t observed = clot_pro_recovery_state();
+        int32_t clear_rc = (observed == 1) ? clot_pro_recovery_clear() : -99;
+        int32_t child_provisional = -1;
+        int32_t begin_rc = clear_rc == 0
+            ? clot_pro_recovery_begin_tx(CLOT_PRO_TX_ORDINARY,
+                                         &child_provisional)
+            : -99;
+        int32_t retain_rc = begin_rc == 0
+            ? clot_pro_recovery_end_tx(0, 0) : -99;
+        int32_t m2_outcome[4] = { observed, clear_rc, begin_rc, retain_rc };
+        ssize_t wrote = write(m2_result[1], m2_outcome, sizeof(m2_outcome));
+        (void)wrote;
+        (void)close(m2_result[1]);
+        _exit(0);
+    }
+    (void)close(m2_result[1]);
+    int32_t m2_outcome[4] = { -1, -1, -1, -1 };
+    ssize_t got_m2 = read(m2_result[0], m2_outcome, sizeof(m2_outcome));
+    (void)got_m2;
+    (void)close(m2_result[0]);
+    status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
+          WEXITSTATUS(status) == 0, "M2 durability process B exited cleanly");
+    CHECK(m2_outcome[0] == 1 && m2_outcome[1] == 0 &&
+          m2_outcome[2] == 0 && m2_outcome[3] == 0,
+          "process B acknowledges M1 and retains newer M2");
+    char marker[PATH_MAX];
+    CHECK(join_path(marker, sizeof(marker), m2_app, "recovery.pending"),
+          "join M2 durability marker");
+    struct stat m2;
+    CHECK(stat(marker, &m2) == 0, "M2 exists before process A sync retry");
+
+    int m2_control[2];
+    CHECK(pipe(m2_control) == 0, "create M2 durability control token pipe");
+    g_control_token_fd = m2_control[1];
+    clot_pro_storage_set_test_lock_hook(multi_stage_lock_hook);
+    sync_rc = clot_pro_recovery_sync_observed();
+    clot_pro_storage_set_test_lock_hook(NULL);
+    g_control_token_fd = -1;
+    (void)close(m2_control[1]);
+    char m2_control_seen = 0;
+    ssize_t m2_control_bytes = read(m2_control[0], &m2_control_seen, 1u);
+    (void)close(m2_control[0]);
+    CHECK(sync_rc == 0,
+          "sync_observed is lock-free no-op for replacement M2");
+    CHECK(m2_control_bytes == 0,
+          "sync_observed never touched .control.lock for replacement M2");
+    struct stat after_sync;
+    CHECK(stat(marker, &after_sync) == 0 &&
+          after_sync.st_dev == m2.st_dev && after_sync.st_ino == m2.st_ino,
+          "M2 stays intact after process A sync retry");
+
+    int32_t first_clear = clot_pro_recovery_clear();
+    CHECK(first_clear == CLOT_PRO_STORAGE_ERR_CONFLICT,
+          "process A first clear of M2 still refuses with -30 for recorded M1");
+    struct stat after_refusal;
+    CHECK(stat(marker, &after_refusal) == 0 &&
+          after_refusal.st_dev == m2.st_dev && after_refusal.st_ino == m2.st_ino,
+          "M2 preserved after process A first clear refusal");
+    CHECK(clot_pro_recovery_clear() == 0,
+          "process A second deliberate clear removes M2");
+    CHECK(clot_pro_recovery_is_pending() == 0,
+          "M2 absent after process A second clear");
+}
+
 int main(void) {
     @autoreleasepool {
         const char *tmp = getenv("TMPDIR");
@@ -3402,6 +3603,7 @@ int main(void) {
         test_retained_transaction_marker_verification(root);
         test_original_writer_does_not_resurrect_acknowledged_marker(root);
         test_fsync_rollback_restored_code_and_mark_preserves_identity(root);
+        test_recovery_restored_marker_durability_sync(root);
         test_malformed_discharge_marker_adopt_fails_closed(root);
         test_storage_lock_hardening(root);
         test_history_existing_concurrent_race(root);
