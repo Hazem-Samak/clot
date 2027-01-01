@@ -56,6 +56,41 @@ static void pause_discharge_lock_hook(int32_t stage) {
     }
 }
 
+// Multi-purpose deterministic hook for lock-order races:
+//   stage 5 token: reports if .control.lock was acquired when it must not be.
+//   stage 5 plant: creates an abandoned discharge marker under the locks.
+//   stage 3/4 pause: stops before the .discharge.lock acquisition until resumed.
+static int32_t g_pause_stage = 0;
+static int g_pause_stage_ready_fd = -1;
+static int g_pause_stage_go_fd = -1;
+static int g_control_token_fd = -1;
+static char g_plant_discharge_marker_path[PATH_MAX];
+
+static void multi_stage_lock_hook(int32_t stage) {
+    if (stage == 5 && g_control_token_fd >= 0) {
+        char token = 'C';
+        ssize_t wrote = write(g_control_token_fd, &token, 1u);
+        (void)wrote;
+    }
+    if (stage == 5 && g_plant_discharge_marker_path[0] != '\0') {
+        int fd = open(g_plant_discharge_marker_path,
+                      O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (fd >= 0) {
+            (void)fchmod(fd, 0600);
+            (void)fsync(fd);
+            (void)close(fd);
+        }
+    }
+    if (stage == g_pause_stage && g_pause_stage_ready_fd >= 0 &&
+        g_pause_stage_go_fd >= 0) {
+        char token = 'H';
+        ssize_t wrote = write(g_pause_stage_ready_fd, &token, 1u);
+        (void)wrote;
+        char resume = 0;
+        while (read(g_pause_stage_go_fd, &resume, 1u) < 0 && errno == EINTR) {}
+    }
+}
+
 static bool join_path(char *out, size_t cap, const char *a, const char *b) {
     int n = snprintf(out, cap, "%s/%s", a, b);
     return n > 0 && (size_t)n < cap;
@@ -1492,8 +1527,10 @@ static void test_damaged_discharge_lock_adopt_fails_closed(const char *root) {
 
     // Marker present + damaged .discharge.lock: adoption must fail closed with
     // distinct ERROR (-1), release any descriptor, and never claim ownership.
-    CHECK(clot_pro_recovery_discharge_mark() == 0,
-          "mark discharge obligation for damaged lock error");
+    // The damaged lock also refuses discharge_mark, so plant the valid marker
+    // directly to isolate the adoption/state classification.
+    CHECK(write_bytes(marker, &byte, 0u, 0600),
+          "plant valid discharge marker alongside damaged lock");
     CHECK(clot_pro_recovery_discharge_adopt() == CLOT_PRO_DISCHARGE_ERROR,
           "damaged .discharge.lock with marker returns ERROR (-1)");
     CHECK(clot_pro_recovery_discharge_is_pending() == 1,
@@ -2119,6 +2156,497 @@ static void test_damaged_history_preserved(const char *root) {
     }
 }
 
+static void test_ordinary_contender_respects_live_discharge_lock(const char *root) {
+    // Active discharge already running: an ordinary write contender must be
+    // refused at the lock-free preliminary check without touching
+    // .control.lock, and the live owner's release must still succeed.
+    char app[PATH_MAX];
+    CHECK(join_path(app, sizeof(app), root, "ordinarylive"),
+          "join ordinarylive");
+    clot_pro_storage_set_test_dir(app);
+    int32_t provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_DISCHARGE_NEW, &provisional) == 0,
+          "live owner begins discharge for ordinary contender test");
+    CHECK(clot_pro_recovery_end_tx(1, 0) == 0,
+          "live owner keeps discharge obligation and .discharge.lock");
+    CHECK(clot_pro_recovery_is_pending() == 0 &&
+          clot_pro_recovery_discharge_is_pending() == 1,
+          "live owner holds only discharge marker");
+
+    int result[2];
+    int control[2];
+    CHECK(pipe(result) == 0, "create ordinary contender result pipe");
+    CHECK(pipe(control) == 0, "create ordinary contender control hook pipe");
+    pid_t pid = fork();
+    CHECK(pid >= 0, "fork ordinary contender against live discharge");
+    if (pid == 0) {
+        (void)close(result[0]);
+        (void)close(control[0]);
+        clot_pro_storage_set_test_dir(app);
+        g_control_token_fd = control[1];
+        clot_pro_storage_set_test_lock_hook(multi_stage_lock_hook);
+        int32_t child_provisional = -1;
+        int32_t begin_rc = clot_pro_recovery_begin_tx(
+            CLOT_PRO_TX_ORDINARY, &child_provisional);
+        int32_t outcome[2] = { begin_rc, child_provisional };
+        ssize_t wrote = write(result[1], outcome, sizeof(outcome));
+        (void)wrote;
+        (void)close(result[1]);
+        (void)close(control[1]);
+        _exit(0);
+    }
+    (void)close(result[1]);
+    (void)close(control[1]);
+    int32_t outcome[2] = { 0, 0 };
+    ssize_t got = read(result[0], outcome, sizeof(outcome));
+    (void)got;
+    (void)close(result[0]);
+    int status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
+          WEXITSTATUS(status) == 0, "ordinary contender exited cleanly");
+    char token = 0;
+    ssize_t got_token = read(control[0], &token, 1u);
+    (void)close(control[0]);
+    CHECK(got_token == 0,
+          "ordinary contender never reached .control.lock hook");
+    CHECK(outcome[0] == CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION,
+          "ordinary contender refused with -31");
+    CHECK(outcome[1] == 0, "refused ordinary contender reports no provisional");
+
+    int32_t release_provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_DISCHARGE_RELEASE,
+                                     &release_provisional) == 0,
+          "live owner release succeeds after ordinary contender");
+    CHECK(clot_pro_recovery_discharge_clear() == 0,
+          "live owner clears discharge obligation");
+    CHECK(clot_pro_recovery_end_tx(1, 0) == 0,
+          "live owner ends release transaction");
+    CHECK(clot_pro_recovery_is_pending() == 0 &&
+          clot_pro_recovery_discharge_is_pending() == 0,
+          "both markers absent after live owner release");
+
+    // Raced past the lock-free preliminary check: the ordinary contender
+    // pauses before .discharge.lock while the owner starts a full discharge.
+    // After resuming it must still never acquire .control.lock.
+    char race_app[PATH_MAX];
+    CHECK(join_path(race_app, sizeof(race_app), root, "ordinaryraced"),
+          "join ordinaryraced");
+    clot_pro_storage_set_test_dir(race_app);
+    int ready[2];
+    int go[2];
+    int race_result[2];
+    int race_control[2];
+    CHECK(pipe(ready) == 0, "create raced ordinary ready pipe");
+    CHECK(pipe(go) == 0, "create raced ordinary go pipe");
+    CHECK(pipe(race_result) == 0, "create raced ordinary result pipe");
+    CHECK(pipe(race_control) == 0, "create raced ordinary control pipe");
+    pid_t race_pid = fork();
+    CHECK(race_pid >= 0, "fork raced ordinary contender");
+    if (race_pid == 0) {
+        (void)close(ready[0]);
+        (void)close(go[1]);
+        (void)close(race_result[0]);
+        (void)close(race_control[0]);
+        clot_pro_storage_set_test_dir(race_app);
+        g_pause_stage = 3;
+        g_pause_stage_ready_fd = ready[1];
+        g_pause_stage_go_fd = go[0];
+        g_control_token_fd = race_control[1];
+        clot_pro_storage_set_test_lock_hook(multi_stage_lock_hook);
+        int32_t child_provisional = -1;
+        int32_t begin_rc = clot_pro_recovery_begin_tx(
+            CLOT_PRO_TX_ORDINARY, &child_provisional);
+        int32_t race_outcome[2] = { begin_rc, child_provisional };
+        ssize_t wrote = write(race_result[1], race_outcome, sizeof(race_outcome));
+        (void)wrote;
+        (void)close(race_result[1]);
+        (void)close(race_control[1]);
+        (void)close(ready[1]);
+        (void)close(go[0]);
+        _exit(0);
+    }
+    (void)close(ready[1]);
+    (void)close(go[0]);
+    (void)close(race_result[1]);
+    (void)close(race_control[1]);
+    char ready_token = 0;
+    ssize_t got_ready = read(ready[0], &ready_token, 1u);
+    (void)close(ready[0]);
+    CHECK(got_ready == 1 && ready_token == 'H',
+          "ordinary contender paused right before .discharge.lock");
+
+    int32_t owner_provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_DISCHARGE_NEW,
+                                     &owner_provisional) == 0,
+          "owner begins discharge while ordinary contender paused");
+    CHECK(owner_provisional == 1, "owner discharge marker provisional");
+    CHECK(clot_pro_recovery_end_tx(1, 0) == 0,
+          "owner leaves discharge lock held with discharge marker");
+    CHECK(clot_pro_recovery_is_pending() == 0 &&
+          clot_pro_recovery_discharge_is_pending() == 1,
+          "owner holds only discharge marker during race");
+
+    char resume = 1;
+    ssize_t sent = write(go[1], &resume, 1u);
+    (void)sent;
+    (void)close(go[1]);
+    int32_t race_outcome[2] = { 0, 0 };
+    ssize_t got_race = read(race_result[0], race_outcome, sizeof(race_outcome));
+    (void)got_race;
+    (void)close(race_result[0]);
+    status = 0;
+    CHECK(waitpid(race_pid, &status, 0) == race_pid && WIFEXITED(status) &&
+          WEXITSTATUS(status) == 0, "raced ordinary contender exited cleanly");
+    char race_token = 0;
+    ssize_t got_race_token = read(race_control[0], &race_token, 1u);
+    (void)close(race_control[0]);
+    CHECK(got_race_token == 0,
+          "raced ordinary contender never reached .control.lock hook");
+    CHECK(race_outcome[0] == CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION,
+          "raced ordinary contender refused with -31");
+    CHECK(race_outcome[1] == 0,
+          "raced ordinary contender reports no provisional");
+
+    int32_t release_after_race = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_DISCHARGE_RELEASE,
+                                     &release_after_race) == 0,
+          "owner release succeeds after raced ordinary contender");
+    CHECK(clot_pro_recovery_discharge_clear() == 0,
+          "owner clears discharge marker after raced contender");
+    CHECK(clot_pro_recovery_end_tx(1, 0) == 0,
+          "owner ends release after raced contender");
+    CHECK(clot_pro_recovery_is_pending() == 0 &&
+          clot_pro_recovery_discharge_is_pending() == 0,
+          "both markers absent after raced ordinary cleanup");
+
+    // Under-lock revalidation is preserved: a discharge marker planted after
+    // .control.lock acquisition but before .storage.lock still refuses the
+    // ordinary transaction with -31.
+    char reval_app[PATH_MAX];
+    CHECK(join_path(reval_app, sizeof(reval_app), root, "ordinaryreval"),
+          "join ordinaryreval");
+    clot_pro_storage_set_test_dir(reval_app);
+    CHECK(clot_pro_recovery_mark() == 0, "reval creates app dir and marker");
+    CHECK(clot_pro_recovery_clear() == 0, "reval clears seed marker");
+    char reval_marker[PATH_MAX];
+    CHECK(join_path(reval_marker, sizeof(reval_marker), reval_app,
+                    "recovery.discharge.pending"),
+          "join reval discharge marker");
+    int written = snprintf(g_plant_discharge_marker_path,
+                           sizeof(g_plant_discharge_marker_path), "%s",
+                           reval_marker);
+    CHECK(written > 0 &&
+          (size_t)written < sizeof(g_plant_discharge_marker_path),
+          "store plant marker path");
+    clot_pro_storage_set_test_lock_hook(multi_stage_lock_hook);
+    int32_t reval_provisional = -1;
+    int32_t reval_rc = clot_pro_recovery_begin_tx(
+        CLOT_PRO_TX_ORDINARY, &reval_provisional);
+    clot_pro_storage_set_test_lock_hook(NULL);
+    g_plant_discharge_marker_path[0] = '\0';
+    CHECK(reval_rc == CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION,
+          "under-lock revalidation refuses planted discharge marker with -31");
+    CHECK(reval_provisional == 0,
+          "revalidated ordinary refusal reports no provisional");
+    CHECK(clot_pro_recovery_is_pending() == 0,
+          "revalidated ordinary refusal creates no recovery marker");
+    CHECK(clot_pro_recovery_discharge_is_pending() == 1,
+          "planted discharge marker remains visible");
+    CHECK(clot_pro_recovery_discharge_clear() == 0,
+          "cleanup planted discharge marker");
+}
+
+static void test_acknowledgment_contender_respects_live_discharge_lock(const char *root) {
+    // Live discharge with recovery.pending absent: Pro ack order adopts first
+    // (LIVE_FOREIGN) and skips clear; a direct clear returns 0 via the
+    // lock-free absence check without touching .control.lock.
+    char app[PATH_MAX];
+    CHECK(join_path(app, sizeof(app), root, "acklive"), "join acklive");
+    clot_pro_storage_set_test_dir(app);
+    int32_t provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_DISCHARGE_NEW, &provisional) == 0,
+          "live owner begins discharge for ack contender test");
+    CHECK(clot_pro_recovery_end_tx(1, 0) == 0,
+          "live owner leaves discharge obligation and lock");
+    CHECK(clot_pro_recovery_is_pending() == 0 &&
+          clot_pro_recovery_discharge_is_pending() == 1,
+          "live owner has only discharge marker before ack contender");
+
+    int result[2];
+    int control[2];
+    CHECK(pipe(result) == 0, "create ack contender result pipe");
+    CHECK(pipe(control) == 0, "create ack contender control pipe");
+    pid_t pid = fork();
+    CHECK(pid >= 0, "fork ack contender against live discharge");
+    if (pid == 0) {
+        (void)close(result[0]);
+        (void)close(control[0]);
+        clot_pro_storage_set_test_dir(app);
+        g_control_token_fd = control[1];
+        clot_pro_storage_set_test_lock_hook(multi_stage_lock_hook);
+        int32_t adopt_rc = clot_pro_recovery_discharge_adopt();
+        int32_t clear_rc = clot_pro_recovery_clear();
+        int32_t outcome[2] = { adopt_rc, clear_rc };
+        ssize_t wrote = write(result[1], outcome, sizeof(outcome));
+        (void)wrote;
+        (void)close(result[1]);
+        (void)close(control[1]);
+        _exit(0);
+    }
+    (void)close(result[1]);
+    (void)close(control[1]);
+    int32_t outcome[2] = { 0, 0 };
+    ssize_t got = read(result[0], outcome, sizeof(outcome));
+    (void)got;
+    (void)close(result[0]);
+    int status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
+          WEXITSTATUS(status) == 0, "ack contender exited cleanly");
+    char token = 0;
+    ssize_t got_token = read(control[0], &token, 1u);
+    (void)close(control[0]);
+    CHECK(got_token == 0, "ack contender never reached .control.lock hook");
+    CHECK(outcome[0] == CLOT_PRO_DISCHARGE_LIVE_FOREIGN,
+          "ack contender adoption sees LIVE_FOREIGN");
+    CHECK(outcome[1] == 0,
+          "ack contender direct clear returns 0 without locks");
+    CHECK(clot_pro_recovery_is_pending() == 0 &&
+          clot_pro_recovery_discharge_is_pending() == 1,
+          "ack contender leaves live markers unchanged");
+
+    int32_t release_provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_DISCHARGE_RELEASE,
+                                     &release_provisional) == 0,
+          "live owner release succeeds after ack contender");
+    CHECK(clot_pro_recovery_discharge_clear() == 0,
+          "live owner clears discharge obligation after ack contender");
+    CHECK(clot_pro_recovery_end_tx(1, 0) == 0,
+          "live owner ends release after ack contender");
+    CHECK(clot_pro_recovery_is_pending() == 0 &&
+          clot_pro_recovery_discharge_is_pending() == 0,
+          "both markers absent after ack contender release");
+
+    // Live discharge with a stale recovery.pending also present: the ack
+    // contender pauses right before .discharge.lock, resumes to -30 without
+    // touching .control.lock, and the owner can still release.
+    char stale_app[PATH_MAX];
+    CHECK(join_path(stale_app, sizeof(stale_app), root, "ackstale"),
+          "join ackstale");
+    clot_pro_storage_set_test_dir(stale_app);
+    int32_t stale_provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_DISCHARGE_NEW,
+                                     &stale_provisional) == 0,
+          "stale owner begins discharge");
+    CHECK(clot_pro_recovery_end_tx(1, 0) == 0,
+          "stale owner leaves discharge obligation and lock");
+    CHECK(clot_pro_recovery_mark() == 0,
+          "owner plants stale recovery marker while holding discharge lock");
+    CHECK(clot_pro_recovery_is_pending() == 1 &&
+          clot_pro_recovery_discharge_is_pending() == 1,
+          "both markers present before stale ack race");
+
+    int ready[2];
+    int go[2];
+    int stale_result[2];
+    int stale_control[2];
+    CHECK(pipe(ready) == 0, "create stale ack ready pipe");
+    CHECK(pipe(go) == 0, "create stale ack go pipe");
+    CHECK(pipe(stale_result) == 0, "create stale ack result pipe");
+    CHECK(pipe(stale_control) == 0, "create stale ack control pipe");
+    pid_t stale_pid = fork();
+    CHECK(stale_pid >= 0, "fork stale ack contender");
+    if (stale_pid == 0) {
+        (void)close(ready[0]);
+        (void)close(go[1]);
+        (void)close(stale_result[0]);
+        (void)close(stale_control[0]);
+        clot_pro_storage_set_test_dir(stale_app);
+        g_pause_stage = 4;
+        g_pause_stage_ready_fd = ready[1];
+        g_pause_stage_go_fd = go[0];
+        g_control_token_fd = stale_control[1];
+        clot_pro_storage_set_test_lock_hook(multi_stage_lock_hook);
+        int32_t clear_rc = clot_pro_recovery_clear();
+        ssize_t wrote = write(stale_result[1], &clear_rc, sizeof(clear_rc));
+        (void)wrote;
+        (void)close(stale_result[1]);
+        (void)close(stale_control[1]);
+        (void)close(ready[1]);
+        (void)close(go[0]);
+        _exit(0);
+    }
+    (void)close(ready[1]);
+    (void)close(go[0]);
+    (void)close(stale_result[1]);
+    (void)close(stale_control[1]);
+    char ready_token = 0;
+    ssize_t got_ready = read(ready[0], &ready_token, 1u);
+    (void)close(ready[0]);
+    CHECK(got_ready == 1 && ready_token == 'H',
+          "stale ack contender paused right before .discharge.lock");
+
+    char resume = 1;
+    ssize_t sent = write(go[1], &resume, 1u);
+    (void)sent;
+    (void)close(go[1]);
+    int32_t stale_clear_rc = 0;
+    ssize_t got_clear = read(stale_result[0], &stale_clear_rc,
+                             sizeof(stale_clear_rc));
+    (void)got_clear;
+    (void)close(stale_result[0]);
+    status = 0;
+    CHECK(waitpid(stale_pid, &status, 0) == stale_pid && WIFEXITED(status) &&
+          WEXITSTATUS(status) == 0, "stale ack contender exited cleanly");
+    char stale_token = 0;
+    ssize_t got_stale_token = read(stale_control[0], &stale_token, 1u);
+    (void)close(stale_control[0]);
+    CHECK(got_stale_token == 0,
+          "stale ack contender never reached .control.lock hook");
+    CHECK(stale_clear_rc == CLOT_PRO_STORAGE_ERR_CONFLICT,
+          "stale ack contender refused with -30 by live discharge lock");
+    CHECK(clot_pro_recovery_is_pending() == 1 &&
+          clot_pro_recovery_discharge_is_pending() == 1,
+          "stale ack contender leaves both markers intact");
+
+    CHECK(clot_pro_recovery_clear() == 0,
+          "live owner clears stale recovery marker");
+    int32_t stale_release_provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_DISCHARGE_RELEASE,
+                                     &stale_release_provisional) == 0,
+          "live owner release succeeds after stale ack contender");
+    CHECK(stale_release_provisional == 0,
+          "live owner release preserves discharge marker as non-provisional");
+    CHECK(clot_pro_recovery_discharge_clear() == 0,
+          "live owner clears discharge marker after stale ack contender");
+    CHECK(clot_pro_recovery_end_tx(1, 0) == 0,
+          "live owner ends release after stale ack contender");
+    CHECK(clot_pro_recovery_is_pending() == 0 &&
+          clot_pro_recovery_discharge_is_pending() == 0,
+          "both markers absent after stale ack cleanup");
+}
+
+static void test_stale_observer_cannot_resurrect_acknowledged_marker(const char *root) {
+    // Two processes observe the same recovery.pending. Process A acknowledges
+    // and starts a discharge; stale observer B cannot republish the marker
+    // (even direct mark is refused with -31) and never touches .control.lock,
+    // so A's verified release still succeeds.
+    char app[PATH_MAX];
+    CHECK(join_path(app, sizeof(app), root, "staleobserver"),
+          "join staleobserver");
+    clot_pro_storage_set_test_dir(app);
+    CHECK(clot_pro_recovery_mark() == 0, "seed recovery marker for stale observer");
+    CHECK(clot_pro_recovery_state() == 1,
+          "process A observes recovery marker present");
+
+    int ready[2];
+    int go[2];
+    int result[2];
+    int hold[2];
+    CHECK(pipe(ready) == 0, "create stale observer ready pipe");
+    CHECK(pipe(go) == 0, "create stale observer go pipe");
+    CHECK(pipe(result) == 0, "create stale observer result pipe");
+    CHECK(pipe(hold) == 0, "create stale observer hold pipe");
+    pid_t pid = fork();
+    CHECK(pid >= 0, "fork stale recovery observer");
+    if (pid == 0) {
+        (void)close(ready[0]);
+        (void)close(go[1]);
+        (void)close(result[0]);
+        (void)close(hold[1]);
+        clot_pro_storage_set_test_dir(app);
+        int32_t observed = clot_pro_recovery_state();
+        ssize_t wrote_ready = write(ready[1], &observed, sizeof(observed));
+        (void)wrote_ready;
+        (void)close(ready[1]);
+        char token = 0;
+        ssize_t got_go = read(go[0], &token, 1u);
+        (void)got_go;
+        (void)close(go[0]);
+        int32_t mark_rc = clot_pro_recovery_mark();
+        int32_t clear_rc = clot_pro_recovery_clear();
+        int32_t state_rc = clot_pro_recovery_state();
+        int32_t outcome[5] = {
+            mark_rc,
+            clear_rc,
+            state_rc,
+            clot_pro_recovery_is_pending(),
+            clot_pro_recovery_discharge_is_pending(),
+        };
+        ssize_t wrote_result = write(result[1], outcome, sizeof(outcome));
+        (void)wrote_result;
+        (void)close(result[1]);
+        char hold_token = 0;
+        while (read(hold[0], &hold_token, 1u) < 0 && errno == EINTR) {}
+        (void)close(hold[0]);
+        _exit(0);
+    }
+    (void)close(ready[1]);
+    (void)close(result[1]);
+    (void)close(hold[0]);
+    int32_t observed = -1;
+    ssize_t got_ready = read(ready[0], &observed, sizeof(observed));
+    (void)got_ready;
+    (void)close(ready[0]);
+    CHECK(observed == 1, "process B also observes recovery marker present");
+
+    CHECK(clot_pro_recovery_clear() == 0,
+          "process A acknowledges recovery marker");
+    CHECK(clot_pro_recovery_is_pending() == 0,
+          "recovery marker absent after process A acknowledgment");
+    int32_t provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_DISCHARGE_NEW, &provisional) == 0,
+          "process A begins SMC discharge transaction");
+    CHECK(provisional == 1, "process A discharge marker provisional");
+    CHECK(clot_pro_recovery_end_tx(1, 0) == 0,
+          "process A leaves active discharge obligation and lock");
+    CHECK(clot_pro_recovery_is_pending() == 0 &&
+          clot_pro_recovery_discharge_is_pending() == 1,
+          "process A holds only discharge marker after acknowledgment");
+
+    char token = 1;
+    ssize_t sent = write(go[1], &token, 1u);
+    (void)sent;
+    (void)close(go[1]);
+    int32_t outcome[5] = { 0, 0, 0, 0, 0 };
+    ssize_t got_result = read(result[0], outcome, sizeof(outcome));
+    (void)got_result;
+    (void)close(result[0]);
+    CHECK(outcome[0] == CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION,
+          "stale observer direct mark refused with -31");
+    CHECK(outcome[1] == 0, "stale observer clear is a lock-free no-op");
+    CHECK(outcome[2] == 0, "stale observer state sees recovery marker absent");
+    CHECK(outcome[3] == 0,
+          "stale observer leaves recovery.pending absent");
+    CHECK(outcome[4] == 1,
+          "stale observer leaves discharge obligation intact");
+    CHECK(clot_pro_recovery_is_pending() == 0,
+          "recovery marker stays absent after stale observer reconcile");
+
+    // Process A releases while B is still alive, proving B holds no
+    // .control.lock descriptor. Both markers retire cleanly.
+    int32_t release_provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_DISCHARGE_RELEASE,
+                                     &release_provisional) == 0,
+          "process A release begins while stale observer alive");
+    CHECK(release_provisional == 0,
+          "process A release preserves discharge marker as non-provisional");
+    CHECK(clot_pro_recovery_discharge_clear() == 0,
+          "process A clears discharge obligation after stale observer");
+    CHECK(clot_pro_recovery_end_tx(1, 0) == 0,
+          "process A ends release after stale observer");
+    CHECK(clot_pro_recovery_is_pending() == 0 &&
+          clot_pro_recovery_discharge_is_pending() == 0,
+          "both markers absent after verified release");
+
+    char hold_token = 1;
+    ssize_t sent_hold = write(hold[1], &hold_token, 1u);
+    (void)sent_hold;
+    (void)close(hold[1]);
+    int status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
+          WEXITSTATUS(status) == 0, "stale recovery observer exited cleanly");
+}
+
 int main(void) {
     @autoreleasepool {
         const char *tmp = getenv("TMPDIR");
@@ -2148,6 +2676,9 @@ int main(void) {
         test_running_contender_adopts_after_owner_crash(root);
         test_damaged_discharge_lock_adopt_fails_closed(root);
         test_startup_probes_avoid_blocking_live_discharge_release(root);
+        test_ordinary_contender_respects_live_discharge_lock(root);
+        test_acknowledgment_contender_respects_live_discharge_lock(root);
+        test_stale_observer_cannot_resurrect_acknowledged_marker(root);
         test_storage_lock_hardening(root);
         test_history_existing_concurrent_race(root);
         test_concurrent_writers_serialized(root);

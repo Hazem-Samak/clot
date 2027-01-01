@@ -4976,7 +4976,7 @@ test "restart recovery latch blocks writes and acknowledgment fails closed" {
     assert !runtime_writes_allowed(state)
     runtime_restore_recovery_latch(mut state)
     assert !state.engine.control_authorized
-    assert runtime_should_persist_recovery_marker(state)
+    assert !runtime_should_persist_recovery_marker(state)
     assert state.engine.writes_suspended_uncertain
     assert state.last_deferred == .Some(clot_engine.DeferredReason.UncertainWriteRecovery)
     assert runtime_recovery_latched(state)
@@ -6661,4 +6661,193 @@ test "same-minute top-up and discharge keeps replacement SMC discharge after rel
     assert !runtime_pending_release_discharge(state)
     assert state.engine.active_discharge_backend.is_none()
     assert state.pending_event == clot_engine.EngineEvent.None
+}
+
+test "stale recovery observer never republishes acknowledged marker" {
+    let settings = clot_pro.pro_settings_default()
+    settings.charge_limit = 80u8
+
+    // Two processes both restored from the same on-disk recovery.pending
+    // marker. Observation latches suspension but claims no publication
+    // ownership on either side.
+    let a = runtime_new(
+        clot_engine.Edition.Pro,
+        test_pro_caps(),
+        settings,
+        test_no_rules(),
+        HELPER_ENABLED,
+    )
+    let b = runtime_new(
+        clot_engine.Edition.Pro,
+        test_pro_caps(),
+        settings,
+        test_no_rules(),
+        HELPER_ENABLED,
+    )
+    runtime_restore_recovery_latch(mut a)
+    runtime_restore_recovery_latch(mut b)
+    assert !runtime_should_persist_recovery_marker(a)
+    assert !runtime_should_persist_recovery_marker(b)
+    assert runtime_recovery_latched(a)
+    assert runtime_recovery_latched(b)
+    assert !runtime_writes_allowed(a)
+    assert !runtime_writes_allowed(b)
+    assert engine_telemetry(a).mode == MODE_SUSPENDED
+    assert engine_telemetry(b).mode == MODE_SUSPENDED
+
+    // Process A acknowledges, authorizes, starts an SMC discharge and reaches
+    // the target while stale observer B keeps reconciling.
+    assert runtime_acknowledge_recovery(mut a, true)
+    assert !runtime_recovery_latched(a)
+    assert !runtime_should_persist_recovery_marker(a)
+    assert engine_telemetry(a).mode == MODE_OBSERVING
+    test_authorize(mut a)
+    runtime_apply_action(mut a, UiAction.ToggleDischarge(30u8), 0u64)
+    let start = runtime_step(
+        mut a,
+        test_charging_obs(100u64, 90u8),
+        test_clock(100u64, 0u8, 0u16),
+    )
+    let .Some(discharge_write) = start.pending else { assert false; return }
+    assert discharge_write.intent == clot_engine.ChargeIntent.Discharge { target: 30u8 }
+    assert runtime_after_write(mut a, discharge_write, 0i32).ok
+    assert a.engine.active_discharge_backend.is_some()
+    assert !runtime_should_persist_recovery_marker(a)
+
+    // Stale observer B reconciles through many disagreeing ticks (enough to
+    // trigger an engine mismatch storm) while still latched.
+    let i: u64 = 0u64
+    while i < 45u64 {
+        let now = 101u64 + i
+        let stale_step = runtime_step(
+            mut b,
+            test_charging_obs(now, 85u8),
+            test_clock(now, 0u8, 0u16),
+        )
+        assert stale_step.pending.is_none()
+        assert !runtime_should_persist_recovery_marker(b)
+        assert runtime_recovery_latched(b)
+        assert !runtime_writes_allowed(b)
+        assert !b.persist_recovery_marker
+        i += 1u64
+    }
+    let agreeing = test_obs(200u64, 80u8)
+    let agree_step = runtime_step(mut b, agreeing, test_clock(200u64, 0u8, 0u16))
+    assert agree_step.pending.is_none()
+    assert !runtime_should_persist_recovery_marker(b)
+    assert runtime_recovery_latched(b)
+    assert !runtime_writes_allowed(b)
+
+    // Process A reaches the target and completes the verified discharge release.
+    let reached = runtime_step(
+        mut a,
+        test_charging_obs(210u64, 30u8),
+        test_clock(210u64, 0u8, 0u16),
+    )
+    assert reached.release_discharge
+    assert reached.pending.is_none()
+    assert runtime_pending_release_discharge(a)
+    assert runtime_begin_release(mut a, true, true)
+    assert runtime_release_result(mut a, 0i32, true, true)
+    assert !runtime_pending_release_discharge(a)
+    assert a.engine.active_discharge_backend.is_none()
+    assert runtime_writes_allowed(a)
+
+    // B's quit path stays recovery-latched and never arms marker persistence.
+    assert !runtime_should_persist_recovery_marker(b)
+    assert runtime_recovery_latched(b)
+    assert !runtime_writes_allowed(b)
+    let quit_write = runtime_terminate(mut b, false)
+    assert quit_write.is_none()
+    assert b.terminated
+    assert !runtime_should_persist_recovery_marker(b)
+    assert runtime_recovery_latched(b)
+    assert !runtime_writes_allowed(b)
+    assert !b.persist_recovery_marker
+}
+
+test "local recovery owner persists marker once and never re-arms" {
+    let settings = clot_pro.pro_settings_default()
+    settings.charge_limit = 80u8
+
+    // Local uncertain write arms persistence until the shared marker is
+    // durably written, then clears publication ownership while keeping the
+    // suspension latch and suspended mode.
+    let uncertain = test_runtime_pro(settings)
+    runtime_note_uncertain_write(mut uncertain)
+    assert runtime_should_persist_recovery_marker(uncertain)
+    assert runtime_recovery_latched(uncertain)
+    assert !runtime_writes_allowed(uncertain)
+    assert engine_telemetry(uncertain).mode == MODE_SUSPENDED
+    runtime_note_recovery_marker_persisted(mut uncertain)
+    assert !uncertain.persist_recovery_marker
+    assert !runtime_should_persist_recovery_marker(uncertain)
+    assert runtime_recovery_latched(uncertain)
+    assert !runtime_writes_allowed(uncertain)
+    assert engine_telemetry(uncertain).mode == MODE_SUSPENDED
+    let uncertain_tick = runtime_step(
+        mut uncertain,
+        test_obs(100u64, 80u8),
+        test_clock(100u64, 0u8, 0u16),
+    )
+    assert uncertain_tick.pending.is_none()
+    assert !runtime_should_persist_recovery_marker(uncertain)
+    assert runtime_recovery_latched(uncertain)
+    assert engine_telemetry(uncertain).mode == MODE_SUSPENDED
+
+    // A fresh local mismatch storm arms persistence exactly once.
+    let storm = test_runtime_pro(settings)
+    let i: u64 = 0u64
+    while i < 40u64 {
+        let outcome = runtime_step(
+            mut storm,
+            test_charging_obs(i, 85u8),
+            test_clock(i, 0u8, 0u16),
+        )
+        if i == 39u64 {
+            assert outcome.pending.is_none()
+        }
+        i += 1u64
+    }
+    assert storm.engine.mismatch_storm_suspended
+    assert runtime_should_persist_recovery_marker(storm)
+    assert runtime_recovery_latched(storm)
+    assert engine_telemetry(storm).mode == MODE_SUSPENDED
+    runtime_note_recovery_marker_persisted(mut storm)
+    assert !storm.persist_recovery_marker
+    assert !runtime_should_persist_recovery_marker(storm)
+    assert runtime_recovery_latched(storm)
+    assert engine_telemetry(storm).mode == MODE_SUSPENDED
+
+    // Subsequent ticks with had_storm, then agreeing observations and further
+    // mismatches, never re-arm publication ownership.
+    let storm_tick = runtime_step(
+        mut storm,
+        test_charging_obs(50u64, 85u8),
+        test_clock(50u64, 0u8, 0u16),
+    )
+    assert storm_tick.pending.is_none()
+    assert !runtime_should_persist_recovery_marker(storm)
+    assert runtime_recovery_latched(storm)
+    let agreeing = test_obs(60u64, 80u8)
+    let agree_tick = runtime_step(mut storm, agreeing, test_clock(60u64, 0u8, 0u16))
+    assert agree_tick.pending.is_none()
+    assert !storm.engine.mismatch_storm_suspended
+    assert runtime_recovery_latched(storm)
+    assert !runtime_should_persist_recovery_marker(storm)
+    let more: u64 = 0u64
+    while more < 45u64 {
+        let now = 61u64 + more
+        let tick = runtime_step(
+            mut storm,
+            test_charging_obs(now, 85u8),
+            test_clock(now, 0u8, 0u16),
+        )
+        assert tick.pending.is_none()
+        assert !runtime_should_persist_recovery_marker(storm)
+        assert runtime_recovery_latched(storm)
+        assert !runtime_writes_allowed(storm)
+        assert !storm.persist_recovery_marker
+        more += 1u64
+    }
 }

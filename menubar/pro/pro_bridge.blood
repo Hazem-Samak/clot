@@ -2099,7 +2099,8 @@ pub fn runtime_step(
     // H12: a transient helper restart must not permanently blacklist a
     // backend. Retry the full ordered backend set on each new step, except
     // while writes are suspended (or when explicitly acknowledging recovery).
-    let suspended = runtime_recovery_latched(state)
+    let was_recovery_latched = runtime_recovery_latched(state)
+    let suspended = was_recovery_latched
     if !suspended || state.pending_event == clot_engine.EngineEvent.AcknowledgeRecovery {
         state.attempts = clot_engine.BackendAttemptTable.succeed_all()
     }
@@ -2237,10 +2238,15 @@ pub fn runtime_step(
     // transient mismatch_storm_suspended flag.
     if had_storm || out_storm || state.engine.mismatch_storm_suspended {
         state.recovery_ack_required = true
-        // A suspended foreign-conflict contender performed no mutation and
-        // must never promote mismatches into a durable recovery marker unless
-        // this process already owned a local recovery condition.
-        if !state.foreign_conflict_suspended {
+        // Only a fresh local storm transition arms durable marker
+        // persistence. A restored observer, an already-persisted process, or
+        // a suspended foreign-conflict contender must never republish a
+        // recovery.pending marker another process already acknowledged.
+        if !was_recovery_latched
+            && !had_storm
+            && !state.foreign_conflict_suspended
+            && (out_storm || state.engine.mismatch_storm_suspended)
+        {
             state.persist_recovery_marker = true
         }
     }
@@ -3037,13 +3043,23 @@ pub fn runtime_restore_recovery_latch(mut state: RuntimeState) {
     state.engine.control_authorized = false
     state.engine.writes_suspended_uncertain = true
     state.recovery_ack_required = true
-    state.persist_recovery_marker = true
+    // Observing an existing on-disk marker latches local suspension only. It
+    // never claims permission to republish recovery.pending after another
+    // process acknowledges and clears it.
+    state.persist_recovery_marker = false
     state.pending_event = clot_engine.EngineEvent.None
     state.pending_intent = .None
     state.pending_resolution = .None
     state.last_write = .None
     state.last_write_ok = false
     state.last_deferred = .Some(clot_engine.DeferredReason.UncertainWriteRecovery)
+}
+
+/// The shared recovery.pending marker has been durably written by this
+/// process. Stop republishing it while keeping the local recovery suspension
+/// latch intact until explicit acknowledgment.
+pub fn runtime_note_recovery_marker_persisted(mut state: RuntimeState) {
+    state.persist_recovery_marker = false
 }
 
 /// Restart-surviving Pro discharge obligation restore. The conservative

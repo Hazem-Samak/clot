@@ -137,18 +137,27 @@ int32_t clot_pro_recovery_is_pending(void);
 
 // Atomically creates or verifies the zero-byte regular 0600 non-symlink marker
 // and fsyncs the parent directory. An existing entry is accepted only when it
-// already has those exact properties. Returns 0 on success, <0 on failure.
+// already has those exact properties. Unless this process already owns the
+// active transaction (and/or .discharge.lock), acquires .discharge.lock
+// non-blockingly first (refusing with -31 when a live foreign discharge owner
+// exists), then .control.lock non-blockingly (refusing with -30), then
+// .storage.lock, and releases the temporary locks before returning. Returns 0
+// on success, <0 on failure.
 int32_t clot_pro_recovery_mark(void);
 
 // Verifies the marker is a zero-byte regular 0600 non-symlink single-linked
 // file owned by the app directory owner, unlinks it and fsyncs the parent.
+// Performs a lock-free preliminary absence check first: a positively missing
+// app folder or marker returns 0 without touching any lock. Otherwise acquires
+// .discharge.lock non-blockingly (unless this process owns the active
+// transaction or .discharge.lock), then .control.lock non-blockingly (unless
+// this process owns the active transaction), then .storage.lock. A live
+// foreign discharge owner refuses with -30 without touching .control.lock.
 // Under the storage lock, openat + fstat + fstatat share the same inode before
 // unlinkat. If the post-unlink parent fsync fails the marker is recreated
-// before releasing the lock and failure is returned. Also acquires the
-// non-blocking kernel-backed .control.lock unless this process owns the active
-// transaction; if another live process holds it, returns -30 without touching
-// the marker. Missing app folder/marker returns 0 idempotently; any unsafe or
-// invalid entry returns <0 and is left untouched.
+// before releasing the lock and failure is returned. Missing app folder/marker
+// returns 0 idempotently; any unsafe or invalid entry returns <0 and is left
+// untouched.
 int32_t clot_pro_recovery_clear(void);
 
 // Companion restart-surviving SMC discharge-release obligation marker
@@ -160,7 +169,10 @@ int32_t clot_pro_recovery_clear(void);
 int32_t clot_pro_recovery_discharge_is_pending(void);
 
 // Atomically creates or verifies recovery.discharge.pending under the storage
-// lock and fsyncs the parent directory. Returns 0 on success, <0 on failure.
+// lock and fsyncs the parent directory. Unless this process already owns
+// .discharge.lock, acquires it non-blockingly first (refusing with -31 when a
+// live foreign discharge owner exists) and releases it before returning.
+// Returns 0 on success, <0 on failure.
 int32_t clot_pro_recovery_discharge_mark(void);
 
 // Verifies and clears recovery.discharge.pending with the same inode-checked,
@@ -178,12 +190,14 @@ int32_t clot_pro_recovery_discharge_clear(void);
 //  -1 error (resolve, directory, lock, or lookup failure)
 // Performs a lock-free preliminary fstatat of recovery.pending first: when the
 // marker is positively absent, returns 0 immediately without touching
-// .control.lock or .storage.lock. Only when the marker is present (or the
-// preliminary lookup fails other than ENOENT) does it acquire .control.lock
-// non-blockingly FIRST, then .storage.lock, then re-check the marker under
-// both locks so a marker retired by the previous owner cannot be
-// misclassified. Probes never disturb this process's own transaction lock
-// state.
+// .discharge.lock, .control.lock or .storage.lock. Only when the marker is
+// present (or the preliminary lookup fails other than ENOENT) does it acquire
+// a temporary .discharge.lock non-blockingly FIRST (returning 2 if a live
+// foreign discharge owner holds it), then .control.lock non-blockingly (unless
+// this process owns the active transaction), then .storage.lock, then re-check
+// the marker under all locks so a marker retired by the previous owner cannot
+// be misclassified. Probes never disturb this process's own transaction or
+// process-lifetime lock state.
 int32_t clot_pro_recovery_state(void);
 
 // Live-owner classification for recovery.discharge.pending:
@@ -225,17 +239,25 @@ int32_t clot_pro_recovery_discharge_state(void);
 int32_t clot_pro_recovery_discharge_adopt(void);
 
 // Transaction-owned write-ahead markers for charging writes and discharge
-// releases. begin_tx acquires the kernel-backed .control.lock with
+// releases. Universal lock order across every recovery operation is
+// .discharge.lock (LOCK_NB) -> .control.lock (LOCK_NB) -> .storage.lock
+// (LOCK_EX). begin_tx acquires the kernel-backed .control.lock with
 // flock(LOCK_EX|LOCK_NB) and keeps that fd open for the whole transaction
 // (fail immediately with -30 if another live process owns it; a process crash
 // releases it automatically in the kernel). Discharge transaction modes also
 // acquire the process-lifetime .discharge.lock non-blockingly and keep it open
 // across end_tx while the discharge remains active (refuse with -31 if another
 // live process owns it; release on a definite pre-mutation refusal or after a
-// confirmed discharge clear). Under the brief .storage.lock it creates
-// recovery.pending exclusively and applies tx_mode:
+// confirmed discharge clear). Ordinary transactions take a temporary
+// .discharge.lock only for the duration of begin_tx so they can never acquire
+// .control.lock ahead of a live discharge owner; it is always released before
+// begin_tx returns. Ordinary and new-discharge modes perform a lock-free
+// preliminary absence check of recovery.discharge.pending before touching any
+// lock and refuse with -31 when it exists or cannot be classified as absent.
+// Under the brief .storage.lock it creates recovery.pending exclusively and
+// applies tx_mode:
 //   CLOT_PRO_TX_ORDINARY: refuse with -31 if recovery.discharge.pending exists
-//     (or its lookup fails other than ENOENT).
+//     (or its lookup fails other than ENOENT); revalidated under all locks.
 //   CLOT_PRO_TX_DISCHARGE_NEW: refuse with -31 if recovery.discharge.pending
 //     already exists; otherwise create it exclusively and report provisional 1.
 //   CLOT_PRO_TX_DISCHARGE_UPDATE: preserve a valid existing discharge marker

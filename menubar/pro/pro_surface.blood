@@ -297,6 +297,12 @@ priv fn rt_should_persist_recovery_marker(raw: u64) -> bool {
     })
 }
 
+priv fn rt_note_recovery_marker_persisted(raw: u64) {
+    std.hot.with_box_mut<clot_runtime.RuntimeState, ()>(raw, |mut rt| -> () {
+        clot_runtime.runtime_note_recovery_marker_persisted(mut rt)
+    })
+}
+
 priv fn rt_write_tx_mode(raw: u64, write: clot_runtime.PendingWrite) -> i32 {
     std.hot.with_box<clot_runtime.RuntimeState, i32>(raw, |rt| -> i32 {
         clot_runtime.runtime_write_tx_mode(rt, write)
@@ -1519,7 +1525,10 @@ priv fn pro_clear_history(raw: u64) needs { PopSys, std.mem.Arena } {
 
 priv fn pro_sync_recovery_marker(raw: u64) needs { PopSys } {
     if rt_should_persist_recovery_marker(raw) {
-        let _ = PopSys.recovery_mark()
+        let rc = PopSys.recovery_mark()
+        if rc == 0i32 {
+            rt_note_recovery_marker_persisted(raw)
+        }
     }
     if rt_discharge_obligation_pending(raw) {
         let _ = PopSys.recovery_discharge_mark()
@@ -1929,16 +1938,6 @@ priv fn pro_handle_ui_action(action: i32, a: i32, b: i32, c: i32) needs { PopSys
     let decoded = clot_runtime.decode_action(action, a, b, c)
     let adopted_discharge = false
     if decoded == clot_runtime.UiAction.AcknowledgeRecovery {
-        let cleared = PopSys.recovery_clear() == 0i32
-        if !cleared {
-            // Fail closed: keep the recovery suspension latched until the
-            // persisted marker is positively cleared.
-            let current = read_platform(p_ptr)
-            let telemetry = pro_read_telemetry(current.state.reading, current.state.stale)
-            pro_refresh_status_item(p_ptr)
-            pro_push_ui(raw, telemetry)
-            return
-        }
         if clot_edition.edition() == clot_engine.Edition.Pro {
             let adopted = PopSys.recovery_discharge_adopt()
             if adopted == 2i32 || adopted < 0i32 {
@@ -1956,6 +1955,22 @@ priv fn pro_handle_ui_action(action: i32, a: i32, b: i32, c: i32) needs { PopSys
             if adopted == 1i32 {
                 adopted_discharge = true
             }
+        }
+        let cleared = PopSys.recovery_clear() == 0i32
+        if !cleared {
+            if adopted_discharge {
+                // Keep in-memory discharge ownership synchronized with the
+                // exclusive .discharge.lock just retained without clearing
+                // recovery suspension or authorizing control.
+                rt_adopt_discharge_obligation(raw)
+            }
+            // Fail closed: keep the recovery suspension latched until the
+            // persisted marker is positively cleared.
+            let current = read_platform(p_ptr)
+            let telemetry = pro_read_telemetry(current.state.reading, current.state.stale)
+            pro_refresh_status_item(p_ptr)
+            pro_push_ui(raw, telemetry)
+            return
         }
     }
     let now_ns = ClotSys.clock_monotonic_ns(CLOCK_MONOTONIC_ID)

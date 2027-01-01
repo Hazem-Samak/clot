@@ -1063,6 +1063,8 @@ static bool storage_tx_marker_matches(int dirfd, const char *name,
     return storage_marker_valid(dirfd, &named);
 }
 
+static bool storage_marker_preliminary_absent(int dirfd, const char *marker_name);
+
 static int32_t storage_require_discharge_absent(int dirfd) {
     struct stat existing;
     if (fstatat(dirfd, kRecoveryDischargeName, &existing, AT_SYMLINK_NOFOLLOW) == 0) {
@@ -1092,11 +1094,24 @@ int32_t clot_pro_recovery_begin_tx(int32_t tx_mode,
     // flocks stay held, then start from clean state.
     storage_discard_inherited_locks();
 
-    // Discharge transaction modes must own the process-lifetime
-    // .discharge.lock before touching any marker. A live foreign owner blocks
-    // with -31 so a second process can never manufacture a recovery marker
-    // that would block the live owner's release.
+    // Ordinary and new-discharge transactions must observe an existing durable
+    // discharge obligation before touching any lock. This preliminary check is
+    // lock-free so a live Pro discharge owner is never blocked by a contender
+    // that merely inspects the directory.
+    if (tx_mode == CLOT_PRO_TX_ORDINARY || tx_mode == CLOT_PRO_TX_DISCHARGE_NEW) {
+        if (!storage_marker_preliminary_absent(dirfd, kRecoveryDischargeName)) {
+            (void)close(dirfd);
+            return CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION;
+        }
+    }
+
+    // Universal lock order: .discharge.lock (LOCK_NB) -> .control.lock
+    // (LOCK_NB) -> .storage.lock (LOCK_EX). Discharge transaction modes must
+    // own the process-lifetime .discharge.lock before touching any marker. A
+    // live foreign owner blocks with -31 so a second process can never
+    // manufacture a recovery marker that would block the live owner's release.
     bool acquired_discharge_here = false;
+    int temp_discharge_fd = -1;
     if (tx_mode != CLOT_PRO_TX_ORDINARY && !storage_discharge_lock_owned()) {
         int discharge_fd = storage_acquire_discharge_lock(dirfd);
         if (discharge_fd < 0) {
@@ -1109,20 +1124,36 @@ int32_t clot_pro_recovery_begin_tx(int32_t tx_mode,
         g_discharge_lock_fd = discharge_fd;
         g_discharge_lock_pid = getpid();
         acquired_discharge_here = true;
+    } else if (tx_mode == CLOT_PRO_TX_ORDINARY && !storage_discharge_lock_owned()) {
+        // Never acquire .control.lock ahead of a live Pro discharge owner.
+        // Hold a temporary .discharge.lock only through the under-lock marker
+        // check and creation below; ordinary transactions never retain it.
+        if (g_test_lock_hook != NULL) g_test_lock_hook(3);
+        temp_discharge_fd = storage_acquire_discharge_lock(dirfd);
+        if (temp_discharge_fd < 0) {
+            int lock_error = errno;
+            (void)close(dirfd);
+            return (lock_error == EWOULDBLOCK || lock_error == EAGAIN)
+                ? CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION
+                : CLOT_PRO_STORAGE_ERR_WRITE;
+        }
     }
 
     int control_fd = storage_acquire_control_lock(dirfd);
     if (control_fd < 0) {
         int lock_error = errno;
+        if (temp_discharge_fd >= 0) storage_release_lock(temp_discharge_fd);
         if (acquired_discharge_here) storage_discharge_lock_release();
         (void)close(dirfd);
         return (lock_error == EWOULDBLOCK || lock_error == EAGAIN)
             ? CLOT_PRO_STORAGE_ERR_CONFLICT
             : CLOT_PRO_STORAGE_ERR_WRITE;
     }
+    if (g_test_lock_hook != NULL) g_test_lock_hook(5);
     int lockfd = storage_acquire_lock(dirfd);
     if (lockfd < 0) {
         storage_release_lock(control_fd);
+        if (temp_discharge_fd >= 0) storage_release_lock(temp_discharge_fd);
         if (acquired_discharge_here) storage_discharge_lock_release();
         (void)close(dirfd);
         return CLOT_PRO_STORAGE_ERR_WRITE;
@@ -1202,6 +1233,9 @@ int32_t clot_pro_recovery_begin_tx(int32_t tx_mode,
     storage_release_lock(lockfd);
     if (control_fd >= 0) {
         storage_release_lock(control_fd);
+    }
+    if (temp_discharge_fd >= 0) {
+        storage_release_lock(temp_discharge_fd);
     }
     if (acquired_discharge_here && result != CLOT_PRO_STORAGE_OK) {
         storage_discharge_lock_release();
@@ -1319,42 +1353,90 @@ int32_t clot_pro_recovery_is_pending(void) {
 }
 
 int32_t clot_pro_recovery_mark(void) {
+    storage_discard_inherited_locks();
     char appdir[PATH_MAX];
     if (!storage_resolve_app_dir(appdir, sizeof(appdir))) return -1;
     int dirfd = storage_open_app_directory(appdir, true);
     if (dirfd < 0) return -6;
-    int32_t result = storage_marker_mark_named(dirfd, kRecoveryName);
-    (void)close(dirfd);
-    return result;
-}
-
-static int32_t storage_marker_clear_guarded(int dirfd, const char *name) {
     bool owns_tx = g_tx.active && g_tx.owner_pid == getpid() &&
         g_tx_control_lock_fd >= 0;
+    int discharge_fd = -1;
+    if (!owns_tx && !storage_discharge_lock_owned()) {
+        discharge_fd = storage_acquire_discharge_lock(dirfd);
+        if (discharge_fd < 0) {
+            int lock_error = errno;
+            (void)close(dirfd);
+            return (lock_error == EWOULDBLOCK || lock_error == EAGAIN)
+                ? CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION : -6;
+        }
+    }
     int control_fd = -1;
     if (!owns_tx) {
         control_fd = storage_acquire_control_lock(dirfd);
         if (control_fd < 0) {
             int lock_error = errno;
+            if (discharge_fd >= 0) storage_release_lock(discharge_fd);
+            (void)close(dirfd);
             return (lock_error == EWOULDBLOCK || lock_error == EAGAIN)
-                ? CLOT_PRO_STORAGE_ERR_CONFLICT : -9;
+                ? CLOT_PRO_STORAGE_ERR_CONFLICT : -6;
         }
     }
-    int32_t result = storage_marker_clear_named(dirfd, name);
+    int32_t result = storage_marker_mark_named(dirfd, kRecoveryName);
     if (control_fd >= 0) {
         storage_release_lock(control_fd);
     }
+    if (discharge_fd >= 0) {
+        storage_release_lock(discharge_fd);
+    }
+    (void)close(dirfd);
     return result;
 }
 
 int32_t clot_pro_recovery_clear(void) {
+    storage_discard_inherited_locks();
     char appdir[PATH_MAX];
     if (!storage_resolve_app_dir(appdir, sizeof(appdir))) return -1;
     int dirfd = storage_open_app_directory(appdir, false);
     if (dirfd < 0) {
         return errno == ENOENT ? 0 : -9;
     }
-    int32_t result = storage_marker_clear_guarded(dirfd, kRecoveryName);
+    if (storage_marker_preliminary_absent(dirfd, kRecoveryName)) {
+        (void)close(dirfd);
+        return 0;
+    }
+    bool owns_tx = g_tx.active && g_tx.owner_pid == getpid() &&
+        g_tx_control_lock_fd >= 0;
+    bool owned_discharge = storage_discharge_lock_owned();
+    int discharge_fd = -1;
+    if (!owns_tx && !owned_discharge) {
+        if (g_test_lock_hook != NULL) g_test_lock_hook(4);
+        discharge_fd = storage_acquire_discharge_lock(dirfd);
+        if (discharge_fd < 0) {
+            int lock_error = errno;
+            (void)close(dirfd);
+            return (lock_error == EWOULDBLOCK || lock_error == EAGAIN)
+                ? CLOT_PRO_STORAGE_ERR_CONFLICT : -9;
+        }
+    }
+    int control_fd = -1;
+    if (!owns_tx) {
+        control_fd = storage_acquire_control_lock(dirfd);
+        if (control_fd < 0) {
+            int lock_error = errno;
+            if (discharge_fd >= 0) storage_release_lock(discharge_fd);
+            (void)close(dirfd);
+            return (lock_error == EWOULDBLOCK || lock_error == EAGAIN)
+                ? CLOT_PRO_STORAGE_ERR_CONFLICT : -9;
+        }
+        if (g_test_lock_hook != NULL) g_test_lock_hook(5);
+    }
+    int32_t result = storage_marker_clear_named(dirfd, kRecoveryName);
+    if (control_fd >= 0) {
+        storage_release_lock(control_fd);
+    }
+    if (discharge_fd >= 0) {
+        storage_release_lock(discharge_fd);
+    }
     (void)close(dirfd);
     return result;
 }
@@ -1364,19 +1446,33 @@ int32_t clot_pro_recovery_discharge_is_pending(void) {
 }
 
 int32_t clot_pro_recovery_discharge_mark(void) {
+    storage_discard_inherited_locks();
     char appdir[PATH_MAX];
     if (!storage_resolve_app_dir(appdir, sizeof(appdir))) return -1;
     int dirfd = storage_open_app_directory(appdir, true);
     if (dirfd < 0) return -6;
+    int discharge_fd = -1;
+    if (!storage_discharge_lock_owned()) {
+        discharge_fd = storage_acquire_discharge_lock(dirfd);
+        if (discharge_fd < 0) {
+            int lock_error = errno;
+            (void)close(dirfd);
+            return (lock_error == EWOULDBLOCK || lock_error == EAGAIN)
+                ? CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION : -6;
+        }
+    }
     int32_t result = storage_marker_mark_named(dirfd, kRecoveryDischargeName);
+    if (discharge_fd >= 0) {
+        storage_release_lock(discharge_fd);
+    }
     (void)close(dirfd);
     return result;
 }
 
 int32_t clot_pro_recovery_discharge_clear(void) {
+    storage_discard_inherited_locks();
     char appdir[PATH_MAX];
     if (!storage_resolve_app_dir(appdir, sizeof(appdir))) return -1;
-    storage_discard_inherited_locks();
     int dirfd = storage_open_app_directory(appdir, false);
     if (dirfd < 0) {
         if (errno == ENOENT) {
@@ -1387,23 +1483,28 @@ int32_t clot_pro_recovery_discharge_clear(void) {
     }
     bool owns_tx = g_tx.active && g_tx.owner_pid == getpid() &&
         g_tx_control_lock_fd >= 0;
-    int control_fd = -1;
-    if (!owns_tx) {
-        control_fd = storage_acquire_control_lock(dirfd);
-        if (control_fd < 0) {
+    bool owned_discharge = storage_discharge_lock_owned();
+    if (!owned_discharge &&
+        storage_marker_preliminary_absent(dirfd, kRecoveryDischargeName)) {
+        (void)close(dirfd);
+        return 0;
+    }
+    int discharge_fd = -1;
+    if (!owned_discharge) {
+        discharge_fd = storage_acquire_discharge_lock(dirfd);
+        if (discharge_fd < 0) {
             int lock_error = errno;
             (void)close(dirfd);
             return (lock_error == EWOULDBLOCK || lock_error == EAGAIN)
                 ? CLOT_PRO_STORAGE_ERR_CONFLICT : -9;
         }
     }
-    int discharge_fd = -1;
-    bool owned_discharge = storage_discharge_lock_owned();
-    if (!owned_discharge) {
-        discharge_fd = storage_acquire_discharge_lock(dirfd);
-        if (discharge_fd < 0) {
+    int control_fd = -1;
+    if (!owns_tx) {
+        control_fd = storage_acquire_control_lock(dirfd);
+        if (control_fd < 0) {
             int lock_error = errno;
-            if (control_fd >= 0) storage_release_lock(control_fd);
+            if (discharge_fd >= 0) storage_release_lock(discharge_fd);
             (void)close(dirfd);
             return (lock_error == EWOULDBLOCK || lock_error == EAGAIN)
                 ? CLOT_PRO_STORAGE_ERR_CONFLICT : -9;
@@ -1469,11 +1570,22 @@ int32_t clot_pro_recovery_state(void) {
 
     bool owns_control = g_tx.active && g_tx.owner_pid == getpid() &&
         g_tx_control_lock_fd >= 0;
+    int probe_discharge_fd = -1;
+    if (!storage_discharge_lock_owned()) {
+        probe_discharge_fd = storage_acquire_discharge_lock(dirfd);
+        if (probe_discharge_fd < 0) {
+            int lock_error = errno;
+            (void)close(dirfd);
+            return (lock_error == EWOULDBLOCK || lock_error == EAGAIN)
+                ? 2 : CLOT_PRO_RECOVERY_ERROR;
+        }
+    }
     int probe_control_fd = -1;
     if (!owns_control) {
         probe_control_fd = storage_acquire_control_lock(dirfd);
         if (probe_control_fd < 0) {
             int lock_error = errno;
+            if (probe_discharge_fd >= 0) storage_release_lock(probe_discharge_fd);
             (void)close(dirfd);
             return (lock_error == EWOULDBLOCK || lock_error == EAGAIN)
                 ? 2 : CLOT_PRO_RECOVERY_ERROR;
@@ -1482,12 +1594,14 @@ int32_t clot_pro_recovery_state(void) {
     int lockfd = storage_acquire_lock(dirfd);
     if (lockfd < 0) {
         if (probe_control_fd >= 0) storage_release_lock(probe_control_fd);
+        if (probe_discharge_fd >= 0) storage_release_lock(probe_discharge_fd);
         (void)close(dirfd);
         return CLOT_PRO_RECOVERY_ERROR;
     }
     int32_t result = storage_marker_recheck_locked(dirfd, kRecoveryName);
     storage_release_lock(lockfd);
     if (probe_control_fd >= 0) storage_release_lock(probe_control_fd);
+    if (probe_discharge_fd >= 0) storage_release_lock(probe_discharge_fd);
     (void)close(dirfd);
     return result;
 }
