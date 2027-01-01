@@ -1,4 +1,10 @@
-# History format v2 — offline verification, benchmark and upgrade/downgrade notes
+# History format v2 (archived legacy Preview store)
+
+> **Archived historical record.** This note documents the retired Preview v1/v2
+> 30-day history store and its benchmark lineage. Current Clot Basic and Clot
+> Pro use the `CLOTPH01` v1 rolling 24-hour codec in
+> `menubar/pro/pro_history_model.blood` and `menubar/pro/pro_storage.m`; the
+> legacy benchmark scripts under `menubar/benchmarks/` were removed.
 
 This note closes the offline Phase 14 History v2 verification gaps: downgrade
 rejection fixture coverage, safe v1 upgrade coverage, and a repeatable release
@@ -7,15 +13,15 @@ synthetic and offline. This note documents the legacy v2 History format and
 codec lineage; current Clot Basic and Clot Pro persist a 24-hour, 288-bucket
 rolling store in `menubar/pro/pro_history_model.blood` and
 `menubar/pro/pro_storage.m` under `local.clot.menubar.basic` or
-`local.clot.menubar.pro`, with no automatic `history.v1.bin` backup. The [Phase 20 session](archive/verification/phase-20-verification.md)
+`local.clot.menubar.pro`, with no automatic `history.v1.bin` backup. The [Phase 20 session](verification/phase-20-verification.md)
 checked a synthetic v1 upgrade, private backup and v2 restore on one Mac
-using a separate bundle ID; a later [follow-up](archive/verification/phase-20-verification.md#follow-up-damaged-and-unsupported-history)
+using a separate bundle ID; a later [follow-up](verification/phase-20-verification.md#follow-up-damaged-and-unsupported-history)
 covered damaged and unknown-format files. Format details
 and storage/clearing guidance are in
-[menubar/README.md](../menubar/README.md#saved-history);
+[menubar/README.md](../../menubar/README.md#saved-history);
 the codec contract is in
-[pro_history_model.blood](../menubar/pro/pro_history_model.blood) and
-[pro_storage.m](../menubar/pro/pro_storage.m).
+[pro_history_model.blood](../../menubar/pro/pro_history_model.blood) and
+[pro_storage.m](../../menubar/pro/pro_storage.m).
 
 ## Offline downgrade and upgrade coverage
 
@@ -39,11 +45,11 @@ migration cases:
   the v1-only gate, and battery/load records remain intact.
 
 The offline storage and protection suite in
-[test_pro_storage.m](../menubar/pro/tests/test_pro_storage.m) covers private
+[test_pro_storage.m](../../menubar/pro/tests/test_pro_storage.m) covers private
 directory and file permissions, checked atomic saves, external-change
 conflict detection, clear and fail-closed recovery markers for the current
 editions. Legacy v1/v2 migration behavior was exercised by the retired
-Preview fixtures. See [Development and verification](../CONTRIBUTING.md#development-and-verification)
+Preview fixtures. See [Development and verification](../../CONTRIBUTING.md#development-and-verification)
 for current test counts.
 
 Run the scoped offline suite with `./menubar/build.sh --test` (development and
@@ -53,18 +59,12 @@ release). Never run unfiltered `blood test` at the repository root.
 
 ### Method
 
-Run:
-
-```sh
-./menubar/benchmarks/history_v2.sh
-```
-
-The standalone script is opt-in and not staged by the app build or test suite.
+The retired standalone script `menubar/benchmarks/history_v2.sh` was opt-in and not staged by the app build or test suite.
 It checks the pinned Blood version, builds only in a temporary directory with offline
 environment settings, removes the temporary directory on exit, and never
 touches the real History file, Application Support, Downloads, hardware,
 AppKit/IOKit, network or user data. The harness
-([history_v2_bench.blood](../menubar/benchmarks/history_v2_bench.blood)) uses
+(the retired `menubar/benchmarks/history_v2_bench.blood` harness) uses
 only the pure codec and pure models.
 
 - **Input:** deterministic synthetic full 30-day store with 8,640 occupied
@@ -114,7 +114,7 @@ excludes file I/O, `fsync`/`rename`, app startup, AppKit, hardware battery
 and capacity reads, UI work and energy use. It is synthetic in-memory data on
 one host/toolchain and does not prove live app performance, memory behavior or
 persistence; the older v1 benchmark in
-[phase-13-verification.md](archive/verification/phase-13-verification.md) used a separate harness
+[phase-13-verification.md](verification/phase-13-verification.md) used a separate harness
 and is not a direct comparison.
 
 ## Phase 19 copy and performance revision (26 December 2026)
@@ -155,8 +155,8 @@ remaining FFI copies.
 
 ## Earlier 0.12.1 benchmark
 
-Run `./menubar/benchmarks/history_v2.sh --hotpaths` for observation, chart,
-CRC and codec timings with synthetic data. It reports total nanoseconds per
+The retired `menubar/benchmarks/history_v2.sh --hotpaths` harness measured
+observation, chart, CRC and codec timings with synthetic data. It reports total nanoseconds per
 loop. These medians compare five release processes per version on the same
 arm64 Mac (Blood 0.0.22, macOS 27.3). Both used the same benchmark, first
 with the `dfd41ff` models and then with the optimized models. The 30-day
@@ -194,7 +194,7 @@ app memory, disk I/O or energy consumption.
 
 Median microseconds per in-place decode on Mac16,12, macOS 27.3, Blood
 0.0.22 release. Seven alternating process runs per version, 20 warmups per
-case. The full chronological input uses the [benchmark](../menubar/benchmarks/history_hotpaths_bench.blood)
+case. The full chronological input uses the retired `menubar/benchmarks/history_hotpaths_bench.blood` benchmark
 fixture. The other inputs use synthetic v2 records with identical bucket
 numbers across all three sections.
 
@@ -227,7 +227,7 @@ Median microseconds per set of chart queries in a synthetic 30-day view:
 
 This comparison used a temporary Blood 0.0.22 release harness on Mac16,12,
 macOS 27.3 (26C62), with the same synthetic data generator as the
-[hot-path benchmark](../menubar/benchmarks/history_hotpaths_bench.blood).
+retired `menubar/benchmarks/history_hotpaths_bench.blood` hot-path benchmark.
 The sparse case used every 240th bucket. After a warm-up, five runs per
 version each queried the summary, navigation, bars and inspection data
 1,500 times per case, varying time and selection. Output hashes matched
@@ -328,8 +328,8 @@ stops if it cannot be removed (preserving `history.bin`), then attempts
 `history.bin`; a failed main removal may leave only `history.bin`. On success
 it also clears in-memory History, leaving exported CSV files and other manual
 backups until you delete them. See
-[menubar/README.md](../menubar/README.md#saved-history) for clearing
+[menubar/README.md](../../menubar/README.md#saved-history) for clearing
 details. The live session covered successful export, restart and clearing,
-and a [follow-up](archive/verification/phase-20-verification.md#follow-up-damaged-and-unsupported-history) covered damaged and unknown-format
+and a [follow-up](verification/phase-20-verification.md#follow-up-damaged-and-unsupported-history) covered damaged and unknown-format
 files. Long-term persistence, backup conflicts and other recovery faults still
 need live verification.

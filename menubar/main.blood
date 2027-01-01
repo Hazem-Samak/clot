@@ -5,7 +5,7 @@ priv fn menu_sample() -> BatteryReading needs { PowerSourcesSys } {
 }
 
 pub fn main() -> u8 {
-    provide { HostCheckSys, PopSys, OverviewSys, DetailSys, SettingsSys, PowerSourcesSys, ClotSys, ClotLauncherSys, StoreSys, std.Unsafe } {
+    provide { HostCheckSys, PopSys, OverviewSys, DetailSys, SettingsSys, PowerSourcesSys, ClotSys, ClotLauncherSys, StoreSys, std.Unsafe, clot_edition.EditionSys } {
         run_menu_bar()
     }
 }

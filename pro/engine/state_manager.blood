@@ -279,7 +279,7 @@ priv fn deferral_name(reason: DeferredReason) -> str {
         .AwaitingAuthorization => "awaiting-authorization",
         .UncertainWriteRecovery => "uncertain-write-recovery",
         .MismatchStormPaused => "mismatch-storm-paused",
-        .HelperNotInitialized => "helper-not-initialized",
+        .HelperNotInitialized => "backend-not-initialized",
         .StaleObservation => "stale-observation",
         .Asleep => "asleep",
         .MissingSoc => "missing-soc",

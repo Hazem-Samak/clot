@@ -4120,19 +4120,23 @@ test "R2 Basic heat protect notification is alert only" {
     settings.heat_hysteresis_s = 60u64
     settings.charge_limit = 80u8
     let state = test_runtime_basic(settings)
+    // Stored 127 is masked to the visible Basic categories (120).
+    assert state.settings.notify_mask == clot_pro.PRO_BASIC_NOTIFY_MASK_ALLOWED
 
     let cool = test_charging_obs(100u64, 70u8)
     cool.temp_centi_c = .Some(3000i64)
     let _ = runtime_step(mut state, cool, test_clock(100u64, 0u8, 0u16))
     assert state.last_mode == clot_engine.ChargeModeState.Charging
-    runtime_evaluate_notification(mut state, 70i32, 3000i32)
+    runtime_evaluate_notification_with_reading(
+        mut state, 70i32, 3000i32, true, true, false)
     assert runtime_take_notification(mut state).is_none()
 
     let hot = test_charging_obs(110u64, 70u8)
     hot.temp_centi_c = .Some(4000i64)
     let _ = runtime_step(mut state, hot, test_clock(110u64, 0u8, 0u16))
     assert state.last_mode == clot_engine.ChargeModeState.HeatProtect
-    runtime_evaluate_notification(mut state, 70i32, 4000i32)
+    runtime_evaluate_notification_with_reading(
+        mut state, 70i32, 4000i32, true, true, false)
     let alert = match runtime_take_notification(mut state) {
         .Some(payload) => payload,
         .None => {
@@ -4140,11 +4144,38 @@ test "R2 Basic heat protect notification is alert only" {
             return
         },
     }
-    assert alert.kind == clot_pro.ProNotificationKind.HeatProtectActive
-    assert alert.identifier == "clot.notify.heat"
+    // Basic never emits the hidden engine heat category; the visible high
+    // temperature category delivers the alert instead.
+    assert alert.kind == clot_pro.ProNotificationKind.HighTempWarning
+    assert alert.identifier == "clot.notify.high_temp"
     assert alert.title == "High Battery Temperature"
-    assert alert.body.contains("Alerts only")
+    assert alert.body.contains("Consider unplugging or cooling")
     assert !alert.body.contains("Charging is paused")
+
+    // Disabling the visible High Temperature checkbox leaves no Basic heat or
+    // temperature notification even with a stored 127 mask.
+    let disabled_settings = clot_pro.pro_settings_default()
+    disabled_settings.notifications_enabled = true
+    disabled_settings.notify_mask = 127u8 ^ clot_pro.PRO_NOTIFY_HIGH_TEMP
+    disabled_settings.heat_protect_enabled = true
+    disabled_settings.heat_max_temp_c = 35u8
+    disabled_settings.heat_hysteresis_s = 60u64
+    disabled_settings.charge_limit = 80u8
+    let disabled = test_runtime_basic(disabled_settings)
+    assert disabled.settings.notify_mask == 56u8
+    let d_cool = test_charging_obs(100u64, 70u8)
+    d_cool.temp_centi_c = .Some(3000i64)
+    let _ = runtime_step(mut disabled, d_cool, test_clock(100u64, 0u8, 0u16))
+    runtime_evaluate_notification_with_reading(
+        mut disabled, 70i32, 3000i32, true, true, false)
+    assert runtime_take_notification(mut disabled).is_none()
+    let d_hot = test_charging_obs(110u64, 70u8)
+    d_hot.temp_centi_c = .Some(4000i64)
+    let _ = runtime_step(mut disabled, d_hot, test_clock(110u64, 0u8, 0u16))
+    assert disabled.last_mode == clot_engine.ChargeModeState.HeatProtect
+    runtime_evaluate_notification_with_reading(
+        mut disabled, 70i32, 4000i32, true, true, false)
+    assert runtime_take_notification(mut disabled).is_none()
 }
 
 test "R2 heat protect exit without verified cooling never notifies cleared" {
@@ -5550,7 +5581,11 @@ test "runtime everyday alerts from explicit readings" {
     assert raised.body.contains("limit 90%")
 
     // High temperature: 2C cooling rearm, missing temp never rearms.
-    let temp_state = test_runtime_pro(settings)
+    let temp_settings = clot_pro.pro_settings_default()
+    temp_settings.notifications_enabled = true
+    temp_settings.notify_mask = clot_pro.PRO_NOTIFY_MASK_ALL
+    temp_settings.heat_protect_enabled = false
+    let temp_state = test_runtime_pro(temp_settings)
     runtime_evaluate_notification_with_reading(
         mut temp_state, 60i32, 3500i32, true, true, false)
     assert runtime_take_notification(mut temp_state).is_none()
@@ -5620,4 +5655,268 @@ test "runtime everyday alerts from explicit readings" {
     runtime_evaluate_notification_with_reading(
         mut heat_state, 60i32, 4000i32, true, true, false)
     assert runtime_take_notification(mut heat_state).is_none()
+}
+
+test "sleep suppresses fast telemetry until wake" {
+    let settings = clot_pro.pro_settings_default()
+    settings.menubar_style = clot_pro.ProMenubarStyle.IconPercentWatts
+    let state = test_runtime_pro(settings)
+    assert runtime_needs_fast_telemetry(state)
+    let obs = test_charging_obs(100u64, 70u8)
+    let _ = runtime_step(mut state, obs, test_clock(100u64, 0u8, 0u16))
+    let _ = runtime_will_sleep(mut state, false)
+    assert state.sleeping
+    assert !runtime_needs_fast_telemetry(state)
+
+    // Simulate the EV_SLEEP render/step path that used to recreate the 5s timer.
+    let sleep_obs = test_charging_obs(101u64, 70u8)
+    sleep_obs.asleep = true
+    let _ = runtime_step(mut state, sleep_obs, test_clock(101u64, 0u8, 0u16))
+    assert state.sleeping
+    assert !runtime_needs_fast_telemetry(state)
+
+    runtime_note_wake(mut state)
+    assert !state.sleeping
+    assert runtime_needs_fast_telemetry(state)
+
+    // Popover-open cadence behaves identically across sleep and wake.
+    let popover = test_runtime_pro(clot_pro.pro_settings_default())
+    runtime_apply_action(mut popover, UiAction.PopoverVisibility(true), 0u64)
+    assert runtime_needs_fast_telemetry(popover)
+    let _ = runtime_will_sleep(mut popover, false)
+    assert popover.sleeping
+    assert !runtime_needs_fast_telemetry(popover)
+    runtime_note_wake(mut popover)
+    assert !popover.sleeping
+    assert runtime_needs_fast_telemetry(popover)
+}
+
+test "fast live telemetry refresh leaves engine writes probes and history unchanged" {
+    let settings = clot_pro.pro_settings_default()
+    settings.notifications_enabled = true
+    settings.notify_mask = clot_pro.PRO_NOTIFY_MASK_ALL
+    let state = test_runtime_pro(settings)
+    let obs = test_charging_obs(100u64, 70u8)
+    let first = runtime_step(mut state, obs, test_clock(100u64, 0u8, 0u16))
+    let _ = first
+    let before_step_count = state.step_count
+    let before_pending_event = state.pending_event
+    let before_pending_intent = state.pending_intent
+    let before_last_write = state.last_write
+    let before_last_write_ok = state.last_write_ok
+    let before_caps = state.caps
+    let before_helper_status = state.helper_status
+    let before_helper_registration = state.helper_registration
+    let before_attempts = state.attempts
+    let before_history = state.history.samples.len()
+    let before_mode = state.last_mode
+    let before_engine = state.engine
+    let before_now = state.last_now_s
+
+    // Presentation-only live telemetry refresh: note telemetry, read summary
+    // and chart series. It must never step, probe, write or append history.
+    runtime_note_telemetry(mut state, 70i32, 14000i32, 5000i32, 3200i32, false)
+    let summary = runtime_history_summary_telemetry(
+        state, 70i32, true, 14000i32, 5000i32)
+    let series = runtime_history_series(state)
+    assert summary.sample_count == before_history.to_i32()
+    assert series.soc.len() == before_history
+
+    assert state.step_count == before_step_count
+    assert state.pending_event == before_pending_event
+    assert state.pending_intent == before_pending_intent
+    assert state.last_write == before_last_write
+    assert state.last_write_ok == before_last_write_ok
+    assert state.caps == before_caps
+    assert state.helper_status == before_helper_status
+    assert state.helper_registration == before_helper_registration
+    assert state.attempts == before_attempts
+    assert state.history.samples.len() == before_history
+    assert state.last_mode == before_mode
+    assert state.engine == before_engine
+    assert state.last_now_s == before_now
+}
+
+test "Basic edition notification mask excludes hidden engine categories" {
+    let settings = clot_pro.pro_settings_default()
+    settings.notifications_enabled = true
+    settings.notify_mask = clot_pro.PRO_NOTIFY_MASK_ALL
+    let basic = test_runtime_basic(settings)
+    assert basic.settings.notify_mask == clot_pro.PRO_BASIC_NOTIFY_MASK_ALLOWED
+    assert runtime_preferences_v2_telemetry(basic).notify_mask == 120u8
+
+    // Setting all bits in Basic still clamps to the visible categories.
+    runtime_apply_action(mut basic, UiAction.SetNotifications {
+        enabled: true,
+        mask: 127u8,
+    }, 0u64)
+    assert basic.settings.notify_mask == 120u8
+    // Disabling the visible High Temperature checkbox removes bit 64.
+    runtime_apply_action(mut basic, UiAction.SetNotifications {
+        enabled: true,
+        mask: 127u8 ^ clot_pro.PRO_NOTIFY_HIGH_TEMP,
+    }, 0u64)
+    assert basic.settings.notify_mask == 56u8
+    assert !clot_pro.notify_mask_has(basic.settings.notify_mask, clot_pro.PRO_NOTIFY_HEAT)
+    assert !clot_pro.notify_mask_has(basic.settings.notify_mask, clot_pro.PRO_NOTIFY_HIGH_TEMP)
+    assert !clot_pro.notify_mask_has(basic.settings.notify_mask, clot_pro.PRO_NOTIFY_CALIBRATION)
+    assert !clot_pro.notify_mask_has(basic.settings.notify_mask, clot_pro.PRO_NOTIFY_DISCHARGE)
+
+    runtime_evaluate_notification_with_reading(
+        mut basic, 70i32, 3100i32, true, true, false)
+    assert runtime_take_notification(mut basic).is_none()
+    runtime_evaluate_notification_with_reading(
+        mut basic, 70i32, 4000i32, true, true, false)
+    assert runtime_take_notification(mut basic).is_none()
+
+    // Pro keeps the full stored mask.
+    let pro = test_runtime_pro(settings)
+    assert pro.settings.notify_mask == 127u8
+    assert runtime_preferences_v2_telemetry(pro).notify_mask == 127u8
+}
+
+test "interleaved fast tick and reconcile emit one heat episode banner" {
+    // Same-or-higher high-temp alert threshold: fast tick at heat_max yields
+    // to the reconcile enforcement banner, then stays silent.
+    let settings = clot_pro.pro_settings_default()
+    settings.notifications_enabled = true
+    settings.notify_mask = clot_pro.PRO_NOTIFY_MASK_ALL
+    settings.heat_protect_enabled = true
+    settings.heat_max_temp_c = 35u8
+    settings.high_temp_alert_c = 38u8
+    settings.heat_hysteresis_s = 60u64
+    let state = test_runtime_pro(settings)
+    state.last_mode = clot_engine.ChargeModeState.Charging
+    state.last_deferred = .None
+    state.last_obs.external_power = true
+    state.last_obs.charging = true
+    runtime_evaluate_notification_with_reading(
+        mut state, 80i32, 3100i32, true, true, false)
+    assert runtime_take_notification(mut state).is_none()
+
+    // 5s fast tick before reconcile enters HeatProtect at 36 C >= heat_max 35.
+    runtime_evaluate_notification_with_reading(
+        mut state, 80i32, 3600i32, true, true, false)
+    assert runtime_take_notification(mut state).is_none()
+
+    // 60s reconcile enters HeatProtect and emits the single enforcement banner.
+    state.last_mode = clot_engine.ChargeModeState.HeatProtect
+    state.engine.heat_start_s = .Some(100u64)
+    state.last_now_s = 100u64
+    state.last_write = .Some(AppliedWrite {
+        backend: BACKEND_POWERUI,
+        intent: INTENT_HOLD,
+        target: 80i32,
+        sailing_lower: 0i32,
+    })
+    state.last_write_ok = true
+    state.active_quality = clot_engine.EnforcementQuality.BackendReadback
+    runtime_evaluate_notification_with_reading(
+        mut state, 80i32, 3600i32, false, true, false)
+    let enforced = match runtime_take_notification(mut state) {
+        .Some(payload) => payload,
+        .None => { assert false; return },
+    }
+    assert enforced.kind == clot_pro.ProNotificationKind.HeatProtectActive
+    assert enforced.title == "Heat Protection Active"
+    assert runtime_take_notification(mut state).is_none()
+
+    // Later fast ticks during the same episode stay silent.
+    runtime_evaluate_notification_with_reading(
+        mut state, 80i32, 3600i32, true, true, false)
+    assert runtime_take_notification(mut state).is_none()
+    assert state.alert_state.heat_episode_active
+    assert !state.alert_state.high_temp_armed
+
+    // Reconcile-first episode followed by a fast tick at the same hot temp.
+    let reconcile_first = test_runtime_pro(settings)
+    reconcile_first.last_mode = clot_engine.ChargeModeState.Charging
+    reconcile_first.last_deferred = .None
+    reconcile_first.last_obs.external_power = true
+    reconcile_first.last_obs.charging = true
+    runtime_evaluate_notification_with_reading(
+        mut reconcile_first, 80i32, 3100i32, true, true, false)
+    assert runtime_take_notification(mut reconcile_first).is_none()
+    reconcile_first.last_mode = clot_engine.ChargeModeState.HeatProtect
+    reconcile_first.engine.heat_start_s = .Some(200u64)
+    reconcile_first.last_now_s = 200u64
+    reconcile_first.last_write = .Some(AppliedWrite {
+        backend: BACKEND_POWERUI,
+        intent: INTENT_HOLD,
+        target: 80i32,
+        sailing_lower: 0i32,
+    })
+    reconcile_first.last_write_ok = true
+    reconcile_first.active_quality = clot_engine.EnforcementQuality.BackendReadback
+    runtime_evaluate_notification_with_reading(
+        mut reconcile_first, 80i32, 4000i32, false, true, false)
+    let first_banner = match runtime_take_notification(mut reconcile_first) {
+        .Some(payload) => payload,
+        .None => { assert false; return },
+    }
+    assert first_banner.kind == clot_pro.ProNotificationKind.HeatProtectActive
+    runtime_evaluate_notification_with_reading(
+        mut reconcile_first, 80i32, 4000i32, true, true, false)
+    assert runtime_take_notification(mut reconcile_first).is_none()
+    runtime_evaluate_notification_with_reading(
+        mut reconcile_first, 80i32, 4000i32, false, true, false)
+    assert runtime_take_notification(mut reconcile_first).is_none()
+}
+
+test "early high temperature warning still allows meaningful HeatProtect enforcement" {
+    let settings = clot_pro.pro_settings_default()
+    settings.notifications_enabled = true
+    settings.notify_mask = clot_pro.PRO_NOTIFY_MASK_ALL
+    settings.heat_protect_enabled = true
+    settings.heat_max_temp_c = 40u8
+    settings.high_temp_alert_c = 35u8
+    settings.heat_hysteresis_s = 60u64
+    let state = test_runtime_pro(settings)
+    state.last_mode = clot_engine.ChargeModeState.Charging
+    state.last_deferred = .None
+    state.last_obs.external_power = true
+    state.last_obs.charging = true
+    runtime_evaluate_notification_with_reading(
+        mut state, 80i32, 3000i32, true, true, false)
+    assert runtime_take_notification(mut state).is_none()
+
+    // Early warning below heat_max fires once.
+    runtime_evaluate_notification_with_reading(
+        mut state, 80i32, 3600i32, true, true, false)
+    let early = match runtime_take_notification(mut state) {
+        .Some(payload) => payload,
+        .None => { assert false; return },
+    }
+    assert early.kind == clot_pro.ProNotificationKind.HighTempWarning
+    runtime_evaluate_notification_with_reading(
+        mut state, 80i32, 3600i32, true, true, false)
+    assert runtime_take_notification(mut state).is_none()
+
+    // Climbing to heat_max still emits the enforcement change banner.
+    state.last_mode = clot_engine.ChargeModeState.HeatProtect
+    state.engine.heat_start_s = .Some(300u64)
+    state.last_now_s = 300u64
+    state.last_write = .Some(AppliedWrite {
+        backend: BACKEND_POWERUI,
+        intent: INTENT_HOLD,
+        target: 80i32,
+        sailing_lower: 0i32,
+    })
+    state.last_write_ok = true
+    state.active_quality = clot_engine.EnforcementQuality.BackendReadback
+    runtime_evaluate_notification_with_reading(
+        mut state, 80i32, 4100i32, false, true, false)
+    let enforcement = match runtime_take_notification(mut state) {
+        .Some(payload) => payload,
+        .None => { assert false; return },
+    }
+    assert enforcement.kind == clot_pro.ProNotificationKind.HeatProtectActive
+    assert enforcement.title == "Heat Protection Active"
+
+    // Subsequent fast ticks at the same hot temperature fire nothing.
+    runtime_evaluate_notification_with_reading(
+        mut state, 80i32, 4100i32, true, true, false)
+    assert runtime_take_notification(mut state).is_none()
+    assert state.alert_state.heat_episode_active
+    assert !state.alert_state.high_temp_armed
 }

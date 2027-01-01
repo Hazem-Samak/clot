@@ -69,7 +69,7 @@ mismatch storm, charging writes stay suspended. Review the saved setting in
 the popover to acknowledge recovery. Acknowledgment clears the marker first
 and applies only when that succeeds.
 
-See [History format v2](../docs/history-v2.md#upgrade-and-downgrade-release-warning)
+See [History format v2](../docs/archive/history-v2.md#upgrade-and-downgrade-release-warning)
 for codec and downgrade notes.
 
 ## Charge limits

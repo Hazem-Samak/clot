@@ -397,7 +397,7 @@ pub fn detect_notification_transition(
     if !input.notifications_enabled {
         return notification_none()
     }
-    let mask = notify_mask_clamp(input.notify_mask)
+    let mask = notify_mask_for_edition(input.notify_mask, input.is_pro)
 
     if !input.prev_uncertain_suspended
         && input.next_uncertain_suspended
@@ -502,6 +502,7 @@ pub fn detect_notification_transition(
 pub struct EverydayAlertInput {
     pub notifications_enabled: bool,
     pub notify_mask: u8,
+    pub is_pro: bool,
     pub soc: i32,
     pub charging: bool,
     pub external_power: bool,
@@ -510,7 +511,10 @@ pub struct EverydayAlertInput {
     pub effective_limit: u8,
     pub low_battery_threshold: u8,
     pub high_temp_alert_c: u8,
+    pub heat_protect_enabled: bool,
+    pub heat_max_temp_c: u8,
     pub heat_protect_notified: bool,
+    pub heat_protect_active: bool,
 }
 
 /// Hysteresis latches for the everyday alerts. Stale readings suspend
@@ -521,6 +525,7 @@ pub struct EverydayAlertState {
     pub low_armed: bool,
     pub limit_armed: bool,
     pub high_temp_armed: bool,
+    pub heat_episode_active: bool,
     pub last_effective_limit: u8,
 }
 
@@ -536,6 +541,7 @@ pub fn everyday_alert_default() -> EverydayAlertState {
         low_armed: false,
         limit_armed: false,
         high_temp_armed: true,
+        heat_episode_active: false,
         last_effective_limit: 0u8,
     }
 }
@@ -586,8 +592,22 @@ priv fn everyday_alert_temp(
 ) -> (EverydayAlertState, bool) {
     let next = state
     let fired = false
-    if !input.charging || !input.external_power {
+    if !input.external_power {
         next.high_temp_armed = true
+        next.heat_episode_active = false
+        return (next, fired)
+    }
+    let pro_heat = input.is_pro && input.heat_protect_enabled
+    if pro_heat && (input.heat_protect_notified || input.heat_protect_active) {
+        // A Pro HeatProtect episode owns the thermal banner. Keep the
+        // everyday high-temperature warning disarmed for the whole episode.
+        next.high_temp_armed = false
+        next.heat_episode_active = true
+        return (next, fired)
+    }
+    if !input.charging {
+        next.high_temp_armed = true
+        next.heat_episode_active = false
         return (next, fired)
     }
     if input.temp_centi_c < -4000i32 || input.temp_centi_c > 10000i32 {
@@ -599,7 +619,19 @@ priv fn everyday_alert_temp(
     let rearm_centi = (input.high_temp_alert_c.to_i64() - 2i64) * 100i64
     if temp <= rearm_centi {
         next.high_temp_armed = true
-    } else if next.high_temp_armed && temp >= threshold_centi {
+        next.heat_episode_active = false
+    }
+    if next.heat_episode_active {
+        return (next, fired)
+    }
+    if pro_heat && temp >= input.heat_max_temp_c.to_i64() * 100i64 {
+        // At or above Pro's active HeatProtect threshold the enforcement
+        // banner is the single episode banner; the everyday warning yields
+        // so interleaved 5s fast ticks and 60s reconciles cannot double-fire.
+        next.high_temp_armed = false
+        return (next, fired)
+    }
+    if next.high_temp_armed && temp >= threshold_centi {
         next.high_temp_armed = false
         if !input.heat_protect_notified {
             fired = true
@@ -630,7 +662,11 @@ pub fn evaluate_everyday_alerts(
         next.limit_armed = !(input.external_power
             && input.effective_limit > 0u8
             && soc >= input.effective_limit.to_i64())
-        next.high_temp_armed = true
+        let baseline_heat = input.is_pro
+            && input.heat_protect_enabled
+            && input.heat_protect_active
+        next.high_temp_armed = !baseline_heat
+        next.heat_episode_active = baseline_heat
         next.last_effective_limit = input.effective_limit
         return EverydayAlertResult {
             state: next,
@@ -654,7 +690,7 @@ pub fn evaluate_everyday_alerts(
 
     let payload = notification_none()
     if input.notifications_enabled {
-        let mask = notify_mask_clamp(input.notify_mask)
+        let mask = notify_mask_for_edition(input.notify_mask, input.is_pro)
         if fire_high && notify_mask_has(mask, PRO_NOTIFY_HIGH_TEMP) {
             let temp_text = notification_temp_label(input.temp_centi_c)
             payload = ProNotificationPayload {

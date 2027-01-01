@@ -1153,6 +1153,9 @@ pub struct RuntimeState {
     pub last_temp_centi_c: i32,
     pub last_stale: bool,
     pub popover_open: bool,
+    pub sleeping: bool,
+    pub helper_is_legacy: bool,
+    pub step_count: u64,
     pub alert_state: clot_pro.EverydayAlertState,
 }
 
@@ -1164,6 +1167,10 @@ pub fn runtime_new(
     helper_status: i32,
 ) -> RuntimeState {
     let clamped = clot_pro.pro_settings_clamped(settings)
+    clamped.notify_mask = clot_pro.notify_mask_for_edition(
+        clamped.notify_mask,
+        edition == clot_engine.Edition.Pro,
+    )
     let config = config_from_settings(clamped, edition)
     let normalized = normalize_rules(rules)
     let schedule = build_schedule_state(normalized, .None)
@@ -1237,6 +1244,9 @@ pub fn runtime_new(
         last_temp_centi_c: TEMP_UNKNOWN,
         last_stale: true,
         popover_open: false,
+        sleeping: false,
+        helper_is_legacy: false,
+        step_count: 0u64,
         alert_state: clot_pro.everyday_alert_default(),
     }
 }
@@ -1431,7 +1441,10 @@ pub fn runtime_apply_action(
                 state.notify_auth_requested = true
             }
             state.settings.notifications_enabled = enabled
-            state.settings.notify_mask = clot_pro.notify_mask_clamp(mask)
+            state.settings.notify_mask = clot_pro.notify_mask_for_edition(
+                mask,
+                state.edition == clot_engine.Edition.Pro,
+            )
             state.settings_dirty = true
         },
         UiAction.ExportHistoryCsv => {
@@ -1522,7 +1535,16 @@ pub fn runtime_apply_schedule(
 
 pub fn runtime_note_wake(mut state: RuntimeState) {
     state.woke_from_sleep = true
+    state.sleeping = false
     clear_write_tracking(mut state)
+}
+
+pub fn runtime_note_helper_legacy(mut state: RuntimeState, is_legacy: bool) {
+    state.helper_is_legacy = is_legacy
+}
+
+pub fn runtime_helper_is_legacy(state: RuntimeState) -> bool {
+    state.helper_is_legacy
 }
 
 pub fn runtime_sync_observed_limit(mut state: RuntimeState, observed: u8) {
@@ -1973,6 +1995,7 @@ pub fn runtime_step(
             release_discharge: false,
         }
     }
+    state.step_count += 1u64
     state.calibration_config = calibration_config_from_settings(state.settings)
     if clot_engine.CalibrationState.is_active(state.engine.calibration) {
         state.engine.calibration.config = state.calibration_config
@@ -2400,6 +2423,7 @@ pub fn runtime_after_write(
 }
 
 pub fn runtime_will_sleep(mut state: RuntimeState, apple_override: bool) -> StepResult {
+    state.sleeping = true
     if state.terminated {
         return StepResult {
             pending: .None,
@@ -3008,6 +3032,9 @@ pub fn runtime_menubar_show_icon(state: RuntimeState) -> bool {
 /// Adaptive live refresh uses the 5s cadence while the popover is open or the
 /// menu bar title itself displays live watts/temperature.
 pub fn runtime_needs_fast_telemetry(state: RuntimeState) -> bool {
+    if state.sleeping {
+        return false
+    }
     state.popover_open
         || state.settings.menubar_style == clot_pro.ProMenubarStyle.IconPercentWatts
         || state.settings.menubar_style == clot_pro.ProMenubarStyle.IconPercentTemp
@@ -3019,7 +3046,10 @@ pub fn runtime_preferences_v2_telemetry(state: RuntimeState) -> PreferencesV2Tel
         login_item_status: state.login_item_status,
         menubar_style_code: clot_pro.menubar_style_code(state.settings.menubar_style),
         notifications_enabled: state.settings.notifications_enabled,
-        notify_mask: state.settings.notify_mask,
+        notify_mask: clot_pro.notify_mask_for_edition(
+            state.settings.notify_mask,
+            state.edition == clot_engine.Edition.Pro,
+        ),
         notify_auth_status: state.notify_auth_status,
         appearance: clot_pro.appearance_code(state.settings.appearance),
     }
@@ -3121,6 +3151,7 @@ pub fn runtime_evaluate_notification_with_reading(
     stale: bool,
 ) {
     let next_mode = mode_display_for(state)
+    let is_pro = state.edition == clot_engine.Edition.Pro
     let next_uncertain = state.engine.writes_suspended_uncertain
     let next_storm = state.engine.mismatch_storm_suspended
     let current_target = if state.last_mode == clot_engine.ChargeModeState.Discharging {
@@ -3137,7 +3168,6 @@ pub fn runtime_evaluate_notification_with_reading(
         state.notify_baseline_ready = true
         clot_pro.notification_none()
     } else {
-        let is_pro = state.edition == clot_engine.Edition.Pro
         let heat_hold_write = match state.last_write {
             .Some(write) => write.intent == INTENT_HOLD,
             .None => false,
@@ -3180,7 +3210,10 @@ pub fn runtime_evaluate_notification_with_reading(
         let detected = clot_pro.detect_notification_transition(
             clot_pro.NotificationTransitionInput {
                 notifications_enabled: state.settings.notifications_enabled,
-                notify_mask: state.settings.notify_mask,
+                notify_mask: clot_pro.notify_mask_for_edition(
+                    state.settings.notify_mask,
+                    is_pro,
+                ),
                 is_pro,
                 prev_mode: state.prev_notify_mode,
                 next_mode,
@@ -3226,11 +3259,19 @@ pub fn runtime_evaluate_notification_with_reading(
     }
     let heat_protect_notified = existing.kind
         == clot_pro.ProNotificationKind.HeatProtectActive
+    let heat_protect_active = state.last_mode
+            == clot_engine.ChargeModeState.HeatProtect
+        || next_mode == clot_pro.ProModeDisplay.HeatProtect
+        || heat_protect_notified
     let everyday = clot_pro.evaluate_everyday_alerts(
         state.alert_state,
         clot_pro.EverydayAlertInput {
             notifications_enabled: state.settings.notifications_enabled,
-            notify_mask: state.settings.notify_mask,
+            notify_mask: clot_pro.notify_mask_for_edition(
+                state.settings.notify_mask,
+                is_pro,
+            ),
+            is_pro,
             soc,
             charging,
             external_power,
@@ -3239,7 +3280,10 @@ pub fn runtime_evaluate_notification_with_reading(
             effective_limit,
             low_battery_threshold: state.settings.low_battery_threshold,
             high_temp_alert_c: state.settings.high_temp_alert_c,
+            heat_protect_enabled: state.settings.heat_protect_enabled,
+            heat_max_temp_c: state.settings.heat_max_temp_c,
             heat_protect_notified,
+            heat_protect_active,
         },
     )
     state.alert_state = everyday.state

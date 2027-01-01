@@ -44,7 +44,7 @@ failed restore or conflicting save can pause persistence. **Clear History**
 removes `history.bin` and resumes saving; it leaves exports and the recovery
 marker alone. Export unsaved readings before quitting. CSV exports are
 separate files: review them before sharing. See
-[History format v2](docs/history-v2.md#upgrade-and-downgrade-release-warning).
+[History format v2](docs/archive/history-v2.md#upgrade-and-downgrade-release-warning).
 File checks cannot protect against every same-user edit or a compromised Mac.
 
 ## Charging and permissions

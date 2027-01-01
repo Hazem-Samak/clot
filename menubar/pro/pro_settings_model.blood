@@ -42,6 +42,12 @@ pub const PRO_NOTIFY_LOW_BATTERY: u8 = 16u8
 pub const PRO_NOTIFY_LIMIT_REACHED: u8 = 32u8
 pub const PRO_NOTIFY_HIGH_TEMP: u8 = 64u8
 pub const PRO_NOTIFY_MASK_ALL: u8 = 127u8
+/// Basic hides the Pro-only engine categories (bits 0..2); only the visible
+/// everyday categories are allowed to fire.
+pub const PRO_BASIC_NOTIFY_MASK_ALLOWED: u8 = PRO_NOTIFY_RECOVERY
+    | PRO_NOTIFY_LOW_BATTERY
+    | PRO_NOTIFY_LIMIT_REACHED
+    | PRO_NOTIFY_HIGH_TEMP
 
 /// Everyday alert threshold bounds.
 pub const PRO_LOW_BATTERY_THRESHOLD_MIN: u8 = 10u8
@@ -322,6 +328,17 @@ pub fn format_menubar_title(
 /// Clamps a stored notification bitmask to the known categories.
 pub fn notify_mask_clamp(raw: u8) -> u8 {
     raw & PRO_NOTIFY_MASK_ALL
+}
+
+/// Effective notification mask for the running edition. Clot Basic never
+/// evaluates or emits the Pro-only hidden categories even when a stored
+/// preference still carries their bits.
+pub fn notify_mask_for_edition(raw: u8, is_pro: bool) -> u8 {
+    if is_pro {
+        raw & PRO_NOTIFY_MASK_ALL
+    } else {
+        raw & PRO_BASIC_NOTIFY_MASK_ALLOWED
+    }
 }
 
 /// True when the bit is set in the mask.

@@ -10,6 +10,7 @@
 #include "../pro_ui.m"
 #include "../pro_services.h"
 
+#if CLOT_PRO
 static int g_failures = 0;
 static int g_checks = 0;
 
@@ -297,7 +298,7 @@ static void test_basic(void) {
     check(g_auto_discharge_row.hidden && !g_auto_discharge_switch.enabled, @"basic auto discharge hidden");
     check(!g_cal_basic_note.hidden && g_cal_pro_view.hidden, @"basic calibration note");
     check(!g_hardware_basic_view.hidden && g_hardware_pro_view.hidden, @"basic hardware summary");
-    check([g_basic_edition_summary.stringValue isEqualToString:@"Clot Basic — Unprivileged PowerUI, zero admin helper"],
+    check([g_basic_edition_summary.stringValue isEqualToString:@"Clot Basic — Unprivileged PowerUI, no service"],
           @"basic edition summary");
     check([g_heat_detail_label.stringValue containsString:@"Basic"], @"basic heat detail");
     check_all_layout(@"basic");
@@ -2693,6 +2694,25 @@ static void test_everyday_alerts_appearance_and_shortcuts(void) {
     NSApp.appearance = nil;
 }
 
+static void test_notify_mask_basic_hidden_checkboxes(void) {
+    clot_pro_ui_init(0);
+    clot_pro_ui_set_action_handler(test_action_handler);
+    push_basic_state();
+    check(clot_pro_ui_test_build_views() == 1, @"notify mask build views");
+    clot_pro_ui_update_preferences_v2(0, 0, 0, 1, 127, 2);
+    check(g_prefs.notify_mask == 120, @"basic preferences mask clamps hidden bits");
+    for (int i = 0; i < 7; i++) {
+        g_notify_checkboxes[i].state = (i == 6)
+            ? NSControlStateValueOff : NSControlStateValueOn;
+    }
+    reset_action();
+    [g_controller handleNotifyCheckbox:nil];
+    expect_action(CLOT_UI_ACTION_SET_NOTIFICATIONS, 1, 56, 0,
+                  @"basic notify checkbox skips hidden bits");
+    check(g_prefs.notify_mask == 56, @"basic notify mask excludes hidden and disabled high temp");
+    clot_pro_ui_teardown();
+}
+
 int main(void) {
     @autoreleasepool {
         NSApplication *app = [NSApplication sharedApplication];
@@ -2714,6 +2734,7 @@ int main(void) {
         test_typography_palette_and_layout();
         test_telemetry_details_rendering();
         test_everyday_alerts_appearance_and_shortcuts();
+        test_notify_mask_basic_hidden_checkboxes();
         test_pro_services();
     }
     if (g_failures != 0) {
@@ -2723,3 +2744,85 @@ int main(void) {
     printf("Clot Pro UI offline tests: %d checks passed\n", g_checks);
     return 0;
 }
+#else
+// Compile-time Basic UI assertions. The Pro helper, SMC, MagSafe LED and
+// calibration controls are not part of this translation unit.
+static int g_failures = 0;
+static int g_checks = 0;
+static int32_t g_last_action = -1;
+static int32_t g_last_a = -1;
+static int32_t g_last_b = -1;
+static int32_t g_last_c = -1;
+static int g_action_calls = 0;
+
+static void check(BOOL condition, NSString *message) {
+    g_checks++;
+    if (!condition) {
+        g_failures++;
+        fprintf(stderr, "FAIL: %s\n", message.UTF8String);
+    }
+}
+
+static void test_action_handler(int32_t action, int32_t a, int32_t b, int32_t c) {
+    g_last_action = action;
+    g_last_a = a;
+    g_last_b = b;
+    g_last_c = c;
+    g_action_calls++;
+}
+
+static void reset_action(void) {
+    g_last_action = -1;
+    g_last_a = -1;
+    g_last_b = -1;
+    g_last_c = -1;
+    g_action_calls = 0;
+}
+
+int main(void) {
+    @autoreleasepool {
+        NSApplication *app = [NSApplication sharedApplication];
+        [app setActivationPolicy:NSApplicationActivationPolicyProhibited];
+
+        clot_pro_ui_init(1);
+        check(!g_is_pro, @"Basic build ignores is_pro and stays Basic");
+        clot_pro_ui_init(0);
+        clot_pro_ui_set_action_handler(test_action_handler);
+        clot_pro_ui_update_telemetry(80, 1, 1, 0, 2850, 14200, 5000, 97, 132);
+        clot_pro_ui_update_engine(CLOT_UI_MODE_CHARGING, CLOT_UI_BACKEND_POWERUI, 15,
+                                  80, 80, 100, 75, 100, 0, 0,
+                                  CLOT_UI_HELPER_NOT_INSTALLED, 0, 0, 0, 0);
+        clot_pro_ui_update_settings(80, 0, 0, 5, 0, 20, 1, 35, 288, 15, 60, 0, 0, 0);
+        clot_pro_ui_update_caps(1, 0, 0, 0, 0, 0);
+        check(clot_pro_ui_test_build_views() == 1, @"Basic build views succeeds");
+        check([g_title_label.stringValue isEqualToString:@"Clot Basic"], @"Basic title");
+        check([g_basic_edition_summary.stringValue isEqualToString:
+               @"Clot Basic — Unprivileged PowerUI, no service"],
+              @"Basic edition summary");
+        check(!g_hardware_basic_view.hidden, @"Basic hardware summary visible");
+        check(!g_cal_basic_note.hidden, @"Basic calibration note visible");
+
+        // Basic notifications never expose hidden engine categories.
+        clot_pro_ui_update_preferences_v2(0, 0, 0, 1, 127, 2);
+        check(g_prefs.notify_mask == 120, @"Basic preferences mask clamps hidden bits");
+        for (int i = 0; i < 7; i++) {
+            g_notify_checkboxes[i].state = (i == 6)
+                ? NSControlStateValueOff : NSControlStateValueOn;
+        }
+        reset_action();
+        [g_controller handleNotifyCheckbox:nil];
+        check(g_action_calls == 1 && g_last_action == CLOT_UI_ACTION_SET_NOTIFICATIONS &&
+              g_last_a == 1 && g_last_b == 56 && g_last_c == 0,
+              @"Basic notify checkbox skips hidden bits");
+        check(g_prefs.notify_mask == 56, @"Basic notify mask excludes hidden and disabled high temp");
+        clot_pro_ui_teardown();
+
+        if (g_failures != 0) {
+            fprintf(stderr, "FAILED: %d of %d checks failed\n", g_failures, g_checks);
+            return 1;
+        }
+        printf("Clot Basic UI offline tests: %d checks passed\n", g_checks);
+    }
+    return 0;
+}
+#endif

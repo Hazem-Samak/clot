@@ -97,7 +97,7 @@ warning or `recovery.pending` exists, follow the
 2. If needed, back up `history.bin` and `recovery.pending` from
    `~/Library/Application Support/local.clot.menubar.basic/` or
    `~/Library/Application Support/local.clot.menubar.pro/`. Read the
-   [upgrade and downgrade warning](history-v2.md#upgrade-and-downgrade-release-warning)
+   [upgrade and downgrade warning](archive/history-v2.md#upgrade-and-downgrade-release-warning)
    before switching versions. Older builds may not understand newer data.
 3. In your original, unmodified `main` checkout, run `git pull --ff-only`.
    If it fails or you have edits, preserve your work and use a fresh clone.

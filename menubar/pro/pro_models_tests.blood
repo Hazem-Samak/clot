@@ -855,7 +855,7 @@ priv fn pro_test_notify_base() -> NotificationTransitionInput {
     NotificationTransitionInput {
         notifications_enabled: true,
         notify_mask: PRO_NOTIFY_MASK_ALL,
-        is_pro: false,
+        is_pro: true,
         prev_mode: ProModeDisplay.Idle,
         next_mode: ProModeDisplay.Idle,
         prev_uncertain_suspended: false,
@@ -1019,6 +1019,7 @@ test "notification mask helpers clamp and query bits" {
     assert PRO_NOTIFY_LIMIT_REACHED == 32u8
     assert PRO_NOTIFY_HIGH_TEMP == 64u8
     assert PRO_NOTIFY_MASK_ALL == 127u8
+    assert PRO_BASIC_NOTIFY_MASK_ALLOWED == 120u8
 
     assert notify_mask_clamp(0u8) == 0u8
     assert notify_mask_clamp(15u8) == 15u8
@@ -1044,6 +1045,52 @@ test "notification mask helpers clamp and query bits" {
     assert notify_mask_has(3u8, PRO_NOTIFY_HEAT)
     assert notify_mask_has(3u8, PRO_NOTIFY_CALIBRATION)
     assert !notify_mask_has(3u8, PRO_NOTIFY_DISCHARGE)
+
+    // Edition-specific masks: Basic never evaluates hidden engine bits.
+    assert notify_mask_for_edition(127u8, true) == 127u8
+    assert notify_mask_for_edition(255u8, true) == 127u8
+    assert notify_mask_for_edition(127u8, false) == 120u8
+    assert notify_mask_for_edition(255u8, false) == 120u8
+    assert notify_mask_for_edition(3u8, false) == 0u8
+    let hidden_off = notify_mask_for_edition(127u8 ^ PRO_NOTIFY_HIGH_TEMP, false)
+    assert !notify_mask_has(hidden_off, PRO_NOTIFY_HEAT)
+    assert !notify_mask_has(hidden_off, PRO_NOTIFY_HIGH_TEMP)
+}
+
+test "Basic notification mask suppresses hidden heat and disabled high temperature" {
+    let stored_without_high_temp = 127u8 ^ PRO_NOTIFY_HIGH_TEMP
+    let transition = pro_test_notify(NotificationTransitionInput {
+        is_pro: false,
+        notify_mask: stored_without_high_temp,
+        prev_mode: ProModeDisplay.Charging,
+        next_mode: ProModeDisplay.HeatProtect,
+        temp_centi_c: 4000i32,
+        ..pro_test_notify_base()
+    })
+    assert transition.kind == ProNotificationKind.None
+
+    let input = EverydayAlertInput {
+        notifications_enabled: true,
+        notify_mask: stored_without_high_temp,
+        is_pro: false,
+        soc: 60i32,
+        charging: true,
+        external_power: true,
+        stale: false,
+        temp_centi_c: 3100i32,
+        effective_limit: 80u8,
+        low_battery_threshold: 20u8,
+        high_temp_alert_c: 35u8,
+        heat_protect_enabled: true,
+        heat_max_temp_c: 35u8,
+        heat_protect_notified: false,
+        heat_protect_active: false,
+    }
+    let first = evaluate_everyday_alerts(everyday_alert_default(), input)
+    assert first.payload.kind == ProNotificationKind.None
+    input.temp_centi_c = 4000i32
+    let hot = evaluate_everyday_alerts(first.state, input)
+    assert hot.payload.kind == ProNotificationKind.None
 }
 
 test "notification transitions are edge triggered and respect preferences" {
@@ -1200,7 +1247,8 @@ test "heat protection notifications are honest for Basic and Pro" {
     assert pro_hold_failed.body.contains("Alerts only")
     assert !pro_hold_failed.body.contains("Charging is paused")
 
-    // Basic is alert-only even if a pause flag is passed.
+    // Basic hides the Pro-only heat category; even a stored all-bits mask
+    // never emits the hidden transition category.
     for paused in [false, true] {
         let basic = pro_test_notify(NotificationTransitionInput {
             is_pro: false,
@@ -1211,11 +1259,7 @@ test "heat protection notifications are honest for Basic and Pro" {
             temp_centi_c: 3800i32,
             ..pro_test_notify_base()
         })
-        assert basic.kind == ProNotificationKind.HeatProtectActive
-        assert basic.identifier == "clot.notify.heat"
-        assert basic.title == "High Battery Temperature"
-        assert basic.body.contains("Alerts only")
-        assert !basic.body.contains("Charging is paused")
+        assert basic.kind == ProNotificationKind.None
     }
 
     // Unknown temperature never fabricates a reading.
@@ -1257,10 +1301,7 @@ test "heat protection notifications are honest for Basic and Pro" {
         temp_centi_c: 3400i32,
         ..pro_test_notify_base()
     })
-    assert basic_cleared.kind == ProNotificationKind.HeatProtectCleared
-    assert basic_cleared.title == "Battery Temperature Normal"
-    assert basic_cleared.body.contains("alert threshold")
-    assert !basic_cleared.body.contains("Charging")
+    assert basic_cleared.kind == ProNotificationKind.None
 
     // Unplug, disabled heat protection and low-SOC exits never claim recovery.
     for next_mode in [
@@ -2237,6 +2278,7 @@ priv fn pro_test_everyday(
     EverydayAlertInput {
         notifications_enabled: true,
         notify_mask: PRO_NOTIFY_MASK_ALL,
+        is_pro: false,
         soc,
         charging,
         external_power,
@@ -2245,7 +2287,10 @@ priv fn pro_test_everyday(
         effective_limit,
         low_battery_threshold: 20u8,
         high_temp_alert_c: 38u8,
+        heat_protect_enabled: false,
+        heat_max_temp_c: 35u8,
         heat_protect_notified: false,
+        heat_protect_active: false,
     }
 }
 

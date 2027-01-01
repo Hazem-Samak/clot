@@ -18,21 +18,6 @@ namespace clot
 // ---------------------------------------------------------------------------
 
 priv extern service PopSys {
-    // Compile-time edition adapter roots (edition_basic.blood / edition_pro.blood).
-    fn edition_probe() -> clot_runtime.ProbeC = "clot_edition_probe";
-    fn edition_apply(backend_code: i32, intent_code: i32, target: i32, current_soc: i32, sailing_lower: i32) -> i32 = "clot_edition_apply";
-    fn edition_helper_status() -> i32 = "clot_edition_helper_status";
-    fn edition_helper_is_legacy() -> i32 = "clot_edition_helper_is_legacy";
-    fn edition_helper_register() -> i32 = "clot_edition_helper_register";
-    fn edition_helper_unregister() -> i32 = "clot_edition_helper_unregister";
-    fn edition_helper_reset() -> i32 = "clot_edition_helper_reset";
-    fn edition_set_led(mode: i32) -> i32 = "clot_edition_set_led";
-    fn edition_set_sleep(allow_sleep: i32, prevent_idle: i32) -> i32 = "clot_edition_set_sleep";
-    fn edition_release_discharge() -> i32 = "clot_edition_release_discharge";
-    fn edition_helper_reconnect() -> i32 = "clot_edition_helper_reconnect";
-    fn edition_client_connected() -> i32 = "clot_edition_client_connected";
-    fn edition_client_generation() -> u64 = "clot_edition_client_generation";
-
     // Read-only Darwin notification state for Apple's calibration override.
     fn notify_register_check(name: std.ffi.CStr, mut out_token: i32) -> i32 = "notify_register_check";
     fn notify_get_state(token: i32, mut out_state: u64) -> i32 = "notify_get_state";
@@ -53,7 +38,6 @@ priv extern service PopSys {
     fn update_schedule(slot: i32, enabled: i32, weekday_mask: i32, hour: i32, minute: i32, action_kind: i32, arg1: i32, arg2: i32) = "clot_pro_ui_update_schedule";
     fn schedule_save_result(slot: i32, accepted: i32, error_msg: std.ffi.CStr) = "clot_pro_ui_schedule_save_result";
     fn ui_set_service_feedback(kind: i32, ok: i32, message: std.ffi.CStr) = "clot_pro_ui_set_service_feedback";
-    fn ui_set_helper_legacy(is_legacy: i32) = "clot_pro_ui_set_helper_legacy";
     fn update_caps(powerui: i32, goldengate: i32, tahoe: i32, preferences: i32, magsafe_led: i32, helper_connected: i32) = "clot_pro_ui_update_caps";
     fn update_preferences_v2(launch_at_login: i32, login_status: i32, menubar_style: i32, notifications_enabled: i32, notify_mask: i32, notify_auth_status: i32) = "clot_pro_ui_update_preferences_v2";
     fn update_appearance(appearance_mode: i32) = "clot_pro_ui_update_appearance";
@@ -207,6 +191,24 @@ priv fn rt_apply_schedule(
 priv fn rt_note_wake(raw: u64) {
     std.hot.with_box_mut<clot_runtime.RuntimeState, ()>(raw, |mut rt| -> () {
         clot_runtime.runtime_note_wake(mut rt)
+    })
+}
+
+priv fn rt_is_sleeping(raw: u64) -> bool {
+    std.hot.with_box<clot_runtime.RuntimeState, bool>(raw, |rt| -> bool {
+        rt.sleeping
+    })
+}
+
+priv fn rt_note_helper_legacy(raw: u64, is_legacy: bool) {
+    std.hot.with_box_mut<clot_runtime.RuntimeState, ()>(raw, |mut rt| -> () {
+        clot_runtime.runtime_note_helper_legacy(mut rt, is_legacy)
+    })
+}
+
+priv fn rt_helper_is_legacy(raw: u64) -> bool {
+    std.hot.with_box<clot_runtime.RuntimeState, bool>(raw, |rt| -> bool {
+        clot_runtime.runtime_helper_is_legacy(rt)
     })
 }
 
@@ -718,9 +720,12 @@ priv fn pro_cstr(text: str) -> std.ffi.CStr needs { std.mem.Arena } {
     cs
 }
 
-priv fn pro_probe_state() -> clot_runtime.ProbeResult needs { PopSys } {
-    let raw = PopSys.edition_probe()
-    clot_runtime.probe_result_from_c(raw)
+priv fn pro_probe_state() -> clot_runtime.ProbeResult needs { clot_edition.EditionSys } {
+    clot_edition.probe()
+}
+
+priv fn pro_note_helper_legacy(raw: u64) needs { clot_edition.EditionSys } {
+    rt_note_helper_legacy(raw, clot_edition.is_legacy())
 }
 
 priv fn pro_local_clock() -> clot_runtime.ScheduleClock needs { PopSys } {
@@ -1157,7 +1162,7 @@ priv fn pro_read_telemetry(reading: BatteryReading, stale: bool) -> ProTelemetry
 // Runtime execution
 // ---------------------------------------------------------------------------
 
-priv fn pro_release_if_needed(raw: u64) -> bool needs { PopSys } {
+priv fn pro_release_if_needed(raw: u64) -> bool needs { PopSys, clot_edition.EditionSys } {
     // C3b: never automatically resubmit a release while writes are suspended
     // (including after a failed release). Recovery must be acknowledged first.
     if !rt_should_attempt_release(raw) {
@@ -1181,7 +1186,7 @@ priv fn pro_release_if_needed(raw: u64) -> bool needs { PopSys } {
     if !rt_begin_release(raw, marker_ok, discharge_ok) {
         return true
     }
-    let rc = PopSys.edition_release_discharge()
+    let rc = clot_edition.release_discharge()
     let discharge_clear_ok = if rc >= 0i32 && needs_discharge {
         PopSys.recovery_discharge_clear() == 0i32
     } else if rc >= 0i32 {
@@ -1200,7 +1205,7 @@ priv fn pro_release_if_needed(raw: u64) -> bool needs { PopSys } {
     false
 }
 
-priv fn pro_apply_write(raw: u64, write: clot_runtime.PendingWrite) needs { PopSys } {
+priv fn pro_apply_write(raw: u64, write: clot_runtime.PendingWrite) needs { PopSys, clot_edition.EditionSys } {
     let current = write
     let attempts = 0u64
     while attempts < 4u64 {
@@ -1219,7 +1224,7 @@ priv fn pro_apply_write(raw: u64, write: clot_runtime.PendingWrite) needs { PopS
         if !rt_begin_write(raw, current, marker_ok, discharge_ok) {
             break
         }
-        let rc = PopSys.edition_apply(
+        let rc = clot_edition.apply(
             current.backend_code,
             current.intent_code,
             current.target,
@@ -1247,13 +1252,12 @@ priv fn pro_apply_write(raw: u64, write: clot_runtime.PendingWrite) needs { PopS
     }
 }
 
-priv fn pro_sync_connection(raw: u64) needs { PopSys } {
+priv fn pro_sync_connection(raw: u64) needs { clot_edition.EditionSys } {
     if clot_edition.edition() != clot_engine.Edition.Pro {
         return
     }
-    let connected = PopSys.edition_client_connected()
-    let generation = PopSys.edition_client_generation()
-    rt_sync_connection(raw, connected != 0i32, generation)
+    let (connected, generation) = clot_edition.client_state()
+    rt_sync_connection(raw, connected, generation)
 }
 
 priv fn pro_process_login_request(raw: u64) needs { PopSys } {
@@ -1309,36 +1313,36 @@ priv fn pro_process_service_requests(raw: u64) needs { PopSys, ClotSys, PowerSou
     }
 }
 
-priv fn pro_process_requests(raw: u64) needs { PopSys, ClotSys, PowerSourcesSys, SettingsSys, std.Unsafe, std.mem.Arena } {
+priv fn pro_process_requests(raw: u64) needs { PopSys, ClotSys, PowerSourcesSys, SettingsSys, std.Unsafe, std.mem.Arena, clot_edition.EditionSys } {
     pro_sync_connection(raw)
     if rt_refresh_requested(raw) {
         let probe = pro_probe_state()
         rt_refresh_probe(raw, probe)
         rt_sync_probe_observed(raw, probe)
+        pro_note_helper_legacy(raw)
         pro_sync_connection(raw)
     }
     if rt_reconnect_requested(raw) {
         rt_clear_reconnect_requested(raw)
-        let _ = PopSys.edition_helper_reconnect()
+        let _ = clot_edition.reconnect()
         let probe = pro_probe_state()
         rt_refresh_probe(raw, probe)
         rt_invalidate_applied_controls(raw)
+        pro_note_helper_legacy(raw)
         pro_sync_connection(raw)
     }
     let action = rt_helper_action(raw)
     if action != clot_runtime.HELPER_ACTION_NONE {
-        if action == clot_runtime.HELPER_ACTION_REGISTER {
-            let _ = PopSys.edition_helper_register()
-        } else if action == clot_runtime.HELPER_ACTION_UNREGISTER {
-            let _ = PopSys.edition_helper_unregister()
-            let _ = PopSys.edition_helper_reset()
-        } else if action == clot_runtime.HELPER_ACTION_OPEN_LOGIN_ITEMS {
+        if action == clot_runtime.HELPER_ACTION_OPEN_LOGIN_ITEMS {
             pro_open_login_items()
+        } else {
+            let _ = clot_edition.run_action(action)
         }
         rt_clear_helper_action(raw)
         let probe = pro_probe_state()
         rt_refresh_probe(raw, probe)
         rt_invalidate_applied_controls(raw)
+        pro_note_helper_legacy(raw)
         pro_sync_connection(raw)
     }
     pro_process_service_requests(raw)
@@ -1563,7 +1567,7 @@ priv fn pro_push_schedule(raw: u64) needs { PopSys } {
     }
 }
 
-priv fn pro_push_ui(raw: u64, telemetry: ProTelemetry) needs { PopSys } {
+priv fn pro_push_live_telemetry(raw: u64, telemetry: ProTelemetry) needs { PopSys } {
     rt_note_telemetry(
         raw,
         telemetry.soc,
@@ -1589,21 +1593,6 @@ priv fn pro_push_ui(raw: u64, telemetry: ProTelemetry) needs { PopSys } {
         telemetry.design_mah,
         telemetry.hardware_soc,
     )
-    let prefs = rt_preferences_v2_telemetry(raw)
-    PopSys.update_preferences_v2(
-        clot_runtime.bool_i32(prefs.launch_at_login),
-        prefs.login_item_status,
-        prefs.menubar_style_code,
-        clot_runtime.bool_i32(prefs.notifications_enabled),
-        prefs.notify_mask.to_i32(),
-        prefs.notify_auth_status,
-    )
-    PopSys.update_appearance(prefs.appearance)
-    let raw_settings = rt_settings(raw)
-    PopSys.update_alert_thresholds(
-        raw_settings.low_battery_threshold.to_i32(),
-        raw_settings.high_temp_alert_c.to_i32(),
-    )
     let summary = rt_history_summary_telemetry(
         raw,
         telemetry.soc,
@@ -1622,6 +1611,25 @@ priv fn pro_push_ui(raw: u64, telemetry: ProTelemetry) needs { PopSys } {
         summary.adapter_mw,
         summary.eta_minutes,
         summary.eta_kind,
+    )
+}
+
+priv fn pro_push_ui(raw: u64, telemetry: ProTelemetry) needs { PopSys, clot_edition.EditionSys } {
+    pro_push_live_telemetry(raw, telemetry)
+    let prefs = rt_preferences_v2_telemetry(raw)
+    PopSys.update_preferences_v2(
+        clot_runtime.bool_i32(prefs.launch_at_login),
+        prefs.login_item_status,
+        prefs.menubar_style_code,
+        clot_runtime.bool_i32(prefs.notifications_enabled),
+        prefs.notify_mask.to_i32(),
+        prefs.notify_auth_status,
+    )
+    PopSys.update_appearance(prefs.appearance)
+    let raw_settings = rt_settings(raw)
+    PopSys.update_alert_thresholds(
+        raw_settings.low_battery_threshold.to_i32(),
+        raw_settings.high_temp_alert_c.to_i32(),
     )
     let series = rt_history_series(raw)
     let count = series.soc.len().to_i32()
@@ -1664,7 +1672,7 @@ priv fn pro_push_ui(raw: u64, telemetry: ProTelemetry) needs { PopSys } {
         caps.magsafe_led,
         caps.helper_connected,
     )
-    PopSys.ui_set_helper_legacy(PopSys.edition_helper_is_legacy())
+    clot_edition.push_legacy_ui(rt_helper_is_legacy(raw))
     pro_push_schedule(raw)
     let engine = rt_engine_telemetry(raw)
     PopSys.update_engine(
@@ -1686,7 +1694,7 @@ priv fn pro_push_ui(raw: u64, telemetry: ProTelemetry) needs { PopSys } {
     )
 }
 
-priv fn pro_finish(p_ptr: std.ffi.Ptr<u8>, raw: u64, telemetry: ProTelemetry) needs { PopSys, ClotSys, PowerSourcesSys, std.Unsafe, std.mem.Arena } {
+priv fn pro_finish(p_ptr: std.ffi.Ptr<u8>, raw: u64, telemetry: ProTelemetry) needs { PopSys, ClotSys, PowerSourcesSys, std.Unsafe, std.mem.Arena, clot_edition.EditionSys } {
     let p = read_platform(p_ptr)
     if !p.alive {
         return
@@ -1701,7 +1709,7 @@ priv fn pro_finish(p_ptr: std.ffi.Ptr<u8>, raw: u64, telemetry: ProTelemetry) ne
     if rt_writes_allowed(raw) {
         if rt_led_dirty(raw) {
             if is_pro && caps.magsafe_led != 0i32 {
-                let led_rc = PopSys.edition_set_led(rt_desired_led(raw))
+                let led_rc = clot_edition.set_led(rt_desired_led(raw))
                 let _ = rt_note_led_write_result(raw, led_rc)
             }
         }
@@ -1713,9 +1721,9 @@ priv fn pro_finish(p_ptr: std.ffi.Ptr<u8>, raw: u64, telemetry: ProTelemetry) ne
         if wanted != rt_applied_sleep_policy(raw) {
             if is_pro && caps.helper_connected != 0i32 {
                 let sleep_rc = if wanted == clot_runtime.SLEEP_POLICY_PREVENT_IDLE {
-                    PopSys.edition_set_sleep(0i32, 1i32)
+                    clot_edition.set_sleep(0i32, 1i32)
                 } else {
-                    PopSys.edition_set_sleep(1i32, 0i32)
+                    clot_edition.set_sleep(1i32, 0i32)
                 }
                 let _ = rt_note_sleep_write_result(raw, wanted, sleep_rc)
             }
@@ -1775,7 +1783,7 @@ priv fn pro_step_and_apply(
     p_ptr: std.ffi.Ptr<u8>,
     reading: BatteryReading,
     stale: bool,
-) needs { PopSys, ClotSys, PowerSourcesSys, SettingsSys, std.Unsafe, std.mem.Arena } {
+) needs { PopSys, ClotSys, PowerSourcesSys, SettingsSys, std.Unsafe, std.mem.Arena, clot_edition.EditionSys } {
     let p = read_platform(p_ptr)
     if !p.alive || p.surface.runtime == 0u64 {
         return
@@ -1823,7 +1831,7 @@ priv fn pro_step_and_apply(
     render(p_ptr)
 }
 
-priv fn pro_handle_will_sleep(p_ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, PowerSourcesSys, std.Unsafe, std.mem.Arena } {
+priv fn pro_handle_will_sleep(p_ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, PowerSourcesSys, std.Unsafe, std.mem.Arena, clot_edition.EditionSys } {
     let p = read_platform(p_ptr)
     if !p.alive || p.surface.runtime == 0u64 {
         return
@@ -1847,7 +1855,7 @@ priv fn pro_handle_will_sleep(p_ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, P
     pro_finish(p_ptr, raw, telemetry)
 }
 
-priv fn pro_handle_ui_action(action: i32, a: i32, b: i32, c: i32) needs { PopSys, ClotSys, PowerSourcesSys, SettingsSys, std.Unsafe, std.mem.Arena } {
+priv fn pro_handle_ui_action(action: i32, a: i32, b: i32, c: i32) needs { PopSys, ClotSys, PowerSourcesSys, SettingsSys, std.Unsafe, std.mem.Arena, clot_edition.EditionSys } {
     let .Some(p_ptr) = pro_platform_from_app() else { return }
     let p = read_platform(p_ptr)
     if !p.alive || p.surface.runtime == 0u64 {
@@ -2018,7 +2026,7 @@ priv fn connect_surface(item: Obj, target: Obj) -> bool needs { PopSys, ClotSys 
     true
 }
 
-priv fn release_surface(s: Surface, _observer: Obj) needs { PopSys, ClotSys, std.Unsafe } {
+priv fn release_surface(s: Surface, _observer: Obj) needs { PopSys, ClotSys, std.Unsafe, clot_edition.EditionSys } {
     if !s.timer.is_null() {
         ClotSys.cf_timer_invalidate(s.timer)
         ClotSys.cf_release(s.timer)
@@ -2046,7 +2054,7 @@ priv fn release_surface(s: Surface, _observer: Obj) needs { PopSys, ClotSys, std
         }
         let _ = PopSys.keep_awake_set(false)
         if rt_helper_sleep_acquired(s.runtime) {
-            let _ = PopSys.edition_set_sleep(1i32, 0i32)
+            let _ = clot_edition.set_sleep(1i32, 0i32)
         }
         PopSys.close_popover()
         PopSys.ui_teardown()
@@ -2057,7 +2065,7 @@ priv fn release_surface(s: Surface, _observer: Obj) needs { PopSys, ClotSys, std
     }
 }
 
-priv fn update_surface(p_ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, PowerSourcesSys, SettingsSys, std.Unsafe } {
+priv fn update_surface(p_ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, PowerSourcesSys, SettingsSys, std.Unsafe, clot_edition.EditionSys } {
     let p = read_platform(p_ptr)
     if !p.alive || p.surface.runtime == 0u64 {
         return
@@ -2136,7 +2144,7 @@ priv fn menu_bar_shows_percentage() -> bool needs { SettingsSys } {
     stored_menubar_style_code() != 1i32
 }
 
-priv fn start_surface(p_ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, PowerSourcesSys, std.Unsafe, std.mem.Arena } {
+priv fn start_surface(p_ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, PowerSourcesSys, std.Unsafe, std.mem.Arena, clot_edition.EditionSys } {
     let p = read_platform(p_ptr)
     if !p.alive || p.surface.runtime != 0u64 {
         return
@@ -2166,6 +2174,7 @@ priv fn start_surface(p_ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, PowerSour
     p.surface.runtime = raw
     p.surface.app = p.app
     write_platform(p_ptr, p)
+    pro_note_helper_legacy(raw)
     pro_sync_connection(raw)
     let initial_login_status = PopSys.login_item_status()
     rt_note_login_status(raw, initial_login_status)
@@ -2187,7 +2196,7 @@ priv fn start_surface(p_ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, PowerSour
     pro_sync_fast_timer(p_ptr)
 }
 
-priv fn surface_will_sleep(p_ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, PowerSourcesSys, std.Unsafe, std.mem.Arena } {
+priv fn surface_will_sleep(p_ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, PowerSourcesSys, std.Unsafe, std.mem.Arena, clot_edition.EditionSys } {
     pro_handle_will_sleep(p_ptr)
 }
 
@@ -2211,7 +2220,7 @@ priv fn legacy_limit_menu() -> bool {
 
 @c_fn("clot_pro_ui_action_cb")
 fn pro_ui_action_cb(action: i32, a: i32, b: i32, c: i32) {
-    provide { PopSys, ClotSys, PowerSourcesSys, SettingsSys, std.Unsafe, std.mem.Arena } {
+    provide { PopSys, ClotSys, PowerSourcesSys, SettingsSys, std.Unsafe, std.mem.Arena, clot_edition.EditionSys } {
         let tok = ClotSys.pool_push()
         defer pop_pool_opt(tok)
         pro_handle_ui_action(action, a, b, c)
@@ -2238,7 +2247,7 @@ fn pro_ui_schedule_cb(
 
 @c_fn("clot_pro_tick_cb")
 fn pro_tick_cb(timer: std.ffi.Ptr<u8>, info: Option<std.ffi.Ptr<u8>>) {
-    provide { PopSys, ClotSys, PowerSourcesSys, SettingsSys, std.Unsafe, std.mem.Arena } {
+    provide { PopSys, ClotSys, PowerSourcesSys, SettingsSys, std.Unsafe, std.mem.Arena, clot_edition.EditionSys } {
         let tok = ClotSys.pool_push()
         defer pop_pool_opt(tok)
         let .Some(p_ptr) = info else { return }
@@ -2259,10 +2268,13 @@ fn pro_tick_cb(timer: std.ffi.Ptr<u8>, info: Option<std.ffi.Ptr<u8>>) {
                 if need_helper_reprobe {
                     rt_refresh_probe(raw, probe)
                 }
+                pro_note_helper_legacy(raw)
                 pro_sync_connection(raw)
                 if need_observed {
                     rt_sync_probe_observed(raw, probe)
                 }
+            } else {
+                pro_note_helper_legacy(raw)
             }
         }
         let reading = menu_sample()
@@ -2288,7 +2300,7 @@ fn pro_fast_tick_cb(timer: std.ffi.Ptr<u8>, info: Option<std.ffi.Ptr<u8>>) {
             return
         }
         let raw = p.surface.runtime
-        if !rt_needs_fast_telemetry(raw) {
+        if !rt_needs_fast_telemetry(raw) || rt_is_sleeping(raw) {
             pro_sync_fast_timer(p_ptr)
             return
         }
@@ -2303,7 +2315,7 @@ fn pro_fast_tick_cb(timer: std.ffi.Ptr<u8>, info: Option<std.ffi.Ptr<u8>>) {
         let telemetry = pro_read_telemetry(reading, stale)
         pro_note_and_notify(raw, telemetry)
         pro_refresh_status_item(p_ptr)
-        pro_push_ui(raw, telemetry)
+        pro_push_live_telemetry(raw, telemetry)
     }
 }
 

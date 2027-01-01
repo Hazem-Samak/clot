@@ -16,7 +16,7 @@ auto-updater, Homebrew cask or downloadable binary.
    mockups, signing material, local builds and personal data.
 3. Follow [PR verification](testing.md#release). Confirm both editions,
    the merged tree and the Site check. Document any migration requirement
-   in [History](history-v2.md#upgrade-and-downgrade-release-warning).
+   in [History](archive/history-v2.md#upgrade-and-downgrade-release-warning).
 
 ## Website
 
