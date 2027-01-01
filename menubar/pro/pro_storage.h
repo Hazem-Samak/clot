@@ -20,6 +20,10 @@
 //   .control.lock               private 0600 kernel-backed transaction lock
 //                               held for the lifetime of a live write
 //                               transaction (kernel-released on crash)
+//   .discharge.lock             private 0600 kernel-backed process-lifetime
+//                               discharge-ownership lock held while this
+//                               process owns an active SMC discharge
+//                               obligation (kernel-released on crash)
 //
 // The directory is created 0700 (existing directories are never chmod'ed) and
 // opened with O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW. Leaves are
@@ -152,15 +156,39 @@ int32_t clot_pro_recovery_discharge_mark(void);
 
 // Verifies and clears recovery.discharge.pending with the same inode-checked,
 // flock-serialized, fsync-rollback semantics as clot_pro_recovery_clear,
-// including the .control.lock live-transaction refusal (-30).
+// including the .control.lock live-transaction refusal (-30) and the
+// .discharge.lock live-owner refusal (-30). On confirmed unlink and parent
+// fsync success, releases this process's .discharge.lock ownership.
 int32_t clot_pro_recovery_discharge_clear(void);
 
+// Live-owner classification for the transient recovery.pending marker:
+//   0 absent (positively missing app folder or marker)
+//   1 abandoned/fail-closed (marker present, no live foreign .control.lock)
+//   2 live foreign transaction (marker present and another live process holds
+//     .control.lock)
+// Probes the lock non-blockingly and never disturbs this process's own
+// transaction lock state.
+int32_t clot_pro_recovery_state(void);
+
+// Live-owner classification for recovery.discharge.pending:
+//   0 absent (positively missing app folder or marker)
+//   1 abandoned/fail-closed (marker present, no live foreign .discharge.lock)
+//   2 live foreign discharge owner (marker present and another live process
+//     holds .discharge.lock)
+// Probes the lock non-blockingly and never disturbs this process's own
+// process-lifetime discharge lock state.
+int32_t clot_pro_recovery_discharge_state(void);
+
 // Transaction-owned write-ahead markers for charging writes and discharge
-// releases. begin_tx first acquires the kernel-backed .control.lock with
+// releases. begin_tx acquires the kernel-backed .control.lock with
 // flock(LOCK_EX|LOCK_NB) and keeps that fd open for the whole transaction
 // (fail immediately with -30 if another live process owns it; a process crash
-// releases it automatically in the kernel). Under the brief .storage.lock it
-// creates recovery.pending exclusively and applies tx_mode:
+// releases it automatically in the kernel). Discharge transaction modes also
+// acquire the process-lifetime .discharge.lock non-blockingly and keep it open
+// across end_tx while the discharge remains active (refuse with -31 if another
+// live process owns it; release on a definite pre-mutation refusal or after a
+// confirmed discharge clear). Under the brief .storage.lock it creates
+// recovery.pending exclusively and applies tx_mode:
 //   CLOT_PRO_TX_ORDINARY: refuse with -31 if recovery.discharge.pending exists
 //     (or its lookup fails other than ENOENT).
 //   CLOT_PRO_TX_DISCHARGE_NEW: refuse with -31 if recovery.discharge.pending
@@ -170,8 +198,9 @@ int32_t clot_pro_recovery_discharge_clear(void);
 //   CLOT_PRO_TX_DISCHARGE_RELEASE: same as UPDATE, allowing an existing valid
 //     marker or marking it when absent.
 // Returns 0 on success or <0 on failure (including -30 conflict and -31
-// discharge-obligation refusal). If a later step fails, the control lock fd is
-// closed cleanly before returning.
+// discharge-obligation refusal). If a later step fails, any locks newly
+// acquired by this call (including .discharge.lock) are closed cleanly before
+// returning.
 int32_t clot_pro_recovery_begin_tx(int32_t tx_mode, int32_t *out_provisional_discharge);
 
 // Ends the current transaction. Under the brief .storage.lock it clears
@@ -179,9 +208,11 @@ int32_t clot_pro_recovery_begin_tx(int32_t tx_mode, int32_t *out_provisional_dis
 // recovery.discharge.pending (clear_provisional_discharge) after verifying the
 // on-disk inode still matches the transaction's recorded (st_dev, st_ino) and
 // passes marker validation. Unlinks are followed by an app-directory fsync,
-// restoring the marker and failing closed if the fsync fails. Always clears the
-// in-process transaction state while preserving any unretired on-disk markers,
-// then releases and closes the .control.lock fd.
+// restoring the marker and failing closed if the fsync fails. A successful
+// provisional-discharge retirement also releases the process-lifetime
+// .discharge.lock; otherwise that lock stays open while discharge remains
+// active. Always clears the in-process transaction state while preserving any
+// unretired on-disk markers, then releases and closes the .control.lock fd.
 int32_t clot_pro_recovery_end_tx(int32_t clear_marker, int32_t clear_provisional_discharge);
 
 #endif

@@ -1135,6 +1135,7 @@ pub struct RuntimeState {
     pub history_save_paused: bool,
     pub recovery_ack_required: bool,
     pub persist_recovery_marker: bool,
+    pub foreign_conflict_suspended: bool,
     pub login_item_status: i32,
     pub login_item_pending: Option<bool>,
     pub notify_auth_status: i32,
@@ -1227,6 +1228,7 @@ pub fn runtime_new(
         history_save_paused: false,
         recovery_ack_required: false,
         persist_recovery_marker: false,
+        foreign_conflict_suspended: false,
         login_item_status: 0i32,
         login_item_pending: .None,
         notify_auth_status: 0i32,
@@ -1418,6 +1420,7 @@ pub fn runtime_apply_action(
             state.engine.control_authorized = false
             state.recovery_ack_required = false
             state.persist_recovery_marker = false
+            state.foreign_conflict_suspended = false
             state.pending_event = clot_engine.EngineEvent.None
             state.pending_intent = .None
             state.pending_resolution = .None
@@ -1830,8 +1833,14 @@ pub fn runtime_note_uncertain_write(mut state: RuntimeState) {
 /// shared recovery marker nor claims ownership of the foreign discharge
 /// obligation.
 pub fn runtime_note_foreign_preflight_conflict(mut state: RuntimeState) {
+    state.foreign_conflict_suspended = true
     state.engine.writes_suspended_uncertain = true
     state.recovery_ack_required = true
+    // An unauthorized suspended contender must never accumulate engine
+    // mismatch counts that could promote into a durable recovery marker and
+    // block the live foreign owner's release. Suspension still takes display
+    // precedence through runtime_recovery_latched()/MODE_SUSPENDED.
+    state.engine.control_authorized = false
     state.pending_intent = .None
     state.pending_resolution = .None
     state.last_write = .None
@@ -2225,7 +2234,12 @@ pub fn runtime_step(
     // transient mismatch_storm_suspended flag.
     if had_storm || out_storm || state.engine.mismatch_storm_suspended {
         state.recovery_ack_required = true
-        state.persist_recovery_marker = true
+        // A suspended foreign-conflict contender performed no mutation and
+        // must never promote mismatches into a durable recovery marker unless
+        // this process already owned a local recovery condition.
+        if !state.foreign_conflict_suspended {
+            state.persist_recovery_marker = true
+        }
     }
     state.config = out_config
     // H9: scheduled overrides stay in memory for this session only. They never

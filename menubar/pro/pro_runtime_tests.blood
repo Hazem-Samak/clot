@@ -6333,6 +6333,29 @@ test "foreign preflight conflict latches writes without owning markers" {
     assert !runtime_should_persist_recovery_marker(live)
     assert !runtime_has_discharge_obligation(live)
 
+    // Forty-five disagreeing reconciliations inside the 600-second mismatch
+    // window must never promote a suspended foreign contender into a durable
+    // recovery marker or a mismatch storm.
+    let mismatch_i: u64 = 0u64
+    while mismatch_i < 45u64 {
+        let now = 111u64 + mismatch_i
+        let step = runtime_step(
+            mut state,
+            test_obs(now, 70u8),
+            test_clock(now, 0u8, 0u16),
+        )
+        assert state.foreign_conflict_suspended
+        assert !runtime_should_persist_recovery_marker(state)
+        assert !runtime_writes_allowed(state)
+        assert runtime_recovery_latched(state)
+        assert step.pending.is_none()
+        assert !runtime_has_discharge_obligation(state)
+        assert !state.last_mismatch_storm
+        assert engine_telemetry(state).mode == MODE_SUSPENDED
+        mismatch_i += 1u64
+    }
+    assert !state.engine.control_authorized
+
     // Failed acknowledgment stays suspended; only explicit acknowledgment
     // returns to Observing with zero writes.
     assert !runtime_acknowledge_recovery(mut state, false)
@@ -6341,6 +6364,7 @@ test "foreign preflight conflict latches writes without owning markers" {
     assert runtime_acknowledge_recovery(mut state, true)
     assert !runtime_recovery_latched(state)
     assert !state.engine.control_authorized
+    assert !state.foreign_conflict_suspended
     assert !runtime_should_persist_recovery_marker(state)
     assert !runtime_has_discharge_obligation(state)
     assert engine_telemetry(state).mode == MODE_OBSERVING
@@ -6351,6 +6375,33 @@ test "foreign preflight conflict latches writes without owning markers" {
     )
     assert observing.pending.is_none()
     assert !runtime_writes_allowed(state)
+
+    // A process that already owns a durable local recovery condition keeps
+    // persist_recovery_marker true even if a foreign preflight conflict
+    // suspends it later.
+    let local_owner = test_runtime_pro(settings)
+    runtime_note_uncertain_write(mut local_owner)
+    assert runtime_should_persist_recovery_marker(local_owner)
+    assert !local_owner.foreign_conflict_suspended
+    runtime_note_foreign_preflight_conflict(mut local_owner)
+    assert local_owner.foreign_conflict_suspended
+    assert runtime_should_persist_recovery_marker(local_owner)
+    assert runtime_recovery_latched(local_owner)
+    assert !runtime_writes_allowed(local_owner)
+    assert !runtime_has_discharge_obligation(local_owner)
+    let local_step = runtime_step(
+        mut local_owner,
+        test_obs(200u64, 70u8),
+        test_clock(200u64, 0u8, 0u16),
+    )
+    assert local_step.pending.is_none()
+    assert runtime_should_persist_recovery_marker(local_owner)
+    assert runtime_recovery_latched(local_owner)
+    assert !runtime_writes_allowed(local_owner)
+    assert runtime_acknowledge_recovery(mut local_owner, true)
+    assert !local_owner.foreign_conflict_suspended
+    assert !runtime_should_persist_recovery_marker(local_owner)
+    assert !runtime_recovery_latched(local_owner)
 
     // New vs same-owner SMC discharge transaction modes and non-discharge modes.
     let disc_state = test_runtime_pro(settings)

@@ -846,6 +846,198 @@ static void test_foreign_preflight_conflict_release_race(const char *root) {
           "refreshed process B recreates neither marker");
 }
 
+static void test_discharge_lock_ownership_startup(const char *root) {
+    // Live-owner startup: Process A leaves an active discharge obligation and
+    // keeps .discharge.lock held across end_tx. A second process starting up
+    // must classify it LIVE_FOREIGN (2), write no recovery.pending, and refuse
+    // discharge transactions/clears without blocking Process A's release.
+    char app[PATH_MAX];
+    CHECK(join_path(app, sizeof(app), root, "livedischarge"),
+          "join livedischarge");
+    clot_pro_storage_set_test_dir(app);
+    int32_t provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_DISCHARGE_NEW, &provisional) == 0,
+          "live owner begins discharge transaction");
+    CHECK(provisional == 1, "live owner discharge marker provisional");
+    CHECK(clot_pro_recovery_end_tx(1, 0) == 0,
+          "live owner finishes discharge write keeping obligation and lock");
+    CHECK(clot_pro_recovery_is_pending() == 0,
+          "live owner cleared transient recovery marker");
+    CHECK(clot_pro_recovery_discharge_is_pending() == 1,
+          "live owner keeps discharge obligation marker");
+    char lockpath[PATH_MAX];
+    CHECK(join_path(lockpath, sizeof(lockpath), app, ".discharge.lock"),
+          "join discharge lock");
+    struct stat st;
+    CHECK(stat(lockpath, &st) == 0 && S_ISREG(st.st_mode) &&
+          (st.st_mode & 0777) == 0600 && st.st_uid == getuid() && st.st_nlink == 1,
+          "discharge lock is a hardened 0600 regular single-link file");
+
+    int results[2];
+    CHECK(pipe(results) == 0, "create live startup result pipe");
+    pid_t pid = fork();
+    CHECK(pid >= 0, "fork live startup contender");
+    if (pid == 0) {
+        (void)close(results[0]);
+        clot_pro_storage_set_test_dir(app);
+        int32_t state_rc = clot_pro_recovery_discharge_state();
+        int32_t recovery_state_rc = clot_pro_recovery_state();
+        int32_t after_state_recovery = clot_pro_recovery_is_pending();
+        int32_t after_state_discharge = clot_pro_recovery_discharge_is_pending();
+        int32_t release_provisional = -1;
+        int32_t release_rc = clot_pro_recovery_begin_tx(
+            CLOT_PRO_TX_DISCHARGE_RELEASE, &release_provisional);
+        int32_t clear_rc = clot_pro_recovery_discharge_clear();
+        int32_t after_attempt_recovery = clot_pro_recovery_is_pending();
+        int32_t after_attempt_discharge = clot_pro_recovery_discharge_is_pending();
+        int32_t outcome[9] = {
+            state_rc, recovery_state_rc,
+            after_state_recovery, after_state_discharge,
+            release_rc, release_provisional, clear_rc,
+            after_attempt_recovery, after_attempt_discharge,
+        };
+        ssize_t wrote = write(results[1], outcome, sizeof(outcome));
+        (void)wrote;
+        (void)close(results[1]);
+        _exit(0);
+    }
+    (void)close(results[1]);
+    int32_t outcome[9] = { 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    ssize_t got = read(results[0], outcome, sizeof(outcome));
+    (void)got;
+    (void)close(results[0]);
+    int status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
+          WEXITSTATUS(status) == 0, "live startup contender exited cleanly");
+    CHECK(outcome[0] == 2, "live discharge classified LIVE_FOREIGN");
+    CHECK(outcome[1] == 0, "no transient recovery marker classified absent");
+    CHECK(outcome[2] == 0, "live startup writes no recovery.pending");
+    CHECK(outcome[3] == 1, "live discharge obligation remains present");
+    CHECK(outcome[4] == CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION,
+          "foreign live discharge lock refuses release tx with -31");
+    CHECK(outcome[5] == 0, "refused foreign release reports no provisional");
+    CHECK(outcome[6] == CLOT_PRO_STORAGE_ERR_CONFLICT,
+          "foreign live discharge lock refuses discharge_clear with -30");
+    CHECK(outcome[7] == 0 && outcome[8] == 1,
+          "foreign startup attempts leave markers unchanged");
+
+    // Process A still holds its own lock and can release cleanly.
+    int32_t release_provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_DISCHARGE_RELEASE,
+                                     &release_provisional) == 0,
+          "live owner release transaction succeeds after foreign startup");
+    CHECK(release_provisional == 0,
+          "live owner release preserves existing marker as non-provisional");
+    CHECK(clot_pro_recovery_discharge_clear() == 0,
+          "live owner clears discharge obligation");
+    CHECK(clot_pro_recovery_end_tx(1, 0) == 0,
+          "live owner clears recovery marker");
+    CHECK(clot_pro_recovery_is_pending() == 0 &&
+          clot_pro_recovery_discharge_is_pending() == 0,
+          "both markers absent after live owner release");
+
+    // Crashed-owner startup: Process A activates discharge and exits without
+    // releasing. The kernel drops .discharge.lock so Process B sees ABANDONED
+    // and can take over crash recovery.
+    char crash_app[PATH_MAX];
+    CHECK(join_path(crash_app, sizeof(crash_app), root, "crasheddischarge"),
+          "join crasheddischarge");
+    clot_pro_storage_set_test_dir(crash_app);
+    int ready[2];
+    CHECK(pipe(ready) == 0, "create crashed discharge ready pipe");
+    pid = fork();
+    CHECK(pid >= 0, "fork crashing discharge owner");
+    if (pid == 0) {
+        (void)close(ready[0]);
+        int32_t child_provisional = -1;
+        int32_t begin_rc = clot_pro_recovery_begin_tx(
+            CLOT_PRO_TX_DISCHARGE_NEW, &child_provisional);
+        int32_t end_rc = begin_rc == 0
+            ? clot_pro_recovery_end_tx(1, 0) : begin_rc;
+        int32_t outcome_child[2] = { begin_rc, end_rc };
+        ssize_t wrote = write(ready[1], outcome_child, sizeof(outcome_child));
+        (void)wrote;
+        (void)close(ready[1]);
+        _exit(0);
+    }
+    (void)close(ready[1]);
+    int32_t child_outcome[2] = { -999, -999 };
+    ssize_t got_begin = read(ready[0], child_outcome, sizeof(child_outcome));
+    (void)got_begin;
+    (void)close(ready[0]);
+    status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
+          WEXITSTATUS(status) == 0, "crashing discharge owner exited");
+    CHECK(child_outcome[0] == 0 && child_outcome[1] == 0,
+          "crashing owner left active discharge obligation");
+    CHECK(clot_pro_recovery_is_pending() == 0 &&
+          clot_pro_recovery_discharge_is_pending() == 1,
+          "crash leaves only discharge obligation marker");
+
+    // Process B startup classification and crash recovery takeover.
+    clot_pro_storage_set_test_dir(crash_app);
+    CHECK(clot_pro_recovery_discharge_state() == 1,
+          "crashed discharge owner classified ABANDONED");
+    CHECK(clot_pro_recovery_state() == 0,
+          "crashed discharge owner left no transient recovery marker");
+    int32_t takeover_provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_DISCHARGE_RELEASE,
+                                     &takeover_provisional) == 0,
+          "surviving process acquires crashed discharge lock");
+    CHECK(takeover_provisional == 0,
+          "crashed discharge marker preserved as non-provisional");
+    CHECK(clot_pro_recovery_discharge_clear() == 0,
+          "surviving process clears crashed discharge obligation");
+    CHECK(clot_pro_recovery_end_tx(1, 0) == 0,
+          "surviving process clears takeover recovery marker");
+    CHECK(clot_pro_recovery_is_pending() == 0 &&
+          clot_pro_recovery_discharge_is_pending() == 0,
+          "markers absent after crashed-owner recovery");
+
+    // Live control-lock holder classification for the transient marker.
+    char tx_app[PATH_MAX];
+    CHECK(join_path(tx_app, sizeof(tx_app), root, "liverecoverystate"),
+          "join liverecoverystate");
+    clot_pro_storage_set_test_dir(tx_app);
+    int32_t tx_provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_ORDINARY, &tx_provisional) == 0,
+          "live transaction begins for recovery state probe");
+    int tx_results[2];
+    CHECK(pipe(tx_results) == 0, "create recovery state probe pipe");
+    pid = fork();
+    CHECK(pid >= 0, "fork recovery state probe");
+    if (pid == 0) {
+        (void)close(tx_results[0]);
+        clot_pro_storage_set_test_dir(tx_app);
+        int32_t recovery_rc = clot_pro_recovery_state();
+        int32_t discharge_rc = clot_pro_recovery_discharge_state();
+        int32_t clear_rc = clot_pro_recovery_clear();
+        int32_t outcome_probe[3] = { recovery_rc, discharge_rc, clear_rc };
+        ssize_t wrote = write(tx_results[1], outcome_probe, sizeof(outcome_probe));
+        (void)wrote;
+        (void)close(tx_results[1]);
+        _exit(0);
+    }
+    (void)close(tx_results[1]);
+    int32_t probe_outcome[3] = { 0, 0, 0 };
+    ssize_t got_probe = read(tx_results[0], probe_outcome, sizeof(probe_outcome));
+    (void)got_probe;
+    (void)close(tx_results[0]);
+    status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
+          WEXITSTATUS(status) == 0, "recovery state probe exited cleanly");
+    CHECK(probe_outcome[0] == 2,
+          "live transaction recovery marker classified LIVE_FOREIGN");
+    CHECK(probe_outcome[1] == 0,
+          "no discharge marker classified absent during ordinary tx");
+    CHECK(probe_outcome[2] == CLOT_PRO_STORAGE_ERR_CONFLICT,
+          "live transaction refuses foreign recovery_clear with -30");
+    CHECK(clot_pro_recovery_is_pending() == 1,
+          "live transaction marker survives foreign probe");
+    CHECK(clot_pro_recovery_end_tx(1, 0) == 0,
+          "live transaction clears own marker after probe");
+}
+
 static void test_storage_lock_hardening(const char *root) {
     // Hard-linked .storage.lock to a permissive file is rejected untouched.
     char hard_app[PATH_MAX];
@@ -1236,6 +1428,7 @@ int main(void) {
         test_control_lock_live_transaction(root);
         test_discharge_obligation_refusal_race(root);
         test_foreign_preflight_conflict_release_race(root);
+        test_discharge_lock_ownership_startup(root);
         test_storage_lock_hardening(root);
         test_history_existing_concurrent_race(root);
         test_concurrent_writers_serialized(root);
