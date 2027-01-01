@@ -119,9 +119,14 @@ import sys
 
 for dirpath, dirnames, filenames in os.walk(sys.argv[1]):
     for name in [dirpath] + [os.path.join(dirpath, n) for n in dirnames + filenames]:
-        mode = os.lstat(name).st_mode
+        st = os.lstat(name)
+        mode = st.st_mode
         if stat.S_ISLNK(mode):
-            continue
+            raise SystemExit(f"unexpected symlink in installed app: {name}")
+        if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+            raise SystemExit(f"unexpected special file in installed app: {name}")
+        if mode & 0o6000:
+            raise SystemExit(f"setuid/setgid bit in installed app: {name} ({oct(stat.S_IMODE(mode))})")
         if mode & 0o022:
             raise SystemExit(f"group/world writable: {name} ({oct(stat.S_IMODE(mode))})")
         if stat.S_ISDIR(mode) or (mode & 0o100):
@@ -211,7 +216,26 @@ codesign --remove-signature "$UNSIGNED_APP/Contents/MacOS/ClotProHelper" >/dev/n
 expect_install_fail "rejects unsigned ClotProHelper" "ClotProHelper" \
     --app "$UNSIGNED_APP" --dest-root "$WORK/root-unsigned"
 
-# 6. Reject symlinked destination app or symlinked destination plist.
+# 6. Reject nested symlinks and special files inside the source app.
+NESTED_SYMLINK_APP="$WORK/fixtures/ClotProNestedSymlink.app"
+cp -R "$VALID_APP" "$NESTED_SYMLINK_APP"
+mkdir -p "$NESTED_SYMLINK_APP/Contents/Resources"
+ln -s ../../MacOS/Clot "$NESTED_SYMLINK_APP/Contents/Resources/evil-link"
+expect_install_fail "rejects nested symlink inside source app" "symlink" \
+    --app "$NESTED_SYMLINK_APP" --dest-root "$WORK/root-nested-symlink"
+[ ! -e "$WORK/root-nested-symlink/Applications/ClotPro.app" ] \
+    || fail "nested symlink app should not be installed"
+
+FIFO_APP="$WORK/fixtures/ClotProFifo.app"
+cp -R "$VALID_APP" "$FIFO_APP"
+mkdir -p "$FIFO_APP/Contents/Resources"
+mkfifo "$FIFO_APP/Contents/Resources/evil-fifo"
+expect_install_fail "rejects FIFO special file inside source app" "special file" \
+    --app "$FIFO_APP" --dest-root "$WORK/root-fifo"
+[ ! -e "$WORK/root-fifo/Applications/ClotPro.app" ] \
+    || fail "FIFO app should not be installed"
+
+# 7. Reject symlinked destination app or symlinked destination plist.
 SYMLINK_DEST_APP_ROOT="$WORK/root-symlink-dest-app"
 mkdir -p "$SYMLINK_DEST_APP_ROOT/Applications" "$WORK/symlink-app-target"
 ln -s "$WORK/symlink-app-target" "$SYMLINK_DEST_APP_ROOT/Applications/ClotPro.app"
@@ -235,7 +259,92 @@ grep -qx 'sentinel' "$WORK/plist-target" \
 [ ! -e "$SYMLINK_DEST_PLIST_ROOT/Applications/ClotPro.app" ] \
     || fail "app should not be installed when destination plist is a symlink"
 
-# 7. Uninstall behavior.
+# 8. Strict --dest-root validation in both scripts.
+expect_dest_root_rejected() {
+    desc=$1 value=$2
+    if "$INSTALL" --app "$VALID_APP" --dest-root "$value" >"$WORK/install-dest-root.log" 2>&1; then
+        fail "install accepted $desc"
+    fi
+    if ! grep -q 'dest-root' "$WORK/install-dest-root.log"; then
+        cat "$WORK/install-dest-root.log" >&2
+        fail "install rejection for $desc did not mention dest-root"
+    fi
+    if "$UNINSTALL" --dest-root "$value" >"$WORK/uninstall-dest-root.log" 2>&1; then
+        fail "uninstall accepted $desc"
+    fi
+    if ! grep -q 'dest-root' "$WORK/uninstall-dest-root.log"; then
+        cat "$WORK/uninstall-dest-root.log" >&2
+        fail "uninstall rejection for $desc did not mention dest-root"
+    fi
+    pass "both scripts reject $desc"
+}
+
+expect_dest_root_rejected "empty --dest-root" ""
+expect_dest_root_rejected "--dest-root /" "/"
+expect_dest_root_rejected "--dest-root /." "/."
+expect_dest_root_rejected "--dest-root /tmp/.." "/tmp/.."
+mkdir -p "$WORK/dest-root-real"
+ln -s "$WORK/dest-root-real" "$WORK/dest-root-link"
+expect_dest_root_rejected "symlinked --dest-root ancestor" "$WORK/dest-root-link/root"
+[ -z "$(ls -A "$WORK/dest-root-real")" ] \
+    || fail "rejected symlinked dest-root modified its target"
+
+# 9. Existing unrelated app directories and fake ClotPro bundles are refused
+# and preserved by both install and uninstall --remove-app.
+UNRELATED_ROOT="$WORK/root-unrelated-app"
+mkdir -p "$UNRELATED_ROOT/Applications/ClotPro.app" "$UNRELATED_ROOT/Library/LaunchDaemons"
+printf 'unrelated sentinel\n' > "$UNRELATED_ROOT/Applications/ClotPro.app/sentinel.txt"
+printf 'plist sentinel\n' > "$UNRELATED_ROOT/Library/LaunchDaemons/local.clot.pro.helper.plist"
+if "$INSTALL" --app "$VALID_APP" --dest-root "$UNRELATED_ROOT" >"$WORK/install-unrelated.log" 2>&1; then
+    fail "install should refuse an unrelated existing ClotPro.app directory"
+fi
+grep -q 'not Clot Pro' "$WORK/install-unrelated.log" \
+    || fail "install unrelated-app refusal message missing"
+grep -qx 'unrelated sentinel' "$UNRELATED_ROOT/Applications/ClotPro.app/sentinel.txt" \
+    || fail "install modified unrelated existing app directory"
+[ ! -e "$UNRELATED_ROOT/Applications/ClotPro.app/Contents" ] \
+    || fail "install added contents to unrelated existing app directory"
+grep -qx 'plist sentinel' "$UNRELATED_ROOT/Library/LaunchDaemons/local.clot.pro.helper.plist" \
+    || fail "install modified existing plist when refusing unrelated app"
+if "$UNINSTALL" --remove-app --dest-root "$UNRELATED_ROOT" >"$WORK/uninstall-unrelated.log" 2>&1; then
+    fail "uninstall --remove-app should refuse an unrelated existing ClotPro.app directory"
+fi
+grep -q 'not Clot Pro' "$WORK/uninstall-unrelated.log" \
+    || fail "uninstall unrelated-app refusal message missing"
+grep -qx 'unrelated sentinel' "$UNRELATED_ROOT/Applications/ClotPro.app/sentinel.txt" \
+    || fail "uninstall modified unrelated existing app directory"
+grep -qx 'plist sentinel' "$UNRELATED_ROOT/Library/LaunchDaemons/local.clot.pro.helper.plist" \
+    || fail "uninstall removed existing plist when refusing unrelated app"
+pass "unrelated existing ClotPro.app directory is refused and preserved by both scripts"
+
+FAKE_APP_ROOT="$WORK/root-fake-app"
+mkdir -p "$FAKE_APP_ROOT/Applications/ClotPro.app/Contents" "$FAKE_APP_ROOT/Library/LaunchDaemons"
+write_info_plist "$FAKE_APP_ROOT/Applications/ClotPro.app/Contents/Info.plist" local.clot.menubar.pro Clot
+cp "$FAKE_APP_ROOT/Applications/ClotPro.app/Contents/Info.plist" "$WORK/fake-app-info.plist"
+printf 'plist sentinel\n' > "$FAKE_APP_ROOT/Library/LaunchDaemons/local.clot.pro.helper.plist"
+if "$INSTALL" --app "$VALID_APP" --dest-root "$FAKE_APP_ROOT" >"$WORK/install-fake-app.log" 2>&1; then
+    fail "install should refuse a fake ClotPro.app missing binaries"
+fi
+grep -q 'not Clot Pro' "$WORK/install-fake-app.log" \
+    || fail "install fake-app refusal message missing"
+cmp -s "$WORK/fake-app-info.plist" "$FAKE_APP_ROOT/Applications/ClotPro.app/Contents/Info.plist" \
+    || fail "install modified fake app Info.plist"
+[ ! -e "$FAKE_APP_ROOT/Applications/ClotPro.app/Contents/MacOS" ] \
+    || fail "install added binaries to fake app bundle"
+grep -qx 'plist sentinel' "$FAKE_APP_ROOT/Library/LaunchDaemons/local.clot.pro.helper.plist" \
+    || fail "install modified existing plist when refusing fake app"
+if "$UNINSTALL" --remove-app --dest-root "$FAKE_APP_ROOT" >"$WORK/uninstall-fake-app.log" 2>&1; then
+    fail "uninstall --remove-app should refuse a fake ClotPro.app missing binaries"
+fi
+grep -q 'not Clot Pro' "$WORK/uninstall-fake-app.log" \
+    || fail "uninstall fake-app refusal message missing"
+cmp -s "$WORK/fake-app-info.plist" "$FAKE_APP_ROOT/Applications/ClotPro.app/Contents/Info.plist" \
+    || fail "uninstall modified fake app Info.plist"
+grep -qx 'plist sentinel' "$FAKE_APP_ROOT/Library/LaunchDaemons/local.clot.pro.helper.plist" \
+    || fail "uninstall removed existing plist when refusing fake app"
+pass "fake ClotPro.app missing binaries is refused and preserved by both scripts"
+
+# 10. Uninstall behavior.
 "$UNINSTALL" --dest-root "$ROOT" >"$WORK/uninstall.log" 2>&1 \
     || { cat "$WORK/uninstall.log" >&2; fail "uninstall without --remove-app failed"; }
 [ ! -e "$PLIST" ] && [ ! -L "$PLIST" ] || fail "uninstall did not remove plist"
@@ -267,5 +376,187 @@ got_id=$(plutil -extract CFBundleIdentifier raw -o - "$NON_PRO_APP/Contents/Info
 [ "$got_id" = "local.clot.menubar.basic" ] \
     || fail "preserved non-ClotPro app identifier changed: $got_id"
 pass "uninstall --remove-app refuses a non-ClotPro app and preserves it"
+
+# 11. Install rolls back the previous app and plist when launchctl bootstrap
+# fails.
+ROLLBACK_ROOT="$WORK/root-rollback"
+mkdir -p "$ROLLBACK_ROOT"
+"$INSTALL" --app "$VALID_APP" --dest-root "$ROLLBACK_ROOT" >/dev/null 2>&1 \
+    || fail "rollback fixture install failed"
+ROLLBACK_APP="$ROLLBACK_ROOT/Applications/ClotPro.app"
+ROLLBACK_PLIST="$ROLLBACK_ROOT/Library/LaunchDaemons/local.clot.pro.helper.plist"
+printf 'previous app marker\n' > "$ROLLBACK_APP/previous-marker"
+cp -R "$ROLLBACK_APP" "$WORK/expected-rollback-app"
+cp "$ROLLBACK_PLIST" "$WORK/expected-rollback-plist"
+ROLLBACK_STATE="$WORK/rollback-launchctl.state"
+FAKE_LC_ROLLBACK="$WORK/fake-launchctl-bootstrap-fail.sh"
+cat > "$FAKE_LC_ROLLBACK" <<EOF
+#!/bin/sh
+state='$ROLLBACK_STATE'
+case "\$1" in
+  print)
+    if [ -f "\$state" ]; then exit 113; else exit 0; fi
+    ;;
+  bootout)
+    : > "\$state"
+    exit 0
+    ;;
+  bootstrap)
+    echo "fake bootstrap failure" >&2
+    exit 1
+    ;;
+  *)
+    echo "unexpected launchctl invocation: \$*" >&2
+    exit 1
+    ;;
+esac
+EOF
+chmod +x "$FAKE_LC_ROLLBACK"
+if CLOT_LAUNCHCTL_BIN="$FAKE_LC_ROLLBACK" "$INSTALL" --app "$VALID_APP" --dest-root "$ROLLBACK_ROOT" >"$WORK/rollback-install.log" 2>&1; then
+    fail "install should fail when launchctl bootstrap fails"
+fi
+grep -q 'bootstrap' "$WORK/rollback-install.log" \
+    || fail "bootstrap failure message missing"
+diff -r "$WORK/expected-rollback-app" "$ROLLBACK_APP" >/dev/null 2>&1 \
+    || fail "rollback did not restore previous app bundle"
+cmp -s "$WORK/expected-rollback-plist" "$ROLLBACK_PLIST" \
+    || fail "rollback did not restore previous LaunchDaemon plist"
+for leftover in "$ROLLBACK_ROOT/Applications"/.ClotPro.app.* \
+    "$ROLLBACK_ROOT/Library/LaunchDaemons"/.local.clot.pro.helper.plist.*; do
+    if [ -e "$leftover" ] || [ -L "$leftover" ]; then
+        fail "rollback left a staging file behind: $leftover"
+    fi
+done
+pass "install rolls back previous app and plist when launchctl bootstrap fails"
+
+# 12. Uninstall launchctl behavior with a deterministic fake launchctl.
+install_fixture_root() {
+    root=$1
+    mkdir -p "$root"
+    "$INSTALL" --app "$VALID_APP" --dest-root "$root" >/dev/null 2>&1 \
+        || fail "fixture install failed for $root"
+}
+
+UNLOAD_ROOT_A="$WORK/root-uninstall-not-loaded"
+install_fixture_root "$UNLOAD_ROOT_A"
+FAKE_LC_A="$WORK/fake-launchctl-not-loaded.sh"
+cat > "$FAKE_LC_A" <<'EOF'
+#!/bin/sh
+case "$1" in
+  print) exit 113 ;;
+  *)
+    echo "unexpected launchctl invocation: $*" >&2
+    exit 1
+    ;;
+esac
+EOF
+chmod +x "$FAKE_LC_A"
+CLOT_LAUNCHCTL_BIN="$FAKE_LC_A" "$UNINSTALL" --remove-app --dest-root "$UNLOAD_ROOT_A" \
+    >"$WORK/uninstall-not-loaded.log" 2>&1 \
+    || { cat "$WORK/uninstall-not-loaded.log" >&2; fail "uninstall should succeed when service is not loaded"; }
+[ ! -e "$UNLOAD_ROOT_A/Library/LaunchDaemons/local.clot.pro.helper.plist" ] \
+    || fail "uninstall not-loaded did not remove plist"
+[ ! -e "$UNLOAD_ROOT_A/Applications/ClotPro.app" ] \
+    || fail "uninstall not-loaded did not remove app"
+pass "uninstall succeeds when fake launchctl reports the service is not loaded"
+
+UNLOAD_ROOT_B="$WORK/root-uninstall-bootout-ok"
+install_fixture_root "$UNLOAD_ROOT_B"
+STATE_B="$WORK/unload-b.state"
+FAKE_LC_B="$WORK/fake-launchctl-bootout-ok.sh"
+cat > "$FAKE_LC_B" <<EOF
+#!/bin/sh
+state='$STATE_B'
+case "\$1" in
+  print)
+    if [ -f "\$state" ]; then exit 113; else exit 0; fi
+    ;;
+  bootout)
+    : > "\$state"
+    exit 0
+    ;;
+  *)
+    echo "unexpected launchctl invocation: \$*" >&2
+    exit 1
+    ;;
+esac
+EOF
+chmod +x "$FAKE_LC_B"
+CLOT_LAUNCHCTL_BIN="$FAKE_LC_B" "$UNINSTALL" --remove-app --dest-root "$UNLOAD_ROOT_B" \
+    >"$WORK/uninstall-bootout-ok.log" 2>&1 \
+    || { cat "$WORK/uninstall-bootout-ok.log" >&2; fail "uninstall should succeed when bootout unloads the service"; }
+[ -f "$STATE_B" ] || fail "fake launchctl bootout was not invoked"
+[ ! -e "$UNLOAD_ROOT_B/Library/LaunchDaemons/local.clot.pro.helper.plist" ] \
+    || fail "uninstall bootout-ok did not remove plist"
+[ ! -e "$UNLOAD_ROOT_B/Applications/ClotPro.app" ] \
+    || fail "uninstall bootout-ok did not remove app"
+pass "uninstall succeeds when bootout unloads the service and print reports it gone"
+
+UNLOAD_ROOT_C="$WORK/root-uninstall-bootout-fail"
+install_fixture_root "$UNLOAD_ROOT_C"
+UNLOAD_APP_C="$UNLOAD_ROOT_C/Applications/ClotPro.app"
+UNLOAD_PLIST_C="$UNLOAD_ROOT_C/Library/LaunchDaemons/local.clot.pro.helper.plist"
+cp -R "$UNLOAD_APP_C" "$WORK/expected-unload-c-app"
+cp "$UNLOAD_PLIST_C" "$WORK/expected-unload-c-plist"
+FAKE_LC_C="$WORK/fake-launchctl-bootout-fail.sh"
+cat > "$FAKE_LC_C" <<'EOF'
+#!/bin/sh
+case "$1" in
+  print) exit 0 ;;
+  bootout)
+    echo "fake bootout failure" >&2
+    exit 1
+    ;;
+  *)
+    echo "unexpected launchctl invocation: $*" >&2
+    exit 1
+    ;;
+esac
+EOF
+chmod +x "$FAKE_LC_C"
+if CLOT_LAUNCHCTL_BIN="$FAKE_LC_C" "$UNINSTALL" --remove-app --dest-root "$UNLOAD_ROOT_C" \
+    >"$WORK/uninstall-bootout-fail.log" 2>&1; then
+    fail "uninstall should fail closed when bootout fails"
+fi
+grep -q 'bootout' "$WORK/uninstall-bootout-fail.log" \
+    || fail "bootout failure message missing"
+[ -f "$UNLOAD_PLIST_C" ] || fail "uninstall removed plist despite bootout failure"
+diff -r "$WORK/expected-unload-c-app" "$UNLOAD_APP_C" >/dev/null 2>&1 \
+    || fail "uninstall modified app despite bootout failure"
+cmp -s "$WORK/expected-unload-c-plist" "$UNLOAD_PLIST_C" \
+    || fail "uninstall modified plist despite bootout failure"
+pass "uninstall fails closed and preserves plist and app when bootout fails"
+
+UNLOAD_ROOT_D="$WORK/root-uninstall-bootout-stuck"
+install_fixture_root "$UNLOAD_ROOT_D"
+UNLOAD_APP_D="$UNLOAD_ROOT_D/Applications/ClotPro.app"
+UNLOAD_PLIST_D="$UNLOAD_ROOT_D/Library/LaunchDaemons/local.clot.pro.helper.plist"
+cp -R "$UNLOAD_APP_D" "$WORK/expected-unload-d-app"
+cp "$UNLOAD_PLIST_D" "$WORK/expected-unload-d-plist"
+FAKE_LC_D="$WORK/fake-launchctl-bootout-stuck.sh"
+cat > "$FAKE_LC_D" <<'EOF'
+#!/bin/sh
+case "$1" in
+  print) exit 0 ;;
+  bootout) exit 0 ;;
+  *)
+    echo "unexpected launchctl invocation: $*" >&2
+    exit 1
+    ;;
+esac
+EOF
+chmod +x "$FAKE_LC_D"
+if CLOT_LAUNCHCTL_BIN="$FAKE_LC_D" "$UNINSTALL" --remove-app --dest-root "$UNLOAD_ROOT_D" \
+    >"$WORK/uninstall-bootout-stuck.log" 2>&1; then
+    fail "uninstall should fail closed when the service stays loaded after bootout"
+fi
+grep -q 'still loaded' "$WORK/uninstall-bootout-stuck.log" \
+    || fail "stuck-service failure message missing"
+[ -f "$UNLOAD_PLIST_D" ] || fail "uninstall removed plist despite stuck service"
+diff -r "$WORK/expected-unload-d-app" "$UNLOAD_APP_D" >/dev/null 2>&1 \
+    || fail "uninstall modified app despite stuck service"
+cmp -s "$WORK/expected-unload-d-plist" "$UNLOAD_PLIST_D" \
+    || fail "uninstall modified plist despite stuck service"
+pass "uninstall fails closed and preserves plist and app when service stays loaded"
 
 pass "all helper install/uninstall checks passed"

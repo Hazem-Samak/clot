@@ -160,6 +160,49 @@ static void push_pro_state(void) {
     clot_pro_ui_update_caps(1, 1, 1, 0, 1, 1);
 }
 
+static void test_sparkline_axis_bounds(void) {
+    double minValue = -1.0;
+    double maxValue = -1.0;
+
+    sparkline_compute_axis_bounds(0, @[@100], &minValue, &maxValue);
+    check(fabs(minValue - 99.0) < 0.0001 && fabs(maxValue - 100.0) < 0.0001,
+          @"sparkline constant 100% bounds are 99..100");
+
+    sparkline_compute_axis_bounds(0, @[@0], &minValue, &maxValue);
+    check(fabs(minValue - 0.0) < 0.0001 && fabs(maxValue - 1.0) < 0.0001,
+          @"sparkline constant 0% bounds are 0..1");
+
+    sparkline_compute_axis_bounds(0, @[@98, @100], &minValue, &maxValue);
+    check(maxValue <= 100.0 && minValue >= 0.0,
+          @"sparkline [98, 100] bounds stay within 0..100");
+}
+
+static void test_helper_legacy_ui(void) {
+    clot_pro_ui_init(1);
+    push_pro_state();
+    check(clot_pro_ui_test_build_views() == 1, @"helper legacy build views");
+
+    clot_pro_ui_update_engine(CLOT_UI_MODE_IDLE, CLOT_UI_BACKEND_TAHOE, 27,
+                              75, 20, 100, 60, 70, 0, 0,
+                              CLOT_UI_HELPER_ENABLED, 0, 0, 0, 0);
+    clot_pro_ui_set_helper_legacy(1);
+    check([g_helper_primary_button.title isEqualToString:@"Managed Locally"],
+          @"legacy helper button title");
+    check(!g_helper_primary_button.enabled, @"legacy helper button disabled");
+    check([g_helper_detail_label.stringValue isEqualToString:
+           @"Running as a local LaunchDaemon. Uninstall with: sudo packaging/uninstall-pro-helper.sh"],
+          @"legacy helper detail explains local uninstall");
+
+    clot_pro_ui_set_helper_legacy(0);
+    check([g_helper_primary_button.title isEqualToString:@"Uninstall Helper…"],
+          @"bundle helper button title restored");
+    check(g_helper_primary_button.enabled, @"bundle helper button enabled restored");
+    check([g_helper_detail_label.stringValue isEqualToString:@"The Clot Pro Helper is enabled and ready."],
+          @"bundle helper detail restored");
+    clot_pro_ui_teardown();
+    check(!g_helper_is_legacy, @"teardown clears legacy helper flag");
+}
+
 static void test_defaults_and_clock(void) {
     const char *key = "ClotProUITestIntegerKey";
     [[NSUserDefaults standardUserDefaults] removeObjectForKey:[NSString stringWithUTF8String:key]];
@@ -881,6 +924,17 @@ static void test_preferences_and_history(void) {
     check([g_adapter_value.stringValue isEqualToString:@"0.3 W"],
           @"flow adapter fallback AC discharge");
 
+    // Adapter fallback rejects negative system power and clamps large values.
+    clot_pro_ui_update_telemetry(80, 0, 1, 0, 2850, 0, 400000, 97, 132);
+    clot_pro_ui_update_history_summary(120, 45, 95, 72, 3850, 5200, 35, INT32_MIN, 0, CLOT_UI_ETA_NONE);
+    check([g_adapter_value.stringValue isEqualToString:@"300.0 W"],
+          @"flow adapter fallback clamps above 300 W");
+    clot_pro_ui_update_telemetry(80, 0, 1, 0, 2850, 0, -1000, 97, 132);
+    check([g_adapter_value.stringValue isEqualToString:@"—"],
+          @"flow adapter fallback rejects negative system power");
+    check([g_adapter_value.textColor isEqual:[NSColor secondaryLabelColor]],
+          @"flow adapter negative system power uses secondary color");
+
     clot_pro_ui_update_engine(CLOT_UI_MODE_DISCHARGING, CLOT_UI_BACKEND_TAHOE, 27,
                               80, 20, 100, 60, 70, 0, 0,
                               CLOT_UI_HELPER_ENABLED, 0, 0, 1, 0);
@@ -1580,8 +1634,10 @@ int main(void) {
     @autoreleasepool {
         NSApplication *app = [NSApplication sharedApplication];
         [app setActivationPolicy:NSApplicationActivationPolicyProhibited];
+        test_sparkline_axis_bounds();
         test_defaults_and_clock();
         test_basic();
+        test_helper_legacy_ui();
         test_pro();
         test_preferences_and_history();
         test_custom_views_render();

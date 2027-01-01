@@ -1,7 +1,7 @@
 #!/bin/sh
 # Install a locally built ad-hoc ClotPro.app and its root LaunchDaemon helper.
-# Strictly validates the source bundle before copying anything. Use --dest-root
-# for offline staging without root, chown or launchctl.
+# Strictly validates a private staged copy of the bundle before installing it.
+# Use --dest-root for offline staging without root, chown or launchctl.
 set -eu
 umask 022
 
@@ -27,6 +27,7 @@ SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
 REPO_ROOT=$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd -P)
 APP="$REPO_ROOT/build/ClotPro.app"
 DEST_ROOT=""
+HAS_DEST_ROOT=0
 
 while [ $# -gt 0 ]; do
     case $1 in
@@ -37,6 +38,7 @@ while [ $# -gt 0 ]; do
             ;;
         --dest-root)
             [ $# -ge 2 ] || die "--dest-root requires a directory"
+            HAS_DEST_ROOT=1
             DEST_ROOT=$2
             shift 2
             ;;
@@ -63,20 +65,24 @@ while [ "${APP%/}" != "$APP" ]; do
     APP=${APP%/}
 done
 
-# Normalize the staging root. An all-slash root must never silently become the
-# real filesystem root with the root check skipped.
-if [ -n "$DEST_ROOT" ]; then
+# Normalize the staging root. An empty or all-slash root must never silently
+# become the real filesystem root with the root check skipped.
+if [ "$HAS_DEST_ROOT" -eq 1 ]; then
+    [ -n "$DEST_ROOT" ] || die "--dest-root cannot be empty"
     case $DEST_ROOT in
-        *[!/]*) ;;
-        *) die "--dest-root must not be /; omit --dest-root to install to the real root" ;;
+        *[!/]*)
+            while [ "${DEST_ROOT%/}" != "$DEST_ROOT" ]; do
+                DEST_ROOT=${DEST_ROOT%/}
+            done
+            ;;
+        *)
+            die "--dest-root must not be /; omit --dest-root to install to the real root"
+            ;;
     esac
-    while [ "${DEST_ROOT%/}" != "$DEST_ROOT" ]; do
-        DEST_ROOT=${DEST_ROOT%/}
-    done
 fi
 
 IS_REAL_ROOT=0
-if [ -z "$DEST_ROOT" ]; then
+if [ "$HAS_DEST_ROOT" -eq 0 ]; then
     IS_REAL_ROOT=1
     APPS_DIR="/Applications"
     DAEMON_DIR="/Library/LaunchDaemons"
@@ -87,15 +93,95 @@ fi
 DEST_APP="$APPS_DIR/ClotPro.app"
 DAEMON_PLIST="$DAEMON_DIR/local.clot.pro.helper.plist"
 
-if [ "$IS_REAL_ROOT" -eq 1 ] && [ "$(id -u)" -ne 0 ]; then
-    die "installing the LaunchDaemon requires root: run with sudo $0"
-fi
-
 for tool in python3 plutil lipo file codesign; do
     command -v "$tool" >/dev/null 2>&1 || die "required tool not found: $tool"
 done
 
-# --- strict source validation (before any copy/install) --------------------
+# --- strict destination-root validation -------------------------------------
+
+if [ "$HAS_DEST_ROOT" -eq 1 ]; then
+    if ! python3 - "$DEST_ROOT" <<'PY'
+import os
+import sys
+
+dest_root = sys.argv[1]
+if dest_root == "":
+    raise SystemExit("--dest-root cannot be empty")
+if not os.path.isabs(dest_root):
+    raise SystemExit(f"--dest-root must be an absolute path: {dest_root!r}")
+
+def canonical_system_prefix(path):
+    # On macOS /tmp, /var and /etc are system symlinks to /private/...
+    for prefix, real in (("/tmp", "/private/tmp"), ("/var", "/private/var"), ("/etc", "/private/etc")):
+        if path == prefix or path.startswith(prefix + "/"):
+            return real + path[len(prefix):]
+    return path
+
+abspath = os.path.normpath(os.path.abspath(dest_root))
+real = os.path.realpath(dest_root)
+if real == "/":
+    raise SystemExit(f"--dest-root must not resolve to /: {dest_root!r}")
+if os.path.normpath(canonical_system_prefix(abspath)) != os.path.normpath(real):
+    raise SystemExit(f"--dest-root must not contain symlinked path components: {dest_root!r}")
+if os.path.lexists(dest_root):
+    if os.path.islink(dest_root):
+        raise SystemExit(f"--dest-root must not be a symlink: {dest_root!r}")
+    if not os.path.isdir(dest_root):
+        raise SystemExit(f"--dest-root must be a directory: {dest_root!r}")
+
+real_root = real.rstrip("/")
+rels = [
+    "Applications",
+    "Applications/ClotPro.app",
+    "Library",
+    "Library/LaunchDaemons",
+    "Library/LaunchDaemons/local.clot.pro.helper.plist",
+]
+for rel in rels:
+    cur = dest_root
+    for comp in rel.split("/"):
+        cur = os.path.join(cur, comp)
+        if os.path.lexists(cur) and os.path.islink(cur):
+            raise SystemExit(f"--dest-root contains a symlink at {cur!r}")
+    resolved = os.path.realpath(os.path.join(dest_root, rel))
+    if resolved != real_root and not resolved.startswith(real_root + "/"):
+        raise SystemExit(f"path escapes --dest-root: {rel!r} -> {resolved!r}")
+PY
+    then
+        die "refusing unsafe --dest-root: $DEST_ROOT"
+    fi
+fi
+
+if [ "$HAS_DEST_ROOT" -eq 0 ]; then
+    for p in /Applications /Library /Library/LaunchDaemons \
+        /Applications/ClotPro.app /Library/LaunchDaemons/local.clot.pro.helper.plist; do
+        if [ -L "$p" ]; then
+            die "refusing symlinked path: $p"
+        fi
+    done
+fi
+
+if [ "$IS_REAL_ROOT" -eq 1 ] && [ "$(id -u)" -ne 0 ]; then
+    die "installing the LaunchDaemon requires root: run with sudo $0"
+fi
+
+# Optional launchctl override is honored ONLY for offline staging roots.
+# In real-root mode the system /bin/launchctl is always used.
+LAUNCHCTL=""
+if [ "$HAS_DEST_ROOT" -eq 0 ]; then
+    LAUNCHCTL="/bin/launchctl"
+elif [ -n "${CLOT_LAUNCHCTL_BIN:-}" ]; then
+    case $CLOT_LAUNCHCTL_BIN in
+        /*) ;;
+        *) die "CLOT_LAUNCHCTL_BIN must be an absolute path: $CLOT_LAUNCHCTL_BIN" ;;
+    esac
+    if [ -L "$CLOT_LAUNCHCTL_BIN" ] || [ ! -f "$CLOT_LAUNCHCTL_BIN" ] || [ ! -x "$CLOT_LAUNCHCTL_BIN" ]; then
+        die "CLOT_LAUNCHCTL_BIN must be an executable regular file: $CLOT_LAUNCHCTL_BIN"
+    fi
+    LAUNCHCTL=$CLOT_LAUNCHCTL_BIN
+fi
+
+# --- quick source sanity checks (before any copy/install) -------------------
 
 if [ -L "$APP" ]; then
     die "source app must not be a symlink: $APP"
@@ -160,27 +246,69 @@ verify_binary() {
 verify_binary "$APP/Contents/MacOS/Clot" "Clot"
 verify_binary "$APP/Contents/MacOS/ClotProHelper" "ClotProHelper"
 
-verify_identifier() {
-    path=$1 want=$2 label=$3
-    info=$(codesign -dv "$path" 2>&1) || die "cannot read $label signature identifier: $path"
-    if ! printf '%s\n' "$info" | grep -Fqx "Identifier=$want"; then
-        die "$label signature identifier must be $want: $path"
+# --- validate an existing destination bundle before touching it -------------
+
+verify_existing_pro_app() {
+    app=$1
+    if [ -L "$app" ]; then
+        die "refusing symlinked app bundle: $app"
     fi
+    [ -e "$app" ] || return 0
+    [ -d "$app" ] || die "refusing app path that is not a directory and not Clot Pro: $app"
+    python3 - "$app" <<'PY' || die "refusing existing app that is not Clot Pro (must be a real ClotPro.app bundle with valid Info.plist, Clot and ClotProHelper): $app"
+import os
+import plistlib
+import stat
+import sys
+
+app = sys.argv[1]
+
+def fail(msg):
+    raise SystemExit(msg)
+
+st = os.lstat(app)
+if stat.S_ISLNK(st.st_mode):
+    fail(f"app bundle is a symlink: {app}")
+if not stat.S_ISDIR(st.st_mode):
+    fail(f"app bundle is not a directory: {app}")
+
+required = {
+    "Contents": "dir",
+    "Contents/MacOS": "dir",
+    "Contents/Info.plist": "file",
+    "Contents/MacOS/Clot": "file",
+    "Contents/MacOS/ClotProHelper": "file",
+}
+for rel, kind in required.items():
+    p = os.path.join(app, rel)
+    try:
+        st = os.lstat(p)
+    except OSError as exc:
+        fail(f"missing {rel}: {exc}")
+    if stat.S_ISLNK(st.st_mode):
+        fail(f"symlinked {rel}: {p}")
+    if kind == "dir" and not stat.S_ISDIR(st.st_mode):
+        fail(f"{rel} is not a directory: {p}")
+    if kind == "file" and not stat.S_ISREG(st.st_mode):
+        fail(f"{rel} is not a regular file: {p}")
+
+try:
+    with open(os.path.join(app, "Contents/Info.plist"), "rb") as handle:
+        data = plistlib.load(handle)
+except Exception as exc:
+    fail(f"cannot read Info.plist: {exc}")
+
+if type(data) is not dict:
+    fail("Info.plist root must be a dictionary")
+identifier = data.get("CFBundleIdentifier")
+if type(identifier) is not str or identifier != "local.clot.menubar.pro":
+    fail(f"unexpected CFBundleIdentifier: {identifier!r}")
+executable = data.get("CFBundleExecutable")
+if type(executable) is not str or executable != "Clot":
+    fail(f"unexpected CFBundleExecutable: {executable!r}")
+PY
 }
 
-HELPER="$APP/Contents/MacOS/ClotProHelper"
-codesign --verify --strict "$HELPER" >/dev/null 2>&1 \
-    || die "codesign verification failed for ClotProHelper: $HELPER"
-codesign --verify --deep --strict "$APP" >/dev/null 2>&1 \
-    || die "codesign verification failed for app bundle: $APP"
-verify_identifier "$APP" "local.clot.menubar.pro" "app bundle"
-verify_identifier "$HELPER" "local.clot.pro.helper" "ClotProHelper"
-
-# --- destination validation -------------------------------------------------
-
-if [ -n "$DEST_ROOT" ] && [ -e "$DEST_ROOT" ] && [ ! -d "$DEST_ROOT" ]; then
-    die "--dest-root is not a directory: $DEST_ROOT"
-fi
 if [ -L "$APPS_DIR" ]; then
     die "refusing symlinked Applications directory: $APPS_DIR"
 fi
@@ -193,22 +321,99 @@ fi
 if [ -L "$DAEMON_PLIST" ]; then
     die "refusing symlinked destination plist: $DAEMON_PLIST"
 fi
-if [ -e "$DEST_APP" ] && [ ! -d "$DEST_APP" ]; then
-    die "destination app path exists and is not a directory: $DEST_APP"
+if [ -e "$DEST_APP" ]; then
+    verify_existing_pro_app "$DEST_APP"
 fi
 if [ -e "$DAEMON_PLIST" ] && [ ! -f "$DAEMON_PLIST" ]; then
     die "destination plist path exists and is not a regular file: $DAEMON_PLIST"
 fi
 
+# --- launchctl helpers ------------------------------------------------------
+
+unload_helper_service() {
+    [ -n "$LAUNCHCTL" ] || return 0
+    if ! "$LAUNCHCTL" print system/local.clot.pro.helper >/dev/null 2>&1; then
+        SERVICE_WAS_LOADED=0
+        return 0
+    fi
+    SERVICE_WAS_LOADED=1
+    bootout_rc=0
+    bootout_out=$("$LAUNCHCTL" bootout system/local.clot.pro.helper 2>&1) || bootout_rc=$?
+    if [ "$bootout_rc" -ne 0 ]; then
+        if "$LAUNCHCTL" print system/local.clot.pro.helper >/dev/null 2>&1; then
+            printf 'error: launchctl bootout failed for system/local.clot.pro.helper (exit %s): %s\n' \
+                "$bootout_rc" "$bootout_out" >&2
+            return 1
+        fi
+    fi
+    i=0
+    while [ "$i" -lt 15 ]; do
+        if ! "$LAUNCHCTL" print system/local.clot.pro.helper >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 0.2
+        i=$((i + 1))
+    done
+    printf 'error: service system/local.clot.pro.helper is still loaded after bootout; refusing to continue\n' >&2
+    return 1
+}
+
+# --- staging and transactional install --------------------------------------
+
 WORKDIR=""
 TMP_PLIST=""
+BACKUP_APP=""
+BACKUP_PLIST=""
+COMMITTED=0
+DEST_APP_INSTALLED=0
+DEST_PLIST_INSTALLED=0
+SERVICE_WAS_LOADED=0
+
 cleanup() {
+    status=$?
+    set +e
+    rollback_failed=0
+    if [ "${COMMITTED:-0}" -eq 0 ]; then
+        if [ -n "${BACKUP_APP:-}" ] && { [ -e "$BACKUP_APP" ] || [ -L "$BACKUP_APP" ]; }; then
+            if rm -rf -- "$DEST_APP" 2>/dev/null; then
+                if ! mv "$BACKUP_APP" "$DEST_APP" 2>/dev/null; then
+                    rollback_failed=1
+                    printf 'warning: failed to restore previous app from %s to %s\n' "$BACKUP_APP" "$DEST_APP" >&2
+                fi
+            else
+                rollback_failed=1
+                printf 'warning: failed to remove partial app before restoring previous app: %s\n' "$DEST_APP" >&2
+            fi
+        elif [ "${DEST_APP_INSTALLED:-0}" -eq 1 ]; then
+            rm -rf -- "$DEST_APP" 2>/dev/null || true
+        fi
+        if [ -n "${BACKUP_PLIST:-}" ] && { [ -e "$BACKUP_PLIST" ] || [ -L "$BACKUP_PLIST" ]; }; then
+            if rm -f -- "$DAEMON_PLIST" 2>/dev/null; then
+                if ! mv "$BACKUP_PLIST" "$DAEMON_PLIST" 2>/dev/null; then
+                    rollback_failed=1
+                    printf 'warning: failed to restore previous LaunchDaemon plist from %s to %s\n' "$BACKUP_PLIST" "$DAEMON_PLIST" >&2
+                elif [ "${SERVICE_WAS_LOADED:-0}" -eq 1 ] && [ -n "${LAUNCHCTL:-}" ]; then
+                    "$LAUNCHCTL" bootstrap system "$DAEMON_PLIST" >/dev/null 2>&1 || true
+                fi
+            else
+                rollback_failed=1
+                printf 'warning: failed to remove partial plist before restoring previous plist: %s\n' "$DAEMON_PLIST" >&2
+            fi
+        elif [ "${DEST_PLIST_INSTALLED:-0}" -eq 1 ]; then
+            rm -f -- "$DAEMON_PLIST" 2>/dev/null || true
+        fi
+    fi
     if [ -n "${TMP_PLIST:-}" ] && { [ -e "$TMP_PLIST" ] || [ -L "$TMP_PLIST" ]; }; then
         rm -f -- "$TMP_PLIST" 2>/dev/null || true
     fi
     if [ -n "${WORKDIR:-}" ] && [ -d "$WORKDIR" ]; then
-        rm -rf -- "$WORKDIR" 2>/dev/null || true
+        if [ "$rollback_failed" -eq 0 ]; then
+            rm -rf -- "$WORKDIR" 2>/dev/null || true
+        else
+            printf 'warning: preserving staging directory for manual recovery: %s\n' "$WORKDIR" >&2
+        fi
     fi
+    exit "$status"
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
@@ -221,35 +426,194 @@ if [ -L "$DAEMON_DIR" ]; then
     die "refusing symlinked LaunchDaemons directory: $DAEMON_DIR"
 fi
 
-# --- stage and atomically swap the app bundle -------------------------------
+verify_no_symlink_ancestors() {
+    path=$1 label=$2
+    python3 - "$path" <<'PY' || die "refusing $label with symlinked path components: $path"
+import os
+import sys
+
+path = sys.argv[1]
+
+def canonical_system_prefix(p):
+    for prefix, real in (("/tmp", "/private/tmp"), ("/var", "/private/var"), ("/etc", "/private/etc")):
+        if p == prefix or p.startswith(prefix + "/"):
+            return real + p[len(prefix):]
+    return p
+
+abspath = os.path.normpath(os.path.abspath(path))
+real = os.path.realpath(path)
+if os.path.normpath(canonical_system_prefix(abspath)) != os.path.normpath(real):
+    raise SystemExit(f"symlinked path component in {path!r}")
+PY
+}
+
+verify_install_dir() {
+    path=$1 label=$2 require_root=$3
+    if [ -L "$path" ] || [ ! -d "$path" ]; then
+        die "refusing invalid $label directory: $path"
+    fi
+    verify_no_symlink_ancestors "$path" "$label"
+    python3 - "$path" "$require_root" <<'PY' || die "refusing unsafe $label directory: $path"
+import os
+import stat
+import sys
+
+path = sys.argv[1]
+require_root = sys.argv[2] == "1"
+st = os.lstat(path)
+if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+    raise SystemExit(f"not a real directory: {path!r}")
+mode = stat.S_IMODE(st.st_mode)
+if mode & 0o022:
+    raise SystemExit(f"group/world writable: {path!r} ({oct(mode)})")
+if require_root and st.st_uid != 0:
+    raise SystemExit(f"not owned by root: {path!r} (uid={st.st_uid})")
+PY
+}
+
+verify_no_symlink_ancestors "$APPS_DIR" "Applications"
+verify_no_symlink_ancestors "$DAEMON_DIR" "LaunchDaemons"
+verify_install_dir "$DAEMON_DIR" "LaunchDaemons" "$IS_REAL_ROOT"
 
 WORKDIR=$(mktemp -d "$APPS_DIR/.ClotPro.app.install.XXXXXX") \
     || die "cannot create staging directory in $APPS_DIR"
-cp -R "$APP" "$WORKDIR/ClotPro.app" || die "cannot copy source app to staging directory"
+chmod 0700 "$WORKDIR" || die "cannot restrict staging directory permissions: $WORKDIR"
+STAGED_APP="$WORKDIR/ClotPro.app"
+cp -RP "$APP" "$STAGED_APP" || die "cannot copy source app to staging directory"
+
+# Reject symlinks and special files immediately after copy, before any
+# recursive ownership/permission operation could follow them.
+python3 - "$STAGED_APP" <<'PY' || die "staged app contains symlinks or special files: $STAGED_APP"
+import os
+import stat
+import sys
+
+root = sys.argv[1]
+
+def check(path):
+    st = os.lstat(path)
+    mode = st.st_mode
+    if stat.S_ISLNK(mode):
+        raise SystemExit(f"staged app contains a symlink: {path}")
+    if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
+        raise SystemExit(f"staged app contains a special file: {path}")
+
+check(root)
+for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+    for name in dirnames + filenames:
+        check(os.path.join(dirpath, name))
+PY
+
+chmod -R -N "$STAGED_APP" 2>/dev/null || true
+acl_listing=$(ls -leR "$STAGED_APP" 2>&1) || die "cannot inspect staged app ACLs: $STAGED_APP"
+if printf '%s\n' "$acl_listing" | grep -Eq '^[[:space:]]+[0-9]+: '; then
+    die "staged app still has ACL entries after stripping: $STAGED_APP"
+fi
+
 if [ "$IS_REAL_ROOT" -eq 1 ]; then
-    chown -R root:wheel "$WORKDIR/ClotPro.app" \
+    chown -R root:wheel "$STAGED_APP" \
         || die "cannot set root:wheel ownership on staged app"
 fi
-chmod -R a+rX,go-w "$WORKDIR/ClotPro.app" \
+chmod -R a+rX,go-w,u-s,g-s "$STAGED_APP" \
     || die "cannot set safe read-only permissions on staged app"
+
+# --- full validation of the final staged copy -------------------------------
+
+python3 - "$STAGED_APP" "$IS_REAL_ROOT" <<'PY' || die "staged app failed permission/ownership audit: $STAGED_APP"
+import os
+import stat
+import sys
+
+root = sys.argv[1]
+require_root_owned = sys.argv[2] == "1"
+
+def check(path):
+    st = os.lstat(path)
+    mode = st.st_mode
+    if stat.S_ISLNK(mode):
+        raise SystemExit(f"staged app contains a symlink: {path}")
+    if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
+        raise SystemExit(f"staged app contains a special file: {path}")
+    if mode & 0o6000:
+        raise SystemExit(f"staged app entry has setuid/setgid bits: {path}")
+    if mode & 0o022:
+        raise SystemExit(f"staged app entry is group/world writable: {path} ({oct(stat.S_IMODE(mode))})")
+    if stat.S_ISDIR(mode) or (mode & 0o100):
+        if (mode & 0o555) != 0o555:
+            raise SystemExit(f"staged app dir/executable is not user-readable/executable: {path} ({oct(stat.S_IMODE(mode))})")
+    else:
+        if (mode & 0o444) != 0o444:
+            raise SystemExit(f"staged app file is not user-readable: {path} ({oct(stat.S_IMODE(mode))})")
+    if require_root_owned and (st.st_uid != 0 or st.st_gid != 0):
+        raise SystemExit(f"staged app entry is not root:wheel: {path} (uid={st.st_uid}, gid={st.st_gid})")
+
+check(root)
+for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+    for name in dirnames + filenames:
+        check(os.path.join(dirpath, name))
+PY
+
+STAGED_PLIST="$STAGED_APP/Contents/Info.plist"
+python3 - "$STAGED_PLIST" <<'PY' || die "invalid staged Info.plist: CFBundleIdentifier must be exactly local.clot.menubar.pro and CFBundleExecutable must be Clot"
+import plistlib
+import sys
+
+try:
+    with open(sys.argv[1], "rb") as handle:
+        data = plistlib.load(handle)
+except Exception as exc:
+    raise SystemExit(f"cannot read Info.plist: {exc}")
+
+if type(data) is not dict:
+    raise SystemExit("Info.plist root must be a dictionary")
+identifier = data.get("CFBundleIdentifier")
+if type(identifier) is not str or identifier != "local.clot.menubar.pro":
+    raise SystemExit(f"unexpected CFBundleIdentifier: {identifier!r}")
+executable = data.get("CFBundleExecutable")
+if type(executable) is not str or executable != "Clot":
+    raise SystemExit(f"unexpected CFBundleExecutable: {executable!r}")
+PY
+
+verify_binary "$STAGED_APP/Contents/MacOS/Clot" "Clot"
+verify_binary "$STAGED_APP/Contents/MacOS/ClotProHelper" "ClotProHelper"
+
+verify_identifier() {
+    path=$1 want=$2 label=$3
+    info=$(codesign -dv "$path" 2>&1) || die "cannot read $label signature identifier: $path"
+    if ! printf '%s\n' "$info" | grep -Fqx "Identifier=$want"; then
+        die "$label signature identifier must be $want: $path"
+    fi
+}
+
+STAGED_HELPER="$STAGED_APP/Contents/MacOS/ClotProHelper"
+codesign --verify --strict "$STAGED_HELPER" >/dev/null 2>&1 \
+    || die "codesign verification failed for ClotProHelper: $STAGED_HELPER"
+codesign --verify --deep --strict "$STAGED_APP" >/dev/null 2>&1 \
+    || die "codesign verification failed for app bundle: $STAGED_APP"
+verify_identifier "$STAGED_APP" "local.clot.menubar.pro" "app bundle"
+verify_identifier "$STAGED_HELPER" "local.clot.pro.helper" "ClotProHelper"
+
+# --- unload existing service, then swap bundle and plist transactionally -----
+
+if ! unload_helper_service; then
+    die "refusing to install while the helper service cannot be unloaded"
+fi
+
+BACKUP_APP="$WORKDIR/backup-app"
+BACKUP_PLIST="$WORKDIR/backup-plist"
+
+if [ -e "$DEST_APP" ]; then
+    mv "$DEST_APP" "$BACKUP_APP" || die "cannot move existing app aside: $DEST_APP"
+fi
+if [ -e "$DAEMON_PLIST" ]; then
+    mv "$DAEMON_PLIST" "$BACKUP_PLIST" || die "cannot move existing LaunchDaemon plist aside: $DAEMON_PLIST"
+fi
 
 if [ -L "$DEST_APP" ]; then
     die "refusing symlinked destination app: $DEST_APP"
 fi
-if [ -e "$DEST_APP" ]; then
-    mv "$DEST_APP" "$WORKDIR/previous" || die "cannot move existing app aside: $DEST_APP"
-fi
-if ! mv "$WORKDIR/ClotPro.app" "$DEST_APP"; then
-    if [ -e "$WORKDIR/previous" ]; then
-        mv "$WORKDIR/previous" "$DEST_APP" \
-            || { WORKDIR=""; die "cannot restore previous app after failed install: $DEST_APP"; }
-    fi
-    die "cannot move staged app into place: $DEST_APP"
-fi
-rm -rf -- "$WORKDIR" || die "cannot remove staging directory: $WORKDIR"
-WORKDIR=""
-
-# --- write the LaunchDaemon plist -------------------------------------------
+mv "$STAGED_APP" "$DEST_APP" || die "cannot move staged app into place: $DEST_APP"
+DEST_APP_INSTALLED=1
 
 TMP_PLIST=$(mktemp "$DAEMON_DIR/.local.clot.pro.helper.plist.XXXXXX") \
     || die "cannot create temporary plist in $DAEMON_DIR"
@@ -290,16 +654,21 @@ if [ -e "$DAEMON_PLIST" ] && [ ! -f "$DAEMON_PLIST" ]; then
 fi
 mv -f "$TMP_PLIST" "$DAEMON_PLIST" || die "cannot install LaunchDaemon plist: $DAEMON_PLIST"
 TMP_PLIST=""
+DEST_PLIST_INSTALLED=1
 plutil -lint "$DAEMON_PLIST" >/dev/null \
     || die "installed LaunchDaemon plist failed plutil -lint"
 
-# --- load the LaunchDaemon when installing to the real root -----------------
-
-if [ "$IS_REAL_ROOT" -eq 1 ]; then
-    launchctl bootout system/local.clot.pro.helper 2>/dev/null || true
-    launchctl bootstrap system "$DAEMON_PLIST" \
-        || die "launchctl bootstrap failed for $DAEMON_PLIST"
+if [ -n "$LAUNCHCTL" ]; then
+    bootstrap_rc=0
+    bootstrap_out=$("$LAUNCHCTL" bootstrap system "$DAEMON_PLIST" 2>&1) || bootstrap_rc=$?
+    if [ "$bootstrap_rc" -ne 0 ]; then
+        printf 'error: launchctl bootstrap failed for %s (exit %s): %s\n' \
+            "$DAEMON_PLIST" "$bootstrap_rc" "$bootstrap_out" >&2
+        die "launchctl bootstrap failed for $DAEMON_PLIST"
+    fi
 fi
+
+COMMITTED=1
 
 printf 'Installed ClotPro app: %s\n' "$DEST_APP"
 printf 'Installed LaunchDaemon plist: %s\n' "$DAEMON_PLIST"

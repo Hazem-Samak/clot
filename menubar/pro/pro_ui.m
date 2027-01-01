@@ -131,6 +131,7 @@ typedef struct {
 } ClotHistorySummary;
 
 static BOOL g_is_pro = NO;
+static BOOL g_helper_is_legacy = NO;
 static ClotProUIActionFn g_action_handler = NULL;
 static ClotProUIScheduleFn g_schedule_handler = NULL;
 static ClotProUIController *g_controller = nil;
@@ -513,6 +514,53 @@ static NSColor *sparkline_color_for_kind(int32_t kind) {
     return [NSColor systemGreenColor];
 }
 
+static void sparkline_compute_axis_bounds(int32_t seriesKind, NSArray<NSNumber *> *points,
+                                          double *outMin, double *outMax) {
+    NSUInteger count = points.count;
+    if (count > (NSUInteger)kHistorySeriesCapacity) {
+        count = (NSUInteger)kHistorySeriesCapacity;
+    }
+    double minValue = 0.0;
+    double maxValue = 0.0;
+    BOOL first = YES;
+    for (NSUInteger i = 0; i < count; i++) {
+        if (!sparkline_point_is_valid(seriesKind, points[i])) continue;
+        double value = sparkline_value_for_kind(seriesKind, points[i]);
+        if (first) {
+            minValue = value;
+            maxValue = value;
+            first = NO;
+        } else {
+            if (value < minValue) minValue = value;
+            if (value > maxValue) maxValue = value;
+        }
+    }
+    if (!first) {
+        if (maxValue - minValue < 0.0001) {
+            maxValue += 1.0;
+            minValue -= 1.0;
+        } else {
+            double pad = (maxValue - minValue) * 0.08;
+            maxValue += pad;
+            minValue -= pad;
+        }
+        if (seriesKind == 0) {
+            if (minValue < 0.0) minValue = 0.0;
+            if (maxValue > 100.0) maxValue = 100.0;
+            if (maxValue - minValue < 1.0) {
+                if (maxValue >= 99.0) {
+                    minValue = 99.0;
+                    maxValue = 100.0;
+                } else {
+                    maxValue = MIN(100.0, minValue + 1.0);
+                }
+            }
+        }
+    }
+    if (outMin != NULL) *outMin = minValue;
+    if (outMax != NULL) *outMax = maxValue;
+}
+
 static void sparkline_append_run(NSBezierPath *path, const NSPoint *pts,
                                  NSUInteger start, NSUInteger end) {
     [path moveToPoint:pts[start]];
@@ -566,39 +614,7 @@ static void sparkline_append_run(NSBezierPath *path, const NSPoint *pts,
     }
     double minValue = 0.0;
     double maxValue = 0.0;
-    BOOL first = YES;
-    for (NSUInteger i = 0; i < count; i++) {
-        if (!sparkline_point_is_valid(self.seriesKind, points[i])) continue;
-        double value = sparkline_value_for_kind(self.seriesKind, points[i]);
-        if (first) {
-            minValue = value;
-            maxValue = value;
-            first = NO;
-        } else {
-            if (value < minValue) minValue = value;
-            if (value > maxValue) maxValue = value;
-        }
-    }
-    if (maxValue - minValue < 0.0001) {
-        maxValue += 1.0;
-        minValue -= 1.0;
-    } else {
-        double pad = (maxValue - minValue) * 0.08;
-        maxValue += pad;
-        minValue -= pad;
-    }
-    if (self.seriesKind == 0) {
-        if (minValue < 0.0) minValue = 0.0;
-        if (maxValue > 100.0) maxValue = 100.0;
-        if (maxValue - minValue < 1.0) {
-            if (maxValue >= 99.0) {
-                minValue = 99.0;
-                maxValue = 100.0;
-            } else {
-                maxValue = MIN(100.0, minValue + 1.0);
-            }
-        }
-    }
+    sparkline_compute_axis_bounds(self.seriesKind, points, &minValue, &maxValue);
 
     NSRect plot = NSMakeRect(34.0, 6.0, MAX(10.0, bounds.size.width - 42.0),
                              MAX(10.0, bounds.size.height - 26.0));
@@ -1256,12 +1272,13 @@ static void refreshPowerFlowUI(void) {
                                            g_hist_summary.adapter_mw / 1000.0];
             g_adapter_value.textColor = g_hist_summary.adapter_mw > 0
                 ? [NSColor systemBlueColor] : [NSColor secondaryLabelColor];
-        } else if (g_tel.system_mw != INT32_MIN) {
+        } else if (g_tel.system_mw != INT32_MIN && g_tel.system_mw >= 0) {
             long long adapter = (long long)g_tel.system_mw;
             if (g_tel.battery_mw != INT32_MIN) {
                 adapter += (long long)g_tel.battery_mw;
             }
             if (adapter < 0) adapter = 0;
+            if (adapter > 300000) adapter = 300000;
             g_adapter_value.stringValue = [NSString stringWithFormat:@"%.1f W", adapter / 1000.0];
             g_adapter_value.textColor = adapter > 0
                 ? [NSColor systemBlueColor] : [NSColor secondaryLabelColor];
@@ -1955,15 +1972,23 @@ static void refreshCapsUI(void) {
 }
 
 static void refreshHelperCardUI(void) {
+    BOOL legacy_enabled = g_helper_is_legacy && g_eng.helper_status == CLOT_UI_HELPER_ENABLED;
     if (g_helper_status_label != nil) {
         g_helper_status_label.stringValue = helper_status_label_text(g_eng.helper_status);
     }
     if (g_helper_detail_label != nil) {
-        g_helper_detail_label.stringValue = helper_detail_text(g_eng.helper_status);
+        g_helper_detail_label.stringValue = legacy_enabled
+            ? @"Running as a local LaunchDaemon. Uninstall with: sudo packaging/uninstall-pro-helper.sh"
+            : helper_detail_text(g_eng.helper_status);
     }
     if (g_helper_primary_button != nil) {
-        g_helper_primary_button.title = helper_action_title_text(g_eng.helper_status);
-        g_helper_primary_button.enabled = g_eng.helper_status != CLOT_UI_HELPER_UNSUPPORTED;
+        if (legacy_enabled) {
+            g_helper_primary_button.title = @"Managed Locally";
+            g_helper_primary_button.enabled = NO;
+        } else {
+            g_helper_primary_button.title = helper_action_title_text(g_eng.helper_status);
+            g_helper_primary_button.enabled = g_eng.helper_status != CLOT_UI_HELPER_UNSUPPORTED;
+        }
     }
     if (g_open_login_items_button != nil) {
         g_open_login_items_button.enabled = g_is_pro;
@@ -3321,6 +3346,7 @@ static void reset_state(void) {
     g_login_feedback_error = NO;
     g_export_feedback_text = @"Local history only";
     g_export_feedback_error = NO;
+    g_helper_is_legacy = NO;
 }
 
 // ---------------------------------------------------------------------------
@@ -3483,10 +3509,16 @@ void clot_pro_ui_teardown(void) {
     g_action_handler = NULL;
     g_schedule_handler = NULL;
     g_schedule_draft_dirty = NO;
+    g_helper_is_legacy = NO;
 }
 
 void clot_pro_ui_set_action_handler(ClotProUIActionFn fn) {
     g_action_handler = fn;
+}
+
+void clot_pro_ui_set_helper_legacy(int32_t is_legacy) {
+    g_helper_is_legacy = is_legacy != 0;
+    refreshHelperCardUI();
 }
 
 void clot_pro_ui_set_schedule_handler(ClotProUIScheduleFn fn) {

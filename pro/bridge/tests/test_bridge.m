@@ -2324,6 +2324,24 @@ static void test_helper_status_resolution(void) {
                   CLOT_PRO_HELPER_STATUS_UNSUPPORTED,
                   CLOT_PRO_HELPER_STATUS_ENABLED),
               CLOT_PRO_HELPER_STATUS_UNSUPPORTED);
+
+    // Legacy LaunchDaemon origin is reported only when the bundle status is
+    // NOT_FOUND and the legacy plist itself is enabled or requires approval.
+    CHECK_INT(clot_pro_is_legacy_helper_status(
+                  CLOT_PRO_HELPER_STATUS_NOT_FOUND,
+                  CLOT_PRO_HELPER_STATUS_ENABLED), 1);
+    CHECK_INT(clot_pro_is_legacy_helper_status(
+                  CLOT_PRO_HELPER_STATUS_NOT_FOUND,
+                  CLOT_PRO_HELPER_STATUS_REQUIRES_APPROVAL), 1);
+    CHECK_INT(clot_pro_is_legacy_helper_status(
+                  CLOT_PRO_HELPER_STATUS_NOT_FOUND,
+                  CLOT_PRO_HELPER_STATUS_NOT_FOUND), 0);
+    CHECK_INT(clot_pro_is_legacy_helper_status(
+                  CLOT_PRO_HELPER_STATUS_ENABLED,
+                  CLOT_PRO_HELPER_STATUS_ENABLED), 0);
+    CHECK_INT(clot_pro_is_legacy_helper_status(
+                  CLOT_PRO_HELPER_STATUS_UNSUPPORTED,
+                  CLOT_PRO_HELPER_STATUS_ENABLED), 0);
 }
 
 int main(void) {

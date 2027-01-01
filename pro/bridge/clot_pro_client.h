@@ -77,6 +77,7 @@ typedef struct {
     int (*helper_register)(void *ctx);
     int (*helper_unregister)(void *ctx);
     uint64_t (*now_ms)(void *ctx);
+    int (*helper_is_legacy)(void *ctx);
 } ClotProTransportOps;
 
 typedef void (*ClotProNotifyFn)(void *ctx, const char *notification);
@@ -95,6 +96,11 @@ int clot_pro_xpc_generation_matches(uint64_t event_gen, uint64_t current_gen);
 // LaunchDaemon status fallback used for local ad-hoc signed builds.
 int clot_pro_resolve_helper_status(int bundle_status, int legacy_status);
 
+// Returns 1 only when the resolved helper status came from the legacy
+// /Library/LaunchDaemons plist because the bundle SMAppService daemon was
+// NOT_FOUND and the legacy plist was ENABLED or REQUIRES_APPROVAL.
+int clot_pro_is_legacy_helper_status(int bundle_status, int legacy_status);
+
 // Converts a raw XPC message dictionary into `out`. Unsupported XPC value
 // types (data, array, dictionary, null, fd, date, uuid, ...) and invalid
 // UTF-8 strings are preserved as [NSNull null] rather than silently omitted,
@@ -103,6 +109,10 @@ void clot_pro_xpc_into_dict(xpc_object_t message, NSMutableDictionary *out);
 
 // C ABI for Blood.
 int32_t clot_pro_helper_status(void);
+// Returns 1 when the active helper is the legacy local LaunchDaemon rather
+// than a bundle SMAppService registration; 0 otherwise or when mocks do not
+// provide the optional helper_is_legacy operation.
+int32_t clot_pro_helper_is_legacy(void);
 int32_t clot_pro_helper_register(void);
 int32_t clot_pro_helper_unregister(void);
 int32_t clot_pro_probe_caps(int32_t *macos_major, int32_t *powerui,
