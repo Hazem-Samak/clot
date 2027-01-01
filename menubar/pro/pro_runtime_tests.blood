@@ -2074,7 +2074,7 @@ test "C3 fallback discharge confirms backend and failed release blocks writes" {
     runtime_note_discharge_released(mut state)
     assert !runtime_pending_release_discharge(state)
     assert state.engine.active_discharge_backend.is_none()
-    assert state.pending_event == clot_engine.EngineEvent.DischargeReleased
+    assert state.pending_event == clot_engine.EngineEvent.None
 }
 
 test "C3a non-SMC discharge writes never own the SMC release latch" {
@@ -2702,7 +2702,7 @@ test "C3c uncertain first GoldenGate discharge survives cancel recovery and fail
     assert state.engine.uncertain_discharge_backend.is_none()
     assert state.engine.active_discharge_backend.is_none()
     assert !runtime_pending_release_discharge(state)
-    assert state.pending_event == clot_engine.EngineEvent.DischargeReleased
+    assert state.pending_event == clot_engine.EngineEvent.None
 
     // Ordinary writes resume after the release is confirmed.
     let resumed = runtime_step(
@@ -6190,4 +6190,206 @@ test "definite SMC refusal retires provisional discharge obligation and fallback
     assert runtime_has_discharge_obligation(pre)
     assert runtime_pending_release_discharge(pre)
     assert state.engine.active_discharge_backend.is_some()
+}
+
+test "Pro discharge obligation refusal restores obligation and write transaction modes" {
+    let settings = clot_pro.pro_settings_default()
+    let state = test_runtime_pro(settings)
+    let obs = test_obs(100u64, 70u8)
+    let step = runtime_step(mut state, obs, test_clock(100u64, 0u8, 0u16))
+    let .Some(charge) = step.pending else { assert false; return }
+    assert charge.intent == clot_engine.ChargeIntent.Charge { target: 80u8 }
+    assert runtime_write_tx_mode(state, charge) == 0i32
+
+    // Simulate begin_tx returning -31 for an ordinary Pro write while a live
+    // discharge obligation exists: restore obligation and latch recovery.
+    assert !runtime_recovery_latched(state)
+    runtime_restore_discharge_obligation(mut state)
+    runtime_note_uncertain_write(mut state)
+    assert runtime_has_discharge_obligation(state)
+    assert runtime_pending_release_discharge(state)
+    assert runtime_recovery_latched(state)
+    assert state.engine.writes_suspended_uncertain
+    assert !runtime_writes_allowed(state)
+    assert state.engine.active_discharge_backend.is_none()
+    assert state.engine.uncertain_discharge_backend
+        == .Some(clot_engine.BackendKind.GoldenGateSMC)
+    assert state.last_write.is_none()
+    assert !state.last_write_ok
+    assert state.last_deferred
+        == .Some(clot_engine.DeferredReason.UncertainWriteRecovery)
+
+    // New vs same-owner SMC discharge transaction modes and non-discharge modes.
+    let disc_state = test_runtime_pro(settings)
+    runtime_apply_action(mut disc_state, UiAction.ToggleDischarge(30u8), 0u64)
+    let dstep = runtime_step(
+        mut disc_state,
+        test_obs(110u64, 90u8),
+        test_clock(110u64, 0u8, 0u16),
+    )
+    let .Some(disc_write) = dstep.pending else { assert false; return }
+    assert disc_write.backend == clot_engine.BackendKind.GoldenGateSMC
+    assert runtime_write_tx_mode(disc_state, disc_write) == 1i32
+    assert runtime_after_write(mut disc_state, disc_write, 0i32).ok
+    assert runtime_write_tx_mode(disc_state, disc_write) == 2i32
+    let hold = PendingWrite {
+        backend: clot_engine.BackendKind.GoldenGateSMC,
+        backend_code: BACKEND_GOLDENGATE,
+        intent: clot_engine.ChargeIntent.Hold {
+            target: .Some(80u8),
+            sailing_lower: .None,
+        },
+        intent_code: INTENT_HOLD,
+        target: 80i32,
+        sailing_lower: 0i32,
+        current_soc: 90i32,
+    }
+    assert runtime_write_tx_mode(disc_state, hold) == 0i32
+    let powerui_disc = PendingWrite {
+        backend: clot_engine.BackendKind.PowerUI,
+        backend_code: BACKEND_POWERUI,
+        intent: clot_engine.ChargeIntent.Discharge { target: 80u8 },
+        intent_code: INTENT_DISCHARGE,
+        target: 80i32,
+        sailing_lower: 0i32,
+        current_soc: 90i32,
+    }
+    assert runtime_write_tx_mode(disc_state, powerui_disc) == 0i32
+}
+
+test "heat protect notification eligibility honors backend and calibration deferral" {
+    let settings = clot_pro.pro_settings_default()
+    settings.notifications_enabled = true
+    settings.notify_mask = clot_pro.PRO_NOTIFY_MASK_ALL
+    settings.heat_protect_enabled = true
+    settings.heat_max_temp_c = 35u8
+    settings.high_temp_alert_c = 38u8
+    settings.heat_hysteresis_s = 60u64
+    settings.charge_limit = 80u8
+
+    // Authorized Pro, PowerUI-only (no helper), 50% SOC charging at 39 C.
+    // PowerUI cannot hold below 80%, so HeatProtect cannot notify and the
+    // everyday HighTempWarning must fire.
+    let powerui_caps = test_pro_caps()
+    powerui_caps.helper_connected = false
+    let powerui_only = runtime_new(
+        clot_engine.Edition.Pro,
+        powerui_caps,
+        settings,
+        test_no_rules(),
+        HELPER_DISCONNECTED,
+    )
+    test_authorize(mut powerui_only)
+    powerui_only.last_mode = clot_engine.ChargeModeState.Charging
+    powerui_only.last_deferred = .None
+    powerui_only.last_obs.external_power = true
+    powerui_only.last_obs.charging = true
+    runtime_evaluate_notification_with_reading(
+        mut powerui_only, 50i32, 3000i32, true, true, false)
+    assert runtime_take_notification(mut powerui_only).is_none()
+    runtime_evaluate_notification_with_reading(
+        mut powerui_only, 50i32, 3900i32, true, true, false)
+    let powerui_alert = match runtime_take_notification(mut powerui_only) {
+        .Some(payload) => payload,
+        .None => { assert false; return },
+    }
+    assert powerui_alert.kind == clot_pro.ProNotificationKind.HighTempWarning
+
+    // Authorized Pro with helper connected but Apple calibration override
+    // deferring HeatProtect must still fire HighTempWarning at 39 C.
+    let deferred = test_runtime_pro(settings)
+    deferred.last_mode = clot_engine.ChargeModeState.Charging
+    deferred.last_deferred = .Some(clot_engine.DeferredReason.AppleCalibrationOverride)
+    deferred.last_obs.external_power = true
+    deferred.last_obs.charging = true
+    deferred.last_obs.apple_calibration_override = true
+    runtime_evaluate_notification_with_reading(
+        mut deferred, 80i32, 3000i32, true, true, false)
+    assert runtime_take_notification(mut deferred).is_none()
+    runtime_evaluate_notification_with_reading(
+        mut deferred, 80i32, 3900i32, true, true, false)
+    let deferred_alert = match runtime_take_notification(mut deferred) {
+        .Some(payload) => payload,
+        .None => { assert false; return },
+    }
+    assert deferred_alert.kind == clot_pro.ProNotificationKind.HighTempWarning
+}
+
+test "same-minute top-up and discharge keeps replacement SMC discharge after release" {
+    let rules: Vec<clot_pro.ProScheduleRule> = [
+        test_rule(0u8, true, 127u8, 8u8, 0u8, clot_pro.ProScheduleAction.StartTopUp),
+        test_rule(1u8, true, 127u8, 8u8, 0u8, clot_pro.ProScheduleAction.StartDischarge(30u8)),
+    ]
+    let state = runtime_new(
+        clot_engine.Edition.Pro,
+        test_pro_caps(),
+        clot_pro.pro_settings_default(),
+        rules,
+        HELPER_ENABLED,
+    )
+    test_authorize(mut state)
+    runtime_apply_action(mut state, UiAction.ToggleDischarge(50u8), 0u64)
+    let first = runtime_step(
+        mut state,
+        test_obs(100u64, 90u8),
+        test_clock(100u64, 0u8, 0u16),
+    )
+    let .Some(old_write) = first.pending else { assert false; return }
+    assert old_write.backend == clot_engine.BackendKind.GoldenGateSMC
+    assert old_write.intent == clot_engine.ChargeIntent.Discharge { target: 50u8 }
+    assert runtime_write_tx_mode(state, old_write) == 1i32
+    assert runtime_after_write(mut state, old_write, 0i32).ok
+    assert state.engine.active_discharge_backend
+        == .Some(clot_engine.BackendKind.GoldenGateSMC)
+
+    // Two same-minute schedule rules fire: Top Up then Discharge to new target.
+    let fired = runtime_step(
+        mut state,
+        test_obs(200u64, 90u8),
+        test_clock(200u64, 0u8, 480u16),
+    )
+    assert fired.fired == 2u64
+    assert fired.release_discharge
+    let .Some(new_write) = fired.pending else { assert false; return }
+    assert new_write.backend == clot_engine.BackendKind.GoldenGateSMC
+    assert new_write.intent == clot_engine.ChargeIntent.Discharge { target: 30u8 }
+    assert state.engine.manual_discharge_target == .Some(30u8)
+
+    // Surface runs the release synchronously before the replacement write.
+    assert runtime_begin_release(mut state, true, true)
+    assert runtime_release_result(mut state, 0i32, true, true)
+    assert !runtime_pending_release_discharge(state)
+    assert state.engine.active_discharge_backend.is_none()
+    assert state.pending_event == clot_engine.EngineEvent.None
+    assert runtime_write_tx_mode(state, new_write) == 1i32
+    assert runtime_begin_write(mut state, new_write, true, true)
+    assert runtime_after_write(mut state, new_write, 0i32).ok
+    assert state.engine.active_discharge_backend
+        == .Some(clot_engine.BackendKind.GoldenGateSMC)
+    assert state.pending_event == clot_engine.EngineEvent.None
+
+    // The next observation must keep the newly confirmed discharge latch.
+    let next = runtime_step(
+        mut state,
+        test_obs(260u64, 90u8),
+        test_clock(260u64, 0u8, 481u16),
+    )
+    assert next.pending.is_none()
+    assert state.engine.active_discharge_backend
+        == .Some(clot_engine.BackendKind.GoldenGateSMC)
+    assert state.pending_event == clot_engine.EngineEvent.None
+
+    // Reaching the new target triggers the release obligation and verified release.
+    let reached = runtime_step(
+        mut state,
+        test_obs(320u64, 30u8),
+        test_clock(320u64, 0u8, 482u16),
+    )
+    assert reached.release_discharge
+    assert runtime_pending_release_discharge(state)
+    assert runtime_begin_release(mut state, true, true)
+    assert runtime_release_result(mut state, 0i32, true, true)
+    assert !runtime_pending_release_discharge(state)
+    assert state.engine.active_discharge_backend.is_none()
+    assert state.pending_event == clot_engine.EngineEvent.None
 }

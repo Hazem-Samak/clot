@@ -6,7 +6,7 @@
 
 // Hardened local storage for Clot Basic / Clot Pro.
 //
-// Two small per-user files live in one private app directory under
+// Small per-user files live in one private app directory under
 // ~/Library/Application Support/<safe-bundle-id>/ (fallback
 // local.clot.menubar.basic or local.clot.menubar.pro):
 //
@@ -17,6 +17,9 @@
 //   recovery.discharge.pending  zero-byte restart-surviving SMC
 //                               discharge-release obligation marker (Pro)
 //   .storage.lock               private 0600 advisory flock lock file
+//   .control.lock               private 0600 kernel-backed transaction lock
+//                               held for the lifetime of a live write
+//                               transaction (kernel-released on crash)
 //
 // The directory is created 0700 (existing directories are never chmod'ed) and
 // opened with O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW. Leaves are
@@ -46,8 +49,19 @@
 #define CLOT_PRO_STORAGE_READ_SYMLINK (-22)
 
 // Checked save refusal when the on-disk entry no longer matches the in-process
-// baseline (changed, replaced, removed, hard-linked, or unexpected entry).
+// baseline (changed, replaced, removed, hard-linked, or unexpected entry), or
+// when another live Clot process owns the control transaction lock.
 #define CLOT_PRO_STORAGE_ERR_CONFLICT (-30)
+
+// Ordinary Pro write refusal because a durable recovery.discharge.pending
+// obligation exists on disk (or a new discharge marker already exists).
+#define CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION (-31)
+
+// Explicit transaction modes for clot_pro_recovery_begin_tx.
+#define CLOT_PRO_TX_ORDINARY 0
+#define CLOT_PRO_TX_DISCHARGE_NEW 1
+#define CLOT_PRO_TX_DISCHARGE_UPDATE 2
+#define CLOT_PRO_TX_DISCHARGE_RELEASE 3
 
 // Test-only seam: when dir is an absolute path, all storage resolves directly
 // under that directory (history.bin and recovery.pending live inside it) so
@@ -59,6 +73,12 @@ void clot_pro_storage_set_test_dir(const char *dir);
 // fail deterministically with EIO. Used by offline storage tests to verify
 // fail-closed marker-clear rollback. Passing 0 restores normal fsync behavior.
 void clot_pro_storage_set_test_fail_dir_fsync(int32_t fail);
+
+// Test-only seam: invoked inside the .storage.lock acquisition path right
+// after openat + metadata validation and before flock, letting offline tests
+// deterministically prove post-flock inode retry without sleep-based timing.
+// Passing NULL restores normal behavior.
+void clot_pro_storage_set_test_lock_hook(void (*hook)(int32_t stage));
 
 // Returns "<app-dir>/history.bin" in a static buffer valid until process exit
 // or the next clot_pro_storage_set_test_dir call. Returns "" (never NULL) when
@@ -111,9 +131,11 @@ int32_t clot_pro_recovery_mark(void);
 // file owned by the app directory owner, unlinks it and fsyncs the parent.
 // Under the storage lock, openat + fstat + fstatat share the same inode before
 // unlinkat. If the post-unlink parent fsync fails the marker is recreated
-// before releasing the lock and failure is returned. Missing app
-// folder/marker returns 0 idempotently; any unsafe or invalid entry returns
-// <0 and is left untouched.
+// before releasing the lock and failure is returned. Also acquires the
+// non-blocking kernel-backed .control.lock unless this process owns the active
+// transaction; if another live process holds it, returns -30 without touching
+// the marker. Missing app folder/marker returns 0 idempotently; any unsafe or
+// invalid entry returns <0 and is left untouched.
 int32_t clot_pro_recovery_clear(void);
 
 // Companion restart-surviving SMC discharge-release obligation marker
@@ -129,28 +151,37 @@ int32_t clot_pro_recovery_discharge_is_pending(void);
 int32_t clot_pro_recovery_discharge_mark(void);
 
 // Verifies and clears recovery.discharge.pending with the same inode-checked,
-// flock-serialized, fsync-rollback semantics as clot_pro_recovery_clear.
+// flock-serialized, fsync-rollback semantics as clot_pro_recovery_clear,
+// including the .control.lock live-transaction refusal (-30).
 int32_t clot_pro_recovery_discharge_clear(void);
 
 // Transaction-owned write-ahead markers for charging writes and discharge
-// releases. begin_tx refuses to join or overwrite an existing recovery.pending
-// marker: it creates recovery.pending exclusively (O_CREAT|O_EXCL|O_NOFOLLOW),
-// fsyncs it and the app directory, and records the inode identity in static
-// per-process transaction state. When with_discharge is non-zero it also
-// creates recovery.discharge.pending exclusively; if newly created it sets
-// *out_provisional_discharge to 1 and records the inode as provisional for
-// this transaction, while an existing valid marker is preserved and reported
-// as 0. Returns 0 on success or <0 on failure (including -30 conflict when a
-// marker already exists or invalid state is found).
-int32_t clot_pro_recovery_begin_tx(int32_t with_discharge, int32_t *out_provisional_discharge);
+// releases. begin_tx first acquires the kernel-backed .control.lock with
+// flock(LOCK_EX|LOCK_NB) and keeps that fd open for the whole transaction
+// (fail immediately with -30 if another live process owns it; a process crash
+// releases it automatically in the kernel). Under the brief .storage.lock it
+// creates recovery.pending exclusively and applies tx_mode:
+//   CLOT_PRO_TX_ORDINARY: refuse with -31 if recovery.discharge.pending exists
+//     (or its lookup fails other than ENOENT).
+//   CLOT_PRO_TX_DISCHARGE_NEW: refuse with -31 if recovery.discharge.pending
+//     already exists; otherwise create it exclusively and report provisional 1.
+//   CLOT_PRO_TX_DISCHARGE_UPDATE: preserve a valid existing discharge marker
+//     (provisional 0) or create one provisionally (provisional 1).
+//   CLOT_PRO_TX_DISCHARGE_RELEASE: same as UPDATE, allowing an existing valid
+//     marker or marking it when absent.
+// Returns 0 on success or <0 on failure (including -30 conflict and -31
+// discharge-obligation refusal). If a later step fails, the control lock fd is
+// closed cleanly before returning.
+int32_t clot_pro_recovery_begin_tx(int32_t tx_mode, int32_t *out_provisional_discharge);
 
-// Ends the current transaction. Only clears recovery.pending (clear_marker) or
-// a transaction-owned provisional recovery.discharge.pending
-// (clear_provisional_discharge) after verifying the on-disk inode still
-// matches the transaction's recorded (st_dev, st_ino) and passes marker
-// validation. Unlinks are followed by an app-directory fsync, restoring the
-// marker and failing closed if the fsync fails. Always clears the in-process
-// transaction state while preserving any unretired on-disk markers.
+// Ends the current transaction. Under the brief .storage.lock it clears
+// recovery.pending (clear_marker) or a transaction-owned provisional
+// recovery.discharge.pending (clear_provisional_discharge) after verifying the
+// on-disk inode still matches the transaction's recorded (st_dev, st_ino) and
+// passes marker validation. Unlinks are followed by an app-directory fsync,
+// restoring the marker and failing closed if the fsync fails. Always clears the
+// in-process transaction state while preserving any unretired on-disk markers,
+// then releases and closes the .control.lock fd.
 int32_t clot_pro_recovery_end_tx(int32_t clear_marker, int32_t clear_provisional_discharge);
 
 #endif

@@ -30,6 +30,16 @@ static int g_checks = 0;
     } \
 } while (0)
 
+static int g_test_lock_hook_fd = -1;
+
+static void test_lock_hook(int32_t stage) {
+    if (stage == 1 && g_test_lock_hook_fd >= 0) {
+        char token = 'H';
+        ssize_t wrote = write(g_test_lock_hook_fd, &token, 1u);
+        (void)wrote;
+    }
+}
+
 static bool join_path(char *out, size_t cap, const char *a, const char *b) {
     int n = snprintf(out, cap, "%s/%s", a, b);
     return n > 0 && (size_t)n < cap;
@@ -486,15 +496,31 @@ static void test_recovery_transaction_discharge_markers(const char *root) {
           "provisional discharge marker cleared after refusal");
 
     // A pre-existing discharge obligation is preserved and never cleared as a
-    // provisional marker.
+    // provisional marker. Ordinary and new-discharge transactions are refused.
     char pre[PATH_MAX];
     CHECK(join_path(pre, sizeof(pre), root, "txpreexisting"), "join txpreexisting");
     clot_pro_storage_set_test_dir(pre);
     CHECK(clot_pro_recovery_discharge_mark() == 0,
           "create pre-existing discharge obligation marker");
     provisional = -1;
-    CHECK(clot_pro_recovery_begin_tx(1, &provisional) == 0,
-          "transaction begins with existing discharge marker");
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_ORDINARY, &provisional) ==
+          CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION,
+          "ordinary transaction refused while discharge obligation exists");
+    CHECK(provisional == 0, "refused ordinary transaction reports no provisional");
+    CHECK(clot_pro_recovery_is_pending() == 0,
+          "refused ordinary transaction leaves no transient marker");
+    provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_DISCHARGE_NEW, &provisional) ==
+          CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION,
+          "new discharge transaction refused while discharge obligation exists");
+    CHECK(provisional == 0, "refused new discharge reports no provisional");
+    CHECK(clot_pro_recovery_is_pending() == 0,
+          "refused new discharge leaves no transient marker");
+    CHECK(clot_pro_recovery_discharge_is_pending() == 1,
+          "refused transactions leave discharge obligation intact");
+    provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_DISCHARGE_UPDATE, &provisional) == 0,
+          "update transaction begins with existing discharge marker");
     CHECK(provisional == 0, "pre-existing discharge marker is not provisional");
     CHECK(clot_pro_recovery_end_tx(1, 0) == 0,
           "transaction clears transient marker preserving existing obligation");
@@ -502,9 +528,10 @@ static void test_recovery_transaction_discharge_markers(const char *root) {
     CHECK(clot_pro_recovery_discharge_is_pending() == 1,
           "pre-existing discharge obligation preserved");
 
-    CHECK(clot_pro_recovery_begin_tx(1, &provisional) == 0,
-          "second transaction begins with existing discharge marker");
-    CHECK(provisional == 0, "pre-existing marker remains non-provisional");
+    provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_DISCHARGE_RELEASE, &provisional) == 0,
+          "release transaction begins with existing discharge marker");
+    CHECK(provisional == 0, "existing marker remains non-provisional for release");
     CHECK(clot_pro_recovery_end_tx(1, 1) < 0,
           "transaction cannot clear a pre-existing discharge obligation as provisional");
     CHECK(clot_pro_recovery_discharge_is_pending() == 1,
@@ -530,6 +557,183 @@ static void test_recovery_transaction_discharge_markers(const char *root) {
           "end_tx fsync failure recreates recovery.pending");
     clot_pro_storage_set_test_fail_dir_fsync(0);
     CHECK(clot_pro_recovery_clear() == 0, "cleanup after end_tx rollback");
+}
+
+static void test_control_lock_live_transaction(const char *root) {
+    char app[PATH_MAX];
+    CHECK(join_path(app, sizeof(app), root, "controllock"), "join controllock");
+    clot_pro_storage_set_test_dir(app);
+    int32_t provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_DISCHARGE_NEW, &provisional) == 0,
+          "live owner begins discharge transaction");
+    CHECK(provisional == 1, "live owner discharge marker provisional");
+    CHECK(clot_pro_recovery_is_pending() == 1, "live owner recovery marker exists");
+    CHECK(clot_pro_recovery_discharge_is_pending() == 1,
+          "live owner discharge marker exists");
+    char lockpath[PATH_MAX];
+    CHECK(join_path(lockpath, sizeof(lockpath), app, ".control.lock"),
+          "join control lock");
+    struct stat st;
+    CHECK(stat(lockpath, &st) == 0 && S_ISREG(st.st_mode) &&
+          (st.st_mode & 0777) == 0600 && st.st_uid == getuid() && st.st_nlink == 1,
+          "control lock is a hardened 0600 regular single-link file");
+
+    int results[2];
+    CHECK(pipe(results) == 0, "create control lock result pipe");
+    pid_t pid = fork();
+    CHECK(pid >= 0, "fork clear contender against live transaction");
+    if (pid == 0) {
+        (void)close(results[0]);
+        int32_t clear_rc = clot_pro_recovery_clear();
+        int32_t discharge_rc = clot_pro_recovery_discharge_clear();
+        int32_t outcome[2] = { clear_rc, discharge_rc };
+        ssize_t wrote = write(results[1], outcome, sizeof(outcome));
+        (void)wrote;
+        (void)close(results[1]);
+        _exit(0);
+    }
+    (void)close(results[1]);
+    int32_t outcome[2] = { 0, 0 };
+    ssize_t got = read(results[0], outcome, sizeof(outcome));
+    (void)got;
+    (void)close(results[0]);
+    int status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
+          WEXITSTATUS(status) == 0, "clear contender exited cleanly");
+    CHECK(outcome[0] == CLOT_PRO_STORAGE_ERR_CONFLICT,
+          "live transaction refuses recovery_clear with -30");
+    CHECK(outcome[1] == CLOT_PRO_STORAGE_ERR_CONFLICT,
+          "live transaction refuses discharge_clear with -30");
+    CHECK(clot_pro_recovery_is_pending() == 1,
+          "live owner recovery marker survives refusal");
+    CHECK(clot_pro_recovery_discharge_is_pending() == 1,
+          "live owner discharge marker survives refusal");
+    CHECK(clot_pro_recovery_end_tx(1, 1) == 0, "live owner ends own transaction");
+    CHECK(clot_pro_recovery_is_pending() == 0 &&
+          clot_pro_recovery_discharge_is_pending() == 0,
+          "owner transaction clears both markers");
+
+    // Simulated crash: owner begins a transaction and exits without end_tx.
+    // The kernel releases its flock, so a surviving process can clear.
+    char crash_app[PATH_MAX];
+    CHECK(join_path(crash_app, sizeof(crash_app), root, "controlcrash"),
+          "join controlcrash");
+    clot_pro_storage_set_test_dir(crash_app);
+    int ready[2];
+    CHECK(pipe(ready) == 0, "create crash ready pipe");
+    pid = fork();
+    CHECK(pid >= 0, "fork crashing owner");
+    if (pid == 0) {
+        (void)close(ready[0]);
+        int32_t child_provisional = -1;
+        int32_t begin_rc = clot_pro_recovery_begin_tx(
+            CLOT_PRO_TX_DISCHARGE_NEW, &child_provisional);
+        ssize_t wrote = write(ready[1], &begin_rc, sizeof(begin_rc));
+        (void)wrote;
+        (void)close(ready[1]);
+        _exit(0);
+    }
+    (void)close(ready[1]);
+    int32_t begin_rc = -999;
+    ssize_t got_begin = read(ready[0], &begin_rc, sizeof(begin_rc));
+    (void)got_begin;
+    (void)close(ready[0]);
+    status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
+          WEXITSTATUS(status) == 0, "crashing owner exited");
+    CHECK(begin_rc == 0, "crashing owner began transaction");
+    CHECK(clot_pro_recovery_is_pending() == 1, "crash leaves recovery marker pending");
+    CHECK(clot_pro_recovery_discharge_is_pending() == 1,
+          "crash leaves discharge marker pending");
+    CHECK(clot_pro_recovery_clear() == 0,
+          "surviving process acquires control lock and clears after crash");
+    CHECK(clot_pro_recovery_discharge_clear() == 0,
+          "surviving process clears discharge marker after crash");
+    CHECK(clot_pro_recovery_is_pending() == 0 &&
+          clot_pro_recovery_discharge_is_pending() == 0,
+          "markers absent after crash recovery clear");
+}
+
+static void test_discharge_obligation_refusal_race(const char *root) {
+    // Both processes predate the discharge marker: the contender is forked
+    // before Process A completes its SMC discharge write.
+    char app[PATH_MAX];
+    CHECK(join_path(app, sizeof(app), root, "dischargerace"),
+          "join dischargerace");
+    clot_pro_storage_set_test_dir(app);
+    int go[2];
+    int result[2];
+    CHECK(pipe(go) == 0, "create discharge race go pipe");
+    CHECK(pipe(result) == 0, "create discharge race result pipe");
+    pid_t pid = fork();
+    CHECK(pid >= 0, "fork discharge race contender");
+    if (pid == 0) {
+        (void)close(go[1]);
+        (void)close(result[0]);
+        char token = 0;
+        ssize_t got_token = read(go[0], &token, 1u);
+        (void)got_token;
+        int32_t ordinary_provisional = -1;
+        int32_t ordinary_rc = clot_pro_recovery_begin_tx(
+            CLOT_PRO_TX_ORDINARY, &ordinary_provisional);
+        int32_t new_provisional = -1;
+        int32_t new_rc = clot_pro_recovery_begin_tx(
+            CLOT_PRO_TX_DISCHARGE_NEW, &new_provisional);
+        int32_t outcome[6] = {
+            ordinary_rc,
+            ordinary_provisional,
+            new_rc,
+            new_provisional,
+            clot_pro_recovery_is_pending(),
+            clot_pro_recovery_discharge_is_pending(),
+        };
+        ssize_t wrote = write(result[1], outcome, sizeof(outcome));
+        (void)wrote;
+        (void)close(go[0]);
+        (void)close(result[1]);
+        _exit(0);
+    }
+    (void)close(go[0]);
+    (void)close(result[1]);
+
+    // Process A completes an SMC discharge write and leaves the durable
+    // discharge obligation marker on disk.
+    int32_t provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_DISCHARGE_NEW, &provisional) == 0,
+          "process A begins new discharge transaction");
+    CHECK(provisional == 1, "process A discharge marker provisional");
+    CHECK(clot_pro_recovery_end_tx(1, 0) == 0,
+          "process A finishes discharge write leaving obligation marker");
+    CHECK(clot_pro_recovery_is_pending() == 0,
+          "process A clears transient recovery marker");
+    CHECK(clot_pro_recovery_discharge_is_pending() == 1,
+          "process A leaves discharge obligation marker");
+
+    char token = 1;
+    ssize_t sent = write(go[1], &token, 1u);
+    (void)sent;
+    (void)close(go[1]);
+    int32_t outcome[6] = { 0, 0, 0, 0, 0, 0 };
+    ssize_t got = read(result[0], outcome, sizeof(outcome));
+    (void)got;
+    (void)close(result[0]);
+    int status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
+          WEXITSTATUS(status) == 0, "discharge race contender exited cleanly");
+    CHECK(outcome[0] == CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION,
+          "ordinary PowerUI write refused with -31 by durable obligation");
+    CHECK(outcome[1] == 0, "refused ordinary write reports no provisional");
+    CHECK(outcome[2] == CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION,
+          "new SMC discharge refused with -31 while obligation exists");
+    CHECK(outcome[3] == 0, "refused new discharge reports no provisional");
+    CHECK(outcome[4] == 0, "refused transactions leave no transient marker");
+    CHECK(outcome[5] == 1, "discharge obligation remains intact");
+    CHECK(clot_pro_recovery_discharge_is_pending() == 1,
+          "parent still sees intact discharge obligation");
+    CHECK(clot_pro_recovery_discharge_clear() == 0,
+          "cleanup clears discharge obligation after race");
+    CHECK(clot_pro_recovery_is_pending() == 0,
+          "cleanup leaves no transient marker");
 }
 
 static void test_storage_lock_hardening(const char *root) {
@@ -576,67 +780,83 @@ static void test_storage_lock_hardening(const char *root) {
 
     // Replacing the named lock entry while another process holds the opened
     // inode forces the post-flock identity check to retry against the new inode.
+    // A test-only hook fires deterministically right before flock (no sleeps).
     char race_app[PATH_MAX];
     CHECK(join_path(race_app, sizeof(race_app), root, "lockrace"), "join lockrace");
     CHECK(mkdir(race_app, 0700) == 0, "create lockrace dir");
     clot_pro_storage_set_test_dir(race_app);
     char race_lock[PATH_MAX];
     char race_new[PATH_MAX];
+    char race_marker[PATH_MAX];
     CHECK(join_path(race_lock, sizeof(race_lock), race_app, ".storage.lock"),
           "join lockrace lock");
     CHECK(join_path(race_new, sizeof(race_new), race_app, "replacement.lock"),
           "join lockrace replacement");
+    CHECK(join_path(race_marker, sizeof(race_marker), race_app, "recovery.pending"),
+          "join lockrace marker");
     int old_fd = open(race_lock, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     CHECK(old_fd >= 0, "create original lock file");
     if (old_fd < 0) return;
     CHECK(fchmod(old_fd, 0600) == 0, "original lock mode 0600");
     CHECK(flock(old_fd, LOCK_EX) == 0, "hold original lock file flock");
-    int ready[2];
-    int child_result[2];
-    CHECK(pipe(ready) == 0, "create lock ready pipe");
-    CHECK(pipe(child_result) == 0, "create lock result pipe");
+    int hook_pipe[2];
+    int result_pipe[2];
+    CHECK(pipe(hook_pipe) == 0, "create lock hook pipe");
+    CHECK(pipe(result_pipe) == 0, "create lock result pipe");
     pid_t pid = fork();
     CHECK(pid >= 0, "fork lock replacement contender");
     if (pid == 0) {
         (void)close(old_fd);
-        (void)close(ready[0]);
-        (void)close(child_result[0]);
-        char token = 1;
-        ssize_t wrote = write(ready[1], &token, 1u);
+        (void)close(hook_pipe[0]);
+        (void)close(result_pipe[0]);
+        g_test_lock_hook_fd = hook_pipe[1];
+        clot_pro_storage_set_test_lock_hook(test_lock_hook);
+        int32_t mark_rc = clot_pro_recovery_mark();
+        ssize_t wrote = write(result_pipe[1], &mark_rc, sizeof(mark_rc));
         (void)wrote;
-        int32_t child_provisional = -1;
-        int32_t begin_rc = clot_pro_recovery_begin_tx(0, &child_provisional);
-        wrote = write(child_result[1], &begin_rc, sizeof(begin_rc));
-        (void)wrote;
-        (void)close(ready[1]);
-        (void)close(child_result[1]);
+        (void)close(hook_pipe[1]);
+        (void)close(result_pipe[1]);
         _exit(0);
     }
-    (void)close(ready[1]);
-    (void)close(child_result[1]);
-    char ready_token = 0;
-    ssize_t ready_got = read(ready[0], &ready_token, 1u);
-    (void)ready_got;
-    (void)close(ready[0]);
-    usleep(150000);
+    (void)close(hook_pipe[1]);
+    (void)close(result_pipe[1]);
+    char token = 0;
+    ssize_t got_token = read(hook_pipe[0], &token, 1u);
+    CHECK(got_token == 1 && token == 'H',
+          "child reached pre-flock hook after opening original lock inode");
+
     int new_fd = open(race_new, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     CHECK(new_fd >= 0, "create replacement lock file");
     if (new_fd >= 0) {
         CHECK(fchmod(new_fd, 0600) == 0, "replacement lock mode 0600");
-        CHECK(close(new_fd) == 0, "close replacement lock file");
+        CHECK(flock(new_fd, LOCK_EX) == 0, "hold replacement lock flock");
         CHECK(rename(race_new, race_lock) == 0,
               "atomically replace named storage lock inode");
     }
     CHECK(flock(old_fd, LOCK_UN) == 0, "release original lock flock");
     CHECK(close(old_fd) == 0, "close original lock fd");
-    int32_t child_begin = -999;
-    ssize_t got = read(child_result[0], &child_begin, sizeof(child_begin));
-    (void)got;
-    (void)close(child_result[0]);
+
+    char retry_token = 0;
+    ssize_t got_retry = read(hook_pipe[0], &retry_token, 1u);
+    CHECK(got_retry == 1 && retry_token == 'H',
+          "child retried after post-flock inode mismatch");
+    struct stat marker_st;
+    CHECK(lstat(race_marker, &marker_st) != 0 && errno == ENOENT,
+          "marker absent while child blocks on replacement lock");
+    if (new_fd >= 0) {
+        CHECK(flock(new_fd, LOCK_UN) == 0, "release replacement lock flock");
+        CHECK(close(new_fd) == 0, "close replacement lock fd");
+    }
+    (void)close(hook_pipe[0]);
+
+    int32_t child_mark = -999;
+    ssize_t got_mark = read(result_pipe[0], &child_mark, sizeof(child_mark));
+    (void)got_mark;
+    (void)close(result_pipe[0]);
     int status = 0;
     CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
           WEXITSTATUS(status) == 0, "lock replacement contender exited cleanly");
-    CHECK(child_begin == 0,
+    CHECK(child_mark == 0,
           "post-flock identity mismatch retries and locks replacement inode");
     CHECK(clot_pro_recovery_is_pending() == 1,
           "transaction marker created after lock replacement retry");
@@ -658,8 +878,10 @@ static void test_history_existing_concurrent_race(const char *root) {
     CHECK(clot_pro_history_read_detailed(path, buf, sizeof(buf)) == baseline_len,
           "histrace seed read establishes shared baseline");
 
+    int ready[2];
     int go[2];
     int result[2];
+    CHECK(pipe(ready) == 0, "create histrace ready pipe");
     CHECK(pipe(go) == 0, "create histrace go pipe");
     CHECK(pipe(result) == 0, "create histrace result pipe");
     const uint8_t parent_payload[] = "parent-existing-winner";
@@ -669,11 +891,15 @@ static void test_history_existing_concurrent_race(const char *root) {
     pid_t pid = fork();
     CHECK(pid >= 0, "fork existing history contender");
     if (pid == 0) {
+        (void)close(ready[0]);
         (void)close(go[1]);
         (void)close(result[0]);
         uint8_t child_buf[128];
         int64_t child_read = clot_pro_history_read_detailed(path, child_buf,
                                                             sizeof(child_buf));
+        ssize_t ready_wrote = write(ready[1], &child_read, sizeof(child_read));
+        (void)ready_wrote;
+        (void)close(ready[1]);
         char token = 0;
         ssize_t got_token = read(go[0], &token, 1u);
         (void)got_token;
@@ -686,8 +912,15 @@ static void test_history_existing_concurrent_race(const char *root) {
         (void)close(result[1]);
         _exit(0);
     }
+    (void)close(ready[1]);
     (void)close(go[0]);
     (void)close(result[1]);
+    int64_t child_baseline = -999;
+    ssize_t ready_read = read(ready[0], &child_baseline, sizeof(child_baseline));
+    (void)ready_read;
+    (void)close(ready[0]);
+    CHECK(child_baseline == baseline_len,
+          "child establishes shared pre-race baseline before go signal");
     char token = 1;
     ssize_t sent = write(go[1], &token, 1u);
     (void)sent;
@@ -890,6 +1123,8 @@ int main(void) {
         test_recovery_clear_fsync_rollback(root);
         test_recovery_transaction_ownership(root);
         test_recovery_transaction_discharge_markers(root);
+        test_control_lock_live_transaction(root);
+        test_discharge_obligation_refusal_race(root);
         test_storage_lock_hardening(root);
         test_history_existing_concurrent_race(root);
         test_concurrent_writers_serialized(root);

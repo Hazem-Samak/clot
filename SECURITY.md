@@ -39,6 +39,7 @@ Under `~/Library/Application Support/local.clot.menubar.basic/` or
 | `recovery.pending` | Zero-byte marker for a potentially interrupted charge write or mismatch. Survives relaunch and Clear History until recovery is acknowledged. |
 | `recovery.discharge.pending` | Clot Pro zero-byte marker for an unresolved SMC discharge-release obligation. Survives relaunch and Clear History until a verified helper release clears it. |
 | `.storage.lock` | Private 0600 advisory `flock` file serializing cooperating Clot writers. Contains no telemetry and remains between runs. |
+| `.control.lock` | Private 0600 kernel-backed advisory `flock` transaction lock held for the lifetime of a live write transaction and released automatically by the kernel if the process crashes. Prevents another process from clearing live recovery markers. Contains no telemetry and remains between runs. |
 
 History uses a private directory and files (0700/0600) with checked atomic
 saves. The decoder rejects unsupported or damaged inputs. An unsafe path,

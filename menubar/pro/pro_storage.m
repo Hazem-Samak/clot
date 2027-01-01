@@ -40,11 +40,14 @@ static const char kHistoryName[] = "history.bin";
 static const char kRecoveryName[] = "recovery.pending";
 static const char kRecoveryDischargeName[] = "recovery.discharge.pending";
 static const char kStorageLockName[] = ".storage.lock";
+static const char kControlLockName[] = ".control.lock";
 
-// Optional test seams: absolute app directory and injected dir-fsync failure.
+// Optional test seams: absolute app directory, injected dir-fsync failure and
+// a pre-flock hook used by deterministic lock-replacement tests.
 static char g_test_dir[PATH_MAX];
 static bool g_test_dir_set = false;
 static int32_t g_test_fail_dir_fsync = 0;
+static void (*g_test_lock_hook)(int32_t stage) = NULL;
 
 static char g_history_path[PATH_MAX];
 static bool g_history_path_resolved = false;
@@ -76,6 +79,11 @@ typedef struct {
 } StorageTransaction;
 
 static StorageTransaction g_tx;
+
+// Kernel-backed live transaction lock (.control.lock) owned by this process
+// for the whole duration of g_tx. Released only after marker cleanup; the
+// kernel releases it automatically if the process crashes mid-transaction.
+static int g_tx_control_lock_fd = -1;
 
 typedef struct {
     char parent[PATH_MAX];
@@ -239,6 +247,10 @@ void clot_pro_storage_set_test_fail_dir_fsync(int32_t fail) {
     g_test_fail_dir_fsync = fail;
 }
 
+void clot_pro_storage_set_test_lock_hook(void (*hook)(int32_t stage)) {
+    g_test_lock_hook = hook;
+}
+
 static int storage_fsync_dir(int fd) {
     if (g_test_fail_dir_fsync != 0) {
         errno = EIO;
@@ -251,6 +263,13 @@ void clot_pro_storage_set_test_dir(const char *dir) {
     g_history_path_resolved = false;
     g_history_path[0] = '\0';
     storage_track_reset();
+    if (g_tx_control_lock_fd >= 0) {
+        if (g_tx.active && g_tx.owner_pid == getpid()) {
+            (void)flock(g_tx_control_lock_fd, LOCK_UN);
+        }
+        (void)close(g_tx_control_lock_fd);
+        g_tx_control_lock_fd = -1;
+    }
     memset(&g_tx, 0, sizeof(g_tx));
     if (dir == NULL || dir[0] != '/') {
         g_test_dir_set = false;
@@ -347,21 +366,23 @@ static int storage_open_app_directory(const char *appdir, bool create) {
     return open(appdir, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
 }
 
-// Serialize cooperating Clot writers with an exclusive advisory flock on the
-// private .storage.lock entry inside the hardened app directory. New lock files
-// are created exclusively and set to 0600; existing entries are validated
-// before any permission change and must already be private, regular,
-// single-linked and owned by the app-directory owner. After flock succeeds the
-// named entry is verified to still match the opened inode, retrying a bounded
-// number of times when a concurrent replacement raced the lock. Returns the
-// locked fd or -1.
-static int storage_acquire_lock(int dirfd) {
-    if (dirfd < 0) return -1;
+// Serialize cooperating Clot writers with an exclusive advisory flock on a
+// private lock entry inside the hardened app directory (.storage.lock for
+// brief file operations, .control.lock for the lifetime of a live write
+// transaction). New lock files are created exclusively and set to 0600;
+// existing entries are validated before any permission change and must already
+// be private, regular, single-linked and owned by the app-directory owner.
+// After flock succeeds the named entry is verified to still match the opened
+// inode, retrying a bounded number of times when a concurrent replacement
+// raced the lock. Returns the locked fd or -1 (errno preserved).
+static int storage_acquire_lock_named(int dirfd, const char *name,
+                                      bool nonblocking, bool use_hook) {
+    if (dirfd < 0 || name == NULL) return -1;
     struct stat parent;
     if (fstat(dirfd, &parent) != 0) return -1;
     for (unsigned attempt = 0; attempt < 4u; attempt++) {
         int fd = -1;
-        fd = openat(dirfd, kStorageLockName,
+        fd = openat(dirfd, name,
                     O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
         if (fd >= 0) {
             if (fchmod(fd, 0600) != 0) {
@@ -369,7 +390,7 @@ static int storage_acquire_lock(int dirfd) {
                 return -1;
             }
         } else if (errno == EEXIST) {
-            fd = openat(dirfd, kStorageLockName,
+            fd = openat(dirfd, name,
                         O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
             if (fd < 0) {
                 if (errno == ENOENT || errno == EINTR) continue;
@@ -393,20 +414,28 @@ static int storage_acquire_lock(int dirfd) {
             errno = EPERM;
             return -1;
         }
-        // Clear O_NONBLOCK after metadata validation so flock waits for the
-        // cooperating writer instead of failing immediately with EWOULDBLOCK.
-        int flags = fcntl(fd, F_GETFL);
-        if (flags < 0 || fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) != 0) {
-            (void)close(fd);
-            return -1;
+        if (use_hook && g_test_lock_hook != NULL) {
+            g_test_lock_hook(1);
         }
-        while (flock(fd, LOCK_EX) != 0) {
+        if (!nonblocking) {
+            // Clear O_NONBLOCK after metadata validation so flock waits for
+            // the cooperating writer instead of failing with EWOULDBLOCK.
+            int flags = fcntl(fd, F_GETFL);
+            if (flags < 0 || fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) != 0) {
+                (void)close(fd);
+                return -1;
+            }
+        }
+        int operation = LOCK_EX | (nonblocking ? LOCK_NB : 0);
+        while (flock(fd, operation) != 0) {
             if (errno == EINTR) continue;
+            int flock_error = errno;
             (void)close(fd);
+            errno = flock_error;
             return -1;
         }
         struct stat named;
-        if (fstatat(dirfd, kStorageLockName, &named, AT_SYMLINK_NOFOLLOW) != 0 ||
+        if (fstatat(dirfd, name, &named, AT_SYMLINK_NOFOLLOW) != 0 ||
             !S_ISREG(named.st_mode) ||
             named.st_dev != status.st_dev ||
             named.st_ino != status.st_ino ||
@@ -421,6 +450,14 @@ static int storage_acquire_lock(int dirfd) {
     }
     errno = EPERM;
     return -1;
+}
+
+static int storage_acquire_lock(int dirfd) {
+    return storage_acquire_lock_named(dirfd, kStorageLockName, false, true);
+}
+
+static int storage_acquire_control_lock(int dirfd) {
+    return storage_acquire_lock_named(dirfd, kControlLockName, true, false);
 }
 
 static void storage_release_lock(int lockfd) {
@@ -971,65 +1008,116 @@ static bool storage_tx_marker_matches(int dirfd, const char *name,
     return storage_marker_valid(dirfd, &named);
 }
 
-int32_t clot_pro_recovery_begin_tx(int32_t with_discharge,
+static int32_t storage_require_discharge_absent(int dirfd) {
+    struct stat existing;
+    if (fstatat(dirfd, kRecoveryDischargeName, &existing, AT_SYMLINK_NOFOLLOW) == 0) {
+        return CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION;
+    }
+    if (errno != ENOENT) return CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION;
+    return CLOT_PRO_STORAGE_OK;
+}
+
+int32_t clot_pro_recovery_begin_tx(int32_t tx_mode,
                                    int32_t *out_provisional_discharge) {
     if (out_provisional_discharge != NULL) *out_provisional_discharge = 0;
+    if (tx_mode < CLOT_PRO_TX_ORDINARY || tx_mode > CLOT_PRO_TX_DISCHARGE_RELEASE) {
+        return CLOT_PRO_STORAGE_ERR_ARGUMENT;
+    }
     char appdir[PATH_MAX];
     if (!storage_resolve_app_dir(appdir, sizeof(appdir))) return -1;
     int dirfd = storage_open_app_directory(appdir, true);
     if (dirfd < 0) return -6;
-    int lockfd = storage_acquire_lock(dirfd);
-    if (lockfd < 0) {
+
+    if (g_tx.active && g_tx.owner_pid == getpid()) {
         (void)close(dirfd);
-        return -7;
+        return CLOT_PRO_STORAGE_ERR_CONFLICT;
+    }
+    if (g_tx.active) {
+        // A forked child inherits static state and the parent's open lock fd.
+        // Close only the child's duplicate (never LOCK_UN) so the parent's
+        // flock stays held, then start from clean state.
+        if (g_tx_control_lock_fd >= 0) {
+            (void)close(g_tx_control_lock_fd);
+        }
+        g_tx_control_lock_fd = -1;
+        memset(&g_tx, 0, sizeof(g_tx));
+    } else if (g_tx_control_lock_fd >= 0) {
+        (void)close(g_tx_control_lock_fd);
+        g_tx_control_lock_fd = -1;
     }
 
-    int32_t result = -7;
+    int control_fd = storage_acquire_control_lock(dirfd);
+    if (control_fd < 0) {
+        int lock_error = errno;
+        (void)close(dirfd);
+        return (lock_error == EWOULDBLOCK || lock_error == EAGAIN)
+            ? CLOT_PRO_STORAGE_ERR_CONFLICT
+            : CLOT_PRO_STORAGE_ERR_WRITE;
+    }
+    int lockfd = storage_acquire_lock(dirfd);
+    if (lockfd < 0) {
+        storage_release_lock(control_fd);
+        (void)close(dirfd);
+        return CLOT_PRO_STORAGE_ERR_WRITE;
+    }
+
+    int32_t result = CLOT_PRO_STORAGE_ERR_WRITE;
     struct stat marker;
     memset(&marker, 0, sizeof(marker));
     bool provisional = false;
+    bool create_provisional_discharge = false;
     struct stat discharge;
     memset(&discharge, 0, sizeof(discharge));
 
-    if (g_tx.active && g_tx.owner_pid == getpid()) {
-        result = CLOT_PRO_STORAGE_ERR_CONFLICT;
-        goto done;
-    }
-    if (g_tx.active) {
-        // A forked child inherits static state; it never owns the parent's
-        // in-process transaction.
-        memset(&g_tx, 0, sizeof(g_tx));
+    if (tx_mode == CLOT_PRO_TX_ORDINARY || tx_mode == CLOT_PRO_TX_DISCHARGE_NEW) {
+        result = storage_require_discharge_absent(dirfd);
+        if (result != CLOT_PRO_STORAGE_OK) goto done;
+    } else {
+        struct stat existing;
+        if (fstatat(dirfd, kRecoveryDischargeName, &existing,
+                    AT_SYMLINK_NOFOLLOW) == 0) {
+            if (!storage_marker_valid(dirfd, &existing)) {
+                result = CLOT_PRO_STORAGE_ERR_WRITE;
+                goto done;
+            }
+            provisional = false;
+        } else if (errno == ENOENT) {
+            provisional = true;
+            create_provisional_discharge = true;
+        } else {
+            result = CLOT_PRO_STORAGE_ERR_WRITE;
+            goto done;
+        }
     }
 
     result = storage_tx_create_marker(dirfd, kRecoveryName, &marker);
     if (result != CLOT_PRO_STORAGE_OK) goto done;
 
-    if (with_discharge != 0) {
+    if (tx_mode == CLOT_PRO_TX_DISCHARGE_NEW) {
         int32_t discharge_result =
             storage_tx_create_marker(dirfd, kRecoveryDischargeName, &discharge);
         if (discharge_result == CLOT_PRO_STORAGE_OK) {
             provisional = true;
-        } else if (discharge_result == CLOT_PRO_STORAGE_ERR_CONFLICT) {
-            // An existing discharge obligation is preserved for this
-            // transaction, but only when it is a valid hardened marker.
-            struct stat existing;
-            if (fstatat(dirfd, kRecoveryDischargeName, &existing,
-                        AT_SYMLINK_NOFOLLOW) != 0 ||
-                !storage_marker_valid(dirfd, &existing)) {
-                storage_tx_unlink_owned(dirfd, kRecoveryName, &marker);
-                result = -7;
-                goto done;
-            }
-            provisional = false;
         } else {
+            storage_tx_unlink_owned(dirfd, kRecoveryName, &marker);
+            result = discharge_result == CLOT_PRO_STORAGE_ERR_CONFLICT
+                ? CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION : discharge_result;
+            goto done;
+        }
+    } else if (create_provisional_discharge) {
+        int32_t discharge_result =
+            storage_tx_create_marker(dirfd, kRecoveryDischargeName, &discharge);
+        if (discharge_result != CLOT_PRO_STORAGE_OK) {
             storage_tx_unlink_owned(dirfd, kRecoveryName, &marker);
             result = discharge_result;
             goto done;
         }
+        provisional = true;
     }
 
     g_tx.active = true;
     g_tx.owner_pid = getpid();
+    g_tx_control_lock_fd = control_fd;
     g_tx.marker = marker;
     g_tx.provisional_discharge = provisional;
     if (provisional) {
@@ -1041,36 +1129,48 @@ int32_t clot_pro_recovery_begin_tx(int32_t with_discharge,
         *out_provisional_discharge = provisional ? 1 : 0;
     }
     result = CLOT_PRO_STORAGE_OK;
+    control_fd = -1;
 
  done:
     storage_release_lock(lockfd);
+    if (control_fd >= 0) {
+        storage_release_lock(control_fd);
+    }
     (void)close(dirfd);
     return result;
 }
 
 int32_t clot_pro_recovery_end_tx(int32_t clear_marker,
                                  int32_t clear_provisional_discharge) {
+    bool owned = g_tx.active && g_tx.owner_pid == getpid();
+    int control_fd = -1;
+    int inherited_fd = -1;
+    if (owned) {
+        control_fd = g_tx_control_lock_fd;
+    } else if (g_tx.active && g_tx_control_lock_fd >= 0) {
+        inherited_fd = g_tx_control_lock_fd;
+    }
+    int32_t result = CLOT_PRO_STORAGE_OK;
+    int dirfd = -1;
+    int lockfd = -1;
     char appdir[PATH_MAX];
     if (!storage_resolve_app_dir(appdir, sizeof(appdir))) {
-        memset(&g_tx, 0, sizeof(g_tx));
-        return -1;
+        result = -1;
+        goto cleanup;
     }
-    int dirfd = storage_open_app_directory(appdir, false);
+    dirfd = storage_open_app_directory(appdir, false);
     if (dirfd < 0) {
         bool requested = clear_marker != 0 || clear_provisional_discharge != 0;
-        memset(&g_tx, 0, sizeof(g_tx));
-        if (errno == ENOENT && !requested) return 0;
-        return -9;
+        result = (errno == ENOENT && !requested) ? 0 : -9;
+        goto cleanup;
     }
-    int lockfd = storage_acquire_lock(dirfd);
+    lockfd = storage_acquire_lock(dirfd);
     if (lockfd < 0) {
-        memset(&g_tx, 0, sizeof(g_tx));
-        (void)close(dirfd);
-        return -9;
+        result = -9;
+        goto cleanup;
     }
 
-    int32_t result = CLOT_PRO_STORAGE_OK;
-    bool active = g_tx.active && g_tx.owner_pid == getpid();
+    bool active = owned;
     bool owns_marker = false;
     bool owns_discharge = false;
 
@@ -1078,7 +1178,7 @@ int32_t clot_pro_recovery_end_tx(int32_t clear_marker,
         if (!active ||
             !storage_tx_marker_matches(dirfd, kRecoveryName, &g_tx.marker)) {
             result = CLOT_PRO_STORAGE_ERR_CONFLICT;
-            goto done;
+            goto done_locked;
         }
         owns_marker = true;
     }
@@ -1087,7 +1187,7 @@ int32_t clot_pro_recovery_end_tx(int32_t clear_marker,
             !storage_tx_marker_matches(dirfd, kRecoveryDischargeName,
                                        &g_tx.discharge)) {
             result = CLOT_PRO_STORAGE_ERR_CONFLICT;
-            goto done;
+            goto done_locked;
         }
         owns_discharge = true;
     }
@@ -1095,36 +1195,43 @@ int32_t clot_pro_recovery_end_tx(int32_t clear_marker,
     if (owns_discharge) {
         if (unlinkat(dirfd, kRecoveryDischargeName, 0) != 0 && errno != ENOENT) {
             result = -9;
-            goto done;
+            goto done_locked;
         }
         if (storage_fsync_dir(dirfd) != 0) {
             if (!storage_marker_restore_named(dirfd, kRecoveryDischargeName)) {
                 result = -9;
-                goto done;
+                goto done_locked;
             }
             result = -9;
-            goto done;
+            goto done_locked;
         }
     }
     if (owns_marker) {
         if (unlinkat(dirfd, kRecoveryName, 0) != 0 && errno != ENOENT) {
             result = -9;
-            goto done;
+            goto done_locked;
         }
         if (storage_fsync_dir(dirfd) != 0) {
             if (!storage_marker_restore_named(dirfd, kRecoveryName)) {
                 result = -9;
-                goto done;
+                goto done_locked;
             }
             result = -9;
-            goto done;
+            goto done_locked;
         }
     }
 
- done:
-    memset(&g_tx, 0, sizeof(g_tx));
+ done_locked:
     storage_release_lock(lockfd);
-    (void)close(dirfd);
+ cleanup:
+    if (dirfd >= 0) (void)close(dirfd);
+    memset(&g_tx, 0, sizeof(g_tx));
+    g_tx_control_lock_fd = -1;
+    if (control_fd >= 0) {
+        storage_release_lock(control_fd);
+    } else if (inherited_fd >= 0) {
+        (void)close(inherited_fd);
+    }
     return result;
 }
 
@@ -1142,6 +1249,25 @@ int32_t clot_pro_recovery_mark(void) {
     return result;
 }
 
+static int32_t storage_marker_clear_guarded(int dirfd, const char *name) {
+    bool owns_tx = g_tx.active && g_tx.owner_pid == getpid() &&
+        g_tx_control_lock_fd >= 0;
+    int control_fd = -1;
+    if (!owns_tx) {
+        control_fd = storage_acquire_control_lock(dirfd);
+        if (control_fd < 0) {
+            int lock_error = errno;
+            return (lock_error == EWOULDBLOCK || lock_error == EAGAIN)
+                ? CLOT_PRO_STORAGE_ERR_CONFLICT : -9;
+        }
+    }
+    int32_t result = storage_marker_clear_named(dirfd, name);
+    if (control_fd >= 0) {
+        storage_release_lock(control_fd);
+    }
+    return result;
+}
+
 int32_t clot_pro_recovery_clear(void) {
     char appdir[PATH_MAX];
     if (!storage_resolve_app_dir(appdir, sizeof(appdir))) return -1;
@@ -1149,7 +1275,7 @@ int32_t clot_pro_recovery_clear(void) {
     if (dirfd < 0) {
         return errno == ENOENT ? 0 : -9;
     }
-    int32_t result = storage_marker_clear_named(dirfd, kRecoveryName);
+    int32_t result = storage_marker_clear_guarded(dirfd, kRecoveryName);
     (void)close(dirfd);
     return result;
 }
@@ -1175,7 +1301,7 @@ int32_t clot_pro_recovery_discharge_clear(void) {
     if (dirfd < 0) {
         return errno == ENOENT ? 0 : -9;
     }
-    int32_t result = storage_marker_clear_named(dirfd, kRecoveryDischargeName);
+    int32_t result = storage_marker_clear_guarded(dirfd, kRecoveryDischargeName);
     (void)close(dirfd);
     return result;
 }

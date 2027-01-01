@@ -108,9 +108,20 @@ warning or `recovery.pending` exists, follow the
    Review the changes, then repeat the setup check (`--doctor`) and build for
    the edition you use: `./packaging/build-local.sh` for Basic or
    `./packaging/build-local.sh --pro` for Pro. Rebuilding can replace the app
-   inside `build/`. If you installed `ClotProHelper`, updating the app does
-   not require reinstalling it; verify its status in **Settings → Hardware**
-   after relaunch.
+   inside `build/`.
+
+   **Clot Pro helper upgrades:** choose the path that matches how the helper
+   was registered:
+   - **Bundled `SMAppService` registration:** replacing the app bundle
+     preserves settings and history. After relaunch, verify helper status in
+     **Settings → Hardware**.
+   - **Local LaunchDaemon installer (`./packaging/install-pro-helper.sh`):**
+     do not simply drag-replace `/Applications/ClotPro.app` over a running
+     local LaunchDaemon. Rerun
+     `sudo ./packaging/install-pro-helper.sh --app build/ClotPro.app` with the
+     newly built bundle so it unloads the running daemon, replaces
+     `/Applications/ClotPro.app` with hardened root ownership and permissions,
+     and updates the LaunchDaemon plist cleanly.
 4. Replace a copy in Applications only after verification succeeds.
    Open one copy, check your readings, settings and (Pro) helper status, and
    review any manual login item. You may need to add it again after replacing

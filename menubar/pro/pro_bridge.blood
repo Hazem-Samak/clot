@@ -1799,8 +1799,11 @@ pub fn runtime_note_discharge_released(mut state: RuntimeState) {
     state.release_discharge_pending = false
     state.engine.active_discharge_backend = .None
     state.engine.uncertain_discharge_backend = .None
-    if state.pending_event == clot_engine.EngineEvent.None {
-        state.pending_event = clot_engine.EngineEvent.DischargeReleased
+    // The release is already applied synchronously above; never leave a
+    // deferred DischargeReleased event that could wipe out a newer confirmed
+    // discharge later in the same minute.
+    if state.pending_event == clot_engine.EngineEvent.DischargeReleased {
+        state.pending_event = clot_engine.EngineEvent.None
     }
     clear_write_tracking(mut state)
 }
@@ -1839,6 +1842,28 @@ pub fn runtime_write_needs_discharge_marker(
 
 pub fn runtime_release_needs_discharge_marker(state: RuntimeState) -> bool {
     state.edition == clot_engine.Edition.Pro
+}
+
+/// Explicit storage transaction mode for a pending write:
+///   0 = ordinary charge/hold/topup write,
+///   1 = new Pro SMC discharge write,
+///   2 = same-owner active Pro SMC discharge target update.
+pub fn runtime_write_tx_mode(state: RuntimeState, write: PendingWrite) -> i32 {
+    if state.edition != clot_engine.Edition.Pro {
+        return 0i32
+    }
+    if !runtime_is_smc_backend(write.backend) {
+        return 0i32
+    }
+    match write.intent {
+        .Discharge { target: _ } => {
+            match state.engine.active_discharge_backend {
+                .Some(active) => if active == write.backend { 2i32 } else { 1i32 },
+                .None => 1i32,
+            }
+        },
+        _ => 0i32,
+    }
 }
 
 pub fn runtime_write_blocked_by_discharge(
@@ -2375,6 +2400,9 @@ pub fn runtime_after_write(
                     || write.backend == clot_engine.BackendKind.TahoeSMC
                 {
                     state.engine.active_discharge_backend = .Some(write.backend)
+                    // A confirmed replacement discharge supersedes any stale
+                    // deferred release transition queued for the old backend.
+                    state.pending_event = clot_engine.EngineEvent.None
                 }
             },
             _ => {},
@@ -3309,13 +3337,29 @@ pub fn runtime_evaluate_notification_with_reading(
         state.settings.notify_mask,
         is_pro,
     )
+    let heat_hold_eligible = if soc >= 0i32 && soc <= 100i32 {
+        let hold_outcome = clot_engine.resolve_intent(
+            state.edition,
+            state.caps,
+            state.last_obs,
+            clot_engine.ChargeIntent.Hold {
+                target: .Some(soc.to_u8()),
+                sailing_lower: .None,
+            },
+            clot_engine.BackendAttemptTable.succeed_all(),
+        )
+        clot_engine.ResolveOutcome.is_resolved(hold_outcome)
+    } else {
+        false
+    }
     let heat_protect_can_notify = is_pro
         && state.settings.heat_protect_enabled
         && clot_pro.notify_mask_has(effective_mask, clot_pro.PRO_NOTIFY_HEAT)
         && state.engine.control_authorized
         && !runtime_recovery_latched(state)
+        && !state.last_obs.apple_calibration_override
         && soc >= RUNTIME_HEAT_MIN_SOC
-        && (state.caps.helper_connected || state.caps.powerui_available)
+        && heat_hold_eligible
     let everyday = clot_pro.evaluate_everyday_alerts(
         state.alert_state,
         clot_pro.EverydayAlertInput {
