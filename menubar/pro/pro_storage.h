@@ -71,6 +71,10 @@
 #define CLOT_PRO_DISCHARGE_NONE 0
 #define CLOT_PRO_DISCHARGE_ABANDONED 1
 #define CLOT_PRO_DISCHARGE_LIVE_FOREIGN 2
+#define CLOT_PRO_DISCHARGE_ERROR (-1)
+
+// Live-owner classification error for clot_pro_recovery_state().
+#define CLOT_PRO_RECOVERY_ERROR (-1)
 
 // Test-only seam: when dir is an absolute path, all storage resolves directly
 // under that directory (history.bin and recovery.pending live inside it) so
@@ -171,10 +175,15 @@ int32_t clot_pro_recovery_discharge_clear(void);
 //   1 abandoned/fail-closed (marker present, no live foreign .control.lock)
 //   2 live foreign transaction (marker present and another live process holds
 //     .control.lock)
-// Acquires .control.lock non-blockingly FIRST, then .storage.lock, then
-// re-checks the marker under both locks so a marker retired by the previous
-// owner cannot be misclassified. Probes never disturb this process's own
-// transaction lock state.
+//  -1 error (resolve, directory, lock, or lookup failure)
+// Performs a lock-free preliminary fstatat of recovery.pending first: when the
+// marker is positively absent, returns 0 immediately without touching
+// .control.lock or .storage.lock. Only when the marker is present (or the
+// preliminary lookup fails other than ENOENT) does it acquire .control.lock
+// non-blockingly FIRST, then .storage.lock, then re-check the marker under
+// both locks so a marker retired by the previous owner cannot be
+// misclassified. Probes never disturb this process's own transaction lock
+// state.
 int32_t clot_pro_recovery_state(void);
 
 // Live-owner classification for recovery.discharge.pending:
@@ -182,27 +191,37 @@ int32_t clot_pro_recovery_state(void);
 //   1 abandoned/fail-closed (marker present, no live foreign .discharge.lock)
 //   2 live foreign discharge owner (marker present and another live process
 //     holds .discharge.lock)
-// Acquires .discharge.lock non-blockingly FIRST, then .storage.lock, then
-// re-checks the marker under both locks and releases both temporary locks.
-// Never disturbs this process's own process-lifetime discharge lock state.
+//  -1 error (resolve, directory, lock, or lookup failure)
+// Performs a lock-free preliminary fstatat of recovery.discharge.pending
+// first (unless this process already owns .discharge.lock): when the marker
+// is positively absent, returns 0 immediately without touching
+// .discharge.lock or .storage.lock. Otherwise acquires .discharge.lock
+// non-blockingly FIRST, then .storage.lock, then re-checks the marker under
+// both locks and releases both temporary locks. Never disturbs this process's
+// own process-lifetime discharge lock state.
 int32_t clot_pro_recovery_discharge_state(void);
 
 // Atomically classifies and, when needed, adopts an abandoned Pro discharge
 // obligation. Opens the hardened app directory; a missing folder returns
-// CLOT_PRO_DISCHARGE_NONE and any other directory error fails closed with
-// CLOT_PRO_DISCHARGE_ABANDONED.
+// CLOT_PRO_DISCHARGE_NONE, a directory error other than ENOENT returns
+// CLOT_PRO_DISCHARGE_ERROR, and any lock/lookup error fails closed with
+// CLOT_PRO_DISCHARGE_ERROR.
 //   CLOT_PRO_DISCHARGE_NONE (0): no discharge obligation exists. Any temporary
 //     .discharge.lock probe acquired by this call is released.
 //   CLOT_PRO_DISCHARGE_ABANDONED (1): recovery.discharge.pending exists and
 //     this call atomically retains exclusive .discharge.lock ownership in the
-//     process-lifetime state before releasing .storage.lock. Also returned
-//     fail-closed on unexpected lock/lookup errors.
+//     process-lifetime state before releasing .storage.lock.
 //   CLOT_PRO_DISCHARGE_LIVE_FOREIGN (2): another live process still owns
 //     .discharge.lock; this process acquires and writes nothing.
-// The lock-first order followed by a marker re-check under .storage.lock
-// ensures a contender paused before acquiring .discharge.lock observes the
-// retired marker as absent and never resurrects it, while simultaneous crash
-// recovery contenders elect strictly one owner.
+//   CLOT_PRO_DISCHARGE_ERROR (-1): resolve, directory, lock, or lookup error;
+//     any newly acquired descriptor is released and no obligation is claimed.
+// Performs a lock-free preliminary fstatat of recovery.discharge.pending first
+// (unless this process already owns .discharge.lock): when the marker is
+// positively absent, returns NONE immediately without touching
+// .discharge.lock or .storage.lock. The lock-first order followed by a marker
+// re-check under .storage.lock ensures a contender paused before acquiring
+// .discharge.lock observes the retired marker as absent and never resurrects
+// it, while simultaneous crash recovery contenders elect strictly one owner.
 int32_t clot_pro_recovery_discharge_adopt(void);
 
 // Transaction-owned write-ahead markers for charging writes and discharge

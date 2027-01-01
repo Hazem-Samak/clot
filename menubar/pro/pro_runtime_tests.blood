@@ -6116,7 +6116,13 @@ test "sleep follow-up hold survives verified discharge release boundary" {
     let .Some(cleanup_hold) = cleanup_sleep.pending else { assert false; return }
     assert runtime_begin_release(mut cleanup_fail_state, true, true)
     assert !runtime_release_result(mut cleanup_fail_state, 0i32, true, false)
+    // Verified discharge release already retired the discharge obligation even
+    // though transient recovery.pending cleanup failed: never recreate the
+    // discharge marker without .discharge.lock.
+    assert !runtime_has_discharge_obligation(cleanup_fail_state)
     assert runtime_recovery_latched(cleanup_fail_state)
+    assert runtime_should_persist_recovery_marker(cleanup_fail_state)
+    assert !runtime_writes_allowed(cleanup_fail_state)
     assert !runtime_begin_write(mut cleanup_fail_state, cleanup_hold, true, true)
 
     // Case 3: helper unavailable -> release blocked and follow-up BLOCKED.

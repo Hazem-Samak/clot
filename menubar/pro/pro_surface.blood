@@ -1941,9 +1941,11 @@ priv fn pro_handle_ui_action(action: i32, a: i32, b: i32, c: i32) needs { PopSys
         }
         if clot_edition.edition() == clot_engine.Edition.Pro {
             let adopted = PopSys.recovery_discharge_adopt()
-            if adopted == 2i32 {
-                // Another live process still owns the discharge obligation.
-                // Stay suspended in memory only; never write shared markers.
+            if adopted == 2i32 || adopted < 0i32 {
+                // Another live process still owns the discharge obligation, or
+                // the adoption probe failed. Stay suspended in memory only;
+                // never clear suspension, claim the obligation, or write shared
+                // markers.
                 rt_note_foreign_preflight_conflict(raw)
                 let current = read_platform(p_ptr)
                 let telemetry = pro_read_telemetry(current.state.reading, current.state.stale)
@@ -2238,11 +2240,19 @@ priv fn start_surface(p_ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, PowerSour
     let store = pro_load_defaults()
     let settings = clot_runtime.load_settings(store)
     let rules = clot_runtime.load_schedule_rules(store)
-    let recovery_state = PopSys.recovery_state()
-    let discharge_state = if edition == clot_engine.Edition.Pro && recovery_state != 2i32 {
+    let pro_edition = edition == clot_engine.Edition.Pro
+    // Check Pro discharge ownership first. Adopting before probing the
+    // transient recovery marker skips .control.lock when no recovery marker
+    // exists and keeps a live discharge owner's urgent release unblocked.
+    let discharge_state = if pro_edition {
         PopSys.recovery_discharge_adopt()
     } else {
         0i32
+    }
+    let recovery_state = if pro_edition && discharge_state == 2i32 {
+        0i32
+    } else {
+        PopSys.recovery_state()
     }
     let state = clot_runtime.runtime_new(edition, probe.caps, settings, rules, probe.helper_status)
     clot_runtime.runtime_note_helper_registration(mut state, probe.helper_registration)
@@ -2251,18 +2261,22 @@ priv fn start_surface(p_ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, PowerSour
         probe.powerui_enabled,
         probe.powerui_limit,
     )
-    if recovery_state == 2i32 || discharge_state == 2i32 {
+    let discharge_conflict = pro_edition && (discharge_state == 2i32 || discharge_state < 0i32)
+    let recovery_conflict = recovery_state == 2i32 || recovery_state < 0i32
+    if pro_edition && discharge_state == 1i32 {
+        // This process exclusively retained .discharge.lock for an abandoned
+        // discharge obligation.
+        clot_runtime.runtime_restore_discharge_obligation(mut state)
+    }
+    if recovery_state == 1i32 {
+        clot_runtime.runtime_restore_recovery_latch(mut state)
+    }
+    if discharge_conflict || recovery_conflict {
         // Another live process currently owns the durable marker transaction or
-        // active discharge obligation. Stay suspended in memory only: never
-        // publish markers that could block the live owner's release.
+        // active discharge obligation, or a probe failed. Stay suspended in
+        // memory only: never publish markers that could block the live owner's
+        // release, and never claim a discharge obligation on error.
         clot_runtime.runtime_note_foreign_preflight_conflict(mut state)
-    } else {
-        if recovery_state == 1i32 {
-            clot_runtime.runtime_restore_recovery_latch(mut state)
-        }
-        if discharge_state == 1i32 {
-            clot_runtime.runtime_restore_discharge_obligation(mut state)
-        }
     }
     let raw = std.hot.box_new<clot_runtime.RuntimeState>(state)
     p.surface.runtime = raw

@@ -1428,25 +1428,43 @@ int32_t clot_pro_recovery_discharge_clear(void) {
     return result;
 }
 
+// Lock-free preliminary marker check used before any lock acquisition. Returns
+// true only when the marker is positively absent (ENOENT), letting startup
+// probes avoid touching .control.lock/.discharge.lock/.storage.lock at all
+// when there is nothing to classify.
+static bool storage_marker_preliminary_absent(int dirfd, const char *marker_name) {
+    struct stat status;
+    if (fstatat(dirfd, marker_name, &status, AT_SYMLINK_NOFOLLOW) == 0) {
+        return false;
+    }
+    return errno == ENOENT;
+}
+
 // Re-check a marker under .storage.lock after the live-owner lock was
-// acquired first. Returns 0 for positively absent, 1 for present or any other
-// lookup error (fail closed). Caller must hold .storage.lock.
+// acquired first. Returns 0 for positively absent, 1 for present, and -1 for
+// any other lookup error. Caller must hold .storage.lock.
 static int32_t storage_marker_recheck_locked(int dirfd, const char *marker_name) {
     struct stat status;
     if (fstatat(dirfd, marker_name, &status, AT_SYMLINK_NOFOLLOW) == 0) {
         return 1;
     }
     if (errno == ENOENT) return 0;
-    return 1;
+    return CLOT_PRO_RECOVERY_ERROR;
 }
 
 int32_t clot_pro_recovery_state(void) {
     storage_discard_inherited_locks();
     char appdir[PATH_MAX];
-    if (!storage_resolve_app_dir(appdir, sizeof(appdir))) return 1;
+    if (!storage_resolve_app_dir(appdir, sizeof(appdir))) {
+        return CLOT_PRO_RECOVERY_ERROR;
+    }
     int dirfd = storage_open_app_directory(appdir, false);
     if (dirfd < 0) {
-        return errno == ENOENT ? 0 : 1;
+        return errno == ENOENT ? 0 : CLOT_PRO_RECOVERY_ERROR;
+    }
+    if (storage_marker_preliminary_absent(dirfd, kRecoveryName)) {
+        (void)close(dirfd);
+        return 0;
     }
 
     bool owns_control = g_tx.active && g_tx.owner_pid == getpid() &&
@@ -1457,14 +1475,15 @@ int32_t clot_pro_recovery_state(void) {
         if (probe_control_fd < 0) {
             int lock_error = errno;
             (void)close(dirfd);
-            return (lock_error == EWOULDBLOCK || lock_error == EAGAIN) ? 2 : 1;
+            return (lock_error == EWOULDBLOCK || lock_error == EAGAIN)
+                ? 2 : CLOT_PRO_RECOVERY_ERROR;
         }
     }
     int lockfd = storage_acquire_lock(dirfd);
     if (lockfd < 0) {
         if (probe_control_fd >= 0) storage_release_lock(probe_control_fd);
         (void)close(dirfd);
-        return 1;
+        return CLOT_PRO_RECOVERY_ERROR;
     }
     int32_t result = storage_marker_recheck_locked(dirfd, kRecoveryName);
     storage_release_lock(lockfd);
@@ -1476,13 +1495,21 @@ int32_t clot_pro_recovery_state(void) {
 int32_t clot_pro_recovery_discharge_state(void) {
     storage_discard_inherited_locks();
     char appdir[PATH_MAX];
-    if (!storage_resolve_app_dir(appdir, sizeof(appdir))) return 1;
+    if (!storage_resolve_app_dir(appdir, sizeof(appdir))) {
+        return CLOT_PRO_DISCHARGE_ERROR;
+    }
     int dirfd = storage_open_app_directory(appdir, false);
     if (dirfd < 0) {
-        return errno == ENOENT ? 0 : 1;
+        return errno == ENOENT ? CLOT_PRO_DISCHARGE_NONE
+                               : CLOT_PRO_DISCHARGE_ERROR;
     }
 
     bool owns_discharge = storage_discharge_lock_owned();
+    if (!owns_discharge &&
+        storage_marker_preliminary_absent(dirfd, kRecoveryDischargeName)) {
+        (void)close(dirfd);
+        return CLOT_PRO_DISCHARGE_NONE;
+    }
     int probe_discharge_fd = -1;
     if (!owns_discharge) {
         if (g_test_lock_hook != NULL) g_test_lock_hook(2);
@@ -1490,14 +1517,16 @@ int32_t clot_pro_recovery_discharge_state(void) {
         if (probe_discharge_fd < 0) {
             int lock_error = errno;
             (void)close(dirfd);
-            return (lock_error == EWOULDBLOCK || lock_error == EAGAIN) ? 2 : 1;
+            return (lock_error == EWOULDBLOCK || lock_error == EAGAIN)
+                ? CLOT_PRO_DISCHARGE_LIVE_FOREIGN
+                : CLOT_PRO_DISCHARGE_ERROR;
         }
     }
     int lockfd = storage_acquire_lock(dirfd);
     if (lockfd < 0) {
         if (probe_discharge_fd >= 0) storage_release_lock(probe_discharge_fd);
         (void)close(dirfd);
-        return 1;
+        return CLOT_PRO_DISCHARGE_ERROR;
     }
     int32_t result = storage_marker_recheck_locked(dirfd, kRecoveryDischargeName);
     storage_release_lock(lockfd);
@@ -1508,15 +1537,22 @@ int32_t clot_pro_recovery_discharge_state(void) {
 
 int32_t clot_pro_recovery_discharge_adopt(void) {
     char appdir[PATH_MAX];
-    if (!storage_resolve_app_dir(appdir, sizeof(appdir))) return 1;
+    if (!storage_resolve_app_dir(appdir, sizeof(appdir))) {
+        return CLOT_PRO_DISCHARGE_ERROR;
+    }
     storage_discard_inherited_locks();
     int dirfd = storage_open_app_directory(appdir, false);
     if (dirfd < 0) {
         return errno == ENOENT ? CLOT_PRO_DISCHARGE_NONE
-                               : CLOT_PRO_DISCHARGE_ABANDONED;
+                               : CLOT_PRO_DISCHARGE_ERROR;
     }
 
     bool owned_before = storage_discharge_lock_owned();
+    if (!owned_before &&
+        storage_marker_preliminary_absent(dirfd, kRecoveryDischargeName)) {
+        (void)close(dirfd);
+        return CLOT_PRO_DISCHARGE_NONE;
+    }
     int acquired_fd = -1;
     if (!owned_before) {
         if (g_test_lock_hook != NULL) g_test_lock_hook(2);
@@ -1526,7 +1562,7 @@ int32_t clot_pro_recovery_discharge_adopt(void) {
             (void)close(dirfd);
             return (lock_error == EWOULDBLOCK || lock_error == EAGAIN)
                 ? CLOT_PRO_DISCHARGE_LIVE_FOREIGN
-                : CLOT_PRO_DISCHARGE_ABANDONED;
+                : CLOT_PRO_DISCHARGE_ERROR;
         }
     }
 
@@ -1534,10 +1570,10 @@ int32_t clot_pro_recovery_discharge_adopt(void) {
     if (lockfd < 0) {
         if (acquired_fd >= 0) storage_release_lock(acquired_fd);
         (void)close(dirfd);
-        return CLOT_PRO_DISCHARGE_ABANDONED;
+        return CLOT_PRO_DISCHARGE_ERROR;
     }
 
-    int32_t result = CLOT_PRO_DISCHARGE_ABANDONED;
+    int32_t result = CLOT_PRO_DISCHARGE_ERROR;
     struct stat status;
     if (fstatat(dirfd, kRecoveryDischargeName, &status, AT_SYMLINK_NOFOLLOW) == 0) {
         if (!owned_before && acquired_fd >= 0) {
@@ -1551,7 +1587,7 @@ int32_t clot_pro_recovery_discharge_adopt(void) {
     } else if (errno == ENOENT) {
         result = CLOT_PRO_DISCHARGE_NONE;
     } else {
-        result = CLOT_PRO_DISCHARGE_ABANDONED;
+        result = CLOT_PRO_DISCHARGE_ERROR;
     }
 
     storage_release_lock(lockfd);

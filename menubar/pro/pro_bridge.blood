@@ -1998,19 +1998,22 @@ pub fn runtime_release_result(
     discharge_clear_ok: bool,
     marker_clear_ok: bool,
 ) -> bool {
-    if release_rc < 0i32 {
+    if release_rc < 0i32 || !discharge_clear_ok {
+        // Hardware release or durable discharge-marker removal did not verify:
+        // keep the discharge obligation latched and fail closed.
         runtime_note_uncertain_write(mut state)
         return false
     }
-    if runtime_release_needs_discharge_marker(state) && !discharge_clear_ok {
-        runtime_note_uncertain_write(mut state)
-        return false
-    }
+    // Hardware release succeeded AND the durable discharge obligation marker
+    // was removed (which also released .discharge.lock). Always retire the
+    // in-memory discharge obligation before reporting any transient
+    // recovery.pending cleanup failure, so pro_sync_recovery_marker() can
+    // never recreate recovery.discharge.pending without holding .discharge.lock.
+    runtime_note_discharge_released(mut state)
     if !marker_clear_ok {
         runtime_note_uncertain_write(mut state)
         return false
     }
-    runtime_note_discharge_released(mut state)
     true
 }
 
