@@ -123,15 +123,16 @@ priv fn overview_palette(dark: bool) -> Option<OverviewPalette> needs { Overview
     let .Some(deep_blood) = overview_rgb(110u64, 8u64, 20u64) else { return .None }
     if dark {
         let .Some(card_fill) = overview_rgb(26u64, 13u64, 18u64) else { return .None }
-        let .Some(gunmetal) = overview_rgb(42u64, 45u64, 49u64) else { return .None }
+        let .Some(card_border) = overview_rgb(61u64, 39u64, 48u64) else { return .None }
+        let .Some(track) = overview_rgb(47u64, 28u64, 36u64) else { return .None }
         let .Some(text_primary) = overview_rgb(245u64, 242u64, 240u64) else { return .None }
         let .Some(text_secondary) = overview_rgb(154u64, 143u64, 148u64) else { return .None }
         let .Some(glow_red) = overview_rgb(255u64, 46u64, 63u64) else { return .None }
         let .Some(clot_crimson) = overview_rgb(200u64, 16u64, 46u64) else { return .None }
         .Some(OverviewPalette {
             card_fill: card_fill
-            card_border: gunmetal
-            track: gunmetal
+            card_border: card_border
+            track: track
             text_primary: text_primary
             text_secondary: text_secondary
             glow_red: glow_red

@@ -1593,7 +1593,10 @@ priv fn sync_keep_awake(_enabled: bool, _connected: bool, _charging: bool, _stal
 priv fn install_settings(_cls: Obj) -> bool { true }
 priv fn add_settings(_menu: Obj, _target: Obj) {}
 priv fn add_menu_overview(_menu: Obj, _text: MenuText, _percent: Option<u64>, _updated: str) -> bool { false }
-priv fn menu_action_icon(_item: Obj, _symbol: str) {}
+priv fn menu_action_icon(item: Obj, symbol: str) needs { ClotSys, std.mem.Arena } {
+    let icon = symbol_image(symbol, "")
+    if icon.raw != 0u64 { ClotSys.set_image(item, icon.raw) }
+}
 
 // Keep the status item monochrome. "Not charging" does not establish why charging stopped.
 priv fn status_symbol(move symbol: str, charging: ChargeState, stale: bool) -> str {

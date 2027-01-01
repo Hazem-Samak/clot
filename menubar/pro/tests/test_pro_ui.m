@@ -2,6 +2,7 @@
 // Never activates the application, opens hardware services or touches the network.
 #import <AppKit/AppKit.h>
 #import <Foundation/Foundation.h>
+#import <CoreText/CoreText.h>
 #include <limits.h>
 #include <stdio.h>
 #include <string.h>
@@ -603,7 +604,8 @@ static void test_pro(void) {
                               CLOT_UI_HELPER_REQUIRES_APPROVAL, 2, 0, 0, 0);
     check([g_cal_status_label.stringValue containsString:@"Step 2/4"], @"pro calibration running status");
     check([g_cal_toggle_button.title isEqualToString:@"Cancel Calibration"], @"pro calibration cancel title");
-    check([g_cal_step_boxes[1].borderOverride isEqual:clot_accent_color()], @"pro calibration active step");
+    check([g_cal_step_boxes[1].borderOverride isEqual:clot_accent_color()], @"pro calibration active step border uses accent");
+    check([g_cal_step_labels[1].textColor isEqual:clot_alert_text_color()], @"pro calibration active step text uses alert text color");
     check([g_cal_step_boxes[0].borderOverride isEqual:[NSColor labelColor]], @"pro calibration completed step");
     check([g_mode_headline.stringValue isEqualToString:@"Calibration · Step 2/4"], @"pro calibration headline");
 
@@ -912,12 +914,12 @@ static void test_preferences_and_history(void) {
     clot_pro_ui_update_history_summary(120, 45, 95, 72, 3850, 5200, 35, 300, 0, CLOT_UI_ETA_NONE);
     check([g_adapter_value.stringValue isEqualToString:@"0.3 W"],
           @"flow adapter partial AC discharge");
-    check([g_adapter_value.textColor isEqual:[NSColor systemBlueColor]],
-          @"flow adapter positive color");
+    check([g_adapter_value.textColor isEqual:clot_info_text_color()],
+          @"flow adapter positive color uses deep info text");
     clot_pro_ui_update_history_summary(120, 45, 95, 72, 3850, 5200, 35, 0, 0, CLOT_UI_ETA_NONE);
     check([g_adapter_value.stringValue isEqualToString:@"0.0 W"],
           @"flow adapter zero AC discharge");
-    check([g_adapter_value.textColor isEqual:[NSColor secondaryLabelColor]],
+    check([g_adapter_value.textColor isEqual:clot_text_secondary_color()],
           @"flow adapter zero color");
     clot_pro_ui_update_telemetry(80, 0, 1, 0, 2850, -3300, 3600, 97, 132);
     clot_pro_ui_update_history_summary(120, 45, 95, 72, 3850, 5200, 35, INT32_MIN, 0, CLOT_UI_ETA_NONE);
@@ -936,7 +938,7 @@ static void test_preferences_and_history(void) {
     clot_pro_ui_update_telemetry(80, 0, 1, 0, 2850, 0, -1000, 97, 132);
     check([g_adapter_value.stringValue isEqualToString:@"—"],
           @"flow adapter fallback rejects negative system power");
-    check([g_adapter_value.textColor isEqual:[NSColor secondaryLabelColor]],
+    check([g_adapter_value.textColor isEqual:clot_text_secondary_color()],
           @"flow adapter negative system power uses secondary color");
 
     clot_pro_ui_update_engine(CLOT_UI_MODE_DISCHARGING, CLOT_UI_BACKEND_TAHOE, 27,
@@ -1415,24 +1417,24 @@ static void test_service_feedback_and_async_export(void) {
     check([g_login_feedback_label.stringValue isEqualToString:@"Launch at Login enabled"],
           @"login feedback success text");
     check(!g_login_feedback_label.hidden, @"login feedback visible");
-    check([g_login_feedback_label.textColor isEqual:[NSColor secondaryLabelColor]],
+    check([g_login_feedback_label.textColor isEqual:clot_text_secondary_color()],
           @"login feedback success color");
     clot_pro_ui_set_service_feedback(CLOT_UI_FEEDBACK_LOGIN_ITEM, 0,
                                      "Approval required in System Settings");
     check([g_login_feedback_label.stringValue isEqualToString:@"Approval required in System Settings"],
           @"login feedback error text");
-    check([g_login_feedback_label.textColor isEqual:[NSColor systemRedColor]],
+    check([g_login_feedback_label.textColor isEqual:clot_alert_text_color()],
           @"login feedback error color");
 
     clot_pro_ui_set_service_feedback(CLOT_UI_FEEDBACK_EXPORT_CSV, 1, "History exported");
     check([g_export_feedback_label.stringValue isEqualToString:@"History exported"],
           @"export feedback success text");
-    check([g_export_feedback_label.textColor isEqual:[NSColor secondaryLabelColor]],
+    check([g_export_feedback_label.textColor isEqual:clot_text_secondary_color()],
           @"export feedback success color");
     clot_pro_ui_set_service_feedback(CLOT_UI_FEEDBACK_EXPORT_CSV, 0, "Disk full");
     check([g_export_feedback_label.stringValue isEqualToString:@"Disk full"],
           @"export feedback error text");
-    check([g_export_feedback_label.textColor isEqual:[NSColor systemRedColor]],
+    check([g_export_feedback_label.textColor isEqual:clot_alert_text_color()],
           @"export feedback error color");
 
     // Default export result handler is installed by clot_pro_ui_init and keeps
@@ -1456,7 +1458,7 @@ static void test_service_feedback_and_async_export(void) {
     check([g_export_feedback_label.stringValue containsString:@"exported"] ||
           [g_export_feedback_label.stringValue containsString:@"Exported"],
           @"default export success updates feedback text");
-    check([g_export_feedback_label.textColor isEqual:[NSColor secondaryLabelColor]],
+    check([g_export_feedback_label.textColor isEqual:clot_text_secondary_color()],
           @"default export success feedback color");
 
     g_mock_export_begin_calls = 0;
@@ -1466,7 +1468,7 @@ static void test_service_feedback_and_async_export(void) {
           @"default handler error completion");
     check([g_export_feedback_label.stringValue isEqualToString:@"Disk full"],
           @"default export failure updates feedback text");
-    check([g_export_feedback_label.textColor isEqual:[NSColor systemRedColor]],
+    check([g_export_feedback_label.textColor isEqual:clot_alert_text_color()],
           @"default export failure feedback color");
 
     check(clot_pro_ui_test_render_custom_views() == 1, @"feedback test custom views render");
@@ -1532,22 +1534,22 @@ static void test_visual_layout_regressions(void) {
     clot_pro_ui_update_engine(CLOT_UI_MODE_CHARGING, CLOT_UI_BACKEND_POWERUI, 15,
                               80, 80, 100, 75, 100, 0, 0,
                               CLOT_UI_HELPER_NOT_INSTALLED, 0, 0, 0, 0);
-    check([g_soc_label.textColor isEqual:[NSColor labelColor]],
-          @"soc label is label color at normal charging 89%");
+    check([g_soc_label.textColor isEqual:clot_text_primary_color()],
+          @"soc label uses palette primary ink/bone at normal charging 89%");
     clot_pro_ui_update_engine(CLOT_UI_MODE_HEAT_PROTECT, CLOT_UI_BACKEND_POWERUI, 15,
                               80, 80, 100, 75, 100, 0, 0,
                               CLOT_UI_HELPER_NOT_INSTALLED, 0, 0, 0, 0);
     check([g_soc_label.textColor isEqual:clot_amber_color()],
           @"soc label is amber in HeatProtect");
     clot_pro_ui_update_telemetry(15, 1, 1, 0, 2850, 14200, 5000, 97, 132);
-    check([g_soc_label.textColor isEqual:clot_accent_color()],
-          @"soc label is red at low soc");
+    check([g_soc_label.textColor isEqual:clot_alert_text_color()],
+          @"soc label uses alert text color at low soc");
     clot_pro_ui_update_telemetry(89, 1, 1, 0, 2850, 14200, 5000, 97, 132);
     clot_pro_ui_update_engine(CLOT_UI_MODE_SUSPENDED, CLOT_UI_BACKEND_POWERUI, 15,
                               80, 80, 100, 75, 100, 0, 0,
                               CLOT_UI_HELPER_NOT_INSTALLED, 0, 0, 0, 0);
-    check([g_soc_label.textColor isEqual:clot_accent_color()],
-          @"soc label is red when suspended");
+    check([g_soc_label.textColor isEqual:clot_alert_text_color()],
+          @"soc label uses alert text color when suspended");
 
     // Mismatch + control banners expand the mode card and popover content height.
     clot_pro_ui_update_engine(CLOT_UI_MODE_SUSPENDED, CLOT_UI_BACKEND_POWERUI, 15,
@@ -1634,9 +1636,350 @@ static void test_visual_layout_regressions(void) {
     clot_pro_ui_teardown();
 }
 
+static void register_test_fonts(void) {
+    NSString *dir = nil;
+    const char *env = getenv("CLOT_PRO_FONTS");
+    if (env != NULL && env[0] != '\0') {
+        dir = [NSString stringWithUTF8String:env];
+    }
+    if (dir == nil) {
+        NSString *source = [NSString stringWithUTF8String:__FILE__];
+        dir = [[source stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"../../fonts"];
+    }
+    for (NSString *face in @[@"OpenMono-Regular", @"OpenMono-SemiBold"]) {
+        NSString *path = [dir stringByAppendingPathComponent:[face stringByAppendingString:@".ttf"]];
+        NSURL *url = [NSURL fileURLWithPath:path];
+        check(url != nil, [NSString stringWithFormat:@"bundled font path for %@", face]);
+        if (url == nil) continue;
+        CFArrayRef descriptors = CTFontManagerCreateFontDescriptorsFromURL((__bridge CFURLRef)url);
+        check(descriptors != NULL && CFArrayGetCount(descriptors) > 0,
+              [NSString stringWithFormat:@"bundled font file readable: %@", face]);
+        if (descriptors != NULL) CFRelease(descriptors);
+        CFErrorRef error = NULL;
+        CTFontManagerRegisterFontsForURL((__bridge CFURLRef)url, kCTFontManagerScopeProcess, &error);
+        if (error != NULL) CFRelease(error);
+    }
+}
+
+static void check_control_fonts(NSView *view, NSString *path) {
+    if ([view isKindOfClass:[NSTextField class]] ||
+        [view isKindOfClass:[NSButton class]] ||
+        [view isKindOfClass:[NSSegmentedControl class]]) {
+        NSFont *font = [(NSControl *)view font];
+        if (font != nil) {
+            check([font.fontName hasPrefix:@"OpenMono"],
+                  [NSString stringWithFormat:@"OpenMono font in %@: %@", path, font.fontName]);
+        }
+    }
+    if ([view isKindOfClass:[NSControl class]]) return;
+    for (NSView *sub in view.subviews) {
+        check_control_fonts(sub, [path stringByAppendingFormat:@"/%@", NSStringFromClass([sub class])]);
+    }
+}
+
+static void check_text_fits(NSView *view, NSString *path) {
+    if (view.hidden) return;
+    if ([view isKindOfClass:[NSTextField class]]) {
+        NSTextField *field = (NSTextField *)view;
+        NSString *text = field.stringValue ?: @"";
+        if (text.length > 0 && field.font != nil) {
+            if (!field.cell.wraps) {
+                CGFloat width = [text sizeWithAttributes:@{NSFontAttributeName: field.font}].width;
+                check(width <= field.bounds.size.width + 0.5,
+                      [NSString stringWithFormat:@"label fits %@: %.1f in %.1f (%@)",
+                       path, width, field.bounds.size.width, text]);
+            } else {
+                NSSize want = [field.cell cellSizeForBounds:NSMakeRect(0, 0, field.bounds.size.width, 10000)];
+                check(want.height <= field.bounds.size.height + 1.0,
+                      [NSString stringWithFormat:@"wrapping label fits %@: %.1f in %.1f (%@)",
+                       path, want.height, field.bounds.size.height, text]);
+            }
+        }
+    } else if ([view isKindOfClass:[NSButton class]]) {
+        NSButton *button = (NSButton *)view;
+        NSString *title = button.title ?: @"";
+        if (title.length > 0 && button.font != nil) {
+            CGFloat width = [title sizeWithAttributes:@{NSFontAttributeName: button.font}].width;
+            CGFloat imageWidth = (button.image != nil && button.imagePosition != NSNoImage)
+                ? button.image.size.width : 0.0;
+            check(width + imageWidth + 6.0 <= button.bounds.size.width + 0.5,
+                  [NSString stringWithFormat:@"button title fits %@: %.1f+%.1f in %.1f (%@)",
+                   path, width, imageWidth, button.bounds.size.width, title]);
+            check(button.intrinsicContentSize.width <= button.bounds.size.width + 3.0,
+                  [NSString stringWithFormat:@"button intrinsic fits %@: %.1f in %.1f (%@)",
+                   path, button.intrinsicContentSize.width, button.bounds.size.width, title]);
+        }
+    } else if ([view isKindOfClass:[NSSegmentedControl class]]) {
+        NSSegmentedControl *segments = (NSSegmentedControl *)view;
+        for (NSInteger i = 0; i < segments.segmentCount; i++) {
+            NSString *label = [segments labelForSegment:i] ?: @"";
+            if (label.length == 0 || segments.font == nil) continue;
+            CGFloat width = [label sizeWithAttributes:@{NSFontAttributeName: segments.font}].width;
+            CGFloat segmentWidth = [segments widthForSegment:i];
+            if (segmentWidth <= 0.0) segmentWidth = segments.bounds.size.width / segments.segmentCount;
+            check(width + 8.0 <= segmentWidth + 0.5,
+                  [NSString stringWithFormat:@"segment label fits %@: %.1f in %.1f (%@)",
+                   path, width, segmentWidth, label]);
+        }
+    }
+    if ([view isKindOfClass:[NSControl class]]) return;
+    for (NSView *sub in view.subviews) {
+        check_text_fits(sub, [path stringByAppendingFormat:@"/%@", NSStringFromClass([sub class])]);
+    }
+}
+
+static NSColor *resolved_color_for_appearance(NSColor *color, NSAppearance *appearance) {
+    __block NSColor *resolved = nil;
+    [appearance performAsCurrentDrawingAppearance:^{
+        resolved = [color colorUsingColorSpace:[NSColorSpace sRGBColorSpace]];
+    }];
+    return resolved;
+}
+
+static CGFloat relative_luminance(NSColor *color) {
+    if (color == nil) return 0.0;
+    NSColor *srgb = [color colorUsingColorSpace:[NSColorSpace sRGBColorSpace]];
+    if (srgb == nil) return 0.0;
+    CGFloat comps[3] = {srgb.redComponent, srgb.greenComponent, srgb.blueComponent};
+    CGFloat linear[3] = {0.0, 0.0, 0.0};
+    for (int i = 0; i < 3; i++) {
+        CGFloat c = comps[i];
+        linear[i] = c <= 0.03928 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4);
+    }
+    return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2];
+}
+
+static CGFloat contrast_ratio(NSColor *a, NSColor *b) {
+    CGFloat la = relative_luminance(a);
+    CGFloat lb = relative_luminance(b);
+    if (la < lb) {
+        CGFloat t = la;
+        la = lb;
+        lb = t;
+    }
+    return (la + 0.05) / (lb + 0.05);
+}
+
+static void test_hero_geometry_and_contrast(void) {
+    NSRect card = NSMakeRect(0, 0, 332, 132);
+    NSPoint center = clot_ring_center(card);
+    CGFloat extent = clot_ring_outer_extent();
+    NSRect textRect = clot_ring_text_rect(card);
+    check(fabs(center.x - 77.0) < 0.01 && fabs(center.y - 66.0) < 0.01,
+          @"hero ring center is left-aligned at x=77");
+    check(center.x - extent >= 6.0, @"hero ticks clear left panel edge by >=6pt");
+    check(center.y - extent >= 6.0, @"hero ticks clear top panel edge by >=6pt");
+    check(center.x + extent + 6.0 <= textRect.origin.x,
+          @"right status region clears hero ticks");
+    check(textRect.origin.x + textRect.size.width <= 332.0 - 6.0,
+          @"right status region stays inside panel margin");
+    check(fabs(textRect.size.width - kClotRingTextWidth) < 0.01,
+          @"right status region width is fixed");
+    check([clot_ring_soc_font().fontName isEqualToString:@"OpenMono-SemiBold"] &&
+          fabs(clot_ring_soc_font().pointSize - 29.0) < 0.01,
+          @"hero percentage uses OpenMono SemiBold 29");
+    check([clot_ring_status_font().fontName isEqualToString:@"OpenMono-SemiBold"] &&
+          fabs(clot_ring_status_font().pointSize - 15.0) < 0.01,
+          @"hero status uses OpenMono SemiBold 15");
+    check([clot_ring_eta_font().fontName isEqualToString:@"OpenMono-Regular"] &&
+          fabs(clot_ring_eta_font().pointSize - 11.5) < 0.01,
+          @"hero ETA uses OpenMono Regular 11.5");
+    CGFloat innerDiameter = 2.0 * (kClotRingRadius - kClotRingLineWidth / 2.0);
+    NSFont *socFont = clot_ring_soc_font();
+    NSArray<NSString *> *socTexts = @[@"100%", @"0%", @"—"];
+    for (NSString *text in socTexts) {
+        NSSize size = [text sizeWithAttributes:@{NSFontAttributeName: socFont}];
+        check(size.width <= innerDiameter - 4.0,
+              [NSString stringWithFormat:@"hero center fits inside ring: %@ (%.1f)", text, size.width]);
+        check(size.height <= innerDiameter - 4.0,
+              [NSString stringWithFormat:@"hero center height fits inside ring: %@ (%.1f)", text, size.height]);
+    }
+    NSFont *statusFont = clot_ring_status_font();
+    NSArray<NSString *> *statusTexts = @[@"Charging", @"Paused", @"Sailing", @"Discharging",
+                                         @"Top Up", @"Thermal Hold", @"High Temp Alert",
+                                         @"Calibrating", @"Deferred", @"Observing", @"Suspended", @"Idle"];
+    for (NSString *text in statusTexts) {
+        CGFloat width = [text sizeWithAttributes:@{NSFontAttributeName: statusFont}].width;
+        check(width <= textRect.size.width,
+              [NSString stringWithFormat:@"hero status fits right region: %@ (%.1f)", text, width]);
+        NSFont *fitted = clot_ring_fit_font(text, 15.0, 11.0, NSFontWeightSemibold, NO);
+        check(fabs(fitted.pointSize - 15.0) < 0.01,
+              [NSString stringWithFormat:@"hero status keeps 15pt: %@", text]);
+    }
+    NSFont *etaFont = clot_ring_eta_font();
+    NSArray<NSString *> *etaTexts = @[@"Discharging to 100%", @"Charging to 100%",
+                                      @"~23h 59m to 100%", @"~24h left", @"Sailing 75–80%",
+                                      @"~47m to 75%", @"Held at 85%", @"Writes paused"];
+    for (NSString *text in etaTexts) {
+        CGFloat width = [text sizeWithAttributes:@{NSFontAttributeName: etaFont}].width;
+        check(width <= textRect.size.width,
+              [NSString stringWithFormat:@"hero ETA fits right region: %@ (%.1f)", text, width]);
+        NSFont *fitted = clot_ring_fit_font(text, 11.5, 9.5, NSFontWeightRegular, YES);
+        check(fabs(fitted.pointSize - 11.5) < 0.01,
+              [NSString stringWithFormat:@"hero ETA keeps 11.5pt: %@", text]);
+    }
+    check(clot_ring_is_holding(CLOT_UI_MODE_IDLE, 80, 80, 0, 0),
+          @"holding drop shows at valid limit in idle");
+    check(clot_ring_is_holding(CLOT_UI_MODE_PAUSED, 85, 85, 0, 0),
+          @"holding drop shows at valid limit when paused");
+    check(!clot_ring_is_holding(CLOT_UI_MODE_IDLE, 80, 80, 1, 0),
+          @"holding drop hidden when stale");
+    check(!clot_ring_is_holding(CLOT_UI_MODE_IDLE, 80, 80, 0, 1),
+          @"holding drop hidden on mismatch");
+    check(!clot_ring_is_holding(CLOT_UI_MODE_IDLE, 80, 0, 0, 0) &&
+          !clot_ring_is_holding(CLOT_UI_MODE_IDLE, 80, 19, 0, 0) &&
+          !clot_ring_is_holding(CLOT_UI_MODE_IDLE, 80, 101, 0, 0),
+          @"holding drop hidden for invalid limits");
+    check(!clot_ring_is_holding(CLOT_UI_MODE_CHARGING, 80, 80, 0, 0) &&
+          !clot_ring_is_holding(CLOT_UI_MODE_IDLE, -1, 80, 0, 0),
+          @"holding drop hidden for charging and unknown SOC");
+
+    NSAppearance *light = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+    NSAppearance *dark = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    NSColor *lightPanel = resolved_color_for_appearance(clot_panel_color(), light);
+    NSColor *darkPanel = resolved_color_for_appearance(clot_panel_color(), dark);
+    NSArray<NSColor *> *lightTexts = @[clot_text_secondary_color(), clot_info_text_color(),
+                                       clot_amber_color(), clot_healthy_color(),
+                                       clot_alert_text_color(), clot_accent_color()];
+    for (NSColor *color in lightTexts) {
+        NSColor *resolved = resolved_color_for_appearance(color, light);
+        check(contrast_ratio(resolved, lightPanel) >= 4.5,
+              [NSString stringWithFormat:@"light text contrast >= 4.5 (%.2f)",
+               contrast_ratio(resolved, lightPanel)]);
+    }
+    NSArray<NSColor *> *darkTexts = @[clot_text_secondary_color(), clot_info_text_color(),
+                                      clot_amber_color(), clot_healthy_color(),
+                                      clot_alert_text_color()];
+    for (NSColor *color in darkTexts) {
+        NSColor *resolved = resolved_color_for_appearance(color, dark);
+        check(contrast_ratio(resolved, darkPanel) >= 4.5,
+              [NSString stringWithFormat:@"dark text contrast >= 4.5 (%.2f)",
+               contrast_ratio(resolved, darkPanel)]);
+    }
+}
+
+static void test_typography_palette_and_layout(void) {
+    check([clot_ui_font(12.0, NSFontWeightRegular, NO).fontName isEqualToString:@"OpenMono-Regular"],
+          @"regular UI font resolves OpenMono-Regular");
+    check([clot_ui_font(12.0, NSFontWeightSemibold, NO).fontName isEqualToString:@"OpenMono-SemiBold"],
+          @"semibold UI font resolves OpenMono-SemiBold");
+    NSFont *fallback = clot_ui_font_named(@"ClotMissingFontName", 12.0, NSFontWeightMedium, YES);
+    check(fallback != nil && ![fallback.fontName hasPrefix:@"OpenMono"],
+          @"missing font falls back to system typography");
+
+    NSAppearance *light = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+    NSAppearance *dark = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    check(!clot_is_dark_appearance(light) && clot_is_dark_appearance(dark),
+          @"palette appearance detection distinguishes light and dark");
+    NSColor *lightCanvas = resolved_color_for_appearance(clot_canvas_color(), light);
+    NSColor *darkCanvas = resolved_color_for_appearance(clot_canvas_color(), dark);
+    check(lightCanvas != nil && lightCanvas.redComponent > 0.9 && lightCanvas.greenComponent > 0.9 &&
+          lightCanvas.blueComponent > 0.9, @"light canvas resolves ivory blush");
+    check(darkCanvas != nil && darkCanvas.redComponent < 0.2 && darkCanvas.greenComponent < 0.1 &&
+          darkCanvas.blueComponent < 0.15, @"dark canvas resolves burgundy black");
+    NSColor *lightAccent = resolved_color_for_appearance(clot_accent_color(), light);
+    NSColor *darkAccent = resolved_color_for_appearance(clot_accent_color(), dark);
+    check(lightAccent != nil && darkAccent != nil &&
+          lightAccent.redComponent > lightAccent.greenComponent &&
+          darkAccent.redComponent > darkAccent.greenComponent,
+          @"crimson accent stays in the red family across appearances");
+
+    for (int pro = 0; pro <= 1; pro++) {
+        clot_pro_ui_init(pro);
+        clot_pro_ui_set_action_handler(test_action_handler);
+        clot_pro_ui_set_schedule_handler(test_schedule_handler);
+        if (pro) push_pro_state(); else push_basic_state();
+        check(clot_pro_ui_test_build_views() == 1, @"typography build views");
+        NSString *edition = pro ? @"pro" : @"basic";
+        check_control_fonts(g_popover_root, [edition stringByAppendingString:@"/popover"]);
+        check_text_fits(g_popover_root, [edition stringByAppendingString:@"/popover"]);
+        NSView *mark = find_view_by_identifier(g_popover_root, @"clot.pro.mark");
+        check(mark != nil && [mark isKindOfClass:[ClotDropMarkView class]],
+              @"bespoke crimson drop mark beside title");
+        check([g_title_label.font.fontName hasPrefix:@"OpenMono"] &&
+              [g_soc_label.font.fontName hasPrefix:@"OpenMono"] &&
+              [g_battery_ring_view.superview isKindOfClass:[ClotCardView class]],
+              @"header and hero gauge typography and panel");
+
+        for (int tab = 0; tab < 6; tab++) {
+            g_selected_tab = tab;
+            apply_tab_visibility();
+            check_control_fonts(g_tab_views[tab],
+                                [NSString stringWithFormat:@"%@/tab%d", edition, tab]);
+            check_text_fits(g_tab_views[tab],
+                            [NSString stringWithFormat:@"%@/tab%d", edition, tab]);
+        }
+
+        for (int i = 0; i < 8; i++) {
+            clot_pro_ui_update_schedule(i, 1, 31, 7 + i, 30, 3, 70, 90);
+        }
+        g_selected_tab = 3;
+        apply_tab_visibility();
+        NSSize summaryWant = [g_schedule_summary.cell
+            cellSizeForBounds:NSMakeRect(0, 0, g_schedule_summary.bounds.size.width, 10000)];
+        check(summaryWant.height <= g_schedule_summary.bounds.size.height + 1.0,
+              @"all eight schedule rows fit the summary card");
+
+        if (pro) {
+            clot_pro_ui_update_engine(CLOT_UI_MODE_TOPUP, CLOT_UI_BACKEND_TAHOE, 27,
+                                      75, 20, 100, 60, 100, 0, 0,
+                                      CLOT_UI_HELPER_ENABLED, 0, 1, 0, 0);
+            check([g_topup_button.title isEqualToString:@"Stop Top Up"], @"stop top up title");
+            check(g_topup_button.image == nil, @"stop top up omits symbol for compact fit");
+            check_text_fits(g_popover_root, @"pro/stop-topup");
+            clot_pro_ui_update_engine(CLOT_UI_MODE_DISCHARGING, CLOT_UI_BACKEND_TAHOE, 27,
+                                      75, 20, 100, 60, 70, 0, 0,
+                                      CLOT_UI_HELPER_ENABLED, 0, 0, 1, 0);
+            check([g_discharge_button.title isEqualToString:@"Stop Discharge"],
+                  @"stop discharge title");
+            check(g_discharge_button.image == nil, @"stop discharge omits symbol for compact fit");
+            check_text_fits(g_popover_root, @"pro/stop-discharge");
+
+            clot_pro_ui_update_engine(CLOT_UI_MODE_SUSPENDED, CLOT_UI_BACKEND_PREFERENCES, 15,
+                                      80, 80, 100, 75, 100, 0, 1,
+                                      CLOT_UI_HELPER_REQUIRES_APPROVAL, 0, 0, 0, 0);
+            check_text_fits(g_popover_root, @"pro/warning-banners");
+
+            clot_pro_ui_update_engine(CLOT_UI_MODE_DISCHARGING, CLOT_UI_BACKEND_TAHOE, 27,
+                                      100, 20, 100, 60, 100, 0, 0,
+                                      CLOT_UI_HELPER_ENABLED, 0, 0, 1, 0);
+            clot_pro_ui_update_history_summary(120, 45, 100, 72, 3850, 5200, 35, 30000, 0,
+                                               CLOT_UI_ETA_NONE);
+            check([g_hist_eta_label.stringValue isEqualToString:@"Discharging to 100%"],
+                  @"history ETA long discharging label");
+            g_selected_tab = 4;
+            apply_tab_visibility();
+            check_text_fits(g_tab_views[4], @"pro/history-long-eta");
+            clot_pro_ui_update_engine(CLOT_UI_MODE_CHARGING, CLOT_UI_BACKEND_TAHOE, 27,
+                                      100, 20, 100, 60, 100, 0, 0,
+                                      CLOT_UI_HELPER_ENABLED, 0, 0, 0, 0);
+            clot_pro_ui_update_history_summary(120, 45, 100, 72, 3850, 5200, 35, 30000, 1439,
+                                               CLOT_UI_ETA_TO_LIMIT);
+            check([g_hist_eta_label.stringValue isEqualToString:@"~23h 59m to 100%"],
+                  @"history ETA near 24h label");
+            check_text_fits(g_tab_views[4], @"pro/history-near-24h");
+            clot_pro_ui_update_history_summary(120, 45, 100, 72, 3850, 5200, 35, 30000, 1440,
+                                               CLOT_UI_ETA_TO_EMPTY);
+            check([g_hist_eta_label.stringValue isEqualToString:@"~24h left"],
+                  @"history ETA 24h left label");
+            check_text_fits(g_tab_views[4], @"pro/history-24h-left");
+        }
+
+        NSAppearance *saved = NSApp.appearance;
+        for (int darkMode = 0; darkMode <= 1; darkMode++) {
+            NSApp.appearance = darkMode ? dark : light;
+            check(clot_pro_ui_test_render_custom_views() == 1,
+                  @"custom gauge and charts render in light and dark");
+        }
+        NSApp.appearance = saved;
+        clot_pro_ui_teardown();
+    }
+}
+
 int main(void) {
     @autoreleasepool {
         NSApplication *app = [NSApplication sharedApplication];
+        register_test_fonts();
         [app setActivationPolicy:NSApplicationActivationPolicyProhibited];
         test_sparkline_axis_bounds();
         test_defaults_and_clock();
@@ -1647,6 +1990,8 @@ int main(void) {
         test_custom_views_render();
         test_service_feedback_and_async_export();
         test_visual_layout_regressions();
+        test_hero_geometry_and_contrast();
+        test_typography_palette_and_layout();
         test_pro_services();
     }
     if (g_failures != 0) {
