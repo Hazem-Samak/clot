@@ -770,13 +770,15 @@ ACL_INSTALLED="$ACL_ROOT/Applications/ClotPro.app"
     || fail "installed app lost hidden file"
 grep -qx 'hidden fixture' "$ACL_INSTALLED/Contents/Resources/.hidden" \
     || fail "installed hidden file content changed"
-python3 - "$ACL_INSTALLED" <<'PY' || fail "installed app still contains extended ACLs"
+python3 - "$ACL_INSTALLED" <<'PY' || fail "installed app failed extended ACL verification"
 import ctypes
+import errno
 import os
+import stat
 import sys
 
 root = sys.argv[1]
-libsystem = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+libsystem = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
 libsystem.acl_get_link_np.argtypes = [ctypes.c_char_p, ctypes.c_int]
 libsystem.acl_get_link_np.restype = ctypes.c_void_p
 libsystem.acl_free.argtypes = [ctypes.c_void_p]
@@ -786,15 +788,36 @@ def _fail_walk(exc):
     raise exc
 
 def check(path):
+    ctypes.set_errno(0)
     acl = libsystem.acl_get_link_np(os.fsencode(path), 0x00000100)
-    if acl:
-        libsystem.acl_free(acl)
-        raise SystemExit(f"unexpected extended ACL: {path}")
+    if not acl:
+        err = ctypes.get_errno()
+        if err not in (0, errno.ENOENT):
+            raise SystemExit(f"acl_get_link_np failed on {path}: errno={err} ({os.strerror(err)})")
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode):
+            raise SystemExit(f"unexpected symlink during ACL check: {path}")
+        return
+    libsystem.acl_free(acl)
+    raise SystemExit(f"unexpected extended ACL: {path}")
 
 check(root)
 for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False, onerror=_fail_walk):
     for name in dirnames + filenames:
         check(os.path.join(dirpath, name))
+
+# Negative checks: ENOTDIR and missing entries must not be treated as ACL-free.
+for bad_path in (
+    os.path.join(root, "Contents", "Info.plist", "not-a-dir"),
+    os.path.join(root, "Contents", "does-not-exist"),
+):
+    rejected = False
+    try:
+        check(bad_path)
+    except (SystemExit, OSError):
+        rejected = True
+    if not rejected:
+        raise SystemExit(f"ACL check failed to reject invalid path: {bad_path}")
 PY
 pass "ACLs on app root and hidden entries are stripped and verified clean"
 
@@ -817,5 +840,57 @@ chmod 700 "$UNREADABLE_APP/Contents/Resources/.locked"
 [ ! -e "$WORK/root-unreadable/Applications/ClotPro.app" ] \
     || fail "unreadable hidden entry app should not be installed"
 pass "hidden symlink and unreadable hidden entry fail closed"
+
+# 18. Rollback refuses to restart the helper if destination validation fails after unload.
+UNSAFE_RB_ROOT="$WORK/root-unsafe-rollback"
+mkdir -p "$UNSAFE_RB_ROOT"
+"$INSTALL" --app "$VALID_APP" --dest-root "$UNSAFE_RB_ROOT" >"$WORK/unsafe-rb-seed.log" 2>&1 \
+    || { cat "$WORK/unsafe-rb-seed.log" >&2; fail "seeding unsafe-rollback root failed"; }
+UNSAFE_RB_LOG="$WORK/unsafe-rb-launchctl.log"
+UNSAFE_RB_STATE="$WORK/unsafe-rb-state"
+printf 'loaded\n' >"$UNSAFE_RB_STATE"
+UNSAFE_RB_CTL="$WORK/fake-launchctl-unsafe-rb.sh"
+cat >"$UNSAFE_RB_CTL" <<EOF
+#!/bin/sh
+set -eu
+printf '%s\n' "\$*" >>"$UNSAFE_RB_LOG"
+cmd=\${1:-}
+case \$cmd in
+    print)
+        if [ "\$(cat "$UNSAFE_RB_STATE")" = "loaded" ]; then
+            exit 0
+        fi
+        printf 'Could not find service "local.clot.pro.helper" in domain for system\n' >&2
+        exit 113
+        ;;
+    bootout)
+        printf 'unloaded\n' >"$UNSAFE_RB_STATE"
+        # Simulate destination app tampering during unload so post-unload validation rejects it.
+        rm -rf "$UNSAFE_RB_ROOT/Applications/ClotPro.app"
+        mkdir -p "$UNSAFE_RB_ROOT/Applications/ClotPro.app"
+        printf 'tampered\n' >"$UNSAFE_RB_ROOT/Applications/ClotPro.app/marker.txt"
+        exit 0
+        ;;
+    bootstrap)
+        exit 0
+        ;;
+    *)
+        exit 1
+        ;;
+esac
+EOF
+chmod +x "$UNSAFE_RB_CTL"
+if CLOT_LAUNCHCTL_BIN="$UNSAFE_RB_CTL" "$INSTALL" --app "$VALID_APP" --dest-root "$UNSAFE_RB_ROOT" >"$WORK/unsafe-rb-run.log" 2>&1; then
+    fail "install unexpectedly succeeded after destination tampering during unload"
+fi
+grep -q 'rollback skipped restarting previous helper service' "$WORK/unsafe-rb-run.log" \
+    || { cat "$WORK/unsafe-rb-run.log" >&2; fail "unsafe rollback did not warn about skipping restart"; }
+if grep -q '^bootstrap ' "$UNSAFE_RB_LOG"; then
+    cat "$UNSAFE_RB_LOG" >&2
+    fail "rollback unexpectedly called bootstrap on a rejected destination"
+fi
+[ -f "$UNSAFE_RB_ROOT/Applications/ClotPro.app/marker.txt" ] \
+    || fail "tampered destination directory was unexpectedly modified"
+pass "rollback refuses to restart helper when destination fails validation"
 
 pass "all helper install/uninstall checks passed"

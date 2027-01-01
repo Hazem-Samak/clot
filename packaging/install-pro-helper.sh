@@ -361,6 +361,7 @@ unload_helper_service() {
             return 0
             ;;
         0)
+            WAS_LOADED=1
             ;;
         *)
             printf 'error: cannot determine helper service state before unload; refusing to continue\n' >&2
@@ -377,7 +378,6 @@ unload_helper_service() {
                 "$bootout_rc" "$bootout_out" >&2
             return 1
         fi
-        WAS_LOADED=1
         return 0
     fi
     i=0
@@ -386,7 +386,6 @@ unload_helper_service() {
         service_load_state || state=$?
         case $state in
             1)
-                WAS_LOADED=1
                 return 0
                 ;;
             2)
@@ -452,13 +451,19 @@ cleanup() {
         elif [ "${DEST_PLIST_INSTALLED:-0}" -eq 1 ]; then
             rm -f -- "$DAEMON_PLIST" 2>/dev/null || true
         fi
-        if [ "$plist_restore_ok" -eq 1 ] && [ "${WAS_LOADED:-0}" -eq 1 ] && [ -n "${LAUNCHCTL:-}" ] \
-            && [ -f "$DAEMON_PLIST" ] && [ ! -L "$DAEMON_PLIST" ]; then
-            rollback_bootstrap_rc=0
-            rollback_bootstrap_out=$("$LAUNCHCTL" bootstrap system "$DAEMON_PLIST" 2>&1) || rollback_bootstrap_rc=$?
-            if [ "$rollback_bootstrap_rc" -ne 0 ]; then
-                printf 'warning: rollback failed to restart previous helper service (exit %s): %s\n' \
-                    "$rollback_bootstrap_rc" "$rollback_bootstrap_out" >&2
+        if [ "${WAS_LOADED:-0}" -eq 1 ] && [ -n "${LAUNCHCTL:-}" ]; then
+            if [ "$rollback_failed" -eq 0 ] && [ "$plist_restore_ok" -eq 1 ] \
+                && [ -d "$DEST_APP" ] && [ ! -L "$DEST_APP" ] \
+                && [ -f "$DAEMON_PLIST" ] && [ ! -L "$DAEMON_PLIST" ] \
+                && ( validate_destination_paths && verify_existing_bundle "$DEST_APP" && plutil -lint "$DAEMON_PLIST" ) >/dev/null 2>&1; then
+                rollback_bootstrap_rc=0
+                rollback_bootstrap_out=$("$LAUNCHCTL" bootstrap system "$DAEMON_PLIST" 2>&1) || rollback_bootstrap_rc=$?
+                if [ "$rollback_bootstrap_rc" -ne 0 ]; then
+                    printf 'warning: rollback failed to restart previous helper service (exit %s): %s\n' \
+                        "$rollback_bootstrap_rc" "$rollback_bootstrap_out" >&2
+                fi
+            else
+                printf 'warning: rollback skipped restarting previous helper service because destination or restored bundle failed validation\n' >&2
             fi
         fi
     fi
@@ -645,13 +650,15 @@ for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=Fals
 PY
 
 chmod -R -N "$STAGED_APP" || die "cannot strip ACLs from staged app: $STAGED_APP"
-python3 - "$STAGED_APP" <<'PY' || die "staged app still has extended ACLs after stripping: $STAGED_APP"
+python3 - "$STAGED_APP" <<'PY' || die "staged app failed extended ACL verification: $STAGED_APP"
 import ctypes
+import errno
 import os
+import stat
 import sys
 
 root = sys.argv[1]
-libsystem = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+libsystem = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
 libsystem.acl_get_link_np.argtypes = [ctypes.c_char_p, ctypes.c_int]
 libsystem.acl_get_link_np.restype = ctypes.c_void_p
 libsystem.acl_free.argtypes = [ctypes.c_void_p]
@@ -670,8 +677,17 @@ def _fail_walk(exc):
     raise exc
 
 def verify_no_acl(path):
+    ctypes.set_errno(0)
     acl = libsystem.acl_get_link_np(os.fsencode(path), ACL_TYPE_EXTENDED)
     if not acl:
+        err = ctypes.get_errno()
+        if err not in (0, errno.ENOENT):
+            raise SystemExit(
+                f"acl_get_link_np failed on {path}: errno={err} ({os.strerror(err)})"
+            )
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode):
+            raise SystemExit(f"staged app contains a symlink during ACL check: {path}")
         return
     try:
         entry = ctypes.c_void_p()

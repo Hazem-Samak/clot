@@ -925,10 +925,11 @@ static void test_preferences_and_history(void) {
           @"flow adapter fallback AC discharge");
 
     // Adapter summary and fallback paths both clamp above 300 W and reject negative system power.
-    clot_pro_ui_update_telemetry(80, 0, 1, 0, 2850, 0, 400000, 97, 132);
+    clot_pro_ui_update_telemetry(80, 0, 1, 0, 2850, 0, 10000, 97, 132);
     clot_pro_ui_update_history_summary(120, 45, 95, 72, 3850, 5200, 35, 450000, 0, CLOT_UI_ETA_NONE);
     check([g_adapter_value.stringValue isEqualToString:@"300.0 W"],
           @"flow adapter summary clamps above 300 W");
+    clot_pro_ui_update_telemetry(80, 0, 1, 0, 2850, 0, 400000, 97, 132);
     clot_pro_ui_update_history_summary(120, 45, 95, 72, 3850, 5200, 35, INT32_MIN, 0, CLOT_UI_ETA_NONE);
     check([g_adapter_value.stringValue isEqualToString:@"300.0 W"],
           @"flow adapter fallback clamps above 300 W");
