@@ -604,8 +604,8 @@ static void test_recovery_transaction_discharge_markers(const char *root) {
     provisional = -1;
     CHECK(clot_pro_recovery_begin_tx(0, &provisional) == 0, "fsync tx begins");
     clot_pro_storage_set_test_fail_dir_fsync(1);
-    CHECK(clot_pro_recovery_end_tx(1, 0) < 0,
-          "end_tx fails when clearing marker hits dir fsync failure");
+    CHECK(clot_pro_recovery_end_tx(1, 0) == CLOT_PRO_STORAGE_ERR_RESTORED,
+          "end_tx returns RESTORED (-10) when clear fsync rolls back marker");
     CHECK(clot_pro_recovery_is_pending() == 1,
           "end_tx fsync failure recreates recovery.pending");
     clot_pro_storage_set_test_fail_dir_fsync(0);
@@ -3095,6 +3095,275 @@ static void test_original_writer_does_not_resurrect_acknowledged_marker(const ch
           "original writer clear is lock-free no-op once marker acknowledged");
 }
 
+static void test_malformed_discharge_marker_adopt_case(const char *root,
+                                                       const char *name,
+                                                       int kind) {
+    char app[PATH_MAX];
+    CHECK(join_path(app, sizeof(app), root, name),
+          "join malformed discharge app");
+    clot_pro_storage_set_test_dir(app);
+    CHECK(clot_pro_recovery_mark() == 0,
+          "malformed discharge case seeds valid recovery.pending");
+    char recovery[PATH_MAX];
+    CHECK(join_path(recovery, sizeof(recovery), app, "recovery.pending"),
+          "join malformed case recovery marker");
+    char marker[PATH_MAX];
+    CHECK(join_path(marker, sizeof(marker), app, "recovery.discharge.pending"),
+          "join malformed discharge marker");
+    struct stat recovery_before;
+    CHECK(lstat(recovery, &recovery_before) == 0,
+          "malformed discharge case records recovery marker identity");
+    const uint8_t byte = 1;
+    if (kind == 0) {
+        CHECK(write_bytes(marker, &byte, 1u, 0600),
+              "write non-zero discharge marker");
+    } else if (kind == 1) {
+        CHECK(write_bytes(marker, &byte, 0u, 0644),
+              "write permissive discharge marker");
+    } else {
+        char target[PATH_MAX];
+        CHECK(join_path(target, sizeof(target), app, "discharge-target"),
+              "join discharge symlink target");
+        CHECK(write_bytes(target, &byte, 0u, 0600),
+              "write discharge symlink target");
+        CHECK(symlink(target, marker) == 0,
+              "create discharge marker symlink");
+    }
+    CHECK(clot_pro_recovery_discharge_adopt() == CLOT_PRO_DISCHARGE_ERROR,
+          "malformed discharge marker adoption returns ERROR (-1)");
+
+    // The failed adoption must release its temporary .discharge.lock fd:
+    // a forked child sees the malformed marker ERROR (-1), not LIVE_FOREIGN.
+    int result[2];
+    CHECK(pipe(result) == 0, "create malformed adopt child pipe");
+    pid_t pid = fork();
+    CHECK(pid >= 0, "fork malformed adopt child");
+    if (pid == 0) {
+        (void)close(result[0]);
+        clot_pro_storage_set_test_dir(app);
+        int32_t child_adopt = clot_pro_recovery_discharge_adopt();
+        ssize_t wrote = write(result[1], &child_adopt, sizeof(child_adopt));
+        (void)wrote;
+        (void)close(result[1]);
+        _exit(0);
+    }
+    (void)close(result[1]);
+    int32_t child_adopt = -999;
+    ssize_t got = read(result[0], &child_adopt, sizeof(child_adopt));
+    (void)got;
+    (void)close(result[0]);
+    int status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
+          WEXITSTATUS(status) == 0, "malformed adopt child exited cleanly");
+    CHECK(child_adopt == CLOT_PRO_DISCHARGE_ERROR,
+          "failed malformed adopt retained no .discharge.lock");
+
+    // Both recovery.pending and the malformed discharge marker stay untouched.
+    struct stat recovery_after;
+    CHECK(lstat(recovery, &recovery_after) == 0 &&
+          recovery_after.st_dev == recovery_before.st_dev &&
+          recovery_after.st_ino == recovery_before.st_ino &&
+          recovery_after.st_size == 0 &&
+          (recovery_after.st_mode & 0777) == 0600,
+          "failed malformed adopt leaves recovery.pending untouched");
+    struct stat malformed_after;
+    CHECK(lstat(marker, &malformed_after) == 0,
+          "failed malformed adopt leaves discharge marker entry in place");
+    if (kind == 0) {
+        CHECK(S_ISREG(malformed_after.st_mode) &&
+              malformed_after.st_size == 1 &&
+              (malformed_after.st_mode & 0777) == 0600,
+              "non-zero discharge marker remains untouched");
+    } else if (kind == 1) {
+        CHECK(S_ISREG(malformed_after.st_mode) &&
+              malformed_after.st_size == 0 &&
+              (malformed_after.st_mode & 0777) == 0644,
+              "permissive discharge marker remains untouched");
+    } else {
+        CHECK(S_ISLNK(malformed_after.st_mode),
+              "symlinked discharge marker remains untouched");
+    }
+
+    // Repairing the entry lets adoption proceed without lock contention.
+    CHECK(unlink(marker) == 0,
+          "remove malformed discharge marker for repair");
+    CHECK(write_bytes(marker, &byte, 0u, 0600),
+          "repair discharge marker to hardened zero-byte 0600");
+    CHECK(pipe(result) == 0, "create repaired adopt child pipe");
+    pid = fork();
+    CHECK(pid >= 0, "fork repaired adopt child");
+    if (pid == 0) {
+        (void)close(result[0]);
+        clot_pro_storage_set_test_dir(app);
+        int32_t child_repair = clot_pro_recovery_discharge_adopt();
+        ssize_t wrote = write(result[1], &child_repair, sizeof(child_repair));
+        (void)wrote;
+        (void)close(result[1]);
+        _exit(0);
+    }
+    (void)close(result[1]);
+    int32_t child_repair = -999;
+    ssize_t got_repair = read(result[0], &child_repair, sizeof(child_repair));
+    (void)got_repair;
+    (void)close(result[0]);
+    status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
+          WEXITSTATUS(status) == 0, "repaired adopt child exited cleanly");
+    CHECK(child_repair == CLOT_PRO_DISCHARGE_ABANDONED,
+          "repaired discharge marker adopts without contention");
+    CHECK(clot_pro_recovery_discharge_clear() == 0,
+          "malformed case cleanup clears repaired discharge marker");
+    CHECK(clot_pro_recovery_clear() == 0,
+          "malformed case cleanup clears recovery marker");
+    CHECK(clot_pro_recovery_is_pending() == 0 &&
+          clot_pro_recovery_discharge_is_pending() == 0,
+          "malformed case leaves both markers absent after cleanup");
+}
+
+static void test_malformed_discharge_marker_adopt_fails_closed(const char *root) {
+    test_malformed_discharge_marker_adopt_case(root, "malformednonzero", 0);
+    test_malformed_discharge_marker_adopt_case(root, "malformedpermissive", 1);
+    test_malformed_discharge_marker_adopt_case(root, "malformedsymlink", 2);
+}
+
+static void test_fsync_rollback_restored_code_and_mark_preserves_identity(
+    const char *root) {
+    char app[PATH_MAX];
+    CHECK(join_path(app, sizeof(app), root, "restoredidentity"),
+          "join restoredidentity");
+    clot_pro_storage_set_test_dir(app);
+    int32_t provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_ORDINARY, &provisional) == 0,
+          "restored rollback transaction begins");
+    clot_pro_storage_set_test_fail_dir_fsync(1);
+    int32_t end_rc = clot_pro_recovery_end_tx(1, 0);
+    clot_pro_storage_set_test_fail_dir_fsync(0);
+    CHECK(end_rc == CLOT_PRO_STORAGE_ERR_RESTORED,
+          "end_tx fsync rollback returns verified RESTORED (-10)");
+    CHECK(clot_pro_recovery_is_pending() == 1,
+          "restored marker present after -10");
+    char marker[PATH_MAX];
+    CHECK(join_path(marker, sizeof(marker), app, "recovery.pending"),
+          "join restored identity marker");
+
+    // Process B acknowledges restored M1, then creates and retains a new M2.
+    int result[2];
+    CHECK(pipe(result) == 0, "create restored identity child pipe");
+    pid_t pid = fork();
+    CHECK(pid >= 0, "fork restored identity process B");
+    if (pid == 0) {
+        (void)close(result[0]);
+        clot_pro_storage_set_test_dir(app);
+        int32_t observed = clot_pro_recovery_state();
+        int32_t clear_rc = (observed == 1) ? clot_pro_recovery_clear() : -99;
+        int32_t child_provisional = -1;
+        int32_t begin_rc = clear_rc == 0
+            ? clot_pro_recovery_begin_tx(CLOT_PRO_TX_ORDINARY,
+                                         &child_provisional)
+            : -99;
+        int32_t retain_rc = begin_rc == 0
+            ? clot_pro_recovery_end_tx(0, 0) : -99;
+        int32_t outcome[4] = { observed, clear_rc, begin_rc, retain_rc };
+        ssize_t wrote = write(result[1], outcome, sizeof(outcome));
+        (void)wrote;
+        (void)close(result[1]);
+        _exit(0);
+    }
+    (void)close(result[1]);
+    int32_t outcome[4] = { -1, -1, -1, -1 };
+    ssize_t got = read(result[0], outcome, sizeof(outcome));
+    (void)got;
+    (void)close(result[0]);
+    int status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
+          WEXITSTATUS(status) == 0,
+          "restored identity process B exited cleanly");
+    CHECK(outcome[0] == 1, "process B observes restored M1");
+    CHECK(outcome[1] == 0, "process B clears restored M1");
+    CHECK(outcome[2] == 0 && outcome[3] == 0,
+          "process B creates and retains M2");
+
+    struct stat m2;
+    CHECK(stat(marker, &m2) == 0, "M2 exists after process B retention");
+
+    // Validating a pre-existing M2 via mark() must not replace process A's
+    // recorded M1 identity.
+    CHECK(clot_pro_recovery_mark() == 0,
+          "process A mark validates pre-existing M2");
+    int control[2];
+    CHECK(pipe(control) == 0, "create restored identity control token pipe");
+    g_control_token_fd = control[1];
+    clot_pro_storage_set_test_lock_hook(multi_stage_lock_hook);
+    int32_t first_clear = clot_pro_recovery_clear();
+    clot_pro_storage_set_test_lock_hook(NULL);
+    g_control_token_fd = -1;
+    (void)close(control[1]);
+    char control_seen = 0;
+    ssize_t control_bytes = read(control[0], &control_seen, 1u);
+    (void)close(control[0]);
+    CHECK(first_clear == CLOT_PRO_STORAGE_ERR_CONFLICT,
+          "process A first clear of M2 refused with -30 for recorded M1 identity");
+    CHECK(control_bytes == 0,
+          "process A refused clear never touched .control.lock");
+    struct stat after;
+    CHECK(stat(marker, &after) == 0 &&
+          after.st_dev == m2.st_dev && after.st_ino == m2.st_ino,
+          "M2 remains intact with exact device and inode after refusal");
+    CHECK(clot_pro_recovery_clear() == 0,
+          "process A second deliberate clear removes M2 after observing it");
+    CHECK(clot_pro_recovery_is_pending() == 0,
+          "M2 absent after process A second clear");
+
+    // No-M2 case: restored -10 marker acknowledged by process B; process A
+    // observes absence and never recreates M1.
+    char ack_app[PATH_MAX];
+    CHECK(join_path(ack_app, sizeof(ack_app), root, "restoredack"),
+          "join restoredack");
+    clot_pro_storage_set_test_dir(ack_app);
+    provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_ORDINARY, &provisional) == 0,
+          "restored ack transaction begins");
+    clot_pro_storage_set_test_fail_dir_fsync(1);
+    end_rc = clot_pro_recovery_end_tx(1, 0);
+    clot_pro_storage_set_test_fail_dir_fsync(0);
+    CHECK(end_rc == CLOT_PRO_STORAGE_ERR_RESTORED,
+          "restored ack end_tx returns RESTORED (-10)");
+    CHECK(pipe(result) == 0, "create restored ack child pipe");
+    pid = fork();
+    CHECK(pid >= 0, "fork restored ack process B");
+    if (pid == 0) {
+        (void)close(result[0]);
+        clot_pro_storage_set_test_dir(ack_app);
+        int32_t observed = clot_pro_recovery_state();
+        int32_t clear_rc = (observed == 1) ? clot_pro_recovery_clear() : -99;
+        int32_t ack_outcome[2] = { observed, clear_rc };
+        ssize_t wrote = write(result[1], ack_outcome, sizeof(ack_outcome));
+        (void)wrote;
+        (void)close(result[1]);
+        _exit(0);
+    }
+    (void)close(result[1]);
+    int32_t ack_outcome[2] = { -1, -1 };
+    ssize_t got_ack = read(result[0], ack_outcome, sizeof(ack_outcome));
+    (void)got_ack;
+    (void)close(result[0]);
+    status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
+          WEXITSTATUS(status) == 0,
+          "restored ack process B exited cleanly");
+    CHECK(ack_outcome[0] == 1,
+          "process B observes restored marker in no-M2 case");
+    CHECK(ack_outcome[1] == 0, "process B acknowledges restored marker");
+    CHECK(clot_pro_recovery_is_pending() == 0,
+          "restored marker absent after process B acknowledgment");
+    CHECK(clot_pro_recovery_state() == 0,
+          "process A observes acknowledged marker absent");
+    CHECK(clot_pro_recovery_clear() == 0,
+          "process A clear is lock-free no-op after acknowledgment");
+    CHECK(clot_pro_recovery_is_pending() == 0,
+          "process A never recreates acknowledged M1");
+}
+
 int main(void) {
     @autoreleasepool {
         const char *tmp = getenv("TMPDIR");
@@ -3132,6 +3401,8 @@ int main(void) {
         test_suspended_contender_cannot_clear_unobserved_newer_marker(root);
         test_retained_transaction_marker_verification(root);
         test_original_writer_does_not_resurrect_acknowledged_marker(root);
+        test_fsync_rollback_restored_code_and_mark_preserves_identity(root);
+        test_malformed_discharge_marker_adopt_fails_closed(root);
         test_storage_lock_hardening(root);
         test_history_existing_concurrent_race(root);
         test_concurrent_writers_serialized(root);

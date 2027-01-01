@@ -46,6 +46,11 @@
 #define CLOT_PRO_STORAGE_ERR_WRITE (-7)
 #define CLOT_PRO_STORAGE_ERR_RENAME (-8)
 #define CLOT_PRO_STORAGE_ERR_CLEAR (-9)
+// A marker was verified present on disk after an unlink/fsync failure: either
+// an unlink refusal left the owned marker in place, or a failed post-unlink
+// parent fsync recreated (restored) the marker and recorded its identity.
+// Callers must treat the marker as durably persisted rather than missing.
+#define CLOT_PRO_STORAGE_ERR_RESTORED (-10)
 
 // Detailed read classifications (the popover uses the same numbering).
 #define CLOT_PRO_STORAGE_READ_MISSING (-20)
@@ -137,12 +142,14 @@ int32_t clot_pro_recovery_is_pending(void);
 
 // Atomically creates or verifies the zero-byte regular 0600 non-symlink marker
 // and fsyncs the parent directory. An existing entry is accepted only when it
-// already has those exact properties. Unless this process already owns the
-// active transaction (and/or .discharge.lock), acquires .discharge.lock
-// non-blockingly first (refusing with -31 when a live foreign discharge owner
-// exists), then .control.lock non-blockingly (refusing with -30), then
-// .storage.lock, and releases the temporary locks before returning. Returns 0
-// on success, <0 on failure.
+// already has those exact properties. Validating a pre-existing marker does
+// not replace this process's recorded observation identity; only a marker
+// newly created by this call records the observed recovery identity. Unless
+// this process already owns the active transaction (and/or .discharge.lock),
+// acquires .discharge.lock non-blockingly first (refusing with -31 when a live
+// foreign discharge owner exists), then .control.lock non-blockingly (refusing
+// with -30), then .storage.lock, and releases the temporary locks before
+// returning. Returns 0 on success, <0 on failure.
 int32_t clot_pro_recovery_mark(void);
 
 // Verifies the marker is a zero-byte regular 0600 non-symlink single-linked
@@ -233,13 +240,15 @@ int32_t clot_pro_recovery_discharge_state(void);
 // CLOT_PRO_DISCHARGE_ERROR.
 //   CLOT_PRO_DISCHARGE_NONE (0): no discharge obligation exists. Any temporary
 //     .discharge.lock probe acquired by this call is released.
-//   CLOT_PRO_DISCHARGE_ABANDONED (1): recovery.discharge.pending exists and
-//     this call atomically retains exclusive .discharge.lock ownership in the
-//     process-lifetime state before releasing .storage.lock.
+//   CLOT_PRO_DISCHARGE_ABANDONED (1): a valid hardened
+//     recovery.discharge.pending exists and this call atomically retains
+//     exclusive .discharge.lock ownership in the process-lifetime state before
+//     releasing .storage.lock.
 //   CLOT_PRO_DISCHARGE_LIVE_FOREIGN (2): another live process still owns
 //     .discharge.lock; this process acquires and writes nothing.
-//   CLOT_PRO_DISCHARGE_ERROR (-1): resolve, directory, lock, or lookup error;
-//     any newly acquired descriptor is released and no obligation is claimed.
+//   CLOT_PRO_DISCHARGE_ERROR (-1): resolve, directory, lock, lookup, or
+//     malformed-marker validation error; any newly acquired descriptor is
+//     released, no obligation is claimed, and both markers remain untouched.
 // Performs a lock-free preliminary fstatat of recovery.discharge.pending first
 // (unless this process already owns .discharge.lock): when the marker is
 // positively absent, returns NONE immediately without touching
@@ -289,9 +298,12 @@ int32_t clot_pro_recovery_begin_tx(int32_t tx_mode, int32_t *out_provisional_dis
 // (clear_marker == 0) it verifies recovery.pending still matches the
 // transaction's recorded marker before releasing .control.lock, returning -9
 // if retention cannot be verified (including when the app directory vanished).
-// Unlinks are followed by an app-directory fsync, restoring the marker (and
-// recording its restored observed identity) and failing closed if the fsync
-// fails. A successful provisional-discharge retirement also releases the
+// Unlinks are followed by an app-directory fsync. If an owned recovery.pending
+// unlink refuses or the post-unlink fsync fails and the marker is verified
+// present/restored (recording its restored observed identity), end_tx returns
+// CLOT_PRO_STORAGE_ERR_RESTORED (-10) so callers know the marker remains
+// durably persisted; an unverified retention/restore failure returns -9. A
+// successful provisional-discharge retirement also releases the
 // process-lifetime .discharge.lock; otherwise that lock stays open while
 // discharge remains active. Always clears the in-process transaction state
 // while preserving any unretired on-disk markers, then releases and closes the

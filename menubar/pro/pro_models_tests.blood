@@ -731,7 +731,7 @@ test "mode headlines and details present every state transparently" {
     let storm_detail = mode_detail(ProModeDisplay.Sailing, ProBackendBadge.GoldenGateSMC, false, true)
     assert storm_detail.contains("mismatch storm")
     assert storm_detail.contains("GoldenGate SMC")
-    assert storm_detail.contains("writes are paused")
+    assert storm_detail.contains("writes stay paused")
     let storm_and_clamped = mode_detail(ProModeDisplay.TopUp, ProBackendBadge.TahoeSMC, true, true)
     assert storm_and_clamped.contains("mismatch storm")
 

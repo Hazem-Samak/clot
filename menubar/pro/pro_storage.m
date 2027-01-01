@@ -935,7 +935,9 @@ static int32_t storage_marker_is_pending_named(const char *name) {
     return (absent && !close_failed) ? 0 : 1;
 }
 
-static int32_t storage_marker_mark_named(int dirfd, const char *name) {
+static int32_t storage_marker_mark_named_ex(int dirfd, const char *name,
+                                            bool *out_created) {
+    if (out_created != NULL) *out_created = false;
     if (dirfd < 0 || name == NULL) return -1;
     int lockfd = storage_acquire_lock(dirfd);
     if (lockfd < 0) return -7;
@@ -978,6 +980,7 @@ static int32_t storage_marker_mark_named(int dirfd, const char *name) {
     if (ok && storage_fsync_dir(dirfd) != 0) ok = false;
     if (ok) {
         result = 0;
+        if (out_created != NULL) *out_created = true;
     } else {
         struct stat cleanup;
         if (fstatat(dirfd, name, &cleanup, AT_SYMLINK_NOFOLLOW) == 0 &&
@@ -989,6 +992,10 @@ static int32_t storage_marker_mark_named(int dirfd, const char *name) {
 done:
     storage_release_lock(lockfd);
     return result;
+}
+
+static int32_t storage_marker_mark_named(int dirfd, const char *name) {
+    return storage_marker_mark_named_ex(dirfd, name, NULL);
 }
 
 // Recreate a hardened zero-byte 0600 marker before releasing the storage lock
@@ -1441,7 +1448,8 @@ int32_t clot_pro_recovery_end_tx(int32_t clear_marker,
     }
     if (owns_marker) {
         if (unlinkat(dirfd, kRecoveryName, 0) != 0 && errno != ENOENT) {
-            result = -9;
+            result = storage_tx_marker_matches(dirfd, kRecoveryName, &g_tx.marker)
+                ? CLOT_PRO_STORAGE_ERR_RESTORED : -9;
             goto done_locked;
         }
         if (storage_fsync_dir(dirfd) != 0) {
@@ -1449,7 +1457,7 @@ int32_t clot_pro_recovery_end_tx(int32_t clear_marker,
                 result = -9;
                 goto done_locked;
             }
-            result = -9;
+            result = CLOT_PRO_STORAGE_ERR_RESTORED;
             goto done_locked;
         }
         storage_observed_recovery_clear();
@@ -1509,8 +1517,14 @@ int32_t clot_pro_recovery_mark(void) {
                 ? CLOT_PRO_STORAGE_ERR_CONFLICT : -6;
         }
     }
-    int32_t result = storage_marker_mark_named(dirfd, kRecoveryName);
-    if (result == 0) {
+    bool created_here = false;
+    int32_t result = storage_marker_mark_named_ex(dirfd, kRecoveryName,
+                                                   &created_here);
+    if (result == 0 && created_here) {
+        // Only a marker created by this call becomes this process's recorded
+        // observation identity. Validating a pre-existing marker (for example
+        // M2 created by another process) must never silently adopt its identity
+        // or replace an earlier recorded M1 observation.
         struct stat observed;
         if (fstatat(dirfd, kRecoveryName, &observed, AT_SYMLINK_NOFOLLOW) == 0) {
             (void)storage_observed_recovery_record(dirfd, &observed);
@@ -1871,14 +1885,21 @@ int32_t clot_pro_recovery_discharge_adopt(void) {
     int32_t result = CLOT_PRO_DISCHARGE_ERROR;
     struct stat status;
     if (fstatat(dirfd, kRecoveryDischargeName, &status, AT_SYMLINK_NOFOLLOW) == 0) {
-        if (!owned_before && acquired_fd >= 0) {
-            // Retain the exclusive lock in process-lifetime state before the
-            // brief storage lock is released.
-            g_discharge_lock_fd = acquired_fd;
-            g_discharge_lock_pid = getpid();
-            acquired_fd = -1;
+        if (!storage_marker_valid(dirfd, &status)) {
+            // Malformed marker (non-zero, permissive, symlink, hard-linked or
+            // wrong owner): fail closed without claiming or retaining
+            // .discharge.lock and leave both markers untouched.
+            result = CLOT_PRO_DISCHARGE_ERROR;
+        } else {
+            if (!owned_before && acquired_fd >= 0) {
+                // Retain the exclusive lock in process-lifetime state before
+                // the brief storage lock is released.
+                g_discharge_lock_fd = acquired_fd;
+                g_discharge_lock_pid = getpid();
+                acquired_fd = -1;
+            }
+            result = CLOT_PRO_DISCHARGE_ABANDONED;
         }
-        result = CLOT_PRO_DISCHARGE_ABANDONED;
     } else if (errno == ENOENT) {
         result = CLOT_PRO_DISCHARGE_NONE;
     } else {

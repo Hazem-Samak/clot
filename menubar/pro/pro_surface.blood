@@ -1244,11 +1244,13 @@ priv fn pro_release_if_needed(raw: u64) -> bool needs { PopSys, clot_edition.Edi
         PopSys.recovery_end_tx(0i32, 0i32)
     }
     let marker_clear_ok = attempted_clear && end_rc == 0i32
-    let retained_ok = !attempted_clear && end_rc == 0i32
+    let retained_ok = (!attempted_clear && end_rc == 0i32)
+        || (attempted_clear && end_rc == -10i32)
     if !rt_release_result(raw, rc, discharge_clear_ok, marker_clear_ok) {
         if retained_ok {
-            // The release failed but end_tx(0, 0) verified the durable marker
-            // is retained on disk. Do not republish it after .control.lock is
+            // The release failed but end_tx verified the durable marker is
+            // retained on disk (including a verified restore after a failed
+            // post-unlink fsync). Do not republish it after .control.lock is
             // released; genuine retention/clear failures keep retry armed.
             rt_note_recovery_marker_persisted(raw)
         }
@@ -1312,7 +1314,14 @@ priv fn pro_apply_write(raw: u64, write: clot_runtime.PendingWrite) needs { PopS
             clot_runtime.bool_i32(clear_provisional),
         )
         let clear_ok = end_rc == 0i32
+        let restored_ok = end_rc == -10i32
         if !rt_write_marker_result(raw, rc, clear_ok) {
+            if restored_ok {
+                // Verified restored marker remains durably persisted on disk:
+                // stay suspended in MODE_SUSPENDED without republishing
+                // recovery.pending. Genuine -9 failures keep retry armed.
+                rt_note_recovery_marker_persisted(raw)
+            }
             break
         }
         match result.next {

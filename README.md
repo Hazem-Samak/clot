@@ -74,7 +74,7 @@ The pure binary codec, UTC wall-clock pruning, chart downsampling and CSV export
 
 If the file changes on disk, auto-save pauses and the app reports **History save paused**; **Clear History** deletes `history.bin`, clears the in-memory log and resumes saving. Exports stay where you saved them. History contains no serials, usernames, hostnames or screen content.
 
-A zero-byte `recovery.pending` marker beside `history.bin` survives relaunch and **Clear History**. If a write was interrupted or readings disagree, charging writes stay suspended until you acknowledge recovery in the app; fail-closed acknowledgment clears the marker first. See [charge management](docs/charge-management.md#if-a-change-is-unconfirmed).
+A zero-byte `recovery.pending` marker beside `history.bin` survives relaunch and **Clear History**. If a write was interrupted or readings disagree, charging writes stay suspended until you acknowledge recovery in the app; fail-closed acknowledgment on Clot Pro first atomically adopts any abandoned discharge obligation and then clears recovery.pending only if it still matches the observed recovery identity. See [charge management](docs/charge-management.md#if-a-change-is-unconfirmed).
 
 ## Notifications
 

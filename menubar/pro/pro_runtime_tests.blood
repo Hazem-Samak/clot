@@ -6947,3 +6947,17 @@ test "uncertain write marker result honors verified retention" {
     assert runtime_should_persist_recovery_marker(clear_fail)
     assert clear_fail.persist_recovery_marker
 }
+
+test "restored marker result stays suspended without republishing" {
+    let settings = clot_pro.pro_settings_default()
+    let state = test_runtime_pro(settings)
+    // Simulates end_tx(1, 0) returning CLOT_PRO_STORAGE_ERR_RESTORED (-10):
+    // clear did not complete, but the marker is verified present on disk.
+    assert !runtime_write_marker_result(mut state, 0i32, false)
+    runtime_note_recovery_marker_persisted(mut state)
+    assert state.engine.writes_suspended_uncertain
+    assert runtime_recovery_latched(state)
+    assert !runtime_writes_allowed(state)
+    assert engine_telemetry(state).mode == MODE_SUSPENDED
+    assert !runtime_should_persist_recovery_marker(state)
+}

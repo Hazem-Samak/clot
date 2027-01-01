@@ -2100,10 +2100,16 @@ static void layoutPopoverModeCardAndFooter(void) {
     CGFloat cursorY = 48.0;
     if (g_mismatch_banner != nil) {
         if (!g_mismatch_banner.hidden) {
-            g_mismatch_banner.frame = NSMakeRect(12, cursorY, 308, 30);
-            cursorY += 34.0;
+            CGFloat bannerH = 20.0;
+            if (g_mismatch_banner.stringValue.length > 0) {
+                NSSize want = [g_mismatch_banner.cell
+                    cellSizeForBounds:NSMakeRect(0, 0, 308, 10000)];
+                if (want.height > bannerH) bannerH = ceil(want.height);
+            }
+            g_mismatch_banner.frame = NSMakeRect(12, cursorY, 308, bannerH);
+            cursorY += bannerH + 4.0;
         } else {
-            g_mismatch_banner.frame = NSMakeRect(12, 0, 308, 30);
+            g_mismatch_banner.frame = NSMakeRect(12, 0, 308, 20);
         }
     }
     if (g_control_banner != nil) {
@@ -2216,7 +2222,7 @@ static void refreshModeAndBackendUI(void) {
         if (g_eng.mismatch_storm != 0) {
             g_mismatch_banner.hidden = NO;
             g_mismatch_banner.stringValue = [NSString stringWithFormat:
-                @"Readback mismatch storm on %@: writes are paused until readings agree.",
+                @"Readback mismatch storm on %@: writes stay paused until you review settings and resume control.",
                 backend_badge_text(g_eng.backend, g_eng.macos_major)];
         } else {
             g_mismatch_banner.hidden = YES;

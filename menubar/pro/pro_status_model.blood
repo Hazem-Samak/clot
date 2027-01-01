@@ -183,7 +183,7 @@ pub fn mode_detail(
     }
     let backend_text = backend_badge_name(backend)
     if mismatch_storm {
-        return "${base} Backend: ${backend_text}. Readback mismatch storm: writes are paused until readings agree."
+        return "${base} Backend: ${backend_text}. Readback mismatch storm: writes stay paused until you review settings and resume control."
     }
     if limit_clamped {
         return "${base} Backend: ${backend_text}. The requested limit was clamped to the supported range."
@@ -195,7 +195,7 @@ pub fn mode_detail(
 /// stopped issuing writes so hardware divergence is never hidden.
 pub fn mismatch_storm_banner(backend: ProBackendBadge) -> str {
     let backend_text = backend_badge_name(backend)
-    "Readback mismatch storm: hardware readings and the requested setting keep diverging on ${backend_text}. Clot stopped issuing writes until readings agree."
+    "Readback mismatch storm: hardware readings and the requested setting keep diverging on ${backend_text}. Clot stopped issuing writes until you review settings and resume control."
 }
 
 /// Whether a Top Up can start from the current state. An already active Top Up

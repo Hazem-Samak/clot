@@ -66,8 +66,12 @@ A zero-byte `recovery.pending` marker beside `history.bin` survives relaunch
 and **Clear History**. If a write was interrupted or readback enters a
 mismatch storm, charging writes stay suspended. Review the saved setting in
 **System Settings → Battery → Charging**, then choose **Resume Control** in
-the popover to acknowledge recovery. Acknowledgment clears the marker first
-and applies only when that succeeds.
+the popover to acknowledge recovery. On Clot Pro, acknowledgment first
+atomically adopts any abandoned discharge obligation (staying suspended in
+memory without touching .control.lock if a live owner holds .discharge.lock
+or adoption fails) and then clears recovery.pending only if it still matches
+the observed recovery identity; clearing must succeed before suspension is
+released.
 
 See [History format v2](../docs/archive/history-v2.md#upgrade-and-downgrade-release-warning)
 for codec and downgrade notes.
