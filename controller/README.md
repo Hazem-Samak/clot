@@ -1,13 +1,14 @@
 # Charging controller and diagnostics
 
-Preview stages [the controller](preview/controller.blood) and
-[automatic Sailing](preview/sailing.blood) in its unprivileged limit panel.
-The parent owns the recovery marker. See [charging architecture](../docs/architecture.md#charging)
-and [verification](../docs/testing.md#physical-tests).
+The standalone `preview/` controller and automatic Sailing sources remain
+offline controller references; neither Clot Basic nor Clot Pro stages them.
+The active editions own their persisted recovery marker in `menubar/pro/`.
+See [charging architecture](../docs/architecture.md#charging) and
+[verification](../docs/testing.md#physical-tests).
 
 ## ClotInspect — optional administrator diagnostic
 
-The standard and preview apps neither bundle nor launch this command.
+Neither Clot Basic nor Clot Pro bundles or launches this command.
 It has **one read operation**: `--inspect`. There is no daemon, setuid
 binary, installer, IPC listener, write flag or arbitrary path input.
 The administrator must start it explicitly; it cannot authorize itself.

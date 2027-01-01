@@ -63,7 +63,7 @@ void clot_powerui_set_macos_major_override(int32_t major) {
 }
 
 // Compare the decomposed Objective-C types (return type and each argument
-// type) exactly, matching menubar/experimental/panel/powerui.blood.
+// type) exactly, matching the runtime PowerUI driver contract.
 static int powerui_method_matches(Method method, const char *result,
                                   const char *const args[],
                                   unsigned int arg_count) {

@@ -3,19 +3,24 @@
 This note closes the offline Phase 14 History v2 verification gaps: downgrade
 rejection fixture coverage, safe v1 upgrade coverage, and a repeatable release
 benchmark of the v2 codec. The coverage and benchmark sections here are
-synthetic and offline. The [Phase 20 session](archive/verification/phase-20-verification.md)
+synthetic and offline. This note documents the legacy v2 History format and
+codec lineage; current Clot Basic and Clot Pro persist a 24-hour, 288-bucket
+rolling store in `menubar/pro/pro_history_model.blood` and
+`menubar/pro/pro_storage.m` under `local.clot.menubar.basic` or
+`local.clot.menubar.pro`, with no automatic `history.v1.bin` backup. The [Phase 20 session](archive/verification/phase-20-verification.md)
 checked a synthetic v1 upgrade, private backup and v2 restore on one Mac
 using a separate bundle ID; a later [follow-up](archive/verification/phase-20-verification.md#follow-up-damaged-and-unsupported-history)
 covered damaged and unknown-format files. Format details
 and storage/clearing guidance are in
 [menubar/README.md](../menubar/README.md#saved-history);
 the codec contract is in
-[history_store.blood](../menubar/popover/history_store.blood).
+[pro_history_model.blood](../menubar/pro/pro_history_model.blood) and
+[pro_storage.m](../menubar/pro/pro_storage.m).
 
 ## Offline downgrade and upgrade coverage
 
-[history_store_tests.blood](../menubar/popover/history_store_tests.blood) now
-has **39 tests**, including these two migration cases:
+The Pro model and runtime suites cover this codec lineage, including these two
+migration cases:
 
 - **v2 rejected by a representative v1-only reader gate.** A realistic v2
   fixture written by the current encoder (5 battery buckets with charging,
@@ -33,13 +38,12 @@ has **39 tests**, including these two migration cases:
   data then accumulates and persists in v2, the upgraded store is rejected by
   the v1-only gate, and battery/load records remain intact.
 
-Phase 19 adds **7** pure protection/recovery tests in
-[history_protection_tests.blood](../menubar/popover/history_protection_tests.blood)
-covering restore-state classification, save gating, v1 backup intent and
-truthful recovery/clear copy, alongside expanded `history_file_test.m` bridge
-cases. Phase 21 adds two protection tests and a [temporary-file fixture](../menubar/popover/fixtures/history-io/test.sh)
-that restores v1, verifies backup and v2 bytes, simulates replacement and
-deletion, and checks recovery after Clear. See [Development and verification](../CONTRIBUTING.md#development-and-verification)
+The offline storage and protection suite in
+[test_pro_storage.m](../menubar/pro/tests/test_pro_storage.m) covers private
+directory and file permissions, checked atomic saves, external-change
+conflict detection, clear and fail-closed recovery markers for the current
+editions. Legacy v1/v2 migration behavior was exercised by the retired
+Preview fixtures. See [Development and verification](../CONTRIBUTING.md#development-and-verification)
 for current test counts.
 
 Run the scoped offline suite with `./menubar/build.sh --test` (development and
@@ -140,7 +144,7 @@ Every run produced the same store size and hashes:
 138,248 B, `History` 207,368 B, `HistoryData` 484,392 B, `LoadHistory` 138,248 B,
 `RuntimeSession` 528 B), with no lint suppression configured. Blood 0.0.22
 `Ptr.read`/`Ptr.read_at`/`MutPtr.write`/`MutPtr.write_at` require `T: std.Copy`,
-`@derive(Copy)` requires every field to be `Copy`, and `menubar/popover/history.blood`
+`@derive(Copy)` requires every field to be `Copy`, and `menubar/pro/pro_history_model.blood`
 accesses its calloc-backed `HistoryData` only through those calls. Removing `Copy` therefore
 needs a transport/storage change in `history.blood` and `surface.blood`/`platform.blood`,
 not an unsafe cast. Production FFI snapshot copies are outside this codec benchmark.
@@ -149,7 +153,7 @@ not an unsafe cast. Production FFI snapshot copies are outside this codec benchm
 not cover file I/O, app startup, AppKit, hardware, UI, energy, live performance or the
 remaining FFI copies.
 
-## Preview 0.12.1 benchmark
+## Earlier 0.12.1 benchmark
 
 Run `./menubar/benchmarks/history_v2.sh --hotpaths` for observation, chart,
 CRC and codec timings with synthetic data. It reports total nanoseconds per
@@ -205,7 +209,7 @@ Reversed, fully expired files cost about 10 µs more per decode because
 every section needs a second pass. The normal writer produces ordered
 sections. The file format, retention window and save policy are unchanged.
 
-## Preview 0.12.1 chart queries
+## Earlier 0.12.1 chart queries
 
 The Phase 26 History window computes each active column once per repaint
 for its bar, inspection button and navigation state. Only the visible
@@ -233,7 +237,7 @@ queries separately.
 
 ## Changes to History while Clot is open (0.12.1)
 
-The popover preview remembers one file path and its state in memory. A
+The earlier build remembered one file path and its state in memory. A
 successful restore or save records the file's device, inode, mode, owner,
 group, link count, size and modification time (nanoseconds). A missing
 restore or successful Clear records that Clot expects no file.
@@ -302,10 +306,11 @@ or manual removal.
 Instructions:
 
 1. Quit 0.12.0.
-2. Copy
-   `~/Library/Application Support/local.clot.menubar.preview10/history.bin`
-   to a private backup location. `Battery Info… → Export CSV…` can also write
-   a readable aggregate CSV, but the binary copy is the exact v2 rollback.
+2. Copy `history.bin` from
+   `~/Library/Application Support/local.clot.menubar.preview10/` (historical
+   Preview builds) or `local.clot.menubar.basic` / `local.clot.menubar.pro`
+   (current editions) to a private backup location. **Export CSV…** can also
+   write a readable aggregate CSV, but the binary copy is the exact rollback.
 3. Keep the v2 `history.bin` aside before launching a v1-only build so the old
    build cannot overwrite it on its next save; the old build starts empty and
    writes a fresh v1 file. To roll back to the original v1 History instead, quit

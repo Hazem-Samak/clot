@@ -5,29 +5,30 @@
 #                          [--sign "Developer ID Application: NAME (TEAMID)"]
 #                          [--notarize [--keychain-profile NAME]]
 #
-# Packages an already-built, already-signed Clot.app, ClotBasic.app or
-# ClotPro.app into a drag-to-Install disk image named <edition>-<version>.dmg,
-# verifies the image, computes SHA-256 and writes <edition>-<version>.dmg.sha256
-# next to it. The app bundle is copied into a temporary staging directory and
-# never modified, rebuilt or launched.
+# Packages an already-built, already-signed ClotBasic.app or ClotPro.app into a
+# drag-to-Install disk image named ClotBasic-<version>.dmg or
+# ClotPro-<version>.dmg, verifies the image, computes SHA-256 and writes
+# <edition>-<version>.dmg.sha256 next to it. The app bundle is copied into a
+# temporary staging directory and never modified, rebuilt or launched.
 #
 # The edition is detected from the bundle basename and CFBundleIdentifier
-# under strict canonical agreement: ClotBasic.app must carry
-# local.clot.menubar.basic, ClotPro.app must carry local.clot.menubar.pro, and
-# any bundle carrying one of those identifiers takes that edition. Other names
-# (including Clot.app) accept the standard identifiers. Clot Pro must carry an
-# executable ClotProHelper and a launchd plist matching the canonical service
-# contract; all other editions must not. A Clot Pro --notarize build also
-# checks ClotProHelper for Developer ID, hardened runtime, a secure timestamp
-# and the same signing TeamIdentifier as the app bundle, and rejects
+# under strict canonical agreement: only ClotBasic.app carrying
+# local.clot.menubar.basic and ClotPro.app carrying local.clot.menubar.pro are
+# accepted. Legacy Clot Monitor and Clot Preview bundles (Clot.app,
+# local.clot.menubar, local.clot.menubar.preview10) are rejected. Clot Pro
+# must carry an executable ClotProHelper and a launchd plist matching the
+# canonical service contract; Clot Basic must not. Neither edition may carry
+# the retired ClotLimit or ClotRegistration helpers. A Clot Pro --notarize
+# build also checks ClotProHelper for Developer ID, hardened runtime, a secure
+# timestamp and the same signing TeamIdentifier as the app bundle, and rejects
 # symlinked intermediate bundle directories.
 #
 # Without --sign/--notarize the script makes a local test image only: the
-# ad-hoc preview app is not notarized and Gatekeeper blocks it on other Macs.
-# --notarize requires the app (and its nested ClotLimit and ClotRegistration, if
-# present) to be signed with a Developer ID Application identity, hardened
-# runtime and a secure timestamp. See docs/release.md for the signing and
-# notarization runbook.
+# ad-hoc app is not notarized and Gatekeeper blocks it on other Macs.
+# --notarize requires the app (and a nested ClotProHelper, if present) to be
+# signed with a Developer ID Application identity, hardened runtime and a
+# secure timestamp. See docs/release.md for the signing and notarization
+# runbook.
 set -eu
 umask 022
 
@@ -135,6 +136,8 @@ bundle_edition_contents_valid() {
     app=$1; edition=$2; want_id=$3
     helper="$app/Contents/MacOS/ClotProHelper"
     daemon="$app/Contents/Library/LaunchDaemons/local.clot.pro.helper.plist"
+    [ ! -e "$app/Contents/MacOS/ClotLimit" ] && [ ! -L "$app/Contents/MacOS/ClotLimit" ] || return 1
+    [ ! -e "$app/Contents/MacOS/ClotRegistration" ] && [ ! -L "$app/Contents/MacOS/ClotRegistration" ] || return 1
     case $edition in
         pro)
             [ -d "$app/Contents/Library" ] && [ ! -L "$app/Contents/Library" ] || return 1
@@ -160,8 +163,8 @@ warn() { printf 'warning: %s\n' "$*" >&2; }
 usage() {
     cat >&2 <<EOF
 usage: $0 [options]
-  --app PATH             app bundle to package: Clot.app, ClotBasic.app or
-                         ClotPro.app (default: build/Phase-10/Clot.app)
+  --app PATH             app bundle to package: ClotBasic.app or ClotPro.app
+                         (default: build/ClotBasic.app)
   --output DIR           output directory (default: dist)
   --version VERSION      version label for the file name (default: CFBundleShortVersionString)
   --sign IDENTITY        sign the DMG with a Developer ID Application identity
@@ -270,7 +273,7 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-[ -n "$APP" ] || APP="$REPO/build/Phase-10/Clot.app"
+[ -n "$APP" ] || APP="$REPO/build/ClotBasic.app"
 [ -n "$OUT" ] || OUT="$REPO/dist"
 case $OUT in /*) ;; *) OUT="$PWD/$OUT" ;; esac
 
@@ -287,7 +290,7 @@ WORK=$(mktemp -d "$t/clot-dmg.XXXXXX") || die "mktemp failed under $t"
 case $APP in /*) ;; *) APP="$PWD/$APP" ;; esac
 while [ "${APP%/}" != "$APP" ]; do APP=${APP%/}; done
 case ${APP##*/} in *.app) ;; *) die "app path must name a .app bundle: $APP" ;; esac
-[ -e "$APP" ] || die "app bundle not found: $APP (build it first, e.g. ./menubar/build.sh --popover)"
+[ -e "$APP" ] || die "app bundle not found: $APP (build it first with ./packaging/build-local.sh --basic or --pro)"
 [ ! -L "$APP" ] || die "refusing symlink app bundle: $APP"
 [ -d "$APP" ] || die "app bundle is not a directory: $APP"
 [ ! -L "$APP/Contents" ] && [ -d "$APP/Contents" ] || die "not an app bundle: $APP"
@@ -321,26 +324,16 @@ case ${APP##*/} in
     ClotBasic.app)
         [ "$bundle_id" = local.clot.menubar.basic ] \
             || die "conflicting edition markers: ClotBasic.app must have CFBundleIdentifier local.clot.menubar.basic, found '$bundle_id'"
-        EDITION=basic
+        EDITION=basic; APP_NAME=ClotBasic.app; DMG_BASE=ClotBasic; VOL_LABEL="Clot Basic"
         ;;
     ClotPro.app)
         [ "$bundle_id" = local.clot.menubar.pro ] \
             || die "conflicting edition markers: ClotPro.app must have CFBundleIdentifier local.clot.menubar.pro, found '$bundle_id'"
-        EDITION=pro
+        EDITION=pro; APP_NAME=ClotPro.app; DMG_BASE=ClotPro; VOL_LABEL="Clot Pro"
         ;;
     *)
-        case $bundle_id in
-            local.clot.menubar.basic) EDITION=basic ;;
-            local.clot.menubar.pro) EDITION=pro ;;
-            local.clot.menubar|local.clot.menubar.preview10) EDITION=standard ;;
-            *) EDITION=standard ;;
-        esac
+        die "unsupported app bundle: expected ClotBasic.app or ClotPro.app; legacy Clot Monitor and Clot Preview bundles are retired: $APP"
         ;;
-esac
-case $EDITION in
-    basic) APP_NAME=ClotBasic.app; DMG_BASE=ClotBasic; VOL_LABEL="Clot Basic" ;;
-    pro) APP_NAME=ClotPro.app; DMG_BASE=ClotPro; VOL_LABEL="Clot Pro" ;;
-    *) EDITION=standard; APP_NAME=Clot.app; DMG_BASE=Clot; VOL_LABEL=Clot ;;
 esac
 
 # Distribution papers must travel inside the bundle (GPL-3.0-only + OFL notice).
@@ -361,6 +354,10 @@ DMG_NAME="$DMG_BASE-$VERSION.dmg"
 VOL_NAME="$VOL_LABEL $VERSION"
 
 # --- edition-specific bundle contents --------------------------------------
+for retired in ClotLimit ClotRegistration; do
+    [ ! -e "$APP/Contents/MacOS/$retired" ] && [ ! -L "$APP/Contents/MacOS/$retired" ] \
+        || die "bundle must not contain $retired: $APP"
+done
 case $EDITION in
     pro)
         [ ! -L "$APP/Contents/Library" ] && [ -d "$APP/Contents/Library" ] \
@@ -403,8 +400,8 @@ case $sig_info in
         ;;
 esac
 case $bundle_id in
-    local.clot.*) ;;
-    *) warn "bundle identifier '$bundle_id' is not one of the local preview identifiers" ;;
+    local.clot.menubar.basic|local.clot.menubar.pro) ;;
+    *) warn "bundle identifier '$bundle_id' is not a local Clot edition identifier" ;;
 esac
 
 if [ -n "$SIGN_ID" ] && [ "$ADHOC" = 1 ]; then
@@ -430,16 +427,6 @@ if [ "$NOTARIZE" = 1 ]; then
         esac
         [ "$app_team" = "$helper_team" ] \
             || die "ClotProHelper TeamIdentifier '$helper_team' does not match app bundle TeamIdentifier '$app_team': $APP/Contents/MacOS/ClotProHelper"
-    fi
-    if [ -e "$APP/Contents/MacOS/ClotLimit" ] || [ -L "$APP/Contents/MacOS/ClotLimit" ]; then
-        [ -f "$APP/Contents/MacOS/ClotLimit" ] && [ ! -L "$APP/Contents/MacOS/ClotLimit" ] \
-            || die "ClotLimit is not a regular executable file: $APP/Contents/MacOS/ClotLimit"
-        require_developer_id "ClotLimit" "$APP/Contents/MacOS/ClotLimit"
-    fi
-    if [ -e "$APP/Contents/MacOS/ClotRegistration" ] || [ -L "$APP/Contents/MacOS/ClotRegistration" ]; then
-        [ -f "$APP/Contents/MacOS/ClotRegistration" ] && [ ! -L "$APP/Contents/MacOS/ClotRegistration" ] \
-            || die "ClotRegistration is not a regular executable file: $APP/Contents/MacOS/ClotRegistration"
-        require_developer_id "ClotRegistration" "$APP/Contents/MacOS/ClotRegistration"
     fi
     xcrun --find notarytool >/dev/null 2>&1 || die "xcrun notarytool not found"
     xcrun --find stapler >/dev/null 2>&1 || die "xcrun stapler not found"

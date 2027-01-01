@@ -1,11 +1,13 @@
 # Get started with Clot
 
 Build Clot for free on an Apple silicon MacBook running macOS 15 or later.
-The apps target macOS 14.4 and later. [Hardware testing](../README.md#tested-on-one-mac) so far covers
-one Mac and one macOS build. There’s no Intel build or installer.
-You don’t need an Apple Developer account.
+Both editions target macOS 14.4 and later. There’s no Intel build or
+installer. You don’t need an Apple Developer account.
 
-**Already using Clot?** [Back up the preview before updating](#update-clot).
+Clot offers two editions from the same source: **Clot Basic** (default; no
+privileged helper) and **Clot Pro** (adds the opt-in `ClotProHelper`
+daemon). Start with Basic unless you need Pro’s hardware backends, active
+Discharge, Heat Protection pause, Calibration or MagSafe LED control.
 
 ## Build your first copy
 
@@ -24,50 +26,46 @@ You don’t need an Apple Developer account.
    option below. The first command checks your setup locally. Run the
    second only if the check succeeds.
 
-   **Standard monitor** — battery level and power status. Read-only, no
-   charging helper, no saved readings.
+   **Clot Basic** — zero-helper charging controls and local telemetry.
 
    ```sh
    ./packaging/build-local.sh --doctor
    ./packaging/build-local.sh
    ```
 
-   **Experimental preview** — adds History, Trends and optional alerts.
-   Monitoring works without enabling alerts or changing a charge limit.
-   [Charge controls](charge-management.md) are restricted to
-   Mac16,12 on macOS 27.3 (26C62).
+   **Clot Pro** — adds the opt-in `ClotProHelper` daemon and hardware
+   backends. Monitoring and History work without installing the helper.
 
    ```sh
-   ./packaging/build-local.sh --doctor --popover
-   ./packaging/build-local.sh --popover
+   ./packaging/build-local.sh --doctor --pro
+   ./packaging/build-local.sh --pro
    ```
 
    The check never downloads a compiler. The build reuses Blood 0.0.28
    from your command path or downloads a temporary copy and checks its
    SHA-256 before use. Add `--offline` to **both** commands to require
-   the installed compiler. No `sudo` is needed.
+   the installed compiler. No `sudo` is needed for the build itself.
 
-4. After a successful build, run `open build` for the monitor or
-   `open build/Phase-10` for the preview. This opens the folder in Finder.
-   Both apps are named `Clot.app`. Quit any running copy, then double-click
-   the one you built. The script signs and verifies it locally and leaves
-   opening it to you.
+4. After a successful build, run `open build` and double-click
+   `ClotBasic.app` or `ClotPro.app`. Quit any running Clot copy first. The
+   script signs and verifies the bundle locally and leaves opening it to
+   you.
 
 ## Find the app
 
-Look in the menu bar near the clock. Click the drop and percentage
-(standard) or battery icon (preview). Choose **Refresh** for a new reading.
-There’s no main window to look for in the Dock.
+Look in the menu bar near the clock. Click the drop or battery and choose
+**Refresh** (⌘R) for a new reading. **Settings** (⌘,) opens the tabbed
+window; **Quit** (⌘Q) exits. There’s no Dock icon.
 
-In the preview, **Settings → Welcome…** replays the tour.
-**Settings → Battery Info… → Trends** shows a calendar. Give it time:
-History starts on this Mac and gaps stay empty. You can leave notifications
-off. A dash in place of the percentage means a reading is unavailable.
+Give History a few minutes to collect samples; gaps stay empty. You can
+leave notifications off. A dash in place of a value means a reading is
+unavailable.
 
 **Optional startup:** Quit Clot, copy the app to a stable folder such as
 Applications, then open that copy once. Use **System Settings → General →
 Login Items** (or **Login Items & Extensions**) and **+** under Open at
-Login. Locally signed copies use this manual step. Use **–** to remove it.
+Login. You can also enable **Launch at Login** in **Settings → General**;
+locally signed copies may still need approval there.
 
 ## If setup fails
 
@@ -79,47 +77,49 @@ Login. Locally signed copies use this manual step. Use **–** to remove it.
 | Architecture check fails | Use an Apple silicon Mac and a native Terminal session. Running under Rosetta can report `x86_64`. |
 | Blood missing or wrong version | Use the normal build for the verified temporary download, or put Blood 0.0.28 on your command path for `--offline`. |
 | Download, checksum or signature verification fails | Stop. Check the [pinned source and build requirements](../packaging/README.md#build-requirements). Don’t bypass verification, disable Gatekeeper or open a failed build. |
-| No History or Settings | Check which `Clot.app` you opened. Only `build/Phase-10/Clot.app` has these features. |
-| Limit unconfirmed | [Check the saved limit](charge-management.md#if-a-change-is-unconfirmed) in Battery Settings. For a second reading, open Preview on AC and choose **⌘I → Check saved limit**. Leave the warning in place if you’re unsure. |
-| History saving paused | Export any unsaved readings from Battery Info before quitting. Back up the files, then reopen one copy to retry. **Clear History** deletes saved data, including another copy’s changes. |
+| `--popover` rejected | Clot Monitor and Clot Preview were retired. Build Clot Basic (default or `--basic`) or Clot Pro (`--pro`). |
+| Limit unconfirmed or writes paused | [Check the saved limit](charge-management.md#if-a-change-is-unconfirmed) in Battery Settings. Review the warning, then choose **Resume Control** in Clot only after you have checked the setting. Leave the warning in place if unsure. |
+| History save paused | **Clear History** resumes local saving after a disk conflict and deletes the old file. Export any readings you need first. |
 
 For a [public bug report](https://github.com/Hazem-Samak/clot/issues/new/choose),
-give the build option and the failed check’s label. Omit personal paths,
+give the edition option and the failed check’s label. Omit personal paths,
 identifiers, terminal logs, screenshots of private data and History files.
 [Report security problems privately](../SECURITY.md).
 
 ## Update Clot
 
 Finish any charge review before switching builds. If you see an unresolved
-warning, follow the [recovery steps](charge-management.md#if-a-change-is-unconfirmed).
-Keep `review.pending` in place. Older versions can ignore the warning.
+warning or `recovery.pending` exists, follow the
+[recovery steps](charge-management.md#if-a-change-is-unconfirmed).
 
-1. If you want a readable copy of preview data, choose **Battery Info… →
+1. If you want a readable copy of data, choose **Settings → History →
    Export CSV…** before quitting. A CSV can’t restore History. Quit all copies.
-2. For the preview, press ⇧⌘G in Finder and enter
-   `~/Library/Application Support/local.clot.menubar.preview10/`.
-   Copy `history.bin` and `history.v1.bin`, if present, to a separate
-   private folder. An automatic v1 backup contains only older readings.
-   Read the [upgrade and downgrade warning](history-v2.md#upgrade-and-downgrade-release-warning)
-   before switching versions.
+2. If needed, back up `history.bin` and `recovery.pending` from
+   `~/Library/Application Support/local.clot.menubar.basic/` or
+   `~/Library/Application Support/local.clot.menubar.pro/`. Read the
+   [upgrade and downgrade warning](history-v2.md#upgrade-and-downgrade-release-warning)
+   before switching versions. Older builds may not understand newer data.
 3. In your original, unmodified `main` checkout, run `git pull --ff-only`.
    If it fails or you have edits, preserve your work and use a fresh clone.
    Review the changes, then repeat the setup check and build for your
-   chosen option. Rebuilding can replace the app inside `build/`.
+   chosen edition. Rebuilding can replace the app inside `build/`.
 4. Replace a copy in Applications only after verification succeeds.
    Open one copy, check your readings and review any manual login item.
    You may need to add it again after replacing the app.
 
 ## Remove Clot
 
-- Turn off scheduled sessions and reminders before removal. Resolve any [pending charge review](charge-management.md#if-a-change-is-unconfirmed). If you enabled **Charge Reminder** (formerly **Daily Limit Reminder**), turn it off in **Settings →
-  Notifications…** before quitting. macOS can deliver it while Clot is
-  closed. A saved charge limit can also persist. Check **System Settings →
-  Battery → Charging** if you previously changed it.
+- Turn off enabled schedules and notifications before removal. Resolve any
+  [pending charge review](charge-management.md#if-a-change-is-unconfirmed).
+  If you installed `ClotProHelper`, unregister it from **Settings →
+  Hardware** or run `packaging/uninstall-pro-helper.sh`. A saved charge
+  limit can also persist. Check **System Settings → Battery → Charging** if
+  you previously changed it.
 - Remove your manual login item, quit Clot and move the app copies you
   created to Trash. Keep the source folder if you want to build again.
-- Removing the app leaves preview preferences and History on this Mac.
-  To erase saved History, use **Clear History** before quitting or, with
-  Clot closed, remove just the two History files listed above. This also
-  removes the automatic backup. Review any separate backups, CSV exports
-  in Downloads and delivered notifications separately.
+- Removing the app leaves preferences, `history.bin` and any
+  `recovery.pending` marker on this Mac. Erase them only after resolving any
+  charge warning: use **Clear History** before quitting or remove the files
+  under `~/Library/Application Support/local.clot.menubar.basic/` or
+  `~/Library/Application Support/local.clot.menubar.pro/`. Review separate
+  CSV exports and delivered notifications separately.

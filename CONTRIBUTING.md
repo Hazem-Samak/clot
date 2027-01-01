@@ -11,8 +11,9 @@ offline suite or release verification. Work with synthetic data. A scoped
 offline change can proceed through implementation and tests without a live
 trial. Keep the root live test and SMC templates disabled.
 
-- Preserve the CLI's three lines and the public, read-only Monitor boundary.
-  Preview features and native imports belong in their isolated targets.
+- Preserve the CLI's three lines and the public, read-only boundary.
+  Basic/Pro features and native imports belong in their isolated targets, and
+  `ClotBasic.app` must stay free of helper, SMC and root symbols.
 - Cover malformed, missing, contradictory and stale readings. Report unknown
   state explicitly. A stopped charge alone cannot identify its cause.
 - Keep AppKit callbacks on the main thread. Check lifetime, teardown, late

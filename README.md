@@ -6,9 +6,10 @@
 
 <p align="center">
   Your Mac’s battery, told straight.<br>
-  A native macOS menu-bar monitor written in <a href="https://github.com/anomalyco/blood">Blood</a>. The optional preview adds local
-  history, Battery Info and an experimental charge limit.<br>
-  Read-only by default. No account, telemetry or network access.
+  A free, private, native macOS menu-bar battery manager written in <a href="https://github.com/anomalyco/blood">Blood</a>.<br>
+  Two open-source editions: <strong>Clot Basic</strong> with no privileged helper and
+  <strong>Clot Pro</strong> with an opt-in helper daemon.<br>
+  Read-only until you enable controls. No account, telemetry or network access.
 </p>
 
 <p align="center">
@@ -20,13 +21,13 @@
 </p>
 
 <p align="center">
-  <img src="site/assets/popover-light.png" width="340" alt="Simulated light-mode Clot popover: 67% discharging, health about 97%, 132 cycles, System Load 8.1 W, and a saved 80% charge limit.">
+  <img src="site/assets/popover-light.png" width="340" alt="Simulated light-mode Clot battery interface: battery level, health, temperature, cycles, live History chart and charge controls.">
   &nbsp;&nbsp;
-  <img src="site/assets/popover-dark.png" width="340" alt="Simulated dark-mode Clot popover: 67% discharging, System Load 8.1 W, a saved 80% charge limit, and 90% selected for review.">
+  <img src="site/assets/popover-dark.png" width="340" alt="Simulated dark-mode Clot battery interface with the same synthetic readings and charge controls.">
 </p>
 
 <p align="center">
-  <sub><em>Clot 0.12.0 preview with synthetic readings, rendered in AppKit.</em></sub>
+  <sub><em>Clot interface with synthetic readings, rendered offline in AppKit.</em></sub>
 </p>
 
 ## Build from source
@@ -41,99 +42,84 @@ cd clot
 ./packaging/build-local.sh --doctor && ./packaging/build-local.sh
 ```
 
-The offline setup check (`--doctor`) runs first. Once the build succeeds, open `build/Clot.app` in Finder and click the drop in the menu bar.
+The offline setup check (`--doctor`) runs first. Omitting the edition builds **Clot Basic** at `build/ClotBasic.app`; open it in Finder and click the drop or battery in the menu bar.
 
-For the **experimental preview**, add `--popover` to both commands on the last line. Open `build/Phase-10/Clot.app` and click the menu-bar battery. [Back up existing preview History](docs/getting-started.md#update-clot) before changing versions.
+For **Clot Pro**, pass `--pro` to both commands. It builds `build/ClotPro.app` and bundles the opt-in `ClotProHelper` LaunchDaemon, which is installed only through an explicit user action. Add `--offline` to require an installed Blood 0.0.28 compiler.
 
-For the open-source **Clot Basic** or **Clot Pro** editions, pass `--basic` or `--pro` instead. Basic builds `build/ClotBasic.app` without any privileged helper; Pro builds `build/ClotPro.app` with the opt-in `ClotProHelper` daemon. Add `--offline` to require an installed Blood 0.0.28 compiler.
+The [build script](packaging/README.md) reuses Blood 0.0.28 or downloads a temporary copy and verifies its SHA-256 before extraction. The script signs locally and verifies the app. It leaves installation and launch to you.
 
-The [build script](packaging/README.md) reuses Blood 0.0.28 or downloads a temporary copy and verifies its SHA-256 before extraction. Add `--offline` to require an installed compiler. The script signs locally and verifies the app. It leaves installation and launch to you.
+**Start at login:** Move your local build to Applications, open it once, then add it in **System Settings → General → Login Items**. Both editions use the standard unprivileged `SMAppService.mainAppService` Launch at Login switch; a locally signed copy may still need approval in **System Settings → General → Login Items**. Both editions package into edition-specific drag-to-Install disk images with `packaging/build-dmg.sh` (`ClotBasic-1.0.0.dmg`, `ClotPro-1.0.0.dmg`).
 
-**Start at login:** Move your local build to Applications, open it once, then add it in **System Settings → General → Login Items**. The preview’s built-in switch can’t register a locally signed copy. Clot Basic and Clot Pro use the standard `SMAppService.mainAppService` Launch at Login switch; a locally signed copy may still need approval in **System Settings → General → Login Items**. Both editions package into edition-specific drag-to-Install disk images with `packaging/build-dmg.sh` (`ClotBasic-1.0.0.dmg`, `ClotPro-1.0.0.dmg`).
+## Battery, power and telemetry
 
-## Battery Info
+Both editions share one native AppKit menu-bar surface:
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="site/assets/battery-info-dark.png">
-    <img src="site/assets/battery-info-light.png" width="350" alt="Battery Info Overview with estimated health, charging sessions, daily energy, high charge and runtime.">
-  </picture>
-  &nbsp;&nbsp;
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="site/assets/trends-dark.png">
-    <img src="site/assets/trends-light.png" width="350" alt="Trends with a daily energy calendar, day and week comparisons, capacity trend and battery care.">
-  </picture>
-</p>
+- **At a glance:** battery level, charging and power source in the menu bar, plus a CoreGraphics battery ring, Temperature, Health and Cycles metrics, and an Adapter / MacBook / Battery power card.
+- **Rated adapter and capacity details:** when macOS reports the external adapter's rated watts, the power card and tooltip show it alongside live adapter power. The Health tooltip shows full-charge and design capacity in mAh; the power line shows an approximate hardware percentage marked **HW ≈**.
+- **Adaptive refresh:** telemetry refreshes every five seconds while the popover is open or the menu-bar style shows live watts or temperature, and once per minute otherwise. Presentation-only refreshes do not probe hardware or issue charging writes.
+- **Five menu-bar styles:** Icon + %, Icon only, % only, Icon + % + Watts and Icon + % + Temp.
+- **Appearance:** **Settings → General → Appearance** overrides the system appearance with System, Light or Dark, and redraws the custom views immediately.
+- **Keyboard shortcuts:** **⌘,** opens Settings, **⌘R** refreshes and **⌘Q** quits.
+- **Keep Awake until Limit** (off by default) prevents idle system sleep while charging on AC until charging stops, power is unplugged or the reading goes stale. It never changes charging and does not block manual or lid-close sleep.
+- **Sailing, Top Up and Schedules:** configure these in the app; Schedules support up to eight weekly slots in local time.
 
-<p align="center">
-  <sub><em>Overview and Trends (0.12.1 preview). Each AppKit view uses a separate set of synthetic readings.</em></sub>
-</p>
+### Persistent local History
 
-[**Power Flow**](menubar/README.md#power-flow) (⌘E) charts five minutes of system load and battery power. Choose a live menu-bar reading: signed battery watts, system watts, temperature, approximate hardware percentage, or macOS percentage with watts. Custom readings refresh every five seconds while Clot is running and awake.
+**Settings → History** (also charted in the popover as **Live History**) keeps a rolling telemetry log of up to 24 hours in fixed five-minute buckets (288 samples). Both editions persist it locally in `history.bin` under the edition's private Application Support folder:
 
-**Settings → Battery Info…** shows capacity, charging sessions, estimated energy use and time at or above 80%. A runtime estimate appears when recent on-battery readings support it. Open **Trends** to compare days and weeks, see gaps in the energy calendar and check how reported full-charge capacity has changed. **Export CSV…** writes 13 aggregate columns to Downloads only on click.
+- `~/Library/Application Support/local.clot.menubar.basic/history.bin`
+- `~/Library/Application Support/local.clot.menubar.pro/history.bin`
 
-In **Settings → Notifications → Charge Range**, choose when to get a plug-in or unplug reminder (default 30% and 80%, off until enabled). These are manual reminders. Quiet hours and repeat delays apply only to charging started and stopped.
+The pure binary codec, UTC wall-clock pruning, chart downsampling and CSV export live in `menubar/pro/pro_history_model.blood`; hardened POSIX persistence lives in `menubar/pro/pro_storage.m`. The store is pruned to the last 24 hours on load. **Export CSV…** writes chronological rows through the system save panel with the columns `timestamp_s,soc_pct,battery_mw,system_mw,temp_c,mode,external_power`. Unknown telemetry is left empty rather than written as a sentinel.
 
-Open the preview to see changes to your saved limit since the last check in this session. At 100%, Clot reminds you to verify the setting. Enable **Battery Temperature** in Notifications to see a warning while charging at or above your chosen threshold.
+If the file changes on disk, auto-save pauses and the app reports **History save paused**; **Clear History** deletes `history.bin`, clears the in-memory log and resumes saving. Exports stay where you saved them. History contains no serials, usernames, hostnames or screen content.
 
-Open [**Settings → Charging Sessions**](menubar/README.md#charging-sessions) for guided Sailing, Top Up, Discharge, Calibration or Heat Monitor. The popover estimates time to a Sailing or Discharge threshold and flags a lower saved limit during Sailing. You control the charger. **[Schedule…](menubar/README.md#scheduled-sessions)** can start and end up to three recurring guides while your Mac is awake and Clot is running. **Settings → Schedules** also offers three independent local reminders. Battery Info compares the macOS and approximate hardware levels, and the popover shows the adapter rating when available.
+A zero-byte `recovery.pending` marker beside `history.bin` survives relaunch and **Clear History**. If a write was interrupted or readings disagree, charging writes stay suspended until you acknowledge recovery in the app; fail-closed acknowledgment clears the marker first. See [charge management](docs/charge-management.md#if-a-change-is-unconfirmed).
 
-Use **Charge Reminder** to review a planned limit daily, on weekdays, on weekends or once a week. For example, set a Monday 08:30 reminder for 85%. macOS can deliver it while Clot is closed. With battery details on, open Clot to compare your current charge with the next reminder. You decide whether to change the limit.
+## Notifications
 
-**Settings → Keep Awake until Limit** (off by default) prevents idle system sleep while charging on AC until charging stops, power is unplugged or the reading goes stale. It never changes charging and does not block manual or lid-close sleep.
+Open **Settings → Notifications** to opt into local macOS banners. Notification permission is never requested at launch, and disabling the switch cancels future alerts.
 
-On the tested M4 Air, **Settings → Notifications → Battery Temperature** can warn you while charging at a threshold you choose (35–45 °C, off by default). This alert can miss changes between readings and never pauses charging.
+- **Everyday alerts** work in both editions: **Low Battery** (threshold 10–40% in 5% steps, default 20%), **Limit Reached** and **High Temperature** (threshold 30–45 °C, default 38 °C, with a 2 °C rearm hysteresis; Basic alerts only).
+- **Clot Pro** adds **Heat Protection**, **Calibration**, **Discharge Reached** and **Safety & Recovery** alerts.
+- Stale readings suspend everyday alerts without clearing their arming state. Delivery timing depends on macOS, sleep, Focus and notification settings.
 
-While charging, the preview can show [time to your saved limit](menubar/README.md#time-to-your-saved-limit), such as **≈15 min to 80% at this rate**. It uses recent readings from this session. A reminder below your saved limit gets its own estimate. Charging may slow down or stop early.
+The raw telemetry map in `menubar/pro/` is deliberately read-only for history; History samples store charge, power, temperature, mode and external-power state.
 
-**Preview 0.14.0** can [monitor a saved 75% limit](docs/charge-management.md#monitoring-75) on AC when macOS registration agrees. Clot cannot set 75%. For manual reminders with your existing limit, choose **Charging Sessions → Sailing → Use 70–75% → Start**.
+## Clot Basic & Clot Pro
 
-Preview checks 75% and the 80–95% picker values against macOS registration whenever you open or refresh the popover on AC. A mismatch, empty registration or failed comparison keeps the reading view-only and disables the limit estimate, limit alert and plugged-in review. Refresh after connecting or disconnecting power.
+Both editions are built from the same Blood 0.0.28 core and split at compile time:
 
-After [saving a limit on battery](docs/charge-management.md#change-a-limit-on-battery), stay unplugged and reopen the popover to verify the setting before reconnecting power.
+- **Clot Basic** — no privileged helper, no root, no SMC access and no administrator password. An unprivileged runtime PowerUI driver supports 80–100% limits on AC and battery on supported macOS versions, plus Sailing, Top Up, schedules, Keep Awake, persistent local History, telemetry, appearance override, keyboard shortcuts and opt-in notifications. The build verifies that helper, SMC and root symbols and strings are absent.
+- **Clot Pro** — adds an opt-in `ClotProHelper` daemon (`local.clot.pro.helper`) and a unified 7-state `StateManager` (`Charging`, `Pause`, `Sailing`, `Discharging`, `Topup`, `HeatProtect`, `Calibration`) with an ordered 4-backend `BackendResolver` (`PowerUI → GoldenGate SMC → Tahoe SMC → Preferences`). It supports 20–100% limits, arbitrary Sailing ranges, Top Up, active Discharge and Auto-Discharge, real Heat Protection pause and cooldown, automated Calibration, automatic Schedules, MagSafe LED (`ACLC`) and Stop Charging When Sleeping. The helper verifies the connecting peer's audit token, enforces an 11-key SMC allowlist and restores saved SMC bytes on peer invalidation or termination.
 
-If both checks agree and charging has stopped at a saved 80% limit on AC, the preview can offer **Check 80% → 85%…**. Allow ten seconds for the checks, then confirm or cancel. After saving 85%, stay plugged in and reopen Clot to finish verification. This changes the saved limit and still needs a live trial in this build. For other plugged-in edits, open **System Settings → Battery → Charging**. See [charging features and verification](docs/charge-management.md).
-
-With a checked 85% limit and the battery at 80–85% on AC, Preview can offer [one automatic Sailing cycle](docs/charge-management.md#automatic-sailing-on-ac). Starting it authorizes up to two saved-limit changes. It may drain the battery while plugged in. Stop leaves the last limit saved. In a [supervised trial](docs/charge-management.md#supervised-sailing-results), build 175 confirmed both limit changes, charging resumption at 80% and the **Sailing cycle complete** notice.
-
-## Clot Basic & Clot Pro (Open Source)
-
-Clot also ships two open-source editions built from the same Blood core:
-
-- **Clot Basic** — no privileged helper and no administrator password. An unprivileged runtime PowerUI driver supports 80–100% limits on AC and battery on any supported macOS ≥ 26 Apple silicon Mac, continuous 80–100% Sailing, Top Up with automatic restore, automatic 80–100% Schedules and Keep Awake until Limit. A custom CoreGraphics battery ring, live Power Flow and rolling in-memory History charts (up to 24 hours in 5-minute buckets, per session) with CSV export, five menu-bar styles, Launch at Login via the standard unprivileged `SMAppService.mainAppService`, and opt-in edge-triggered macOS notifications are shared with Clot Pro.
-- **Clot Pro** — an open-source charging manager with AlDente Pro–class controls (not a drop-in replacement; live helper writes remain a supervised hardware step) and an opt-in `ClotProHelper` daemon (`local.clot.pro.helper`). It adds a unified 7-state `StateManager` (`Charging`, `Pause`, `Sailing`, `Discharging`, `Topup`, `HeatProtect`, `Calibration`), an ordered 4-backend `BackendResolver` (`PowerUI → GoldenGate SMC → Tahoe SMC → Preferences`), 20–100% limits, arbitrary Sailing ranges, Top Up, active Discharge, real Heat Protection pause and cooldown, automated Calibration, automatic Schedules, MagSafe LED (`ACLC`), Stop Charging When Sleeping and transparent active-backend status badges. Tahoe SMC supports classic `CH0I`+`CHIE` hardware and M4 (`CHIE`-only) discharge keys.
-
-Both editions are verified offline with pure Blood engine tests, helper mocks, bridge mocks, AppKit UI tests and signed local bundles. Live hardware verification of `ClotProHelper` remains a supervised step for the Mac owner; see [testing](docs/testing.md#physical-tests) and [charge management](docs/charge-management.md#clot-basic-and-clot-pro-backend-resolution). Restart-surviving charge-limit review warnings apply to Clot Preview; Clot Basic and Clot Pro initialize recovery state in memory on launch and do not persist a review marker across relaunch.
+Both editions start in observation-only mode: the runtime performs no write until you click **Enable Charge Control** or make an explicit control change. Live hardware verification of `ClotProHelper` remains a supervised step for the Mac owner; see [testing](docs/testing.md#supervised-clot-pro-helper-checklist) and [charge management](docs/charge-management.md#clot-basic-and-clot-pro-backend-resolution).
 
 ## Choose your build
 
-| | Clot Monitor | Clot Basic (`--basic`) | Clot Pro (`--pro`) | Clot Preview (`--popover`) |
-| --- | --- | --- | --- | --- |
-| **Build** | `./packaging/build-local.sh` → `build/Clot.app` | `./packaging/build-local.sh --basic` → `build/ClotBasic.app` | `./packaging/build-local.sh --pro` → `build/ClotPro.app` | `./packaging/build-local.sh --popover` → 0.14.0, `build/Phase-10/Clot.app` |
-| **Shows** | Level, charging, power source, last update | Plus CoreGraphics battery ring, Power Flow, in-memory History charts (up to 24h in 5-minute buckets), five menu-bar styles, Sailing, Top Up, Schedules and Keep Awake state | Plus state, active backend badge, helper status, Heat Protection, Calibration, Discharge controls, preferences and in-memory History (up to 24h in 5-minute buckets) | Plus health, cycles, temperature, Power Flow, live menu readings, History, Battery Info, alerts |
-| **Changes** | Nothing: read-only, no helper, login item or admin | 80–100% limits on AC and battery via unprivileged runtime PowerUI; Sailing, Top Up and Schedules; Launch at Login (`SMAppService.mainAppService`) and opt-in notifications; no helper or admin password | AlDente Pro–class controls (offline-verified; live helper writes need supervised validation): 20–100% limits, arbitrary Sailing, Top Up, active Discharge, Heat Protection, Calibration, MagSafe LED and sleep control via opt-in `ClotProHelper`; Launch at Login, five menu-bar styles and opt-in notifications | Optional charge limit (80–100%) via private PowerUI and an unprivileged helper on Mac16,12 / macOS 27.3 only |
-| **Saves** | Nothing | Local settings and schedules; rolling in-memory History (up to 24 hours in 5-minute buckets, per session) with CSV export on click | Local settings and schedules; rolling in-memory History (up to 24 hours in 5-minute buckets, per session) with CSV export on click | Local settings and up to 30 days of History (max 656,672 bytes), plus one older-version backup until cleared; CSV only on click |
+| | Clot Basic (`--basic`, default) | Clot Pro (`--pro`) |
+| --- | --- | --- |
+| **Build** | `./packaging/build-local.sh` → `build/ClotBasic.app` | `./packaging/build-local.sh --pro` → `build/ClotPro.app` |
+| **Shows** | Menu-bar level, charging and power source; battery ring; Temperature, Health and Cycles; Adapter / MacBook / Battery power; live and saved History charts; five menu-bar styles; mode and backend status | Everything in Clot Basic plus helper status, hardware capabilities, active backend badge, Heat Protection, Calibration, Discharge controls, MagSafe LED and sleep control |
+| **Changes** | 80–100% limits on AC and battery via unprivileged PowerUI; Sailing, Top Up and eight-slot Schedules; no helper, root, SMC or admin password | 20–100% limits, arbitrary Sailing, Top Up, active Discharge and Auto-Discharge, Heat Protection, Calibration, MagSafe LED and sleep control via the opt-in `ClotProHelper` daemon |
+| **Helper** | None — no root, daemon or SMC | Opt-in `ClotProHelper` LaunchDaemon (`local.clot.pro.helper`), registered from Clot Pro only |
+| **Saves** | Local settings and schedules in `local.clot.menubar.basic`; `history.bin` and `recovery.pending` in its private Application Support folder | Local settings and schedules in `local.clot.menubar.pro`; `history.bin` and `recovery.pending` in its private Application Support folder; helper restores saved SMC bytes on exit |
 
-## Tested on one Mac
+## Verification and limits
 
-Preview **0.12.1** added **Welcome…** in Settings, **Previous** and **Next** for recorded History columns, and warnings if another copy changes saved History. In a [live test on 27 December](docs/archive/verification/phase-25-verification.md), Clot preserved a replacement History file across two refreshes and resumed saving after relaunch. That session predates the new Trends page and charging alert options.
+Both editions are verified offline with pure Blood engine tests, helper mocks, bridge mocks, AppKit UI tests, storage and notification tests, and signed local bundles. Run `./menubar/build.sh --test` with Blood 0.0.28 installed. The Basic build is checked to exclude helper, SMC and root symbols; Pro packages `ClotProHelper` and its LaunchDaemon plist.
 
-On 26 December 2026, we [tested the 0.12.0 preview](docs/archive/verification/phase-20-verification.md) on Mac16,12 with macOS 27.3 (26C62). After fixing a first-launch crash, we verified onboarding, display settings, Battery Info, History upgrade and backup, CSV export, relaunch and Clear History using disposable data. A [follow-up test](docs/archive/verification/phase-20-verification.md#follow-up-damaged-and-unsupported-history) confirmed that Clot left damaged and unsupported History files intact while monitoring continued. The [earlier 0.11.9 session](docs/archive/verification/phase-13-verification.md) also covered sleep/wake and a daily reminder. Other models and older macOS versions remain unverified. There is no Intel build.
+Live `ClotProHelper` registration, helper-backed SMC writes, readback and crash or termination recovery remain unverified on hardware and require a supervised checklist. Hardware charging controls and private PowerUI behavior depend on the Mac model and macOS build. Earlier archived trials on Mac16,12 recorded charging stops at 75%, 80% and 85% and documented recovery through **System Settings → Battery → Charging**; those sessions predate the current Basic and Pro editions. The 24-hour energy assessment, live notification delivery across sleep/Focus, and an independent security audit remain open.
 
-- **[12-hour passive baseline](docs/archive/verification/phase-25-verification.md#12-hour-passive-baseline):** Four one-minute samples at 1, 4, 8 and 12 hours on `1460073` showed 0.0% rounded CPU. The last sample showed 53,072–57,184 KiB resident memory. After a reported lid closure, later checks yielded no data. The cause is unknown.
-- **[Offline tests](CONTRIBUTING.md#development-and-verification):** The suite checks both development and release builds. The 24-hour stability and energy assessment and external review remain open.
-- **[Charge limits](docs/charge-management.md):** Charge changes require that exact model and build. Unplugged trials confirmed settings from 80–95%. Charging stopped at [80% and 85% in separate observations](docs/charge-management.md). The 100% option has only been tested in simulation. A saved limit can persist after quitting; verify uncertain changes in System Settings → Battery → Charging.
+- **[Compatibility and security evidence](docs/compatibility-security.md)** describes what has been verified and what remains open.
+- **[Charge management](docs/charge-management.md)** covers backend resolution, recovery and safety.
+- **[Testing](docs/testing.md)** lists offline, synthetic and supervised verification commands.
 
 ## Privacy and where data lives
 
-The standard app saves no readings. Clot Basic and Clot Pro keep their rolling History only in memory for the current session (up to 24 hours, one sample per five-minute bucket) and never persist it across launches. The preview keeps preferences locally and stores up to 30 days of five-minute battery, load and capacity summaries in `~/Library/Application Support/local.clot.menubar.preview10/history.bin` (max 656,672 bytes). **Clear History** removes saved History and any backup Clot made (if removal fails, Clot reports an error); exported CSVs in Downloads are left alone. You can also quit Clot and delete both files when present.
+Both editions keep data local: no accounts, telemetry, analytics or network access. Clot Basic has no administrator access, privileged helper or SMC access. Clot Pro adds an opt-in `ClotProHelper` LaunchDaemon (`local.clot.pro.helper`) only when you explicitly register it from the app; it verifies the connecting peer's audit token, allows 11 SMC keys and restores saved SMC bytes on peer invalidation or termination.
 
-Before a charge-limit review, Clot Preview saves an empty `review.pending` file beside History; Clot Basic and Clot Pro instead initialize recovery state in memory on launch. If a review is interrupted, [check Battery Settings and acknowledge the warning](docs/charge-management.md#if-a-change-is-unconfirmed). The warning survives relaunch and **Clear History**. On AC, use **⌘I → Check saved limit** to [compare readings during recovery](docs/charge-management.md#compare-readings-during-recovery) without dismissing the warning.
-
-When upgrading from an older version, Clot first saves one backup of the original History as `history.v1.bin` in the same folder. That backup may stay after the 30-day History has rolled over, until you clear History or delete both files; it only holds older history and cannot restore newer readings, so keep a copy of the current file before downgrading. If the original file has changed or Clot cannot save the backup, the upgrade stops without changing either file.
-
-The preview pauses saving if it cannot restore History or detects that the file changed while Clot was open. New readings stay in memory. **Export CSV…** from Battery Info before quitting to keep a copy, then relaunch to retry. **Clear History** also deletes changes made by another copy of Clot. macOS can retain notifications and show them on the lock screen. See [security and privacy](SECURITY.md), the [version guide](docs/history-v2.md#upgrade-and-downgrade-release-warning), or [report a vulnerability privately](https://github.com/Hazem-Samak/clot/security/advisories/new).
+Each edition stores preferences in its own defaults domain (`local.clot.menubar.basic` or `local.clot.menubar.pro`) and keeps `history.bin` (up to 24 hours of five-minute summaries, max 9,240 bytes) plus the zero-byte `recovery.pending` marker under `~/Library/Application Support/<bundle identifier>/`. **Clear History** removes `history.bin` and leaves exports and the recovery marker alone; acknowledging recovery removes the marker only after it clears successfully. macOS can retain notifications and show them on the lock screen. See [security and privacy](SECURITY.md), [History format v2](docs/history-v2.md#upgrade-and-downgrade-release-warning), or [report a vulnerability privately](https://github.com/Hazem-Samak/clot/security/advisories/new).
 
 ## License
 

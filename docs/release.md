@@ -7,13 +7,14 @@ auto-updater, Homebrew cask or downloadable binary.
 
 ## Source checklist
 
-1. Match each claimed milestone to its [required outcome and evidence](roadmap.md#preview-milestones).
+1. Match each claimed milestone to its
+   [required outcome and evidence](roadmap.md#release-milestones).
    Review the diff and [compatibility claims](compatibility-security.md).
    Describe observations by revision and hardware. Separate simulations,
    supervised experiments and unresolved risks.
 2. Check licensing, font provenance and synthetic artwork. Exclude private
    mockups, signing material, local builds and personal data.
-3. Follow [PR verification](testing.md#release). Confirm both targets,
+3. Follow [PR verification](testing.md#release). Confirm both editions,
    the merged tree and the Site check. Document any migration requirement
    in [History](history-v2.md#upgrade-and-downgrade-release-warning).
 
