@@ -29,13 +29,28 @@ pub const PRO_SETTINGS_KEY_LAUNCH_AT_LOGIN: str = "clot.pro.launchAtLogin"
 pub const PRO_SETTINGS_KEY_MENUBAR_STYLE: str = "clot.pro.menubarStyle"
 pub const PRO_SETTINGS_KEY_NOTIFICATIONS_ENABLED: str = "clot.pro.notificationsEnabled"
 pub const PRO_SETTINGS_KEY_NOTIFY_MASK: str = "clot.pro.notifyMask"
+pub const PRO_SETTINGS_KEY_LOW_BATTERY_THRESHOLD: str = "clot.pro.lowBatteryThreshold"
+pub const PRO_SETTINGS_KEY_HIGH_TEMP_ALERT_C: str = "clot.pro.highTempAlertC"
+pub const PRO_SETTINGS_KEY_APPEARANCE: str = "clot.pro.appearance"
 
 /// Notification category bits stored in PRO_SETTINGS_KEY_NOTIFY_MASK.
 pub const PRO_NOTIFY_HEAT: u8 = 1u8
 pub const PRO_NOTIFY_CALIBRATION: u8 = 2u8
 pub const PRO_NOTIFY_DISCHARGE: u8 = 4u8
 pub const PRO_NOTIFY_RECOVERY: u8 = 8u8
-pub const PRO_NOTIFY_MASK_ALL: u8 = 15u8
+pub const PRO_NOTIFY_LOW_BATTERY: u8 = 16u8
+pub const PRO_NOTIFY_LIMIT_REACHED: u8 = 32u8
+pub const PRO_NOTIFY_HIGH_TEMP: u8 = 64u8
+pub const PRO_NOTIFY_MASK_ALL: u8 = 127u8
+
+/// Everyday alert threshold bounds.
+pub const PRO_LOW_BATTERY_THRESHOLD_MIN: u8 = 10u8
+pub const PRO_LOW_BATTERY_THRESHOLD_MAX: u8 = 40u8
+pub const PRO_LOW_BATTERY_THRESHOLD_STEP: u8 = 5u8
+pub const PRO_LOW_BATTERY_THRESHOLD_DEFAULT: u8 = 20u8
+pub const PRO_HIGH_TEMP_ALERT_MIN_C: u8 = 30u8
+pub const PRO_HIGH_TEMP_ALERT_MAX_C: u8 = 45u8
+pub const PRO_HIGH_TEMP_ALERT_DEFAULT_C: u8 = 38u8
 
 /// Charge-limit bounds. Basic Clot and Pro without a sub-80 backend stay on
 /// the native 80..=100 range; Pro can opt in to 20..=100.
@@ -100,6 +115,54 @@ pub enum ProLedMode {
     Green,
     Amber,
     Off,
+}
+
+/// Application appearance override. Codes match pro_ui.h: 0 System, 1 Light, 2 Dark.
+@derive(Copy, Eq, Show)
+pub enum ProAppearance {
+    System,
+    Light,
+    Dark,
+}
+
+pub fn appearance_from_code(code: i32) -> ProAppearance {
+    match code {
+        1i32 => ProAppearance.Light,
+        2i32 => ProAppearance.Dark,
+        _ => ProAppearance.System,
+    }
+}
+
+pub fn appearance_code(mode: ProAppearance) -> i32 {
+    match mode {
+        ProAppearance.System => 0i32,
+        ProAppearance.Light => 1i32,
+        ProAppearance.Dark => 2i32,
+    }
+}
+
+pub fn appearance_label(mode: ProAppearance) -> str {
+    match mode {
+        ProAppearance.System => "System",
+        ProAppearance.Light => "Light",
+        ProAppearance.Dark => "Dark",
+    }
+}
+
+/// Missing, wrong-typed and out-of-range stored integers fall back to System.
+pub fn appearance_effective(stored: Option<i64>) -> ProAppearance {
+    match stored {
+        .Some(value) => {
+            if value == 1i64 {
+                ProAppearance.Light
+            } else if value == 2i64 {
+                ProAppearance.Dark
+            } else {
+                ProAppearance.System
+            }
+        },
+        .None => ProAppearance.System,
+    }
 }
 
 /// Menu bar title presentation style for Clot Pro. Codes match pro_ui.h:
@@ -489,6 +552,49 @@ pub fn notify_mask_effective(stored: Option<i64>) -> u8 {
     }
 }
 
+/// Low battery threshold clamps to 10..=40% and snaps to the nearest 5% step.
+pub fn low_battery_threshold_clamp(value: u8) -> u8 {
+    let clamped = clamp_u8(
+        value,
+        PRO_LOW_BATTERY_THRESHOLD_MIN,
+        PRO_LOW_BATTERY_THRESHOLD_MAX,
+    )
+    let stepped = ((clamped.to_u64() + 2u64) / 5u64) * 5u64
+    if stepped < PRO_LOW_BATTERY_THRESHOLD_MIN.to_u64() {
+        PRO_LOW_BATTERY_THRESHOLD_MIN
+    } else if stepped > PRO_LOW_BATTERY_THRESHOLD_MAX.to_u64() {
+        PRO_LOW_BATTERY_THRESHOLD_MAX
+    } else {
+        stepped.to_u8()
+    }
+}
+
+pub fn low_battery_threshold_effective(stored: Option<i64>) -> u8 {
+    match stored {
+        .Some(value) => low_battery_threshold_clamp(clamp_i64_to_u8(
+            value,
+            PRO_LOW_BATTERY_THRESHOLD_MIN,
+            PRO_LOW_BATTERY_THRESHOLD_MAX,
+        )),
+        .None => PRO_LOW_BATTERY_THRESHOLD_DEFAULT,
+    }
+}
+
+pub fn high_temp_alert_clamp(value: u8) -> u8 {
+    clamp_u8(value, PRO_HIGH_TEMP_ALERT_MIN_C, PRO_HIGH_TEMP_ALERT_MAX_C)
+}
+
+pub fn high_temp_alert_effective(stored: Option<i64>) -> u8 {
+    match stored {
+        .Some(value) => high_temp_alert_clamp(clamp_i64_to_u8(
+            value,
+            PRO_HIGH_TEMP_ALERT_MIN_C,
+            PRO_HIGH_TEMP_ALERT_MAX_C,
+        )),
+        .None => PRO_HIGH_TEMP_ALERT_DEFAULT_C,
+    }
+}
+
 /// Effective slider bounds. Basic Clot, Pro without a connected helper, Pro
 /// with the below-80 opt-in off, and Pro without a sub-80 backend all stay on
 /// the native 80..=100 range. Only Pro with a connected helper, the explicit
@@ -527,6 +633,9 @@ pub struct ProSettings {
     pub menubar_style: ProMenubarStyle = ProMenubarStyle.IconAndPercent,
     pub notifications_enabled: bool = false,
     pub notify_mask: u8 = PRO_NOTIFY_MASK_ALL,
+    pub low_battery_threshold: u8 = PRO_LOW_BATTERY_THRESHOLD_DEFAULT,
+    pub high_temp_alert_c: u8 = PRO_HIGH_TEMP_ALERT_DEFAULT_C,
+    pub appearance: ProAppearance = ProAppearance.System,
 }
 
 pub fn pro_settings_default() -> ProSettings {
@@ -549,6 +658,9 @@ pub fn pro_settings_default() -> ProSettings {
         menubar_style: ProMenubarStyle.IconAndPercent,
         notifications_enabled: false,
         notify_mask: PRO_NOTIFY_MASK_ALL,
+        low_battery_threshold: PRO_LOW_BATTERY_THRESHOLD_DEFAULT,
+        high_temp_alert_c: PRO_HIGH_TEMP_ALERT_DEFAULT_C,
+        appearance: ProAppearance.System,
     }
 }
 
@@ -574,6 +686,9 @@ pub fn pro_settings_clamped(settings: ProSettings) -> ProSettings {
         menubar_style: settings.menubar_style,
         notifications_enabled: settings.notifications_enabled,
         notify_mask: notify_mask_clamp(settings.notify_mask),
+        low_battery_threshold: low_battery_threshold_clamp(settings.low_battery_threshold),
+        high_temp_alert_c: high_temp_alert_clamp(settings.high_temp_alert_c),
+        appearance: settings.appearance,
     }
 }
 
@@ -594,6 +709,10 @@ pub fn pro_settings_valid(settings: ProSettings) -> bool {
         && settings.calibration_hold_minutes >= PRO_CALIBRATION_HOLD_MINUTES_MIN
         && settings.calibration_hold_minutes <= PRO_CALIBRATION_HOLD_MINUTES_MAX
         && settings.notify_mask == notify_mask_clamp(settings.notify_mask)
+        && settings.low_battery_threshold >= PRO_LOW_BATTERY_THRESHOLD_MIN
+        && settings.low_battery_threshold <= PRO_LOW_BATTERY_THRESHOLD_MAX
+        && settings.high_temp_alert_c >= PRO_HIGH_TEMP_ALERT_MIN_C
+        && settings.high_temp_alert_c <= PRO_HIGH_TEMP_ALERT_MAX_C
 }
 
 /// One scheduled Pro action. Payload percentages carry the same safety bounds

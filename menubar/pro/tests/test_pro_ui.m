@@ -131,6 +131,36 @@ static void check_all_layout(NSString *context) {
     }
 }
 
+static void check_visible_overlaps(NSView *view, NSString *path) {
+    if (view == nil || view.hidden) return;
+    NSMutableArray<NSView *> *visible = [NSMutableArray array];
+    for (NSView *subview in view.subviews) {
+        if (subview.hidden) continue;
+        NSRect frame = subview.frame;
+        if (frame.size.width <= 0.0 || frame.size.height <= 0.0) continue;
+        [visible addObject:subview];
+    }
+    for (NSUInteger i = 0; i < visible.count; i++) {
+        for (NSUInteger j = i + 1; j < visible.count; j++) {
+            NSRect a = visible[i].frame;
+            NSRect b = visible[j].frame;
+            if (!NSIntersectsRect(a, b)) continue;
+            NSRect inter = NSIntersectionRect(a, b);
+            if (inter.size.width > 0.5 && inter.size.height > 0.5) {
+                check(NO, [NSString stringWithFormat:@"overlap in %@: %@ %@ vs %@ %@",
+                           path, visible[i], NSStringFromRect(a), visible[j], NSStringFromRect(b)]);
+            } else {
+                g_checks++;
+            }
+        }
+    }
+    for (NSView *subview in visible) {
+        if (![subview isKindOfClass:[NSControl class]]) {
+            check_visible_overlaps(subview, [path stringByAppendingFormat:@"/%@", NSStringFromClass([subview class])]);
+        }
+    }
+}
+
 static NSView *find_view_by_identifier(NSView *root, NSString *identifier) {
     if (root == nil) return nil;
     if ([root.accessibilityIdentifier isEqualToString:identifier]) return root;
@@ -2452,6 +2482,164 @@ static void test_telemetry_details_rendering(void) {
     }
 }
 
+static void test_everyday_alerts_appearance_and_shortcuts(void) {
+    NSAppearance *light = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+    NSAppearance *dark = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    for (int pro = 0; pro <= 1; pro++) {
+        clot_pro_ui_init(pro);
+        clot_pro_ui_set_action_handler(test_action_handler);
+        clot_pro_ui_set_schedule_handler(test_schedule_handler);
+        if (pro) push_pro_state(); else push_basic_state();
+        check(clot_pro_ui_test_build_views() == 1, @"alerts/appearance build views");
+        NSString *edition = pro ? @"pro" : @"basic";
+
+        // Basic hides the three Pro-only engine notification checkboxes;
+        // Pro shows all seven in a two-column grid.
+        for (int i = 0; i < 7; i++) {
+            NSButton *box = g_notify_checkboxes[i];
+            check(box != nil, [edition stringByAppendingFormat:@"/notify checkbox %d exists", i]);
+            check(box.tag == (1 << i),
+                  [edition stringByAppendingFormat:@"/notify checkbox %d tag", i]);
+            BOOL shouldHide = !pro && i < 3;
+            check(box.hidden == shouldHide,
+                  [edition stringByAppendingFormat:@"/notify checkbox %d visibility", i]);
+        }
+        check([g_notify_checkboxes[4].title isEqualToString:@"Low Battery"] &&
+              [g_notify_checkboxes[5].title isEqualToString:@"Limit Reached"] &&
+              [g_notify_checkboxes[6].title isEqualToString:@"High Temperature"] &&
+              [g_notify_checkboxes[3].title isEqualToString:@"Safety & Recovery"],
+              [edition stringByAppendingString:@"/basic alert checkbox titles"]);
+
+        // Compact threshold popups stay reachable in both editions.
+        check(g_low_battery_popup != nil && g_low_battery_popup.itemArray.count == 7,
+              [edition stringByAppendingString:@"/low battery popup choices"]);
+        check(g_high_temp_popup != nil && g_high_temp_popup.itemArray.count == 16,
+              [edition stringByAppendingString:@"/high temp popup choices"]);
+        check(g_low_battery_popup.itemArray.firstObject.tag == 10 &&
+              g_low_battery_popup.itemArray.lastObject.tag == 40,
+              [edition stringByAppendingString:@"/low battery popup bounds"]);
+        check(g_high_temp_popup.itemArray.firstObject.tag == 30 &&
+              g_high_temp_popup.itemArray.lastObject.tag == 45,
+              [edition stringByAppendingString:@"/high temp popup bounds"]);
+        clot_pro_ui_update_alert_thresholds(25, 40);
+        check(selected_tag(g_low_battery_popup) == 25 && selected_tag(g_high_temp_popup) == 40,
+              [edition stringByAppendingString:@"/threshold popups reflect state"]);
+        clot_pro_ui_update_alert_thresholds(0, 99);
+        check(selected_tag(g_low_battery_popup) == 10 && selected_tag(g_high_temp_popup) == 45,
+              [edition stringByAppendingString:@"/threshold popups clamp"]);
+        clot_pro_ui_update_alert_thresholds(13, 37);
+        check(selected_tag(g_low_battery_popup) == 15 && selected_tag(g_high_temp_popup) == 37,
+              [edition stringByAppendingString:@"/threshold popups snap"]);
+
+        // Layout/clipping/overlap checks for both Light and Dark.
+        for (int mode = 1; mode <= 2; mode++) {
+            clot_pro_ui_update_appearance(mode);
+            NSString *appearanceName = mode == 1 ? @"light" : @"dark";
+            NSAppearance *expected = mode == 1 ? light : dark;
+            check(NSApp.appearance != nil &&
+                  [NSApp.appearance.name isEqualToString:expected.name],
+                  [edition stringByAppendingFormat:@"/%@ app appearance applied", appearanceName]);
+            check(selected_tag(g_appearance_popup) == mode,
+                  [edition stringByAppendingFormat:@"/%@ appearance popup selection", appearanceName]);
+            g_selected_tab = 0;
+            apply_tab_visibility();
+            check_all_layout([NSString stringWithFormat:@"%@/%@/alerts", edition, appearanceName]);
+            check_visible_overlaps(g_tab_views[0],
+                [NSString stringWithFormat:@"%@/%@/general", edition, appearanceName]);
+            check_text_fits(g_tab_views[0],
+                [NSString stringWithFormat:@"%@/%@/general", edition, appearanceName]);
+        }
+
+        // Appearance popup updates NSApp.appearance and triggers redraw.
+        clot_pro_ui_update_appearance(CLOT_UI_APPEARANCE_LIGHT);
+        int32_t redrawsBefore = g_appearance_redraw_views;
+        clot_pro_ui_update_appearance(CLOT_UI_APPEARANCE_DARK);
+        check(NSApp.appearance != nil && [NSApp.appearance.name isEqualToString:NSAppearanceNameDarkAqua],
+              [edition stringByAppendingString:@"/dark appearance name"]);
+        check(g_appearance_redraw_views > redrawsBefore,
+              [edition stringByAppendingString:@"/appearance triggers view redraws"]);
+        select_popup_tag(g_appearance_popup, 1);
+        reset_action();
+        [g_controller handleAppearance:g_appearance_popup];
+        expect_action(CLOT_UI_ACTION_SET_APPEARANCE, 1, 0, 0, @"appearance action light");
+        check(NSApp.appearance != nil && [NSApp.appearance.name isEqualToString:NSAppearanceNameAqua],
+              [edition stringByAppendingString:@"/light appearance from popup"]);
+        select_popup_tag(g_appearance_popup, 0);
+        reset_action();
+        [g_controller handleAppearance:g_appearance_popup];
+        expect_action(CLOT_UI_ACTION_SET_APPEARANCE, 0, 0, 0, @"appearance action system");
+        check(NSApp.appearance == nil, [edition stringByAppendingString:@"/system appearance nil"]);
+        clot_pro_ui_update_appearance(99);
+        check(NSApp.appearance == nil && selected_tag(g_appearance_popup) == 0,
+              [edition stringByAppendingString:@"/invalid appearance falls back to system"]);
+
+        // Keyboard shortcuts on popover header and footer buttons.
+        NSView *headerSettings = find_view_by_identifier(g_popover_root, @"clot.pro.header.settings");
+        NSView *headerRefresh = find_view_by_identifier(g_popover_root, @"clot.pro.header.refresh");
+        check([headerSettings isKindOfClass:[NSButton class]] &&
+              [headerRefresh isKindOfClass:[NSButton class]],
+              [edition stringByAppendingString:@"/header shortcut buttons exist"]);
+        if ([headerSettings isKindOfClass:[NSButton class]] &&
+            [headerRefresh isKindOfClass:[NSButton class]]) {
+            NSButton *hs = (NSButton *)headerSettings;
+            NSButton *hr = (NSButton *)headerRefresh;
+            check([hs.keyEquivalent isEqualToString:@","] &&
+                  (hs.keyEquivalentModifierMask & NSEventModifierFlagCommand) != 0,
+                  [edition stringByAppendingString:@"/header settings cmd-comma"]);
+            check([hr.keyEquivalent isEqualToString:@"r"] &&
+                  (hr.keyEquivalentModifierMask & NSEventModifierFlagCommand) != 0,
+                  [edition stringByAppendingString:@"/header refresh cmd-r"]);
+        }
+        check([g_footer_settings_button.keyEquivalent isEqualToString:@","] &&
+              (g_footer_settings_button.keyEquivalentModifierMask & NSEventModifierFlagCommand) != 0,
+              [edition stringByAppendingString:@"/footer settings cmd-comma"]);
+        check([g_refresh_button.keyEquivalent isEqualToString:@"r"] &&
+              (g_refresh_button.keyEquivalentModifierMask & NSEventModifierFlagCommand) != 0,
+              [edition stringByAppendingString:@"/footer refresh cmd-r"]);
+        check([g_quit_button.keyEquivalent isEqualToString:@"q"] &&
+              (g_quit_button.keyEquivalentModifierMask & NSEventModifierFlagCommand) != 0,
+              [edition stringByAppendingString:@"/footer quit cmd-q"]);
+
+        // Popover delegate visibility delivery and Escape handling.
+        check(g_popover.delegate == (id)g_controller,
+              [edition stringByAppendingString:@"/popover delegate wired"]);
+        reset_action();
+        [g_controller popoverWillShow:nil];
+        expect_action(CLOT_UI_ACTION_POPOVER_VISIBILITY, 1, 0, 0, @"popover open callback");
+        reset_action();
+        [g_controller popoverDidClose:nil];
+        expect_action(CLOT_UI_ACTION_POPOVER_VISIBILITY, 0, 0, 0, @"popover close callback");
+        check([g_controller respondsToSelector:@selector(cancelOperation:)],
+              [edition stringByAppendingString:@"/escape cancelOperation available"]);
+        NSEvent *esc = [NSEvent keyEventWithType:NSEventTypeKeyDown
+                                        location:NSZeroPoint
+                                   modifierFlags:0
+                                      timestamp:0
+                                   windowNumber:0
+                                        context:nil
+                                      characters:@"\e"
+                     charactersIgnoringModifiers:@"\e"
+                                       isARepeat:NO
+                                         keyCode:53];
+        check([g_popover_root performKeyEquivalent:esc] == YES,
+              [edition stringByAppendingString:@"/escape key equivalent handled"]);
+
+        // Alert threshold popup handlers emit the combined action.
+        select_popup_tag(g_low_battery_popup, 30);
+        reset_action();
+        [g_controller handleLowBatteryThreshold:g_low_battery_popup];
+        expect_action(CLOT_UI_ACTION_SET_ALERT_THRESHOLDS, 30, 37, 0, @"low threshold action");
+        select_popup_tag(g_high_temp_popup, 42);
+        reset_action();
+        [g_controller handleHighTempAlert:g_high_temp_popup];
+        expect_action(CLOT_UI_ACTION_SET_ALERT_THRESHOLDS, 30, 42, 0, @"high temp action");
+
+        NSApp.appearance = nil;
+        clot_pro_ui_teardown();
+    }
+    NSApp.appearance = nil;
+}
+
 int main(void) {
     @autoreleasepool {
         NSApplication *app = [NSApplication sharedApplication];
@@ -2471,6 +2659,7 @@ int main(void) {
         test_history_feedback_layout_for_both_editions();
         test_typography_palette_and_layout();
         test_telemetry_details_rendering();
+        test_everyday_alerts_appearance_and_shortcuts();
         test_pro_services();
     }
     if (g_failures != 0) {

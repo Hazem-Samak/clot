@@ -229,6 +229,22 @@ test "ui action decoding and clamping" {
         == UiAction.StopDischarge
     assert decode_action(ACTION_RECONNECT_HELPER, 0i32, 0i32, 0i32)
         == UiAction.ReconnectHelper
+    assert decode_action(ACTION_SET_ALERT_THRESHOLDS, 25i32, 40i32, 0i32)
+        == UiAction.SetAlertThresholds(25u8, 40u8)
+    assert decode_action(ACTION_SET_ALERT_THRESHOLDS, 0i32, 99i32, 0i32)
+        == UiAction.SetAlertThresholds(10u8, 45u8)
+    assert decode_action(ACTION_SET_ALERT_THRESHOLDS, 13i32, 29i32, 0i32)
+        == UiAction.SetAlertThresholds(15u8, 30u8)
+    assert decode_action(ACTION_POPOVER_VISIBILITY, 1i32, 0i32, 0i32)
+        == UiAction.PopoverVisibility(true)
+    assert decode_action(ACTION_POPOVER_VISIBILITY, 0i32, 0i32, 0i32)
+        == UiAction.PopoverVisibility(false)
+    assert decode_action(ACTION_SET_APPEARANCE, 1i32, 0i32, 0i32)
+        == UiAction.SetAppearance(clot_pro.ProAppearance.Light)
+    assert decode_action(ACTION_SET_APPEARANCE, 2i32, 0i32, 0i32)
+        == UiAction.SetAppearance(clot_pro.ProAppearance.Dark)
+    assert decode_action(ACTION_SET_APPEARANCE, 99i32, 0i32, 0i32)
+        == UiAction.SetAppearance(clot_pro.ProAppearance.System)
     assert decode_action(0i32, 0i32, 0i32, 0i32) == UiAction.None
     assert decode_action(15i32, 0i32, 0i32, 0i32) == UiAction.None
     assert decode_action(99i32, 0i32, 0i32, 0i32) == UiAction.None
@@ -251,6 +267,9 @@ test "settings defaults load and save" {
     assert !defaults.stop_charging_when_sleeping
     assert !defaults.keep_awake_until_limit
     assert defaults.magsafe_led_mode == clot_pro.ProLedMode.Auto
+    assert defaults.low_battery_threshold == 20u8
+    assert defaults.high_temp_alert_c == 38u8
+    assert defaults.appearance == clot_pro.ProAppearance.System
 
     let store = defaults_empty()
     defaults_set(mut store, clot_pro.PRO_SETTINGS_KEY_CHARGE_LIMIT, 65i64)
@@ -267,6 +286,9 @@ test "settings defaults load and save" {
     defaults_set(mut store, clot_pro.PRO_SETTINGS_KEY_STOP_CHARGING_WHEN_SLEEPING, 1i64)
     defaults_set(mut store, clot_pro.PRO_SETTINGS_KEY_KEEP_AWAKE_UNTIL_LIMIT, 1i64)
     defaults_set(mut store, clot_pro.PRO_SETTINGS_KEY_MAGSAFE_LED_MODE, 2i64)
+    defaults_set(mut store, clot_pro.PRO_SETTINGS_KEY_LOW_BATTERY_THRESHOLD, 30i64)
+    defaults_set(mut store, clot_pro.PRO_SETTINGS_KEY_HIGH_TEMP_ALERT_C, 42i64)
+    defaults_set(mut store, clot_pro.PRO_SETTINGS_KEY_APPEARANCE, 2i64)
     let loaded = load_settings(store)
     assert loaded.charge_limit == 65u8
     assert loaded.allow_below_80
@@ -282,6 +304,9 @@ test "settings defaults load and save" {
     assert loaded.stop_charging_when_sleeping
     assert loaded.keep_awake_until_limit
     assert loaded.magsafe_led_mode == clot_pro.ProLedMode.Amber
+    assert loaded.low_battery_threshold == 30u8
+    assert loaded.high_temp_alert_c == 42u8
+    assert loaded.appearance == clot_pro.ProAppearance.Dark
 
     // Out-of-range stored values clamp through the model.
     let bad = defaults_empty()
@@ -293,6 +318,9 @@ test "settings defaults load and save" {
     defaults_set(mut bad, clot_pro.PRO_SETTINGS_KEY_CALIBRATION_RESERVE, 99i64)
     defaults_set(mut bad, clot_pro.PRO_SETTINGS_KEY_CALIBRATION_HOLD_MINUTES, 1i64)
     defaults_set(mut bad, clot_pro.PRO_SETTINGS_KEY_MAGSAFE_LED_MODE, 99i64)
+    defaults_set(mut bad, clot_pro.PRO_SETTINGS_KEY_LOW_BATTERY_THRESHOLD, 1i64)
+    defaults_set(mut bad, clot_pro.PRO_SETTINGS_KEY_HIGH_TEMP_ALERT_C, 99i64)
+    defaults_set(mut bad, clot_pro.PRO_SETTINGS_KEY_APPEARANCE, 99i64)
     let clamped = load_settings(bad)
     assert clamped.charge_limit == 20u8
     assert clamped.sailing_delta == 80u8
@@ -302,10 +330,13 @@ test "settings defaults load and save" {
     assert clamped.calibration_reserve == 25u8
     assert clamped.calibration_hold_minutes == 15u64
     assert clamped.magsafe_led_mode == clot_pro.ProLedMode.Auto
+    assert clamped.low_battery_threshold == 10u8
+    assert clamped.high_temp_alert_c == 45u8
+    assert clamped.appearance == clot_pro.ProAppearance.System
 
     // Save and reload round-trip.
     let entries = settings_entries(loaded)
-    assert entries.len() == 18u64
+    assert entries.len() == 21u64
     let saved = defaults_empty()
     let saw_limit = false
     let saw_led = false
@@ -1406,7 +1437,7 @@ test "defaults helpers and entry lists" {
     let settings = clot_pro.pro_settings_default()
     let saved = defaults_empty()
     let entries = settings_entries(settings)
-    assert entries.len() == 18u64
+    assert entries.len() == 21u64
     for i in 0..entries.len() {
         if entries.get_view(i) is .Some(entry) {
             defaults_set(mut saved, entry.key.clone(), entry.value)
@@ -3467,14 +3498,20 @@ test "menu bar preferences persistence roundtrip" {
     defaults_set(mut store, clot_pro.PRO_SETTINGS_KEY_MENUBAR_STYLE, 3i64)
     defaults_set(mut store, clot_pro.PRO_SETTINGS_KEY_NOTIFICATIONS_ENABLED, 1i64)
     defaults_set(mut store, clot_pro.PRO_SETTINGS_KEY_NOTIFY_MASK, 5i64)
+    defaults_set(mut store, clot_pro.PRO_SETTINGS_KEY_LOW_BATTERY_THRESHOLD, 25i64)
+    defaults_set(mut store, clot_pro.PRO_SETTINGS_KEY_HIGH_TEMP_ALERT_C, 40i64)
+    defaults_set(mut store, clot_pro.PRO_SETTINGS_KEY_APPEARANCE, 1i64)
     let loaded = load_settings(store)
     assert loaded.launch_at_login
     assert loaded.menubar_style == clot_pro.ProMenubarStyle.IconPercentWatts
     assert loaded.notifications_enabled
     assert loaded.notify_mask == 5u8
+    assert loaded.low_battery_threshold == 25u8
+    assert loaded.high_temp_alert_c == 40u8
+    assert loaded.appearance == clot_pro.ProAppearance.Light
 
     let entries = settings_entries(loaded)
-    assert entries.len() == 18u64
+    assert entries.len() == 21u64
     let saved = defaults_empty()
     let saw_login = false
     let saw_style = false
@@ -3511,9 +3548,11 @@ test "menu bar preferences persistence roundtrip" {
     let bad = defaults_empty()
     defaults_set(mut bad, clot_pro.PRO_SETTINGS_KEY_MENUBAR_STYLE, 99i64)
     defaults_set(mut bad, clot_pro.PRO_SETTINGS_KEY_NOTIFY_MASK, 255i64)
+    defaults_set(mut bad, clot_pro.PRO_SETTINGS_KEY_APPEARANCE, 7i64)
     let clamped = load_settings(bad)
     assert clamped.menubar_style == clot_pro.ProMenubarStyle.IconAndPercent
-    assert clamped.notify_mask == 15u8
+    assert clamped.notify_mask == 127u8
+    assert clamped.appearance == clot_pro.ProAppearance.System
 }
 
 test "history recording summary flow series csv and clear" {
@@ -3626,7 +3665,8 @@ test "runtime menu bar title styles and icon visibility" {
     assert telemetry.login_item_status == 0i32
     assert telemetry.menubar_style_code == 0i32
     assert !telemetry.notifications_enabled
-    assert telemetry.notify_mask == 15u8
+    assert telemetry.notify_mask == 127u8
+    assert telemetry.appearance == 0i32
 }
 
 test "runtime preferences actions queue login and auth requests safely" {
@@ -3655,7 +3695,7 @@ test "runtime preferences actions queue login and auth requests safely" {
     // Disabling notifications while already off never requests authorization.
     runtime_apply_action(mut state, UiAction.SetNotifications {
         enabled: false,
-        mask: 15u8,
+        mask: 127u8,
     }, 0u64)
     assert !state.settings.notifications_enabled
     assert !state.notify_auth_requested
@@ -3667,7 +3707,7 @@ test "runtime preferences actions queue login and auth requests safely" {
         mask: 20u8,
     }, 0u64)
     assert state.settings.notifications_enabled
-    assert state.settings.notify_mask == 4u8
+    assert state.settings.notify_mask == 20u8
     assert state.notify_auth_requested
     assert runtime_take_notify_auth_request(mut state)
     assert !runtime_take_notify_auth_request(mut state)
@@ -3675,9 +3715,9 @@ test "runtime preferences actions queue login and auth requests safely" {
     // Updating the mask without an OFF -> ON edge does not request auth again.
     runtime_apply_action(mut state, UiAction.SetNotifications {
         enabled: true,
-        mask: 15u8,
+        mask: 127u8,
     }, 0u64)
-    assert state.settings.notify_mask == 15u8
+    assert state.settings.notify_mask == 127u8
     assert !state.notify_auth_requested
     runtime_note_notify_status(mut state, 2i32)
     assert runtime_preferences_v2_telemetry(state).notify_auth_status == 2i32
@@ -3835,6 +3875,10 @@ test "R2 B6 presentation actions skip charging reconciliation" {
     })
     assert !ui_action_needs_reconcile(UiAction.ExportHistoryCsv)
     assert !ui_action_needs_reconcile(UiAction.ClearHistory)
+    assert !ui_action_needs_reconcile(UiAction.SetAlertThresholds(25u8, 40u8))
+    assert !ui_action_needs_reconcile(UiAction.PopoverVisibility(true))
+    assert !ui_action_needs_reconcile(UiAction.PopoverVisibility(false))
+    assert !ui_action_needs_reconcile(UiAction.SetAppearance(clot_pro.ProAppearance.Dark))
     assert !ui_action_needs_reconcile(UiAction.OpenLoginItems)
     assert !ui_action_needs_reconcile(UiAction.Quit)
 
@@ -3896,6 +3940,10 @@ test "R2 B6 presentation actions skip charging reconciliation" {
         },
         UiAction.ExportHistoryCsv,
         UiAction.ClearHistory,
+        UiAction.SetAlertThresholds(25u8, 40u8),
+        UiAction.PopoverVisibility(true),
+        UiAction.PopoverVisibility(false),
+        UiAction.SetAppearance(clot_pro.ProAppearance.Dark),
         UiAction.OpenLoginItems,
     ]
     for i in 0..actions.len() {
@@ -4853,4 +4901,241 @@ test "restart recovery latch blocks writes and acknowledgment fails closed" {
     )
     assert !storm_state.engine.mismatch_storm_suspended
     assert runtime_writes_allowed(storm_state)
+}
+
+test "adaptive fast telemetry cadence and presentation preference actions" {
+    let state = test_runtime_pro(clot_pro.pro_settings_default())
+    assert !runtime_needs_fast_telemetry(state)
+    assert !state.popover_open
+
+    runtime_apply_action(mut state, UiAction.PopoverVisibility(true), 0u64)
+    assert state.popover_open
+    assert runtime_needs_fast_telemetry(state)
+    assert !state.settings_dirty
+
+    runtime_apply_action(mut state, UiAction.PopoverVisibility(false), 0u64)
+    assert !state.popover_open
+    assert !runtime_needs_fast_telemetry(state)
+
+    // Only the live watts/temperature menu bar styles trigger the fast cadence.
+    runtime_apply_action(mut state, UiAction.SetMenubarStyle(0i32), 0u64)
+    assert !runtime_needs_fast_telemetry(state)
+    runtime_apply_action(mut state, UiAction.SetMenubarStyle(1i32), 0u64)
+    assert !runtime_needs_fast_telemetry(state)
+    runtime_apply_action(mut state, UiAction.SetMenubarStyle(2i32), 0u64)
+    assert !runtime_needs_fast_telemetry(state)
+    runtime_apply_action(mut state, UiAction.SetMenubarStyle(3i32), 0u64)
+    assert runtime_needs_fast_telemetry(state)
+    runtime_apply_action(mut state, UiAction.SetMenubarStyle(4i32), 0u64)
+    assert runtime_needs_fast_telemetry(state)
+
+    // Popover open overrides any style; closing restores style dependence.
+    runtime_apply_action(mut state, UiAction.SetMenubarStyle(0i32), 0u64)
+    runtime_apply_action(mut state, UiAction.PopoverVisibility(true), 0u64)
+    runtime_apply_action(mut state, UiAction.SetMenubarStyle(3i32), 0u64)
+    assert runtime_needs_fast_telemetry(state)
+    runtime_apply_action(mut state, UiAction.PopoverVisibility(false), 0u64)
+    assert runtime_needs_fast_telemetry(state)
+    runtime_apply_action(mut state, UiAction.SetMenubarStyle(0i32), 0u64)
+    assert !runtime_needs_fast_telemetry(state)
+
+    // Presentation-only preference actions update settings without reconcile.
+    runtime_mark_settings_saved(mut state)
+    assert !state.settings_dirty
+    runtime_apply_action(mut state, UiAction.SetAppearance(clot_pro.ProAppearance.Dark), 0u64)
+    assert state.settings.appearance == clot_pro.ProAppearance.Dark
+    assert state.settings_dirty
+    assert runtime_preferences_v2_telemetry(state).appearance == 2i32
+    assert runtime_settings_telemetry(state).appearance == 2i32
+    runtime_mark_settings_saved(mut state)
+    runtime_apply_action(mut state, UiAction.SetAppearance(clot_pro.ProAppearance.Dark), 0u64)
+    assert !state.settings_dirty
+    runtime_apply_action(mut state, UiAction.SetAppearance(clot_pro.ProAppearance.System), 0u64)
+    assert state.settings.appearance == clot_pro.ProAppearance.System
+    assert runtime_preferences_v2_telemetry(state).appearance == 0i32
+
+    runtime_mark_settings_saved(mut state)
+    runtime_apply_action(mut state, UiAction.SetAlertThresholds(25u8, 40u8), 0u64)
+    assert state.settings.low_battery_threshold == 25u8
+    assert state.settings.high_temp_alert_c == 40u8
+    assert state.settings_dirty
+    runtime_mark_settings_saved(mut state)
+    runtime_apply_action(mut state, UiAction.SetAlertThresholds(25u8, 40u8), 0u64)
+    assert !state.settings_dirty
+    runtime_apply_action(mut state, UiAction.SetAlertThresholds(13u8, 29u8), 0u64)
+    assert state.settings.low_battery_threshold == 15u8
+    assert state.settings.high_temp_alert_c == 30u8
+}
+
+test "runtime everyday alerts from explicit readings" {
+    let settings = clot_pro.pro_settings_default()
+    settings.notifications_enabled = true
+    settings.notify_mask = clot_pro.PRO_NOTIFY_MASK_ALL
+    settings.charge_limit = 80u8
+
+    // Low battery: baseline suppresses alerts; stale readings never rearm.
+    let low_state = test_runtime_pro(settings)
+    runtime_evaluate_notification_with_reading(
+        mut low_state, 50i32, 3000i32, false, false, false)
+    assert low_state.alert_state.initialized
+    assert runtime_take_notification(mut low_state).is_none()
+    runtime_evaluate_notification_with_reading(
+        mut low_state, 20i32, 3000i32, false, false, false)
+    let low = match runtime_take_notification(mut low_state) {
+        .Some(payload) => payload,
+        .None => { assert false; return },
+    }
+    assert low.kind == clot_pro.ProNotificationKind.LowBattery
+    assert low.identifier == "clot.notify.low"
+    runtime_evaluate_notification_with_reading(
+        mut low_state, 19i32, 3000i32, false, false, false)
+    assert runtime_take_notification(mut low_state).is_none()
+    runtime_evaluate_notification_with_reading(
+        mut low_state, 25i32, 3000i32, false, false, true)
+    assert runtime_take_notification(mut low_state).is_none()
+    assert !low_state.alert_state.low_armed
+    runtime_evaluate_notification_with_reading(
+        mut low_state, 25i32, 3000i32, false, false, false)
+    assert low_state.alert_state.low_armed
+    runtime_evaluate_notification_with_reading(
+        mut low_state, 20i32, 3000i32, false, false, false)
+    assert runtime_take_notification(mut low_state).is_some()
+    runtime_evaluate_notification_with_reading(
+        mut low_state, 15i32, 3000i32, false, true, false)
+    assert runtime_take_notification(mut low_state).is_none()
+    assert low_state.alert_state.low_armed
+    runtime_evaluate_notification_with_reading(
+        mut low_state, 15i32, 3000i32, false, false, false)
+    assert runtime_take_notification(mut low_state).is_some()
+
+    // Basic edition receives the same low battery alert.
+    let basic_state = test_runtime_basic(settings)
+    runtime_evaluate_notification_with_reading(
+        mut basic_state, 50i32, 3000i32, false, false, false)
+    runtime_evaluate_notification_with_reading(
+        mut basic_state, 20i32, 3000i32, false, false, false)
+    let basic_low = match runtime_take_notification(mut basic_state) {
+        .Some(payload) => payload,
+        .None => { assert false; return },
+    }
+    assert basic_low.kind == clot_pro.ProNotificationKind.LowBattery
+
+    // Limit reached: -3% rearm, stale suppression, unplug and limit raise.
+    let limit_state = test_runtime_pro(settings)
+    runtime_evaluate_notification_with_reading(
+        mut limit_state, 60i32, 3000i32, true, true, false)
+    assert runtime_take_notification(mut limit_state).is_none()
+    runtime_evaluate_notification_with_reading(
+        mut limit_state, 80i32, 3000i32, true, true, false)
+    let limit = match runtime_take_notification(mut limit_state) {
+        .Some(payload) => payload,
+        .None => { assert false; return },
+    }
+    assert limit.kind == clot_pro.ProNotificationKind.LimitReached
+    assert limit.identifier == "clot.notify.limit"
+    runtime_evaluate_notification_with_reading(
+        mut limit_state, 80i32, 3000i32, true, true, false)
+    assert runtime_take_notification(mut limit_state).is_none()
+    runtime_evaluate_notification_with_reading(
+        mut limit_state, 77i32, 3000i32, true, true, false)
+    assert limit_state.alert_state.limit_armed
+    runtime_evaluate_notification_with_reading(
+        mut limit_state, 80i32, 3000i32, true, true, true)
+    assert runtime_take_notification(mut limit_state).is_none()
+    assert limit_state.alert_state.limit_armed
+    runtime_evaluate_notification_with_reading(
+        mut limit_state, 80i32, 3000i32, true, true, false)
+    assert runtime_take_notification(mut limit_state).is_some()
+    runtime_evaluate_notification_with_reading(
+        mut limit_state, 80i32, 3000i32, true, false, false)
+    assert runtime_take_notification(mut limit_state).is_none()
+    assert limit_state.alert_state.limit_armed
+    runtime_evaluate_notification_with_reading(
+        mut limit_state, 80i32, 3000i32, true, true, false)
+    assert runtime_take_notification(mut limit_state).is_some()
+    limit_state.last_effective_limit = 90u8
+    runtime_evaluate_notification_with_reading(
+        mut limit_state, 80i32, 3000i32, true, true, false)
+    assert runtime_take_notification(mut limit_state).is_none()
+    assert limit_state.alert_state.limit_armed
+    runtime_evaluate_notification_with_reading(
+        mut limit_state, 90i32, 3000i32, true, true, false)
+    let raised = match runtime_take_notification(mut limit_state) {
+        .Some(payload) => payload,
+        .None => { assert false; return },
+    }
+    assert raised.kind == clot_pro.ProNotificationKind.LimitReached
+    assert raised.body.contains("limit 90%")
+
+    // High temperature: 2C cooling rearm, missing temp never rearms.
+    let temp_state = test_runtime_pro(settings)
+    runtime_evaluate_notification_with_reading(
+        mut temp_state, 60i32, 3500i32, true, true, false)
+    assert runtime_take_notification(mut temp_state).is_none()
+    runtime_evaluate_notification_with_reading(
+        mut temp_state, 60i32, 3800i32, true, true, false)
+    let hot = match runtime_take_notification(mut temp_state) {
+        .Some(payload) => payload,
+        .None => { assert false; return },
+    }
+    assert hot.kind == clot_pro.ProNotificationKind.HighTempWarning
+    assert hot.identifier == "clot.notify.high_temp"
+    runtime_evaluate_notification_with_reading(
+        mut temp_state, 60i32, 3800i32, true, true, false)
+    assert runtime_take_notification(mut temp_state).is_none()
+    runtime_evaluate_notification_with_reading(
+        mut temp_state, 60i32, 3700i32, true, true, false)
+    assert !temp_state.alert_state.high_temp_armed
+    runtime_evaluate_notification_with_reading(
+        mut temp_state, 60i32, 3800i32, true, true, false)
+    assert runtime_take_notification(mut temp_state).is_none()
+    runtime_evaluate_notification_with_reading(
+        mut temp_state, 60i32, 3600i32, true, true, false)
+    assert temp_state.alert_state.high_temp_armed
+    runtime_evaluate_notification_with_reading(
+        mut temp_state, 60i32, 3800i32, true, true, true)
+    assert runtime_take_notification(mut temp_state).is_none()
+    assert temp_state.alert_state.high_temp_armed
+    runtime_evaluate_notification_with_reading(
+        mut temp_state, 60i32, 3800i32, true, true, false)
+    assert runtime_take_notification(mut temp_state).is_some()
+    runtime_evaluate_notification_with_reading(
+        mut temp_state, 60i32, -2147483648i32, true, true, false)
+    assert runtime_take_notification(mut temp_state).is_none()
+    assert !temp_state.alert_state.high_temp_armed
+    runtime_evaluate_notification_with_reading(
+        mut temp_state, 60i32, 3800i32, true, true, false)
+    assert runtime_take_notification(mut temp_state).is_none()
+    runtime_evaluate_notification_with_reading(
+        mut temp_state, 60i32, 3800i32, false, true, false)
+    assert runtime_take_notification(mut temp_state).is_none()
+    assert temp_state.alert_state.high_temp_armed
+    runtime_evaluate_notification_with_reading(
+        mut temp_state, 60i32, 3800i32, true, true, false)
+    assert runtime_take_notification(mut temp_state).is_some()
+
+    // Pro HeatProtectActive on the same observation suppresses HighTempWarning.
+    let heat_state = test_runtime_pro(settings)
+    heat_state.last_mode = clot_engine.ChargeModeState.Charging
+    heat_state.last_deferred = .None
+    heat_state.last_obs.external_power = true
+    heat_state.last_obs.charging = true
+    runtime_evaluate_notification_with_reading(
+        mut heat_state, 60i32, 3500i32, true, true, false)
+    assert runtime_take_notification(mut heat_state).is_none()
+    heat_state.last_mode = clot_engine.ChargeModeState.HeatProtect
+    heat_state.engine.heat_start_s = .Some(1u64)
+    heat_state.last_now_s = 1u64
+    runtime_evaluate_notification_with_reading(
+        mut heat_state, 60i32, 4000i32, true, true, false)
+    let heat = match runtime_take_notification(mut heat_state) {
+        .Some(payload) => payload,
+        .None => { assert false; return },
+    }
+    assert heat.kind == clot_pro.ProNotificationKind.HeatProtectActive
+    assert heat.identifier == "clot.notify.heat"
+    assert !heat_state.alert_state.high_temp_armed
+    runtime_evaluate_notification_with_reading(
+        mut heat_state, 60i32, 4000i32, true, true, false)
+    assert runtime_take_notification(mut heat_state).is_none()
 }

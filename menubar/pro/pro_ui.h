@@ -31,6 +31,9 @@ enum {
     CLOT_UI_ACTION_SET_NOTIFICATIONS = 25,   // a = enabled (0/1), b = mask (0..15)
     CLOT_UI_ACTION_EXPORT_HISTORY_CSV = 26,  // no args
     CLOT_UI_ACTION_CLEAR_HISTORY = 27,       // no args
+    CLOT_UI_ACTION_SET_ALERT_THRESHOLDS = 28, // a = low_battery_threshold (10..40, step 5), b = high_temp_alert_c (30..45)
+    CLOT_UI_ACTION_POPOVER_VISIBILITY = 29,   // a = 1 opened, 0 closed
+    CLOT_UI_ACTION_SET_APPEARANCE = 30,       // a = 0(system), 1(light), 2(dark)
 };
 
 // Mode codes (matching ChargeModeState)
@@ -81,6 +84,16 @@ enum {
     CLOT_UI_NOTIFY_CALIBRATION = 2,
     CLOT_UI_NOTIFY_DISCHARGE = 4,
     CLOT_UI_NOTIFY_RECOVERY = 8,
+    CLOT_UI_NOTIFY_LOW_BATTERY = 16,
+    CLOT_UI_NOTIFY_LIMIT_REACHED = 32,
+    CLOT_UI_NOTIFY_HIGH_TEMP = 64,
+};
+
+// Appearance override codes.
+enum {
+    CLOT_UI_APPEARANCE_SYSTEM = 0,
+    CLOT_UI_APPEARANCE_LIGHT = 1,
+    CLOT_UI_APPEARANCE_DARK = 2,
 };
 
 // Charge-state values delivered to the presentation layer. Discharging and
@@ -169,6 +182,8 @@ void clot_pro_ui_update_caps(int32_t powerui, int32_t goldengate, int32_t tahoe,
 void clot_pro_ui_update_preferences_v2(int32_t launch_at_login, int32_t login_status,
                                        int32_t menubar_style, int32_t notifications_enabled,
                                        int32_t notify_mask, int32_t notify_auth_status);
+void clot_pro_ui_update_appearance(int32_t appearance_mode);
+void clot_pro_ui_update_alert_thresholds(int32_t low_battery_pct, int32_t high_temp_c);
 void clot_pro_ui_update_history_summary(int32_t sample_count, int32_t min_soc,
                                         int32_t max_soc, int32_t avg_soc,
                                         int32_t peak_temp_centi_c, int32_t avg_system_mw,

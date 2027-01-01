@@ -56,6 +56,8 @@ priv extern service PopSys {
     fn ui_set_helper_legacy(is_legacy: i32) = "clot_pro_ui_set_helper_legacy";
     fn update_caps(powerui: i32, goldengate: i32, tahoe: i32, preferences: i32, magsafe_led: i32, helper_connected: i32) = "clot_pro_ui_update_caps";
     fn update_preferences_v2(launch_at_login: i32, login_status: i32, menubar_style: i32, notifications_enabled: i32, notify_mask: i32, notify_auth_status: i32) = "clot_pro_ui_update_preferences_v2";
+    fn update_appearance(appearance_mode: i32) = "clot_pro_ui_update_appearance";
+    fn update_alert_thresholds(low_battery_pct: i32, high_temp_c: i32) = "clot_pro_ui_update_alert_thresholds";
     fn update_history_summary(sample_count: i32, min_soc: i32, max_soc: i32, avg_soc: i32, peak_temp_centi_c: i32, avg_system_mw: i32, pct_time_ge_80: i32, adapter_mw: i32, eta_minutes: i32, eta_kind: i32) = "clot_pro_ui_update_history_summary";
     fn update_history_series(count: i32, @ptr soc_points: Option<[i32]>, @ptr power_mw_points: Option<[i32]>, @ptr temp_centi_points: Option<[i32]>) = "clot_pro_ui_update_history_series";
     fn defaults_get_int(key: std.ffi.CStr, fallback: i32) -> i32 = "clot_pro_defaults_get_int";
@@ -103,6 +105,7 @@ priv extern service PopSys {
     @c_symbol("clot_pro_ui_action_cb") fn action_cb() -> std.ffi.CFn<fn(i32, i32, i32, i32) -> ()>;
     @c_symbol("clot_pro_ui_schedule_cb") fn schedule_cb() -> std.ffi.CFn<fn(i32, i32, i32, i32, i32, i32, i32, i32) -> ()>;
     @c_symbol("clot_pro_tick_cb") fn tick_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("clot_pro_fast_tick_cb") fn fast_tick_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, Option<std.ffi.Ptr<u8>>) -> ()>;
     @c_symbol("clot_pro_toggle_imp") fn toggle_imp_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, Sel, Obj) -> ()>;
 }
 
@@ -126,6 +129,7 @@ priv struct Surface {
     runtime: u64,
     app: Obj,
     timer: std.ffi.Ptr<u8>,
+    fast_timer: std.ffi.Ptr<u8>,
 }
 
 priv fn empty_surface() -> Surface {
@@ -133,6 +137,7 @@ priv fn empty_surface() -> Surface {
         runtime: 0u64,
         app: null_obj(),
         timer: std.ffi.Ptr.null<u8>(),
+        fast_timer: std.ffi.Ptr.null<u8>(),
     }
 }
 
@@ -585,6 +590,25 @@ priv fn rt_evaluate_notification(raw: u64, soc: i32, temp_centi_c: i32) {
 priv fn rt_take_notification(raw: u64) -> Option<clot_pro.ProNotificationPayload> {
     std.hot.with_box_mut<clot_runtime.RuntimeState, Option<clot_pro.ProNotificationPayload>>(raw, |mut rt| -> Option<clot_pro.ProNotificationPayload> {
         clot_runtime.runtime_take_notification(mut rt)
+    })
+}
+
+priv fn rt_needs_fast_telemetry(raw: u64) -> bool {
+    std.hot.with_box<clot_runtime.RuntimeState, bool>(raw, |rt| -> bool {
+        clot_runtime.runtime_needs_fast_telemetry(rt)
+    })
+}
+
+priv fn rt_evaluate_notification_live(raw: u64, soc: i32, temp_centi_c: i32, charging: bool, external_power: bool, stale: bool) {
+    std.hot.with_box_mut<clot_runtime.RuntimeState, ()>(raw, |mut rt| -> () {
+        clot_runtime.runtime_evaluate_notification_with_reading(
+            mut rt,
+            soc,
+            temp_centi_c,
+            charging,
+            external_power,
+            stale,
+        )
     })
 }
 
@@ -1306,6 +1330,86 @@ priv fn pro_refresh_status_item(p_ptr: std.ffi.Ptr<u8>) needs { SettingsSys, Clo
     render(p_ptr)
 }
 
+priv fn pro_stop_fast_timer(p_ptr: std.ffi.Ptr<u8>) needs { ClotSys, std.Unsafe } {
+    let p = read_platform(p_ptr)
+    if p.surface.fast_timer.is_null() {
+        return
+    }
+    let timer = p.surface.fast_timer
+    p.surface.fast_timer = std.ffi.Ptr.null<u8>()
+    write_platform(p_ptr, p)
+    ClotSys.cf_timer_invalidate(timer)
+    ClotSys.cf_release(timer)
+}
+
+priv fn pro_sync_fast_timer(p_ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, std.Unsafe } {
+    let p = read_platform(p_ptr)
+    if !p.alive {
+        return
+    }
+    let need = p.surface.runtime != 0u64 && rt_needs_fast_telemetry(p.surface.runtime)
+    if !need {
+        pro_stop_fast_timer(p_ptr)
+        return
+    }
+    if !p.surface.fast_timer.is_null() || p.mode.is_null() {
+        return
+    }
+    let fire_date = ClotSys.cf_absolute_time() + 5.0f64
+    let context = TimerContext {
+        version: 0i64,
+        info: p_ptr,
+        retain: std.ffi.Ptr.null<u8>(),
+        release: std.ffi.Ptr.null<u8>(),
+        copy_description: std.ffi.Ptr.null<u8>(),
+    }
+    let timer = match ClotSys.cf_timer_create(.None, fire_date, 5.0f64, 0u64, 0i64, PopSys.fast_tick_cb(), context) {
+        .Some(created) => created,
+        .None => return,
+    }
+    let rl = ClotSys.cf_run_loop_get_main()
+    if rl.is_null() {
+        ClotSys.cf_timer_invalidate(timer)
+        ClotSys.cf_release(timer)
+        return
+    }
+    ClotSys.cf_run_loop_add_timer(rl, timer, p.mode)
+    p.surface.fast_timer = timer
+    write_platform(p_ptr, p)
+}
+
+priv fn pro_note_and_notify(raw: u64, telemetry: ProTelemetry) needs { PopSys, std.mem.Arena } {
+    rt_note_telemetry(
+        raw,
+        telemetry.soc,
+        telemetry.battery_mw,
+        telemetry.system_mw,
+        telemetry.temp_centi_c,
+        telemetry.stale != 0i32,
+    )
+    rt_evaluate_notification_live(
+        raw,
+        telemetry.soc,
+        telemetry.temp_centi_c,
+        telemetry.charging == CHARGE_UI_CHARGING,
+        telemetry.external_power != 0i32,
+        telemetry.stale != 0i32,
+    )
+    match rt_take_notification(raw) {
+        .Some(payload) => {
+            let identifier = payload.identifier.clone()
+            let title = payload.title.clone()
+            let body = payload.body.clone()
+            let _ = PopSys.notify_post(
+                pro_cstr(identifier),
+                pro_cstr(title),
+                pro_cstr(body),
+            )
+        },
+        .None => {},
+    }
+}
+
 priv fn pro_push_schedule(raw: u64) needs { PopSys } {
     for slot in 0..8u64 {
         let rule = rt_rule(raw, slot)
@@ -1357,6 +1461,12 @@ priv fn pro_push_ui(raw: u64, telemetry: ProTelemetry) needs { PopSys } {
         clot_runtime.bool_i32(prefs.notifications_enabled),
         prefs.notify_mask.to_i32(),
         prefs.notify_auth_status,
+    )
+    PopSys.update_appearance(prefs.appearance)
+    let raw_settings = rt_settings(raw)
+    PopSys.update_alert_thresholds(
+        raw_settings.low_battery_threshold.to_i32(),
+        raw_settings.high_temp_alert_c.to_i32(),
     )
     let summary = rt_history_summary_telemetry(
         raw,
@@ -1485,20 +1595,7 @@ priv fn pro_finish(p_ptr: std.ffi.Ptr<u8>, raw: u64, telemetry: ProTelemetry) ne
         pro_persist_rules(pro_collect_rules(raw))
         rt_mark_schedules_saved(raw)
     }
-    rt_evaluate_notification(raw, telemetry.soc, telemetry.temp_centi_c)
-    match rt_take_notification(raw) {
-        .Some(payload) => {
-            let identifier = payload.identifier.clone()
-            let title = payload.title.clone()
-            let body = payload.body.clone()
-            let _ = PopSys.notify_post(
-                pro_cstr(identifier),
-                pro_cstr(title),
-                pro_cstr(body),
-            )
-        },
-        .None => {},
-    }
+    pro_note_and_notify(raw, telemetry)
     pro_process_export_csv_request(raw)
     pro_push_ui(raw, telemetry)
 }
@@ -1586,6 +1683,7 @@ priv fn pro_step_and_apply(
         .None => {},
     }
     pro_finish(p_ptr, raw, telemetry)
+    pro_sync_fast_timer(p_ptr)
     render(p_ptr)
 }
 
@@ -1595,6 +1693,7 @@ priv fn pro_handle_will_sleep(p_ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, P
         return
     }
     let raw = p.surface.runtime
+    pro_stop_fast_timer(p_ptr)
     pro_sync_connection(raw)
     let override_active = pro_apple_calibration_override()
     let result = rt_will_sleep(raw, override_active)
@@ -1646,6 +1745,27 @@ priv fn pro_handle_ui_action(action: i32, a: i32, b: i32, c: i32) needs { PopSys
         ClotSys.terminate(p.app, p.app)
         return
     }
+    if decoded == clot_runtime.UiAction.PopoverVisibility(true) {
+        // Opening the popover takes a fresh reading immediately and starts the
+        // 5s presentation-only cadence while the popover stays open.
+        pro_process_service_requests(raw)
+        if rt_settings_dirty(raw) {
+            pro_persist_settings(rt_settings(raw))
+            rt_mark_settings_saved(raw)
+        }
+        let reading = menu_sample()
+        let stale = reading.percentage.is_none()
+        let updated = read_platform(p_ptr)
+        updated.state.reading = reading
+        updated.state.stale = stale
+        write_platform(p_ptr, updated)
+        let telemetry = pro_read_telemetry(reading, stale)
+        pro_note_and_notify(raw, telemetry)
+        pro_refresh_status_item(p_ptr)
+        pro_push_ui(raw, telemetry)
+        pro_sync_fast_timer(p_ptr)
+        return
+    }
     if !clot_runtime.ui_action_needs_reconcile(decoded) {
         // B6: presentation/history/service actions never reconcile or alter
         // charging control. Only service work, persistence and UI refresh run.
@@ -1658,6 +1778,7 @@ priv fn pro_handle_ui_action(action: i32, a: i32, b: i32, c: i32) needs { PopSys
         let telemetry = pro_read_telemetry(current.state.reading, current.state.stale)
         pro_refresh_status_item(p_ptr)
         pro_push_ui(raw, telemetry)
+        pro_sync_fast_timer(p_ptr)
         return
     }
     let reading = menu_sample()
@@ -1765,6 +1886,10 @@ priv fn release_surface(s: Surface, _observer: Obj) needs { PopSys, ClotSys, std
     if !s.timer.is_null() {
         ClotSys.cf_timer_invalidate(s.timer)
         ClotSys.cf_release(s.timer)
+    }
+    if !s.fast_timer.is_null() {
+        ClotSys.cf_timer_invalidate(s.fast_timer)
+        ClotSys.cf_release(s.fast_timer)
     }
     if s.runtime != 0u64 {
         pro_sync_connection(s.runtime)
@@ -1918,6 +2043,7 @@ priv fn start_surface(p_ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, PowerSour
     pro_start_timer(p_ptr)
     let telemetry = pro_read_telemetry(p.state.reading, p.state.stale)
     pro_push_ui(raw, telemetry)
+    pro_sync_fast_timer(p_ptr)
 }
 
 priv fn surface_will_sleep(p_ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, PowerSourcesSys, std.Unsafe, std.mem.Arena } {
@@ -2004,6 +2130,39 @@ fn pro_tick_cb(timer: std.ffi.Ptr<u8>, info: Option<std.ffi.Ptr<u8>>) {
         p.state.stale = stale
         write_platform(p_ptr, p)
         pro_step_and_apply(p_ptr, reading, stale)
+    }
+}
+
+@c_fn("clot_pro_fast_tick_cb")
+fn pro_fast_tick_cb(timer: std.ffi.Ptr<u8>, info: Option<std.ffi.Ptr<u8>>) {
+    provide { PopSys, ClotSys, PowerSourcesSys, SettingsSys, std.Unsafe, std.mem.Arena } {
+        let tok = ClotSys.pool_push()
+        defer pop_pool_opt(tok)
+        let .Some(p_ptr) = info else { return }
+        let p = read_platform(p_ptr)
+        if !p.alive || p.surface.runtime == 0u64 {
+            return
+        }
+        if p.surface.fast_timer.is_null() || p.surface.fast_timer.raw() != timer.raw() {
+            return
+        }
+        let raw = p.surface.runtime
+        if !rt_needs_fast_telemetry(raw) {
+            pro_sync_fast_timer(p_ptr)
+            return
+        }
+        // Presentation-only fast cadence: refresh telemetry and UI without
+        // stepping the engine or issuing backend/helper writes or probes.
+        let reading = menu_sample()
+        let stale = reading.percentage.is_none()
+        let updated = read_platform(p_ptr)
+        updated.state.reading = reading
+        updated.state.stale = stale
+        write_platform(p_ptr, updated)
+        let telemetry = pro_read_telemetry(reading, stale)
+        pro_note_and_notify(raw, telemetry)
+        pro_refresh_status_item(p_ptr)
+        pro_push_ui(raw, telemetry)
     }
 }
 

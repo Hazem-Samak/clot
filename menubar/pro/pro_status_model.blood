@@ -326,6 +326,9 @@ pub enum ProNotificationKind {
     DischargeReached,
     RecoveryRequired,
     MismatchStorm,
+    LowBattery,
+    LimitReached,
+    HighTempWarning,
 }
 
 /// One notification candidate produced from a state transition.
@@ -337,7 +340,7 @@ pub struct ProNotificationPayload {
     pub body: str,
 }
 
-priv fn notification_none() -> ProNotificationPayload {
+pub fn notification_none() -> ProNotificationPayload {
     ProNotificationPayload {
         kind: ProNotificationKind.None,
         identifier: "",
@@ -492,6 +495,194 @@ pub fn detect_notification_transition(
         }
     }
     notification_none()
+}
+
+/// One observation for the everyday battery, limit and temperature alerts.
+@derive(Copy, Eq, Show)
+pub struct EverydayAlertInput {
+    pub notifications_enabled: bool,
+    pub notify_mask: u8,
+    pub soc: i32,
+    pub charging: bool,
+    pub external_power: bool,
+    pub stale: bool,
+    pub temp_centi_c: i32,
+    pub effective_limit: u8,
+    pub low_battery_threshold: u8,
+    pub high_temp_alert_c: u8,
+    pub heat_protect_notified: bool,
+}
+
+/// Hysteresis latches for the everyday alerts. Stale readings suspend
+/// evaluation without clearing any of these fields.
+@derive(Copy, Eq, Show)
+pub struct EverydayAlertState {
+    pub initialized: bool,
+    pub low_armed: bool,
+    pub limit_armed: bool,
+    pub high_temp_armed: bool,
+    pub last_effective_limit: u8,
+}
+
+@derive(Eq, Show)
+pub struct EverydayAlertResult {
+    pub state: EverydayAlertState,
+    pub payload: ProNotificationPayload,
+}
+
+pub fn everyday_alert_default() -> EverydayAlertState {
+    EverydayAlertState {
+        initialized: false,
+        low_armed: false,
+        limit_armed: false,
+        high_temp_armed: true,
+        last_effective_limit: 0u8,
+    }
+}
+
+priv fn everyday_alert_low(state: EverydayAlertState, input: EverydayAlertInput, soc: i64) -> EverydayAlertState {
+    let next = state
+    let threshold = input.low_battery_threshold.to_i64()
+    if input.external_power || soc >= threshold + 5i64 {
+        next.low_armed = true
+        return next
+    }
+    let discharging = !input.external_power && !input.charging
+    if next.low_armed && discharging && soc <= threshold {
+        next.low_armed = false
+    }
+    next
+}
+
+priv fn everyday_alert_limit(
+    state: EverydayAlertState,
+    input: EverydayAlertInput,
+    soc: i64,
+) -> (EverydayAlertState, bool) {
+    let next = state
+    let limit = input.effective_limit
+    let fired = false
+    if limit > next.last_effective_limit {
+        next.limit_armed = true
+    }
+    next.last_effective_limit = limit
+    if !input.external_power {
+        next.limit_armed = true
+    } else if limit > 0u8 {
+        let limit_i64 = limit.to_i64()
+        if soc <= limit_i64 - 3i64 {
+            next.limit_armed = true
+        } else if next.limit_armed && soc >= limit_i64 {
+            next.limit_armed = false
+            fired = true
+        }
+    }
+    (next, fired)
+}
+
+priv fn everyday_alert_temp(
+    state: EverydayAlertState,
+    input: EverydayAlertInput,
+) -> (EverydayAlertState, bool) {
+    let next = state
+    let fired = false
+    if !input.charging || !input.external_power {
+        next.high_temp_armed = true
+        return (next, fired)
+    }
+    if input.temp_centi_c < -4000i32 || input.temp_centi_c > 10000i32 {
+        // Missing/invalid temperature never fires and never rearms.
+        return (next, fired)
+    }
+    let temp = input.temp_centi_c.to_i64()
+    let threshold_centi = input.high_temp_alert_c.to_i64() * 100i64
+    let rearm_centi = (input.high_temp_alert_c.to_i64() - 2i64) * 100i64
+    if temp <= rearm_centi {
+        next.high_temp_armed = true
+    } else if next.high_temp_armed && temp >= threshold_centi {
+        next.high_temp_armed = false
+        if !input.heat_protect_notified {
+            fired = true
+        }
+    }
+    (next, fired)
+}
+
+/// Evaluates the three everyday alerts from one valid observation. The first
+/// non-stale observation only establishes the baseline. Stale or invalid SOC
+/// readings leave all arming state untouched. Threshold crossings consume their
+/// latch even when notifications are disabled or masked, preventing replay.
+pub fn evaluate_everyday_alerts(
+    state: EverydayAlertState,
+    input: EverydayAlertInput,
+) -> EverydayAlertResult {
+    if input.stale || input.soc < 0i32 || input.soc > 100i32 {
+        return EverydayAlertResult {
+            state,
+            payload: notification_none(),
+        }
+    }
+    let next = state
+    let soc = input.soc.to_i64()
+    if !next.initialized {
+        next.initialized = true
+        next.low_armed = input.external_power || soc > input.low_battery_threshold.to_i64()
+        next.limit_armed = !(input.external_power
+            && input.effective_limit > 0u8
+            && soc >= input.effective_limit.to_i64())
+        next.high_temp_armed = true
+        next.last_effective_limit = input.effective_limit
+        return EverydayAlertResult {
+            state: next,
+            payload: notification_none(),
+        }
+    }
+
+    let fire_low = next.low_armed
+        && !input.external_power
+        && !input.charging
+        && soc <= input.low_battery_threshold.to_i64()
+    next = everyday_alert_low(next, input, soc)
+
+    let limit_result = everyday_alert_limit(next, input, soc)
+    next = limit_result.0
+    let fire_limit = limit_result.1
+
+    let temp_result = everyday_alert_temp(next, input)
+    next = temp_result.0
+    let fire_high = temp_result.1
+
+    let payload = notification_none()
+    if input.notifications_enabled {
+        let mask = notify_mask_clamp(input.notify_mask)
+        if fire_high && notify_mask_has(mask, PRO_NOTIFY_HIGH_TEMP) {
+            let temp_text = notification_temp_label(input.temp_centi_c)
+            payload = ProNotificationPayload {
+                kind: ProNotificationKind.HighTempWarning,
+                identifier: "clot.notify.high_temp",
+                title: "High Battery Temperature",
+                body: "Battery reached ${temp_text}. Consider unplugging or cooling.",
+            }
+        } else if fire_limit && notify_mask_has(mask, PRO_NOTIFY_LIMIT_REACHED) {
+            payload = ProNotificationPayload {
+                kind: ProNotificationKind.LimitReached,
+                identifier: "clot.notify.limit",
+                title: "Charge Limit Reached",
+                body: "Battery reached ${input.soc}% (limit ${input.effective_limit}%).",
+            }
+        } else if fire_low && notify_mask_has(mask, PRO_NOTIFY_LOW_BATTERY) {
+            payload = ProNotificationPayload {
+                kind: ProNotificationKind.LowBattery,
+                identifier: "clot.notify.low",
+                title: "Low Battery",
+                body: "Battery is at ${input.soc}% (threshold ${input.low_battery_threshold}%).",
+            }
+        }
+    }
+    EverydayAlertResult {
+        state: next,
+        payload,
+    }
 }
 
 // ---------------------------------------------------------------------------

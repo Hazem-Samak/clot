@@ -78,6 +78,9 @@ pub const ACTION_SET_MENUBAR_STYLE: i32 = 24
 pub const ACTION_SET_NOTIFICATIONS: i32 = 25
 pub const ACTION_EXPORT_HISTORY_CSV: i32 = 26
 pub const ACTION_CLEAR_HISTORY: i32 = 27
+pub const ACTION_SET_ALERT_THRESHOLDS: i32 = 28
+pub const ACTION_POPOVER_VISIBILITY: i32 = 29
+pub const ACTION_SET_APPEARANCE: i32 = 30
 
 pub const HELPER_ACTION_NONE: i32 = 0
 pub const HELPER_ACTION_REGISTER: i32 = 1
@@ -315,6 +318,9 @@ pub enum UiAction {
     SetNotifications { enabled: bool, mask: u8 },
     ExportHistoryCsv,
     ClearHistory,
+    SetAlertThresholds(u8, u8),
+    PopoverVisibility(bool),
+    SetAppearance(clot_pro.ProAppearance),
 }
 
 pub fn decode_action(code: i32, a: i32, b: i32, c: i32) -> UiAction {
@@ -397,6 +403,12 @@ pub fn decode_action(code: i32, a: i32, b: i32, c: i32) -> UiAction {
         },
         ACTION_EXPORT_HISTORY_CSV => UiAction.ExportHistoryCsv,
         ACTION_CLEAR_HISTORY => UiAction.ClearHistory,
+        ACTION_SET_ALERT_THRESHOLDS => UiAction.SetAlertThresholds(
+            clot_pro.low_battery_threshold_effective(.Some(a.to_i64())),
+            clot_pro.high_temp_alert_effective(.Some(b.to_i64())),
+        ),
+        ACTION_POPOVER_VISIBILITY => UiAction.PopoverVisibility(a != 0i32),
+        ACTION_SET_APPEARANCE => UiAction.SetAppearance(clot_pro.appearance_from_code(a)),
         _ => UiAction.None,
     }
 }
@@ -411,6 +423,9 @@ pub fn ui_action_needs_reconcile(action: UiAction) -> bool {
         | UiAction.SetNotifications { enabled: _, mask: _ }
         | UiAction.ExportHistoryCsv
         | UiAction.ClearHistory
+        | UiAction.SetAlertThresholds(_, _)
+        | UiAction.PopoverVisibility(_)
+        | UiAction.SetAppearance(_)
         | UiAction.OpenLoginItems
         | UiAction.Quit => false,
         UiAction.SetLimit(_)
@@ -604,6 +619,15 @@ pub fn load_settings(store: DefaultsStore) -> clot_pro.ProSettings {
         notify_mask: clot_pro.notify_mask_effective(
             defaults_get(store, clot_pro.PRO_SETTINGS_KEY_NOTIFY_MASK),
         ),
+        low_battery_threshold: clot_pro.low_battery_threshold_effective(
+            defaults_get(store, clot_pro.PRO_SETTINGS_KEY_LOW_BATTERY_THRESHOLD),
+        ),
+        high_temp_alert_c: clot_pro.high_temp_alert_effective(
+            defaults_get(store, clot_pro.PRO_SETTINGS_KEY_HIGH_TEMP_ALERT_C),
+        ),
+        appearance: clot_pro.appearance_effective(
+            defaults_get(store, clot_pro.PRO_SETTINGS_KEY_APPEARANCE),
+        ),
     }
 }
 
@@ -681,6 +705,18 @@ pub fn settings_entries(settings: clot_pro.ProSettings) -> Vec<DefaultsEntry> {
     out.push(DefaultsEntry {
         key: clot_pro.PRO_SETTINGS_KEY_NOTIFY_MASK,
         value: clamped.notify_mask.to_i64(),
+    })
+    out.push(DefaultsEntry {
+        key: clot_pro.PRO_SETTINGS_KEY_LOW_BATTERY_THRESHOLD,
+        value: clamped.low_battery_threshold.to_i64(),
+    })
+    out.push(DefaultsEntry {
+        key: clot_pro.PRO_SETTINGS_KEY_HIGH_TEMP_ALERT_C,
+        value: clamped.high_temp_alert_c.to_i64(),
+    })
+    out.push(DefaultsEntry {
+        key: clot_pro.PRO_SETTINGS_KEY_APPEARANCE,
+        value: clot_pro.appearance_code(clamped.appearance).to_i64(),
     })
     out
 }
@@ -1107,6 +1143,8 @@ pub struct RuntimeState {
     pub last_system_mw: i32,
     pub last_temp_centi_c: i32,
     pub last_stale: bool,
+    pub popover_open: bool,
+    pub alert_state: clot_pro.EverydayAlertState,
 }
 
 pub fn runtime_new(
@@ -1188,6 +1226,8 @@ pub fn runtime_new(
         last_system_mw: clot_pro.HISTORY_UNKNOWN,
         last_temp_centi_c: TEMP_UNKNOWN,
         last_stale: true,
+        popover_open: false,
+        alert_state: clot_pro.everyday_alert_default(),
     }
 }
 
@@ -1372,6 +1412,26 @@ pub fn runtime_apply_action(
         },
         UiAction.ClearHistory => {
             clot_pro.history_clear(mut state.history)
+        },
+        UiAction.SetAlertThresholds(low_battery_pct, high_temp_c) => {
+            let low = clot_pro.low_battery_threshold_clamp(low_battery_pct)
+            let high = clot_pro.high_temp_alert_clamp(high_temp_c)
+            if state.settings.low_battery_threshold != low
+                || state.settings.high_temp_alert_c != high
+            {
+                state.settings.low_battery_threshold = low
+                state.settings.high_temp_alert_c = high
+                state.settings_dirty = true
+            }
+        },
+        UiAction.PopoverVisibility(open) => {
+            state.popover_open = open
+        },
+        UiAction.SetAppearance(appearance) => {
+            if state.settings.appearance != appearance {
+                state.settings.appearance = appearance
+                state.settings_dirty = true
+            }
         },
     }
 }
@@ -2390,6 +2450,7 @@ pub struct SettingsTelemetry {
     pub stop_on_sleep: i32,
     pub keep_awake: i32,
     pub led_mode: i32,
+    pub appearance: i32,
 }
 
 pub fn settings_telemetry(settings: clot_pro.ProSettings) -> SettingsTelemetry {
@@ -2409,6 +2470,7 @@ pub fn settings_telemetry(settings: clot_pro.ProSettings) -> SettingsTelemetry {
         stop_on_sleep: bool_i32(clamped.stop_charging_when_sleeping),
         keep_awake: bool_i32(clamped.keep_awake_until_limit),
         led_mode: led_mode_code(clamped.magsafe_led_mode),
+        appearance: clot_pro.appearance_code(clamped.appearance),
     }
 }
 
@@ -2432,6 +2494,7 @@ pub fn runtime_settings_telemetry(state: RuntimeState) -> SettingsTelemetry {
         stop_on_sleep: bool_i32(clamped.stop_charging_when_sleeping),
         keep_awake: bool_i32(clamped.keep_awake_until_limit),
         led_mode: led_mode_code(clamped.magsafe_led_mode),
+        appearance: clot_pro.appearance_code(clamped.appearance),
     }
 }
 
@@ -2493,6 +2556,7 @@ pub struct PreferencesV2Telemetry {
     pub notifications_enabled: bool,
     pub notify_mask: u8,
     pub notify_auth_status: i32,
+    pub appearance: i32,
 }
 
 @derive(Copy, Eq, Show)
@@ -2690,6 +2754,14 @@ pub fn runtime_menubar_show_icon(state: RuntimeState) -> bool {
     state.settings.menubar_style != clot_pro.ProMenubarStyle.PercentOnly
 }
 
+/// Adaptive live refresh uses the 5s cadence while the popover is open or the
+/// menu bar title itself displays live watts/temperature.
+pub fn runtime_needs_fast_telemetry(state: RuntimeState) -> bool {
+    state.popover_open
+        || state.settings.menubar_style == clot_pro.ProMenubarStyle.IconPercentWatts
+        || state.settings.menubar_style == clot_pro.ProMenubarStyle.IconPercentTemp
+}
+
 pub fn runtime_preferences_v2_telemetry(state: RuntimeState) -> PreferencesV2Telemetry {
     PreferencesV2Telemetry {
         launch_at_login: state.settings.launch_at_login,
@@ -2698,6 +2770,7 @@ pub fn runtime_preferences_v2_telemetry(state: RuntimeState) -> PreferencesV2Tel
         notifications_enabled: state.settings.notifications_enabled,
         notify_mask: state.settings.notify_mask,
         notify_auth_status: state.notify_auth_status,
+        appearance: clot_pro.appearance_code(state.settings.appearance),
     }
 }
 
@@ -2777,6 +2850,27 @@ pub fn runtime_evaluate_notification(
     soc: i32,
     temp_centi_c: i32,
 ) {
+    runtime_evaluate_notification_with_reading(
+        mut state,
+        soc,
+        temp_centi_c,
+        state.last_obs.charging,
+        state.last_obs.external_power,
+        state.last_stale,
+    )
+}
+
+/// Evaluates both the engine transition notifications and the everyday
+/// battery/limit/temperature alerts from one explicit observation.
+/// Stale readings suspend everyday alerts without clearing their arming state.
+pub fn runtime_evaluate_notification_with_reading(
+    mut state: RuntimeState,
+    soc: i32,
+    temp_centi_c: i32,
+    charging: bool,
+    external_power: bool,
+    stale: bool,
+) {
     let next_mode = mode_display_for(state)
     let next_uncertain = state.engine.writes_suspended_uncertain
     let next_storm = state.engine.mismatch_storm_suspended
@@ -2785,95 +2879,128 @@ pub fn runtime_evaluate_notification(
     } else {
         0i32
     }
-    if !state.notify_baseline_ready {
+    let existing = if !state.notify_baseline_ready {
         state.prev_notify_mode = next_mode
         state.prev_uncertain_suspended = next_uncertain
         state.prev_storm_suspended = next_storm
         state.prev_discharge_target = current_target
         state.prev_heat_start_s = state.engine.heat_start_s
         state.notify_baseline_ready = true
-        return
+        clot_pro.notification_none()
+    } else {
+        let is_pro = state.edition == clot_engine.Edition.Pro
+        let heat_hold_write = match state.last_write {
+            .Some(write) => write.intent == INTENT_HOLD,
+            .None => false,
+        }
+        let heat_paused_charging = is_pro
+            && state.last_mode == clot_engine.ChargeModeState.HeatProtect
+            && state.last_write_ok
+            && state.active_quality == clot_engine.EnforcementQuality.BackendReadback
+            && heat_hold_write
+        let heat_hysteresis_complete = match state.prev_heat_start_s {
+            .Some(start_s) => state.last_now_s >= start_s
+                && state.last_now_s - start_s >= state.settings.heat_hysteresis_s,
+            .None => false,
+        }
+        let heat_cooled_and_resumed = state.prev_notify_mode
+                == clot_pro.ProModeDisplay.HeatProtect
+            && next_mode != clot_pro.ProModeDisplay.HeatProtect
+            && state.last_mode != clot_engine.ChargeModeState.HeatProtect
+            && state.engine.heat_start_s.is_none()
+            && state.last_deferred.is_none()
+            && (!is_pro || state.last_write_ok)
+            && state.last_obs.external_power
+            && state.settings.heat_protect_enabled
+            && soc >= RUNTIME_HEAT_MIN_SOC
+            && temp_centi_c != clot_pro.HISTORY_UNKNOWN
+            && temp_centi_c < state.settings.heat_max_temp_c.to_i32() * 100i32
+            && heat_hysteresis_complete
+        let calibration_completed = state.engine.calibration.step
+            == clot_engine.CalibrationStep.Complete
+        let calibration_aborted = state.engine.calibration.step
+            == clot_engine.CalibrationStep.Aborted
+        let discharge_reached_target = state.prev_notify_mode
+                == clot_pro.ProModeDisplay.Discharging
+            && next_mode != clot_pro.ProModeDisplay.Discharging
+            && !state.discharge_cancelled_explicitly
+            && state.last_obs.external_power
+            && state.prev_discharge_target > 0i32
+            && soc >= 0i32
+            && soc <= state.prev_discharge_target
+        let detected = clot_pro.detect_notification_transition(
+            clot_pro.NotificationTransitionInput {
+                notifications_enabled: state.settings.notifications_enabled,
+                notify_mask: state.settings.notify_mask,
+                is_pro,
+                prev_mode: state.prev_notify_mode,
+                next_mode,
+                prev_uncertain_suspended: state.prev_uncertain_suspended,
+                next_uncertain_suspended: next_uncertain,
+                prev_storm_suspended: state.prev_storm_suspended,
+                next_storm_suspended: next_storm,
+                heat_paused_charging,
+                heat_cooled_and_resumed,
+                calibration_completed,
+                calibration_aborted,
+                discharge_reached_target,
+                prior_discharge_target: state.prev_discharge_target,
+                soc,
+                temp_centi_c,
+            },
+        )
+        // Keep the HeatProtect edge alive across deferrals (such as Apple
+        // calibration override) only once HeatProtect was already established.
+        let heat_established = state.prev_notify_mode
+                == clot_pro.ProModeDisplay.HeatProtect
+            || next_mode == clot_pro.ProModeDisplay.HeatProtect
+        state.prev_notify_mode = if state.last_mode
+                == clot_engine.ChargeModeState.HeatProtect
+            && heat_established
+        {
+            clot_pro.ProModeDisplay.HeatProtect
+        } else {
+            next_mode
+        }
+        state.prev_uncertain_suspended = next_uncertain
+        state.prev_storm_suspended = next_storm
+        state.prev_discharge_target = current_target
+        state.prev_heat_start_s = state.engine.heat_start_s
+        detected
     }
-    let is_pro = state.edition == clot_engine.Edition.Pro
-    let heat_hold_write = match state.last_write {
-        .Some(write) => write.intent == INTENT_HOLD,
-        .None => false,
+
+    let effective_raw = telemetry_effective_limit(state).to_i32()
+    let effective_limit = if effective_raw > 0i32 && effective_raw <= 100i32 {
+        effective_raw.to_u8()
+    } else {
+        state.settings.charge_limit
     }
-    let heat_paused_charging = is_pro
-        && state.last_mode == clot_engine.ChargeModeState.HeatProtect
-        && state.last_write_ok
-        && state.active_quality == clot_engine.EnforcementQuality.BackendReadback
-        && heat_hold_write
-    let heat_hysteresis_complete = match state.prev_heat_start_s {
-        .Some(start_s) => state.last_now_s >= start_s
-            && state.last_now_s - start_s >= state.settings.heat_hysteresis_s,
-        .None => false,
-    }
-    let heat_cooled_and_resumed = state.prev_notify_mode
-            == clot_pro.ProModeDisplay.HeatProtect
-        && next_mode != clot_pro.ProModeDisplay.HeatProtect
-        && state.last_mode != clot_engine.ChargeModeState.HeatProtect
-        && state.engine.heat_start_s.is_none()
-        && state.last_deferred.is_none()
-        && (!is_pro || state.last_write_ok)
-        && state.last_obs.external_power
-        && state.settings.heat_protect_enabled
-        && soc >= RUNTIME_HEAT_MIN_SOC
-        && temp_centi_c != clot_pro.HISTORY_UNKNOWN
-        && temp_centi_c < state.settings.heat_max_temp_c.to_i32() * 100i32
-        && heat_hysteresis_complete
-    let calibration_completed = state.engine.calibration.step
-        == clot_engine.CalibrationStep.Complete
-    let calibration_aborted = state.engine.calibration.step
-        == clot_engine.CalibrationStep.Aborted
-    let discharge_reached_target = state.prev_notify_mode
-            == clot_pro.ProModeDisplay.Discharging
-        && next_mode != clot_pro.ProModeDisplay.Discharging
-        && !state.discharge_cancelled_explicitly
-        && state.last_obs.external_power
-        && state.prev_discharge_target > 0i32
-        && soc >= 0i32
-        && soc <= state.prev_discharge_target
-    let payload = clot_pro.detect_notification_transition(
-        clot_pro.NotificationTransitionInput {
+    let heat_protect_notified = existing.kind
+        == clot_pro.ProNotificationKind.HeatProtectActive
+    let everyday = clot_pro.evaluate_everyday_alerts(
+        state.alert_state,
+        clot_pro.EverydayAlertInput {
             notifications_enabled: state.settings.notifications_enabled,
             notify_mask: state.settings.notify_mask,
-            is_pro,
-            prev_mode: state.prev_notify_mode,
-            next_mode,
-            prev_uncertain_suspended: state.prev_uncertain_suspended,
-            next_uncertain_suspended: next_uncertain,
-            prev_storm_suspended: state.prev_storm_suspended,
-            next_storm_suspended: next_storm,
-            heat_paused_charging,
-            heat_cooled_and_resumed,
-            calibration_completed,
-            calibration_aborted,
-            discharge_reached_target,
-            prior_discharge_target: state.prev_discharge_target,
             soc,
+            charging,
+            external_power,
+            stale,
             temp_centi_c,
+            effective_limit,
+            low_battery_threshold: state.settings.low_battery_threshold,
+            high_temp_alert_c: state.settings.high_temp_alert_c,
+            heat_protect_notified,
         },
     )
-    // Keep the HeatProtect edge alive across deferrals (such as Apple
-    // calibration override) only once HeatProtect was already established.
-    let heat_established = state.prev_notify_mode
-            == clot_pro.ProModeDisplay.HeatProtect
-        || next_mode == clot_pro.ProModeDisplay.HeatProtect
-    state.prev_notify_mode = if state.last_mode
-            == clot_engine.ChargeModeState.HeatProtect
-        && heat_established
-    {
-        clot_pro.ProModeDisplay.HeatProtect
+    state.alert_state = everyday.state
+    let selected = if existing.kind != clot_pro.ProNotificationKind.None {
+        existing
     } else {
-        next_mode
+        everyday.payload
     }
-    state.prev_uncertain_suspended = next_uncertain
-    state.prev_storm_suspended = next_storm
-    state.prev_discharge_target = current_target
-    state.prev_heat_start_s = state.engine.heat_start_s
-    if payload.kind != clot_pro.ProNotificationKind.None {
-        state.pending_notification = .Some(payload)
+    if selected.kind != clot_pro.ProNotificationKind.None {
+        state.pending_notification = .Some(selected)
     }
 }
 
