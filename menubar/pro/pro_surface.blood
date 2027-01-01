@@ -66,6 +66,8 @@ priv extern service PopSys {
     fn recovery_is_pending() -> i32 = "clot_pro_recovery_is_pending";
     fn recovery_mark() -> i32 = "clot_pro_recovery_mark";
     fn recovery_clear() -> i32 = "clot_pro_recovery_clear";
+    fn recovery_begin_tx(with_discharge: i32, mut out_provisional_discharge: i32) -> i32 = "clot_pro_recovery_begin_tx";
+    fn recovery_end_tx(clear_marker: i32, clear_provisional_discharge: i32) -> i32 = "clot_pro_recovery_end_tx";
     fn recovery_discharge_is_pending() -> i32 = "clot_pro_recovery_discharge_is_pending";
     fn recovery_discharge_mark() -> i32 = "clot_pro_recovery_discharge_mark";
     fn recovery_discharge_clear() -> i32 = "clot_pro_recovery_discharge_clear";
@@ -335,6 +337,12 @@ priv fn rt_release_result(
 priv fn rt_discharge_obligation_pending(raw: u64) -> bool {
     std.hot.with_box<clot_runtime.RuntimeState, bool>(raw, |rt| -> bool {
         clot_runtime.runtime_has_discharge_obligation(rt)
+    })
+}
+
+priv fn rt_write_blocked_by_discharge(raw: u64, write: clot_runtime.PendingWrite) -> bool {
+    std.hot.with_box<clot_runtime.RuntimeState, bool>(raw, |rt| -> bool {
+        clot_runtime.runtime_write_blocked_by_discharge(rt, write)
     })
 }
 
@@ -1173,17 +1181,21 @@ priv fn pro_release_if_needed(raw: u64) -> bool needs { PopSys, clot_edition.Edi
     if !rt_release_helper_ready(raw) {
         return true
     }
-    // Write-ahead durable markers must exist before mutating hardware.
+    // Write-ahead durable markers must exist before mutating hardware. The
+    // transaction owns its transient recovery.pending marker and preserves an
+    // existing valid discharge obligation marker until the release verifies.
     let needs_discharge = rt_release_needs_discharge_marker(raw)
-    let marker_ok = PopSys.recovery_mark() == 0i32
-    let discharge_ok = if !needs_discharge {
-        true
-    } else if marker_ok {
-        PopSys.recovery_discharge_mark() == 0i32
-    } else {
-        false
-    }
+    let provisional_discharge = 0i32
+    let begin_rc = PopSys.recovery_begin_tx(
+        if needs_discharge { 1i32 } else { 0i32 },
+        mut provisional_discharge,
+    )
+    let marker_ok = begin_rc == 0i32
+    let discharge_ok = marker_ok
     if !rt_begin_release(raw, marker_ok, discharge_ok) {
+        if marker_ok {
+            let _ = PopSys.recovery_end_tx(0i32, 0i32)
+        }
         return true
     }
     let rc = clot_edition.release_discharge()
@@ -1195,8 +1207,9 @@ priv fn pro_release_if_needed(raw: u64) -> bool needs { PopSys, clot_edition.Edi
         false
     }
     let marker_clear_ok = if rc >= 0i32 && discharge_clear_ok {
-        PopSys.recovery_clear() == 0i32
+        PopSys.recovery_end_tx(1i32, 0i32) == 0i32
     } else {
+        let _ = PopSys.recovery_end_tx(0i32, 0i32)
         false
     }
     if !rt_release_result(raw, rc, discharge_clear_ok, marker_clear_ok) {
@@ -1210,18 +1223,29 @@ priv fn pro_apply_write(raw: u64, write: clot_runtime.PendingWrite) needs { PopS
     let attempts = 0u64
     while attempts < 4u64 {
         attempts += 1u64
-        // Write-ahead marker preflight: refuse the mutation unless the durable
-        // evidence (and any Pro discharge obligation marker) is confirmed.
-        let needs_discharge = rt_write_needs_discharge_marker(raw, current)
-        let marker_ok = PopSys.recovery_mark() == 0i32
-        let discharge_ok = if !needs_discharge {
-            true
-        } else if marker_ok {
-            PopSys.recovery_discharge_mark() == 0i32
-        } else {
-            false
+        // Fail closed before touching any marker when control is unauthorized,
+        // recovery-latched, or a discharge release / conflicting discharge blocks it.
+        if !rt_writes_allowed(raw) || rt_write_blocked_by_discharge(raw, current) {
+            break
         }
-        if !rt_begin_write(raw, current, marker_ok, discharge_ok) {
+        // Write-ahead marker preflight: refuse the mutation unless this
+        // transaction owns durable recovery.pending (and, for Pro SMC discharge
+        // writes, either creates or preserves recovery.discharge.pending).
+        let needs_discharge = rt_write_needs_discharge_marker(raw, current)
+        let provisional_discharge = 0i32
+        let begin_rc = PopSys.recovery_begin_tx(
+            if needs_discharge { 1i32 } else { 0i32 },
+            mut provisional_discharge,
+        )
+        if begin_rc != 0i32 {
+            rt_note_uncertain_write(raw)
+            break
+        }
+        if !rt_begin_write(raw, current, true, true) {
+            let _ = PopSys.recovery_end_tx(
+                clot_runtime.bool_i32(true),
+                clot_runtime.bool_i32(provisional_discharge == 1i32),
+            )
             break
         }
         let rc = clot_edition.apply(
@@ -1233,11 +1257,17 @@ priv fn pro_apply_write(raw: u64, write: clot_runtime.PendingWrite) needs { PopS
         )
         let result = rt_after_write(raw, current, rc)
         let clearable = rt_write_marker_clearable(raw, rc)
-        let clear_ok = if clearable {
-            PopSys.recovery_clear() == 0i32
-        } else {
-            true
-        }
+        // Finding #6: retire a provisional discharge marker only after a
+        // definite pre-mutation refusal with no obligation or recovery latch.
+        // A pre-existing obligation (provisional == 0) is never cleared here.
+        let clear_provisional = provisional_discharge == 1i32
+            && !rt_discharge_obligation_pending(raw)
+            && !rt_recovery_latched(raw)
+        let end_rc = PopSys.recovery_end_tx(
+            clot_runtime.bool_i32(clearable),
+            clot_runtime.bool_i32(clear_provisional),
+        )
+        let clear_ok = end_rc == 0i32
         if !rt_write_marker_result(raw, rc, clear_ok) {
             break
         }
@@ -1800,7 +1830,7 @@ priv fn pro_step_and_apply(
     let clock = pro_local_clock()
     let result = rt_step(raw, obs, clock)
     let blocked = pro_release_if_needed(raw)
-    if !blocked {
+    if !blocked && rt_writes_allowed(raw) {
         match result.pending {
             .Some(write) => {
                 pro_apply_write(raw, write)
@@ -1842,7 +1872,7 @@ priv fn pro_handle_will_sleep(p_ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, P
     let override_active = pro_apple_calibration_override()
     let result = rt_will_sleep(raw, override_active)
     let blocked = pro_release_if_needed(raw)
-    if !blocked {
+    if !blocked && rt_writes_allowed(raw) {
         match result.pending {
             .Some(write) => {
                 pro_apply_write(raw, write)
@@ -2040,7 +2070,11 @@ priv fn release_surface(s: Surface, _observer: Obj) needs { PopSys, ClotSys, std
         let override_active = pro_apple_calibration_override()
         let restored = rt_terminate(s.runtime, override_active)
         let blocked = pro_release_if_needed(s.runtime)
-        if !blocked {
+        if !blocked
+            && !rt_recovery_latched(s.runtime)
+            && !rt_discharge_obligation_pending(s.runtime)
+            && rt_writes_allowed(s.runtime)
+        {
             match restored {
                 .Some(write) => {
                     pro_apply_write(s.runtime, write)

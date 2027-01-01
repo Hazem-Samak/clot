@@ -1841,6 +1841,30 @@ pub fn runtime_release_needs_discharge_marker(state: RuntimeState) -> bool {
     state.edition == clot_engine.Edition.Pro
 }
 
+pub fn runtime_write_blocked_by_discharge(
+    state: RuntimeState,
+    write: PendingWrite,
+) -> bool {
+    if state.edition != clot_engine.Edition.Pro {
+        return false
+    }
+    if state.release_discharge_pending || state.engine.uncertain_discharge_backend.is_some() {
+        return true
+    }
+    match state.engine.active_discharge_backend {
+        .Some(active_backend) => {
+            if write.backend != active_backend {
+                return true
+            }
+            match write.intent {
+                .Discharge { target: _ } => false,
+                _ => true,
+            }
+        },
+        .None => false,
+    }
+}
+
 /// Write-ahead preflight gate. Both the transient recovery marker and, for
 /// Pro SMC discharge writes, the discharge-obligation marker must be durable
 /// before any backend mutation. Any failure refuses the write and latches
@@ -1851,6 +1875,12 @@ pub fn runtime_begin_write(
     marker_ok: bool,
     discharge_marker_ok: bool,
 ) -> bool {
+    // Final write-submission boundary: fail closed while control is not
+    // authorized, while recovery is latched, or while any Pro SMC discharge
+    // release obligation or conflicting active discharge is unresolved.
+    if !runtime_writes_allowed(state) || runtime_write_blocked_by_discharge(state, write) {
+        return false
+    }
     let needs_discharge = runtime_write_needs_discharge_marker(state, write)
     if !marker_ok || (needs_discharge && !discharge_marker_ok) {
         runtime_note_uncertain_write(mut state)
@@ -2286,10 +2316,16 @@ pub fn runtime_step(
             clear_write_tracking(mut state)
         },
     }
+    let release_can_precede_follow_up = runtime_writes_allowed(state)
     state.release_discharge_pending = state.release_discharge_pending || release_discharge
-    if runtime_recovery_latched(state) || state.release_discharge_pending {
+    if runtime_recovery_latched(state)
+        || (state.release_discharge_pending && !release_can_precede_follow_up)
+    {
         // No charge/hold write may be emitted while recovery is latched or
-        // while a Pro SMC discharge-release obligation must be verified first.
+        // while a pre-existing Pro SMC discharge-release obligation blocks
+        // writes. A follow-up intent that coincided with a newly emitted
+        // release under authorized control is preserved; the surface submits
+        // it only after the verified release clears the obligation.
         pending = .None
     }
     if runtime_recovery_latched(state) {
@@ -2442,9 +2478,15 @@ pub fn runtime_terminate(
     mut state: RuntimeState,
     apple_override: bool,
 ) -> Option<PendingWrite> {
+    state.terminated = true
+    if runtime_recovery_latched(state) {
+        // Quitting must never bypass an active recovery latch by restoring or
+        // writing a limit while writes are suspended.
+        state.pending_event = clot_engine.EngineEvent.None
+        return .None
+    }
     let obs = state.last_obs
     obs.apple_calibration_override = apple_override
-    state.terminated = true
     state.pending_event = clot_engine.EngineEvent.None
     // Retry every eligible backend once for the restored limit; the native
     // apply loop re-resolves through failures in exact order.
@@ -3263,14 +3305,22 @@ pub fn runtime_evaluate_notification_with_reading(
             == clot_engine.ChargeModeState.HeatProtect
         || next_mode == clot_pro.ProModeDisplay.HeatProtect
         || heat_protect_notified
+    let effective_mask = clot_pro.notify_mask_for_edition(
+        state.settings.notify_mask,
+        is_pro,
+    )
+    let heat_protect_can_notify = is_pro
+        && state.settings.heat_protect_enabled
+        && clot_pro.notify_mask_has(effective_mask, clot_pro.PRO_NOTIFY_HEAT)
+        && state.engine.control_authorized
+        && !runtime_recovery_latched(state)
+        && soc >= RUNTIME_HEAT_MIN_SOC
+        && (state.caps.helper_connected || state.caps.powerui_available)
     let everyday = clot_pro.evaluate_everyday_alerts(
         state.alert_state,
         clot_pro.EverydayAlertInput {
             notifications_enabled: state.settings.notifications_enabled,
-            notify_mask: clot_pro.notify_mask_for_edition(
-                state.settings.notify_mask,
-                is_pro,
-            ),
+            notify_mask: effective_mask,
             is_pro,
             soc,
             charging,
@@ -3284,6 +3334,7 @@ pub fn runtime_evaluate_notification_with_reading(
             heat_max_temp_c: state.settings.heat_max_temp_c,
             heat_protect_notified,
             heat_protect_active,
+            heat_protect_can_notify,
         },
     )
     state.alert_state = everyday.state

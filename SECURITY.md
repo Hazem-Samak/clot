@@ -37,12 +37,14 @@ Under `~/Library/Application Support/local.clot.menubar.basic/` or
 | --- | --- |
 | `history.bin` | Up to 24 hours of five-minute summaries; maximum 9,240 bytes. |
 | `recovery.pending` | Zero-byte marker for a potentially interrupted charge write or mismatch. Survives relaunch and Clear History until recovery is acknowledged. |
+| `recovery.discharge.pending` | Clot Pro zero-byte marker for an unresolved SMC discharge-release obligation. Survives relaunch and Clear History until a verified helper release clears it. |
+| `.storage.lock` | Private 0600 advisory `flock` file serializing cooperating Clot writers. Contains no telemetry and remains between runs. |
 
 History uses a private directory and files (0700/0600) with checked atomic
 saves. The decoder rejects unsupported or damaged inputs. An unsafe path,
 failed restore or conflicting save can pause persistence. **Clear History**
 removes `history.bin` and resumes saving; it leaves exports and the recovery
-marker alone. Export unsaved readings before quitting. CSV exports are
+markers alone. Export unsaved readings before quitting. CSV exports are
 separate files: review them before sharing. See
 [History format v2](docs/archive/history-v2.md#upgrade-and-downgrade-release-warning).
 File checks cannot protect against every same-user edit or a compromised Mac.
@@ -60,7 +62,9 @@ verifies the connecting peer's audit token and signing identifier, allows 11
 SMC keys and restores saved SMC bytes on peer invalidation or termination.
 An uncertain reply can mean that a change took effect. A persisted
 `recovery.pending` marker suspends writes across relaunch until you check
-Battery Settings and acknowledge recovery in Clot. Acknowledgment clears the
+Battery Settings and acknowledge recovery in Clot. A leftover Pro
+`recovery.discharge.pending` obligation keeps conflicting writes blocked until
+the helper verifies discharge release and clears it. Acknowledgment clears the
 marker first and fails closed if clearing fails. Avoid retrying an ambiguous
 request or deleting the marker by hand. Follow the
 [recovery guide](docs/charge-management.md#if-a-change-is-unconfirmed).

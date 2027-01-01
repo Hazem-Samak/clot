@@ -515,6 +515,7 @@ pub struct EverydayAlertInput {
     pub heat_max_temp_c: u8,
     pub heat_protect_notified: bool,
     pub heat_protect_active: bool,
+    pub heat_protect_can_notify: bool,
 }
 
 /// Hysteresis latches for the everyday alerts. Stale readings suspend
@@ -598,7 +599,12 @@ priv fn everyday_alert_temp(
         return (next, fired)
     }
     let pro_heat = input.is_pro && input.heat_protect_enabled
-    if pro_heat && (input.heat_protect_notified || input.heat_protect_active) {
+    let heat_protect_owns_banner = pro_heat
+        && (input.heat_protect_notified || input.heat_protect_active)
+        && (input.heat_protect_can_notify
+            || input.heat_protect_notified
+            || next.heat_episode_active)
+    if heat_protect_owns_banner {
         // A Pro HeatProtect episode owns the thermal banner. Keep the
         // everyday high-temperature warning disarmed for the whole episode.
         next.high_temp_armed = false
@@ -624,10 +630,15 @@ priv fn everyday_alert_temp(
     if next.heat_episode_active {
         return (next, fired)
     }
-    if pro_heat && temp >= input.heat_max_temp_c.to_i64() * 100i64 {
+    if input.heat_protect_can_notify
+        && temp >= input.heat_max_temp_c.to_i64() * 100i64
+    {
         // At or above Pro's active HeatProtect threshold the enforcement
         // banner is the single episode banner; the everyday warning yields
         // so interleaved 5s fast ticks and 60s reconciles cannot double-fire.
+        // When HeatProtect cannot actually notify/enforce (category masked,
+        // observation-only/suspended, below the 15% SOC floor, or no capable
+        // backend), keep yielding the enabled high-temperature warning.
         next.high_temp_armed = false
         return (next, fired)
     }
@@ -665,6 +676,7 @@ pub fn evaluate_everyday_alerts(
         let baseline_heat = input.is_pro
             && input.heat_protect_enabled
             && input.heat_protect_active
+            && input.heat_protect_can_notify
         next.high_temp_armed = !baseline_heat
         next.heat_episode_active = baseline_heat
         next.last_effective_limit = input.effective_limit

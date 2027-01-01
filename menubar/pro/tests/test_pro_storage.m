@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -396,6 +397,328 @@ static void test_recovery_clear_fsync_rollback(const char *root) {
     CHECK((st.st_mode & 0777) == 0600 && st.st_uid == getuid(), "storage lock is private");
 }
 
+static void test_recovery_transaction_ownership(const char *root) {
+    char app[PATH_MAX];
+    CHECK(join_path(app, sizeof(app), root, "txowner"), "join txowner");
+    clot_pro_storage_set_test_dir(app);
+    int32_t provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(0, &provisional) == 0,
+          "parent transaction begins exclusively");
+    CHECK(provisional == 0, "non-discharge transaction reports no provisional marker");
+    CHECK(clot_pro_recovery_is_pending() == 1, "parent transaction marker pending");
+    char marker[PATH_MAX];
+    CHECK(join_path(marker, sizeof(marker), app, "recovery.pending"),
+          "join txowner marker");
+
+    int results[2];
+    CHECK(pipe(results) == 0, "create transaction result pipe");
+    pid_t pid = fork();
+    CHECK(pid >= 0, "fork transaction contender");
+    if (pid == 0) {
+        (void)close(results[0]);
+        int32_t child_provisional = -1;
+        int32_t begin_rc = clot_pro_recovery_begin_tx(0, &child_provisional);
+        int32_t end_rc = clot_pro_recovery_end_tx(1, 0);
+        int32_t outcome[3] = { begin_rc, child_provisional, end_rc };
+        ssize_t wrote = write(results[1], outcome, sizeof(outcome));
+        (void)wrote;
+        (void)close(results[1]);
+        _exit(0);
+    }
+    (void)close(results[1]);
+    int32_t outcome[3] = { 0, 0, 0 };
+    ssize_t got = read(results[0], outcome, sizeof(outcome));
+    (void)got;
+    (void)close(results[0]);
+    int status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
+          WEXITSTATUS(status) == 0, "transaction contender exited cleanly");
+    CHECK(outcome[0] == CLOT_PRO_STORAGE_ERR_CONFLICT,
+          "second process begin_tx refuses existing transaction marker");
+    CHECK(outcome[1] == 0, "refused begin_tx leaves provisional output 0");
+    CHECK(outcome[2] < 0, "second process cannot end parent transaction");
+    CHECK(clot_pro_recovery_is_pending() == 1,
+          "parent marker survives child attempt to clear");
+    struct stat st;
+    CHECK(stat(marker, &st) == 0 && S_ISREG(st.st_mode),
+          "parent marker still on disk after contention");
+    CHECK(clot_pro_recovery_end_tx(1, 0) == 0, "parent transaction clears own marker");
+    CHECK(clot_pro_recovery_is_pending() == 0, "marker absent after parent end_tx");
+    CHECK(lstat(marker, &st) != 0 && errno == ENOENT, "parent marker file removed");
+
+    // A crashing transaction leaves recovery.pending visible to the next start.
+    pid = fork();
+    CHECK(pid >= 0, "fork crashing transaction");
+    if (pid == 0) {
+        int32_t child_provisional = -1;
+        if (clot_pro_recovery_begin_tx(0, &child_provisional) == 0) _exit(0);
+        _exit(2);
+    }
+    status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
+          WEXITSTATUS(status) == 0, "crashing transaction child began cleanly");
+    CHECK(clot_pro_recovery_is_pending() == 1,
+          "crashing transaction leaves marker pending");
+    CHECK(clot_pro_recovery_clear() == 0,
+          "explicit acknowledgment clear removes crashed transaction marker");
+    CHECK(clot_pro_recovery_is_pending() == 0,
+          "crashed transaction marker gone after explicit clear");
+}
+
+static void test_recovery_transaction_discharge_markers(const char *root) {
+    // Definite pre-mutation refusal retires the transaction's provisional
+    // discharge marker so restart sees no false SMC obligation.
+    char app[PATH_MAX];
+    CHECK(join_path(app, sizeof(app), root, "txprovisional"), "join txprovisional");
+    clot_pro_storage_set_test_dir(app);
+    int32_t provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(1, &provisional) == 0,
+          "discharge transaction begins");
+    CHECK(provisional == 1, "new discharge marker is provisional");
+    CHECK(clot_pro_recovery_is_pending() == 1, "transaction marker exists");
+    CHECK(clot_pro_recovery_discharge_is_pending() == 1,
+          "provisional discharge marker exists");
+    CHECK(clot_pro_recovery_end_tx(1, 1) == 0,
+          "definite refusal ends transaction clearing provisional discharge marker");
+    CHECK(clot_pro_recovery_is_pending() == 0,
+          "transaction marker cleared after refusal");
+    CHECK(clot_pro_recovery_discharge_is_pending() == 0,
+          "provisional discharge marker cleared after refusal");
+
+    // A pre-existing discharge obligation is preserved and never cleared as a
+    // provisional marker.
+    char pre[PATH_MAX];
+    CHECK(join_path(pre, sizeof(pre), root, "txpreexisting"), "join txpreexisting");
+    clot_pro_storage_set_test_dir(pre);
+    CHECK(clot_pro_recovery_discharge_mark() == 0,
+          "create pre-existing discharge obligation marker");
+    provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(1, &provisional) == 0,
+          "transaction begins with existing discharge marker");
+    CHECK(provisional == 0, "pre-existing discharge marker is not provisional");
+    CHECK(clot_pro_recovery_end_tx(1, 0) == 0,
+          "transaction clears transient marker preserving existing obligation");
+    CHECK(clot_pro_recovery_is_pending() == 0, "transient marker gone");
+    CHECK(clot_pro_recovery_discharge_is_pending() == 1,
+          "pre-existing discharge obligation preserved");
+
+    CHECK(clot_pro_recovery_begin_tx(1, &provisional) == 0,
+          "second transaction begins with existing discharge marker");
+    CHECK(provisional == 0, "pre-existing marker remains non-provisional");
+    CHECK(clot_pro_recovery_end_tx(1, 1) < 0,
+          "transaction cannot clear a pre-existing discharge obligation as provisional");
+    CHECK(clot_pro_recovery_discharge_is_pending() == 1,
+          "pre-existing discharge obligation survives refusal cleanup request");
+    CHECK(clot_pro_recovery_is_pending() == 1,
+          "transaction marker remains when cleanup request conflicts");
+    CHECK(clot_pro_recovery_clear() == 0, "explicit clear removes transient marker");
+    CHECK(clot_pro_recovery_discharge_clear() == 0,
+          "confirmed release clear removes discharge obligation");
+    CHECK(clot_pro_recovery_discharge_is_pending() == 0,
+          "discharge obligation gone after explicit release clear");
+
+    // Parent-directory fsync failure after end_tx unlink rolls back the marker.
+    char fsync_app[PATH_MAX];
+    CHECK(join_path(fsync_app, sizeof(fsync_app), root, "txfsync"), "join txfsync");
+    clot_pro_storage_set_test_dir(fsync_app);
+    provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(0, &provisional) == 0, "fsync tx begins");
+    clot_pro_storage_set_test_fail_dir_fsync(1);
+    CHECK(clot_pro_recovery_end_tx(1, 0) < 0,
+          "end_tx fails when clearing marker hits dir fsync failure");
+    CHECK(clot_pro_recovery_is_pending() == 1,
+          "end_tx fsync failure recreates recovery.pending");
+    clot_pro_storage_set_test_fail_dir_fsync(0);
+    CHECK(clot_pro_recovery_clear() == 0, "cleanup after end_tx rollback");
+}
+
+static void test_storage_lock_hardening(const char *root) {
+    // Hard-linked .storage.lock to a permissive file is rejected untouched.
+    char hard_app[PATH_MAX];
+    CHECK(join_path(hard_app, sizeof(hard_app), root, "lockhard"), "join lockhard");
+    CHECK(mkdir(hard_app, 0700) == 0, "create lockhard dir");
+    char hard_target[PATH_MAX];
+    char hard_lock[PATH_MAX];
+    CHECK(join_path(hard_target, sizeof(hard_target), hard_app, "target"),
+          "join lockhard target");
+    CHECK(join_path(hard_lock, sizeof(hard_lock), hard_app, ".storage.lock"),
+          "join lockhard lock");
+    const uint8_t target_data[] = "target-contents";
+    CHECK(write_bytes(hard_target, target_data, sizeof(target_data) - 1u, 0644),
+          "write permissive lock target");
+    CHECK(link(hard_target, hard_lock) == 0, "hard-link storage lock to target");
+    struct stat st;
+    CHECK(lstat(hard_target, &st) == 0 && (st.st_mode & 0777) == 0644 &&
+          st.st_nlink == 2, "hard-linked target starts permissive");
+    clot_pro_storage_set_test_dir(hard_app);
+    CHECK(clot_pro_recovery_mark() < 0, "hard-linked lock is rejected");
+    CHECK(lstat(hard_target, &st) == 0 && (st.st_mode & 0777) == 0644 &&
+          st.st_nlink == 2, "rejected hard-link leaves target mode untouched");
+    uint8_t target_after[64];
+    CHECK(read_whole(hard_target, target_after, sizeof(target_after)) ==
+          (int64_t)(sizeof(target_data) - 1u) &&
+          memcmp(target_after, target_data, sizeof(target_data) - 1u) == 0,
+          "rejected hard-link target bytes untouched");
+
+    // Existing wrong-mode lock is rejected without chmod'ing it.
+    char mode_app[PATH_MAX];
+    CHECK(join_path(mode_app, sizeof(mode_app), root, "lockmode"), "join lockmode");
+    CHECK(mkdir(mode_app, 0700) == 0, "create lockmode dir");
+    char mode_lock[PATH_MAX];
+    CHECK(join_path(mode_lock, sizeof(mode_lock), mode_app, ".storage.lock"),
+          "join lockmode lock");
+    const uint8_t zero = 0;
+    CHECK(write_bytes(mode_lock, &zero, 0u, 0644), "write 0644 storage lock");
+    clot_pro_storage_set_test_dir(mode_app);
+    CHECK(clot_pro_recovery_mark() < 0, "wrong-mode lock is rejected");
+    CHECK(lstat(mode_lock, &st) == 0 && (st.st_mode & 0777) == 0644,
+          "rejected wrong-mode lock remains 0644");
+
+    // Replacing the named lock entry while another process holds the opened
+    // inode forces the post-flock identity check to retry against the new inode.
+    char race_app[PATH_MAX];
+    CHECK(join_path(race_app, sizeof(race_app), root, "lockrace"), "join lockrace");
+    CHECK(mkdir(race_app, 0700) == 0, "create lockrace dir");
+    clot_pro_storage_set_test_dir(race_app);
+    char race_lock[PATH_MAX];
+    char race_new[PATH_MAX];
+    CHECK(join_path(race_lock, sizeof(race_lock), race_app, ".storage.lock"),
+          "join lockrace lock");
+    CHECK(join_path(race_new, sizeof(race_new), race_app, "replacement.lock"),
+          "join lockrace replacement");
+    int old_fd = open(race_lock, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    CHECK(old_fd >= 0, "create original lock file");
+    if (old_fd < 0) return;
+    CHECK(fchmod(old_fd, 0600) == 0, "original lock mode 0600");
+    CHECK(flock(old_fd, LOCK_EX) == 0, "hold original lock file flock");
+    int ready[2];
+    int child_result[2];
+    CHECK(pipe(ready) == 0, "create lock ready pipe");
+    CHECK(pipe(child_result) == 0, "create lock result pipe");
+    pid_t pid = fork();
+    CHECK(pid >= 0, "fork lock replacement contender");
+    if (pid == 0) {
+        (void)close(old_fd);
+        (void)close(ready[0]);
+        (void)close(child_result[0]);
+        char token = 1;
+        ssize_t wrote = write(ready[1], &token, 1u);
+        (void)wrote;
+        int32_t child_provisional = -1;
+        int32_t begin_rc = clot_pro_recovery_begin_tx(0, &child_provisional);
+        wrote = write(child_result[1], &begin_rc, sizeof(begin_rc));
+        (void)wrote;
+        (void)close(ready[1]);
+        (void)close(child_result[1]);
+        _exit(0);
+    }
+    (void)close(ready[1]);
+    (void)close(child_result[1]);
+    char ready_token = 0;
+    ssize_t ready_got = read(ready[0], &ready_token, 1u);
+    (void)ready_got;
+    (void)close(ready[0]);
+    usleep(150000);
+    int new_fd = open(race_new, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    CHECK(new_fd >= 0, "create replacement lock file");
+    if (new_fd >= 0) {
+        CHECK(fchmod(new_fd, 0600) == 0, "replacement lock mode 0600");
+        CHECK(close(new_fd) == 0, "close replacement lock file");
+        CHECK(rename(race_new, race_lock) == 0,
+              "atomically replace named storage lock inode");
+    }
+    CHECK(flock(old_fd, LOCK_UN) == 0, "release original lock flock");
+    CHECK(close(old_fd) == 0, "close original lock fd");
+    int32_t child_begin = -999;
+    ssize_t got = read(child_result[0], &child_begin, sizeof(child_begin));
+    (void)got;
+    (void)close(child_result[0]);
+    int status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
+          WEXITSTATUS(status) == 0, "lock replacement contender exited cleanly");
+    CHECK(child_begin == 0,
+          "post-flock identity mismatch retries and locks replacement inode");
+    CHECK(clot_pro_recovery_is_pending() == 1,
+          "transaction marker created after lock replacement retry");
+    CHECK(clot_pro_recovery_clear() == 0, "cleanup marker after lock race");
+}
+
+static void test_history_existing_concurrent_race(const char *root) {
+    char app[PATH_MAX];
+    CHECK(join_path(app, sizeof(app), root, "histrace"), "join histrace");
+    clot_pro_storage_set_test_dir(app);
+    const char *path = clot_pro_storage_history_path();
+    uint8_t buf[128];
+    CHECK(clot_pro_history_read_detailed(path, buf, sizeof(buf)) ==
+          CLOT_PRO_STORAGE_READ_MISSING, "histrace initial missing");
+    const uint8_t initial[] = "existing-baseline";
+    CHECK(clot_pro_history_save_checked(path, initial, sizeof(initial) - 1u) == 0,
+          "histrace seed save");
+    int64_t baseline_len = (int64_t)(sizeof(initial) - 1u);
+    CHECK(clot_pro_history_read_detailed(path, buf, sizeof(buf)) == baseline_len,
+          "histrace seed read establishes shared baseline");
+
+    int go[2];
+    int result[2];
+    CHECK(pipe(go) == 0, "create histrace go pipe");
+    CHECK(pipe(result) == 0, "create histrace result pipe");
+    const uint8_t parent_payload[] = "parent-existing-winner";
+    const uint8_t child_payload[] = "child-existing-winner!";
+    const size_t parent_len = sizeof(parent_payload) - 1u;
+    const size_t child_len = sizeof(child_payload) - 1u;
+    pid_t pid = fork();
+    CHECK(pid >= 0, "fork existing history contender");
+    if (pid == 0) {
+        (void)close(go[1]);
+        (void)close(result[0]);
+        uint8_t child_buf[128];
+        int64_t child_read = clot_pro_history_read_detailed(path, child_buf,
+                                                            sizeof(child_buf));
+        char token = 0;
+        ssize_t got_token = read(go[0], &token, 1u);
+        (void)got_token;
+        int64_t child_rc = clot_pro_history_save_checked(path, child_payload,
+                                                         child_len);
+        int64_t outcome[2] = { child_read, child_rc };
+        ssize_t wrote = write(result[1], outcome, sizeof(outcome));
+        (void)wrote;
+        (void)close(go[0]);
+        (void)close(result[1]);
+        _exit(0);
+    }
+    (void)close(go[0]);
+    (void)close(result[1]);
+    char token = 1;
+    ssize_t sent = write(go[1], &token, 1u);
+    (void)sent;
+    int64_t parent_rc = clot_pro_history_save_checked(path, parent_payload,
+                                                       parent_len);
+    (void)close(go[1]);
+    int64_t outcome[2] = { -1, -999 };
+    ssize_t received = read(result[0], outcome, sizeof(outcome));
+    (void)received;
+    (void)close(result[0]);
+    int status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
+          WEXITSTATUS(status) == 0, "existing history contender exited cleanly");
+    CHECK(outcome[0] == baseline_len,
+          "both processes read the same existing history baseline");
+    CHECK((parent_rc == 0 && outcome[1] == CLOT_PRO_STORAGE_ERR_CONFLICT) ||
+          (parent_rc == CLOT_PRO_STORAGE_ERR_CONFLICT && outcome[1] == 0),
+          "existing-file race has exactly one winner and one conflict");
+    uint8_t after[128];
+    int64_t got_len = read_whole(path, after, sizeof(after));
+    if (parent_rc == 0) {
+        CHECK(got_len == (int64_t)parent_len &&
+              memcmp(after, parent_payload, parent_len) == 0,
+              "existing-file race preserves parent winner bytes");
+    } else {
+        CHECK(got_len == (int64_t)child_len &&
+              memcmp(after, child_payload, child_len) == 0,
+              "existing-file race preserves child winner bytes");
+    }
+}
+
 static void test_concurrent_writers_serialized(const char *root) {
     char app[PATH_MAX];
     CHECK(join_path(app, sizeof(app), root, "concurrent"), "join concurrent");
@@ -565,6 +888,10 @@ int main(void) {
         test_recovery_marker(root);
         test_recovery_discharge_marker(root);
         test_recovery_clear_fsync_rollback(root);
+        test_recovery_transaction_ownership(root);
+        test_recovery_transaction_discharge_markers(root);
+        test_storage_lock_hardening(root);
+        test_history_existing_concurrent_race(root);
         test_concurrent_writers_serialized(root);
         test_damaged_history_preserved(root);
 

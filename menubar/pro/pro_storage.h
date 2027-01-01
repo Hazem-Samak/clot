@@ -132,4 +132,25 @@ int32_t clot_pro_recovery_discharge_mark(void);
 // flock-serialized, fsync-rollback semantics as clot_pro_recovery_clear.
 int32_t clot_pro_recovery_discharge_clear(void);
 
+// Transaction-owned write-ahead markers for charging writes and discharge
+// releases. begin_tx refuses to join or overwrite an existing recovery.pending
+// marker: it creates recovery.pending exclusively (O_CREAT|O_EXCL|O_NOFOLLOW),
+// fsyncs it and the app directory, and records the inode identity in static
+// per-process transaction state. When with_discharge is non-zero it also
+// creates recovery.discharge.pending exclusively; if newly created it sets
+// *out_provisional_discharge to 1 and records the inode as provisional for
+// this transaction, while an existing valid marker is preserved and reported
+// as 0. Returns 0 on success or <0 on failure (including -30 conflict when a
+// marker already exists or invalid state is found).
+int32_t clot_pro_recovery_begin_tx(int32_t with_discharge, int32_t *out_provisional_discharge);
+
+// Ends the current transaction. Only clears recovery.pending (clear_marker) or
+// a transaction-owned provisional recovery.discharge.pending
+// (clear_provisional_discharge) after verifying the on-disk inode still
+// matches the transaction's recorded (st_dev, st_ino) and passes marker
+// validation. Unlinks are followed by an app-directory fsync, restoring the
+// marker and failing closed if the fsync fails. Always clears the in-process
+// transaction state while preserving any unretired on-disk markers.
+int32_t clot_pro_recovery_end_tx(int32_t clear_marker, int32_t clear_provisional_discharge);
+
 #endif

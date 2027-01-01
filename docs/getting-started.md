@@ -94,18 +94,27 @@ warning or `recovery.pending` exists, follow the
 
 1. If you want a readable copy of data, choose **Settings → History →
    Export CSV…** before quitting. A CSV can’t restore History. Quit all copies.
-2. If needed, back up `history.bin` and `recovery.pending` from
+2. If needed, back up `history.bin`, `recovery.pending` and (Clot Pro)
+   `recovery.discharge.pending` from
    `~/Library/Application Support/local.clot.menubar.basic/` or
-   `~/Library/Application Support/local.clot.menubar.pro/`. Read the
-   [upgrade and downgrade warning](archive/history-v2.md#upgrade-and-downgrade-release-warning)
-   before switching versions. Older builds may not understand newer data.
+   `~/Library/Application Support/local.clot.menubar.pro/`. Clot Basic and
+   Clot Pro keep their separate bundle identifiers and settings while
+   updating in place. The archived
+   [Preview v2 migration guide](archive/history-v2.md#upgrade-and-downgrade-release-warning)
+   applies only when migrating from retired legacy Preview builds, not to
+   current Basic/Pro upgrades.
 3. In your original, unmodified `main` checkout, run `git pull --ff-only`.
    If it fails or you have edits, preserve your work and use a fresh clone.
-   Review the changes, then repeat the setup check and build for your
-   chosen edition. Rebuilding can replace the app inside `build/`.
+   Review the changes, then repeat the setup check (`--doctor`) and build for
+   the edition you use: `./packaging/build-local.sh` for Basic or
+   `./packaging/build-local.sh --pro` for Pro. Rebuilding can replace the app
+   inside `build/`. If you installed `ClotProHelper`, updating the app does
+   not require reinstalling it; verify its status in **Settings → Hardware**
+   after relaunch.
 4. Replace a copy in Applications only after verification succeeds.
-   Open one copy, check your readings and review any manual login item.
-   You may need to add it again after replacing the app.
+   Open one copy, check your readings, settings and (Pro) helper status, and
+   review any manual login item. You may need to add it again after replacing
+   the app.
 
 ## Remove Clot
 

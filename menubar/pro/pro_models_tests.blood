@@ -1085,6 +1085,7 @@ test "Basic notification mask suppresses hidden heat and disabled high temperatu
         heat_max_temp_c: 35u8,
         heat_protect_notified: false,
         heat_protect_active: false,
+        heat_protect_can_notify: false,
     }
     let first = evaluate_everyday_alerts(everyday_alert_default(), input)
     assert first.payload.kind == ProNotificationKind.None
@@ -2291,6 +2292,7 @@ priv fn pro_test_everyday(
         heat_max_temp_c: 35u8,
         heat_protect_notified: false,
         heat_protect_active: false,
+        heat_protect_can_notify: false,
     }
 }
 

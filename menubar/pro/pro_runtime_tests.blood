@@ -5920,3 +5920,274 @@ test "early high temperature warning still allows meaningful HeatProtect enforce
     assert state.alert_state.heat_episode_active
     assert !state.alert_state.high_temp_armed
 }
+
+test "quit refuses recovery latch and final write boundary fails closed" {
+    let settings = clot_pro.pro_settings_default()
+    settings.charge_limit = 80u8
+    let state = test_runtime_pro(settings)
+    for i in 0..40u64 {
+        let obs = test_charging_obs(i, 85u8)
+        let outcome = runtime_step(mut state, obs, test_clock(i, 0u8, 0u16))
+        if i == 39u64 {
+            assert state.last_mismatch_storm
+            assert outcome.pending.is_none()
+        }
+    }
+    assert state.recovery_ack_required
+    assert runtime_recovery_latched(state)
+
+    // An agreeing observation clears the engine's transient storm flag while
+    // the runtime acknowledgment latch stays active.
+    let agreeing = test_obs(50u64, 80u8)
+    let agree_step = runtime_step(mut state, agreeing, test_clock(50u64, 0u8, 0u16))
+    assert !state.engine.mismatch_storm_suspended
+    assert state.recovery_ack_required
+    assert runtime_recovery_latched(state)
+    assert agree_step.pending.is_none()
+
+    // Quitting while recovery-latched must not restore or submit a limit write.
+    let restored = runtime_terminate(mut state, false)
+    assert restored.is_none()
+    assert state.terminated
+
+    // The final write-submission boundary refuses any charging write.
+    let write = PendingWrite {
+        backend: clot_engine.BackendKind.GoldenGateSMC,
+        backend_code: BACKEND_GOLDENGATE,
+        intent: clot_engine.ChargeIntent.Charge { target: 80u8 },
+        intent_code: INTENT_CHARGE,
+        target: 80i32,
+        sailing_lower: 0i32,
+        current_soc: 80i32,
+    }
+    assert !runtime_begin_write(mut state, write, true, true)
+    assert !runtime_writes_allowed(state)
+}
+
+test "sleep follow-up hold survives verified discharge release boundary" {
+    let settings = clot_pro.pro_settings_default()
+    settings.stop_charging_when_sleeping = true
+    settings.charge_limit = 80u8
+
+    // Case 1: release succeeds and marker cleanup succeeds -> deferred sleep
+    // hold IS submitted after release clears the obligation.
+    let state = test_runtime_pro(settings)
+    runtime_apply_action(mut state, UiAction.ToggleDischarge(30u8), 0u64)
+    let start = runtime_step(
+        mut state,
+        test_charging_obs(100u64, 90u8),
+        test_clock(100u64, 0u8, 0u16),
+    )
+    let .Some(disc) = start.pending else { assert false; return }
+    assert disc.intent == clot_engine.ChargeIntent.Discharge { target: 30u8 }
+    assert runtime_after_write(mut state, disc, 0i32).ok
+    assert state.engine.active_discharge_backend.is_some()
+
+    let sleep = runtime_will_sleep(mut state, false)
+    assert sleep.release_discharge
+    assert runtime_pending_release_discharge(state)
+    let .Some(hold) = sleep.pending else { assert false; return }
+    assert hold.intent_code == INTENT_HOLD
+    assert !runtime_writes_allowed(state)
+    assert !runtime_begin_write(mut state, hold, true, true)
+
+    assert runtime_begin_release(mut state, true, true)
+    assert runtime_release_result(mut state, 0i32, true, true)
+    assert !runtime_pending_release_discharge(state)
+    assert runtime_writes_allowed(state)
+    assert runtime_begin_write(mut state, hold, true, true)
+
+    // Case 2: release fails or marker cleanup fails -> follow-up hold BLOCKED.
+    let fail_state = test_runtime_pro(settings)
+    runtime_apply_action(mut fail_state, UiAction.ToggleDischarge(30u8), 0u64)
+    let fail_start = runtime_step(
+        mut fail_state,
+        test_charging_obs(100u64, 90u8),
+        test_clock(100u64, 0u8, 0u16),
+    )
+    let .Some(fail_disc) = fail_start.pending else { assert false; return }
+    assert runtime_after_write(mut fail_state, fail_disc, 0i32).ok
+    let fail_sleep = runtime_will_sleep(mut fail_state, false)
+    assert fail_sleep.release_discharge
+    let .Some(fail_hold) = fail_sleep.pending else { assert false; return }
+    assert runtime_begin_release(mut fail_state, true, true)
+    assert !runtime_release_result(mut fail_state, -7i32, false, false)
+    assert runtime_recovery_latched(fail_state)
+    assert !runtime_writes_allowed(fail_state)
+    assert !runtime_begin_write(mut fail_state, fail_hold, true, true)
+
+    let cleanup_fail_state = test_runtime_pro(settings)
+    runtime_apply_action(mut cleanup_fail_state, UiAction.ToggleDischarge(30u8), 0u64)
+    let cleanup_start = runtime_step(
+        mut cleanup_fail_state,
+        test_charging_obs(100u64, 90u8),
+        test_clock(100u64, 0u8, 0u16),
+    )
+    let .Some(cleanup_disc) = cleanup_start.pending else { assert false; return }
+    assert runtime_after_write(mut cleanup_fail_state, cleanup_disc, 0i32).ok
+    let cleanup_sleep = runtime_will_sleep(mut cleanup_fail_state, false)
+    let .Some(cleanup_hold) = cleanup_sleep.pending else { assert false; return }
+    assert runtime_begin_release(mut cleanup_fail_state, true, true)
+    assert !runtime_release_result(mut cleanup_fail_state, 0i32, true, false)
+    assert runtime_recovery_latched(cleanup_fail_state)
+    assert !runtime_begin_write(mut cleanup_fail_state, cleanup_hold, true, true)
+
+    // Case 3: helper unavailable -> release blocked and follow-up BLOCKED.
+    let unavail = test_runtime_pro(settings)
+    runtime_apply_action(mut unavail, UiAction.ToggleDischarge(30u8), 0u64)
+    let unavail_start = runtime_step(
+        mut unavail,
+        test_charging_obs(100u64, 90u8),
+        test_clock(100u64, 0u8, 0u16),
+    )
+    let .Some(unavail_disc) = unavail_start.pending else { assert false; return }
+    assert runtime_after_write(mut unavail, unavail_disc, 0i32).ok
+    runtime_sync_connection(mut unavail, false, 1u64)
+    assert runtime_pending_release_discharge(unavail)
+    assert !runtime_release_helper_ready(unavail)
+    let unavail_sleep = runtime_will_sleep(mut unavail, false)
+    assert unavail_sleep.release_discharge
+    let hold_blocked = match unavail_sleep.pending {
+        .Some(_) => false,
+        .None => true,
+    }
+    assert hold_blocked
+    assert !runtime_writes_allowed(unavail)
+    let hold_probe = PendingWrite {
+        backend: clot_engine.BackendKind.GoldenGateSMC,
+        backend_code: BACKEND_GOLDENGATE,
+        intent: clot_engine.ChargeIntent.Hold {
+            target: .None,
+            sailing_lower: .None,
+        },
+        intent_code: INTENT_HOLD,
+        target: 80i32,
+        sailing_lower: 0i32,
+        current_soc: 90i32,
+    }
+    assert !runtime_begin_write(mut unavail, hold_probe, true, true)
+}
+
+test "Pro high temperature alert fires when HeatProtect cannot suppress it" {
+    // Case 1: Heat Protection notification category disabled; engine may be in
+    // HeatProtect mode, but no banner was emitted so the enabled High Temp
+    // warning must fire at 39 C with heat_max 35 C and alert threshold 38 C.
+    let mask_disabled = clot_pro.pro_settings_default()
+    mask_disabled.notifications_enabled = true
+    mask_disabled.notify_mask = clot_pro.PRO_NOTIFY_MASK_ALL ^ clot_pro.PRO_NOTIFY_HEAT
+    mask_disabled.heat_protect_enabled = true
+    mask_disabled.heat_max_temp_c = 35u8
+    mask_disabled.high_temp_alert_c = 38u8
+    mask_disabled.heat_hysteresis_s = 60u64
+    mask_disabled.charge_limit = 80u8
+    let masked = test_runtime_pro(mask_disabled)
+    masked.last_mode = clot_engine.ChargeModeState.Charging
+    masked.last_deferred = .None
+    masked.last_obs.external_power = true
+    masked.last_obs.charging = true
+    runtime_evaluate_notification_with_reading(
+        mut masked, 80i32, 3000i32, true, true, false)
+    assert runtime_take_notification(mut masked).is_none()
+    masked.last_mode = clot_engine.ChargeModeState.HeatProtect
+    runtime_evaluate_notification_with_reading(
+        mut masked, 80i32, 3900i32, true, true, false)
+    let masked_alert = match runtime_take_notification(mut masked) {
+        .Some(payload) => payload,
+        .None => { assert false; return },
+    }
+    assert masked_alert.kind == clot_pro.ProNotificationKind.HighTempWarning
+    assert masked_alert.identifier == "clot.notify.high_temp"
+
+    // Case 2: observation-only (unauthorized) Pro at 39 C still alerts.
+    let all_settings = clot_pro.pro_settings_default()
+    all_settings.notifications_enabled = true
+    all_settings.notify_mask = clot_pro.PRO_NOTIFY_MASK_ALL
+    all_settings.heat_protect_enabled = true
+    all_settings.heat_max_temp_c = 35u8
+    all_settings.high_temp_alert_c = 38u8
+    all_settings.heat_hysteresis_s = 60u64
+    all_settings.charge_limit = 80u8
+    let observing = runtime_new(
+        clot_engine.Edition.Pro,
+        test_pro_caps(),
+        all_settings,
+        test_no_rules(),
+        HELPER_ENABLED,
+    )
+    assert !observing.engine.control_authorized
+    observing.last_obs.external_power = true
+    observing.last_obs.charging = true
+    runtime_evaluate_notification_with_reading(
+        mut observing, 80i32, 3000i32, true, true, false)
+    assert runtime_take_notification(mut observing).is_none()
+    runtime_evaluate_notification_with_reading(
+        mut observing, 80i32, 3900i32, true, true, false)
+    let observing_alert = match runtime_take_notification(mut observing) {
+        .Some(payload) => payload,
+        .None => { assert false; return },
+    }
+    assert observing_alert.kind == clot_pro.ProNotificationKind.HighTempWarning
+
+    // Case 3: 12% SOC (below Pro's 15% HeatProtect floor) charging at 39 C.
+    let low_soc = test_runtime_pro(all_settings)
+    low_soc.last_mode = clot_engine.ChargeModeState.Charging
+    low_soc.last_deferred = .None
+    low_soc.last_obs.external_power = true
+    low_soc.last_obs.charging = true
+    runtime_evaluate_notification_with_reading(
+        mut low_soc, 12i32, 3000i32, true, true, false)
+    assert runtime_take_notification(mut low_soc).is_none()
+    runtime_evaluate_notification_with_reading(
+        mut low_soc, 12i32, 3900i32, true, true, false)
+    let low_soc_alert = match runtime_take_notification(mut low_soc) {
+        .Some(payload) => payload,
+        .None => { assert false; return },
+    }
+    assert low_soc_alert.kind == clot_pro.ProNotificationKind.HighTempWarning
+}
+
+test "definite SMC refusal retires provisional discharge obligation and fallback continues" {
+    let settings = clot_pro.pro_settings_default()
+    let state = test_runtime_pro(settings)
+    runtime_apply_action(mut state, UiAction.ToggleDischarge(30u8), 0u64)
+    let obs = test_charging_obs(100u64, 90u8)
+    let step = runtime_step(mut state, obs, test_clock(100u64, 0u8, 0u16))
+    let .Some(disc) = step.pending else { assert false; return }
+    assert disc.backend == clot_engine.BackendKind.GoldenGateSMC
+    assert disc.intent == clot_engine.ChargeIntent.Discharge { target: 30u8 }
+    assert runtime_write_needs_discharge_marker(state, disc)
+    assert runtime_begin_write(mut state, disc, true, true)
+    let refused = runtime_after_write(mut state, disc, -3i32)
+    assert !refused.ok
+    // Definite refusal leaves no obligation and no recovery latch, so the
+    // provisional discharge marker is retired before fallback continues.
+    assert !runtime_has_discharge_obligation(state)
+    assert !runtime_recovery_latched(state)
+    assert runtime_writes_allowed(state)
+    let .Some(next) = refused.next else { assert false; return }
+    assert next.backend != clot_engine.BackendKind.GoldenGateSMC
+    assert runtime_begin_write(mut state, next, true, true)
+    assert runtime_after_write(mut state, next, 0i32).ok
+
+    // A pre-existing discharge obligation is preserved across a subsequent
+    // definite refusal and cannot be cleared as provisional.
+    let pre = test_runtime_pro(settings)
+    runtime_restore_discharge_obligation(mut pre)
+    assert runtime_has_discharge_obligation(pre)
+    assert runtime_acknowledge_recovery(mut pre, true)
+    assert runtime_has_discharge_obligation(pre)
+    let probe = PendingWrite {
+        backend: clot_engine.BackendKind.GoldenGateSMC,
+        backend_code: BACKEND_GOLDENGATE,
+        intent: clot_engine.ChargeIntent.Charge { target: 80u8 },
+        intent_code: INTENT_CHARGE,
+        target: 80i32,
+        sailing_lower: 0i32,
+        current_soc: 50i32,
+    }
+    let blocked = runtime_after_write(mut pre, probe, -3i32)
+    assert !blocked.ok
+    assert runtime_has_discharge_obligation(pre)
+    assert runtime_pending_release_discharge(pre)
+    assert state.engine.active_discharge_backend.is_some()
+}

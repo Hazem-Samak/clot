@@ -227,29 +227,30 @@ disagree, stop and check the system setting and any other charge managers.
 
 ## Battery temperature
 
-Three unprivileged observations several minutes apart found one installed
-battery and one `AppleSmartBatteryPack`. IOPS omitted `Temperature`. Both
-root keys on `AppleSmartBattery` were absent. The direct pack dictionary
-`BatteryData.Temperature` contained integers 2239, 2279 and 2329. The
-corresponding pack `VirtualTemperature` values agreed but may share a sensor.
-Clot reads only `Temperature` from the pack. Under the
-[fixed units for this path](archive/research/battery-temperature.md#fixed-per-source-rules-for-the-conditional-fallback),
-those are 22.39, 22.79 and 23.29 °C. There was no independently calibrated
-thermometer.
+Clot reads battery temperature read-only from the single internal battery in
+`menubar/pro/pro_surface.blood`:
 
-Clot uses the documented IOPS reading first. Only a genuine omission on a
-single present internal battery permits the fallback. The reader checks the
-host and build, verifies `BatteryInstalled`, requires an integer in
-−4000…10000 hundredths of a degree and rounds to the nearest degree. A stale
-reading, missing service, wrong type or invalid value leaves a dash.
+1. The documented IOPS `Temperature` integer in degrees Celsius from the
+   IOPowerSources `IOPSGetPowerSourceDescription` dictionary when the
+   IOPowerSources list contains one internal battery.
+2. When IOPS omits or invalidates that key, a matching
+   `AppleSmartBatteryPack` service's `BatteryData.Temperature` integer in
+   hundredths of a degree Celsius within −4000…10000.
+3. When both are absent, the `AppleSmartBattery` root `Temperature` integer
+   within the same hundredths-of-a-degree range; the service must report
+   `BatteryInstalled = true`.
 
-For both display and alerts, the fallback requires exactly one registered
-`AppleSmartBattery` and one `AppleSmartBatteryPack`. Clot checks for a second
-match in each lookup and verifies that the iterator is still valid at the
-end. A duplicate, lookup failure or invalid iterator suppresses the fallback.
-These checks cannot establish sensor accuracy or prove that the registry
-stayed unchanged between lookups. Clot does not add temperature samples to
-History or export them.
+Missing, non-integer, wrong-type or out-of-range values leave a dash, and a
+stale reading also leaves a dash. Earlier unprivileged observations on
+Mac16,12 (macOS 27.3) found IOPS omitted `Temperature` while the direct
+`AppleSmartBatteryPack` `BatteryData.Temperature` dictionary held 2239, 2279
+and 2329, which are 22.39, 22.79 and 23.29 °C under these fixed units. There
+was no independently calibrated thermometer.
+
+Both Clot Basic and Clot Pro record battery temperature in the rolling
+History log and include the `temp_c` column in CSV export; unknown samples
+use an empty CSV field. Temperature history and alerts work without the Pro
+helper or any privileged access.
 
 ### Charging temperature alerts
 
