@@ -349,7 +349,7 @@ static int32_t g_spark_series_kind = 0;
 
 // Snapshot of the settings/limit used for the last engine telemetry push.
 // When it still matches local state, g_eng.sailing_lower is authoritative.
-static int32_t g_engine_sailing_limit = -1;
+static int32_t g_last_engine_limit = -1;
 static int32_t g_engine_sailing_delta = -1;
 static int32_t g_engine_allow_below = -1;
 static BOOL g_engine_sailing_is_pro = NO;
@@ -634,6 +634,7 @@ static void clot_append_drop_path(NSBezierPath *path, NSRect b) {
 @property (assign, nonatomic) int32_t sailingLower;
 @property (assign, nonatomic) int32_t mismatch;
 @property (assign, nonatomic) int32_t stale;
+@property (assign, nonatomic) BOOL holding;
 @property (copy, nonatomic) NSString *subtitle;
 @property (copy, nonatomic) NSString *etaText;
 @end
@@ -737,14 +738,6 @@ static NSFont *clot_ring_fit_font(NSString *text, CGFloat size, CGFloat minimum,
         current -= 0.5;
     }
     return clot_ui_font(minimum, weight, digits);
-}
-
-static BOOL clot_ring_is_holding(int32_t mode, int32_t soc, int32_t limit,
-                                 int32_t stale, int32_t mismatch) {
-    if (stale != 0 || mismatch != 0) return NO;
-    if (limit < 20 || limit > 100) return NO;
-    if (soc < 0 || soc < limit) return NO;
-    return mode == CLOT_UI_MODE_IDLE || mode == CLOT_UI_MODE_PAUSED;
 }
 
 @implementation ClotBatteryRingView
@@ -884,8 +877,7 @@ static BOOL clot_ring_is_holding(int32_t mode, int32_t soc, int32_t limit,
     NSString *subtitle = self.subtitle ?: @"";
     NSString *eta = self.etaText ?: @"";
     if ([eta isEqualToString:subtitle]) eta = @"";
-    BOOL holding = clot_ring_is_holding(self.mode, self.soc, limit,
-                                        self.stale, self.mismatch);
+    BOOL holding = self.holding;
     NSColor *stateColor = ring_color_for_state(self.mode, self.mismatch);
     if (self.mismatch != 0 || self.mode == CLOT_UI_MODE_SUSPENDED) {
         stateColor = clot_alert_text_color();
@@ -1540,6 +1532,28 @@ static int32_t displayed_limit_value(void) {
     return clamp_int(value, effective_slider_min(), effective_slider_max());
 }
 
+// The gauge and History share this decision. Settings and slider edits can
+// change the displayed limit before the engine reports the new value.
+static BOOL clot_holding_now(void) {
+    if (g_eng.mode != CLOT_UI_MODE_PAUSED) return NO;
+    if (g_eng.discharging_active != 0 || g_eng.topup_active != 0) return NO;
+    if (g_tel.stale != 0 || g_eng.mismatch_storm != 0) return NO;
+    if (g_tel.external_power != 1) return NO;
+    if (g_tel.charging != CLOT_UI_CHARGE_NOT_CHARGING) return NO;
+    int32_t limit = g_eng.effective_limit;
+    if (limit != g_last_engine_limit || limit < 20 || limit > 100) return NO;
+    if (limit < effective_slider_min() || limit > effective_slider_max()) return NO;
+    if (g_tel.soc < 0 || g_tel.soc > 100 || g_tel.soc != limit) return NO;
+    // Matches HISTORY_POWER_NOISE_MW (500 mW) without abs() overflow or
+    // treating the unknown sentinel as a measured value.
+    if (g_tel.battery_mw != CLOT_UI_METRIC_UNKNOWN &&
+        (g_tel.battery_mw > 500 || g_tel.battery_mw < -500)) {
+        return NO;
+    }
+    if (g_hist_summary.eta_kind != CLOT_UI_ETA_NONE || g_hist_summary.eta_minutes > 0) return NO;
+    return YES;
+}
+
 static int32_t computed_sailing_lower_bound(void) {
     int32_t limit = g_eng.effective_limit > 0 ? g_eng.effective_limit : g_set.charge_limit;
     if (limit <= 0) limit = 80;
@@ -1554,7 +1568,7 @@ static int32_t computed_sailing_lower_bound(void) {
 
 static int32_t sailing_lower_bound_value(void) {
     if (g_eng.sailing_lower >= 20 && g_eng.sailing_lower <= 100 &&
-        g_engine_sailing_limit == g_eng.effective_limit &&
+        g_last_engine_limit == g_eng.effective_limit &&
         g_engine_sailing_delta == g_set.sailing_delta &&
         g_engine_allow_below == g_set.allow_below_80 &&
         g_engine_sailing_is_pro == g_is_pro) {
@@ -1664,10 +1678,11 @@ static NSString *eta_readout_text(int32_t eta_kind, int32_t eta_minutes) {
     }
     switch (g_eng.mode) {
         case CLOT_UI_MODE_PAUSED:
-        case CLOT_UI_MODE_IDLE:
-            if (g_tel.soc >= 0 && g_tel.soc >= limit) {
-                return [NSString stringWithFormat:@"Held at %d%%", limit];
+            if (clot_holding_now()) {
+                return [NSString stringWithFormat:@"Held at %d%%", g_eng.effective_limit];
             }
+            return @"";
+        case CLOT_UI_MODE_IDLE:
             return @"";
         case CLOT_UI_MODE_CHARGING:
             return [NSString stringWithFormat:@"Charging to %d%%", limit];
@@ -1738,7 +1753,7 @@ static void refreshPowerStateUI(void) {
         state = @"On Battery";
     } else if (g_eng.paused_active != 0 || g_eng.mode == CLOT_UI_MODE_PAUSED) {
         state = @"On AC · Paused";
-    } else if (g_tel.charging != 0) {
+    } else if (g_tel.charging == CLOT_UI_CHARGE_CHARGING) {
         state = @"Charging";
     } else {
         state = @"On AC";
@@ -1753,7 +1768,7 @@ static void refreshPowerStateUI(void) {
         g_power_label.textColor = clot_info_text_color();
     } else if (g_tel.external_power == 0) {
         g_power_label.textColor = [NSColor secondaryLabelColor];
-    } else if (g_tel.charging != 0) {
+    } else if (g_tel.charging == CLOT_UI_CHARGE_CHARGING) {
         g_power_label.textColor = clot_healthy_color();
     } else {
         g_power_label.textColor = [NSColor secondaryLabelColor];
@@ -1828,6 +1843,7 @@ static void refreshRingUI(void) {
     g_battery_ring_view.sailingLower = sailing_lower_bound_value();
     g_battery_ring_view.mismatch = g_eng.mismatch_storm;
     g_battery_ring_view.stale = g_tel.stale;
+    g_battery_ring_view.holding = clot_holding_now();
     g_battery_ring_view.subtitle = mode_short_text(g_eng.mode);
     g_battery_ring_view.etaText = eta_readout_text(g_hist_summary.eta_kind, g_hist_summary.eta_minutes);
     [g_battery_ring_view setNeedsDisplay:YES];
@@ -2227,6 +2243,12 @@ static void apply_feedback_label(NSTextField *label, NSString *text, BOOL isErro
     NSString *value = text ?: @"";
     label.stringValue = value;
     label.textColor = isError ? clot_alert_text_color() : clot_text_secondary_color();
+    label.toolTip = value.length > 0 ? value : nil;
+    if (label.cell.wraps) {
+        // Keep arbitrary backend/export errors available in full even when the
+        // visible wrapped area cannot show every line at once.
+        [label setAccessibilityHelp:value.length > 0 ? value : nil];
+    }
     label.hidden = value.length == 0;
 }
 
@@ -3525,17 +3547,17 @@ static void buildTabHistory(NSView *tab) {
     [tab addSubview:series];
     g_history_segment = series;
 
-    ClotCardView *chartCard = [[ClotCardView alloc] initWithFrame:NSMakeRect(0, 32, 532, 180)];
+    ClotCardView *chartCard = [[ClotCardView alloc] initWithFrame:NSMakeRect(0, 32, 532, 160)];
     chartCard.accessibilityIdentifier = @"clot.pro.history.chart.card";
     [tab addSubview:chartCard];
-    ClotSparklineView *chart = [[ClotSparklineView alloc] initWithFrame:NSMakeRect(12, 12, 508, 156)];
+    ClotSparklineView *chart = [[ClotSparklineView alloc] initWithFrame:NSMakeRect(12, 12, 508, 136)];
     chart.accessibilityIdentifier = @"clot.pro.history.chart";
     [chartCard addSubview:chart];
     g_history_chart_view = chart;
 
     CGFloat cardW = (532.0 - 20.0) / 3.0;
-    CGFloat row1Y = 222.0;
-    CGFloat row2Y = 294.0;
+    CGFloat row1Y = 202.0;
+    CGFloat row2Y = 274.0;
     CGFloat cardH = 62.0;
 
     ClotCardView *samplesCard = make_stat_card(NSMakeRect(0, row1Y, cardW, cardH),
@@ -3561,29 +3583,30 @@ static void buildTabHistory(NSView *tab) {
     [tab addSubview:etaCard];
 
     NSButton *exportButton = make_button(@"Export CSV…", @selector(handleExportHistoryCSV:), NSControlSizeRegular);
-    exportButton.frame = NSMakeRect(0, 368, 180, 30);
+    exportButton.frame = NSMakeRect(0, 346, 180, 30);
     exportButton.accessibilityIdentifier = @"clot.pro.history.export";
     apply_button_symbol(exportButton, @"square.and.arrow.up");
     [tab addSubview:exportButton];
     g_export_button = exportButton;
 
     NSButton *clearButton = make_button(@"Clear History", @selector(handleClearHistory:), NSControlSizeRegular);
-    clearButton.frame = NSMakeRect(192, 368, 160, 30);
+    clearButton.frame = NSMakeRect(192, 346, 160, 30);
     clearButton.accessibilityIdentifier = @"clot.pro.history.clear";
     [tab addSubview:clearButton];
     g_clear_button = clearButton;
 
-    NSTextField *status = make_label(@"Local history only", 10.5, NSFontWeightRegular, clot_text_secondary_color());
-    status.alignment = NSTextAlignmentRight;
-    status.frame = NSMakeRect(364, 374, 168, 18);
-    status.lineBreakMode = NSLineBreakByTruncatingTail;
+    NSTextField *status = make_wrapping_label(@"Local history only", 10.5,
+                                               NSFontWeightRegular, clot_text_secondary_color());
+    status.alignment = NSTextAlignmentLeft;
+    status.selectable = YES;
+    status.frame = NSMakeRect(0, 382, 532, 40);
     status.accessibilityIdentifier = @"clot.pro.history.feedback";
     [tab addSubview:status];
     g_export_feedback_label = status;
 
     NSTextField *info = make_wrapping_label(@"Battery history is recorded locally on this Mac. Export writes a UTF-8 CSV using the system save panel.",
                                             10.5, NSFontWeightRegular, clot_text_secondary_color());
-    info.frame = NSMakeRect(0, 408, 532, 32);
+    info.frame = NSMakeRect(0, 426, 532, 30);
     [tab addSubview:info];
 }
 
@@ -3959,7 +3982,7 @@ void clot_pro_ui_init(int32_t is_pro) {
     g_is_pro = is_pro != 0;
     g_selected_tab = 0;
     g_selected_slot = 0;
-    g_engine_sailing_limit = -1;
+    g_last_engine_limit = -1;
     g_engine_sailing_delta = -1;
     g_engine_allow_below = -1;
     g_engine_sailing_is_pro = NO;
@@ -4207,7 +4230,7 @@ void clot_pro_ui_update_engine(int32_t mode, int32_t backend, int32_t macos_majo
     if (effective_limit > 0) {
         g_set.charge_limit = effective_limit;
     }
-    g_engine_sailing_limit = g_eng.effective_limit;
+    g_last_engine_limit = g_eng.effective_limit;
     g_engine_sailing_delta = g_set.sailing_delta;
     g_engine_allow_below = g_set.allow_below_80;
     g_engine_sailing_is_pro = g_is_pro;
@@ -4409,9 +4432,12 @@ int32_t clot_pro_ui_test_render_custom_views(void) {
             if (rep == nil) return 0;
             NSGraphicsContext *context = [NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
             if (context == nil) return 0;
+            NSAppearance *appearance = view.effectiveAppearance;
             [NSGraphicsContext saveGraphicsState];
             [NSGraphicsContext setCurrentContext:context];
-            [view drawRect:bounds];
+            [appearance performAsCurrentDrawingAppearance:^{
+                [view drawRect:bounds];
+            }];
             [context flushGraphics];
             [NSGraphicsContext restoreGraphicsState];
         }

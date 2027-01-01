@@ -313,6 +313,12 @@ priv fn symbol_image(name: str, description: str) -> Obj needs { ClotSys, std.me
     image
 }
 
+/// Applies a shared monochrome SF Symbol template image to a menu item.
+priv fn menu_action_icon(item: Obj, symbol: str) needs { ClotSys, std.mem.Arena } {
+    let icon = symbol_image(symbol, "")
+    if icon.raw != 0u64 { ClotSys.set_image(item, icon.raw) }
+}
+
 priv fn add_info_row(menu: Obj, row_text: str, icon_name: str, empty_key: Obj) needs { ClotSys, std.mem.Arena } {
     let item = match ClotSys.menu_add_item_with_title(menu, nsstr(row_text), 0u64, empty_key) {
         .Some(found) => found,
