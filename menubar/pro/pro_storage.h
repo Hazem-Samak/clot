@@ -147,17 +147,25 @@ int32_t clot_pro_recovery_mark(void);
 
 // Verifies the marker is a zero-byte regular 0600 non-symlink single-linked
 // file owned by the app directory owner, unlinks it and fsyncs the parent.
-// Performs a lock-free preliminary absence check first: a positively missing
-// app folder or marker returns 0 without touching any lock. Otherwise acquires
-// .discharge.lock non-blockingly (unless this process owns the active
-// transaction or .discharge.lock), then .control.lock non-blockingly (unless
-// this process owns the active transaction), then .storage.lock. A live
-// foreign discharge owner refuses with -30 without touching .control.lock.
-// Under the storage lock, openat + fstat + fstatat share the same inode before
-// unlinkat. If the post-unlink parent fsync fails the marker is recreated
-// before releasing the lock and failure is returned. Missing app folder/marker
-// returns 0 idempotently; any unsafe or invalid entry returns <0 and is left
-// untouched.
+// Performs a lock-free preliminary lookup first: a positively missing app
+// folder or marker clears any recorded observation and returns 0 without
+// touching any lock. A process tracks the identity (device/inode/generation/
+// timestamps) of the recovery marker it last observed via state(), begin_tx(),
+// mark() or a fsync rollback restore. If a valid marker now occupies the name
+// with a different identity (a newer uncertain write replaced the previously
+// observed marker), clear records the new identity and returns -30 without
+// touching any lock; a subsequent deliberate acknowledgment may clear it.
+// Otherwise acquires .discharge.lock non-blockingly (unless this process owns
+// the active transaction or .discharge.lock), then .control.lock
+// non-blockingly (unless this process owns the active transaction), then
+// .storage.lock. A live foreign discharge owner refuses with -30 without
+// touching .control.lock. Under the storage lock, openat + fstat + fstatat
+// must agree on the same inode and match the identity observed before lock
+// acquisition; a mismatch leaves the newer marker untouched, records it, and
+// returns -30. If the post-unlink parent fsync fails the marker is recreated
+// (and its restored identity recorded) before releasing the lock and failure
+// is returned. Missing app folder/marker returns 0 idempotently; any unsafe
+// or invalid entry returns <0 and is left untouched.
 int32_t clot_pro_recovery_clear(void);
 
 // Companion restart-surviving SMC discharge-release obligation marker
@@ -274,12 +282,17 @@ int32_t clot_pro_recovery_begin_tx(int32_t tx_mode, int32_t *out_provisional_dis
 // recovery.pending (clear_marker) or a transaction-owned provisional
 // recovery.discharge.pending (clear_provisional_discharge) after verifying the
 // on-disk inode still matches the transaction's recorded (st_dev, st_ino) and
-// passes marker validation. Unlinks are followed by an app-directory fsync,
-// restoring the marker and failing closed if the fsync fails. A successful
-// provisional-discharge retirement also releases the process-lifetime
-// .discharge.lock; otherwise that lock stays open while discharge remains
-// active. Always clears the in-process transaction state while preserving any
-// unretired on-disk markers, then releases and closes the .control.lock fd.
+// passes marker validation. When the transaction owns the markers
+// (clear_marker == 0) it verifies recovery.pending still matches the
+// transaction's recorded marker before releasing .control.lock, returning -9
+// if retention cannot be verified (including when the app directory vanished).
+// Unlinks are followed by an app-directory fsync, restoring the marker (and
+// recording its restored observed identity) and failing closed if the fsync
+// fails. A successful provisional-discharge retirement also releases the
+// process-lifetime .discharge.lock; otherwise that lock stays open while
+// discharge remains active. Always clears the in-process transaction state
+// while preserving any unretired on-disk markers, then releases and closes the
+// .control.lock fd.
 int32_t clot_pro_recovery_end_tx(int32_t clear_marker, int32_t clear_provisional_discharge);
 
 #endif

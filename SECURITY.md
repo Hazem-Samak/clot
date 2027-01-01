@@ -66,11 +66,14 @@ An uncertain reply can mean that a change took effect. A persisted
 `recovery.pending` marker suspends writes across relaunch until you check
 Battery Settings and acknowledge recovery in Clot. A leftover Pro
 `recovery.discharge.pending` obligation keeps conflicting writes blocked until
-the helper verifies discharge release and clears it. Acknowledgment clears the
-marker first and fails closed if clearing fails; on Pro it then atomically
-adopts any abandoned discharge obligation, staying suspended if a live owner
-still holds `.discharge.lock`. Avoid retrying an ambiguous request or deleting
-the marker by hand. Follow the
+the helper verifies discharge release and clears it. On Pro, acknowledgment
+first atomically adopts any abandoned discharge obligation (staying suspended
+in memory without touching `.control.lock` if a live owner still holds
+`.discharge.lock` or adoption fails), and then clears `recovery.pending` only
+if the marker still matches the observed recovery identity, failing closed
+(while preserving any newly adopted discharge ownership) if clearing fails or
+a newer uncertain write replaced the marker. Avoid retrying an ambiguous
+request or deleting the marker by hand. Follow the
 [recovery guide](docs/charge-management.md#if-a-change-is-unconfirmed).
 
 Treat unexpected prompts, elevation, changes without confirmation, identifier

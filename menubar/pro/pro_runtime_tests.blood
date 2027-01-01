@@ -6851,3 +6851,99 @@ test "local recovery owner persists marker once and never re-arms" {
         more += 1u64
     }
 }
+
+test "uncertain write marker result honors verified retention" {
+    let settings = clot_pro.pro_settings_default()
+    settings.stop_charging_when_sleeping = true
+    settings.charge_limit = 80u8
+
+    // Simulate another process acknowledging between end_tx(0, 0) success and
+    // this writer's next publication pass: verified retention stops
+    // re-publication while suspension and suspended mode remain.
+    let retained = test_runtime_pro(settings)
+    let obs = test_obs(100u64, 70u8)
+    let step = runtime_step(mut retained, obs, test_clock(100u64, 0u8, 0u16))
+    let .Some(pending_write) = step.pending else { assert false; return }
+    let write_result = runtime_after_write(mut retained, pending_write, -21i32)
+    assert !write_result.ok
+    assert runtime_should_persist_recovery_marker(retained)
+    assert retained.engine.writes_suspended_uncertain
+    assert !runtime_write_marker_result(mut retained, -21i32, true)
+    assert !runtime_should_persist_recovery_marker(retained)
+    assert !retained.persist_recovery_marker
+    assert retained.engine.writes_suspended_uncertain
+    assert runtime_recovery_latched(retained)
+    assert !runtime_writes_allowed(retained)
+    assert engine_telemetry(retained).mode == MODE_SUSPENDED
+
+    // Genuine marker-retention failure keeps publication armed for retry.
+    let retry = test_runtime_pro(settings)
+    runtime_note_uncertain_write(mut retry)
+    assert runtime_should_persist_recovery_marker(retry)
+    assert !runtime_write_marker_result(mut retry, -21i32, false)
+    assert runtime_should_persist_recovery_marker(retry)
+    assert retry.persist_recovery_marker
+    assert retry.engine.writes_suspended_uncertain
+    assert runtime_recovery_latched(retry)
+    assert !runtime_writes_allowed(retry)
+    assert engine_telemetry(retry).mode == MODE_SUSPENDED
+
+    // Retained release failure: end_tx(0, 0) verified marker retention, so
+    // after runtime_release_result latches failure the surface marks the
+    // marker persisted and stops re-publication.
+    let release_retained = test_runtime_pro(settings)
+    runtime_apply_action(mut release_retained, UiAction.ToggleDischarge(30u8), 0u64)
+    let disc_step = runtime_step(
+        mut release_retained,
+        test_charging_obs(100u64, 90u8),
+        test_clock(100u64, 0u8, 0u16),
+    )
+    let .Some(disc_write) = disc_step.pending else { assert false; return }
+    assert runtime_after_write(mut release_retained, disc_write, 0i32).ok
+    let disc_sleep = runtime_will_sleep(mut release_retained, false)
+    assert disc_sleep.release_discharge
+    assert runtime_begin_release(mut release_retained, true, true)
+    assert !runtime_release_result(mut release_retained, -7i32, false, false)
+    assert runtime_recovery_latched(release_retained)
+    assert runtime_should_persist_recovery_marker(release_retained)
+    runtime_note_recovery_marker_persisted(mut release_retained)
+    assert !runtime_should_persist_recovery_marker(release_retained)
+    assert runtime_recovery_latched(release_retained)
+    assert !runtime_writes_allowed(release_retained)
+    assert engine_telemetry(release_retained).mode == MODE_SUSPENDED
+
+    // Genuine release failure without verified retention keeps publication
+    // armed for retry.
+    let release_fail = test_runtime_pro(settings)
+    runtime_apply_action(mut release_fail, UiAction.ToggleDischarge(30u8), 0u64)
+    let fail_step = runtime_step(
+        mut release_fail,
+        test_charging_obs(100u64, 90u8),
+        test_clock(100u64, 0u8, 0u16),
+    )
+    let .Some(fail_write) = fail_step.pending else { assert false; return }
+    assert runtime_after_write(mut release_fail, fail_write, 0i32).ok
+    let fail_sleep = runtime_will_sleep(mut release_fail, false)
+    assert fail_sleep.release_discharge
+    assert runtime_begin_release(mut release_fail, true, true)
+    assert !runtime_release_result(mut release_fail, -7i32, false, false)
+    assert runtime_should_persist_recovery_marker(release_fail)
+    assert release_fail.persist_recovery_marker
+
+    // A genuine transient marker-clear failure also keeps publication armed.
+    let clear_fail = test_runtime_pro(settings)
+    runtime_apply_action(mut clear_fail, UiAction.ToggleDischarge(30u8), 0u64)
+    let cf_step = runtime_step(
+        mut clear_fail,
+        test_charging_obs(100u64, 90u8),
+        test_clock(100u64, 0u8, 0u16),
+    )
+    let .Some(cf_write) = cf_step.pending else { assert false; return }
+    assert runtime_after_write(mut clear_fail, cf_write, 0i32).ok
+    let cf_sleep = runtime_will_sleep(mut clear_fail, false)
+    assert cf_sleep.release_discharge
+    assert runtime_begin_release(mut clear_fail, true, true)
+    assert !runtime_release_result(mut clear_fail, 0i32, true, false)
+    assert runtime_should_persist_recovery_marker(clear_fail)
+    assert clear_fail.persist_recovery_marker
+}

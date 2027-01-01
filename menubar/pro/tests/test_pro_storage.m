@@ -2647,6 +2647,314 @@ static void test_stale_observer_cannot_resurrect_acknowledged_marker(const char 
           WEXITSTATUS(status) == 0, "stale recovery observer exited cleanly");
 }
 
+static void test_delayed_acknowledgment_vs_newer_uncertain_write(const char *root) {
+    char app[PATH_MAX];
+    CHECK(join_path(app, sizeof(app), root, "delayedack"), "join delayedack");
+    clot_pro_storage_set_test_dir(app);
+    CHECK(clot_pro_recovery_mark() == 0, "seed M1 for delayed ack");
+    char marker[PATH_MAX];
+    CHECK(join_path(marker, sizeof(marker), app, "recovery.pending"),
+          "join delayed ack marker");
+
+    int ready[2];
+    int go_first[2];
+    int go_second[2];
+    int result[2];
+    CHECK(pipe(ready) == 0, "create delayed ack ready pipe");
+    CHECK(pipe(go_first) == 0, "create delayed ack first go pipe");
+    CHECK(pipe(go_second) == 0, "create delayed ack second go pipe");
+    CHECK(pipe(result) == 0, "create delayed ack result pipe");
+    pid_t pid = fork();
+    CHECK(pid >= 0, "fork delayed ack contender");
+    if (pid == 0) {
+        (void)close(ready[0]);
+        (void)close(go_first[1]);
+        (void)close(go_second[1]);
+        (void)close(result[0]);
+        clot_pro_storage_set_test_dir(app);
+        g_pause_stage = 4;
+        g_pause_stage_ready_fd = ready[1];
+        g_pause_stage_go_fd = go_first[0];
+        clot_pro_storage_set_test_lock_hook(multi_stage_lock_hook);
+        int32_t clear_rc = clot_pro_recovery_clear();
+        clot_pro_storage_set_test_lock_hook(NULL);
+        (void)close(ready[1]);
+        ssize_t wrote = write(result[1], &clear_rc, sizeof(clear_rc));
+        (void)wrote;
+        char resume = 0;
+        while (read(go_second[0], &resume, 1u) < 0 && errno == EINTR) {}
+        (void)close(go_second[0]);
+        int32_t second_rc = clot_pro_recovery_clear();
+        ssize_t wrote_second = write(result[1], &second_rc, sizeof(second_rc));
+        (void)wrote_second;
+        (void)close(result[1]);
+        _exit(0);
+    }
+    (void)close(ready[1]);
+    (void)close(go_first[0]);
+    (void)close(go_second[0]);
+    (void)close(result[1]);
+
+    char token = 0;
+    ssize_t got_ready = read(ready[0], &token, 1u);
+    (void)close(ready[0]);
+    CHECK(got_ready == 1 && token == 'H',
+          "process B paused at stage 4 after observing M1");
+
+    CHECK(clot_pro_recovery_clear() == 0,
+          "process A clears M1 while B paused at stage 4");
+    int32_t provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_ORDINARY, &provisional) == 0,
+          "process A begins ordinary transaction creating M2");
+    CHECK(provisional == 0, "M2 ordinary transaction is not provisional");
+    CHECK(clot_pro_recovery_end_tx(0, 0) == 0,
+          "process A retains M2 before releasing control lock");
+    struct stat m2;
+    CHECK(stat(marker, &m2) == 0, "M2 exists after process A retention");
+
+    char resume = 1;
+    ssize_t sent = write(go_first[1], &resume, 1u);
+    (void)sent;
+    (void)close(go_first[1]);
+    int32_t clear_rc = 0;
+    ssize_t got_first = read(result[0], &clear_rc, sizeof(clear_rc));
+    (void)got_first;
+    CHECK(clear_rc == CLOT_PRO_STORAGE_ERR_CONFLICT,
+          "delayed acknowledgment of M1 refused with -30 for newer M2");
+    struct stat after;
+    CHECK(stat(marker, &after) == 0 &&
+          after.st_dev == m2.st_dev && after.st_ino == m2.st_ino,
+          "M2 remains present with exact same device and inode");
+
+    char resume_second = 1;
+    ssize_t sent_second = write(go_second[1], &resume_second, 1u);
+    (void)sent_second;
+    (void)close(go_second[1]);
+    int32_t second_rc = 0;
+    ssize_t got_second = read(result[0], &second_rc, sizeof(second_rc));
+    (void)got_second;
+    (void)close(result[0]);
+    int status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
+          WEXITSTATUS(status) == 0, "delayed ack contender exited cleanly");
+    CHECK(second_rc == 0,
+          "process B clears M2 after observing its replaced identity");
+    CHECK(clot_pro_recovery_is_pending() == 0,
+          "M2 absent after process B deliberate second clear");
+}
+
+static void test_stale_startup_observer_vs_replaced_marker(const char *root) {
+    char app[PATH_MAX];
+    CHECK(join_path(app, sizeof(app), root, "stalereplaced"),
+          "join stalereplaced");
+    clot_pro_storage_set_test_dir(app);
+    CHECK(clot_pro_recovery_mark() == 0,
+          "seed M1 for stale startup observer");
+    char marker[PATH_MAX];
+    CHECK(join_path(marker, sizeof(marker), app, "recovery.pending"),
+          "join stale replaced marker");
+
+    int ready[2];
+    int go_first[2];
+    int go_second[2];
+    int result[2];
+    int control_token[2];
+    CHECK(pipe(ready) == 0, "create stale replaced ready pipe");
+    CHECK(pipe(go_first) == 0, "create stale replaced first go pipe");
+    CHECK(pipe(go_second) == 0, "create stale replaced second go pipe");
+    CHECK(pipe(result) == 0, "create stale replaced result pipe");
+    CHECK(pipe(control_token) == 0, "create stale replaced control token pipe");
+    pid_t pid = fork();
+    CHECK(pid >= 0, "fork stale startup observer");
+    if (pid == 0) {
+        (void)close(ready[0]);
+        (void)close(go_first[1]);
+        (void)close(go_second[1]);
+        (void)close(result[0]);
+        (void)close(control_token[0]);
+        clot_pro_storage_set_test_dir(app);
+        int32_t state_rc = clot_pro_recovery_state();
+        ssize_t wrote_ready = write(ready[1], &state_rc, sizeof(state_rc));
+        (void)wrote_ready;
+        (void)close(ready[1]);
+        char token = 0;
+        while (read(go_first[0], &token, 1u) < 0 && errno == EINTR) {}
+        (void)close(go_first[0]);
+        g_control_token_fd = control_token[1];
+        clot_pro_storage_set_test_lock_hook(multi_stage_lock_hook);
+        int32_t clear_rc = clot_pro_recovery_clear();
+        clot_pro_storage_set_test_lock_hook(NULL);
+        (void)close(control_token[1]);
+        ssize_t wrote_result = write(result[1], &clear_rc, sizeof(clear_rc));
+        (void)wrote_result;
+        char resume = 0;
+        while (read(go_second[0], &resume, 1u) < 0 && errno == EINTR) {}
+        (void)close(go_second[0]);
+        int32_t second_rc = clot_pro_recovery_clear();
+        ssize_t wrote_second = write(result[1], &second_rc, sizeof(second_rc));
+        (void)wrote_second;
+        (void)close(result[1]);
+        _exit(0);
+    }
+    (void)close(ready[1]);
+    (void)close(go_first[0]);
+    (void)close(go_second[0]);
+    (void)close(result[1]);
+    (void)close(control_token[1]);
+
+    int32_t state_rc = -1;
+    ssize_t got_ready = read(ready[0], &state_rc, sizeof(state_rc));
+    (void)close(ready[0]);
+    CHECK(got_ready == (ssize_t)sizeof(state_rc) && state_rc == 1,
+          "process B observes recovery marker and records M1");
+
+    CHECK(clot_pro_recovery_clear() == 0,
+          "process A clears M1 before replacement");
+    int32_t provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_ORDINARY, &provisional) == 0,
+          "process A begins ordinary transaction creating M2");
+    CHECK(clot_pro_recovery_end_tx(0, 0) == 0,
+          "process A retains M2 replacement");
+    struct stat m2;
+    CHECK(stat(marker, &m2) == 0, "M2 exists after process A replacement");
+
+    char resume = 1;
+    ssize_t sent = write(go_first[1], &resume, 1u);
+    (void)sent;
+    (void)close(go_first[1]);
+    int32_t clear_rc = 0;
+    ssize_t got_result = read(result[0], &clear_rc, sizeof(clear_rc));
+    (void)got_result;
+    CHECK(clear_rc == CLOT_PRO_STORAGE_ERR_CONFLICT,
+          "stale observer clear refused with -30 before touching locks");
+    char control_seen = 0;
+    ssize_t control_bytes = read(control_token[0], &control_seen, 1u);
+    (void)close(control_token[0]);
+    CHECK(control_bytes == 0,
+          "stale observer clear never reached stage-5 control lock hook");
+    struct stat after;
+    CHECK(stat(marker, &after) == 0 &&
+          after.st_dev == m2.st_dev && after.st_ino == m2.st_ino,
+          "M2 stays intact after stale observer refusal");
+
+    char resume_second = 1;
+    ssize_t sent_second = write(go_second[1], &resume_second, 1u);
+    (void)sent_second;
+    (void)close(go_second[1]);
+    int32_t second_rc = 0;
+    ssize_t got_second = read(result[0], &second_rc, sizeof(second_rc));
+    (void)got_second;
+    (void)close(result[0]);
+    int status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
+          WEXITSTATUS(status) == 0, "stale startup observer exited cleanly");
+    CHECK(second_rc == 0,
+          "stale observer deliberate clear succeeds after observing M2");
+    CHECK(clot_pro_recovery_is_pending() == 0,
+          "recovery marker absent after stale observer second clear");
+}
+
+static void test_retained_transaction_marker_verification(const char *root) {
+    char app[PATH_MAX];
+    CHECK(join_path(app, sizeof(app), root, "retainedverify"),
+          "join retainedverify");
+    clot_pro_storage_set_test_dir(app);
+    int32_t provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_ORDINARY, &provisional) == 0,
+          "retention verification transaction begins");
+    CHECK(clot_pro_recovery_end_tx(0, 0) == 0,
+          "end_tx(0, 0) succeeds when marker is retained");
+    CHECK(clot_pro_recovery_is_pending() == 1,
+          "retained marker remains on disk");
+    CHECK(clot_pro_recovery_clear() == 0,
+          "clear retained marker before external removal case");
+    CHECK(clot_pro_recovery_is_pending() == 0,
+          "marker absent before external removal case");
+
+    provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_ORDINARY, &provisional) == 0,
+          "second retention verification transaction begins");
+    char marker[PATH_MAX];
+    CHECK(join_path(marker, sizeof(marker), app, "recovery.pending"),
+          "join externally removed marker");
+    CHECK(unlink(marker) == 0,
+          "externally remove marker before end_tx(0, 0)");
+    CHECK(clot_pro_recovery_end_tx(0, 0) == -9,
+          "end_tx(0, 0) returns -9 when retained marker vanished");
+    CHECK(clot_pro_recovery_is_pending() == 0,
+          "recovery marker stays absent after failed retention verification");
+}
+
+static void test_original_writer_does_not_resurrect_acknowledged_marker(const char *root) {
+    char app[PATH_MAX];
+    CHECK(join_path(app, sizeof(app), root, "writerack"), "join writerack");
+    clot_pro_storage_set_test_dir(app);
+    int ready[2];
+    int go[2];
+    int result[2];
+    CHECK(pipe(ready) == 0, "create writer ack ready pipe");
+    CHECK(pipe(go) == 0, "create writer ack go pipe");
+    CHECK(pipe(result) == 0, "create writer ack result pipe");
+    pid_t pid = fork();
+    CHECK(pid >= 0, "fork writer ack acknowledger");
+    if (pid == 0) {
+        (void)close(ready[0]);
+        (void)close(go[1]);
+        (void)close(result[0]);
+        clot_pro_storage_set_test_dir(app);
+        char ready_token = 'R';
+        ssize_t wrote_ready = write(ready[1], &ready_token, 1u);
+        (void)wrote_ready;
+        (void)close(ready[1]);
+        char token = 0;
+        while (read(go[0], &token, 1u) < 0 && errno == EINTR) {}
+        (void)close(go[0]);
+        int32_t clear_rc = clot_pro_recovery_clear();
+        int32_t outcome[2] = {
+            clear_rc,
+            clot_pro_recovery_is_pending(),
+        };
+        ssize_t wrote_result = write(result[1], outcome, sizeof(outcome));
+        (void)wrote_result;
+        (void)close(result[1]);
+        _exit(0);
+    }
+    (void)close(ready[1]);
+    (void)close(go[0]);
+    (void)close(result[1]);
+
+    char ready_token = 0;
+    ssize_t got_ready = read(ready[0], &ready_token, 1u);
+    (void)close(ready[0]);
+    CHECK(got_ready == 1 && ready_token == 'R',
+          "acknowledging process ready before writer transaction");
+
+    int32_t provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_ORDINARY, &provisional) == 0,
+          "original writer begins uncertain ordinary write");
+    CHECK(clot_pro_recovery_end_tx(0, 0) == 0,
+          "original writer verifies retained marker before releasing control lock");
+    char token = 1;
+    ssize_t sent = write(go[1], &token, 1u);
+    (void)sent;
+    (void)close(go[1]);
+    int32_t outcome[2] = { -1, -1 };
+    ssize_t got_result = read(result[0], outcome, sizeof(outcome));
+    (void)got_result;
+    (void)close(result[0]);
+    int status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
+          WEXITSTATUS(status) == 0, "writer ack acknowledger exited cleanly");
+    CHECK(outcome[0] == 0,
+          "acknowledging process clears retained recovery marker");
+    CHECK(outcome[1] == 0,
+          "acknowledging process observes marker absent immediately");
+    CHECK(clot_pro_recovery_is_pending() == 0,
+          "recovery.pending remains absent after original writer stopped publishing");
+    CHECK(clot_pro_recovery_clear() == 0,
+          "original writer clear is lock-free no-op once marker acknowledged");
+}
+
 int main(void) {
     @autoreleasepool {
         const char *tmp = getenv("TMPDIR");
@@ -2679,6 +2987,10 @@ int main(void) {
         test_ordinary_contender_respects_live_discharge_lock(root);
         test_acknowledgment_contender_respects_live_discharge_lock(root);
         test_stale_observer_cannot_resurrect_acknowledged_marker(root);
+        test_delayed_acknowledgment_vs_newer_uncertain_write(root);
+        test_stale_startup_observer_vs_replaced_marker(root);
+        test_retained_transaction_marker_verification(root);
+        test_original_writer_does_not_resurrect_acknowledged_marker(root);
         test_storage_lock_hardening(root);
         test_history_existing_concurrent_race(root);
         test_concurrent_writers_serialized(root);

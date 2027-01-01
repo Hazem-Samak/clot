@@ -1237,13 +1237,21 @@ priv fn pro_release_if_needed(raw: u64) -> bool needs { PopSys, clot_edition.Edi
     } else {
         false
     }
-    let marker_clear_ok = if rc >= 0i32 && discharge_clear_ok {
-        PopSys.recovery_end_tx(1i32, 0i32) == 0i32
+    let attempted_clear = rc >= 0i32 && discharge_clear_ok
+    let end_rc = if attempted_clear {
+        PopSys.recovery_end_tx(1i32, 0i32)
     } else {
-        let _ = PopSys.recovery_end_tx(0i32, 0i32)
-        false
+        PopSys.recovery_end_tx(0i32, 0i32)
     }
+    let marker_clear_ok = attempted_clear && end_rc == 0i32
+    let retained_ok = !attempted_clear && end_rc == 0i32
     if !rt_release_result(raw, rc, discharge_clear_ok, marker_clear_ok) {
+        if retained_ok {
+            // The release failed but end_tx(0, 0) verified the durable marker
+            // is retained on disk. Do not republish it after .control.lock is
+            // released; genuine retention/clear failures keep retry armed.
+            rt_note_recovery_marker_persisted(raw)
+        }
         return true
     }
     false

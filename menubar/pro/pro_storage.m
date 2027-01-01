@@ -93,6 +93,24 @@ static int g_tx_control_lock_fd = -1;
 static int g_discharge_lock_fd = -1;
 static pid_t g_discharge_lock_pid = 0;
 
+// Per-process identity of the recovery.pending marker this process last
+// observed (classified, created by a transaction, marked, or restored after a
+// failed clear fsync). A delayed acknowledgment may only clear the exact
+// marker identity it observed; a newer marker from another uncertain write is
+// refused with -30 instead of being erased.
+typedef struct {
+    bool valid;
+    pid_t owner_pid;
+    dev_t dir_dev;
+    ino_t dir_ino;
+    struct stat marker;
+} ClotProObservedRecovery;
+static ClotProObservedRecovery g_observed_recovery = {0};
+
+static void storage_observed_recovery_clear(void) {
+    memset(&g_observed_recovery, 0, sizeof(g_observed_recovery));
+}
+
 typedef struct {
     char parent[PATH_MAX];
     char base[PATH_MAX];
@@ -131,6 +149,17 @@ static bool storage_identity_matches(const struct stat *expected, const struct s
         expected->st_size == actual->st_size &&
         expected->st_mtimespec.tv_sec == actual->st_mtimespec.tv_sec &&
         expected->st_mtimespec.tv_nsec == actual->st_mtimespec.tv_nsec;
+}
+
+static bool storage_stat_same_marker(const struct stat *a, const struct stat *b) {
+    if (a == NULL || b == NULL) return false;
+    return a->st_dev == b->st_dev &&
+        a->st_ino == b->st_ino &&
+        a->st_gen == b->st_gen &&
+        a->st_ctimespec.tv_sec == b->st_ctimespec.tv_sec &&
+        a->st_ctimespec.tv_nsec == b->st_ctimespec.tv_nsec &&
+        a->st_birthtimespec.tv_sec == b->st_birthtimespec.tv_sec &&
+        a->st_birthtimespec.tv_nsec == b->st_birthtimespec.tv_nsec;
 }
 
 static bool storage_path_valid(const char *path) {
@@ -271,6 +300,7 @@ void clot_pro_storage_set_test_dir(const char *dir) {
     g_history_path_resolved = false;
     g_history_path[0] = '\0';
     storage_track_reset();
+    storage_observed_recovery_clear();
     if (g_tx_control_lock_fd >= 0) {
         if (g_tx.active && g_tx.owner_pid == getpid()) {
             (void)flock(g_tx_control_lock_fd, LOCK_UN);
@@ -505,6 +535,9 @@ static void storage_discharge_lock_release(void) {
 // Drop lock descriptors inherited across fork without releasing a live
 // parent's flock: only close this process's duplicate descriptor.
 static void storage_discard_inherited_locks(void) {
+    if (g_observed_recovery.valid && g_observed_recovery.owner_pid != getpid()) {
+        storage_observed_recovery_clear();
+    }
     if (g_tx.active && g_tx.owner_pid != getpid()) {
         if (g_tx_control_lock_fd >= 0) {
             (void)close(g_tx_control_lock_fd);
@@ -875,6 +908,19 @@ static bool storage_marker_valid(int dirfd, const struct stat *status) {
         status->st_size == 0;
 }
 
+static bool storage_observed_recovery_record(int dirfd, const struct stat *marker) {
+    if (dirfd < 0 || marker == NULL) return false;
+    if (!storage_marker_valid(dirfd, marker)) return false;
+    struct stat dir_st;
+    if (fstat(dirfd, &dir_st) != 0) return false;
+    g_observed_recovery.valid = true;
+    g_observed_recovery.owner_pid = getpid();
+    g_observed_recovery.dir_dev = dir_st.st_dev;
+    g_observed_recovery.dir_ino = dir_st.st_ino;
+    g_observed_recovery.marker = *marker;
+    return true;
+}
+
 static int32_t storage_marker_is_pending_named(const char *name) {
     char appdir[PATH_MAX];
     if (!storage_resolve_app_dir(appdir, sizeof(appdir))) return 1;
@@ -949,13 +995,18 @@ done:
 // after a failed post-unlink parent fsync. The caller already verified the
 // marker existed, so a plain O_EXCL create is sufficient for restart visibility.
 static bool storage_marker_restore_named(int dirfd, const char *name) {
+    bool restore_recovery = strcmp(name, kRecoveryName) == 0;
     int fd = openat(dirfd, name,
                     O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) {
         if (errno != EEXIST) return false;
         struct stat existing;
         if (fstatat(dirfd, name, &existing, AT_SYMLINK_NOFOLLOW) != 0) return false;
-        return storage_marker_valid(dirfd, &existing);
+        if (!storage_marker_valid(dirfd, &existing)) return false;
+        if (restore_recovery) {
+            (void)storage_observed_recovery_record(dirfd, &existing);
+        }
+        return true;
     }
     bool ok = true;
     if (fchmod(fd, 0600) != 0) ok = false;
@@ -964,7 +1015,11 @@ static bool storage_marker_restore_named(int dirfd, const char *name) {
     if (!ok) return false;
     struct stat created;
     if (fstatat(dirfd, name, &created, AT_SYMLINK_NOFOLLOW) != 0) return false;
-    return storage_marker_valid(dirfd, &created);
+    if (!storage_marker_valid(dirfd, &created)) return false;
+    if (restore_recovery) {
+        (void)storage_observed_recovery_record(dirfd, &created);
+    }
+    return true;
 }
 
 static int32_t storage_marker_clear_named(int dirfd, const char *name) {
@@ -998,6 +1053,61 @@ static int32_t storage_marker_clear_named(int dirfd, const char *name) {
         if (!restored) goto done;
         goto done;
     }
+    result = 0;
+
+done:
+    storage_release_lock(lockfd);
+    return result;
+}
+
+// Clear a named marker under .storage.lock, optionally bound to the marker
+// identity observed before any lock was taken. A newer marker identity (from
+// another uncertain write) is never unlinked: the new identity is recorded
+// so a later deliberate acknowledgment can clear it, and -30 is returned.
+static int32_t storage_marker_clear_named_expected(int dirfd, const char *name,
+                                                   const struct stat *expected,
+                                                   bool update_observed) {
+    if (dirfd < 0 || name == NULL) return -9;
+    int lockfd = storage_acquire_lock(dirfd);
+    if (lockfd < 0) return -9;
+
+    int32_t result = -9;
+    int fd = openat(dirfd, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) {
+        if (errno == ENOENT) {
+            if (update_observed) storage_observed_recovery_clear();
+            result = 0;
+        }
+        goto done;
+    }
+    struct stat opened;
+    struct stat named;
+    bool valid = fstat(fd, &opened) == 0 && storage_marker_valid(dirfd, &opened);
+    if (valid) {
+        if (fstatat(dirfd, name, &named, AT_SYMLINK_NOFOLLOW) != 0 ||
+            named.st_dev != opened.st_dev || named.st_ino != opened.st_ino ||
+            !storage_marker_valid(dirfd, &named)) {
+            valid = false;
+        }
+    }
+    if (close(fd) != 0) valid = false;
+    if (!valid) goto done;
+    if (expected != NULL && !storage_stat_same_marker(&named, expected)) {
+        if (update_observed) {
+            (void)storage_observed_recovery_record(dirfd, &named);
+        }
+        result = CLOT_PRO_STORAGE_ERR_CONFLICT;
+        goto done;
+    }
+    if (unlinkat(dirfd, name, 0) != 0 && errno != ENOENT) goto done;
+    if (storage_fsync_dir(dirfd) != 0) {
+        // Fail closed: recreate the pending marker before releasing the lock so
+        // a restart still observes the recovery obligation.
+        bool restored = storage_marker_restore_named(dirfd, name);
+        if (!restored) goto done;
+        goto done;
+    }
+    if (update_observed) storage_observed_recovery_clear();
     result = 0;
 
 done:
@@ -1223,6 +1333,7 @@ int32_t clot_pro_recovery_begin_tx(int32_t tx_mode,
     } else {
         memset(&g_tx.discharge, 0, sizeof(g_tx.discharge));
     }
+    (void)storage_observed_recovery_record(dirfd, &marker);
     if (out_provisional_discharge != NULL) {
         *out_provisional_discharge = provisional ? 1 : 0;
     }
@@ -1265,8 +1376,14 @@ int32_t clot_pro_recovery_end_tx(int32_t clear_marker,
     }
     dirfd = storage_open_app_directory(appdir, false);
     if (dirfd < 0) {
-        bool requested = clear_marker != 0 || clear_provisional_discharge != 0;
-        result = (errno == ENOENT && !requested) ? 0 : -9;
+        if (owned) {
+            // The retained transaction marker cannot be verified when the app
+            // directory vanished.
+            result = -9;
+        } else {
+            bool requested = clear_marker != 0 || clear_provisional_discharge != 0;
+            result = (errno == ENOENT && !requested) ? 0 : -9;
+        }
         goto cleanup;
     }
     lockfd = storage_acquire_lock(dirfd);
@@ -1279,6 +1396,16 @@ int32_t clot_pro_recovery_end_tx(int32_t clear_marker,
     bool owns_marker = false;
     bool owns_discharge = false;
 
+    if (active && clear_marker == 0) {
+        // Retention verification: even when the caller leaves the marker on
+        // disk (uncertain write or failed release), prove the durable marker
+        // is still present before releasing .control.lock so the caller learns
+        // retention failed and keeps retry armed.
+        if (!storage_tx_marker_matches(dirfd, kRecoveryName, &g_tx.marker)) {
+            result = -9;
+            goto done_locked;
+        }
+    }
     if (clear_marker != 0) {
         if (!active ||
             !storage_tx_marker_matches(dirfd, kRecoveryName, &g_tx.marker)) {
@@ -1325,6 +1452,7 @@ int32_t clot_pro_recovery_end_tx(int32_t clear_marker,
             result = -9;
             goto done_locked;
         }
+        storage_observed_recovery_clear();
     }
 
  done_locked:
@@ -1382,6 +1510,12 @@ int32_t clot_pro_recovery_mark(void) {
         }
     }
     int32_t result = storage_marker_mark_named(dirfd, kRecoveryName);
+    if (result == 0) {
+        struct stat observed;
+        if (fstatat(dirfd, kRecoveryName, &observed, AT_SYMLINK_NOFOLLOW) == 0) {
+            (void)storage_observed_recovery_record(dirfd, &observed);
+        }
+    }
     if (control_fd >= 0) {
         storage_release_lock(control_fd);
     }
@@ -1398,11 +1532,37 @@ int32_t clot_pro_recovery_clear(void) {
     if (!storage_resolve_app_dir(appdir, sizeof(appdir))) return -1;
     int dirfd = storage_open_app_directory(appdir, false);
     if (dirfd < 0) {
-        return errno == ENOENT ? 0 : -9;
+        if (errno == ENOENT) {
+            storage_observed_recovery_clear();
+            return 0;
+        }
+        return -9;
     }
-    if (storage_marker_preliminary_absent(dirfd, kRecoveryName)) {
+    struct stat observed;
+    if (fstatat(dirfd, kRecoveryName, &observed, AT_SYMLINK_NOFOLLOW) != 0) {
+        if (errno == ENOENT) {
+            storage_observed_recovery_clear();
+            (void)close(dirfd);
+            return 0;
+        }
         (void)close(dirfd);
-        return 0;
+        return -9;
+    }
+    bool observed_valid = storage_marker_valid(dirfd, &observed);
+    struct stat dir_st;
+    bool same_directory = fstat(dirfd, &dir_st) == 0 &&
+        g_observed_recovery.valid &&
+        g_observed_recovery.owner_pid == getpid() &&
+        g_observed_recovery.dir_dev == dir_st.st_dev &&
+        g_observed_recovery.dir_ino == dir_st.st_ino;
+    if (observed_valid && same_directory &&
+        !storage_stat_same_marker(&observed, &g_observed_recovery.marker)) {
+        // A newer uncertain write replaced what this process previously
+        // observed. Adopt the new identity and refuse without touching any
+        // lock; a subsequent deliberate acknowledgment can clear it.
+        (void)storage_observed_recovery_record(dirfd, &observed);
+        (void)close(dirfd);
+        return CLOT_PRO_STORAGE_ERR_CONFLICT;
     }
     bool owns_tx = g_tx.active && g_tx.owner_pid == getpid() &&
         g_tx_control_lock_fd >= 0;
@@ -1430,7 +1590,8 @@ int32_t clot_pro_recovery_clear(void) {
         }
         if (g_test_lock_hook != NULL) g_test_lock_hook(5);
     }
-    int32_t result = storage_marker_clear_named(dirfd, kRecoveryName);
+    int32_t result = storage_marker_clear_named_expected(
+        dirfd, kRecoveryName, observed_valid ? &observed : NULL, true);
     if (control_fd >= 0) {
         storage_release_lock(control_fd);
     }
@@ -1561,9 +1722,14 @@ int32_t clot_pro_recovery_state(void) {
     }
     int dirfd = storage_open_app_directory(appdir, false);
     if (dirfd < 0) {
-        return errno == ENOENT ? 0 : CLOT_PRO_RECOVERY_ERROR;
+        if (errno == ENOENT) {
+            storage_observed_recovery_clear();
+            return 0;
+        }
+        return CLOT_PRO_RECOVERY_ERROR;
     }
     if (storage_marker_preliminary_absent(dirfd, kRecoveryName)) {
+        storage_observed_recovery_clear();
         (void)close(dirfd);
         return 0;
     }
@@ -1599,6 +1765,15 @@ int32_t clot_pro_recovery_state(void) {
         return CLOT_PRO_RECOVERY_ERROR;
     }
     int32_t result = storage_marker_recheck_locked(dirfd, kRecoveryName);
+    if (result == 1) {
+        struct stat observed;
+        if (fstatat(dirfd, kRecoveryName, &observed, AT_SYMLINK_NOFOLLOW) == 0 &&
+            storage_marker_valid(dirfd, &observed)) {
+            (void)storage_observed_recovery_record(dirfd, &observed);
+        }
+    } else if (result == 0) {
+        storage_observed_recovery_clear();
+    }
     storage_release_lock(lockfd);
     if (probe_control_fd >= 0) storage_release_lock(probe_control_fd);
     if (probe_discharge_fd >= 0) storage_release_lock(probe_discharge_fd);

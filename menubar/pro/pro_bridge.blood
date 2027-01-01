@@ -1979,10 +1979,18 @@ pub fn runtime_write_marker_result(
     backend_rc: i32,
     clear_ok: bool,
 ) -> bool {
-    if backend_rc == -20i32 || backend_rc == -21i32 || backend_rc == -22i32 {
-        return false
-    }
-    if runtime_recovery_latched(state) {
+    let uncertain_reply = backend_rc == -20i32 || backend_rc == -21i32 || backend_rc == -22i32
+    if uncertain_reply || runtime_recovery_latched(state) {
+        if clear_ok {
+            // end_tx(0, 0) already verified the durable write-ahead marker is
+            // retained on disk before releasing .control.lock. Another process
+            // may acknowledge and clear it afterwards, so stop republishing
+            // while keeping the in-memory recovery latch suspended.
+            runtime_note_recovery_marker_persisted(mut state)
+        } else {
+            // Genuine retention failure: keep publication armed for retry.
+            runtime_note_uncertain_write(mut state)
+        }
         return false
     }
     if !clear_ok {
