@@ -2897,6 +2897,48 @@ int main(void) {
               g_last_a == 1 && g_last_b == 56 && g_last_c == 0,
               @"Basic notify checkbox skips hidden bits");
         check(g_prefs.notify_mask == 56, @"Basic notify mask excludes hidden and disabled high temp");
+
+        // Basic suspended-mode recovery conflict feedback uses the dynamic
+        // wrapping control banner and clears on success or mode change.
+        NSString *recoveryFeedback =
+            @"Newer charging event detected — recheck Battery Settings before resuming";
+        NSString *defaultSuspended = @"Charging writes paused — review settings";
+        clot_pro_ui_update_engine(CLOT_UI_MODE_SUSPENDED, CLOT_UI_BACKEND_POWERUI, 15,
+                                  80, 80, 100, 75, 100, 0, 0,
+                                  CLOT_UI_HELPER_NOT_INSTALLED, 0, 0, 0, 0);
+        check(!g_control_banner.hidden &&
+              [g_control_banner.stringValue isEqualToString:defaultSuspended],
+              @"Basic suspended default control banner");
+        clot_pro_ui_set_service_feedback(CLOT_UI_FEEDBACK_RECOVERY, 0,
+                                         recoveryFeedback.UTF8String);
+        check(!g_control_banner.hidden &&
+              [g_control_banner.stringValue isEqualToString:recoveryFeedback],
+              @"Basic suspended recovery feedback shown");
+        NSSize wantedBanner = [g_control_banner.cell
+            cellSizeForBounds:NSMakeRect(0, 0, g_control_banner.bounds.size.width, 10000)];
+        check(g_control_banner.bounds.size.height >= 20.0 &&
+              wantedBanner.height <= g_control_banner.bounds.size.height + 1.0,
+              @"Basic recovery feedback dynamic banner height wraps without clipping");
+        check(NSMaxY(g_control_banner.frame) <=
+              NSMinY(g_control_action_button.frame) + 0.5,
+              @"Basic recovery feedback banner does not overlap Resume Control");
+        check(!g_control_action_button.hidden &&
+              [g_control_action_button.title isEqualToString:@"Resume Control"],
+              @"Basic Resume Control remains visible with recovery feedback");
+        clot_pro_ui_set_service_feedback(CLOT_UI_FEEDBACK_RECOVERY, 1, "");
+        check(!g_control_banner.hidden &&
+              [g_control_banner.stringValue isEqualToString:defaultSuspended],
+              @"Basic ok clears recovery feedback back to default suspended banner");
+        clot_pro_ui_set_service_feedback(CLOT_UI_FEEDBACK_RECOVERY, 0,
+                                         recoveryFeedback.UTF8String);
+        check([g_control_banner.stringValue isEqualToString:recoveryFeedback],
+              @"Basic recovery feedback shown before observing transition");
+        clot_pro_ui_update_engine(CLOT_UI_MODE_OBSERVING, CLOT_UI_BACKEND_POWERUI, 15,
+                                  80, 80, 100, 75, 100, 0, 0,
+                                  CLOT_UI_HELPER_NOT_INSTALLED, 0, 0, 0, 0);
+        check(!g_control_banner.hidden &&
+              [g_control_banner.stringValue isEqualToString:@"Observing macOS Limit"],
+              @"Basic observing transition clears recovery feedback");
         clot_pro_ui_teardown();
 
         if (g_failures != 0) {

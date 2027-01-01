@@ -2026,7 +2026,13 @@ priv fn pro_handle_ui_action(action: i32, a: i32, b: i32, c: i32) needs { PopSys
                     c"Newer charging event detected — recheck Battery Settings before resuming",
                 )
             } else {
-                if clear_rc == -11i32 {
+                if clear_rc == -12i32 {
+                    // Clear unlinked recovery.pending but the post-unlink fsync
+                    // and rollback recreation both failed, so the marker is
+                    // missing on disk. Re-arm durable publication while staying
+                    // suspended so the next sync pass retries recovery_mark().
+                    rt_note_uncertain_write(raw)
+                } else if clear_rc == -11i32 {
                     // Clear's rollback restored recovery.pending on disk, but
                     // its durability sync failed; arm durability-only sync retry.
                     rt_note_recovery_marker_unsynced(raw)

@@ -3565,6 +3565,167 @@ static void test_recovery_restored_marker_durability_sync(const char *root) {
           "M2 absent after process A second clear");
 }
 
+static void test_acknowledgment_rollback_lost_rearms_publication(const char *root) {
+    char app[PATH_MAX];
+    CHECK(join_path(app, sizeof(app), root, "rollbacklost"),
+          "join rollbacklost");
+    clot_pro_storage_set_test_dir(app);
+    CHECK(clot_pro_recovery_mark() == 0, "rollback lost seeds M1 marker");
+    CHECK(clot_pro_recovery_state() == 1, "rollback lost observes M1 marker");
+    char marker[PATH_MAX];
+    CHECK(join_path(marker, sizeof(marker), app, "recovery.pending"),
+          "join rollback lost marker");
+    struct stat m1;
+    CHECK(stat(marker, &m1) == 0, "rollback lost M1 exists");
+
+    // Unlink succeeds, the post-unlink parent fsync fails, and rollback
+    // recreation also fails: the marker is missing on disk and clear must
+    // report ROLLBACK_LOST (-12) rather than an ordinary refusal.
+    clot_pro_storage_set_test_fail_dir_fsync(1);
+    clot_pro_storage_set_test_fail_restore_create(1);
+    int32_t clear_rc = clot_pro_recovery_clear();
+    clot_pro_storage_set_test_fail_dir_fsync(0);
+    clot_pro_storage_set_test_fail_restore_create(0);
+    CHECK(clear_rc == CLOT_PRO_STORAGE_ERR_ROLLBACK_LOST,
+          "failed acknowledgment rollback returns ROLLBACK_LOST (-12)");
+    CHECK(clear_rc == -12,
+          "ROLLBACK_LOST code keeps the documented -12 value");
+    CHECK(clot_pro_recovery_is_pending() == 0,
+          "rollback loss leaves recovery.pending absent");
+    struct stat gone;
+    CHECK(stat(marker, &gone) != 0 && errno == ENOENT,
+          "rollback loss marker is missing on disk");
+
+    // Surface retry calls recovery_mark(), recreating the marker and recording
+    // its identity while keeping recovery suspension latched.
+    CHECK(clot_pro_recovery_mark() == 0,
+          "surface publication retry recreates marker after -12");
+    CHECK(clot_pro_recovery_is_pending() == 1,
+          "retried publication restores recovery.pending");
+
+    // A restarted process still sees the recovered marker and can clear it.
+    int result[2];
+    CHECK(pipe(result) == 0, "create rollback lost child pipe");
+    pid_t pid = fork();
+    CHECK(pid >= 0, "fork rollback lost restart process");
+    if (pid == 0) {
+        (void)close(result[0]);
+        clot_pro_storage_set_test_dir(app);
+        int32_t observed = clot_pro_recovery_state();
+        int32_t child_clear = (observed == 1) ? clot_pro_recovery_clear() : -99;
+        int32_t outcome[2] = { observed, child_clear };
+        ssize_t wrote = write(result[1], outcome, sizeof(outcome));
+        (void)wrote;
+        (void)close(result[1]);
+        _exit(0);
+    }
+    (void)close(result[1]);
+    int32_t outcome[2] = { -1, -1 };
+    ssize_t got = read(result[0], outcome, sizeof(outcome));
+    (void)got;
+    (void)close(result[0]);
+    int status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
+          WEXITSTATUS(status) == 0,
+          "rollback lost restart process exited cleanly");
+    CHECK(outcome[0] == 1,
+          "restarted process observes recovered marker for restart protection");
+    CHECK(outcome[1] == 0,
+          "restarted process clears recovered marker cleanly");
+    CHECK(clot_pro_recovery_is_pending() == 0,
+          "recovered marker absent after restarted process clear");
+}
+
+static void test_sync_observed_dir_fstat_failure_preserves_retry(const char *root) {
+    char app[PATH_MAX];
+    CHECK(join_path(app, sizeof(app), root, "syncfstat"),
+          "join syncfstat");
+    clot_pro_storage_set_test_dir(app);
+    int32_t provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_ORDINARY, &provisional) == 0,
+          "sync fstat transaction begins");
+    clot_pro_storage_set_test_fail_dir_fsync(-1);
+    int32_t end_rc = clot_pro_recovery_end_tx(1, 0);
+    CHECK(end_rc == CLOT_PRO_STORAGE_ERR_UNSYNCED,
+          "sync fstat rollback returns UNSYNCED (-11)");
+    CHECK(clot_pro_recovery_is_pending() == 1,
+          "sync fstat restored marker present after -11");
+
+    clot_pro_storage_set_test_fail_dir_fstat(1);
+    int32_t sync_rc = clot_pro_recovery_sync_observed();
+    CHECK(sync_rc == -9,
+          "sync_observed returns -9 on dir fstat lookup failure (never 0)");
+    CHECK(sync_rc < 0,
+          "sync_observed dir fstat failure stays negative");
+
+    clot_pro_storage_set_test_fail_dir_fstat(0);
+    clot_pro_storage_set_test_fail_dir_fsync(0);
+    CHECK(clot_pro_recovery_sync_observed() == 0,
+          "sync_observed succeeds after fstat and fsync recover");
+    CHECK(clot_pro_recovery_is_pending() == 1,
+          "marker remains present after recovered durability sync");
+    CHECK(clot_pro_recovery_clear() == 0,
+          "marker clearable after recovered durability sync");
+    CHECK(clot_pro_recovery_is_pending() == 0,
+          "marker absent after recovered sync clear");
+
+    // A directory identity lookup failure in clear also fails closed with -9
+    // instead of treating the directory as a conflict (-30).
+    CHECK(clot_pro_recovery_mark() == 0, "clear fstat test marks marker");
+    CHECK(clot_pro_recovery_state() == 1, "clear fstat test observes marker");
+    clot_pro_storage_set_test_fail_dir_fstat(1);
+    CHECK(clot_pro_recovery_clear() == -9,
+          "clear returns -9 on dir fstat lookup failure (not -30)");
+    CHECK(clot_pro_recovery_is_pending() == 1,
+          "clear fstat lookup failure leaves marker present");
+    clot_pro_storage_set_test_fail_dir_fstat(0);
+    CHECK(clot_pro_recovery_clear() == 0,
+          "clear succeeds after dir fstat lookup recovers");
+    CHECK(clot_pro_recovery_is_pending() == 0,
+          "marker absent after recovered clear");
+}
+
+static void test_restored_marker_record_fstat_failure_returns_rollback_lost(
+    const char *root) {
+    char app[PATH_MAX];
+    CHECK(join_path(app, sizeof(app), root, "restorerecordfstat"),
+          "join restorerecordfstat");
+    clot_pro_storage_set_test_dir(app);
+    int32_t provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_ORDINARY, &provisional) == 0,
+          "record fstat transaction begins");
+    char marker[PATH_MAX];
+    CHECK(join_path(marker, sizeof(marker), app, "recovery.pending"),
+          "join record fstat marker");
+
+    // Rollback recreation creates a marker but cannot record its observed
+    // identity because the directory identity fstat fails. The caller must
+    // get ROLLBACK_LOST (-12), never RESTORED (-10) or UNSYNCED (-11).
+    clot_pro_storage_set_test_fail_dir_fsync(1);
+    clot_pro_storage_set_test_fail_dir_fstat(1);
+    int32_t end_rc = clot_pro_recovery_end_tx(1, 0);
+    clot_pro_storage_set_test_fail_dir_fsync(0);
+    clot_pro_storage_set_test_fail_dir_fstat(0);
+    CHECK(end_rc == CLOT_PRO_STORAGE_ERR_ROLLBACK_LOST,
+          "restored marker without recorded identity returns -12");
+    CHECK(end_rc != CLOT_PRO_STORAGE_ERR_RESTORED &&
+          end_rc != CLOT_PRO_STORAGE_ERR_UNSYNCED,
+          "unrecorded restored marker never reports -10 or -11");
+    CHECK(clot_pro_recovery_is_pending() == 1,
+          "unrecorded restored marker remains on disk");
+
+    // The failed transaction cleared the observation, so the next deliberate
+    // clear records the valid current marker and refuses with -30 first.
+    CHECK(clot_pro_recovery_clear() == CLOT_PRO_STORAGE_ERR_CONFLICT,
+          "clear after -12 observes unrecorded restored marker with -30");
+    CHECK(clot_pro_recovery_is_pending() == 1,
+          "restored marker preserved after observation conflict");
+    CHECK(clot_pro_recovery_clear() == 0,
+          "second deliberate clear removes restored marker");
+    CHECK(clot_pro_recovery_is_pending() == 0,
+          "restored marker absent after deliberate clear");
+}
+
 int main(void) {
     @autoreleasepool {
         const char *tmp = getenv("TMPDIR");
@@ -3604,6 +3765,9 @@ int main(void) {
         test_original_writer_does_not_resurrect_acknowledged_marker(root);
         test_fsync_rollback_restored_code_and_mark_preserves_identity(root);
         test_recovery_restored_marker_durability_sync(root);
+        test_acknowledgment_rollback_lost_rearms_publication(root);
+        test_sync_observed_dir_fstat_failure_preserves_retry(root);
+        test_restored_marker_record_fstat_failure_returns_rollback_lost(root);
         test_malformed_discharge_marker_adopt_fails_closed(root);
         test_storage_lock_hardening(root);
         test_history_existing_concurrent_race(root);

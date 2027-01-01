@@ -125,7 +125,11 @@ verified discharge release.
    discharge), Clot stays suspended and shows a banner telling you to recheck
    Battery Settings before resuming. If a restored marker could not verify its
    file or parent-directory durability sync, Clot retries only that durability
-   sync without republishing or replacing the marker. Acknowledging returns
+   sync without republishing or replacing the marker. If a failed
+   acknowledgment unlinks the marker and both the directory fsync and rollback
+   recreation fail, Clot remains suspended and re-arms marker publication on
+   the next sync pass so restart protection is restored before another
+   acknowledgment. Acknowledging returns
    Clot to observation-only mode and never writes, retries or restores a limit;
    a later explicit control action is
    required to resume writes. A pending Pro discharge-release obligation stays

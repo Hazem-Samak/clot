@@ -58,6 +58,11 @@
 // retry durability synchronization through clot_pro_recovery_sync_observed()
 // (never by calling clot_pro_recovery_mark()).
 #define CLOT_PRO_STORAGE_ERR_UNSYNCED (-11)
+// A recovery marker was unlinked, the post-unlink parent-directory fsync
+// failed, and rollback recreation also failed, so the marker is missing on
+// disk. Callers must re-arm publication through clot_pro_recovery_mark()
+// while keeping recovery suspension latched until the marker is restored.
+#define CLOT_PRO_STORAGE_ERR_ROLLBACK_LOST (-12)
 
 // Detailed read classifications (the popover uses the same numbering).
 #define CLOT_PRO_STORAGE_READ_MISSING (-20)
@@ -104,6 +109,19 @@ void clot_pro_storage_set_test_dir(const char *dir);
 //     until reset to 0.
 // Passing 0 restores normal fsync behavior.
 void clot_pro_storage_set_test_fail_dir_fsync(int32_t fail);
+
+// Test-only seam for deterministic directory-identity fstat failures in this
+// bridge (the directory identity lookup used by clear/sync/record):
+//   fail == 0: normal fstat behavior (succeeds).
+//   fail > 0: fail the next `fail` calls with EIO, decrementing on each call.
+//   fail < 0: persistent failure until reset to 0.
+void clot_pro_storage_set_test_fail_dir_fstat(int32_t fail);
+
+// Test-only seam for deterministic rollback marker-recreation failures:
+//   fail == 0: normal creation behavior.
+//   fail > 0: fail the next `fail` calls with EIO, decrementing on each call.
+//   fail < 0: persistent failure until reset to 0.
+void clot_pro_storage_set_test_fail_restore_create(int32_t fail);
 
 // Test-only seam: invoked inside the .storage.lock acquisition path right
 // after openat + metadata validation and before flock, letting offline tests
@@ -191,8 +209,12 @@ int32_t clot_pro_recovery_mark(void);
 // post-unlink parent fsync returns CLOT_PRO_STORAGE_ERR_RESTORED (-10); a
 // restored marker whose file or parent-directory fsync did not verify returns
 // CLOT_PRO_STORAGE_ERR_UNSYNCED (-11) so the caller retries durability through
-// clot_pro_recovery_sync_observed(). Missing app folder/marker returns 0
-// idempotently; any unsafe or invalid entry returns <0 and is left untouched.
+// clot_pro_recovery_sync_observed(); if rollback recreation fails after a
+// successful unlink and failed post-unlink fsync, the marker is missing and
+// CLOT_PRO_STORAGE_ERR_ROLLBACK_LOST (-12) is returned so the caller re-arms
+// publication through clot_pro_recovery_mark(). Missing app folder/marker
+// returns 0 idempotently; any unsafe or invalid entry returns <0 and is left
+// untouched.
 int32_t clot_pro_recovery_clear(void);
 
 // Retry durability synchronization for a recovery.pending marker this process
@@ -340,10 +362,12 @@ int32_t clot_pro_recovery_begin_tx(int32_t tx_mode, int32_t *out_provisional_dis
 // unlink refuses or the post-unlink fsync fails and the marker is verified
 // present/restored (recording its restored observed identity), end_tx returns
 // CLOT_PRO_STORAGE_ERR_RESTORED (-10) when both the restored marker's file
-// fsync and parent-directory fsync verified, or CLOT_PRO_STORAGE_ERR_UNSYNCED
+// fsync and parent-directory fsync verified, CLOT_PRO_STORAGE_ERR_UNSYNCED
 // (-11) when the marker exists on disk but durability sync still needs a retry
-// through clot_pro_recovery_sync_observed(); an unverified retention/restore
-// failure returns -9. A
+// through clot_pro_recovery_sync_observed(), or
+// CLOT_PRO_STORAGE_ERR_ROLLBACK_LOST (-12) when rollback recreation failed and
+// the marker is missing so the caller must re-arm publication through
+// clot_pro_recovery_mark(); an unverified retention failure returns -9. A
 // successful provisional-discharge retirement also releases the
 // process-lifetime .discharge.lock; otherwise that lock stays open while
 // discharge remains active. Always clears the in-process transaction state
