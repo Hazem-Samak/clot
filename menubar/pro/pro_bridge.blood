@@ -1088,6 +1088,7 @@ pub struct RuntimeState {
     pub schedule_sailing_enabled_override: Option<bool>,
     pub schedule_sailing_delta_override: Option<u8>,
     pub history: clot_pro.HistoryLog,
+    pub history_save_paused: bool,
     pub login_item_status: i32,
     pub login_item_pending: Option<bool>,
     pub notify_auth_status: i32,
@@ -1168,6 +1169,7 @@ pub fn runtime_new(
         schedule_sailing_enabled_override: .None,
         schedule_sailing_delta_override: .None,
         history: clot_pro.history_new(),
+        history_save_paused: false,
         login_item_status: 0i32,
         login_item_pending: .None,
         notify_auth_status: 0i32,
@@ -2530,7 +2532,7 @@ priv fn history_metric_or_unknown(value: i32) -> i32 {
     }
 }
 
-pub fn runtime_record_sample(
+pub fn runtime_record_sample_event(
     mut state: RuntimeState,
     now_s: u64,
     soc: i32,
@@ -2538,7 +2540,7 @@ pub fn runtime_record_sample(
     system_mw: i32,
     temp_centi_c: i32,
     external_power: bool,
-) {
+) -> bool {
     let mode = mode_code_for(state.last_mode, state.last_deferred)
     let sample = clot_pro.HistorySample {
         timestamp_s: now_s,
@@ -2549,7 +2551,72 @@ pub fn runtime_record_sample(
         mode_code: mode,
         external_power,
     }
-    clot_pro.history_record(mut state.history, sample)
+    clot_pro.history_record_event(mut state.history, sample)
+}
+
+pub fn runtime_record_sample(
+    mut state: RuntimeState,
+    now_s: u64,
+    soc: i32,
+    battery_mw: i32,
+    system_mw: i32,
+    temp_centi_c: i32,
+    external_power: bool,
+) {
+    let _ = runtime_record_sample_event(
+        mut state,
+        now_s,
+        soc,
+        battery_mw,
+        system_mw,
+        temp_centi_c,
+        external_power,
+    )
+}
+
+pub fn runtime_set_history(mut state: RuntimeState, log: clot_pro.HistoryLog) {
+    state.history = log.clone()
+}
+
+pub fn runtime_history_encode(state: RuntimeState) -> Vec<u8> {
+    clot_pro.history_encode(state.history)
+}
+
+pub fn runtime_history_save_paused(state: RuntimeState) -> bool {
+    state.history_save_paused
+}
+
+pub fn runtime_pause_history_save(mut state: RuntimeState) {
+    state.history_save_paused = true
+}
+
+pub fn runtime_resume_history_save(mut state: RuntimeState) {
+    state.history_save_paused = false
+}
+
+/// Restart-surviving recovery initialization: a pending marker latches the
+/// uncertain-write suspension before any charging step runs so no write can be
+/// issued until the user explicitly acknowledges recovery.
+pub fn runtime_restore_recovery_latch(mut state: RuntimeState) {
+    state.engine.control_authorized = true
+    state.engine.writes_suspended_uncertain = true
+    state.pending_intent = .None
+    state.pending_resolution = .None
+    state.last_write = .None
+    state.last_write_ok = false
+    state.last_deferred = .Some(clot_engine.DeferredReason.UncertainWriteRecovery)
+}
+
+pub fn runtime_recovery_latched(state: RuntimeState) -> bool {
+    state.engine.writes_suspended_uncertain || state.engine.mismatch_storm_suspended
+}
+
+/// Fail-closed recovery acknowledgment: only applies AcknowledgeRecovery when
+/// clearing the persisted marker succeeded. Returns true when applied.
+pub fn runtime_acknowledge_recovery(mut state: RuntimeState, cleared: bool) -> bool {
+    if !cleared { return false }
+    runtime_apply_action(mut state, UiAction.AcknowledgeRecovery, 0u64)
+    true
 }
 
 pub fn runtime_history_summary_telemetry(

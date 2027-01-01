@@ -1,0 +1,101 @@
+#ifndef CLOT_PRO_STORAGE_H
+#define CLOT_PRO_STORAGE_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+// Hardened local storage for Clot Basic / Clot Pro.
+//
+// Two small per-user files live in one private app directory under
+// ~/Library/Application Support/<safe-bundle-id>/ (fallback
+// local.clot.menubar.basic or local.clot.menubar.pro):
+//
+//   history.bin        persisted rolling telemetry history (Blood codec owns
+//                      the byte format; this bridge only does safe POSIX I/O)
+//   recovery.pending   zero-byte restart-surviving recovery marker
+//
+// The directory is created 0700 (existing directories are never chmod'ed) and
+// opened with O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW. Leaves are
+// opened relative to that directory with O_NOFOLLOW and regular-file checks.
+// No network, hardware, helper, keychain or privileged API is used here.
+
+#define CLOT_PRO_STORAGE_OK 0
+#define CLOT_PRO_STORAGE_ERR_ARGUMENT (-1)
+#define CLOT_PRO_STORAGE_ERR_TOO_LARGE (-2)
+#define CLOT_PRO_STORAGE_ERR_OPEN (-3)
+#define CLOT_PRO_STORAGE_ERR_NOT_REGULAR (-4)
+#define CLOT_PRO_STORAGE_ERR_READ (-5)
+#define CLOT_PRO_STORAGE_ERR_DIRECTORY (-6)
+#define CLOT_PRO_STORAGE_ERR_WRITE (-7)
+#define CLOT_PRO_STORAGE_ERR_RENAME (-8)
+#define CLOT_PRO_STORAGE_ERR_CLEAR (-9)
+
+// Detailed read classifications (the popover uses the same numbering).
+#define CLOT_PRO_STORAGE_READ_MISSING (-20)
+#define CLOT_PRO_STORAGE_READ_UNREADABLE (-21)
+#define CLOT_PRO_STORAGE_READ_SYMLINK (-22)
+
+// Checked save refusal when the on-disk entry no longer matches the in-process
+// baseline (changed, replaced, removed, hard-linked, or unexpected entry).
+#define CLOT_PRO_STORAGE_ERR_CONFLICT (-30)
+
+// Test-only seam: when dir is an absolute path, all storage resolves directly
+// under that directory (history.bin and recovery.pending live inside it) so
+// offline tests never touch the real Application Support directory. Passing
+// NULL or an empty string restores normal Application Support resolution.
+void clot_pro_storage_set_test_dir(const char *dir);
+
+// Returns "<app-dir>/history.bin" in a static buffer valid until process exit
+// or the next clot_pro_storage_set_test_dir call. Returns "" (never NULL) when
+// no path can be built. Never creates directories or files.
+const char *clot_pro_storage_history_path(void);
+
+// Safe bounded read of a regular non-symlink history entry. Returns the byte
+// count (0..cap) on success, or a negative code:
+//   -1 invalid argument, -2 oversize, -4 not regular, -5 read/fstat/close
+//   failure or metadata changed during the read,
+//   -20 missing entry/app folder, -21 unreadable/open failure,
+//   -22 symlink at the leaf or app-directory component.
+// On success (including 0 bytes) the in-process metadata baseline is recorded.
+// A missing read records the tracked path as expected absent; other failures
+// retain any previous baseline.
+int64_t clot_pro_history_read_detailed(const char *path, uint8_t *out, size_t cap);
+
+// Atomically replaces path with len bytes only when the on-disk entry still
+// matches the tracked metadata baseline from the last read/save/clear. Returns
+// 0 on success or a negative code; -30 means the destination or parent changed
+// externally (destination untouched, baseline retained). Missing parent
+// directories are created 0700 only when the baseline was expected-absent.
+// Existing directories are never chmod'ed. Writes a private 0600 sibling temp
+// file (O_EXCL|O_NOFOLLOW), fsyncs it, closes checked, publishes atomically,
+// fsyncs the parent, and records the published metadata identity.
+int64_t clot_pro_history_save_checked(const char *path, const uint8_t *bytes, size_t len);
+
+// Safely unlinks history.bin relative to the O_DIRECTORY | O_NOFOLLOW app
+// folder and resets tracking to expected-absent so subsequent checked saves
+// work cleanly. Missing entries/folders return 0 idempotently. A symlinked app
+// folder or a non-ENOENT unlink failure returns -9 and keeps prior tracking.
+int64_t clot_pro_history_clear(const char *path);
+
+// UTC wall-clock Unix epoch seconds, or 0 when the clock is unavailable.
+int64_t clot_pro_wall_clock_s(void);
+
+// Restart-surviving recovery marker (zero-byte regular 0600 non-symlink file).
+//
+// clot_pro_recovery_is_pending fails closed: returns 1 when the marker exists
+// or on any error other than a positively missing app folder/marker; returns 0
+// only when the marker is positively absent.
+int32_t clot_pro_recovery_is_pending(void);
+
+// Atomically creates or verifies the zero-byte regular 0600 non-symlink marker
+// and fsyncs the parent directory. An existing entry is accepted only when it
+// already has those exact properties. Returns 0 on success, <0 on failure.
+int32_t clot_pro_recovery_mark(void);
+
+// Verifies the marker is a zero-byte regular 0600 non-symlink single-linked
+// file owned by the app directory owner, unlinks it and fsyncs the parent.
+// Missing app folder/marker returns 0 idempotently; any unsafe or invalid
+// entry returns <0 and is left untouched.
+int32_t clot_pro_recovery_clear(void);
+
+#endif

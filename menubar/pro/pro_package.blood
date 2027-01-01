@@ -109,6 +109,7 @@ Package {
 
             // Run-loop source, timers and libc allocation.
             "IOPSNotificationCreateRunLoopSource",
+            "IOPSCopyExternalPowerAdapterDetails",
             "CFRunLoopGetMain",
             "CFRunLoopAddSource",
             "CFRunLoopContainsSource",
@@ -171,6 +172,7 @@ Package {
             "clot_pro_ui_close_popover",
             "clot_pro_ui_open_settings",
             "clot_pro_ui_update_telemetry",
+            "clot_pro_ui_update_telemetry_details",
             "clot_pro_ui_update_engine",
             "clot_pro_ui_update_settings",
             "clot_pro_ui_update_schedule",
@@ -194,6 +196,14 @@ Package {
             "clot_notify_request_auth",
             "clot_notify_post",
             "clot_export_history_csv",
+            "clot_pro_storage_history_path",
+            "clot_pro_history_read_detailed",
+            "clot_pro_history_save_checked",
+            "clot_pro_history_clear",
+            "clot_pro_wall_clock_s",
+            "clot_pro_recovery_is_pending",
+            "clot_pro_recovery_mark",
+            "clot_pro_recovery_clear",
             "clot_pro_defaults_get_int",
             "clot_pro_defaults_set_int",
             "clot_pro_local_clock",
@@ -229,7 +239,7 @@ Package {
             "clot_pro_client_reconnect",
         ]
         macos: Link {
-            c_sources: ["bridge/clot_powerui.m", "bridge/clot_pro_client.m", "pro_services.m", "pro_ui.m", "power_assertion.m"]
+            c_sources: ["bridge/clot_powerui.m", "bridge/clot_pro_client.m", "pro_storage.m", "pro_services.m", "pro_ui.m", "power_assertion.m"]
             c_flags: ["-fobjc-arc"]
             frameworks: ["AppKit", "Foundation", "IOKit", "CoreFoundation", "ServiceManagement", "UserNotifications", "UniformTypeIdentifiers"]
         }

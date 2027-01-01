@@ -4729,3 +4729,128 @@ test "R2 failed login item request reconciles saved switch to OS status" {
     assert other.settings_dirty
     assert runtime_preferences_v2_telemetry(other).login_item_status == 1i32
 }
+
+test "history restore save pause and wall-clock buckets" {
+    let settings = clot_pro.pro_settings_default()
+    let state = test_runtime_pro(settings)
+
+    // Timestamps are UTC wall-clock epoch seconds, not monotonic boot time.
+    assert runtime_record_sample_event(
+        mut state, 1_700_000_100u64, 70i32, 12000i32, 5000i32, 3100i32, true)
+    assert state.history.samples.len() == 1u64
+    assert state.history.samples[0u64].timestamp_s == 1_700_000_100u64
+    assert state.history.samples[0u64].soc == 70i32
+
+    // Same-bucket replacement reports false; a new bucket reports true.
+    assert !runtime_record_sample_event(
+        mut state, 1_700_000_150u64, 71i32, 12000i32, 5000i32, 3100i32, true)
+    assert state.history.samples.len() == 1u64
+    assert state.history.samples[0u64].soc == 71i32
+    assert runtime_record_sample_event(
+        mut state, 1_700_000_400u64, 72i32, 12000i32, 5000i32, 3100i32, true)
+    assert state.history.samples.len() == 2u64
+    assert !runtime_record_sample_event(
+        mut state, 1_700_000_700u64, -1i32, 12000i32, 5000i32, 3100i32, true)
+    assert state.history.samples.len() == 2u64
+
+    let encoded = runtime_history_encode(state)
+    assert encoded.len() > clot_pro.HISTORY_STORE_HEADER_BYTES
+    let decoded = match clot_pro.history_decode(encoded.view_of()) {
+        .Some(log) => log,
+        .None => { assert false; return },
+    }
+    assert decoded.samples.len() == 2u64
+    assert decoded.samples[1u64].timestamp_s == 1_700_000_400u64
+    assert decoded.samples[1u64].soc == 72i32
+
+    // Restored history replaces the in-memory log.
+    let restored = clot_pro.history_new()
+    restored.samples.push(clot_pro.HistorySample {
+        timestamp_s: 1_700_000_100u64,
+        soc: 55i32,
+        battery_mw: 1000i32,
+        system_mw: 5000i32,
+        temp_centi_c: 3000i32,
+        mode_code: 1i32,
+        external_power: true,
+    })
+    runtime_set_history(mut state, restored)
+    assert state.history.samples.len() == 1u64
+    assert state.history.samples[0u64].soc == 55i32
+
+    assert !runtime_history_save_paused(state)
+    runtime_pause_history_save(mut state)
+    assert runtime_history_save_paused(state)
+    runtime_resume_history_save(mut state)
+    assert !runtime_history_save_paused(state)
+
+    runtime_apply_action(mut state, UiAction.ClearHistory, 0u64)
+    assert state.history.samples.len() == 0u64
+}
+
+test "restart recovery latch blocks writes and acknowledgment fails closed" {
+    let settings = clot_pro.pro_settings_default()
+    let state = runtime_new(
+        clot_engine.Edition.Pro,
+        test_pro_caps(),
+        settings,
+        test_no_rules(),
+        HELPER_ENABLED,
+    )
+    assert !runtime_writes_allowed(state)
+    runtime_restore_recovery_latch(mut state)
+    assert state.engine.control_authorized
+    assert state.engine.writes_suspended_uncertain
+    assert state.last_deferred == .Some(clot_engine.DeferredReason.UncertainWriteRecovery)
+    assert runtime_recovery_latched(state)
+    assert !runtime_writes_allowed(state)
+
+    // No charging write may be emitted while the latch is active.
+    let blocked = runtime_step(
+        mut state,
+        test_charging_obs(100u64, 70u8),
+        test_clock(100u64, 0u8, 0u16),
+    )
+    assert blocked.pending.is_none()
+    assert !runtime_writes_allowed(state)
+    assert state.last_deferred == .Some(clot_engine.DeferredReason.UncertainWriteRecovery)
+
+    // A failed marker clear must never release the suspension.
+    assert !runtime_acknowledge_recovery(mut state, false)
+    assert state.engine.writes_suspended_uncertain
+    assert state.pending_event == clot_engine.EngineEvent.None
+    assert !runtime_writes_allowed(state)
+    let still_blocked = runtime_step(
+        mut state,
+        test_charging_obs(110u64, 70u8),
+        test_clock(110u64, 0u8, 0u16),
+    )
+    assert still_blocked.pending.is_none()
+
+    // Successful clear allows acknowledgment and resumes normal writes.
+    assert runtime_acknowledge_recovery(mut state, true)
+    assert state.pending_event == clot_engine.EngineEvent.AcknowledgeRecovery
+    let resumed = runtime_step(
+        mut state,
+        test_charging_obs(120u64, 70u8),
+        test_clock(120u64, 0u8, 0u16),
+    )
+    assert runtime_writes_allowed(state)
+    assert !state.engine.writes_suspended_uncertain
+    assert resumed.pending.is_some()
+
+    // Mismatch-storm suspension follows the same fail-closed acknowledgment.
+    let storm_state = test_runtime_pro(settings)
+    storm_state.engine.mismatch_storm_suspended = true
+    assert runtime_recovery_latched(storm_state)
+    assert !runtime_acknowledge_recovery(mut storm_state, false)
+    assert storm_state.engine.mismatch_storm_suspended
+    assert runtime_acknowledge_recovery(mut storm_state, true)
+    let _ = runtime_step(
+        mut storm_state,
+        test_obs(200u64, 70u8),
+        test_clock(200u64, 0u8, 0u16),
+    )
+    assert !storm_state.engine.mismatch_storm_suspended
+    assert runtime_writes_allowed(storm_state)
+}

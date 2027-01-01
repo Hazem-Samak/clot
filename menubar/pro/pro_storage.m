@@ -1,0 +1,754 @@
+// Hardened local storage bridge for Clot Basic / Clot Pro.
+//
+// POSIX file I/O only (Foundation is used solely to locate Application Support
+// and the main bundle identifier). No network, hardware, helper, keychain or
+// privileged API is used. The file is ARC-safe: no Objective-C object outlives
+// a local scope.
+
+#import <Foundation/Foundation.h>
+
+#include "pro_storage.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/stdio.h>
+#include <sys/types.h>
+#include <time.h>
+#include <unistd.h>
+
+// Upper bound for a single saved history payload (the Blood codec's valid
+// store is far smaller; this only refuses absurd FFI lengths).
+#define CLOT_PRO_STORAGE_MAX_SAVE_BYTES ((size_t)1024u * 1024u)
+
+// Upper bound for creating the temporary sibling before giving up.
+#define CLOT_PRO_STORAGE_TEMP_ATTEMPTS 32u
+
+// Keep temporary names short so the full path stays below PATH_MAX even when a
+// symlinked ancestor such as /var -> /private/var expands the kernel path.
+#define CLOT_PRO_STORAGE_TEMP_BASENAME_MAX 64u
+
+static const char kHistoryName[] = "history.bin";
+static const char kRecoveryName[] = "recovery.pending";
+
+// Optional test seam (absolute path). When set, the app directory is exactly
+// this directory; otherwise it is resolved once under Application Support.
+static char g_test_dir[PATH_MAX];
+static bool g_test_dir_set = false;
+
+static char g_history_path[PATH_MAX];
+static bool g_history_path_resolved = false;
+
+// Single main-thread-only in-process metadata baseline for history.bin.
+typedef struct {
+    bool present;
+    struct stat identity;
+} StorageBaseline;
+
+typedef struct {
+    bool tracked;
+    char path[PATH_MAX];
+    StorageBaseline baseline;
+} StorageTrackedEntry;
+
+static StorageTrackedEntry g_tracked;
+
+typedef struct {
+    char parent[PATH_MAX];
+    char base[PATH_MAX];
+    size_t parentLength;
+    size_t baseLength;
+    size_t prefixLength;
+} StorageDestination;
+
+static size_t storage_bounded_length(const char *text) {
+    size_t length = 0;
+    while (length < PATH_MAX && text[length] != '\0') length++;
+    return length;
+}
+
+static void storage_copy_identity(struct stat *out, const struct stat *status) {
+    memset(out, 0, sizeof(*out));
+    out->st_dev = status->st_dev;
+    out->st_ino = status->st_ino;
+    out->st_mode = status->st_mode;
+    out->st_nlink = status->st_nlink;
+    out->st_uid = status->st_uid;
+    out->st_gid = status->st_gid;
+    out->st_size = status->st_size;
+    out->st_mtimespec = status->st_mtimespec;
+}
+
+static bool storage_identity_matches(const struct stat *expected, const struct stat *actual) {
+    if (expected == NULL || actual == NULL) return false;
+    if (!S_ISREG(expected->st_mode) || !S_ISREG(actual->st_mode)) return false;
+    return expected->st_dev == actual->st_dev &&
+        expected->st_ino == actual->st_ino &&
+        expected->st_mode == actual->st_mode &&
+        expected->st_nlink == actual->st_nlink &&
+        expected->st_uid == actual->st_uid &&
+        expected->st_gid == actual->st_gid &&
+        expected->st_size == actual->st_size &&
+        expected->st_mtimespec.tv_sec == actual->st_mtimespec.tv_sec &&
+        expected->st_mtimespec.tv_nsec == actual->st_mtimespec.tv_nsec;
+}
+
+static bool storage_path_valid(const char *path) {
+    return path != NULL && path[0] != '\0' &&
+        storage_bounded_length(path) < PATH_MAX;
+}
+
+static void storage_track_reset(void) {
+    memset(&g_tracked, 0, sizeof(g_tracked));
+}
+
+static void storage_track_set_missing(const char *path) {
+    if (!storage_path_valid(path)) return;
+    size_t length = strlen(path);
+    memset(&g_tracked, 0, sizeof(g_tracked));
+    g_tracked.tracked = true;
+    memcpy(g_tracked.path, path, length + 1);
+}
+
+static void storage_track_set_present(const char *path, const struct stat *status) {
+    if (!storage_path_valid(path) || status == NULL) return;
+    size_t length = strlen(path);
+    memset(&g_tracked, 0, sizeof(g_tracked));
+    g_tracked.tracked = true;
+    memcpy(g_tracked.path, path, length + 1);
+    g_tracked.baseline.present = true;
+    storage_copy_identity(&g_tracked.baseline.identity, status);
+}
+
+static StorageTrackedEntry *storage_track_lookup(const char *path) {
+    if (!storage_path_valid(path) || !g_tracked.tracked ||
+        strcmp(g_tracked.path, path) != 0) {
+        return NULL;
+    }
+    return &g_tracked;
+}
+
+static bool storage_split_path(const char *path, size_t pathLength,
+                               char *parent, size_t parentCapacity,
+                               char *base, size_t baseCapacity) {
+    if (path == NULL || pathLength == 0 || pathLength >= PATH_MAX) return false;
+    if (path[pathLength - 1] == '/') return false;
+    size_t prefixLength = pathLength;
+    while (prefixLength > 0 && path[prefixLength - 1] != '/') prefixLength--;
+    size_t baseLength = pathLength - prefixLength;
+    if (baseLength == 0 || baseLength >= baseCapacity) return false;
+    memcpy(base, path + prefixLength, baseLength);
+    base[baseLength] = '\0';
+
+    if (prefixLength == 0) {
+        if (parentCapacity < 2) return false;
+        parent[0] = '.';
+        parent[1] = '\0';
+    } else {
+        size_t parentLength = prefixLength;
+        while (parentLength > 1 && path[parentLength - 1] == '/') parentLength--;
+        if (parentLength >= parentCapacity) return false;
+        memcpy(parent, path, parentLength);
+        parent[parentLength] = '\0';
+    }
+    return true;
+}
+
+static bool storage_bundle_identifier_safe(NSString *identifier) {
+    if (identifier == nil) return false;
+    NSUInteger length = identifier.length;
+    if (length == 0 || length > (NSUInteger)255) return false;
+    if ([identifier hasPrefix:@"."]) return false;
+    for (NSUInteger index = 0; index < length; index++) {
+        unichar character = [identifier characterAtIndex:index];
+        bool allowed = (character >= 'A' && character <= 'Z') ||
+                       (character >= 'a' && character <= 'z') ||
+                       (character >= '0' && character <= '9') ||
+                       character == '.' || character == '-' || character == '_';
+        if (!allowed) return false;
+    }
+    return true;
+}
+
+static bool storage_resolve_app_dir(char *out, size_t cap) {
+    if (out == NULL || cap < 2) return false;
+    out[0] = '\0';
+
+    if (g_test_dir_set) {
+        size_t length = strlen(g_test_dir);
+        if (length == 0 || length >= cap) return false;
+        memcpy(out, g_test_dir, length + 1);
+        return true;
+    }
+
+    @autoreleasepool {
+        NSArray<NSString *> *directories = NSSearchPathForDirectoriesInDomains(
+            NSApplicationSupportDirectory, NSUserDomainMask, YES);
+        NSString *support = directories.firstObject;
+        if (support.length == 0) return false;
+
+        NSBundle *bundle = [NSBundle mainBundle];
+        NSString *identifier = bundle.bundleIdentifier;
+        if (!storage_bundle_identifier_safe(identifier)) {
+            bool is_pro = identifier != nil && [identifier hasSuffix:@".pro"];
+            if (!is_pro) {
+                id display = bundle.infoDictionary[@"CFBundleDisplayName"];
+                if ([display isKindOfClass:[NSString class]] &&
+                    [(NSString *)display localizedCaseInsensitiveContainsString:@"pro"]) {
+                    is_pro = true;
+                }
+            }
+            identifier = is_pro ? @"local.clot.menubar.pro" : @"local.clot.menubar.basic";
+        }
+
+        NSString *folder = [support stringByAppendingPathComponent:identifier];
+        const char *representation = folder.fileSystemRepresentation;
+        if (representation == NULL) return false;
+        size_t length = storage_bounded_length(representation);
+        if (length == 0 || length >= cap) return false;
+        memcpy(out, representation, length + 1);
+        return true;
+    }
+}
+
+void clot_pro_storage_set_test_dir(const char *dir) {
+    g_history_path_resolved = false;
+    g_history_path[0] = '\0';
+    storage_track_reset();
+    if (dir == NULL || dir[0] != '/') {
+        g_test_dir_set = false;
+        g_test_dir[0] = '\0';
+        return;
+    }
+    size_t length = storage_bounded_length(dir);
+    if (length <= 1 || length >= sizeof(g_test_dir)) {
+        g_test_dir_set = false;
+        g_test_dir[0] = '\0';
+        return;
+    }
+    size_t trimmed = length;
+    while (trimmed > 1 && dir[trimmed - 1] == '/') trimmed--;
+    if (trimmed >= sizeof(g_test_dir)) {
+        g_test_dir_set = false;
+        g_test_dir[0] = '\0';
+        return;
+    }
+    memcpy(g_test_dir, dir, trimmed);
+    g_test_dir[trimmed] = '\0';
+    g_test_dir_set = true;
+}
+
+const char *clot_pro_storage_history_path(void) {
+    if (g_history_path_resolved) return g_history_path;
+    g_history_path[0] = '\0';
+
+    char appdir[PATH_MAX];
+    if (storage_resolve_app_dir(appdir, sizeof(appdir))) {
+        size_t applen = strlen(appdir);
+        size_t namelen = sizeof(kHistoryName) - 1u;
+        if (applen + 1u + namelen < sizeof(g_history_path)) {
+            memcpy(g_history_path, appdir, applen);
+            g_history_path[applen] = '/';
+            memcpy(g_history_path + applen + 1u, kHistoryName, namelen + 1u);
+        }
+    }
+    g_history_path_resolved = true;
+    return g_history_path;
+}
+
+// Create dir (and any missing parents) with mode 0700. Existing directories
+// are accepted as-is and never chmod'ed; the caller immediately opens the final
+// directory with O_NOFOLLOW so a symlinked app folder is still refused.
+static int64_t storage_ensure_directory(char *dir) {
+    struct stat status;
+    if (stat(dir, &status) == 0) {
+        return S_ISDIR(status.st_mode) ? CLOT_PRO_STORAGE_OK : CLOT_PRO_STORAGE_ERR_DIRECTORY;
+    }
+    if (errno != ENOENT) return CLOT_PRO_STORAGE_ERR_DIRECTORY;
+
+    size_t length = strlen(dir);
+    for (size_t index = 1; index <= length; index++) {
+        if (index < length && dir[index] != '/') continue;
+        char saved = dir[index];
+        dir[index] = '\0';
+        if (dir[0] != '\0') {
+            if (mkdir(dir, 0700) == 0) {
+                (void)chmod(dir, 0700);
+            } else if (errno == EEXIST) {
+                struct stat existing;
+                if (stat(dir, &existing) != 0 || !S_ISDIR(existing.st_mode)) {
+                    dir[index] = saved;
+                    return CLOT_PRO_STORAGE_ERR_DIRECTORY;
+                }
+            } else {
+                dir[index] = saved;
+                return CLOT_PRO_STORAGE_ERR_DIRECTORY;
+            }
+        }
+        dir[index] = saved;
+        while (index + 1 < length && dir[index + 1] == '/') index++;
+    }
+
+    if (stat(dir, &status) != 0 || !S_ISDIR(status.st_mode)) {
+        return CLOT_PRO_STORAGE_ERR_DIRECTORY;
+    }
+    return CLOT_PRO_STORAGE_OK;
+}
+
+static int storage_open_parent_directory(const char *parent) {
+    return open(parent, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+}
+
+static int storage_open_app_directory(const char *appdir, bool create) {
+    if (create) {
+        char copy[PATH_MAX];
+        size_t length = strlen(appdir);
+        if (length == 0 || length >= sizeof(copy)) return -1;
+        memcpy(copy, appdir, length + 1);
+        if (storage_ensure_directory(copy) != CLOT_PRO_STORAGE_OK) return -1;
+    }
+    return open(appdir, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+}
+
+static int64_t storage_verify_baseline(int parentfd, const char *base,
+                                       const StorageBaseline *expected) {
+    if (parentfd < 0 || base == NULL || expected == NULL) {
+        return CLOT_PRO_STORAGE_ERR_CONFLICT;
+    }
+    struct stat current;
+    if (fstatat(parentfd, base, &current, AT_SYMLINK_NOFOLLOW) != 0) {
+        if (errno != ENOENT) return CLOT_PRO_STORAGE_ERR_READ;
+        return expected->present ? CLOT_PRO_STORAGE_ERR_CONFLICT : CLOT_PRO_STORAGE_OK;
+    }
+    if (!expected->present) return CLOT_PRO_STORAGE_ERR_CONFLICT;
+    if (!storage_identity_matches(&expected->identity, &current)) {
+        return CLOT_PRO_STORAGE_ERR_CONFLICT;
+    }
+    return CLOT_PRO_STORAGE_OK;
+}
+
+static int64_t storage_read_detailed_impl(const char *path, uint8_t *out, size_t cap,
+                                          struct stat *outStatus) {
+    if (outStatus != NULL) memset(outStatus, 0, sizeof(*outStatus));
+    if (path == NULL || path[0] == '\0' || out == NULL || cap == 0) {
+        return CLOT_PRO_STORAGE_ERR_ARGUMENT;
+    }
+    size_t pathLength = storage_bounded_length(path);
+    if (pathLength >= PATH_MAX) return CLOT_PRO_STORAGE_ERR_ARGUMENT;
+
+    char parent[PATH_MAX];
+    char base[PATH_MAX];
+    if (!storage_split_path(path, pathLength, parent, sizeof(parent), base, sizeof(base))) {
+        return CLOT_PRO_STORAGE_READ_UNREADABLE;
+    }
+
+    int parentfd = storage_open_parent_directory(parent);
+    if (parentfd < 0) {
+        int parentError = errno;
+        if (parentError == ENOENT) return CLOT_PRO_STORAGE_READ_MISSING;
+        if (parentError == ELOOP) return CLOT_PRO_STORAGE_READ_SYMLINK;
+        struct stat parentLink;
+        if (lstat(parent, &parentLink) == 0 && S_ISLNK(parentLink.st_mode)) {
+            return CLOT_PRO_STORAGE_READ_SYMLINK;
+        }
+        return CLOT_PRO_STORAGE_READ_UNREADABLE;
+    }
+
+    int fd = openat(parentfd, base, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    int leafError = errno;
+    (void)close(parentfd);
+    if (fd < 0) {
+        if (leafError == ENOENT) return CLOT_PRO_STORAGE_READ_MISSING;
+        if (leafError == ELOOP) return CLOT_PRO_STORAGE_READ_SYMLINK;
+        return CLOT_PRO_STORAGE_READ_UNREADABLE;
+    }
+
+    int64_t result = CLOT_PRO_STORAGE_ERR_READ;
+    struct stat before;
+    struct stat after;
+    size_t wanted = 0;
+    size_t received = 0;
+
+    if (fstat(fd, &before) != 0) goto done;
+    if (!S_ISREG(before.st_mode)) {
+        result = CLOT_PRO_STORAGE_ERR_NOT_REGULAR;
+        goto done;
+    }
+    if (before.st_size < 0 || (uint64_t)before.st_size > (uint64_t)cap ||
+        (uint64_t)before.st_size > (uint64_t)INT64_MAX) {
+        result = CLOT_PRO_STORAGE_ERR_TOO_LARGE;
+        goto done;
+    }
+
+    wanted = (size_t)before.st_size;
+    while (received < wanted) {
+        ssize_t count = read(fd, out + received, wanted - received);
+        if (count < 0) {
+            if (errno == EINTR) continue;
+            goto done;
+        }
+        if (count == 0) goto done;
+        received += (size_t)count;
+    }
+
+    if (fstat(fd, &after) != 0) goto done;
+    if (!storage_identity_matches(&before, &after)) goto done;
+    result = (int64_t)received;
+    if (outStatus != NULL) *outStatus = after;
+
+done:
+    if (close(fd) != 0 && result >= 0) result = CLOT_PRO_STORAGE_ERR_READ;
+    return result;
+}
+
+int64_t clot_pro_history_read_detailed(const char *path, uint8_t *out, size_t cap) {
+    struct stat status;
+    memset(&status, 0, sizeof(status));
+    int64_t result = storage_read_detailed_impl(path, out, cap, &status);
+    if (result >= 0) {
+        storage_track_set_present(path, &status);
+    } else if (result == CLOT_PRO_STORAGE_READ_MISSING) {
+        storage_track_set_missing(path);
+    }
+    return result;
+}
+
+static int64_t storage_validate_destination(const char *path, const uint8_t *bytes,
+                                            size_t len, StorageDestination *out) {
+    if (out == NULL) return CLOT_PRO_STORAGE_ERR_ARGUMENT;
+    if (path == NULL || path[0] == '\0') return CLOT_PRO_STORAGE_ERR_ARGUMENT;
+    size_t pathLength = storage_bounded_length(path);
+    if (pathLength >= PATH_MAX) return CLOT_PRO_STORAGE_ERR_ARGUMENT;
+    if (len > CLOT_PRO_STORAGE_MAX_SAVE_BYTES) return CLOT_PRO_STORAGE_ERR_ARGUMENT;
+    if (len > 0 && bytes == NULL) return CLOT_PRO_STORAGE_ERR_ARGUMENT;
+    if (path[pathLength - 1] == '/') return CLOT_PRO_STORAGE_ERR_ARGUMENT;
+    if (!storage_split_path(path, pathLength, out->parent, sizeof(out->parent),
+                            out->base, sizeof(out->base))) {
+        return CLOT_PRO_STORAGE_ERR_ARGUMENT;
+    }
+    out->baseLength = strlen(out->base);
+    if ((out->baseLength == 1 && out->base[0] == '.') ||
+        (out->baseLength == 2 && out->base[0] == '.' && out->base[1] == '.')) {
+        return CLOT_PRO_STORAGE_ERR_ARGUMENT;
+    }
+    out->parentLength = strlen(out->parent);
+    out->prefixLength = pathLength - out->baseLength;
+    return CLOT_PRO_STORAGE_OK;
+}
+
+static bool storage_build_temp_name(char *out, size_t outCap, size_t prefixLength,
+                                    const char *base, size_t baseLength, uint64_t nonce) {
+    char suffix[64];
+    int suffixLength = snprintf(suffix, sizeof(suffix), ".tmp.%ld.%016llx",
+                                (long)getpid(), (unsigned long long)nonce);
+    if (suffixLength <= 0 || (size_t)suffixLength >= sizeof(suffix)) return false;
+    if (prefixLength >= PATH_MAX) return false;
+
+    size_t room = (size_t)PATH_MAX - prefixLength - 1u;
+    if (room > (size_t)NAME_MAX) room = (size_t)NAME_MAX;
+    if (room < 1u + 1u + (size_t)suffixLength) return false;
+    size_t baseBytes = room - 1u - (size_t)suffixLength;
+    if (baseBytes > baseLength) baseBytes = baseLength;
+    if (baseBytes > CLOT_PRO_STORAGE_TEMP_BASENAME_MAX) {
+        baseBytes = CLOT_PRO_STORAGE_TEMP_BASENAME_MAX;
+    }
+    if (baseBytes == 0) return false;
+
+    size_t nameLength = 1u + baseBytes + (size_t)suffixLength;
+    if (nameLength >= outCap) return false;
+    out[0] = '.';
+    memcpy(out + 1, base, baseBytes);
+    memcpy(out + 1 + baseBytes, suffix, (size_t)suffixLength);
+    out[nameLength] = '\0';
+    return true;
+}
+
+static int64_t storage_publish_bytes(int parentfd, const char *path, size_t prefixLength,
+                                     const char *base, size_t baseLength,
+                                     const uint8_t *bytes, size_t len,
+                                     const StorageBaseline *guard,
+                                     struct stat *outPublishedStatus) {
+    if (outPublishedStatus != NULL) memset(outPublishedStatus, 0, sizeof(*outPublishedStatus));
+    uint64_t seed = ((uint64_t)arc4random() << 32) | (uint64_t)arc4random();
+    seed ^= (uint64_t)(uintptr_t)path;
+    int fd = -1;
+    bool tempExists = false;
+    char tempName[NAME_MAX + 1];
+    struct stat publishedStatus;
+    memset(&publishedStatus, 0, sizeof(publishedStatus));
+    bool havePublishedStatus = false;
+    int64_t result = CLOT_PRO_STORAGE_ERR_WRITE;
+
+    for (unsigned attempt = 0; attempt < CLOT_PRO_STORAGE_TEMP_ATTEMPTS; attempt++) {
+        uint64_t nonce = seed + (uint64_t)attempt * UINT64_C(0x9E3779B97F4A7C15);
+        if (!storage_build_temp_name(tempName, sizeof(tempName), prefixLength,
+                                     base, baseLength, nonce)) {
+            return CLOT_PRO_STORAGE_ERR_WRITE;
+        }
+        fd = openat(parentfd, tempName,
+                    O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (fd >= 0) {
+            tempExists = true;
+            break;
+        }
+        if (errno != EEXIST) return CLOT_PRO_STORAGE_ERR_WRITE;
+    }
+    if (fd < 0) return CLOT_PRO_STORAGE_ERR_WRITE;
+
+    size_t written = 0;
+    if (fchmod(fd, 0600) != 0) goto cleanup;
+    while (written < len) {
+        ssize_t count = write(fd, bytes + written, len - written);
+        if (count < 0) {
+            if (errno == EINTR) continue;
+            goto cleanup;
+        }
+        if (count == 0) goto cleanup;
+        written += (size_t)count;
+    }
+    if (fsync(fd) != 0) goto cleanup;
+    if (outPublishedStatus != NULL) {
+        if (fstat(fd, &publishedStatus) != 0) goto cleanup;
+        havePublishedStatus = true;
+    }
+    if (close(fd) != 0) {
+        fd = -1;
+        goto cleanup;
+    }
+    fd = -1;
+
+    if (guard != NULL) {
+        int64_t verified = storage_verify_baseline(parentfd, base, guard);
+        if (verified != CLOT_PRO_STORAGE_OK) {
+            result = verified;
+            goto cleanup;
+        }
+    }
+
+    if (guard != NULL && !guard->present) {
+        if (renameatx_np(parentfd, tempName, parentfd, base, RENAME_EXCL) != 0) {
+            int renameError = errno;
+            result = (renameError == EEXIST || renameError == ENOTEMPTY)
+                ? CLOT_PRO_STORAGE_ERR_CONFLICT : CLOT_PRO_STORAGE_ERR_RENAME;
+            goto cleanup;
+        }
+    } else {
+        if (renameat(parentfd, tempName, parentfd, base) != 0) {
+            result = CLOT_PRO_STORAGE_ERR_RENAME;
+            goto cleanup;
+        }
+    }
+    tempExists = false;
+    if (outPublishedStatus != NULL && havePublishedStatus) {
+        *outPublishedStatus = publishedStatus;
+    }
+    (void)fsync(parentfd);
+    return CLOT_PRO_STORAGE_OK;
+
+cleanup:
+    if (fd >= 0) (void)close(fd);
+    if (tempExists) (void)unlinkat(parentfd, tempName, 0);
+    return result;
+}
+
+int64_t clot_pro_history_save_checked(const char *path, const uint8_t *bytes, size_t len) {
+    StorageDestination dest;
+    memset(&dest, 0, sizeof(dest));
+    int64_t valid = storage_validate_destination(path, bytes, len, &dest);
+    if (valid != CLOT_PRO_STORAGE_OK) return valid;
+
+    StorageTrackedEntry *tracked = storage_track_lookup(path);
+    if (tracked == NULL) return CLOT_PRO_STORAGE_ERR_CONFLICT;
+    StorageBaseline expected = tracked->baseline;
+    if (expected.present && expected.identity.st_nlink != 1) {
+        return CLOT_PRO_STORAGE_ERR_CONFLICT;
+    }
+
+    int parentfd = storage_open_parent_directory(dest.parent);
+    if (parentfd < 0) {
+        int parentError = errno;
+        if (!expected.present && parentError == ENOENT) {
+            char parentCopy[PATH_MAX];
+            memcpy(parentCopy, dest.parent, dest.parentLength + 1);
+            int64_t ready = storage_ensure_directory(parentCopy);
+            if (ready != CLOT_PRO_STORAGE_OK) return ready;
+            parentfd = storage_open_parent_directory(dest.parent);
+        }
+        if (parentfd < 0) {
+            int finalError = errno;
+            return (finalError == ENOENT || finalError == ENOTDIR || finalError == ELOOP)
+                ? CLOT_PRO_STORAGE_ERR_CONFLICT : CLOT_PRO_STORAGE_ERR_DIRECTORY;
+        }
+    }
+
+    int64_t verified = storage_verify_baseline(parentfd, dest.base, &expected);
+    if (verified != CLOT_PRO_STORAGE_OK) {
+        (void)close(parentfd);
+        return verified;
+    }
+
+    struct stat publishedStatus;
+    memset(&publishedStatus, 0, sizeof(publishedStatus));
+    int64_t result = storage_publish_bytes(parentfd, path, dest.prefixLength,
+                                           dest.base, dest.baseLength,
+                                           bytes, len, &expected, &publishedStatus);
+    (void)close(parentfd);
+    if (result != CLOT_PRO_STORAGE_OK) return result;
+    storage_track_set_present(path, &publishedStatus);
+    return CLOT_PRO_STORAGE_OK;
+}
+
+int64_t clot_pro_history_clear(const char *path) {
+    if (path == NULL || path[0] == '\0') return CLOT_PRO_STORAGE_ERR_ARGUMENT;
+    size_t pathLength = storage_bounded_length(path);
+    if (pathLength >= PATH_MAX) return CLOT_PRO_STORAGE_ERR_ARGUMENT;
+
+    char parent[PATH_MAX];
+    char base[PATH_MAX];
+    if (!storage_split_path(path, pathLength, parent, sizeof(parent), base, sizeof(base))) {
+        return CLOT_PRO_STORAGE_ERR_CLEAR;
+    }
+    int parentfd = storage_open_parent_directory(parent);
+    if (parentfd < 0) {
+        if (errno == ENOENT) {
+            storage_track_set_missing(path);
+            return CLOT_PRO_STORAGE_OK;
+        }
+        return CLOT_PRO_STORAGE_ERR_CLEAR;
+    }
+    int64_t result = CLOT_PRO_STORAGE_OK;
+    if (unlinkat(parentfd, base, 0) != 0 && errno != ENOENT) {
+        result = CLOT_PRO_STORAGE_ERR_CLEAR;
+    }
+    (void)close(parentfd);
+    if (result == CLOT_PRO_STORAGE_OK) {
+        storage_track_set_missing(path);
+    }
+    return result;
+}
+
+int64_t clot_pro_wall_clock_s(void) {
+    time_t now = time(NULL);
+    if (now == (time_t)-1) return 0;
+    return (int64_t)now;
+}
+
+// ---------------------------------------------------------------------------
+// Recovery marker.
+// ---------------------------------------------------------------------------
+
+static bool storage_marker_valid(int dirfd, const struct stat *status) {
+    if (dirfd < 0 || status == NULL) return false;
+    struct stat parent;
+    if (fstat(dirfd, &parent) != 0) return false;
+    return S_ISREG(status->st_mode) &&
+        (status->st_mode & (mode_t)07777) == (mode_t)0600 &&
+        status->st_uid == parent.st_uid &&
+        status->st_nlink == 1 &&
+        status->st_size == 0;
+}
+
+int32_t clot_pro_recovery_is_pending(void) {
+    char appdir[PATH_MAX];
+    if (!storage_resolve_app_dir(appdir, sizeof(appdir))) return 1;
+    int dirfd = storage_open_app_directory(appdir, false);
+    if (dirfd < 0) {
+        return errno == ENOENT ? 0 : 1;
+    }
+    struct stat status;
+    bool absent = fstatat(dirfd, kRecoveryName, &status, AT_SYMLINK_NOFOLLOW) != 0 &&
+        errno == ENOENT;
+    bool close_failed = close(dirfd) != 0;
+    return (absent && !close_failed) ? 0 : 1;
+}
+
+int32_t clot_pro_recovery_mark(void) {
+    char appdir[PATH_MAX];
+    if (!storage_resolve_app_dir(appdir, sizeof(appdir))) return -1;
+    int dirfd = storage_open_app_directory(appdir, true);
+    if (dirfd < 0) return -6;
+
+    int32_t result = -7;
+    struct stat existing;
+    if (fstatat(dirfd, kRecoveryName, &existing, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (!storage_marker_valid(dirfd, &existing)) goto done;
+        if (fsync(dirfd) != 0) goto done;
+        result = 0;
+        goto done;
+    } else if (errno != ENOENT) {
+        goto done;
+    }
+
+    int fd = openat(dirfd, kRecoveryName,
+                    O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) {
+        if (errno == EEXIST) {
+            struct stat raced;
+            if (fstatat(dirfd, kRecoveryName, &raced, AT_SYMLINK_NOFOLLOW) == 0 &&
+                storage_marker_valid(dirfd, &raced) && fsync(dirfd) == 0) {
+                result = 0;
+            }
+        }
+        goto done;
+    }
+
+    bool ok = true;
+    if (fchmod(fd, 0600) != 0) ok = false;
+    if (ok && fsync(fd) != 0) ok = false;
+    if (close(fd) != 0) ok = false;
+    if (ok) {
+        struct stat created;
+        if (fstatat(dirfd, kRecoveryName, &created, AT_SYMLINK_NOFOLLOW) != 0 ||
+            !storage_marker_valid(dirfd, &created)) {
+            ok = false;
+        }
+    }
+    if (ok && fsync(dirfd) != 0) ok = false;
+    if (ok) {
+        result = 0;
+    } else {
+        struct stat cleanup;
+        if (fstatat(dirfd, kRecoveryName, &cleanup, AT_SYMLINK_NOFOLLOW) == 0 &&
+            S_ISREG(cleanup.st_mode)) {
+            (void)unlinkat(dirfd, kRecoveryName, 0);
+        }
+    }
+
+done:
+    (void)close(dirfd);
+    return result;
+}
+
+int32_t clot_pro_recovery_clear(void) {
+    char appdir[PATH_MAX];
+    if (!storage_resolve_app_dir(appdir, sizeof(appdir))) return -1;
+    int dirfd = storage_open_app_directory(appdir, false);
+    if (dirfd < 0) {
+        return errno == ENOENT ? 0 : -9;
+    }
+
+    int32_t result = -9;
+    int fd = openat(dirfd, kRecoveryName, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) {
+        if (errno == ENOENT) result = 0;
+        goto done;
+    }
+    struct stat status;
+    bool valid = fstat(fd, &status) == 0 && storage_marker_valid(dirfd, &status);
+    if (close(fd) != 0) valid = false;
+    if (!valid) goto done;
+    if (unlinkat(dirfd, kRecoveryName, 0) != 0 && errno != ENOENT) goto done;
+    if (fsync(dirfd) != 0) goto done;
+    result = 0;
+
+done:
+    (void)close(dirfd);
+    return result;
+}

@@ -17,6 +17,15 @@ xcrun clang -arch arm64 -fobjc-arc -Wall -Wextra -Werror -mmacosx-version-min=14
     -I "$pro" -c "$pro/pro_services.m" -o "$work/pro_services.o"
 
 xcrun clang -arch arm64 -fobjc-arc -Wall -Wextra -Werror -mmacosx-version-min=14.4 \
+    -I "$pro" -c "$pro/pro_storage.m" -o "$work/pro_storage.o"
+
+xcrun clang -arch arm64 -fobjc-arc -Wall -Wextra -Werror -mmacosx-version-min=14.4 \
+    -I "$pro" -framework Foundation \
+    "$work/pro_storage.o" "$tests/test_pro_storage.m" -o "$work/test_pro_storage"
+
+"$work/test_pro_storage"
+
+xcrun clang -arch arm64 -fobjc-arc -Wall -Wextra -Werror -mmacosx-version-min=14.4 \
     -I "$pro" -framework AppKit -framework Foundation -framework ServiceManagement \
     -framework UserNotifications -framework UniformTypeIdentifiers -framework CoreText \
     "$work/pro_services.o" "$tests/test_pro_ui.m" -o "$work/test_pro_ui"
@@ -26,7 +35,8 @@ CLOT_PRO_FONTS="$pro/../fonts" "$work/test_pro_ui"
 nm -u "$work/pro_ui.o" > "$work/imports-ui"
 nm -u "$work/pro_services.o" > "$work/imports-services"
 nm -u "$work/test_pro_ui" > "$work/imports-binary"
-cat "$work/imports-ui" "$work/imports-services" "$work/imports-binary" > "$work/imports-all"
+nm -u "$work/pro_storage.o" > "$work/imports-storage"
+cat "$work/imports-ui" "$work/imports-services" "$work/imports-storage" "$work/imports-binary" > "$work/imports-all"
 
 # Zero network symbols, zero SMC/PowerUI symbols, zero privileged daemon APIs.
 if grep -Eq '_(socket|socketpair|connect|bind|listen|accept|send|sendto|recv|recvfrom|getaddrinfo|gethostbyname|CFSocket|CFStream|NSURLSession|URLSession|NSURLConnection|nw_|IOService|IOConnect|IOServiceOpen|SMC|AppleSMC|PowerUI|SMJobBless|dlopen|dlsym|execv|execve|posix_spawn|system|setuid|seteuid|Authorization|IOPMAssertionCreateWithName|IOPSCopyPowerSourcesInfo|sysctlbyname)' "$work/imports-all"; then
@@ -50,7 +60,7 @@ if grep -Eq 'daemonServiceWithPlistName|agentServiceWithPlistName|loginItemServi
     exit 1
 fi
 
-for object in "$work/pro_ui.o" "$work/pro_services.o" "$work/test_pro_ui"; do
+for object in "$work/pro_ui.o" "$work/pro_services.o" "$work/pro_storage.o" "$work/test_pro_ui"; do
     LC_ALL=C /usr/bin/strings -a "$object" > "$work/strings-object"
     if grep -Eq 'local\.clot\.pro\.helper|daemonServiceWithPlistName|agentServiceWithPlistName|loginItemServiceWithIdentifier|AppleSMC|PowerUISmartChargeClient|NSURLSession|CFNetwork|getaddrinfo|IOService|IOConnect' "$work/strings-object"; then
         echo "Forbidden string in $object" >&2

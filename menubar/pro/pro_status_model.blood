@@ -494,6 +494,115 @@ pub fn detect_notification_transition(
     notification_none()
 }
 
+// ---------------------------------------------------------------------------
+// Telemetry detail validation (rated adapter watts, capacity mAh, hardware %).
+// Pure and fail-closed; callers supply fresh observations. The approximate
+// hardware percentage is read-only display data: it is never persisted to
+// History/CSV and never feeds charging policy.
+// ---------------------------------------------------------------------------
+
+pub const PRO_ADAPTER_RATED_MIN_W: i64 = 1i64
+pub const PRO_ADAPTER_RATED_MAX_W: i64 = 1000i64
+pub const PRO_CAPACITY_MIN_MAH: i64 = 1i64
+pub const PRO_CAPACITY_MAX_MAH: i64 = 1_000_000i64
+pub const PRO_HARDWARE_SOC_SCALE_FACTOR: i64 = 4i64
+pub const PRO_HARDWARE_SOC_MAX_DISPLAY_DIFF: i64 = 20i64
+pub const PRO_TELEMETRY_DETAIL_UNKNOWN: i32 = -1i32
+
+/// Rated adapter wattage from IOPSCopyExternalPowerAdapterDetails("Watts").
+/// Accepts only 1..=1000 W for a fresh, coherent, ExternalPower.Connected
+/// reading that is neither discharging nor unknown. Returns -1 when hidden.
+pub fn adapter_rated_watts(
+    raw_watts: i64,
+    fresh: bool,
+    external_connected: bool,
+    charging_code: i32,
+    soc: i32,
+) -> i32 {
+    if !fresh { return PRO_TELEMETRY_DETAIL_UNKNOWN }
+    if !external_connected { return PRO_TELEMETRY_DETAIL_UNKNOWN }
+    if soc < 0i32 || soc > 100i32 { return PRO_TELEMETRY_DETAIL_UNKNOWN }
+    if charging_code != 0i32 && charging_code != 1i32 {
+        return PRO_TELEMETRY_DETAIL_UNKNOWN
+    }
+    if raw_watts < PRO_ADAPTER_RATED_MIN_W || raw_watts > PRO_ADAPTER_RATED_MAX_W {
+        return PRO_TELEMETRY_DETAIL_UNKNOWN
+    }
+    raw_watts.to_i32()
+}
+
+/// Full/Design capacity in mAh must each be in 1..=1_000_000.
+pub fn capacity_mah_valid(value: i64) -> bool {
+    value >= PRO_CAPACITY_MIN_MAH && value <= PRO_CAPACITY_MAX_MAH
+}
+
+pub fn capacity_mah_pair_valid(full_mah: i64, design_mah: i64) -> bool {
+    capacity_mah_valid(full_mah) && capacity_mah_valid(design_mah)
+}
+
+priv fn hardware_soc_scale_matches(raw_max: i64, reference: i64) -> bool {
+    raw_max <= reference * PRO_HARDWARE_SOC_SCALE_FACTOR
+        && reference <= raw_max * PRO_HARDWARE_SOC_SCALE_FACTOR
+}
+
+/// Approximate hardware battery percentage from AppleSmartBattery BatteryData.
+/// Requires AppleRawCurrentCapacity and AppleRawMaxCapacity in 1..=1_000_000
+/// with current <= max, at least one corroborating mAh capacity
+/// (FullChargeCapacity or DesignCapacity), and rejects if any present
+/// corroborating value is invalid or outside a 4x scale factor. Rounds half-up
+/// to 0..=100 and requires the result within 20 percentage points of the live
+/// macOS display soc. Returns -1 (fail closed) on any missing/stale/contradictory
+/// reading.
+pub fn approximate_hardware_soc(
+    raw_current: Option<i64>,
+    raw_max: Option<i64>,
+    full_charge: Option<i64>,
+    design_capacity: Option<i64>,
+    display_soc: i32,
+    fresh: bool,
+) -> i32 {
+    if !fresh { return PRO_TELEMETRY_DETAIL_UNKNOWN }
+    if display_soc < 0i32 || display_soc > 100i32 {
+        return PRO_TELEMETRY_DETAIL_UNKNOWN
+    }
+    let .Some(current) = raw_current else { return PRO_TELEMETRY_DETAIL_UNKNOWN }
+    let .Some(maximum) = raw_max else { return PRO_TELEMETRY_DETAIL_UNKNOWN }
+    if !capacity_mah_valid(current) || !capacity_mah_valid(maximum) {
+        return PRO_TELEMETRY_DETAIL_UNKNOWN
+    }
+    if current > maximum { return PRO_TELEMETRY_DETAIL_UNKNOWN }
+    let references = 0i64
+    match full_charge {
+        .Some(value) => {
+            if !capacity_mah_valid(value) || !hardware_soc_scale_matches(maximum, value) {
+                return PRO_TELEMETRY_DETAIL_UNKNOWN
+            }
+            references += 1i64
+        },
+        .None => {},
+    }
+    match design_capacity {
+        .Some(value) => {
+            if !capacity_mah_valid(value) || !hardware_soc_scale_matches(maximum, value) {
+                return PRO_TELEMETRY_DETAIL_UNKNOWN
+            }
+            references += 1i64
+        },
+        .None => {},
+    }
+    if references == 0i64 { return PRO_TELEMETRY_DETAIL_UNKNOWN }
+    let rounded = (current * 100i64 + maximum / 2i64) / maximum
+    if rounded < 0i64 || rounded > 100i64 {
+        return PRO_TELEMETRY_DETAIL_UNKNOWN
+    }
+    let display = display_soc.to_i64()
+    let difference = if rounded >= display { rounded - display } else { display - rounded }
+    if difference > PRO_HARDWARE_SOC_MAX_DISPLAY_DIFF {
+        return PRO_TELEMETRY_DETAIL_UNKNOWN
+    }
+    rounded.to_i32()
+}
+
 /// Human-readable SMAppService.Status label for the Launch at Login row.
 pub fn login_item_status_label(status: i32) -> str {
     match status {

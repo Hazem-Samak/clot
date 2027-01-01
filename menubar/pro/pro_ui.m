@@ -6,6 +6,7 @@
 #include <limits.h>
 #include <math.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -248,6 +249,10 @@ typedef struct {
     int32_t system_mw;
     int32_t health_pct;
     int32_t cycles;
+    int32_t adapter_rated_w;
+    int32_t full_mah;
+    int32_t design_mah;
+    int32_t hardware_soc;
 } ClotTelemetryState;
 
 typedef struct {
@@ -1181,6 +1186,26 @@ static int32_t clamp_int(int32_t value, int32_t lo, int32_t hi) {
     return value;
 }
 
+static NSString *format_mah_grouped(int32_t value) {
+    if (value < 0) return @"—";
+    char digits[16];
+    int written = snprintf(digits, sizeof(digits), "%d", value);
+    if (written <= 0 || (size_t)written >= sizeof(digits)) return @"—";
+    char grouped[24];
+    size_t length = (size_t)written;
+    size_t out_length = 0;
+    for (size_t index = 0; index < length; index++) {
+        if (index > 0 && ((length - index) % 3u) == 0u) {
+            if (out_length + 1u >= sizeof(grouped)) return @"—";
+            grouped[out_length++] = ',';
+        }
+        if (out_length + 1u >= sizeof(grouped)) return @"—";
+        grouped[out_length++] = digits[index];
+    }
+    grouped[out_length] = '\0';
+    return [NSString stringWithUTF8String:grouped];
+}
+
 static NSImage *clot_symbol_image(NSString *name) {
     if (name == nil || name.length == 0) return nil;
     NSImage *image = [NSImage imageWithSystemSymbolName:name accessibilityDescription:name];
@@ -1761,6 +1786,14 @@ static void refreshPowerStateUI(void) {
     if (g_tel.stale != 0) {
         state = [state stringByAppendingString:@" · Stale"];
     }
+    if (g_tel.hardware_soc >= 0 && g_tel.hardware_soc <= 100) {
+        state = [state stringByAppendingFormat:@" · HW ≈%d%%", g_tel.hardware_soc];
+        g_power_label.toolTip = [NSString stringWithFormat:
+            @"Approximate hardware battery percentage: about %d%% (read-only; not saved to History)",
+            g_tel.hardware_soc];
+    } else {
+        g_power_label.toolTip = nil;
+    }
     g_power_label.stringValue = state;
     if (g_tel.stale != 0) {
         g_power_label.textColor = clot_amber_color();
@@ -1777,30 +1810,51 @@ static void refreshPowerStateUI(void) {
 
 static void refreshPowerFlowUI(void) {
     if (g_adapter_value != nil) {
+        int32_t live_adapter_mw = INT32_MIN;
+        if (g_tel.external_power != 0) {
+            if (g_hist_summary.adapter_mw != CLOT_UI_METRIC_UNKNOWN &&
+                g_hist_summary.adapter_mw >= 0) {
+                live_adapter_mw = g_hist_summary.adapter_mw > 300000
+                    ? 300000 : g_hist_summary.adapter_mw;
+            } else if (g_tel.system_mw != INT32_MIN && g_tel.system_mw >= 0) {
+                long long adapter = (long long)g_tel.system_mw;
+                if (g_tel.battery_mw != INT32_MIN) {
+                    adapter += (long long)g_tel.battery_mw;
+                }
+                if (adapter < 0) adapter = 0;
+                if (adapter > 300000) adapter = 300000;
+                live_adapter_mw = (int32_t)adapter;
+            }
+        }
+        int32_t rated = (g_tel.adapter_rated_w >= 1 && g_tel.adapter_rated_w <= 1000)
+            ? g_tel.adapter_rated_w : -1;
         if (g_tel.external_power == 0) {
             g_adapter_value.stringValue = @"On Battery";
             g_adapter_value.textColor = clot_text_secondary_color();
-        } else if (g_hist_summary.adapter_mw != CLOT_UI_METRIC_UNKNOWN &&
-                   g_hist_summary.adapter_mw >= 0) {
-            int32_t summary_adapter = g_hist_summary.adapter_mw > 300000
-                ? 300000 : g_hist_summary.adapter_mw;
+            g_adapter_value.toolTip = @"Running on battery";
+        } else if (rated > 0 && live_adapter_mw != INT32_MIN) {
+            g_adapter_value.stringValue = [NSString stringWithFormat:@"%.1fW/%dW",
+                                           live_adapter_mw / 1000.0, rated];
+            g_adapter_value.textColor = live_adapter_mw > 0
+                ? clot_info_text_color() : clot_text_secondary_color();
+            g_adapter_value.toolTip = [NSString stringWithFormat:
+                @"Live adapter power: %.1f W · Rated: %d W",
+                live_adapter_mw / 1000.0, rated];
+        } else if (rated > 0) {
+            g_adapter_value.stringValue = [NSString stringWithFormat:@"%dW rated", rated];
+            g_adapter_value.textColor = clot_info_text_color();
+            g_adapter_value.toolTip = [NSString stringWithFormat:@"Rated adapter power: %d W", rated];
+        } else if (live_adapter_mw != INT32_MIN) {
             g_adapter_value.stringValue = [NSString stringWithFormat:@"%.1f W",
-                                           summary_adapter / 1000.0];
-            g_adapter_value.textColor = summary_adapter > 0
+                                           live_adapter_mw / 1000.0];
+            g_adapter_value.textColor = live_adapter_mw > 0
                 ? clot_info_text_color() : clot_text_secondary_color();
-        } else if (g_tel.system_mw != INT32_MIN && g_tel.system_mw >= 0) {
-            long long adapter = (long long)g_tel.system_mw;
-            if (g_tel.battery_mw != INT32_MIN) {
-                adapter += (long long)g_tel.battery_mw;
-            }
-            if (adapter < 0) adapter = 0;
-            if (adapter > 300000) adapter = 300000;
-            g_adapter_value.stringValue = [NSString stringWithFormat:@"%.1f W", adapter / 1000.0];
-            g_adapter_value.textColor = adapter > 0
-                ? clot_info_text_color() : clot_text_secondary_color();
+            g_adapter_value.toolTip = [NSString stringWithFormat:@"Live adapter power: %.1f W",
+                                       live_adapter_mw / 1000.0];
         } else {
             g_adapter_value.stringValue = @"—";
             g_adapter_value.textColor = clot_text_secondary_color();
+            g_adapter_value.toolTip = nil;
         }
     }
     if (g_system_value != nil) {
@@ -1877,6 +1931,17 @@ static void refreshTelemetryUI(void) {
         g_health_value.stringValue = g_tel.health_pct < 0
             ? @"—"
             : [NSString stringWithFormat:@"%d%%", g_tel.health_pct];
+        if (g_tel.full_mah >= 1 && g_tel.full_mah <= 1000000 &&
+            g_tel.design_mah >= 1 && g_tel.design_mah <= 1000000) {
+            NSString *tip = [NSString stringWithFormat:@"Full / Design: %@ / %@ mAh",
+                             format_mah_grouped(g_tel.full_mah),
+                             format_mah_grouped(g_tel.design_mah)];
+            g_health_value.toolTip = tip;
+            [g_health_value setAccessibilityHelp:tip];
+        } else {
+            g_health_value.toolTip = nil;
+            [g_health_value setAccessibilityHelp:nil];
+        }
     }
     if (g_cycles_value != nil) {
         g_cycles_value.stringValue = g_tel.cycles < 0
@@ -2264,11 +2329,15 @@ static NSString *service_feedback_fallback_text(int32_t kind, BOOL ok) {
     if (kind == CLOT_UI_FEEDBACK_EXPORT_CSV) {
         return ok ? @"History exported" : @"CSV export failed";
     }
+    if (kind == CLOT_UI_FEEDBACK_HISTORY_SAVE) {
+        return ok ? @"Local history only" : @"History save paused";
+    }
     return @"";
 }
 
 void clot_pro_ui_set_service_feedback(int32_t kind, int32_t ok, const char *message) {
-    if (kind != CLOT_UI_FEEDBACK_LOGIN_ITEM && kind != CLOT_UI_FEEDBACK_EXPORT_CSV) {
+    if (kind != CLOT_UI_FEEDBACK_LOGIN_ITEM && kind != CLOT_UI_FEEDBACK_EXPORT_CSV &&
+        kind != CLOT_UI_FEEDBACK_HISTORY_SAVE) {
         return;
     }
     NSString *text = nil;
@@ -3886,6 +3955,10 @@ static void reset_state(void) {
         .system_mw = 0,
         .health_pct = -1,
         .cycles = -1,
+        .adapter_rated_w = -1,
+        .full_mah = -1,
+        .design_mah = -1,
+        .hardware_soc = -1,
     };
     g_eng = (ClotEngineState){
         .mode = CLOT_UI_MODE_IDLE,
@@ -4203,6 +4276,17 @@ void clot_pro_ui_update_telemetry(int32_t soc, int32_t charging, int32_t externa
     }
     refreshHistoryUI();
     refreshRingUI();
+}
+
+void clot_pro_ui_update_telemetry_details(int32_t adapter_rated_w, int32_t full_mah,
+                                          int32_t design_mah, int32_t hardware_soc) {
+    g_tel.adapter_rated_w = (adapter_rated_w >= 1 && adapter_rated_w <= 1000)
+        ? adapter_rated_w : -1;
+    g_tel.full_mah = (full_mah >= 1 && full_mah <= 1000000) ? full_mah : -1;
+    g_tel.design_mah = (design_mah >= 1 && design_mah <= 1000000) ? design_mah : -1;
+    g_tel.hardware_soc = (hardware_soc >= 0 && hardware_soc <= 100) ? hardware_soc : -1;
+    refreshTelemetryUI();
+    refreshHistoryUI();
 }
 
 void clot_pro_ui_update_engine(int32_t mode, int32_t backend, int32_t macos_major,

@@ -2350,6 +2350,108 @@ static void test_typography_palette_and_layout(void) {
     }
 }
 
+static void test_telemetry_details_rendering(void) {
+    NSAppearance *light = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+    NSAppearance *dark = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    for (int pro = 0; pro <= 1; pro++) {
+        clot_pro_ui_init(pro);
+        clot_pro_ui_set_action_handler(test_action_handler);
+        clot_pro_ui_set_schedule_handler(test_schedule_handler);
+        if (pro) push_pro_state(); else push_basic_state();
+        check(clot_pro_ui_test_build_views() == 1, @"telemetry details build views");
+        NSString *edition = pro ? @"pro" : @"basic";
+
+        clot_pro_ui_update_telemetry_details(67, 4210, 4340, 79);
+        check([g_adapter_value.stringValue isEqualToString:@"19.2W/67W"],
+              [edition stringByAppendingString:@"/adapter live plus rated"]);
+        check([g_adapter_value.toolTip isEqualToString:@"Live adapter power: 19.2 W · Rated: 67 W"],
+              [edition stringByAppendingString:@"/adapter live rated tooltip"]);
+        check([g_health_value.stringValue isEqualToString:@"97%"],
+              [edition stringByAppendingString:@"/health concise percent"]);
+        check([g_health_value.toolTip isEqualToString:@"Full / Design: 4,210 / 4,340 mAh"],
+              [edition stringByAppendingString:@"/health capacity tooltip"]);
+        check([[g_health_value accessibilityHelp] isEqualToString:@"Full / Design: 4,210 / 4,340 mAh"],
+              [edition stringByAppendingString:@"/health capacity accessibility help"]);
+        check([g_power_label.stringValue containsString:@"HW ≈79%"],
+              [edition stringByAppendingString:@"/hardware percent readout"]);
+        check([g_power_label.toolTip containsString:@"79%"],
+              [edition stringByAppendingString:@"/hardware percent tooltip"]);
+
+        // Longest values must still fit the compact cells.
+        clot_pro_ui_update_history_summary(120, 45, 95, 72, 3850, 5200, 35, INT32_MIN, 0,
+                                           CLOT_UI_ETA_NONE);
+        clot_pro_ui_update_telemetry(80, 0, 1, 0, 2850, 0, 400000, 97, 132);
+        clot_pro_ui_update_telemetry_details(1000, 999999, 1000000, 0);
+        check([g_adapter_value.stringValue isEqualToString:@"300.0W/1000W"],
+              [edition stringByAppendingString:@"/adapter long compact"]);
+        check([g_health_value.toolTip isEqualToString:@"Full / Design: 999,999 / 1,000,000 mAh"],
+              [edition stringByAppendingString:@"/health long capacity tooltip"]);
+        check([g_power_label.stringValue containsString:@"HW ≈0%"],
+              [edition stringByAppendingString:@"/hardware zero percent readout"]);
+
+        // Rated-only when no live wattage is available.
+        clot_pro_ui_update_telemetry(80, 0, 1, 0, 2850, INT32_MIN, INT32_MIN, 97, 132);
+        clot_pro_ui_update_telemetry_details(67, -1, -1, -1);
+        check([g_adapter_value.stringValue isEqualToString:@"67W rated"],
+              [edition stringByAppendingString:@"/adapter rated only"]);
+        check([g_adapter_value.toolTip isEqualToString:@"Rated adapter power: 67 W"],
+              [edition stringByAppendingString:@"/adapter rated only tooltip"]);
+        check(g_health_value.toolTip == nil,
+              [edition stringByAppendingString:@"/health tooltip cleared when capacity invalid"]);
+        check(![g_power_label.stringValue containsString:@"HW ≈"],
+              [edition stringByAppendingString:@"/hardware readout hidden when unavailable"]);
+
+        // On battery hides the rating and readout.
+        clot_pro_ui_update_telemetry(50, 0, 0, 0, 2500, -6800, 5000, 97, 132);
+        clot_pro_ui_update_telemetry_details(67, 4210, 4340, 79);
+        check([g_adapter_value.stringValue isEqualToString:@"On Battery"],
+              [edition stringByAppendingString:@"/adapter on battery ignores rated"]);
+        check([g_adapter_value.toolTip isEqualToString:@"Running on battery"],
+              [edition stringByAppendingString:@"/adapter on battery tooltip"]);
+
+        // Invalid details are rejected fail-closed.
+        clot_pro_ui_update_telemetry_details(0, 0, 1000001, 101);
+        check(g_tel.adapter_rated_w == -1 && g_tel.full_mah == -1 &&
+              g_tel.design_mah == -1 && g_tel.hardware_soc == -1,
+              [edition stringByAppendingString:@"/invalid details rejected"]);
+        clot_pro_ui_update_telemetry_details(1001, 1000001, 0, -1);
+        check(g_tel.adapter_rated_w == -1 && g_tel.full_mah == -1 &&
+              g_tel.design_mah == -1 && g_tel.hardware_soc == -1,
+              [edition stringByAppendingString:@"/out-of-range details rejected"]);
+
+        // History persistence feedback shares the History tab inline label.
+        clot_pro_ui_set_service_feedback(CLOT_UI_FEEDBACK_HISTORY_SAVE, 0,
+                                         "History changed on disk — auto-save paused. Clear History to resume.");
+        check([g_export_feedback_label.stringValue containsString:@"auto-save paused"],
+              [edition stringByAppendingString:@"/history save conflict feedback"]);
+        check([g_export_feedback_label.textColor isEqual:clot_alert_text_color()],
+              [edition stringByAppendingString:@"/history save conflict error color"]);
+        clot_pro_ui_set_service_feedback(CLOT_UI_FEEDBACK_HISTORY_SAVE, 1, "Local history only");
+        check([g_export_feedback_label.stringValue isEqualToString:@"Local history only"],
+              [edition stringByAppendingString:@"/history save reset feedback"]);
+        check([g_export_feedback_label.textColor isEqual:clot_text_secondary_color()],
+              [edition stringByAppendingString:@"/history save reset color"]);
+
+        // Restore a representative state and check layout/text fit in both appearances.
+        if (pro) push_pro_state(); else push_basic_state();
+        clot_pro_ui_update_history_summary(120, 45, 95, 72, 3850, 5200, 35, 30000, 24,
+                                           CLOT_UI_ETA_TO_LIMIT);
+        clot_pro_ui_update_telemetry_details(67, 4210, 4340, 79);
+        NSAppearance *saved = NSApp.appearance;
+        for (int darkMode = 0; darkMode <= 1; darkMode++) {
+            NSApp.appearance = darkMode ? dark : light;
+            NSString *mode = darkMode ? @"dark" : @"light";
+            check_text_fits(g_popover_root,
+                            [NSString stringWithFormat:@"%@/%@/details-popover", edition, mode]);
+            check_all_layout([NSString stringWithFormat:@"%@/%@/details", edition, mode]);
+        }
+        NSApp.appearance = saved;
+        check(clot_pro_ui_test_render_custom_views() == 1,
+              [edition stringByAppendingString:@"/details custom views render"]);
+        clot_pro_ui_teardown();
+    }
+}
+
 int main(void) {
     @autoreleasepool {
         NSApplication *app = [NSApplication sharedApplication];
@@ -2368,6 +2470,7 @@ int main(void) {
         test_holding_evidence_and_eta();
         test_history_feedback_layout_for_both_editions();
         test_typography_palette_and_layout();
+        test_telemetry_details_rendering();
         test_pro_services();
     }
     if (g_failures != 0) {

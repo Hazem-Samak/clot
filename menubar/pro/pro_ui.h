@@ -107,6 +107,7 @@ enum {
 enum {
     CLOT_UI_FEEDBACK_LOGIN_ITEM = 1,
     CLOT_UI_FEEDBACK_EXPORT_CSV = 2,
+    CLOT_UI_FEEDBACK_HISTORY_SAVE = 3,
 };
 
 // Maximum number of points accepted by clot_pro_ui_update_history_series.
@@ -129,6 +130,13 @@ void clot_pro_ui_open_settings(int32_t tab_index);
 void clot_pro_ui_update_telemetry(int32_t soc, int32_t charging, int32_t external_power,
                                   int32_t stale, int32_t temp_centi_c, int32_t battery_mw,
                                   int32_t system_mw, int32_t health_pct, int32_t cycles);
+
+// Companion telemetry details: rated adapter watts (1..1000 or -1), Full and
+// Design capacity mAh (1..1000000 or -1), and approximate hardware percentage
+// (0..100 or -1). Invalid values are rejected fail-closed. The hardware
+// percentage is read-only display data and is never persisted.
+void clot_pro_ui_update_telemetry_details(int32_t adapter_rated_w, int32_t full_mah,
+                                          int32_t design_mah, int32_t hardware_soc);
 
 void clot_pro_ui_update_engine(int32_t mode, int32_t backend, int32_t macos_major,
                                int32_t effective_limit, int32_t slider_min, int32_t slider_max,

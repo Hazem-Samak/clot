@@ -68,6 +68,7 @@ stage_build() {
         cp "$REPO/pro/helper/clot_helper_protocol.h" "$STAGE/helper/" || die "missing helper protocol"
         cp "$REPO/menubar/pro/pro_ui.h" "$REPO/menubar/pro/pro_ui.m" \
             "$REPO/menubar/pro/pro_services.h" "$REPO/menubar/pro/pro_services.m" \
+            "$REPO/menubar/pro/pro_storage.h" "$REPO/menubar/pro/pro_storage.m" \
             "$REPO/menubar/popover/power_assertion.m" "$STAGE/" || die "missing Pro UI sources"
         if [ "$PRO" = 1 ]; then
             cp "$REPO/pro/bridge/clot_pro_client.h" "$REPO/pro/bridge/clot_pro_client.m" "$STAGE/bridge/" || die "missing Pro helper client"
