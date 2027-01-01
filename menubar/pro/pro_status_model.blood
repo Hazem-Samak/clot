@@ -604,6 +604,13 @@ priv fn everyday_alert_temp(
         && (input.heat_protect_can_notify
             || input.heat_protect_notified
             || next.heat_episode_active)
+    if input.heat_protect_notified {
+        // HeatProtect actually owns the episode now. Keep the everyday
+        // high-temperature warning disarmed for the whole episode.
+        next.high_temp_armed = false
+        next.heat_episode_active = true
+        return (next, fired)
+    }
     if heat_protect_owns_banner {
         // A Pro HeatProtect episode owns the thermal banner. Keep the
         // everyday high-temperature warning disarmed for the whole episode.
@@ -630,21 +637,20 @@ priv fn everyday_alert_temp(
     if next.heat_episode_active {
         return (next, fired)
     }
-    if input.heat_protect_can_notify
+    let yield_to_heat_protect = input.heat_protect_can_notify
         && temp >= input.heat_max_temp_c.to_i64() * 100i64
-    {
-        // At or above Pro's active HeatProtect threshold the enforcement
-        // banner is the single episode banner; the everyday warning yields
-        // so interleaved 5s fast ticks and 60s reconciles cannot double-fire.
-        // When HeatProtect cannot actually notify/enforce (category masked,
-        // observation-only/suspended, below the 15% SOC floor, or no capable
-        // backend), keep yielding the enabled high-temperature warning.
-        next.high_temp_armed = false
-        return (next, fired)
-    }
     if next.high_temp_armed && temp >= threshold_centi {
+        if yield_to_heat_protect {
+            // At or above Pro's active HeatProtect threshold the enforcement
+            // banner may become the single episode banner, so the everyday
+            // warning yields without firing. Keep it armed while merely
+            // deferring: if HeatProtect never actually takes ownership (for
+            // example an Apple calibration override on the next reconcile),
+            // the enabled high-temperature warning must still fire.
+            return (next, fired)
+        }
         next.high_temp_armed = false
-        if !input.heat_protect_notified {
+        if !input.heat_protect_notified && !next.heat_episode_active {
             fired = true
         }
     }

@@ -1134,6 +1134,7 @@ pub struct RuntimeState {
     pub history: clot_pro.HistoryLog,
     pub history_save_paused: bool,
     pub recovery_ack_required: bool,
+    pub persist_recovery_marker: bool,
     pub login_item_status: i32,
     pub login_item_pending: Option<bool>,
     pub notify_auth_status: i32,
@@ -1225,6 +1226,7 @@ pub fn runtime_new(
         history: clot_pro.history_new(),
         history_save_paused: false,
         recovery_ack_required: false,
+        persist_recovery_marker: false,
         login_item_status: 0i32,
         login_item_pending: .None,
         notify_auth_status: 0i32,
@@ -1415,6 +1417,7 @@ pub fn runtime_apply_action(
             state.engine.reexecute_requested = false
             state.engine.control_authorized = false
             state.recovery_ack_required = false
+            state.persist_recovery_marker = false
             state.pending_event = clot_engine.EngineEvent.None
             state.pending_intent = .None
             state.pending_resolution = .None
@@ -1810,11 +1813,36 @@ pub fn runtime_note_discharge_released(mut state: RuntimeState) {
 
 pub fn runtime_note_uncertain_write(mut state: RuntimeState) {
     state.engine.writes_suspended_uncertain = true
+    // This process owns the durable recovery condition it just observed or
+    // caused, so the surface must keep the shared recovery marker on disk.
+    state.persist_recovery_marker = true
     state.pending_intent = .None
     state.pending_resolution = .None
     state.last_write = .None
     state.last_write_ok = false
     state.last_deferred = .Some(clot_engine.DeferredReason.UncertainWriteRecovery)
+}
+
+/// A refused preflight because another live process owns the transaction
+/// lock (-30) or a foreign discharge obligation marker exists (-31). This
+/// process performed no hardware mutation, so it latches in-memory write
+/// suspension until explicit acknowledgment but neither publishes a new
+/// shared recovery marker nor claims ownership of the foreign discharge
+/// obligation.
+pub fn runtime_note_foreign_preflight_conflict(mut state: RuntimeState) {
+    state.engine.writes_suspended_uncertain = true
+    state.recovery_ack_required = true
+    state.pending_intent = .None
+    state.pending_resolution = .None
+    state.last_write = .None
+    state.last_write_ok = false
+    state.last_deferred = .Some(clot_engine.DeferredReason.UncertainWriteRecovery)
+}
+
+/// True only when this process owns a durable recovery condition that the
+/// shared recovery.pending marker must represent.
+pub fn runtime_should_persist_recovery_marker(state: RuntimeState) -> bool {
+    state.persist_recovery_marker
 }
 
 priv fn runtime_is_smc_backend(kind: clot_engine.BackendKind) -> bool {
@@ -2197,6 +2225,7 @@ pub fn runtime_step(
     // transient mismatch_storm_suspended flag.
     if had_storm || out_storm || state.engine.mismatch_storm_suspended {
         state.recovery_ack_required = true
+        state.persist_recovery_marker = true
     }
     state.config = out_config
     // H9: scheduled overrides stay in memory for this session only. They never
@@ -2414,6 +2443,7 @@ pub fn runtime_after_write(
         state.last_write = .None
         state.last_write_ok = false
         state.engine.writes_suspended_uncertain = true
+        state.persist_recovery_marker = true
         // An uncertain SMC discharge attempt may have left the activation key
         // set on hardware. Keep a recovery obligation distinct from confirmed
         // ownership so a later AcknowledgeRecovery still forces verified
@@ -2990,6 +3020,7 @@ pub fn runtime_restore_recovery_latch(mut state: RuntimeState) {
     state.engine.control_authorized = false
     state.engine.writes_suspended_uncertain = true
     state.recovery_ack_required = true
+    state.persist_recovery_marker = true
     state.pending_event = clot_engine.EngineEvent.None
     state.pending_intent = .None
     state.pending_resolution = .None

@@ -276,15 +276,21 @@ priv fn rt_note_uncertain_write(raw: u64) {
     })
 }
 
-priv fn rt_write_tx_mode(raw: u64, write: clot_runtime.PendingWrite) -> i32 {
-    std.hot.with_box<clot_runtime.RuntimeState, i32>(raw, |rt| -> i32 {
-        clot_runtime.runtime_write_tx_mode(rt, write)
+priv fn rt_note_foreign_preflight_conflict(raw: u64) {
+    std.hot.with_box_mut<clot_runtime.RuntimeState, ()>(raw, |mut rt| -> () {
+        clot_runtime.runtime_note_foreign_preflight_conflict(mut rt)
     })
 }
 
-priv fn rt_restore_discharge_obligation(raw: u64) {
-    std.hot.with_box_mut<clot_runtime.RuntimeState, ()>(raw, |mut rt| -> () {
-        clot_runtime.runtime_restore_discharge_obligation(mut rt)
+priv fn rt_should_persist_recovery_marker(raw: u64) -> bool {
+    std.hot.with_box<clot_runtime.RuntimeState, bool>(raw, |rt| -> bool {
+        clot_runtime.runtime_should_persist_recovery_marker(rt)
+    })
+}
+
+priv fn rt_write_tx_mode(raw: u64, write: clot_runtime.PendingWrite) -> i32 {
+    std.hot.with_box<clot_runtime.RuntimeState, i32>(raw, |rt| -> i32 {
+        clot_runtime.runtime_write_tx_mode(rt, write)
     })
 }
 
@@ -1193,6 +1199,13 @@ priv fn pro_release_if_needed(raw: u64) -> bool needs { PopSys, clot_edition.Edi
     let needs_discharge = rt_release_needs_discharge_marker(raw)
     let provisional_discharge = 0i32
     let begin_rc = PopSys.recovery_begin_tx(3i32, mut provisional_discharge)
+    if begin_rc == -30i32 || begin_rc == -31i32 {
+        // A competing live transaction or foreign discharge obligation owns
+        // the durable markers. Latch in-memory suspension without publishing
+        // or overwriting any shared marker.
+        rt_note_foreign_preflight_conflict(raw)
+        return true
+    }
     let marker_ok = begin_rc == 0i32
     let discharge_ok = marker_ok
     if !rt_begin_release(raw, marker_ok, discharge_ok) {
@@ -1238,10 +1251,15 @@ priv fn pro_apply_write(raw: u64, write: clot_runtime.PendingWrite) needs { PopS
         let provisional_discharge = 0i32
         let begin_rc = PopSys.recovery_begin_tx(tx_mode, mut provisional_discharge)
         if begin_rc != 0i32 {
-            if begin_rc == -31i32 && clot_edition.edition() == clot_engine.Edition.Pro {
-                rt_restore_discharge_obligation(raw)
+            if begin_rc == -30i32 || begin_rc == -31i32 {
+                // Refused competing preflight: this process performed no
+                // hardware mutation, so latch suspension without publishing a
+                // new shared recovery marker or recreating a foreign discharge
+                // obligation.
+                rt_note_foreign_preflight_conflict(raw)
+            } else {
+                rt_note_uncertain_write(raw)
             }
-            rt_note_uncertain_write(raw)
             break
         }
         if !rt_begin_write(raw, current, true, true) {
@@ -1491,7 +1509,7 @@ priv fn pro_clear_history(raw: u64) needs { PopSys, std.mem.Arena } {
 }
 
 priv fn pro_sync_recovery_marker(raw: u64) needs { PopSys } {
-    if rt_recovery_latched(raw) {
+    if rt_should_persist_recovery_marker(raw) {
         let _ = PopSys.recovery_mark()
     }
     if rt_discharge_obligation_pending(raw) {

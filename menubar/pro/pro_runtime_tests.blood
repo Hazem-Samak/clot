@@ -4976,6 +4976,7 @@ test "restart recovery latch blocks writes and acknowledgment fails closed" {
     assert !runtime_writes_allowed(state)
     runtime_restore_recovery_latch(mut state)
     assert !state.engine.control_authorized
+    assert runtime_should_persist_recovery_marker(state)
     assert state.engine.writes_suspended_uncertain
     assert state.last_deferred == .Some(clot_engine.DeferredReason.UncertainWriteRecovery)
     assert runtime_recovery_latched(state)
@@ -5008,6 +5009,7 @@ test "restart recovery latch blocks writes and acknowledgment fails closed" {
     assert runtime_acknowledge_recovery(mut state, true)
     assert state.pending_event == clot_engine.EngineEvent.None
     assert !state.engine.control_authorized
+    assert !runtime_should_persist_recovery_marker(state)
     assert !runtime_recovery_latched(state)
     assert engine_telemetry(state).mode == MODE_OBSERVING
     let observing = runtime_step(
@@ -5775,6 +5777,91 @@ test "Basic edition notification mask excludes hidden engine categories" {
     assert runtime_preferences_v2_telemetry(pro).notify_mask == 127u8
 }
 
+test "deferred HeatProtect keeps high temperature warning armed until real episode" {
+    let settings = clot_pro.pro_settings_default()
+    settings.notifications_enabled = true
+    settings.notify_mask = clot_pro.PRO_NOTIFY_MASK_ALL
+    settings.heat_protect_enabled = true
+    settings.heat_max_temp_c = 35u8
+    settings.high_temp_alert_c = 38u8
+    settings.heat_hysteresis_s = 60u64
+    let state = test_runtime_pro(settings)
+    state.last_mode = clot_engine.ChargeModeState.Charging
+    state.last_deferred = .None
+    state.last_obs.external_power = true
+    state.last_obs.charging = true
+    runtime_evaluate_notification_with_reading(
+        mut state, 80i32, 3100i32, true, true, false)
+    assert runtime_take_notification(mut state).is_none()
+
+    // 5s fast tick at 39 C is eligible for a possible future HeatProtect
+    // transition: it defers without firing or consuming the armed latch.
+    runtime_evaluate_notification_with_reading(
+        mut state, 80i32, 3900i32, true, true, false)
+    assert runtime_take_notification(mut state).is_none()
+    assert state.alert_state.high_temp_armed
+    assert !state.alert_state.heat_episode_active
+
+    // Next full reconcile observes Apple calibration override so HeatProtect
+    // is deferred and cannot own the episode: HighTempWarning must fire.
+    state.last_deferred = .Some(clot_engine.DeferredReason.AppleCalibrationOverride)
+    state.last_obs.apple_calibration_override = true
+    runtime_evaluate_notification_with_reading(
+        mut state, 80i32, 3900i32, true, true, false)
+    let deferred_alert = match runtime_take_notification(mut state) {
+        .Some(payload) => payload,
+        .None => { assert false; return },
+    }
+    assert deferred_alert.kind == clot_pro.ProNotificationKind.HighTempWarning
+    assert !state.alert_state.high_temp_armed
+    assert !state.alert_state.heat_episode_active
+
+    // Positive case: fast tick defers, then a normal reconcile without an
+    // override enters HeatProtect and emits exactly one enforcement banner.
+    let enforced = test_runtime_pro(settings)
+    enforced.last_mode = clot_engine.ChargeModeState.Charging
+    enforced.last_deferred = .None
+    enforced.last_obs.external_power = true
+    enforced.last_obs.charging = true
+    runtime_evaluate_notification_with_reading(
+        mut enforced, 80i32, 3100i32, true, true, false)
+    assert runtime_take_notification(mut enforced).is_none()
+    runtime_evaluate_notification_with_reading(
+        mut enforced, 80i32, 3900i32, true, true, false)
+    assert runtime_take_notification(mut enforced).is_none()
+    assert enforced.alert_state.high_temp_armed
+    assert !enforced.alert_state.heat_episode_active
+
+    enforced.last_mode = clot_engine.ChargeModeState.HeatProtect
+    enforced.engine.heat_start_s = .Some(100u64)
+    enforced.last_now_s = 100u64
+    enforced.last_write = .Some(AppliedWrite {
+        backend: BACKEND_POWERUI,
+        intent: INTENT_HOLD,
+        target: 80i32,
+        sailing_lower: 0i32,
+    })
+    enforced.last_write_ok = true
+    enforced.active_quality = clot_engine.EnforcementQuality.BackendReadback
+    runtime_evaluate_notification_with_reading(
+        mut enforced, 80i32, 3900i32, false, true, false)
+    let banner = match runtime_take_notification(mut enforced) {
+        .Some(payload) => payload,
+        .None => { assert false; return },
+    }
+    assert banner.kind == clot_pro.ProNotificationKind.HeatProtectActive
+    assert runtime_take_notification(mut enforced).is_none()
+    assert enforced.alert_state.heat_episode_active
+    assert !enforced.alert_state.high_temp_armed
+
+    // Later fast ticks during the same episode stay silent and disarmed.
+    runtime_evaluate_notification_with_reading(
+        mut enforced, 80i32, 3900i32, true, true, false)
+    assert runtime_take_notification(mut enforced).is_none()
+    assert enforced.alert_state.heat_episode_active
+    assert !enforced.alert_state.high_temp_armed
+}
+
 test "interleaved fast tick and reconcile emit one heat episode banner" {
     // Same-or-higher high-temp alert threshold: fast tick at heat_max yields
     // to the reconcile enforcement banner, then stays silent.
@@ -6192,7 +6279,7 @@ test "definite SMC refusal retires provisional discharge obligation and fallback
     assert state.engine.active_discharge_backend.is_some()
 }
 
-test "Pro discharge obligation refusal restores obligation and write transaction modes" {
+test "foreign preflight conflict latches writes without owning markers" {
     let settings = clot_pro.pro_settings_default()
     let state = test_runtime_pro(settings)
     let obs = test_obs(100u64, 70u8)
@@ -6200,24 +6287,70 @@ test "Pro discharge obligation refusal restores obligation and write transaction
     let .Some(charge) = step.pending else { assert false; return }
     assert charge.intent == clot_engine.ChargeIntent.Charge { target: 80u8 }
     assert runtime_write_tx_mode(state, charge) == 0i32
+    assert !runtime_should_persist_recovery_marker(state)
+    assert !runtime_has_discharge_obligation(state)
 
-    // Simulate begin_tx returning -31 for an ordinary Pro write while a live
-    // discharge obligation exists: restore obligation and latch recovery.
+    // Simulate begin_tx returning -31 for an ordinary Pro write while a
+    // foreign discharge obligation exists: latch in-memory suspension only.
     assert !runtime_recovery_latched(state)
-    runtime_restore_discharge_obligation(mut state)
-    runtime_note_uncertain_write(mut state)
-    assert runtime_has_discharge_obligation(state)
-    assert runtime_pending_release_discharge(state)
+    runtime_note_foreign_preflight_conflict(mut state)
+    assert !runtime_has_discharge_obligation(state)
+    assert !runtime_pending_release_discharge(state)
+    assert !runtime_should_persist_recovery_marker(state)
     assert runtime_recovery_latched(state)
     assert state.engine.writes_suspended_uncertain
+    assert state.recovery_ack_required
     assert !runtime_writes_allowed(state)
     assert state.engine.active_discharge_backend.is_none()
-    assert state.engine.uncertain_discharge_backend
-        == .Some(clot_engine.BackendKind.GoldenGateSMC)
+    assert state.engine.uncertain_discharge_backend.is_none()
     assert state.last_write.is_none()
     assert !state.last_write_ok
     assert state.last_deferred
         == .Some(clot_engine.DeferredReason.UncertainWriteRecovery)
+    assert engine_telemetry(state).mode == MODE_SUSPENDED
+
+    // Subsequent ticks and probe refreshes stay suspended and issue zero writes.
+    let tick = runtime_step(
+        mut state,
+        test_obs(110u64, 70u8),
+        test_clock(110u64, 0u8, 0u16),
+    )
+    assert tick.pending.is_none()
+    assert !runtime_writes_allowed(state)
+    assert !runtime_should_persist_recovery_marker(state)
+    assert !runtime_has_discharge_obligation(state)
+    state.refresh_requested = true
+    runtime_refresh_probe_full(mut state, test_pro_caps(), HELPER_ENABLED)
+    assert runtime_recovery_latched(state)
+    assert !runtime_writes_allowed(state)
+    assert !runtime_should_persist_recovery_marker(state)
+    assert !runtime_has_discharge_obligation(state)
+
+    // A -30 competing live transaction uses the same in-memory latch.
+    let live = test_runtime_pro(settings)
+    runtime_note_foreign_preflight_conflict(mut live)
+    assert runtime_recovery_latched(live)
+    assert !runtime_should_persist_recovery_marker(live)
+    assert !runtime_has_discharge_obligation(live)
+
+    // Failed acknowledgment stays suspended; only explicit acknowledgment
+    // returns to Observing with zero writes.
+    assert !runtime_acknowledge_recovery(mut state, false)
+    assert runtime_recovery_latched(state)
+    assert !runtime_writes_allowed(state)
+    assert runtime_acknowledge_recovery(mut state, true)
+    assert !runtime_recovery_latched(state)
+    assert !state.engine.control_authorized
+    assert !runtime_should_persist_recovery_marker(state)
+    assert !runtime_has_discharge_obligation(state)
+    assert engine_telemetry(state).mode == MODE_OBSERVING
+    let observing = runtime_step(
+        mut state,
+        test_obs(120u64, 70u8),
+        test_clock(120u64, 0u8, 0u16),
+    )
+    assert observing.pending.is_none()
+    assert !runtime_writes_allowed(state)
 
     // New vs same-owner SMC discharge transaction modes and non-discharge modes.
     let disc_state = test_runtime_pro(settings)

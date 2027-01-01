@@ -736,6 +736,116 @@ static void test_discharge_obligation_refusal_race(const char *root) {
           "cleanup leaves no transient marker");
 }
 
+static void test_foreign_preflight_conflict_release_race(const char *root) {
+    // Process A owns an SMC discharge obligation. Already-running Process B
+    // attempts an ordinary write and is refused with -31. That refusal must
+    // not publish a shared recovery.pending marker (which would later block
+    // Process A's discharge release with -30) or recreate a foreign obligation.
+    char app[PATH_MAX];
+    CHECK(join_path(app, sizeof(app), root, "foreignpreflight"),
+          "join foreignpreflight");
+    clot_pro_storage_set_test_dir(app);
+    int go[2];
+    int result[2];
+    CHECK(pipe(go) == 0, "create foreign preflight go pipe");
+    CHECK(pipe(result) == 0, "create foreign preflight result pipe");
+    pid_t pid = fork();
+    CHECK(pid >= 0, "fork foreign preflight contender");
+    if (pid == 0) {
+        (void)close(go[1]);
+        (void)close(result[0]);
+        char token = 0;
+        ssize_t got_first = read(go[0], &token, 1u);
+        (void)got_first;
+        int32_t ordinary_provisional = -1;
+        int32_t ordinary_rc = clot_pro_recovery_begin_tx(
+            CLOT_PRO_TX_ORDINARY, &ordinary_provisional);
+        int32_t outcome[4] = {
+            ordinary_rc,
+            ordinary_provisional,
+            clot_pro_recovery_is_pending(),
+            clot_pro_recovery_discharge_is_pending(),
+        };
+        ssize_t wrote = write(result[1], outcome, sizeof(outcome));
+        (void)wrote;
+        ssize_t got_second = read(go[0], &token, 1u);
+        (void)got_second;
+        // Refresh after Process A releases: read-only marker checks observe
+        // both markers absent and create neither.
+        int32_t after[2] = {
+            clot_pro_recovery_is_pending(),
+            clot_pro_recovery_discharge_is_pending(),
+        };
+        ssize_t wrote_after = write(result[1], after, sizeof(after));
+        (void)wrote_after;
+        (void)close(go[0]);
+        (void)close(result[1]);
+        _exit(0);
+    }
+    (void)close(go[0]);
+    (void)close(result[1]);
+
+    // Process A completes an SMC discharge write leaving only the durable
+    // discharge obligation marker (no transient recovery.pending).
+    int32_t provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_DISCHARGE_NEW, &provisional) == 0,
+          "process A begins new SMC discharge transaction");
+    CHECK(provisional == 1, "process A discharge marker provisional");
+    CHECK(clot_pro_recovery_end_tx(1, 0) == 0,
+          "process A finishes discharge write leaving obligation marker");
+    CHECK(clot_pro_recovery_is_pending() == 0,
+          "process A leaves no transient recovery marker");
+    CHECK(clot_pro_recovery_discharge_is_pending() == 1,
+          "process A leaves discharge obligation marker");
+
+    // Process B (already running) attempts an ordinary write and is refused.
+    char token = 1;
+    ssize_t sent_first = write(go[1], &token, 1u);
+    (void)sent_first;
+    int32_t outcome[4] = { 0, 0, 0, 0 };
+    ssize_t got = read(result[0], outcome, sizeof(outcome));
+    (void)got;
+    CHECK(outcome[0] == CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION,
+          "process B ordinary write refused with -31");
+    CHECK(outcome[1] == 0, "process B refused write reports no provisional");
+    CHECK(outcome[2] == 0,
+          "refused process B does not publish a shared recovery marker");
+    CHECK(outcome[3] == 1,
+          "process B leaves Process A's discharge obligation intact");
+
+    // Process A reaches target and performs the verified discharge release.
+    int32_t release_provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_DISCHARGE_RELEASE,
+                                     &release_provisional) == 0,
+          "process A release transaction succeeds after refused contender");
+    CHECK(release_provisional == 0,
+          "process A release preserves existing discharge marker as non-provisional");
+    CHECK(clot_pro_recovery_discharge_clear() == 0,
+          "process A clears discharge obligation during release");
+    CHECK(clot_pro_recovery_end_tx(1, 0) == 0,
+          "process A release transaction clears recovery marker");
+    CHECK(clot_pro_recovery_is_pending() == 0 &&
+          clot_pro_recovery_discharge_is_pending() == 0,
+          "both markers absent after verified release");
+
+    // Process B refreshes after release and recreates neither marker.
+    ssize_t sent_second = write(go[1], &token, 1u);
+    (void)sent_second;
+    int32_t after[2] = { 1, 1 };
+    ssize_t got_after = read(result[0], after, sizeof(after));
+    (void)got_after;
+    (void)close(go[1]);
+    (void)close(result[0]);
+    int status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
+          WEXITSTATUS(status) == 0, "foreign preflight contender exited cleanly");
+    CHECK(after[0] == 0 && after[1] == 0,
+          "refreshed process B observes no recovery or discharge markers");
+    CHECK(clot_pro_recovery_is_pending() == 0 &&
+          clot_pro_recovery_discharge_is_pending() == 0,
+          "refreshed process B recreates neither marker");
+}
+
 static void test_storage_lock_hardening(const char *root) {
     // Hard-linked .storage.lock to a permissive file is rejected untouched.
     char hard_app[PATH_MAX];
@@ -1125,6 +1235,7 @@ int main(void) {
         test_recovery_transaction_discharge_markers(root);
         test_control_lock_live_transaction(root);
         test_discharge_obligation_refusal_race(root);
+        test_foreign_preflight_conflict_release_race(root);
         test_storage_lock_hardening(root);
         test_history_existing_concurrent_race(root);
         test_concurrent_writers_serialized(root);

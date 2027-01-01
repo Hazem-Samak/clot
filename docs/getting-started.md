@@ -122,10 +122,14 @@ warning or `recovery.pending` exists, follow the
      newly built bundle so it unloads the running daemon, replaces
      `/Applications/ClotPro.app` with hardened root ownership and permissions,
      and updates the LaunchDaemon plist cleanly.
-4. Replace a copy in Applications only after verification succeeds.
-   Open one copy, check your readings, settings and (Pro) helper status, and
-   review any manual login item. You may need to add it again after replacing
-   the app.
+4. Manual copy/replace applies **only** to Clot Basic, or to Clot Pro users
+   who did **not** run `./packaging/install-pro-helper.sh`. Replace a copy in
+   Applications only after verification succeeds. Open one copy, check your
+   readings, settings and (Pro) helper status, and review any manual login
+   item. You may need to add it again after replacing the app. If you ran the
+   local LaunchDaemon installer in Step 3, it already replaced
+   `/Applications/ClotPro.app`; open that bundle directly instead of copying
+   it again.
 
 ## Remove Clot
 
