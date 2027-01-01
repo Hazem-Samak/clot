@@ -67,6 +67,11 @@
 #define CLOT_PRO_TX_DISCHARGE_UPDATE 2
 #define CLOT_PRO_TX_DISCHARGE_RELEASE 3
 
+// Atomic adoption classifications for clot_pro_recovery_discharge_adopt.
+#define CLOT_PRO_DISCHARGE_NONE 0
+#define CLOT_PRO_DISCHARGE_ABANDONED 1
+#define CLOT_PRO_DISCHARGE_LIVE_FOREIGN 2
+
 // Test-only seam: when dir is an absolute path, all storage resolves directly
 // under that directory (history.bin and recovery.pending live inside it) so
 // offline tests never touch the real Application Support directory. Passing
@@ -166,7 +171,9 @@ int32_t clot_pro_recovery_discharge_clear(void);
 //   1 abandoned/fail-closed (marker present, no live foreign .control.lock)
 //   2 live foreign transaction (marker present and another live process holds
 //     .control.lock)
-// Probes the lock non-blockingly and never disturbs this process's own
+// Acquires .control.lock non-blockingly FIRST, then .storage.lock, then
+// re-checks the marker under both locks so a marker retired by the previous
+// owner cannot be misclassified. Probes never disturb this process's own
 // transaction lock state.
 int32_t clot_pro_recovery_state(void);
 
@@ -175,9 +182,28 @@ int32_t clot_pro_recovery_state(void);
 //   1 abandoned/fail-closed (marker present, no live foreign .discharge.lock)
 //   2 live foreign discharge owner (marker present and another live process
 //     holds .discharge.lock)
-// Probes the lock non-blockingly and never disturbs this process's own
-// process-lifetime discharge lock state.
+// Acquires .discharge.lock non-blockingly FIRST, then .storage.lock, then
+// re-checks the marker under both locks and releases both temporary locks.
+// Never disturbs this process's own process-lifetime discharge lock state.
 int32_t clot_pro_recovery_discharge_state(void);
+
+// Atomically classifies and, when needed, adopts an abandoned Pro discharge
+// obligation. Opens the hardened app directory; a missing folder returns
+// CLOT_PRO_DISCHARGE_NONE and any other directory error fails closed with
+// CLOT_PRO_DISCHARGE_ABANDONED.
+//   CLOT_PRO_DISCHARGE_NONE (0): no discharge obligation exists. Any temporary
+//     .discharge.lock probe acquired by this call is released.
+//   CLOT_PRO_DISCHARGE_ABANDONED (1): recovery.discharge.pending exists and
+//     this call atomically retains exclusive .discharge.lock ownership in the
+//     process-lifetime state before releasing .storage.lock. Also returned
+//     fail-closed on unexpected lock/lookup errors.
+//   CLOT_PRO_DISCHARGE_LIVE_FOREIGN (2): another live process still owns
+//     .discharge.lock; this process acquires and writes nothing.
+// The lock-first order followed by a marker re-check under .storage.lock
+// ensures a contender paused before acquiring .discharge.lock observes the
+// retired marker as absent and never resurrects it, while simultaneous crash
+// recovery contenders elect strictly one owner.
+int32_t clot_pro_recovery_discharge_adopt(void);
 
 // Transaction-owned write-ahead markers for charging writes and discharge
 // releases. begin_tx acquires the kernel-backed .control.lock with

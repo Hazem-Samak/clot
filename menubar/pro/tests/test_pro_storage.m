@@ -40,6 +40,22 @@ static void test_lock_hook(int32_t stage) {
     }
 }
 
+static int g_pause_hook_ready_fd = -1;
+static int g_pause_hook_go_fd = -1;
+
+// Deterministically pause a contender inside the pre-.discharge.lock hook
+// (stage 2) until the orchestrating process retires the marker and releases
+// the lock, then resumes it with a pipe token (no sleeps).
+static void pause_discharge_lock_hook(int32_t stage) {
+    if (stage == 2 && g_pause_hook_ready_fd >= 0 && g_pause_hook_go_fd >= 0) {
+        char token = 'H';
+        ssize_t wrote = write(g_pause_hook_ready_fd, &token, 1u);
+        (void)wrote;
+        char resume = 0;
+        while (read(g_pause_hook_go_fd, &resume, 1u) < 0 && errno == EINTR) {}
+    }
+}
+
 static bool join_path(char *out, size_t cap, const char *a, const char *b) {
     int n = snprintf(out, cap, "%s/%s", a, b);
     return n > 0 && (size_t)n < cap;
@@ -1038,6 +1054,385 @@ static void test_discharge_lock_ownership_startup(const char *root) {
           "live transaction clears own marker after probe");
 }
 
+static void test_discharge_adopt_revalidates_after_retire(const char *root) {
+    // Finding #1: Process B pauses right before acquiring .discharge.lock
+    // while Process A retires recovery.discharge.pending and releases the
+    // lock. B must re-check the marker under the locks and return NONE without
+    // resurrecting the marker or retaining .discharge.lock.
+    char app[PATH_MAX];
+    CHECK(join_path(app, sizeof(app), root, "adoptretire"), "join adoptretire");
+    clot_pro_storage_set_test_dir(app);
+    int32_t provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_DISCHARGE_NEW, &provisional) == 0,
+          "retire owner begins discharge transaction");
+    CHECK(clot_pro_recovery_end_tx(1, 0) == 0,
+          "retire owner keeps obligation and .discharge.lock");
+    CHECK(clot_pro_recovery_discharge_is_pending() == 1,
+          "retire owner discharge marker present before race");
+
+    int ready[2];
+    int go[2];
+    int result[2];
+    CHECK(pipe(ready) == 0, "create adopt retire ready pipe");
+    CHECK(pipe(go) == 0, "create adopt retire go pipe");
+    CHECK(pipe(result) == 0, "create adopt retire result pipe");
+    pid_t pid = fork();
+    CHECK(pid >= 0, "fork paused adopt contender");
+    if (pid == 0) {
+        (void)close(ready[0]);
+        (void)close(go[1]);
+        (void)close(result[0]);
+        clot_pro_storage_set_test_dir(app);
+        g_pause_hook_ready_fd = ready[1];
+        g_pause_hook_go_fd = go[0];
+        clot_pro_storage_set_test_lock_hook(pause_discharge_lock_hook);
+        int32_t adopt_rc = clot_pro_recovery_discharge_adopt();
+        int32_t outcome[3] = {
+            adopt_rc,
+            clot_pro_recovery_is_pending(),
+            clot_pro_recovery_discharge_is_pending(),
+        };
+        ssize_t wrote = write(result[1], outcome, sizeof(outcome));
+        (void)wrote;
+        (void)close(ready[1]);
+        (void)close(go[0]);
+        (void)close(result[1]);
+        _exit(0);
+    }
+    (void)close(ready[1]);
+    (void)close(go[0]);
+    (void)close(result[1]);
+
+    char token = 0;
+    ssize_t got_ready = read(ready[0], &token, 1u);
+    (void)got_ready;
+    (void)close(ready[0]);
+    CHECK(got_ready == 1 && token == 'H',
+          "adopt contender paused right before .discharge.lock");
+
+    int32_t release_provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_DISCHARGE_RELEASE,
+                                     &release_provisional) == 0,
+          "retire owner begins release transaction");
+    CHECK(clot_pro_recovery_discharge_clear() == 0,
+          "retire owner clears discharge obligation and releases lock");
+    CHECK(clot_pro_recovery_end_tx(1, 0) == 0,
+          "retire owner ends release transaction");
+    CHECK(clot_pro_recovery_is_pending() == 0 &&
+          clot_pro_recovery_discharge_is_pending() == 0,
+          "retire owner leaves both markers absent");
+
+    char resume = 1;
+    ssize_t sent = write(go[1], &resume, 1u);
+    (void)sent;
+    (void)close(go[1]);
+
+    int32_t outcome[3] = { -1, 1, 1 };
+    ssize_t got = read(result[0], outcome, sizeof(outcome));
+    (void)got;
+    (void)close(result[0]);
+    int status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
+          WEXITSTATUS(status) == 0,
+          "paused adopt contender exited cleanly");
+    CHECK(outcome[0] == CLOT_PRO_DISCHARGE_NONE,
+          "resumed adopt rechecks under lock and returns NONE");
+    CHECK(outcome[1] == 0 && outcome[2] == 0,
+          "resumed adopt resurrects neither marker");
+
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_DISCHARGE_NEW, &provisional) == 0,
+          "resumed adopt contender does not retain .discharge.lock");
+    CHECK(clot_pro_recovery_end_tx(1, 1) == 0,
+          "cleanup clears provisional markers after adopt retire test");
+    CHECK(clot_pro_recovery_is_pending() == 0 &&
+          clot_pro_recovery_discharge_is_pending() == 0,
+          "both markers absent after adopt retire cleanup");
+}
+
+static void test_two_crash_recovery_contenders_exclusive_adopt(const char *root) {
+    // Finding #2: a crashed discharge owner leaves recovery.discharge.pending.
+    // Two simultaneous contenders both call adopt: strictly one wins with
+    // ABANDONED (retaining .discharge.lock) and the other sees LIVE_FOREIGN.
+    // The winner releases and clears; the loser recreates neither marker.
+    char app[PATH_MAX];
+    CHECK(join_path(app, sizeof(app), root, "adoptcrash"), "join adoptcrash");
+    clot_pro_storage_set_test_dir(app);
+    int a_ready[2];
+    CHECK(pipe(a_ready) == 0, "create crash owner ready pipe");
+    pid_t a_pid = fork();
+    CHECK(a_pid >= 0, "fork crashing discharge owner for adopt test");
+    if (a_pid == 0) {
+        (void)close(a_ready[0]);
+        clot_pro_storage_set_test_dir(app);
+        int32_t child_provisional = -1;
+        int32_t begin_rc = clot_pro_recovery_begin_tx(
+            CLOT_PRO_TX_DISCHARGE_NEW, &child_provisional);
+        int32_t end_rc = begin_rc == 0
+            ? clot_pro_recovery_end_tx(1, 0) : begin_rc;
+        int32_t outcome_a[2] = { begin_rc, end_rc };
+        ssize_t wrote = write(a_ready[1], outcome_a, sizeof(outcome_a));
+        (void)wrote;
+        (void)close(a_ready[1]);
+        _exit(0);
+    }
+    (void)close(a_ready[1]);
+    int32_t outcome_a[2] = { -999, -999 };
+    ssize_t got_a = read(a_ready[0], outcome_a, sizeof(outcome_a));
+    (void)got_a;
+    (void)close(a_ready[0]);
+    int status = 0;
+    CHECK(waitpid(a_pid, &status, 0) == a_pid && WIFEXITED(status) &&
+          WEXITSTATUS(status) == 0, "crashing discharge owner exited");
+    CHECK(outcome_a[0] == 0 && outcome_a[1] == 0,
+          "crashing owner left active discharge obligation");
+    CHECK(clot_pro_recovery_is_pending() == 0 &&
+          clot_pro_recovery_discharge_is_pending() == 1,
+          "crash leaves only discharge obligation marker");
+
+    int cleanup_go[2];
+    CHECK(pipe(cleanup_go) == 0, "create adopt winner cleanup pipe");
+    int go_pipes[2][2];
+    int result_pipes[2][2];
+    pid_t pids[2] = { -1, -1 };
+    for (int i = 0; i < 2; i++) {
+        CHECK(pipe(go_pipes[i]) == 0, "create adopt contender go pipe");
+        CHECK(pipe(result_pipes[i]) == 0, "create adopt contender result pipe");
+        pid_t pid = fork();
+        CHECK(pid >= 0, "fork simultaneous adopt contender");
+        pids[i] = pid;
+        if (pid == 0) {
+            (void)close(cleanup_go[1]);
+            (void)close(go_pipes[i][1]);
+            (void)close(result_pipes[i][0]);
+            clot_pro_storage_set_test_dir(app);
+            char token = 0;
+            ssize_t got_go = read(go_pipes[i][0], &token, 1u);
+            (void)got_go;
+            (void)close(go_pipes[i][0]);
+            int32_t adopt_rc = clot_pro_recovery_discharge_adopt();
+            ssize_t wrote_rc = write(result_pipes[i][1], &adopt_rc, sizeof(adopt_rc));
+            (void)wrote_rc;
+            int32_t after[5] = { 0, 0, 0, 0, 0 };
+            if (adopt_rc == CLOT_PRO_DISCHARGE_ABANDONED) {
+                char cleanup_token = 0;
+                ssize_t got_cleanup = read(cleanup_go[0], &cleanup_token, 1u);
+                (void)got_cleanup;
+                int32_t release_provisional = -1;
+                int32_t clear_recovery = clot_pro_recovery_clear();
+                int32_t begin_release = clot_pro_recovery_begin_tx(
+                    CLOT_PRO_TX_DISCHARGE_RELEASE, &release_provisional);
+                int32_t clear_discharge = begin_release == 0
+                    ? clot_pro_recovery_discharge_clear() : -999;
+                int32_t end_release = begin_release == 0
+                    ? clot_pro_recovery_end_tx(1, 0) : -999;
+                after[0] = clear_recovery;
+                after[1] = begin_release;
+                after[2] = release_provisional;
+                after[3] = clear_discharge;
+                after[4] = end_release;
+            }
+            ssize_t wrote_after = write(result_pipes[i][1], after, sizeof(after));
+            (void)wrote_after;
+            (void)close(cleanup_go[0]);
+            (void)close(result_pipes[i][1]);
+            _exit(0);
+        }
+        (void)close(go_pipes[i][0]);
+        (void)close(result_pipes[i][1]);
+    }
+    (void)close(cleanup_go[0]);
+
+    char go_token = 1;
+    for (int i = 0; i < 2; i++) {
+        ssize_t sent = write(go_pipes[i][1], &go_token, 1u);
+        (void)sent;
+        (void)close(go_pipes[i][1]);
+    }
+    int32_t adopt_results[2] = { -1, -1 };
+    for (int i = 0; i < 2; i++) {
+        ssize_t got = read(result_pipes[i][0], &adopt_results[i], sizeof(int32_t));
+        (void)got;
+    }
+    CHECK((adopt_results[0] == CLOT_PRO_DISCHARGE_ABANDONED &&
+           adopt_results[1] == CLOT_PRO_DISCHARGE_LIVE_FOREIGN) ||
+          (adopt_results[1] == CLOT_PRO_DISCHARGE_ABANDONED &&
+           adopt_results[0] == CLOT_PRO_DISCHARGE_LIVE_FOREIGN),
+          "strictly one crash contender adopts and the other sees LIVE_FOREIGN");
+
+    char cleanup_token = 1;
+    ssize_t sent_cleanup = write(cleanup_go[1], &cleanup_token, 1u);
+    (void)sent_cleanup;
+    (void)close(cleanup_go[1]);
+    int32_t after[2][5] = { { 0, 0, 0, 0, 0 }, { 0, 0, 0, 0, 0 } };
+    for (int i = 0; i < 2; i++) {
+        ssize_t got_after = read(result_pipes[i][0], after[i], sizeof(after[i]));
+        (void)got_after;
+        (void)close(result_pipes[i][0]);
+    }
+    for (int i = 0; i < 2; i++) {
+        int child_status = 0;
+        CHECK(waitpid(pids[i], &child_status, 0) == pids[i] &&
+              WIFEXITED(child_status) && WEXITSTATUS(child_status) == 0,
+              "simultaneous adopt contender exited cleanly");
+    }
+    int winner = adopt_results[0] == CLOT_PRO_DISCHARGE_ABANDONED ? 0 : 1;
+    int loser = 1 - winner;
+    CHECK(after[winner][0] == 0 && after[winner][1] == 0 &&
+          after[winner][2] == 0 && after[winner][3] == 0 &&
+          after[winner][4] == 0,
+          "adopted winner clears recovery and runs verified discharge release");
+    CHECK(after[loser][0] == 0 && after[loser][1] == 0 &&
+          after[loser][2] == 0 && after[loser][3] == 0 &&
+          after[loser][4] == 0,
+          "LIVE_FOREIGN loser performs no marker mutation");
+    CHECK(clot_pro_recovery_is_pending() == 0 &&
+          clot_pro_recovery_discharge_is_pending() == 0,
+          "loser never recreates either marker after winner release");
+}
+
+static void test_running_contender_adopts_after_owner_crash(const char *root) {
+    // Finding #3: already-running Process B starts while Process A holds live
+    // .discharge.lock and sees LIVE_FOREIGN. Process A crashes without
+    // releasing; B's acknowledgment path clears recovery.pending and adopts
+    // the abandoned discharge lock, then completes verified release.
+    char app[PATH_MAX];
+    CHECK(join_path(app, sizeof(app), root, "adoptrunning"),
+          "join adoptrunning");
+    clot_pro_storage_set_test_dir(app);
+    int a_ready[2];
+    int a_crash[2];
+    CHECK(pipe(a_ready) == 0, "create live owner ready pipe");
+    CHECK(pipe(a_crash) == 0, "create live owner crash pipe");
+    pid_t a_pid = fork();
+    CHECK(a_pid >= 0, "fork live discharge owner");
+    if (a_pid == 0) {
+        (void)close(a_ready[0]);
+        (void)close(a_crash[1]);
+        clot_pro_storage_set_test_dir(app);
+        int32_t child_provisional = -1;
+        int32_t begin_rc = clot_pro_recovery_begin_tx(
+            CLOT_PRO_TX_DISCHARGE_NEW, &child_provisional);
+        int32_t end_rc = begin_rc == 0
+            ? clot_pro_recovery_end_tx(1, 0) : begin_rc;
+        int32_t outcome_a[2] = { begin_rc, end_rc };
+        ssize_t wrote = write(a_ready[1], outcome_a, sizeof(outcome_a));
+        (void)wrote;
+        (void)close(a_ready[1]);
+        char token = 0;
+        while (read(a_crash[0], &token, 1u) < 0 && errno == EINTR) {}
+        (void)close(a_crash[0]);
+        _exit(0);
+    }
+    (void)close(a_ready[1]);
+    (void)close(a_crash[0]);
+    int32_t outcome_a[2] = { -999, -999 };
+    ssize_t got_a = read(a_ready[0], outcome_a, sizeof(outcome_a));
+    (void)got_a;
+    (void)close(a_ready[0]);
+    CHECK(outcome_a[0] == 0 && outcome_a[1] == 0,
+          "live discharge owner holds obligation and .discharge.lock");
+    CHECK(clot_pro_recovery_discharge_is_pending() == 1,
+          "live discharge owner leaves obligation marker");
+
+    int b_go1[2];
+    int b_res1[2];
+    int b_go2[2];
+    int b_res2[2];
+    CHECK(pipe(b_go1) == 0, "create contender first go pipe");
+    CHECK(pipe(b_res1) == 0, "create contender first result pipe");
+    CHECK(pipe(b_go2) == 0, "create contender second go pipe");
+    CHECK(pipe(b_res2) == 0, "create contender second result pipe");
+    pid_t b_pid = fork();
+    CHECK(b_pid >= 0, "fork running discharge contender");
+    if (b_pid == 0) {
+        (void)close(b_go1[1]);
+        (void)close(b_res1[0]);
+        (void)close(b_go2[1]);
+        (void)close(b_res2[0]);
+        clot_pro_storage_set_test_dir(app);
+        char token = 0;
+        ssize_t got_go1 = read(b_go1[0], &token, 1u);
+        (void)got_go1;
+        (void)close(b_go1[0]);
+        int32_t first_adopt = clot_pro_recovery_discharge_adopt();
+        ssize_t wrote_first = write(b_res1[1], &first_adopt, sizeof(first_adopt));
+        (void)wrote_first;
+        (void)close(b_res1[1]);
+        token = 0;
+        ssize_t got_go2 = read(b_go2[0], &token, 1u);
+        (void)got_go2;
+        (void)close(b_go2[0]);
+        int32_t clear_recovery = clot_pro_recovery_clear();
+        int32_t adopted = clot_pro_recovery_discharge_adopt();
+        int32_t release_provisional = -1;
+        int32_t begin_release = clot_pro_recovery_begin_tx(
+            CLOT_PRO_TX_DISCHARGE_RELEASE, &release_provisional);
+        int32_t clear_discharge = begin_release == 0
+            ? clot_pro_recovery_discharge_clear() : -999;
+        int32_t end_release = begin_release == 0
+            ? clot_pro_recovery_end_tx(1, 0) : -999;
+        int32_t after[6] = {
+            clear_recovery,
+            adopted,
+            begin_release,
+            release_provisional,
+            clear_discharge,
+            end_release,
+        };
+        ssize_t wrote_after = write(b_res2[1], after, sizeof(after));
+        (void)wrote_after;
+        (void)close(b_res2[1]);
+        _exit(0);
+    }
+    (void)close(b_go1[0]);
+    (void)close(b_res1[1]);
+    (void)close(b_go2[0]);
+    (void)close(b_res2[1]);
+
+    char go_token = 1;
+    ssize_t sent_go1 = write(b_go1[1], &go_token, 1u);
+    (void)sent_go1;
+    (void)close(b_go1[1]);
+    int32_t first_adopt = -1;
+    ssize_t got_first = read(b_res1[0], &first_adopt, sizeof(first_adopt));
+    (void)got_first;
+    (void)close(b_res1[0]);
+    CHECK(first_adopt == CLOT_PRO_DISCHARGE_LIVE_FOREIGN,
+          "running contender sees LIVE_FOREIGN while owner is alive");
+
+    char crash_token = 1;
+    ssize_t sent_crash = write(a_crash[1], &crash_token, 1u);
+    (void)sent_crash;
+    (void)close(a_crash[1]);
+    int status = 0;
+    CHECK(waitpid(a_pid, &status, 0) == a_pid && WIFEXITED(status) &&
+          WEXITSTATUS(status) == 0, "live owner crashed and exited");
+    CHECK(clot_pro_recovery_is_pending() == 0 &&
+          clot_pro_recovery_discharge_is_pending() == 1,
+          "owner crash leaves discharge obligation without live lock");
+
+    ssize_t sent_go2 = write(b_go2[1], &go_token, 1u);
+    (void)sent_go2;
+    (void)close(b_go2[1]);
+    int32_t after[6] = { -1, -1, -1, -1, -1, -1 };
+    ssize_t got_after = read(b_res2[0], after, sizeof(after));
+    (void)got_after;
+    (void)close(b_res2[0]);
+    status = 0;
+    CHECK(waitpid(b_pid, &status, 0) == b_pid && WIFEXITED(status) &&
+          WEXITSTATUS(status) == 0, "running contender exited cleanly");
+    CHECK(after[0] == 0, "acknowledgment clears recovery.pending");
+    CHECK(after[1] == CLOT_PRO_DISCHARGE_ABANDONED,
+          "running contender adopts abandoned discharge obligation");
+    CHECK(after[2] == 0 && after[3] == 0,
+          "adopted contender begins verified release transaction");
+    CHECK(after[4] == 0 && after[5] == 0,
+          "adopted contender clears discharge obligation and transient marker");
+    CHECK(clot_pro_recovery_is_pending() == 0 &&
+          clot_pro_recovery_discharge_is_pending() == 0,
+          "both markers absent after running contender crash recovery");
+}
+
 static void test_storage_lock_hardening(const char *root) {
     // Hard-linked .storage.lock to a permissive file is rejected untouched.
     char hard_app[PATH_MAX];
@@ -1429,6 +1824,9 @@ int main(void) {
         test_discharge_obligation_refusal_race(root);
         test_foreign_preflight_conflict_release_race(root);
         test_discharge_lock_ownership_startup(root);
+        test_discharge_adopt_revalidates_after_retire(root);
+        test_two_crash_recovery_contenders_exclusive_adopt(root);
+        test_running_contender_adopts_after_owner_crash(root);
         test_storage_lock_hardening(root);
         test_history_existing_concurrent_race(root);
         test_concurrent_writers_serialized(root);

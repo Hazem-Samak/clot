@@ -3063,6 +3063,28 @@ pub fn runtime_restore_discharge_obligation(mut state: RuntimeState) {
     runtime_restore_recovery_latch(mut state)
 }
 
+/// Acknowledgment-time adoption of an abandoned Pro discharge obligation.
+/// The surface already atomically acquired exclusive .discharge.lock
+/// ownership, so this sets only the conservative release obligation and
+/// uncertain backend without re-latching recovery suspension, authorizing
+/// control or emitting any write. The next explicit authorization must run
+/// verified discharge release before any ordinary write.
+pub fn runtime_adopt_discharge_obligation(mut state: RuntimeState) {
+    if state.edition != clot_engine.Edition.Pro {
+        return
+    }
+    state.release_discharge_pending = true
+    state.engine.active_discharge_backend = .None
+    let backend = if state.caps.goldengate_available {
+        clot_engine.BackendKind.GoldenGateSMC
+    } else if state.caps.tahoe_available {
+        clot_engine.BackendKind.TahoeSMC
+    } else {
+        clot_engine.BackendKind.GoldenGateSMC
+    }
+    state.engine.uncertain_discharge_backend = .Some(backend)
+}
+
 /// Fail-closed recovery acknowledgment: only applies AcknowledgeRecovery when
 /// clearing the persisted marker succeeded. Returns true when applied. The
 /// action never authorizes control and never emits a write; it clears only the

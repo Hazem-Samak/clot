@@ -6233,6 +6233,85 @@ test "Pro high temperature alert fires when HeatProtect cannot suppress it" {
     assert low_soc_alert.kind == clot_pro.ProNotificationKind.HighTempWarning
 }
 
+test "foreign conflict acknowledgment adopts abandoned discharge obligation" {
+    let settings = clot_pro.pro_settings_default()
+    settings.charge_limit = 80u8
+    let state = test_runtime_pro(settings)
+    // Simulate a running contender that started while another live process
+    // owned .discharge.lock and was suspended in memory only.
+    runtime_note_foreign_preflight_conflict(mut state)
+    assert state.foreign_conflict_suspended
+    assert runtime_recovery_latched(state)
+    assert !state.engine.control_authorized
+    assert !runtime_should_persist_recovery_marker(state)
+    assert !runtime_has_discharge_obligation(state)
+    assert !runtime_writes_allowed(state)
+    assert engine_telemetry(state).mode == MODE_SUSPENDED
+
+    // The owner crashed and the acknowledgment path atomically adopted the
+    // abandoned discharge lock: clear suspension, adopt the obligation, stay
+    // in Observing with zero immediate writes and no recovery latch.
+    assert runtime_acknowledge_recovery(mut state, true)
+    runtime_adopt_discharge_obligation(mut state)
+    assert !runtime_recovery_latched(state)
+    assert !state.engine.writes_suspended_uncertain
+    assert !state.recovery_ack_required
+    assert !state.persist_recovery_marker
+    assert !state.foreign_conflict_suspended
+    assert !runtime_should_persist_recovery_marker(state)
+    assert !state.engine.control_authorized
+    assert runtime_has_discharge_obligation(state)
+    assert runtime_pending_release_discharge(state)
+    assert state.engine.uncertain_discharge_backend
+        == .Some(clot_engine.BackendKind.GoldenGateSMC)
+    assert !runtime_writes_allowed(state)
+    assert !runtime_should_attempt_release(state)
+    assert engine_telemetry(state).mode == MODE_OBSERVING
+
+    // Observing ticks after acknowledgment issue zero writes and no release:
+    // unauthorized control keeps the surface release gate closed.
+    let observing = runtime_step(
+        mut state,
+        test_charging_obs(100u64, 50u8),
+        test_clock(100u64, 0u8, 0u16),
+    )
+    assert observing.pending.is_none()
+    assert !runtime_should_attempt_release(state)
+    assert runtime_pending_release_discharge(state)
+    assert !runtime_writes_allowed(state)
+
+    // Explicit authorization queues the verified discharge release before any
+    // ordinary charge write can be emitted.
+    runtime_apply_action(mut state, UiAction.AuthorizeControl, 0u64)
+    let release_tick = runtime_step(
+        mut state,
+        test_charging_obs(110u64, 50u8),
+        test_clock(110u64, 0u8, 0u16),
+    )
+    assert release_tick.release_discharge
+    assert release_tick.pending.is_none()
+    assert runtime_should_attempt_release(state)
+    assert runtime_pending_release_discharge(state)
+    assert !runtime_writes_allowed(state)
+    assert state.engine.uncertain_discharge_backend
+        == .Some(clot_engine.BackendKind.GoldenGateSMC)
+
+    // Only after the verified release clears the obligation do ordinary
+    // writes resume.
+    assert runtime_begin_release(mut state, true, true)
+    assert runtime_release_result(mut state, 0i32, true, true)
+    assert !runtime_pending_release_discharge(state)
+    assert !runtime_has_discharge_obligation(state)
+    assert runtime_writes_allowed(state)
+    let resumed = runtime_step(
+        mut state,
+        test_charging_obs(120u64, 50u8),
+        test_clock(120u64, 0u8, 0u16),
+    )
+    let .Some(charge) = resumed.pending else { assert false; return }
+    assert charge.intent == clot_engine.ChargeIntent.Charge { target: 80u8 }
+}
+
 test "definite SMC refusal retires provisional discharge obligation and fallback continues" {
     let settings = clot_pro.pro_settings_default()
     let state = test_runtime_pro(settings)

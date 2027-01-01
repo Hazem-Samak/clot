@@ -71,6 +71,7 @@ priv extern service PopSys {
     fn recovery_end_tx(clear_marker: i32, clear_provisional_discharge: i32) -> i32 = "clot_pro_recovery_end_tx";
     fn recovery_discharge_is_pending() -> i32 = "clot_pro_recovery_discharge_is_pending";
     fn recovery_discharge_state() -> i32 = "clot_pro_recovery_discharge_state";
+    fn recovery_discharge_adopt() -> i32 = "clot_pro_recovery_discharge_adopt";
     fn recovery_discharge_mark() -> i32 = "clot_pro_recovery_discharge_mark";
     fn recovery_discharge_clear() -> i32 = "clot_pro_recovery_discharge_clear";
     fn iops_copy_external_power_adapter_details() -> Option<std.ffi.Ptr<u8>> = "IOPSCopyExternalPowerAdapterDetails";
@@ -281,6 +282,12 @@ priv fn rt_note_uncertain_write(raw: u64) {
 priv fn rt_note_foreign_preflight_conflict(raw: u64) {
     std.hot.with_box_mut<clot_runtime.RuntimeState, ()>(raw, |mut rt| -> () {
         clot_runtime.runtime_note_foreign_preflight_conflict(mut rt)
+    })
+}
+
+priv fn rt_adopt_discharge_obligation(raw: u64) {
+    std.hot.with_box_mut<clot_runtime.RuntimeState, ()>(raw, |mut rt| -> () {
+        clot_runtime.runtime_adopt_discharge_obligation(mut rt)
     })
 }
 
@@ -1920,6 +1927,7 @@ priv fn pro_handle_ui_action(action: i32, a: i32, b: i32, c: i32) needs { PopSys
     }
     let raw = p.surface.runtime
     let decoded = clot_runtime.decode_action(action, a, b, c)
+    let adopted_discharge = false
     if decoded == clot_runtime.UiAction.AcknowledgeRecovery {
         let cleared = PopSys.recovery_clear() == 0i32
         if !cleared {
@@ -1931,9 +1939,28 @@ priv fn pro_handle_ui_action(action: i32, a: i32, b: i32, c: i32) needs { PopSys
             pro_push_ui(raw, telemetry)
             return
         }
+        if clot_edition.edition() == clot_engine.Edition.Pro {
+            let adopted = PopSys.recovery_discharge_adopt()
+            if adopted == 2i32 {
+                // Another live process still owns the discharge obligation.
+                // Stay suspended in memory only; never write shared markers.
+                rt_note_foreign_preflight_conflict(raw)
+                let current = read_platform(p_ptr)
+                let telemetry = pro_read_telemetry(current.state.reading, current.state.stale)
+                pro_refresh_status_item(p_ptr)
+                pro_push_ui(raw, telemetry)
+                return
+            }
+            if adopted == 1i32 {
+                adopted_discharge = true
+            }
+        }
     }
     let now_ns = ClotSys.clock_monotonic_ns(CLOCK_MONOTONIC_ID)
     rt_apply_action(raw, decoded, now_ns / 1_000_000_000u64)
+    if adopted_discharge {
+        rt_adopt_discharge_obligation(raw)
+    }
     if decoded == clot_runtime.UiAction.ClearHistory {
         pro_clear_history(raw)
     }
@@ -2212,8 +2239,8 @@ priv fn start_surface(p_ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, PowerSour
     let settings = clot_runtime.load_settings(store)
     let rules = clot_runtime.load_schedule_rules(store)
     let recovery_state = PopSys.recovery_state()
-    let discharge_state = if edition == clot_engine.Edition.Pro {
-        PopSys.recovery_discharge_state()
+    let discharge_state = if edition == clot_engine.Edition.Pro && recovery_state != 2i32 {
+        PopSys.recovery_discharge_adopt()
     } else {
         0i32
     }

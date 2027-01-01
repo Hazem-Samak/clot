@@ -208,6 +208,7 @@ Package {
             "clot_pro_recovery_end_tx",
             "clot_pro_recovery_discharge_is_pending",
             "clot_pro_recovery_discharge_state",
+            "clot_pro_recovery_discharge_adopt",
             "clot_pro_recovery_discharge_mark",
             "clot_pro_recovery_discharge_clear",
             "clot_pro_defaults_get_int",

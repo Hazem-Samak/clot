@@ -40,7 +40,7 @@ Under `~/Library/Application Support/local.clot.menubar.basic/` or
 | `recovery.discharge.pending` | Clot Pro zero-byte marker for an unresolved SMC discharge-release obligation. Survives relaunch and Clear History until a verified helper release clears it. |
 | `.storage.lock` | Private 0600 advisory `flock` file serializing cooperating Clot writers. Contains no telemetry and remains between runs. |
 | `.control.lock` | Private 0600 kernel-backed advisory `flock` transaction lock held for the lifetime of a live write transaction and released automatically by the kernel if the process crashes. Prevents another process from clearing live recovery markers. Contains no telemetry and remains between runs. |
-| `.discharge.lock` | Private 0600 kernel-backed advisory `flock` process-lifetime discharge-ownership lock held while a live Clot Pro process owns an active SMC discharge obligation and released automatically by the kernel if the process crashes. Prevents a second process from mistaking a live discharge for a crashed one. Contains no telemetry and remains between runs. |
+| `.discharge.lock` | Private 0600 kernel-backed advisory `flock` process-lifetime discharge-ownership lock held while a live Clot Pro process owns an active SMC discharge obligation and released automatically by the kernel if the process crashes. Prevents a second process from mistaking a live discharge for a crashed one; crash recovery atomically adopts exclusive ownership after re-checking the marker under lock. Contains no telemetry and remains between runs. |
 
 History uses a private directory and files (0700/0600) with checked atomic
 saves. The decoder rejects unsupported or damaged inputs. An unsafe path,
@@ -67,8 +67,10 @@ An uncertain reply can mean that a change took effect. A persisted
 Battery Settings and acknowledge recovery in Clot. A leftover Pro
 `recovery.discharge.pending` obligation keeps conflicting writes blocked until
 the helper verifies discharge release and clears it. Acknowledgment clears the
-marker first and fails closed if clearing fails. Avoid retrying an ambiguous
-request or deleting the marker by hand. Follow the
+marker first and fails closed if clearing fails; on Pro it then atomically
+adopts any abandoned discharge obligation, staying suspended if a live owner
+still holds `.discharge.lock`. Avoid retrying an ambiguous request or deleting
+the marker by hand. Follow the
 [recovery guide](docs/charge-management.md#if-a-change-is-unconfirmed).
 
 Treat unexpected prompts, elevation, changes without confirmation, identifier

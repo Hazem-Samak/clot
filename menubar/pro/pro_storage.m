@@ -1428,47 +1428,134 @@ int32_t clot_pro_recovery_discharge_clear(void) {
     return result;
 }
 
-static int32_t storage_marker_live_state(const char *marker_name,
-                                         int (*acquire_lock)(int),
-                                         bool lock_owned_by_self) {
+// Re-check a marker under .storage.lock after the live-owner lock was
+// acquired first. Returns 0 for positively absent, 1 for present or any other
+// lookup error (fail closed). Caller must hold .storage.lock.
+static int32_t storage_marker_recheck_locked(int dirfd, const char *marker_name) {
+    struct stat status;
+    if (fstatat(dirfd, marker_name, &status, AT_SYMLINK_NOFOLLOW) == 0) {
+        return 1;
+    }
+    if (errno == ENOENT) return 0;
+    return 1;
+}
+
+int32_t clot_pro_recovery_state(void) {
+    storage_discard_inherited_locks();
     char appdir[PATH_MAX];
     if (!storage_resolve_app_dir(appdir, sizeof(appdir))) return 1;
     int dirfd = storage_open_app_directory(appdir, false);
     if (dirfd < 0) {
         return errno == ENOENT ? 0 : 1;
     }
-    struct stat status;
-    if (fstatat(dirfd, marker_name, &status, AT_SYMLINK_NOFOLLOW) != 0 &&
-        errno == ENOENT) {
-        (void)close(dirfd);
-        return 0;
-    }
-    int32_t result = 1;
-    if (!lock_owned_by_self) {
-        int probe_fd = acquire_lock(dirfd);
-        if (probe_fd >= 0) {
-            storage_release_lock(probe_fd);
-            result = 1;
-        } else {
+
+    bool owns_control = g_tx.active && g_tx.owner_pid == getpid() &&
+        g_tx_control_lock_fd >= 0;
+    int probe_control_fd = -1;
+    if (!owns_control) {
+        probe_control_fd = storage_acquire_control_lock(dirfd);
+        if (probe_control_fd < 0) {
             int lock_error = errno;
-            result = (lock_error == EWOULDBLOCK || lock_error == EAGAIN) ? 2 : 1;
+            (void)close(dirfd);
+            return (lock_error == EWOULDBLOCK || lock_error == EAGAIN) ? 2 : 1;
         }
     }
+    int lockfd = storage_acquire_lock(dirfd);
+    if (lockfd < 0) {
+        if (probe_control_fd >= 0) storage_release_lock(probe_control_fd);
+        (void)close(dirfd);
+        return 1;
+    }
+    int32_t result = storage_marker_recheck_locked(dirfd, kRecoveryName);
+    storage_release_lock(lockfd);
+    if (probe_control_fd >= 0) storage_release_lock(probe_control_fd);
     (void)close(dirfd);
     return result;
 }
 
-int32_t clot_pro_recovery_state(void) {
-    storage_discard_inherited_locks();
-    bool owns_control = g_tx.active && g_tx.owner_pid == getpid() &&
-        g_tx_control_lock_fd >= 0;
-    return storage_marker_live_state(kRecoveryName, storage_acquire_control_lock,
-                                     owns_control);
-}
-
 int32_t clot_pro_recovery_discharge_state(void) {
     storage_discard_inherited_locks();
-    return storage_marker_live_state(kRecoveryDischargeName,
-                                     storage_acquire_discharge_lock,
-                                     storage_discharge_lock_owned());
+    char appdir[PATH_MAX];
+    if (!storage_resolve_app_dir(appdir, sizeof(appdir))) return 1;
+    int dirfd = storage_open_app_directory(appdir, false);
+    if (dirfd < 0) {
+        return errno == ENOENT ? 0 : 1;
+    }
+
+    bool owns_discharge = storage_discharge_lock_owned();
+    int probe_discharge_fd = -1;
+    if (!owns_discharge) {
+        if (g_test_lock_hook != NULL) g_test_lock_hook(2);
+        probe_discharge_fd = storage_acquire_discharge_lock(dirfd);
+        if (probe_discharge_fd < 0) {
+            int lock_error = errno;
+            (void)close(dirfd);
+            return (lock_error == EWOULDBLOCK || lock_error == EAGAIN) ? 2 : 1;
+        }
+    }
+    int lockfd = storage_acquire_lock(dirfd);
+    if (lockfd < 0) {
+        if (probe_discharge_fd >= 0) storage_release_lock(probe_discharge_fd);
+        (void)close(dirfd);
+        return 1;
+    }
+    int32_t result = storage_marker_recheck_locked(dirfd, kRecoveryDischargeName);
+    storage_release_lock(lockfd);
+    if (probe_discharge_fd >= 0) storage_release_lock(probe_discharge_fd);
+    (void)close(dirfd);
+    return result;
+}
+
+int32_t clot_pro_recovery_discharge_adopt(void) {
+    char appdir[PATH_MAX];
+    if (!storage_resolve_app_dir(appdir, sizeof(appdir))) return 1;
+    storage_discard_inherited_locks();
+    int dirfd = storage_open_app_directory(appdir, false);
+    if (dirfd < 0) {
+        return errno == ENOENT ? CLOT_PRO_DISCHARGE_NONE
+                               : CLOT_PRO_DISCHARGE_ABANDONED;
+    }
+
+    bool owned_before = storage_discharge_lock_owned();
+    int acquired_fd = -1;
+    if (!owned_before) {
+        if (g_test_lock_hook != NULL) g_test_lock_hook(2);
+        acquired_fd = storage_acquire_discharge_lock(dirfd);
+        if (acquired_fd < 0) {
+            int lock_error = errno;
+            (void)close(dirfd);
+            return (lock_error == EWOULDBLOCK || lock_error == EAGAIN)
+                ? CLOT_PRO_DISCHARGE_LIVE_FOREIGN
+                : CLOT_PRO_DISCHARGE_ABANDONED;
+        }
+    }
+
+    int lockfd = storage_acquire_lock(dirfd);
+    if (lockfd < 0) {
+        if (acquired_fd >= 0) storage_release_lock(acquired_fd);
+        (void)close(dirfd);
+        return CLOT_PRO_DISCHARGE_ABANDONED;
+    }
+
+    int32_t result = CLOT_PRO_DISCHARGE_ABANDONED;
+    struct stat status;
+    if (fstatat(dirfd, kRecoveryDischargeName, &status, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (!owned_before && acquired_fd >= 0) {
+            // Retain the exclusive lock in process-lifetime state before the
+            // brief storage lock is released.
+            g_discharge_lock_fd = acquired_fd;
+            g_discharge_lock_pid = getpid();
+            acquired_fd = -1;
+        }
+        result = CLOT_PRO_DISCHARGE_ABANDONED;
+    } else if (errno == ENOENT) {
+        result = CLOT_PRO_DISCHARGE_NONE;
+    } else {
+        result = CLOT_PRO_DISCHARGE_ABANDONED;
+    }
+
+    storage_release_lock(lockfd);
+    if (acquired_fd >= 0) storage_release_lock(acquired_fd);
+    (void)close(dirfd);
+    return result;
 }
