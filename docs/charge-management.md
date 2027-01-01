@@ -107,14 +107,23 @@ verified discharge release.
 
 1. Open **System Settings → Battery → Charging** and check the saved limit.
    If the pane is unavailable, open **System Settings → Battery** directly.
-2. Close any other copy or charge manager reviewing a change.
+2. Close any other copy or charge manager reviewing a change. Recovery
+   markers and transaction locks are scoped per edition bundle identifier
+   (`local.clot.menubar.basic` vs `local.clot.menubar.pro`), so Clot Basic
+   and Clot Pro should not be run concurrently for charge control.
 3. In Clot choose **Resume Control** only after you have checked the setting.
-   Acknowledgment clears the persisted `recovery.pending` marker first and
-   applies only when that succeeds. If clearing fails, writes stay suspended.
-   Acknowledging returns Clot to observation-only mode and never writes,
-   retries or restores a limit; a later explicit control action is required to
-   resume writes. A pending Pro discharge-release obligation stays latched
-   until a verified helper release clears `recovery.discharge.pending`.
+   Acknowledgment clears the persisted `recovery.pending` marker and applies
+   only when that succeeds; if clearing fails, writes stay suspended. On Clot
+   Pro, acknowledgment first atomically adopts any abandoned discharge
+   obligation (staying suspended in memory without touching `.control.lock` if
+   a live owner still holds `.discharge.lock` or adoption fails), and then
+   clears `recovery.pending` only if the marker still matches the observed
+   recovery identity, failing closed (while preserving any newly adopted
+   discharge ownership) if clearing fails or a newer uncertain write replaced
+   the marker. Acknowledging returns Clot to observation-only mode and never
+   writes, retries or restores a limit; a later explicit control action is
+   required to resume writes. A pending Pro discharge-release obligation stays
+   latched until a verified helper release clears `recovery.discharge.pending`.
 
 Clot relies on your confirmation and cannot tell what you checked in macOS.
 Avoid deleting the markers by hand or repeating an uncertain request.

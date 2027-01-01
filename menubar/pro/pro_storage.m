@@ -1548,18 +1548,24 @@ int32_t clot_pro_recovery_clear(void) {
         (void)close(dirfd);
         return -9;
     }
-    bool observed_valid = storage_marker_valid(dirfd, &observed);
+    if (!storage_marker_valid(dirfd, &observed)) {
+        (void)close(dirfd);
+        return -9;
+    }
     struct stat dir_st;
     bool same_directory = fstat(dirfd, &dir_st) == 0 &&
         g_observed_recovery.valid &&
         g_observed_recovery.owner_pid == getpid() &&
         g_observed_recovery.dir_dev == dir_st.st_dev &&
         g_observed_recovery.dir_ino == dir_st.st_ino;
-    if (observed_valid && same_directory &&
+    if (!same_directory ||
         !storage_stat_same_marker(&observed, &g_observed_recovery.marker)) {
-        // A newer uncertain write replaced what this process previously
-        // observed. Adopt the new identity and refuse without touching any
-        // lock; a subsequent deliberate acknowledgment can clear it.
+        // Require a previously recorded matching identity before clearing an
+        // existing marker. If this process had no recorded observation (e.g.
+        // suspended by state()==2 or -30/-31), belongs to another directory,
+        // or observed a different marker, record the valid current identity
+        // and return -30 without touching any lock; a subsequent deliberate
+        // acknowledgment after inspecting the current state may clear it.
         (void)storage_observed_recovery_record(dirfd, &observed);
         (void)close(dirfd);
         return CLOT_PRO_STORAGE_ERR_CONFLICT;
@@ -1591,7 +1597,7 @@ int32_t clot_pro_recovery_clear(void) {
         if (g_test_lock_hook != NULL) g_test_lock_hook(5);
     }
     int32_t result = storage_marker_clear_named_expected(
-        dirfd, kRecoveryName, observed_valid ? &observed : NULL, true);
+        dirfd, kRecoveryName, &observed, true);
     if (control_fd >= 0) {
         storage_release_lock(control_fd);
     }

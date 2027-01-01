@@ -149,23 +149,26 @@ int32_t clot_pro_recovery_mark(void);
 // file owned by the app directory owner, unlinks it and fsyncs the parent.
 // Performs a lock-free preliminary lookup first: a positively missing app
 // folder or marker clears any recorded observation and returns 0 without
-// touching any lock. A process tracks the identity (device/inode/generation/
-// timestamps) of the recovery marker it last observed via state(), begin_tx(),
-// mark() or a fsync rollback restore. If a valid marker now occupies the name
-// with a different identity (a newer uncertain write replaced the previously
-// observed marker), clear records the new identity and returns -30 without
-// touching any lock; a subsequent deliberate acknowledgment may clear it.
-// Otherwise acquires .discharge.lock non-blockingly (unless this process owns
-// the active transaction or .discharge.lock), then .control.lock
-// non-blockingly (unless this process owns the active transaction), then
-// .storage.lock. A live foreign discharge owner refuses with -30 without
-// touching .control.lock. Under the storage lock, openat + fstat + fstatat
-// must agree on the same inode and match the identity observed before lock
-// acquisition; a mismatch leaves the newer marker untouched, records it, and
-// returns -30. If the post-unlink parent fsync fails the marker is recreated
-// (and its restored identity recorded) before releasing the lock and failure
-// is returned. Missing app folder/marker returns 0 idempotently; any unsafe
-// or invalid entry returns <0 and is left untouched.
+// touching any lock. Clearing an existing marker requires a previously
+// recorded matching identity in the same app directory from this process
+// (recorded via state(), begin_tx(), mark() or a fsync rollback restore): if
+// this process has no recorded observation (for example it was suspended by
+// state()==2 or a -30/-31 refusal), belongs to another directory, or observed
+// a different marker identity (a newer uncertain write replaced the previously
+// observed marker), clear records the valid current identity and returns -30
+// without touching any lock; a subsequent deliberate acknowledgment after
+// inspecting the current state may clear it. An invalid marker entry returns
+// -9 and is left untouched. Otherwise acquires .discharge.lock
+// non-blockingly (unless this process owns the active transaction or
+// .discharge.lock), then .control.lock non-blockingly (unless this process owns
+// the active transaction), then .storage.lock. A live foreign discharge owner
+// refuses with -30 without touching .control.lock. Under the storage lock,
+// openat + fstat + fstatat must agree on the same inode and match the identity
+// observed before lock acquisition; a mismatch leaves the newer marker
+// untouched, records it, and returns -30. If the post-unlink parent fsync fails
+// the marker is recreated (and its restored identity recorded) before releasing
+// the lock and failure is returned. Missing app folder/marker returns 0
+// idempotently; any unsafe or invalid entry returns <0 and is left untouched.
 int32_t clot_pro_recovery_clear(void);
 
 // Companion restart-surviving SMC discharge-release obligation marker
