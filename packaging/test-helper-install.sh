@@ -61,7 +61,9 @@ EOF
 make_signed_app() {
     app=$1 identifier=$2 include_helper=$3
     rm -rf -- "$app"
-    mkdir -p "$app/Contents/MacOS" "$app/Contents/Library/LaunchDaemons"
+    mkdir -p "$app/Contents/MacOS" "$app/Contents/Library/LaunchDaemons" \
+        "$app/Contents/Resources"
+    printf 'hidden fixture\n' > "$app/Contents/Resources/.hidden"
     cp "$WORK/build/Clot" "$app/Contents/MacOS/Clot"
     if [ "$include_helper" = 1 ]; then
         cp "$WORK/build/ClotProHelper" "$app/Contents/MacOS/ClotProHelper"
@@ -117,7 +119,10 @@ import os
 import stat
 import sys
 
-for dirpath, dirnames, filenames in os.walk(sys.argv[1]):
+def _fail_walk(exc):
+    raise exc
+
+for dirpath, dirnames, filenames in os.walk(sys.argv[1], onerror=_fail_walk):
     for name in [dirpath] + [os.path.join(dirpath, n) for n in dirnames + filenames]:
         st = os.lstat(name)
         mode = st.st_mode
@@ -417,6 +422,8 @@ if CLOT_LAUNCHCTL_BIN="$FAKE_LC_ROLLBACK" "$INSTALL" --app "$VALID_APP" --dest-r
 fi
 grep -q 'bootstrap' "$WORK/rollback-install.log" \
     || fail "bootstrap failure message missing"
+grep -q 'rollback failed to restart previous helper service' "$WORK/rollback-install.log" \
+    || fail "rollback bootstrap failure warning missing"
 diff -r "$WORK/expected-rollback-app" "$ROLLBACK_APP" >/dev/null 2>&1 \
     || fail "rollback did not restore previous app bundle"
 cmp -s "$WORK/expected-rollback-plist" "$ROLLBACK_PLIST" \
@@ -558,5 +565,257 @@ diff -r "$WORK/expected-unload-d-app" "$UNLOAD_APP_D" >/dev/null 2>&1 \
 cmp -s "$WORK/expected-unload-d-plist" "$UNLOAD_PLIST_D" \
     || fail "uninstall modified plist despite stuck service"
 pass "uninstall fails closed and preserves plist and app when service stays loaded"
+
+# 13. Unexpected launchctl print errors fail closed in both scripts and
+# preserve the existing app and plist.
+PRINT_ERR_ROOT="$WORK/root-launchctl-print-error"
+install_fixture_root "$PRINT_ERR_ROOT"
+PRINT_ERR_APP="$PRINT_ERR_ROOT/Applications/ClotPro.app"
+PRINT_ERR_PLIST="$PRINT_ERR_ROOT/Library/LaunchDaemons/local.clot.pro.helper.plist"
+cp -R "$PRINT_ERR_APP" "$WORK/expected-print-err-app"
+cp "$PRINT_ERR_PLIST" "$WORK/expected-print-err-plist"
+FAKE_LC_PRINT_ERR="$WORK/fake-launchctl-print-error.sh"
+cat > "$FAKE_LC_PRINT_ERR" <<'EOF'
+#!/bin/sh
+case "$1" in
+  print)
+    echo "Operation not permitted" >&2
+    exit 1
+    ;;
+  *)
+    echo "unexpected launchctl invocation: $*" >&2
+    exit 1
+    ;;
+esac
+EOF
+chmod +x "$FAKE_LC_PRINT_ERR"
+if CLOT_LAUNCHCTL_BIN="$FAKE_LC_PRINT_ERR" "$INSTALL" --app "$VALID_APP" --dest-root "$PRINT_ERR_ROOT" \
+    >"$WORK/print-error-install.log" 2>&1; then
+    fail "install should fail closed when launchctl print returns an unexpected error"
+fi
+grep -q 'launchctl print failed unexpectedly' "$WORK/print-error-install.log" \
+    || fail "install print-error failure message missing"
+diff -r "$WORK/expected-print-err-app" "$PRINT_ERR_APP" >/dev/null 2>&1 \
+    || fail "install modified app despite launchctl print error"
+cmp -s "$WORK/expected-print-err-plist" "$PRINT_ERR_PLIST" \
+    || fail "install modified plist despite launchctl print error"
+if CLOT_LAUNCHCTL_BIN="$FAKE_LC_PRINT_ERR" "$UNINSTALL" --remove-app --dest-root "$PRINT_ERR_ROOT" \
+    >"$WORK/print-error-uninstall.log" 2>&1; then
+    fail "uninstall should fail closed when launchctl print returns an unexpected error"
+fi
+grep -q 'launchctl print failed unexpectedly' "$WORK/print-error-uninstall.log" \
+    || fail "uninstall print-error failure message missing"
+diff -r "$WORK/expected-print-err-app" "$PRINT_ERR_APP" >/dev/null 2>&1 \
+    || fail "uninstall modified app despite launchctl print error"
+cmp -s "$WORK/expected-print-err-plist" "$PRINT_ERR_PLIST" \
+    || fail "uninstall modified plist despite launchctl print error"
+pass "unexpected launchctl print errors fail closed and preserve app and plist in both scripts"
+
+# 14. Failed bootout followed by a launchctl print error fails closed in both
+# scripts and preserves the existing app and plist.
+BOOTOUT_ERR_ROOT="$WORK/root-bootout-print-error"
+install_fixture_root "$BOOTOUT_ERR_ROOT"
+BOOTOUT_ERR_APP="$BOOTOUT_ERR_ROOT/Applications/ClotPro.app"
+BOOTOUT_ERR_PLIST="$BOOTOUT_ERR_ROOT/Library/LaunchDaemons/local.clot.pro.helper.plist"
+cp -R "$BOOTOUT_ERR_APP" "$WORK/expected-bootout-err-app"
+cp "$BOOTOUT_ERR_PLIST" "$WORK/expected-bootout-err-plist"
+BOOTOUT_ERR_STATE="$WORK/bootout-print-error.state"
+FAKE_LC_BOOTOUT_ERR="$WORK/fake-launchctl-bootout-print-error.sh"
+cat > "$FAKE_LC_BOOTOUT_ERR" <<EOF
+#!/bin/sh
+state='$BOOTOUT_ERR_STATE'
+case "\$1" in
+  print)
+    if [ -f "\$state" ]; then
+      echo "Operation not permitted" >&2
+      exit 1
+    fi
+    exit 0
+    ;;
+  bootout)
+    : > "\$state"
+    echo "fake bootout failure" >&2
+    exit 1
+    ;;
+  *)
+    echo "unexpected launchctl invocation: \$*" >&2
+    exit 1
+    ;;
+esac
+EOF
+chmod +x "$FAKE_LC_BOOTOUT_ERR"
+if CLOT_LAUNCHCTL_BIN="$FAKE_LC_BOOTOUT_ERR" "$INSTALL" --app "$VALID_APP" --dest-root "$BOOTOUT_ERR_ROOT" \
+    >"$WORK/bootout-print-error-install.log" 2>&1; then
+    fail "install should fail closed when bootout fails and print errors"
+fi
+grep -q 'Operation not permitted' "$WORK/bootout-print-error-install.log" \
+    || fail "install bootout/print-error message missing"
+grep -q 'bootout failed' "$WORK/bootout-print-error-install.log" \
+    || fail "install bootout failure message missing"
+diff -r "$WORK/expected-bootout-err-app" "$BOOTOUT_ERR_APP" >/dev/null 2>&1 \
+    || fail "install modified app despite bootout/print error"
+cmp -s "$WORK/expected-bootout-err-plist" "$BOOTOUT_ERR_PLIST" \
+    || fail "install modified plist despite bootout/print error"
+rm -f "$BOOTOUT_ERR_STATE"
+if CLOT_LAUNCHCTL_BIN="$FAKE_LC_BOOTOUT_ERR" "$UNINSTALL" --remove-app --dest-root "$BOOTOUT_ERR_ROOT" \
+    >"$WORK/bootout-print-error-uninstall.log" 2>&1; then
+    fail "uninstall should fail closed when bootout fails and print errors"
+fi
+grep -q 'Operation not permitted' "$WORK/bootout-print-error-uninstall.log" \
+    || fail "uninstall bootout/print-error message missing"
+grep -q 'bootout failed' "$WORK/bootout-print-error-uninstall.log" \
+    || fail "uninstall bootout failure message missing"
+diff -r "$WORK/expected-bootout-err-app" "$BOOTOUT_ERR_APP" >/dev/null 2>&1 \
+    || fail "uninstall modified app despite bootout/print error"
+cmp -s "$WORK/expected-bootout-err-plist" "$BOOTOUT_ERR_PLIST" \
+    || fail "uninstall modified plist despite bootout/print error"
+pass "failed bootout followed by launchctl print error fails closed and preserves app and plist"
+
+# 15. Complete rollback restores previous app and plist and restarts the
+# previously loaded helper service when the initial bootstrap fails.
+RESTART_ROOT="$WORK/root-rollback-restart"
+install_fixture_root "$RESTART_ROOT"
+RESTART_APP="$RESTART_ROOT/Applications/ClotPro.app"
+RESTART_PLIST="$RESTART_ROOT/Library/LaunchDaemons/local.clot.pro.helper.plist"
+printf 'previous app marker\n' > "$RESTART_APP/previous-marker"
+cp -R "$RESTART_APP" "$WORK/expected-restart-app"
+cp "$RESTART_PLIST" "$WORK/expected-restart-plist"
+RESTART_LC_LOG="$WORK/rollback-restart-launchctl.log"
+RESTART_LC_STATE="$WORK/rollback-restart.state"
+RESTART_LC_COUNT="$WORK/rollback-restart.count"
+FAKE_LC_RESTART="$WORK/fake-launchctl-rollback-restart.sh"
+cat > "$FAKE_LC_RESTART" <<EOF
+#!/bin/sh
+log='$RESTART_LC_LOG'
+state='$RESTART_LC_STATE'
+count_file='$RESTART_LC_COUNT'
+case "\$1" in
+  print)
+    echo "print \$*" >> "\$log"
+    if [ -f "\$state" ]; then
+      echo "Could not find service" >&2
+      exit 113
+    fi
+    exit 0
+    ;;
+  bootout)
+    echo "bootout \$*" >> "\$log"
+    : > "\$state"
+    exit 0
+    ;;
+  bootstrap)
+    echo "bootstrap \$*" >> "\$log"
+    count=0
+    if [ -f "\$count_file" ]; then
+      count=\$(cat "\$count_file")
+    fi
+    count=\$((count + 1))
+    printf '%s\n' "\$count" > "\$count_file"
+    if [ "\$count" -eq 1 ]; then
+      echo "fake initial bootstrap failure" >&2
+      exit 1
+    fi
+    exit 0
+    ;;
+  *)
+    echo "unexpected launchctl invocation: \$*" >&2
+    exit 1
+    ;;
+esac
+EOF
+chmod +x "$FAKE_LC_RESTART"
+if CLOT_LAUNCHCTL_BIN="$FAKE_LC_RESTART" "$INSTALL" --app "$VALID_APP" --dest-root "$RESTART_ROOT" \
+    >"$WORK/rollback-restart-install.log" 2>&1; then
+    fail "install should fail when the initial launchctl bootstrap fails"
+fi
+[ -f "$RESTART_LC_LOG" ] || fail "fake launchctl did not log invocations"
+[ "$(cat "$RESTART_LC_COUNT" 2>/dev/null || printf '0')" = "2" ] \
+    || fail "rollback did not invoke bootstrap exactly twice (count: $(cat "$RESTART_LC_COUNT" 2>/dev/null || printf 'missing'))"
+[ "$(grep -cF "bootstrap system $RESTART_PLIST" "$RESTART_LC_LOG")" -eq 2 ] \
+    || fail "rollback bootstrap invocations did not target the previous plist"
+if grep -q 'rollback failed to restart previous helper service' "$WORK/rollback-restart-install.log"; then
+    cat "$WORK/rollback-restart-install.log" >&2
+    fail "rollback reported a failed helper service restart despite success"
+fi
+diff -r "$WORK/expected-restart-app" "$RESTART_APP" >/dev/null 2>&1 \
+    || fail "rollback restart did not restore previous app bundle"
+cmp -s "$WORK/expected-restart-plist" "$RESTART_PLIST" \
+    || fail "rollback restart did not restore previous LaunchDaemon plist"
+for leftover in "$RESTART_ROOT/Applications"/.ClotPro.app.* \
+    "$RESTART_ROOT/Library/LaunchDaemons"/.local.clot.pro.helper.plist.*; do
+    if [ -e "$leftover" ] || [ -L "$leftover" ]; then
+        fail "rollback restart left a staging file behind: $leftover"
+    fi
+done
+pass "rollback restores previous app and plist and restarts the previous helper service"
+
+# 16. ACLs on the app root and hidden entries are stripped and verified.
+ACL_APP="$WORK/fixtures/ClotProWithACL.app"
+cp -R "$VALID_APP" "$ACL_APP"
+chmod +a "everyone allow read" "$ACL_APP" \
+    || fail "could not attach ACL to fixture app root"
+chmod +a "everyone allow read" "$ACL_APP/Contents/Resources/.hidden" \
+    || fail "could not attach ACL to hidden fixture file"
+acl_root_listing=$(ls -led "$ACL_APP")
+printf '%s\n' "$acl_root_listing" | grep -Eq '^[[:space:]]+[0-9]+: ' \
+    || fail "fixture app root ACL was not attached"
+acl_hidden_listing=$(ls -led "$ACL_APP/Contents/Resources/.hidden")
+printf '%s\n' "$acl_hidden_listing" | grep -Eq '^[[:space:]]+[0-9]+: ' \
+    || fail "hidden fixture file ACL was not attached"
+ACL_ROOT="$WORK/root-acl-strip"
+"$INSTALL" --app "$ACL_APP" --dest-root "$ACL_ROOT" >"$WORK/acl-install.log" 2>&1 \
+    || { cat "$WORK/acl-install.log" >&2; fail "install should strip ACLs and succeed"; }
+ACL_INSTALLED="$ACL_ROOT/Applications/ClotPro.app"
+[ -f "$ACL_INSTALLED/Contents/Resources/.hidden" ] \
+    || fail "installed app lost hidden file"
+grep -qx 'hidden fixture' "$ACL_INSTALLED/Contents/Resources/.hidden" \
+    || fail "installed hidden file content changed"
+python3 - "$ACL_INSTALLED" <<'PY' || fail "installed app still contains extended ACLs"
+import ctypes
+import os
+import sys
+
+root = sys.argv[1]
+libsystem = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+libsystem.acl_get_link_np.argtypes = [ctypes.c_char_p, ctypes.c_int]
+libsystem.acl_get_link_np.restype = ctypes.c_void_p
+libsystem.acl_free.argtypes = [ctypes.c_void_p]
+libsystem.acl_free.restype = ctypes.c_int
+
+def _fail_walk(exc):
+    raise exc
+
+def check(path):
+    acl = libsystem.acl_get_link_np(os.fsencode(path), 0x00000100)
+    if acl:
+        libsystem.acl_free(acl)
+        raise SystemExit(f"unexpected extended ACL: {path}")
+
+check(root)
+for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False, onerror=_fail_walk):
+    for name in dirnames + filenames:
+        check(os.path.join(dirpath, name))
+PY
+pass "ACLs on app root and hidden entries are stripped and verified clean"
+
+# 17. Hidden symlinks and unreadable hidden entries fail closed.
+HIDDEN_LINK_APP="$WORK/fixtures/ClotProHiddenSymlink.app"
+cp -R "$VALID_APP" "$HIDDEN_LINK_APP"
+ln -s ../../MacOS/Clot "$HIDDEN_LINK_APP/Contents/Resources/.hidden-link"
+expect_install_fail "rejects hidden symlink inside source app" "symlink" \
+    --app "$HIDDEN_LINK_APP" --dest-root "$WORK/root-hidden-symlink"
+[ ! -e "$WORK/root-hidden-symlink/Applications/ClotPro.app" ] \
+    || fail "hidden symlink app should not be installed"
+
+UNREADABLE_APP="$WORK/fixtures/ClotProUnreadable.app"
+cp -R "$VALID_APP" "$UNREADABLE_APP"
+mkdir -p "$UNREADABLE_APP/Contents/Resources/.locked"
+chmod 000 "$UNREADABLE_APP/Contents/Resources/.locked"
+expect_install_fail "fails closed on unreadable hidden entry" "" \
+    --app "$UNREADABLE_APP" --dest-root "$WORK/root-unreadable"
+chmod 700 "$UNREADABLE_APP/Contents/Resources/.locked"
+[ ! -e "$WORK/root-unreadable/Applications/ClotPro.app" ] \
+    || fail "unreadable hidden entry app should not be installed"
+pass "hidden symlink and unreadable hidden entry fail closed"
 
 pass "all helper install/uninstall checks passed"

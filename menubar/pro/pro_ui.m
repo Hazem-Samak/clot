@@ -1268,9 +1268,11 @@ static void refreshPowerFlowUI(void) {
             g_adapter_value.textColor = [NSColor secondaryLabelColor];
         } else if (g_hist_summary.adapter_mw != CLOT_UI_METRIC_UNKNOWN &&
                    g_hist_summary.adapter_mw >= 0) {
+            int32_t summary_adapter = g_hist_summary.adapter_mw > 300000
+                ? 300000 : g_hist_summary.adapter_mw;
             g_adapter_value.stringValue = [NSString stringWithFormat:@"%.1f W",
-                                           g_hist_summary.adapter_mw / 1000.0];
-            g_adapter_value.textColor = g_hist_summary.adapter_mw > 0
+                                           summary_adapter / 1000.0];
+            g_adapter_value.textColor = summary_adapter > 0
                 ? [NSColor systemBlueColor] : [NSColor secondaryLabelColor];
         } else if (g_tel.system_mw != INT32_MIN && g_tel.system_mw >= 0) {
             long long adapter = (long long)g_tel.system_mw;
