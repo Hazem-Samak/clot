@@ -6112,6 +6112,245 @@ static void test_failsafe_discharge_release_storage_failure(
           "failsafe release leaves no durable markers after recovery");
 }
 
+static int g_marker_check_hook_calls = 0;
+static void fail_second_marker_check_hook(int32_t stage) {
+    if (stage == 9) {
+        g_marker_check_hook_calls++;
+        if (g_marker_check_hook_calls == 2) {
+            clot_pro_storage_set_test_fail_marker_fstatat(1);
+        }
+    }
+}
+
+static int32_t probe_child_adopt(const char *app) {
+    int result_pipe[2];
+    if (pipe(result_pipe) != 0) return -99;
+    pid_t pid = fork();
+    if (pid < 0) {
+        (void)close(result_pipe[0]);
+        (void)close(result_pipe[1]);
+        return -98;
+    }
+    if (pid == 0) {
+        (void)close(result_pipe[0]);
+        clot_pro_storage_set_test_dir(app);
+        int32_t adopt_rc = clot_pro_recovery_discharge_adopt();
+        ssize_t wrote = write(result_pipe[1], &adopt_rc, sizeof(adopt_rc));
+        (void)wrote;
+        (void)close(result_pipe[1]);
+        _exit(0);
+    }
+    (void)close(result_pipe[1]);
+    int32_t adopt_rc = -99;
+    ssize_t got = read(result_pipe[0], &adopt_rc, sizeof(adopt_rc));
+    (void)close(result_pipe[0]);
+    int status = 0;
+    if (!(waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
+          WEXITSTATUS(status) == 0 && got == (ssize_t)sizeof(adopt_rc))) {
+        return -98;
+    }
+    return adopt_rc;
+}
+
+static void test_inconclusive_marker_metadata_failures_are_local_errors(
+    const char *root) {
+    // Subcase A: end_tx(1, 0) marker identity check fails with a transient
+    // fstatat EIO. Must report local storage error -9 (never -30/-31) and
+    // preserve both markers and the retained .discharge.lock.
+    char app_a[PATH_MAX];
+    CHECK(join_path(app_a, sizeof(app_a), root, "inconclusiveendtx"),
+          "join inconclusiveendtx");
+    clot_pro_storage_set_test_dir(app_a);
+    int32_t provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_DISCHARGE_NEW,
+                                     &provisional) == 0 && provisional == 1,
+          "inconclusive end_tx NEW tx begins");
+    char recovery_a[PATH_MAX];
+    char discharge_a[PATH_MAX];
+    CHECK(join_path(recovery_a, sizeof(recovery_a), app_a,
+                    "recovery.pending") &&
+          join_path(discharge_a, sizeof(discharge_a), app_a,
+                    "recovery.discharge.pending"),
+          "join inconclusive end_tx markers");
+    struct stat recovery_before;
+    struct stat discharge_before;
+    CHECK(lstat(recovery_a, &recovery_before) == 0 &&
+          lstat(discharge_a, &discharge_before) == 0,
+          "inconclusive end_tx markers created");
+    clot_pro_storage_set_test_fail_marker_fstatat(1);
+    int32_t end_rc = clot_pro_recovery_end_tx(1, 0);
+    CHECK(end_rc == CLOT_PRO_STORAGE_ERR_CLEAR,
+          "end_tx marker fstatat EIO returns CLEAR (-9)");
+    CHECK(end_rc != CLOT_PRO_STORAGE_ERR_CONFLICT &&
+          end_rc != CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION,
+          "end_tx marker fstatat EIO never returns -30/-31");
+    clot_pro_storage_set_test_fail_marker_fstatat(0);
+    struct stat recovery_after;
+    struct stat discharge_after;
+    CHECK(lstat(recovery_a, &recovery_after) == 0 &&
+          recovery_after.st_dev == recovery_before.st_dev &&
+          recovery_after.st_ino == recovery_before.st_ino,
+          "end_tx marker fstatat EIO preserves recovery.pending");
+    CHECK(lstat(discharge_a, &discharge_after) == 0 &&
+          discharge_after.st_dev == discharge_before.st_dev &&
+          discharge_after.st_ino == discharge_before.st_ino,
+          "end_tx marker fstatat EIO preserves discharge marker");
+    CHECK(probe_child_adopt(app_a) == CLOT_PRO_DISCHARGE_LIVE_FOREIGN,
+          "end_tx marker fstatat EIO retains .discharge.lock");
+    CHECK(clot_pro_recovery_clear() == 0,
+          "inconclusive end_tx cleanup clears recovery.pending");
+    CHECK(clot_pro_recovery_discharge_clear() == 0,
+          "inconclusive end_tx cleanup clears discharge marker");
+    CHECK(clot_pro_recovery_is_pending() == 0 &&
+          clot_pro_recovery_discharge_is_pending() == 0,
+          "inconclusive end_tx cleanup leaves no markers");
+
+    // Subcase B: fail the second marker stat inside end_tx(1, 0), the retained
+    // discharge obligation recheck. Must return -9, never -31.
+    char app_b[PATH_MAX];
+    CHECK(join_path(app_b, sizeof(app_b), root, "inconclusivedischargecheck"),
+          "join inconclusivedischargecheck");
+    clot_pro_storage_set_test_dir(app_b);
+    provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_DISCHARGE_NEW,
+                                     &provisional) == 0 && provisional == 1,
+          "inconclusive discharge recheck NEW tx begins");
+    char recovery_b[PATH_MAX];
+    char discharge_b[PATH_MAX];
+    CHECK(join_path(recovery_b, sizeof(recovery_b), app_b,
+                    "recovery.pending") &&
+          join_path(discharge_b, sizeof(discharge_b), app_b,
+                    "recovery.discharge.pending"),
+          "join inconclusive discharge recheck markers");
+    g_marker_check_hook_calls = 0;
+    clot_pro_storage_set_test_lock_hook(fail_second_marker_check_hook);
+    end_rc = clot_pro_recovery_end_tx(1, 0);
+    clot_pro_storage_set_test_lock_hook(NULL);
+    clot_pro_storage_set_test_fail_marker_fstatat(0);
+    CHECK(end_rc == CLOT_PRO_STORAGE_ERR_CLEAR,
+          "end_tx discharge marker recheck EIO returns CLEAR (-9)");
+    CHECK(end_rc != CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION &&
+          end_rc != CLOT_PRO_STORAGE_ERR_CONFLICT,
+          "end_tx discharge marker recheck EIO never returns -30/-31");
+    CHECK(lstat(recovery_b, &recovery_after) == 0 &&
+          lstat(discharge_b, &discharge_after) == 0,
+          "end_tx discharge marker recheck EIO preserves both markers");
+    CHECK(probe_child_adopt(app_b) == CLOT_PRO_DISCHARGE_LIVE_FOREIGN,
+          "end_tx discharge marker recheck EIO retains .discharge.lock");
+    CHECK(clot_pro_recovery_clear() == 0,
+          "discharge recheck cleanup clears recovery.pending");
+    CHECK(clot_pro_recovery_discharge_clear() == 0,
+          "discharge recheck cleanup clears discharge marker");
+    CHECK(clot_pro_recovery_is_pending() == 0 &&
+          clot_pro_recovery_discharge_is_pending() == 0,
+          "discharge recheck cleanup leaves no markers");
+
+    // Subcase C: end_tx(1, 0) parent-directory fstat EIO is inconclusive and
+    // must return -9, never -30.
+    char app_c[PATH_MAX];
+    CHECK(join_path(app_c, sizeof(app_c), root, "inconclusivedirfstat"),
+          "join inconclusivedirfstat");
+    clot_pro_storage_set_test_dir(app_c);
+    provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_DISCHARGE_NEW,
+                                     &provisional) == 0 && provisional == 1,
+          "inconclusive dir fstat NEW tx begins");
+    clot_pro_storage_set_test_fail_dir_fstat(1);
+    end_rc = clot_pro_recovery_end_tx(1, 0);
+    CHECK(end_rc == CLOT_PRO_STORAGE_ERR_CLEAR,
+          "end_tx dir fstat EIO returns CLEAR (-9)");
+    CHECK(end_rc != CLOT_PRO_STORAGE_ERR_CONFLICT &&
+          end_rc != CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION,
+          "end_tx dir fstat EIO never returns -30/-31");
+    clot_pro_storage_set_test_fail_dir_fstat(0);
+    CHECK(clot_pro_recovery_is_pending() == 1 &&
+          clot_pro_recovery_discharge_is_pending() == 1,
+          "end_tx dir fstat EIO preserves both markers");
+    CHECK(clot_pro_recovery_clear() == 0,
+          "dir fstat cleanup clears recovery.pending");
+    CHECK(clot_pro_recovery_discharge_clear() == 0,
+          "dir fstat cleanup clears discharge marker");
+    CHECK(clot_pro_recovery_is_pending() == 0 &&
+          clot_pro_recovery_discharge_is_pending() == 0,
+          "dir fstat cleanup leaves no markers");
+
+    // Subcase D: begin_tx preflight for a retained discharge obligation with a
+    // transient fstatat EIO must return a local storage error (< 0, never
+    // -30/-31) and preserve the discharge marker.
+    char app_d[PATH_MAX];
+    CHECK(join_path(app_d, sizeof(app_d), root, "inconclusivebeginfstatat"),
+          "join inconclusivebeginfstatat");
+    clot_pro_storage_set_test_dir(app_d);
+    provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_DISCHARGE_NEW,
+                                     &provisional) == 0 && provisional == 1,
+          "inconclusive begin fstatat NEW tx begins");
+    CHECK(clot_pro_recovery_end_tx(1, 0) == 0,
+          "inconclusive begin fstatat NEW tx retains discharge obligation");
+    CHECK(clot_pro_recovery_discharge_is_pending() == 1,
+          "inconclusive begin fstatat discharge marker retained");
+    clot_pro_storage_set_test_fail_marker_fstatat(1);
+    provisional = -1;
+    int32_t begin_rc = clot_pro_recovery_begin_tx(
+        CLOT_PRO_TX_DISCHARGE_RELEASE, &provisional);
+    clot_pro_storage_set_test_fail_marker_fstatat(0);
+    CHECK(begin_rc < 0 && begin_rc != CLOT_PRO_STORAGE_ERR_CONFLICT &&
+          begin_rc != CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION,
+          "begin_tx fstatat EIO returns local storage error not -30/-31");
+    CHECK(provisional == 0,
+          "failed begin_tx fstatat preflight reports no provisional marker");
+    CHECK(clot_pro_recovery_discharge_is_pending() == 1 &&
+          clot_pro_recovery_is_pending() == 0,
+          "begin_tx fstatat EIO preserves discharge marker only");
+    provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_DISCHARGE_RELEASE,
+                                     &provisional) == 0 && provisional == 0,
+          "begin_tx recovers after fstatat EIO clears");
+    CHECK(clot_pro_recovery_discharge_clear() == 0,
+          "begin_tx fstatat cleanup clears discharge marker");
+    CHECK(clot_pro_recovery_end_tx(1, 0) == 0,
+          "begin_tx fstatat cleanup completes transaction");
+    CHECK(clot_pro_recovery_is_pending() == 0 &&
+          clot_pro_recovery_discharge_is_pending() == 0,
+          "begin_tx fstatat cleanup leaves no markers");
+
+    // Subcase E: begin_tx preflight for a retained discharge obligation with a
+    // transient parent-directory fstat EIO must return a local storage error
+    // (< 0, never -30/-31) and preserve the discharge marker.
+    char app_e[PATH_MAX];
+    CHECK(join_path(app_e, sizeof(app_e), root, "inconclusivebegindirfstat"),
+          "join inconclusivebegindirfstat");
+    clot_pro_storage_set_test_dir(app_e);
+    provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_DISCHARGE_NEW,
+                                     &provisional) == 0 && provisional == 1,
+          "inconclusive begin dir fstat NEW tx begins");
+    CHECK(clot_pro_recovery_end_tx(1, 0) == 0,
+          "inconclusive begin dir fstat NEW tx retains discharge obligation");
+    clot_pro_storage_set_test_fail_dir_fstat(1);
+    provisional = -1;
+    begin_rc = clot_pro_recovery_begin_tx(CLOT_PRO_TX_DISCHARGE_RELEASE,
+                                          &provisional);
+    clot_pro_storage_set_test_fail_dir_fstat(0);
+    CHECK(begin_rc < 0 && begin_rc != CLOT_PRO_STORAGE_ERR_CONFLICT &&
+          begin_rc != CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION,
+          "begin_tx dir fstat EIO returns local storage error not -30/-31");
+    CHECK(provisional == 0 && clot_pro_recovery_discharge_is_pending() == 1 &&
+          clot_pro_recovery_is_pending() == 0,
+          "begin_tx dir fstat EIO preserves discharge marker only");
+    provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_DISCHARGE_RELEASE,
+                                     &provisional) == 0 && provisional == 0,
+          "begin_tx recovers after dir fstat EIO clears");
+    CHECK(clot_pro_recovery_discharge_clear() == 0,
+          "begin_tx dir fstat cleanup clears discharge marker");
+    CHECK(clot_pro_recovery_end_tx(1, 0) == 0,
+          "begin_tx dir fstat cleanup completes transaction");
+    CHECK(clot_pro_recovery_is_pending() == 0 &&
+          clot_pro_recovery_discharge_is_pending() == 0,
+          "begin_tx dir fstat cleanup leaves no markers");
+}
+
 int main(void) {
     @autoreleasepool {
         const char *tmp = getenv("TMPDIR");
@@ -6174,6 +6413,7 @@ int main(void) {
         test_discharge_mark_lock_replacement_during_publication(root);
         test_transient_lock_metadata_failure_preserves_discharge_lock(root);
         test_failsafe_discharge_release_storage_failure(root);
+        test_inconclusive_marker_metadata_failures_are_local_errors(root);
         test_malformed_discharge_marker_adopt_fails_closed(root);
         test_storage_lock_hardening(root);
         test_history_existing_concurrent_race(root);

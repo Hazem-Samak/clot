@@ -1206,6 +1206,38 @@ static bool storage_marker_valid_with_dir(const struct stat *dir_st,
         status->st_size == 0;
 }
 
+typedef enum {
+    STORAGE_MARKER_MATCH = 0,
+    STORAGE_MARKER_MISMATCH = 1,
+    STORAGE_MARKER_INCONCLUSIVE = 2
+} StorageMarkerCheck;
+
+// Distinguish a verified marker identity mismatch (ENOENT or different
+// identity/metadata) from an inconclusive metadata lookup failure (transient
+// EIO in fstatat or the parent-directory fstat). Callers must never classify
+// an inconclusive local I/O error as a shared-ownership conflict (-30/-31).
+static StorageMarkerCheck storage_tx_marker_check(int dirfd, const char *name,
+                                                  const struct stat *expected) {
+    if (dirfd < 0 || name == NULL || expected == NULL) {
+        return STORAGE_MARKER_INCONCLUSIVE;
+    }
+    struct stat dir_st;
+    if (storage_fstat_dir(dirfd, &dir_st) != 0) {
+        return STORAGE_MARKER_INCONCLUSIVE;
+    }
+    struct stat current;
+    if (g_test_lock_hook != NULL) g_test_lock_hook(9);
+    if (storage_fstatat_marker(dirfd, name, &current) != 0) {
+        return errno == ENOENT ? STORAGE_MARKER_MISMATCH
+                               : STORAGE_MARKER_INCONCLUSIVE;
+    }
+    if (!storage_marker_valid_with_dir(&dir_st, &current) ||
+        !storage_stat_same_marker(&current, expected)) {
+        return STORAGE_MARKER_MISMATCH;
+    }
+    return STORAGE_MARKER_MATCH;
+}
+
 static bool storage_marker_valid(int dirfd, const struct stat *status) {
     if (dirfd < 0 || status == NULL) return false;
     struct stat parent;
@@ -1766,9 +1798,9 @@ done:
 static void storage_tx_unlink_owned(int dirfd, const char *name,
                                     const struct stat *owned) {
     if (dirfd < 0 || name == NULL || owned == NULL) return;
-    struct stat current;
-    if (storage_fstatat_marker(dirfd, name, &current) != 0) return;
-    if (!storage_stat_same_marker(&current, owned)) return;
+    if (storage_tx_marker_check(dirfd, name, owned) != STORAGE_MARKER_MATCH) {
+        return;
+    }
     if (unlinkat(dirfd, name, 0) == 0) {
         (void)storage_fsync_dir(dirfd);
     }
@@ -1821,17 +1853,6 @@ static int32_t storage_tx_create_marker(int dirfd, const char *name,
     return CLOT_PRO_STORAGE_OK;
 }
 
-// Verify that the named on-disk marker still has the exact recorded identity
-// and hardened metadata.
-static bool storage_tx_marker_matches(int dirfd, const char *name,
-                                      const struct stat *expected) {
-    if (dirfd < 0 || name == NULL || expected == NULL) return false;
-    struct stat named;
-    if (storage_fstatat_marker(dirfd, name, &named) != 0) return false;
-    if (!storage_stat_same_marker(&named, expected)) return false;
-    return storage_marker_valid(dirfd, &named);
-}
-
 static bool storage_marker_preliminary_absent(int dirfd, const char *marker_name);
 
 static int32_t storage_require_discharge_absent(int dirfd) {
@@ -1839,7 +1860,7 @@ static int32_t storage_require_discharge_absent(int dirfd) {
     if (fstatat(dirfd, kRecoveryDischargeName, &existing, AT_SYMLINK_NOFOLLOW) == 0) {
         return CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION;
     }
-    if (errno != ENOENT) return CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION;
+    if (errno != ENOENT) return CLOT_PRO_STORAGE_ERR_WRITE;
     return CLOT_PRO_STORAGE_OK;
 }
 
@@ -1894,9 +1915,17 @@ int32_t clot_pro_recovery_begin_tx(int32_t tx_mode,
     // lock-free so a live Pro discharge owner is never blocked by a contender
     // that merely inspects the directory.
     if (tx_mode == CLOT_PRO_TX_ORDINARY || tx_mode == CLOT_PRO_TX_DISCHARGE_NEW) {
-        if (!storage_marker_preliminary_absent(dirfd, kRecoveryDischargeName)) {
+        struct stat preliminary;
+        if (fstatat(dirfd, kRecoveryDischargeName, &preliminary,
+                    AT_SYMLINK_NOFOLLOW) == 0) {
             (void)close(dirfd);
             return CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION;
+        }
+        if (errno != ENOENT) {
+            // Transient metadata lookup failure is a local storage error, not
+            // a foreign discharge obligation conflict (-31).
+            (void)close(dirfd);
+            return CLOT_PRO_STORAGE_ERR_WRITE;
         }
     }
 
@@ -2042,28 +2071,39 @@ int32_t clot_pro_recovery_begin_tx(int32_t tx_mode,
             goto done;
         }
     }
-    if (!storage_tx_marker_matches(dirfd, kRecoveryName, &marker)) {
+    StorageMarkerCheck marker_check =
+        storage_tx_marker_check(dirfd, kRecoveryName, &marker);
+    if (marker_check != STORAGE_MARKER_MATCH) {
         if (provisional && has_discharge) {
             storage_tx_unlink_owned(dirfd, kRecoveryDischargeName, &discharge);
         }
         storage_tx_unlink_owned(dirfd, kRecoveryName, &marker);
-        result = CLOT_PRO_STORAGE_ERR_CONFLICT;
+        result = marker_check == STORAGE_MARKER_INCONCLUSIVE
+            ? CLOT_PRO_STORAGE_ERR_CLEAR : CLOT_PRO_STORAGE_ERR_CONFLICT;
         goto done;
     }
-    if (has_discharge &&
-        !storage_tx_marker_matches(dirfd, kRecoveryDischargeName, &discharge)) {
-        storage_tx_unlink_owned(dirfd, kRecoveryName, &marker);
-        if (provisional) {
-            storage_tx_unlink_owned(dirfd, kRecoveryDischargeName, &discharge);
+    if (has_discharge) {
+        StorageMarkerCheck discharge_marker_check =
+            storage_tx_marker_check(dirfd, kRecoveryDischargeName, &discharge);
+        if (discharge_marker_check != STORAGE_MARKER_MATCH) {
+            storage_tx_unlink_owned(dirfd, kRecoveryName, &marker);
+            if (provisional) {
+                storage_tx_unlink_owned(dirfd, kRecoveryDischargeName,
+                                        &discharge);
+            }
+            result = discharge_marker_check == STORAGE_MARKER_INCONCLUSIVE
+                ? CLOT_PRO_STORAGE_ERR_CLEAR
+                : CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION;
+            goto done;
         }
-        result = CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION;
-        goto done;
     }
-    if (tx_mode == CLOT_PRO_TX_ORDINARY &&
-        storage_require_discharge_absent(dirfd) != CLOT_PRO_STORAGE_OK) {
-        storage_tx_unlink_owned(dirfd, kRecoveryName, &marker);
-        result = CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION;
-        goto done;
+    if (tx_mode == CLOT_PRO_TX_ORDINARY) {
+        int32_t absent = storage_require_discharge_absent(dirfd);
+        if (absent != CLOT_PRO_STORAGE_OK) {
+            storage_tx_unlink_owned(dirfd, kRecoveryName, &marker);
+            result = absent;
+            goto done;
+        }
     }
 
     g_tx.active = true;
@@ -2156,7 +2196,8 @@ int32_t clot_pro_recovery_end_tx(int32_t clear_marker,
         // disk (uncertain write or failed release), prove the durable marker
         // is still present before releasing .control.lock so the caller learns
         // retention failed and keeps retry armed.
-        if (!storage_tx_marker_matches(dirfd, kRecoveryName, &g_tx.marker)) {
+        if (storage_tx_marker_check(dirfd, kRecoveryName, &g_tx.marker)
+                != STORAGE_MARKER_MATCH) {
             result = -9;
             goto done_locked;
         }
@@ -2170,9 +2211,16 @@ int32_t clot_pro_recovery_end_tx(int32_t clear_marker,
             result = CLOT_PRO_STORAGE_ERR_CLEAR;
             goto done_locked;
         }
-        if (!control_valid ||
-            !storage_tx_marker_matches(dirfd, kRecoveryName, &g_tx.marker)) {
+        if (!control_valid) {
             result = CLOT_PRO_STORAGE_ERR_CONFLICT;
+            goto done_locked;
+        }
+        StorageMarkerCheck marker_check =
+            storage_tx_marker_check(dirfd, kRecoveryName, &g_tx.marker);
+        if (marker_check != STORAGE_MARKER_MATCH) {
+            result = marker_check == STORAGE_MARKER_INCONCLUSIVE
+                ? CLOT_PRO_STORAGE_ERR_CLEAR
+                : CLOT_PRO_STORAGE_ERR_CONFLICT;
             goto done_locked;
         }
         owns_marker = true;
@@ -2195,9 +2243,13 @@ int32_t clot_pro_recovery_end_tx(int32_t clear_marker,
             result = CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION;
             goto done_locked;
         }
-        if (!storage_tx_marker_matches(dirfd, kRecoveryDischargeName,
-                                       &g_tx.discharge)) {
-            result = CLOT_PRO_STORAGE_ERR_CONFLICT;
+        StorageMarkerCheck discharge_marker_check =
+            storage_tx_marker_check(dirfd, kRecoveryDischargeName,
+                                    &g_tx.discharge);
+        if (discharge_marker_check != STORAGE_MARKER_MATCH) {
+            result = discharge_marker_check == STORAGE_MARKER_INCONCLUSIVE
+                ? CLOT_PRO_STORAGE_ERR_CLEAR
+                : CLOT_PRO_STORAGE_ERR_CONFLICT;
             goto done_locked;
         }
         owns_discharge = true;
@@ -2223,9 +2275,13 @@ int32_t clot_pro_recovery_end_tx(int32_t clear_marker,
         // obligation vanished or was externally replaced during the backend
         // operation, leave recovery.pending on disk for crash recovery and
         // keep .discharge.lock held.
-        if (!storage_tx_marker_matches(dirfd, kRecoveryDischargeName,
-                                       &g_tx.discharge)) {
-            result = CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION;
+        StorageMarkerCheck retained_discharge_check =
+            storage_tx_marker_check(dirfd, kRecoveryDischargeName,
+                                    &g_tx.discharge);
+        if (retained_discharge_check != STORAGE_MARKER_MATCH) {
+            result = retained_discharge_check == STORAGE_MARKER_INCONCLUSIVE
+                ? CLOT_PRO_STORAGE_ERR_CLEAR
+                : CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION;
             goto done_locked;
         }
     }
@@ -2261,15 +2317,22 @@ int32_t clot_pro_recovery_end_tx(int32_t clear_marker,
                 result = CLOT_PRO_STORAGE_ERR_CLEAR;
                 goto done_locked;
             }
-            if (recheck_control != STORAGE_LOCK_VALID ||
-                !storage_tx_marker_matches(dirfd, kRecoveryName,
-                                           &g_tx.marker)) {
+            if (recheck_control != STORAGE_LOCK_VALID) {
                 result = CLOT_PRO_STORAGE_ERR_CONFLICT;
+                goto done_locked;
+            }
+            StorageMarkerCheck recheck_marker =
+                storage_tx_marker_check(dirfd, kRecoveryName, &g_tx.marker);
+            if (recheck_marker != STORAGE_MARKER_MATCH) {
+                result = recheck_marker == STORAGE_MARKER_INCONCLUSIVE
+                    ? CLOT_PRO_STORAGE_ERR_CLEAR
+                    : CLOT_PRO_STORAGE_ERR_CONFLICT;
                 goto done_locked;
             }
         }
         if (unlinkat(dirfd, kRecoveryName, 0) != 0 && errno != ENOENT) {
-            result = storage_tx_marker_matches(dirfd, kRecoveryName, &g_tx.marker)
+            result = storage_tx_marker_check(dirfd, kRecoveryName,
+                                             &g_tx.marker) == STORAGE_MARKER_MATCH
                 ? CLOT_PRO_STORAGE_ERR_RESTORED : -9;
             goto done_locked;
         }

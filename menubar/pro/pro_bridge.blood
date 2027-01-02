@@ -2052,6 +2052,12 @@ pub fn runtime_begin_release(
         runtime_note_uncertain_write(mut state)
         return false
     }
+    // Record that an ordinary hardware release submission is about to be
+    // attempted. If it fails or returns an ambiguous reply, fail-safe release
+    // must never submit release_hardware_discharge() a second time without an
+    // explicit acknowledgment. A verified release resets this via
+    // runtime_note_discharge_released().
+    state.failsafe_release_attempted = true
     true
 }
 
@@ -2065,6 +2071,7 @@ pub fn runtime_can_failsafe_stop_active_discharge(state: RuntimeState) -> bool {
         && !state.foreign_conflict_suspended
         && !state.failsafe_release_attempted
         && state.engine.active_discharge_backend.is_some()
+        && state.engine.uncertain_discharge_backend.is_none()
 }
 
 /// Local marker storage failed before a verified release transaction could
@@ -2383,10 +2390,14 @@ pub fn runtime_execute_apply_write(
         }
         if !runtime_write_marker_result(mut state, rc, clear_ok) {
             // A confirmed hardware discharge write whose local end_tx cleanup
-            // failed must stop the active hardware discharge immediately. Never
-            // fire for ambiguous replies, foreign ownership conflicts,
-            // restored obligations or Basic edition.
-            if rc >= 0i32 && end_rc != -30i32 && end_rc != -31i32 && end_rc != -32i32 {
+            // failed must stop the active hardware discharge immediately. A
+            // definite pre-mutation refusal (rc < 0 but not an ambiguous
+            // hardware reply) still leaves any previously confirmed active
+            // discharge running on hardware, so include it. Never fire for
+            // ambiguous replies, foreign ownership conflicts, restored
+            // obligations or Basic edition.
+            let ambiguous_reply = rc == -20i32 || rc == -21i32 || rc == -22i32
+            if !ambiguous_reply && end_rc != -30i32 && end_rc != -31i32 && end_rc != -32i32 {
                 let _ = runtime_execute_failsafe_stop_active_discharge(mut state)
             }
             if end_rc == -10i32 {
