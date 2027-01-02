@@ -1577,6 +1577,8 @@ priv fn pro_sync_recovery_marker(raw: u64) needs { PopSys } {
         let rc = PopSys.recovery_mark()
         if rc == 0i32 {
             rt_note_recovery_marker_persisted(raw)
+        } else if rc == -11i32 {
+            rt_note_recovery_marker_unsynced(raw)
         }
     } else if rt_should_sync_recovery_marker(raw) {
         let rc = PopSys.recovery_sync_observed()
@@ -1912,6 +1914,9 @@ priv fn pro_step_and_apply(
         return
     }
     let raw = p.surface.runtime
+    if rt_is_sleeping(raw) {
+        return
+    }
     pro_process_requests(raw)
 
     let telemetry = pro_read_telemetry(reading, stale)
@@ -2514,6 +2519,9 @@ fn pro_tick_cb(timer: std.ffi.Ptr<u8>, info: Option<std.ffi.Ptr<u8>>) {
             return
         }
         if p.surface.timer.is_null() || p.surface.timer.raw() != timer.raw() {
+            return
+        }
+        if p.surface.runtime != 0u64 && rt_is_sleeping(p.surface.runtime) {
             return
         }
         if p.surface.runtime != 0u64 {

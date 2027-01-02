@@ -2111,6 +2111,22 @@ pub fn runtime_step(
     obs: clot_engine.BatteryObservation,
     clock: ScheduleClock,
 ) -> StepResult {
+    if state.terminated || state.sleeping {
+        return StepResult {
+            pending: .None,
+            fired: 0u64,
+            reexecute: false,
+            release_discharge: false,
+        }
+    }
+    runtime_step_core(mut state, obs, clock)
+}
+
+priv fn runtime_step_core(
+    mut state: RuntimeState,
+    obs: clot_engine.BatteryObservation,
+    clock: ScheduleClock,
+) -> StepResult {
     if state.terminated {
         return StepResult {
             pending: .None,
@@ -2581,7 +2597,7 @@ pub fn runtime_will_sleep(mut state: RuntimeState, apple_override: bool) -> Step
     let obs = state.last_obs
     obs.apple_calibration_override = apple_override
     state.pending_event = clot_engine.EngineEvent.WillSleep
-    runtime_step(mut state, obs, invalid_clock())
+    runtime_step_core(mut state, obs, invalid_clock())
 }
 
 pub fn runtime_terminate(

@@ -7035,6 +7035,75 @@ test "rollback lost re-arms publication for restored observer" {
     assert engine_telemetry(restored).mode == MODE_SUSPENDED
 }
 
+test "sleep guards ordinary reconciliation until wake" {
+    let settings = clot_pro.pro_settings_default()
+    settings.stop_charging_when_sleeping = true
+    settings.charge_limit = 80u8
+    let rules: Vec<clot_pro.ProScheduleRule> = [
+        test_rule(0u8, true, 127u8, 8u8, 0u8, clot_pro.ProScheduleAction.StartTopUp),
+    ]
+    let state = runtime_new(
+        clot_engine.Edition.Pro,
+        test_pro_caps(),
+        settings,
+        rules,
+        HELPER_ENABLED,
+    )
+    test_authorize(mut state)
+    let initial = runtime_step(
+        mut state,
+        test_charging_obs(100u64, 70u8),
+        test_clock(100u64, 0u8, 0u16),
+    )
+    let .Some(initial_write) = initial.pending else { assert false; return }
+    assert runtime_after_write(mut state, initial_write, 0i32).ok
+    assert state.last_mode == clot_engine.ChargeModeState.Charging
+
+    let sleep_step = runtime_will_sleep(mut state, false)
+    assert state.sleeping
+    assert state.last_mode == clot_engine.ChargeModeState.Pause
+    let .Some(hold) = sleep_step.pending else { assert false; return }
+    assert hold.intent_code == INTENT_HOLD
+    assert hold.target == 70i32
+    assert runtime_after_write(mut state, hold, 0i32).ok
+
+    // A minute-timer step delivered while sleeping must neither undo the sleep
+    // hold nor fire a schedule matching the current clock.
+    let asleep_step = runtime_step(
+        mut state,
+        test_charging_obs(200u64, 70u8),
+        test_clock(200u64, 0u8, 480u16),
+    )
+    assert asleep_step.pending.is_none()
+    assert asleep_step.fired == 0u64
+    assert !asleep_step.release_discharge
+    assert state.last_mode == clot_engine.ChargeModeState.Pause
+    assert !state.engine.topup_active
+    assert state.sleeping
+
+    runtime_note_wake(mut state)
+    assert !state.sleeping
+    let wake_step = runtime_step(
+        mut state,
+        test_charging_obs(201u64, 70u8),
+        test_clock(201u64, 0u8, 481u16),
+    )
+    let .Some(wake_write) = wake_step.pending else { assert false; return }
+    assert wake_write.target == 80i32
+    assert state.last_mode == clot_engine.ChargeModeState.Charging
+    assert runtime_after_write(mut state, wake_write, 0i32).ok
+
+    // Once awake and reconciled, the schedule fires normally on its next
+    // matching minute.
+    let schedule_step = runtime_step(
+        mut state,
+        test_charging_obs(202u64, 70u8),
+        test_clock(1640u64, 0u8, 480u16),
+    )
+    assert schedule_step.fired == 1u64
+    assert state.engine.topup_active
+}
+
 test "rollback lost blocks repeated acknowledgment until republication completes" {
     let settings = clot_pro.pro_settings_default()
     let state = test_runtime_pro(settings)

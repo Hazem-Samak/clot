@@ -103,6 +103,16 @@ static void multi_stage_lock_hook(int32_t stage) {
     }
 }
 
+// Arm a one-shot directory-identity fstat failure at the exact rollback
+// recreation boundary (stage 6 runs inside storage_marker_restore_named()
+// immediately before openat) so storage_marker_valid() fails right after the
+// exclusive create.
+static void fail_restore_fstat_hook(int32_t stage) {
+    if (stage == 6) {
+        clot_pro_storage_set_test_fail_dir_fstat(1);
+    }
+}
+
 static bool join_path(char *out, size_t cap, const char *a, const char *b) {
     int n = snprintf(out, cap, "%s/%s", a, b);
     return n > 0 && (size_t)n < cap;
@@ -3835,12 +3845,14 @@ static void test_restored_marker_record_fstat_failure_unsynced_retry(
     CHECK(join_path(marker, sizeof(marker), app, "recovery.pending"),
           "join record ack marker");
 
-    // Rollback recreation creates the marker but observed-identity recording
-    // fails because directory identity fstat fails. The marker exists on disk,
-    // so callers must receive UNSYNCED (-11), never ROLLBACK_LOST (-12).
+    // Rollback recreation creates the marker but post-creation validation
+    // fails because directory identity fstat fails right after openat in
+    // restore_named. The marker exists on disk, so callers must receive
+    // UNSYNCED (-11), never ROLLBACK_LOST (-12).
     clot_pro_storage_set_test_fail_dir_fsync(1);
-    clot_pro_storage_set_test_fail_dir_fstat(1);
+    clot_pro_storage_set_test_lock_hook(fail_restore_fstat_hook);
     int32_t end_rc = clot_pro_recovery_end_tx(1, 0);
+    clot_pro_storage_set_test_lock_hook(NULL);
     clot_pro_storage_set_test_fail_dir_fsync(0);
     clot_pro_storage_set_test_fail_dir_fstat(0);
     CHECK(end_rc == CLOT_PRO_STORAGE_ERR_UNSYNCED,
@@ -3897,8 +3909,9 @@ static void test_restored_marker_record_fstat_failure_unsynced_retry(
     CHECK(join_path(keep_marker, sizeof(keep_marker), keep, "recovery.pending"),
           "join record keep marker");
     clot_pro_storage_set_test_fail_dir_fsync(1);
-    clot_pro_storage_set_test_fail_dir_fstat(1);
+    clot_pro_storage_set_test_lock_hook(fail_restore_fstat_hook);
     end_rc = clot_pro_recovery_end_tx(1, 0);
+    clot_pro_storage_set_test_lock_hook(NULL);
     clot_pro_storage_set_test_fail_dir_fsync(0);
     clot_pro_storage_set_test_fail_dir_fstat(0);
     CHECK(end_rc == CLOT_PRO_STORAGE_ERR_UNSYNCED,
@@ -3931,6 +3944,186 @@ static void test_restored_marker_record_fstat_failure_unsynced_retry(
     clot_pro_storage_set_test_fail_dir_fsync(0);
     CHECK(clot_pro_recovery_mark() == 0,
           "existing-marker mark succeeds after dir fsync recovers");
+}
+
+static void test_mark_unsynced_preserves_marker_after_rollback_loss(
+    const char *root) {
+    char app[PATH_MAX];
+    CHECK(join_path(app, sizeof(app), root, "markunsynced"),
+          "join markunsynced");
+    clot_pro_storage_set_test_dir(app);
+    CHECK(clot_pro_recovery_mark() == 0, "unsynced mark seeds M1 marker");
+    CHECK(clot_pro_recovery_state() == 1, "unsynced mark observes M1 marker");
+    char marker[PATH_MAX];
+    CHECK(join_path(marker, sizeof(marker), app, "recovery.pending"),
+          "join unsynced mark marker");
+
+    // Persistent directory fsync failure plus one-shot rollback recreation
+    // failure: clear unlinks M1 and cannot restore it, reporting -12.
+    clot_pro_storage_set_test_fail_dir_fsync(-1);
+    clot_pro_storage_set_test_fail_restore_create(1);
+    int32_t clear_rc = clot_pro_recovery_clear();
+    CHECK(clear_rc == CLOT_PRO_STORAGE_ERR_ROLLBACK_LOST,
+          "persistent fsync rollback loss returns ROLLBACK_LOST (-12)");
+    CHECK(clear_rc == -12, "rollback loss code keeps -12 value");
+    struct stat absent;
+    CHECK(stat(marker, &absent) != 0 && errno == ENOENT,
+          "rollback loss leaves marker absent before republication");
+
+    // Immediate republication while the directory fsync seam still fails must
+    // create the marker, preserve it on disk, and report UNSYNCED (-11).
+    int32_t mark_rc = clot_pro_recovery_mark();
+    CHECK(mark_rc == CLOT_PRO_STORAGE_ERR_UNSYNCED,
+          "unsynced republication returns UNSYNCED (-11)");
+    CHECK(mark_rc != CLOT_PRO_STORAGE_ERR_WRITE,
+          "unsynced republication never reports write failure (-7)");
+    struct stat created;
+    CHECK(stat(marker, &created) == 0,
+          "unsynced republication preserves marker on disk");
+    CHECK(clot_pro_recovery_is_pending() == 1,
+          "unsynced marker is pending on disk");
+
+    // A fresh process observes the preserved marker for restart protection
+    // even while the parent's persistent dir fsync seam is still active.
+    int result[2];
+    CHECK(pipe(result) == 0, "create unsynced mark child pipe");
+    pid_t pid = fork();
+    CHECK(pid >= 0, "fork unsynced mark restart process");
+    if (pid == 0) {
+        (void)close(result[0]);
+        clot_pro_storage_set_test_dir(app);
+        int32_t pending = clot_pro_recovery_is_pending();
+        int32_t observed = clot_pro_recovery_state();
+        int32_t outcome[2] = { pending, observed };
+        ssize_t wrote = write(result[1], outcome, sizeof(outcome));
+        (void)wrote;
+        (void)close(result[1]);
+        _exit(0);
+    }
+    (void)close(result[1]);
+    int32_t outcome[2] = { -1, -1 };
+    ssize_t got = read(result[0], outcome, sizeof(outcome));
+    (void)got;
+    (void)close(result[0]);
+    int status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
+          WEXITSTATUS(status) == 0,
+          "unsynced mark restart process exited cleanly");
+    CHECK(outcome[0] == 1,
+          "restarted process sees preserved unsynced marker pending");
+    CHECK(outcome[1] == 1,
+          "restarted process observes preserved unsynced marker");
+
+    // Durability retry stays UNSYNCED while dir fsync fails persistently.
+    CHECK(clot_pro_recovery_sync_observed() == CLOT_PRO_STORAGE_ERR_UNSYNCED,
+          "sync_observed remains UNSYNCED under persistent dir fsync failure");
+    clot_pro_storage_set_test_fail_dir_fsync(0);
+    CHECK(clot_pro_recovery_sync_observed() == 0,
+          "sync_observed succeeds after dir fsync recovers");
+    CHECK(clot_pro_recovery_is_pending() == 1,
+          "preserved marker remains after successful sync");
+    CHECK(clot_pro_recovery_clear() == 0,
+          "preserved unsynced marker clears after durability sync");
+    CHECK(clot_pro_recovery_is_pending() == 0,
+          "preserved marker absent after final clear");
+    clot_pro_storage_set_test_fail_restore_create(0);
+}
+
+static void test_restore_valid_fstat_failure_unsynced_retry(
+    const char *root) {
+    // Subcase A: post-creation storage_marker_valid() directory fstat failure
+    // leaves the exclusively created marker on disk and reports UNSYNCED
+    // (-11), never ROLLBACK_LOST (-12). Another process may then acknowledge
+    // it before this process retries durability sync.
+    char ack_app[PATH_MAX];
+    CHECK(join_path(ack_app, sizeof(ack_app), root, "restorevalidfstatack"),
+          "join restorevalidfstatack");
+    clot_pro_storage_set_test_dir(ack_app);
+    int32_t provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_ORDINARY, &provisional) == 0,
+          "restore valid fstat ack transaction begins");
+    char marker[PATH_MAX];
+    CHECK(join_path(marker, sizeof(marker), ack_app, "recovery.pending"),
+          "join restore valid fstat ack marker");
+    clot_pro_storage_set_test_fail_dir_fsync(1);
+    clot_pro_storage_set_test_lock_hook(fail_restore_fstat_hook);
+    int32_t end_rc = clot_pro_recovery_end_tx(1, 0);
+    clot_pro_storage_set_test_lock_hook(NULL);
+    clot_pro_storage_set_test_fail_dir_fsync(0);
+    clot_pro_storage_set_test_fail_dir_fstat(0);
+    CHECK(end_rc == CLOT_PRO_STORAGE_ERR_UNSYNCED,
+          "post-creation valid fstat failure returns UNSYNCED (-11)");
+    CHECK(end_rc != CLOT_PRO_STORAGE_ERR_ROLLBACK_LOST,
+          "post-creation valid fstat failure never reports -12");
+    CHECK(clot_pro_recovery_is_pending() == 1,
+          "post-creation valid fstat failure keeps marker on disk");
+
+    int result[2];
+    CHECK(pipe(result) == 0, "create restore valid fstat ack pipe");
+    pid_t pid = fork();
+    CHECK(pid >= 0, "fork restore valid fstat ack process");
+    if (pid == 0) {
+        (void)close(result[0]);
+        clot_pro_storage_set_test_dir(ack_app);
+        int32_t observed = clot_pro_recovery_state();
+        int32_t clear_rc = (observed == 1) ? clot_pro_recovery_clear() : -99;
+        int32_t outcome[2] = { observed, clear_rc };
+        ssize_t wrote = write(result[1], outcome, sizeof(outcome));
+        (void)wrote;
+        (void)close(result[1]);
+        _exit(0);
+    }
+    (void)close(result[1]);
+    int32_t outcome[2] = { -1, -1 };
+    ssize_t got = read(result[0], outcome, sizeof(outcome));
+    (void)got;
+    (void)close(result[0]);
+    int status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
+          WEXITSTATUS(status) == 0,
+          "restore valid fstat ack child exited cleanly");
+    CHECK(outcome[0] == 1 && outcome[1] == 0,
+          "child observes and acknowledges post-creation fstat marker");
+    CHECK(clot_pro_recovery_is_pending() == 0,
+          "acknowledged marker absent before parent sync retry");
+    CHECK(clot_pro_recovery_sync_observed() == 0,
+          "parent sync_observed returns 0 when child acknowledged marker");
+    CHECK(clot_pro_recovery_is_pending() == 0,
+          "parent sync_observed never recreates acknowledged marker");
+
+    // Subcase B: marker stays on disk. The parent retry syncs it durably
+    // without adopting it into the recorded observation identity.
+    char keep_app[PATH_MAX];
+    CHECK(join_path(keep_app, sizeof(keep_app), root, "restorevalidfstatkeep"),
+          "join restorevalidfstatkeep");
+    clot_pro_storage_set_test_dir(keep_app);
+    provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_ORDINARY, &provisional) == 0,
+          "restore valid fstat keep transaction begins");
+    char keep_marker[PATH_MAX];
+    CHECK(join_path(keep_marker, sizeof(keep_marker), keep_app,
+                    "recovery.pending"),
+          "join restore valid fstat keep marker");
+    clot_pro_storage_set_test_fail_dir_fsync(1);
+    clot_pro_storage_set_test_lock_hook(fail_restore_fstat_hook);
+    end_rc = clot_pro_recovery_end_tx(1, 0);
+    clot_pro_storage_set_test_lock_hook(NULL);
+    clot_pro_storage_set_test_fail_dir_fsync(0);
+    clot_pro_storage_set_test_fail_dir_fstat(0);
+    CHECK(end_rc == CLOT_PRO_STORAGE_ERR_UNSYNCED,
+          "kept post-creation fstat failure returns UNSYNCED (-11)");
+    CHECK(clot_pro_recovery_is_pending() == 1,
+          "kept post-creation fstat marker remains on disk");
+    CHECK(clot_pro_recovery_sync_observed() == 0,
+          "sync_observed durably syncs kept post-creation fstat marker");
+    CHECK(clot_pro_recovery_is_pending() == 1,
+          "kept post-creation fstat marker remains after sync");
+    CHECK(clot_pro_recovery_clear() == CLOT_PRO_STORAGE_ERR_CONFLICT,
+          "kept post-creation fstat marker stays un-adopted (-30)");
+    CHECK(clot_pro_recovery_clear() == 0,
+          "second deliberate clear removes kept post-creation fstat marker");
+    CHECK(clot_pro_recovery_is_pending() == 0,
+          "kept post-creation fstat marker absent after clear");
 }
 
 int main(void) {
@@ -3977,6 +4170,8 @@ int main(void) {
         test_rollback_eexist_sync_failure_pending_target(root);
         test_sync_observed_dir_fstat_failure_preserves_retry(root);
         test_restored_marker_record_fstat_failure_unsynced_retry(root);
+        test_mark_unsynced_preserves_marker_after_rollback_loss(root);
+        test_restore_valid_fstat_failure_unsynced_retry(root);
         test_malformed_discharge_marker_adopt_fails_closed(root);
         test_storage_lock_hardening(root);
         test_history_existing_concurrent_race(root);

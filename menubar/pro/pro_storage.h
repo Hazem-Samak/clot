@@ -183,7 +183,14 @@ int32_t clot_pro_recovery_is_pending(void);
 // acquires .discharge.lock non-blockingly first (refusing with -31 when a live
 // foreign discharge owner exists), then .control.lock non-blockingly (refusing
 // with -30), then .storage.lock, and releases the temporary locks before
-// returning. Returns 0 on success, <0 on failure.
+// returning. Returns 0 when the marker is durably present on disk. A valid
+// marker that exists on disk (newly created or pre-existing) whose file or
+// parent-directory fsync did not verify is preserved on disk and returns
+// CLOT_PRO_STORAGE_ERR_UNSYNCED (-11) so the caller retries durability through
+// clot_pro_recovery_sync_observed() (never by republishing); a pre-existing
+// marker on this path never replaces this process's recorded observation
+// identity. Returns another negative code on failure (for example -7 for an
+// invalid or tampered entry).
 int32_t clot_pro_recovery_mark(void);
 
 // Verifies the marker is a zero-byte regular 0600 non-symlink single-linked
