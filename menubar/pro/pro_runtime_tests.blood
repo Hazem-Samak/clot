@@ -82,6 +82,307 @@ priv fn test_runtime_tahoe_pro(settings: clot_pro.ProSettings) -> RuntimeState {
     state
 }
 
+// ---------------------------------------------------------------------------
+// Mock Tahoe SMC + recovery storage effect handler for production-flow tests
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct MockTahoeRecoveryState {
+    pub ch0b: i32,
+    pub ch0c: i32,
+    pub chte: i32,
+    pub ch0i: i32,
+    pub chie: i32,
+    pub begin_tx_rc: i32,
+    pub end_tx_rc: i32,
+    pub recovery_mark_rc: i32,
+    pub recovery_sync_rc: i32,
+    pub discharge_mark_rc: i32,
+    pub discharge_clear_rc: i32,
+    pub apply_rc: i32,
+    pub release_hw_rc: i32,
+    pub recovery_pending: bool,
+    pub discharge_pending: bool,
+    pub begin_tx_calls: i32,
+    pub end_tx_calls: i32,
+    pub apply_calls: i32,
+    pub release_calls: i32,
+    pub recovery_mark_calls: i32,
+    pub recovery_sync_calls: i32,
+    pub discharge_mark_calls: i32,
+    pub discharge_clear_calls: i32,
+    pub last_tx_mode: i32,
+    pub last_clear_marker: i32,
+    pub last_clear_provisional: i32,
+    pub last_backend_code: i32,
+    pub last_intent_code: i32,
+    pub last_target: i32,
+    pub last_current_soc: i32,
+    pub last_sailing_lower: i32,
+}
+
+priv fn mock_state_new() -> u64 {
+    std.hot.box_new<MockTahoeRecoveryState>(MockTahoeRecoveryState {
+        ch0b: 0i32,
+        ch0c: 0i32,
+        chte: 0i32,
+        ch0i: 0i32,
+        chie: 0i32,
+        begin_tx_rc: 0i32,
+        end_tx_rc: 0i32,
+        recovery_mark_rc: 0i32,
+        recovery_sync_rc: 0i32,
+        discharge_mark_rc: 0i32,
+        discharge_clear_rc: 0i32,
+        apply_rc: 0i32,
+        release_hw_rc: 0i32,
+        recovery_pending: false,
+        discharge_pending: false,
+        begin_tx_calls: 0i32,
+        end_tx_calls: 0i32,
+        apply_calls: 0i32,
+        release_calls: 0i32,
+        recovery_mark_calls: 0i32,
+        recovery_sync_calls: 0i32,
+        discharge_mark_calls: 0i32,
+        discharge_clear_calls: 0i32,
+        last_tx_mode: 0i32,
+        last_clear_marker: 0i32,
+        last_clear_provisional: 0i32,
+        last_backend_code: 0i32,
+        last_intent_code: 0i32,
+        last_target: 0i32,
+        last_current_soc: 0i32,
+        last_sailing_lower: 0i32,
+    })
+}
+
+priv fn mock_configure(
+    raw: u64,
+    begin_rc: i32,
+    end_rc: i32,
+    discharge_mark_rc: i32,
+    discharge_clear_rc: i32,
+    release_hw_rc: i32,
+) {
+    std.hot.with_box_mut<MockTahoeRecoveryState, ()>(raw, |mut m| -> () {
+        m.begin_tx_rc = begin_rc
+        m.end_tx_rc = end_rc
+        m.discharge_mark_rc = discharge_mark_rc
+        m.discharge_clear_rc = discharge_clear_rc
+        m.release_hw_rc = release_hw_rc
+    })
+}
+
+priv fn mock_set_apply_rc(raw: u64, rc: i32) {
+    std.hot.with_box_mut<MockTahoeRecoveryState, ()>(raw, |mut m| -> () {
+        m.apply_rc = rc
+    })
+}
+
+priv fn mock_set_recovery_mark_rc(raw: u64, rc: i32) {
+    std.hot.with_box_mut<MockTahoeRecoveryState, ()>(raw, |mut m| -> () {
+        m.recovery_mark_rc = rc
+    })
+}
+
+priv fn mock_set_recovery_sync_rc(raw: u64, rc: i32) {
+    std.hot.with_box_mut<MockTahoeRecoveryState, ()>(raw, |mut m| -> () {
+        m.recovery_sync_rc = rc
+    })
+}
+
+priv fn mock_chie(raw: u64) -> i32 {
+    std.hot.with_box<MockTahoeRecoveryState, i32>(raw, |m| -> i32 { m.chie })
+}
+
+priv fn mock_ch0i(raw: u64) -> i32 {
+    std.hot.with_box<MockTahoeRecoveryState, i32>(raw, |m| -> i32 { m.ch0i })
+}
+
+priv fn mock_ch0b(raw: u64) -> i32 {
+    std.hot.with_box<MockTahoeRecoveryState, i32>(raw, |m| -> i32 { m.ch0b })
+}
+
+priv fn mock_ch0c(raw: u64) -> i32 {
+    std.hot.with_box<MockTahoeRecoveryState, i32>(raw, |m| -> i32 { m.ch0c })
+}
+
+priv fn mock_chte(raw: u64) -> i32 {
+    std.hot.with_box<MockTahoeRecoveryState, i32>(raw, |m| -> i32 { m.chte })
+}
+
+priv fn mock_release_calls(raw: u64) -> i32 {
+    std.hot.with_box<MockTahoeRecoveryState, i32>(raw, |m| -> i32 { m.release_calls })
+}
+
+priv fn mock_apply_calls(raw: u64) -> i32 {
+    std.hot.with_box<MockTahoeRecoveryState, i32>(raw, |m| -> i32 { m.apply_calls })
+}
+
+priv fn mock_begin_tx_calls(raw: u64) -> i32 {
+    std.hot.with_box<MockTahoeRecoveryState, i32>(raw, |m| -> i32 { m.begin_tx_calls })
+}
+
+priv fn mock_end_tx_calls(raw: u64) -> i32 {
+    std.hot.with_box<MockTahoeRecoveryState, i32>(raw, |m| -> i32 { m.end_tx_calls })
+}
+
+priv fn mock_recovery_mark_calls(raw: u64) -> i32 {
+    std.hot.with_box<MockTahoeRecoveryState, i32>(raw, |m| -> i32 { m.recovery_mark_calls })
+}
+
+priv fn mock_discharge_mark_calls(raw: u64) -> i32 {
+    std.hot.with_box<MockTahoeRecoveryState, i32>(raw, |m| -> i32 { m.discharge_mark_calls })
+}
+
+priv fn mock_discharge_clear_calls(raw: u64) -> i32 {
+    std.hot.with_box<MockTahoeRecoveryState, i32>(raw, |m| -> i32 { m.discharge_clear_calls })
+}
+
+priv fn mock_discharge_pending(raw: u64) -> bool {
+    std.hot.with_box<MockTahoeRecoveryState, bool>(raw, |m| -> bool { m.discharge_pending })
+}
+
+priv fn mock_recovery_pending(raw: u64) -> bool {
+    std.hot.with_box<MockTahoeRecoveryState, bool>(raw, |m| -> bool { m.recovery_pending })
+}
+
+priv fn mock_last_tx_mode(raw: u64) -> i32 {
+    std.hot.with_box<MockTahoeRecoveryState, i32>(raw, |m| -> i32 { m.last_tx_mode })
+}
+
+priv fn mock_last_clear_marker(raw: u64) -> i32 {
+    std.hot.with_box<MockTahoeRecoveryState, i32>(raw, |m| -> i32 { m.last_clear_marker })
+}
+
+priv fn mock_last_clear_provisional(raw: u64) -> i32 {
+    std.hot.with_box<MockTahoeRecoveryState, i32>(raw, |m| -> i32 { m.last_clear_provisional })
+}
+
+priv fn mock_last_target(raw: u64) -> i32 {
+    std.hot.with_box<MockTahoeRecoveryState, i32>(raw, |m| -> i32 { m.last_target })
+}
+
+priv layer RecoveryExecutionOps.Mock(raw: u64): RecoveryExecutionOps {
+    fn recovery_begin_tx(tx_mode: i32) -> (i32, i32) {
+        std.hot.with_box_mut<MockTahoeRecoveryState, (i32, i32)>(raw, |mut m| -> (i32, i32) {
+            m.begin_tx_calls += 1i32
+            m.last_tx_mode = tx_mode
+            if m.begin_tx_rc != 0i32 {
+                (m.begin_tx_rc, 0i32)
+            } else {
+                m.recovery_pending = true
+                if tx_mode == 1i32 {
+                    m.discharge_pending = true
+                    (0i32, 1i32)
+                } else {
+                    (0i32, 0i32)
+                }
+            }
+        })
+    }
+
+    fn recovery_end_tx(clear_marker: i32, clear_provisional: i32) -> i32 {
+        std.hot.with_box_mut<MockTahoeRecoveryState, i32>(raw, |mut m| -> i32 {
+            m.end_tx_calls += 1i32
+            m.last_clear_marker = clear_marker
+            m.last_clear_provisional = clear_provisional
+            if m.end_tx_rc != 0i32 {
+                m.end_tx_rc
+            } else {
+                if clear_marker != 0i32 {
+                    m.recovery_pending = false
+                }
+                if clear_provisional != 0i32 {
+                    m.discharge_pending = false
+                }
+                0i32
+            }
+        })
+    }
+
+    fn recovery_mark() -> i32 {
+        std.hot.with_box_mut<MockTahoeRecoveryState, i32>(raw, |mut m| -> i32 {
+            m.recovery_mark_calls += 1i32
+            if m.recovery_mark_rc != 0i32 {
+                m.recovery_mark_rc
+            } else {
+                m.recovery_pending = true
+                0i32
+            }
+        })
+    }
+
+    fn recovery_sync_observed() -> i32 {
+        std.hot.with_box_mut<MockTahoeRecoveryState, i32>(raw, |mut m| -> i32 {
+            m.recovery_sync_calls += 1i32
+            m.recovery_sync_rc
+        })
+    }
+
+    fn recovery_discharge_mark() -> i32 {
+        std.hot.with_box_mut<MockTahoeRecoveryState, i32>(raw, |mut m| -> i32 {
+            m.discharge_mark_calls += 1i32
+            m.discharge_mark_rc
+        })
+    }
+
+    fn recovery_discharge_clear() -> i32 {
+        std.hot.with_box_mut<MockTahoeRecoveryState, i32>(raw, |mut m| -> i32 {
+            m.discharge_clear_calls += 1i32
+            if m.discharge_clear_rc != 0i32 {
+                m.discharge_clear_rc
+            } else {
+                m.discharge_pending = false
+                0i32
+            }
+        })
+    }
+
+    fn apply_hardware(
+        backend_code: i32,
+        intent_code: i32,
+        target: i32,
+        current_soc: i32,
+        sailing_lower: i32,
+    ) -> i32 {
+        std.hot.with_box_mut<MockTahoeRecoveryState, i32>(raw, |mut m| -> i32 {
+            m.apply_calls += 1i32
+            m.last_backend_code = backend_code
+            m.last_intent_code = intent_code
+            m.last_target = target
+            m.last_current_soc = current_soc
+            m.last_sailing_lower = sailing_lower
+            if m.apply_rc != 0i32 {
+                m.apply_rc
+            } else {
+                if backend_code == BACKEND_TAHOE && intent_code == INTENT_DISCHARGE {
+                    m.ch0b = 1i32
+                    m.ch0c = 1i32
+                    m.chte = 1i32
+                    m.ch0i = 1i32
+                    m.chie = 1i32
+                }
+                0i32
+            }
+        })
+    }
+
+    fn release_hardware_discharge() -> i32 {
+        std.hot.with_box_mut<MockTahoeRecoveryState, i32>(raw, |mut m| -> i32 {
+            m.release_calls += 1i32
+            if m.release_hw_rc != 0i32 {
+                m.release_hw_rc
+            } else {
+                m.ch0i = 0i32
+                m.chie = 0i32
+                0i32
+            }
+        })
+    }
+}
+
 priv fn test_history_crc32_update(crc: u32, bytes: [u8]) -> u32 {
     let state = crc
     let i: u64 = 0u64
@@ -7620,4 +7921,608 @@ test "independent recovery publication survives discharge ownership loss" {
     assert state.persist_recovery_marker_independent
     assert runtime_recovery_latched(state)
     assert !runtime_writes_allowed(state)
+}
+
+// ---------------------------------------------------------------------------
+// Production recovery orchestration over the RecoveryExecutionOps effect
+// ---------------------------------------------------------------------------
+
+priv fn test_path2_activation_end_tx_case(end_rc: i32) {
+    let settings = clot_pro.pro_settings_default()
+    let state = test_runtime_tahoe_pro(settings)
+    let mock_raw = mock_state_new()
+    runtime_apply_action(mut state, UiAction.ToggleDischarge(30u8), 0u64)
+    let start = runtime_step(
+        mut state,
+        test_charging_obs(100u64, 60u8),
+        test_clock(100u64, 0u8, 0u16),
+    )
+    let .Some(disc) = start.pending else { assert false; return }
+    assert disc.backend == clot_engine.BackendKind.TahoeSMC
+    assert disc.intent == clot_engine.ChargeIntent.Discharge { target: 30u8 }
+    mock_configure(mock_raw, 0i32, end_rc, 0i32, 0i32, 0i32)
+    provide { RecoveryExecutionOps.Mock(mock_raw) } {
+        runtime_execute_apply_write(mut state, disc)
+    }
+    assert mock_apply_calls(mock_raw) == 1i32
+    assert mock_end_tx_calls(mock_raw) == 1i32
+    assert mock_last_clear_marker(mock_raw) == 1i32
+    assert mock_last_clear_provisional(mock_raw) == 0i32
+    assert mock_release_calls(mock_raw) == 1i32
+    assert mock_chie(mock_raw) == 0i32
+    assert mock_ch0i(mock_raw) == 0i32
+    assert !mock_discharge_pending(mock_raw)
+    assert state.engine.active_discharge_backend.is_none()
+    assert state.engine.uncertain_discharge_backend.is_none()
+    assert !state.release_discharge_pending
+    assert !runtime_has_discharge_obligation(state)
+    assert state.engine.writes_suspended_uncertain
+    assert state.recovery_ack_required
+    assert runtime_recovery_latched(state)
+    assert !runtime_writes_allowed(state)
+    if end_rc == -10i32 || end_rc == -11i32 {
+        assert !state.persist_recovery_marker
+    } else {
+        assert state.persist_recovery_marker
+    }
+    if end_rc == -11i32 {
+        assert state.sync_recovery_marker
+    } else {
+        assert !state.sync_recovery_marker
+    }
+    if end_rc == -10i32 || end_rc == -11i32 {
+        assert !state.persist_recovery_marker_independent
+    }
+}
+
+priv fn test_foreign_release_preflight_case(begin_rc: i32) {
+    let settings = clot_pro.pro_settings_default()
+    let state = test_runtime_tahoe_pro(settings)
+    let mock_raw = mock_state_new()
+    runtime_apply_action(mut state, UiAction.ToggleDischarge(30u8), 0u64)
+    let start = runtime_step(
+        mut state,
+        test_charging_obs(100u64, 60u8),
+        test_clock(100u64, 0u8, 0u16),
+    )
+    let .Some(disc) = start.pending else { assert false; return }
+    provide { RecoveryExecutionOps.Mock(mock_raw) } {
+        runtime_execute_apply_write(mut state, disc)
+    }
+    let reached = runtime_step(
+        mut state,
+        test_charging_obs(110u64, 30u8),
+        test_clock(110u64, 0u8, 0u16),
+    )
+    assert reached.release_discharge
+    assert state.release_discharge_pending
+    assert runtime_should_attempt_release(state)
+    mock_configure(mock_raw, begin_rc, 0i32, 0i32, 0i32, 0i32)
+    provide { RecoveryExecutionOps.Mock(mock_raw) } {
+        let handled = runtime_execute_release_if_needed(mut state)
+        assert handled
+    }
+    assert mock_release_calls(mock_raw) == 0i32
+    assert mock_chie(mock_raw) == 1i32
+    assert mock_ch0i(mock_raw) == 1i32
+    assert state.foreign_conflict_suspended
+    assert state.engine.active_discharge_backend
+        == .Some(clot_engine.BackendKind.TahoeSMC)
+    assert !state.failsafe_release_attempted
+}
+
+priv fn test_foreign_apply_preflight_case(begin_rc: i32) {
+    let settings = clot_pro.pro_settings_default()
+    let state = test_runtime_tahoe_pro(settings)
+    let mock_raw = mock_state_new()
+    runtime_apply_action(mut state, UiAction.ToggleDischarge(30u8), 0u64)
+    let start = runtime_step(
+        mut state,
+        test_charging_obs(100u64, 60u8),
+        test_clock(100u64, 0u8, 0u16),
+    )
+    let .Some(disc) = start.pending else { assert false; return }
+    provide { RecoveryExecutionOps.Mock(mock_raw) } {
+        runtime_execute_apply_write(mut state, disc)
+    }
+    runtime_apply_action(mut state, UiAction.ToggleDischarge(40u8), 0u64)
+    let update_step = runtime_step(
+        mut state,
+        test_charging_obs(105u64, 55u8),
+        test_clock(105u64, 0u8, 0u16),
+    )
+    let .Some(update) = update_step.pending else { assert false; return }
+    mock_configure(mock_raw, begin_rc, 0i32, 0i32, 0i32, 0i32)
+    provide { RecoveryExecutionOps.Mock(mock_raw) } {
+        runtime_execute_apply_write(mut state, update)
+    }
+    assert mock_release_calls(mock_raw) == 0i32
+    assert mock_chie(mock_raw) == 1i32
+    assert mock_ch0i(mock_raw) == 1i32
+    assert state.foreign_conflict_suspended
+    assert state.engine.active_discharge_backend
+        == .Some(clot_engine.BackendKind.TahoeSMC)
+    assert !state.failsafe_release_attempted
+}
+
+priv fn test_foreign_end_tx_case(end_rc: i32) {
+    let settings = clot_pro.pro_settings_default()
+    let state = test_runtime_tahoe_pro(settings)
+    let mock_raw = mock_state_new()
+    runtime_apply_action(mut state, UiAction.ToggleDischarge(30u8), 0u64)
+    let start = runtime_step(
+        mut state,
+        test_charging_obs(100u64, 60u8),
+        test_clock(100u64, 0u8, 0u16),
+    )
+    let .Some(disc) = start.pending else { assert false; return }
+    mock_configure(mock_raw, 0i32, end_rc, 0i32, 0i32, 0i32)
+    provide { RecoveryExecutionOps.Mock(mock_raw) } {
+        runtime_execute_apply_write(mut state, disc)
+    }
+    assert mock_release_calls(mock_raw) == 0i32
+    assert mock_chie(mock_raw) == 1i32
+    assert mock_ch0i(mock_raw) == 1i32
+    assert state.engine.active_discharge_backend
+        == .Some(clot_engine.BackendKind.TahoeSMC)
+    assert !state.failsafe_release_attempted
+    assert state.engine.writes_suspended_uncertain
+    assert state.recovery_ack_required
+    assert state.persist_recovery_marker
+    assert state.persist_discharge_marker
+}
+
+priv fn test_foreign_discharge_mark_case(drc: i32) {
+    let settings = clot_pro.pro_settings_default()
+    let state = test_runtime_tahoe_pro(settings)
+    let mock_raw = mock_state_new()
+    runtime_apply_action(mut state, UiAction.ToggleDischarge(30u8), 0u64)
+    let start = runtime_step(
+        mut state,
+        test_charging_obs(100u64, 60u8),
+        test_clock(100u64, 0u8, 0u16),
+    )
+    let .Some(disc) = start.pending else { assert false; return }
+    provide { RecoveryExecutionOps.Mock(mock_raw) } {
+        runtime_execute_apply_write(mut state, disc)
+    }
+    mock_configure(mock_raw, 0i32, 0i32, drc, 0i32, 0i32)
+    provide { RecoveryExecutionOps.Mock(mock_raw) } {
+        runtime_execute_sync_recovery_marker(mut state)
+    }
+    assert mock_release_calls(mock_raw) == 0i32
+    assert !state.failsafe_release_attempted
+    if drc == -32i32 {
+        assert state.engine.active_discharge_backend.is_none()
+        assert state.engine.uncertain_discharge_backend.is_none()
+        assert !state.release_discharge_pending
+        assert state.foreign_conflict_suspended
+    } else {
+        assert state.engine.active_discharge_backend
+            == .Some(clot_engine.BackendKind.TahoeSMC)
+        assert state.persist_discharge_marker
+        assert state.engine.writes_suspended_uncertain
+    }
+}
+
+priv fn test_ambiguous_apply_case(apply_rc: i32) {
+    let settings = clot_pro.pro_settings_default()
+    let state = test_runtime_tahoe_pro(settings)
+    let mock_raw = mock_state_new()
+    runtime_apply_action(mut state, UiAction.ToggleDischarge(30u8), 0u64)
+    let start = runtime_step(
+        mut state,
+        test_charging_obs(100u64, 60u8),
+        test_clock(100u64, 0u8, 0u16),
+    )
+    let .Some(disc) = start.pending else { assert false; return }
+    mock_set_apply_rc(mock_raw, apply_rc)
+    provide { RecoveryExecutionOps.Mock(mock_raw) } {
+        runtime_execute_apply_write(mut state, disc)
+    }
+    assert mock_apply_calls(mock_raw) == 1i32
+    assert mock_release_calls(mock_raw) == 0i32
+    assert mock_chie(mock_raw) == 0i32
+    assert mock_ch0i(mock_raw) == 0i32
+    assert !state.failsafe_release_attempted
+    assert state.engine.active_discharge_backend.is_none()
+    assert state.engine.uncertain_discharge_backend
+        == .Some(clot_engine.BackendKind.TahoeSMC)
+    assert state.release_discharge_pending
+    assert state.engine.writes_suspended_uncertain
+    assert runtime_recovery_latched(state)
+    assert !runtime_writes_allowed(state)
+}
+
+test "production recovery path 1 stops active Tahoe discharge on discharge marker storage failure" {
+    let settings = clot_pro.pro_settings_default()
+    let state = test_runtime_tahoe_pro(settings)
+    let mock_raw = mock_state_new()
+    runtime_apply_action(mut state, UiAction.ToggleDischarge(30u8), 0u64)
+    let start = runtime_step(
+        mut state,
+        test_charging_obs(100u64, 60u8),
+        test_clock(100u64, 0u8, 0u16),
+    )
+    let .Some(disc) = start.pending else { assert false; return }
+    assert disc.backend == clot_engine.BackendKind.TahoeSMC
+    assert disc.intent == clot_engine.ChargeIntent.Discharge { target: 30u8 }
+    provide { RecoveryExecutionOps.Mock(mock_raw) } {
+        runtime_execute_apply_write(mut state, disc)
+    }
+    assert mock_apply_calls(mock_raw) == 1i32
+    assert mock_last_target(mock_raw) == 30i32
+    assert mock_ch0b(mock_raw) == 1i32
+    assert mock_ch0c(mock_raw) == 1i32
+    assert mock_chte(mock_raw) == 1i32
+    assert mock_ch0i(mock_raw) == 1i32
+    assert mock_chie(mock_raw) == 1i32
+    assert mock_discharge_pending(mock_raw)
+    assert mock_release_calls(mock_raw) == 0i32
+    assert state.engine.active_discharge_backend
+        == .Some(clot_engine.BackendKind.TahoeSMC)
+    assert !state.failsafe_release_attempted
+
+    let tick55 = runtime_step(
+        mut state,
+        test_charging_obs(105u64, 55u8),
+        test_clock(105u64, 0u8, 0u16),
+    )
+    assert tick55.pending.is_none()
+    assert !tick55.release_discharge
+    mock_configure(mock_raw, 0i32, 0i32, -11i32, -9i32, 0i32)
+    provide { RecoveryExecutionOps.Mock(mock_raw) } {
+        runtime_execute_sync_recovery_marker(mut state)
+    }
+    assert mock_discharge_mark_calls(mock_raw) == 1i32
+    assert mock_release_calls(mock_raw) == 1i32
+    assert mock_chie(mock_raw) == 0i32
+    assert mock_ch0i(mock_raw) == 0i32
+    assert mock_discharge_pending(mock_raw)
+    assert state.failsafe_release_attempted
+    assert state.engine.active_discharge_backend.is_none()
+    assert state.engine.uncertain_discharge_backend
+        == .Some(clot_engine.BackendKind.TahoeSMC)
+    assert state.release_discharge_pending
+    assert state.engine.writes_suspended_uncertain
+    assert state.recovery_ack_required
+    assert state.persist_discharge_marker
+    assert state.persist_recovery_marker
+    assert runtime_has_discharge_obligation(state)
+    assert !runtime_can_failsafe_stop_active_discharge(state)
+    assert !runtime_writes_allowed(state)
+
+    let tick54 = runtime_step(
+        mut state,
+        test_charging_obs(106u64, 54u8),
+        test_clock(106u64, 0u8, 0u16),
+    )
+    assert tick54.pending.is_none()
+    provide { RecoveryExecutionOps.Mock(mock_raw) } {
+        runtime_execute_sync_recovery_marker(mut state)
+    }
+    assert mock_release_calls(mock_raw) == 1i32
+    assert mock_chie(mock_raw) == 0i32
+    assert mock_ch0i(mock_raw) == 0i32
+    assert state.failsafe_release_attempted
+    assert state.persist_discharge_marker
+
+    mock_configure(mock_raw, 0i32, 0i32, 0i32, 0i32, 0i32)
+    provide { RecoveryExecutionOps.Mock(mock_raw) } {
+        runtime_execute_sync_recovery_marker(mut state)
+    }
+    assert !state.persist_discharge_marker
+    assert !state.persist_recovery_marker
+    assert runtime_can_attempt_recovery_clear(state)
+    assert runtime_acknowledge_recovery(mut state, true)
+    assert !state.failsafe_release_attempted
+    assert state.release_discharge_pending
+    assert state.engine.uncertain_discharge_backend
+        == .Some(clot_engine.BackendKind.TahoeSMC)
+    assert !runtime_writes_allowed(state)
+    runtime_apply_action(mut state, UiAction.AuthorizeControl, 0u64)
+    let authorized = runtime_step(
+        mut state,
+        test_charging_obs(107u64, 54u8),
+        test_clock(107u64, 0u8, 0u16),
+    )
+    assert authorized.pending.is_none()
+    assert !runtime_writes_allowed(state)
+    let release_before = mock_release_calls(mock_raw)
+    provide { RecoveryExecutionOps.Mock(mock_raw) } {
+        let blocked = runtime_execute_release_if_needed(mut state)
+        assert !blocked
+    }
+    assert mock_release_calls(mock_raw) == release_before + 1i32
+    assert mock_chie(mock_raw) == 0i32
+    assert mock_ch0i(mock_raw) == 0i32
+    assert !mock_discharge_pending(mock_raw)
+    assert !mock_recovery_pending(mock_raw)
+    assert !runtime_has_discharge_obligation(state)
+    assert !state.failsafe_release_attempted
+    assert runtime_writes_allowed(state)
+}
+
+test "production recovery path 2 stops confirmed Tahoe discharge on end_tx storage failures" {
+    test_path2_activation_end_tx_case(-9i32)
+    test_path2_activation_end_tx_case(-10i32)
+    test_path2_activation_end_tx_case(-11i32)
+    test_path2_activation_end_tx_case(-12i32)
+}
+
+test "production recovery path 2 stops confirmed Tahoe discharge update on end_tx failure" {
+    let settings = clot_pro.pro_settings_default()
+    let state = test_runtime_tahoe_pro(settings)
+    let mock_raw = mock_state_new()
+    runtime_apply_action(mut state, UiAction.ToggleDischarge(30u8), 0u64)
+    let start = runtime_step(
+        mut state,
+        test_charging_obs(100u64, 60u8),
+        test_clock(100u64, 0u8, 0u16),
+    )
+    let .Some(disc) = start.pending else { assert false; return }
+    provide { RecoveryExecutionOps.Mock(mock_raw) } {
+        runtime_execute_apply_write(mut state, disc)
+    }
+    assert state.engine.active_discharge_backend
+        == .Some(clot_engine.BackendKind.TahoeSMC)
+    assert mock_chie(mock_raw) == 1i32
+    assert mock_ch0i(mock_raw) == 1i32
+    assert mock_release_calls(mock_raw) == 0i32
+    runtime_apply_action(mut state, UiAction.ToggleDischarge(40u8), 0u64)
+    let update_step = runtime_step(
+        mut state,
+        test_charging_obs(105u64, 55u8),
+        test_clock(105u64, 0u8, 0u16),
+    )
+    let .Some(update) = update_step.pending else { assert false; return }
+    assert update.backend == clot_engine.BackendKind.TahoeSMC
+    assert update.intent == clot_engine.ChargeIntent.Discharge { target: 40u8 }
+    assert runtime_write_tx_mode(state, update) == 2i32
+    mock_configure(mock_raw, 0i32, -9i32, 0i32, 0i32, 0i32)
+    provide { RecoveryExecutionOps.Mock(mock_raw) } {
+        runtime_execute_apply_write(mut state, update)
+    }
+    assert mock_last_tx_mode(mock_raw) == 2i32
+    assert mock_last_clear_marker(mock_raw) == 1i32
+    assert mock_last_clear_provisional(mock_raw) == 0i32
+    assert mock_release_calls(mock_raw) == 1i32
+    assert mock_chie(mock_raw) == 0i32
+    assert mock_ch0i(mock_raw) == 0i32
+    assert !mock_discharge_pending(mock_raw)
+    assert state.engine.active_discharge_backend.is_none()
+    assert state.engine.uncertain_discharge_backend.is_none()
+    assert !runtime_has_discharge_obligation(state)
+    assert state.engine.writes_suspended_uncertain
+    assert state.recovery_ack_required
+    assert state.persist_recovery_marker
+    assert !runtime_writes_allowed(state)
+}
+
+test "production recovery excludes foreign ownership conflicts from fail-safe release" {
+    test_foreign_release_preflight_case(-30i32)
+    test_foreign_release_preflight_case(-31i32)
+    test_foreign_apply_preflight_case(-30i32)
+    test_foreign_apply_preflight_case(-31i32)
+    test_foreign_end_tx_case(-30i32)
+    test_foreign_end_tx_case(-31i32)
+    test_foreign_end_tx_case(-32i32)
+    test_foreign_discharge_mark_case(-30i32)
+    test_foreign_discharge_mark_case(-31i32)
+    test_foreign_discharge_mark_case(-32i32)
+}
+
+test "production recovery excludes ambiguous hardware replies from fail-safe release" {
+    test_ambiguous_apply_case(-20i32)
+    test_ambiguous_apply_case(-21i32)
+    test_ambiguous_apply_case(-22i32)
+}
+
+test "production recovery excludes restored uncertain discharge obligation from fail-safe release" {
+    let settings = clot_pro.pro_settings_default()
+    let state = test_runtime_tahoe_pro(settings)
+    let mock_raw = mock_state_new()
+    runtime_restore_discharge_obligation(mut state)
+    assert state.release_discharge_pending
+    assert state.engine.active_discharge_backend.is_none()
+    assert state.engine.uncertain_discharge_backend
+        == .Some(clot_engine.BackendKind.TahoeSMC)
+    mock_configure(mock_raw, 0i32, 0i32, -11i32, -9i32, 0i32)
+    provide { RecoveryExecutionOps.Mock(mock_raw) } {
+        runtime_execute_sync_recovery_marker(mut state)
+    }
+    assert mock_release_calls(mock_raw) == 0i32
+    assert mock_chie(mock_raw) == 0i32
+    assert mock_ch0i(mock_raw) == 0i32
+    assert !state.failsafe_release_attempted
+    assert state.engine.active_discharge_backend.is_none()
+    assert state.engine.uncertain_discharge_backend
+        == .Some(clot_engine.BackendKind.TahoeSMC)
+    assert state.persist_discharge_marker
+    assert state.engine.writes_suspended_uncertain
+
+    let state2 = test_runtime_tahoe_pro(settings)
+    let mock2 = mock_state_new()
+    runtime_restore_discharge_obligation(mut state2)
+    assert runtime_acknowledge_recovery(mut state2, true)
+    runtime_apply_action(mut state2, UiAction.AuthorizeControl, 0u64)
+    let step = runtime_step(
+        mut state2,
+        test_charging_obs(100u64, 50u8),
+        test_clock(100u64, 0u8, 0u16),
+    )
+    assert step.pending.is_none()
+    assert runtime_should_attempt_release(state2)
+    mock_configure(mock2, -9i32, 0i32, 0i32, 0i32, 0i32)
+    provide { RecoveryExecutionOps.Mock(mock2) } {
+        let handled = runtime_execute_release_if_needed(mut state2)
+        assert handled
+    }
+    assert mock_release_calls(mock2) == 0i32
+    assert !state2.failsafe_release_attempted
+    assert state2.engine.writes_suspended_uncertain
+    assert runtime_recovery_latched(state2)
+    assert state2.engine.uncertain_discharge_backend
+        == .Some(clot_engine.BackendKind.TahoeSMC)
+}
+
+test "production recovery excludes Basic edition from fail-safe release" {
+    let settings = clot_pro.pro_settings_default()
+    let basic = test_runtime_basic(settings)
+    let mock_raw = mock_state_new()
+    basic.engine.active_discharge_backend = .Some(clot_engine.BackendKind.TahoeSMC)
+    basic.release_discharge_pending = true
+    mock_configure(mock_raw, 0i32, 0i32, -11i32, -9i32, 0i32)
+    provide { RecoveryExecutionOps.Mock(mock_raw) } {
+        runtime_execute_sync_recovery_marker(mut basic)
+    }
+    assert mock_release_calls(mock_raw) == 0i32
+    assert !basic.failsafe_release_attempted
+
+    let basic2 = test_runtime_basic(settings)
+    let mock2 = mock_state_new()
+    basic2.engine.active_discharge_backend = .Some(clot_engine.BackendKind.TahoeSMC)
+    let write = PendingWrite {
+        backend: clot_engine.BackendKind.PowerUI,
+        backend_code: BACKEND_POWERUI,
+        intent: clot_engine.ChargeIntent.Charge { target: 80u8 },
+        intent_code: INTENT_CHARGE,
+        target: 80i32,
+        sailing_lower: 0i32,
+        current_soc: 50i32,
+    }
+    mock_configure(mock2, -9i32, 0i32, 0i32, 0i32, 0i32)
+    provide { RecoveryExecutionOps.Mock(mock2) } {
+        runtime_execute_apply_write(mut basic2, write)
+    }
+    assert mock_release_calls(mock2) == 0i32
+    assert !basic2.failsafe_release_attempted
+    assert basic2.engine.writes_suspended_uncertain
+
+    let basic3 = test_runtime_basic(settings)
+    let mock3 = mock_state_new()
+    basic3.release_discharge_pending = true
+    mock_configure(mock3, -9i32, 0i32, 0i32, 0i32, 0i32)
+    assert runtime_should_attempt_release(basic3)
+    provide { RecoveryExecutionOps.Mock(mock3) } {
+        let handled = runtime_execute_release_if_needed(mut basic3)
+        assert handled
+    }
+    assert mock_release_calls(mock3) == 0i32
+    assert !basic3.failsafe_release_attempted
+    assert basic3.engine.writes_suspended_uncertain
+}
+
+test "production recovery never repeats a failed fail-safe hardware release" {
+    let settings = clot_pro.pro_settings_default()
+    let state = test_runtime_tahoe_pro(settings)
+    let mock_raw = mock_state_new()
+    runtime_apply_action(mut state, UiAction.ToggleDischarge(30u8), 0u64)
+    let start = runtime_step(
+        mut state,
+        test_charging_obs(100u64, 60u8),
+        test_clock(100u64, 0u8, 0u16),
+    )
+    let .Some(disc) = start.pending else { assert false; return }
+    provide { RecoveryExecutionOps.Mock(mock_raw) } {
+        runtime_execute_apply_write(mut state, disc)
+    }
+    let tick55 = runtime_step(
+        mut state,
+        test_charging_obs(105u64, 55u8),
+        test_clock(105u64, 0u8, 0u16),
+    )
+    assert tick55.pending.is_none()
+    mock_configure(mock_raw, 0i32, 0i32, -11i32, -9i32, -1i32)
+    provide { RecoveryExecutionOps.Mock(mock_raw) } {
+        runtime_execute_sync_recovery_marker(mut state)
+    }
+    assert mock_release_calls(mock_raw) == 1i32
+    assert mock_chie(mock_raw) == 1i32
+    assert mock_ch0i(mock_raw) == 1i32
+    assert state.failsafe_release_attempted
+    assert state.engine.active_discharge_backend
+        == .Some(clot_engine.BackendKind.TahoeSMC)
+    assert state.engine.writes_suspended_uncertain
+    assert state.release_discharge_pending
+    assert state.persist_recovery_marker
+    assert !runtime_can_failsafe_stop_active_discharge(state)
+    assert !runtime_begin_failsafe_release(mut state)
+
+    let tick54 = runtime_step(
+        mut state,
+        test_charging_obs(106u64, 54u8),
+        test_clock(106u64, 0u8, 0u16),
+    )
+    assert tick54.pending.is_none()
+    provide { RecoveryExecutionOps.Mock(mock_raw) } {
+        runtime_execute_sync_recovery_marker(mut state)
+    }
+    assert mock_release_calls(mock_raw) == 1i32
+    let tick53 = runtime_step(
+        mut state,
+        test_charging_obs(107u64, 53u8),
+        test_clock(107u64, 0u8, 0u16),
+    )
+    assert tick53.pending.is_none()
+    provide { RecoveryExecutionOps.Mock(mock_raw) } {
+        runtime_execute_sync_recovery_marker(mut state)
+    }
+    assert mock_release_calls(mock_raw) == 1i32
+    assert mock_chie(mock_raw) == 1i32
+    assert mock_ch0i(mock_raw) == 1i32
+}
+
+test "fail-safe release attempt resets on acknowledgment release ownership loss and new confirmed discharge" {
+    let settings = clot_pro.pro_settings_default()
+
+    let ack_state = test_runtime_tahoe_pro(settings)
+    ack_state.failsafe_release_attempted = true
+    runtime_apply_action(mut ack_state, UiAction.AcknowledgeRecovery, 0u64)
+    assert !ack_state.failsafe_release_attempted
+
+    let released_state = test_runtime_tahoe_pro(settings)
+    released_state.failsafe_release_attempted = true
+    runtime_note_discharge_released(mut released_state)
+    assert !released_state.failsafe_release_attempted
+
+    let lost_state = test_runtime_tahoe_pro(settings)
+    lost_state.failsafe_release_attempted = true
+    runtime_note_discharge_ownership_lost(mut lost_state)
+    assert !lost_state.failsafe_release_attempted
+
+    let confirmed = test_runtime_tahoe_pro(settings)
+    confirmed.failsafe_release_attempted = true
+    let discharge_write = PendingWrite {
+        backend: clot_engine.BackendKind.TahoeSMC,
+        backend_code: BACKEND_TAHOE,
+        intent: clot_engine.ChargeIntent.Discharge { target: 30u8 },
+        intent_code: INTENT_DISCHARGE,
+        target: 30i32,
+        sailing_lower: 0i32,
+        current_soc: 60i32,
+    }
+    assert runtime_after_write(mut confirmed, discharge_write, 0i32).ok
+    assert confirmed.engine.active_discharge_backend
+        == .Some(clot_engine.BackendKind.TahoeSMC)
+    assert !confirmed.failsafe_release_attempted
+
+    let non_discharge = test_runtime_tahoe_pro(settings)
+    non_discharge.failsafe_release_attempted = true
+    let charge_write = PendingWrite {
+        backend: clot_engine.BackendKind.Preferences,
+        backend_code: BACKEND_PREFERENCES,
+        intent: clot_engine.ChargeIntent.Charge { target: 80u8 },
+        intent_code: INTENT_CHARGE,
+        target: 80i32,
+        sailing_lower: 0i32,
+        current_soc: 60i32,
+    }
+    assert runtime_after_write(mut non_discharge, charge_write, 0i32).ok
+    assert non_discharge.failsafe_release_attempted
+
+    let ambiguous = test_runtime_tahoe_pro(settings)
+    ambiguous.failsafe_release_attempted = true
+    assert !runtime_after_write(mut ambiguous, discharge_write, -20i32).ok
+    assert ambiguous.failsafe_release_attempted
 }

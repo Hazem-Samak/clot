@@ -138,6 +138,51 @@ priv fn empty_surface() -> Surface {
 // Runtime box helpers (std.hot keeps the non-Copy engine state off Platform)
 // ---------------------------------------------------------------------------
 
+// Production RecoveryExecutionOps handler over the native storage service and
+// the compile-time edition adapter. The pure orchestration lives in
+// pro_bridge.blood; this layer only binds FFI for the production surface.
+priv layer clot_runtime.RecoveryExecutionOps.Live: clot_runtime.RecoveryExecutionOps needs { PopSys, clot_edition.EditionSys } {
+    fn recovery_begin_tx(tx_mode: i32) -> (i32, i32) {
+        let provisional = 0i32
+        let rc = PopSys.recovery_begin_tx(tx_mode, mut provisional)
+        (rc, provisional)
+    }
+
+    fn recovery_end_tx(clear_marker: i32, clear_provisional: i32) -> i32 {
+        PopSys.recovery_end_tx(clear_marker, clear_provisional)
+    }
+
+    fn recovery_mark() -> i32 {
+        PopSys.recovery_mark()
+    }
+
+    fn recovery_sync_observed() -> i32 {
+        PopSys.recovery_sync_observed()
+    }
+
+    fn recovery_discharge_mark() -> i32 {
+        PopSys.recovery_discharge_mark()
+    }
+
+    fn recovery_discharge_clear() -> i32 {
+        PopSys.recovery_discharge_clear()
+    }
+
+    fn apply_hardware(
+        backend_code: i32,
+        intent_code: i32,
+        target: i32,
+        current_soc: i32,
+        sailing_lower: i32,
+    ) -> i32 {
+        clot_edition.apply(backend_code, intent_code, target, current_soc, sailing_lower)
+    }
+
+    fn release_hardware_discharge() -> i32 {
+        clot_edition.release_discharge()
+    }
+}
+
 priv fn rt_step(raw: u64, obs: clot_engine.BatteryObservation, clock: clot_runtime.ScheduleClock) -> clot_runtime.StepResult {
     std.hot.with_box_mut<clot_runtime.RuntimeState, clot_runtime.StepResult>(raw, |mut rt| -> clot_runtime.StepResult {
         clot_runtime.runtime_step(mut rt, obs, clock)
@@ -234,12 +279,6 @@ priv fn rt_writes_allowed(raw: u64) -> bool {
     })
 }
 
-priv fn rt_should_attempt_release(raw: u64) -> bool {
-    std.hot.with_box<clot_runtime.RuntimeState, bool>(raw, |rt| -> bool {
-        clot_runtime.runtime_should_attempt_release(rt)
-    })
-}
-
 priv fn rt_control_authorized(raw: u64) -> bool {
     std.hot.with_box<clot_runtime.RuntimeState, bool>(raw, |rt| -> bool {
         clot_runtime.runtime_control_authorized(rt)
@@ -265,18 +304,6 @@ priv fn rt_sync_probe_observed(raw: u64, probe: clot_runtime.ProbeResult) {
             probe.powerui_enabled,
             probe.powerui_limit,
         )
-    })
-}
-
-priv fn rt_note_discharge_released(raw: u64) {
-    std.hot.with_box_mut<clot_runtime.RuntimeState, ()>(raw, |mut rt| -> () {
-        clot_runtime.runtime_note_discharge_released(mut rt)
-    })
-}
-
-priv fn rt_note_uncertain_write(raw: u64) {
-    std.hot.with_box_mut<clot_runtime.RuntimeState, ()>(raw, |mut rt| -> () {
-        clot_runtime.runtime_note_uncertain_write(mut rt)
     })
 }
 
@@ -310,21 +337,9 @@ priv fn rt_can_attempt_recovery_clear(raw: u64) -> bool {
     })
 }
 
-priv fn rt_note_recovery_marker_persisted(raw: u64) {
-    std.hot.with_box_mut<clot_runtime.RuntimeState, ()>(raw, |mut rt| -> () {
-        clot_runtime.runtime_note_recovery_marker_persisted(mut rt)
-    })
-}
-
 priv fn rt_note_discharge_marker_unverified(raw: u64) {
     std.hot.with_box_mut<clot_runtime.RuntimeState, ()>(raw, |mut rt| -> () {
         clot_runtime.runtime_note_discharge_marker_unverified(mut rt)
-    })
-}
-
-priv fn rt_note_discharge_marker_persisted(raw: u64) {
-    std.hot.with_box_mut<clot_runtime.RuntimeState, ()>(raw, |mut rt| -> () {
-        clot_runtime.runtime_note_discharge_marker_persisted(mut rt)
     })
 }
 
@@ -340,109 +355,15 @@ priv fn rt_should_persist_discharge_marker(raw: u64) -> bool {
     })
 }
 
-priv fn rt_should_sync_recovery_marker(raw: u64) -> bool {
-    std.hot.with_box<clot_runtime.RuntimeState, bool>(raw, |rt| -> bool {
-        clot_runtime.runtime_should_sync_recovery_marker(rt)
-    })
-}
-
 priv fn rt_note_recovery_marker_unsynced(raw: u64) {
     std.hot.with_box_mut<clot_runtime.RuntimeState, ()>(raw, |mut rt| -> () {
         clot_runtime.runtime_note_recovery_marker_unsynced(mut rt)
     })
 }
 
-priv fn rt_note_recovery_marker_synced(raw: u64) {
-    std.hot.with_box_mut<clot_runtime.RuntimeState, ()>(raw, |mut rt| -> () {
-        clot_runtime.runtime_note_recovery_marker_synced(mut rt)
-    })
-}
-
-priv fn rt_write_tx_mode(raw: u64, write: clot_runtime.PendingWrite) -> i32 {
-    std.hot.with_box<clot_runtime.RuntimeState, i32>(raw, |rt| -> i32 {
-        clot_runtime.runtime_write_tx_mode(rt, write)
-    })
-}
-
-priv fn rt_begin_write(
-    raw: u64,
-    write: clot_runtime.PendingWrite,
-    marker_ok: bool,
-    discharge_marker_ok: bool,
-) -> bool {
-    std.hot.with_box_mut<clot_runtime.RuntimeState, bool>(raw, |mut rt| -> bool {
-        clot_runtime.runtime_begin_write(mut rt, write, marker_ok, discharge_marker_ok)
-    })
-}
-
-priv fn rt_write_marker_clearable(raw: u64, rc: i32) -> bool {
-    std.hot.with_box<clot_runtime.RuntimeState, bool>(raw, |rt| -> bool {
-        clot_runtime.runtime_write_marker_clearable(rt, rc)
-    })
-}
-
-priv fn rt_write_marker_result(raw: u64, rc: i32, clear_ok: bool) -> bool {
-    std.hot.with_box_mut<clot_runtime.RuntimeState, bool>(raw, |mut rt| -> bool {
-        clot_runtime.runtime_write_marker_result(mut rt, rc, clear_ok)
-    })
-}
-
-priv fn rt_release_needs_discharge_marker(raw: u64) -> bool {
-    std.hot.with_box<clot_runtime.RuntimeState, bool>(raw, |rt| -> bool {
-        clot_runtime.runtime_release_needs_discharge_marker(rt)
-    })
-}
-
-priv fn rt_begin_release(raw: u64, marker_ok: bool, discharge_marker_ok: bool) -> bool {
-    std.hot.with_box_mut<clot_runtime.RuntimeState, bool>(raw, |mut rt| -> bool {
-        clot_runtime.runtime_begin_release(mut rt, marker_ok, discharge_marker_ok)
-    })
-}
-
-priv fn rt_can_failsafe_stop_active_discharge(raw: u64) -> bool {
-    std.hot.with_box<clot_runtime.RuntimeState, bool>(raw, |rt| -> bool {
-        clot_runtime.runtime_can_failsafe_stop_active_discharge(rt)
-    })
-}
-
-priv fn rt_begin_failsafe_release(raw: u64) -> bool {
-    std.hot.with_box_mut<clot_runtime.RuntimeState, bool>(raw, |mut rt| -> bool {
-        clot_runtime.runtime_begin_failsafe_release(mut rt)
-    })
-}
-
-priv fn rt_note_failsafe_release_stopped_unverified(raw: u64) {
-    std.hot.with_box_mut<clot_runtime.RuntimeState, ()>(raw, |mut rt| -> () {
-        clot_runtime.runtime_note_failsafe_release_stopped_unverified(mut rt)
-    })
-}
-
-priv fn rt_release_helper_ready(raw: u64) -> bool {
-    std.hot.with_box<clot_runtime.RuntimeState, bool>(raw, |rt| -> bool {
-        clot_runtime.runtime_release_helper_ready(rt)
-    })
-}
-
-priv fn rt_release_result(
-    raw: u64,
-    rc: i32,
-    discharge_clear_ok: bool,
-    marker_clear_ok: bool,
-) -> bool {
-    std.hot.with_box_mut<clot_runtime.RuntimeState, bool>(raw, |mut rt| -> bool {
-        clot_runtime.runtime_release_result(mut rt, rc, discharge_clear_ok, marker_clear_ok)
-    })
-}
-
 priv fn rt_discharge_obligation_pending(raw: u64) -> bool {
     std.hot.with_box<clot_runtime.RuntimeState, bool>(raw, |rt| -> bool {
         clot_runtime.runtime_has_discharge_obligation(rt)
-    })
-}
-
-priv fn rt_write_blocked_by_discharge(raw: u64, write: clot_runtime.PendingWrite) -> bool {
-    std.hot.with_box<clot_runtime.RuntimeState, bool>(raw, |rt| -> bool {
-        clot_runtime.runtime_write_blocked_by_discharge(rt, write)
     })
 }
 
@@ -1280,197 +1201,36 @@ priv fn pro_read_telemetry(reading: BatteryReading, stale: bool) -> ProTelemetry
 // Runtime execution
 // ---------------------------------------------------------------------------
 
-/// Fail-safe shutdown of a locally confirmed active Pro SMC discharge when
-/// local marker storage (disk full / I/O error) prevents starting a verified
-/// release transaction. The caller must stop hardware discharge even though no
-/// durable marker transaction could be opened.
-priv fn pro_failsafe_stop_active_discharge(raw: u64) -> bool needs { PopSys, clot_edition.EditionSys } {
-    if !rt_release_helper_ready(raw) || !rt_begin_failsafe_release(raw) {
-        return false
+priv fn rt_execute_release_if_needed(raw: u64) -> bool needs { PopSys, clot_edition.EditionSys } {
+    provide { clot_runtime.RecoveryExecutionOps.Live } {
+        std.hot.with_box_mut<clot_runtime.RuntimeState, bool>(raw, |mut rt| -> bool {
+            clot_runtime.runtime_execute_release_if_needed(mut rt)
+        })
     }
-    let needs_discharge = rt_release_needs_discharge_marker(raw)
-    let rc = clot_edition.release_discharge()
-    let discharge_clear_ok = if rc >= 0i32 && needs_discharge {
-        PopSys.recovery_discharge_clear() == 0i32
-    } else if rc >= 0i32 {
-        true
-    } else {
-        false
+}
+
+priv fn rt_execute_apply_write(raw: u64, write: clot_runtime.PendingWrite) needs { PopSys, clot_edition.EditionSys } {
+    provide { clot_runtime.RecoveryExecutionOps.Live } {
+        std.hot.with_box_mut<clot_runtime.RuntimeState, ()>(raw, |mut rt| -> () {
+            clot_runtime.runtime_execute_apply_write(mut rt, write)
+        })
     }
-    if rc >= 0i32 && !discharge_clear_ok {
-        rt_note_failsafe_release_stopped_unverified(raw)
-    } else {
-        let _ = rt_release_result(raw, rc, discharge_clear_ok, false)
+}
+
+priv fn rt_execute_sync_recovery_marker(raw: u64) needs { PopSys, clot_edition.EditionSys } {
+    provide { clot_runtime.RecoveryExecutionOps.Live } {
+        std.hot.with_box_mut<clot_runtime.RuntimeState, ()>(raw, |mut rt| -> () {
+            clot_runtime.runtime_execute_sync_recovery_marker(mut rt)
+        })
     }
-    true
 }
 
 priv fn pro_release_if_needed(raw: u64) -> bool needs { PopSys, clot_edition.EditionSys } {
-    // C3b: never automatically resubmit a release while writes are suspended
-    // (including after a failed release). Recovery must be acknowledged first.
-    if !rt_should_attempt_release(raw) {
-        return false
-    }
-    // Keep the release obligation and block conflicting writes while the Pro
-    // helper is unavailable, without consuming the recovery latch.
-    if !rt_release_helper_ready(raw) {
-        return true
-    }
-    // Write-ahead durable markers must exist before mutating hardware. The
-    // transaction owns its transient recovery.pending marker and preserves an
-    // existing valid discharge obligation marker until the release verifies.
-    let needs_discharge = rt_release_needs_discharge_marker(raw)
-    let provisional_discharge = 0i32
-    let begin_rc = PopSys.recovery_begin_tx(3i32, mut provisional_discharge)
-    if begin_rc == -30i32 || begin_rc == -31i32 {
-        // A competing live transaction or foreign discharge obligation owns
-        // the durable markers. Latch in-memory suspension without publishing
-        // or overwriting any shared marker.
-        rt_note_foreign_preflight_conflict(raw)
-        return true
-    }
-    if begin_rc != 0i32 {
-        // Local storage failure (disk full / I/O error) must never leave a
-        // confirmed active Pro SMC discharge running: stop the hardware
-        // discharge fail-safe before falling back to the generic latch.
-        if pro_failsafe_stop_active_discharge(raw) {
-            return true
-        }
-        let _ = rt_begin_release(raw, false, false)
-        return true
-    }
-    let marker_ok = true
-    let discharge_ok = true
-    if !rt_begin_release(raw, marker_ok, discharge_ok) {
-        if marker_ok {
-            let _ = PopSys.recovery_end_tx(0i32, 0i32)
-        }
-        return true
-    }
-    let rc = clot_edition.release_discharge()
-    let discharge_clear_ok = if rc >= 0i32 && needs_discharge {
-        PopSys.recovery_discharge_clear() == 0i32
-    } else if rc >= 0i32 {
-        true
-    } else {
-        false
-    }
-    let attempted_clear = rc >= 0i32 && discharge_clear_ok
-    let end_rc = if attempted_clear {
-        PopSys.recovery_end_tx(1i32, 0i32)
-    } else {
-        PopSys.recovery_end_tx(0i32, 0i32)
-    }
-    let marker_clear_ok = attempted_clear && end_rc == 0i32
-    if ((rc >= 0i32 && !discharge_clear_ok) || end_rc != 0i32) {
-        if rt_discharge_obligation_pending(raw) {
-            rt_note_discharge_marker_unverified(raw)
-        }
-    }
-    if !rt_release_result(raw, rc, discharge_clear_ok, marker_clear_ok) {
-        if (!attempted_clear && end_rc == 0i32)
-            || (attempted_clear && end_rc == -10i32) {
-            // The release failed but end_tx verified the durable marker is
-            // retained on disk (including a verified restore after a failed
-            // post-unlink fsync). Do not republish it after .control.lock is
-            // released; genuine retention/clear failures keep retry armed.
-            rt_note_recovery_marker_persisted(raw)
-        } else if attempted_clear && end_rc == -11i32 {
-            // The marker was restored on disk but durability sync did not
-            // verify. Retry only the durability sync, never recovery_mark().
-            rt_note_recovery_marker_unsynced(raw)
-        }
-        return true
-    }
-    false
+    rt_execute_release_if_needed(raw)
 }
 
 priv fn pro_apply_write(raw: u64, write: clot_runtime.PendingWrite) needs { PopSys, clot_edition.EditionSys } {
-    let current = write
-    let attempts = 0u64
-    while attempts < 4u64 {
-        attempts += 1u64
-        // Fail closed before touching any marker when control is unauthorized,
-        // recovery-latched, or a discharge release / conflicting discharge blocks it.
-        if !rt_writes_allowed(raw) || rt_write_blocked_by_discharge(raw, current) {
-            break
-        }
-        // Write-ahead marker preflight: refuse the mutation unless this
-        // transaction owns durable recovery.pending (and, for Pro SMC discharge
-        // writes, either creates or preserves recovery.discharge.pending).
-        let tx_mode = rt_write_tx_mode(raw, current)
-        let provisional_discharge = 0i32
-        let begin_rc = PopSys.recovery_begin_tx(tx_mode, mut provisional_discharge)
-        if begin_rc != 0i32 {
-            if begin_rc == -30i32 || begin_rc == -31i32 {
-                // Refused competing preflight: this process performed no
-                // hardware mutation, so latch suspension without publishing a
-                // new shared recovery marker or recreating a foreign discharge
-                // obligation.
-                rt_note_foreign_preflight_conflict(raw)
-            } else {
-                // Local storage error during an update write while a
-                // confirmed active discharge is running must fail safe by
-                // stopping the hardware discharge, not merely suspending
-                // control while the battery keeps draining.
-                if !pro_failsafe_stop_active_discharge(raw) {
-                    rt_note_uncertain_write(raw)
-                }
-            }
-            break
-        }
-        if !rt_begin_write(raw, current, true, true) {
-            let _ = PopSys.recovery_end_tx(
-                clot_runtime.bool_i32(true),
-                clot_runtime.bool_i32(provisional_discharge == 1i32),
-            )
-            break
-        }
-        let rc = clot_edition.apply(
-            current.backend_code,
-            current.intent_code,
-            current.target,
-            current.current_soc,
-            current.sailing_lower,
-        )
-        let result = rt_after_write(raw, current, rc)
-        let clearable = rt_write_marker_clearable(raw, rc)
-        // Finding #6: retire a provisional discharge marker only after a
-        // definite pre-mutation refusal with no obligation or recovery latch.
-        // A pre-existing obligation (provisional == 0) is never cleared here.
-        let clear_provisional = provisional_discharge == 1i32
-            && !rt_discharge_obligation_pending(raw)
-            && !rt_recovery_latched(raw)
-        let end_rc = PopSys.recovery_end_tx(
-            clot_runtime.bool_i32(clearable),
-            clot_runtime.bool_i32(clear_provisional),
-        )
-        let clear_ok = end_rc == 0i32
-        if !clear_ok && rt_discharge_obligation_pending(raw) {
-            rt_note_discharge_marker_unverified(raw)
-        }
-        if !rt_write_marker_result(raw, rc, clear_ok) {
-            if end_rc == -10i32 {
-                // Verified restored marker remains durably persisted on disk:
-                // stay suspended in MODE_SUSPENDED without republishing
-                // recovery.pending. Genuine -9 failures keep retry armed.
-                rt_note_recovery_marker_persisted(raw)
-            } else if end_rc == -11i32 {
-                // Restored marker exists on disk but durability sync did not
-                // verify: retry durability only, never recovery_mark().
-                rt_note_recovery_marker_unsynced(raw)
-            }
-            break
-        }
-        match result.next {
-            .Some(next) => {
-                current = next
-            },
-            .None => {
-                break
-            },
-        }
-    }
+    rt_execute_apply_write(raw, write)
 }
 
 priv fn pro_sync_connection(raw: u64) needs { clot_edition.EditionSys } {
@@ -1679,32 +1439,8 @@ priv fn pro_clear_history(raw: u64) needs { PopSys, std.mem.Arena } {
     }
 }
 
-priv fn pro_sync_recovery_marker(raw: u64) needs { PopSys } {
-    if rt_should_persist_recovery_marker(raw) {
-        let rc = PopSys.recovery_mark()
-        if rc == 0i32 {
-            rt_note_recovery_marker_persisted(raw)
-        } else if rc == -11i32 {
-            rt_note_recovery_marker_unsynced(raw)
-        } else if rc == -32i32 {
-            rt_note_discharge_ownership_lost(raw)
-        }
-    } else if rt_should_sync_recovery_marker(raw) {
-        let rc = PopSys.recovery_sync_observed()
-        if rc == 0i32 {
-            rt_note_recovery_marker_synced(raw)
-        }
-    }
-    if rt_discharge_obligation_pending(raw) {
-        let drc = PopSys.recovery_discharge_mark()
-        if drc == 0i32 {
-            rt_note_discharge_marker_persisted(raw)
-        } else if drc == -32i32 {
-            rt_note_discharge_ownership_lost(raw)
-        } else {
-            rt_note_discharge_marker_unverified(raw)
-        }
-    }
+priv fn pro_sync_recovery_marker(raw: u64) needs { PopSys, clot_edition.EditionSys } {
+    rt_execute_sync_recovery_marker(raw)
 }
 
 priv fn pro_refresh_status_item(p_ptr: std.ffi.Ptr<u8>) needs { SettingsSys, ClotSys, std.Unsafe } {

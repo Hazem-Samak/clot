@@ -1125,6 +1125,7 @@ pub struct RuntimeState {
     pub terminated: bool,
     pub woke_from_sleep: bool,
     pub release_discharge_pending: bool,
+    pub failsafe_release_attempted: bool,
     pub settings_dirty: bool,
     pub schedules_dirty: bool,
     pub last_client_gen: u64,
@@ -1221,6 +1222,7 @@ pub fn runtime_new(
         terminated: false,
         woke_from_sleep: false,
         release_discharge_pending: false,
+        failsafe_release_attempted: false,
         settings_dirty: false,
         schedules_dirty: false,
         last_client_gen: 0u64,
@@ -1425,6 +1427,7 @@ pub fn runtime_apply_action(
             state.engine.reexecute_requested = false
             state.engine.control_authorized = false
             state.recovery_ack_required = false
+            state.failsafe_release_attempted = false
             state.persist_recovery_marker = false
             state.persist_recovery_marker_independent = false
             state.sync_recovery_marker = false
@@ -1811,6 +1814,7 @@ pub fn runtime_take_release_discharge(mut state: RuntimeState) -> bool {
 
 pub fn runtime_note_discharge_released(mut state: RuntimeState) {
     state.release_discharge_pending = false
+    state.failsafe_release_attempted = false
     state.engine.active_discharge_backend = .None
     state.engine.uncertain_discharge_backend = .None
     state.persist_discharge_marker = false
@@ -1896,6 +1900,7 @@ pub fn runtime_note_discharge_marker_persisted(mut state: RuntimeState) {
 /// latched in memory only; shared markers are never published from this state.
 pub fn runtime_note_discharge_ownership_lost(mut state: RuntimeState) {
     state.persist_discharge_marker = false
+    state.failsafe_release_attempted = false
     if !state.persist_recovery_marker_independent {
         state.persist_recovery_marker = false
         state.sync_recovery_marker = false
@@ -2058,6 +2063,7 @@ pub fn runtime_begin_release(
 pub fn runtime_can_failsafe_stop_active_discharge(state: RuntimeState) -> bool {
     state.edition == clot_engine.Edition.Pro
         && !state.foreign_conflict_suspended
+        && !state.failsafe_release_attempted
         && state.engine.active_discharge_backend.is_some()
 }
 
@@ -2070,6 +2076,10 @@ pub fn runtime_begin_failsafe_release(mut state: RuntimeState) -> bool {
     if !runtime_can_failsafe_stop_active_discharge(state) {
         return false
     }
+    // Record the single authorized fail-safe stop attempt before touching
+    // hardware. If the hardware release fails, later ticks must never retry
+    // automatic release submission while recovery remains suspended.
+    state.failsafe_release_attempted = true
     runtime_note_uncertain_write(mut state)
     state.recovery_ack_required = true
     state.release_discharge_pending = true
@@ -2163,6 +2173,283 @@ pub fn runtime_has_discharge_obligation(state: RuntimeState) -> bool {
     state.release_discharge_pending
         || state.engine.active_discharge_backend.is_some()
         || state.engine.uncertain_discharge_backend.is_some()
+}
+
+// ---------------------------------------------------------------------------
+// Recovery execution orchestration (pure Blood effect boundary)
+// ---------------------------------------------------------------------------
+//
+// The production recovery flows live here as pure Blood functions over the
+// RecoveryExecutionOps service so the exact production control flow is unit
+// tested with synthetic storage and hardware layers. The native surface binds
+// this service to PopSys and the edition adapter; no FFI or native symbol is
+// referenced in this module, preserving the Basic/Pro compile-time boundary.
+
+pub service RecoveryExecutionOps {
+    fn recovery_begin_tx(tx_mode: i32) -> (i32, i32);
+    fn recovery_end_tx(clear_marker: i32, clear_provisional: i32) -> i32;
+    fn recovery_mark() -> i32;
+    fn recovery_sync_observed() -> i32;
+    fn recovery_discharge_mark() -> i32;
+    fn recovery_discharge_clear() -> i32;
+    fn apply_hardware(
+        backend_code: i32,
+        intent_code: i32,
+        target: i32,
+        current_soc: i32,
+        sailing_lower: i32,
+    ) -> i32;
+    fn release_hardware_discharge() -> i32;
+}
+
+/// Fail-safe shutdown of a locally confirmed active Pro SMC discharge when
+/// local marker storage (disk full / I/O error) prevents starting a verified
+/// release transaction. The caller must stop hardware discharge even though no
+/// durable marker transaction could be opened.
+pub fn runtime_execute_failsafe_stop_active_discharge(
+    mut state: RuntimeState,
+) -> bool needs { RecoveryExecutionOps } {
+    if !runtime_release_helper_ready(state) || !runtime_begin_failsafe_release(mut state) {
+        return false
+    }
+    let needs_discharge = runtime_release_needs_discharge_marker(state)
+    let rc = RecoveryExecutionOps.release_hardware_discharge()
+    let discharge_clear_ok = if rc >= 0i32 && needs_discharge {
+        RecoveryExecutionOps.recovery_discharge_clear() == 0i32
+    } else if rc >= 0i32 {
+        true
+    } else {
+        false
+    }
+    if rc >= 0i32 && !discharge_clear_ok {
+        runtime_note_failsafe_release_stopped_unverified(mut state)
+    } else {
+        let _ = runtime_release_result(mut state, rc, discharge_clear_ok, false)
+    }
+    true
+}
+
+/// Production discharge-release orchestration. Returns true when a release
+/// path was taken (or a foreign conflict was latched) and false when no
+/// release was needed.
+pub fn runtime_execute_release_if_needed(
+    mut state: RuntimeState,
+) -> bool needs { RecoveryExecutionOps } {
+    // C3b: never automatically resubmit a release while writes are suspended
+    // (including after a failed release). Recovery must be acknowledged first.
+    if !runtime_should_attempt_release(state) {
+        return false
+    }
+    // Keep the release obligation and block conflicting writes while the Pro
+    // helper is unavailable, without consuming the recovery latch.
+    if !runtime_release_helper_ready(state) {
+        return true
+    }
+    // Write-ahead durable markers must exist before mutating hardware. The
+    // transaction owns its transient recovery.pending marker and preserves an
+    // existing valid discharge obligation marker until the release verifies.
+    let needs_discharge = runtime_release_needs_discharge_marker(state)
+    let (begin_rc, _) = RecoveryExecutionOps.recovery_begin_tx(3i32)
+    if begin_rc == -30i32 || begin_rc == -31i32 {
+        // A competing live transaction or foreign discharge obligation owns
+        // the durable markers. Latch in-memory suspension without publishing
+        // or overwriting any shared marker.
+        runtime_note_foreign_preflight_conflict(mut state)
+        return true
+    }
+    if begin_rc != 0i32 {
+        // Local storage failure (disk full / I/O error) must never leave a
+        // confirmed active Pro SMC discharge running: stop the hardware
+        // discharge fail-safe before falling back to the generic latch.
+        if runtime_execute_failsafe_stop_active_discharge(mut state) {
+            return true
+        }
+        let _ = runtime_begin_release(mut state, false, false)
+        return true
+    }
+    let marker_ok = true
+    let discharge_ok = true
+    if !runtime_begin_release(mut state, marker_ok, discharge_ok) {
+        if marker_ok {
+            let _ = RecoveryExecutionOps.recovery_end_tx(0i32, 0i32)
+        }
+        return true
+    }
+    let rc = RecoveryExecutionOps.release_hardware_discharge()
+    let discharge_clear_ok = if rc >= 0i32 && needs_discharge {
+        RecoveryExecutionOps.recovery_discharge_clear() == 0i32
+    } else if rc >= 0i32 {
+        true
+    } else {
+        false
+    }
+    let attempted_clear = rc >= 0i32 && discharge_clear_ok
+    let end_rc = if attempted_clear {
+        RecoveryExecutionOps.recovery_end_tx(1i32, 0i32)
+    } else {
+        RecoveryExecutionOps.recovery_end_tx(0i32, 0i32)
+    }
+    let marker_clear_ok = attempted_clear && end_rc == 0i32
+    if ((rc >= 0i32 && !discharge_clear_ok) || end_rc != 0i32) {
+        if runtime_has_discharge_obligation(state) {
+            runtime_note_discharge_marker_unverified(mut state)
+        }
+    }
+    if !runtime_release_result(mut state, rc, discharge_clear_ok, marker_clear_ok) {
+        if (!attempted_clear && end_rc == 0i32)
+            || (attempted_clear && end_rc == -10i32) {
+            // The release failed but end_tx verified the durable marker is
+            // retained on disk (including a verified restore after a failed
+            // post-unlink fsync). Do not republish it after .control.lock is
+            // released; genuine retention/clear failures keep retry armed.
+            runtime_note_recovery_marker_persisted(mut state)
+        } else if attempted_clear && end_rc == -11i32 {
+            // The marker was restored on disk but durability sync did not
+            // verify. Retry only the durability sync, never recovery_mark().
+            runtime_note_recovery_marker_unsynced(mut state)
+        }
+        return true
+    }
+    false
+}
+
+/// Production pending-write orchestration with the write-ahead recovery
+/// transaction, backend apply, result latch and post-write marker cleanup.
+pub fn runtime_execute_apply_write(
+    mut state: RuntimeState,
+    write: PendingWrite,
+) needs { RecoveryExecutionOps } {
+    let current = write
+    let attempts = 0u64
+    while attempts < 4u64 {
+        attempts += 1u64
+        // Fail closed before touching any marker when control is unauthorized,
+        // recovery-latched, or a discharge release / conflicting discharge blocks it.
+        if !runtime_writes_allowed(state) || runtime_write_blocked_by_discharge(state, current) {
+            break
+        }
+        // Write-ahead marker preflight: refuse the mutation unless this
+        // transaction owns durable recovery.pending (and, for Pro SMC discharge
+        // writes, either creates or preserves recovery.discharge.pending).
+        let tx_mode = runtime_write_tx_mode(state, current)
+        let (begin_rc, provisional_discharge) = RecoveryExecutionOps.recovery_begin_tx(tx_mode)
+        if begin_rc != 0i32 {
+            if begin_rc == -30i32 || begin_rc == -31i32 {
+                // Refused competing preflight: this process performed no
+                // hardware mutation, so latch suspension without publishing a
+                // new shared recovery marker or recreating a foreign discharge
+                // obligation.
+                runtime_note_foreign_preflight_conflict(mut state)
+            } else {
+                // Local storage error during an update write while a
+                // confirmed active discharge is running must fail safe by
+                // stopping the hardware discharge, not merely suspending
+                // control while the battery keeps draining.
+                if !runtime_execute_failsafe_stop_active_discharge(mut state) {
+                    runtime_note_uncertain_write(mut state)
+                }
+            }
+            break
+        }
+        if !runtime_begin_write(mut state, current, true, true) {
+            let _ = RecoveryExecutionOps.recovery_end_tx(
+                bool_i32(true),
+                bool_i32(provisional_discharge == 1i32),
+            )
+            break
+        }
+        let rc = RecoveryExecutionOps.apply_hardware(
+            current.backend_code,
+            current.intent_code,
+            current.target,
+            current.current_soc,
+            current.sailing_lower,
+        )
+        let result = runtime_after_write(mut state, current, rc)
+        let clearable = runtime_write_marker_clearable(state, rc)
+        // Finding #6: retire a provisional discharge marker only after a
+        // definite pre-mutation refusal with no obligation or recovery latch.
+        // A pre-existing obligation (provisional == 0) is never cleared here.
+        let clear_provisional = provisional_discharge == 1i32
+            && !runtime_has_discharge_obligation(state)
+            && !runtime_recovery_latched(state)
+        let end_rc = RecoveryExecutionOps.recovery_end_tx(
+            bool_i32(clearable),
+            bool_i32(clear_provisional),
+        )
+        let clear_ok = end_rc == 0i32
+        if !clear_ok && runtime_has_discharge_obligation(state) {
+            runtime_note_discharge_marker_unverified(mut state)
+        }
+        if !runtime_write_marker_result(mut state, rc, clear_ok) {
+            // A confirmed hardware discharge write whose local end_tx cleanup
+            // failed must stop the active hardware discharge immediately. Never
+            // fire for ambiguous replies, foreign ownership conflicts,
+            // restored obligations or Basic edition.
+            if rc >= 0i32 && end_rc != -30i32 && end_rc != -31i32 && end_rc != -32i32 {
+                let _ = runtime_execute_failsafe_stop_active_discharge(mut state)
+            }
+            if end_rc == -10i32 {
+                // Verified restored marker remains durably persisted on disk:
+                // stay suspended in MODE_SUSPENDED without republishing
+                // recovery.pending. Genuine -9 failures keep retry armed.
+                runtime_note_recovery_marker_persisted(mut state)
+            } else if end_rc == -11i32 {
+                // Restored marker exists on disk but durability sync did not
+                // verify: retry durability only, never recovery_mark().
+                runtime_note_recovery_marker_unsynced(mut state)
+            }
+            break
+        }
+        match result.next {
+            .Some(next) => {
+                current = next
+            },
+            .None => {
+                break
+            },
+        }
+    }
+}
+
+/// Production recovery-marker synchronization orchestration. A local storage
+/// failure while a confirmed active Pro SMC discharge obligation still needs
+/// its durable discharge marker stops the hardware discharge fail-safe.
+pub fn runtime_execute_sync_recovery_marker(
+    mut state: RuntimeState,
+) needs { RecoveryExecutionOps } {
+    if runtime_should_persist_recovery_marker(state) {
+        let rc = RecoveryExecutionOps.recovery_mark()
+        if rc == 0i32 {
+            runtime_note_recovery_marker_persisted(mut state)
+        } else if rc == -11i32 {
+            runtime_note_recovery_marker_unsynced(mut state)
+        } else if rc == -32i32 {
+            runtime_note_discharge_ownership_lost(mut state)
+        }
+    } else if runtime_should_sync_recovery_marker(state) {
+        let rc = RecoveryExecutionOps.recovery_sync_observed()
+        if rc == 0i32 {
+            runtime_note_recovery_marker_synced(mut state)
+        }
+    }
+    if runtime_has_discharge_obligation(state) {
+        let drc = RecoveryExecutionOps.recovery_discharge_mark()
+        if drc == 0i32 {
+            runtime_note_discharge_marker_persisted(mut state)
+        } else if drc == -32i32 {
+            runtime_note_discharge_ownership_lost(mut state)
+        } else if drc != -30i32 && drc != -31i32 {
+            // Local storage failure (for example -11 directory fsync, -6, -7
+            // or -9) while a confirmed active discharge is running must stop
+            // the hardware discharge fail-safe instead of only suspending.
+            if !runtime_execute_failsafe_stop_active_discharge(mut state) {
+                runtime_note_discharge_marker_unverified(mut state)
+            }
+        } else {
+            runtime_note_discharge_marker_unverified(mut state)
+        }
+    }
 }
 
 pub fn runtime_keep_awake(state: RuntimeState) -> bool {
@@ -2610,6 +2897,9 @@ pub fn runtime_after_write(
                     || write.backend == clot_engine.BackendKind.TahoeSMC
                 {
                     state.engine.active_discharge_backend = .Some(write.backend)
+                    // A newly confirmed discharge resets the single fail-safe
+                    // stop authorization for this confirmed obligation.
+                    state.failsafe_release_attempted = false
                     // A confirmed replacement discharge supersedes any stale
                     // deferred release transition queued for the old backend.
                     state.pending_event = clot_engine.EngineEvent.None
