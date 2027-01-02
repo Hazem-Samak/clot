@@ -1291,6 +1291,64 @@ priv fn runtime_config(state: RuntimeState) -> clot_engine.EngineConfig {
     config
 }
 
+// Apply a local cancellation directly to the pure engine state when a queued
+// cancellation would otherwise be overwritten by an immediate AuthorizeControl
+// action before a runtime_step() can run. Never authorizes control, never
+// emits an intent and never retires an unresolved discharge-release obligation.
+priv fn apply_observation_cancellation(
+    mut state: RuntimeState,
+    event: clot_engine.EngineEvent,
+) {
+    let cfg = runtime_config(state)
+    if event == clot_engine.EngineEvent.CancelTopup {
+        state.engine.topup_active = false
+        state.engine.topup_reached_100 = false
+        state.engine.needs_limit_restore = false
+        let (restored, restored_clamped) = clot_engine.effective_limit_with_policy(
+            state.engine.saved_limit,
+            cfg.edition,
+            cfg.allow_below_80,
+            state.caps,
+        )
+        cfg.charge_limit = restored
+        state.config = cfg
+        state.engine.last_limit = restored
+        state.last_limit_clamped = state.last_limit_clamped || restored_clamped
+        if state.engine.mode == clot_engine.ChargeModeState.Topup {
+            state.engine.mode = clot_engine.ChargeModeState.Idle
+        }
+    }
+    if event == clot_engine.EngineEvent.CancelDischarge {
+        state.engine.manual_discharge_target = .None
+        state.engine.auto_discharge_suppressed = true
+        if state.engine.mode == clot_engine.ChargeModeState.Discharging {
+            state.engine.mode = clot_engine.ChargeModeState.Idle
+        }
+    }
+    if event == clot_engine.EngineEvent.CancelCalibration {
+        if clot_engine.CalibrationState.is_active(state.engine.calibration) {
+            let cancelled = clot_engine.calibration_cancel(state.engine.calibration)
+            state.engine.calibration = cancelled.state
+            if cancelled.restored_limit is .Some(restored) {
+                let (restored_effective, restored_clamped) =
+                    clot_engine.effective_limit_with_policy(
+                        restored,
+                        cfg.edition,
+                        cfg.allow_below_80,
+                        state.caps,
+                    )
+                cfg.charge_limit = restored_effective
+                state.config = cfg
+                state.engine.last_limit = restored_effective
+                state.last_limit_clamped =
+                    state.last_limit_clamped || restored_clamped
+                state.engine.needs_limit_restore = false
+            }
+            state.engine.mode = clot_engine.ChargeModeState.Pause
+        }
+    }
+}
+
 pub fn runtime_apply_action(
     mut state: RuntimeState,
     action: UiAction,
@@ -1411,6 +1469,16 @@ pub fn runtime_apply_action(
             state.open_login_requested = true
         },
         UiAction.AuthorizeControl => {
+            // Honor a queued local cancellation before an immediate
+            // AuthorizeControl overwrites the pending event, so a back-to-back
+            // Stop Discharge / cancel and Enable Control still takes effect.
+            if state.pending_event == clot_engine.EngineEvent.CancelTopup
+                || state.pending_event == clot_engine.EngineEvent.CancelDischarge
+                || state.pending_event == clot_engine.EngineEvent.CancelCalibration
+            {
+                let pending_cancel = state.pending_event
+                apply_observation_cancellation(mut state, pending_cancel)
+            }
             state.pending_event = clot_engine.EngineEvent.AuthorizeControl
             clear_write_tracking(mut state)
         },

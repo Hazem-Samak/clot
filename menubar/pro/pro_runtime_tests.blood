@@ -8704,3 +8704,285 @@ test "refused new discharge activation with end_tx failure does not call release
     assert state.engine.active_discharge_backend.is_none()
     assert state.engine.writes_suspended_uncertain
 }
+
+test "observation stop discharge cancellation after recovery prevents restart" {
+    let settings = clot_pro.pro_settings_default()
+    settings.charge_limit = 80u8
+    let state = test_runtime_tahoe_pro(settings)
+    let mock_raw = mock_state_new()
+    runtime_apply_action(mut state, UiAction.ToggleDischarge(30u8), 0u64)
+    let start = runtime_step(
+        mut state,
+        test_charging_obs(100u64, 60u8),
+        test_clock(100u64, 0u8, 0u16),
+    )
+    let .Some(disc) = start.pending else { assert false; return }
+    assert disc.backend == clot_engine.BackendKind.TahoeSMC
+    assert disc.intent == clot_engine.ChargeIntent.Discharge { target: 30u8 }
+    provide { RecoveryExecutionOps.Mock(mock_raw) } {
+        runtime_execute_apply_write(mut state, disc)
+    }
+    assert mock_apply_calls(mock_raw) == 1i32
+    assert mock_chie(mock_raw) == 1i32
+    assert mock_ch0i(mock_raw) == 1i32
+    assert state.engine.active_discharge_backend
+        == .Some(clot_engine.BackendKind.TahoeSMC)
+    assert state.engine.manual_discharge_target == .Some(30u8)
+
+    let tick55 = runtime_step(
+        mut state,
+        test_charging_obs(105u64, 55u8),
+        test_clock(105u64, 0u8, 0u16),
+    )
+    assert tick55.pending.is_none()
+    assert !tick55.release_discharge
+    mock_configure(mock_raw, 0i32, 0i32, -11i32, -9i32, 0i32)
+    provide { RecoveryExecutionOps.Mock(mock_raw) } {
+        runtime_execute_sync_recovery_marker(mut state)
+    }
+    assert mock_release_calls(mock_raw) == 1i32
+    assert mock_chie(mock_raw) == 0i32
+    assert mock_ch0i(mock_raw) == 0i32
+    assert state.engine.active_discharge_backend.is_none()
+    assert state.engine.uncertain_discharge_backend
+        == .Some(clot_engine.BackendKind.TahoeSMC)
+    assert state.release_discharge_pending
+    assert state.engine.writes_suspended_uncertain
+    assert state.recovery_ack_required
+    assert runtime_has_discharge_obligation(state)
+    assert !runtime_writes_allowed(state)
+    assert state.engine.manual_discharge_target == .Some(30u8)
+
+    mock_configure(mock_raw, 0i32, 0i32, 0i32, 0i32, 0i32)
+    provide { RecoveryExecutionOps.Mock(mock_raw) } {
+        runtime_execute_sync_recovery_marker(mut state)
+    }
+    assert runtime_can_attempt_recovery_clear(state)
+    assert runtime_acknowledge_recovery(mut state, true)
+    assert !state.engine.control_authorized
+    assert !runtime_recovery_latched(state)
+    assert state.release_discharge_pending
+    assert state.engine.uncertain_discharge_backend
+        == .Some(clot_engine.BackendKind.TahoeSMC)
+    assert engine_telemetry(state).mode == MODE_OBSERVING
+
+    let apply_before = mock_apply_calls(mock_raw)
+    let release_before = mock_release_calls(mock_raw)
+    runtime_apply_action(mut state, UiAction.StopDischarge, 0u64)
+    let cancelled = runtime_step(
+        mut state,
+        test_charging_obs(106u64, 55u8),
+        test_clock(106u64, 0u8, 0u16),
+    )
+    assert cancelled.pending.is_none()
+    assert state.engine.manual_discharge_target.is_none()
+    assert state.engine.auto_discharge_suppressed
+    assert !state.engine.control_authorized
+    assert state.release_discharge_pending
+    assert state.engine.uncertain_discharge_backend
+        == .Some(clot_engine.BackendKind.TahoeSMC)
+    assert mock_apply_calls(mock_raw) == apply_before
+    assert mock_release_calls(mock_raw) == release_before
+
+    runtime_apply_action(mut state, UiAction.AuthorizeControl, 0u64)
+    let authorized = runtime_step(
+        mut state,
+        test_charging_obs(107u64, 55u8),
+        test_clock(107u64, 0u8, 0u16),
+    )
+    assert state.engine.control_authorized
+    assert authorized.pending.is_none()
+    assert state.release_discharge_pending
+    assert !runtime_writes_allowed(state)
+    provide { RecoveryExecutionOps.Mock(mock_raw) } {
+        let blocked = runtime_execute_release_if_needed(mut state)
+        assert !blocked
+    }
+    assert mock_release_calls(mock_raw) == release_before + 1i32
+    assert mock_chie(mock_raw) == 0i32
+    assert mock_ch0i(mock_raw) == 0i32
+    assert !runtime_has_discharge_obligation(state)
+    assert runtime_writes_allowed(state)
+
+    let resumed = runtime_step(
+        mut state,
+        test_charging_obs(108u64, 55u8),
+        test_clock(108u64, 0u8, 0u16),
+    )
+    let .Some(normal) = resumed.pending else { assert false; return }
+    assert normal.intent == clot_engine.ChargeIntent.Charge { target: 80u8 }
+    assert !(normal.intent is clot_engine.ChargeIntent.Discharge { target: _ })
+    provide { RecoveryExecutionOps.Mock(mock_raw) } {
+        runtime_execute_apply_write(mut state, normal)
+    }
+    assert mock_chie(mock_raw) == 0i32
+    assert mock_ch0i(mock_raw) == 0i32
+
+    let later = runtime_step(
+        mut state,
+        test_charging_obs(109u64, 55u8),
+        test_clock(109u64, 0u8, 0u16),
+    )
+    assert later.pending.is_none()
+}
+
+test "observation top up cancellation after recovery prevents topup resume" {
+    let settings = clot_pro.pro_settings_default()
+    settings.charge_limit = 80u8
+    let state = test_runtime_pro(settings)
+    let mock_raw = mock_state_new()
+    runtime_apply_action(mut state, UiAction.ToggleTopUp, 0u64)
+    let start = runtime_step(
+        mut state,
+        test_charging_obs(100u64, 60u8),
+        test_clock(100u64, 0u8, 0u16),
+    )
+    let .Some(topup_write) = start.pending else { assert false; return }
+    assert topup_write.intent == clot_engine.ChargeIntent.Charge { target: 100u8 }
+    assert state.engine.topup_active
+    assert state.engine.needs_limit_restore
+
+    mock_configure(mock_raw, -11i32, 0i32, 0i32, 0i32, 0i32)
+    provide { RecoveryExecutionOps.Mock(mock_raw) } {
+        runtime_execute_apply_write(mut state, topup_write)
+    }
+    assert mock_apply_calls(mock_raw) == 0i32
+    assert state.engine.writes_suspended_uncertain
+    assert runtime_recovery_latched(state)
+    assert state.engine.topup_active
+    mock_configure(mock_raw, 0i32, 0i32, 0i32, 0i32, 0i32)
+    provide { RecoveryExecutionOps.Mock(mock_raw) } {
+        runtime_execute_sync_recovery_marker(mut state)
+    }
+    assert runtime_can_attempt_recovery_clear(state)
+    assert runtime_acknowledge_recovery(mut state, true)
+    assert !state.engine.control_authorized
+    assert state.engine.topup_active
+
+    let apply_before = mock_apply_calls(mock_raw)
+    runtime_apply_action(mut state, UiAction.ToggleTopUp, 0u64)
+    assert state.pending_event == clot_engine.EngineEvent.CancelTopup
+    let cancelled = runtime_step(
+        mut state,
+        test_charging_obs(110u64, 60u8),
+        test_clock(110u64, 0u8, 0u16),
+    )
+    assert cancelled.pending.is_none()
+    assert !state.engine.topup_active
+    assert !state.engine.topup_reached_100
+    assert !state.engine.needs_limit_restore
+    assert state.config.charge_limit == 80u8
+    assert state.engine.last_limit == 80u8
+    assert !state.engine.control_authorized
+    assert mock_apply_calls(mock_raw) == apply_before
+
+    runtime_apply_action(mut state, UiAction.AuthorizeControl, 0u64)
+    let resumed = runtime_step(
+        mut state,
+        test_charging_obs(120u64, 60u8),
+        test_clock(120u64, 0u8, 0u16),
+    )
+    assert !state.engine.topup_active
+    let .Some(write) = resumed.pending else { assert false; return }
+    assert write.intent == clot_engine.ChargeIntent.Charge { target: 80u8 }
+    assert write.intent != clot_engine.ChargeIntent.Charge { target: 100u8 }
+}
+
+test "observation calibration cancellation after recovery prevents calibration resume" {
+    let settings = clot_pro.pro_settings_default()
+    settings.charge_limit = 80u8
+    let state = test_runtime_pro(settings)
+    let mock_raw = mock_state_new()
+    runtime_apply_action(mut state, UiAction.ToggleCalibration, 0u64)
+    let start = runtime_step(
+        mut state,
+        test_charging_obs(100u64, 60u8),
+        test_clock(100u64, 0u8, 0u16),
+    )
+    assert state.last_mode == clot_engine.ChargeModeState.Calibration
+    assert clot_engine.CalibrationState.is_active(state.engine.calibration)
+    let .Some(cal_write) = start.pending else { assert false; return }
+    assert cal_write.intent == clot_engine.ChargeIntent.Charge { target: 100u8 }
+
+    mock_configure(mock_raw, -11i32, 0i32, 0i32, 0i32, 0i32)
+    provide { RecoveryExecutionOps.Mock(mock_raw) } {
+        runtime_execute_apply_write(mut state, cal_write)
+    }
+    assert mock_apply_calls(mock_raw) == 0i32
+    assert state.engine.writes_suspended_uncertain
+    assert clot_engine.CalibrationState.is_active(state.engine.calibration)
+    mock_configure(mock_raw, 0i32, 0i32, 0i32, 0i32, 0i32)
+    provide { RecoveryExecutionOps.Mock(mock_raw) } {
+        runtime_execute_sync_recovery_marker(mut state)
+    }
+    assert runtime_can_attempt_recovery_clear(state)
+    assert runtime_acknowledge_recovery(mut state, true)
+    assert !state.engine.control_authorized
+    assert clot_engine.CalibrationState.is_active(state.engine.calibration)
+
+    let apply_before = mock_apply_calls(mock_raw)
+    runtime_apply_action(mut state, UiAction.ToggleCalibration, 0u64)
+    assert state.pending_event == clot_engine.EngineEvent.CancelCalibration
+    let cancelled = runtime_step(
+        mut state,
+        test_charging_obs(110u64, 60u8),
+        test_clock(110u64, 0u8, 0u16),
+    )
+    assert cancelled.pending.is_none()
+    assert !clot_engine.CalibrationState.is_active(state.engine.calibration)
+    assert state.engine.calibration.step == clot_engine.CalibrationStep.Aborted
+    assert !state.engine.needs_limit_restore
+    assert state.config.charge_limit == 80u8
+    assert state.engine.last_limit == 80u8
+    assert !state.engine.control_authorized
+    assert mock_apply_calls(mock_raw) == apply_before
+
+    runtime_apply_action(mut state, UiAction.AuthorizeControl, 0u64)
+    let resumed = runtime_step(
+        mut state,
+        test_charging_obs(120u64, 60u8),
+        test_clock(120u64, 0u8, 0u16),
+    )
+    assert !clot_engine.CalibrationState.is_active(state.engine.calibration)
+    assert state.last_mode != clot_engine.ChargeModeState.Calibration
+    let .Some(write) = resumed.pending else { assert false; return }
+    assert write.intent == clot_engine.ChargeIntent.Charge { target: 80u8 }
+}
+
+test "back to back stop discharge and authorize honors cancellation before step" {
+    let settings = clot_pro.pro_settings_default()
+    settings.charge_limit = 80u8
+    let state = test_runtime_pro(settings)
+    runtime_apply_action(mut state, UiAction.ToggleDischarge(30u8), 0u64)
+    let _ = runtime_step(
+        mut state,
+        test_charging_obs(100u64, 60u8),
+        test_clock(100u64, 0u8, 0u16),
+    )
+    assert state.engine.manual_discharge_target == .Some(30u8)
+    runtime_note_uncertain_write(mut state)
+    state.recovery_ack_required = true
+    assert runtime_acknowledge_recovery(mut state, true)
+    assert !state.engine.control_authorized
+    assert state.engine.manual_discharge_target == .Some(30u8)
+
+    runtime_apply_action(mut state, UiAction.StopDischarge, 0u64)
+    assert state.pending_event == clot_engine.EngineEvent.CancelDischarge
+    runtime_apply_action(mut state, UiAction.AuthorizeControl, 0u64)
+    assert state.pending_event == clot_engine.EngineEvent.AuthorizeControl
+    assert !state.engine.control_authorized
+    assert state.engine.manual_discharge_target.is_none()
+    assert state.engine.auto_discharge_suppressed
+    assert !state.release_discharge_pending
+
+    let resumed = runtime_step(
+        mut state,
+        test_charging_obs(110u64, 55u8),
+        test_clock(110u64, 0u8, 0u16),
+    )
+    assert state.engine.control_authorized
+    assert state.engine.manual_discharge_target.is_none()
+    let .Some(write) = resumed.pending else { assert false; return }
+    assert write.intent == clot_engine.ChargeIntent.Charge { target: 80u8 }
+    assert !(write.intent is clot_engine.ChargeIntent.Discharge { target: _ })
+}

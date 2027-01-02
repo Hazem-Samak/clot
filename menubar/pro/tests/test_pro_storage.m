@@ -6152,6 +6152,231 @@ static int32_t probe_child_adopt(const char *app) {
     return adopt_rc;
 }
 
+static int g_stage9_check_calls = 0;
+static int g_stage9_target = 0;
+static int g_stage9_kind = 0;
+
+static void stage9_fail_marker_check_hook(int32_t stage) {
+    if (stage != 9) return;
+    g_stage9_check_calls++;
+    if (g_stage9_check_calls == g_stage9_target) {
+        if (g_stage9_kind == 1) {
+            clot_pro_storage_set_test_fail_marker_fstatat(1);
+        } else if (g_stage9_kind == 2) {
+            clot_pro_storage_set_test_fail_dir_fstat(1);
+        }
+    }
+}
+
+static void arm_stage9_failure(int target, int kind) {
+    g_stage9_check_calls = 0;
+    g_stage9_target = target;
+    g_stage9_kind = kind;
+    clot_pro_storage_set_test_lock_hook(stage9_fail_marker_check_hook);
+}
+
+static void disarm_stage9_failure(void) {
+    clot_pro_storage_set_test_lock_hook(NULL);
+    clot_pro_storage_set_test_fail_marker_fstatat(0);
+    clot_pro_storage_set_test_fail_dir_fstat(0);
+    g_stage9_check_calls = 0;
+    g_stage9_target = 0;
+    g_stage9_kind = 0;
+}
+
+static void test_stage9_marker_check_failures_are_local_errors(
+    const char *root) {
+    // Case 1: begin_tx final recovery marker revalidation fstatat EIO must
+    // return -9, never -30/-31, and preserve the existing discharge marker.
+    char app1[PATH_MAX];
+    CHECK(join_path(app1, sizeof(app1), root, "stage9beginfstatat"),
+          "join stage9 begin fstatat");
+    clot_pro_storage_set_test_dir(app1);
+    int32_t provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_DISCHARGE_NEW,
+                                     &provisional) == 0 && provisional == 1,
+          "stage9 begin fstatat seeds discharge obligation");
+    CHECK(clot_pro_recovery_end_tx(1, 0) == 0,
+          "stage9 begin fstatat retains discharge obligation");
+    CHECK(clot_pro_recovery_is_pending() == 0 &&
+          clot_pro_recovery_discharge_is_pending() == 1,
+          "stage9 begin fstatat seed leaves discharge marker only");
+    char marker1[PATH_MAX];
+    char discharge1[PATH_MAX];
+    CHECK(join_path(marker1, sizeof(marker1), app1, "recovery.pending") &&
+          join_path(discharge1, sizeof(discharge1), app1,
+                    "recovery.discharge.pending"),
+          "join stage9 begin fstatat markers");
+    struct stat d1_before;
+    struct stat d1_after;
+    CHECK(lstat(discharge1, &d1_before) == 0,
+          "stage9 begin fstatat discharge marker exists");
+    arm_stage9_failure(1, 1);
+    provisional = -1;
+    int32_t rc = clot_pro_recovery_begin_tx(CLOT_PRO_TX_DISCHARGE_RELEASE,
+                                            &provisional);
+    disarm_stage9_failure();
+    CHECK(rc == CLOT_PRO_STORAGE_ERR_CLEAR && rc == -9,
+          "begin_tx final marker fstatat EIO returns CLEAR (-9)");
+    CHECK(rc != CLOT_PRO_STORAGE_ERR_CONFLICT &&
+          rc != CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION,
+          "begin_tx final marker fstatat EIO never returns -30/-31");
+    CHECK(provisional == 0,
+          "begin_tx final marker fstatat EIO reports no provisional");
+    CHECK(lstat(discharge1, &d1_after) == 0 &&
+          d1_after.st_dev == d1_before.st_dev &&
+          d1_after.st_ino == d1_before.st_ino,
+          "begin_tx final marker fstatat EIO preserves discharge marker");
+    struct stat gone1;
+    CHECK(lstat(marker1, &gone1) != 0 && errno == ENOENT,
+          "begin_tx final marker fstatat EIO cleans owned recovery marker");
+    CHECK(clot_pro_recovery_discharge_clear() == 0,
+          "stage9 begin fstatat cleanup clears discharge marker");
+    CHECK(clot_pro_recovery_is_pending() == 0 &&
+          clot_pro_recovery_discharge_is_pending() == 0,
+          "stage9 begin fstatat cleanup leaves no markers");
+
+    // Case 2: begin_tx final discharge marker revalidation dir fstat EIO must
+    // return -9, never -31, and preserve the existing discharge marker.
+    char app2[PATH_MAX];
+    CHECK(join_path(app2, sizeof(app2), root, "stage9begindirfstat"),
+          "join stage9 begin dir fstat");
+    clot_pro_storage_set_test_dir(app2);
+    provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_DISCHARGE_NEW,
+                                     &provisional) == 0 && provisional == 1,
+          "stage9 begin dir fstat seeds discharge obligation");
+    CHECK(clot_pro_recovery_end_tx(1, 0) == 0,
+          "stage9 begin dir fstat retains discharge obligation");
+    char marker2[PATH_MAX];
+    char discharge2[PATH_MAX];
+    CHECK(join_path(marker2, sizeof(marker2), app2, "recovery.pending") &&
+          join_path(discharge2, sizeof(discharge2), app2,
+                    "recovery.discharge.pending"),
+          "join stage9 begin dir fstat markers");
+    struct stat d2_before;
+    struct stat d2_after;
+    CHECK(lstat(discharge2, &d2_before) == 0,
+          "stage9 begin dir fstat discharge marker exists");
+    arm_stage9_failure(2, 2);
+    provisional = -1;
+    rc = clot_pro_recovery_begin_tx(CLOT_PRO_TX_DISCHARGE_RELEASE,
+                                    &provisional);
+    disarm_stage9_failure();
+    CHECK(rc == CLOT_PRO_STORAGE_ERR_CLEAR && rc == -9,
+          "begin_tx final discharge marker dir fstat EIO returns CLEAR (-9)");
+    CHECK(rc != CLOT_PRO_STORAGE_ERR_CONFLICT &&
+          rc != CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION,
+          "begin_tx final discharge marker dir fstat EIO never returns -30/-31");
+    CHECK(provisional == 0,
+          "begin_tx final discharge marker dir fstat EIO reports no provisional");
+    CHECK(lstat(discharge2, &d2_after) == 0 &&
+          d2_after.st_dev == d2_before.st_dev &&
+          d2_after.st_ino == d2_before.st_ino,
+          "begin_tx final discharge marker dir fstat EIO preserves discharge marker");
+    struct stat gone2;
+    CHECK(lstat(marker2, &gone2) != 0 && errno == ENOENT,
+          "begin_tx final discharge marker dir fstat EIO cleans recovery marker");
+    CHECK(clot_pro_recovery_discharge_clear() == 0,
+          "stage9 begin dir fstat cleanup clears discharge marker");
+    CHECK(clot_pro_recovery_is_pending() == 0 &&
+          clot_pro_recovery_discharge_is_pending() == 0,
+          "stage9 begin dir fstat cleanup leaves no markers");
+
+    // Case 3: end_tx(0, 0) retention marker check fstatat EIO returns -9 and
+    // preserves both markers.
+    char app3[PATH_MAX];
+    CHECK(join_path(app3, sizeof(app3), root, "stage9endretainfstatat"),
+          "join stage9 end retain fstatat");
+    clot_pro_storage_set_test_dir(app3);
+    provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_DISCHARGE_NEW,
+                                     &provisional) == 0 && provisional == 1,
+          "stage9 end retain fstatat NEW tx begins");
+    arm_stage9_failure(1, 1);
+    rc = clot_pro_recovery_end_tx(0, 0);
+    disarm_stage9_failure();
+    CHECK(rc == CLOT_PRO_STORAGE_ERR_CLEAR && rc == -9,
+          "end_tx retention marker fstatat EIO returns CLEAR (-9)");
+    CHECK(rc != CLOT_PRO_STORAGE_ERR_CONFLICT &&
+          rc != CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION,
+          "end_tx retention marker fstatat EIO never returns -30/-31");
+    CHECK(clot_pro_recovery_is_pending() == 1 &&
+          clot_pro_recovery_discharge_is_pending() == 1,
+          "end_tx retention marker fstatat EIO preserves both markers");
+    CHECK(clot_pro_recovery_clear() == 0,
+          "stage9 end retain fstatat cleanup clears recovery marker");
+    CHECK(clot_pro_recovery_discharge_clear() == 0,
+          "stage9 end retain fstatat cleanup clears discharge marker");
+    CHECK(clot_pro_recovery_is_pending() == 0 &&
+          clot_pro_recovery_discharge_is_pending() == 0,
+          "stage9 end retain fstatat cleanup leaves no markers");
+
+    // Case 4: end_tx(1, 0) recovery marker check dir fstat EIO returns -9 and
+    // preserves both markers.
+    char app4[PATH_MAX];
+    CHECK(join_path(app4, sizeof(app4), root, "stage9endcleardirfstat"),
+          "join stage9 end clear dir fstat");
+    clot_pro_storage_set_test_dir(app4);
+    provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_DISCHARGE_NEW,
+                                     &provisional) == 0 && provisional == 1,
+          "stage9 end clear dir fstat NEW tx begins");
+    arm_stage9_failure(1, 2);
+    rc = clot_pro_recovery_end_tx(1, 0);
+    disarm_stage9_failure();
+    CHECK(rc == CLOT_PRO_STORAGE_ERR_CLEAR && rc == -9,
+          "end_tx clear marker dir fstat EIO returns CLEAR (-9)");
+    CHECK(rc != CLOT_PRO_STORAGE_ERR_CONFLICT &&
+          rc != CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION,
+          "end_tx clear marker dir fstat EIO never returns -30/-31");
+    CHECK(clot_pro_recovery_is_pending() == 1 &&
+          clot_pro_recovery_discharge_is_pending() == 1,
+          "end_tx clear marker dir fstat EIO preserves both markers");
+    CHECK(clot_pro_recovery_clear() == 0,
+          "stage9 end clear dir fstat cleanup clears recovery marker");
+    CHECK(clot_pro_recovery_discharge_clear() == 0,
+          "stage9 end clear dir fstat cleanup clears discharge marker");
+    CHECK(clot_pro_recovery_is_pending() == 0 &&
+          clot_pro_recovery_discharge_is_pending() == 0,
+          "stage9 end clear dir fstat cleanup leaves no markers");
+
+    // Case 5: end_tx(1, 0) retained-discharge recheck fstatat and dir fstat
+    // EIO both return -9, never -31, and preserve both markers.
+    const char *names[2] = {
+        "stage9enddischargefstatat",
+        "stage9enddischargedirfstat"
+    };
+    for (int variant = 0; variant < 2; variant++) {
+        char app5[PATH_MAX];
+        CHECK(join_path(app5, sizeof(app5), root, names[variant]),
+              "join stage9 end discharge recheck");
+        clot_pro_storage_set_test_dir(app5);
+        provisional = -1;
+        CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_DISCHARGE_NEW,
+                                         &provisional) == 0 && provisional == 1,
+              "stage9 end discharge recheck NEW tx begins");
+        arm_stage9_failure(2, variant == 0 ? 1 : 2);
+        rc = clot_pro_recovery_end_tx(1, 0);
+        disarm_stage9_failure();
+        CHECK(rc == CLOT_PRO_STORAGE_ERR_CLEAR && rc == -9,
+              "end_tx discharge recheck EIO returns CLEAR (-9)");
+        CHECK(rc != CLOT_PRO_STORAGE_ERR_CONFLICT &&
+              rc != CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION,
+              "end_tx discharge recheck EIO never returns -30/-31");
+        CHECK(clot_pro_recovery_is_pending() == 1 &&
+              clot_pro_recovery_discharge_is_pending() == 1,
+              "end_tx discharge recheck EIO preserves both markers");
+        CHECK(clot_pro_recovery_clear() == 0,
+              "stage9 end discharge recheck cleanup clears recovery marker");
+        CHECK(clot_pro_recovery_discharge_clear() == 0,
+              "stage9 end discharge recheck cleanup clears discharge marker");
+        CHECK(clot_pro_recovery_is_pending() == 0 &&
+              clot_pro_recovery_discharge_is_pending() == 0,
+              "stage9 end discharge recheck cleanup leaves no markers");
+    }
+}
+
 static void test_inconclusive_marker_metadata_failures_are_local_errors(
     const char *root) {
     // Subcase A: end_tx(1, 0) marker identity check fails with a transient
@@ -6414,6 +6639,7 @@ int main(void) {
         test_transient_lock_metadata_failure_preserves_discharge_lock(root);
         test_failsafe_discharge_release_storage_failure(root);
         test_inconclusive_marker_metadata_failures_are_local_errors(root);
+        test_stage9_marker_check_failures_are_local_errors(root);
         test_malformed_discharge_marker_adopt_fails_closed(root);
         test_storage_lock_hardening(root);
         test_history_existing_concurrent_race(root);

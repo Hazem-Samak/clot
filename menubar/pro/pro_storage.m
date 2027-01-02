@@ -1221,12 +1221,12 @@ static StorageMarkerCheck storage_tx_marker_check(int dirfd, const char *name,
     if (dirfd < 0 || name == NULL || expected == NULL) {
         return STORAGE_MARKER_INCONCLUSIVE;
     }
+    if (g_test_lock_hook != NULL) g_test_lock_hook(9);
     struct stat dir_st;
     if (storage_fstat_dir(dirfd, &dir_st) != 0) {
         return STORAGE_MARKER_INCONCLUSIVE;
     }
     struct stat current;
-    if (g_test_lock_hook != NULL) g_test_lock_hook(9);
     if (storage_fstatat_marker(dirfd, name, &current) != 0) {
         return errno == ENOENT ? STORAGE_MARKER_MISMATCH
                                : STORAGE_MARKER_INCONCLUSIVE;

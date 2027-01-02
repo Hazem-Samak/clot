@@ -628,7 +628,54 @@ pub fn engine_step(
     }
 
     // Observation-only startup: no write until explicit authorization.
+    // Local cancellations still take effect so nothing resumes after an
+    // eventual authorization, without emitting an intent or dropping any
+    // unresolved hardware-release obligation.
     if !next.control_authorized {
+        if event == EngineEvent.CancelTopup {
+            next.topup_active = false
+            next.topup_reached_100 = false
+            next.needs_limit_restore = false
+            let (restored_effective, restored_clamped) = effective_limit_with_policy(
+                next.saved_limit,
+                cfg.edition,
+                cfg.allow_below_80,
+                caps,
+            )
+            cfg.charge_limit = restored_effective
+            next.last_limit = restored_effective
+            limit_clamped = limit_clamped || restored_clamped
+            if next.mode == ChargeModeState.Topup {
+                next.mode = ChargeModeState.Idle
+            }
+        }
+        if event == EngineEvent.CancelDischarge {
+            next.manual_discharge_target = .None
+            next.auto_discharge_suppressed = true
+            if next.mode == ChargeModeState.Discharging {
+                next.mode = ChargeModeState.Idle
+            }
+        }
+        if event == EngineEvent.CancelCalibration {
+            if CalibrationState.is_active(next.calibration) {
+                let cancelled = calibration_cancel(next.calibration)
+                next.calibration = cancelled.state
+                if cancelled.restored_limit is .Some(restored) {
+                    let (restored_effective, restored_clamped) =
+                        effective_limit_with_policy(
+                            restored,
+                            cfg.edition,
+                            cfg.allow_below_80,
+                            caps,
+                        )
+                    cfg.charge_limit = restored_effective
+                    next.last_limit = restored_effective
+                    limit_clamped = limit_clamped || restored_clamped
+                    next.needs_limit_restore = false
+                }
+                next.mode = ChargeModeState.Pause
+            }
+        }
         if !obs.external_power {
             next.topup_active = false
             next.topup_reached_100 = false

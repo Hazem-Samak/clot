@@ -1470,6 +1470,113 @@ test "C2 observation only startup requires explicit control authorization" {
     assert explicit.control_authorized == true
 }
 
+test "C2b observation only cancellations clear local state and preserve release" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+    let obs = obs_at(0u64, 60u8)
+
+    let discharge = EngineState.initial(cfg)
+    discharge.manual_discharge_target = .Some(30u8)
+    discharge.mode = ChargeModeState.Discharging
+    discharge.active_discharge_backend = .Some(BackendKind.GoldenGateSMC)
+    let cancelled_discharge = step_event(
+        discharge,
+        cfg,
+        obs,
+        caps,
+        EngineEvent.CancelDischarge,
+    )
+    assert !cancelled_discharge.engine.control_authorized
+    assert cancelled_discharge.intent.is_none()
+    assert cancelled_discharge.resolution.is_none()
+    assert cancelled_discharge.engine.manual_discharge_target.is_none()
+    assert cancelled_discharge.engine.auto_discharge_suppressed == true
+    assert cancelled_discharge.engine.mode == ChargeModeState.Idle
+    assert cancelled_discharge.engine.active_discharge_backend
+        == .Some(BackendKind.GoldenGateSMC)
+    assert cancelled_discharge.release_discharge == true
+    assert cancelled_discharge.release_discharge_backend
+        == .Some(BackendKind.GoldenGateSMC)
+    let reauthorized = step_event(
+        cancelled_discharge.engine.clone(),
+        cancelled_discharge.config,
+        obs_at(1u64, 55u8),
+        caps,
+        EngineEvent.AuthorizeControl,
+    )
+    assert reauthorized.engine.control_authorized == true
+    assert reauthorized.engine.manual_discharge_target.is_none()
+    assert !(reauthorized.intent is .Some(ChargeIntent.Discharge { target: _ }))
+
+    let topup = EngineState.initial(cfg)
+    topup.topup_active = true
+    topup.topup_reached_100 = true
+    topup.needs_limit_restore = true
+    topup.mode = ChargeModeState.Topup
+    topup.saved_limit = 85u8
+    topup.last_limit = 80u8
+    topup.uncertain_discharge_backend = .Some(BackendKind.TahoeSMC)
+    let cancelled_topup = step_event(
+        topup,
+        cfg,
+        obs,
+        caps,
+        EngineEvent.CancelTopup,
+    )
+    assert !cancelled_topup.engine.control_authorized
+    assert cancelled_topup.intent.is_none()
+    assert cancelled_topup.resolution.is_none()
+    assert cancelled_topup.engine.topup_active == false
+    assert cancelled_topup.engine.topup_reached_100 == false
+    assert cancelled_topup.engine.needs_limit_restore == false
+    assert cancelled_topup.config.charge_limit == 85u8
+    assert cancelled_topup.engine.last_limit == 85u8
+    assert cancelled_topup.engine.mode == ChargeModeState.Idle
+    assert cancelled_topup.engine.uncertain_discharge_backend
+        == .Some(BackendKind.TahoeSMC)
+    assert cancelled_topup.release_discharge == true
+    assert cancelled_topup.release_discharge_backend
+        == .Some(BackendKind.TahoeSMC)
+
+    let cal_cfg = EngineConfig.default(Edition.Pro)
+    cal_cfg.charge_limit = 85u8
+    let cal_started = step_event(
+        EngineState.authorized(cal_cfg),
+        cal_cfg,
+        obs,
+        caps,
+        EngineEvent.StartCalibration,
+    )
+    assert CalibrationState.is_active(cal_started.engine.calibration)
+    assert cal_started.engine.needs_limit_restore == true
+    let observing_cal = cal_started.engine.clone()
+    observing_cal.control_authorized = false
+    observing_cal.active_discharge_backend = .Some(BackendKind.TahoeSMC)
+    let cancelled_cal = step_event(
+        observing_cal,
+        cal_started.config,
+        obs,
+        caps,
+        EngineEvent.CancelCalibration,
+    )
+    assert !cancelled_cal.engine.control_authorized
+    assert cancelled_cal.intent.is_none()
+    assert cancelled_cal.resolution.is_none()
+    assert cancelled_cal.engine.calibration.step == CalibrationStep.Aborted
+    assert cancelled_cal.engine.calibration.abort_reason
+        == .Some(CalibrationAbortReason.Cancelled)
+    assert cancelled_cal.engine.needs_limit_restore == false
+    assert cancelled_cal.config.charge_limit == 85u8
+    assert cancelled_cal.engine.last_limit == 85u8
+    assert cancelled_cal.engine.mode == ChargeModeState.Pause
+    assert cancelled_cal.engine.active_discharge_backend
+        == .Some(BackendKind.TahoeSMC)
+    assert cancelled_cal.release_discharge == true
+    assert cancelled_cal.release_discharge_backend
+        == .Some(BackendKind.TahoeSMC)
+}
+
 test "C3 release discharge resolver support and engine latch release" {
     let caps = caps_pro()
     let obs = obs_at(0u64, 65u8)
