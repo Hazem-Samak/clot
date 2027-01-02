@@ -2455,10 +2455,24 @@ priv fn runtime_execute_release_smc_hold(
     hold_backend: clot_engine.BackendKind,
     current_soc: i32,
 ) -> bool needs { RecoveryExecutionOps } {
-    let (begin_rc, _) = RecoveryExecutionOps.recovery_begin_tx(0i32)
+    // A locally owned active SMC discharge keeps recovery.discharge.pending
+    // (and .discharge.lock) alive across this hold-handoff transaction. The
+    // native storage layer refuses TX_MODE_ORDINARY (0) with -31 whenever that
+    // marker exists, even for this owner, so use TX_MODE_DISCHARGE_UPDATE (2)
+    // to update the hold while preserving the discharge obligation intact.
+    let tx_mode = if runtime_has_discharge_obligation(state) {
+        2i32
+    } else {
+        0i32
+    }
+    let (begin_rc, _) = RecoveryExecutionOps.recovery_begin_tx(tx_mode)
     if begin_rc != 0i32 {
         if begin_rc == -30i32 || begin_rc == -31i32 {
             runtime_note_foreign_preflight_conflict(mut state)
+        } else if runtime_has_discharge_obligation(state) {
+            if !runtime_execute_failsafe_stop_active_discharge(mut state) {
+                runtime_note_uncertain_write(mut state)
+            }
         } else {
             runtime_note_uncertain_write(mut state)
         }
@@ -2472,6 +2486,8 @@ priv fn runtime_execute_release_smc_hold(
         0i32,
     )
     if rc >= 0i32 {
+        // clear_provisional = 0 preserves any active discharge obligation
+        // marker owned by this process throughout the hold handoff.
         let end_rc = RecoveryExecutionOps.recovery_end_tx(1i32, 0i32)
         if end_rc == 0i32 {
             if hold_backend == clot_engine.BackendKind.GoldenGateSMC {
@@ -2482,8 +2498,11 @@ priv fn runtime_execute_release_smc_hold(
             return true
         }
         // The transaction did not verify closure: keep the hold obligation
-        // latched so reconciliation retries and completes the handoff.
-        runtime_note_uncertain_write(mut state)
+        // latched so reconciliation retries and completes the handoff, and
+        // stop any confirmed active SMC discharge fail-safe before suspending.
+        if !runtime_execute_failsafe_stop_active_discharge(mut state) {
+            runtime_note_uncertain_write(mut state)
+        }
         if end_rc == -10i32 {
             runtime_note_recovery_marker_persisted(mut state)
         } else if end_rc == -11i32 {
@@ -2495,7 +2514,9 @@ priv fn runtime_execute_release_smc_hold(
     let clearable = !ambiguous_reply && !runtime_recovery_latched(state)
     let end_rc = RecoveryExecutionOps.recovery_end_tx(bool_i32(clearable), 0i32)
     let clear_ok = end_rc == 0i32
-    runtime_note_uncertain_write(mut state)
+    if !runtime_execute_failsafe_stop_active_discharge(mut state) {
+        runtime_note_uncertain_write(mut state)
+    }
     if (ambiguous_reply || !clearable) && clear_ok {
         // end_tx(0, 0) verified the durable recovery marker is retained on
         // disk; stay suspended in memory without republishing it.
@@ -2779,6 +2800,57 @@ pub fn runtime_step(
     runtime_step_core(mut state, obs, clock)
 }
 
+/// Run one pure engine step, masking a PowerUI resolution whose target is
+/// known to be rejected. Pro can fall back to another backend (for example an
+/// already-confirmed GoldenGateSMC discharge) by failing PowerUI and re-running
+/// the same pre-step state, so engine_step computes release_discharge against
+/// the real replacement backend instead of the rejected PowerUI proposal.
+priv fn step_engine_with_powerui_mask(
+    mut state: RuntimeState,
+    engine: clot_engine.EngineState,
+    config: clot_engine.EngineConfig,
+    obs: clot_engine.BatteryObservation,
+    event: clot_engine.EngineEvent,
+) -> clot_engine.StepOutcome {
+    let first = clot_engine.engine_step(
+        engine.clone(),
+        config,
+        clot_engine.EngineInput {
+            obs,
+            caps: state.caps,
+            attempts: state.attempts,
+            event,
+        },
+    );
+    if state.edition == clot_engine.Edition.Pro {
+        match first.resolution.clone() {
+            .Some(res) => {
+                if resolution_rejected_by_powerui_mask(
+                    state.powerui_rejected_targets_mask,
+                    res,
+                ) {
+                    state.attempts = clot_engine.BackendAttemptTable.failing(
+                        state.attempts,
+                        clot_engine.BackendKind.PowerUI,
+                    );
+                    return clot_engine.engine_step(
+                        engine.clone(),
+                        config,
+                        clot_engine.EngineInput {
+                            obs,
+                            caps: state.caps,
+                            attempts: state.attempts,
+                            event,
+                        },
+                    )
+                }
+            },
+            .None => {},
+        }
+    }
+    first
+}
+
 priv fn runtime_step_core(
     mut state: RuntimeState,
     obs: clot_engine.BatteryObservation,
@@ -2867,15 +2939,12 @@ priv fn runtime_step_core(
                 },
                 _ => {},
             }
-            let outcome = clot_engine.engine_step(
+            let outcome = step_engine_with_powerui_mask(
+                mut state,
                 engine.clone(),
                 config,
-                clot_engine.EngineInput {
-                    obs,
-                    caps: state.caps,
-                    attempts: state.attempts,
-                    event: clot_engine.EngineEvent.ApplyScheduleAction(action),
-                },
+                obs,
+                clot_engine.EngineEvent.ApplyScheduleAction(action),
             )
             engine = outcome.engine.clone()
             config = outcome.config
@@ -2889,28 +2958,16 @@ priv fn runtime_step_core(
     }
 
     let outcome = if event != clot_engine.EngineEvent.None || !ran_schedule {
-        clot_engine.engine_step(
-            engine.clone(),
-            config,
-            clot_engine.EngineInput {
-                obs,
-                caps: state.caps,
-                attempts: state.attempts,
-                event,
-            },
-        )
+        step_engine_with_powerui_mask(mut state, engine.clone(), config, obs, event)
     } else {
         match last_outcome {
             .Some(found) => found,
-            .None => clot_engine.engine_step(
+            .None => step_engine_with_powerui_mask(
+                mut state,
                 engine.clone(),
                 config,
-                clot_engine.EngineInput {
-                    obs,
-                    caps: state.caps,
-                    attempts: state.attempts,
-                    event: clot_engine.EngineEvent.None,
-                },
+                obs,
+                clot_engine.EngineEvent.None,
             ),
         }
     }
@@ -2931,10 +2988,12 @@ priv fn runtime_step_core(
     let raw_resolution = outcome.resolution.clone()
     let out_resolution: Option<clot_engine.ResolveOutcome> = match raw_resolution {
         .Some(resolution) => {
-            if resolution_rejected_by_powerui_mask(
-                state.powerui_rejected_targets_mask,
-                resolution,
-            ) {
+            if state.edition == clot_engine.Edition.Basic
+                && resolution_rejected_by_powerui_mask(
+                    state.powerui_rejected_targets_mask,
+                    resolution,
+                )
+            {
                 // Basic has no fallback backend: a rejected Hold target (for
                 // example 82%) falls back to the nearest supported lower safe
                 // limit (for example 80%) instead of leaving hardware charging
@@ -3134,6 +3193,15 @@ priv fn runtime_step_core(
                                 },
                             }
                         } else {
+                            let saved_limit = state.config.charge_limit.to_i32()
+                            let saved_limit_was_applied = match state.last_write {
+                                .Some(previous) => state.last_write_ok
+                                    && previous.backend == BACKEND_POWERUI
+                                    && previous.intent == INTENT_CHARGE
+                                    && previous.target == saved_limit
+                                    && previous.sailing_lower == 0i32,
+                                .None => false,
+                            }
                             state.pending_resolution = .Some(resolution)
                             state.active_backend = .None
                             state.active_quality = clot_engine.EnforcementQuality.None
@@ -3152,6 +3220,55 @@ priv fn runtime_step_core(
                                 }
                                 if state.last_mode == clot_engine.ChargeModeState.Pause {
                                     state.last_mode = clot_engine.ChargeModeState.Idle
+                                }
+                                // Even when every Hold target was already known
+                                // rejected (for example a cached mask after an
+                                // earlier refusal), restore the saved limit so
+                                // Top Up's 100% is never left applied during a
+                                // Basic heat alert.
+                                if saved_limit >= 80i32 && saved_limit <= 100i32 {
+                                    let bit = powerui_rejected_target_bit(saved_limit)
+                                    if (bit == 0u32
+                                        || (state.powerui_rejected_targets_mask & bit) == 0u32)
+                                        && !saved_limit_was_applied
+                                    {
+                                        let restore_intent =
+                                            clot_engine.ChargeIntent.Charge {
+                                                target: saved_limit.to_u8(),
+                                            }
+                                        let restore_resolution = clot_engine.resolve_intent(
+                                            state.edition,
+                                            state.caps,
+                                            obs,
+                                            restore_intent,
+                                            clot_engine.BackendAttemptTable.succeed_all(),
+                                        )
+                                        state.pending_intent = .Some(restore_intent)
+                                        state.active_backend =
+                                            clot_engine.ResolveOutcome.backend(
+                                                restore_resolution,
+                                            )
+                                        state.active_quality =
+                                            clot_engine.ResolveOutcome.quality(
+                                                restore_resolution,
+                                            )
+                                        state.active_target =
+                                            clot_engine.ResolveOutcome.target(
+                                                restore_resolution,
+                                            )
+                                        state.pending_resolution =
+                                            .Some(restore_resolution)
+                                        state.last_write_ok = false
+                                        pending = .Some(PendingWrite {
+                                            backend: clot_engine.BackendKind.PowerUI,
+                                            backend_code: BACKEND_POWERUI,
+                                            intent: restore_intent,
+                                            intent_code: INTENT_CHARGE,
+                                            target: saved_limit,
+                                            sailing_lower: 0i32,
+                                            current_soc: soc_i32,
+                                        })
+                                    }
                                 }
                             }
                         }

@@ -82,6 +82,7 @@ pub struct EngineState {
     pub topup_reached_100: bool,
     pub manual_discharge_target: Option<u8>,
     pub manual_pause: bool,
+    pub basic_resume_restore_pending: bool,
     pub calibration: CalibrationState,
     pub heat_start_s: Option<u64>,
     pub heat_protect_active: bool,
@@ -110,6 +111,7 @@ pub fn EngineState.initial(config: EngineConfig) -> EngineState {
         topup_reached_100: false,
         manual_discharge_target: .None,
         manual_pause: false,
+        basic_resume_restore_pending: false,
         calibration: CalibrationState.inactive(),
         heat_start_s: .None,
         heat_protect_active: false,
@@ -512,6 +514,7 @@ pub fn engine_step(
         next.topup_reached_100 = false
         next.manual_discharge_target = .None
         next.manual_pause = false
+        next.basic_resume_restore_pending = false
         next.needs_limit_restore = false
         if CalibrationState.is_active(next.calibration) {
             let aborted = calibration_cancel(next.calibration)
@@ -663,6 +666,22 @@ pub fn engine_step(
                     },
                     .None => {},
                 }
+                if !paused {
+                    next.basic_resume_restore_pending = true
+                    let (restored_effective, restored_clamped) =
+                        effective_limit_with_policy(
+                            next.saved_limit,
+                            cfg.edition,
+                            cfg.allow_below_80,
+                            caps,
+                        )
+                    cfg.charge_limit = restored_effective
+                    next.last_limit = restored_effective
+                    limit_clamped = limit_clamped || restored_clamped
+                }
+            }
+            if next.manual_pause {
+                next.basic_resume_restore_pending = false
             }
         }
         if event == EngineEvent.CancelCalibration {
@@ -695,6 +714,7 @@ pub fn engine_step(
             next.last_limit = applied
             next.saved_limit = applied
             next.needs_limit_restore = false
+            next.basic_resume_restore_pending = false
             next.auto_discharge_suppressed = false
             next.manual_discharge_target = .None
             limit_clamped = limit_clamped || applied_clamped
@@ -817,6 +837,7 @@ pub fn engine_step(
             next.last_limit = applied
             next.saved_limit = applied
             next.needs_limit_restore = false
+            next.basic_resume_restore_pending = false
             next.auto_discharge_suppressed = false
             next.manual_discharge_target = .None
             limit_clamped = limit_clamped || applied_clamped
@@ -1069,6 +1090,7 @@ pub fn engine_step(
         next.manual_discharge_target = .None
         next.needs_limit_restore = true
         next.manual_pause = false
+        next.basic_resume_restore_pending = false
     }
     if event == EngineEvent.CancelTopup {
         next.topup_active = false
@@ -1134,6 +1156,9 @@ pub fn engine_step(
                     .None => {},
                 }
             }
+            if next.manual_pause {
+                next.basic_resume_restore_pending = false
+            }
             next.manual_discharge_target = .None
             next.auto_discharge_suppressed = true
         } else if cfg.edition == Edition.Basic {
@@ -1149,6 +1174,7 @@ pub fn engine_step(
             cfg.charge_limit = restored_effective
             next.last_limit = restored_effective
             limit_clamped = limit_clamped || restored_clamped
+            next.basic_resume_restore_pending = true
             forced_restore = .Some(restored_effective)
         }
     }
@@ -1183,6 +1209,7 @@ pub fn engine_step(
         next.last_limit = applied
         next.saved_limit = applied
         next.needs_limit_restore = false
+        next.basic_resume_restore_pending = false
         next.auto_discharge_suppressed = false
         next.manual_discharge_target = .None
         limit_clamped = limit_clamped || applied_clamped
@@ -1200,6 +1227,7 @@ pub fn engine_step(
                 next.manual_discharge_target = .None
                 next.needs_limit_restore = true
                 next.manual_pause = false
+                next.basic_resume_restore_pending = false
             },
             .StartDischarge(target) => {
                 next.manual_discharge_target = .Some(target)
@@ -1863,6 +1891,31 @@ pub fn engine_step(
             .Some(DeferredReason.StaleObservation),
         )
         return mark_release(outcome, release_backend)
+    }
+
+    // A Basic Resume whose immediate observation was stale, asleep or had
+    // unknown power preserved its restoration obligation through the guards
+    // above. Consume it on the first safe AC step even while a heat alert or
+    // missing temperature would otherwise emit no intent.
+    if cfg.edition == Edition.Basic
+        && next.basic_resume_restore_pending
+        && !next.manual_pause
+        && !next.topup_active
+        && !CalibrationState.is_active(next.calibration)
+        && !next.writes_suspended_uncertain
+        && !next.mismatch_storm_suspended
+    {
+        next.basic_resume_restore_pending = false
+        let (restored_effective, restored_clamped) = effective_limit_with_policy(
+            next.saved_limit,
+            cfg.edition,
+            cfg.allow_below_80,
+            caps,
+        )
+        cfg.charge_limit = restored_effective
+        next.last_limit = restored_effective
+        limit_clamped = limit_clamped || restored_clamped
+        forced_restore = .Some(restored_effective)
     }
 
     let limit = cfg.charge_limit

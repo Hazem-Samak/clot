@@ -144,6 +144,7 @@ priv struct MockTahoeRecoveryState {
     pub goldengate_hold_calls: i32,
     pub goldengate_off_rc: i32,
     pub goldengate_hold_rc: i32,
+    pub goldengate_discharge_rc: i32,
     pub goldengate_bfd0: i32,
     pub goldengate_bfe0: i32,
     pub goldengate_bff0: i32,
@@ -194,6 +195,7 @@ priv fn mock_state_new() -> u64 {
         goldengate_hold_calls: 0i32,
         goldengate_off_rc: 0i32,
         goldengate_hold_rc: 0i32,
+        goldengate_discharge_rc: 0i32,
         goldengate_bfd0: 100i32,
         goldengate_bfe0: 0i32,
         goldengate_bff0: 0i32,
@@ -266,6 +268,12 @@ priv fn mock_set_goldengate_off_rc(raw: u64, rc: i32) {
 priv fn mock_set_goldengate_hold_rc(raw: u64, rc: i32) {
     std.hot.with_box_mut<MockTahoeRecoveryState, ()>(raw, |mut m| -> () {
         m.goldengate_hold_rc = rc
+    })
+}
+
+priv fn mock_set_goldengate_discharge_rc(raw: u64, rc: i32) {
+    std.hot.with_box_mut<MockTahoeRecoveryState, ()>(raw, |mut m| -> () {
+        m.goldengate_discharge_rc = rc
     })
 }
 
@@ -407,15 +415,34 @@ priv layer RecoveryExecutionOps.Mock(raw: u64): RecoveryExecutionOps {
             m.begin_tx_calls += 1i32
             m.last_tx_mode = tx_mode
             if m.begin_tx_rc != 0i32 {
-                (m.begin_tx_rc, 0i32)
-            } else {
-                m.recovery_pending = true
-                if tx_mode == 1i32 {
-                    m.discharge_pending = true
-                    (0i32, 1i32)
-                } else {
-                    (0i32, 0i32)
+                return (m.begin_tx_rc, 0i32)
+            }
+            // Enforce the native pro_storage.m contract: ordinary (0) and
+            // new-discharge (1) transactions refuse an existing
+            // recovery.discharge.pending marker with -31. Discharge update (2)
+            // and release (3) preserve an existing marker owned by this
+            // process (provisional 0), or create one provisionally when absent.
+            if tx_mode == 0i32 {
+                if m.discharge_pending {
+                    return (-31i32, 0i32)
                 }
+                m.recovery_pending = true
+                return (0i32, 0i32)
+            }
+            if tx_mode == 1i32 {
+                if m.discharge_pending {
+                    return (-31i32, 0i32)
+                }
+                m.recovery_pending = true
+                m.discharge_pending = true
+                return (0i32, 1i32)
+            }
+            m.recovery_pending = true
+            if m.discharge_pending {
+                (0i32, 0i32)
+            } else {
+                m.discharge_pending = true
+                (0i32, 1i32)
             }
         })
     }
@@ -525,6 +552,11 @@ priv layer RecoveryExecutionOps.Mock(raw: u64): RecoveryExecutionOps {
                 m.goldengate_hold_calls += 1i32
                 if m.goldengate_hold_rc != 0i32 {
                     return m.goldengate_hold_rc
+                }
+            }
+            if backend_code == BACKEND_GOLDENGATE && intent_code == INTENT_DISCHARGE {
+                if m.goldengate_discharge_rc != 0i32 {
+                    return m.goldengate_discharge_rc
                 }
             }
             if m.apply_rc != 0i32 {
@@ -11254,6 +11286,165 @@ test "runtime smc to smc hold handoff failure retains both latches until recover
     assert last.target == 80i32
 }
 
+test "runtime golden gate hold to tahoe discharge handoff preserves active discharge marker" {
+    let settings = clot_pro.pro_settings_default()
+    settings.charge_limit = 80u8
+    settings.heat_protect_enabled = true
+    settings.heat_max_temp_c = 35u8
+    settings.heat_hysteresis_s = 60u64
+    let state = test_runtime_pro(settings)
+    let mock_raw = mock_state_new()
+
+    let hot = test_charging_obs(100u64, 70u8)
+    hot.temp_centi_c = .Some(4000i64)
+    let heat = runtime_step(mut state, hot, test_clock(100u64, 0u8, 0u16))
+    assert state.last_mode == clot_engine.ChargeModeState.HeatProtect
+    let .Some(hold) = heat.pending else { assert false; return }
+    assert hold.backend == clot_engine.BackendKind.GoldenGateSMC
+    assert hold.intent == clot_engine.ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    }
+    provide { RecoveryExecutionOps.Mock(mock_raw) } {
+        runtime_execute_apply_write(mut state, hold)
+    }
+    assert state.goldengate_hold_active
+    assert !state.tahoe_hold_active
+    assert mock_goldengate_bfd0(mock_raw) == 70i32
+    assert !mock_discharge_pending(mock_raw)
+
+    // Disable the thermal hold path so the explicit discharge request reaches
+    // GoldenGate first; GoldenGate cleanly refuses and Tahoe takes over.
+    runtime_apply_action(mut state, UiAction.SetHeatProtect(false, 35u8, 60u64), 101u64)
+    mock_set_goldengate_discharge_rc(mock_raw, -1i32)
+    runtime_apply_action(mut state, UiAction.ToggleDischarge(30u8), 102u64)
+    let disc_step = runtime_step(
+        mut state,
+        test_charging_obs(105u64, 80u8),
+        test_clock(105u64, 0u8, 0u16),
+    )
+    assert state.last_mode == clot_engine.ChargeModeState.Discharging
+    let .Some(disc) = disc_step.pending else { assert false; return }
+    assert disc.backend == clot_engine.BackendKind.GoldenGateSMC
+    assert disc.intent == clot_engine.ChargeIntent.Discharge { target: 30u8 }
+    provide { RecoveryExecutionOps.Mock(mock_raw) } {
+        runtime_execute_apply_write(mut state, disc)
+    }
+    assert !state.foreign_conflict_suspended
+    assert !state.engine.writes_suspended_uncertain
+    assert !runtime_recovery_latched(state)
+    assert mock_goldengate_bfd0(mock_raw) == 100i32
+    assert mock_goldengate_bfe0(mock_raw) == 0i32
+    assert mock_goldengate_bff0(mock_raw) == 0i32
+    assert !state.goldengate_hold_active
+    assert mock_discharge_pending(mock_raw)
+    assert state.engine.active_discharge_backend
+        == .Some(clot_engine.BackendKind.TahoeSMC)
+    assert mock_chie(mock_raw) == 1i32
+    assert mock_ch0i(mock_raw) == 1i32
+    assert mock_last_tx_mode(mock_raw) == 2i32
+    assert state.last_write_ok
+    let .Some(last) = state.last_write else { assert false; return }
+    assert last.backend == BACKEND_TAHOE
+    assert last.intent == INTENT_DISCHARGE
+    assert last.target == 30i32
+
+    let reached = runtime_step(
+        mut state,
+        test_charging_obs(150u64, 30u8),
+        test_clock(150u64, 0u8, 0u16),
+    )
+    assert reached.release_discharge
+    assert runtime_pending_release_discharge(state)
+    provide { RecoveryExecutionOps.Mock(mock_raw) } {
+        let handled = runtime_execute_release_if_needed(mut state)
+        assert !handled
+    }
+    assert mock_release_calls(mock_raw) == 1i32
+    assert mock_chie(mock_raw) == 0i32
+    assert mock_ch0i(mock_raw) == 0i32
+    assert !mock_discharge_pending(mock_raw)
+    assert !runtime_has_discharge_obligation(state)
+    assert state.engine.active_discharge_backend.is_none()
+    assert runtime_writes_allowed(state)
+}
+
+test "pro automatic discharge masked powerui target keeps golden gate discharge owner" {
+    let settings = clot_pro.pro_settings_default()
+    settings.charge_limit = 82u8
+    settings.automatic_discharge = true
+    settings.discharge_floor = 20u8
+    settings.heat_protect_enabled = false
+    let state = test_runtime_pro(settings)
+    let mock_raw = mock_state_new()
+    mock_set_powerui_strict_targets(mock_raw, true)
+
+    let first = runtime_step(
+        mut state,
+        test_charging_obs(100u64, 90u8),
+        test_clock(100u64, 0u8, 0u16),
+    )
+    assert state.last_mode == clot_engine.ChargeModeState.Discharging
+    let .Some(discharge) = first.pending else { assert false; return }
+    assert discharge.backend == clot_engine.BackendKind.PowerUI
+    assert discharge.intent == clot_engine.ChargeIntent.Discharge { target: 82u8 }
+    provide { RecoveryExecutionOps.Mock(mock_raw) } {
+        runtime_execute_apply_write(mut state, discharge)
+    }
+    assert (state.powerui_rejected_targets_mask & (1u32 << 2u32)) != 0u32
+    assert state.engine.active_discharge_backend
+        == .Some(clot_engine.BackendKind.GoldenGateSMC)
+    assert state.goldengate_hold_active
+    assert mock_goldengate_bfd0(mock_raw) == 100i32
+    assert mock_goldengate_bfe0(mock_raw) == 82i32
+    assert mock_goldengate_bff0(mock_raw) == 1i32
+    assert mock_powerui_calls(mock_raw) == 1i32
+    assert mock_powerui_apply_calls(mock_raw) == 0i32
+
+    let powerui_before = mock_powerui_calls(mock_raw)
+    let apply_before = mock_apply_calls(mock_raw)
+    let release_before = mock_release_calls(mock_raw)
+    let tick2 = runtime_step(
+        mut state,
+        test_charging_obs(110u64, 90u8),
+        test_clock(110u64, 0u8, 0u16),
+    )
+    assert !tick2.release_discharge
+    assert tick2.pending.is_none()
+    assert runtime_pending_release_discharge(state) == false
+    assert mock_powerui_calls(mock_raw) == powerui_before
+    assert mock_apply_calls(mock_raw) == apply_before
+    assert mock_release_calls(mock_raw) == release_before
+    assert state.engine.active_discharge_backend
+        == .Some(clot_engine.BackendKind.GoldenGateSMC)
+    assert state.goldengate_hold_active
+    assert mock_goldengate_bfd0(mock_raw) == 100i32
+    assert mock_goldengate_bfe0(mock_raw) == 82i32
+    assert mock_goldengate_bff0(mock_raw) == 1i32
+
+    let tick3 = runtime_step(
+        mut state,
+        test_charging_obs(120u64, 90u8),
+        test_clock(120u64, 0u8, 0u16),
+    )
+    assert !tick3.release_discharge
+    assert tick3.pending.is_none()
+    assert mock_powerui_calls(mock_raw) == powerui_before
+    assert mock_apply_calls(mock_raw) == apply_before
+    assert mock_release_calls(mock_raw) == release_before
+    assert state.engine.active_discharge_backend
+        == .Some(clot_engine.BackendKind.GoldenGateSMC)
+    assert state.goldengate_hold_active
+    assert mock_goldengate_bfd0(mock_raw) == 100i32
+    assert mock_goldengate_bfe0(mock_raw) == 82i32
+    assert mock_goldengate_bff0(mock_raw) == 1i32
+    assert state.last_write_ok
+    let .Some(last) = state.last_write else { assert false; return }
+    assert last.backend == BACKEND_GOLDENGATE
+    assert last.intent == INTENT_DISCHARGE
+    assert last.target == 82i32
+}
+
 test "runtime apply limit now with unknown power latches fresh thermal hold" {
     let settings = clot_pro.pro_settings_default()
     settings.charge_limit = 80u8
@@ -12856,6 +13047,60 @@ test "basic pause all hold targets rejected falls back to restoring saved limit"
     assert last.backend == BACKEND_POWERUI
     assert last.intent == INTENT_CHARGE
     assert last.target == 85i32
+
+    // A second Top Up -> Pause while 82% and 80% are already in the rejected
+    // mask must immediately restore the saved 85% limit instead of leaving
+    // Top Up's 100% applied during the Basic heat alert.
+    runtime_apply_action(mut state, UiAction.ToggleTopUp, 200u64)
+    let cool_topup_obs = test_charging_obs(200u64, 82u8)
+    cool_topup_obs.temp_centi_c = .Some(3000i64)
+    let topup2 = runtime_step(
+        mut state,
+        cool_topup_obs,
+        test_clock(200u64, 0u8, 0u16),
+    )
+    assert state.last_mode == clot_engine.ChargeModeState.Topup
+    let .Some(topup2_write) = topup2.pending else { assert false; return }
+    assert topup2_write.backend == clot_engine.BackendKind.PowerUI
+    assert topup2_write.intent == clot_engine.ChargeIntent.Charge { target: 100u8 }
+    provide { RecoveryExecutionOps.Mock(mock_raw) } {
+        runtime_execute_apply_write(mut state, topup2_write)
+    }
+    assert mock_powerui_target(mock_raw) == 100i32
+
+    let hot2_obs = test_charging_obs(210u64, 82u8)
+    hot2_obs.temp_centi_c = .Some(4000i64)
+    let hot2 = runtime_step(mut state, hot2_obs, test_clock(210u64, 0u8, 0u16))
+    assert state.last_mode == clot_engine.ChargeModeState.HeatProtect
+    assert hot2.pending.is_none()
+
+    runtime_apply_action(mut state, UiAction.TogglePause, 215u64)
+    let hot2_pause_obs = test_charging_obs(220u64, 82u8)
+    hot2_pause_obs.temp_centi_c = .Some(4000i64)
+    let paused2 = runtime_step(
+        mut state,
+        hot2_pause_obs,
+        test_clock(220u64, 0u8, 0u16),
+    )
+    assert !state.engine.manual_pause
+    assert engine_telemetry(state).paused_active == 0i32
+    assert state.last_mode == clot_engine.ChargeModeState.HeatProtect
+    assert state.pending_intent == .Some(clot_engine.ChargeIntent.Charge {
+        target: 85u8,
+    })
+    let .Some(paused2_write) = paused2.pending else { assert false; return }
+    assert paused2_write.backend == clot_engine.BackendKind.PowerUI
+    assert paused2_write.intent == clot_engine.ChargeIntent.Charge { target: 85u8 }
+    assert paused2_write.target == 85i32
+    provide { RecoveryExecutionOps.Mock(mock_raw) } {
+        runtime_execute_apply_write(mut state, paused2_write)
+    }
+    assert mock_powerui_target(mock_raw) == 85i32
+    assert state.last_write_ok
+    let .Some(restored) = state.last_write else { assert false; return }
+    assert restored.backend == BACKEND_POWERUI
+    assert restored.intent == INTENT_CHARGE
+    assert restored.target == 85i32
 }
 
 test "basic pause powerui hold refusal clears pause and restores saved limit" {
@@ -13041,4 +13286,99 @@ priv fn test_basic_resume_in_heat_restores_saved_limit(missing_before_resume: bo
 test "basic resume during heat alert restores saved limit" {
     test_basic_resume_in_heat_restores_saved_limit(false)
     test_basic_resume_in_heat_restores_saved_limit(true)
+}
+
+priv fn test_basic_resume_stale_or_unknown_restores(
+    unknown_power: bool,
+    missing_temp_after: bool,
+) {
+    let settings = clot_pro.pro_settings_default()
+    settings.charge_limit = 90u8
+    settings.heat_protect_enabled = true
+    settings.heat_max_temp_c = 35u8
+    settings.heat_hysteresis_s = 60u64
+    let state = test_runtime_basic(settings)
+    let mock_raw = mock_state_new()
+
+    let hot = test_charging_obs(100u64, 85u8)
+    hot.temp_centi_c = .Some(4000i64)
+    let armed = runtime_step(mut state, hot, test_clock(100u64, 0u8, 0u16))
+    assert armed.pending.is_none()
+    assert state.last_mode == clot_engine.ChargeModeState.HeatProtect
+
+    runtime_apply_action(mut state, UiAction.TogglePause, 110u64)
+    let pause_obs = test_charging_obs(110u64, 85u8)
+    pause_obs.temp_centi_c = .Some(4000i64)
+    let paused = runtime_step(mut state, pause_obs, test_clock(110u64, 0u8, 0u16))
+    let .Some(hold) = paused.pending else { assert false; return }
+    assert hold.backend == clot_engine.BackendKind.PowerUI
+    assert hold.intent == clot_engine.ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    }
+    provide { RecoveryExecutionOps.Mock(mock_raw) } {
+        runtime_execute_apply_write(mut state, hold)
+    }
+    assert state.engine.manual_pause
+    assert engine_telemetry(state).paused_active == 1i32
+    assert mock_powerui_apply_calls(mock_raw) == 1i32
+    assert mock_powerui_target(mock_raw) == 85i32
+
+    runtime_apply_action(mut state, UiAction.TogglePause, 115u64)
+    assert state.pending_event == clot_engine.EngineEvent.SetPause(false)
+    let resume_obs = test_charging_obs(115u64, 85u8)
+    resume_obs.temp_centi_c = .Some(4000i64)
+    if unknown_power {
+        resume_obs.power_known = false
+    } else {
+        resume_obs.stale = true
+    }
+    let calls_before = mock_powerui_calls(mock_raw)
+    let deferred = runtime_step(
+        mut state,
+        resume_obs,
+        test_clock(115u64, 0u8, 0u16),
+    )
+    assert deferred.pending.is_none()
+    assert !state.engine.manual_pause
+    assert state.engine.basic_resume_restore_pending
+    assert mock_powerui_calls(mock_raw) == calls_before
+    assert mock_powerui_target(mock_raw) == 85i32
+
+    let next_obs = test_charging_obs(120u64, 85u8)
+    if missing_temp_after {
+        next_obs.temp_centi_c = .None
+    } else {
+        next_obs.temp_centi_c = .Some(4000i64)
+    }
+    let restored = runtime_step(mut state, next_obs, test_clock(120u64, 0u8, 0u16))
+    assert !state.engine.manual_pause
+    assert !state.engine.basic_resume_restore_pending
+    assert state.engine.heat_protect_active
+    assert state.last_mode == clot_engine.ChargeModeState.HeatProtect
+    assert state.pending_intent == .Some(clot_engine.ChargeIntent.Charge {
+        target: 90u8,
+    })
+    let .Some(charge) = restored.pending else { assert false; return }
+    assert charge.backend == clot_engine.BackendKind.PowerUI
+    assert charge.intent == clot_engine.ChargeIntent.Charge { target: 90u8 }
+    assert charge.target == 90i32
+    provide { RecoveryExecutionOps.Mock(mock_raw) } {
+        runtime_execute_apply_write(mut state, charge)
+    }
+    assert engine_telemetry(state).paused_active == 0i32
+    assert mock_powerui_apply_calls(mock_raw) == 2i32
+    assert mock_powerui_target(mock_raw) == 90i32
+    assert state.last_write_ok
+    let .Some(last) = state.last_write else { assert false; return }
+    assert last.backend == BACKEND_POWERUI
+    assert last.intent == INTENT_CHARGE
+    assert last.target == 90i32
+}
+
+test "basic resume across stale or unknown power defers saved limit restore" {
+    test_basic_resume_stale_or_unknown_restores(false, false)
+    test_basic_resume_stale_or_unknown_restores(false, true)
+    test_basic_resume_stale_or_unknown_restores(true, false)
+    test_basic_resume_stale_or_unknown_restores(true, true)
 }
