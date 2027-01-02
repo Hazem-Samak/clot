@@ -654,6 +654,16 @@ pub fn engine_step(
                 next.manual_discharge_target = .None
                 next.auto_discharge_suppressed = true
             }
+            if cfg.edition == Edition.Basic {
+                match obs.soc {
+                    .Some(soc_value) => {
+                        if soc_value < 80u8 {
+                            next.manual_pause = false
+                        }
+                    },
+                    .None => {},
+                }
+            }
         }
         if event == EngineEvent.CancelCalibration {
             if CalibrationState.is_active(next.calibration) {
@@ -1100,9 +1110,46 @@ pub fn engine_step(
                 cfg.charge_limit = restored_effective
                 next.last_limit = restored_effective
                 limit_clamped = limit_clamped || restored_clamped
+                if cfg.edition == Edition.Basic {
+                    match obs.soc {
+                        .Some(soc_value) => {
+                            if soc_value < 80u8 {
+                                // PowerUI cannot hold below 80%: never latch a
+                                // Pause that cannot be enforced, and restore
+                                // the saved limit over a cancelled Top Up.
+                                next.manual_pause = false
+                                forced_restore = .Some(restored_effective)
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            } else if cfg.edition == Edition.Basic {
+                match obs.soc {
+                    .Some(soc_value) => {
+                        if soc_value < 80u8 {
+                            next.manual_pause = false
+                        }
+                    },
+                    .None => {},
+                }
             }
             next.manual_discharge_target = .None
             next.auto_discharge_suppressed = true
+        } else if cfg.edition == Edition.Basic {
+            // Basic Resume must restore the saved limit even while an
+            // alert-only thermal hold or missing temperature blocks normal
+            // charging, so hardware never stays at the paused Hold target.
+            let (restored_effective, restored_clamped) = effective_limit_with_policy(
+                next.saved_limit,
+                cfg.edition,
+                cfg.allow_below_80,
+                caps,
+            )
+            cfg.charge_limit = restored_effective
+            next.last_limit = restored_effective
+            limit_clamped = limit_clamped || restored_clamped
+            forced_restore = .Some(restored_effective)
         }
     }
     if event == EngineEvent.CancelCalibration {
@@ -1822,6 +1869,11 @@ pub fn engine_step(
     if soc <= limit {
         next.auto_discharge_suppressed = false
     }
+    if cfg.edition == Edition.Basic && next.manual_pause && soc < 80u8 {
+        // Basic's only backend (PowerUI) cannot hold below 80%, so a manual
+        // pause cannot be enforced and must never be reported as active.
+        next.manual_pause = false
+    }
     let previous_mode = next.mode
     let desired_mode = next.mode
     let intent: Option<ChargeIntent> = .None
@@ -2063,12 +2115,26 @@ pub fn engine_step(
         && final_intent is .Some(ChargeIntent.Discharge { target: _ })
     let release_backend = effective_discharge_recovery(next)
     let uncertain_release = uncertain_discharge_release_ready(next)
+    let resolved_backend: Option<BackendKind> = match resolution {
+        .Some(res) => ResolveOutcome.backend(res),
+        .None => .None,
+    }
+    let same_discharge_backend = match (release_backend, resolved_backend) {
+        (.Some(owned), .Some(next_b)) => owned == next_b,
+        _ => false,
+    }
+    let release_ready = deferred.is_none()
+        && !next.writes_suspended_uncertain
+        && !next.mismatch_storm_suspended
+    let cross_backend_discharge_replace = release_backend is .Some(_)
+        && continuing_discharge
+        && !same_discharge_backend
+        && !uncertain_release
+        && release_ready
     if release_backend is .Some(_) {
         // Release when the next action carries no higher-priority recovery.
         // Ownership stays latched until the runtime confirms DischargeReleased.
-        let can_replace = deferred.is_none()
-            && !next.writes_suspended_uncertain
-            && !next.mismatch_storm_suspended
+        let can_replace = release_ready
             && (final_intent is .None
                 || final_intent is .Some(ChargeIntent.Hold { target: _, sailing_lower: _ })
                 || final_intent is .Some(ChargeIntent.Off))
@@ -2198,7 +2264,9 @@ pub fn engine_step(
         deferred_reason: deferred,
         status_summary: summary,
     }
-    if release_backend is .Some(_) && (!continuing_discharge || uncertain_release) {
+    if release_backend is .Some(_)
+        && (!continuing_discharge || uncertain_release || cross_backend_discharge_replace)
+    {
         return mark_release(outcome, release_backend)
     }
     outcome

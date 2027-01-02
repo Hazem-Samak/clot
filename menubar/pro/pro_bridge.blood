@@ -2128,6 +2128,7 @@ pub fn runtime_needs_smc_hold_handoff(
     let resume_intent = match write.intent {
         .Charge { target: _ } => true,
         .Hold { target: _, sailing_lower: _ } => true,
+        .Discharge { target: _ } => true,
         .Off => true,
         _ => false,
     }
@@ -2517,7 +2518,7 @@ pub fn runtime_execute_apply_write(
 ) needs { RecoveryExecutionOps } {
     let current = write
     let attempts = 0u64
-    while attempts < 4u64 {
+    while attempts < 8u64 {
         attempts += 1u64
         // Fail closed before touching any marker when control is unauthorized,
         // recovery-latched, or a discharge release / conflicting discharge blocks it.
@@ -2533,6 +2534,7 @@ pub fn runtime_execute_apply_write(
         let is_handoff_intent = match current.intent {
             .Charge { target: _ } => true,
             .Hold { target: _, sailing_lower: _ } => true,
+            .Discharge { target: _ } => true,
             .Off => true,
             _ => false,
         }
@@ -2933,22 +2935,55 @@ priv fn runtime_step_core(
                 state.powerui_rejected_targets_mask,
                 resolution,
             ) {
-                match out_intent {
-                    .Some(intent) => {
-                        let adjusted = clot_engine.BackendAttemptTable.failing(
-                            state.attempts,
-                            clot_engine.BackendKind.PowerUI,
-                        )
-                        state.attempts = adjusted
-                        .Some(clot_engine.resolve_intent(
-                            state.edition,
-                            state.caps,
-                            obs,
-                            intent,
-                            adjusted,
-                        ))
+                // Basic has no fallback backend: a rejected Hold target (for
+                // example 82%) falls back to the nearest supported lower safe
+                // limit (for example 80%) instead of leaving hardware charging
+                // while a manual pause reports Paused.
+                let basic_hold_floor: Option<i32> = if state.edition == clot_engine.Edition.Basic {
+                    match out_intent {
+                        .Some(intent) => match intent {
+                            .Hold { target: _, sailing_lower: _ } => {
+                                match clot_engine.ResolveOutcome.target(resolution) {
+                                    .Some(target) => basic_powerui_floor_hold_target(
+                                        target.to_i32(),
+                                        state.powerui_rejected_targets_mask,
+                                    ),
+                                    .None => .None,
+                                }
+                            },
+                            _ => .None,
+                        },
+                        .None => .None,
+                    }
+                } else {
+                    .None
+                };
+                match basic_hold_floor {
+                    .Some(safe_target) => {
+                        .Some(clot_engine.ResolveOutcome.Resolved {
+                            backend: clot_engine.BackendKind.PowerUI,
+                            quality: clot_engine.ResolveOutcome.quality(resolution),
+                            target: safe_target.to_u8(),
+                            trace: clot_engine.ResolveOutcome.trace(resolution),
+                        })
                     },
-                    .None => .Some(resolution),
+                    .None => match out_intent {
+                        .Some(intent) => {
+                            let adjusted = clot_engine.BackendAttemptTable.failing(
+                                state.attempts,
+                                clot_engine.BackendKind.PowerUI,
+                            )
+                            state.attempts = adjusted
+                            .Some(clot_engine.resolve_intent(
+                                state.edition,
+                                state.caps,
+                                obs,
+                                intent,
+                                adjusted,
+                            ))
+                        },
+                        .None => .Some(resolution),
+                    },
                 }
             } else {
                 .Some(resolution)
@@ -3104,6 +3139,21 @@ priv fn runtime_step_core(
                             state.active_quality = clot_engine.EnforcementQuality.None
                             state.active_target = .None
                             clear_write_tracking(mut state)
+                            if state.edition == clot_engine.Edition.Basic
+                                && state.engine.manual_pause
+                                && intent is .Hold { target: _, sailing_lower: _ }
+                            {
+                                // Basic's only backend rejected every safe Hold
+                                // target; never latch or display Paused when no
+                                // Hold write can be enforced.
+                                state.engine.manual_pause = false
+                                if state.engine.mode == clot_engine.ChargeModeState.Pause {
+                                    state.engine.mode = clot_engine.ChargeModeState.Idle
+                                }
+                                if state.last_mode == clot_engine.ChargeModeState.Pause {
+                                    state.last_mode = clot_engine.ChargeModeState.Idle
+                                }
+                            }
                         }
                     },
                     .None => {
@@ -3132,6 +3182,9 @@ priv fn runtime_step_core(
                     || event == clot_engine.EngineEvent.WillSleep
                     || (out_state == clot_engine.ChargeModeState.Pause
                         && state.engine.manual_pause),
+            .Discharge { target: _ } =>
+                out_state == clot_engine.ChargeModeState.Discharging
+                    && release_discharge,
             _ => false,
         },
         .None => false,
@@ -3179,6 +3232,25 @@ priv fn powerui_rejected_target_bit(target: i32) -> u32 {
     } else {
         0u32
     }
+}
+
+/// Nearest supported lower safe Hold target for Basic's PowerUI backend when
+/// an unsupported target (for example 82%) was rejected. PowerUI accepts
+/// 80..=100 in 5% steps, and a Hold at 80% stops charging at any SoC >= 80%.
+priv fn basic_powerui_floor_hold_target(target: i32, rejected_mask: u32) -> Option<i32> {
+    let cand = if target % 5i32 == 0i32 {
+        target - 5i32
+    } else {
+        (target / 5i32) * 5i32
+    };
+    while cand >= 80i32 {
+        let bit = powerui_rejected_target_bit(cand)
+        if bit == 0u32 || (rejected_mask & bit) == 0u32 {
+            return .Some(cand)
+        }
+        cand -= 5i32
+    }
+    .None
 }
 
 priv fn resolution_rejected_by_powerui_mask(
@@ -3339,6 +3411,77 @@ pub fn runtime_after_write(
         state.last_deferred = .Some(clot_engine.DeferredReason.UncertainWriteRecovery)
         WriteResult { ok: false, next: .None, rc }
     } else {
+        if state.edition == clot_engine.Edition.Basic
+            && write.backend == clot_engine.BackendKind.PowerUI
+            && write.intent is .Hold { target: _, sailing_lower: _ }
+        {
+            if rc == -5i32 {
+                match basic_powerui_floor_hold_target(
+                    write.target,
+                    state.powerui_rejected_targets_mask,
+                ) {
+                    .Some(safe_target) => {
+                        let hold_intent = clot_engine.ChargeIntent.Hold {
+                            target: .Some(safe_target.to_u8()),
+                            sailing_lower: .None,
+                        }
+                        state.last_write = .None
+                        state.last_write_ok = false
+                        return WriteResult {
+                            ok: false,
+                            next: .Some(PendingWrite {
+                                backend: clot_engine.BackendKind.PowerUI,
+                                backend_code: BACKEND_POWERUI,
+                                intent: hold_intent,
+                                intent_code: INTENT_HOLD,
+                                target: safe_target,
+                                sailing_lower: intent_sailing_lower(hold_intent),
+                                current_soc: write.current_soc,
+                            }),
+                            rc,
+                        }
+                    },
+                    .None => {},
+                }
+            }
+            if state.engine.manual_pause {
+                // Pause could not be enforced on Basic's only backend; never
+                // report or latch Pause/Resume while hardware keeps charging.
+                state.engine.manual_pause = false
+                if state.engine.mode == clot_engine.ChargeModeState.Pause {
+                    state.engine.mode = clot_engine.ChargeModeState.Idle
+                }
+                if state.last_mode == clot_engine.ChargeModeState.Pause {
+                    state.last_mode = clot_engine.ChargeModeState.Idle
+                }
+                let saved_limit = state.config.charge_limit.to_i32()
+                if saved_limit >= 80i32 && saved_limit <= 100i32 {
+                    let bit = powerui_rejected_target_bit(saved_limit)
+                    if (bit == 0u32
+                        || (state.powerui_rejected_targets_mask & bit) == 0u32)
+                        && write.target != saved_limit
+                    {
+                        state.last_write = .None
+                        state.last_write_ok = false
+                        return WriteResult {
+                            ok: false,
+                            next: .Some(PendingWrite {
+                                backend: clot_engine.BackendKind.PowerUI,
+                                backend_code: BACKEND_POWERUI,
+                                intent: clot_engine.ChargeIntent.Charge {
+                                    target: saved_limit.to_u8(),
+                                },
+                                intent_code: INTENT_CHARGE,
+                                target: saved_limit,
+                                sailing_lower: 0i32,
+                                current_soc: write.current_soc,
+                            }),
+                            rc,
+                        }
+                    }
+                }
+            }
+        }
         state.last_write = .None
         state.last_write_ok = false
         state.attempts = clot_engine.BackendAttemptTable.failing(state.attempts, write.backend)
