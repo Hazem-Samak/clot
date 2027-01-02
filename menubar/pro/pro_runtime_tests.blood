@@ -11242,3 +11242,196 @@ test "runtime smc to smc hold handoff failure retains both latches until recover
     assert last.intent == INTENT_CHARGE
     assert last.target == 80i32
 }
+
+test "runtime apply limit now with unknown power latches fresh thermal hold" {
+    let settings = clot_pro.pro_settings_default()
+    settings.charge_limit = 80u8
+    settings.heat_protect_enabled = true
+    settings.heat_max_temp_c = 35u8
+    settings.heat_hysteresis_s = 60u64
+    let state = test_runtime_pro(settings)
+    assert !state.engine.heat_protect_active
+    assert state.engine.heat_start_s.is_none()
+
+    runtime_apply_action(mut state, UiAction.SetLimit(90u8), 0u64)
+    assert state.settings.charge_limit == 90u8
+    let hot_unknown = test_charging_obs(100u64, 70u8)
+    hot_unknown.temp_centi_c = .Some(4000i64)
+    hot_unknown.power_known = false
+    hot_unknown.external_power = false
+    let deferred = runtime_step(mut state, hot_unknown, test_clock(100u64, 0u8, 0u16))
+    assert state.settings.charge_limit == 90u8
+    assert state.config.charge_limit == 90u8
+    assert state.engine.saved_limit == 90u8
+    assert state.engine.last_limit == 90u8
+    assert state.last_mode == clot_engine.ChargeModeState.HeatProtect
+    assert state.engine.mode == clot_engine.ChargeModeState.HeatProtect
+    assert state.engine.heat_protect_active
+    assert state.engine.heat_start_s == .Some(100u64)
+    assert state.last_deferred == .Some(clot_engine.DeferredReason.StaleObservation)
+    assert deferred.pending.is_none()
+
+    let ac_missing = test_charging_obs(110u64, 70u8)
+    ac_missing.temp_centi_c = .None
+    let resumed = runtime_step(mut state, ac_missing, test_clock(110u64, 0u8, 0u16))
+    assert state.last_mode == clot_engine.ChargeModeState.HeatProtect
+    assert state.engine.heat_protect_active
+    assert state.engine.heat_start_s == .Some(100u64)
+    assert state.pending_intent == .Some(clot_engine.ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    let .Some(hold) = resumed.pending else { assert false; return }
+    assert hold.intent == clot_engine.ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    }
+    assert hold.intent != clot_engine.ChargeIntent.Charge { target: 90u8 }
+}
+
+test "runtime calibration apply limit now with unknown power aborts and latches thermal hold" {
+    let settings = clot_pro.pro_settings_default()
+    settings.charge_limit = 80u8
+    settings.heat_protect_enabled = true
+    settings.heat_max_temp_c = 35u8
+    settings.heat_hysteresis_s = 60u64
+    let state = test_runtime_pro(settings)
+    let mock_raw = mock_state_new()
+    runtime_apply_action(mut state, UiAction.ToggleCalibration, 0u64)
+    let cool = test_charging_obs(100u64, 70u8)
+    cool.temp_centi_c = .Some(3000i64)
+    let start = runtime_step(mut state, cool, test_clock(100u64, 0u8, 0u16))
+    assert clot_engine.CalibrationState.is_active(state.engine.calibration)
+    assert state.engine.calibration.saved_limit == 80u8
+    let .Some(charge) = start.pending else { assert false; return }
+    assert charge.intent == clot_engine.ChargeIntent.Charge { target: 100u8 }
+    assert runtime_after_write(mut state, charge, 0i32).ok
+
+    state.engine.active_discharge_backend = .Some(clot_engine.BackendKind.GoldenGateSMC)
+    runtime_apply_action(mut state, UiAction.SetLimit(90u8), 0u64)
+    let hot_unknown = test_charging_obs(110u64, 70u8)
+    hot_unknown.temp_centi_c = .Some(4000i64)
+    hot_unknown.power_known = false
+    hot_unknown.external_power = false
+    let aborted = runtime_step(mut state, hot_unknown, test_clock(110u64, 0u8, 0u16))
+    assert state.engine.calibration.step == clot_engine.CalibrationStep.Aborted
+    assert state.engine.calibration.abort_reason
+        == .Some(clot_engine.CalibrationAbortReason.Heat)
+    assert state.settings.charge_limit == 90u8
+    assert state.config.charge_limit == 90u8
+    assert state.engine.saved_limit == 90u8
+    assert state.engine.last_limit == 90u8
+    assert state.last_mode == clot_engine.ChargeModeState.HeatProtect
+    assert state.engine.mode == clot_engine.ChargeModeState.HeatProtect
+    assert state.engine.heat_protect_active
+    assert state.engine.heat_start_s == .Some(110u64)
+    assert state.last_deferred == .Some(clot_engine.DeferredReason.StaleObservation)
+    assert aborted.pending.is_none()
+    assert aborted.release_discharge
+    assert state.engine.active_discharge_backend
+        == .Some(clot_engine.BackendKind.GoldenGateSMC)
+
+    provide { RecoveryExecutionOps.Mock(mock_raw) } {
+        let blocked = runtime_execute_release_if_needed(mut state)
+        assert !blocked
+    }
+    assert !runtime_has_discharge_obligation(state)
+    assert runtime_writes_allowed(state)
+
+    let ac_missing = test_charging_obs(120u64, 70u8)
+    ac_missing.temp_centi_c = .None
+    let resumed = runtime_step(mut state, ac_missing, test_clock(120u64, 0u8, 0u16))
+    assert state.last_mode == clot_engine.ChargeModeState.HeatProtect
+    assert state.engine.heat_protect_active
+    assert state.engine.heat_start_s == .Some(110u64)
+    let .Some(hold) = resumed.pending else { assert false; return }
+    assert hold.intent == clot_engine.ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    }
+    assert hold.intent != clot_engine.ChargeIntent.Charge { target: 90u8 }
+}
+
+test "preferences fallback never releases goldengate thermal hold" {
+    let settings = clot_pro.pro_settings_default()
+    settings.charge_limit = 80u8
+    settings.heat_protect_enabled = true
+    settings.heat_max_temp_c = 35u8
+    settings.heat_hysteresis_s = 60u64
+    let state = test_runtime_pro(settings)
+    let mock_raw = mock_state_new()
+
+    let hot = test_charging_obs(100u64, 70u8)
+    hot.temp_centi_c = .Some(4000i64)
+    let first = runtime_step(mut state, hot, test_clock(100u64, 0u8, 0u16))
+    assert state.last_mode == clot_engine.ChargeModeState.HeatProtect
+    let .Some(hold) = first.pending else { assert false; return }
+    assert hold.backend == clot_engine.BackendKind.GoldenGateSMC
+    assert hold.intent == clot_engine.ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    }
+    provide { RecoveryExecutionOps.Mock(mock_raw) } {
+        runtime_execute_apply_write(mut state, hold)
+    }
+    assert state.goldengate_hold_active
+    assert mock_goldengate_bfd0(mock_raw) == 70i32
+    assert mock_goldengate_hold_calls(mock_raw) == 1i32
+    assert mock_goldengate_off_calls(mock_raw) == 0i32
+
+    // GoldenGate HOLD refuses cleanly pre-mutation while GoldenGate OFF would
+    // succeed; resolution falls back to Preferences (PreferenceUnverified).
+    mock_set_goldengate_hold_rc(mock_raw, -1i32)
+    let hot2 = test_charging_obs(110u64, 69u8)
+    hot2.temp_centi_c = .Some(4000i64)
+    let second = runtime_step(mut state, hot2, test_clock(110u64, 0u8, 0u16))
+    assert state.last_mode == clot_engine.ChargeModeState.HeatProtect
+    let .Some(hold2) = second.pending else { assert false; return }
+    assert hold2.backend == clot_engine.BackendKind.GoldenGateSMC
+    let pref_probe = PendingWrite {
+        backend: clot_engine.BackendKind.Preferences,
+        backend_code: BACKEND_PREFERENCES,
+        intent: hold2.intent,
+        intent_code: hold2.intent_code,
+        target: hold2.target,
+        sailing_lower: hold2.sailing_lower,
+        current_soc: hold2.current_soc,
+    }
+    assert runtime_needs_smc_hold_handoff(state, pref_probe).is_none()
+    provide { RecoveryExecutionOps.Mock(mock_raw) } {
+        runtime_execute_apply_write(mut state, hold2)
+    }
+    assert mock_goldengate_hold_calls(mock_raw) == 2i32
+    assert mock_goldengate_off_calls(mock_raw) == 0i32
+    assert mock_goldengate_bfd0(mock_raw) == 70i32
+    assert state.goldengate_hold_active
+    assert state.last_write_ok
+    let .Some(pref_last) = state.last_write else { assert false; return }
+    assert pref_last.backend == BACKEND_PREFERENCES
+    assert pref_last.intent == INTENT_HOLD
+
+    // Verified cooldown resumes charging on PowerUI, a qualifying readback
+    // backend, which may then release the established GoldenGate hold.
+    let cool = test_charging_obs(170u64, 75u8)
+    cool.temp_centi_c = .Some(3300i64)
+    let third = runtime_step(mut state, cool, test_clock(170u64, 0u8, 0u16))
+    assert state.last_mode == clot_engine.ChargeModeState.Charging
+    let .Some(charge) = third.pending else { assert false; return }
+    assert charge.backend == clot_engine.BackendKind.PowerUI
+    assert charge.intent == clot_engine.ChargeIntent.Charge { target: 80u8 }
+    assert runtime_needs_smc_hold_handoff(state, charge)
+        == .Some(clot_engine.BackendKind.GoldenGateSMC)
+    provide { RecoveryExecutionOps.Mock(mock_raw) } {
+        runtime_execute_apply_write(mut state, charge)
+    }
+    assert mock_powerui_apply_calls(mock_raw) == 1i32
+    assert mock_powerui_target(mock_raw) == 80i32
+    assert mock_goldengate_off_calls(mock_raw) == 1i32
+    assert mock_goldengate_bfd0(mock_raw) == 100i32
+    assert !state.goldengate_hold_active
+    assert state.last_write_ok
+    let .Some(final_write) = state.last_write else { assert false; return }
+    assert final_write.backend == BACKEND_POWERUI
+    assert final_write.intent == INTENT_CHARGE
+    assert final_write.target == 80i32
+}

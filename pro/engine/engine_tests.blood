@@ -1423,7 +1423,9 @@ test "helper missing defers below 80 but falls back to powerui in 80 to 100" {
     )
     assert deferred.deferred_reason == .Some(DeferredReason.HelperNotInitialized)
     assert deferred.intent == .None
-    assert deferred.state == ChargeModeState.Idle
+    // The fresh hot reading latches HeatProtect before helper resolution.
+    assert deferred.state == ChargeModeState.HeatProtect
+    assert deferred.engine.heat_protect_active
     assert deferred.resolution.is_some()
     match deferred.resolution.clone() {
         .Some(ResolveOutcome.NoBackendAvailable { intent: _, trace: _ }) => {},
@@ -4059,4 +4061,111 @@ test "unknown power first hot reading latches thermal hold across AC reobservati
         sailing_lower: .None,
     })
     assert resumed.intent != .Some(ChargeIntent.Charge { target: 80u8 })
+}
+
+test "apply limit now with unknown power latches fresh thermal hold before deferring" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+    cfg.heat_protect_enabled = true
+    cfg.max_temp_centi_c = 3500i64
+    cfg.heat_hysteresis_s = 60u64
+    let state = EngineState.authorized(cfg)
+    assert !state.heat_protect_active
+    assert state.heat_start_s.is_none()
+
+    let hot_unknown = obs_at(100u64, 70u8)
+    hot_unknown.temp_centi_c = .Some(4000i64)
+    hot_unknown.power_known = false
+    hot_unknown.external_power = false
+    let outcome = step_event(
+        state,
+        cfg,
+        hot_unknown,
+        caps,
+        EngineEvent.ApplyLimitNow(90u8),
+    )
+    assert outcome.config.charge_limit == 90u8
+    assert outcome.engine.saved_limit == 90u8
+    assert outcome.engine.last_limit == 90u8
+    assert outcome.state == ChargeModeState.HeatProtect
+    assert outcome.engine.mode == ChargeModeState.HeatProtect
+    assert outcome.engine.heat_protect_active
+    assert outcome.engine.heat_start_s == .Some(100u64)
+    assert outcome.intent.is_none()
+    assert outcome.deferred_reason == .Some(DeferredReason.StaleObservation)
+
+    let ac_missing = obs_at(110u64, 70u8)
+    ac_missing.temp_centi_c = .None
+    let resumed = step_obs(outcome.engine.clone(), outcome.config, ac_missing, caps)
+    assert resumed.state == ChargeModeState.HeatProtect
+    assert resumed.engine.mode == ChargeModeState.HeatProtect
+    assert resumed.engine.heat_protect_active
+    assert resumed.engine.heat_start_s == .Some(100u64)
+    assert resumed.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert resumed.intent != .Some(ChargeIntent.Charge { target: 90u8 })
+}
+
+test "apply limit now during calibration with unknown power aborts heat and keeps release" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+    cfg.heat_protect_enabled = true
+    cfg.max_temp_centi_c = 3500i64
+    cfg.heat_hysteresis_s = 60u64
+    let started = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        obs_at(100u64, 70u8),
+        caps,
+        EngineEvent.StartCalibration,
+    )
+    assert CalibrationState.is_active(started.engine.calibration)
+    assert started.engine.calibration.saved_limit == 80u8
+    assert !started.engine.heat_protect_active
+    assert started.engine.heat_start_s.is_none()
+    started.engine.active_discharge_backend = .Some(BackendKind.GoldenGateSMC)
+
+    let hot_unknown = obs_at(110u64, 70u8)
+    hot_unknown.temp_centi_c = .Some(4000i64)
+    hot_unknown.power_known = false
+    hot_unknown.external_power = false
+    let aborted = step_event(
+        started.engine.clone(),
+        started.config,
+        hot_unknown,
+        caps,
+        EngineEvent.ApplyLimitNow(90u8),
+    )
+    assert aborted.engine.calibration.step == CalibrationStep.Aborted
+    assert aborted.engine.calibration.abort_reason == .Some(CalibrationAbortReason.Heat)
+    assert aborted.config.charge_limit == 90u8
+    assert aborted.engine.saved_limit == 90u8
+    assert aborted.engine.last_limit == 90u8
+    assert !aborted.engine.needs_limit_restore
+    assert aborted.state == ChargeModeState.HeatProtect
+    assert aborted.engine.mode == ChargeModeState.HeatProtect
+    assert aborted.engine.heat_protect_active
+    assert aborted.engine.heat_start_s == .Some(110u64)
+    assert aborted.intent.is_none()
+    assert aborted.deferred_reason == .Some(DeferredReason.StaleObservation)
+    assert aborted.release_discharge == true
+    assert aborted.release_discharge_backend == .Some(BackendKind.GoldenGateSMC)
+    assert aborted.engine.active_discharge_backend
+        == .Some(BackendKind.GoldenGateSMC)
+
+    let ac_missing = obs_at(120u64, 70u8)
+    ac_missing.temp_centi_c = .None
+    let resumed = step_obs(aborted.engine.clone(), aborted.config, ac_missing, caps)
+    assert resumed.state == ChargeModeState.HeatProtect
+    assert resumed.engine.heat_protect_active
+    assert resumed.engine.heat_start_s == .Some(110u64)
+    assert resumed.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert resumed.intent != .Some(ChargeIntent.Charge { target: 90u8 })
 }

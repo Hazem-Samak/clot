@@ -1061,6 +1061,47 @@ pub fn engine_step(
         next.needs_limit_restore = true
     }
 
+    // Explicit limit application must never bypass an active thermal hold or
+    // calibration heat abort: latch HeatProtect before any early return so a
+    // later known-AC observation with a missing temperature cannot forget the
+    // thermal event.
+    if !obs.stale
+        && !obs.asleep
+        && cfg.heat_protect_enabled
+        && (!obs.power_known || obs.external_power)
+        && thermal_hold_active_now(next, cfg, obs)
+    {
+        if CalibrationState.is_active(next.calibration) {
+            let aborted = calibration_abort(next.calibration, CalibrationAbortReason.Heat)
+            next.calibration = aborted.state
+            if apply_limit_target.is_none() && aborted.restored_limit is .Some(restored) {
+                let (restored_effective, restored_clamped) = effective_limit_with_policy(
+                    restored,
+                    cfg.edition,
+                    cfg.allow_below_80,
+                    caps,
+                )
+                cfg.charge_limit = restored_effective
+                next.last_limit = restored_effective
+                limit_clamped = limit_clamped || restored_clamped
+                next.needs_limit_restore = false
+                forced_restore = .Some(restored_effective)
+            } else if apply_limit_target is .Some(applied) {
+                // Preserve the user's newly applied limit over calibration's
+                // saved-limit restore target.
+                cfg.charge_limit = applied
+                next.saved_limit = applied
+                next.last_limit = applied
+                next.needs_limit_restore = false
+            }
+        }
+        next.mode = ChargeModeState.HeatProtect
+        next.heat_protect_active = true
+        if next.heat_start_s.is_none() {
+            next.heat_start_s = .Some(obs.now_s)
+        }
+    }
+
     // Explicit on-battery limit application: emits a targeted charge write
     // once while staying Idle so the preference is applied immediately. On AC
     // the limit update falls through to the normal safety-priority path.

@@ -2118,6 +2118,11 @@ pub fn runtime_needs_smc_hold_handoff(
     if state.edition != clot_engine.Edition.Pro {
         return .None
     }
+    // Preference writes are unverified (alert-only) and must never release an
+    // established hardware SMC hold.
+    if write.backend == clot_engine.BackendKind.Preferences {
+        return .None
+    }
     // A PowerUI Hold owns its own limit and must not run while an SMC hold or
     // restrictive GoldenGate bfD0/bfE0 cap remains asserted.
     let resume_intent = match write.intent {
@@ -2531,12 +2536,16 @@ pub fn runtime_execute_apply_write(
             .Off => true,
             _ => false,
         }
+        // Unverified Preferences writes are alert-only and must never release
+        // an established hardware SMC hold while the battery may still be hot.
         let handoff_gg = state.edition == clot_engine.Edition.Pro
             && is_handoff_intent
+            && current.backend != clot_engine.BackendKind.Preferences
             && state.goldengate_hold_active
             && current.backend != clot_engine.BackendKind.GoldenGateSMC
         let handoff_tahoe = state.edition == clot_engine.Edition.Pro
             && is_handoff_intent
+            && current.backend != clot_engine.BackendKind.Preferences
             && state.tahoe_hold_active
             && current.backend != clot_engine.BackendKind.TahoeSMC
         // Write-ahead marker preflight: refuse the mutation unless this
