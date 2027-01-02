@@ -235,6 +235,15 @@ int32_t clot_pro_recovery_mark(void);
 // clear that finds the marker missing (preliminary or under-lock ENOENT) also
 // returns CLOT_PRO_STORAGE_ERR_ROLLBACK_LOST (-12), never 0, so a repeated
 // acknowledgment cannot clear suspension before republication succeeds.
+// While this process owns .discharge.lock, the same .storage.lock critical
+// section revalidates immediately before unlinking recovery.pending that the
+// named .discharge.lock still matches the retained descriptor and that
+// recovery.discharge.pending still exists, is valid, and matches the exact
+// identity this process last adopted or established; an owned obligation
+// marker that is missing, invalid, replaced, or unobserved (or a replaced
+// .discharge.lock) fails closed with CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION
+// (-31) without unlinking recovery.pending, and an inconclusive metadata
+// lookup failure fails closed with -9 while preserving the live flock.
 // Existing-marker mark/clear durability paths require both the marker's file
 // fsync and the parent-directory fsync to verify. Missing app folder/marker
 // returns 0 idempotently (unless local rollback loss is latched); any unsafe

@@ -2131,6 +2131,36 @@ priv fn pro_handle_ui_action(action: i32, a: i32, b: i32, c: i32) needs { PopSys
         }
         let clear_rc = PopSys.recovery_clear()
         if clear_rc != 0i32 {
+            if clear_rc == -31i32 {
+                // The owned discharge obligation marker vanished or changed
+                // before recovery.pending could be cleared. Retain the
+                // in-memory obligation, require republication, and immediately
+                // retry restoring the discharge marker while keeping recovery
+                // suspension latched and writes paused.
+                if adopted_discharge {
+                    rt_adopt_discharge_obligation(raw)
+                }
+                rt_note_discharge_marker_unverified(raw)
+                pro_sync_recovery_marker(raw)
+                if rt_can_attempt_recovery_clear(raw) {
+                    PopSys.ui_set_service_feedback(
+                        PRO_FEEDBACK_RECOVERY,
+                        0i32,
+                        c"Discharge recovery marker restored — recheck Battery Settings before resuming",
+                    )
+                } else {
+                    PopSys.ui_set_service_feedback(
+                        PRO_FEEDBACK_RECOVERY,
+                        0i32,
+                        c"Could not restore discharge recovery marker — charging writes remain paused",
+                    )
+                }
+                let current = read_platform(p_ptr)
+                let telemetry = pro_read_telemetry(current.state.reading, current.state.stale)
+                pro_refresh_status_item(p_ptr)
+                pro_push_ui(raw, telemetry)
+                return
+            }
             if clear_rc == -30i32 {
                 PopSys.ui_set_service_feedback(
                     PRO_FEEDBACK_RECOVERY,

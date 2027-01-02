@@ -103,6 +103,28 @@ static void multi_stage_lock_hook(int32_t stage) {
     }
 }
 
+// Mutate the discharge obligation marker at clear's stage-5 hook (after
+// .control.lock acquisition, before .storage.lock) to reproduce an external
+// removal or replacement between adopt() and recovery_clear().
+static char g_stage5_discharge_path[PATH_MAX];
+static bool g_stage5_discharge_replace = false;
+
+static void mutate_discharge_stage5_hook(int32_t stage) {
+    if (stage == 5 && g_stage5_discharge_path[0] != '\0') {
+        (void)unlink(g_stage5_discharge_path);
+        if (g_stage5_discharge_replace) {
+            int fd = open(g_stage5_discharge_path,
+                          O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
+                          0600);
+            if (fd >= 0) {
+                (void)fchmod(fd, 0600);
+                (void)fsync(fd);
+                (void)close(fd);
+            }
+        }
+    }
+}
+
 // Arm a one-shot directory-identity fstat failure at the exact rollback
 // recreation boundary (stage 6 runs inside storage_marker_restore_named()
 // immediately before openat) so storage_marker_valid() fails right after the
@@ -5052,10 +5074,15 @@ static void test_end_tx_retains_missing_or_replaced_discharge(const char *root) 
     int32_t mark_rc = probe_child_discharge(app, false);
     CHECK(mark_rc == CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION && mark_rc == -31,
           "missing-obligation end_tx keeps .discharge.lock held");
-    CHECK(clot_pro_recovery_clear() == 0,
-          "cleanup clears retained recovery.pending after missing obligation");
+    CHECK(clot_pro_recovery_clear() ==
+              CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION,
+          "clear refuses while owned discharge obligation marker is missing");
+    CHECK(clot_pro_recovery_is_pending() == 1,
+          "recovery.pending retained while owned discharge marker missing");
     CHECK(clot_pro_recovery_discharge_clear() == 0,
           "cleanup releases retained .discharge.lock with marker absent");
+    CHECK(clot_pro_recovery_clear() == 0,
+          "cleanup clears retained recovery.pending after lock release");
 
     // Finding 3 subcase B: replaced discharge marker between DISCHARGE_NEW and
     // end_tx(1, 0) returns -31 and preserves both recovery.pending and D2.
@@ -5480,6 +5507,196 @@ static void test_replaced_tx_locks_fail_closed_in_end_tx_and_clear(
           "replaced tx locks test leaves no markers");
 }
 
+static void test_owned_discharge_missing_or_replaced_blocks_recovery_clear(
+    const char *root) {
+    // Finding 1: after adopt() (which records the exact validated discharge
+    // obligation identity), an external removal or replacement of
+    // recovery.discharge.pending between adopt() and recovery_clear()'s
+    // .storage.lock critical section must refuse acknowledgment with -31 and
+    // preserve recovery.pending for restart recovery.
+    const char *names[2] = { "clearownedmissing", "clearownedreplaced" };
+    for (int variant = 0; variant < 2; variant++) {
+        char app[PATH_MAX];
+        CHECK(join_path(app, sizeof(app), root, names[variant]),
+              "join clearowned app");
+        clot_pro_storage_set_test_dir(app);
+        char marker[PATH_MAX];
+        char discharge[PATH_MAX];
+        CHECK(join_path(marker, sizeof(marker), app, "recovery.pending"),
+              "join clearowned marker");
+        CHECK(join_path(discharge, sizeof(discharge), app,
+                        "recovery.discharge.pending"),
+              "join clearowned discharge");
+
+        int32_t provisional = -1;
+        CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_DISCHARGE_NEW,
+                                         &provisional) == 0 &&
+              provisional == 1,
+              "clearowned NEW tx creates both markers");
+        CHECK(clot_pro_recovery_end_tx(0, 0) == 0,
+              "clearowned retain-only end_tx keeps both markers");
+        struct stat marker_before;
+        CHECK(lstat(marker, &marker_before) == 0 &&
+              S_ISREG(marker_before.st_mode),
+              "clearowned initial recovery.pending present");
+        struct stat discharge_before;
+        CHECK(lstat(discharge, &discharge_before) == 0 &&
+              S_ISREG(discharge_before.st_mode),
+              "clearowned initial discharge marker present");
+
+        // Simulate restart: drop the process-lifetime lock and observations
+        // while leaving both durable markers on disk.
+        clot_pro_storage_set_test_dir(app);
+        CHECK(clot_pro_recovery_discharge_adopt() ==
+                  CLOT_PRO_DISCHARGE_ABANDONED,
+              "clearowned adopt returns ABANDONED after restart");
+        CHECK(clot_pro_recovery_state() == 1,
+              "clearowned state observes recovery.pending");
+
+        g_stage5_discharge_replace = (variant == 1);
+        snprintf(g_stage5_discharge_path, sizeof(g_stage5_discharge_path),
+                 "%s", discharge);
+        clot_pro_storage_set_test_lock_hook(mutate_discharge_stage5_hook);
+        int32_t clear_rc = clot_pro_recovery_clear();
+        clot_pro_storage_set_test_lock_hook(NULL);
+        g_stage5_discharge_path[0] = '\0';
+        g_stage5_discharge_replace = false;
+        CHECK(clear_rc == CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION &&
+              clear_rc == -31,
+              "clear refuses with -31 when owned discharge marker vanishes at stage 5");
+        struct stat marker_after;
+        CHECK(lstat(marker, &marker_after) == 0 &&
+              marker_after.st_dev == marker_before.st_dev &&
+              marker_after.st_ino == marker_before.st_ino,
+              "recovery.pending preserved with exact identity after -31 clear");
+        if (variant == 1) {
+            struct stat replacement;
+            CHECK(lstat(discharge, &replacement) == 0 &&
+                  replacement.st_dev == discharge_before.st_dev &&
+                  replacement.st_ino != discharge_before.st_ino,
+                  "external replacement discharge marker preserved after -31 clear");
+        } else {
+            struct stat removed;
+            CHECK(lstat(discharge, &removed) != 0 && errno == ENOENT,
+                  "removed discharge marker stays absent after -31 clear");
+        }
+
+        // Simulate restart and confirm recovery.pending is still visible to a
+        // fresh process (child) after the refused acknowledgment.
+        clot_pro_storage_set_test_dir(app);
+        int results[2];
+        CHECK(pipe(results) == 0, "create clearowned restart pipe");
+        pid_t pid = fork();
+        CHECK(pid >= 0, "fork clearowned restart child");
+        if (pid == 0) {
+            (void)close(results[0]);
+            clot_pro_storage_set_test_dir(app);
+            int32_t observed = clot_pro_recovery_state();
+            ssize_t wrote = write(results[1], &observed, sizeof(observed));
+            (void)wrote;
+            (void)close(results[1]);
+            _exit(0);
+        }
+        (void)close(results[1]);
+        int32_t observed = -1;
+        ssize_t got = read(results[0], &observed, sizeof(observed));
+        (void)got;
+        (void)close(results[0]);
+        int status = 0;
+        CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
+              WEXITSTATUS(status) == 0 && got == (ssize_t)sizeof(observed),
+              "clearowned restart child exited cleanly");
+        CHECK(observed == 1,
+              "restarted process still observes recovery.pending after -31 clear");
+
+        // Cleanup remaining markers with the restarted (lock-free) state.
+        CHECK(clot_pro_recovery_discharge_clear() == 0,
+              "cleanup clears discharge marker after refused clear");
+        CHECK(clot_pro_recovery_state() == 1,
+              "cleanup observes remaining recovery.pending");
+        CHECK(clot_pro_recovery_clear() == 0,
+              "cleanup clears recovery.pending after obligation check removed");
+    }
+}
+
+static void test_transient_lock_metadata_failure_preserves_discharge_lock(
+    const char *root) {
+    // Finding 2: transient metadata failures while validating the retained
+    // .discharge.lock must fail closed without releasing the live kernel
+    // flock, so a concurrent process still classifies this process as the
+    // live foreign owner until the obligation is legitimately released.
+    char app[PATH_MAX];
+    CHECK(join_path(app, sizeof(app), root, "transientlockfstat"),
+          "join transientlockfstat");
+    clot_pro_storage_set_test_dir(app);
+    int32_t provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_DISCHARGE_NEW,
+                                     &provisional) == 0 &&
+          provisional == 1,
+          "transient fstat NEW tx begins");
+    CHECK(clot_pro_recovery_end_tx(1, 0) == 0,
+          "transient fstat NEW tx retains discharge lock");
+    CHECK(clot_pro_recovery_is_pending() == 0 &&
+          clot_pro_recovery_discharge_is_pending() == 1,
+          "transient fstat obligation marker retained");
+
+    clot_pro_storage_set_test_fail_dir_fstat(1);
+    int32_t mark_rc = clot_pro_recovery_discharge_mark();
+    CHECK(mark_rc != 0 && mark_rc < 0,
+          "discharge_mark fails closed on transient dir fstat failure");
+
+    clot_pro_storage_set_test_fail_dir_fstat(1);
+    int32_t state_rc = clot_pro_recovery_discharge_state();
+    CHECK(state_rc == CLOT_PRO_DISCHARGE_ERROR,
+          "discharge_state returns ERROR on transient dir fstat failure");
+
+    clot_pro_storage_set_test_fail_dir_fstat(1);
+    int32_t adopt_rc = clot_pro_recovery_discharge_adopt();
+    CHECK(adopt_rc == CLOT_PRO_DISCHARGE_ERROR,
+          "discharge_adopt returns ERROR on transient dir fstat failure");
+
+    int results[2];
+    CHECK(pipe(results) == 0, "create transient fstat foreign pipe");
+    pid_t pid = fork();
+    CHECK(pid >= 0, "fork transient fstat foreign process");
+    if (pid == 0) {
+        (void)close(results[0]);
+        clot_pro_storage_set_test_dir(app);
+        int32_t child_state = clot_pro_recovery_discharge_state();
+        int32_t child_adopt = clot_pro_recovery_discharge_adopt();
+        int32_t outcome[2] = { child_state, child_adopt };
+        ssize_t wrote = write(results[1], outcome, sizeof(outcome));
+        (void)wrote;
+        (void)close(results[1]);
+        _exit(0);
+    }
+    (void)close(results[1]);
+    int32_t outcome[2] = { -99, -99 };
+    ssize_t got = read(results[0], outcome, sizeof(outcome));
+    (void)got;
+    (void)close(results[0]);
+    int status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
+          WEXITSTATUS(status) == 0 && got == (ssize_t)sizeof(outcome),
+          "transient fstat foreign child exited cleanly");
+    CHECK(outcome[0] == CLOT_PRO_DISCHARGE_LIVE_FOREIGN &&
+          outcome[1] == CLOT_PRO_DISCHARGE_LIVE_FOREIGN,
+          "foreign process still classifies live owner after transient metadata failure");
+
+    provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_DISCHARGE_RELEASE,
+                                     &provisional) == 0 &&
+          provisional == 0,
+          "transient fstat owner starts release transaction");
+    CHECK(clot_pro_recovery_discharge_clear() == 0,
+          "transient fstat owner clears discharge marker");
+    CHECK(clot_pro_recovery_end_tx(1, 0) == 0,
+          "transient fstat owner completes clean release");
+    CHECK(clot_pro_recovery_is_pending() == 0 &&
+          clot_pro_recovery_discharge_is_pending() == 0,
+          "transient fstat release leaves no markers");
+}
+
 int main(void) {
     @autoreleasepool {
         const char *tmp = getenv("TMPDIR");
@@ -5537,6 +5754,8 @@ int main(void) {
         test_end_tx_revalidates_pending_after_provisional_retire(root);
         test_discharge_lock_replacement_split_brain(root);
         test_replaced_tx_locks_fail_closed_in_end_tx_and_clear(root);
+        test_owned_discharge_missing_or_replaced_blocks_recovery_clear(root);
+        test_transient_lock_metadata_failure_preserves_discharge_lock(root);
         test_malformed_discharge_marker_adopt_fails_closed(root);
         test_storage_lock_hardening(root);
         test_history_existing_concurrent_race(root);
