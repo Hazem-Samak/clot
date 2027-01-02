@@ -1135,7 +1135,8 @@ pub struct RuntimeState {
     pub terminated: bool,
     pub woke_from_sleep: bool,
     pub release_discharge_pending: bool,
-    pub active_smc_hold_backend: Option<clot_engine.BackendKind>,
+    pub goldengate_hold_active: bool,
+    pub tahoe_hold_active: bool,
     pub failsafe_release_attempted: bool,
     pub settings_dirty: bool,
     pub schedules_dirty: bool,
@@ -1234,7 +1235,8 @@ pub fn runtime_new(
         terminated: false,
         woke_from_sleep: false,
         release_discharge_pending: false,
-        active_smc_hold_backend: .None,
+        goldengate_hold_active: false,
+        tahoe_hold_active: false,
         failsafe_release_attempted: false,
         settings_dirty: false,
         schedules_dirty: false,
@@ -2127,16 +2129,17 @@ pub fn runtime_needs_smc_hold_handoff(
     if !resume_intent {
         return .None
     }
-    match state.active_smc_hold_backend {
-        .Some(hold_backend) => {
-            if hold_backend != write.backend {
-                .Some(hold_backend)
-            } else {
-                .None
-            }
-        },
-        .None => .None,
+    if state.goldengate_hold_active
+        && write.backend != clot_engine.BackendKind.GoldenGateSMC
+    {
+        return .Some(clot_engine.BackendKind.GoldenGateSMC)
     }
+    if state.tahoe_hold_active
+        && write.backend != clot_engine.BackendKind.TahoeSMC
+    {
+        return .Some(clot_engine.BackendKind.TahoeSMC)
+    }
+    .None
 }
 
 pub fn runtime_begin_write(
@@ -2465,7 +2468,11 @@ priv fn runtime_execute_release_smc_hold(
     if rc >= 0i32 {
         let end_rc = RecoveryExecutionOps.recovery_end_tx(1i32, 0i32)
         if end_rc == 0i32 {
-            state.active_smc_hold_backend = .None
+            if hold_backend == clot_engine.BackendKind.GoldenGateSMC {
+                state.goldengate_hold_active = false
+            } else if hold_backend == clot_engine.BackendKind.TahoeSMC {
+                state.tahoe_hold_active = false
+            }
             return true
         }
         // The transaction did not verify closure: keep the hold obligation
@@ -2515,7 +2522,23 @@ pub fn runtime_execute_apply_write(
         // Apply-then-release handoff: attempt the new backend's write first.
         // A rejected or failed write must leave the existing SMC hold untouched
         // so fallback proceeds with zero window of dropped thermal protection.
-        let handoff_backend = runtime_needs_smc_hold_handoff(state, current)
+        // Track each OTHER SMC backend independently so a GoldenGate->Tahoe
+        // fallback cannot lose the newly asserted Tahoe hold when GoldenGate
+        // is released.
+        let is_handoff_intent = match current.intent {
+            .Charge { target: _ } => true,
+            .Hold { target: _, sailing_lower: _ } => true,
+            .Off => true,
+            _ => false,
+        }
+        let handoff_gg = state.edition == clot_engine.Edition.Pro
+            && is_handoff_intent
+            && state.goldengate_hold_active
+            && current.backend != clot_engine.BackendKind.GoldenGateSMC
+        let handoff_tahoe = state.edition == clot_engine.Edition.Pro
+            && is_handoff_intent
+            && state.tahoe_hold_active
+            && current.backend != clot_engine.BackendKind.TahoeSMC
         // Write-ahead marker preflight: refuse the mutation unless this
         // transaction owns durable recovery.pending (and, for Pro SMC discharge
         // writes, either creates or preserves recovery.discharge.pending).
@@ -2593,19 +2616,34 @@ pub fn runtime_execute_apply_write(
             }
             break
         }
-        // Only a confirmed, cleanly closed write may release the previous
-        // SMC hold. If the release fails, keep the hold obligation intact and
-        // clear write tracking so the recovery latch forces a retry.
+        // Only a confirmed, cleanly closed write may release other SMC holds.
+        // If either release fails, keep every remaining hold obligation intact
+        // and clear write tracking so the recovery latch forces a retry.
         if rc >= 0i32
-            && handoff_backend is .Some(hold_backend)
+            && (handoff_gg || handoff_tahoe)
             && runtime_writes_allowed(state)
             && !runtime_recovery_latched(state)
         {
-            if !runtime_execute_release_smc_hold(
-                mut state,
-                hold_backend,
-                current.current_soc,
-            ) {
+            if handoff_gg
+                && !runtime_execute_release_smc_hold(
+                    mut state,
+                    clot_engine.BackendKind.GoldenGateSMC,
+                    current.current_soc,
+                )
+            {
+                state.last_write = .None
+                state.last_write_ok = false
+                break
+            }
+            if handoff_tahoe
+                && runtime_writes_allowed(state)
+                && !runtime_recovery_latched(state)
+                && !runtime_execute_release_smc_hold(
+                    mut state,
+                    clot_engine.BackendKind.TahoeSMC,
+                    current.current_soc,
+                )
+            {
                 state.last_write = .None
                 state.last_write_ok = false
                 break
@@ -3078,7 +3116,17 @@ priv fn runtime_step_core(
             clear_write_tracking(mut state)
         },
     }
+    let is_safety_hold_follow_up = match pending {
+        .Some(write) => match write.intent {
+            .Hold { target: _, sailing_lower: _ } =>
+                out_state == clot_engine.ChargeModeState.HeatProtect
+                    || event == clot_engine.EngineEvent.WillSleep,
+            _ => false,
+        },
+        .None => false,
+    }
     let release_can_precede_follow_up = runtime_writes_allowed(state)
+        || (runtime_control_unlocked(state) && is_safety_hold_follow_up)
     state.release_discharge_pending = state.release_discharge_pending || release_discharge
     if runtime_recovery_latched(state)
         || (state.release_discharge_pending && !release_can_precede_follow_up)
@@ -3184,22 +3232,20 @@ pub fn runtime_after_write(
                     // clear, and GoldenGate discharge sets bfE0=target without
                     // release_discharge() resetting bfE0=0; track both for
                     // cross-backend handoff.
-                    if write.backend == clot_engine.BackendKind.TahoeSMC
-                        && state.caps.macos_major < 27u32
-                    {
-                        state.active_smc_hold_backend =
-                            .Some(clot_engine.BackendKind.TahoeSMC)
-                    } else if write.backend == clot_engine.BackendKind.GoldenGateSMC {
-                        state.active_smc_hold_backend =
-                            .Some(clot_engine.BackendKind.GoldenGateSMC)
+                    if write.backend == clot_engine.BackendKind.TahoeSMC {
+                        if state.caps.macos_major < 27u32 {
+                            state.tahoe_hold_active = true
+                        }
+                    } else {
+                        state.goldengate_hold_active = true
                     }
                 }
             },
             .Hold { target: _, sailing_lower: _ } => {
-                if write.backend == clot_engine.BackendKind.GoldenGateSMC
-                    || write.backend == clot_engine.BackendKind.TahoeSMC
-                {
-                    state.active_smc_hold_backend = .Some(write.backend)
+                if write.backend == clot_engine.BackendKind.GoldenGateSMC {
+                    state.goldengate_hold_active = true
+                } else if write.backend == clot_engine.BackendKind.TahoeSMC {
+                    state.tahoe_hold_active = true
                 }
             },
             .Charge { target } => {
@@ -3209,26 +3255,21 @@ pub fn runtime_after_write(
                     // is a real hardware cap that must be cleared through INTENT_OFF
                     // (bfD0=100, bfE0=0) before another backend takes over.
                     if target < 100u8 || write.sailing_lower > 0i32 {
-                        state.active_smc_hold_backend =
-                            .Some(clot_engine.BackendKind.GoldenGateSMC)
-                    } else if state.active_smc_hold_backend
-                        == .Some(clot_engine.BackendKind.GoldenGateSMC)
-                    {
-                        state.active_smc_hold_backend = .None
+                        state.goldengate_hold_active = true
+                    } else {
+                        state.goldengate_hold_active = false
                     }
                 } else if write.backend == clot_engine.BackendKind.TahoeSMC {
                     // Tahoe CHARGE writes CH0B/CH0C/CHTE=0 and clears its own
                     // charge-inhibit hold obligation.
-                    if state.active_smc_hold_backend
-                        == .Some(clot_engine.BackendKind.TahoeSMC)
-                    {
-                        state.active_smc_hold_backend = .None
-                    }
+                    state.tahoe_hold_active = false
                 }
             },
             .Off => {
-                if state.active_smc_hold_backend == .Some(write.backend) {
-                    state.active_smc_hold_backend = .None
+                if write.backend == clot_engine.BackendKind.GoldenGateSMC {
+                    state.goldengate_hold_active = false
+                } else if write.backend == clot_engine.BackendKind.TahoeSMC {
+                    state.tahoe_hold_active = false
                 }
             },
             _ => {},
@@ -3255,29 +3296,26 @@ pub fn runtime_after_write(
                     state.engine.uncertain_discharge_backend = .Some(write.backend)
                     state.release_discharge_pending = true
                 }
-                if write.backend == clot_engine.BackendKind.TahoeSMC
-                    && state.caps.macos_major < 27u32
-                {
-                    state.active_smc_hold_backend =
-                        .Some(clot_engine.BackendKind.TahoeSMC)
+                if write.backend == clot_engine.BackendKind.TahoeSMC {
+                    if state.caps.macos_major < 27u32 {
+                        state.tahoe_hold_active = true
+                    }
                 } else if write.backend == clot_engine.BackendKind.GoldenGateSMC {
-                    state.active_smc_hold_backend =
-                        .Some(clot_engine.BackendKind.GoldenGateSMC)
+                    state.goldengate_hold_active = true
                 }
             },
             .Hold { target: _, sailing_lower: _ } => {
-                if write.backend == clot_engine.BackendKind.GoldenGateSMC
-                    || write.backend == clot_engine.BackendKind.TahoeSMC
-                {
-                    state.active_smc_hold_backend = .Some(write.backend)
+                if write.backend == clot_engine.BackendKind.GoldenGateSMC {
+                    state.goldengate_hold_active = true
+                } else if write.backend == clot_engine.BackendKind.TahoeSMC {
+                    state.tahoe_hold_active = true
                 }
             },
             .Charge { target } => {
                 if write.backend == clot_engine.BackendKind.GoldenGateSMC
                     && (target < 100u8 || write.sailing_lower > 0i32)
                 {
-                    state.active_smc_hold_backend =
-                        .Some(clot_engine.BackendKind.GoldenGateSMC)
+                    state.goldengate_hold_active = true
                 }
             },
             _ => {},

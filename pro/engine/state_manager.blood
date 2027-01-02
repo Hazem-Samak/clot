@@ -1197,10 +1197,10 @@ pub fn engine_step(
     if CalibrationState.is_active(next.calibration) {
         if thermal_hold_active_now(next, cfg, obs) {
             // A thermal latch carried into calibration (including a missing or
-            // pre-hysteresis cool reading) must abort calibration cleanly and
-            // fall through so the thermal gate asserts HeatProtect + Hold.
-            let was_thermal_latched = next.mode == ChargeModeState.HeatProtect
-                || next.heat_protect_active
+            // pre-hysteresis cool reading), or a fresh hot reading during
+            // calibration, must abort calibration cleanly and always latch
+            // HeatProtect so a subsequent unknown-power step can never forget
+            // the thermal event.
             let aborted = calibration_abort(next.calibration, CalibrationAbortReason.Heat)
             next.calibration = aborted.state
             if aborted.restored_limit is .Some(restored) {
@@ -1216,9 +1216,10 @@ pub fn engine_step(
                 next.needs_limit_restore = false
                 forced_restore = .Some(restored_effective)
             }
-            next.mode = ChargeModeState.Pause
-            if was_thermal_latched {
-                next.heat_protect_active = true
+            next.mode = ChargeModeState.HeatProtect
+            next.heat_protect_active = true
+            if next.heat_start_s.is_none() {
+                next.heat_start_s = .Some(obs.now_s)
             }
         } else {
             let cal_input = CalibrationInput {
@@ -1414,6 +1415,19 @@ pub fn engine_step(
     // controls. Preserve any discharge-release safety obligation first, then
     // defer ordinary writes until the power source is known.
     if !obs.power_known {
+        // A fresh hot reading while the power source is unknown must latch
+        // thermal protection now; otherwise a later known-AC observation with
+        // a missing temperature could forget the event and resume charging.
+        if !obs.stale
+            && cfg.heat_protect_enabled
+            && thermal_hold_active_now(next, cfg, obs)
+        {
+            next.mode = ChargeModeState.HeatProtect
+            next.heat_protect_active = true
+            if next.heat_start_s.is_none() {
+                next.heat_start_s = .Some(obs.now_s)
+            }
+        }
         let release_backend = effective_discharge_recovery(next)
         if next.writes_suspended_uncertain {
             let outcome = outcome_from(

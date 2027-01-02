@@ -3980,3 +3980,83 @@ test "will sleep unknown power preserves heat latch while releasing discharge" {
     assert asleep.engine.heat_protect_active
     assert asleep.engine.heat_start_s == .Some(5u64)
 }
+
+test "calibration heat abort with unknown power latches thermal hold" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+    cfg.heat_protect_enabled = true
+    cfg.max_temp_centi_c = 3500i64
+    cfg.heat_hysteresis_s = 60u64
+    let started = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        obs_at(100u64, 70u8),
+        caps,
+        EngineEvent.StartCalibration,
+    )
+    assert CalibrationState.is_active(started.engine.calibration)
+    assert started.engine.calibration.saved_limit == 80u8
+    assert !started.engine.heat_protect_active
+    assert started.engine.heat_start_s.is_none()
+
+    let hot_unknown = obs_at(110u64, 70u8)
+    hot_unknown.temp_centi_c = .Some(4000i64)
+    hot_unknown.power_known = false
+    hot_unknown.external_power = false
+    let aborted = step_obs(started.engine.clone(), started.config, hot_unknown, caps)
+    assert aborted.engine.calibration.step == CalibrationStep.Aborted
+    assert aborted.engine.calibration.abort_reason == .Some(CalibrationAbortReason.Heat)
+    assert aborted.config.charge_limit == 80u8
+    assert aborted.engine.last_limit == 80u8
+    assert aborted.state == ChargeModeState.HeatProtect
+    assert aborted.engine.mode == ChargeModeState.HeatProtect
+    assert aborted.engine.heat_protect_active
+    assert aborted.engine.heat_start_s == .Some(110u64)
+    assert aborted.deferred_reason == .Some(DeferredReason.StaleObservation)
+    assert aborted.intent.is_none()
+
+    let ac_missing = obs_at(120u64, 70u8)
+    ac_missing.temp_centi_c = .None
+    let resumed = step_obs(aborted.engine.clone(), aborted.config, ac_missing, caps)
+    assert resumed.state == ChargeModeState.HeatProtect
+    assert resumed.engine.heat_protect_active
+    assert resumed.engine.heat_start_s == .Some(110u64)
+    assert resumed.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert resumed.intent != .Some(ChargeIntent.Charge { target: 80u8 })
+}
+
+test "unknown power first hot reading latches thermal hold across AC reobservation" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+    cfg.heat_protect_enabled = true
+    cfg.max_temp_centi_c = 3500i64
+    cfg.heat_hysteresis_s = 60u64
+    let hot_unknown = obs_at(100u64, 70u8)
+    hot_unknown.temp_centi_c = .Some(4000i64)
+    hot_unknown.power_known = false
+    hot_unknown.external_power = false
+    let latched = step_obs(EngineState.authorized(cfg), cfg, hot_unknown, caps)
+    assert latched.state == ChargeModeState.HeatProtect
+    assert latched.engine.mode == ChargeModeState.HeatProtect
+    assert latched.engine.heat_protect_active
+    assert latched.engine.heat_start_s == .Some(100u64)
+    assert latched.deferred_reason == .Some(DeferredReason.StaleObservation)
+    assert latched.intent.is_none()
+
+    let ac_missing = obs_at(110u64, 70u8)
+    ac_missing.temp_centi_c = .None
+    let resumed = step_obs(latched.engine.clone(), latched.config, ac_missing, caps)
+    assert resumed.state == ChargeModeState.HeatProtect
+    assert resumed.engine.heat_protect_active
+    assert resumed.engine.heat_start_s == .Some(100u64)
+    assert resumed.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert resumed.intent != .Some(ChargeIntent.Charge { target: 80u8 })
+}
