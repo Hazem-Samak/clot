@@ -284,8 +284,16 @@ int32_t clot_pro_recovery_discharge_mark(void);
 // Verifies and clears recovery.discharge.pending with the same inode-checked,
 // flock-serialized, fsync-rollback semantics as clot_pro_recovery_clear,
 // including the .control.lock live-transaction refusal (-30) and the
-// .discharge.lock live-owner refusal (-30). On confirmed unlink and parent
-// fsync success, releases this process's .discharge.lock ownership.
+// .discharge.lock live-owner refusal (-30). The clear is always bound to an
+// observed marker identity: inside an active discharge transaction that
+// captured recovery.discharge.pending it must match the transaction's exact
+// recorded (st_dev, st_ino); standalone clears capture the marker identity
+// with a lock-free fstatat before locking. An external replacement is never
+// unlinked and returns CLOT_PRO_STORAGE_ERR_CONFLICT (-30); inside the
+// transaction this leaves g_tx.discharge_cleared unset and keeps
+// .discharge.lock and the retained discharge obligation intact. On confirmed
+// unlink and parent fsync success, records that the transaction's discharge
+// marker was cleared and releases this process's .discharge.lock ownership.
 int32_t clot_pro_recovery_discharge_clear(void);
 
 // Live-owner classification for the transient recovery.pending marker:
@@ -372,6 +380,18 @@ int32_t clot_pro_recovery_discharge_adopt(void);
 //     (provisional 0) or create one provisionally (provisional 1).
 //   CLOT_PRO_TX_DISCHARGE_RELEASE: same as UPDATE, allowing an existing valid
 //     marker or marking it when absent.
+// Before committing the transaction it revalidates both required marker
+// identities under .storage.lock: recovery.pending must still match the marker
+// this call created, a required recovery.discharge.pending (captured existing
+// or newly created provisional) must still match the identity captured for
+// this transaction, and ORDINARY mode must still observe
+// recovery.discharge.pending absent. On mismatch only proven-owned creations
+// are unlinked (an external replacement is never adopted or removed), any
+// locks newly acquired by this call (including .discharge.lock) are released,
+// and begin_tx returns CLOT_PRO_STORAGE_ERR_CONFLICT (-30) when
+// recovery.pending was replaced or
+// CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION (-31) when the discharge marker
+// identity or absence requirement failed.
 // Returns 0 on success or <0 on failure (including -30 conflict and -31
 // discharge-obligation refusal). If a later step fails, any locks newly
 // acquired by this call (including .discharge.lock) are closed cleanly before
@@ -386,6 +406,15 @@ int32_t clot_pro_recovery_begin_tx(int32_t tx_mode, int32_t *out_provisional_dis
 // (clear_marker == 0) it verifies recovery.pending still matches the
 // transaction's recorded marker before releasing .control.lock, returning -9
 // if retention cannot be verified (including when the app directory vanished).
+// When the transaction captured a discharge obligation that is retained
+// rather than cleared (has_discharge, clear_provisional_discharge == 0, and
+// clot_pro_recovery_discharge_clear() did not record a successful clear), it
+// verifies recovery.discharge.pending still matches the transaction's recorded
+// identity before unlinking recovery.pending (for both clear_marker values).
+// If the retained obligation vanished or was externally replaced,
+// recovery.pending is left intact on disk, .discharge.lock remains held, and
+// end_tx returns CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION (-31) so the caller
+// suspends writes while crash recovery protection is preserved.
 // Unlinks are followed by an app-directory fsync. If an owned recovery.pending
 // unlink refuses or the post-unlink fsync fails and the marker is verified
 // present/restored (recording its restored observed identity), end_tx returns
