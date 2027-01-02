@@ -1013,12 +1013,14 @@ test "calibration step two heat abort preserves confirmed discharge release" {
     assert abort.engine.calibration.abort_reason == .Some(CalibrationAbortReason.Heat)
     assert abort.state == ChargeModeState.HeatProtect
     assert abort.config.charge_limit == 80u8
-    assert abort.intent == .Some(ChargeIntent.ReleaseDischarge)
+    assert abort.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
     assert abort.release_discharge == true
     assert abort.release_discharge_backend == .Some(BackendKind.GoldenGateSMC)
     assert abort.engine.active_discharge_backend
         == .Some(BackendKind.GoldenGateSMC)
-    assert res_backend(abort) == .Some(BackendKind.GoldenGateSMC)
 }
 
 test "calibration heat abort low soc safety exception restores charge target" {
@@ -3393,4 +3395,136 @@ test "C3c calibration uncertain SMC discharge releases after recovery" {
     )
     assert reserve_released.engine.uncertain_discharge_backend == .None
     assert reserve_released.release_discharge == false
+}
+
+test "will sleep releases confirmed or uncertain smc discharge with stop on sleep off" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    assert !cfg.stop_charging_when_sleeping
+    cfg.charge_limit = 80u8
+
+    // Manual discharge.
+    let manual = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        obs_at(0u64, 90u8),
+        caps,
+        EngineEvent.StartDischarge(70u8),
+    )
+    assert manual.state == ChargeModeState.Discharging
+    let manual_confirmed = step_event(
+        manual.engine.clone(),
+        manual.config,
+        obs_at(0u64, 90u8),
+        caps,
+        EngineEvent.DischargeBackendConfirmed(BackendKind.GoldenGateSMC),
+    )
+    let manual_sleep = on_will_sleep(
+        manual_confirmed.engine.clone(),
+        manual_confirmed.config,
+        obs_at(1u64, 85u8),
+        caps,
+        BackendAttemptTable.succeed_all(),
+    )
+    assert manual_sleep.state == ChargeModeState.Pause
+    assert manual_sleep.release_discharge == true
+    assert manual_sleep.release_discharge_backend
+        == .Some(BackendKind.GoldenGateSMC)
+    assert manual_sleep.intent == .Some(ChargeIntent.ReleaseDischarge)
+    assert manual_sleep.deferred_reason.is_none()
+    assert manual_sleep.engine.active_discharge_backend
+        == .Some(BackendKind.GoldenGateSMC)
+
+    // Automatic discharge.
+    let auto_cfg = EngineConfig.default(Edition.Pro)
+    auto_cfg.charge_limit = 80u8
+    auto_cfg.automatic_discharge = true
+    let auto_start = step_obs(
+        EngineState.authorized(auto_cfg),
+        auto_cfg,
+        obs_at(0u64, 90u8),
+        caps,
+    )
+    assert auto_start.state == ChargeModeState.Discharging
+    assert auto_start.intent == .Some(ChargeIntent.Discharge { target: 80u8 })
+    let auto_confirmed = step_event(
+        auto_start.engine.clone(),
+        auto_start.config,
+        obs_at(0u64, 90u8),
+        caps,
+        EngineEvent.DischargeBackendConfirmed(BackendKind.TahoeSMC),
+    )
+    let auto_sleep = on_will_sleep(
+        auto_confirmed.engine.clone(),
+        auto_confirmed.config,
+        obs_at(1u64, 85u8),
+        caps,
+        BackendAttemptTable.succeed_all(),
+    )
+    assert auto_sleep.state == ChargeModeState.Pause
+    assert auto_sleep.release_discharge == true
+    assert auto_sleep.release_discharge_backend == .Some(BackendKind.TahoeSMC)
+    assert auto_sleep.intent == .Some(ChargeIntent.ReleaseDischarge)
+
+    // Calibration Step 2 (DischargeToReserve).
+    let cal_cfg = EngineConfig.default(Edition.Pro)
+    cal_cfg.charge_limit = 80u8
+    let cal_started = step_event(
+        EngineState.authorized(cal_cfg),
+        cal_cfg,
+        obs_at(0u64, 80u8),
+        caps,
+        EngineEvent.StartCalibration,
+    )
+    let cal_full = step_obs(
+        cal_started.engine.clone(),
+        cal_started.config,
+        obs_at(1u64, 100u8),
+        caps,
+    )
+    assert cal_full.engine.calibration.step == CalibrationStep.DischargeToReserve
+    let cal_confirmed = step_event(
+        cal_full.engine.clone(),
+        cal_full.config,
+        obs_at(1u64, 100u8),
+        caps,
+        EngineEvent.DischargeBackendConfirmed(BackendKind.GoldenGateSMC),
+    )
+    let cal_sleep = on_will_sleep(
+        cal_confirmed.engine.clone(),
+        cal_confirmed.config,
+        obs_at(2u64, 90u8),
+        caps,
+        BackendAttemptTable.succeed_all(),
+    )
+    assert cal_sleep.state == ChargeModeState.Pause
+    assert cal_sleep.release_discharge == true
+    assert cal_sleep.release_discharge_backend
+        == .Some(BackendKind.GoldenGateSMC)
+    assert cal_sleep.intent == .Some(ChargeIntent.ReleaseDischarge)
+    assert cal_sleep.engine.active_discharge_backend
+        == .Some(BackendKind.GoldenGateSMC)
+
+    // Uncertain SMC discharge obligation also requests release on sleep but
+    // emits no hardware intent while writes remain suspended.
+    let uncertain = step_event(
+        manual.engine.clone(),
+        manual.config,
+        obs_at(3u64, 90u8),
+        caps,
+        EngineEvent.RecordUncertainDischarge(BackendKind.TahoeSMC),
+    )
+    let uncertain_sleep = on_will_sleep(
+        uncertain.engine.clone(),
+        uncertain.config,
+        obs_at(4u64, 90u8),
+        caps,
+        BackendAttemptTable.succeed_all(),
+    )
+    assert uncertain_sleep.release_discharge == true
+    assert uncertain_sleep.release_discharge_backend
+        == .Some(BackendKind.TahoeSMC)
+    assert uncertain_sleep.intent.is_none()
+    assert uncertain_sleep.deferred_reason
+        == .Some(DeferredReason.UncertainWriteRecovery)
 }

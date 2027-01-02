@@ -760,6 +760,69 @@ pub fn engine_step(
                 .None,
             )
             return mark_release(outcome, release_backend)
+        } else {
+            // A confirmed or uncertain SMC discharge obligation must always be
+            // released before sleep suspends reconciliation, regardless of the
+            // stop-charging-when-sleeping preference.
+            let release_backend = effective_discharge_recovery(next)
+            if release_backend is .Some(_) {
+                if obs.external_power {
+                    next.mode = ChargeModeState.Pause
+                } else {
+                    next.mode = ChargeModeState.Idle
+                }
+                if next.writes_suspended_uncertain {
+                    let outcome = outcome_from(
+                        next,
+                        cfg,
+                        next.mode,
+                        .None,
+                        .None,
+                        limit_clamped,
+                        false,
+                        false,
+                        false,
+                        .Some(DeferredReason.UncertainWriteRecovery),
+                    )
+                    return mark_release(outcome, release_backend)
+                }
+                if next.mismatch_storm_suspended {
+                    let outcome = outcome_from(
+                        next,
+                        cfg,
+                        next.mode,
+                        .None,
+                        .None,
+                        limit_clamped,
+                        false,
+                        false,
+                        false,
+                        .Some(DeferredReason.MismatchStormPaused),
+                    )
+                    return mark_release(outcome, release_backend)
+                }
+                let release_intent = ChargeIntent.ReleaseDischarge
+                let release_res = resolve_intent(
+                    cfg.edition,
+                    caps,
+                    obs,
+                    release_intent,
+                    attempts,
+                )
+                let outcome = outcome_from(
+                    next,
+                    cfg,
+                    next.mode,
+                    .Some(release_intent),
+                    .Some(release_res),
+                    limit_clamped,
+                    false,
+                    false,
+                    false,
+                    .None,
+                )
+                return mark_release(outcome, release_backend)
+            }
         }
     }
 
@@ -1580,7 +1643,15 @@ pub fn engine_step(
             && (final_intent is .None
                 || final_intent is .Some(ChargeIntent.Hold { target: _, sailing_lower: _ })
                 || final_intent is .Some(ChargeIntent.Off))
-        if (!continuing_discharge && can_replace)
+        // Leaving discharge for a Pro thermal hold must preserve the Hold
+        // intent (and its resolution) so the runtime asserts it immediately
+        // after the verified discharge release instead of letting charging
+        // resume toward calibration's 100% limit while overheating.
+        let preserve_heat_hold = !continuing_discharge
+            && final_mode == ChargeModeState.HeatProtect
+            && can_replace
+            && final_intent is .Some(ChargeIntent.Hold { target: _, sailing_lower: _ })
+        if (!continuing_discharge && can_replace && !preserve_heat_hold)
             || (continuing_discharge && uncertain_release)
         {
             let release_intent = ChargeIntent.ReleaseDischarge

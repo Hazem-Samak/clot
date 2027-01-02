@@ -1125,6 +1125,7 @@ pub struct RuntimeState {
     pub terminated: bool,
     pub woke_from_sleep: bool,
     pub release_discharge_pending: bool,
+    pub active_smc_hold_backend: Option<clot_engine.BackendKind>,
     pub failsafe_release_attempted: bool,
     pub settings_dirty: bool,
     pub schedules_dirty: bool,
@@ -1222,6 +1223,7 @@ pub fn runtime_new(
         terminated: false,
         woke_from_sleep: false,
         release_discharge_pending: false,
+        active_smc_hold_backend: .None,
         failsafe_release_attempted: false,
         settings_dirty: false,
         schedules_dirty: false,
@@ -2090,6 +2092,37 @@ pub fn runtime_write_blocked_by_discharge(
 /// Pro SMC discharge writes, the discharge-obligation marker must be durable
 /// before any backend mutation. Any failure refuses the write and latches
 /// uncertain recovery.
+/// True when a Pro charge/off write on a different backend must first release
+/// a confirmed SMC charge-inhibit hold (or macOS 26 Tahoe discharge inhibit
+/// keys) so hardware charging is not left blocked while another backend
+/// reports success.
+pub fn runtime_needs_smc_hold_handoff(
+    state: RuntimeState,
+    write: PendingWrite,
+) -> Option<clot_engine.BackendKind> {
+    if state.edition != clot_engine.Edition.Pro {
+        return .None
+    }
+    let resume_intent = match write.intent {
+        .Charge { target: _ } => true,
+        .Off => true,
+        _ => false,
+    }
+    if !resume_intent {
+        return .None
+    }
+    match state.active_smc_hold_backend {
+        .Some(hold_backend) => {
+            if hold_backend != write.backend {
+                .Some(hold_backend)
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+}
+
 pub fn runtime_begin_write(
     mut state: RuntimeState,
     write: PendingWrite,
@@ -2388,6 +2421,64 @@ pub fn runtime_execute_release_if_needed(
     false
 }
 
+/// Release a confirmed SMC charge-inhibit hold (or macOS 26 Tahoe discharge
+/// inhibit keys) through a verified ordinary recovery transaction before a
+/// different backend resumes charging or turns control off. Returns true only
+/// when the hardware release and transaction close both verified.
+priv fn runtime_execute_release_smc_hold(
+    mut state: RuntimeState,
+    hold_backend: clot_engine.BackendKind,
+    current_soc: i32,
+) -> bool needs { RecoveryExecutionOps } {
+    let (begin_rc, _) = RecoveryExecutionOps.recovery_begin_tx(0i32)
+    if begin_rc != 0i32 {
+        if begin_rc == -30i32 || begin_rc == -31i32 {
+            runtime_note_foreign_preflight_conflict(mut state)
+        } else {
+            runtime_note_uncertain_write(mut state)
+        }
+        return false
+    }
+    let rc = RecoveryExecutionOps.apply_hardware(
+        backend_kind_code(hold_backend),
+        INTENT_OFF,
+        0i32,
+        current_soc,
+        0i32,
+    )
+    if rc >= 0i32 {
+        state.active_smc_hold_backend = .None
+        let end_rc = RecoveryExecutionOps.recovery_end_tx(1i32, 0i32)
+        if end_rc == 0i32 {
+            return true
+        }
+        runtime_note_uncertain_write(mut state)
+        if end_rc == -10i32 {
+            runtime_note_recovery_marker_persisted(mut state)
+        } else if end_rc == -11i32 {
+            runtime_note_recovery_marker_unsynced(mut state)
+        }
+        return false
+    }
+    let ambiguous_reply = rc == -20i32 || rc == -21i32 || rc == -22i32
+    let clearable = !ambiguous_reply && !runtime_recovery_latched(state)
+    let end_rc = RecoveryExecutionOps.recovery_end_tx(bool_i32(clearable), 0i32)
+    let clear_ok = end_rc == 0i32
+    runtime_note_uncertain_write(mut state)
+    if (ambiguous_reply || !clearable) && clear_ok {
+        // end_tx(0, 0) verified the durable recovery marker is retained on
+        // disk; stay suspended in memory without republishing it.
+        runtime_note_recovery_marker_persisted(mut state)
+    } else if end_rc == -10i32 {
+        // Verified restored marker remains durably persisted on disk.
+        runtime_note_recovery_marker_persisted(mut state)
+    } else if end_rc == -11i32 {
+        // Restored marker exists on disk but durability sync did not verify.
+        runtime_note_recovery_marker_unsynced(mut state)
+    }
+    false
+}
+
 /// Production pending-write orchestration with the write-ahead recovery
 /// transaction, backend apply, result latch and post-write marker cleanup.
 pub fn runtime_execute_apply_write(
@@ -2402,6 +2493,18 @@ pub fn runtime_execute_apply_write(
         // recovery-latched, or a discharge release / conflicting discharge blocks it.
         if !runtime_writes_allowed(state) || runtime_write_blocked_by_discharge(state, current) {
             break
+        }
+        match runtime_needs_smc_hold_handoff(state, current) {
+            .Some(hold_backend) => {
+                if !runtime_execute_release_smc_hold(
+                    mut state,
+                    hold_backend,
+                    current.current_soc,
+                ) {
+                    break
+                }
+            },
+            .None => {},
         }
         // Write-ahead marker preflight: refuse the mutation unless this
         // transaction owns durable recovery.pending (and, for Pro SMC discharge
@@ -2982,6 +3085,32 @@ pub fn runtime_after_write(
                     // A confirmed replacement discharge supersedes any stale
                     // deferred release transition queued for the old backend.
                     state.pending_event = clot_engine.EngineEvent.None
+                    // macOS 26 Tahoe discharge also asserts the charge-inhibit
+                    // keys (CH0B/CH0C/CHTE) that release_discharge() does not
+                    // clear, so track that hold obligation for handoff.
+                    if write.backend == clot_engine.BackendKind.TahoeSMC
+                        && state.caps.macos_major < 27u32
+                    {
+                        state.active_smc_hold_backend =
+                            .Some(clot_engine.BackendKind.TahoeSMC)
+                    }
+                }
+            },
+            .Hold { target: _, sailing_lower: _ } => {
+                if write.backend == clot_engine.BackendKind.GoldenGateSMC
+                    || write.backend == clot_engine.BackendKind.TahoeSMC
+                {
+                    state.active_smc_hold_backend = .Some(write.backend)
+                }
+            },
+            .Charge { target: _ } => {
+                if state.active_smc_hold_backend == .Some(write.backend) {
+                    state.active_smc_hold_backend = .None
+                }
+            },
+            .Off => {
+                if state.active_smc_hold_backend == .Some(write.backend) {
+                    state.active_smc_hold_backend = .None
                 }
             },
             _ => {},

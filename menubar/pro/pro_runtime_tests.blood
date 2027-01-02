@@ -82,6 +82,21 @@ priv fn test_runtime_tahoe_pro(settings: clot_pro.ProSettings) -> RuntimeState {
     state
 }
 
+priv fn test_runtime_tahoe26_pro(settings: clot_pro.ProSettings) -> RuntimeState {
+    let caps = clot_engine.BackendCapabilities.pro(26u32)
+    caps.goldengate_available = false
+    caps.tahoe_available = true
+    let state = runtime_new(
+        clot_engine.Edition.Pro,
+        caps,
+        settings,
+        test_no_rules(),
+        HELPER_ENABLED,
+    )
+    test_authorize(mut state)
+    state
+}
+
 // ---------------------------------------------------------------------------
 // Mock Tahoe SMC + recovery storage effect handler for production-flow tests
 // ---------------------------------------------------------------------------
@@ -106,6 +121,8 @@ priv struct MockTahoeRecoveryState {
     pub begin_tx_calls: i32,
     pub end_tx_calls: i32,
     pub apply_calls: i32,
+    pub powerui_apply_calls: i32,
+    pub powerui_target: i32,
     pub release_calls: i32,
     pub recovery_mark_calls: i32,
     pub recovery_sync_calls: i32,
@@ -141,6 +158,8 @@ priv fn mock_state_new() -> u64 {
         begin_tx_calls: 0i32,
         end_tx_calls: 0i32,
         apply_calls: 0i32,
+        powerui_apply_calls: 0i32,
+        powerui_target: 0i32,
         release_calls: 0i32,
         recovery_mark_calls: 0i32,
         recovery_sync_calls: 0i32,
@@ -214,6 +233,14 @@ priv fn mock_chte(raw: u64) -> i32 {
 
 priv fn mock_release_calls(raw: u64) -> i32 {
     std.hot.with_box<MockTahoeRecoveryState, i32>(raw, |m| -> i32 { m.release_calls })
+}
+
+priv fn mock_powerui_apply_calls(raw: u64) -> i32 {
+    std.hot.with_box<MockTahoeRecoveryState, i32>(raw, |m| -> i32 { m.powerui_apply_calls })
+}
+
+priv fn mock_powerui_target(raw: u64) -> i32 {
+    std.hot.with_box<MockTahoeRecoveryState, i32>(raw, |m| -> i32 { m.powerui_target })
 }
 
 priv fn mock_apply_calls(raw: u64) -> i32 {
@@ -357,12 +384,30 @@ priv layer RecoveryExecutionOps.Mock(raw: u64): RecoveryExecutionOps {
             if m.apply_rc != 0i32 {
                 m.apply_rc
             } else {
+                if backend_code == BACKEND_POWERUI {
+                    m.powerui_apply_calls += 1i32
+                    m.powerui_target = target
+                }
                 if backend_code == BACKEND_TAHOE && intent_code == INTENT_DISCHARGE {
                     m.ch0b = 1i32
                     m.ch0c = 1i32
                     m.chte = 1i32
                     m.ch0i = 1i32
                     m.chie = 1i32
+                }
+                if backend_code == BACKEND_TAHOE && intent_code == INTENT_HOLD {
+                    m.ch0b = 1i32
+                    m.ch0c = 1i32
+                    m.chte = 1i32
+                    m.ch0i = 0i32
+                    m.chie = 0i32
+                }
+                if backend_code == BACKEND_TAHOE && intent_code == INTENT_OFF {
+                    m.ch0b = 0i32
+                    m.ch0c = 0i32
+                    m.chte = 0i32
+                    m.ch0i = 0i32
+                    m.chie = 0i32
                 }
                 0i32
             }
@@ -9296,4 +9341,334 @@ test "back to back stop discharge and authorize honors cancellation before step"
     let .Some(write) = resumed.pending else { assert false; return }
     assert write.intent == clot_engine.ChargeIntent.Charge { target: 80u8 }
     assert !(write.intent is clot_engine.ChargeIntent.Discharge { target: _ })
+}
+
+// ---------------------------------------------------------------------------
+// Charging safety regressions: sleep release, heat-abort hold, SMC handoff
+// ---------------------------------------------------------------------------
+
+priv fn prepare_sleep_discharge(scenario: i32) -> (RuntimeState, u64) {
+    let settings = clot_pro.pro_settings_default()
+    settings.stop_charging_when_sleeping = false
+    settings.charge_limit = 80u8
+    if scenario == 1i32 {
+        settings.charge_limit = 60u8
+        settings.allow_below_80 = true
+        settings.automatic_discharge = true
+    }
+    let state = test_runtime_tahoe_pro(settings)
+    let mock_raw = mock_state_new()
+    if scenario == 2i32 {
+        runtime_apply_action(mut state, UiAction.ToggleCalibration, 0u64)
+        let start = runtime_step(
+            mut state,
+            test_charging_obs(100u64, 80u8),
+            test_clock(100u64, 0u8, 0u16),
+        )
+        let .Some(charge) = start.pending else { assert false; return (state, mock_raw) }
+        assert runtime_after_write(mut state, charge, 0i32).ok
+        let discharge = runtime_step(
+            mut state,
+            test_charging_obs(110u64, 100u8),
+            test_clock(110u64, 0u8, 0u16),
+        )
+        let .Some(disc) = discharge.pending else { assert false; return (state, mock_raw) }
+        assert disc.backend == clot_engine.BackendKind.TahoeSMC
+        assert disc.intent == clot_engine.ChargeIntent.Discharge { target: 15u8 }
+        provide { RecoveryExecutionOps.Mock(mock_raw) } {
+            runtime_execute_apply_write(mut state, disc)
+        }
+    } else {
+        if scenario == 1i32 {
+            let start = runtime_step(
+                mut state,
+                test_charging_obs(100u64, 90u8),
+                test_clock(100u64, 0u8, 0u16),
+            )
+            let .Some(disc) = start.pending else { assert false; return (state, mock_raw) }
+            assert disc.backend == clot_engine.BackendKind.TahoeSMC
+            assert disc.intent == clot_engine.ChargeIntent.Discharge { target: 60u8 }
+            provide { RecoveryExecutionOps.Mock(mock_raw) } {
+                runtime_execute_apply_write(mut state, disc)
+            }
+        } else {
+            runtime_apply_action(mut state, UiAction.ToggleDischarge(30u8), 0u64)
+            let start = runtime_step(
+                mut state,
+                test_charging_obs(100u64, 90u8),
+                test_clock(100u64, 0u8, 0u16),
+            )
+            let .Some(disc) = start.pending else { assert false; return (state, mock_raw) }
+            assert disc.backend == clot_engine.BackendKind.TahoeSMC
+            assert disc.intent == clot_engine.ChargeIntent.Discharge { target: 30u8 }
+            provide { RecoveryExecutionOps.Mock(mock_raw) } {
+                runtime_execute_apply_write(mut state, disc)
+            }
+        }
+    }
+    assert state.engine.active_discharge_backend
+        == .Some(clot_engine.BackendKind.TahoeSMC)
+    assert mock_chie(mock_raw) == 1i32
+    assert mock_ch0i(mock_raw) == 1i32
+    assert mock_discharge_pending(mock_raw)
+    (state, mock_raw)
+}
+
+test "will sleep releases active smc discharge before sleep with stop on sleep off" {
+    for scenario in 0..3i32 {
+        let (state, mock_raw) = prepare_sleep_discharge(scenario)
+        assert !state.settings.stop_charging_when_sleeping
+        let sleep = runtime_will_sleep(mut state, false)
+        assert sleep.release_discharge
+        assert sleep.pending.is_none()
+        assert state.last_mode == clot_engine.ChargeModeState.Pause
+        assert runtime_pending_release_discharge(state)
+        assert state.engine.active_discharge_backend
+            == .Some(clot_engine.BackendKind.TahoeSMC)
+        assert !runtime_writes_allowed(state)
+        provide { RecoveryExecutionOps.Mock(mock_raw) } {
+            let blocked = runtime_execute_release_if_needed(mut state)
+            assert !blocked
+        }
+        assert mock_release_calls(mock_raw) == 1i32
+        assert mock_chie(mock_raw) == 0i32
+        assert mock_ch0i(mock_raw) == 0i32
+        assert !mock_discharge_pending(mock_raw)
+        assert !runtime_has_discharge_obligation(state)
+        assert !runtime_recovery_latched(state)
+        assert runtime_writes_allowed(state)
+    }
+}
+
+test "will sleep failed smc discharge release stays latched with stop on sleep off" {
+    for scenario in 0..3i32 {
+        let (state, mock_raw) = prepare_sleep_discharge(scenario)
+        let sleep = runtime_will_sleep(mut state, false)
+        assert sleep.release_discharge
+        assert sleep.pending.is_none()
+        mock_configure(mock_raw, 0i32, 0i32, 0i32, 0i32, -1i32)
+        provide { RecoveryExecutionOps.Mock(mock_raw) } {
+            let blocked = runtime_execute_release_if_needed(mut state)
+            assert blocked
+        }
+        assert mock_release_calls(mock_raw) == 1i32
+        assert mock_chie(mock_raw) == 1i32
+        assert mock_ch0i(mock_raw) == 1i32
+        assert mock_discharge_pending(mock_raw)
+        assert runtime_has_discharge_obligation(state)
+        assert runtime_recovery_latched(state)
+        assert !runtime_writes_allowed(state)
+        assert state.engine.active_discharge_backend
+            == .Some(clot_engine.BackendKind.TahoeSMC)
+    }
+}
+
+priv fn prepare_tahoe26_calibration_discharge() -> (RuntimeState, u64) {
+    let settings = clot_pro.pro_settings_default()
+    settings.charge_limit = 80u8
+    settings.heat_protect_enabled = true
+    settings.heat_max_temp_c = 35u8
+    settings.heat_hysteresis_s = 60u64
+    let state = test_runtime_tahoe26_pro(settings)
+    let mock_raw = mock_state_new()
+
+    runtime_apply_action(mut state, UiAction.ToggleCalibration, 0u64)
+    let cool = test_charging_obs(100u64, 80u8)
+    cool.temp_centi_c = .Some(3000i64)
+    let start = runtime_step(mut state, cool, test_clock(100u64, 0u8, 0u16))
+    assert state.last_mode == clot_engine.ChargeModeState.Calibration
+    assert state.engine.calibration.step == clot_engine.CalibrationStep.ChargeToFull1
+    let .Some(charge) = start.pending else { assert false; return (state, mock_raw) }
+    assert runtime_after_write(mut state, charge, 0i32).ok
+
+    let full = test_charging_obs(110u64, 100u8)
+    full.temp_centi_c = .Some(3000i64)
+    let discharge = runtime_step(mut state, full, test_clock(110u64, 0u8, 0u16))
+    assert state.engine.calibration.step
+        == clot_engine.CalibrationStep.DischargeToReserve
+    let .Some(disc) = discharge.pending else { assert false; return (state, mock_raw) }
+    assert disc.backend == clot_engine.BackendKind.TahoeSMC
+    assert disc.intent == clot_engine.ChargeIntent.Discharge { target: 15u8 }
+    provide { RecoveryExecutionOps.Mock(mock_raw) } {
+        runtime_execute_apply_write(mut state, disc)
+    }
+    assert state.engine.active_discharge_backend
+        == .Some(clot_engine.BackendKind.TahoeSMC)
+    assert mock_chie(mock_raw) == 1i32
+    assert mock_ch0i(mock_raw) == 1i32
+    assert mock_discharge_pending(mock_raw)
+    (state, mock_raw)
+}
+
+test "calibration step two tahoe heat abort keeps pending hold across verified release" {
+    let (state, mock_raw) = prepare_tahoe26_calibration_discharge()
+    let hot = test_charging_obs(120u64, 90u8)
+    hot.temp_centi_c = .Some(4005i64)
+    let abort = runtime_step(mut state, hot, test_clock(120u64, 0u8, 0u16))
+    assert state.engine.calibration.step == clot_engine.CalibrationStep.Aborted
+    assert state.engine.calibration.abort_reason
+        == .Some(clot_engine.CalibrationAbortReason.Heat)
+    assert state.last_mode == clot_engine.ChargeModeState.HeatProtect
+    assert abort.release_discharge
+    let .Some(hold) = abort.pending else { assert false; return }
+    assert hold.intent == clot_engine.ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    }
+    assert hold.intent_code == INTENT_HOLD
+    assert runtime_pending_release_discharge(state)
+    assert !runtime_writes_allowed(state)
+
+    let apply_before = mock_apply_calls(mock_raw)
+    provide { RecoveryExecutionOps.Mock(mock_raw) } {
+        let blocked = runtime_execute_release_if_needed(mut state)
+        assert !blocked
+    }
+    assert mock_release_calls(mock_raw) == 1i32
+    assert mock_chie(mock_raw) == 0i32
+    assert mock_ch0i(mock_raw) == 0i32
+    assert !mock_discharge_pending(mock_raw)
+    assert !runtime_has_discharge_obligation(state)
+    assert runtime_writes_allowed(state)
+
+    provide { RecoveryExecutionOps.Mock(mock_raw) } {
+        runtime_execute_apply_write(mut state, hold)
+    }
+    assert mock_apply_calls(mock_raw) == apply_before + 1i32
+    assert mock_ch0b(mock_raw) == 1i32
+    assert mock_ch0c(mock_raw) == 1i32
+    assert mock_chte(mock_raw) == 1i32
+    let .Some(last) = state.last_write else { assert false; return }
+    assert last.intent == INTENT_HOLD
+}
+
+priv fn test_calibration_heat_abort_release_failure(
+    release_hw_rc: i32,
+    discharge_clear_rc: i32,
+) {
+    let (state, mock_raw) = prepare_tahoe26_calibration_discharge()
+    let hot = test_charging_obs(120u64, 90u8)
+    hot.temp_centi_c = .Some(4005i64)
+    let abort = runtime_step(mut state, hot, test_clock(120u64, 0u8, 0u16))
+    assert abort.release_discharge
+    let .Some(_hold) = abort.pending else { assert false; return }
+    assert runtime_pending_release_discharge(state)
+    let apply_before = mock_apply_calls(mock_raw)
+    mock_configure(
+        mock_raw,
+        0i32,
+        0i32,
+        0i32,
+        discharge_clear_rc,
+        release_hw_rc,
+    )
+    provide { RecoveryExecutionOps.Mock(mock_raw) } {
+        let blocked = runtime_execute_release_if_needed(mut state)
+        assert blocked
+    }
+    assert !runtime_writes_allowed(state)
+    assert runtime_recovery_latched(state)
+    assert runtime_has_discharge_obligation(state)
+    assert mock_apply_calls(mock_raw) == apply_before
+    if release_hw_rc < 0i32 {
+        assert mock_chie(mock_raw) == 1i32
+        assert mock_ch0i(mock_raw) == 1i32
+    } else {
+        assert mock_chie(mock_raw) == 0i32
+        assert mock_ch0i(mock_raw) == 0i32
+        assert mock_discharge_pending(mock_raw)
+    }
+}
+
+test "calibration step two tahoe heat abort failed release blocks pending hold" {
+    test_calibration_heat_abort_release_failure(-1i32, 0i32)
+    test_calibration_heat_abort_release_failure(0i32, -9i32)
+}
+
+priv fn prepare_tahoe26_heat_hold() -> (RuntimeState, u64) {
+    let settings = clot_pro.pro_settings_default()
+    settings.charge_limit = 80u8
+    settings.heat_protect_enabled = true
+    settings.heat_max_temp_c = 35u8
+    settings.heat_hysteresis_s = 60u64
+    let state = test_runtime_tahoe26_pro(settings)
+    let mock_raw = mock_state_new()
+    let hot = test_charging_obs(100u64, 70u8)
+    hot.temp_centi_c = .Some(4005i64)
+    let step = runtime_step(mut state, hot, test_clock(100u64, 0u8, 0u16))
+    assert state.last_mode == clot_engine.ChargeModeState.HeatProtect
+    let .Some(hold) = step.pending else { assert false; return (state, mock_raw) }
+    assert hold.backend == clot_engine.BackendKind.TahoeSMC
+    assert hold.intent == clot_engine.ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    }
+    provide { RecoveryExecutionOps.Mock(mock_raw) } {
+        runtime_execute_apply_write(mut state, hold)
+    }
+    assert state.active_smc_hold_backend
+        == .Some(clot_engine.BackendKind.TahoeSMC)
+    assert mock_ch0b(mock_raw) == 1i32
+    assert mock_ch0c(mock_raw) == 1i32
+    assert mock_chte(mock_raw) == 1i32
+    (state, mock_raw)
+}
+
+test "cross-backend smc hold handoff releases tahoe before powerui charging resumes" {
+    let (state, mock_raw) = prepare_tahoe26_heat_hold()
+    let cool = test_charging_obs(170u64, 70u8)
+    cool.temp_centi_c = .Some(3305i64)
+    let resumed = runtime_step(mut state, cool, test_clock(170u64, 0u8, 0u16))
+    assert state.last_mode == clot_engine.ChargeModeState.Charging
+    let .Some(charge) = resumed.pending else { assert false; return }
+    assert charge.backend == clot_engine.BackendKind.PowerUI
+    assert charge.intent == clot_engine.ChargeIntent.Charge { target: 80u8 }
+    assert runtime_needs_smc_hold_handoff(state, charge)
+        == .Some(clot_engine.BackendKind.TahoeSMC)
+
+    provide { RecoveryExecutionOps.Mock(mock_raw) } {
+        runtime_execute_apply_write(mut state, charge)
+    }
+    assert state.active_smc_hold_backend.is_none()
+    assert mock_ch0b(mock_raw) == 0i32
+    assert mock_ch0c(mock_raw) == 0i32
+    assert mock_chte(mock_raw) == 0i32
+    assert mock_ch0i(mock_raw) == 0i32
+    assert mock_chie(mock_raw) == 0i32
+    assert mock_powerui_apply_calls(mock_raw) == 1i32
+    assert mock_powerui_target(mock_raw) == 80i32
+    let .Some(last) = state.last_write else { assert false; return }
+    assert last.backend == BACKEND_POWERUI
+    assert last.intent == INTENT_CHARGE
+    assert last.target == 80i32
+}
+
+priv fn test_tahoe_hold_handoff_failure(apply_rc: i32) {
+    let (state, mock_raw) = prepare_tahoe26_heat_hold()
+    let cool = test_charging_obs(170u64, 70u8)
+    cool.temp_centi_c = .Some(3305i64)
+    let resumed = runtime_step(mut state, cool, test_clock(170u64, 0u8, 0u16))
+    let .Some(charge) = resumed.pending else { assert false; return }
+    assert charge.backend == clot_engine.BackendKind.PowerUI
+    assert charge.intent == clot_engine.ChargeIntent.Charge { target: 80u8 }
+    let apply_before = mock_apply_calls(mock_raw)
+    mock_set_apply_rc(mock_raw, apply_rc)
+    provide { RecoveryExecutionOps.Mock(mock_raw) } {
+        runtime_execute_apply_write(mut state, charge)
+    }
+    assert mock_apply_calls(mock_raw) == apply_before + 1i32
+    assert mock_powerui_apply_calls(mock_raw) == 0i32
+    assert state.active_smc_hold_backend
+        == .Some(clot_engine.BackendKind.TahoeSMC)
+    assert mock_ch0b(mock_raw) == 1i32
+    assert mock_ch0c(mock_raw) == 1i32
+    assert mock_chte(mock_raw) == 1i32
+    assert runtime_recovery_latched(state)
+    assert !runtime_writes_allowed(state)
+    assert !state.last_write_ok
+}
+
+test "cross-backend smc hold handoff failure blocks powerui charge" {
+    test_tahoe_hold_handoff_failure(-1i32)
+    test_tahoe_hold_handoff_failure(-21i32)
 }

@@ -795,6 +795,33 @@ static void test_tahoe_backend(void) {
     CHECK_INT(clot_smc_probe_tahoe(&ctx_missing, 27), 0);
 }
 
+static void test_tahoe_hold_release_readback(void) {
+    FakeSmcState st;
+    memset(&st, 0, sizeof(st));
+    fake_smc_add_tahoe(&st, 1);
+    ClotSmcContext ctx;
+    clot_smc_init(&ctx, fake_smc_ops(&st));
+
+    CHECK_INT(clot_smc_probe_tahoe(&ctx, 26), 1);
+    CHECK_INT(clot_smc_apply_tahoe(&ctx, 26, CLOT_INTENT_HOLD, 70, 70),
+              CLOT_SMC_OK);
+    CHECK_INT(fake_smc_byte(&st, "CH0B"), 1);
+    CHECK_INT(fake_smc_byte(&st, "CH0C"), 1);
+    CHECK_INT(fake_smc_byte(&st, "CHTE"), 1);
+    CHECK_INT(fake_smc_byte(&st, "CH0I"), 0);
+    CHECK_INT(fake_smc_byte(&st, "CHIE"), 0);
+
+    int writes_before_release = st.write_log_count;
+    CHECK_INT(clot_smc_apply_tahoe(&ctx, 26, CLOT_INTENT_OFF, 0, 70),
+              CLOT_SMC_OK);
+    CHECK(st.write_log_count > writes_before_release);
+    CHECK_INT(fake_smc_byte(&st, "CH0B"), 0);
+    CHECK_INT(fake_smc_byte(&st, "CH0C"), 0);
+    CHECK_INT(fake_smc_byte(&st, "CHTE"), 0);
+    CHECK_INT(fake_smc_byte(&st, "CH0I"), 0);
+    CHECK_INT(fake_smc_byte(&st, "CHIE"), 0);
+}
+
 static void test_tahoe_m4_chie_only(void) {
     // M4 (Mac16,12) on macOS 27 exposes only CHIE (hex_, 1 byte); CH0I,
     // CH0B, CH0C and CHTE are absent (0x84).
@@ -3646,6 +3673,7 @@ int main(void) {
         test_smc_key_format_validation();
         test_goldengate_backend();
         test_tahoe_backend();
+        test_tahoe_hold_release_readback();
         test_tahoe_m4_chie_only();
         test_tahoe_invalid_metadata_preflight();
         test_helper_m4_chie_only();
