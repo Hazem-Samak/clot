@@ -4169,3 +4169,264 @@ test "apply limit now during calibration with unknown power aborts heat and keep
     })
     assert resumed.intent != .Some(ChargeIntent.Charge { target: 90u8 })
 }
+
+test "observation-only calibration apply limit heat abort blocks missing temp resume" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+    cfg.heat_protect_enabled = true
+    cfg.max_temp_centi_c = 3500i64
+    cfg.heat_hysteresis_s = 60u64
+
+    let started = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        obs_at(100u64, 70u8),
+        caps,
+        EngineEvent.StartCalibration,
+    )
+    assert CalibrationState.is_active(started.engine.calibration)
+    assert started.engine.calibration.saved_limit == 80u8
+
+    // Uncertain write suspension followed by acknowledgment leaves
+    // observation-only mode with the calibration still active.
+    let suspended = step_event(
+        started.engine.clone(),
+        started.config,
+        obs_at(101u64, 70u8),
+        caps,
+        EngineEvent.RecordUncertainWrite,
+    )
+    assert suspended.engine.writes_suspended_uncertain
+    let revoked = step_event(
+        suspended.engine.clone(),
+        suspended.config,
+        obs_at(102u64, 70u8),
+        caps,
+        EngineEvent.RevokeControl,
+    )
+    assert !revoked.engine.control_authorized
+    assert CalibrationState.is_active(revoked.engine.calibration)
+    let acknowledged = step_event(
+        revoked.engine.clone(),
+        revoked.config,
+        obs_at(103u64, 70u8),
+        caps,
+        EngineEvent.AcknowledgeRecovery,
+    )
+    assert !acknowledged.engine.writes_suspended_uncertain
+    assert !acknowledged.engine.control_authorized
+    assert CalibrationState.is_active(acknowledged.engine.calibration)
+
+    // Apply 90% while a fresh AC 40C observation arrives.
+    let hot = obs_at(110u64, 70u8)
+    hot.temp_centi_c = .Some(4000i64)
+    let applied = step_event(
+        acknowledged.engine.clone(),
+        acknowledged.config,
+        hot,
+        caps,
+        EngineEvent.ApplyLimitNow(90u8),
+    )
+    assert !applied.engine.control_authorized
+    assert applied.intent.is_none()
+    assert applied.resolution.is_none()
+    assert applied.deferred_reason == .Some(DeferredReason.AwaitingAuthorization)
+    assert applied.engine.calibration.step == CalibrationStep.Aborted
+    assert applied.engine.calibration.abort_reason == .Some(CalibrationAbortReason.Heat)
+    assert applied.config.charge_limit == 90u8
+    assert applied.engine.saved_limit == 90u8
+    assert applied.engine.last_limit == 90u8
+    assert !applied.engine.needs_limit_restore
+    assert applied.state == ChargeModeState.HeatProtect
+    assert applied.engine.mode == ChargeModeState.HeatProtect
+    assert applied.engine.heat_protect_active
+    assert applied.engine.heat_start_s == .Some(110u64)
+
+    // Reauthorize 10s later with missing temperature: must hold, never resume
+    // calibration toward Charge(100) or Charge(90).
+    let missing = obs_at(120u64, 70u8)
+    missing.temp_centi_c = .None
+    let reauth = step_event(
+        applied.engine.clone(),
+        applied.config,
+        missing,
+        caps,
+        EngineEvent.AuthorizeControl,
+    )
+    assert reauth.engine.control_authorized
+    assert reauth.state == ChargeModeState.HeatProtect
+    assert reauth.engine.heat_protect_active
+    assert reauth.engine.heat_start_s == .Some(110u64)
+    assert reauth.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert reauth.intent != .Some(ChargeIntent.Charge { target: 100u8 })
+    assert reauth.intent != .Some(ChargeIntent.Charge { target: 90u8 })
+}
+
+test "observation-only calibration heat latch blocks reauth during cooldown then resumes 90" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+    cfg.heat_protect_enabled = true
+    cfg.max_temp_centi_c = 3500i64
+    cfg.heat_hysteresis_s = 60u64
+
+    let started = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        obs_at(100u64, 70u8),
+        caps,
+        EngineEvent.StartCalibration,
+    )
+    let suspended = step_event(
+        started.engine.clone(),
+        started.config,
+        obs_at(101u64, 70u8),
+        caps,
+        EngineEvent.RecordUncertainWrite,
+    )
+    let revoked = step_event(
+        suspended.engine.clone(),
+        suspended.config,
+        obs_at(102u64, 70u8),
+        caps,
+        EngineEvent.RevokeControl,
+    )
+    let acknowledged = step_event(
+        revoked.engine.clone(),
+        revoked.config,
+        obs_at(103u64, 70u8),
+        caps,
+        EngineEvent.AcknowledgeRecovery,
+    )
+    assert !acknowledged.engine.control_authorized
+    assert CalibrationState.is_active(acknowledged.engine.calibration)
+
+    let hot = obs_at(110u64, 70u8)
+    hot.temp_centi_c = .Some(4000i64)
+    let applied = step_event(
+        acknowledged.engine.clone(),
+        acknowledged.config,
+        hot,
+        caps,
+        EngineEvent.ApplyLimitNow(90u8),
+    )
+    assert applied.config.charge_limit == 90u8
+    assert applied.engine.heat_protect_active
+    assert applied.engine.heat_start_s == .Some(110u64)
+
+    // Reauthorize before the 60s hysteresis with 34C: still holding.
+    let early = obs_at(120u64, 70u8)
+    early.temp_centi_c = .Some(3400i64)
+    let held = step_event(
+        applied.engine.clone(),
+        applied.config,
+        early,
+        caps,
+        EngineEvent.AuthorizeControl,
+    )
+    assert held.engine.control_authorized
+    assert held.state == ChargeModeState.HeatProtect
+    assert held.engine.heat_protect_active
+    assert held.engine.heat_start_s == .Some(110u64)
+    assert held.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert held.intent != .Some(ChargeIntent.Charge { target: 100u8 })
+    assert held.intent != .Some(ChargeIntent.Charge { target: 90u8 })
+
+    // After the full 60s cooldown with 34C, resume to the preserved 90% limit.
+    let cooled = obs_at(170u64, 70u8)
+    cooled.temp_centi_c = .Some(3400i64)
+    let resumed = step_obs(held.engine.clone(), held.config, cooled, caps)
+    assert resumed.state == ChargeModeState.Charging
+    assert !resumed.engine.heat_protect_active
+    assert resumed.engine.heat_start_s.is_none()
+    assert resumed.intent == .Some(ChargeIntent.Charge { target: 90u8 })
+    assert resumed.config.charge_limit == 90u8
+}
+
+test "observation-only ordinary hot tick aborts calibration restores limit and latches heat" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+    cfg.heat_protect_enabled = true
+    cfg.max_temp_centi_c = 3500i64
+    cfg.heat_hysteresis_s = 60u64
+
+    let started = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        obs_at(100u64, 70u8),
+        caps,
+        EngineEvent.StartCalibration,
+    )
+    let suspended = step_event(
+        started.engine.clone(),
+        started.config,
+        obs_at(101u64, 70u8),
+        caps,
+        EngineEvent.RecordUncertainWrite,
+    )
+    let revoked = step_event(
+        suspended.engine.clone(),
+        suspended.config,
+        obs_at(102u64, 70u8),
+        caps,
+        EngineEvent.RevokeControl,
+    )
+    let acknowledged = step_event(
+        revoked.engine.clone(),
+        revoked.config,
+        obs_at(103u64, 70u8),
+        caps,
+        EngineEvent.AcknowledgeRecovery,
+    )
+    assert !acknowledged.engine.control_authorized
+    assert CalibrationState.is_active(acknowledged.engine.calibration)
+    acknowledged.engine.active_discharge_backend = .Some(BackendKind.GoldenGateSMC)
+
+    let hot = obs_at(110u64, 70u8)
+    hot.temp_centi_c = .Some(4000i64)
+    let aborted = step_obs(acknowledged.engine.clone(), acknowledged.config, hot, caps)
+    assert !aborted.engine.control_authorized
+    assert aborted.intent.is_none()
+    assert aborted.resolution.is_none()
+    assert aborted.deferred_reason == .Some(DeferredReason.AwaitingAuthorization)
+    assert aborted.engine.calibration.step == CalibrationStep.Aborted
+    assert aborted.engine.calibration.abort_reason == .Some(CalibrationAbortReason.Heat)
+    assert aborted.config.charge_limit == 80u8
+    assert aborted.engine.last_limit == 80u8
+    assert aborted.engine.saved_limit == 80u8
+    assert !aborted.engine.needs_limit_restore
+    assert aborted.state == ChargeModeState.HeatProtect
+    assert aborted.engine.mode == ChargeModeState.HeatProtect
+    assert aborted.engine.heat_protect_active
+    assert aborted.engine.heat_start_s == .Some(110u64)
+    assert aborted.release_discharge == true
+    assert aborted.release_discharge_backend == .Some(BackendKind.GoldenGateSMC)
+    assert aborted.engine.active_discharge_backend
+        == .Some(BackendKind.GoldenGateSMC)
+
+    let missing = obs_at(120u64, 70u8)
+    missing.temp_centi_c = .None
+    let reauth = step_event(
+        aborted.engine.clone(),
+        aborted.config,
+        missing,
+        caps,
+        EngineEvent.AuthorizeControl,
+    )
+    assert reauth.state == ChargeModeState.HeatProtect
+    assert reauth.engine.heat_protect_active
+    assert reauth.engine.heat_start_s == .Some(110u64)
+    assert reauth.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert reauth.intent != .Some(ChargeIntent.Charge { target: 100u8 })
+}

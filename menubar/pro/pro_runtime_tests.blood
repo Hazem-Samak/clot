@@ -11435,3 +11435,203 @@ test "preferences fallback never releases goldengate thermal hold" {
     assert final_write.intent == INTENT_CHARGE
     assert final_write.target == 80i32
 }
+
+test "runtime observation-only calibration apply limit heat abort blocks missing temp resume" {
+    let settings = clot_pro.pro_settings_default()
+    settings.charge_limit = 80u8
+    settings.heat_protect_enabled = true
+    settings.heat_max_temp_c = 35u8
+    settings.heat_hysteresis_s = 60u64
+    let state = test_runtime_pro(settings)
+
+    // Start calibration at 70% SoC.
+    runtime_apply_action(mut state, UiAction.ToggleCalibration, 0u64)
+    let cool = test_charging_obs(100u64, 70u8)
+    cool.temp_centi_c = .Some(3000i64)
+    let start = runtime_step(mut state, cool, test_clock(100u64, 0u8, 0u16))
+    assert clot_engine.CalibrationState.is_active(state.engine.calibration)
+    assert state.engine.calibration.saved_limit == 80u8
+    let .Some(charge) = start.pending else { assert false; return }
+    assert charge.intent == clot_engine.ChargeIntent.Charge { target: 100u8 }
+    assert runtime_after_write(mut state, charge, 0i32).ok
+
+    // Uncertain write suspension followed by acknowledgment leaves
+    // observation-only mode with the calibration still active.
+    runtime_note_uncertain_write(mut state)
+    state.recovery_ack_required = true
+    assert runtime_acknowledge_recovery(mut state, true)
+    assert !state.engine.control_authorized
+    assert !state.engine.writes_suspended_uncertain
+    assert clot_engine.CalibrationState.is_active(state.engine.calibration)
+
+    // Apply 90% while a fresh AC 40C observation arrives.
+    runtime_apply_action(mut state, UiAction.SetLimit(90u8), 0u64)
+    assert state.pending_event == clot_engine.EngineEvent.ApplyLimitNow(90u8)
+    let hot = test_charging_obs(110u64, 70u8)
+    hot.temp_centi_c = .Some(4000i64)
+    let applied = runtime_step(mut state, hot, test_clock(110u64, 0u8, 0u16))
+    assert applied.pending.is_none()
+    assert !state.engine.control_authorized
+    assert !runtime_writes_allowed(state)
+    assert state.engine.calibration.step == clot_engine.CalibrationStep.Aborted
+    assert state.engine.calibration.abort_reason
+        == .Some(clot_engine.CalibrationAbortReason.Heat)
+    assert state.settings.charge_limit == 90u8
+    assert state.config.charge_limit == 90u8
+    assert state.engine.saved_limit == 90u8
+    assert state.engine.last_limit == 90u8
+    assert !state.engine.needs_limit_restore
+    assert state.last_mode == clot_engine.ChargeModeState.HeatProtect
+    assert state.engine.mode == clot_engine.ChargeModeState.HeatProtect
+    assert state.engine.heat_protect_active
+    assert state.engine.heat_start_s == .Some(110u64)
+    assert state.last_deferred
+        == .Some(clot_engine.DeferredReason.AwaitingAuthorization)
+    assert state.pending_intent.is_none()
+
+    // Reauthorize 10s later with missing temperature: must hold, never resume
+    // calibration toward Charge(100) or Charge(90).
+    runtime_apply_action(mut state, UiAction.AuthorizeControl, 0u64)
+    let missing = test_charging_obs(120u64, 70u8)
+    missing.temp_centi_c = .None
+    let reauth = runtime_step(mut state, missing, test_clock(120u64, 0u8, 0u16))
+    assert state.engine.control_authorized
+    assert state.last_mode == clot_engine.ChargeModeState.HeatProtect
+    assert state.engine.heat_protect_active
+    assert state.engine.heat_start_s == .Some(110u64)
+    assert state.pending_intent == .Some(clot_engine.ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    let .Some(hold) = reauth.pending else { assert false; return }
+    assert hold.intent == clot_engine.ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    }
+    assert hold.intent != clot_engine.ChargeIntent.Charge { target: 100u8 }
+    assert hold.intent != clot_engine.ChargeIntent.Charge { target: 90u8 }
+}
+
+test "runtime observation-only calibration heat latch blocks reauth during cooldown then resumes 90" {
+    let settings = clot_pro.pro_settings_default()
+    settings.charge_limit = 80u8
+    settings.heat_protect_enabled = true
+    settings.heat_max_temp_c = 35u8
+    settings.heat_hysteresis_s = 60u64
+    let state = test_runtime_pro(settings)
+
+    runtime_apply_action(mut state, UiAction.ToggleCalibration, 0u64)
+    let cool = test_charging_obs(100u64, 70u8)
+    cool.temp_centi_c = .Some(3000i64)
+    let start = runtime_step(mut state, cool, test_clock(100u64, 0u8, 0u16))
+    assert clot_engine.CalibrationState.is_active(state.engine.calibration)
+    let .Some(charge) = start.pending else { assert false; return }
+    assert charge.intent == clot_engine.ChargeIntent.Charge { target: 100u8 }
+    assert runtime_after_write(mut state, charge, 0i32).ok
+
+    runtime_note_uncertain_write(mut state)
+    state.recovery_ack_required = true
+    assert runtime_acknowledge_recovery(mut state, true)
+    assert !state.engine.control_authorized
+    assert clot_engine.CalibrationState.is_active(state.engine.calibration)
+
+    runtime_apply_action(mut state, UiAction.SetLimit(90u8), 0u64)
+    let hot = test_charging_obs(110u64, 70u8)
+    hot.temp_centi_c = .Some(4000i64)
+    let applied = runtime_step(mut state, hot, test_clock(110u64, 0u8, 0u16))
+    assert applied.pending.is_none()
+    assert !state.engine.control_authorized
+    assert state.engine.calibration.step == clot_engine.CalibrationStep.Aborted
+    assert state.engine.heat_protect_active
+    assert state.engine.heat_start_s == .Some(110u64)
+    assert state.config.charge_limit == 90u8
+
+    // Reauthorize before the 60s hysteresis with 34C: still holding.
+    runtime_apply_action(mut state, UiAction.AuthorizeControl, 0u64)
+    let early = test_charging_obs(120u64, 70u8)
+    early.temp_centi_c = .Some(3400i64)
+    let held = runtime_step(mut state, early, test_clock(120u64, 0u8, 0u16))
+    assert state.last_mode == clot_engine.ChargeModeState.HeatProtect
+    assert state.engine.heat_protect_active
+    assert state.engine.heat_start_s == .Some(110u64)
+    assert state.pending_intent == .Some(clot_engine.ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    let .Some(hold) = held.pending else { assert false; return }
+    assert hold.intent == clot_engine.ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    }
+    assert hold.intent != clot_engine.ChargeIntent.Charge { target: 100u8 }
+    assert hold.intent != clot_engine.ChargeIntent.Charge { target: 90u8 }
+
+    // After the full 60s cooldown with 34C, resume to the preserved 90% limit.
+    let cooled = test_charging_obs(170u64, 70u8)
+    cooled.temp_centi_c = .Some(3400i64)
+    let resumed = runtime_step(mut state, cooled, test_clock(170u64, 0u8, 0u16))
+    assert state.last_mode == clot_engine.ChargeModeState.Charging
+    assert !state.engine.heat_protect_active
+    assert state.engine.heat_start_s.is_none()
+    let .Some(write) = resumed.pending else { assert false; return }
+    assert write.intent == clot_engine.ChargeIntent.Charge { target: 90u8 }
+    assert state.config.charge_limit == 90u8
+}
+
+test "runtime observation-only ordinary hot tick aborts calibration restores limit and latches heat" {
+    let settings = clot_pro.pro_settings_default()
+    settings.charge_limit = 80u8
+    settings.heat_protect_enabled = true
+    settings.heat_max_temp_c = 35u8
+    settings.heat_hysteresis_s = 60u64
+    let state = test_runtime_pro(settings)
+
+    runtime_apply_action(mut state, UiAction.ToggleCalibration, 0u64)
+    let cool = test_charging_obs(100u64, 70u8)
+    cool.temp_centi_c = .Some(3000i64)
+    let start = runtime_step(mut state, cool, test_clock(100u64, 0u8, 0u16))
+    assert clot_engine.CalibrationState.is_active(state.engine.calibration)
+    let .Some(charge) = start.pending else { assert false; return }
+    assert charge.intent == clot_engine.ChargeIntent.Charge { target: 100u8 }
+    assert runtime_after_write(mut state, charge, 0i32).ok
+
+    runtime_note_uncertain_write(mut state)
+    state.recovery_ack_required = true
+    assert runtime_acknowledge_recovery(mut state, true)
+    assert !state.engine.control_authorized
+    assert clot_engine.CalibrationState.is_active(state.engine.calibration)
+
+    let hot = test_charging_obs(110u64, 70u8)
+    hot.temp_centi_c = .Some(4000i64)
+    let aborted = runtime_step(mut state, hot, test_clock(110u64, 0u8, 0u16))
+    assert aborted.pending.is_none()
+    assert !state.engine.control_authorized
+    assert state.engine.calibration.step == clot_engine.CalibrationStep.Aborted
+    assert state.engine.calibration.abort_reason
+        == .Some(clot_engine.CalibrationAbortReason.Heat)
+    assert state.config.charge_limit == 80u8
+    assert state.engine.last_limit == 80u8
+    assert state.engine.saved_limit == 80u8
+    assert !state.engine.needs_limit_restore
+    assert state.last_mode == clot_engine.ChargeModeState.HeatProtect
+    assert state.engine.mode == clot_engine.ChargeModeState.HeatProtect
+    assert state.engine.heat_protect_active
+    assert state.engine.heat_start_s == .Some(110u64)
+    assert state.last_deferred
+        == .Some(clot_engine.DeferredReason.AwaitingAuthorization)
+
+    runtime_apply_action(mut state, UiAction.AuthorizeControl, 0u64)
+    let missing = test_charging_obs(120u64, 70u8)
+    missing.temp_centi_c = .None
+    let reauth = runtime_step(mut state, missing, test_clock(120u64, 0u8, 0u16))
+    assert state.last_mode == clot_engine.ChargeModeState.HeatProtect
+    assert state.engine.heat_protect_active
+    assert state.engine.heat_start_s == .Some(110u64)
+    let .Some(hold) = reauth.pending else { assert false; return }
+    assert hold.intent == clot_engine.ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    }
+    assert hold.intent != clot_engine.ChargeIntent.Charge { target: 100u8 }
+    assert hold.intent != clot_engine.ChargeIntent.Charge { target: 80u8 }
+}
