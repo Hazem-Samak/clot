@@ -11932,3 +11932,351 @@ test "runtime observation-only disabled heat protection clears latched heat stat
     assert !state.engine.heat_protect_active
     assert state.engine.heat_start_s.is_none()
 }
+
+test "runtime explicit pause cancels topup and stays authoritative across thermal cooldown" {
+    let settings = clot_pro.pro_settings_default()
+    settings.charge_limit = 80u8
+    settings.heat_protect_enabled = true
+    settings.heat_max_temp_c = 35u8
+    settings.heat_hysteresis_s = 60u64
+    let state = test_runtime_pro(settings)
+
+    let start_obs = test_charging_obs(100u64, 85u8)
+    start_obs.temp_centi_c = .Some(3000i64)
+    runtime_apply_action(mut state, UiAction.ToggleTopUp, 100u64)
+    let topup = runtime_step(mut state, start_obs, test_clock(100u64, 0u8, 0u16))
+    assert state.last_mode == clot_engine.ChargeModeState.Topup
+    assert state.engine.topup_active
+    let .Some(topup_write) = topup.pending else { assert false; return }
+    assert topup_write.intent == clot_engine.ChargeIntent.Charge { target: 100u8 }
+    assert runtime_after_write(mut state, topup_write, 0i32).ok
+
+    let hot_obs = test_charging_obs(110u64, 85u8)
+    hot_obs.temp_centi_c = .Some(4000i64)
+    let hot = runtime_step(mut state, hot_obs, test_clock(110u64, 0u8, 0u16))
+    assert state.last_mode == clot_engine.ChargeModeState.HeatProtect
+    assert state.engine.topup_active
+    assert state.engine.heat_protect_active
+    assert state.engine.heat_start_s == .Some(110u64)
+    let .Some(hot_write) = hot.pending else { assert false; return }
+    assert hot_write.intent == clot_engine.ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    }
+    assert runtime_after_write(mut state, hot_write, 0i32).ok
+
+    runtime_apply_action(mut state, UiAction.TogglePause, 110u64)
+    assert state.pending_event == clot_engine.EngineEvent.SetPause(true)
+    let still_hot = test_obs(120u64, 85u8)
+    still_hot.temp_centi_c = .Some(4000i64)
+    let paused_hold = runtime_step(
+        mut state,
+        still_hot,
+        test_clock(120u64, 0u8, 0u16),
+    )
+    assert state.engine.manual_pause
+    assert !state.engine.topup_active
+    assert !state.engine.topup_reached_100
+    assert !state.engine.needs_limit_restore
+    assert state.config.charge_limit == 80u8
+    assert state.engine.saved_limit == 80u8
+    assert state.engine.last_limit == 80u8
+    assert state.last_mode == clot_engine.ChargeModeState.HeatProtect
+    assert state.engine.heat_protect_active
+    assert state.pending_intent != .Some(clot_engine.ChargeIntent.Charge { target: 100u8 })
+    assert state.pending_intent != .Some(clot_engine.ChargeIntent.Charge { target: 80u8 })
+    match paused_hold.pending {
+        .Some(write) => {
+            assert write.intent == clot_engine.ChargeIntent.Hold {
+                target: .None,
+                sailing_lower: .None,
+            }
+            assert write.intent != clot_engine.ChargeIntent.Charge { target: 100u8 }
+            assert runtime_after_write(mut state, write, 0i32).ok
+        },
+        .None => {},
+    }
+
+    let cool = test_obs(170u64, 85u8)
+    cool.temp_centi_c = .Some(3400i64)
+    let cooled = runtime_step(mut state, cool, test_clock(170u64, 0u8, 0u16))
+    assert state.last_mode == clot_engine.ChargeModeState.Pause
+    assert state.engine.manual_pause
+    assert !state.engine.heat_protect_active
+    assert state.engine.heat_start_s.is_none()
+    assert state.config.charge_limit == 80u8
+    assert state.pending_intent != .Some(clot_engine.ChargeIntent.Charge { target: 100u8 })
+    assert state.pending_intent != .Some(clot_engine.ChargeIntent.Charge { target: 80u8 })
+    match cooled.pending {
+        .Some(write) => {
+            assert write.intent == clot_engine.ChargeIntent.Hold {
+                target: .None,
+                sailing_lower: .None,
+            }
+            assert write.intent != clot_engine.ChargeIntent.Charge { target: 100u8 }
+            assert write.intent != clot_engine.ChargeIntent.Charge { target: 80u8 }
+            assert runtime_after_write(mut state, write, 0i32).ok
+        },
+        .None => {},
+    }
+
+    let tick85_obs = test_obs(180u64, 85u8)
+    tick85_obs.temp_centi_c = .Some(3400i64)
+    let tick85 = runtime_step(
+        mut state,
+        tick85_obs,
+        test_clock(180u64, 0u8, 0u16),
+    )
+    assert state.last_mode == clot_engine.ChargeModeState.Pause
+    assert state.engine.manual_pause
+    assert state.pending_intent != .Some(clot_engine.ChargeIntent.Charge { target: 100u8 })
+    assert state.pending_intent != .Some(clot_engine.ChargeIntent.Charge { target: 80u8 })
+    match tick85.pending {
+        .Some(write) => {
+            assert write.intent == clot_engine.ChargeIntent.Hold {
+                target: .None,
+                sailing_lower: .None,
+            }
+            assert write.intent != clot_engine.ChargeIntent.Charge { target: 100u8 }
+            assert write.intent != clot_engine.ChargeIntent.Charge { target: 80u8 }
+            assert runtime_after_write(mut state, write, 0i32).ok
+        },
+        .None => {},
+    }
+
+    let tick75_obs = test_obs(190u64, 75u8)
+    tick75_obs.temp_centi_c = .Some(3400i64)
+    let tick75 = runtime_step(
+        mut state,
+        tick75_obs,
+        test_clock(190u64, 0u8, 0u16),
+    )
+    assert state.last_mode == clot_engine.ChargeModeState.Pause
+    assert state.engine.manual_pause
+    assert state.pending_intent != .Some(clot_engine.ChargeIntent.Charge { target: 100u8 })
+    assert state.pending_intent != .Some(clot_engine.ChargeIntent.Charge { target: 80u8 })
+    match tick75.pending {
+        .Some(write) => {
+            assert write.intent == clot_engine.ChargeIntent.Hold {
+                target: .None,
+                sailing_lower: .None,
+            }
+            assert write.intent != clot_engine.ChargeIntent.Charge { target: 100u8 }
+            assert write.intent != clot_engine.ChargeIntent.Charge { target: 80u8 }
+            assert runtime_after_write(mut state, write, 0i32).ok
+        },
+        .None => {},
+    }
+
+    runtime_apply_action(mut state, UiAction.TogglePause, 190u64)
+    assert state.pending_event == clot_engine.EngineEvent.SetPause(false)
+    let resume_obs = test_obs(200u64, 75u8)
+    resume_obs.temp_centi_c = .Some(3400i64)
+    let resumed = runtime_step(
+        mut state,
+        resume_obs,
+        test_clock(200u64, 0u8, 0u16),
+    )
+    assert !state.engine.manual_pause
+    assert state.last_mode == clot_engine.ChargeModeState.Charging
+    let .Some(resume_write) = resumed.pending else { assert false; return }
+    assert resume_write.intent == clot_engine.ChargeIntent.Charge { target: 80u8 }
+    assert resume_write.intent != clot_engine.ChargeIntent.Charge { target: 100u8 }
+    assert runtime_after_write(mut state, resume_write, 0i32).ok
+}
+
+test "runtime pause during topup without heat protect cancels topup and holds" {
+    let settings = clot_pro.pro_settings_default()
+    settings.charge_limit = 80u8
+    settings.heat_protect_enabled = false
+    let state = test_runtime_pro(settings)
+
+    let start_obs = test_charging_obs(100u64, 85u8)
+    runtime_apply_action(mut state, UiAction.ToggleTopUp, 100u64)
+    let start = runtime_step(mut state, start_obs, test_clock(100u64, 0u8, 0u16))
+    assert state.last_mode == clot_engine.ChargeModeState.Topup
+    assert state.engine.topup_active
+    let .Some(topup_write) = start.pending else { assert false; return }
+    assert topup_write.intent == clot_engine.ChargeIntent.Charge { target: 100u8 }
+    assert runtime_after_write(mut state, topup_write, 0i32).ok
+
+    runtime_apply_action(mut state, UiAction.TogglePause, 100u64)
+    assert state.pending_event == clot_engine.EngineEvent.SetPause(true)
+    let paused = runtime_step(
+        mut state,
+        test_obs(110u64, 85u8),
+        test_clock(110u64, 0u8, 0u16),
+    )
+    assert state.engine.manual_pause
+    assert !state.engine.topup_active
+    assert !state.engine.topup_reached_100
+    assert !state.engine.needs_limit_restore
+    assert state.config.charge_limit == 80u8
+    assert state.engine.saved_limit == 80u8
+    assert state.engine.last_limit == 80u8
+    assert state.last_mode == clot_engine.ChargeModeState.Pause
+    assert state.pending_intent != .Some(clot_engine.ChargeIntent.Charge { target: 100u8 })
+    assert state.pending_intent != .Some(clot_engine.ChargeIntent.Charge { target: 80u8 })
+    match paused.pending {
+        .Some(write) => {
+            assert write.intent == clot_engine.ChargeIntent.Hold {
+                target: .None,
+                sailing_lower: .None,
+            }
+            assert write.intent != clot_engine.ChargeIntent.Charge { target: 100u8 }
+            assert runtime_after_write(mut state, write, 0i32).ok
+        },
+        .None => {},
+    }
+
+    let tick = runtime_step(
+        mut state,
+        test_obs(120u64, 75u8),
+        test_clock(120u64, 0u8, 0u16),
+    )
+    assert state.last_mode == clot_engine.ChargeModeState.Pause
+    assert state.pending_intent != .Some(clot_engine.ChargeIntent.Charge { target: 80u8 })
+    assert state.pending_intent != .Some(clot_engine.ChargeIntent.Charge { target: 100u8 })
+    match tick.pending {
+        .Some(write) => {
+            assert write.intent == clot_engine.ChargeIntent.Hold {
+                target: .None,
+                sailing_lower: .None,
+            }
+            assert runtime_after_write(mut state, write, 0i32).ok
+        },
+        .None => {},
+    }
+
+    runtime_apply_action(mut state, UiAction.TogglePause, 120u64)
+    assert state.pending_event == clot_engine.EngineEvent.SetPause(false)
+    let resumed = runtime_step(
+        mut state,
+        test_obs(130u64, 75u8),
+        test_clock(130u64, 0u8, 0u16),
+    )
+    assert !state.engine.manual_pause
+    assert state.last_mode == clot_engine.ChargeModeState.Charging
+    let .Some(resume_write) = resumed.pending else { assert false; return }
+    assert resume_write.intent == clot_engine.ChargeIntent.Charge { target: 80u8 }
+    assert resume_write.intent != clot_engine.ChargeIntent.Charge { target: 100u8 }
+    assert runtime_after_write(mut state, resume_write, 0i32).ok
+}
+
+test "runtime pause during manual and automatic discharge holds and releases smc latch" {
+    let settings = clot_pro.pro_settings_default()
+    settings.charge_limit = 80u8
+    settings.heat_protect_enabled = false
+    let state = test_runtime_pro(settings)
+
+    runtime_apply_action(mut state, UiAction.ToggleDischarge(30u8), 100u64)
+    let start = runtime_step(
+        mut state,
+        test_charging_obs(100u64, 90u8),
+        test_clock(100u64, 0u8, 0u16),
+    )
+    assert state.last_mode == clot_engine.ChargeModeState.Discharging
+    let .Some(discharge_write) = start.pending else { assert false; return }
+    assert discharge_write.intent == clot_engine.ChargeIntent.Discharge { target: 30u8 }
+    assert discharge_write.backend == clot_engine.BackendKind.GoldenGateSMC
+    assert runtime_after_write(mut state, discharge_write, 0i32).ok
+    assert state.engine.active_discharge_backend
+        == .Some(clot_engine.BackendKind.GoldenGateSMC)
+
+    runtime_apply_action(mut state, UiAction.TogglePause, 100u64)
+    assert state.pending_event == clot_engine.EngineEvent.SetPause(true)
+    let paused = runtime_step(
+        mut state,
+        test_obs(110u64, 90u8),
+        test_clock(110u64, 0u8, 0u16),
+    )
+    assert state.engine.manual_pause
+    assert state.engine.manual_discharge_target.is_none()
+    assert state.engine.auto_discharge_suppressed
+    assert state.last_mode == clot_engine.ChargeModeState.Pause
+    assert paused.release_discharge
+    assert paused.pending.is_none()
+    assert state.pending_intent != .Some(clot_engine.ChargeIntent.Discharge { target: 30u8 })
+    assert runtime_take_release_discharge(mut state)
+    runtime_note_discharge_released(mut state)
+    assert state.engine.active_discharge_backend.is_none()
+
+    let tick = runtime_step(
+        mut state,
+        test_obs(120u64, 90u8),
+        test_clock(120u64, 0u8, 0u16),
+    )
+    assert state.last_mode == clot_engine.ChargeModeState.Pause
+    assert state.engine.manual_pause
+    assert !(state.pending_intent is .Some(clot_engine.ChargeIntent.Discharge { target: _ }))
+    match tick.pending {
+        .Some(write) => {
+            assert write.intent == clot_engine.ChargeIntent.Hold {
+                target: .None,
+                sailing_lower: .None,
+            }
+            assert !(write.intent is clot_engine.ChargeIntent.Discharge { target: _ })
+            assert runtime_after_write(mut state, write, 0i32).ok
+        },
+        .None => {},
+    }
+
+    let auto_settings = clot_pro.pro_settings_default()
+    auto_settings.charge_limit = 80u8
+    auto_settings.automatic_discharge = true
+    auto_settings.discharge_floor = 20u8
+    auto_settings.heat_protect_enabled = false
+    let auto_state = test_runtime_pro(auto_settings)
+    let auto = runtime_step(
+        mut auto_state,
+        test_charging_obs(100u64, 85u8),
+        test_clock(100u64, 0u8, 0u16),
+    )
+    assert auto_state.last_mode == clot_engine.ChargeModeState.Discharging
+    let .Some(auto_write) = auto.pending else { assert false; return }
+    assert auto_write.intent == clot_engine.ChargeIntent.Discharge { target: 80u8 }
+    assert runtime_after_write(mut auto_state, auto_write, 0i32).ok
+
+    runtime_apply_action(mut auto_state, UiAction.TogglePause, 100u64)
+    assert auto_state.pending_event == clot_engine.EngineEvent.SetPause(true)
+    let auto_paused = runtime_step(
+        mut auto_state,
+        test_obs(110u64, 85u8),
+        test_clock(110u64, 0u8, 0u16),
+    )
+    assert auto_state.engine.manual_pause
+    assert auto_state.engine.auto_discharge_suppressed
+    assert auto_state.last_mode == clot_engine.ChargeModeState.Pause
+    assert auto_state.pending_intent != .Some(clot_engine.ChargeIntent.Discharge { target: 80u8 })
+    match auto_paused.pending {
+        .Some(write) => {
+            assert write.intent == clot_engine.ChargeIntent.Hold {
+                target: .None,
+                sailing_lower: .None,
+            }
+            assert !(write.intent is clot_engine.ChargeIntent.Discharge { target: _ })
+            assert runtime_after_write(mut auto_state, write, 0i32).ok
+        },
+        .None => {},
+    }
+
+    let auto_tick = runtime_step(
+        mut auto_state,
+        test_obs(120u64, 85u8),
+        test_clock(120u64, 0u8, 0u16),
+    )
+    assert auto_state.last_mode == clot_engine.ChargeModeState.Pause
+    assert auto_state.engine.manual_pause
+    assert !(auto_state.pending_intent is .Some(clot_engine.ChargeIntent.Discharge { target: _ }))
+    match auto_tick.pending {
+        .Some(write) => {
+            assert write.intent == clot_engine.ChargeIntent.Hold {
+                target: .None,
+                sailing_lower: .None,
+            }
+            assert !(write.intent is clot_engine.ChargeIntent.Discharge { target: _ })
+            assert runtime_after_write(mut auto_state, write, 0i32).ok
+        },
+        .None => {},
+    }
+}

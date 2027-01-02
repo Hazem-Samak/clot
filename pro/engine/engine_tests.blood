@@ -4704,3 +4704,379 @@ test "observation-only disabled heat protection clears latched heat state" {
     assert cleared.engine.heat_start_s.is_none()
     assert cleared.intent.is_none()
 }
+
+test "explicit pause cancels topup and stays authoritative across thermal cooldown" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+    cfg.heat_protect_enabled = true
+    cfg.max_temp_centi_c = 3500i64
+    cfg.heat_hysteresis_s = 60u64
+
+    let start_obs = obs_at(0u64, 85u8)
+    start_obs.temp_centi_c = .Some(3000i64)
+    let topup = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        start_obs,
+        caps,
+        EngineEvent.StartTopup,
+    )
+    assert topup.state == ChargeModeState.Topup
+    assert topup.engine.topup_active
+    assert topup.intent == .Some(ChargeIntent.Charge { target: 100u8 })
+
+    let hot_obs = obs_at(10u64, 85u8)
+    hot_obs.temp_centi_c = .Some(4000i64)
+    let hot = step_obs(topup.engine.clone(), topup.config, hot_obs, caps)
+    assert hot.state == ChargeModeState.HeatProtect
+    assert hot.engine.topup_active
+    assert hot.engine.heat_protect_active
+    assert hot.engine.heat_start_s == .Some(10u64)
+    assert hot.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+
+    let still_hot_obs = obs_at(20u64, 85u8)
+    still_hot_obs.temp_centi_c = .Some(4000i64)
+    let paused = step_event(
+        hot.engine.clone(),
+        hot.config,
+        still_hot_obs,
+        caps,
+        EngineEvent.SetPause(true),
+    )
+    assert paused.engine.manual_pause
+    assert !paused.engine.topup_active
+    assert !paused.engine.topup_reached_100
+    assert !paused.engine.needs_limit_restore
+    assert paused.config.charge_limit == 80u8
+    assert paused.engine.last_limit == 80u8
+    assert paused.engine.saved_limit == 80u8
+    assert paused.state == ChargeModeState.HeatProtect
+    assert paused.engine.heat_protect_active
+    assert paused.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert paused.intent != .Some(ChargeIntent.Charge { target: 100u8 })
+
+    let cool_obs = obs_at(70u64, 85u8)
+    cool_obs.temp_centi_c = .Some(3400i64)
+    let cooled = step_obs(paused.engine.clone(), paused.config, cool_obs, caps)
+    assert cooled.state == ChargeModeState.Pause
+    assert cooled.engine.manual_pause
+    assert !cooled.engine.heat_protect_active
+    assert cooled.engine.heat_start_s.is_none()
+    assert cooled.config.charge_limit == 80u8
+    assert cooled.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert cooled.intent != .Some(ChargeIntent.Charge { target: 100u8 })
+    assert cooled.intent != .Some(ChargeIntent.Charge { target: 80u8 })
+
+    let tick85_obs = obs_at(80u64, 85u8)
+    tick85_obs.temp_centi_c = .Some(3400i64)
+    let tick85 = step_obs(cooled.engine.clone(), cooled.config, tick85_obs, caps)
+    assert tick85.state == ChargeModeState.Pause
+    assert tick85.engine.manual_pause
+    assert tick85.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert tick85.intent != .Some(ChargeIntent.Charge { target: 100u8 })
+    assert tick85.intent != .Some(ChargeIntent.Charge { target: 80u8 })
+
+    let tick75_obs = obs_at(90u64, 75u8)
+    tick75_obs.temp_centi_c = .Some(3400i64)
+    let tick75 = step_obs(cooled.engine.clone(), cooled.config, tick75_obs, caps)
+    assert tick75.state == ChargeModeState.Pause
+    assert tick75.engine.manual_pause
+    assert tick75.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert tick75.intent != .Some(ChargeIntent.Charge { target: 100u8 })
+    assert tick75.intent != .Some(ChargeIntent.Charge { target: 80u8 })
+
+    let resume_obs = obs_at(100u64, 75u8)
+    resume_obs.temp_centi_c = .Some(3400i64)
+    let resumed = step_event(
+        tick75.engine.clone(),
+        tick75.config,
+        resume_obs,
+        caps,
+        EngineEvent.SetPause(false),
+    )
+    assert !resumed.engine.manual_pause
+    assert resumed.state == ChargeModeState.Charging
+    assert resumed.intent == .Some(ChargeIntent.Charge { target: 80u8 })
+    assert resumed.intent != .Some(ChargeIntent.Charge { target: 100u8 })
+}
+
+test "pause during topup without heat protect cancels topup and holds" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+    cfg.heat_protect_enabled = false
+
+    let start = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        obs_at(0u64, 85u8),
+        caps,
+        EngineEvent.StartTopup,
+    )
+    assert start.state == ChargeModeState.Topup
+    assert start.engine.topup_active
+    assert start.intent == .Some(ChargeIntent.Charge { target: 100u8 })
+
+    let paused = step_event(
+        start.engine.clone(),
+        start.config,
+        obs_at(10u64, 85u8),
+        caps,
+        EngineEvent.SetPause(true),
+    )
+    assert paused.engine.manual_pause
+    assert !paused.engine.topup_active
+    assert !paused.engine.topup_reached_100
+    assert !paused.engine.needs_limit_restore
+    assert paused.config.charge_limit == 80u8
+    assert paused.engine.last_limit == 80u8
+    assert paused.engine.saved_limit == 80u8
+    assert paused.state == ChargeModeState.Pause
+    assert paused.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert paused.intent != .Some(ChargeIntent.Charge { target: 100u8 })
+    assert paused.intent != .Some(ChargeIntent.Charge { target: 80u8 })
+
+    let still_paused = step_obs(
+        paused.engine.clone(),
+        paused.config,
+        obs_at(20u64, 75u8),
+        caps,
+    )
+    assert still_paused.state == ChargeModeState.Pause
+    assert still_paused.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert still_paused.intent != .Some(ChargeIntent.Charge { target: 80u8 })
+
+    let resumed = step_event(
+        still_paused.engine.clone(),
+        still_paused.config,
+        obs_at(30u64, 75u8),
+        caps,
+        EngineEvent.SetPause(false),
+    )
+    assert !resumed.engine.manual_pause
+    assert resumed.state == ChargeModeState.Charging
+    assert resumed.intent == .Some(ChargeIntent.Charge { target: 80u8 })
+    assert resumed.intent != .Some(ChargeIntent.Charge { target: 100u8 })
+}
+
+test "pause during manual and automatic discharge holds and releases smc latch" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+
+    let manual = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        obs_at(0u64, 85u8),
+        caps,
+        EngineEvent.StartDischarge(30u8),
+    )
+    assert manual.state == ChargeModeState.Discharging
+    assert manual.intent == .Some(ChargeIntent.Discharge { target: 30u8 })
+    let manual_paused = step_event(
+        manual.engine.clone(),
+        manual.config,
+        obs_at(1u64, 85u8),
+        caps,
+        EngineEvent.SetPause(true),
+    )
+    assert manual_paused.engine.manual_pause
+    assert manual_paused.engine.manual_discharge_target.is_none()
+    assert manual_paused.engine.auto_discharge_suppressed
+    assert manual_paused.state == ChargeModeState.Pause
+    assert manual_paused.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    let manual_tick = step_obs(
+        manual_paused.engine.clone(),
+        manual_paused.config,
+        obs_at(2u64, 85u8),
+        caps,
+    )
+    assert manual_tick.state == ChargeModeState.Pause
+    assert manual_tick.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert !(manual_tick.intent is .Some(ChargeIntent.Discharge { target: _ }))
+
+    let confirmed = step_event(
+        manual.engine.clone(),
+        manual.config,
+        obs_at(3u64, 85u8),
+        caps,
+        EngineEvent.DischargeBackendConfirmed(BackendKind.GoldenGateSMC),
+    )
+    let confirmed_paused = step_event(
+        confirmed.engine.clone(),
+        confirmed.config,
+        obs_at(4u64, 85u8),
+        caps,
+        EngineEvent.SetPause(true),
+    )
+    assert confirmed_paused.state == ChargeModeState.Pause
+    assert confirmed_paused.engine.manual_pause
+    assert confirmed_paused.release_discharge
+    assert confirmed_paused.release_discharge_backend
+        == .Some(BackendKind.GoldenGateSMC)
+    assert confirmed_paused.engine.active_discharge_backend
+        == .Some(BackendKind.GoldenGateSMC)
+    let released = step_event(
+        confirmed_paused.engine.clone(),
+        confirmed_paused.config,
+        obs_at(5u64, 85u8),
+        caps,
+        EngineEvent.DischargeReleased,
+    )
+    assert released.state == ChargeModeState.Pause
+    assert released.engine.active_discharge_backend.is_none()
+    assert released.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+
+    let auto_cfg = EngineConfig.default(Edition.Pro)
+    auto_cfg.charge_limit = 80u8
+    auto_cfg.automatic_discharge = true
+    auto_cfg.discharge_floor = 20u8
+    let auto = step_obs(
+        EngineState.authorized(auto_cfg),
+        auto_cfg,
+        obs_at(10u64, 85u8),
+        caps,
+    )
+    assert auto.state == ChargeModeState.Discharging
+    assert auto.intent == .Some(ChargeIntent.Discharge { target: 80u8 })
+    let auto_paused = step_event(
+        auto.engine.clone(),
+        auto.config,
+        obs_at(11u64, 85u8),
+        caps,
+        EngineEvent.SetPause(true),
+    )
+    assert auto_paused.engine.manual_pause
+    assert auto_paused.engine.auto_discharge_suppressed
+    assert auto_paused.state == ChargeModeState.Pause
+    assert auto_paused.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert !(auto_paused.intent is .Some(ChargeIntent.Discharge { target: _ }))
+    let auto_tick = step_obs(
+        auto_paused.engine.clone(),
+        auto_paused.config,
+        obs_at(12u64, 85u8),
+        caps,
+    )
+    assert auto_tick.state == ChargeModeState.Pause
+    assert auto_tick.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert !(auto_tick.intent is .Some(ChargeIntent.Discharge { target: _ }))
+}
+
+test "topup discharge and schedule actions clear manual pause" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+
+    let paused = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        obs_at(0u64, 85u8),
+        caps,
+        EngineEvent.SetPause(true),
+    )
+    assert paused.engine.manual_pause
+    let topup = step_event(
+        paused.engine.clone(),
+        paused.config,
+        obs_at(1u64, 85u8),
+        caps,
+        EngineEvent.StartTopup,
+    )
+    assert !topup.engine.manual_pause
+    assert topup.state == ChargeModeState.Topup
+    assert topup.intent == .Some(ChargeIntent.Charge { target: 100u8 })
+
+    let paused2 = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        obs_at(2u64, 85u8),
+        caps,
+        EngineEvent.SetPause(true),
+    )
+    assert paused2.engine.manual_pause
+    let discharge = step_event(
+        paused2.engine.clone(),
+        paused2.config,
+        obs_at(3u64, 85u8),
+        caps,
+        EngineEvent.StartDischarge(30u8),
+    )
+    assert !discharge.engine.manual_pause
+    assert discharge.state == ChargeModeState.Discharging
+    assert discharge.intent == .Some(ChargeIntent.Discharge { target: 30u8 })
+
+    let paused3 = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        obs_at(4u64, 85u8),
+        caps,
+        EngineEvent.SetPause(true),
+    )
+    assert paused3.engine.manual_pause
+    let scheduled_topup = step_event(
+        paused3.engine.clone(),
+        paused3.config,
+        obs_at(5u64, 85u8),
+        caps,
+        EngineEvent.ApplyScheduleAction(ScheduleAction.StartTopUp),
+    )
+    assert !scheduled_topup.engine.manual_pause
+    assert scheduled_topup.state == ChargeModeState.Topup
+    assert scheduled_topup.intent == .Some(ChargeIntent.Charge { target: 100u8 })
+
+    let paused4 = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        obs_at(6u64, 85u8),
+        caps,
+        EngineEvent.SetPause(true),
+    )
+    assert paused4.engine.manual_pause
+    let scheduled_discharge = step_event(
+        paused4.engine.clone(),
+        paused4.config,
+        obs_at(7u64, 85u8),
+        caps,
+        EngineEvent.ApplyScheduleAction(ScheduleAction.StartDischarge(30u8)),
+    )
+    assert !scheduled_discharge.engine.manual_pause
+    assert scheduled_discharge.state == ChargeModeState.Discharging
+    assert scheduled_discharge.intent == .Some(ChargeIntent.Discharge { target: 30u8 })
+}

@@ -635,6 +635,25 @@ pub fn engine_step(
         }
         if event is .SetPause(paused) {
             next.manual_pause = paused
+            if paused {
+                if next.topup_active {
+                    next.topup_active = false
+                    next.topup_reached_100 = false
+                    next.needs_limit_restore = false
+                    let (restored_effective, restored_clamped) =
+                        effective_limit_with_policy(
+                            next.saved_limit,
+                            cfg.edition,
+                            cfg.allow_below_80,
+                            caps,
+                        )
+                    cfg.charge_limit = restored_effective
+                    next.last_limit = restored_effective
+                    limit_clamped = limit_clamped || restored_clamped
+                }
+                next.manual_discharge_target = .None
+                next.auto_discharge_suppressed = true
+            }
         }
         if event == EngineEvent.CancelCalibration {
             if CalibrationState.is_active(next.calibration) {
@@ -1039,6 +1058,7 @@ pub fn engine_step(
         next.topup_reached_100 = false
         next.manual_discharge_target = .None
         next.needs_limit_restore = true
+        next.manual_pause = false
     }
     if event == EngineEvent.CancelTopup {
         next.topup_active = false
@@ -1058,6 +1078,7 @@ pub fn engine_step(
         next.manual_discharge_target = .Some(target)
         next.topup_active = false
         next.auto_discharge_suppressed = false
+        next.manual_pause = false
     }
     if event == EngineEvent.CancelDischarge {
         next.manual_discharge_target = .None
@@ -1065,6 +1086,24 @@ pub fn engine_step(
     }
     if event is .SetPause(paused) {
         next.manual_pause = paused
+        if paused {
+            if next.topup_active {
+                next.topup_active = false
+                next.topup_reached_100 = false
+                next.needs_limit_restore = false
+                let (restored_effective, restored_clamped) = effective_limit_with_policy(
+                    next.saved_limit,
+                    cfg.edition,
+                    cfg.allow_below_80,
+                    caps,
+                )
+                cfg.charge_limit = restored_effective
+                next.last_limit = restored_effective
+                limit_clamped = limit_clamped || restored_clamped
+            }
+            next.manual_discharge_target = .None
+            next.auto_discharge_suppressed = true
+        }
     }
     if event == EngineEvent.CancelCalibration {
         if CalibrationState.is_active(next.calibration) {
@@ -1113,11 +1152,13 @@ pub fn engine_step(
                 next.topup_reached_100 = false
                 next.manual_discharge_target = .None
                 next.needs_limit_restore = true
+                next.manual_pause = false
             },
             .StartDischarge(target) => {
                 next.manual_discharge_target = .Some(target)
                 next.topup_active = false
                 next.auto_discharge_suppressed = false
+                next.manual_pause = false
             },
             .StartSailing(limit, delta) => {
                 cfg.charge_limit = limit
@@ -1874,6 +1915,16 @@ pub fn engine_step(
         }
     }
 
+    // An explicit manual pause is authoritative over top-up, discharge,
+    // sailing and ordinary charging while still yielding to Pro heat
+    // protection above. Checking it before top-up/discharge prevents a
+    // stale transient request from overriding Pause.
+    if !handled && next.manual_pause {
+        desired_mode = ChargeModeState.Pause
+        intent = .Some(ChargeIntent.Hold { target: .None, sailing_lower: .None })
+        handled = true
+    }
+
     // Topup charges to 100, then explicitly restores the saved limit target.
     if !handled && next.topup_active {
         if soc >= 100u8 {
@@ -1927,12 +1978,6 @@ pub fn engine_step(
                 handled = true
             }
         }
-    }
-
-    if !handled && next.manual_pause {
-        desired_mode = ChargeModeState.Pause
-        intent = .Some(ChargeIntent.Hold { target: .None, sailing_lower: .None })
-        handled = true
     }
 
     // Sailing band: lower = max(20, limit - delta), delta accepts up to 80.
