@@ -1537,7 +1537,14 @@ pub fn engine_step(
 
     let final_mode_initial = desired_mode
     let chosen_intent: Option<ChargeIntent> = if forced_restore is .Some(restored_target) {
-        .Some(ChargeIntent.Charge { target: restored_target })
+        if desired_mode == ChargeModeState.HeatProtect && cfg.edition != Edition.Basic {
+            // Pro thermal hold is authoritative: keep the restored saved limit
+            // in configuration/state while holding charging paused until the
+            // battery cools past Heat Protection hysteresis.
+            intent
+        } else {
+            .Some(ChargeIntent.Charge { target: restored_target })
+        }
     } else {
         intent
     }
