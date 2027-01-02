@@ -911,6 +911,12 @@ test "state manager calibration lifecycle cancel and heat abort" {
     assert heat_abort.engine.calibration.abort_reason == .Some(CalibrationAbortReason.Heat)
     assert heat_abort.state == ChargeModeState.HeatProtect
     assert heat_abort.config.charge_limit == 80u8
+    assert heat_abort.engine.last_limit == 80u8
+    assert heat_abort.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert res_backend(heat_abort) == .Some(BackendKind.PowerUI)
 
     let basic_cfg = EngineConfig.default(Edition.Basic)
     let refused = step_event(
@@ -923,6 +929,173 @@ test "state manager calibration lifecycle cancel and heat abort" {
     assert refused.deferred_reason == .Some(DeferredReason.HelperNotInitialized)
     assert refused.intent == .None
     assert refused.engine.calibration.step == CalibrationStep.Inactive
+}
+
+test "calibration heat abort with soc below saved limit holds until cooled" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+    cfg.heat_hysteresis_s = 60u64
+    let started = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        obs_at(0u64, 70u8),
+        caps,
+        EngineEvent.StartCalibration,
+    )
+    assert started.state == ChargeModeState.Calibration
+    assert started.engine.calibration.step == CalibrationStep.ChargeToFull1
+    assert started.intent == .Some(ChargeIntent.Charge { target: 100u8 })
+
+    let hot_obs = obs_at(10u64, 70u8)
+    hot_obs.temp_centi_c = .Some(4005i64)
+    let abort = step_obs(started.engine.clone(), started.config, hot_obs, caps)
+    assert abort.engine.calibration.step == CalibrationStep.Aborted
+    assert abort.engine.calibration.abort_reason == .Some(CalibrationAbortReason.Heat)
+    assert abort.config.charge_limit == 80u8
+    assert abort.engine.last_limit == 80u8
+    assert abort.state == ChargeModeState.HeatProtect
+    assert abort.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert res_backend(abort) == .Some(BackendKind.GoldenGateSMC)
+    assert res_target(abort) == .Some(70u8)
+    assert abort.engine.heat_start_s == .Some(10u64)
+
+    let warm_obs = obs_at(40u64, 70u8)
+    warm_obs.temp_centi_c = .Some(3305i64)
+    let waiting = step_obs(abort.engine.clone(), abort.config, warm_obs, caps)
+    assert waiting.state == ChargeModeState.HeatProtect
+    assert waiting.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+
+    let cooled_obs = obs_at(70u64, 70u8)
+    cooled_obs.temp_centi_c = .Some(3305i64)
+    let resumed = step_obs(waiting.engine.clone(), waiting.config, cooled_obs, caps)
+    assert resumed.state == ChargeModeState.Charging
+    assert resumed.engine.heat_start_s.is_none()
+    assert resumed.config.charge_limit == 80u8
+    assert resumed.intent == .Some(ChargeIntent.Charge { target: 80u8 })
+    assert res_backend(resumed) == .Some(BackendKind.PowerUI)
+}
+
+test "calibration step two heat abort preserves confirmed discharge release" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+    let started = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        obs_at(0u64, 80u8),
+        caps,
+        EngineEvent.StartCalibration,
+    )
+    let full1 = step_obs(started.engine.clone(), started.config, obs_at(1u64, 100u8), caps)
+    assert full1.engine.calibration.step == CalibrationStep.DischargeToReserve
+    assert full1.intent == .Some(ChargeIntent.Discharge { target: 15u8 })
+    let confirmed = step_event(
+        full1.engine.clone(),
+        full1.config,
+        obs_at(1u64, 100u8),
+        caps,
+        EngineEvent.DischargeBackendConfirmed(BackendKind.GoldenGateSMC),
+    )
+    assert confirmed.engine.active_discharge_backend
+        == .Some(BackendKind.GoldenGateSMC)
+
+    let hot_obs = obs_at(2u64, 90u8)
+    hot_obs.temp_centi_c = .Some(4005i64)
+    let abort = step_obs(confirmed.engine.clone(), confirmed.config, hot_obs, caps)
+    assert abort.engine.calibration.step == CalibrationStep.Aborted
+    assert abort.engine.calibration.abort_reason == .Some(CalibrationAbortReason.Heat)
+    assert abort.state == ChargeModeState.HeatProtect
+    assert abort.config.charge_limit == 80u8
+    assert abort.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert abort.release_discharge == true
+    assert abort.release_discharge_backend == .Some(BackendKind.GoldenGateSMC)
+    assert abort.engine.active_discharge_backend
+        == .Some(BackendKind.GoldenGateSMC)
+}
+
+test "calibration heat abort low soc safety exception restores charge target" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+    let started = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        obs_at(0u64, 80u8),
+        caps,
+        EngineEvent.StartCalibration,
+    )
+    let hot_obs = obs_at(2u64, 5u8)
+    hot_obs.temp_centi_c = .Some(4005i64)
+    let abort = step_obs(started.engine.clone(), started.config, hot_obs, caps)
+    assert abort.engine.calibration.step == CalibrationStep.Aborted
+    assert abort.engine.calibration.abort_reason == .Some(CalibrationAbortReason.Heat)
+    assert abort.config.charge_limit == 80u8
+    assert abort.state == ChargeModeState.Charging
+    assert abort.intent == .Some(ChargeIntent.Charge { target: 80u8 })
+    assert res_backend(abort) == .Some(BackendKind.PowerUI)
+    assert abort.engine.heat_start_s.is_none()
+}
+
+test "cancel topup during pro heat protect keeps thermal hold and restores limit" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+    cfg.heat_hysteresis_s = 60u64
+    let started = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        obs_at(0u64, 70u8),
+        caps,
+        EngineEvent.StartTopup,
+    )
+    assert started.state == ChargeModeState.Topup
+    assert started.engine.topup_active == true
+    assert started.intent == .Some(ChargeIntent.Charge { target: 100u8 })
+
+    let hot_obs = obs_at(10u64, 70u8)
+    hot_obs.temp_centi_c = .Some(4005i64)
+    let hot = step_obs(started.engine.clone(), started.config, hot_obs, caps)
+    assert hot.state == ChargeModeState.HeatProtect
+    assert hot.engine.topup_active == true
+    assert hot.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+
+    let cancel_obs = obs_at(20u64, 70u8)
+    cancel_obs.temp_centi_c = .Some(4005i64)
+    let cancelled = step_event(
+        hot.engine.clone(),
+        hot.config,
+        cancel_obs,
+        caps,
+        EngineEvent.CancelTopup,
+    )
+    assert cancelled.engine.topup_active == false
+    assert cancelled.engine.needs_limit_restore == false
+    assert cancelled.config.charge_limit == 80u8
+    assert cancelled.engine.last_limit == 80u8
+    assert cancelled.state == ChargeModeState.HeatProtect
+    assert cancelled.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+
+    let cooled_obs = obs_at(80u64, 70u8)
+    cooled_obs.temp_centi_c = .Some(3305i64)
+    let resumed = step_obs(cancelled.engine.clone(), cancelled.config, cooled_obs, caps)
+    assert resumed.state == ChargeModeState.Charging
+    assert resumed.intent == .Some(ChargeIntent.Charge { target: 80u8 })
 }
 
 test "schedules fire once per minute respect weekday masks and skip wake" {
@@ -1170,8 +1343,10 @@ test "stop charging when sleeping and apple calibration override deferral" {
         caps,
         BackendAttemptTable.succeed_all(),
     )
-    assert awake_step.state == ChargeModeState.Charging
-    assert awake_step.intent == .Some(ChargeIntent.Charge { target: 80u8 })
+    // Sleep without stop-on-sleep must never initiate a fresh charge write.
+    assert awake_step.state == ChargeModeState.Idle
+    assert awake_step.intent.is_none()
+    assert awake_step.resolution.is_none()
 
     let unplugged_obs = obs_at(0u64, 70u8)
     unplugged_obs.external_power = false
@@ -1248,7 +1423,9 @@ test "helper missing defers below 80 but falls back to powerui in 80 to 100" {
     )
     assert deferred.deferred_reason == .Some(DeferredReason.HelperNotInitialized)
     assert deferred.intent == .None
-    assert deferred.state == ChargeModeState.Idle
+    // The fresh hot reading latches HeatProtect before helper resolution.
+    assert deferred.state == ChargeModeState.HeatProtect
+    assert deferred.engine.heat_protect_active
     assert deferred.resolution.is_some()
     match deferred.resolution.clone() {
         .Some(ResolveOutcome.NoBackendAvailable { intent: _, trace: _ }) => {},
@@ -1468,6 +1645,208 @@ test "C2 observation only startup requires explicit control authorization" {
 
     let explicit = EngineState.authorized(cfg)
     assert explicit.control_authorized == true
+}
+
+test "C2b observation only cancellations clear local state and preserve release" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+    let obs = obs_at(0u64, 60u8)
+
+    let discharge = EngineState.initial(cfg)
+    discharge.manual_discharge_target = .Some(30u8)
+    discharge.mode = ChargeModeState.Discharging
+    discharge.active_discharge_backend = .Some(BackendKind.GoldenGateSMC)
+    let cancelled_discharge = step_event(
+        discharge,
+        cfg,
+        obs,
+        caps,
+        EngineEvent.CancelDischarge,
+    )
+    assert !cancelled_discharge.engine.control_authorized
+    assert cancelled_discharge.intent.is_none()
+    assert cancelled_discharge.resolution.is_none()
+    assert cancelled_discharge.engine.manual_discharge_target.is_none()
+    assert cancelled_discharge.engine.auto_discharge_suppressed == true
+    assert cancelled_discharge.engine.mode == ChargeModeState.Idle
+    assert cancelled_discharge.engine.active_discharge_backend
+        == .Some(BackendKind.GoldenGateSMC)
+    assert cancelled_discharge.release_discharge == true
+    assert cancelled_discharge.release_discharge_backend
+        == .Some(BackendKind.GoldenGateSMC)
+    let reauthorized = step_event(
+        cancelled_discharge.engine.clone(),
+        cancelled_discharge.config,
+        obs_at(1u64, 55u8),
+        caps,
+        EngineEvent.AuthorizeControl,
+    )
+    assert reauthorized.engine.control_authorized == true
+    assert reauthorized.engine.manual_discharge_target.is_none()
+    assert !(reauthorized.intent is .Some(ChargeIntent.Discharge { target: _ }))
+
+    let topup = EngineState.initial(cfg)
+    topup.topup_active = true
+    topup.topup_reached_100 = true
+    topup.needs_limit_restore = true
+    topup.mode = ChargeModeState.Topup
+    topup.saved_limit = 85u8
+    topup.last_limit = 80u8
+    topup.uncertain_discharge_backend = .Some(BackendKind.TahoeSMC)
+    let cancelled_topup = step_event(
+        topup,
+        cfg,
+        obs,
+        caps,
+        EngineEvent.CancelTopup,
+    )
+    assert !cancelled_topup.engine.control_authorized
+    assert cancelled_topup.intent.is_none()
+    assert cancelled_topup.resolution.is_none()
+    assert cancelled_topup.engine.topup_active == false
+    assert cancelled_topup.engine.topup_reached_100 == false
+    assert cancelled_topup.engine.needs_limit_restore == false
+    assert cancelled_topup.config.charge_limit == 85u8
+    assert cancelled_topup.engine.last_limit == 85u8
+    assert cancelled_topup.engine.mode == ChargeModeState.Idle
+    assert cancelled_topup.engine.uncertain_discharge_backend
+        == .Some(BackendKind.TahoeSMC)
+    assert cancelled_topup.release_discharge == true
+    assert cancelled_topup.release_discharge_backend
+        == .Some(BackendKind.TahoeSMC)
+
+    let cal_cfg = EngineConfig.default(Edition.Pro)
+    cal_cfg.charge_limit = 85u8
+    let cal_started = step_event(
+        EngineState.authorized(cal_cfg),
+        cal_cfg,
+        obs,
+        caps,
+        EngineEvent.StartCalibration,
+    )
+    assert CalibrationState.is_active(cal_started.engine.calibration)
+    assert cal_started.engine.needs_limit_restore == true
+    let observing_cal = cal_started.engine.clone()
+    observing_cal.control_authorized = false
+    observing_cal.active_discharge_backend = .Some(BackendKind.TahoeSMC)
+    let cancelled_cal = step_event(
+        observing_cal,
+        cal_started.config,
+        obs,
+        caps,
+        EngineEvent.CancelCalibration,
+    )
+    assert !cancelled_cal.engine.control_authorized
+    assert cancelled_cal.intent.is_none()
+    assert cancelled_cal.resolution.is_none()
+    assert cancelled_cal.engine.calibration.step == CalibrationStep.Aborted
+    assert cancelled_cal.engine.calibration.abort_reason
+        == .Some(CalibrationAbortReason.Cancelled)
+    assert cancelled_cal.engine.needs_limit_restore == false
+    assert cancelled_cal.config.charge_limit == 85u8
+    assert cancelled_cal.engine.last_limit == 85u8
+    assert cancelled_cal.engine.mode == ChargeModeState.Pause
+    assert cancelled_cal.engine.active_discharge_backend
+        == .Some(BackendKind.TahoeSMC)
+    assert cancelled_cal.release_discharge == true
+    assert cancelled_cal.release_discharge_backend
+        == .Some(BackendKind.TahoeSMC)
+}
+
+test "C2c conflicting quick actions cannot reactivate observation-only calibration" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+    let obs = obs_at(0u64, 60u8)
+    let started = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        obs,
+        caps,
+        EngineEvent.StartCalibration,
+    )
+    assert CalibrationState.is_active(started.engine.calibration)
+    assert started.engine.calibration.step == CalibrationStep.ChargeToFull1
+    assert started.engine.calibration.saved_limit == 80u8
+    let observing = started.engine.clone()
+    observing.control_authorized = false
+    observing.mode = ChargeModeState.Calibration
+
+    let paused = step_event(
+        observing.clone(),
+        started.config,
+        obs,
+        caps,
+        EngineEvent.SetPause(true),
+    )
+    assert !paused.engine.control_authorized
+    assert paused.intent.is_none()
+    assert paused.resolution.is_none()
+    assert CalibrationState.is_active(paused.engine.calibration)
+
+    let topup = step_event(
+        observing.clone(),
+        started.config,
+        obs,
+        caps,
+        EngineEvent.StartTopup,
+    )
+    assert !topup.engine.control_authorized
+    assert topup.intent.is_none()
+    assert topup.resolution.is_none()
+    assert CalibrationState.is_active(topup.engine.calibration)
+
+    let discharge = step_event(
+        observing.clone(),
+        started.config,
+        obs_at(1u64, 90u8),
+        caps,
+        EngineEvent.StartDischarge(30u8),
+    )
+    assert !discharge.engine.control_authorized
+    assert discharge.intent.is_none()
+    assert discharge.resolution.is_none()
+    assert CalibrationState.is_active(discharge.engine.calibration)
+
+    let applied = step_event(
+        observing.clone(),
+        started.config,
+        obs,
+        caps,
+        EngineEvent.ApplyLimitNow(80u8),
+    )
+    assert !applied.engine.control_authorized
+    assert applied.intent.is_none()
+    assert applied.resolution.is_none()
+    assert CalibrationState.is_active(applied.engine.calibration)
+
+    // Only an explicit AuthorizeControl resumes the active calibration.
+    let authorized = step_event(
+        observing.clone(),
+        started.config,
+        obs,
+        caps,
+        EngineEvent.AuthorizeControl,
+    )
+    assert authorized.engine.control_authorized
+    assert authorized.intent == .Some(ChargeIntent.Charge { target: 100u8 })
+
+    // CancelCalibration still cancels in observation-only mode and restores
+    // the saved 80% limit without authorizing control.
+    let cancelled = step_event(
+        observing,
+        started.config,
+        obs,
+        caps,
+        EngineEvent.CancelCalibration,
+    )
+    assert !cancelled.engine.control_authorized
+    assert cancelled.intent.is_none()
+    assert !CalibrationState.is_active(cancelled.engine.calibration)
+    assert cancelled.engine.calibration.step == CalibrationStep.Aborted
+    assert cancelled.config.charge_limit == 80u8
+    assert cancelled.engine.last_limit == 80u8
 }
 
 test "C3 release discharge resolver support and engine latch release" {
@@ -2503,7 +2882,10 @@ test "C3 confirmed discharge backend owns latch until DischargeReleased" {
     )
     assert confirmed.state == ChargeModeState.Discharging
     assert confirmed.engine.active_discharge_backend == .Some(BackendKind.TahoeSMC)
-    assert confirmed.release_discharge == false
+    // The continuing discharge resolves PowerUI while Tahoe owns the latch:
+    // cross-backend replacement releases Tahoe before PowerUI's write.
+    assert confirmed.release_discharge == true
+    assert confirmed.release_discharge_backend == .Some(BackendKind.TahoeSMC)
 
     let cancelled = step_event(
         confirmed.engine.clone(),
@@ -3020,4 +3402,2646 @@ test "C3c calibration uncertain SMC discharge releases after recovery" {
     )
     assert reserve_released.engine.uncertain_discharge_backend == .None
     assert reserve_released.release_discharge == false
+}
+
+test "will sleep releases confirmed or uncertain smc discharge with stop on sleep off" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    assert !cfg.stop_charging_when_sleeping
+    cfg.charge_limit = 80u8
+
+    // Manual discharge.
+    let manual = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        obs_at(0u64, 90u8),
+        caps,
+        EngineEvent.StartDischarge(70u8),
+    )
+    assert manual.state == ChargeModeState.Discharging
+    let manual_confirmed = step_event(
+        manual.engine.clone(),
+        manual.config,
+        obs_at(0u64, 90u8),
+        caps,
+        EngineEvent.DischargeBackendConfirmed(BackendKind.GoldenGateSMC),
+    )
+    let manual_sleep = on_will_sleep(
+        manual_confirmed.engine.clone(),
+        manual_confirmed.config,
+        obs_at(1u64, 85u8),
+        caps,
+        BackendAttemptTable.succeed_all(),
+    )
+    assert manual_sleep.state == ChargeModeState.Pause
+    assert manual_sleep.release_discharge == true
+    assert manual_sleep.release_discharge_backend
+        == .Some(BackendKind.GoldenGateSMC)
+    assert manual_sleep.intent == .Some(ChargeIntent.ReleaseDischarge)
+    assert manual_sleep.deferred_reason.is_none()
+    assert manual_sleep.engine.active_discharge_backend
+        == .Some(BackendKind.GoldenGateSMC)
+
+    // Automatic discharge.
+    let auto_cfg = EngineConfig.default(Edition.Pro)
+    auto_cfg.charge_limit = 80u8
+    auto_cfg.automatic_discharge = true
+    let auto_start = step_obs(
+        EngineState.authorized(auto_cfg),
+        auto_cfg,
+        obs_at(0u64, 90u8),
+        caps,
+    )
+    assert auto_start.state == ChargeModeState.Discharging
+    assert auto_start.intent == .Some(ChargeIntent.Discharge { target: 80u8 })
+    let auto_confirmed = step_event(
+        auto_start.engine.clone(),
+        auto_start.config,
+        obs_at(0u64, 90u8),
+        caps,
+        EngineEvent.DischargeBackendConfirmed(BackendKind.TahoeSMC),
+    )
+    let auto_sleep = on_will_sleep(
+        auto_confirmed.engine.clone(),
+        auto_confirmed.config,
+        obs_at(1u64, 85u8),
+        caps,
+        BackendAttemptTable.succeed_all(),
+    )
+    assert auto_sleep.state == ChargeModeState.Pause
+    assert auto_sleep.release_discharge == true
+    assert auto_sleep.release_discharge_backend == .Some(BackendKind.TahoeSMC)
+    assert auto_sleep.intent == .Some(ChargeIntent.ReleaseDischarge)
+
+    // Calibration Step 2 (DischargeToReserve).
+    let cal_cfg = EngineConfig.default(Edition.Pro)
+    cal_cfg.charge_limit = 80u8
+    let cal_started = step_event(
+        EngineState.authorized(cal_cfg),
+        cal_cfg,
+        obs_at(0u64, 80u8),
+        caps,
+        EngineEvent.StartCalibration,
+    )
+    let cal_full = step_obs(
+        cal_started.engine.clone(),
+        cal_started.config,
+        obs_at(1u64, 100u8),
+        caps,
+    )
+    assert cal_full.engine.calibration.step == CalibrationStep.DischargeToReserve
+    let cal_confirmed = step_event(
+        cal_full.engine.clone(),
+        cal_full.config,
+        obs_at(1u64, 100u8),
+        caps,
+        EngineEvent.DischargeBackendConfirmed(BackendKind.GoldenGateSMC),
+    )
+    let cal_sleep = on_will_sleep(
+        cal_confirmed.engine.clone(),
+        cal_confirmed.config,
+        obs_at(2u64, 90u8),
+        caps,
+        BackendAttemptTable.succeed_all(),
+    )
+    assert cal_sleep.state == ChargeModeState.Pause
+    assert cal_sleep.release_discharge == true
+    assert cal_sleep.release_discharge_backend
+        == .Some(BackendKind.GoldenGateSMC)
+    assert cal_sleep.intent == .Some(ChargeIntent.ReleaseDischarge)
+    assert cal_sleep.engine.active_discharge_backend
+        == .Some(BackendKind.GoldenGateSMC)
+
+    // Uncertain SMC discharge obligation also requests release on sleep but
+    // emits no hardware intent while writes remain suspended.
+    let uncertain = step_event(
+        manual.engine.clone(),
+        manual.config,
+        obs_at(3u64, 90u8),
+        caps,
+        EngineEvent.RecordUncertainDischarge(BackendKind.TahoeSMC),
+    )
+    let uncertain_sleep = on_will_sleep(
+        uncertain.engine.clone(),
+        uncertain.config,
+        obs_at(4u64, 90u8),
+        caps,
+        BackendAttemptTable.succeed_all(),
+    )
+    assert uncertain_sleep.release_discharge == true
+    assert uncertain_sleep.release_discharge_backend
+        == .Some(BackendKind.TahoeSMC)
+    assert uncertain_sleep.intent.is_none()
+    assert uncertain_sleep.deferred_reason
+        == .Some(DeferredReason.UncertainWriteRecovery)
+}
+
+test "will sleep never starts fresh discharge after topup restore" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 60u8
+    cfg.allow_below_80 = true
+    cfg.automatic_discharge = true
+    assert !cfg.stop_charging_when_sleeping
+
+    let topup = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        obs_at(0u64, 60u8),
+        caps,
+        EngineEvent.StartTopup,
+    )
+    assert topup.state == ChargeModeState.Topup
+    assert topup.intent == .Some(ChargeIntent.Charge { target: 100u8 })
+    let full = step_obs(
+        topup.engine.clone(),
+        topup.config,
+        obs_at(1u64, 100u8),
+        caps,
+    )
+    assert full.engine.topup_reached_100 == true
+    assert full.config.charge_limit == 60u8
+    assert full.intent == .Some(ChargeIntent.Charge { target: 60u8 })
+    assert res_backend(full) == .Some(BackendKind.GoldenGateSMC)
+
+    // Sleep arrives before the next ordinary reconciliation with automatic
+    // discharge enabled; it must never initiate a fresh SMC discharge.
+    let asleep = on_will_sleep(
+        full.engine.clone(),
+        full.config,
+        obs_at(2u64, 100u8),
+        caps,
+        BackendAttemptTable.succeed_all(),
+    )
+    assert asleep.intent.is_none()
+    assert asleep.resolution.is_none()
+    assert asleep.state == ChargeModeState.Pause
+    assert asleep.engine.mode == ChargeModeState.Pause
+    assert asleep.engine.topup_reached_100 == true
+    assert asleep.release_discharge == false
+    assert asleep.release_discharge_backend.is_none()
+}
+
+test "will sleep preserves heat protect across wake with missing temperature" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+    cfg.stop_charging_when_sleeping = true
+    cfg.heat_hysteresis_s = 60u64
+
+    let hot = obs_at(100u64, 70u8)
+    hot.temp_centi_c = .Some(4000i64)
+    let entered = step_obs(EngineState.authorized(cfg), cfg, hot, caps)
+    assert entered.state == ChargeModeState.HeatProtect
+    assert entered.engine.heat_protect_active
+    assert entered.engine.heat_start_s == .Some(100u64)
+    assert entered.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+
+    let asleep = on_will_sleep(
+        entered.engine.clone(),
+        entered.config,
+        obs_at(110u64, 70u8),
+        caps,
+        BackendAttemptTable.succeed_all(),
+    )
+    assert asleep.state == ChargeModeState.HeatProtect
+    assert asleep.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert asleep.engine.heat_protect_active
+    assert asleep.engine.heat_start_s == .Some(100u64)
+
+    // Wake with valid SoC but unavailable temperature must remain HeatProtect.
+    let wake_obs = obs_at(200u64, 70u8)
+    wake_obs.temp_centi_c = .None
+    let wake = step_obs(asleep.engine.clone(), asleep.config, wake_obs, caps)
+    assert wake.state == ChargeModeState.HeatProtect
+    assert wake.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert wake.engine.heat_protect_active
+    assert wake.engine.heat_start_s == .Some(100u64)
+
+    // Observation-only mode on AC preserves the thermal latch and timer too.
+    let unauth = wake.engine.clone()
+    unauth.control_authorized = false
+    let observing = step_obs(unauth, wake.config, wake_obs, caps)
+    assert observing.intent.is_none()
+    assert observing.deferred_reason == .Some(DeferredReason.AwaitingAuthorization)
+    assert observing.engine.heat_protect_active
+    assert observing.engine.heat_start_s == .Some(100u64)
+    let reauth = step_event(
+        observing.engine.clone(),
+        observing.config,
+        wake_obs,
+        caps,
+        EngineEvent.AuthorizeControl,
+    )
+    assert reauth.state == ChargeModeState.HeatProtect
+    assert reauth.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert reauth.engine.heat_protect_active
+
+    let cool_obs = obs_at(220u64, 70u8)
+    cool_obs.temp_centi_c = .Some(3300i64)
+    let cooled = step_obs(wake.engine.clone(), wake.config, cool_obs, caps)
+    assert cooled.state == ChargeModeState.Charging
+    assert cooled.intent == .Some(ChargeIntent.Charge { target: 80u8 })
+    assert !cooled.engine.heat_protect_active
+    assert cooled.engine.heat_start_s.is_none()
+}
+
+test "will sleep preserves heat protect after calibration step two heat abort" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+    cfg.stop_charging_when_sleeping = true
+    cfg.heat_hysteresis_s = 60u64
+
+    let started = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        obs_at(0u64, 80u8),
+        caps,
+        EngineEvent.StartCalibration,
+    )
+    let full = step_obs(started.engine.clone(), started.config, obs_at(1u64, 100u8), caps)
+    assert full.engine.calibration.step == CalibrationStep.DischargeToReserve
+    let confirmed = step_event(
+        full.engine.clone(),
+        full.config,
+        obs_at(1u64, 100u8),
+        caps,
+        EngineEvent.DischargeBackendConfirmed(BackendKind.GoldenGateSMC),
+    )
+    let hot = obs_at(2u64, 90u8)
+    hot.temp_centi_c = .Some(4005i64)
+    let abort = step_obs(confirmed.engine.clone(), confirmed.config, hot, caps)
+    assert abort.engine.calibration.step == CalibrationStep.Aborted
+    assert abort.engine.calibration.abort_reason == .Some(CalibrationAbortReason.Heat)
+    assert abort.state == ChargeModeState.HeatProtect
+    assert abort.engine.heat_protect_active
+    assert abort.engine.heat_start_s == .Some(2u64)
+    assert abort.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+
+    let released = step_event(
+        abort.engine.clone(),
+        abort.config,
+        hot,
+        caps,
+        EngineEvent.DischargeReleased,
+    )
+    assert released.state == ChargeModeState.HeatProtect
+    assert released.release_discharge == false
+    assert released.engine.heat_protect_active
+
+    let asleep = on_will_sleep(
+        released.engine.clone(),
+        released.config,
+        obs_at(10u64, 90u8),
+        caps,
+        BackendAttemptTable.succeed_all(),
+    )
+    assert asleep.state == ChargeModeState.HeatProtect
+    assert asleep.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert asleep.engine.heat_protect_active
+    assert asleep.engine.heat_start_s == .Some(2u64)
+
+    let wake_obs = obs_at(20u64, 90u8)
+    wake_obs.temp_centi_c = .None
+    let wake = step_obs(asleep.engine.clone(), asleep.config, wake_obs, caps)
+    assert wake.state == ChargeModeState.HeatProtect
+    assert wake.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert wake.engine.heat_protect_active
+    assert wake.engine.heat_start_s == .Some(2u64)
+}
+
+// ---------------------------------------------------------------------------
+// Charging safety regressions: thermal holds vs calibration/unknown power
+// ---------------------------------------------------------------------------
+
+test "start calibration blocked during thermal hold missing temp and pre-hysteresis cool" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+    cfg.heat_hysteresis_s = 60u64
+
+    let hot = obs_at(0u64, 70u8)
+    hot.temp_centi_c = .Some(4000i64)
+    let held = step_obs(EngineState.authorized(cfg), cfg, hot, caps)
+    assert held.state == ChargeModeState.HeatProtect
+    assert held.engine.heat_protect_active
+    assert held.engine.heat_start_s == .Some(0u64)
+
+    let missing_obs = obs_at(10u64, 70u8)
+    missing_obs.temp_centi_c = .None
+    let missing = step_event(
+        held.engine.clone(),
+        held.config,
+        missing_obs,
+        caps,
+        EngineEvent.StartCalibration,
+    )
+    assert missing.engine.calibration.step == CalibrationStep.Inactive
+    assert !CalibrationState.is_active(missing.engine.calibration)
+    assert missing.state == ChargeModeState.HeatProtect
+    assert missing.engine.heat_protect_active
+    assert missing.engine.heat_start_s == .Some(0u64)
+    assert missing.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert missing.intent != .Some(ChargeIntent.Charge { target: 100u8 })
+
+    let early_obs = obs_at(10u64, 70u8)
+    early_obs.temp_centi_c = .Some(3400i64)
+    let early = step_event(
+        held.engine.clone(),
+        held.config,
+        early_obs,
+        caps,
+        EngineEvent.StartCalibration,
+    )
+    assert early.engine.calibration.step == CalibrationStep.Inactive
+    assert !CalibrationState.is_active(early.engine.calibration)
+    assert early.state == ChargeModeState.HeatProtect
+    assert early.engine.heat_protect_active
+    assert early.engine.heat_start_s == .Some(0u64)
+    assert early.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert early.intent != .Some(ChargeIntent.Charge { target: 100u8 })
+
+    let cooled_obs = obs_at(60u64, 70u8)
+    cooled_obs.temp_centi_c = .Some(3400i64)
+    let started = step_event(
+        held.engine.clone(),
+        held.config,
+        cooled_obs,
+        caps,
+        EngineEvent.StartCalibration,
+    )
+    assert started.engine.calibration.step == CalibrationStep.ChargeToFull1
+    assert CalibrationState.is_active(started.engine.calibration)
+    assert started.engine.calibration.saved_limit == 80u8
+    assert started.state == ChargeModeState.Calibration
+    assert started.intent == .Some(ChargeIntent.Charge { target: 100u8 })
+    assert !started.engine.heat_protect_active
+    assert started.engine.heat_start_s.is_none()
+    assert started.config.charge_limit == 80u8
+}
+
+test "active calibration aborts on carried thermal latch with missing temperature" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+    cfg.heat_hysteresis_s = 60u64
+    let started = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        obs_at(0u64, 80u8),
+        caps,
+        EngineEvent.StartCalibration,
+    )
+    assert CalibrationState.is_active(started.engine.calibration)
+    // Simulate a thermal latch carried into an active calibration step.
+    started.engine.mode = ChargeModeState.HeatProtect
+    started.engine.heat_protect_active = true
+    started.engine.heat_start_s = .Some(0u64)
+    started.engine.active_discharge_backend = .Some(BackendKind.GoldenGateSMC)
+    started.engine.mode = ChargeModeState.Calibration
+    let missing = obs_at(10u64, 80u8)
+    missing.temp_centi_c = .None
+    let aborted = step_obs(started.engine.clone(), started.config, missing, caps)
+    assert aborted.engine.calibration.step == CalibrationStep.Aborted
+    assert aborted.engine.calibration.abort_reason == .Some(CalibrationAbortReason.Heat)
+    assert aborted.config.charge_limit == 80u8
+    assert aborted.engine.last_limit == 80u8
+    assert aborted.state == ChargeModeState.HeatProtect
+    assert aborted.engine.heat_protect_active
+    assert aborted.engine.heat_start_s == .Some(0u64)
+    assert aborted.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert aborted.release_discharge == true
+    assert aborted.release_discharge_backend == .Some(BackendKind.GoldenGateSMC)
+    assert aborted.engine.active_discharge_backend
+        == .Some(BackendKind.GoldenGateSMC)
+}
+
+test "unknown power source never clears heat protect or emits charge" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+    cfg.heat_hysteresis_s = 60u64
+
+    let hot = obs_at(0u64, 70u8)
+    hot.temp_centi_c = .Some(4000i64)
+    let held = step_obs(EngineState.authorized(cfg), cfg, hot, caps)
+    assert held.state == ChargeModeState.HeatProtect
+    assert held.engine.heat_protect_active
+    assert held.engine.heat_start_s == .Some(0u64)
+
+    let unknown_obs = obs_at(10u64, 70u8)
+    unknown_obs.power_known = false
+    unknown_obs.external_power = false
+    unknown_obs.temp_centi_c = .None
+    let unknown = step_obs(held.engine.clone(), held.config, unknown_obs, caps)
+    assert unknown.engine.heat_protect_active
+    assert unknown.engine.heat_start_s == .Some(0u64)
+    assert unknown.engine.mode == ChargeModeState.HeatProtect
+    assert unknown.state == ChargeModeState.HeatProtect
+    assert unknown.intent.is_none()
+    assert unknown.deferred_reason == .Some(DeferredReason.StaleObservation)
+
+    let ac_missing = obs_at(20u64, 70u8)
+    ac_missing.temp_centi_c = .None
+    let resumed = step_obs(unknown.engine.clone(), unknown.config, ac_missing, caps)
+    assert resumed.state == ChargeModeState.HeatProtect
+    assert resumed.engine.heat_protect_active
+    assert resumed.engine.heat_start_s == .Some(0u64)
+    assert resumed.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert resumed.intent != .Some(ChargeIntent.Charge { target: 80u8 })
+}
+
+test "observation only unknown power preserves heat latch until reauthorization" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+    cfg.heat_hysteresis_s = 60u64
+
+    let hot = obs_at(0u64, 70u8)
+    hot.temp_centi_c = .Some(4000i64)
+    let held = step_obs(EngineState.authorized(cfg), cfg, hot, caps)
+    assert held.state == ChargeModeState.HeatProtect
+    let missing = obs_at(1u64, 70u8)
+    missing.temp_centi_c = .None
+    let revoked = step_event(
+        held.engine.clone(),
+        held.config,
+        missing,
+        caps,
+        EngineEvent.RevokeControl,
+    )
+    assert !revoked.engine.control_authorized
+    assert revoked.engine.heat_protect_active
+    assert revoked.engine.heat_start_s == .Some(0u64)
+
+    let unknown_obs = obs_at(10u64, 70u8)
+    unknown_obs.power_known = false
+    unknown_obs.external_power = false
+    unknown_obs.temp_centi_c = .None
+    let unknown = step_obs(revoked.engine.clone(), revoked.config, unknown_obs, caps)
+    assert unknown.engine.heat_protect_active
+    assert unknown.engine.heat_start_s == .Some(0u64)
+    assert unknown.engine.mode == ChargeModeState.HeatProtect
+    assert unknown.intent.is_none()
+
+    let ac_missing = obs_at(20u64, 70u8)
+    ac_missing.temp_centi_c = .None
+    let reauth = step_event(
+        unknown.engine.clone(),
+        unknown.config,
+        ac_missing,
+        caps,
+        EngineEvent.AuthorizeControl,
+    )
+    assert reauth.state == ChargeModeState.HeatProtect
+    assert reauth.engine.heat_protect_active
+    assert reauth.engine.heat_start_s == .Some(0u64)
+    assert reauth.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert reauth.intent != .Some(ChargeIntent.Charge { target: 80u8 })
+}
+
+test "unknown power preserves discharge release safety path" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+    let state = EngineState.authorized(cfg)
+    state.mode = ChargeModeState.Discharging
+    state.active_discharge_backend = .Some(BackendKind.GoldenGateSMC)
+    let obs = obs_at(10u64, 50u8)
+    obs.power_known = false
+    obs.external_power = false
+    obs.temp_centi_c = .None
+    let outcome = step_obs(state, cfg, obs, caps)
+    assert outcome.release_discharge == true
+    assert outcome.release_discharge_backend == .Some(BackendKind.GoldenGateSMC)
+    assert outcome.intent == .Some(ChargeIntent.ReleaseDischarge)
+    assert res_backend(outcome) == .Some(BackendKind.GoldenGateSMC)
+    assert outcome.state == ChargeModeState.Discharging
+    assert outcome.engine.active_discharge_backend
+        == .Some(BackendKind.GoldenGateSMC)
+}
+
+test "will sleep unknown power preserves heat latch while releasing discharge" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+    let state = EngineState.authorized(cfg)
+    state.mode = ChargeModeState.HeatProtect
+    state.heat_protect_active = true
+    state.heat_start_s = .Some(5u64)
+    state.active_discharge_backend = .Some(BackendKind.GoldenGateSMC)
+    let obs = obs_at(10u64, 70u8)
+    obs.power_known = false
+    obs.external_power = false
+    obs.temp_centi_c = .None
+    let asleep = on_will_sleep(
+        state,
+        cfg,
+        obs,
+        caps,
+        BackendAttemptTable.succeed_all(),
+    )
+    assert asleep.release_discharge == true
+    assert asleep.release_discharge_backend == .Some(BackendKind.GoldenGateSMC)
+    assert asleep.intent == .Some(ChargeIntent.ReleaseDischarge)
+    assert asleep.state == ChargeModeState.HeatProtect
+    assert asleep.engine.heat_protect_active
+    assert asleep.engine.heat_start_s == .Some(5u64)
+}
+
+test "calibration heat abort with unknown power latches thermal hold" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+    cfg.heat_protect_enabled = true
+    cfg.max_temp_centi_c = 3500i64
+    cfg.heat_hysteresis_s = 60u64
+    let started = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        obs_at(100u64, 70u8),
+        caps,
+        EngineEvent.StartCalibration,
+    )
+    assert CalibrationState.is_active(started.engine.calibration)
+    assert started.engine.calibration.saved_limit == 80u8
+    assert !started.engine.heat_protect_active
+    assert started.engine.heat_start_s.is_none()
+
+    let hot_unknown = obs_at(110u64, 70u8)
+    hot_unknown.temp_centi_c = .Some(4000i64)
+    hot_unknown.power_known = false
+    hot_unknown.external_power = false
+    let aborted = step_obs(started.engine.clone(), started.config, hot_unknown, caps)
+    assert aborted.engine.calibration.step == CalibrationStep.Aborted
+    assert aborted.engine.calibration.abort_reason == .Some(CalibrationAbortReason.Heat)
+    assert aborted.config.charge_limit == 80u8
+    assert aborted.engine.last_limit == 80u8
+    assert aborted.state == ChargeModeState.HeatProtect
+    assert aborted.engine.mode == ChargeModeState.HeatProtect
+    assert aborted.engine.heat_protect_active
+    assert aborted.engine.heat_start_s == .Some(110u64)
+    assert aborted.deferred_reason == .Some(DeferredReason.StaleObservation)
+    assert aborted.intent.is_none()
+
+    let ac_missing = obs_at(120u64, 70u8)
+    ac_missing.temp_centi_c = .None
+    let resumed = step_obs(aborted.engine.clone(), aborted.config, ac_missing, caps)
+    assert resumed.state == ChargeModeState.HeatProtect
+    assert resumed.engine.heat_protect_active
+    assert resumed.engine.heat_start_s == .Some(110u64)
+    assert resumed.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert resumed.intent != .Some(ChargeIntent.Charge { target: 80u8 })
+}
+
+test "unknown power first hot reading latches thermal hold across AC reobservation" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+    cfg.heat_protect_enabled = true
+    cfg.max_temp_centi_c = 3500i64
+    cfg.heat_hysteresis_s = 60u64
+    let hot_unknown = obs_at(100u64, 70u8)
+    hot_unknown.temp_centi_c = .Some(4000i64)
+    hot_unknown.power_known = false
+    hot_unknown.external_power = false
+    let latched = step_obs(EngineState.authorized(cfg), cfg, hot_unknown, caps)
+    assert latched.state == ChargeModeState.HeatProtect
+    assert latched.engine.mode == ChargeModeState.HeatProtect
+    assert latched.engine.heat_protect_active
+    assert latched.engine.heat_start_s == .Some(100u64)
+    assert latched.deferred_reason == .Some(DeferredReason.StaleObservation)
+    assert latched.intent.is_none()
+
+    let ac_missing = obs_at(110u64, 70u8)
+    ac_missing.temp_centi_c = .None
+    let resumed = step_obs(latched.engine.clone(), latched.config, ac_missing, caps)
+    assert resumed.state == ChargeModeState.HeatProtect
+    assert resumed.engine.heat_protect_active
+    assert resumed.engine.heat_start_s == .Some(100u64)
+    assert resumed.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert resumed.intent != .Some(ChargeIntent.Charge { target: 80u8 })
+}
+
+test "apply limit now with unknown power latches fresh thermal hold before deferring" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+    cfg.heat_protect_enabled = true
+    cfg.max_temp_centi_c = 3500i64
+    cfg.heat_hysteresis_s = 60u64
+    let state = EngineState.authorized(cfg)
+    assert !state.heat_protect_active
+    assert state.heat_start_s.is_none()
+
+    let hot_unknown = obs_at(100u64, 70u8)
+    hot_unknown.temp_centi_c = .Some(4000i64)
+    hot_unknown.power_known = false
+    hot_unknown.external_power = false
+    let outcome = step_event(
+        state,
+        cfg,
+        hot_unknown,
+        caps,
+        EngineEvent.ApplyLimitNow(90u8),
+    )
+    assert outcome.config.charge_limit == 90u8
+    assert outcome.engine.saved_limit == 90u8
+    assert outcome.engine.last_limit == 90u8
+    assert outcome.state == ChargeModeState.HeatProtect
+    assert outcome.engine.mode == ChargeModeState.HeatProtect
+    assert outcome.engine.heat_protect_active
+    assert outcome.engine.heat_start_s == .Some(100u64)
+    assert outcome.intent.is_none()
+    assert outcome.deferred_reason == .Some(DeferredReason.StaleObservation)
+
+    let ac_missing = obs_at(110u64, 70u8)
+    ac_missing.temp_centi_c = .None
+    let resumed = step_obs(outcome.engine.clone(), outcome.config, ac_missing, caps)
+    assert resumed.state == ChargeModeState.HeatProtect
+    assert resumed.engine.mode == ChargeModeState.HeatProtect
+    assert resumed.engine.heat_protect_active
+    assert resumed.engine.heat_start_s == .Some(100u64)
+    assert resumed.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert resumed.intent != .Some(ChargeIntent.Charge { target: 90u8 })
+}
+
+test "apply limit now during calibration with unknown power aborts heat and keeps release" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+    cfg.heat_protect_enabled = true
+    cfg.max_temp_centi_c = 3500i64
+    cfg.heat_hysteresis_s = 60u64
+    let started = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        obs_at(100u64, 70u8),
+        caps,
+        EngineEvent.StartCalibration,
+    )
+    assert CalibrationState.is_active(started.engine.calibration)
+    assert started.engine.calibration.saved_limit == 80u8
+    assert !started.engine.heat_protect_active
+    assert started.engine.heat_start_s.is_none()
+    started.engine.active_discharge_backend = .Some(BackendKind.GoldenGateSMC)
+
+    let hot_unknown = obs_at(110u64, 70u8)
+    hot_unknown.temp_centi_c = .Some(4000i64)
+    hot_unknown.power_known = false
+    hot_unknown.external_power = false
+    let aborted = step_event(
+        started.engine.clone(),
+        started.config,
+        hot_unknown,
+        caps,
+        EngineEvent.ApplyLimitNow(90u8),
+    )
+    assert aborted.engine.calibration.step == CalibrationStep.Aborted
+    assert aborted.engine.calibration.abort_reason == .Some(CalibrationAbortReason.Heat)
+    assert aborted.config.charge_limit == 90u8
+    assert aborted.engine.saved_limit == 90u8
+    assert aborted.engine.last_limit == 90u8
+    assert !aborted.engine.needs_limit_restore
+    assert aborted.state == ChargeModeState.HeatProtect
+    assert aborted.engine.mode == ChargeModeState.HeatProtect
+    assert aborted.engine.heat_protect_active
+    assert aborted.engine.heat_start_s == .Some(110u64)
+    assert aborted.intent.is_none()
+    assert aborted.deferred_reason == .Some(DeferredReason.StaleObservation)
+    assert aborted.release_discharge == true
+    assert aborted.release_discharge_backend == .Some(BackendKind.GoldenGateSMC)
+    assert aborted.engine.active_discharge_backend
+        == .Some(BackendKind.GoldenGateSMC)
+
+    let ac_missing = obs_at(120u64, 70u8)
+    ac_missing.temp_centi_c = .None
+    let resumed = step_obs(aborted.engine.clone(), aborted.config, ac_missing, caps)
+    assert resumed.state == ChargeModeState.HeatProtect
+    assert resumed.engine.heat_protect_active
+    assert resumed.engine.heat_start_s == .Some(110u64)
+    assert resumed.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert resumed.intent != .Some(ChargeIntent.Charge { target: 90u8 })
+}
+
+test "observation-only calibration apply limit heat abort blocks missing temp resume" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+    cfg.heat_protect_enabled = true
+    cfg.max_temp_centi_c = 3500i64
+    cfg.heat_hysteresis_s = 60u64
+
+    let started = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        obs_at(100u64, 70u8),
+        caps,
+        EngineEvent.StartCalibration,
+    )
+    assert CalibrationState.is_active(started.engine.calibration)
+    assert started.engine.calibration.saved_limit == 80u8
+
+    // Uncertain write suspension followed by acknowledgment leaves
+    // observation-only mode with the calibration still active.
+    let suspended = step_event(
+        started.engine.clone(),
+        started.config,
+        obs_at(101u64, 70u8),
+        caps,
+        EngineEvent.RecordUncertainWrite,
+    )
+    assert suspended.engine.writes_suspended_uncertain
+    let revoked = step_event(
+        suspended.engine.clone(),
+        suspended.config,
+        obs_at(102u64, 70u8),
+        caps,
+        EngineEvent.RevokeControl,
+    )
+    assert !revoked.engine.control_authorized
+    assert CalibrationState.is_active(revoked.engine.calibration)
+    let acknowledged = step_event(
+        revoked.engine.clone(),
+        revoked.config,
+        obs_at(103u64, 70u8),
+        caps,
+        EngineEvent.AcknowledgeRecovery,
+    )
+    assert !acknowledged.engine.writes_suspended_uncertain
+    assert !acknowledged.engine.control_authorized
+    assert CalibrationState.is_active(acknowledged.engine.calibration)
+
+    // Apply 90% while a fresh AC 40C observation arrives.
+    let hot = obs_at(110u64, 70u8)
+    hot.temp_centi_c = .Some(4000i64)
+    let applied = step_event(
+        acknowledged.engine.clone(),
+        acknowledged.config,
+        hot,
+        caps,
+        EngineEvent.ApplyLimitNow(90u8),
+    )
+    assert !applied.engine.control_authorized
+    assert applied.intent.is_none()
+    assert applied.resolution.is_none()
+    assert applied.deferred_reason == .Some(DeferredReason.AwaitingAuthorization)
+    assert applied.engine.calibration.step == CalibrationStep.Aborted
+    assert applied.engine.calibration.abort_reason == .Some(CalibrationAbortReason.Heat)
+    assert applied.config.charge_limit == 90u8
+    assert applied.engine.saved_limit == 90u8
+    assert applied.engine.last_limit == 90u8
+    assert !applied.engine.needs_limit_restore
+    assert applied.state == ChargeModeState.HeatProtect
+    assert applied.engine.mode == ChargeModeState.HeatProtect
+    assert applied.engine.heat_protect_active
+    assert applied.engine.heat_start_s == .Some(110u64)
+
+    // Reauthorize 10s later with missing temperature: must hold, never resume
+    // calibration toward Charge(100) or Charge(90).
+    let missing = obs_at(120u64, 70u8)
+    missing.temp_centi_c = .None
+    let reauth = step_event(
+        applied.engine.clone(),
+        applied.config,
+        missing,
+        caps,
+        EngineEvent.AuthorizeControl,
+    )
+    assert reauth.engine.control_authorized
+    assert reauth.state == ChargeModeState.HeatProtect
+    assert reauth.engine.heat_protect_active
+    assert reauth.engine.heat_start_s == .Some(110u64)
+    assert reauth.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert reauth.intent != .Some(ChargeIntent.Charge { target: 100u8 })
+    assert reauth.intent != .Some(ChargeIntent.Charge { target: 90u8 })
+}
+
+test "observation-only calibration heat latch blocks reauth during cooldown then resumes 90" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+    cfg.heat_protect_enabled = true
+    cfg.max_temp_centi_c = 3500i64
+    cfg.heat_hysteresis_s = 60u64
+
+    let started = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        obs_at(100u64, 70u8),
+        caps,
+        EngineEvent.StartCalibration,
+    )
+    let suspended = step_event(
+        started.engine.clone(),
+        started.config,
+        obs_at(101u64, 70u8),
+        caps,
+        EngineEvent.RecordUncertainWrite,
+    )
+    let revoked = step_event(
+        suspended.engine.clone(),
+        suspended.config,
+        obs_at(102u64, 70u8),
+        caps,
+        EngineEvent.RevokeControl,
+    )
+    let acknowledged = step_event(
+        revoked.engine.clone(),
+        revoked.config,
+        obs_at(103u64, 70u8),
+        caps,
+        EngineEvent.AcknowledgeRecovery,
+    )
+    assert !acknowledged.engine.control_authorized
+    assert CalibrationState.is_active(acknowledged.engine.calibration)
+
+    let hot = obs_at(110u64, 70u8)
+    hot.temp_centi_c = .Some(4000i64)
+    let applied = step_event(
+        acknowledged.engine.clone(),
+        acknowledged.config,
+        hot,
+        caps,
+        EngineEvent.ApplyLimitNow(90u8),
+    )
+    assert applied.config.charge_limit == 90u8
+    assert applied.engine.heat_protect_active
+    assert applied.engine.heat_start_s == .Some(110u64)
+
+    // Reauthorize before the 60s hysteresis with 34C: still holding.
+    let early = obs_at(120u64, 70u8)
+    early.temp_centi_c = .Some(3400i64)
+    let held = step_event(
+        applied.engine.clone(),
+        applied.config,
+        early,
+        caps,
+        EngineEvent.AuthorizeControl,
+    )
+    assert held.engine.control_authorized
+    assert held.state == ChargeModeState.HeatProtect
+    assert held.engine.heat_protect_active
+    assert held.engine.heat_start_s == .Some(110u64)
+    assert held.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert held.intent != .Some(ChargeIntent.Charge { target: 100u8 })
+    assert held.intent != .Some(ChargeIntent.Charge { target: 90u8 })
+
+    // After the full 60s cooldown with 34C, resume to the preserved 90% limit.
+    let cooled = obs_at(170u64, 70u8)
+    cooled.temp_centi_c = .Some(3400i64)
+    let resumed = step_obs(held.engine.clone(), held.config, cooled, caps)
+    assert resumed.state == ChargeModeState.Charging
+    assert !resumed.engine.heat_protect_active
+    assert resumed.engine.heat_start_s.is_none()
+    assert resumed.intent == .Some(ChargeIntent.Charge { target: 90u8 })
+    assert resumed.config.charge_limit == 90u8
+}
+
+test "observation-only ordinary hot tick aborts calibration restores limit and latches heat" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+    cfg.heat_protect_enabled = true
+    cfg.max_temp_centi_c = 3500i64
+    cfg.heat_hysteresis_s = 60u64
+
+    let started = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        obs_at(100u64, 70u8),
+        caps,
+        EngineEvent.StartCalibration,
+    )
+    let suspended = step_event(
+        started.engine.clone(),
+        started.config,
+        obs_at(101u64, 70u8),
+        caps,
+        EngineEvent.RecordUncertainWrite,
+    )
+    let revoked = step_event(
+        suspended.engine.clone(),
+        suspended.config,
+        obs_at(102u64, 70u8),
+        caps,
+        EngineEvent.RevokeControl,
+    )
+    let acknowledged = step_event(
+        revoked.engine.clone(),
+        revoked.config,
+        obs_at(103u64, 70u8),
+        caps,
+        EngineEvent.AcknowledgeRecovery,
+    )
+    assert !acknowledged.engine.control_authorized
+    assert CalibrationState.is_active(acknowledged.engine.calibration)
+    acknowledged.engine.active_discharge_backend = .Some(BackendKind.GoldenGateSMC)
+
+    let hot = obs_at(110u64, 70u8)
+    hot.temp_centi_c = .Some(4000i64)
+    let aborted = step_obs(acknowledged.engine.clone(), acknowledged.config, hot, caps)
+    assert !aborted.engine.control_authorized
+    assert aborted.intent.is_none()
+    assert aborted.resolution.is_none()
+    assert aborted.deferred_reason == .Some(DeferredReason.AwaitingAuthorization)
+    assert aborted.engine.calibration.step == CalibrationStep.Aborted
+    assert aborted.engine.calibration.abort_reason == .Some(CalibrationAbortReason.Heat)
+    assert aborted.config.charge_limit == 80u8
+    assert aborted.engine.last_limit == 80u8
+    assert aborted.engine.saved_limit == 80u8
+    assert !aborted.engine.needs_limit_restore
+    assert aborted.state == ChargeModeState.HeatProtect
+    assert aborted.engine.mode == ChargeModeState.HeatProtect
+    assert aborted.engine.heat_protect_active
+    assert aborted.engine.heat_start_s == .Some(110u64)
+    assert aborted.release_discharge == true
+    assert aborted.release_discharge_backend == .Some(BackendKind.GoldenGateSMC)
+    assert aborted.engine.active_discharge_backend
+        == .Some(BackendKind.GoldenGateSMC)
+
+    let missing = obs_at(120u64, 70u8)
+    missing.temp_centi_c = .None
+    let reauth = step_event(
+        aborted.engine.clone(),
+        aborted.config,
+        missing,
+        caps,
+        EngineEvent.AuthorizeControl,
+    )
+    assert reauth.state == ChargeModeState.HeatProtect
+    assert reauth.engine.heat_protect_active
+    assert reauth.engine.heat_start_s == .Some(110u64)
+    assert reauth.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert reauth.intent != .Some(ChargeIntent.Charge { target: 100u8 })
+}
+
+test "apple calibration override heat aborts observation-only calibration and blocks missing temp resume" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+    cfg.heat_protect_enabled = true
+    cfg.max_temp_centi_c = 3500i64
+    cfg.heat_hysteresis_s = 60u64
+
+    let started = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        obs_at(100u64, 70u8),
+        caps,
+        EngineEvent.StartCalibration,
+    )
+    assert CalibrationState.is_active(started.engine.calibration)
+    assert started.engine.calibration.saved_limit == 80u8
+
+    let suspended = step_event(
+        started.engine.clone(),
+        started.config,
+        obs_at(101u64, 70u8),
+        caps,
+        EngineEvent.RecordUncertainWrite,
+    )
+    let revoked = step_event(
+        suspended.engine.clone(),
+        suspended.config,
+        obs_at(102u64, 70u8),
+        caps,
+        EngineEvent.RevokeControl,
+    )
+    let acknowledged = step_event(
+        revoked.engine.clone(),
+        revoked.config,
+        obs_at(103u64, 70u8),
+        caps,
+        EngineEvent.AcknowledgeRecovery,
+    )
+    assert !acknowledged.engine.writes_suspended_uncertain
+    assert !acknowledged.engine.control_authorized
+    assert CalibrationState.is_active(acknowledged.engine.calibration)
+
+    let override_hot = obs_at(110u64, 70u8)
+    override_hot.temp_centi_c = .Some(4000i64)
+    override_hot.apple_calibration_override = true
+    let deferred = step_obs(
+        acknowledged.engine.clone(),
+        acknowledged.config,
+        override_hot,
+        caps,
+    )
+    assert !deferred.engine.control_authorized
+    assert deferred.state == ChargeModeState.Pause
+    assert deferred.engine.mode == ChargeModeState.Pause
+    assert deferred.engine.calibration.step == CalibrationStep.Aborted
+    assert deferred.engine.calibration.abort_reason == .Some(CalibrationAbortReason.Heat)
+    assert deferred.config.charge_limit == 80u8
+    assert deferred.engine.last_limit == 80u8
+    assert !deferred.engine.needs_limit_restore
+    assert deferred.engine.heat_protect_active
+    assert deferred.engine.heat_start_s == .Some(110u64)
+    assert deferred.intent.is_none()
+    assert deferred.resolution.is_none()
+    assert deferred.deferred_reason == .Some(DeferredReason.AppleCalibrationOverride)
+
+    // Override clears 10s later with missing temperature: the aborted
+    // calibration must never resume Charge(100).
+    let missing = obs_at(120u64, 70u8)
+    missing.temp_centi_c = .None
+    let reauth = step_event(
+        deferred.engine.clone(),
+        deferred.config,
+        missing,
+        caps,
+        EngineEvent.AuthorizeControl,
+    )
+    assert reauth.engine.control_authorized
+    assert reauth.state == ChargeModeState.HeatProtect
+    assert reauth.engine.heat_protect_active
+    assert reauth.engine.heat_start_s == .Some(110u64)
+    assert reauth.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert reauth.intent != .Some(ChargeIntent.Charge { target: 100u8 })
+    assert reauth.intent != .Some(ChargeIntent.Charge { target: 80u8 })
+}
+
+test "apple calibration override hot reading latches heat without changing mode and holds after override" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 90u8
+    cfg.heat_protect_enabled = true
+    cfg.max_temp_centi_c = 3500i64
+    cfg.heat_hysteresis_s = 60u64
+
+    let cool = obs_at(100u64, 80u8)
+    cool.temp_centi_c = .Some(3000i64)
+    let charging = step_obs(EngineState.authorized(cfg), cfg, cool, caps)
+    assert charging.state == ChargeModeState.Charging
+    assert charging.intent == .Some(ChargeIntent.Charge { target: 90u8 })
+
+    let override_hot = obs_at(110u64, 80u8)
+    override_hot.temp_centi_c = .Some(4000i64)
+    override_hot.apple_calibration_override = true
+    let deferred = step_obs(charging.engine.clone(), charging.config, override_hot, caps)
+    assert deferred.state == ChargeModeState.Charging
+    assert deferred.engine.mode == ChargeModeState.Charging
+    assert deferred.engine.heat_protect_active
+    assert deferred.engine.heat_start_s == .Some(110u64)
+    assert deferred.intent.is_none()
+    assert deferred.resolution.is_none()
+    assert deferred.deferred_reason == .Some(DeferredReason.AppleCalibrationOverride)
+
+    let missing = obs_at(120u64, 80u8)
+    missing.temp_centi_c = .None
+    let held = step_obs(deferred.engine.clone(), deferred.config, missing, caps)
+    assert held.state == ChargeModeState.HeatProtect
+    assert held.engine.mode == ChargeModeState.HeatProtect
+    assert held.engine.heat_protect_active
+    assert held.engine.heat_start_s == .Some(110u64)
+    assert held.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert held.intent != .Some(ChargeIntent.Charge { target: 90u8 })
+}
+
+test "observation-only verified cooldown clears heat latch and pause prevents charge" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 90u8
+    cfg.heat_protect_enabled = true
+    cfg.max_temp_centi_c = 3500i64
+    cfg.heat_hysteresis_s = 60u64
+
+    let hot = obs_at(0u64, 80u8)
+    hot.temp_centi_c = .Some(4000i64)
+    let observed = step_obs(EngineState.initial(cfg), cfg, hot, caps)
+    assert !observed.engine.control_authorized
+    assert observed.state == ChargeModeState.HeatProtect
+    assert observed.engine.heat_protect_active
+    assert observed.engine.heat_start_s == .Some(0u64)
+    assert observed.intent.is_none()
+    assert observed.deferred_reason == .Some(DeferredReason.AwaitingAuthorization)
+
+    let cooled = obs_at(60u64, 80u8)
+    cooled.temp_centi_c = .Some(3400i64)
+    let cleared = step_obs(observed.engine.clone(), observed.config, cooled, caps)
+    assert !cleared.engine.control_authorized
+    assert cleared.state == ChargeModeState.Idle
+    assert cleared.engine.mode == ChargeModeState.Idle
+    assert !cleared.engine.heat_protect_active
+    assert cleared.engine.heat_start_s.is_none()
+    assert cleared.intent.is_none()
+
+    let pause_obs = obs_at(70u64, 80u8)
+    pause_obs.temp_centi_c = .Some(3400i64)
+    let paused = step_event(
+        cleared.engine.clone(),
+        cleared.config,
+        pause_obs,
+        caps,
+        EngineEvent.SetPause(true),
+    )
+    assert paused.engine.control_authorized
+    assert paused.engine.manual_pause
+    assert paused.state == ChargeModeState.Pause
+    assert paused.engine.mode == ChargeModeState.Pause
+    assert !paused.engine.heat_protect_active
+    assert paused.engine.heat_start_s.is_none()
+    assert paused.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert paused.intent != .Some(ChargeIntent.Charge { target: 90u8 })
+}
+
+test "pause on exact cooldown step wins from observation-only and authorized heat protect" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 90u8
+    cfg.heat_protect_enabled = true
+    cfg.max_temp_centi_c = 3500i64
+    cfg.heat_hysteresis_s = 60u64
+
+    let hot = obs_at(0u64, 80u8)
+    hot.temp_centi_c = .Some(4000i64)
+    let cool = obs_at(60u64, 80u8)
+    cool.temp_centi_c = .Some(3400i64)
+
+    let observing_hot = step_obs(EngineState.initial(cfg), cfg, hot, caps)
+    assert observing_hot.state == ChargeModeState.HeatProtect
+    assert !observing_hot.engine.control_authorized
+    assert observing_hot.engine.heat_protect_active
+    assert observing_hot.engine.heat_start_s == .Some(0u64)
+    assert observing_hot.intent.is_none()
+
+    let observed_pause = step_event(
+        observing_hot.engine.clone(),
+        observing_hot.config,
+        cool,
+        caps,
+        EngineEvent.SetPause(true),
+    )
+    assert observed_pause.engine.control_authorized
+    assert observed_pause.engine.manual_pause
+    assert observed_pause.state == ChargeModeState.Pause
+    assert observed_pause.engine.mode == ChargeModeState.Pause
+    assert !observed_pause.engine.heat_protect_active
+    assert observed_pause.engine.heat_start_s.is_none()
+    assert observed_pause.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert observed_pause.intent != .Some(ChargeIntent.Charge { target: 90u8 })
+
+    let authorized_hot = step_obs(EngineState.authorized(cfg), cfg, hot, caps)
+    assert authorized_hot.state == ChargeModeState.HeatProtect
+    assert authorized_hot.engine.heat_protect_active
+    assert authorized_hot.engine.heat_start_s == .Some(0u64)
+    assert authorized_hot.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+
+    let authorized_pause = step_event(
+        authorized_hot.engine.clone(),
+        authorized_hot.config,
+        cool,
+        caps,
+        EngineEvent.SetPause(true),
+    )
+    assert authorized_pause.engine.manual_pause
+    assert authorized_pause.state == ChargeModeState.Pause
+    assert authorized_pause.engine.mode == ChargeModeState.Pause
+    assert !authorized_pause.engine.heat_protect_active
+    assert authorized_pause.engine.heat_start_s.is_none()
+    assert authorized_pause.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert authorized_pause.intent != .Some(ChargeIntent.Charge { target: 90u8 })
+}
+
+test "observation-only disabled heat protection clears latched heat state" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 90u8
+    cfg.heat_protect_enabled = true
+    cfg.max_temp_centi_c = 3500i64
+    cfg.heat_hysteresis_s = 60u64
+
+    let hot = obs_at(0u64, 80u8)
+    hot.temp_centi_c = .Some(4000i64)
+    let latched = step_obs(EngineState.initial(cfg), cfg, hot, caps)
+    assert latched.state == ChargeModeState.HeatProtect
+    assert latched.engine.heat_protect_active
+    assert latched.engine.heat_start_s == .Some(0u64)
+
+    let disabled_cfg = cfg
+    disabled_cfg.heat_protect_enabled = false
+    let still_hot = obs_at(10u64, 80u8)
+    still_hot.temp_centi_c = .Some(4000i64)
+    let cleared = step_obs(latched.engine.clone(), disabled_cfg, still_hot, caps)
+    assert !cleared.engine.control_authorized
+    assert cleared.state == ChargeModeState.Idle
+    assert cleared.engine.mode == ChargeModeState.Idle
+    assert !cleared.engine.heat_protect_active
+    assert cleared.engine.heat_start_s.is_none()
+    assert cleared.intent.is_none()
+}
+
+test "explicit pause cancels topup and stays authoritative across thermal cooldown" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+    cfg.heat_protect_enabled = true
+    cfg.max_temp_centi_c = 3500i64
+    cfg.heat_hysteresis_s = 60u64
+
+    let start_obs = obs_at(0u64, 85u8)
+    start_obs.temp_centi_c = .Some(3000i64)
+    let topup = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        start_obs,
+        caps,
+        EngineEvent.StartTopup,
+    )
+    assert topup.state == ChargeModeState.Topup
+    assert topup.engine.topup_active
+    assert topup.intent == .Some(ChargeIntent.Charge { target: 100u8 })
+
+    let hot_obs = obs_at(10u64, 85u8)
+    hot_obs.temp_centi_c = .Some(4000i64)
+    let hot = step_obs(topup.engine.clone(), topup.config, hot_obs, caps)
+    assert hot.state == ChargeModeState.HeatProtect
+    assert hot.engine.topup_active
+    assert hot.engine.heat_protect_active
+    assert hot.engine.heat_start_s == .Some(10u64)
+    assert hot.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+
+    let still_hot_obs = obs_at(20u64, 85u8)
+    still_hot_obs.temp_centi_c = .Some(4000i64)
+    let paused = step_event(
+        hot.engine.clone(),
+        hot.config,
+        still_hot_obs,
+        caps,
+        EngineEvent.SetPause(true),
+    )
+    assert paused.engine.manual_pause
+    assert !paused.engine.topup_active
+    assert !paused.engine.topup_reached_100
+    assert !paused.engine.needs_limit_restore
+    assert paused.config.charge_limit == 80u8
+    assert paused.engine.last_limit == 80u8
+    assert paused.engine.saved_limit == 80u8
+    assert paused.state == ChargeModeState.HeatProtect
+    assert paused.engine.heat_protect_active
+    assert paused.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert paused.intent != .Some(ChargeIntent.Charge { target: 100u8 })
+
+    let cool_obs = obs_at(70u64, 85u8)
+    cool_obs.temp_centi_c = .Some(3400i64)
+    let cooled = step_obs(paused.engine.clone(), paused.config, cool_obs, caps)
+    assert cooled.state == ChargeModeState.Pause
+    assert cooled.engine.manual_pause
+    assert !cooled.engine.heat_protect_active
+    assert cooled.engine.heat_start_s.is_none()
+    assert cooled.config.charge_limit == 80u8
+    assert cooled.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert cooled.intent != .Some(ChargeIntent.Charge { target: 100u8 })
+    assert cooled.intent != .Some(ChargeIntent.Charge { target: 80u8 })
+
+    let tick85_obs = obs_at(80u64, 85u8)
+    tick85_obs.temp_centi_c = .Some(3400i64)
+    let tick85 = step_obs(cooled.engine.clone(), cooled.config, tick85_obs, caps)
+    assert tick85.state == ChargeModeState.Pause
+    assert tick85.engine.manual_pause
+    assert tick85.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert tick85.intent != .Some(ChargeIntent.Charge { target: 100u8 })
+    assert tick85.intent != .Some(ChargeIntent.Charge { target: 80u8 })
+
+    let tick75_obs = obs_at(90u64, 75u8)
+    tick75_obs.temp_centi_c = .Some(3400i64)
+    let tick75 = step_obs(cooled.engine.clone(), cooled.config, tick75_obs, caps)
+    assert tick75.state == ChargeModeState.Pause
+    assert tick75.engine.manual_pause
+    assert tick75.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert tick75.intent != .Some(ChargeIntent.Charge { target: 100u8 })
+    assert tick75.intent != .Some(ChargeIntent.Charge { target: 80u8 })
+
+    let resume_obs = obs_at(100u64, 75u8)
+    resume_obs.temp_centi_c = .Some(3400i64)
+    let resumed = step_event(
+        tick75.engine.clone(),
+        tick75.config,
+        resume_obs,
+        caps,
+        EngineEvent.SetPause(false),
+    )
+    assert !resumed.engine.manual_pause
+    assert resumed.state == ChargeModeState.Charging
+    assert resumed.intent == .Some(ChargeIntent.Charge { target: 80u8 })
+    assert resumed.intent != .Some(ChargeIntent.Charge { target: 100u8 })
+}
+
+test "pause during topup without heat protect cancels topup and holds" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+    cfg.heat_protect_enabled = false
+
+    let start = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        obs_at(0u64, 85u8),
+        caps,
+        EngineEvent.StartTopup,
+    )
+    assert start.state == ChargeModeState.Topup
+    assert start.engine.topup_active
+    assert start.intent == .Some(ChargeIntent.Charge { target: 100u8 })
+
+    let paused = step_event(
+        start.engine.clone(),
+        start.config,
+        obs_at(10u64, 85u8),
+        caps,
+        EngineEvent.SetPause(true),
+    )
+    assert paused.engine.manual_pause
+    assert !paused.engine.topup_active
+    assert !paused.engine.topup_reached_100
+    assert !paused.engine.needs_limit_restore
+    assert paused.config.charge_limit == 80u8
+    assert paused.engine.last_limit == 80u8
+    assert paused.engine.saved_limit == 80u8
+    assert paused.state == ChargeModeState.Pause
+    assert paused.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert paused.intent != .Some(ChargeIntent.Charge { target: 100u8 })
+    assert paused.intent != .Some(ChargeIntent.Charge { target: 80u8 })
+
+    let still_paused = step_obs(
+        paused.engine.clone(),
+        paused.config,
+        obs_at(20u64, 75u8),
+        caps,
+    )
+    assert still_paused.state == ChargeModeState.Pause
+    assert still_paused.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert still_paused.intent != .Some(ChargeIntent.Charge { target: 80u8 })
+
+    let resumed = step_event(
+        still_paused.engine.clone(),
+        still_paused.config,
+        obs_at(30u64, 75u8),
+        caps,
+        EngineEvent.SetPause(false),
+    )
+    assert !resumed.engine.manual_pause
+    assert resumed.state == ChargeModeState.Charging
+    assert resumed.intent == .Some(ChargeIntent.Charge { target: 80u8 })
+    assert resumed.intent != .Some(ChargeIntent.Charge { target: 100u8 })
+}
+
+test "pause during manual and automatic discharge holds and releases smc latch" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+
+    let manual = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        obs_at(0u64, 85u8),
+        caps,
+        EngineEvent.StartDischarge(30u8),
+    )
+    assert manual.state == ChargeModeState.Discharging
+    assert manual.intent == .Some(ChargeIntent.Discharge { target: 30u8 })
+    let manual_paused = step_event(
+        manual.engine.clone(),
+        manual.config,
+        obs_at(1u64, 85u8),
+        caps,
+        EngineEvent.SetPause(true),
+    )
+    assert manual_paused.engine.manual_pause
+    assert manual_paused.engine.manual_discharge_target.is_none()
+    assert manual_paused.engine.auto_discharge_suppressed
+    assert manual_paused.state == ChargeModeState.Pause
+    assert manual_paused.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    let manual_tick = step_obs(
+        manual_paused.engine.clone(),
+        manual_paused.config,
+        obs_at(2u64, 85u8),
+        caps,
+    )
+    assert manual_tick.state == ChargeModeState.Pause
+    assert manual_tick.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert !(manual_tick.intent is .Some(ChargeIntent.Discharge { target: _ }))
+
+    let confirmed = step_event(
+        manual.engine.clone(),
+        manual.config,
+        obs_at(3u64, 85u8),
+        caps,
+        EngineEvent.DischargeBackendConfirmed(BackendKind.GoldenGateSMC),
+    )
+    let confirmed_paused = step_event(
+        confirmed.engine.clone(),
+        confirmed.config,
+        obs_at(4u64, 85u8),
+        caps,
+        EngineEvent.SetPause(true),
+    )
+    assert confirmed_paused.state == ChargeModeState.Pause
+    assert confirmed_paused.engine.manual_pause
+    assert confirmed_paused.release_discharge
+    assert confirmed_paused.release_discharge_backend
+        == .Some(BackendKind.GoldenGateSMC)
+    assert confirmed_paused.engine.active_discharge_backend
+        == .Some(BackendKind.GoldenGateSMC)
+    // Explicit manual Pause preserves the follow-up Hold intent and its
+    // resolution alongside the discharge-release obligation so the runtime
+    // submits it immediately after the verified release.
+    assert confirmed_paused.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert res_resolved(confirmed_paused)
+    assert res_backend(confirmed_paused) == .Some(BackendKind.PowerUI)
+    assert res_target(confirmed_paused) == .Some(85u8)
+    let released = step_event(
+        confirmed_paused.engine.clone(),
+        confirmed_paused.config,
+        obs_at(5u64, 85u8),
+        caps,
+        EngineEvent.DischargeReleased,
+    )
+    assert released.state == ChargeModeState.Pause
+    assert released.release_discharge == false
+    assert released.engine.active_discharge_backend.is_none()
+    assert released.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+
+    let auto_cfg = EngineConfig.default(Edition.Pro)
+    auto_cfg.charge_limit = 80u8
+    auto_cfg.automatic_discharge = true
+    auto_cfg.discharge_floor = 20u8
+    let auto = step_obs(
+        EngineState.authorized(auto_cfg),
+        auto_cfg,
+        obs_at(10u64, 85u8),
+        caps,
+    )
+    assert auto.state == ChargeModeState.Discharging
+    assert auto.intent == .Some(ChargeIntent.Discharge { target: 80u8 })
+    let auto_paused = step_event(
+        auto.engine.clone(),
+        auto.config,
+        obs_at(11u64, 85u8),
+        caps,
+        EngineEvent.SetPause(true),
+    )
+    assert auto_paused.engine.manual_pause
+    assert auto_paused.engine.auto_discharge_suppressed
+    assert auto_paused.state == ChargeModeState.Pause
+    assert auto_paused.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert !(auto_paused.intent is .Some(ChargeIntent.Discharge { target: _ }))
+    let auto_tick = step_obs(
+        auto_paused.engine.clone(),
+        auto_paused.config,
+        obs_at(12u64, 85u8),
+        caps,
+    )
+    assert auto_tick.state == ChargeModeState.Pause
+    assert auto_tick.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert !(auto_tick.intent is .Some(ChargeIntent.Discharge { target: _ }))
+}
+
+test "pause during confirmed discharge at 75 preserves goldengate hold across release" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+
+    let start = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        obs_at(0u64, 85u8),
+        caps,
+        EngineEvent.StartDischarge(30u8),
+    )
+    assert start.state == ChargeModeState.Discharging
+    assert start.intent == .Some(ChargeIntent.Discharge { target: 30u8 })
+    assert res_backend(start) == .Some(BackendKind.GoldenGateSMC)
+    assert res_target(start) == .Some(30u8)
+    let confirmed = step_event(
+        start.engine.clone(),
+        start.config,
+        obs_at(1u64, 85u8),
+        caps,
+        EngineEvent.DischargeBackendConfirmed(BackendKind.GoldenGateSMC),
+    )
+    assert confirmed.engine.active_discharge_backend
+        == .Some(BackendKind.GoldenGateSMC)
+
+    let paused = step_event(
+        confirmed.engine.clone(),
+        confirmed.config,
+        obs_at(2u64, 75u8),
+        caps,
+        EngineEvent.SetPause(true),
+    )
+    assert paused.state == ChargeModeState.Pause
+    assert paused.engine.manual_pause
+    assert paused.engine.manual_discharge_target.is_none()
+    assert paused.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert res_resolved(paused)
+    assert res_backend(paused) == .Some(BackendKind.GoldenGateSMC)
+    assert res_target(paused) == .Some(75u8)
+    assert paused.release_discharge
+    assert paused.release_discharge_backend == .Some(BackendKind.GoldenGateSMC)
+    assert paused.engine.active_discharge_backend
+        == .Some(BackendKind.GoldenGateSMC)
+
+    let released = step_event(
+        paused.engine.clone(),
+        paused.config,
+        obs_at(3u64, 75u8),
+        caps,
+        EngineEvent.DischargeReleased,
+    )
+    assert released.state == ChargeModeState.Pause
+    assert released.engine.manual_pause
+    assert released.engine.active_discharge_backend.is_none()
+    assert released.release_discharge == false
+    assert released.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert res_backend(released) == .Some(BackendKind.GoldenGateSMC)
+    assert res_target(released) == .Some(75u8)
+}
+
+test "basic heat protect stays alert only until explicit manual pause holds" {
+    let caps = caps_basic()
+    let cfg = EngineConfig.default(Edition.Basic)
+    cfg.charge_limit = 80u8
+    cfg.heat_protect_enabled = true
+    cfg.max_temp_centi_c = 3500i64
+    cfg.heat_hysteresis_s = 60u64
+
+    let topup = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        obs_at(0u64, 85u8),
+        caps,
+        EngineEvent.StartTopup,
+    )
+    assert topup.state == ChargeModeState.Topup
+    assert topup.intent == .Some(ChargeIntent.Charge { target: 100u8 })
+    assert res_backend(topup) == .Some(BackendKind.PowerUI)
+    assert res_target(topup) == .Some(100u8)
+
+    let hot = obs_at(10u64, 85u8)
+    hot.temp_centi_c = .Some(4000i64)
+    let alerted = step_obs(topup.engine.clone(), topup.config, hot, caps)
+    assert alerted.state == ChargeModeState.HeatProtect
+    assert alerted.engine.heat_protect_active
+    assert alerted.engine.heat_start_s == .Some(10u64)
+    assert alerted.intent.is_none()
+    assert alerted.resolution.is_none()
+
+    let paused = step_event(
+        alerted.engine.clone(),
+        alerted.config,
+        hot,
+        caps,
+        EngineEvent.SetPause(true),
+    )
+    assert paused.engine.manual_pause
+    assert !paused.engine.topup_active
+    assert !paused.engine.topup_reached_100
+    assert !paused.engine.needs_limit_restore
+    assert paused.config.charge_limit == 80u8
+    assert paused.engine.saved_limit == 80u8
+    assert paused.engine.last_limit == 80u8
+    assert paused.state == ChargeModeState.HeatProtect
+    assert paused.engine.heat_protect_active
+    assert paused.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert res_backend(paused) == .Some(BackendKind.PowerUI)
+    assert res_target(paused) == .Some(85u8)
+
+    let missing = obs_at(20u64, 85u8)
+    missing.temp_centi_c = .None
+    let still_paused = step_obs(paused.engine.clone(), paused.config, missing, caps)
+    assert still_paused.state == ChargeModeState.HeatProtect
+    assert still_paused.engine.manual_pause
+    assert still_paused.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert res_backend(still_paused) == .Some(BackendKind.PowerUI)
+    assert res_target(still_paused) == .Some(85u8)
+    assert still_paused.intent != .Some(ChargeIntent.Charge { target: 100u8 })
+
+    let cool = obs_at(70u64, 85u8)
+    cool.temp_centi_c = .Some(3400i64)
+    let cooled = step_obs(paused.engine.clone(), paused.config, cool, caps)
+    assert cooled.state == ChargeModeState.Pause
+    assert cooled.engine.manual_pause
+    assert !cooled.engine.heat_protect_active
+    assert cooled.engine.heat_start_s.is_none()
+    assert cooled.config.charge_limit == 80u8
+    assert cooled.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert res_backend(cooled) == .Some(BackendKind.PowerUI)
+    assert res_target(cooled) == .Some(85u8)
+    assert cooled.intent != .Some(ChargeIntent.Charge { target: 100u8 })
+
+    let resumed = step_event(
+        cooled.engine.clone(),
+        cooled.config,
+        cool,
+        caps,
+        EngineEvent.SetPause(false),
+    )
+    assert !resumed.engine.manual_pause
+    assert resumed.state == ChargeModeState.Pause
+    assert resumed.intent == .Some(ChargeIntent.Charge { target: 80u8 })
+    assert res_backend(resumed) == .Some(BackendKind.PowerUI)
+    assert res_target(resumed) == .Some(80u8)
+}
+
+test "cross backend discharge target change releases smc before powerui replacement" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 60u8
+    cfg.allow_below_80 = true
+    cfg.automatic_discharge = true
+    cfg.discharge_floor = 20u8
+
+    let start = step_obs(EngineState.authorized(cfg), cfg, obs_at(0u64, 90u8), caps)
+    assert start.state == ChargeModeState.Discharging
+    assert start.intent == .Some(ChargeIntent.Discharge { target: 60u8 })
+    assert res_backend(start) == .Some(BackendKind.GoldenGateSMC)
+    assert res_target(start) == .Some(60u8)
+    let confirmed = step_event(
+        start.engine.clone(),
+        start.config,
+        obs_at(1u64, 90u8),
+        caps,
+        EngineEvent.DischargeBackendConfirmed(BackendKind.GoldenGateSMC),
+    )
+    assert confirmed.engine.active_discharge_backend
+        == .Some(BackendKind.GoldenGateSMC)
+    assert !confirmed.release_discharge
+    assert confirmed.intent == .Some(ChargeIntent.Discharge { target: 60u8 })
+
+    let raised = confirmed.config
+    raised.charge_limit = 85u8
+    let changed = step_obs(
+        confirmed.engine.clone(),
+        raised,
+        obs_at(2u64, 90u8),
+        caps,
+    )
+    assert changed.state == ChargeModeState.Discharging
+    assert changed.intent == .Some(ChargeIntent.Discharge { target: 85u8 })
+    assert res_backend(changed) == .Some(BackendKind.PowerUI)
+    assert res_target(changed) == .Some(85u8)
+    // Cross-backend ownership: release the confirmed GoldenGate discharge
+    // while preserving the replacement PowerUI Discharge(85) intent.
+    assert changed.release_discharge
+    assert changed.release_discharge_backend
+        == .Some(BackendKind.GoldenGateSMC)
+    assert changed.engine.active_discharge_backend
+        == .Some(BackendKind.GoldenGateSMC)
+
+    let released = step_event(
+        changed.engine.clone(),
+        changed.config,
+        obs_at(3u64, 90u8),
+        caps,
+        EngineEvent.DischargeReleased,
+    )
+    assert released.state == ChargeModeState.Discharging
+    assert released.intent == .Some(ChargeIntent.Discharge { target: 85u8 })
+    assert res_backend(released) == .Some(BackendKind.PowerUI)
+    assert !released.release_discharge
+    assert released.engine.active_discharge_backend.is_none()
+}
+
+test "basic pause at unsupported 82 keeps manual pause pending powerui floor fallback" {
+    let caps = caps_basic()
+    let cfg = EngineConfig.default(Edition.Basic)
+    cfg.charge_limit = 80u8
+    cfg.heat_protect_enabled = true
+    cfg.max_temp_centi_c = 3500i64
+    cfg.heat_hysteresis_s = 60u64
+
+    let topup = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        obs_at(0u64, 82u8),
+        caps,
+        EngineEvent.StartTopup,
+    )
+    assert topup.state == ChargeModeState.Topup
+    assert topup.intent == .Some(ChargeIntent.Charge { target: 100u8 })
+
+    let hot = obs_at(10u64, 82u8)
+    hot.temp_centi_c = .Some(4000i64)
+    let alerted = step_obs(topup.engine.clone(), topup.config, hot, caps)
+    assert alerted.state == ChargeModeState.HeatProtect
+    assert alerted.engine.heat_protect_active
+    assert alerted.intent.is_none()
+
+    let paused = step_event(
+        alerted.engine.clone(),
+        alerted.config,
+        hot,
+        caps,
+        EngineEvent.SetPause(true),
+    )
+    assert paused.engine.manual_pause
+    assert !paused.engine.topup_active
+    assert paused.config.charge_limit == 80u8
+    assert paused.state == ChargeModeState.HeatProtect
+    assert paused.engine.heat_protect_active
+    assert paused.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert res_backend(paused) == .Some(BackendKind.PowerUI)
+    assert res_target(paused) == .Some(82u8)
+}
+
+test "basic pause below 80 never latches manual pause and restores saved limit" {
+    let caps = caps_basic()
+    let cfg = EngineConfig.default(Edition.Basic)
+    cfg.charge_limit = 80u8
+    cfg.heat_protect_enabled = false
+
+    let topup = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        obs_at(0u64, 75u8),
+        caps,
+        EngineEvent.StartTopup,
+    )
+    assert topup.state == ChargeModeState.Topup
+    assert topup.engine.topup_active
+    assert topup.intent == .Some(ChargeIntent.Charge { target: 100u8 })
+
+    let paused = step_event(
+        topup.engine.clone(),
+        topup.config,
+        obs_at(10u64, 75u8),
+        caps,
+        EngineEvent.SetPause(true),
+    )
+    assert !paused.engine.manual_pause
+    assert !paused.engine.topup_active
+    assert !paused.engine.topup_reached_100
+    assert !paused.engine.needs_limit_restore
+    assert paused.config.charge_limit == 80u8
+    assert paused.engine.last_limit == 80u8
+    assert paused.state == ChargeModeState.Charging
+    assert paused.intent == .Some(ChargeIntent.Charge { target: 80u8 })
+    assert res_backend(paused) == .Some(BackendKind.PowerUI)
+    assert res_target(paused) == .Some(80u8)
+
+    // Basic cannot hold a manual pause below 80%: normal evaluation clears a
+    // previously latched pause when SoC drops below the PowerUI floor.
+    let paused_high = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        obs_at(20u64, 85u8),
+        caps,
+        EngineEvent.SetPause(true),
+    )
+    assert paused_high.engine.manual_pause
+    assert paused_high.state == ChargeModeState.Pause
+    let dropped = step_obs(
+        paused_high.engine.clone(),
+        paused_high.config,
+        obs_at(30u64, 75u8),
+        caps,
+    )
+    assert !dropped.engine.manual_pause
+    assert dropped.state == ChargeModeState.Charging
+    assert dropped.intent == .Some(ChargeIntent.Charge { target: 80u8 })
+}
+
+test "basic resume during heat alert restores saved limit" {
+    let caps = caps_basic()
+    let cfg = EngineConfig.default(Edition.Basic)
+    cfg.charge_limit = 90u8
+    cfg.heat_protect_enabled = true
+    cfg.max_temp_centi_c = 3500i64
+    cfg.heat_hysteresis_s = 60u64
+
+    let hot = obs_at(0u64, 85u8)
+    hot.temp_centi_c = .Some(4000i64)
+    let armed = step_obs(EngineState.authorized(cfg), cfg, hot, caps)
+    assert armed.state == ChargeModeState.HeatProtect
+    assert armed.engine.heat_protect_active
+    let paused = step_event(
+        armed.engine.clone(),
+        armed.config,
+        hot,
+        caps,
+        EngineEvent.SetPause(true),
+    )
+    assert paused.engine.manual_pause
+    assert paused.state == ChargeModeState.HeatProtect
+    assert paused.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert res_backend(paused) == .Some(BackendKind.PowerUI)
+    assert res_target(paused) == .Some(85u8)
+
+    // Resume while still hot restores the saved 90% limit via PowerUI.
+    let resumed_hot = step_event(
+        paused.engine.clone(),
+        paused.config,
+        hot,
+        caps,
+        EngineEvent.SetPause(false),
+    )
+    assert !resumed_hot.engine.manual_pause
+    assert resumed_hot.state == ChargeModeState.HeatProtect
+    assert resumed_hot.engine.heat_protect_active
+    assert resumed_hot.config.charge_limit == 90u8
+    assert resumed_hot.engine.last_limit == 90u8
+    assert resumed_hot.intent == .Some(ChargeIntent.Charge { target: 90u8 })
+    assert res_backend(resumed_hot) == .Some(BackendKind.PowerUI)
+    assert res_target(resumed_hot) == .Some(90u8)
+
+    // Resume with missing temperature still restores the saved 90% limit.
+    let missing = obs_at(10u64, 85u8)
+    missing.temp_centi_c = .None
+    let still_paused = step_obs(paused.engine.clone(), paused.config, missing, caps)
+    assert still_paused.state == ChargeModeState.HeatProtect
+    assert still_paused.engine.manual_pause
+    assert still_paused.engine.heat_protect_active
+    let resumed_missing = step_event(
+        still_paused.engine.clone(),
+        still_paused.config,
+        missing,
+        caps,
+        EngineEvent.SetPause(false),
+    )
+    assert !resumed_missing.engine.manual_pause
+    assert resumed_missing.state == ChargeModeState.HeatProtect
+    assert resumed_missing.engine.heat_protect_active
+    assert resumed_missing.config.charge_limit == 90u8
+    assert resumed_missing.intent == .Some(ChargeIntent.Charge { target: 90u8 })
+    assert res_backend(resumed_missing) == .Some(BackendKind.PowerUI)
+    assert res_target(resumed_missing) == .Some(90u8)
+}
+
+priv fn test_basic_resume_deferred_restore(
+    unknown_power: bool,
+    missing_temp_after: bool,
+) {
+    let caps = caps_basic()
+    let cfg = EngineConfig.default(Edition.Basic)
+    cfg.charge_limit = 90u8
+    cfg.heat_protect_enabled = true
+    cfg.max_temp_centi_c = 3500i64
+    cfg.heat_hysteresis_s = 60u64
+
+    let hot = obs_at(0u64, 85u8)
+    hot.temp_centi_c = .Some(4000i64)
+    let armed = step_obs(EngineState.authorized(cfg), cfg, hot, caps)
+    assert armed.state == ChargeModeState.HeatProtect
+    assert armed.engine.heat_protect_active
+    let paused = step_event(
+        armed.engine.clone(),
+        armed.config,
+        hot,
+        caps,
+        EngineEvent.SetPause(true),
+    )
+    assert paused.engine.manual_pause
+    assert paused.state == ChargeModeState.HeatProtect
+    assert paused.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert res_backend(paused) == .Some(BackendKind.PowerUI)
+    assert res_target(paused) == .Some(85u8)
+
+    // Resume arrives on a stale or unknown-power sample: emit no write and
+    // keep the restoration obligation latched for the next safe AC step.
+    let resume_obs = obs_at(10u64, 85u8)
+    resume_obs.temp_centi_c = .Some(4000i64)
+    if unknown_power {
+        resume_obs.power_known = false
+    } else {
+        resume_obs.stale = true
+    }
+    let deferred = step_event(
+        paused.engine.clone(),
+        paused.config,
+        resume_obs,
+        caps,
+        EngineEvent.SetPause(false),
+    )
+    assert !deferred.engine.manual_pause
+    assert deferred.engine.basic_resume_restore_pending
+    assert deferred.intent.is_none()
+    assert deferred.resolution.is_none()
+
+    // The next valid AC observation still restores Charge(90) even while the
+    // battery is hot or its temperature is missing.
+    let next_obs = obs_at(20u64, 85u8)
+    if missing_temp_after {
+        next_obs.temp_centi_c = .None
+    } else {
+        next_obs.temp_centi_c = .Some(4000i64)
+    }
+    let restored = step_obs(
+        deferred.engine.clone(),
+        deferred.config,
+        next_obs,
+        caps,
+    )
+    assert !restored.engine.manual_pause
+    assert !restored.engine.basic_resume_restore_pending
+    assert restored.state == ChargeModeState.HeatProtect
+    assert restored.engine.heat_protect_active
+    assert restored.config.charge_limit == 90u8
+    assert restored.engine.last_limit == 90u8
+    assert restored.intent == .Some(ChargeIntent.Charge { target: 90u8 })
+    assert res_backend(restored) == .Some(BackendKind.PowerUI)
+    assert res_target(restored) == .Some(90u8)
+}
+
+test "basic resume across stale or unknown power restores saved limit on next ac step" {
+    test_basic_resume_deferred_restore(false, false)
+    test_basic_resume_deferred_restore(false, true)
+    test_basic_resume_deferred_restore(true, false)
+    test_basic_resume_deferred_restore(true, true)
+}
+
+test "topup discharge and schedule actions clear manual pause" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+
+    let paused = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        obs_at(0u64, 85u8),
+        caps,
+        EngineEvent.SetPause(true),
+    )
+    assert paused.engine.manual_pause
+    let topup = step_event(
+        paused.engine.clone(),
+        paused.config,
+        obs_at(1u64, 85u8),
+        caps,
+        EngineEvent.StartTopup,
+    )
+    assert !topup.engine.manual_pause
+    assert topup.state == ChargeModeState.Topup
+    assert topup.intent == .Some(ChargeIntent.Charge { target: 100u8 })
+
+    let paused2 = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        obs_at(2u64, 85u8),
+        caps,
+        EngineEvent.SetPause(true),
+    )
+    assert paused2.engine.manual_pause
+    let discharge = step_event(
+        paused2.engine.clone(),
+        paused2.config,
+        obs_at(3u64, 85u8),
+        caps,
+        EngineEvent.StartDischarge(30u8),
+    )
+    assert !discharge.engine.manual_pause
+    assert discharge.state == ChargeModeState.Discharging
+    assert discharge.intent == .Some(ChargeIntent.Discharge { target: 30u8 })
+
+    let paused3 = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        obs_at(4u64, 85u8),
+        caps,
+        EngineEvent.SetPause(true),
+    )
+    assert paused3.engine.manual_pause
+    let scheduled_topup = step_event(
+        paused3.engine.clone(),
+        paused3.config,
+        obs_at(5u64, 85u8),
+        caps,
+        EngineEvent.ApplyScheduleAction(ScheduleAction.StartTopUp),
+    )
+    assert !scheduled_topup.engine.manual_pause
+    assert scheduled_topup.state == ChargeModeState.Topup
+    assert scheduled_topup.intent == .Some(ChargeIntent.Charge { target: 100u8 })
+
+    let paused4 = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        obs_at(6u64, 85u8),
+        caps,
+        EngineEvent.SetPause(true),
+    )
+    assert paused4.engine.manual_pause
+    let scheduled_discharge = step_event(
+        paused4.engine.clone(),
+        paused4.config,
+        obs_at(7u64, 85u8),
+        caps,
+        EngineEvent.ApplyScheduleAction(ScheduleAction.StartDischarge(30u8)),
+    )
+    assert !scheduled_discharge.engine.manual_pause
+    assert scheduled_discharge.state == ChargeModeState.Discharging
+    assert scheduled_discharge.intent == .Some(ChargeIntent.Discharge { target: 30u8 })
+}
+
+test "confirmed eligible smc discharge owner survives above floor ticks" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+    let start = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        obs_at(0u64, 80u8),
+        caps,
+        EngineEvent.StartDischarge(30u8),
+    )
+    assert start.state == ChargeModeState.Discharging
+    assert start.intent == .Some(ChargeIntent.Discharge { target: 30u8 })
+    assert res_backend(start) == .Some(BackendKind.GoldenGateSMC)
+
+    // Tahoe took over after GoldenGate refused; confirm Tahoe ownership.
+    let confirmed = step_event(
+        start.engine.clone(),
+        start.config,
+        obs_at(1u64, 80u8),
+        caps,
+        EngineEvent.DischargeBackendConfirmed(BackendKind.TahoeSMC),
+    )
+    assert confirmed.state == ChargeModeState.Discharging
+    assert confirmed.engine.active_discharge_backend
+        == .Some(BackendKind.TahoeSMC)
+    assert confirmed.intent == .Some(ChargeIntent.Discharge { target: 30u8 })
+    assert res_backend(confirmed) == .Some(BackendKind.TahoeSMC)
+    assert res_target(confirmed) == .Some(30u8)
+    assert res_quality(confirmed) == EnforcementQuality.BackendReadback
+    assert !confirmed.release_discharge
+    assert confirmed.release_discharge_backend == .None
+
+    let tick79 = step_obs(
+        confirmed.engine.clone(),
+        confirmed.config,
+        obs_at(2u64, 79u8),
+        caps,
+    )
+    assert tick79.state == ChargeModeState.Discharging
+    assert tick79.intent == .Some(ChargeIntent.Discharge { target: 30u8 })
+    assert res_backend(tick79) == .Some(BackendKind.TahoeSMC)
+    assert res_target(tick79) == .Some(30u8)
+    assert !tick79.release_discharge
+    assert tick79.release_discharge_backend == .None
+    assert tick79.engine.active_discharge_backend
+        == .Some(BackendKind.TahoeSMC)
+
+    let tick78 = step_obs(
+        tick79.engine.clone(),
+        tick79.config,
+        obs_at(3u64, 78u8),
+        caps,
+    )
+    assert tick78.state == ChargeModeState.Discharging
+    assert tick78.intent == .Some(ChargeIntent.Discharge { target: 30u8 })
+    assert res_backend(tick78) == .Some(BackendKind.TahoeSMC)
+    assert !tick78.release_discharge
+    assert tick78.engine.active_discharge_backend
+        == .Some(BackendKind.TahoeSMC)
+
+    // Clean release at the 30% floor.
+    let reached = step_obs(
+        tick78.engine.clone(),
+        tick78.config,
+        obs_at(4u64, 30u8),
+        caps,
+    )
+    assert reached.state == ChargeModeState.Pause
+    assert reached.intent == .Some(ChargeIntent.ReleaseDischarge)
+    assert reached.release_discharge
+    assert reached.release_discharge_backend
+        == .Some(BackendKind.TahoeSMC)
+    assert reached.engine.active_discharge_backend
+        == .Some(BackendKind.TahoeSMC)
+
+    // Once Tahoe is no longer eligible the release-and-replace path runs.
+    let no_tahoe = caps_pro()
+    no_tahoe.tahoe_available = false
+    let lost = step_obs(
+        tick79.engine.clone(),
+        tick79.config,
+        obs_at(5u64, 79u8),
+        no_tahoe,
+    )
+    assert lost.state == ChargeModeState.Discharging
+    assert lost.intent == .Some(ChargeIntent.Discharge { target: 30u8 })
+    assert res_backend(lost) == .Some(BackendKind.GoldenGateSMC)
+    assert lost.release_discharge
+    assert lost.release_discharge_backend == .Some(BackendKind.TahoeSMC)
+
+    // A PowerUI replacement still releases the owned SMC backend.
+    let ui_start = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        obs_at(10u64, 90u8),
+        caps,
+        EngineEvent.StartDischarge(85u8),
+    )
+    assert ui_start.state == ChargeModeState.Discharging
+    assert ui_start.intent == .Some(ChargeIntent.Discharge { target: 85u8 })
+    assert res_backend(ui_start) == .Some(BackendKind.PowerUI)
+    let ui_confirmed = step_event(
+        ui_start.engine.clone(),
+        ui_start.config,
+        obs_at(11u64, 90u8),
+        caps,
+        EngineEvent.DischargeBackendConfirmed(BackendKind.TahoeSMC),
+    )
+    assert ui_confirmed.engine.active_discharge_backend
+        == .Some(BackendKind.TahoeSMC)
+    assert res_backend(ui_confirmed) == .Some(BackendKind.PowerUI)
+    assert ui_confirmed.release_discharge
+    assert ui_confirmed.release_discharge_backend
+        == .Some(BackendKind.TahoeSMC)
+}
+
+priv fn test_basic_resume_active_schedule_case(heat: bool) {
+    let caps = caps_basic()
+    let cfg = EngineConfig.default(Edition.Basic)
+    cfg.charge_limit = 95u8
+    cfg.heat_protect_enabled = heat
+    cfg.max_temp_centi_c = 3500i64
+    cfg.heat_hysteresis_s = 60u64
+
+    let schedule_obs = obs_at(0u64, 85u8)
+    if heat {
+        schedule_obs.temp_centi_c = .Some(4000i64)
+    }
+    let scheduled = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        schedule_obs,
+        caps,
+        EngineEvent.ApplyScheduleAction(ScheduleAction.SetLimit(80u8)),
+    )
+    assert scheduled.config.charge_limit == 80u8
+    assert scheduled.engine.last_limit == 80u8
+    assert scheduled.engine.saved_limit == 95u8
+
+    let hot = obs_at(10u64, 85u8)
+    if heat {
+        hot.temp_centi_c = .Some(4000i64)
+    }
+    let before_pause = step_obs(
+        scheduled.engine.clone(),
+        scheduled.config,
+        hot,
+        caps,
+    )
+    assert before_pause.engine.saved_limit == 95u8
+
+    let paused = step_event(
+        before_pause.engine.clone(),
+        before_pause.config,
+        hot,
+        caps,
+        EngineEvent.SetPause(true),
+    )
+    assert paused.engine.manual_pause
+    assert paused.config.charge_limit == 80u8
+    assert paused.engine.last_limit == 80u8
+    assert paused.engine.saved_limit == 95u8
+
+    let resumed = step_event(
+        paused.engine.clone(),
+        paused.config,
+        hot,
+        caps,
+        EngineEvent.SetPause(false),
+    )
+    assert !resumed.engine.manual_pause
+    assert resumed.config.charge_limit == 80u8
+    assert resumed.engine.last_limit == 80u8
+    assert resumed.engine.saved_limit == 95u8
+    assert resumed.intent == .Some(ChargeIntent.Charge { target: 80u8 })
+    assert res_backend(resumed) == .Some(BackendKind.PowerUI)
+    assert res_target(resumed) == .Some(80u8)
+
+    // The next ordinary tick with the active schedule keeps the 95% restore
+    // baseline intact.
+    let next_tick = step_obs(
+        resumed.engine.clone(),
+        resumed.config,
+        hot,
+        caps,
+    )
+    assert next_tick.config.charge_limit == 80u8
+    assert next_tick.engine.last_limit == 80u8
+    assert next_tick.engine.saved_limit == 95u8
+
+    let cool = obs_at(200u64, 85u8)
+    cool.temp_centi_c = .Some(3000i64)
+    let restored = step_event(
+        next_tick.engine.clone(),
+        next_tick.config,
+        cool,
+        caps,
+        EngineEvent.ApplyScheduleAction(ScheduleAction.RestoreLimit),
+    )
+    assert restored.config.charge_limit == 95u8
+    assert restored.engine.last_limit == 95u8
+    assert restored.engine.saved_limit == 95u8
+    assert restored.intent == .Some(ChargeIntent.Charge { target: 95u8 })
+    assert res_backend(restored) == .Some(BackendKind.PowerUI)
+    assert res_target(restored) == .Some(95u8)
+}
+
+test "basic resume with active schedule restores effective scheduled limit" {
+    test_basic_resume_active_schedule_case(false)
+    test_basic_resume_active_schedule_case(true)
+}
+
+priv fn test_basic_resume_active_schedule_deferred_case(
+    unknown_power: bool,
+    missing_temp_after: bool,
+) {
+    let caps = caps_basic()
+    let cfg = EngineConfig.default(Edition.Basic)
+    cfg.charge_limit = 95u8
+    cfg.heat_protect_enabled = true
+    cfg.max_temp_centi_c = 3500i64
+    cfg.heat_hysteresis_s = 60u64
+
+    let hot = obs_at(0u64, 85u8)
+    hot.temp_centi_c = .Some(4000i64)
+    let scheduled = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        hot,
+        caps,
+        EngineEvent.ApplyScheduleAction(ScheduleAction.SetLimit(80u8)),
+    )
+    assert scheduled.config.charge_limit == 80u8
+    assert scheduled.engine.last_limit == 80u8
+    assert scheduled.engine.saved_limit == 95u8
+
+    let paused = step_event(
+        scheduled.engine.clone(),
+        scheduled.config,
+        hot,
+        caps,
+        EngineEvent.SetPause(true),
+    )
+    assert paused.engine.manual_pause
+    assert paused.config.charge_limit == 80u8
+    assert paused.engine.saved_limit == 95u8
+
+    let resume_obs = obs_at(10u64, 85u8)
+    resume_obs.temp_centi_c = .Some(4000i64)
+    if unknown_power {
+        resume_obs.power_known = false
+    } else {
+        resume_obs.stale = true
+    }
+    let deferred = step_event(
+        paused.engine.clone(),
+        paused.config,
+        resume_obs,
+        caps,
+        EngineEvent.SetPause(false),
+    )
+    assert !deferred.engine.manual_pause
+    assert deferred.engine.basic_resume_restore_pending
+    assert deferred.config.charge_limit == 80u8
+    assert deferred.engine.last_limit == 80u8
+    assert deferred.engine.saved_limit == 95u8
+    assert deferred.intent.is_none()
+
+    let next_obs = obs_at(20u64, 85u8)
+    if missing_temp_after {
+        next_obs.temp_centi_c = .None
+    } else {
+        next_obs.temp_centi_c = .Some(4000i64)
+    }
+    let restored = step_obs(
+        deferred.engine.clone(),
+        deferred.config,
+        next_obs,
+        caps,
+    )
+    assert !restored.engine.manual_pause
+    assert !restored.engine.basic_resume_restore_pending
+    assert restored.config.charge_limit == 80u8
+    assert restored.engine.last_limit == 80u8
+    assert restored.engine.saved_limit == 95u8
+    assert restored.intent == .Some(ChargeIntent.Charge { target: 80u8 })
+    assert res_backend(restored) == .Some(BackendKind.PowerUI)
+    assert res_target(restored) == .Some(80u8)
+
+    let cool = obs_at(200u64, 85u8)
+    cool.temp_centi_c = .Some(3000i64)
+    let schedule_restore = step_event(
+        restored.engine.clone(),
+        restored.config,
+        cool,
+        caps,
+        EngineEvent.ApplyScheduleAction(ScheduleAction.RestoreLimit),
+    )
+    assert schedule_restore.config.charge_limit == 95u8
+    assert schedule_restore.engine.last_limit == 95u8
+    assert schedule_restore.engine.saved_limit == 95u8
+    assert schedule_restore.intent == .Some(ChargeIntent.Charge { target: 95u8 })
+    assert res_target(schedule_restore) == .Some(95u8)
+}
+
+test "basic deferred resume with active schedule preserves saved limit" {
+    test_basic_resume_active_schedule_deferred_case(false, false)
+    test_basic_resume_active_schedule_deferred_case(false, true)
+    test_basic_resume_active_schedule_deferred_case(true, false)
+    test_basic_resume_active_schedule_deferred_case(true, true)
+}
+
+priv fn test_basic_topup_pause_stale_or_unknown_case(
+    unknown_power: bool,
+    missing_soc: bool,
+    missing_temp_after: bool,
+) {
+    let caps = caps_basic()
+    let cfg = EngineConfig.default(Edition.Basic)
+    cfg.charge_limit = 80u8
+    cfg.heat_protect_enabled = true
+    cfg.max_temp_centi_c = 3500i64
+    cfg.heat_hysteresis_s = 60u64
+
+    let topup = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        obs_at(0u64, 75u8),
+        caps,
+        EngineEvent.StartTopup,
+    )
+    assert topup.state == ChargeModeState.Topup
+    assert topup.intent == .Some(ChargeIntent.Charge { target: 100u8 })
+
+    let hot = obs_at(10u64, 75u8)
+    hot.temp_centi_c = .Some(4000i64)
+    let alerted = step_obs(topup.engine.clone(), topup.config, hot, caps)
+    assert alerted.state == ChargeModeState.HeatProtect
+    assert alerted.engine.heat_protect_active
+    assert alerted.intent.is_none()
+
+    let pause_obs = obs_at(20u64, 75u8)
+    pause_obs.temp_centi_c = .Some(4000i64)
+    if unknown_power {
+        pause_obs.power_known = false
+    } else {
+        pause_obs.stale = true
+    }
+    if missing_soc {
+        pause_obs.soc = .None
+    }
+    let paused = step_event(
+        alerted.engine.clone(),
+        alerted.config,
+        pause_obs,
+        caps,
+        EngineEvent.SetPause(true),
+    )
+    assert !paused.engine.topup_active
+    assert !paused.engine.topup_reached_100
+    assert !paused.engine.needs_limit_restore
+    assert paused.engine.basic_resume_restore_pending
+    assert paused.config.charge_limit == 80u8
+    assert paused.engine.last_limit == 80u8
+    assert paused.engine.saved_limit == 80u8
+    assert paused.intent.is_none()
+
+    let next_obs = obs_at(30u64, 75u8)
+    if missing_temp_after {
+        next_obs.temp_centi_c = .None
+    } else {
+        next_obs.temp_centi_c = .Some(4000i64)
+    }
+    let restored = step_obs(
+        paused.engine.clone(),
+        paused.config,
+        next_obs,
+        caps,
+    )
+    assert !restored.engine.manual_pause
+    assert !restored.engine.basic_resume_restore_pending
+    assert restored.config.charge_limit == 80u8
+    assert restored.engine.last_limit == 80u8
+    assert restored.engine.saved_limit == 80u8
+    assert restored.state == ChargeModeState.HeatProtect
+    assert restored.intent == .Some(ChargeIntent.Charge { target: 80u8 })
+    assert res_backend(restored) == .Some(BackendKind.PowerUI)
+    assert res_target(restored) == .Some(80u8)
+}
+
+test "basic topup pause on stale or unknown power restores limit on next ac tick" {
+    test_basic_topup_pause_stale_or_unknown_case(false, true, false)
+    test_basic_topup_pause_stale_or_unknown_case(false, true, true)
+    test_basic_topup_pause_stale_or_unknown_case(false, false, false)
+    test_basic_topup_pause_stale_or_unknown_case(true, false, false)
+    test_basic_topup_pause_stale_or_unknown_case(true, true, false)
+}
+
+test "basic pause cancelling topup during apple calibration override preserves restore" {
+    let caps = caps_basic()
+    let cfg = EngineConfig.default(Edition.Basic)
+    cfg.charge_limit = 80u8
+    let state = EngineState.authorized(cfg)
+    state.topup_active = true
+    state.needs_limit_restore = true
+    let override_obs = obs_at(1u64, 75u8)
+    override_obs.apple_calibration_override = true
+    let paused = step_event(
+        state.clone(),
+        cfg,
+        override_obs,
+        caps,
+        EngineEvent.SetPause(true),
+    )
+    assert !paused.engine.topup_active
+    assert paused.engine.basic_resume_restore_pending
+    assert paused.deferred_reason
+        == .Some(DeferredReason.AppleCalibrationOverride)
+    assert paused.intent.is_none()
+
+    let after = step_obs(
+        paused.engine.clone(),
+        paused.config,
+        obs_at(2u64, 75u8),
+        caps,
+    )
+    assert !after.engine.manual_pause
+    assert !after.engine.basic_resume_restore_pending
+    assert after.intent == .Some(ChargeIntent.Charge { target: 80u8 })
+}
+
+test "basic cancel topup on stale observation preserves restore obligation" {
+    let caps = caps_basic()
+    let cfg = EngineConfig.default(Edition.Basic)
+    cfg.charge_limit = 80u8
+    cfg.heat_protect_enabled = false
+
+    let topup = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        obs_at(0u64, 75u8),
+        caps,
+        EngineEvent.StartTopup,
+    )
+    assert topup.state == ChargeModeState.Topup
+    assert topup.intent == .Some(ChargeIntent.Charge { target: 100u8 })
+
+    let stale = obs_at(10u64, 75u8)
+    stale.stale = true
+    stale.soc = .None
+    let cancelled = step_event(
+        topup.engine.clone(),
+        topup.config,
+        stale,
+        caps,
+        EngineEvent.CancelTopup,
+    )
+    assert !cancelled.engine.topup_active
+    assert cancelled.engine.basic_resume_restore_pending
+    assert cancelled.intent.is_none()
+
+    let restored = step_obs(
+        cancelled.engine.clone(),
+        cancelled.config,
+        obs_at(20u64, 75u8),
+        caps,
+    )
+    assert !restored.engine.basic_resume_restore_pending
+    assert restored.intent == .Some(ChargeIntent.Charge { target: 80u8 })
+    assert res_backend(restored) == .Some(BackendKind.PowerUI)
+    assert res_target(restored) == .Some(80u8)
 }

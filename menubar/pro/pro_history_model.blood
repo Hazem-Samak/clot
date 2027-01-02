@@ -124,8 +124,14 @@ pub fn history_clear(mut log: HistoryLog) {
 /// never slide timestamps forward and starve new buckets. Leading buckets older
 /// than 24 hours and samples beyond HISTORY_MAX_SAMPLES are evicted.
 pub fn history_record(mut log: HistoryLog, sample: HistorySample) {
+    let _ = history_record_event(mut log, sample)
+}
+
+/// Records a sample and reports whether a new bucket was appended (true) rather
+/// than rejected, replaced in the current bucket, or ignored as older (false).
+pub fn history_record_event(mut log: HistoryLog, sample: HistorySample) -> bool {
     if sample.soc < 0i32 || sample.soc > 100i32 {
-        return
+        return false
     }
     let bucket_ts = (sample.timestamp_s / HISTORY_BUCKET_S) * HISTORY_BUCKET_S
     let stored = HistorySample {
@@ -136,11 +142,11 @@ pub fn history_record(mut log: HistoryLog, sample: HistorySample) {
     if count > 0u64 {
         let last = log.samples[count - 1u64]
         if bucket_ts < last.timestamp_s {
-            return
+            return false
         }
         if bucket_ts == last.timestamp_s {
             log.samples[count - 1u64] = stored
-            return
+            return false
         }
     }
     log.samples.push(stored)
@@ -162,6 +168,7 @@ pub fn history_record(mut log: HistoryLog, sample: HistorySample) {
         }
         log.samples = kept
     }
+    true
 }
 
 priv fn history_div_round(numerator: i64, denominator: i64) -> i64 {
@@ -449,6 +456,208 @@ priv fn history_append_temp_c(mut b: std.bytes.Bytes, temp_centi_c: i32) {
         b.push_byte(48u8)
     }
     b.push_i64(fraction)
+}
+
+// ---------------------------------------------------------------------------
+// Persistent binary history codec.
+//
+// Layout (all integers little-endian):
+//   0..8   magic "CLOTPH01"
+//   8..12  version u32 = 1
+//   12..16 sample count u32 (<= HISTORY_MAX_SAMPLES)
+//   16..20 reserved u32 = 0
+//   20..24 CRC-32/ISO-HDLC u32 over bytes [0..20] followed by the records
+//   24..   fixed 32-byte records, oldest to newest:
+//            timestamp_s u64 (UTC wall-clock epoch seconds, bucket aligned)
+//            soc i32, battery_mw i32, system_mw i32, temp_centi_c i32,
+//            mode_code i32, external_power u8 (0/1), reserved 3 zero bytes
+// ---------------------------------------------------------------------------
+
+pub const HISTORY_STORE_MAGIC: [u8; 8] = [
+    0x43u8, 0x4Cu8, 0x4Fu8, 0x54u8, 0x50u8, 0x48u8, 0x30u8, 0x31u8,
+]
+pub const HISTORY_STORE_VERSION: u32 = 1u32
+pub const HISTORY_STORE_HEADER_BYTES: u64 = 24u64
+pub const HISTORY_STORE_RECORD_BYTES: u64 = 32u64
+pub const HISTORY_STORE_CRC_OFFSET: u64 = 20u64
+pub const HISTORY_STORE_MAX_BYTES: u64 = 24u64 + 288u64 * 32u64
+
+priv fn history_empty_bytes() -> Vec<u8> {
+    let empty: Vec<u8> = []
+    empty
+}
+
+// CRC-32/ISO-HDLC: reflected polynomial 0xEDB88320, initial/final XOR
+// 0xFFFFFFFF. "123456789" => 0xCBF43926.
+priv fn history_crc32_update(crc: u32, bytes: [u8]) -> u32 {
+    let state = crc
+    let i: u64 = 0u64
+    let n = bytes.len()
+    while i < n {
+        state ^= bytes[i].to_u32()
+        let bit: u64 = 0u64
+        while bit < 8u64 {
+            let mask: u32 = if (state & 1u32) != 0u32 { 0xEDB88320u32 } else { 0u32 }
+            state = (state >> 1u32) ^ mask
+            bit += 1u64
+        }
+        i += 1u64
+    }
+    state
+}
+
+priv fn history_read_u32_le(bytes: [u8], at: u64) -> Option<u32> {
+    if at > bytes.len() || bytes.len() - at < 4u64 { return .None }
+    let b0 = bytes[at].to_u32()
+    let b1 = bytes[at + 1u64].to_u32()
+    let b2 = bytes[at + 2u64].to_u32()
+    let b3 = bytes[at + 3u64].to_u32()
+    .Some(b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32))
+}
+
+priv fn history_read_u64_le(bytes: [u8], at: u64) -> Option<u64> {
+    if at > bytes.len() || bytes.len() - at < 8u64 { return .None }
+    let b0 = bytes[at].to_u64()
+    let b1 = bytes[at + 1u64].to_u64()
+    let b2 = bytes[at + 2u64].to_u64()
+    let b3 = bytes[at + 3u64].to_u64()
+    let b4 = bytes[at + 4u64].to_u64()
+    let b5 = bytes[at + 5u64].to_u64()
+    let b6 = bytes[at + 6u64].to_u64()
+    let b7 = bytes[at + 7u64].to_u64()
+    .Some(b0 | (b1 << 8u64) | (b2 << 16u64) | (b3 << 24u64)
+        | (b4 << 32u64) | (b5 << 40u64) | (b6 << 48u64) | (b7 << 56u64))
+}
+
+priv fn history_store_crc(bytes: [u8]) -> u32 {
+    let state = history_crc32_update(0xFFFFFFFFu32, bytes[0u64..HISTORY_STORE_CRC_OFFSET])
+    let state = if bytes.len() > HISTORY_STORE_HEADER_BYTES {
+        history_crc32_update(state, bytes[HISTORY_STORE_HEADER_BYTES..bytes.len()])
+    } else {
+        state
+    }
+    state ^ 0xFFFFFFFFu32
+}
+
+/// Deterministic binary encoding of a HistoryLog. Returns an empty byte vector
+/// when the log cannot be encoded safely (too many samples, out-of-range SOC,
+/// unaligned or non-monotonic buckets). Pure; no I/O or clock access.
+pub fn history_encode(log: HistoryLog) -> Vec<u8> {
+    let count = log.samples.len()
+    if count > HISTORY_MAX_SAMPLES { return history_empty_bytes() }
+    let total = HISTORY_STORE_HEADER_BYTES + count * HISTORY_STORE_RECORD_BYTES
+    if total > HISTORY_STORE_MAX_BYTES { return history_empty_bytes() }
+    let out: Vec<u8> = Vec.zeroed_u8(total)
+    let prev: u64 = 0u64
+    let have_prev = false
+    let i: u64 = 0u64
+    while i < count {
+        let sample = log.samples[i]
+        if sample.soc < 0i32 || sample.soc > 100i32 { return history_empty_bytes() }
+        if sample.timestamp_s % HISTORY_BUCKET_S != 0u64 { return history_empty_bytes() }
+        if have_prev && sample.timestamp_s <= prev { return history_empty_bytes() }
+        prev = sample.timestamp_s
+        have_prev = true
+        let at = HISTORY_STORE_HEADER_BYTES + i * HISTORY_STORE_RECORD_BYTES
+        out.put_u64_le(at, sample.timestamp_s)
+        out.put_u32_le(at + 8u64, sample.soc.to_u32())
+        out.put_u32_le(at + 12u64, sample.battery_mw.to_u32())
+        out.put_u32_le(at + 16u64, sample.system_mw.to_u32())
+        out.put_u32_le(at + 20u64, sample.temp_centi_c.to_u32())
+        out.put_u32_le(at + 24u64, sample.mode_code.to_u32())
+        out[at + 28u64] = if sample.external_power { 1u8 } else { 0u8 }
+        i += 1u64
+    }
+    let m: u64 = 0u64
+    while m < 8u64 {
+        out[m] = HISTORY_STORE_MAGIC[m]
+        m += 1u64
+    }
+    out.put_u32_le(8u64, HISTORY_STORE_VERSION)
+    out.put_u32_le(12u64, count.to_u32())
+    out.put_u32_le(16u64, 0u32)
+    out.put_u32_le(HISTORY_STORE_CRC_OFFSET, history_store_crc(out.view_of()))
+    out
+}
+
+/// Strict binary decode. Fails closed (None) on bad magic, unsupported version,
+/// wrong length, CRC mismatch, out-of-range SOC, unaligned or non-monotonic
+/// buckets, invalid external flag, reserved bytes or invalid mode codes.
+pub fn history_decode(bytes: [u8]) -> Option<HistoryLog> {
+    let len = bytes.len()
+    if len < HISTORY_STORE_HEADER_BYTES || len > HISTORY_STORE_MAX_BYTES { return .None }
+    let m: u64 = 0u64
+    while m < 8u64 {
+        if bytes[m] != HISTORY_STORE_MAGIC[m] { return .None }
+        m += 1u64
+    }
+    let version = history_read_u32_le(bytes, 8u64)?
+    if version != HISTORY_STORE_VERSION { return .None }
+    let count = history_read_u32_le(bytes, 12u64)?
+    if count.to_u64() > HISTORY_MAX_SAMPLES { return .None }
+    let reserved = history_read_u32_le(bytes, 16u64)?
+    if reserved != 0u32 { return .None }
+    let expected_len = HISTORY_STORE_HEADER_BYTES
+        + count.to_u64() * HISTORY_STORE_RECORD_BYTES
+    if len != expected_len { return .None }
+    let stored_crc = history_read_u32_le(bytes, HISTORY_STORE_CRC_OFFSET)?
+    if stored_crc != history_store_crc(bytes) { return .None }
+
+    let log = history_new()
+    let prev: u64 = 0u64
+    let have_prev = false
+    let i: u64 = 0u64
+    while i < count.to_u64() {
+        let at = HISTORY_STORE_HEADER_BYTES + i * HISTORY_STORE_RECORD_BYTES
+        let timestamp_s = history_read_u64_le(bytes, at)?
+        if timestamp_s % HISTORY_BUCKET_S != 0u64 { return .None }
+        if have_prev && timestamp_s <= prev { return .None }
+        prev = timestamp_s
+        have_prev = true
+        let soc = history_read_u32_le(bytes, at + 8u64)?.to_i32()
+        if soc < 0i32 || soc > 100i32 { return .None }
+        let battery_mw = history_read_u32_le(bytes, at + 12u64)?.to_i32()
+        let system_mw = history_read_u32_le(bytes, at + 16u64)?.to_i32()
+        let temp_centi_c = history_read_u32_le(bytes, at + 20u64)?.to_i32()
+        let mode_code = history_read_u32_le(bytes, at + 24u64)?.to_i32()
+        if mode_code < 0i32 || mode_code > 10i32 { return .None }
+        let external = bytes[at + 28u64]
+        if external > 1u8 { return .None }
+        if bytes[at + 29u64] != 0u8 || bytes[at + 30u64] != 0u8
+            || bytes[at + 31u64] != 0u8 {
+            return .None
+        }
+        log.samples.push(HistorySample {
+            timestamp_s,
+            soc,
+            battery_mw,
+            system_mw,
+            temp_centi_c,
+            mode_code,
+            external_power: external == 1u8,
+        })
+        i += 1u64
+    }
+    .Some(log)
+}
+
+/// Decodes a persisted log and prunes it relative to current UTC wall-clock
+/// seconds: buckets older than HISTORY_WINDOW_S are dropped and future buckets
+/// (timestamp_s > now_s) are ignored safely. now_s == 0 disables pruning.
+pub fn history_decode_pruned(bytes: [u8], now_s: u64) -> Option<HistoryLog> {
+    let decoded = history_decode(bytes)?
+    if now_s == 0u64 { return .Some(decoded) }
+    let kept: Vec<HistorySample> = []
+    let i: u64 = 0u64
+    while i < decoded.samples.len() {
+        let sample = decoded.samples[i]
+        if sample.timestamp_s <= now_s
+            && now_s - sample.timestamp_s < HISTORY_WINDOW_S {
+            kept.push(sample)
+        }
+        i += 1u64
+    }
+    .Some(HistoryLog { samples: kept })
 }
 
 /// RFC-4180-safe CSV export. Always emits the header; each valid sample emits

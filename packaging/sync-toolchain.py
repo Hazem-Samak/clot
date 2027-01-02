@@ -27,14 +27,14 @@ def sync(path, pattern):
 
 
 manifests = [root / "package.blood"]
-for directory in ("menubar", "policy", "controller", "smc"):
+for directory in ("menubar", "policy", "controller", "smc", "pro"):
     manifests.extend((root / directory).rglob("*package.blood"))
 for manifest in manifests:
     sync(manifest, r'(?m)^([ \t]*toolchain:\s*")\d+\.\d+\.\d+(?=")')
 for doc in (
     "AGENTS.md", "README.md", "CONTRIBUTING.md", "THIRD_PARTY_NOTICES.md",
     "docs/compatibility-security.md", "docs/getting-started.md", "docs/testing.md",
-    "menubar/popover/fixtures/layout/README.md", "packaging/README.md",
+    "packaging/README.md",
     "policy/README.md", "site/index.html",
 ):
     sync(root / doc, r"(Blood |anomalyco/blood/releases/tag/v)\d+\.\d+\.\d+")

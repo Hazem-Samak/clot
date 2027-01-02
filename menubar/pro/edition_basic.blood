@@ -3,11 +3,10 @@ namespace clot_edition
 // Compile-time Clot Basic adapter.
 //
 // Basic is unprivileged and uses PowerUI only. This file must never reference
-// the helper client or any helper C symbol; the build links only
-// clot_powerui.m, pro_ui.m and power_assertion.m for this edition.
-//
-// The adapter exposes C-ABI wrapper roots so the shared surface can call the
-// edition-specific backend without naming any edition-only effect service.
+// a privileged client or any C symbol beyond the unprivileged PowerUI bridge;
+// the build links only clot_powerui.m, pro_ui.m and power_assertion.m for this
+// edition. The shared surface calls these Blood functions directly so no
+// edition-specific C-ABI stub symbols are emitted into the Basic executable.
 
 extern service EditionSys {
     fn powerui_macos_major() -> i32 = "clot_powerui_macos_major";
@@ -19,103 +18,78 @@ pub fn edition() -> clot_engine.Edition {
     clot_engine.Edition.Basic
 }
 
-@c_fn("clot_edition_probe")
-fn edition_probe_c() -> clot_runtime.ProbeC {
-    provide { EditionSys } {
-        let major = EditionSys.powerui_macos_major()
-        let supported = 0i32
-        let enabled = 0i32
-        let limit = 0i32
-        let rc = EditionSys.powerui_probe(mut supported, mut enabled, mut limit)
-        let safe_major = if major < 0i32 { 0i32 } else { major }
-        let caps = clot_engine.BackendCapabilities.basic(safe_major.to_u32())
-        caps.powerui_available = rc == 0i32 && supported != 0i32
-        let result = clot_runtime.ProbeResult {
-            caps,
-            helper_status: clot_runtime.HELPER_UNSUPPORTED,
-            helper_registration: -1i32,
-            powerui_enabled: rc == 0i32 && enabled != 0i32,
-            powerui_limit: if rc == 0i32 && limit >= 0i32 && limit <= 100i32 {
-                limit.to_u8()
-            } else {
-                0u8
-            },
-        }
-        clot_runtime.probe_c_from_result(result)
+pub fn led_settings_key() -> Option<str> {
+    .None
+}
+
+pub fn probe() -> clot_runtime.ProbeResult needs { EditionSys } {
+    let major = EditionSys.powerui_macos_major()
+    let supported = 0i32
+    let enabled = 0i32
+    let limit = 0i32
+    let rc = EditionSys.powerui_probe(mut supported, mut enabled, mut limit)
+    let safe_major = if major < 0i32 { 0i32 } else { major }
+    let caps = clot_engine.BackendCapabilities.basic(safe_major.to_u32())
+    caps.powerui_available = rc == 0i32 && supported != 0i32
+    clot_runtime.ProbeResult {
+        caps,
+        helper_status: clot_runtime.HELPER_UNSUPPORTED,
+        helper_registration: -1i32,
+        powerui_enabled: rc == 0i32 && enabled != 0i32,
+        powerui_limit: if rc == 0i32 && limit >= 0i32 && limit <= 100i32 {
+            limit.to_u8()
+        } else {
+            0u8
+        },
     }
 }
 
-@c_fn("clot_edition_apply")
-fn edition_apply_c(
+pub fn apply(
     backend_code: i32,
     intent_code: i32,
     target: i32,
     current_soc: i32,
     sailing_lower: i32,
-) -> i32 {
+) -> i32 needs { EditionSys } {
     let _ = sailing_lower
     if backend_code == clot_runtime.BACKEND_POWERUI {
-        return provide { EditionSys } {
-            EditionSys.powerui_apply_intent(intent_code, target, current_soc)
-        }
+        return EditionSys.powerui_apply_intent(intent_code, target, current_soc)
     }
     -3i32
 }
 
-@c_fn("clot_edition_helper_status")
-fn edition_helper_status_c() -> i32 {
-    -1i32
+pub fn client_state() -> (bool, u64) {
+    (false, 0u64)
 }
 
-@c_fn("clot_edition_helper_is_legacy")
-fn edition_helper_is_legacy_c() -> i32 {
-    0i32
+pub fn is_legacy() -> bool {
+    false
 }
 
-@c_fn("clot_edition_helper_register")
-fn edition_helper_register_c() -> i32 {
+pub fn run_action(action: i32) -> bool {
+    let _ = action
+    false
+}
+
+pub fn reconnect() -> i32 {
     -3i32
 }
 
-@c_fn("clot_edition_helper_unregister")
-fn edition_helper_unregister_c() -> i32 {
-    -3i32
-}
-
-@c_fn("clot_edition_helper_reset")
-fn edition_helper_reset_c() -> i32 {
-    -3i32
-}
-
-@c_fn("clot_edition_set_led")
-fn edition_set_led_c(mode: i32) -> i32 {
+pub fn set_led(mode: i32) -> i32 {
     let _ = mode
     -3i32
 }
 
-@c_fn("clot_edition_set_sleep")
-fn edition_set_sleep_c(allow_sleep: i32, prevent_idle: i32) -> i32 {
+pub fn set_sleep(allow_sleep: i32, prevent_idle: i32) -> i32 {
     let _ = allow_sleep
     let _ = prevent_idle
     -3i32
 }
 
-@c_fn("clot_edition_release_discharge")
-fn edition_release_discharge_c() -> i32 {
+pub fn release_discharge() -> i32 {
     -3i32
 }
 
-@c_fn("clot_edition_helper_reconnect")
-fn edition_helper_reconnect_c() -> i32 {
-    -3i32
-}
-
-@c_fn("clot_edition_client_connected")
-fn edition_client_connected_c() -> i32 {
-    0i32
-}
-
-@c_fn("clot_edition_client_generation")
-fn edition_client_generation_c() -> u64 {
-    0u64
+pub fn push_legacy_ui(is_legacy: bool) {
+    let _ = is_legacy
 }

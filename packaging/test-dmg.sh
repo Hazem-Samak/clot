@@ -1,6 +1,6 @@
 #!/bin/sh
 # Offline regression tests for packaging/build-dmg.sh.
-# Uses only an isolated temporary ad-hoc Clot.app bundle and temporary disk
+# Uses only an isolated temporary ad-hoc ClotBasic.app bundle and temporary disk
 # images. It never signs with a real identity, launches the app, installs,
 # deploys, probes hardware or touches existing project outputs.
 set -eu
@@ -30,11 +30,11 @@ bad() { FAIL=$((FAIL + 1)); printf 'not ok - %s\n' "$1" >&2; }
 fail() { bad "$1"; printf '  %s\n' "$2" >&2; }
 
 VERSION=0.0.1
-DMG="Clot-$VERSION.dmg"
+DMG="ClotBasic-$VERSION.dmg"
 SUM="$DMG.sha256"
 
 # Build a tiny ad-hoc fixture bundle in the temporary directory only.
-APP="$TMP/Clot.app"
+APP="$TMP/ClotBasic.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/Fonts"
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -42,20 +42,17 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <plist version="1.0">
 <dict>
     <key>CFBundleExecutable</key><string>Clot</string>
-    <key>CFBundleIdentifier</key><string>local.clot.menubar.preview10</string>
+    <key>CFBundleIdentifier</key><string>local.clot.menubar.basic</string>
     <key>CFBundleShortVersionString</key><string>0.0.1</string>
     <key>CFBundleVersion</key><string>1</string>
 </dict>
 </plist>
 PLIST
 cp /usr/bin/true "$APP/Contents/MacOS/Clot"
-cp /usr/bin/true "$APP/Contents/MacOS/ClotRegistration"
-chmod 755 "$APP/Contents/MacOS/Clot" "$APP/Contents/MacOS/ClotRegistration"
+chmod 755 "$APP/Contents/MacOS/Clot"
 printf 'test license\n' > "$APP/Contents/Resources/LICENSE"
 printf 'test notices\n' > "$APP/Contents/Resources/THIRD_PARTY_NOTICES.md"
 printf 'test font license\n' > "$APP/Contents/Resources/Fonts/OFL.txt"
-codesign --force --sign - "$APP/Contents/MacOS/ClotRegistration" >/dev/null 2>&1 \
-    || { printf 'cannot ad-hoc sign fixture ClotRegistration\n' >&2; exit 1; }
 codesign --force --sign - "$APP" >/dev/null 2>&1 || { printf 'cannot ad-hoc sign fixture\n' >&2; exit 1; }
 codesign --verify --deep --strict "$APP" >/dev/null 2>&1 || { printf 'fixture signature does not verify\n' >&2; exit 1; }
 
@@ -106,18 +103,18 @@ expect_fail "reject output through symlink parent into app" "inside the app bund
 expect_fail "reject new output through symlink parent into app" "inside the app bundle" \
     --app "$APP" --output "$TMP/app-link/new-output" --version "$VERSION"
 expect_fail "reject output via symlink parent and .." "inside the app bundle" \
-    --app "$APP" --output "$TMP/app-link/../Clot.app" --version "$VERSION"
+    --app "$APP" --output "$TMP/app-link/../ClotBasic.app" --version "$VERSION"
 
 mkdir "$TMP/links"
 ln -s "$APP" "$TMP/links/app"
 expect_fail "reject output via physical symlink parent plus .." "inside the app bundle" \
-    --app "$APP" --output "$TMP/links/app/../Clot.app" --version "$VERSION"
+    --app "$APP" --output "$TMP/links/app/../ClotBasic.app" --version "$VERSION"
 expect_fail "reject subdir via physical symlink parent plus .." "inside the app bundle" \
-    --app "$APP" --output "$TMP/links/app/../Clot.app/Contents" --version "$VERSION"
-[ ! -e "$TMP/links/Clot.app" ] && ok "physical symlink rejection created nothing" \
+    --app "$APP" --output "$TMP/links/app/../ClotBasic.app/Contents" --version "$VERSION"
+[ ! -e "$TMP/links/ClotBasic.app" ] && ok "physical symlink rejection created nothing" \
     || bad "physical symlink rejection created output in wrong directory"
 
-CASE_APP="$(dirname "$APP")/clot.app"
+CASE_APP="$(dirname "$APP")/clotbasic.app"
 if [ -e "$CASE_APP" ] && [ ! -L "$CASE_APP" ]; then
     expect_fail "reject case-insensitive app alias output" "inside the app bundle" \
         --app "$APP" --output "$CASE_APP" --version "$VERSION"
@@ -171,14 +168,11 @@ expect_image_refusal() {
 RENAMED="$TMP/Renamed.app"
 ditto "$APP" "$RENAMED"
 RENAMED_OUT="$TMP/renamed-out"
-expect_ok "build DMG from renamed app bundle" \
+expect_fail "refuse renamed app bundle carrying Basic identifier" \
+    "expected ClotBasic.app or ClotPro.app" \
     --app "$RENAMED" --output "$RENAMED_OUT" --version "$VERSION"
-[ -f "$RENAMED_OUT/$DMG" ] && [ -f "$RENAMED_OUT/$SUM" ] \
-    && ( cd "$RENAMED_OUT" && shasum -a 256 -c "$SUM" >/dev/null 2>&1 ) \
-    && ok "renamed-app DMG and checksum verify" \
-    || bad "renamed-app DMG or checksum missing/invalid"
-expect_ok "replace image built from renamed app bundle" \
-    --app "$RENAMED" --output "$RENAMED_OUT" --version "$VERSION"
+[ ! -e "$RENAMED_OUT" ] && ok "renamed app rejection created no output" \
+    || bad "renamed app rejection created output"
 
 printf 'keep me\n' > "$OUT/user-file.txt"
 keep_before=$(sha "$OUT/user-file.txt")
@@ -193,7 +187,7 @@ expect_ok "replace valid Clot DMG and matching checksum" \
 # --- checksum must be one exact literal record matching the existing image --
 restore_good
 good_hash=$(sha "$GOOD_DMG")
-printf '%s  %s\n%s  Clot-9.9.9.dmg\n' "$good_hash" "$DMG" "$good_hash" > "$OUT/$SUM"
+printf '%s  %s\n%s  ClotBasic-9.9.9.dmg\n' "$good_hash" "$DMG" "$good_hash" > "$OUT/$SUM"
 sum_before=$(sha "$OUT/$SUM"); dmg_before=$(sha "$OUT/$DMG")
 expect_fail "reject checksum with extra Clot record" "exact checksum record" \
     --app "$APP" --output "$OUT" --version "$VERSION"
@@ -201,7 +195,7 @@ expect_fail "reject checksum with extra Clot record" "exact checksum record" \
     && ok "multi-record checksum and DMG preserved" || bad "multi-record checksum changed output"
 
 restore_good
-printf '%s  Clot-0.0.1X.dmg\n' "$good_hash" > "$OUT/$SUM"
+printf '%s  ClotBasic-0.0.1X.dmg\n' "$good_hash" > "$OUT/$SUM"
 sum_before=$(sha "$OUT/$SUM"); dmg_before=$(sha "$OUT/$DMG")
 expect_fail "reject checksum with wrong literal filename" "exact checksum record" \
     --app "$APP" --output "$OUT" --version "$VERSION"
@@ -240,7 +234,7 @@ install_image() {
 new_stage() {
     stage="$TMP/stage-$1"
     mkdir "$stage"
-    ditto "$APP" "$stage/Clot.app"
+    ditto "$APP" "$stage/ClotBasic.app"
     printf '%s' "$stage"
 }
 
@@ -267,12 +261,12 @@ expect_fail "refuse existing image with wrong Applications target" "not a Clot i
 
 stage="$TMP/stage-fake-app"
 mkdir "$stage"
-mkdir "$stage/Clot.app"
+mkdir "$stage/ClotBasic.app"
 ln -s /Applications "$stage/Applications"
 make_image "$stage" "$TMP/fake-app.dmg"
 install_image "$TMP/fake-app.dmg"
 dmg_before=$(sha "$OUT/$DMG")
-expect_fail "refuse existing image with non-Clot Clot.app" "not a Clot image" \
+expect_fail "refuse existing image with non-Clot ClotBasic.app" "not a Clot image" \
     --app "$APP" --output "$OUT" --version "$VERSION"
 [ "$(sha "$OUT/$DMG")" = "$dmg_before" ] && ok "fake-app image preserved" \
     || bad "fake-app image changed"
@@ -285,15 +279,12 @@ expect_fail "refuse non-image file at output path" "not a disk image" \
 [ "$(sha "$OUT/$DMG")" = "$dmg_before" ] && ok "foreign output file preserved" \
     || bad "foreign output file changed"
 
-# --- mock notarization nested ClotRegistration identity checks ---------------
+# --- mock codesign/xcrun for Pro helper notarization checks ------------------
 # No real Developer ID signature, notary service or disk image is used here.
-# Fake codesign/xcrun let nested ClotRegistration checks run and fail closed
+# Fake codesign/xcrun let nested ClotProHelper checks run and fail closed
 # before any staging, hdiutil create or notary submission.
 MOCKBIN="$TMP/notary-mock-bin"
-NOTARY_APP="$TMP/notary-mock-app/Clot.app"
-NOTARY_OUT="$TMP/notary-mock-out"
-mkdir -p "$MOCKBIN" "$TMP/notary-mock-app"
-ditto "$APP" "$NOTARY_APP"
+mkdir -p "$MOCKBIN"
 cat > "$MOCKBIN/codesign" <<'EOF'
 #!/bin/sh
 case $1 in
@@ -302,25 +293,6 @@ case $1 in
         p=$3
         [ -z "${MOCK_CODESIGN_LOG:-}" ] || printf '%s\n' "$p" >> "$MOCK_CODESIGN_LOG"
         case $p in
-            */ClotRegistration)
-                case ${MOCK_REGISTRATION_MODE-valid} in
-                    adhoc) printf 'Signature=adhoc\n' ;;
-                    authority)
-                        printf 'Authority=Apple Development: Test (TEAMID)\n'
-                        printf '(runtime)\n'
-                        printf 'Timestamp=2026-12-30 00:00:00\n' ;;
-                    runtime)
-                        printf 'Authority=Developer ID Application: Test (TEAMID)\n'
-                        printf 'Timestamp=2026-12-30 00:00:00\n' ;;
-                    timestamp)
-                        printf 'Authority=Developer ID Application: Test (TEAMID)\n'
-                        printf '(runtime)\n' ;;
-                    *)
-                        printf 'Authority=Developer ID Application: Test (TEAMID)\n'
-                        printf '(runtime)\n'
-                        printf 'Timestamp=2026-12-30 00:00:00\n'
-                        printf 'TeamIdentifier=TESTTEAM12\n' ;;
-                esac ;;
             */ClotProHelper)
                 case ${MOCK_HELPER_MODE-valid} in
                     adhoc) printf 'Signature=adhoc\n' ;;
@@ -366,53 +338,6 @@ cat > "$MOCKBIN/xcrun" <<'EOF'
 exit 1
 EOF
 chmod +x "$MOCKBIN/codesign" "$MOCKBIN/xcrun"
-
-notary_mock() {
-    label=$1; needle=$2; mode=$3; shift 3
-    log="$TMP/notary-mock.log"
-    if PATH="$MOCKBIN:$PATH" MOCK_REGISTRATION_MODE="$mode" MOCK_CODESIGN_LOG="$TMP/mock-codesign.log" \
-        sh "$BUILD" --app "$NOTARY_APP" --output "$NOTARY_OUT" --version "$VERSION" \
-        --sign "Developer ID Application: Test (TEAMID)" --notarize "$@" >"$log" 2>&1; then
-        bad "$label (command succeeded)"
-    elif [ -n "$needle" ] && ! grep -F "$needle" "$log" >/dev/null 2>&1; then
-        fail "$label (unexpected error)" "$(cat "$log")"
-    else
-        ok "$label"
-    fi
-}
-
-notary_mock "notarization refuses ad-hoc ClotRegistration" \
-    "ClotRegistration is ad-hoc signed" adhoc
-notary_mock "notarization refuses ClotRegistration without Developer ID authority" \
-    "ClotRegistration is not signed with a Developer ID Application certificate" authority
-notary_mock "notarization refuses ClotRegistration without hardened runtime" \
-    "ClotRegistration is missing hardened runtime" runtime
-notary_mock "notarization refuses ClotRegistration without secure timestamp" \
-    "ClotRegistration is missing a secure timestamp" timestamp
-
-rm -f "$TMP/mock-codesign.log"
-notary_mock "notarization accepts valid nested ClotRegistration through identity checks" \
-    "xcrun notarytool not found" valid
-grep -Fqx "$NOTARY_APP/Contents/MacOS/ClotRegistration" "$TMP/mock-codesign.log" 2>/dev/null \
-    && ok "notarization checked nested ClotRegistration identity" \
-    || bad "notarization did not inspect nested ClotRegistration"
-
-SYMLINK_APP="$TMP/notary-symlink-app/Clot.app"
-mkdir -p "$TMP/notary-symlink-app"
-ditto "$APP" "$SYMLINK_APP"
-rm "$SYMLINK_APP/Contents/MacOS/ClotRegistration"
-ln -s Clot "$SYMLINK_APP/Contents/MacOS/ClotRegistration"
-if PATH="$MOCKBIN:$PATH" MOCK_REGISTRATION_MODE=valid \
-    sh "$BUILD" --app "$SYMLINK_APP" --output "$NOTARY_OUT" --version "$VERSION" \
-    --sign "Developer ID Application: Test (TEAMID)" --notarize >"$TMP/notary-symlink.log" 2>&1; then
-    bad "notarization with symlinked ClotRegistration succeeded"
-elif grep -F "ClotRegistration is not a regular executable file" "$TMP/notary-symlink.log" >/dev/null 2>&1; then
-    ok "notarization refuses symlinked ClotRegistration"
-else
-    fail "notarization with symlinked ClotRegistration failed unexpectedly" "$(cat "$TMP/notary-symlink.log")"
-fi
-[ ! -e "$NOTARY_OUT" ] && ok "mock notarization refusals created no output directory" \
-    || bad "mock notarization refusal created output directory"
 
 # --- dual-edition bundles: ClotBasic.app and ClotPro.app --------------------
 write_helper_plist() {
@@ -542,13 +467,8 @@ with open(path, "wb") as fh:
 PY
 }
 
-# Clot Basic: no helper, unprivileged only.
-BASIC_APP="$TMP/ClotBasic.app"
-make_edition_app "$BASIC_APP" local.clot.menubar.basic "Clot Basic"
-codesign --force --sign - "$BASIC_APP" >/dev/null 2>&1 \
-    || { printf 'cannot ad-hoc sign fixture ClotBasic\n' >&2; exit 1; }
-codesign --verify --deep --strict "$BASIC_APP" >/dev/null 2>&1 \
-    || { printf 'fixture ClotBasic signature does not verify\n' >&2; exit 1; }
+# Clot Basic: no helper, unprivileged only. The main fixture is ClotBasic.app.
+BASIC_APP="$APP"
 
 BASIC_OUT="$TMP/basic-out"
 BASIC_DMG="$BASIC_OUT/ClotBasic-$VERSION.dmg"
@@ -569,11 +489,16 @@ BASIC_GOOD_SUM="$TMP/basic-good.sha256"
 cp "$BASIC_DMG" "$BASIC_GOOD"
 cp "$BASIC_SUM" "$BASIC_GOOD_SUM"
 
-cp "$GOOD_DMG" "$BASIC_OUT/ClotBasic-$VERSION.dmg"
+MISMATCH_STAGE="$TMP/stage-basic-mismatch"
+mkdir "$MISMATCH_STAGE"
+ditto "$BASIC_APP" "$MISMATCH_STAGE/ClotOther.app"
+ln -s /Applications "$MISMATCH_STAGE/Applications"
+make_image "$MISMATCH_STAGE" "$TMP/basic-mismatch.dmg"
+cp "$TMP/basic-mismatch.dmg" "$BASIC_OUT/ClotBasic-$VERSION.dmg"
 printf '%s  %s\n' "$(sha "$BASIC_OUT/ClotBasic-$VERSION.dmg")" "ClotBasic-$VERSION.dmg" \
     > "$BASIC_OUT/ClotBasic-$VERSION.dmg.sha256"
 basic_before=$(sha "$BASIC_OUT/ClotBasic-$VERSION.dmg")
-expect_fail "refuse standard Clot image at ClotBasic output path" "not a Clot image" \
+expect_fail "refuse mismatched Clot image at ClotBasic output path" "not a Clot image" \
     --app "$BASIC_APP" --output "$BASIC_OUT" --version "$VERSION"
 [ "$(sha "$BASIC_OUT/ClotBasic-$VERSION.dmg")" = "$basic_before" ] \
     && ok "mismatched-edition ClotBasic image preserved" \
@@ -584,7 +509,8 @@ cp "$BASIC_GOOD_SUM" "$BASIC_OUT/ClotBasic-$VERSION.dmg.sha256"
 expect_ok "replace valid ClotBasic DMG after mismatch test" \
     --app "$BASIC_APP" --output "$BASIC_OUT" --version "$VERSION"
 
-BASIC_HELPER_APP="$TMP/ClotBasicHelper.app"
+BASIC_HELPER_APP="$TMP/basic-helper/ClotBasic.app"
+mkdir -p "$(dirname "$$TMP/basic-helper/ClotBasic.app")"
 ditto "$BASIC_APP" "$BASIC_HELPER_APP"
 cp /usr/bin/true "$BASIC_HELPER_APP/Contents/MacOS/ClotProHelper"
 chmod 755 "$BASIC_HELPER_APP/Contents/MacOS/ClotProHelper"
@@ -593,11 +519,22 @@ expect_fail "ClotBasic refuses bundled ClotProHelper" "must not contain ClotProH
 [ ! -e "$TMP/basic-helper-out" ] && ok "ClotBasic helper rejection created no output" \
     || bad "ClotBasic helper rejection created output"
 
-BASIC_PLIST_APP="$TMP/ClotBasicPlist.app"
+BASIC_PLIST_APP="$TMP/basic-plist/ClotBasic.app"
+mkdir -p "$(dirname "$$TMP/basic-plist/ClotBasic.app")"
 ditto "$BASIC_APP" "$BASIC_PLIST_APP"
 write_helper_plist "$BASIC_PLIST_APP/Contents/Library/LaunchDaemons/local.clot.pro.helper.plist"
 expect_fail "ClotBasic refuses bundled helper plist" "must not contain local.clot.pro.helper.plist" \
     --app "$BASIC_PLIST_APP" --output "$TMP/basic-plist-out" --version "$VERSION"
+
+for retired in ClotLimit ClotRegistration; do
+    RETIRED_APP="$TMP/basic-$retired/ClotBasic.app"
+    mkdir -p "$TMP/basic-$retired"
+    ditto "$BASIC_APP" "$RETIRED_APP"
+    cp /usr/bin/true "$RETIRED_APP/Contents/MacOS/$retired"
+    chmod 755 "$RETIRED_APP/Contents/MacOS/$retired"
+    expect_fail "ClotBasic refuses retired $retired" "must not contain $retired" \
+        --app "$RETIRED_APP" --output "$TMP/basic-$retired-out" --version "$VERSION"
+done
 
 # Clot Pro: requires ClotProHelper and a valid launchd plist.
 PRO_APP="$TMP/ClotPro.app"
@@ -627,32 +564,37 @@ check_dmg_contents "ClotPro DMG contains ClotPro.app and Applications only" "$PR
 expect_ok "replace existing ClotPro DMG and matching checksum" \
     --app "$PRO_APP" --output "$PRO_OUT" --version "$VERSION"
 
-PRO_NOH_APP="$TMP/ClotProNoHelper.app"
+PRO_NOH_APP="$TMP/pro-noh/ClotPro.app"
+mkdir -p "$(dirname "$$TMP/pro-noh/ClotPro.app")"
 ditto "$PRO_APP" "$PRO_NOH_APP"
 rm "$PRO_NOH_APP/Contents/MacOS/ClotProHelper"
 expect_fail "ClotPro refuses missing ClotProHelper" "missing executable ClotProHelper" \
     --app "$PRO_NOH_APP" --output "$TMP/pro-noh-out" --version "$VERSION"
 
-PRO_SYM_APP="$TMP/ClotProSymlinkHelper.app"
+PRO_SYM_APP="$TMP/pro-sym/ClotPro.app"
+mkdir -p "$(dirname "$$TMP/pro-sym/ClotPro.app")"
 ditto "$PRO_APP" "$PRO_SYM_APP"
 rm "$PRO_SYM_APP/Contents/MacOS/ClotProHelper"
 ln -s Clot "$PRO_SYM_APP/Contents/MacOS/ClotProHelper"
 expect_fail "ClotPro refuses symlinked ClotProHelper" "missing executable ClotProHelper" \
     --app "$PRO_SYM_APP" --output "$TMP/pro-sym-out" --version "$VERSION"
 
-PRO_NOEXEC_APP="$TMP/ClotProNonExecHelper.app"
+PRO_NOEXEC_APP="$TMP/pro-noexec/ClotPro.app"
+mkdir -p "$(dirname "$$TMP/pro-noexec/ClotPro.app")"
 ditto "$PRO_APP" "$PRO_NOEXEC_APP"
 chmod 644 "$PRO_NOEXEC_APP/Contents/MacOS/ClotProHelper"
 expect_fail "ClotPro refuses non-executable ClotProHelper" "missing executable ClotProHelper" \
     --app "$PRO_NOEXEC_APP" --output "$TMP/pro-noexec-out" --version "$VERSION"
 
-PRO_NOPLIST_APP="$TMP/ClotProNoPlist.app"
+PRO_NOPLIST_APP="$TMP/pro-noplist/ClotPro.app"
+mkdir -p "$(dirname "$$TMP/pro-noplist/ClotPro.app")"
 ditto "$PRO_APP" "$PRO_NOPLIST_APP"
 rm "$PRO_NOPLIST_APP/Contents/Library/LaunchDaemons/local.clot.pro.helper.plist"
 expect_fail "ClotPro refuses missing helper plist" "local.clot.pro.helper.plist" \
     --app "$PRO_NOPLIST_APP" --output "$TMP/pro-noplist-out" --version "$VERSION"
 
-PRO_BADPLIST_APP="$TMP/ClotProBadPlist.app"
+PRO_BADPLIST_APP="$TMP/pro-badplist/ClotPro.app"
+mkdir -p "$(dirname "$$TMP/pro-badplist/ClotPro.app")"
 ditto "$PRO_APP" "$PRO_BADPLIST_APP"
 printf 'not a plist\n' > "$PRO_BADPLIST_APP/Contents/Library/LaunchDaemons/local.clot.pro.helper.plist"
 expect_fail "ClotPro refuses invalid helper plist" "invalid local.clot.pro.helper.plist" \
@@ -686,6 +628,19 @@ expect_fail "ClotBasic.app with a foreign CFBundleIdentifier is refused" \
 [ ! -e "$TMP/wrong-basic-id-out" ] && ok "wrong-id ClotBasic rejection created no output" \
     || bad "wrong-id ClotBasic rejection created output"
 
+for legacy in local.clot.menubar local.clot.menubar.preview10; do
+    LEGACY_APP="$TMP/legacy-${legacy##*.}/Clot.app"
+    mkdir -p "$(dirname "$LEGACY_APP")"
+    make_edition_app "$LEGACY_APP" "$legacy" "Clot Legacy"
+    codesign --force --sign - "$LEGACY_APP" >/dev/null 2>&1 \
+        || { printf 'cannot ad-hoc sign legacy fixture\n' >&2; exit 1; }
+    expect_fail "legacy Clot.app with $legacy identifier is refused" \
+        "legacy Clot Monitor and Clot Preview bundles are retired" \
+        --app "$LEGACY_APP" --output "$TMP/legacy-out" --version "$VERSION"
+done
+[ ! -e "$TMP/legacy-out" ] && ok "legacy bundle rejections created no output" \
+    || bad "legacy bundle rejection created output"
+
 # --- typed plist identity checks (B4) ---------------------------------------
 BAD_ID_DICT_APP="$TMP/malformed-id-dict/ClotPro.app"
 mkdir -p "$TMP/malformed-id-dict"
@@ -709,7 +664,7 @@ expect_fail "ClotPro.app with trailing-newline CFBundleIdentifier is refused" \
     || bad "malformed CFBundleIdentifier rejection created output"
 
 # --- symlinked intermediate bundle directories (B5) -------------------------
-SYM_MACOS_APP="$TMP/symlink-macos/Clot.app"
+SYM_MACOS_APP="$TMP/symlink-macos/ClotBasic.app"
 mkdir -p "$TMP/symlink-macos"
 ditto "$APP" "$SYM_MACOS_APP"
 mv "$SYM_MACOS_APP/Contents/MacOS" "$SYM_MACOS_APP/Contents/RealMacOS"
@@ -744,7 +699,8 @@ CONTRACT_DIR="$TMP/contract-pro"
 mkdir -p "$CONTRACT_DIR"
 HELPER_PLIST_REL="Contents/Library/LaunchDaemons/local.clot.pro.helper.plist"
 
-CONTRACT_APP="$CONTRACT_DIR/ClotProWrongLabel.app"
+CONTRACT_APP="$CONTRACT_DIR/ClotProWrongLabel/ClotPro.app"
+mkdir -p "$CONTRACT_DIR/ClotProWrongLabel"
 ditto "$PRO_APP" "$CONTRACT_APP"
 plutil -replace Label -string local.clot.pro.other \
     "$CONTRACT_APP/$HELPER_PLIST_REL"
@@ -752,7 +708,8 @@ expect_fail "ClotPro refuses helper plist with wrong Label" \
     "does not match the canonical helper contract" \
     --app "$CONTRACT_APP" --output "$TMP/contract-out" --version "$VERSION"
 
-CONTRACT_APP="$CONTRACT_DIR/ClotProWrongBundleProgram.app"
+CONTRACT_APP="$CONTRACT_DIR/ClotProWrongBundleProgram/ClotPro.app"
+mkdir -p "$CONTRACT_DIR/ClotProWrongBundleProgram"
 ditto "$PRO_APP" "$CONTRACT_APP"
 plutil -replace BundleProgram -string Contents/MacOS/Clot \
     "$CONTRACT_APP/$HELPER_PLIST_REL"
@@ -760,7 +717,8 @@ expect_fail "ClotPro refuses helper plist with wrong BundleProgram" \
     "does not match the canonical helper contract" \
     --app "$CONTRACT_APP" --output "$TMP/contract-out" --version "$VERSION"
 
-CONTRACT_APP="$CONTRACT_DIR/ClotProMachFalse.app"
+CONTRACT_APP="$CONTRACT_DIR/ClotProMachFalse/ClotPro.app"
+mkdir -p "$CONTRACT_DIR/ClotProMachFalse"
 ditto "$PRO_APP" "$CONTRACT_APP"
 plutil -replace 'MachServices.local\.clot\.pro\.helper' -bool NO \
     "$CONTRACT_APP/$HELPER_PLIST_REL"
@@ -768,7 +726,8 @@ expect_fail "ClotPro refuses helper plist with MachServices false" \
     "does not match the canonical helper contract" \
     --app "$CONTRACT_APP" --output "$TMP/contract-out" --version "$VERSION"
 
-CONTRACT_APP="$CONTRACT_DIR/ClotProWrongMachKey.app"
+CONTRACT_APP="$CONTRACT_DIR/ClotProWrongMachKey/ClotPro.app"
+mkdir -p "$CONTRACT_DIR/ClotProWrongMachKey"
 ditto "$PRO_APP" "$CONTRACT_APP"
 cat > "$CONTRACT_APP/$HELPER_PLIST_REL" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -795,56 +754,64 @@ expect_fail "ClotPro refuses helper plist with wrong MachServices key" \
     "does not match the canonical helper contract" \
     --app "$CONTRACT_APP" --output "$TMP/contract-out" --version "$VERSION"
 
-CONTRACT_APP="$CONTRACT_DIR/ClotProWrongAssociated.app"
+CONTRACT_APP="$CONTRACT_DIR/ClotProWrongAssociated/ClotPro.app"
+mkdir -p "$CONTRACT_DIR/ClotProWrongAssociated"
 ditto "$PRO_APP" "$CONTRACT_APP"
 write_contract_plist_variant "$CONTRACT_APP/$HELPER_PLIST_REL" assoc-wrong
 expect_fail "ClotPro refuses helper plist with wrong AssociatedBundleIdentifiers" \
     "does not match the canonical helper contract" \
     --app "$CONTRACT_APP" --output "$TMP/contract-out" --version "$VERSION"
 
-CONTRACT_APP="$CONTRACT_DIR/ClotProMachStringTrue.app"
+CONTRACT_APP="$CONTRACT_DIR/ClotProMachStringTrue/ClotPro.app"
+mkdir -p "$CONTRACT_DIR/ClotProMachStringTrue"
 ditto "$PRO_APP" "$CONTRACT_APP"
 write_contract_plist_variant "$CONTRACT_APP/$HELPER_PLIST_REL" mach-string-true
 expect_fail "ClotPro refuses helper plist with MachServices string true" \
     "does not match the canonical helper contract" \
     --app "$CONTRACT_APP" --output "$TMP/contract-out" --version "$VERSION"
 
-CONTRACT_APP="$CONTRACT_DIR/ClotProMachIntegerOne.app"
+CONTRACT_APP="$CONTRACT_DIR/ClotProMachIntegerOne/ClotPro.app"
+mkdir -p "$CONTRACT_DIR/ClotProMachIntegerOne"
 ditto "$PRO_APP" "$CONTRACT_APP"
 write_contract_plist_variant "$CONTRACT_APP/$HELPER_PLIST_REL" mach-integer-1
 expect_fail "ClotPro refuses helper plist with MachServices integer 1" \
     "does not match the canonical helper contract" \
     --app "$CONTRACT_APP" --output "$TMP/contract-out" --version "$VERSION"
 
-CONTRACT_APP="$CONTRACT_DIR/ClotProAssocDict.app"
+CONTRACT_APP="$CONTRACT_DIR/ClotProAssocDict/ClotPro.app"
+mkdir -p "$CONTRACT_DIR/ClotProAssocDict"
 ditto "$PRO_APP" "$CONTRACT_APP"
 write_contract_plist_variant "$CONTRACT_APP/$HELPER_PLIST_REL" assoc-dict
 expect_fail "ClotPro refuses helper plist with AssociatedBundleIdentifiers dict" \
     "does not match the canonical helper contract" \
     --app "$CONTRACT_APP" --output "$TMP/contract-out" --version "$VERSION"
 
-CONTRACT_APP="$CONTRACT_DIR/ClotProAssocString.app"
+CONTRACT_APP="$CONTRACT_DIR/ClotProAssocString/ClotPro.app"
+mkdir -p "$CONTRACT_DIR/ClotProAssocString"
 ditto "$PRO_APP" "$CONTRACT_APP"
 write_contract_plist_variant "$CONTRACT_APP/$HELPER_PLIST_REL" assoc-string
 expect_fail "ClotPro refuses helper plist with AssociatedBundleIdentifiers string" \
     "does not match the canonical helper contract" \
     --app "$CONTRACT_APP" --output "$TMP/contract-out" --version "$VERSION"
 
-CONTRACT_APP="$CONTRACT_DIR/ClotProLabelDict.app"
+CONTRACT_APP="$CONTRACT_DIR/ClotProLabelDict/ClotPro.app"
+mkdir -p "$CONTRACT_DIR/ClotProLabelDict"
 ditto "$PRO_APP" "$CONTRACT_APP"
 write_contract_plist_variant "$CONTRACT_APP/$HELPER_PLIST_REL" label-dict
 expect_fail "ClotPro refuses helper plist with dict-valued Label" \
     "does not match the canonical helper contract" \
     --app "$CONTRACT_APP" --output "$TMP/contract-out" --version "$VERSION"
 
-CONTRACT_APP="$CONTRACT_DIR/ClotProLabelArray.app"
+CONTRACT_APP="$CONTRACT_DIR/ClotProLabelArray/ClotPro.app"
+mkdir -p "$CONTRACT_DIR/ClotProLabelArray"
 ditto "$PRO_APP" "$CONTRACT_APP"
 write_contract_plist_variant "$CONTRACT_APP/$HELPER_PLIST_REL" label-array
 expect_fail "ClotPro refuses helper plist with array-valued Label" \
     "does not match the canonical helper contract" \
     --app "$CONTRACT_APP" --output "$TMP/contract-out" --version "$VERSION"
 
-CONTRACT_APP="$CONTRACT_DIR/ClotProProgramNewline.app"
+CONTRACT_APP="$CONTRACT_DIR/ClotProProgramNewline/ClotPro.app"
+mkdir -p "$CONTRACT_DIR/ClotProProgramNewline"
 ditto "$PRO_APP" "$CONTRACT_APP"
 write_contract_plist_variant "$CONTRACT_APP/$HELPER_PLIST_REL" program-newline
 expect_fail "ClotPro refuses helper plist with trailing-newline BundleProgram" \
@@ -856,9 +823,9 @@ expect_fail "ClotPro refuses helper plist with trailing-newline BundleProgram" \
 # --- mounted replacement identity and symlink checks (B4/B5) ----------------
 stage="$TMP/stage-foreign-id"
 mkdir "$stage"
-ditto "$APP" "$stage/Clot.app"
+ditto "$APP" "$stage/ClotBasic.app"
 plutil -replace CFBundleIdentifier -string com.example.other \
-    "$stage/Clot.app/Contents/Info.plist"
+    "$stage/ClotBasic.app/Contents/Info.plist"
 ln -s /Applications "$stage/Applications"
 make_image "$stage" "$TMP/foreign-id.dmg"
 cp "$TMP/foreign-id.dmg" "$OUT/$DMG"
@@ -866,14 +833,16 @@ write_sum
 expect_image_refusal "refuse existing image with foreign CFBundleIdentifier" \
     "$OUT/$DMG" "$OUT/$SUM" --app "$APP" --output "$OUT" --version "$VERSION"
 
-stage="$TMP/stage-basic-renamed-standard"
+stage="$TMP/stage-basic-renamed-legacy"
 mkdir "$stage"
-ditto "$APP" "$stage/ClotBasic.app"
+ditto "$BASIC_APP" "$stage/ClotBasic.app"
+plutil -replace CFBundleIdentifier -string local.clot.menubar.preview10 \
+    "$stage/ClotBasic.app/Contents/Info.plist"
 ln -s /Applications "$stage/Applications"
-make_image "$stage" "$TMP/basic-renamed-standard.dmg"
-cp "$TMP/basic-renamed-standard.dmg" "$BASIC_OUT/ClotBasic-$VERSION.dmg"
+make_image "$stage" "$TMP/basic-renamed-legacy.dmg"
+cp "$TMP/basic-renamed-legacy.dmg" "$BASIC_OUT/ClotBasic-$VERSION.dmg"
 write_sum_to "$BASIC_OUT" "ClotBasic-$VERSION.dmg"
-expect_image_refusal "refuse ClotBasic image containing standard app" \
+expect_image_refusal "refuse ClotBasic image containing legacy Preview app" \
     "$BASIC_OUT/ClotBasic-$VERSION.dmg" "$BASIC_OUT/ClotBasic-$VERSION.dmg.sha256" \
     --app "$BASIC_APP" --output "$BASIC_OUT" --version "$VERSION"
 
@@ -915,9 +884,9 @@ expect_image_refusal "refuse existing Basic image containing ClotProHelper" \
 
 stage="$TMP/stage-mounted-sym-macos"
 mkdir "$stage"
-ditto "$APP" "$stage/Clot.app"
-mv "$stage/Clot.app/Contents/MacOS" "$stage/Clot.app/Contents/RealMacOS"
-ln -s RealMacOS "$stage/Clot.app/Contents/MacOS"
+ditto "$APP" "$stage/ClotBasic.app"
+mv "$stage/ClotBasic.app/Contents/MacOS" "$stage/ClotBasic.app/Contents/RealMacOS"
+ln -s RealMacOS "$stage/ClotBasic.app/Contents/MacOS"
 ln -s /Applications "$stage/Applications"
 make_image "$stage" "$TMP/mounted-sym-macos.dmg"
 cp "$TMP/mounted-sym-macos.dmg" "$OUT/$DMG"

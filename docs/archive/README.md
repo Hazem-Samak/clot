@@ -10,5 +10,6 @@ These records describe individual experiments on earlier revisions. Use [current
 - [Can a power assertion pause charging on Apple silicon?](research/reversible-charging.md)
 - [Phase 20: first launch and History on macOS](verification/phase-20-verification.md)
 - [Phase 25: History conflict recovery and passive monitoring on macOS](verification/phase-25-verification.md)
+- [History format v2 — retired Preview 30-day store](history-v2.md)
 
 [Earlier synthetic screenshots](screenshots/README.md)

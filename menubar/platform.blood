@@ -478,7 +478,7 @@ priv fn render_menu_inner(p_ptr: std.ffi.Ptr<u8>) needs { OverviewSys, DetailSys
 
 /// Invokes the reducer and carries out its returned action bits on the main thread. Returns true
 /// when the platform was torn down (the pointer is then invalid and callers must not touch it).
-priv fn handle_event(p_ptr: std.ffi.Ptr<u8>, start_event: u32, start_reading: BatteryReading) -> bool needs { PopSys, OverviewSys, DetailSys, SettingsSys, ClotSys, StoreSys, std.Unsafe, PowerSourcesSys } {
+priv fn handle_event(p_ptr: std.ffi.Ptr<u8>, start_event: u32, start_reading: BatteryReading) -> bool needs { PopSys, OverviewSys, DetailSys, SettingsSys, ClotSys, StoreSys, std.Unsafe, PowerSourcesSys, clot_edition.EditionSys } {
     let initial = read_platform(p_ptr)
     if !initial.alive { return false }
     let event = start_event
@@ -584,7 +584,7 @@ priv fn handle_event(p_ptr: std.ffi.Ptr<u8>, start_event: u32, start_reading: Ba
     false
 }
 
-priv fn dispatch_event(p_ptr: std.ffi.Ptr<u8>, event: u32) needs { PopSys, OverviewSys, DetailSys, SettingsSys, ClotSys, StoreSys, std.Unsafe, PowerSourcesSys } {
+priv fn dispatch_event(p_ptr: std.ffi.Ptr<u8>, event: u32) needs { PopSys, OverviewSys, DetailSys, SettingsSys, ClotSys, StoreSys, std.Unsafe, PowerSourcesSys, clot_edition.EditionSys } {
     let p = read_platform(p_ptr)
     if !p.alive { return }
     let _ = handle_event(p_ptr, event, p.state.reading)
@@ -803,7 +803,7 @@ priv fn clear_observer_ctx(observer: Obj) needs { ClotSys, std.Unsafe } {
 /// Idempotent, main-thread teardown: stop accepting work, cancel timers, remove and release the
 /// run-loop source, detach notification observers, remove the status item, release every owned
 /// native object, and free the Platform allocation.
-priv fn teardown(p_ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, std.Unsafe } {
+priv fn teardown(p_ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, std.Unsafe, clot_edition.EditionSys } {
     let p = read_platform(p_ptr)
     if !p.alive { return }
 
@@ -872,7 +872,7 @@ priv fn teardown(p_ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, std.Unsafe } {
 
 @c_fn("clot_menu_iops_cb")
 fn iops_source_cb(context: Option<std.ffi.Ptr<u8>>) {
-    provide { PopSys, OverviewSys, DetailSys, ClotSys, SettingsSys, StoreSys, std.Unsafe, PowerSourcesSys } {
+    provide { PopSys, OverviewSys, DetailSys, ClotSys, SettingsSys, StoreSys, std.Unsafe, PowerSourcesSys, clot_edition.EditionSys } {
         let tok = ClotSys.pool_push()
         defer pop_pool_opt(tok)
         let .Some(p_ptr) = context else { return }
@@ -886,7 +886,7 @@ fn iops_source_cb(context: Option<std.ffi.Ptr<u8>>) {
 
 @c_fn("clot_menu_dispatch_cb")
 fn dispatch_timer_cb(timer: std.ffi.Ptr<u8>, info: Option<std.ffi.Ptr<u8>>) {
-    provide { PopSys, OverviewSys, DetailSys, ClotSys, SettingsSys, StoreSys, std.Unsafe, PowerSourcesSys } {
+    provide { PopSys, OverviewSys, DetailSys, ClotSys, SettingsSys, StoreSys, std.Unsafe, PowerSourcesSys, clot_edition.EditionSys } {
         let tok = ClotSys.pool_push()
         defer pop_pool_opt(tok)
         let .Some(p_ptr) = info else { return }
@@ -904,7 +904,7 @@ fn dispatch_timer_cb(timer: std.ffi.Ptr<u8>, info: Option<std.ffi.Ptr<u8>>) {
 
 @c_fn("clot_menu_retry_cb")
 fn retry_timer_cb(timer: std.ffi.Ptr<u8>, info: Option<std.ffi.Ptr<u8>>) {
-    provide { PopSys, OverviewSys, DetailSys, ClotSys, SettingsSys, StoreSys, std.Unsafe, PowerSourcesSys } {
+    provide { PopSys, OverviewSys, DetailSys, ClotSys, SettingsSys, StoreSys, std.Unsafe, PowerSourcesSys, clot_edition.EditionSys } {
         let tok = ClotSys.pool_push()
         defer pop_pool_opt(tok)
         let .Some(p_ptr) = info else { return }
@@ -922,7 +922,7 @@ fn retry_timer_cb(timer: std.ffi.Ptr<u8>, info: Option<std.ffi.Ptr<u8>>) {
 
 @c_fn("clot_menu_refresh_imp")
 fn refresh_imp(this: std.ffi.Ptr<u8>, _cmd: Sel, _sender: Obj) {
-    provide { PopSys, OverviewSys, DetailSys, ClotSys, SettingsSys, StoreSys, std.Unsafe, PowerSourcesSys } {
+    provide { PopSys, OverviewSys, DetailSys, ClotSys, SettingsSys, StoreSys, std.Unsafe, PowerSourcesSys, clot_edition.EditionSys } {
         let tok = ClotSys.pool_push()
         defer pop_pool_opt(tok)
         let .Some(p_ptr) = platform_from_self(this) else { return }
@@ -932,7 +932,7 @@ fn refresh_imp(this: std.ffi.Ptr<u8>, _cmd: Sel, _sender: Obj) {
 
 @c_fn("clot_menu_quit_imp")
 fn quit_imp(this: std.ffi.Ptr<u8>, _cmd: Sel, _sender: Obj) {
-    provide { PopSys, OverviewSys, DetailSys, ClotSys, SettingsSys, StoreSys, std.Unsafe, PowerSourcesSys } {
+    provide { PopSys, OverviewSys, DetailSys, ClotSys, SettingsSys, StoreSys, std.Unsafe, PowerSourcesSys, clot_edition.EditionSys } {
         let tok = ClotSys.pool_push()
         defer pop_pool_opt(tok)
         let .Some(p_ptr) = platform_from_self(this) else { return }
@@ -947,7 +947,7 @@ fn quit_imp(this: std.ffi.Ptr<u8>, _cmd: Sel, _sender: Obj) {
 
 @c_fn("clot_menu_sleep_imp")
 fn sleep_imp(this: std.ffi.Ptr<u8>, _cmd: Sel, _note: Obj) {
-    provide { PopSys, OverviewSys, DetailSys, ClotSys, SettingsSys, StoreSys, std.Unsafe, PowerSourcesSys, std.mem.Arena } {
+    provide { PopSys, OverviewSys, DetailSys, ClotSys, SettingsSys, StoreSys, std.Unsafe, PowerSourcesSys, std.mem.Arena, clot_edition.EditionSys } {
         let tok = ClotSys.pool_push()
         defer pop_pool_opt(tok)
         let .Some(p_ptr) = platform_from_self(this) else { return }
@@ -960,7 +960,7 @@ fn sleep_imp(this: std.ffi.Ptr<u8>, _cmd: Sel, _note: Obj) {
 
 @c_fn("clot_menu_wake_imp")
 fn wake_imp(this: std.ffi.Ptr<u8>, _cmd: Sel, _note: Obj) {
-    provide { PopSys, OverviewSys, DetailSys, ClotSys, SettingsSys, StoreSys, std.Unsafe, PowerSourcesSys } {
+    provide { PopSys, OverviewSys, DetailSys, ClotSys, SettingsSys, StoreSys, std.Unsafe, PowerSourcesSys, clot_edition.EditionSys } {
         let tok = ClotSys.pool_push()
         defer pop_pool_opt(tok)
         let .Some(p_ptr) = platform_from_self(this) else { return }
@@ -970,7 +970,7 @@ fn wake_imp(this: std.ffi.Ptr<u8>, _cmd: Sel, _note: Obj) {
 
 @c_fn("clot_menu_terminate_imp")
 fn terminate_imp(this: std.ffi.Ptr<u8>, _cmd: Sel, _note: Obj) {
-    provide { PopSys, OverviewSys, DetailSys, ClotSys, SettingsSys, StoreSys, std.Unsafe, PowerSourcesSys } {
+    provide { PopSys, OverviewSys, DetailSys, ClotSys, SettingsSys, StoreSys, std.Unsafe, PowerSourcesSys, clot_edition.EditionSys } {
         let tok = ClotSys.pool_push()
         defer pop_pool_opt(tok)
         let .Some(p_ptr) = platform_from_self(this) else { return }
@@ -1073,7 +1073,7 @@ priv fn register_source(p_ptr: std.ffi.Ptr<u8>) -> bool needs { ClotSys, std.Uns
     true
 }
 
-priv fn run_menu_bar_inner() -> u8 needs { HostCheckSys, PopSys, OverviewSys, DetailSys, SettingsSys, ClotSys, StoreSys, std.Unsafe, PowerSourcesSys, ClotLauncherSys } {
+priv fn run_menu_bar_inner() -> u8 needs { HostCheckSys, PopSys, OverviewSys, DetailSys, SettingsSys, ClotSys, StoreSys, std.Unsafe, PowerSourcesSys, ClotLauncherSys, clot_edition.EditionSys } {
     if ClotSys.is_main_thread() == 0i32 { return 3u8 }
     let tok = ClotSys.pool_push()
     defer pop_pool_opt(tok)
@@ -1180,6 +1180,6 @@ priv fn run_menu_bar_inner() -> u8 needs { HostCheckSys, PopSys, OverviewSys, De
 
 /// Runs the Clot menu-bar application on the calling (main) thread until Quit. The shell calls
 /// the package's `menu_sample()` only on the main thread, when the reducer returns read-now.
-pub fn run_menu_bar() -> u8 needs { HostCheckSys, PopSys, OverviewSys, DetailSys, SettingsSys, ClotSys, StoreSys, std.Unsafe, PowerSourcesSys, ClotLauncherSys } {
+pub fn run_menu_bar() -> u8 needs { HostCheckSys, PopSys, OverviewSys, DetailSys, SettingsSys, ClotSys, StoreSys, std.Unsafe, PowerSourcesSys, ClotLauncherSys, clot_edition.EditionSys } {
     run_menu_bar_inner()
 }

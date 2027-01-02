@@ -1,6 +1,6 @@
 namespace clot
 
-// Standard-variant hooks staged in place of menubar/experimental/launcher.blood.
+// Base menu hooks shared by the Clot Basic and Clot Pro editions.
 //
 // This file keeps the original read-only menu bar unchanged: no extra rows, no extra action
 // methods, no child launch, and no extra FFI. ClotLauncherSys is only a placeholder binding for

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Clot — your Mac’s battery, told straight</title>
-  <meta name="description" content="Source-only macOS menu-bar battery manager. Clot Basic: zero-helper charge control. Clot Pro: full control with an opt-in helper. Plus read-only Monitor and 0.14.0 Preview. No telemetry.">
+  <meta name="description" content="Source-only macOS menu-bar battery manager. Clot Basic: zero-helper charge control. Clot Pro: full control with an opt-in helper. No telemetry.">
   <meta name="author" content="Clot contributors">
   <meta name="referrer" content="no-referrer">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'">
@@ -17,18 +17,18 @@
   <meta property="og:site_name" content="Clot">
   <meta property="og:locale" content="en_US">
   <meta property="og:title" content="Clot — your Mac’s battery, told straight">
-  <meta property="og:description" content="Source-only macOS menu-bar battery manager. Clot Basic: zero-helper charge control. Clot Pro: full control with an opt-in helper. Plus read-only Monitor and 0.14.0 Preview. No telemetry.">
+  <meta property="og:description" content="Source-only macOS menu-bar battery manager. Clot Basic: zero-helper charge control. Clot Pro: full control with an opt-in helper. No telemetry.">
   <meta property="og:url" content="https://hazem-samak.github.io/clot/">
   <meta property="og:image" content="https://hazem-samak.github.io/clot/assets/popover-light.png">
   <meta property="og:image:type" content="image/png">
   <meta property="og:image:width" content="708">
   <meta property="og:image:height" content="826">
-  <meta property="og:image:alt" content="Simulated light-mode Clot preview: 67% battery and discharging, System Load, and a saved 80% charge limit.">
+  <meta property="og:image:alt" content="Simulated light-mode Clot battery interface: 67% battery and discharging, System Load, and a saved 80% charge limit.">
   <meta name="twitter:card" content="summary">
   <meta name="twitter:title" content="Clot — your Mac’s battery, told straight">
-  <meta name="twitter:description" content="Source-only macOS menu-bar battery manager. Clot Basic: zero-helper charge control. Clot Pro: full control with an opt-in helper. Plus read-only Monitor and 0.14.0 Preview. No telemetry.">
+  <meta name="twitter:description" content="Source-only macOS menu-bar battery manager. Clot Basic: zero-helper charge control. Clot Pro: full control with an opt-in helper. No telemetry.">
   <meta name="twitter:image" content="https://hazem-samak.github.io/clot/assets/popover-light.png">
-  <meta name="twitter:image:alt" content="Simulated light-mode Clot preview: 67% battery and discharging, System Load, and a saved 80% charge limit.">
+  <meta name="twitter:image:alt" content="Simulated light-mode Clot battery interface: 67% battery and discharging, System Load, and a saved 80% charge limit.">
   <link rel="icon" type="image/png" href="assets/clot-icon.png">
   <link rel="apple-touch-icon" href="assets/clot-icon.png">
   <link rel="stylesheet" href="styles.css">
@@ -46,8 +46,8 @@
         <ul>
           <li><a href="#editions">Editions</a></li>
           <li><a href="#features">Features</a></li>
-          <li><a href="#battery-info">Battery Info</a></li>
-          <li><a href="#preview">Compare</a></li>
+          <li><a href="#battery-info">History</a></li>
+          <li><a href="#compare">Compare</a></li>
           <li><a href="#build">Build</a></li>
           <li><a href="#hardware">Evidence</a></li>
           <li><a href="#privacy">Privacy</a></li>
@@ -68,25 +68,26 @@
           <p class="lede">
             See your battery level, charging status and power source in the menu bar.
             Clot Basic adds unprivileged 80–100% charge control with zero helper;
-            Clot Pro adds full 20–100% control through an opt-in helper. The read-only
-            Monitor and 0.14.0 Preview remain available from the same source.
+            Clot Pro adds full 20–100% control through an opt-in helper. Both editions
+            keep persistent local History, rich battery telemetry, adaptive refresh,
+            appearance override and keyboard shortcuts.
           </p>
           <div class="actions">
             <a class="btn btn-primary" href="#build">Build from source</a>
-            <a class="btn btn-secondary" href="#preview">Compare editions</a>
+            <a class="btn btn-secondary" href="#compare">Compare editions</a>
           </div>
           <p class="fineprint">Source only: no binary, DMG or Homebrew package is published. Free to build on Apple silicon; no Apple account needed.</p>
         </div>
 
         <figure class="pv">
           <fieldset class="pv-widget">
-            <legend class="sr-only">Preview appearance</legend>
+            <legend class="sr-only">Interface appearance</legend>
             <input class="pv-input" type="radio" name="pv-theme" id="pv-auto" checked>
             <input class="pv-input" type="radio" name="pv-theme" id="pv-light">
             <input class="pv-input" type="radio" name="pv-theme" id="pv-dark">
 
             <div class="pv-bar">
-              <span class="pv-bar-label" aria-hidden="true">Preview appearance</span>
+              <span class="pv-bar-label" aria-hidden="true">Interface appearance</span>
               <div class="pv-switch">
                 <label for="pv-auto">Auto</label>
                 <label for="pv-light">Light</label>
@@ -109,13 +110,13 @@
               </div>
               <div class="pv-device">
                 <img class="pv-img pv-img-light" src="assets/popover-light.png" width="708" height="826"
-                     alt="Simulated Clot preview in light mode: battery level 67% and discharging, with health, cycles, System Load, estimated time left, and an experimental Charge Limit picker showing a saved 80% limit.">
+                     alt="Simulated Clot interface in light mode: battery level 67% and discharging, with health, cycles, System Load, estimated time left, and a charge limit picker showing a saved 80% limit.">
                 <img class="pv-img pv-img-dark" src="assets/popover-dark.png" width="708" height="826"
-                     alt="Simulated Clot preview in dark mode: the same 67% discharging battery with 90% selected for review while the saved limit stays at 80%.">
+                     alt="Simulated Clot interface in dark mode: the same 67% discharging battery with 90% selected for review while the saved limit stays at 80%.">
               </div>
             </div>
           </fieldset>
-          <figcaption>Clot 0.12.0 preview, rendered offline in AppKit with synthetic readings — not a live capture.</figcaption>
+          <figcaption>Synthetic interface render, rendered offline in AppKit — not a live capture.</figcaption>
         </figure>
       </div>
     </section>
@@ -162,10 +163,10 @@
             <h3 id="basic-title">Clot Basic</h3>
             <p class="edition-tagline">Charge control with no administrator helper, no root and no SMC access.</p>
             <ul class="edition-list">
-              <li>Unprivileged PowerUI 80–100% charge limits on AC and battery (macOS ≥ 26)</li>
-              <li>Sailing, Top Up and 8-slot Schedules</li>
-              <li>Rolling History (up to 24 hours in five-minute buckets, in memory per session) and Power Flow charts, Keep Awake, notifications and Launch at Login</li>
-              <li>Zero helper, zero daemon, zero admin password; the build verifies no helper or SMC symbols</li>
+              <li>Unprivileged PowerUI 80–100% charge limits on AC and battery on supported macOS ≥ 26</li>
+              <li>Sailing, Top Up and 8-slot Schedules; Keep Awake until Limit and Launch at Login</li>
+              <li>Persistent local History (up to 24 hours in five-minute buckets) with CSV export, recovery marker, rated-adapter and capacity telemetry, adaptive 5 s/60 s refresh, appearance override and keyboard shortcuts</li>
+              <li>Everyday notifications (Low Battery, Limit Reached, High Temperature); zero helper, zero daemon, zero admin password</li>
             </ul>
             <p class="edition-build"><code>./packaging/build-local.sh --basic</code><span class="cell-out">1.0.0 → build/ClotBasic.app</span></p>
             <p class="edition-links">
@@ -181,8 +182,8 @@
             <ul class="edition-list">
               <li>20–100% limits, including below-80 limits, and arbitrary Sailing ranges</li>
               <li>4-backend resolver: PowerUI → GoldenGate SMC → Tahoe SMC → Preferences</li>
-              <li>Active Discharge and Auto-Discharge, Heat Protection, Automated Calibration and MagSafe LED</li>
-              <li>Opt-in <code>ClotProHelper</code> LaunchDaemon (<code>local.clot.pro.helper</code>) with audit-token checks, an 11-key SMC allowlist and fail-closed recovery</li>
+              <li>Active Discharge and Auto-Discharge, Heat Protection pause, Automated Calibration and MagSafe LED</li>
+              <li>Shares persistent local History, recovery marker, telemetry, adaptive refresh, appearance override, shortcuts and notifications with Clot Basic, plus Pro-only transition alerts and the opt-in <code>ClotProHelper</code> LaunchDaemon (<code>local.clot.pro.helper</code>) with audit-token checks, an 11-key SMC allowlist and fail-closed recovery</li>
             </ul>
             <p class="edition-build"><code>./packaging/build-local.sh --pro</code><span class="cell-out">1.0.0 → build/ClotPro.app</span></p>
             <p class="edition-links">
@@ -201,38 +202,38 @@
       </div>
     </section>
 
-    <!-- ============================== Battery Info showcase ============================== -->
+    <!-- ============================== History & telemetry showcase ============================== -->
     <section class="section showcase" id="battery-info" aria-labelledby="battery-info-title">
       <div class="wrap showcase-grid">
         <div class="showcase-copy">
-          <p class="mini-status">0.14.0 preview</p>
-          <h2 id="battery-info-title">Battery Info</h2>
+          <p class="mini-status">Basic &amp; Pro</p>
+          <h2 id="battery-info-title">History &amp; telemetry</h2>
           <p class="showcase-lede">
-            <strong>Settings → Battery Info…</strong> summarizes 30 days of local History.
+            <strong>Settings → History</strong> keeps a rolling local log of up to 24 hours in five-minute buckets and exports CSV through the save panel.
           </p>
           <ul class="benefits">
             <li>
               <h3>Health and charging</h3>
-              <p>Track reported capacity changes and see how quickly your battery gained charge during recorded sessions.</p>
+              <p>Health uses reported capacity when available; its tooltip shows full and design capacity in mAh. The power line can append an approximate raw-capacity level marked <strong>HW ≈</strong>.</p>
             </li>
             <li>
-              <h3>Energy and high charge</h3>
-              <p>Open Trends to compare days and weeks on an energy calendar. Overview shows time at or above 80% and how much evidence supports the runtime estimate.</p>
+              <h3>Power and temperature</h3>
+              <p>The Adapter / MacBook / Battery card shows live power and the rated adapter watts when macOS exposes them. Live History charts display Charge %, Power W or Temp °C.</p>
             </li>
             <li>
-              <h3>CSV export</h3>
-              <p><strong>Export CSV…</strong> saves a copy to Downloads without replacing existing files. Gaps stay empty.</p>
+              <h3>Persistent history</h3>
+              <p><code>history.bin</code> and the restart-surviving <code>recovery.pending</code> marker live in the edition’s private Application Support folder. Auto-save pauses on an external change; Clear History removes the file and resumes saving.</p>
             </li>
           </ul>
         </div>
 
         <figure class="bi-shot">
           <fieldset class="pv-widget">
-            <legend class="sr-only">Battery Info preview</legend>
+            <legend class="sr-only">History and Battery Info preview</legend>
             <input class="pv-input" type="radio" id="bi-overview" name="bi-page" checked>
             <input class="pv-input" type="radio" id="bi-trends" name="bi-page">
             <div class="pv-bar">
-              <span class="pv-bar-label" aria-hidden="true">Battery Info preview</span>
+              <span class="pv-bar-label" aria-hidden="true">Earlier design reference</span>
               <div class="pv-switch">
                 <label for="bi-overview">Overview</label>
                 <label for="bi-trends">Trends</label>
@@ -242,16 +243,16 @@
               <picture class="bi-overview">
                 <source srcset="assets/battery-info-dark.png" media="(prefers-color-scheme: dark)">
                 <img src="assets/battery-info-light.png" width="1008" height="1344"
-                     alt="Battery Info: estimated health of 91%, two charging sessions, partial daily energy, time at or above 80% and a runtime estimate with limited evidence.">
+                     alt="Earlier Battery Info design reference: estimated health of 91%, two charging sessions, partial daily energy, time at or above 80% and a runtime estimate with limited evidence.">
               </picture>
               <picture class="bi-trends">
                 <source srcset="assets/trends-dark.png" media="(prefers-color-scheme: dark)">
                 <img src="assets/trends-light.png" width="1008" height="1344"
-                     alt="Trends: a calendar of daily energy use with a gap on December 7, day and week comparisons, capacity trend and battery care advice.">
+                     alt="Earlier Trends design reference: a calendar of daily energy use with a gap on December 7, day and week comparisons, capacity trend and battery care advice.">
               </picture>
             </div>
           </fieldset>
-          <figcaption>Clot 0.12.1 preview. Each page uses a separate set of synthetic readings rendered offline in AppKit.</figcaption>
+          <figcaption>Earlier synthetic design reference rendered offline in AppKit. Current Clot Basic and Pro use the History tab and Live History chart for 24-hour telemetry.</figcaption>
         </figure>
       </div>
     </section>
@@ -261,18 +262,19 @@
       <div class="wrap split">
         <header class="section-head">
           <h2 id="features-title">What Clot does</h2>
-          <p>The monitor uses public macOS battery readings. Basic and Pro add local charge control.</p>
+          <p>Both editions share public macOS battery readings, persistent local History and the same native menu-bar interface.</p>
         </header>
 
         <ul class="feature-list">
           <li class="feature">
             <div class="feature-top">
               <h3>At a glance</h3>
-              <span class="feat-tag">All editions</span>
+              <span class="feat-tag">Basic &amp; Pro</span>
             </div>
             <p>
-              Level, charging and external power in the menu bar. Basic and Pro add state,
-              active backend and helper status; Preview adds health, cycles and temperature.
+              Level, charging and power source in the menu bar, plus a CoreGraphics battery ring,
+              Temperature/Health/Cycles metrics and Adapter / MacBook / Battery power readings.
+              Five menu-bar styles include live watts and temperature.
             </p>
           </li>
           <li class="feature">
@@ -281,8 +283,8 @@
               <span class="feat-tag">Basic &amp; Pro</span>
             </div>
             <p>
-              Clot Basic uses unprivileged PowerUI for 80–100% limits on macOS ≥ 26 with
-              no helper. Clot Pro resolves 20–100% limits and active Discharge across
+              Clot Basic uses unprivileged PowerUI for 80–100% limits on supported macOS ≥ 26
+              with no helper. Clot Pro resolves 20–100% limits and active Discharge across
               PowerUI, GoldenGate SMC, Tahoe SMC and Preferences using its opt-in helper.
             </p>
           </li>
@@ -292,37 +294,44 @@
               <span class="feat-tag">Basic &amp; Pro</span>
             </div>
             <p>
-              Sailing and Top Up with 8-slot schedules work in both editions. Clot Pro adds
-              arbitrary Sailing ranges, Heat Protection, Automated Calibration, MagSafe LED
-              and sleep control.
+              Sailing and Top Up with 8-slot local schedules work in both editions. Clot Pro adds
+              arbitrary Sailing ranges, active Discharge, Heat Protection pause, Automated
+              Calibration, MagSafe LED and sleep control.
             </p>
           </li>
           <li class="feature">
             <div class="feature-top">
-              <h3>History &amp; Power Flow</h3>
-              <span class="feat-tag">Basic, Pro &amp; Preview</span>
+              <h3>Persistent History &amp; telemetry</h3>
+              <span class="feat-tag">Basic &amp; Pro</span>
             </div>
             <p>
-              Clot Basic and Clot Pro keep rolling History in memory for the current
-              session: up to 24 hours in five-minute buckets, shown in History and
-              Power Flow charts. Clot Preview 0.14.0 adds up to 30 days of saved
-              five-minute records, Battery Info, Trends and CSV export.
+              Both editions persist up to 24 hours of five-minute samples in <code>history.bin</code>,
+              with Live History charts, CSV export, rated-adapter and capacity mAh details,
+              approximate hardware percentage and an adaptive 5 s/60 s refresh cadence.
             </p>
           </li>
           <li class="feature">
             <div class="feature-top">
-              <h3>Preview charge limit</h3>
-              <span class="feat-tag feat-tag-exp">Experimental</span>
+              <h3>Appearance, shortcuts &amp; alerts</h3>
+              <span class="feat-tag">Basic &amp; Pro</span>
             </div>
             <p>
-              80–100% on battery on Mac16,12 with macOS 27.3 (26C62). On AC, Clot checks
-              macOS registration before offering 80% → 85% when charging has stopped at 80%.
-              An opt-in 80–85% Sailing cycle can change the saved limit twice.
-              It may drain the battery on AC. Stop leaves the last limit saved.
-              After saving, reopen Clot on the same power source to verify the setting.
-              Clot can monitor an existing 75% limit on AC when
-              both readings agree. It cannot set 75%. During recovery, open the guide on AC
-              to check the saved limit without dismissing the warning.
+              Override the system appearance with System, Light or Dark. Use ⌘, for Settings,
+              ⌘R to refresh and ⌘Q to quit. Opt into everyday Low Battery, Limit Reached and
+              High Temperature alerts; Clot Pro adds Heat Protection, Calibration, Discharge and
+              Safety &amp; Recovery notifications.
+            </p>
+          </li>
+          <li class="feature">
+            <div class="feature-top">
+              <h3>Recovery &amp; safety</h3>
+              <span class="feat-tag">Basic &amp; Pro</span>
+            </div>
+            <p>
+              Both editions start observation-only. An uncertain write or mismatch storm
+              persists <code>recovery.pending</code> across relaunch and suspends writes until
+              recovery is acknowledged fail-closed. Clot Basic contains no helper, SMC or root
+              symbols.
             </p>
           </li>
         </ul>
@@ -330,59 +339,47 @@
     </section>
 
     <!-- ============================== Compare ============================== -->
-    <section class="section" id="preview" aria-labelledby="preview-title">
+    <section class="section" id="compare" aria-labelledby="compare-title">
       <div class="wrap">
         <header class="section-head section-head-wide">
-          <h2 id="preview-title">Choose your build</h2>
-          <p>All four builds compile locally from the same source. Clot Monitor is read-only; Clot Basic and Clot Pro are the open-source editions; Clot Preview remains the 0.14.0 experimental track.</p>
+          <h2 id="compare-title">Choose your edition</h2>
+          <p>Both editions compile locally from the same source. Clot Basic is the zero-helper edition; Clot Pro adds the opt-in helper daemon and hardware backends.</p>
         </header>
 
         <div class="table-wrap">
-          <table class="compare" role="table" aria-label="Clot Monitor, Clot Basic, Clot Pro and Clot Preview compared">
+          <table class="compare" role="table" aria-label="Clot Basic and Clot Pro compared">
             <thead role="rowgroup">
               <tr role="row">
                 <th scope="col" role="columnheader"><span class="sr-only">Aspect</span></th>
-                <th scope="col" role="columnheader">Clot Monitor</th>
                 <th scope="col" role="columnheader">Clot Basic</th>
                 <th scope="col" role="columnheader">Clot Pro</th>
-                <th scope="col" role="columnheader">Clot Preview <span class="th-note">opt-in · 0.14.0</span></th>
               </tr>
             </thead>
             <tbody role="rowgroup">
               <tr role="row">
                 <th scope="row" role="rowheader">Build</th>
-                <td role="cell" data-label="Clot Monitor"><code>./packaging/build-local.sh</code><span class="cell-out">0.4.0 → build/Clot.app</span></td>
                 <td role="cell" data-label="Clot Basic"><code>./packaging/build-local.sh --basic</code><span class="cell-out">1.0.0 → build/ClotBasic.app</span></td>
                 <td role="cell" data-label="Clot Pro"><code>./packaging/build-local.sh --pro</code><span class="cell-out">1.0.0 → build/ClotPro.app</span></td>
-                <td role="cell" data-label="Clot Preview"><code>./packaging/build-local.sh --popover</code><span class="cell-out">0.14.0 → build/Phase-10/Clot.app</span></td>
               </tr>
               <tr role="row">
                 <th scope="row" role="rowheader">Shows</th>
-                <td role="cell" data-label="Clot Monitor">Level, charging, power source and last update.</td>
-                <td role="cell" data-label="Clot Basic">Plus state, Sailing, Top Up, 8-slot Schedules, rolling History (up to 24 hours in five-minute buckets, in memory per session) and Power Flow charts, Keep Awake, notifications and Launch at Login.</td>
-                <td role="cell" data-label="Clot Pro">Plus active backend badge, helper status, in-memory History, Heat Protection, Calibration, Discharge controls, MagSafe LED and sleep control.</td>
-                <td role="cell" data-label="Clot Preview">Plus health, cycles, temperature, Power Flow, live menu readings, History, Battery Info, alerts and guided charging sessions with recurring schedules.</td>
+                <td role="cell" data-label="Clot Basic">Menu-bar level, charging and power source; battery ring; Temperature, Health and Cycles; Adapter / MacBook / Battery power; live and saved History charts; five menu-bar styles; mode and backend status.</td>
+                <td role="cell" data-label="Clot Pro">Everything in Clot Basic plus helper status, hardware capabilities, active backend badge, Heat Protection, Calibration, Discharge controls, MagSafe LED and sleep control.</td>
               </tr>
               <tr role="row">
                 <th scope="row" role="rowheader">Changes</th>
-                <td role="cell" data-label="Clot Monitor">Nothing. Read-only: no helper, login item or admin access.</td>
-                <td role="cell" data-label="Clot Basic">80–100% limits on AC and battery via unprivileged PowerUI on macOS ≥ 26; Sailing, Top Up and Schedules. No helper, root, SMC or admin password.</td>
-                <td role="cell" data-label="Clot Pro">20–100% limits, arbitrary Sailing, Top Up, active Discharge, Heat Protection, Calibration, MagSafe LED and sleep control via opt-in <code>ClotProHelper</code> daemon.</td>
-                <td role="cell" data-label="Clot Preview">Optional charge limit via private PowerUI on Mac16,12 with macOS 27.3 (26C62) only; unprivileged helper.</td>
+                <td role="cell" data-label="Clot Basic">80–100% limits on AC and battery via unprivileged PowerUI on supported macOS; Sailing, Top Up and 8-slot Schedules. No helper, root, SMC or admin password.</td>
+                <td role="cell" data-label="Clot Pro">20–100% limits, arbitrary Sailing, Top Up, active Discharge and Auto-Discharge, Heat Protection pause, Calibration, MagSafe LED and sleep control via the opt-in <code>ClotProHelper</code> daemon.</td>
               </tr>
               <tr role="row">
                 <th scope="row" role="rowheader">Helper</th>
-                <td role="cell" data-label="Clot Monitor">None.</td>
                 <td role="cell" data-label="Clot Basic">None — no root, no daemon, no SMC.</td>
                 <td role="cell" data-label="Clot Pro">Opt-in <code>ClotProHelper</code> LaunchDaemon (<code>local.clot.pro.helper</code>), registered from Clot Pro only.</td>
-                <td role="cell" data-label="Clot Preview">Unprivileged helper for the experimental charge limit only.</td>
               </tr>
               <tr role="row">
                 <th scope="row" role="rowheader">Saves</th>
-                <td role="cell" data-label="Clot Monitor">Nothing.</td>
-                <td role="cell" data-label="Clot Basic">Local settings and schedules; rolling History and recovery state stay in memory per session.</td>
-                <td role="cell" data-label="Clot Pro">Local settings and schedules; rolling History and recovery state stay in memory per session. The helper keeps no network or analytics data and restores saved SMC bytes on exit.</td>
-                <td role="cell" data-label="Clot Preview">Local settings, a pending review marker and up to 30 days of History (max 656,672 bytes), plus one older-version backup until cleared or deleted; CSV export only on click.</td>
+                <td role="cell" data-label="Clot Basic">Local settings and schedules in <code>local.clot.menubar.basic</code>; <code>history.bin</code> and <code>recovery.pending</code> in its private Application Support folder; CSV only on click.</td>
+                <td role="cell" data-label="Clot Pro">Local settings and schedules in <code>local.clot.menubar.pro</code>; <code>history.bin</code> and <code>recovery.pending</code> in its private Application Support folder; helper keeps no network or analytics data and restores saved SMC bytes on exit; CSV only on click.</td>
               </tr>
             </tbody>
           </table>
@@ -397,7 +394,7 @@
         <div class="build-grid">
           <header class="section-head">
             <h2 id="download-title">Build from source</h2>
-            <p>Start with the read-only monitor, choose Clot Basic or Clot Pro, or opt into the experimental preview. Pass <code>--basic</code>, <code>--pro</code> or <code>--popover</code> to both setup and build commands.</p>
+            <p>Omitting the edition builds Clot Basic. Pass <code>--basic</code> or <code>--pro</code> to both setup and build commands.</p>
           </header>
 
           <div class="terminal" role="group" aria-label="Build commands">
@@ -405,13 +402,12 @@
               <span class="terminal-dots"><i></i><i></i><i></i></span>
               <span class="terminal-title">Terminal</span>
             </div>
-            <pre tabindex="0" aria-label="Commands to clone Clot and build Monitor, Clot Basic, Clot Pro or the 0.14.0 preview"><code>git clone https://github.com/Hazem-Samak/clot.git
+            <pre tabindex="0" aria-label="Commands to clone Clot and build Clot Basic or Clot Pro"><code>git clone https://github.com/Hazem-Samak/clot.git
 cd clot
 ./packaging/build-local.sh --doctor
-./packaging/build-local.sh            # Monitor → build/Clot.app
-./packaging/build-local.sh --basic    # Clot Basic → build/ClotBasic.app
-./packaging/build-local.sh --pro      # Clot Pro → build/ClotPro.app
-./packaging/build-local.sh --popover  # Preview 0.14.0 → build/Phase-10/Clot.app</code></pre>
+./packaging/build-local.sh            # Clot Basic → build/ClotBasic.app
+./packaging/build-local.sh --basic    # explicit Clot Basic
+./packaging/build-local.sh --pro      # Clot Pro → build/ClotPro.app</code></pre>
           </div>
         </div>
 
@@ -419,17 +415,17 @@ cd clot
           <div class="build-note">
             <h3>Setup check</h3>
             <p>
-              <code>--doctor</code> checks your Mac offline; add <code>--basic</code>, <code>--pro</code> or <code>--popover</code> to check that variant. The build uses Blood 0.0.28 or downloads a temporary copy and verifies its SHA-256. <code>--offline</code> requires an installed copy.
+              <code>--doctor</code> checks your Mac offline; add <code>--basic</code> or <code>--pro</code> to check that edition. The build uses Blood 0.0.28 or downloads a temporary copy and verifies its SHA-256. <code>--offline</code> requires an installed copy.
             </p>
           </div>
           <div class="build-note">
             <h3>Requirements</h3>
-            <p>Build on Apple silicon with macOS 15+ and Command Line Tools. The apps target macOS 14.4+. Install the tools with <code>xcode-select --install</code>.</p>
+            <p>Build on Apple silicon with macOS 15+ and Command Line Tools. Both apps target macOS 14.4+. Install the tools with <code>xcode-select --install</code>.</p>
           </div>
           <div class="build-note">
             <h3>Output</h3>
             <p>
-              In Finder, open <code>build/Clot.app</code>, <code>build/ClotBasic.app</code>, <code>build/ClotPro.app</code> or, for the preview, <code>build/Phase-10/Clot.app</code>. Look for Clot in the menu bar.
+              In Finder, open <code>build/ClotBasic.app</code> or <code>build/ClotPro.app</code>. Look for Clot in the menu bar.
             </p>
           </div>
         </div>
@@ -439,14 +435,15 @@ cd clot
             <h3>Keeping a copy</h3>
             <p>
               To start a locally built copy at login, copy the app to Applications, open it
-              once, then add it in System Settings → General → Login Items. Clot Basic
-              installs no helper. Clot Pro registers <code>ClotProHelper</code> only when
-              you explicitly enable it; approve it in System Settings → General → Login
-              Items &amp; Extensions if asked, and unregister it before removing the app.
-              If a charge-limit change looks uncertain, check System Settings → Battery →
-              Charging. In Clot Preview, review warnings and recovery markers survive a
-              restart; Clot Basic and Clot Pro initialize recovery state in memory for each
-              session. Verify the setting before acknowledging a warning.
+              once, then add it in System Settings → General → Login Items. Both editions
+              also offer the standard unprivileged Launch at Login switch; locally signed
+              copies may need approval. Clot Basic installs no helper. Clot Pro registers
+              <code>ClotProHelper</code> only when you explicitly enable it; approve it in
+              System Settings → General → Login Items &amp; Extensions if asked, and
+              unregister it before removing the app. If a charge-limit change looks
+              uncertain, check System Settings → Battery → Charging. Both editions persist
+              a <code>recovery.pending</code> marker across restart and Clear History until
+              recovery is acknowledged. Verify the setting before acknowledging a warning.
             </p>
             <p class="callout-small">
               With Blood 0.0.28 installed, run offline checks with <code>./menubar/build.sh --test</code>.
@@ -461,7 +458,7 @@ cd clot
           <a href="https://github.com/Hazem-Samak/clot/blob/main/packaging/README.md">Build script notes</a>
           <a href="https://github.com/Hazem-Samak/clot/blob/main/CONTRIBUTING.md">Contributing</a>
           <a href="https://github.com/Hazem-Samak/clot/blob/main/menubar/README.md">User guide</a>
-          <a href="https://github.com/Hazem-Samak/clot/blob/main/docs/history-v2.md#upgrade-and-downgrade-release-warning">Back up History before changing versions</a>
+          <a href="https://github.com/Hazem-Samak/clot/blob/main/docs/archive/history-v2.md#upgrade-and-downgrade-release-warning">Back up History before changing versions</a>
         </p>
       </div>
     </section>
@@ -470,11 +467,13 @@ cd clot
     <section class="section" id="hardware" aria-labelledby="hardware-title">
       <div class="wrap">
         <header class="section-head section-head-wide">
-          <h2 id="hardware-title">Tested on one Mac</h2>
+          <h2 id="hardware-title">Evidence and limits</h2>
           <p>
-            Preview 0.12.0 and 0.12.1 were tested on one Mac16,12 running macOS 27.3
-            (26C62) on 26–27 December 2026. Clot Basic and Clot Pro are verified
-            offline; live <code>ClotProHelper</code> testing remains supervised.
+            Clot Basic and Clot Pro are verified offline on Apple silicon with
+            Blood 0.0.28. Live <code>ClotProHelper</code> writes and hardware
+            charging behavior remain subject to supervised verification. Archived
+            trials on one Mac16,12 running macOS 27.3 (26C62) recorded earlier
+            earlier-build behavior on 26–27 December 2026.
           </p>
         </header>
 
@@ -484,31 +483,28 @@ cd clot
             <ul class="ticks">
               <li>
                 <strong>Clot Basic &amp; Clot Pro offline:</strong> engine, helper mocks, bridge mocks,
-                AppKit UI tests and signed local bundles pass offline. The Basic build is checked
-                to exclude helper, SMC and root symbols; Pro packages <code>ClotProHelper</code>
-                and its launchd plist.
+                AppKit UI, storage, notification, History and local-build suites pass offline.
+                The Basic build is checked to exclude helper, SMC and root symbols; Pro packages
+                <code>ClotProHelper</code> and its launchd plist. Both editions persist History
+                and fail-closed recovery markers.
               </li>
               <li>
-                <strong>Preview 0.12.1:</strong> Clot warned when a test History file changed on disk,
-                preserved the replacement and resumed saving after a restart. We also checked
-                chart navigation and replayed Welcome. Four one-minute samples through hour 12
-                showed 0.0% rounded CPU. Later samples were unavailable. This test predates Trends
-                and the new alert controls.
+                <strong>Archived earlier trials:</strong> Clot warned when a test History file changed
+                on disk, preserved the replacement and resumed saving, and replayed onboarding.
+                Four one-minute samples through hour 12 showed 0.0% rounded CPU; later samples
+                were unavailable.
               </li>
               <li>
-                <strong>Preview 0.12.0:</strong> onboarding, display settings, Battery Info and CSV export.
-                History survived an upgrade and restart. Clear History removed the readings and
-                backup while keeping the export and settings. Clot left damaged and unsupported
-                files intact and kept new readings in memory.
+                <strong>Archived History and export session:</strong> onboarding, display settings,
+                Battery Info and CSV export. History survived an upgrade and restart, and Clear
+                History removed readings and backup while keeping the export and settings.
+                Damaged and unsupported files stayed intact while new readings remained in memory.
               </li>
               <li>
-                <strong>Preview 0.11.9:</strong> sleep and wake, plus a daily reminder delivered while Clot was closed.
-              </li>
-              <li>
-                <strong>Charge limit:</strong> supervised unplugged trials confirmed settings
-                from 80–95%; charging stopped at 80% and 85% in separate observations.
-                In a separate experiment outside Clot, charging stopped at 75% and
-                the original 85% setting was restored in Battery Settings.
+                <strong>Archived charge observations:</strong> supervised unplugged trials confirmed
+                settings from 80–95%; charging stopped at 80% and 85% in separate observations.
+                In a separate experiment outside Clot, charging stopped at 75% and the original
+                85% setting was restored in Battery Settings.
               </li>
             </ul>
           </div>
@@ -523,32 +519,31 @@ cd clot
                 <a href="https://github.com/Hazem-Samak/clot/blob/main/docs/testing.md#supervised-clot-pro-helper-checklist">supervised helper checklist</a>.
               </li>
               <li>
-                <strong>Preview 0.12.0:</strong> oversized files, symbolic links, permission errors,
-                backup conflicts and failed writes were outside the live session. It also
-                excluded notifications, login, charge changes, sleep and adapter transitions.
+                <strong>Current-edition hardware behavior:</strong> live adaptive refresh under sleep,
+                notification delivery across Focus and lock screens, Schedules timing and
+                recovery from a real interrupted write still need supervised checks.
               </li>
               <li>
                 <strong>One Mac, one OS:</strong> arm64 only; macOS 14.4–26 and Intel are
                 unverified. An external audit and full 24-hour stability checks remain open.
               </li>
               <li>
-                <strong>Charge control is experimental:</strong> private PowerUI can change;
-                a saved limit can outlive Clot. In a Sailing trial, charging resumed at 80%
-                after Clot restored the 85% limit. Preview timed out before it detected the
-                restart. The separate AC review still needs testing. The 100% option is simulated only.
+                <strong>Charge control is experimental:</strong> private PowerUI and SMC backends can change;
+                a saved limit can outlive Clot. Verify the saved value in System Settings →
+                Battery → Charging before relying on it. The 100% option is simulated only.
               </li>
               <li>
-                <strong>Known gaps:</strong> built-in Launch at Login failed on the tested ad-hoc build;
-                Battery Info values are estimates.
+                <strong>Known gaps:</strong> Launch at Login may require approval on locally signed copies;
+                battery health and capacity values are reported estimates.
               </li>
             </ul>
           </div>
         </div>
 
         <p class="record-links">
-          <a href="https://github.com/Hazem-Samak/clot/blob/main/docs/archive/verification/phase-25-verification.md">0.12.1 live test</a>
-          <a href="https://github.com/Hazem-Samak/clot/blob/main/docs/archive/verification/phase-20-verification.md">0.12.0 live test</a>
-          <a href="https://github.com/Hazem-Samak/clot/blob/main/docs/archive/verification/phase-13-verification.md">Phase 13 live record</a>
+          <a href="https://github.com/Hazem-Samak/clot/blob/main/docs/archive/verification/phase-25-verification.md">Archived 0.12.1 trial</a>
+          <a href="https://github.com/Hazem-Samak/clot/blob/main/docs/archive/verification/phase-20-verification.md">Archived 0.12.0 trial</a>
+          <a href="https://github.com/Hazem-Samak/clot/blob/main/docs/archive/verification/phase-13-verification.md">Archived Phase 13 record</a>
           <a href="https://github.com/Hazem-Samak/clot/blob/main/docs/compatibility-security.md">Compatibility &amp; security</a>
           <a href="https://github.com/Hazem-Samak/clot/blob/main/docs/charge-management.md">Charging evidence</a>
           <a href="https://github.com/Hazem-Samak/clot/blob/main/docs/testing.md">Verification guide</a>
@@ -563,13 +558,12 @@ cd clot
           <header class="section-head">
             <h2 id="privacy-title">Local by default</h2>
             <p>
-              All four builds keep data local: no accounts, telemetry, analytics or network
-              access. Clot Monitor, Clot Basic and Clot Preview have no administrator access,
-              privileged helper or SMC access. Clot Pro adds an opt-in
-              <code>ClotProHelper</code> LaunchDaemon (<code>local.clot.pro.helper</code>)
-              only when you explicitly register it from the app; it verifies the connecting
-              peer’s audit token, allows 11 SMC keys and restores saved SMC bytes on peer
-              invalidation or termination.
+              Both editions keep data local: no accounts, telemetry, analytics or network
+              access. Clot Basic has no administrator access, privileged helper or SMC access.
+              Clot Pro adds an opt-in <code>ClotProHelper</code> LaunchDaemon
+              (<code>local.clot.pro.helper</code>) only when you explicitly register it from
+              the app; it verifies the connecting peer’s audit token, allows 11 SMC keys and
+              restores saved SMC bytes on peer invalidation or termination.
             </p>
           </header>
 
@@ -588,62 +582,51 @@ cd clot
           <h3>What is stored</h3>
           <dl>
             <div class="data-row">
-              <dt>History <span>Basic &amp; Pro in memory · Preview saved</span></dt>
+              <dt>History <span>Basic &amp; Pro, saved locally</span></dt>
               <dd>
                 <p>
-                  Clot Basic and Clot Pro keep rolling History only in memory for the
-                  current session: up to 24 hours in five-minute buckets, cleared on quit.
+                  Clot Basic and Clot Pro persist up to 24 hours of five-minute battery, load and
+                  temperature summaries in <code>history.bin</code> (max 9,240 bytes) under
+                  <code>~/Library/Application Support/local.clot.menubar.basic/</code> or
+                  <code>~/Library/Application Support/local.clot.menubar.pro/</code>. No serials,
+                  usernames, hostnames or screen content.
                 </p>
                 <p>
-                  Clot Preview saves up to 30 days of five-minute battery, load and capacity
-                  summaries in
-                  <code>~/Library/Application Support/local.clot.menubar.preview10/history.bin</code>
-                  (max 656,672 bytes). No serials, usernames, hostnames or screen content.
-                  <strong>Clear History</strong> removes saved History and any backup Clot made
-                  (if removal fails, Clot reports an error); exported CSVs in Downloads are left
-                  alone. You can also quit Clot and delete both files when present.
+                  <strong>Clear History</strong> deletes <code>history.bin</code>, clears the
+                  in-memory log and resumes local saving after a disk conflict. Exported CSVs in
+                  your chosen save location are left alone. You can also quit Clot and delete
+                  <code>history.bin</code> when present.
                 </p>
                 <p>
-                  When upgrading from an older version, Clot first saves one backup of the
-                  original History as <code>history.v1.bin</code> in the same folder. That backup
-                  may stay after the 30-day History has rolled over, until you clear History or
-                  delete both files; it only holds older history and cannot restore newer
-                  readings, so keep a copy of the current file before downgrading. If the
-                  original file has changed or Clot cannot save the backup, the upgrade stops
-                  without changing either file.
-                </p>
-                <p>
-                  If saved History cannot be restored, Clot leaves the file alone and keeps new
-                  readings in memory only. It also pauses saving if it detects a change to
-                  the file on disk. Use <strong>Export CSV</strong> in Battery Info to keep
-                  unsaved readings before relaunching. Clear History deletes saved files,
-                  including changes made by another copy of Clot.
+                  If the file changes on disk, auto-save pauses and new readings stay in memory
+                  until Clear History or relaunch. Unknown telemetry is omitted from CSV fields
+                  rather than written as a sentinel.
                 </p>
               </dd>
             </div>
             <div class="data-row">
-              <dt>Settings &amp; schedules <span>Basic &amp; Pro</span></dt>
+              <dt>Settings, schedules &amp; recovery <span>Basic &amp; Pro</span></dt>
               <dd>
-                Clot Basic and Clot Pro keep their settings and schedules locally in the app’s
-                defaults domain (<code>local.clot.menubar.basic</code> or
-                <code>local.clot.menubar.pro</code>). Recovery state is initialized in memory
-                each session; only Clot Preview persists a pending review marker across
-                restarts. No serials, usernames, hostnames or screen content. Clot Pro’s helper
-                has no network code and restores saved SMC bytes before exiting.
+                Both editions keep settings and schedules locally in the app’s defaults domain
+                (<code>local.clot.menubar.basic</code> or <code>local.clot.menubar.pro</code>).
+                A zero-byte <code>recovery.pending</code> marker beside <code>history.bin</code>
+                survives relaunch and Clear History until recovery is acknowledged fail-closed.
+                Clot Pro’s helper has no network code and restores saved SMC bytes before exiting.
               </dd>
             </div>
             <div class="data-row">
               <dt>CSV and settings</dt>
               <dd>
-                <strong>Export CSV…</strong> writes 13 aggregate columns (UTC timestamps) to
-                <code>~/Downloads</code> only on click. Clear History leaves exports in place. Preview settings are local; the standard monitor stores nothing.
+                <strong>Export CSV…</strong> writes chronological rows with
+                <code>timestamp_s,soc_pct,battery_mw,system_mw,temp_c,mode,external_power</code>
+                through the system save panel only on click. Clear History leaves exports in place.
               </dd>
             </div>
             <div class="data-row">
               <dt>Notifications <span>optional</span></dt>
               <dd>
                 Optional; macOS delivers them. Banners can remain in Notification Center and
-                on the lock screen.
+                on the lock screen. Turning notifications off cancels future scheduled alerts.
               </dd>
             </div>
           </dl>

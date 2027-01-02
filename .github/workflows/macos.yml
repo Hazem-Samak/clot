@@ -31,5 +31,3 @@ jobs:
         run: ./packaging/test-dmg.sh
       - name: Run local helper install/uninstall offline checks
         run: sh ./packaging/test-helper-install.sh
-      - name: Check Preview version and milestone evidence
-        run: python3 packaging/check-preview.py

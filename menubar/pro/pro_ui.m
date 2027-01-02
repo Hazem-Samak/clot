@@ -6,6 +6,7 @@
 #include <limits.h>
 #include <math.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -21,9 +22,9 @@
 static const CGFloat kPopoverWidth = 360.0;
 static const CGFloat kPopoverHeight = 768.0;
 static const CGFloat kSettingsWidth = 560.0;
-static const CGFloat kSettingsHeight = 520.0;
+static const CGFloat kSettingsHeight = 682.0;
 static const CGFloat kSettingsTabWidth = 532.0;
-static const CGFloat kSettingsTabHeight = 458.0;
+static const CGFloat kSettingsTabHeight = 620.0;
 static const CGFloat kCardRadius = 12.0;
 static const NSInteger kScheduleSlotCount = 8;
 enum { kHistorySeriesCapacity = CLOT_UI_HISTORY_MAX_POINTS };
@@ -78,6 +79,7 @@ static NSColor *clot_panel_color(void) {
     return color;
 }
 
+#if CLOT_PRO
 static NSColor *clot_panel_alt_color(void) {
     static NSColor *color = nil;
     if (color == nil) {
@@ -86,6 +88,7 @@ static NSColor *clot_panel_alt_color(void) {
     }
     return color;
 }
+#endif
 
 static NSColor *clot_track_color(void) {
     static NSColor *color = nil;
@@ -248,6 +251,10 @@ typedef struct {
     int32_t system_mw;
     int32_t health_pct;
     int32_t cycles;
+    int32_t adapter_rated_w;
+    int32_t full_mah;
+    int32_t design_mah;
+    int32_t hardware_soc;
 } ClotTelemetryState;
 
 typedef struct {
@@ -328,7 +335,9 @@ typedef struct {
 } ClotHistorySummary;
 
 static BOOL g_is_pro = NO;
+#if CLOT_PRO
 static BOOL g_helper_is_legacy = NO;
+#endif
 static ClotProUIActionFn g_action_handler = NULL;
 static ClotProUIScheduleFn g_schedule_handler = NULL;
 static ClotProUIController *g_controller = nil;
@@ -360,8 +369,11 @@ static BOOL g_schedule_draft_dirty = NO;
 
 static NSString *g_login_feedback_text = nil;
 static BOOL g_login_feedback_error = NO;
+static NSString *g_history_persistence_text = nil;
+static BOOL g_history_persistence_error = NO;
 static NSString *g_export_feedback_text = nil;
 static BOOL g_export_feedback_error = NO;
+static NSString *g_recovery_feedback = nil;
 
 // ---------------------------------------------------------------------------
 // View references.
@@ -395,8 +407,10 @@ static NSTextField *g_backend_badge = nil;
 static NSTextField *g_mismatch_banner = nil;
 static NSTextField *g_control_banner = nil;
 static NSButton *g_control_action_button = nil;
+#if CLOT_PRO
 static NSTextField *g_helper_banner = nil;
 static NSButton *g_helper_banner_button = nil;
+#endif
 static ClotCardView *g_mode_card = nil;
 
 static NSButton *g_footer_settings_button = nil;
@@ -430,7 +444,14 @@ static NSView *g_stop_sleep_row = nil;
 static NSSwitch *g_stop_sleep_switch = nil;
 static NSSwitch *g_notify_switch = nil;
 static NSTextField *g_notify_status_label = nil;
-static NSButton *g_notify_checkboxes[4] = { nil, nil, nil, nil };
+static NSButton *g_notify_checkboxes[7] = { nil, nil, nil, nil, nil, nil, nil };
+static NSPopUpButton *g_low_battery_popup = nil;
+static NSPopUpButton *g_high_temp_popup = nil;
+static NSPopUpButton *g_appearance_popup = nil;
+static int32_t g_appearance = 0;
+static int32_t g_low_battery_threshold = 20;
+static int32_t g_high_temp_alert_c = 38;
+static int32_t g_appearance_redraw_views = 0;
 
 static NSSwitch *g_sailing_switch = nil;
 static NSSlider *g_sailing_delta_slider = nil;
@@ -449,6 +470,7 @@ static NSPopUpButton *g_heat_hysteresis_popup = nil;
 static NSTextField *g_heat_detail_label = nil;
 
 static NSView *g_cal_basic_note = nil;
+#if CLOT_PRO
 static NSView *g_cal_pro_view = nil;
 static ClotCardView *g_cal_step_boxes[4] = { nil, nil, nil, nil };
 static NSTextField *g_cal_step_labels[4] = { nil, nil, nil, nil };
@@ -456,6 +478,7 @@ static NSTextField *g_cal_status_label = nil;
 static NSPopUpButton *g_cal_reserve_popup = nil;
 static NSPopUpButton *g_cal_hold_popup = nil;
 static NSButton *g_cal_toggle_button = nil;
+#endif
 
 static NSSegmentedControl *g_slot_selector = nil;
 static NSTextField *g_schedule_summary = nil;
@@ -484,8 +507,9 @@ static NSButton *g_clear_button = nil;
 static NSTextField *g_export_feedback_label = nil;
 
 static NSView *g_hardware_basic_view = nil;
-static NSView *g_hardware_pro_view = nil;
 static NSTextField *g_basic_edition_summary = nil;
+#if CLOT_PRO
+static NSView *g_hardware_pro_view = nil;
 static NSTextField *g_helper_status_label = nil;
 static NSTextField *g_helper_detail_label = nil;
 static NSButton *g_helper_primary_button = nil;
@@ -496,6 +520,7 @@ static NSTextField *g_cap_tahoe_label = nil;
 static NSTextField *g_cap_preferences_label = nil;
 static NSTextField *g_cap_led_label = nil;
 static NSSegmentedControl *g_led_control = nil;
+#endif
 
 // ---------------------------------------------------------------------------
 // Custom views.
@@ -545,6 +570,18 @@ static NSSegmentedControl *g_led_control = nil;
 @end
 
 @implementation ClotCanvasView
+- (BOOL)performKeyEquivalent:(NSEvent *)event {
+    if (event != nil && event.type == NSEventTypeKeyDown &&
+        (event.keyCode == 53 || [event.charactersIgnoringModifiers isEqualToString:@"\e"])) {
+        clot_pro_ui_close_popover();
+        return YES;
+    }
+    return [super performKeyEquivalent:event];
+}
+- (void)cancelOperation:(id)sender {
+    (void)sender;
+    clot_pro_ui_close_popover();
+}
 - (void)viewDidChangeEffectiveAppearance {
     [super viewDidChangeEffectiveAppearance];
     [self setNeedsDisplay:YES];
@@ -1181,6 +1218,32 @@ static int32_t clamp_int(int32_t value, int32_t lo, int32_t hi) {
     return value;
 }
 
+static BOOL calibration_is_active(void) {
+    return g_is_pro &&
+        (g_eng.mode == CLOT_UI_MODE_CALIBRATION ||
+         (g_eng.cal_step >= 1 && g_eng.cal_step <= 4));
+}
+
+static NSString *format_mah_grouped(int32_t value) {
+    if (value < 0) return @"—";
+    char digits[16];
+    int written = snprintf(digits, sizeof(digits), "%d", value);
+    if (written <= 0 || (size_t)written >= sizeof(digits)) return @"—";
+    char grouped[24];
+    size_t length = (size_t)written;
+    size_t out_length = 0;
+    for (size_t index = 0; index < length; index++) {
+        if (index > 0 && ((length - index) % 3u) == 0u) {
+            if (out_length + 1u >= sizeof(grouped)) return @"—";
+            grouped[out_length++] = ',';
+        }
+        if (out_length + 1u >= sizeof(grouped)) return @"—";
+        grouped[out_length++] = digits[index];
+    }
+    grouped[out_length] = '\0';
+    return [NSString stringWithUTF8String:grouped];
+}
+
 static NSImage *clot_symbol_image(NSString *name) {
     if (name == nil || name.length == 0) return nil;
     NSImage *image = [NSImage imageWithSystemSymbolName:name accessibilityDescription:name];
@@ -1375,7 +1438,7 @@ static NSPopUpButton *make_popup(NSArray<NSString *> *titles, NSArray<NSNumber *
 // Controller declarations.
 // ---------------------------------------------------------------------------
 
-@interface ClotProUIController : NSObject
+@interface ClotProUIController : NSObject <NSPopoverDelegate>
 - (void)handleLimitSlider:(id)sender;
 - (void)handlePreset:(id)sender;
 - (void)handleTopUp:(id)sender;
@@ -1383,8 +1446,10 @@ static NSPopUpButton *make_popup(NSArray<NSString *> *titles, NSArray<NSNumber *
 - (void)handleDischarge:(id)sender;
 - (void)handleControlAction:(id)sender;
 - (void)handleSettingsButton:(id)sender;
+#if CLOT_PRO
 - (void)handleHelperPrimary:(id)sender;
 - (void)handleOpenLoginItems:(id)sender;
+#endif
 - (void)handleRefresh:(id)sender;
 - (void)handleQuit:(id)sender;
 - (void)handleAllowBelow80:(id)sender;
@@ -1397,18 +1462,26 @@ static NSPopUpButton *make_popup(NSArray<NSString *> *titles, NSArray<NSNumber *
 - (void)handleHeatSwitch:(id)sender;
 - (void)handleHeatTempSlider:(id)sender;
 - (void)handleHeatHysteresis:(id)sender;
+#if CLOT_PRO
 - (void)handleCalReserve:(id)sender;
 - (void)handleCalHold:(id)sender;
 - (void)handleCalToggle:(id)sender;
 - (void)handleLedControl:(id)sender;
+#endif
 - (void)handleTabChange:(id)sender;
 - (void)handleSlotChange:(id)sender;
 - (void)handleScheduleActionChange:(id)sender;
 - (void)handleScheduleSave:(id)sender;
 - (void)handleLaunchAtLogin:(id)sender;
 - (void)handleMenubarStyle:(id)sender;
+- (void)handleAppearance:(id)sender;
 - (void)handleNotificationsToggle:(id)sender;
 - (void)handleNotifyCheckbox:(id)sender;
+- (void)handleLowBatteryThreshold:(id)sender;
+- (void)handleHighTempAlert:(id)sender;
+- (void)popoverWillShow:(NSNotification *)notification;
+- (void)popoverDidClose:(NSNotification *)notification;
+- (void)cancelOperation:(id)sender;
 - (void)handleExportHistoryCSV:(id)sender;
 - (void)handleClearHistory:(id)sender;
 - (void)handleSparkSeriesChange:(id)sender;
@@ -1419,6 +1492,7 @@ static NSPopUpButton *make_popup(NSArray<NSString *> *titles, NSArray<NSNumber *
 // Label helpers.
 // ---------------------------------------------------------------------------
 
+#if CLOT_PRO
 static NSString *helper_status_label_text(int32_t status) {
     switch (status) {
         case CLOT_UI_HELPER_NOT_INSTALLED: return @"Helper not installed";
@@ -1472,6 +1546,7 @@ static NSString *helper_banner_short_text(int32_t status) {
             return @"Helper unavailable\nSee Hardware settings.";
     }
 }
+#endif
 
 static NSString *login_status_text(int32_t status) {
     switch (status) {
@@ -1496,14 +1571,21 @@ static NSString *notify_auth_status_text(int32_t status) {
 }
 
 static NSString *backend_badge_text(int32_t backend, int32_t macos_major) {
+#if CLOT_PRO
+    (void)macos_major;
+#else
+    (void)macos_major;
+#endif
     switch (backend) {
         case CLOT_UI_BACKEND_POWERUI:
             return @"PowerUI (macOS setting)";
+#if CLOT_PRO
         case CLOT_UI_BACKEND_GOLDENGATE:
             return @"GoldenGate SMC";
         case CLOT_UI_BACKEND_TAHOE:
             if (macos_major >= 27) return @"Tahoe SMC (discharge only)";
             return @"Tahoe SMC";
+#endif
         case CLOT_UI_BACKEND_PREFERENCES:
             return @"Preferences (software fallback)";
         case CLOT_UI_BACKEND_NONE:
@@ -1749,6 +1831,8 @@ static void refreshPowerStateUI(void) {
     NSString *state = nil;
     if (g_eng.discharging_active != 0 || g_eng.mode == CLOT_UI_MODE_DISCHARGING) {
         state = @"Discharging";
+    } else if (g_tel.external_power < 0) {
+        state = @"Power Unknown";
     } else if (g_tel.external_power == 0) {
         state = @"On Battery";
     } else if (g_eng.paused_active != 0 || g_eng.mode == CLOT_UI_MODE_PAUSED) {
@@ -1761,11 +1845,21 @@ static void refreshPowerStateUI(void) {
     if (g_tel.stale != 0) {
         state = [state stringByAppendingString:@" · Stale"];
     }
+    if (g_tel.hardware_soc >= 0 && g_tel.hardware_soc <= 100) {
+        state = [state stringByAppendingFormat:@" · HW ≈%d%%", g_tel.hardware_soc];
+        g_power_label.toolTip = [NSString stringWithFormat:
+            @"Approximate hardware battery percentage: about %d%% (read-only; not saved to History)",
+            g_tel.hardware_soc];
+    } else {
+        g_power_label.toolTip = nil;
+    }
     g_power_label.stringValue = state;
     if (g_tel.stale != 0) {
         g_power_label.textColor = clot_amber_color();
     } else if (g_eng.discharging_active != 0 || g_eng.mode == CLOT_UI_MODE_DISCHARGING) {
         g_power_label.textColor = clot_info_text_color();
+    } else if (g_tel.external_power < 0) {
+        g_power_label.textColor = [NSColor secondaryLabelColor];
     } else if (g_tel.external_power == 0) {
         g_power_label.textColor = [NSColor secondaryLabelColor];
     } else if (g_tel.charging == CLOT_UI_CHARGE_CHARGING) {
@@ -1777,30 +1871,55 @@ static void refreshPowerStateUI(void) {
 
 static void refreshPowerFlowUI(void) {
     if (g_adapter_value != nil) {
-        if (g_tel.external_power == 0) {
+        int32_t live_adapter_mw = INT32_MIN;
+        if (g_tel.external_power > 0) {
+            if (g_hist_summary.adapter_mw != CLOT_UI_METRIC_UNKNOWN &&
+                g_hist_summary.adapter_mw >= 0) {
+                live_adapter_mw = g_hist_summary.adapter_mw > 300000
+                    ? 300000 : g_hist_summary.adapter_mw;
+            } else if (g_tel.system_mw != INT32_MIN && g_tel.system_mw >= 0) {
+                long long adapter = (long long)g_tel.system_mw;
+                if (g_tel.battery_mw != INT32_MIN) {
+                    adapter += (long long)g_tel.battery_mw;
+                }
+                if (adapter < 0) adapter = 0;
+                if (adapter > 300000) adapter = 300000;
+                live_adapter_mw = (int32_t)adapter;
+            }
+        }
+        int32_t rated = (g_tel.adapter_rated_w >= 1 && g_tel.adapter_rated_w <= 1000)
+            ? g_tel.adapter_rated_w : -1;
+        if (g_tel.external_power < 0) {
+            g_adapter_value.stringValue = @"—";
+            g_adapter_value.textColor = clot_text_secondary_color();
+            g_adapter_value.toolTip = nil;
+        } else if (g_tel.external_power == 0) {
             g_adapter_value.stringValue = @"On Battery";
             g_adapter_value.textColor = clot_text_secondary_color();
-        } else if (g_hist_summary.adapter_mw != CLOT_UI_METRIC_UNKNOWN &&
-                   g_hist_summary.adapter_mw >= 0) {
-            int32_t summary_adapter = g_hist_summary.adapter_mw > 300000
-                ? 300000 : g_hist_summary.adapter_mw;
+            g_adapter_value.toolTip = @"Running on battery";
+        } else if (rated > 0 && live_adapter_mw != INT32_MIN) {
+            g_adapter_value.stringValue = [NSString stringWithFormat:@"%.1fW/%dW",
+                                           live_adapter_mw / 1000.0, rated];
+            g_adapter_value.textColor = live_adapter_mw > 0
+                ? clot_info_text_color() : clot_text_secondary_color();
+            g_adapter_value.toolTip = [NSString stringWithFormat:
+                @"Live adapter power: %.1f W · Rated: %d W",
+                live_adapter_mw / 1000.0, rated];
+        } else if (rated > 0) {
+            g_adapter_value.stringValue = [NSString stringWithFormat:@"%dW rated", rated];
+            g_adapter_value.textColor = clot_info_text_color();
+            g_adapter_value.toolTip = [NSString stringWithFormat:@"Rated adapter power: %d W", rated];
+        } else if (live_adapter_mw != INT32_MIN) {
             g_adapter_value.stringValue = [NSString stringWithFormat:@"%.1f W",
-                                           summary_adapter / 1000.0];
-            g_adapter_value.textColor = summary_adapter > 0
+                                           live_adapter_mw / 1000.0];
+            g_adapter_value.textColor = live_adapter_mw > 0
                 ? clot_info_text_color() : clot_text_secondary_color();
-        } else if (g_tel.system_mw != INT32_MIN && g_tel.system_mw >= 0) {
-            long long adapter = (long long)g_tel.system_mw;
-            if (g_tel.battery_mw != INT32_MIN) {
-                adapter += (long long)g_tel.battery_mw;
-            }
-            if (adapter < 0) adapter = 0;
-            if (adapter > 300000) adapter = 300000;
-            g_adapter_value.stringValue = [NSString stringWithFormat:@"%.1f W", adapter / 1000.0];
-            g_adapter_value.textColor = adapter > 0
-                ? clot_info_text_color() : clot_text_secondary_color();
+            g_adapter_value.toolTip = [NSString stringWithFormat:@"Live adapter power: %.1f W",
+                                       live_adapter_mw / 1000.0];
         } else {
             g_adapter_value.stringValue = @"—";
             g_adapter_value.textColor = clot_text_secondary_color();
+            g_adapter_value.toolTip = nil;
         }
     }
     if (g_system_value != nil) {
@@ -1877,6 +1996,17 @@ static void refreshTelemetryUI(void) {
         g_health_value.stringValue = g_tel.health_pct < 0
             ? @"—"
             : [NSString stringWithFormat:@"%d%%", g_tel.health_pct];
+        if (g_tel.full_mah >= 1 && g_tel.full_mah <= 1000000 &&
+            g_tel.design_mah >= 1 && g_tel.design_mah <= 1000000) {
+            NSString *tip = [NSString stringWithFormat:@"Full / Design: %@ / %@ mAh",
+                             format_mah_grouped(g_tel.full_mah),
+                             format_mah_grouped(g_tel.design_mah)];
+            g_health_value.toolTip = tip;
+            [g_health_value setAccessibilityHelp:tip];
+        } else {
+            g_health_value.toolTip = nil;
+            [g_health_value setAccessibilityHelp:nil];
+        }
     }
     if (g_cycles_value != nil) {
         g_cycles_value.stringValue = g_tel.cycles < 0
@@ -1985,16 +2115,28 @@ static void layoutPopoverModeCardAndFooter(void) {
     CGFloat cursorY = 48.0;
     if (g_mismatch_banner != nil) {
         if (!g_mismatch_banner.hidden) {
-            g_mismatch_banner.frame = NSMakeRect(12, cursorY, 308, 30);
-            cursorY += 34.0;
+            CGFloat bannerH = 20.0;
+            if (g_mismatch_banner.stringValue.length > 0) {
+                NSSize want = [g_mismatch_banner.cell
+                    cellSizeForBounds:NSMakeRect(0, 0, 308, 10000)];
+                if (want.height > bannerH) bannerH = ceil(want.height);
+            }
+            g_mismatch_banner.frame = NSMakeRect(12, cursorY, 308, bannerH);
+            cursorY += bannerH + 4.0;
         } else {
-            g_mismatch_banner.frame = NSMakeRect(12, 0, 308, 30);
+            g_mismatch_banner.frame = NSMakeRect(12, 0, 308, 20);
         }
     }
     if (g_control_banner != nil) {
         if (!g_control_banner.hidden) {
-            g_control_banner.frame = NSMakeRect(12, cursorY, 308, 20);
-            cursorY += 24.0;
+            CGFloat bannerH = 20.0;
+            if (g_control_banner.stringValue.length > 0) {
+                NSSize want = [g_control_banner.cell
+                    cellSizeForBounds:NSMakeRect(0, 0, 308, 10000)];
+                if (want.height > bannerH) bannerH = ceil(want.height);
+            }
+            g_control_banner.frame = NSMakeRect(12, cursorY, 308, bannerH);
+            cursorY += bannerH + 4.0;
         } else {
             g_control_banner.frame = NSMakeRect(12, 0, 308, 20);
         }
@@ -2007,6 +2149,7 @@ static void layoutPopoverModeCardAndFooter(void) {
             g_control_action_button.frame = NSMakeRect(12, 0, 190, 24);
         }
     }
+#if CLOT_PRO
     if (g_helper_banner != nil) {
         if (!g_helper_banner.hidden) {
             g_helper_banner.frame = NSMakeRect(12, cursorY, 188, 36);
@@ -2021,6 +2164,7 @@ static void layoutPopoverModeCardAndFooter(void) {
             }
         }
     }
+#endif
     CGFloat modeH = cursorY + 6.0;
     g_mode_card.frame = NSMakeRect(14, 554, 332, modeH);
     CGFloat footerY = 554.0 + modeH + 8.0;
@@ -2059,29 +2203,33 @@ static void configure_quick_action_button(NSButton *button, NSString *title, NSS
 }
 
 static void refreshQuickActionsUI(void) {
+    BOOL cal_active = calibration_is_active();
     if (g_topup_button != nil) {
         BOOL active = g_eng.topup_active != 0;
         configure_quick_action_button(g_topup_button, active ? @"Stop Top Up" : @"Top Up",
                                       @"bolt.fill", active);
-        g_topup_button.enabled = active || g_eng.mode != CLOT_UI_MODE_CALIBRATION;
+        g_topup_button.enabled = active || !cal_active;
     }
     if (g_pause_button != nil) {
         BOOL active = g_eng.paused_active != 0;
         configure_quick_action_button(g_pause_button, active ? @"Resume" : @"Pause",
                                       active ? @"play.fill" : @"pause.fill", NO);
-        g_pause_button.enabled = g_eng.mode != CLOT_UI_MODE_CALIBRATION;
+        g_pause_button.enabled = !cal_active;
     }
     if (g_discharge_button != nil) {
         BOOL active = g_eng.discharging_active != 0;
         configure_quick_action_button(g_discharge_button, active ? @"Stop Discharge" : @"Discharge",
                                       @"arrow.down.circle.fill", active);
-        g_discharge_button.enabled = active || g_eng.mode != CLOT_UI_MODE_CALIBRATION;
+        g_discharge_button.enabled = active || !cal_active;
         g_discharge_button.hidden = !g_is_pro;
     }
     layoutQuickActionButtons();
 }
 
 static void refreshModeAndBackendUI(void) {
+    if (g_eng.mode != CLOT_UI_MODE_SUSPENDED) {
+        g_recovery_feedback = nil;
+    }
     if (g_mode_headline != nil) {
         g_mode_headline.stringValue = mode_headline_text();
     }
@@ -2099,7 +2247,7 @@ static void refreshModeAndBackendUI(void) {
         if (g_eng.mismatch_storm != 0) {
             g_mismatch_banner.hidden = NO;
             g_mismatch_banner.stringValue = [NSString stringWithFormat:
-                @"Readback mismatch storm on %@: writes are paused until readings agree.",
+                @"Readback mismatch storm on %@: writes stay paused until you review settings and resume control.",
                 backend_badge_text(g_eng.backend, g_eng.macos_major)];
         } else {
             g_mismatch_banner.hidden = YES;
@@ -2112,7 +2260,11 @@ static void refreshModeAndBackendUI(void) {
             g_control_banner.textColor = clot_text_primary_color();
         } else if (g_eng.mode == CLOT_UI_MODE_SUSPENDED) {
             g_control_banner.hidden = NO;
-            g_control_banner.stringValue = @"Charging writes paused — review settings";
+            if (g_recovery_feedback.length > 0) {
+                g_control_banner.stringValue = g_recovery_feedback;
+            } else {
+                g_control_banner.stringValue = @"Charging writes paused — review settings";
+            }
             g_control_banner.textColor = clot_amber_color();
         } else {
             g_control_banner.hidden = YES;
@@ -2131,6 +2283,7 @@ static void refreshModeAndBackendUI(void) {
             g_control_action_button.hidden = YES;
         }
     }
+#if CLOT_PRO
     if (g_helper_banner != nil) {
         BOOL show = g_is_pro && g_eng.helper_status != CLOT_UI_HELPER_ENABLED;
         g_helper_banner.hidden = !show;
@@ -2141,28 +2294,38 @@ static void refreshModeAndBackendUI(void) {
     if (g_helper_banner_button != nil) {
         g_helper_banner_button.hidden = !(g_is_pro && g_eng.helper_status != CLOT_UI_HELPER_ENABLED);
     }
+#endif
     refreshSocLabelColor();
     refreshRingUI();
     layoutPopoverModeCardAndFooter();
 }
 
 static void refreshCalibrationUI(void) {
+#if CLOT_PRO
+    BOOL cal_active = calibration_is_active();
     if (g_cal_status_label != nil) {
-        if (g_eng.mode == CLOT_UI_MODE_CALIBRATION) {
+        if (cal_active) {
             int32_t step = clamp_int(g_eng.cal_step, 1, 4);
-            g_cal_status_label.stringValue = [NSString stringWithFormat:@"Calibration running · Step %d/4", step];
+            if (g_eng.mode == CLOT_UI_MODE_SUSPENDED) {
+                g_cal_status_label.stringValue = [NSString stringWithFormat:@"Calibration paused · Step %d/4", step];
+            } else if (g_eng.mode == CLOT_UI_MODE_OBSERVING) {
+                g_cal_status_label.stringValue = [NSString stringWithFormat:@"Calibration awaiting control · Step %d/4", step];
+            } else {
+                g_cal_status_label.stringValue = [NSString stringWithFormat:@"Calibration running · Step %d/4", step];
+            }
         } else {
             g_cal_status_label.stringValue = @"Calibration idle";
         }
     }
     if (g_cal_toggle_button != nil) {
-        BOOL active = g_eng.mode == CLOT_UI_MODE_CALIBRATION;
+        BOOL active = cal_active;
         apply_button_title_font(g_cal_toggle_button,
                                 active ? @"Cancel Calibration" : @"Start Calibration", 11.0, YES);
         style_secondary_button(g_cal_toggle_button);
-        g_cal_toggle_button.enabled = g_is_pro;
+        g_cal_toggle_button.enabled = g_is_pro &&
+            (active || g_eng.mode != CLOT_UI_MODE_HEAT_PROTECT);
     }
-    int32_t step = g_eng.mode == CLOT_UI_MODE_CALIBRATION ? clamp_int(g_eng.cal_step, 1, 4) : 0;
+    int32_t step = cal_active ? clamp_int(g_eng.cal_step, 1, 4) : 0;
     for (int i = 0; i < 4; i++) {
         ClotCardView *box = g_cal_step_boxes[i];
         if (box == nil) continue;
@@ -2184,6 +2347,43 @@ static void refreshCalibrationUI(void) {
             label.textColor = current ? clot_alert_text_color() : (completed ? [NSColor labelColor] : clot_text_secondary_color());
         }
     }
+#endif
+}
+
+static void redraw_view_tree(NSView *view) {
+    if (view == nil) return;
+    if ([view isKindOfClass:[ClotBatteryRingView class]] ||
+        [view isKindOfClass:[ClotSparklineView class]] ||
+        [view isKindOfClass:[ClotCardView class]] ||
+        [view isKindOfClass:[ClotDropMarkView class]] ||
+        [view isKindOfClass:[ClotCanvasView class]]) {
+        g_appearance_redraw_views++;
+        [view setNeedsDisplay:YES];
+    }
+    for (NSView *sub in view.subviews) {
+        redraw_view_tree(sub);
+    }
+}
+
+static void apply_app_appearance(int32_t appearance_mode) {
+    if (NSApp == nil) return;
+    if (appearance_mode == CLOT_UI_APPEARANCE_LIGHT) {
+        NSApp.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+    } else if (appearance_mode == CLOT_UI_APPEARANCE_DARK) {
+        NSApp.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    } else {
+        NSApp.appearance = nil;
+    }
+}
+
+static void refresh_native_views_for_appearance(void) {
+    redraw_view_tree(g_popover_root);
+    if (g_settings_window != nil) {
+        redraw_view_tree(g_settings_window.contentView);
+    }
+    if (g_battery_ring_view != nil) [g_battery_ring_view setNeedsDisplay:YES];
+    if (g_mini_sparkline_view != nil) [g_mini_sparkline_view setNeedsDisplay:YES];
+    if (g_history_chart_view != nil) [g_history_chart_view setNeedsDisplay:YES];
 }
 
 static void refreshSettingsUI(void) {
@@ -2226,6 +2426,7 @@ static void refreshSettingsUI(void) {
         int32_t hysteresis = clamp_int(g_set.heat_hysteresis_s, 60, 900);
         select_popup_tag(g_heat_hysteresis_popup, hysteresis);
     }
+#if CLOT_PRO
     if (g_cal_reserve_popup != nil) {
         select_popup_tag(g_cal_reserve_popup, clamp_int(g_set.cal_reserve, 15, 25));
     }
@@ -2235,6 +2436,7 @@ static void refreshSettingsUI(void) {
     if (g_led_control != nil) {
         g_led_control.selectedSegment = clamp_int(g_set.led_mode, 0, 3);
     }
+#endif
     refreshLimitUI();
 }
 
@@ -2252,9 +2454,27 @@ static void apply_feedback_label(NSTextField *label, NSString *text, BOOL isErro
     label.hidden = value.length == 0;
 }
 
+static void refreshHistoryFeedbackLabel(void) {
+    NSString *text = nil;
+    BOOL isError = NO;
+    if (g_history_persistence_error) {
+        // A paused/damaged History persistence warning always remains visible
+        // in alert color until CLOT_UI_FEEDBACK_HISTORY_SAVE clears it with ok=1.
+        text = g_history_persistence_text;
+        isError = YES;
+    } else if (g_export_feedback_text.length > 0) {
+        text = g_export_feedback_text;
+        isError = g_export_feedback_error;
+    } else {
+        text = g_history_persistence_text;
+        isError = g_history_persistence_error;
+    }
+    apply_feedback_label(g_export_feedback_label, text, isError);
+}
+
 static void refreshServiceFeedbackUI(void) {
     apply_feedback_label(g_login_feedback_label, g_login_feedback_text, g_login_feedback_error);
-    apply_feedback_label(g_export_feedback_label, g_export_feedback_text, g_export_feedback_error);
+    refreshHistoryFeedbackLabel();
 }
 
 static NSString *service_feedback_fallback_text(int32_t kind, BOOL ok) {
@@ -2264,11 +2484,26 @@ static NSString *service_feedback_fallback_text(int32_t kind, BOOL ok) {
     if (kind == CLOT_UI_FEEDBACK_EXPORT_CSV) {
         return ok ? @"History exported" : @"CSV export failed";
     }
+    if (kind == CLOT_UI_FEEDBACK_HISTORY_SAVE) {
+        return ok ? @"Local history only" : @"History save paused";
+    }
     return @"";
 }
 
 void clot_pro_ui_set_service_feedback(int32_t kind, int32_t ok, const char *message) {
-    if (kind != CLOT_UI_FEEDBACK_LOGIN_ITEM && kind != CLOT_UI_FEEDBACK_EXPORT_CSV) {
+    if (kind == CLOT_UI_FEEDBACK_RECOVERY) {
+        if (ok != 0 || message == NULL || message[0] == '\0') {
+            g_recovery_feedback = nil;
+        } else {
+            NSString *text = [NSString stringWithUTF8String:message];
+            g_recovery_feedback = (text.length > 0) ? text : nil;
+        }
+        refreshModeAndBackendUI();
+        layoutPopoverModeCardAndFooter();
+        return;
+    }
+    if (kind != CLOT_UI_FEEDBACK_LOGIN_ITEM && kind != CLOT_UI_FEEDBACK_EXPORT_CSV &&
+        kind != CLOT_UI_FEEDBACK_HISTORY_SAVE) {
         return;
     }
     NSString *text = nil;
@@ -2283,10 +2518,14 @@ void clot_pro_ui_set_service_feedback(int32_t kind, int32_t ok, const char *mess
         g_login_feedback_text = text;
         g_login_feedback_error = !success;
         apply_feedback_label(g_login_feedback_label, g_login_feedback_text, g_login_feedback_error);
+    } else if (kind == CLOT_UI_FEEDBACK_HISTORY_SAVE) {
+        g_history_persistence_text = text;
+        g_history_persistence_error = !success;
+        refreshHistoryFeedbackLabel();
     } else {
         g_export_feedback_text = text;
         g_export_feedback_error = !success;
-        apply_feedback_label(g_export_feedback_label, g_export_feedback_text, g_export_feedback_error);
+        refreshHistoryFeedbackLabel();
     }
 }
 
@@ -2313,16 +2552,25 @@ static void refreshPreferencesUI(void) {
     if (g_menubar_popup != nil) {
         select_popup_tag(g_menubar_popup, clamp_int(g_prefs.menubar_style, 0, 4));
     }
+    if (g_appearance_popup != nil) {
+        select_popup_tag(g_appearance_popup, clamp_int(g_appearance, 0, 2));
+    }
     set_switch_value(g_notify_switch, g_prefs.notifications_enabled);
     if (g_notify_status_label != nil) {
         g_notify_status_label.stringValue = [NSString stringWithFormat:@"Authorization: %@",
                                              notify_auth_status_text(g_prefs.notify_auth_status)];
     }
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 7; i++) {
         NSButton *box = g_notify_checkboxes[i];
         if (box == nil) continue;
         int32_t bit = 1 << i;
         box.state = (g_prefs.notify_mask & bit) != 0 ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+    if (g_low_battery_popup != nil) {
+        select_popup_tag(g_low_battery_popup, clamp_int(g_low_battery_threshold, 10, 40));
+    }
+    if (g_high_temp_popup != nil) {
+        select_popup_tag(g_high_temp_popup, clamp_int(g_high_temp_alert_c, 30, 45));
     }
 }
 
@@ -2486,11 +2734,14 @@ static void refreshSchedulesUI(BOOL reload_editor) {
     }
 }
 
+#if CLOT_PRO
 static NSString *capability_text(int32_t available, NSString *available_text, NSString *unavailable_text) {
     return available != 0 ? available_text : unavailable_text;
 }
+#endif
 
 static void refreshCapsUI(void) {
+#if CLOT_PRO
     if (g_cap_powerui_label != nil) {
         g_cap_powerui_label.stringValue = capability_text(g_caps.powerui, @"Available", @"Not available");
         g_cap_powerui_label.textColor = g_caps.powerui != 0 ? clot_text_primary_color() : clot_text_secondary_color();
@@ -2518,8 +2769,10 @@ static void refreshCapsUI(void) {
     if (g_led_control != nil) {
         g_led_control.enabled = g_caps.magsafe_led != 0;
     }
+#endif
 }
 
+#if CLOT_PRO
 static void refreshHelperCardUI(void) {
     BOOL legacy_enabled = g_helper_is_legacy && g_eng.helper_status == CLOT_UI_HELPER_ENABLED;
     if (g_helper_status_label != nil) {
@@ -2545,6 +2798,7 @@ static void refreshHelperCardUI(void) {
         g_open_login_items_button.enabled = g_is_pro;
     }
 }
+#endif
 
 static void applyEditionUI(void) {
     if (g_title_label != nil) {
@@ -2574,22 +2828,26 @@ static void applyEditionUI(void) {
     if (g_cal_basic_note != nil) {
         g_cal_basic_note.hidden = g_is_pro;
     }
+#if CLOT_PRO
     if (g_cal_pro_view != nil) {
         g_cal_pro_view.hidden = !g_is_pro;
     }
+#endif
     if (g_hardware_basic_view != nil) {
         g_hardware_basic_view.hidden = g_is_pro;
     }
+#if CLOT_PRO
     if (g_hardware_pro_view != nil) {
         g_hardware_pro_view.hidden = !g_is_pro;
     }
+#endif
     if (g_heat_detail_label != nil) {
         g_heat_detail_label.stringValue = g_is_pro
             ? @"Pauses charging when the battery exceeds the temperature limit."
             : @"Heat alerts only in Clot Basic; Clot Pro can pause charging.";
     }
     if (g_basic_edition_summary != nil) {
-        g_basic_edition_summary.stringValue = @"Clot Basic — Unprivileged PowerUI, zero admin helper";
+        g_basic_edition_summary.stringValue = @"Clot Basic — Unprivileged PowerUI, no service";
     }
     refreshQuickActionsUI();
     refreshModeAndBackendUI();
@@ -2609,7 +2867,9 @@ static void refreshAllUI(void) {
     applyHistorySeriesToViews();
     refreshSchedulesUI(!g_schedule_draft_dirty);
     refreshCapsUI();
+#if CLOT_PRO
     refreshHelperCardUI();
+#endif
     refreshRingUI();
 }
 
@@ -2646,6 +2906,8 @@ static void buildPopoverIfNeeded(void) {
     NSButton *headerSettings = make_button(@"", @selector(handleSettingsButton:), NSControlSizeSmall);
     headerSettings.frame = NSMakeRect(300, 10, 22, 22);
     headerSettings.tag = 0;
+    headerSettings.keyEquivalent = @",";
+    headerSettings.keyEquivalentModifierMask = NSEventModifierFlagCommand;
     headerSettings.accessibilityIdentifier = @"clot.pro.header.settings";
     apply_button_symbol(headerSettings, @"gearshape");
     if (headerSettings.image == nil) headerSettings.title = @"…";
@@ -2653,6 +2915,8 @@ static void buildPopoverIfNeeded(void) {
 
     NSButton *headerRefresh = make_button(@"", @selector(handleRefresh:), NSControlSizeSmall);
     headerRefresh.frame = NSMakeRect(326, 10, 20, 22);
+    headerRefresh.keyEquivalent = @"r";
+    headerRefresh.keyEquivalentModifierMask = NSEventModifierFlagCommand;
     headerRefresh.accessibilityIdentifier = @"clot.pro.header.refresh";
     apply_button_symbol(headerRefresh, @"arrow.clockwise");
     if (headerRefresh.image == nil) headerRefresh.title = @"↻";
@@ -2877,6 +3141,7 @@ static void buildPopoverIfNeeded(void) {
     [modeCard addSubview:controlButton];
     g_control_action_button = controlButton;
 
+#if CLOT_PRO
     NSTextField *helperBanner = make_wrapping_label(@"", 9.5, NSFontWeightMedium, clot_text_secondary_color());
     helperBanner.frame = NSMakeRect(12, 48, 188, 36);
     helperBanner.hidden = YES;
@@ -2892,6 +3157,7 @@ static void buildPopoverIfNeeded(void) {
     helperButton.accessibilityIdentifier = @"clot.pro.helper.settings";
     [modeCard addSubview:helperButton];
     g_helper_banner_button = helperButton;
+#endif
 
     CGFloat footerY = 728.0;
     CGFloat footerH = 28.0;
@@ -2911,6 +3177,14 @@ static void buildPopoverIfNeeded(void) {
         button.accessibilityIdentifier = [NSString stringWithFormat:@"clot.pro.footer.%d", i];
         apply_button_title_font(button, footerTitles[(NSUInteger)i], 10.0, NO);
         apply_button_symbol(button, footerSymbols[(NSUInteger)i]);
+        NSString *keyEquiv = nil;
+        if (i == 0) keyEquiv = @",";
+        else if (i == 2) keyEquiv = @"r";
+        else if (i == 3) keyEquiv = @"q";
+        if (keyEquiv != nil) {
+            button.keyEquivalent = keyEquiv;
+            button.keyEquivalentModifierMask = NSEventModifierFlagCommand;
+        }
         [root addSubview:button];
         *footerTargets[i] = button;
         footerX += footerWidths[i] + 6.0;
@@ -2922,6 +3196,7 @@ static void buildPopoverIfNeeded(void) {
     pop.behavior = NSPopoverBehaviorTransient;
     pop.contentSize = NSMakeSize(kPopoverWidth, kPopoverHeight);
     pop.contentViewController = vc;
+    pop.delegate = g_controller;
     g_popover = pop;
     g_popover_vc = vc;
     g_popover_root = root;
@@ -2999,7 +3274,7 @@ static void buildTabGeneral(NSView *tab) {
     g_settings_limit_slider = slider;
 
     BOOL pro = g_is_pro;
-    CGFloat prefsH = pro ? 238.0 : 148.0;
+    CGFloat prefsH = pro ? 286.0 : 194.0;
     ClotCardView *prefsCard = [[ClotCardView alloc] initWithFrame:NSMakeRect(0, 96, 532, prefsH)];
     prefsCard.accessibilityIdentifier = @"clot.pro.settings.preferences.card";
     [tab addSubview:prefsCard];
@@ -3013,7 +3288,7 @@ static void buildTabGeneral(NSView *tab) {
     // Allow limits below 80% (Pro only).
     NSView *allowRow = make_row_container(NSMakeRect(rowX, pro ? rowY : 8.0, rowW, rowH),
                                           @"Allow limits below 80%",
-                                          @"Unlocks 20–100% when the Pro helper and a verified sub-80 backend are active.",
+                                          @"Unlocks 20–100% when Clot Pro and a verified sub-80 backend are active.",
                                           &g_allow_below_switch,
                                           @selector(handleAllowBelow80:));
     allowRow.accessibilityIdentifier = @"clot.pro.settings.allow_below.row";
@@ -3068,6 +3343,25 @@ static void buildTabGeneral(NSView *tab) {
     g_menubar_row = menubarRow;
     rowY += rowH + rowGap;
 
+    ClotFlippedView *appearanceRow = [[ClotFlippedView alloc] initWithFrame:NSMakeRect(rowX, rowY, rowW, rowH)];
+    appearanceRow.autoresizingMask = NSViewWidthSizable;
+    appearanceRow.accessibilityIdentifier = @"clot.pro.settings.appearance.row";
+    NSTextField *appearanceTitle = make_label(@"Appearance", 12.0, NSFontWeightMedium, clot_text_primary_color());
+    appearanceTitle.frame = NSMakeRect(0, 1, 220, 16);
+    [appearanceRow addSubview:appearanceTitle];
+    NSTextField *appearanceDetail = make_label(@"Override the system appearance.", 10.0, NSFontWeightRegular, clot_text_secondary_color());
+    appearanceDetail.frame = NSMakeRect(0, 18, 220, 14);
+    [appearanceRow addSubview:appearanceDetail];
+    NSPopUpButton *appearancePopup = make_popup(@[@"System", @"Light", @"Dark"],
+                                                @[@0, @1, @2],
+                                                @selector(handleAppearance:));
+    appearancePopup.frame = NSMakeRect(230, 8, 274, 26);
+    appearancePopup.accessibilityIdentifier = @"clot.pro.settings.appearance.popup";
+    [appearanceRow addSubview:appearancePopup];
+    g_appearance_popup = appearancePopup;
+    [prefsCard addSubview:appearanceRow];
+    rowY += rowH + rowGap;
+
     NSView *keepAwakeRow = make_row_container(NSMakeRect(rowX, rowY, rowW, rowH),
                                               @"Keep Awake until Limit",
                                               @"Prevents idle sleep while charging to the saved limit.",
@@ -3088,8 +3382,9 @@ static void buildTabGeneral(NSView *tab) {
     [prefsCard addSubview:stopSleepRow];
     g_stop_sleep_row = stopSleepRow;
 
-    CGFloat notifyY = pro ? 344.0 : 254.0;
-    ClotCardView *notifyCard = [[ClotCardView alloc] initWithFrame:NSMakeRect(0, notifyY, 532, 110)];
+    CGFloat notifyY = 96.0 + prefsH + 10.0;
+    CGFloat notifyH = pro ? 208.0 : 160.0;
+    ClotCardView *notifyCard = [[ClotCardView alloc] initWithFrame:NSMakeRect(0, notifyY, 532, notifyH)];
     notifyCard.accessibilityIdentifier = @"clot.pro.settings.notify.card";
     [tab addSubview:notifyCard];
 
@@ -3107,17 +3402,67 @@ static void buildTabGeneral(NSView *tab) {
     [notifyCard addSubview:notifySwitch];
     g_notify_switch = notifySwitch;
 
-    NSArray<NSString *> *notifyTitles = @[@"Heat Protection", @"Calibration", @"Discharge Reached", @"Safety & Recovery"];
-    CGFloat notifyX[4] = {14.0, 266.0, 14.0, 266.0};
-    CGFloat notifyBoxY[4] = {56.0, 56.0, 80.0, 80.0};
-    for (int i = 0; i < 4; i++) {
+    NSArray<NSString *> *notifyTitles = @[
+        @"Heat Protection", @"Calibration", @"Discharge Reached", @"Safety & Recovery",
+        @"Low Battery", @"Limit Reached", @"High Temperature"
+    ];
+    for (int i = 0; i < 7; i++) {
+        CGFloat x = 14.0;
+        CGFloat y = 54.0;
+        if (pro) {
+            x = (i % 2 == 0) ? 14.0 : 266.0;
+            y = 54.0 + (CGFloat)(i / 2) * 24.0;
+        } else if (i == 4) {
+            x = 14.0; y = 54.0;
+        } else if (i == 5) {
+            x = 266.0; y = 54.0;
+        } else if (i == 6) {
+            x = 14.0; y = 78.0;
+        } else if (i == 3) {
+            x = 266.0; y = 78.0;
+        } else {
+            x = 14.0; y = 126.0;
+        }
         NSButton *box = make_checkbox(notifyTitles[(NSUInteger)i], 0, @selector(handleNotifyCheckbox:));
-        box.frame = NSMakeRect(notifyX[i], notifyBoxY[i], 240, 20);
+        box.frame = NSMakeRect(x, y, 240, 20);
         box.tag = 1 << i;
+        box.hidden = !pro && i < 3;
         box.accessibilityIdentifier = [NSString stringWithFormat:@"clot.pro.settings.notify.mask.%d", i];
         [notifyCard addSubview:box];
         g_notify_checkboxes[i] = box;
     }
+
+    CGFloat thresholdLabelY = pro ? 156.0 : 108.0;
+    CGFloat thresholdPopupY = thresholdLabelY + 16.0;
+    NSTextField *lowThresholdLabel = make_label(@"Low Battery Threshold", 10.5, NSFontWeightMedium, clot_text_secondary_color());
+    lowThresholdLabel.frame = NSMakeRect(14, thresholdLabelY, 220, 14);
+    [notifyCard addSubview:lowThresholdLabel];
+    NSPopUpButton *lowThresholdPopup = make_popup(
+        @[@"10%", @"15%", @"20%", @"25%", @"30%", @"35%", @"40%"],
+        @[@10, @15, @20, @25, @30, @35, @40],
+        @selector(handleLowBatteryThreshold:));
+    lowThresholdPopup.frame = NSMakeRect(14, thresholdPopupY, 220, 26);
+    lowThresholdPopup.accessibilityIdentifier = @"clot.pro.settings.notify.low_threshold";
+    [notifyCard addSubview:lowThresholdPopup];
+    g_low_battery_popup = lowThresholdPopup;
+
+    NSTextField *highTempLabel = make_label(@"High Temp Alert", 10.5, NSFontWeightMedium, clot_text_secondary_color());
+    highTempLabel.frame = NSMakeRect(266, thresholdLabelY, 220, 14);
+    [notifyCard addSubview:highTempLabel];
+    NSArray<NSString *> *highTempTitles = @[
+        @"30°C", @"31°C", @"32°C", @"33°C", @"34°C", @"35°C", @"36°C", @"37°C",
+        @"38°C", @"39°C", @"40°C", @"41°C", @"42°C", @"43°C", @"44°C", @"45°C"
+    ];
+    NSArray<NSNumber *> *highTempTags = @[
+        @30, @31, @32, @33, @34, @35, @36, @37,
+        @38, @39, @40, @41, @42, @43, @44, @45
+    ];
+    NSPopUpButton *highTempPopup = make_popup(highTempTitles, highTempTags,
+                                              @selector(handleHighTempAlert:));
+    highTempPopup.frame = NSMakeRect(266, thresholdPopupY, 220, 26);
+    highTempPopup.accessibilityIdentifier = @"clot.pro.settings.notify.high_temp";
+    [notifyCard addSubview:highTempPopup];
+    g_high_temp_popup = highTempPopup;
 }
 
 static void buildTabProtection(NSView *tab) {
@@ -3290,6 +3635,7 @@ static void buildTabCalibration(NSView *tab) {
     [tab addSubview:basicNote];
     g_cal_basic_note = basicNote;
 
+#if CLOT_PRO
     ClotFlippedView *pro = [[ClotFlippedView alloc] initWithFrame:NSMakeRect(0, 0, 532, 458)];
     ClotCardView *stepsCard = [[ClotCardView alloc] initWithFrame:NSMakeRect(0, 0, 532, 140)];
     [pro addSubview:stepsCard];
@@ -3351,8 +3697,9 @@ static void buildTabCalibration(NSView *tab) {
 
     [tab addSubview:pro];
     g_cal_pro_view = pro;
-    basicNote.hidden = g_is_pro;
     pro.hidden = !g_is_pro;
+#endif
+    basicNote.hidden = g_is_pro;
 }
 
 static void buildTabSchedules(NSView *tab) {
@@ -3614,13 +3961,13 @@ static void buildTabHardware(NSView *tab) {
     ClotFlippedView *basic = [[ClotFlippedView alloc] initWithFrame:NSMakeRect(0, 0, 532, 458)];
     ClotCardView *basicCard = [[ClotCardView alloc] initWithFrame:NSMakeRect(0, 0, 532, 150)];
     [basic addSubview:basicCard];
-    NSTextField *summary = make_wrapping_label(@"Clot Basic — Unprivileged PowerUI, zero admin helper",
+    NSTextField *summary = make_wrapping_label(@"Clot Basic — Unprivileged PowerUI, no service",
                                                15.0, NSFontWeightSemibold, clot_text_primary_color());
     summary.frame = NSMakeRect(20, 22, 492, 30);
     summary.accessibilityIdentifier = @"clot.pro.basic.summary";
     [basicCard addSubview:summary];
     g_basic_edition_summary = summary;
-    NSTextField *detail = make_wrapping_label(@"Basic runs without an administrator helper and uses only unprivileged PowerUI controls. Hardware SMC backends, MagSafe LED control and automated calibration live in Clot Pro.",
+    NSTextField *detail = make_wrapping_label(@"Basic runs unprivileged and uses only PowerUI controls. Advanced hardware controls and automated calibration live in Clot Pro.",
                                               11.5, NSFontWeightRegular, clot_text_secondary_color());
     detail.frame = NSMakeRect(20, 62, 492, 68);
     [basicCard addSubview:detail];
@@ -3637,6 +3984,7 @@ static void buildTabHardware(NSView *tab) {
     [tab addSubview:basic];
     g_hardware_basic_view = basic;
 
+#if CLOT_PRO
     ClotFlippedView *pro = [[ClotFlippedView alloc] initWithFrame:NSMakeRect(0, 0, 532, 458)];
 
     ClotCardView *helperCard = [[ClotCardView alloc] initWithFrame:NSMakeRect(0, 0, 532, 120)];
@@ -3728,8 +4076,9 @@ static void buildTabHardware(NSView *tab) {
 
     [tab addSubview:pro];
     g_hardware_pro_view = pro;
-    basic.hidden = g_is_pro;
     pro.hidden = !g_is_pro;
+#endif
+    basic.hidden = g_is_pro;
 }
 
 static void positionSettingsWindow(NSWindow *window);
@@ -3774,7 +4123,7 @@ static void buildSettingsWindowIfNeeded(void) {
     ClotHairlineView *tabRule = [[ClotHairlineView alloc] initWithFrame:NSMakeRect(14, 43, 532, 1)];
     [root addSubview:tabRule];
 
-    NSView *container = [[ClotFlippedView alloc] initWithFrame:NSMakeRect(14, 48, 532, 458)];
+    NSView *container = [[ClotFlippedView alloc] initWithFrame:NSMakeRect(14, 48, 532, kSettingsTabHeight)];
     container.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     [root addSubview:container];
 
@@ -3886,6 +4235,10 @@ static void reset_state(void) {
         .system_mw = 0,
         .health_pct = -1,
         .cycles = -1,
+        .adapter_rated_w = -1,
+        .full_mah = -1,
+        .design_mah = -1,
+        .hardware_soc = -1,
     };
     g_eng = (ClotEngineState){
         .mode = CLOT_UI_MODE_IDLE,
@@ -3945,9 +4298,12 @@ static void reset_state(void) {
         .login_status = 0,
         .menubar_style = 0,
         .notifications_enabled = 0,
-        .notify_mask = 15,
+        .notify_mask = g_is_pro ? 127 : 120,
         .notify_auth_status = -1,
     };
+    g_appearance = 0;
+    g_low_battery_threshold = 20;
+    g_high_temp_alert_c = 38;
     g_hist_summary = (ClotHistorySummary){
         .sample_count = 0,
         .min_soc = -1,
@@ -3968,9 +4324,14 @@ static void reset_state(void) {
     g_schedule_draft_dirty = NO;
     g_login_feedback_text = nil;
     g_login_feedback_error = NO;
-    g_export_feedback_text = @"Local history only";
+    g_history_persistence_text = @"Local history only";
+    g_history_persistence_error = NO;
+    g_export_feedback_text = nil;
     g_export_feedback_error = NO;
+    g_recovery_feedback = nil;
+#if CLOT_PRO
     g_helper_is_legacy = NO;
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -3979,7 +4340,12 @@ static void reset_state(void) {
 
 void clot_pro_ui_init(int32_t is_pro) {
     clot_pro_ui_teardown();
+#if CLOT_PRO
     g_is_pro = is_pro != 0;
+#else
+    (void)is_pro;
+    g_is_pro = NO;
+#endif
     g_selected_tab = 0;
     g_selected_slot = 0;
     g_last_engine_limit = -1;
@@ -3989,9 +4355,12 @@ void clot_pro_ui_init(int32_t is_pro) {
     reset_state();
     g_controller = [[ClotProUIController alloc] init];
     clot_export_set_result_handler(pro_ui_export_result_handler, NULL);
+    apply_app_appearance(CLOT_UI_APPEARANCE_SYSTEM);
 }
 
 void clot_pro_ui_teardown(void) {
+    g_action_handler = NULL;
+    g_schedule_handler = NULL;
     clot_export_set_result_handler(NULL, NULL);
     if (g_popover != nil) {
         if (g_popover.isShown) [g_popover close];
@@ -4024,8 +4393,10 @@ void clot_pro_ui_teardown(void) {
     g_mismatch_banner = nil;
     g_control_banner = nil;
     g_control_action_button = nil;
+#if CLOT_PRO
     g_helper_banner = nil;
     g_helper_banner_button = nil;
+#endif
     g_mode_card = nil;
 
     g_footer_settings_button = nil;
@@ -4062,7 +4433,10 @@ void clot_pro_ui_teardown(void) {
     g_stop_sleep_switch = nil;
     g_notify_switch = nil;
     g_notify_status_label = nil;
-    for (int i = 0; i < 4; i++) g_notify_checkboxes[i] = nil;
+    for (int i = 0; i < 7; i++) g_notify_checkboxes[i] = nil;
+    g_low_battery_popup = nil;
+    g_high_temp_popup = nil;
+    g_appearance_popup = nil;
 
     g_sailing_switch = nil;
     g_sailing_delta_slider = nil;
@@ -4079,6 +4453,7 @@ void clot_pro_ui_teardown(void) {
     g_heat_detail_label = nil;
 
     g_cal_basic_note = nil;
+#if CLOT_PRO
     g_cal_pro_view = nil;
     for (int i = 0; i < 4; i++) {
         g_cal_step_boxes[i] = nil;
@@ -4088,6 +4463,7 @@ void clot_pro_ui_teardown(void) {
     g_cal_reserve_popup = nil;
     g_cal_hold_popup = nil;
     g_cal_toggle_button = nil;
+#endif
 
     g_slot_selector = nil;
     g_schedule_summary = nil;
@@ -4116,8 +4492,9 @@ void clot_pro_ui_teardown(void) {
     g_export_feedback_label = nil;
 
     g_hardware_basic_view = nil;
-    g_hardware_pro_view = nil;
     g_basic_edition_summary = nil;
+#if CLOT_PRO
+    g_hardware_pro_view = nil;
     g_helper_status_label = nil;
     g_helper_detail_label = nil;
     g_helper_primary_button = nil;
@@ -4128,22 +4505,27 @@ void clot_pro_ui_teardown(void) {
     g_cap_preferences_label = nil;
     g_cap_led_label = nil;
     g_led_control = nil;
+#endif
 
     g_controller = nil;
     g_action_handler = NULL;
     g_schedule_handler = NULL;
     g_schedule_draft_dirty = NO;
+#if CLOT_PRO
     g_helper_is_legacy = NO;
+#endif
 }
 
 void clot_pro_ui_set_action_handler(ClotProUIActionFn fn) {
     g_action_handler = fn;
 }
 
+#if CLOT_PRO
 void clot_pro_ui_set_helper_legacy(int32_t is_legacy) {
     g_helper_is_legacy = is_legacy != 0;
     refreshHelperCardUI();
 }
+#endif
 
 void clot_pro_ui_set_schedule_handler(ClotProUIScheduleFn fn) {
     g_schedule_handler = fn;
@@ -4190,7 +4572,9 @@ void clot_pro_ui_update_telemetry(int32_t soc, int32_t charging, int32_t externa
                                   int32_t system_mw, int32_t health_pct, int32_t cycles) {
     g_tel.soc = soc;
     g_tel.charging = charging;
-    g_tel.external_power = external_power;
+    g_tel.external_power = (external_power > 0)
+        ? CLOT_UI_POWER_AC
+        : ((external_power < 0) ? CLOT_UI_POWER_UNKNOWN : CLOT_UI_POWER_BATTERY);
     g_tel.stale = stale;
     g_tel.temp_centi_c = temp_centi_c;
     g_tel.battery_mw = battery_mw;
@@ -4203,6 +4587,17 @@ void clot_pro_ui_update_telemetry(int32_t soc, int32_t charging, int32_t externa
     }
     refreshHistoryUI();
     refreshRingUI();
+}
+
+void clot_pro_ui_update_telemetry_details(int32_t adapter_rated_w, int32_t full_mah,
+                                          int32_t design_mah, int32_t hardware_soc) {
+    g_tel.adapter_rated_w = (adapter_rated_w >= 1 && adapter_rated_w <= 1000)
+        ? adapter_rated_w : -1;
+    g_tel.full_mah = (full_mah >= 1 && full_mah <= 1000000) ? full_mah : -1;
+    g_tel.design_mah = (design_mah >= 1 && design_mah <= 1000000) ? design_mah : -1;
+    g_tel.hardware_soc = (hardware_soc >= 0 && hardware_soc <= 100) ? hardware_soc : -1;
+    refreshTelemetryUI();
+    refreshHistoryUI();
 }
 
 void clot_pro_ui_update_engine(int32_t mode, int32_t backend, int32_t macos_major,
@@ -4240,7 +4635,9 @@ void clot_pro_ui_update_engine(int32_t mode, int32_t backend, int32_t macos_majo
     refreshQuickActionsUI();
     refreshModeAndBackendUI();
     refreshCalibrationUI();
+#if CLOT_PRO
     refreshHelperCardUI();
+#endif
     refreshSettingsUI();
     refreshHistoryUI();
     refreshRingUI();
@@ -4335,9 +4732,42 @@ void clot_pro_ui_update_preferences_v2(int32_t launch_at_login, int32_t login_st
     g_prefs.login_status = login_status;
     g_prefs.menubar_style = clamp_int(menubar_style, 0, 4);
     g_prefs.notifications_enabled = notifications_enabled != 0 ? 1 : 0;
-    g_prefs.notify_mask = clamp_int(notify_mask, 0, 15);
+    int32_t effective_mask = clamp_int(notify_mask, 0, 127);
+    if (!g_is_pro) {
+        effective_mask &= (CLOT_UI_NOTIFY_RECOVERY | CLOT_UI_NOTIFY_LOW_BATTERY |
+                           CLOT_UI_NOTIFY_LIMIT_REACHED | CLOT_UI_NOTIFY_HIGH_TEMP);
+    }
+    g_prefs.notify_mask = effective_mask;
     g_prefs.notify_auth_status = notify_auth_status;
     refreshPreferencesUI();
+}
+
+void clot_pro_ui_update_appearance(int32_t appearance_mode) {
+    int32_t next = (appearance_mode == CLOT_UI_APPEARANCE_LIGHT ||
+                    appearance_mode == CLOT_UI_APPEARANCE_DARK)
+        ? appearance_mode : CLOT_UI_APPEARANCE_SYSTEM;
+    BOOL changed = next != g_appearance;
+    g_appearance = next;
+    apply_app_appearance(g_appearance);
+    if (changed) {
+        refresh_native_views_for_appearance();
+    }
+    if (g_appearance_popup != nil) {
+        select_popup_tag(g_appearance_popup, g_appearance);
+    }
+}
+
+void clot_pro_ui_update_alert_thresholds(int32_t low_battery_pct, int32_t high_temp_c) {
+    int32_t low = clamp_int(low_battery_pct, 10, 40);
+    low = ((low + 2) / 5) * 5;
+    g_low_battery_threshold = clamp_int(low, 10, 40);
+    g_high_temp_alert_c = clamp_int(high_temp_c, 30, 45);
+    if (g_low_battery_popup != nil) {
+        select_popup_tag(g_low_battery_popup, g_low_battery_threshold);
+    }
+    if (g_high_temp_popup != nil) {
+        select_popup_tag(g_high_temp_popup, g_high_temp_alert_c);
+    }
 }
 
 void clot_pro_ui_update_history_summary(int32_t sample_count, int32_t min_soc,
@@ -4516,6 +4946,7 @@ static void apply_limit_slider_value(NSSlider *slider) {
     clot_pro_ui_open_settings(tab);
 }
 
+#if CLOT_PRO
 - (void)handleHelperPrimary:(id)sender {
     (void)sender;
     if (g_eng.helper_status == CLOT_UI_HELPER_DISCONNECTED) {
@@ -4529,6 +4960,7 @@ static void apply_limit_slider_value(NSSlider *slider) {
     (void)sender;
     emit_action(CLOT_UI_ACTION_OPEN_LOGIN_ITEMS, 0, 0, 0);
 }
+#endif
 
 - (void)handleRefresh:(id)sender {
     (void)sender;
@@ -4613,6 +5045,7 @@ static void apply_limit_slider_value(NSSlider *slider) {
                 clamp_int(g_set.heat_max_c, 30, 45), seconds);
 }
 
+#if CLOT_PRO
 - (void)handleCalReserve:(id)sender {
     int32_t reserve = clamp_int(selected_tag((NSPopUpButton *)sender), 15, 25);
     g_set.cal_reserve = reserve;
@@ -4638,6 +5071,7 @@ static void apply_limit_slider_value(NSSlider *slider) {
     g_set.led_mode = mode;
     emit_action(CLOT_UI_ACTION_SET_MAGSAFE_LED, mode, 0, 0);
 }
+#endif
 
 - (void)handleTabChange:(id)sender {
     NSSegmentedControl *control = (NSSegmentedControl *)sender;
@@ -4698,16 +5132,23 @@ static void apply_limit_slider_value(NSSlider *slider) {
     emit_action(CLOT_UI_ACTION_SET_MENUBAR_STYLE, style, 0, 0);
 }
 
+- (void)handleAppearance:(id)sender {
+    int32_t mode = clamp_int(selected_tag((NSPopUpButton *)sender), 0, 2);
+    clot_pro_ui_update_appearance(mode);
+    emit_action(CLOT_UI_ACTION_SET_APPEARANCE, mode, 0, 0);
+}
+
 - (void)handleNotificationsToggle:(id)sender {
     int32_t value = switch_value((NSSwitch *)sender);
     g_prefs.notifications_enabled = value;
-    emit_action(CLOT_UI_ACTION_SET_NOTIFICATIONS, value, clamp_int(g_prefs.notify_mask, 0, 15), 0);
+    emit_action(CLOT_UI_ACTION_SET_NOTIFICATIONS, value, clamp_int(g_prefs.notify_mask, 0, 127), 0);
 }
 
 - (void)handleNotifyCheckbox:(id)sender {
     (void)sender;
     int32_t mask = 0;
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 7; i++) {
+        if (!g_is_pro && i < 3) continue;
         NSButton *box = g_notify_checkboxes[i];
         if (box != nil && box.state == NSControlStateValueOn) {
             mask |= (1 << i);
@@ -4715,6 +5156,33 @@ static void apply_limit_slider_value(NSSlider *slider) {
     }
     g_prefs.notify_mask = mask;
     emit_action(CLOT_UI_ACTION_SET_NOTIFICATIONS, g_prefs.notifications_enabled != 0 ? 1 : 0, mask, 0);
+}
+
+- (void)handleLowBatteryThreshold:(id)sender {
+    int32_t low = clamp_int(selected_tag((NSPopUpButton *)sender), 10, 40);
+    g_low_battery_threshold = low;
+    emit_action(CLOT_UI_ACTION_SET_ALERT_THRESHOLDS, low, g_high_temp_alert_c, 0);
+}
+
+- (void)handleHighTempAlert:(id)sender {
+    int32_t high = clamp_int(selected_tag((NSPopUpButton *)sender), 30, 45);
+    g_high_temp_alert_c = high;
+    emit_action(CLOT_UI_ACTION_SET_ALERT_THRESHOLDS, g_low_battery_threshold, high, 0);
+}
+
+- (void)popoverWillShow:(NSNotification *)notification {
+    (void)notification;
+    emit_action(CLOT_UI_ACTION_POPOVER_VISIBILITY, 1, 0, 0);
+}
+
+- (void)popoverDidClose:(NSNotification *)notification {
+    (void)notification;
+    emit_action(CLOT_UI_ACTION_POPOVER_VISIBILITY, 0, 0, 0);
+}
+
+- (void)cancelOperation:(id)sender {
+    (void)sender;
+    clot_pro_ui_close_popover();
 }
 
 - (void)handleExportHistoryCSV:(id)sender {

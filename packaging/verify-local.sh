@@ -37,14 +37,12 @@ tar -xf "$work/source.tar" -C "$work/tree"
     ./docs/fixtures/test-idle-wakeups.sh
     sh ./docs/fixtures/test-charge-registration.sh
     python3 packaging/sync-toolchain.py
-    python3 packaging/check-preview.py
-    python3 packaging/test-check-preview.py
     python3 docs/check-links.py
     python3 site/check.py
     ./packaging/test-build-local.sh
+    sh ./packaging/test-dmg.sh
+    sh ./packaging/test-helper-install.sh
     ./packaging/build-local.sh --ci --offline
-    sh menubar/popover/fixtures/layout/test.sh dev
-    sh menubar/popover/fixtures/layout/test.sh release
 )
 rm -rf -- "$work"
 trap - EXIT

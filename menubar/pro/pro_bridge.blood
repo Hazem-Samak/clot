@@ -32,6 +32,14 @@ pub const MODE_DEFERRED_APPLE_CAL: i32 = 8
 pub const MODE_OBSERVING: i32 = 9
 pub const MODE_SUSPENDED: i32 = 10
 
+// History load classifications returned by runtime_load_history.
+pub const HISTORY_LOAD_OK: i32 = 0
+pub const HISTORY_LOAD_RESTORED: i32 = 1
+pub const HISTORY_LOAD_UNREADABLE: i32 = 2
+pub const HISTORY_LOAD_DAMAGED: i32 = 3
+// Mirrors CLOT_PRO_STORAGE_READ_MISSING in pro_storage.h.
+priv const RUNTIME_STORAGE_READ_MISSING: i64 = -20i64
+
 pub const BACKEND_NONE: i32 = 0
 pub const BACKEND_POWERUI: i32 = 1
 pub const BACKEND_GOLDENGATE: i32 = 2
@@ -78,6 +86,9 @@ pub const ACTION_SET_MENUBAR_STYLE: i32 = 24
 pub const ACTION_SET_NOTIFICATIONS: i32 = 25
 pub const ACTION_EXPORT_HISTORY_CSV: i32 = 26
 pub const ACTION_CLEAR_HISTORY: i32 = 27
+pub const ACTION_SET_ALERT_THRESHOLDS: i32 = 28
+pub const ACTION_POPOVER_VISIBILITY: i32 = 29
+pub const ACTION_SET_APPEARANCE: i32 = 30
 
 pub const HELPER_ACTION_NONE: i32 = 0
 pub const HELPER_ACTION_REGISTER: i32 = 1
@@ -315,6 +326,9 @@ pub enum UiAction {
     SetNotifications { enabled: bool, mask: u8 },
     ExportHistoryCsv,
     ClearHistory,
+    SetAlertThresholds(u8, u8),
+    PopoverVisibility(bool),
+    SetAppearance(clot_pro.ProAppearance),
 }
 
 pub fn decode_action(code: i32, a: i32, b: i32, c: i32) -> UiAction {
@@ -397,6 +411,12 @@ pub fn decode_action(code: i32, a: i32, b: i32, c: i32) -> UiAction {
         },
         ACTION_EXPORT_HISTORY_CSV => UiAction.ExportHistoryCsv,
         ACTION_CLEAR_HISTORY => UiAction.ClearHistory,
+        ACTION_SET_ALERT_THRESHOLDS => UiAction.SetAlertThresholds(
+            clot_pro.low_battery_threshold_effective(.Some(a.to_i64())),
+            clot_pro.high_temp_alert_effective(.Some(b.to_i64())),
+        ),
+        ACTION_POPOVER_VISIBILITY => UiAction.PopoverVisibility(a != 0i32),
+        ACTION_SET_APPEARANCE => UiAction.SetAppearance(clot_pro.appearance_from_code(a)),
         _ => UiAction.None,
     }
 }
@@ -411,7 +431,11 @@ pub fn ui_action_needs_reconcile(action: UiAction) -> bool {
         | UiAction.SetNotifications { enabled: _, mask: _ }
         | UiAction.ExportHistoryCsv
         | UiAction.ClearHistory
+        | UiAction.SetAlertThresholds(_, _)
+        | UiAction.PopoverVisibility(_)
+        | UiAction.SetAppearance(_)
         | UiAction.OpenLoginItems
+        | UiAction.AcknowledgeRecovery
         | UiAction.Quit => false,
         UiAction.SetLimit(_)
         | UiAction.ToggleTopUp
@@ -430,7 +454,6 @@ pub fn ui_action_needs_reconcile(action: UiAction) -> bool {
         | UiAction.Helper
         | UiAction.Refresh
         | UiAction.AuthorizeControl
-        | UiAction.AcknowledgeRecovery
         | UiAction.ReconnectHelper => true,
     }
 }
@@ -541,9 +564,12 @@ priv fn store_bool(store: DefaultsStore, key: str) -> Option<bool> {
     }
 }
 
-pub fn load_settings(store: DefaultsStore) -> clot_pro.ProSettings {
-    let led_raw = match defaults_get(store, clot_pro.PRO_SETTINGS_KEY_MAGSAFE_LED_MODE) {
-        .Some(value) => led_mode_code(led_mode_from_code(value.to_i32())),
+pub fn load_settings(store: DefaultsStore, led_key: Option<str>) -> clot_pro.ProSettings {
+    let led_raw = match led_key {
+        .Some(key) => match defaults_get(store, key) {
+            .Some(value) => led_mode_code(led_mode_from_code(value.to_i32())),
+            .None => 0i32,
+        },
         .None => 0i32,
     }
     let menubar_raw = match defaults_get(store, clot_pro.PRO_SETTINGS_KEY_MENUBAR_STYLE) {
@@ -604,10 +630,22 @@ pub fn load_settings(store: DefaultsStore) -> clot_pro.ProSettings {
         notify_mask: clot_pro.notify_mask_effective(
             defaults_get(store, clot_pro.PRO_SETTINGS_KEY_NOTIFY_MASK),
         ),
+        low_battery_threshold: clot_pro.low_battery_threshold_effective(
+            defaults_get(store, clot_pro.PRO_SETTINGS_KEY_LOW_BATTERY_THRESHOLD),
+        ),
+        high_temp_alert_c: clot_pro.high_temp_alert_effective(
+            defaults_get(store, clot_pro.PRO_SETTINGS_KEY_HIGH_TEMP_ALERT_C),
+        ),
+        appearance: clot_pro.appearance_effective(
+            defaults_get(store, clot_pro.PRO_SETTINGS_KEY_APPEARANCE),
+        ),
     }
 }
 
-pub fn settings_entries(settings: clot_pro.ProSettings) -> Vec<DefaultsEntry> {
+pub fn settings_entries(
+    settings: clot_pro.ProSettings,
+    led_key: Option<str>,
+) -> Vec<DefaultsEntry> {
     let clamped = clot_pro.pro_settings_clamped(settings)
     let out: Vec<DefaultsEntry> = []
     out.push(DefaultsEntry {
@@ -662,10 +700,13 @@ pub fn settings_entries(settings: clot_pro.ProSettings) -> Vec<DefaultsEntry> {
         key: clot_pro.PRO_SETTINGS_KEY_KEEP_AWAKE_UNTIL_LIMIT,
         value: bool_i32(clamped.keep_awake_until_limit).to_i64(),
     })
-    out.push(DefaultsEntry {
-        key: clot_pro.PRO_SETTINGS_KEY_MAGSAFE_LED_MODE,
-        value: led_mode_code(clamped.magsafe_led_mode).to_i64(),
-    })
+    match led_key {
+        .Some(key) => out.push(DefaultsEntry {
+            key: key.clone(),
+            value: led_mode_code(clamped.magsafe_led_mode).to_i64(),
+        }),
+        .None => {},
+    }
     out.push(DefaultsEntry {
         key: clot_pro.PRO_SETTINGS_KEY_LAUNCH_AT_LOGIN,
         value: bool_i32(clamped.launch_at_login).to_i64(),
@@ -681,6 +722,18 @@ pub fn settings_entries(settings: clot_pro.ProSettings) -> Vec<DefaultsEntry> {
     out.push(DefaultsEntry {
         key: clot_pro.PRO_SETTINGS_KEY_NOTIFY_MASK,
         value: clamped.notify_mask.to_i64(),
+    })
+    out.push(DefaultsEntry {
+        key: clot_pro.PRO_SETTINGS_KEY_LOW_BATTERY_THRESHOLD,
+        value: clamped.low_battery_threshold.to_i64(),
+    })
+    out.push(DefaultsEntry {
+        key: clot_pro.PRO_SETTINGS_KEY_HIGH_TEMP_ALERT_C,
+        value: clamped.high_temp_alert_c.to_i64(),
+    })
+    out.push(DefaultsEntry {
+        key: clot_pro.PRO_SETTINGS_KEY_APPEARANCE,
+        value: clot_pro.appearance_code(clamped.appearance).to_i64(),
     })
     out
 }
@@ -1056,6 +1109,7 @@ pub struct RuntimeState {
     pub active_target: Option<u8>,
     pub last_write: Option<AppliedWrite>,
     pub last_write_ok: bool,
+    pub powerui_rejected_targets_mask: u32,
     pub last_mode: clot_engine.ChargeModeState,
     pub last_deferred: Option<clot_engine.DeferredReason>,
     pub last_effective_limit: u8,
@@ -1081,6 +1135,9 @@ pub struct RuntimeState {
     pub terminated: bool,
     pub woke_from_sleep: bool,
     pub release_discharge_pending: bool,
+    pub goldengate_hold_active: bool,
+    pub tahoe_hold_active: bool,
+    pub failsafe_release_attempted: bool,
     pub settings_dirty: bool,
     pub schedules_dirty: bool,
     pub last_client_gen: u64,
@@ -1088,6 +1145,13 @@ pub struct RuntimeState {
     pub schedule_sailing_enabled_override: Option<bool>,
     pub schedule_sailing_delta_override: Option<u8>,
     pub history: clot_pro.HistoryLog,
+    pub history_save_paused: bool,
+    pub recovery_ack_required: bool,
+    pub persist_recovery_marker: bool,
+    pub persist_recovery_marker_independent: bool,
+    pub persist_discharge_marker: bool,
+    pub sync_recovery_marker: bool,
+    pub foreign_conflict_suspended: bool,
     pub login_item_status: i32,
     pub login_item_pending: Option<bool>,
     pub notify_auth_status: i32,
@@ -1106,6 +1170,11 @@ pub struct RuntimeState {
     pub last_system_mw: i32,
     pub last_temp_centi_c: i32,
     pub last_stale: bool,
+    pub popover_open: bool,
+    pub sleeping: bool,
+    pub helper_is_legacy: bool,
+    pub step_count: u64,
+    pub alert_state: clot_pro.EverydayAlertState,
 }
 
 pub fn runtime_new(
@@ -1116,6 +1185,10 @@ pub fn runtime_new(
     helper_status: i32,
 ) -> RuntimeState {
     let clamped = clot_pro.pro_settings_clamped(settings)
+    clamped.notify_mask = clot_pro.notify_mask_for_edition(
+        clamped.notify_mask,
+        edition == clot_engine.Edition.Pro,
+    )
     let config = config_from_settings(clamped, edition)
     let normalized = normalize_rules(rules)
     let schedule = build_schedule_state(normalized, .None)
@@ -1136,6 +1209,7 @@ pub fn runtime_new(
         active_target: .None,
         last_write: .None,
         last_write_ok: false,
+        powerui_rejected_targets_mask: 0u32,
         last_mode: clot_engine.ChargeModeState.Idle,
         last_deferred: .Some(clot_engine.DeferredReason.AwaitingAuthorization),
         last_effective_limit: config.charge_limit,
@@ -1161,6 +1235,9 @@ pub fn runtime_new(
         terminated: false,
         woke_from_sleep: false,
         release_discharge_pending: false,
+        goldengate_hold_active: false,
+        tahoe_hold_active: false,
+        failsafe_release_attempted: false,
         settings_dirty: false,
         schedules_dirty: false,
         last_client_gen: 0u64,
@@ -1168,6 +1245,13 @@ pub fn runtime_new(
         schedule_sailing_enabled_override: .None,
         schedule_sailing_delta_override: .None,
         history: clot_pro.history_new(),
+        history_save_paused: false,
+        recovery_ack_required: false,
+        persist_recovery_marker: false,
+        persist_recovery_marker_independent: false,
+        persist_discharge_marker: false,
+        sync_recovery_marker: false,
+        foreign_conflict_suspended: false,
         login_item_status: 0i32,
         login_item_pending: .None,
         notify_auth_status: 0i32,
@@ -1186,6 +1270,11 @@ pub fn runtime_new(
         last_system_mw: clot_pro.HISTORY_UNKNOWN,
         last_temp_centi_c: TEMP_UNKNOWN,
         last_stale: true,
+        popover_open: false,
+        sleeping: false,
+        helper_is_legacy: false,
+        step_count: 0u64,
+        alert_state: clot_pro.everyday_alert_default(),
     }
 }
 
@@ -1215,6 +1304,64 @@ priv fn runtime_config(state: RuntimeState) -> clot_engine.EngineConfig {
         .None => {},
     }
     config
+}
+
+// Apply a local cancellation directly to the pure engine state when a queued
+// cancellation would otherwise be overwritten by an immediate AuthorizeControl
+// action before a runtime_step() can run. Never authorizes control, never
+// emits an intent and never retires an unresolved discharge-release obligation.
+priv fn apply_observation_cancellation(
+    mut state: RuntimeState,
+    event: clot_engine.EngineEvent,
+) {
+    let cfg = runtime_config(state)
+    if event == clot_engine.EngineEvent.CancelTopup {
+        state.engine.topup_active = false
+        state.engine.topup_reached_100 = false
+        state.engine.needs_limit_restore = false
+        let (restored, restored_clamped) = clot_engine.effective_limit_with_policy(
+            state.engine.saved_limit,
+            cfg.edition,
+            cfg.allow_below_80,
+            state.caps,
+        )
+        cfg.charge_limit = restored
+        state.config = cfg
+        state.engine.last_limit = restored
+        state.last_limit_clamped = state.last_limit_clamped || restored_clamped
+        if state.engine.mode == clot_engine.ChargeModeState.Topup {
+            state.engine.mode = clot_engine.ChargeModeState.Idle
+        }
+    }
+    if event == clot_engine.EngineEvent.CancelDischarge {
+        state.engine.manual_discharge_target = .None
+        state.engine.auto_discharge_suppressed = true
+        if state.engine.mode == clot_engine.ChargeModeState.Discharging {
+            state.engine.mode = clot_engine.ChargeModeState.Idle
+        }
+    }
+    if event == clot_engine.EngineEvent.CancelCalibration {
+        if clot_engine.CalibrationState.is_active(state.engine.calibration) {
+            let cancelled = clot_engine.calibration_cancel(state.engine.calibration)
+            state.engine.calibration = cancelled.state
+            if cancelled.restored_limit is .Some(restored) {
+                let (restored_effective, restored_clamped) =
+                    clot_engine.effective_limit_with_policy(
+                        restored,
+                        cfg.edition,
+                        cfg.allow_below_80,
+                        state.caps,
+                    )
+                cfg.charge_limit = restored_effective
+                state.config = cfg
+                state.engine.last_limit = restored_effective
+                state.last_limit_clamped =
+                    state.last_limit_clamped || restored_clamped
+                state.engine.needs_limit_restore = false
+            }
+            state.engine.mode = clot_engine.ChargeModeState.Pause
+        }
+    }
 }
 
 pub fn runtime_apply_action(
@@ -1337,11 +1484,43 @@ pub fn runtime_apply_action(
             state.open_login_requested = true
         },
         UiAction.AuthorizeControl => {
+            // Honor a queued local cancellation before an immediate
+            // AuthorizeControl overwrites the pending event, so a back-to-back
+            // Stop Discharge / cancel and Enable Control still takes effect.
+            if state.pending_event == clot_engine.EngineEvent.CancelTopup
+                || state.pending_event == clot_engine.EngineEvent.CancelDischarge
+                || state.pending_event == clot_engine.EngineEvent.CancelCalibration
+            {
+                let pending_cancel = state.pending_event
+                apply_observation_cancellation(mut state, pending_cancel)
+            }
             state.pending_event = clot_engine.EngineEvent.AuthorizeControl
             clear_write_tracking(mut state)
         },
         UiAction.AcknowledgeRecovery => {
-            state.pending_event = clot_engine.EngineEvent.AcknowledgeRecovery
+            // Acknowledging recovery only clears the suspension latches. It
+            // never authorizes control and never queues a step, so no write,
+            // retry or restore can be issued by the acknowledgment itself.
+            state.engine.writes_suspended_uncertain = false
+            state.engine.mismatch_storm_suspended = false
+            state.engine.mismatch_storm_alert = false
+            state.engine.state_mismatches = 0u32
+            state.engine.charging_mismatches = 0u32
+            state.engine.mismatch_window_start_s = .None
+            state.engine.reexecute_requested = false
+            state.engine.control_authorized = false
+            state.recovery_ack_required = false
+            state.failsafe_release_attempted = false
+            state.persist_recovery_marker = false
+            state.persist_recovery_marker_independent = false
+            state.sync_recovery_marker = false
+            state.foreign_conflict_suspended = false
+            state.pending_event = clot_engine.EngineEvent.None
+            state.pending_intent = .None
+            state.pending_resolution = .None
+            state.last_mismatch_storm = false
+            state.last_deferred =
+                .Some(clot_engine.DeferredReason.AwaitingAuthorization)
             state.attempts = clot_engine.BackendAttemptTable.succeed_all()
             clear_write_tracking(mut state)
         },
@@ -1362,7 +1541,10 @@ pub fn runtime_apply_action(
                 state.notify_auth_requested = true
             }
             state.settings.notifications_enabled = enabled
-            state.settings.notify_mask = clot_pro.notify_mask_clamp(mask)
+            state.settings.notify_mask = clot_pro.notify_mask_for_edition(
+                mask,
+                state.edition == clot_engine.Edition.Pro,
+            )
             state.settings_dirty = true
         },
         UiAction.ExportHistoryCsv => {
@@ -1370,6 +1552,26 @@ pub fn runtime_apply_action(
         },
         UiAction.ClearHistory => {
             clot_pro.history_clear(mut state.history)
+        },
+        UiAction.SetAlertThresholds(low_battery_pct, high_temp_c) => {
+            let low = clot_pro.low_battery_threshold_clamp(low_battery_pct)
+            let high = clot_pro.high_temp_alert_clamp(high_temp_c)
+            if state.settings.low_battery_threshold != low
+                || state.settings.high_temp_alert_c != high
+            {
+                state.settings.low_battery_threshold = low
+                state.settings.high_temp_alert_c = high
+                state.settings_dirty = true
+            }
+        },
+        UiAction.PopoverVisibility(open) => {
+            state.popover_open = open
+        },
+        UiAction.SetAppearance(appearance) => {
+            if state.settings.appearance != appearance {
+                state.settings.appearance = appearance
+                state.settings_dirty = true
+            }
         },
     }
 }
@@ -1433,7 +1635,17 @@ pub fn runtime_apply_schedule(
 
 pub fn runtime_note_wake(mut state: RuntimeState) {
     state.woke_from_sleep = true
+    state.sleeping = false
+    state.powerui_rejected_targets_mask = 0u32
     clear_write_tracking(mut state)
+}
+
+pub fn runtime_note_helper_legacy(mut state: RuntimeState, is_legacy: bool) {
+    state.helper_is_legacy = is_legacy
+}
+
+pub fn runtime_helper_is_legacy(state: RuntimeState) -> bool {
+    state.helper_is_legacy
 }
 
 pub fn runtime_sync_observed_limit(mut state: RuntimeState, observed: u8) {
@@ -1469,10 +1681,28 @@ pub fn runtime_sync_probe_observed_limit(
     }
 }
 
+pub fn runtime_recovery_latched(state: RuntimeState) -> bool {
+    state.engine.writes_suspended_uncertain
+        || state.engine.mismatch_storm_suspended
+        || state.recovery_ack_required
+}
+
+/// Control has been explicitly authorized and no recovery suspension latch is
+/// active. A pending SMC discharge release may still block ordinary writes.
+pub fn runtime_control_unlocked(state: RuntimeState) -> bool {
+    state.engine.control_authorized && !runtime_recovery_latched(state)
+}
+
 pub fn runtime_writes_allowed(state: RuntimeState) -> bool {
-    state.engine.control_authorized
-        && !state.engine.writes_suspended_uncertain
-        && !state.engine.mismatch_storm_suspended
+    runtime_control_unlocked(state) && !state.release_discharge_pending
+}
+
+pub fn runtime_mode_code(state: RuntimeState) -> i32 {
+    if runtime_recovery_latched(state) {
+        MODE_SUSPENDED
+    } else {
+        mode_code_for(state.last_mode, state.last_deferred)
+    }
 }
 
 pub fn runtime_control_authorized(state: RuntimeState) -> bool {
@@ -1544,6 +1774,7 @@ pub fn runtime_update_probe_full(
     state.helper_registration = helper_registration
     state.helper_status =
         helper_status_from_registration(helper_registration, state.caps.helper_connected)
+    state.powerui_rejected_targets_mask = 0u32
     if was_connected && !state.caps.helper_connected {
         promote_confirmed_discharge_on_connection_change(mut state)
     }
@@ -1646,11 +1877,18 @@ pub fn runtime_pending_release_discharge(state: RuntimeState) -> bool {
     state.release_discharge_pending
 }
 
-/// C3b: a pending discharge release may only be submitted while ordinary
-/// writes are allowed. A failed release suspends writes, so automatic ticks
-/// must not resubmit it until recovery is explicitly acknowledged.
+/// C3b: a pending discharge release may only be submitted after explicit
+/// control authorization and while no recovery latch is active. Ordinary
+/// writes stay blocked until the release is verified and its marker cleared.
 pub fn runtime_should_attempt_release(state: RuntimeState) -> bool {
-    state.release_discharge_pending && runtime_writes_allowed(state)
+    state.release_discharge_pending && runtime_control_unlocked(state)
+}
+
+/// Pro discharge release requires a connected helper. While the helper is
+/// unavailable the obligation is preserved and conflicting writes stay blocked
+/// without consuming the acknowledgment latch.
+pub fn runtime_release_helper_ready(state: RuntimeState) -> bool {
+    state.edition != clot_engine.Edition.Pro || state.caps.helper_connected
 }
 
 pub fn runtime_take_release_discharge(mut state: RuntimeState) -> bool {
@@ -1661,21 +1899,837 @@ pub fn runtime_take_release_discharge(mut state: RuntimeState) -> bool {
 
 pub fn runtime_note_discharge_released(mut state: RuntimeState) {
     state.release_discharge_pending = false
+    state.failsafe_release_attempted = false
     state.engine.active_discharge_backend = .None
     state.engine.uncertain_discharge_backend = .None
-    if state.pending_event == clot_engine.EngineEvent.None {
-        state.pending_event = clot_engine.EngineEvent.DischargeReleased
+    state.persist_discharge_marker = false
+    // The release is already applied synchronously above; never leave a
+    // deferred DischargeReleased event that could wipe out a newer confirmed
+    // discharge later in the same minute.
+    if state.pending_event == clot_engine.EngineEvent.DischargeReleased {
+        state.pending_event = clot_engine.EngineEvent.None
     }
     clear_write_tracking(mut state)
 }
 
 pub fn runtime_note_uncertain_write(mut state: RuntimeState) {
     state.engine.writes_suspended_uncertain = true
+    // This process owns the durable recovery condition it just observed or
+    // caused, so the surface must keep the shared recovery marker on disk.
+    state.persist_recovery_marker = true
+    if !runtime_has_discharge_obligation(state) {
+        state.persist_recovery_marker_independent = true
+    }
     state.pending_intent = .None
     state.pending_resolution = .None
     state.last_write = .None
     state.last_write_ok = false
     state.last_deferred = .Some(clot_engine.DeferredReason.UncertainWriteRecovery)
+}
+
+/// This process itself unlinked recovery.pending and failed rollback
+/// recreation, so the local recovery publication obligation is independent of
+/// any discharge ownership that may later be lost.
+pub fn runtime_note_independent_recovery_marker(mut state: RuntimeState) {
+    runtime_note_uncertain_write(mut state)
+    state.persist_recovery_marker_independent = true
+}
+
+/// A refused preflight because another live process owns the transaction
+/// lock (-30) or a foreign discharge obligation marker exists (-31). This
+/// process performed no hardware mutation, so it latches in-memory write
+/// suspension until explicit acknowledgment but neither publishes a new
+/// shared recovery marker nor claims ownership of the foreign discharge
+/// obligation.
+pub fn runtime_note_foreign_preflight_conflict(mut state: RuntimeState) {
+    state.foreign_conflict_suspended = true
+    state.engine.writes_suspended_uncertain = true
+    state.recovery_ack_required = true
+    // An unauthorized suspended contender must never accumulate engine
+    // mismatch counts that could promote into a durable recovery marker and
+    // block the live foreign owner's release. Suspension still takes display
+    // precedence through runtime_recovery_latched()/MODE_SUSPENDED.
+    state.engine.control_authorized = false
+    state.pending_intent = .None
+    state.pending_resolution = .None
+    state.last_write = .None
+    state.last_write_ok = false
+    state.last_deferred = .Some(clot_engine.DeferredReason.UncertainWriteRecovery)
+}
+
+/// True only when this process owns a durable recovery condition that the
+/// shared recovery.pending marker must represent.
+pub fn runtime_should_persist_recovery_marker(state: RuntimeState) -> bool {
+    state.persist_recovery_marker
+}
+
+/// A locally known discharge obligation whose durable
+/// recovery.discharge.pending marker could not be verified or republished.
+/// The process must keep the obligation latched and retry publication until
+/// recovery_discharge_mark() verifies the marker or the obligation retires.
+pub fn runtime_note_discharge_marker_unverified(mut state: RuntimeState) {
+    state.persist_discharge_marker = true
+    state.engine.writes_suspended_uncertain = true
+    state.recovery_ack_required = true
+}
+
+/// The durable recovery.discharge.pending marker has been verified or
+/// republished by this process for the still-active discharge obligation.
+pub fn runtime_note_discharge_marker_persisted(mut state: RuntimeState) {
+    state.persist_discharge_marker = false
+}
+
+/// This process's retained .discharge.lock was proven externally replaced, so
+/// its discharge ownership is lost. Drop the in-memory discharge obligation and
+/// any armed discharge-marker publication while keeping recovery suspension
+/// latched in memory only; shared markers are never published from this state.
+pub fn runtime_note_discharge_ownership_lost(mut state: RuntimeState) {
+    state.persist_discharge_marker = false
+    state.failsafe_release_attempted = false
+    if !state.persist_recovery_marker_independent {
+        state.persist_recovery_marker = false
+        state.sync_recovery_marker = false
+    }
+    state.release_discharge_pending = false
+    state.engine.active_discharge_backend = .None
+    state.engine.uncertain_discharge_backend = .None
+    state.engine.control_authorized = false
+    state.pending_intent = .None
+    state.pending_resolution = .None
+    state.last_write = .None
+    state.last_write_ok = false
+    state.engine.writes_suspended_uncertain = true
+    state.recovery_ack_required = true
+    state.foreign_conflict_suspended = true
+    state.last_deferred = .Some(clot_engine.DeferredReason.UncertainWriteRecovery)
+}
+
+/// True only while an active local discharge obligation still needs its
+/// recovery.discharge.pending marker verified/published on disk.
+pub fn runtime_should_persist_discharge_marker(state: RuntimeState) -> bool {
+    state.persist_discharge_marker && runtime_has_discharge_obligation(state)
+}
+
+/// True only while this process may attempt a deliberate recovery
+/// acknowledgment clear. While recovery.pending or the discharge obligation
+/// marker publication is still outstanding (persist_recovery_marker == true,
+/// for example after -12 rollback loss, or persist_discharge_marker == true
+/// while a discharge obligation is active), acknowledgment must restore the
+/// marker first and an absent marker can never satisfy clearing the recovery
+/// suspension.
+pub fn runtime_can_attempt_recovery_clear(state: RuntimeState) -> bool {
+    !state.persist_recovery_marker && !runtime_should_persist_discharge_marker(state)
+}
+
+/// True only when this process must retry durability synchronization for a
+/// restored recovery.pending marker whose file or parent-directory fsync did
+/// not verify. The marker already exists on disk with a recorded identity, so
+/// the surface must call clot_pro_recovery_sync_observed() rather than
+/// clot_pro_recovery_mark().
+pub fn runtime_should_sync_recovery_marker(state: RuntimeState) -> bool {
+    state.sync_recovery_marker
+}
+
+priv fn runtime_is_smc_backend(kind: clot_engine.BackendKind) -> bool {
+    kind == clot_engine.BackendKind.GoldenGateSMC
+        || kind == clot_engine.BackendKind.TahoeSMC
+}
+
+/// True when this pending write requires the Pro SMC discharge-release
+/// obligation marker in addition to the transient recovery marker.
+pub fn runtime_write_needs_discharge_marker(
+    state: RuntimeState,
+    write: PendingWrite,
+) -> bool {
+    if state.edition != clot_engine.Edition.Pro {
+        return false
+    }
+    if !runtime_is_smc_backend(write.backend) {
+        return false
+    }
+    match write.intent {
+        .Discharge { target: _ } => true,
+        _ => false,
+    }
+}
+
+pub fn runtime_release_needs_discharge_marker(state: RuntimeState) -> bool {
+    state.edition == clot_engine.Edition.Pro
+}
+
+/// Explicit storage transaction mode for a pending write:
+///   0 = ordinary charge/hold/topup write,
+///   1 = new Pro SMC discharge write,
+///   2 = same-owner active Pro SMC discharge target update.
+pub fn runtime_write_tx_mode(state: RuntimeState, write: PendingWrite) -> i32 {
+    if state.edition != clot_engine.Edition.Pro {
+        return 0i32
+    }
+    if !runtime_is_smc_backend(write.backend) {
+        return 0i32
+    }
+    match write.intent {
+        .Discharge { target: _ } => {
+            match state.engine.active_discharge_backend {
+                .Some(active) => if active == write.backend { 2i32 } else { 1i32 },
+                .None => 1i32,
+            }
+        },
+        _ => 0i32,
+    }
+}
+
+pub fn runtime_write_blocked_by_discharge(
+    state: RuntimeState,
+    write: PendingWrite,
+) -> bool {
+    if state.edition != clot_engine.Edition.Pro {
+        return false
+    }
+    if state.release_discharge_pending || state.engine.uncertain_discharge_backend.is_some() {
+        return true
+    }
+    match state.engine.active_discharge_backend {
+        .Some(active_backend) => {
+            if write.backend != active_backend {
+                return true
+            }
+            match write.intent {
+                .Discharge { target: _ } => false,
+                _ => true,
+            }
+        },
+        .None => false,
+    }
+}
+
+/// Write-ahead preflight gate. Both the transient recovery marker and, for
+/// Pro SMC discharge writes, the discharge-obligation marker must be durable
+/// before any backend mutation. Any failure refuses the write and latches
+/// uncertain recovery.
+/// True when a Pro charge/hold/off write on a different backend must first
+/// release a confirmed SMC charge-inhibit hold, restrictive GoldenGate charge
+/// limit (or macOS 26 Tahoe discharge inhibit keys) so hardware charging is not
+/// left blocked while another backend reports success.
+pub fn runtime_needs_smc_hold_handoff(
+    state: RuntimeState,
+    write: PendingWrite,
+) -> Option<clot_engine.BackendKind> {
+    if state.edition != clot_engine.Edition.Pro {
+        return .None
+    }
+    // Preference writes are unverified (alert-only) and must never release an
+    // established hardware SMC hold.
+    if write.backend == clot_engine.BackendKind.Preferences {
+        return .None
+    }
+    // A PowerUI Hold owns its own limit and must not run while an SMC hold or
+    // restrictive GoldenGate bfD0/bfE0 cap remains asserted.
+    let resume_intent = match write.intent {
+        .Charge { target: _ } => true,
+        .Hold { target: _, sailing_lower: _ } => true,
+        .Discharge { target: _ } => true,
+        .Off => true,
+        _ => false,
+    }
+    if !resume_intent {
+        return .None
+    }
+    if state.goldengate_hold_active
+        && write.backend != clot_engine.BackendKind.GoldenGateSMC
+    {
+        return .Some(clot_engine.BackendKind.GoldenGateSMC)
+    }
+    if state.tahoe_hold_active
+        && write.backend != clot_engine.BackendKind.TahoeSMC
+    {
+        return .Some(clot_engine.BackendKind.TahoeSMC)
+    }
+    .None
+}
+
+pub fn runtime_begin_write(
+    mut state: RuntimeState,
+    write: PendingWrite,
+    marker_ok: bool,
+    discharge_marker_ok: bool,
+) -> bool {
+    // Final write-submission boundary: fail closed while control is not
+    // authorized, while recovery is latched, or while any Pro SMC discharge
+    // release obligation or conflicting active discharge is unresolved.
+    if !runtime_writes_allowed(state) || runtime_write_blocked_by_discharge(state, write) {
+        return false
+    }
+    let needs_discharge = runtime_write_needs_discharge_marker(state, write)
+    if !marker_ok || (needs_discharge && !discharge_marker_ok) {
+        runtime_note_uncertain_write(mut state)
+        return false
+    }
+    true
+}
+
+pub fn runtime_begin_release(
+    mut state: RuntimeState,
+    marker_ok: bool,
+    discharge_marker_ok: bool,
+) -> bool {
+    let needs_discharge = runtime_release_needs_discharge_marker(state)
+    if !marker_ok || (needs_discharge && !discharge_marker_ok) {
+        runtime_note_uncertain_write(mut state)
+        return false
+    }
+    // Record that an ordinary hardware release submission is about to be
+    // attempted. If it fails or returns an ambiguous reply, fail-safe release
+    // must never submit release_hardware_discharge() a second time without an
+    // explicit acknowledgment. A verified release resets this via
+    // runtime_note_discharge_released().
+    state.failsafe_release_attempted = true
+    true
+}
+
+/// True when this process holds a locally confirmed active Pro SMC
+/// hardware discharge (Tahoe or GoldenGate) that must have a fail-safe
+/// shutdown path if local marker storage fails (disk full / I/O error).
+/// Never true for Basic, foreign-conflict states, or uncertain/restored
+/// obligations.
+pub fn runtime_can_failsafe_stop_active_discharge(state: RuntimeState) -> bool {
+    state.edition == clot_engine.Edition.Pro
+        && !state.foreign_conflict_suspended
+        && !state.failsafe_release_attempted
+        && state.engine.active_discharge_backend.is_some()
+        && state.engine.uncertain_discharge_backend.is_none()
+}
+
+/// Local marker storage failed before a verified release transaction could
+/// begin while a confirmed active Pro SMC discharge is running. Immediately
+/// latch recovery suspension so no conflicting or ordinary write can run, and
+/// authorize the surface to stop the hardware discharge without durable
+/// storage.
+pub fn runtime_begin_failsafe_release(mut state: RuntimeState) -> bool {
+    if !runtime_can_failsafe_stop_active_discharge(state) {
+        return false
+    }
+    // Record the single authorized fail-safe stop attempt before touching
+    // hardware. If the hardware release fails, later ticks must never retry
+    // automatic release submission while recovery remains suspended.
+    state.failsafe_release_attempted = true
+    runtime_note_uncertain_write(mut state)
+    state.recovery_ack_required = true
+    state.release_discharge_pending = true
+    true
+}
+
+/// Fail-safe hardware discharge stop succeeded (rc >= 0), but clearing the
+/// durable recovery.discharge.pending marker failed (for example disk still
+/// full / directory fsync error). Hardware discharge is stopped, so demote the
+/// confirmed active backend to an uncertain release obligation and keep
+/// writes blocked until verified release and marker cleanup succeed.
+pub fn runtime_note_failsafe_release_stopped_unverified(mut state: RuntimeState) {
+    match state.engine.active_discharge_backend {
+        .Some(kind) => {
+            state.engine.uncertain_discharge_backend = .Some(kind)
+            state.engine.active_discharge_backend = .None
+        },
+        .None => {},
+    }
+    state.release_discharge_pending = true
+    runtime_note_uncertain_write(mut state)
+    state.recovery_ack_required = true
+    state.persist_discharge_marker = true
+}
+
+/// An uncertain backend reply or an already-latched recovery suspension keeps
+/// the persisted marker on disk. Only confirmed non-uncertain outcomes may
+/// clear the transient pre-write marker.
+pub fn runtime_write_marker_clearable(state: RuntimeState, backend_rc: i32) -> bool {
+    if backend_rc == -20i32 || backend_rc == -21i32 || backend_rc == -22i32 {
+        return false
+    }
+    !runtime_recovery_latched(state)
+}
+
+pub fn runtime_write_marker_result(
+    mut state: RuntimeState,
+    backend_rc: i32,
+    clear_ok: bool,
+) -> bool {
+    let uncertain_reply = backend_rc == -20i32 || backend_rc == -21i32 || backend_rc == -22i32
+    if uncertain_reply || runtime_recovery_latched(state) {
+        if clear_ok {
+            // end_tx(0, 0) already verified the durable write-ahead marker is
+            // retained on disk before releasing .control.lock. Another process
+            // may acknowledge and clear it afterwards, so stop republishing
+            // while keeping the in-memory recovery latch suspended.
+            runtime_note_recovery_marker_persisted(mut state)
+        } else {
+            // Genuine retention failure: keep publication armed for retry.
+            runtime_note_uncertain_write(mut state)
+        }
+        return false
+    }
+    if !clear_ok {
+        runtime_note_uncertain_write(mut state)
+        return false
+    }
+    true
+}
+
+pub fn runtime_release_result(
+    mut state: RuntimeState,
+    release_rc: i32,
+    discharge_clear_ok: bool,
+    marker_clear_ok: bool,
+) -> bool {
+    if release_rc < 0i32 || !discharge_clear_ok {
+        // Hardware release or durable discharge-marker removal did not verify:
+        // keep the discharge obligation latched and fail closed.
+        runtime_note_uncertain_write(mut state)
+        return false
+    }
+    // Hardware release succeeded AND the durable discharge obligation marker
+    // was removed (which also released .discharge.lock). Always retire the
+    // in-memory discharge obligation before reporting any transient
+    // recovery.pending cleanup failure, so pro_sync_recovery_marker() can
+    // never recreate recovery.discharge.pending without holding .discharge.lock.
+    runtime_note_discharge_released(mut state)
+    if !marker_clear_ok {
+        runtime_note_uncertain_write(mut state)
+        return false
+    }
+    true
+}
+
+pub fn runtime_has_discharge_obligation(state: RuntimeState) -> bool {
+    if state.edition != clot_engine.Edition.Pro {
+        return false
+    }
+    state.release_discharge_pending
+        || state.engine.active_discharge_backend.is_some()
+        || state.engine.uncertain_discharge_backend.is_some()
+}
+
+// ---------------------------------------------------------------------------
+// Recovery execution orchestration (pure Blood effect boundary)
+// ---------------------------------------------------------------------------
+//
+// The production recovery flows live here as pure Blood functions over the
+// RecoveryExecutionOps service so the exact production control flow is unit
+// tested with synthetic storage and hardware layers. The native surface binds
+// this service to PopSys and the edition adapter; no FFI or native symbol is
+// referenced in this module, preserving the Basic/Pro compile-time boundary.
+
+pub service RecoveryExecutionOps {
+    fn recovery_begin_tx(tx_mode: i32) -> (i32, i32);
+    fn recovery_end_tx(clear_marker: i32, clear_provisional: i32) -> i32;
+    fn recovery_mark() -> i32;
+    fn recovery_sync_observed() -> i32;
+    fn recovery_discharge_mark() -> i32;
+    fn recovery_discharge_clear() -> i32;
+    fn apply_hardware(
+        backend_code: i32,
+        intent_code: i32,
+        target: i32,
+        current_soc: i32,
+        sailing_lower: i32,
+    ) -> i32;
+    fn release_hardware_discharge() -> i32;
+}
+
+/// Fail-safe shutdown of a locally confirmed active Pro SMC discharge when
+/// local marker storage (disk full / I/O error) prevents starting a verified
+/// release transaction. The caller must stop hardware discharge even though no
+/// durable marker transaction could be opened.
+pub fn runtime_execute_failsafe_stop_active_discharge(
+    mut state: RuntimeState,
+) -> bool needs { RecoveryExecutionOps } {
+    if !runtime_release_helper_ready(state) || !runtime_begin_failsafe_release(mut state) {
+        return false
+    }
+    let needs_discharge = runtime_release_needs_discharge_marker(state)
+    let rc = RecoveryExecutionOps.release_hardware_discharge()
+    let discharge_clear_ok = if rc >= 0i32 && needs_discharge {
+        RecoveryExecutionOps.recovery_discharge_clear() == 0i32
+    } else if rc >= 0i32 {
+        true
+    } else {
+        false
+    }
+    if rc >= 0i32 && !discharge_clear_ok {
+        runtime_note_failsafe_release_stopped_unverified(mut state)
+    } else {
+        let _ = runtime_release_result(mut state, rc, discharge_clear_ok, false)
+    }
+    true
+}
+
+/// Production discharge-release orchestration. Returns true when a release
+/// path was taken (or a foreign conflict was latched) and false when no
+/// release was needed.
+pub fn runtime_execute_release_if_needed(
+    mut state: RuntimeState,
+) -> bool needs { RecoveryExecutionOps } {
+    // C3b: never automatically resubmit a release while writes are suspended
+    // (including after a failed release). Recovery must be acknowledged first.
+    if !runtime_should_attempt_release(state) {
+        return false
+    }
+    // Keep the release obligation and block conflicting writes while the Pro
+    // helper is unavailable, without consuming the recovery latch.
+    if !runtime_release_helper_ready(state) {
+        return true
+    }
+    // Write-ahead durable markers must exist before mutating hardware. The
+    // transaction owns its transient recovery.pending marker and preserves an
+    // existing valid discharge obligation marker until the release verifies.
+    let needs_discharge = runtime_release_needs_discharge_marker(state)
+    let (begin_rc, _) = RecoveryExecutionOps.recovery_begin_tx(3i32)
+    if begin_rc == -30i32 || begin_rc == -31i32 {
+        // A competing live transaction or foreign discharge obligation owns
+        // the durable markers. Latch in-memory suspension without publishing
+        // or overwriting any shared marker.
+        runtime_note_foreign_preflight_conflict(mut state)
+        return true
+    }
+    if begin_rc != 0i32 {
+        // Local storage failure (disk full / I/O error) must never leave a
+        // confirmed active Pro SMC discharge running: stop the hardware
+        // discharge fail-safe before falling back to the generic latch.
+        if runtime_execute_failsafe_stop_active_discharge(mut state) {
+            return true
+        }
+        let _ = runtime_begin_release(mut state, false, false)
+        return true
+    }
+    let marker_ok = true
+    let discharge_ok = true
+    if !runtime_begin_release(mut state, marker_ok, discharge_ok) {
+        if marker_ok {
+            let _ = RecoveryExecutionOps.recovery_end_tx(0i32, 0i32)
+        }
+        return true
+    }
+    let rc = RecoveryExecutionOps.release_hardware_discharge()
+    let discharge_clear_ok = if rc >= 0i32 && needs_discharge {
+        RecoveryExecutionOps.recovery_discharge_clear() == 0i32
+    } else if rc >= 0i32 {
+        true
+    } else {
+        false
+    }
+    let attempted_clear = rc >= 0i32 && discharge_clear_ok
+    let end_rc = if attempted_clear {
+        RecoveryExecutionOps.recovery_end_tx(1i32, 0i32)
+    } else {
+        RecoveryExecutionOps.recovery_end_tx(0i32, 0i32)
+    }
+    let marker_clear_ok = attempted_clear && end_rc == 0i32
+    if ((rc >= 0i32 && !discharge_clear_ok) || end_rc != 0i32) {
+        if runtime_has_discharge_obligation(state) {
+            runtime_note_discharge_marker_unverified(mut state)
+        }
+    }
+    if !runtime_release_result(mut state, rc, discharge_clear_ok, marker_clear_ok) {
+        if (!attempted_clear && end_rc == 0i32)
+            || (attempted_clear && end_rc == -10i32) {
+            // The release failed but end_tx verified the durable marker is
+            // retained on disk (including a verified restore after a failed
+            // post-unlink fsync). Do not republish it after .control.lock is
+            // released; genuine retention/clear failures keep retry armed.
+            runtime_note_recovery_marker_persisted(mut state)
+        } else if attempted_clear && end_rc == -11i32 {
+            // The marker was restored on disk but durability sync did not
+            // verify. Retry only the durability sync, never recovery_mark().
+            runtime_note_recovery_marker_unsynced(mut state)
+        }
+        return true
+    }
+    false
+}
+
+/// Release a confirmed SMC charge-inhibit hold (or macOS 26 Tahoe discharge
+/// inhibit keys) through a verified ordinary recovery transaction before a
+/// different backend resumes charging or turns control off. Returns true only
+/// when the hardware release and transaction close both verified.
+priv fn runtime_execute_release_smc_hold(
+    mut state: RuntimeState,
+    hold_backend: clot_engine.BackendKind,
+    current_soc: i32,
+) -> bool needs { RecoveryExecutionOps } {
+    // A locally owned active SMC discharge keeps recovery.discharge.pending
+    // (and .discharge.lock) alive across this hold-handoff transaction. The
+    // native storage layer refuses TX_MODE_ORDINARY (0) with -31 whenever that
+    // marker exists, even for this owner, so use TX_MODE_DISCHARGE_UPDATE (2)
+    // to update the hold while preserving the discharge obligation intact.
+    let tx_mode = if runtime_has_discharge_obligation(state) {
+        2i32
+    } else {
+        0i32
+    }
+    let (begin_rc, _) = RecoveryExecutionOps.recovery_begin_tx(tx_mode)
+    if begin_rc != 0i32 {
+        if begin_rc == -30i32 || begin_rc == -31i32 {
+            runtime_note_foreign_preflight_conflict(mut state)
+        } else if runtime_has_discharge_obligation(state) {
+            if !runtime_execute_failsafe_stop_active_discharge(mut state) {
+                runtime_note_uncertain_write(mut state)
+            }
+        } else {
+            runtime_note_uncertain_write(mut state)
+        }
+        return false
+    }
+    let rc = RecoveryExecutionOps.apply_hardware(
+        backend_kind_code(hold_backend),
+        INTENT_OFF,
+        0i32,
+        current_soc,
+        0i32,
+    )
+    if rc >= 0i32 {
+        // clear_provisional = 0 preserves any active discharge obligation
+        // marker owned by this process throughout the hold handoff.
+        let end_rc = RecoveryExecutionOps.recovery_end_tx(1i32, 0i32)
+        if end_rc == 0i32 {
+            if hold_backend == clot_engine.BackendKind.GoldenGateSMC {
+                state.goldengate_hold_active = false
+            } else if hold_backend == clot_engine.BackendKind.TahoeSMC {
+                state.tahoe_hold_active = false
+            }
+            return true
+        }
+        // The transaction did not verify closure: keep the hold obligation
+        // latched so reconciliation retries and completes the handoff, and
+        // stop any confirmed active SMC discharge fail-safe before suspending.
+        if !runtime_execute_failsafe_stop_active_discharge(mut state) {
+            runtime_note_uncertain_write(mut state)
+        }
+        if end_rc == -10i32 {
+            runtime_note_recovery_marker_persisted(mut state)
+        } else if end_rc == -11i32 {
+            runtime_note_recovery_marker_unsynced(mut state)
+        }
+        return false
+    }
+    let ambiguous_reply = rc == -20i32 || rc == -21i32 || rc == -22i32
+    let clearable = !ambiguous_reply && !runtime_recovery_latched(state)
+    let end_rc = RecoveryExecutionOps.recovery_end_tx(bool_i32(clearable), 0i32)
+    let clear_ok = end_rc == 0i32
+    if !runtime_execute_failsafe_stop_active_discharge(mut state) {
+        runtime_note_uncertain_write(mut state)
+    }
+    if (ambiguous_reply || !clearable) && clear_ok {
+        // end_tx(0, 0) verified the durable recovery marker is retained on
+        // disk; stay suspended in memory without republishing it.
+        runtime_note_recovery_marker_persisted(mut state)
+    } else if end_rc == -10i32 {
+        // Verified restored marker remains durably persisted on disk.
+        runtime_note_recovery_marker_persisted(mut state)
+    } else if end_rc == -11i32 {
+        // Restored marker exists on disk but durability sync did not verify.
+        runtime_note_recovery_marker_unsynced(mut state)
+    }
+    false
+}
+
+/// Production pending-write orchestration with the write-ahead recovery
+/// transaction, backend apply, result latch and post-write marker cleanup.
+pub fn runtime_execute_apply_write(
+    mut state: RuntimeState,
+    write: PendingWrite,
+) needs { RecoveryExecutionOps } {
+    let current = write
+    let attempts = 0u64
+    while attempts < 8u64 {
+        attempts += 1u64
+        // Fail closed before touching any marker when control is unauthorized,
+        // recovery-latched, or a discharge release / conflicting discharge blocks it.
+        if !runtime_writes_allowed(state) || runtime_write_blocked_by_discharge(state, current) {
+            break
+        }
+        // Apply-then-release handoff: attempt the new backend's write first.
+        // A rejected or failed write must leave the existing SMC hold untouched
+        // so fallback proceeds with zero window of dropped thermal protection.
+        // Track each OTHER SMC backend independently so a GoldenGate->Tahoe
+        // fallback cannot lose the newly asserted Tahoe hold when GoldenGate
+        // is released.
+        let is_handoff_intent = match current.intent {
+            .Charge { target: _ } => true,
+            .Hold { target: _, sailing_lower: _ } => true,
+            .Discharge { target: _ } => true,
+            .Off => true,
+            _ => false,
+        }
+        // Unverified Preferences writes are alert-only and must never release
+        // an established hardware SMC hold while the battery may still be hot.
+        let handoff_gg = state.edition == clot_engine.Edition.Pro
+            && is_handoff_intent
+            && current.backend != clot_engine.BackendKind.Preferences
+            && state.goldengate_hold_active
+            && current.backend != clot_engine.BackendKind.GoldenGateSMC
+        let handoff_tahoe = state.edition == clot_engine.Edition.Pro
+            && is_handoff_intent
+            && current.backend != clot_engine.BackendKind.Preferences
+            && state.tahoe_hold_active
+            && current.backend != clot_engine.BackendKind.TahoeSMC
+        // Write-ahead marker preflight: refuse the mutation unless this
+        // transaction owns durable recovery.pending (and, for Pro SMC discharge
+        // writes, either creates or preserves recovery.discharge.pending).
+        let tx_mode = runtime_write_tx_mode(state, current)
+        let (begin_rc, provisional_discharge) = RecoveryExecutionOps.recovery_begin_tx(tx_mode)
+        if begin_rc != 0i32 {
+            if begin_rc == -30i32 || begin_rc == -31i32 {
+                // Refused competing preflight: this process performed no
+                // hardware mutation, so latch suspension without publishing a
+                // new shared recovery marker or recreating a foreign discharge
+                // obligation.
+                runtime_note_foreign_preflight_conflict(mut state)
+            } else {
+                // Local storage error during an update write while a
+                // confirmed active discharge is running must fail safe by
+                // stopping the hardware discharge, not merely suspending
+                // control while the battery keeps draining.
+                if !runtime_execute_failsafe_stop_active_discharge(mut state) {
+                    runtime_note_uncertain_write(mut state)
+                }
+            }
+            break
+        }
+        if !runtime_begin_write(mut state, current, true, true) {
+            let _ = RecoveryExecutionOps.recovery_end_tx(
+                bool_i32(true),
+                bool_i32(provisional_discharge == 1i32),
+            )
+            break
+        }
+        let rc = RecoveryExecutionOps.apply_hardware(
+            current.backend_code,
+            current.intent_code,
+            current.target,
+            current.current_soc,
+            current.sailing_lower,
+        )
+        let result = runtime_after_write(mut state, current, rc)
+        let clearable = runtime_write_marker_clearable(state, rc)
+        // Finding #6: retire a provisional discharge marker only after a
+        // definite pre-mutation refusal with no obligation or recovery latch.
+        // A pre-existing obligation (provisional == 0) is never cleared here.
+        let clear_provisional = provisional_discharge == 1i32
+            && !runtime_has_discharge_obligation(state)
+            && !runtime_recovery_latched(state)
+        let end_rc = RecoveryExecutionOps.recovery_end_tx(
+            bool_i32(clearable),
+            bool_i32(clear_provisional),
+        )
+        let clear_ok = end_rc == 0i32
+        if !clear_ok && runtime_has_discharge_obligation(state) {
+            runtime_note_discharge_marker_unverified(mut state)
+        }
+        if !runtime_write_marker_result(mut state, rc, clear_ok) {
+            // A confirmed hardware discharge write whose local end_tx cleanup
+            // failed must stop the active hardware discharge immediately. A
+            // definite pre-mutation refusal (rc < 0 but not an ambiguous
+            // hardware reply) still leaves any previously confirmed active
+            // discharge running on hardware, so include it. Never fire for
+            // ambiguous replies, foreign ownership conflicts, restored
+            // obligations or Basic edition.
+            let ambiguous_reply = rc == -20i32 || rc == -21i32 || rc == -22i32
+            if !ambiguous_reply && end_rc != -30i32 && end_rc != -31i32 && end_rc != -32i32 {
+                let _ = runtime_execute_failsafe_stop_active_discharge(mut state)
+            }
+            if end_rc == -10i32 {
+                // Verified restored marker remains durably persisted on disk:
+                // stay suspended in MODE_SUSPENDED without republishing
+                // recovery.pending. Genuine -9 failures keep retry armed.
+                runtime_note_recovery_marker_persisted(mut state)
+            } else if end_rc == -11i32 {
+                // Restored marker exists on disk but durability sync did not
+                // verify: retry durability only, never recovery_mark().
+                runtime_note_recovery_marker_unsynced(mut state)
+            }
+            break
+        }
+        // Only a confirmed, cleanly closed write may release other SMC holds.
+        // If either release fails, keep every remaining hold obligation intact
+        // and clear write tracking so the recovery latch forces a retry.
+        if rc >= 0i32
+            && (handoff_gg || handoff_tahoe)
+            && runtime_writes_allowed(state)
+            && !runtime_recovery_latched(state)
+        {
+            if handoff_gg
+                && !runtime_execute_release_smc_hold(
+                    mut state,
+                    clot_engine.BackendKind.GoldenGateSMC,
+                    current.current_soc,
+                )
+            {
+                state.last_write = .None
+                state.last_write_ok = false
+                break
+            }
+            if handoff_tahoe
+                && runtime_writes_allowed(state)
+                && !runtime_recovery_latched(state)
+                && !runtime_execute_release_smc_hold(
+                    mut state,
+                    clot_engine.BackendKind.TahoeSMC,
+                    current.current_soc,
+                )
+            {
+                state.last_write = .None
+                state.last_write_ok = false
+                break
+            }
+        }
+        match result.next {
+            .Some(next) => {
+                current = next
+            },
+            .None => {
+                break
+            },
+        }
+    }
+}
+
+/// Production recovery-marker synchronization orchestration. A local storage
+/// failure while a confirmed active Pro SMC discharge obligation still needs
+/// its durable discharge marker stops the hardware discharge fail-safe.
+pub fn runtime_execute_sync_recovery_marker(
+    mut state: RuntimeState,
+) needs { RecoveryExecutionOps } {
+    if runtime_should_persist_recovery_marker(state) {
+        let rc = RecoveryExecutionOps.recovery_mark()
+        if rc == 0i32 {
+            runtime_note_recovery_marker_persisted(mut state)
+        } else if rc == -11i32 {
+            runtime_note_recovery_marker_unsynced(mut state)
+        } else if rc == -32i32 {
+            runtime_note_discharge_ownership_lost(mut state)
+        }
+    } else if runtime_should_sync_recovery_marker(state) {
+        let rc = RecoveryExecutionOps.recovery_sync_observed()
+        if rc == 0i32 {
+            runtime_note_recovery_marker_synced(mut state)
+        }
+    }
+    if runtime_has_discharge_obligation(state) {
+        let drc = RecoveryExecutionOps.recovery_discharge_mark()
+        if drc == 0i32 {
+            runtime_note_discharge_marker_persisted(mut state)
+        } else if drc == -32i32 {
+            runtime_note_discharge_ownership_lost(mut state)
+        } else if drc != -30i32 && drc != -31i32 {
+            // Local storage failure (for example -11 directory fsync, -6, -7
+            // or -9) while a confirmed active discharge is running must stop
+            // the hardware discharge fail-safe instead of only suspending.
+            if !runtime_execute_failsafe_stop_active_discharge(mut state) {
+                runtime_note_discharge_marker_unverified(mut state)
+            }
+        } else {
+            runtime_note_discharge_marker_unverified(mut state)
+        }
+    }
 }
 
 pub fn runtime_keep_awake(state: RuntimeState) -> bool {
@@ -1720,6 +2774,7 @@ pub fn runtime_apply_probe_result_full(
     state.helper_registration = helper_registration
     state.helper_status =
         helper_status_from_registration(helper_registration, state.caps.helper_connected)
+    state.powerui_rejected_targets_mask = 0u32
     if !state.caps.helper_connected {
         if was_connected {
             promote_confirmed_discharge_on_connection_change(mut state)
@@ -1734,6 +2789,73 @@ pub fn runtime_step(
     obs: clot_engine.BatteryObservation,
     clock: ScheduleClock,
 ) -> StepResult {
+    if state.terminated || state.sleeping {
+        return StepResult {
+            pending: .None,
+            fired: 0u64,
+            reexecute: false,
+            release_discharge: false,
+        }
+    }
+    runtime_step_core(mut state, obs, clock)
+}
+
+/// Run one pure engine step, masking a PowerUI resolution whose target is
+/// known to be rejected. Pro can fall back to another backend (for example an
+/// already-confirmed GoldenGateSMC discharge) by failing PowerUI and re-running
+/// the same pre-step state, so engine_step computes release_discharge against
+/// the real replacement backend instead of the rejected PowerUI proposal.
+priv fn step_engine_with_powerui_mask(
+    mut state: RuntimeState,
+    engine: clot_engine.EngineState,
+    config: clot_engine.EngineConfig,
+    obs: clot_engine.BatteryObservation,
+    event: clot_engine.EngineEvent,
+) -> clot_engine.StepOutcome {
+    let first = clot_engine.engine_step(
+        engine.clone(),
+        config,
+        clot_engine.EngineInput {
+            obs,
+            caps: state.caps,
+            attempts: state.attempts,
+            event,
+        },
+    );
+    if state.edition == clot_engine.Edition.Pro {
+        match first.resolution.clone() {
+            .Some(res) => {
+                if resolution_rejected_by_powerui_mask(
+                    state.powerui_rejected_targets_mask,
+                    res,
+                ) {
+                    state.attempts = clot_engine.BackendAttemptTable.failing(
+                        state.attempts,
+                        clot_engine.BackendKind.PowerUI,
+                    );
+                    return clot_engine.engine_step(
+                        engine.clone(),
+                        config,
+                        clot_engine.EngineInput {
+                            obs,
+                            caps: state.caps,
+                            attempts: state.attempts,
+                            event,
+                        },
+                    )
+                }
+            },
+            .None => {},
+        }
+    }
+    first
+}
+
+priv fn runtime_step_core(
+    mut state: RuntimeState,
+    obs: clot_engine.BatteryObservation,
+    clock: ScheduleClock,
+) -> StepResult {
     if state.terminated {
         return StepResult {
             pending: .None,
@@ -1742,6 +2864,7 @@ pub fn runtime_step(
             release_discharge: false,
         }
     }
+    state.step_count += 1u64
     state.calibration_config = calibration_config_from_settings(state.settings)
     if clot_engine.CalibrationState.is_active(state.engine.calibration) {
         state.engine.calibration.config = state.calibration_config
@@ -1750,8 +2873,8 @@ pub fn runtime_step(
     // H12: a transient helper restart must not permanently blacklist a
     // backend. Retry the full ordered backend set on each new step, except
     // while writes are suspended (or when explicitly acknowledging recovery).
-    let suspended = state.engine.writes_suspended_uncertain
-        || state.engine.mismatch_storm_suspended
+    let was_recovery_latched = runtime_recovery_latched(state)
+    let suspended = was_recovery_latched
     if !suspended || state.pending_event == clot_engine.EngineEvent.AcknowledgeRecovery {
         state.attempts = clot_engine.BackendAttemptTable.succeed_all()
     }
@@ -1816,15 +2939,12 @@ pub fn runtime_step(
                 },
                 _ => {},
             }
-            let outcome = clot_engine.engine_step(
+            let outcome = step_engine_with_powerui_mask(
+                mut state,
                 engine.clone(),
                 config,
-                clot_engine.EngineInput {
-                    obs,
-                    caps: state.caps,
-                    attempts: state.attempts,
-                    event: clot_engine.EngineEvent.ApplyScheduleAction(action),
-                },
+                obs,
+                clot_engine.EngineEvent.ApplyScheduleAction(action),
             )
             engine = outcome.engine.clone()
             config = outcome.config
@@ -1838,28 +2958,16 @@ pub fn runtime_step(
     }
 
     let outcome = if event != clot_engine.EngineEvent.None || !ran_schedule {
-        clot_engine.engine_step(
-            engine.clone(),
-            config,
-            clot_engine.EngineInput {
-                obs,
-                caps: state.caps,
-                attempts: state.attempts,
-                event,
-            },
-        )
+        step_engine_with_powerui_mask(mut state, engine.clone(), config, obs, event)
     } else {
         match last_outcome {
             .Some(found) => found,
-            .None => clot_engine.engine_step(
+            .None => step_engine_with_powerui_mask(
+                mut state,
                 engine.clone(),
                 config,
-                clot_engine.EngineInput {
-                    obs,
-                    caps: state.caps,
-                    attempts: state.attempts,
-                    event: clot_engine.EngineEvent.None,
-                },
+                obs,
+                clot_engine.EngineEvent.None,
             ),
         }
     }
@@ -1877,12 +2985,97 @@ pub fn runtime_step(
     let out_keep_awake = outcome.keep_awake
     let out_reexecute = outcome.reexecute
     let out_intent = outcome.intent
-    let out_resolution = outcome.resolution.clone()
+    let raw_resolution = outcome.resolution.clone()
+    let out_resolution: Option<clot_engine.ResolveOutcome> = match raw_resolution {
+        .Some(resolution) => {
+            if state.edition == clot_engine.Edition.Basic
+                && resolution_rejected_by_powerui_mask(
+                    state.powerui_rejected_targets_mask,
+                    resolution,
+                )
+            {
+                // Basic has no fallback backend: a rejected Hold target (for
+                // example 82%) falls back to the nearest supported lower safe
+                // limit (for example 80%) instead of leaving hardware charging
+                // while a manual pause reports Paused.
+                let basic_hold_floor: Option<i32> = if state.edition == clot_engine.Edition.Basic {
+                    match out_intent {
+                        .Some(intent) => match intent {
+                            .Hold { target: _, sailing_lower: _ } => {
+                                match clot_engine.ResolveOutcome.target(resolution) {
+                                    .Some(target) => basic_powerui_floor_hold_target(
+                                        target.to_i32(),
+                                        state.powerui_rejected_targets_mask,
+                                    ),
+                                    .None => .None,
+                                }
+                            },
+                            _ => .None,
+                        },
+                        .None => .None,
+                    }
+                } else {
+                    .None
+                };
+                match basic_hold_floor {
+                    .Some(safe_target) => {
+                        .Some(clot_engine.ResolveOutcome.Resolved {
+                            backend: clot_engine.BackendKind.PowerUI,
+                            quality: clot_engine.ResolveOutcome.quality(resolution),
+                            target: safe_target.to_u8(),
+                            trace: clot_engine.ResolveOutcome.trace(resolution),
+                        })
+                    },
+                    .None => match out_intent {
+                        .Some(intent) => {
+                            let adjusted = clot_engine.BackendAttemptTable.failing(
+                                state.attempts,
+                                clot_engine.BackendKind.PowerUI,
+                            )
+                            state.attempts = adjusted
+                            .Some(clot_engine.resolve_intent(
+                                state.edition,
+                                state.caps,
+                                obs,
+                                intent,
+                                adjusted,
+                            ))
+                        },
+                        .None => .Some(resolution),
+                    },
+                }
+            } else {
+                .Some(resolution)
+            }
+        },
+        .None => .None,
+    }
     let out_config = outcome.config
     let out_engine = outcome.engine.clone()
     let previous_mode = state.last_mode
+    let had_storm = state.engine.mismatch_storm_suspended
 
     state.engine = out_engine
+    // A mismatch storm stays latched in the runtime until an explicit
+    // acknowledgment, even when an agreeing observation clears the engine's
+    // transient mismatch_storm_suspended flag.
+    if had_storm || out_storm || state.engine.mismatch_storm_suspended {
+        state.recovery_ack_required = true
+        // Only a fresh local storm transition arms durable marker
+        // persistence. A restored observer, an already-persisted process, or
+        // a suspended foreign-conflict contender must never republish a
+        // recovery.pending marker another process already acknowledged.
+        if !was_recovery_latched
+            && !had_storm
+            && !state.foreign_conflict_suspended
+            && (out_storm || state.engine.mismatch_storm_suspended)
+        {
+            state.persist_recovery_marker = true
+            if !runtime_has_discharge_obligation(state) {
+                state.persist_recovery_marker_independent = true
+            }
+        }
+    }
     state.config = out_config
     // H9: scheduled overrides stay in memory for this session only. They never
     // overwrite the user's persisted settings preference.
@@ -2000,11 +3193,84 @@ pub fn runtime_step(
                                 },
                             }
                         } else {
+                            let saved_limit = state.config.charge_limit.to_i32()
+                            let saved_limit_was_applied = match state.last_write {
+                                .Some(previous) => state.last_write_ok
+                                    && previous.backend == BACKEND_POWERUI
+                                    && previous.intent == INTENT_CHARGE
+                                    && previous.target == saved_limit
+                                    && previous.sailing_lower == 0i32,
+                                .None => false,
+                            }
                             state.pending_resolution = .Some(resolution)
                             state.active_backend = .None
                             state.active_quality = clot_engine.EnforcementQuality.None
                             state.active_target = .None
                             clear_write_tracking(mut state)
+                            if state.edition == clot_engine.Edition.Basic
+                                && state.engine.manual_pause
+                                && intent is .Hold { target: _, sailing_lower: _ }
+                            {
+                                // Basic's only backend rejected every safe Hold
+                                // target; never latch or display Paused when no
+                                // Hold write can be enforced.
+                                state.engine.manual_pause = false
+                                if state.engine.mode == clot_engine.ChargeModeState.Pause {
+                                    state.engine.mode = clot_engine.ChargeModeState.Idle
+                                }
+                                if state.last_mode == clot_engine.ChargeModeState.Pause {
+                                    state.last_mode = clot_engine.ChargeModeState.Idle
+                                }
+                                // Even when every Hold target was already known
+                                // rejected (for example a cached mask after an
+                                // earlier refusal), restore the saved limit so
+                                // Top Up's 100% is never left applied during a
+                                // Basic heat alert.
+                                if saved_limit >= 80i32 && saved_limit <= 100i32 {
+                                    let bit = powerui_rejected_target_bit(saved_limit)
+                                    if (bit == 0u32
+                                        || (state.powerui_rejected_targets_mask & bit) == 0u32)
+                                        && !saved_limit_was_applied
+                                    {
+                                        let restore_intent =
+                                            clot_engine.ChargeIntent.Charge {
+                                                target: saved_limit.to_u8(),
+                                            }
+                                        let restore_resolution = clot_engine.resolve_intent(
+                                            state.edition,
+                                            state.caps,
+                                            obs,
+                                            restore_intent,
+                                            clot_engine.BackendAttemptTable.succeed_all(),
+                                        )
+                                        state.pending_intent = .Some(restore_intent)
+                                        state.active_backend =
+                                            clot_engine.ResolveOutcome.backend(
+                                                restore_resolution,
+                                            )
+                                        state.active_quality =
+                                            clot_engine.ResolveOutcome.quality(
+                                                restore_resolution,
+                                            )
+                                        state.active_target =
+                                            clot_engine.ResolveOutcome.target(
+                                                restore_resolution,
+                                            )
+                                        state.pending_resolution =
+                                            .Some(restore_resolution)
+                                        state.last_write_ok = false
+                                        pending = .Some(PendingWrite {
+                                            backend: clot_engine.BackendKind.PowerUI,
+                                            backend_code: BACKEND_POWERUI,
+                                            intent: restore_intent,
+                                            intent_code: INTENT_CHARGE,
+                                            target: saved_limit,
+                                            sailing_lower: 0i32,
+                                            current_soc: soc_i32,
+                                        })
+                                    }
+                                }
+                            }
                         }
                     },
                     .None => {
@@ -2026,7 +3292,49 @@ pub fn runtime_step(
             clear_write_tracking(mut state)
         },
     }
+    let is_safety_hold_follow_up = match pending {
+        .Some(write) => match write.intent {
+            .Hold { target: _, sailing_lower: _ } =>
+                out_state == clot_engine.ChargeModeState.HeatProtect
+                    || event == clot_engine.EngineEvent.WillSleep
+                    || (out_state == clot_engine.ChargeModeState.Pause
+                        && state.engine.manual_pause),
+            .Discharge { target: _ } =>
+                out_state == clot_engine.ChargeModeState.Discharging
+                    && release_discharge,
+            _ => false,
+        },
+        .None => false,
+    }
+    let release_can_precede_follow_up = runtime_writes_allowed(state)
+        || (runtime_control_unlocked(state) && is_safety_hold_follow_up)
     state.release_discharge_pending = state.release_discharge_pending || release_discharge
+    if runtime_recovery_latched(state)
+        || (state.release_discharge_pending && !release_can_precede_follow_up)
+    {
+        // No charge/hold write may be emitted while recovery is latched or
+        // while a pre-existing Pro SMC discharge-release obligation blocks
+        // writes. A follow-up intent that coincided with a newly emitted
+        // release under authorized control is preserved; the surface submits
+        // it only after the verified release clears the obligation.
+        pending = .None
+    }
+    if runtime_recovery_latched(state) {
+        state.pending_intent = .None
+        state.pending_resolution = .None
+        if state.last_deferred.is_none()
+            || state.last_deferred
+                == .Some(clot_engine.DeferredReason.AwaitingAuthorization)
+        {
+            if state.engine.writes_suspended_uncertain {
+                state.last_deferred =
+                    .Some(clot_engine.DeferredReason.UncertainWriteRecovery)
+            } else if state.recovery_ack_required || state.engine.mismatch_storm_suspended {
+                state.last_deferred =
+                    .Some(clot_engine.DeferredReason.MismatchStormPaused)
+            }
+        }
+    }
     StepResult {
         pending,
         fired: fired_count,
@@ -2035,11 +3343,66 @@ pub fn runtime_step(
     }
 }
 
+priv fn powerui_rejected_target_bit(target: i32) -> u32 {
+    if target >= 80i32 && target <= 100i32 {
+        1u32 << (target - 80i32).to_u32()
+    } else {
+        0u32
+    }
+}
+
+/// Nearest supported lower safe Hold target for Basic's PowerUI backend when
+/// an unsupported target (for example 82%) was rejected. PowerUI accepts
+/// 80..=100 in 5% steps, and a Hold at 80% stops charging at any SoC >= 80%.
+priv fn basic_powerui_floor_hold_target(target: i32, rejected_mask: u32) -> Option<i32> {
+    let cand = if target % 5i32 == 0i32 {
+        target - 5i32
+    } else {
+        (target / 5i32) * 5i32
+    };
+    while cand >= 80i32 {
+        let bit = powerui_rejected_target_bit(cand)
+        if bit == 0u32 || (rejected_mask & bit) == 0u32 {
+            return .Some(cand)
+        }
+        cand -= 5i32
+    }
+    .None
+}
+
+priv fn resolution_rejected_by_powerui_mask(
+    mask: u32,
+    resolution: clot_engine.ResolveOutcome,
+) -> bool {
+    if !clot_engine.ResolveOutcome.is_resolved(resolution) {
+        return false
+    }
+    if clot_engine.ResolveOutcome.backend(resolution)
+        != .Some(clot_engine.BackendKind.PowerUI)
+    {
+        return false
+    }
+    match clot_engine.ResolveOutcome.target(resolution) {
+        .Some(target) => {
+            let bit = powerui_rejected_target_bit(target.to_i32())
+            bit != 0u32 && (mask & bit) != 0u32
+        },
+        .None => false,
+    }
+}
+
 pub fn runtime_after_write(
     mut state: RuntimeState,
     write: PendingWrite,
     rc: i32,
 ) -> WriteResult {
+    if write.backend == clot_engine.BackendKind.PowerUI && rc == -5i32 {
+        let bit = powerui_rejected_target_bit(write.target)
+        if bit != 0u32 {
+            state.powerui_rejected_targets_mask =
+                state.powerui_rejected_targets_mask | bit
+        }
+    }
     if rc >= 0i32 {
         state.last_write = .Some(AppliedWrite {
             backend: write.backend_code,
@@ -2058,6 +3421,55 @@ pub fn runtime_after_write(
                     || write.backend == clot_engine.BackendKind.TahoeSMC
                 {
                     state.engine.active_discharge_backend = .Some(write.backend)
+                    // A newly confirmed discharge resets the single fail-safe
+                    // stop authorization for this confirmed obligation.
+                    state.failsafe_release_attempted = false
+                    // A confirmed replacement discharge supersedes any stale
+                    // deferred release transition queued for the old backend.
+                    state.pending_event = clot_engine.EngineEvent.None
+                    // macOS 26 Tahoe discharge also asserts the charge-inhibit
+                    // keys (CH0B/CH0C/CHTE) that release_discharge() does not
+                    // clear, and GoldenGate discharge sets bfE0=target without
+                    // release_discharge() resetting bfE0=0; track both for
+                    // cross-backend handoff.
+                    if write.backend == clot_engine.BackendKind.TahoeSMC {
+                        if state.caps.macos_major < 27u32 {
+                            state.tahoe_hold_active = true
+                        }
+                    } else {
+                        state.goldengate_hold_active = true
+                    }
+                }
+            },
+            .Hold { target: _, sailing_lower: _ } => {
+                if write.backend == clot_engine.BackendKind.GoldenGateSMC {
+                    state.goldengate_hold_active = true
+                } else if write.backend == clot_engine.BackendKind.TahoeSMC {
+                    state.tahoe_hold_active = true
+                }
+            },
+            .Charge { target } => {
+                if write.backend == clot_engine.BackendKind.GoldenGateSMC {
+                    // GoldenGate CHARGE programs bfD0=target and bfE0=sailing_lower
+                    // even though it does not assert bfF0. Any restrictive target
+                    // is a real hardware cap that must be cleared through INTENT_OFF
+                    // (bfD0=100, bfE0=0) before another backend takes over.
+                    if target < 100u8 || write.sailing_lower > 0i32 {
+                        state.goldengate_hold_active = true
+                    } else {
+                        state.goldengate_hold_active = false
+                    }
+                } else if write.backend == clot_engine.BackendKind.TahoeSMC {
+                    // Tahoe CHARGE writes CH0B/CH0C/CHTE=0 and clears its own
+                    // charge-inhibit hold obligation.
+                    state.tahoe_hold_active = false
+                }
+            },
+            .Off => {
+                if write.backend == clot_engine.BackendKind.GoldenGateSMC {
+                    state.goldengate_hold_active = false
+                } else if write.backend == clot_engine.BackendKind.TahoeSMC {
+                    state.tahoe_hold_active = false
                 }
             },
             _ => {},
@@ -2069,10 +3481,13 @@ pub fn runtime_after_write(
         state.last_write = .None
         state.last_write_ok = false
         state.engine.writes_suspended_uncertain = true
+        state.persist_recovery_marker = true
         // An uncertain SMC discharge attempt may have left the activation key
         // set on hardware. Keep a recovery obligation distinct from confirmed
         // ownership so a later AcknowledgeRecovery still forces verified
-        // release before any conflicting or retry write.
+        // release before any conflicting or retry write. Likewise remember any
+        // SMC hold or restrictive charge-limit constraint that may have been
+        // mutated before readback failed so a later backend handoff releases it.
         match write.intent {
             .Discharge { target: _ } => {
                 if write.backend == clot_engine.BackendKind.GoldenGateSMC
@@ -2081,14 +3496,109 @@ pub fn runtime_after_write(
                     state.engine.uncertain_discharge_backend = .Some(write.backend)
                     state.release_discharge_pending = true
                 }
+                if write.backend == clot_engine.BackendKind.TahoeSMC {
+                    if state.caps.macos_major < 27u32 {
+                        state.tahoe_hold_active = true
+                    }
+                } else if write.backend == clot_engine.BackendKind.GoldenGateSMC {
+                    state.goldengate_hold_active = true
+                }
+            },
+            .Hold { target: _, sailing_lower: _ } => {
+                if write.backend == clot_engine.BackendKind.GoldenGateSMC {
+                    state.goldengate_hold_active = true
+                } else if write.backend == clot_engine.BackendKind.TahoeSMC {
+                    state.tahoe_hold_active = true
+                }
+            },
+            .Charge { target } => {
+                if write.backend == clot_engine.BackendKind.GoldenGateSMC
+                    && (target < 100u8 || write.sailing_lower > 0i32)
+                {
+                    state.goldengate_hold_active = true
+                }
             },
             _ => {},
+        }
+        if !runtime_has_discharge_obligation(state) {
+            state.persist_recovery_marker_independent = true
         }
         state.pending_intent = .None
         state.pending_resolution = .None
         state.last_deferred = .Some(clot_engine.DeferredReason.UncertainWriteRecovery)
         WriteResult { ok: false, next: .None, rc }
     } else {
+        if state.edition == clot_engine.Edition.Basic
+            && write.backend == clot_engine.BackendKind.PowerUI
+            && write.intent is .Hold { target: _, sailing_lower: _ }
+        {
+            if rc == -5i32 {
+                match basic_powerui_floor_hold_target(
+                    write.target,
+                    state.powerui_rejected_targets_mask,
+                ) {
+                    .Some(safe_target) => {
+                        let hold_intent = clot_engine.ChargeIntent.Hold {
+                            target: .Some(safe_target.to_u8()),
+                            sailing_lower: .None,
+                        }
+                        state.last_write = .None
+                        state.last_write_ok = false
+                        return WriteResult {
+                            ok: false,
+                            next: .Some(PendingWrite {
+                                backend: clot_engine.BackendKind.PowerUI,
+                                backend_code: BACKEND_POWERUI,
+                                intent: hold_intent,
+                                intent_code: INTENT_HOLD,
+                                target: safe_target,
+                                sailing_lower: intent_sailing_lower(hold_intent),
+                                current_soc: write.current_soc,
+                            }),
+                            rc,
+                        }
+                    },
+                    .None => {},
+                }
+            }
+            if state.engine.manual_pause {
+                // Pause could not be enforced on Basic's only backend; never
+                // report or latch Pause/Resume while hardware keeps charging.
+                state.engine.manual_pause = false
+                if state.engine.mode == clot_engine.ChargeModeState.Pause {
+                    state.engine.mode = clot_engine.ChargeModeState.Idle
+                }
+                if state.last_mode == clot_engine.ChargeModeState.Pause {
+                    state.last_mode = clot_engine.ChargeModeState.Idle
+                }
+                let saved_limit = state.config.charge_limit.to_i32()
+                if saved_limit >= 80i32 && saved_limit <= 100i32 {
+                    let bit = powerui_rejected_target_bit(saved_limit)
+                    if (bit == 0u32
+                        || (state.powerui_rejected_targets_mask & bit) == 0u32)
+                        && write.target != saved_limit
+                    {
+                        state.last_write = .None
+                        state.last_write_ok = false
+                        return WriteResult {
+                            ok: false,
+                            next: .Some(PendingWrite {
+                                backend: clot_engine.BackendKind.PowerUI,
+                                backend_code: BACKEND_POWERUI,
+                                intent: clot_engine.ChargeIntent.Charge {
+                                    target: saved_limit.to_u8(),
+                                },
+                                intent_code: INTENT_CHARGE,
+                                target: saved_limit,
+                                sailing_lower: 0i32,
+                                current_soc: write.current_soc,
+                            }),
+                            rc,
+                        }
+                    }
+                }
+            }
+        }
         state.last_write = .None
         state.last_write_ok = false
         state.attempts = clot_engine.BackendAttemptTable.failing(state.attempts, write.backend)
@@ -2142,6 +3652,7 @@ pub fn runtime_after_write(
 }
 
 pub fn runtime_will_sleep(mut state: RuntimeState, apple_override: bool) -> StepResult {
+    state.sleeping = true
     if state.terminated {
         return StepResult {
             pending: .None,
@@ -2153,16 +3664,22 @@ pub fn runtime_will_sleep(mut state: RuntimeState, apple_override: bool) -> Step
     let obs = state.last_obs
     obs.apple_calibration_override = apple_override
     state.pending_event = clot_engine.EngineEvent.WillSleep
-    runtime_step(mut state, obs, invalid_clock())
+    runtime_step_core(mut state, obs, invalid_clock())
 }
 
 pub fn runtime_terminate(
     mut state: RuntimeState,
     apple_override: bool,
 ) -> Option<PendingWrite> {
+    state.terminated = true
+    if runtime_recovery_latched(state) {
+        // Quitting must never bypass an active recovery latch by restoring or
+        // writing a limit while writes are suspended.
+        state.pending_event = clot_engine.EngineEvent.None
+        return .None
+    }
     let obs = state.last_obs
     obs.apple_calibration_override = apple_override
-    state.terminated = true
     state.pending_event = clot_engine.EngineEvent.None
     // Retry every eligible backend once for the restored limit; the native
     // apply loop re-resolves through failures in exact order.
@@ -2354,7 +3871,7 @@ pub fn engine_telemetry(state: RuntimeState) -> EngineTelemetry {
         0i32
     }
     EngineTelemetry {
-        mode: mode_code_for(state.last_mode, state.last_deferred),
+        mode: runtime_mode_code(state),
         backend: backend_code(state.active_backend),
         macos_major: state.caps.macos_major.to_i32(),
         effective_limit: effective.to_i32(),
@@ -2388,6 +3905,7 @@ pub struct SettingsTelemetry {
     pub stop_on_sleep: i32,
     pub keep_awake: i32,
     pub led_mode: i32,
+    pub appearance: i32,
 }
 
 pub fn settings_telemetry(settings: clot_pro.ProSettings) -> SettingsTelemetry {
@@ -2407,6 +3925,7 @@ pub fn settings_telemetry(settings: clot_pro.ProSettings) -> SettingsTelemetry {
         stop_on_sleep: bool_i32(clamped.stop_charging_when_sleeping),
         keep_awake: bool_i32(clamped.keep_awake_until_limit),
         led_mode: led_mode_code(clamped.magsafe_led_mode),
+        appearance: clot_pro.appearance_code(clamped.appearance),
     }
 }
 
@@ -2430,6 +3949,7 @@ pub fn runtime_settings_telemetry(state: RuntimeState) -> SettingsTelemetry {
         stop_on_sleep: bool_i32(clamped.stop_charging_when_sleeping),
         keep_awake: bool_i32(clamped.keep_awake_until_limit),
         led_mode: led_mode_code(clamped.magsafe_led_mode),
+        appearance: clot_pro.appearance_code(clamped.appearance),
     }
 }
 
@@ -2491,6 +4011,7 @@ pub struct PreferencesV2Telemetry {
     pub notifications_enabled: bool,
     pub notify_mask: u8,
     pub notify_auth_status: i32,
+    pub appearance: i32,
 }
 
 @derive(Copy, Eq, Show)
@@ -2530,7 +4051,7 @@ priv fn history_metric_or_unknown(value: i32) -> i32 {
     }
 }
 
-pub fn runtime_record_sample(
+pub fn runtime_record_sample_event(
     mut state: RuntimeState,
     now_s: u64,
     soc: i32,
@@ -2538,8 +4059,8 @@ pub fn runtime_record_sample(
     system_mw: i32,
     temp_centi_c: i32,
     external_power: bool,
-) {
-    let mode = mode_code_for(state.last_mode, state.last_deferred)
+) -> bool {
+    let mode = runtime_mode_code(state)
     let sample = clot_pro.HistorySample {
         timestamp_s: now_s,
         soc,
@@ -2549,7 +4070,181 @@ pub fn runtime_record_sample(
         mode_code: mode,
         external_power,
     }
-    clot_pro.history_record(mut state.history, sample)
+    clot_pro.history_record_event(mut state.history, sample)
+}
+
+pub fn runtime_record_sample(
+    mut state: RuntimeState,
+    now_s: u64,
+    soc: i32,
+    battery_mw: i32,
+    system_mw: i32,
+    temp_centi_c: i32,
+    external_power: bool,
+) {
+    let _ = runtime_record_sample_event(
+        mut state,
+        now_s,
+        soc,
+        battery_mw,
+        system_mw,
+        temp_centi_c,
+        external_power,
+    )
+}
+
+pub fn runtime_set_history(mut state: RuntimeState, log: clot_pro.HistoryLog) {
+    state.history = log.clone()
+}
+
+pub fn runtime_history_encode(state: RuntimeState) -> Vec<u8> {
+    clot_pro.history_encode(state.history)
+}
+
+pub fn runtime_history_save_paused(state: RuntimeState) -> bool {
+    state.history_save_paused
+}
+
+pub fn runtime_history_should_save(state: RuntimeState) -> bool {
+    !state.history_save_paused
+}
+
+/// Pure history load decision shared by the native surface and offline tests.
+/// Only a positively missing entry (-20) starts clean with auto-save enabled.
+/// Any other read failure pauses saving; a present file whose codec decode
+/// fails is preserved untouched and also pauses saving until explicit Clear
+/// History resets the stored file through the storage bridge.
+pub fn runtime_load_history(
+    mut state: RuntimeState,
+    read_rc: i64,
+    bytes: [u8],
+    now_s: u64,
+) -> i32 {
+    if read_rc == RUNTIME_STORAGE_READ_MISSING {
+        return HISTORY_LOAD_OK
+    }
+    if read_rc < 0i64 {
+        runtime_pause_history_save(mut state)
+        return HISTORY_LOAD_UNREADABLE
+    }
+    match clot_pro.history_decode_pruned(bytes, now_s) {
+        .Some(log) => {
+            runtime_set_history(mut state, log)
+            HISTORY_LOAD_RESTORED
+        },
+        .None => {
+            runtime_pause_history_save(mut state)
+            HISTORY_LOAD_DAMAGED
+        },
+    }
+}
+
+pub fn runtime_pause_history_save(mut state: RuntimeState) {
+    state.history_save_paused = true
+}
+
+pub fn runtime_resume_history_save(mut state: RuntimeState) {
+    state.history_save_paused = false
+}
+
+/// Restart-surviving recovery initialization: a pending marker latches the
+/// uncertain-write suspension before any charging step runs so no write can be
+/// issued until the user explicitly acknowledges recovery. Authorization always
+/// stays false (observation-only) across this restore.
+pub fn runtime_restore_recovery_latch(mut state: RuntimeState) {
+    state.engine.control_authorized = false
+    state.engine.writes_suspended_uncertain = true
+    state.recovery_ack_required = true
+    // Observing an existing on-disk marker latches local suspension only. It
+    // never claims permission to republish recovery.pending after another
+    // process acknowledges and clears it.
+    state.persist_recovery_marker = false
+    state.persist_recovery_marker_independent = false
+    state.pending_event = clot_engine.EngineEvent.None
+    state.pending_intent = .None
+    state.pending_resolution = .None
+    state.last_write = .None
+    state.last_write_ok = false
+    state.last_deferred = .Some(clot_engine.DeferredReason.UncertainWriteRecovery)
+}
+
+/// The shared recovery.pending marker has been durably written by this
+/// process. Stop republishing it while keeping the local recovery suspension
+/// latch intact until explicit acknowledgment.
+pub fn runtime_note_recovery_marker_persisted(mut state: RuntimeState) {
+    state.persist_recovery_marker = false
+    state.persist_recovery_marker_independent = false
+    state.sync_recovery_marker = false
+}
+
+/// The shared recovery.pending marker was recreated on disk after a failed
+/// post-unlink parent fsync, but its durability sync did not verify. Stop
+/// republishing it (never call recovery_mark(), which would validate the
+/// existing marker) and keep the recovery suspension latch while the surface
+/// retries durability through clot_pro_recovery_sync_observed().
+pub fn runtime_note_recovery_marker_unsynced(mut state: RuntimeState) {
+    state.persist_recovery_marker = false
+    state.persist_recovery_marker_independent = false
+    state.sync_recovery_marker = true
+    state.engine.writes_suspended_uncertain = true
+}
+
+/// The restored recovery.pending marker is now durably synced. Keep the
+/// recovery suspension latch until explicit acknowledgment.
+pub fn runtime_note_recovery_marker_synced(mut state: RuntimeState) {
+    state.sync_recovery_marker = false
+}
+
+/// Restart-surviving Pro discharge obligation restore. The conservative
+/// uncertain backend is chosen from probed capabilities so a later verified
+/// edition_release_discharge() is still required before any conflicting write.
+pub fn runtime_restore_discharge_obligation(mut state: RuntimeState) {
+    if state.edition != clot_engine.Edition.Pro {
+        return
+    }
+    state.release_discharge_pending = true
+    state.engine.active_discharge_backend = .None
+    let backend = if state.caps.goldengate_available {
+        clot_engine.BackendKind.GoldenGateSMC
+    } else if state.caps.tahoe_available {
+        clot_engine.BackendKind.TahoeSMC
+    } else {
+        clot_engine.BackendKind.GoldenGateSMC
+    }
+    state.engine.uncertain_discharge_backend = .Some(backend)
+    runtime_restore_recovery_latch(mut state)
+}
+
+/// Acknowledgment-time adoption of an abandoned Pro discharge obligation.
+/// The surface already atomically acquired exclusive .discharge.lock
+/// ownership, so this sets only the conservative release obligation and
+/// uncertain backend without re-latching recovery suspension, authorizing
+/// control or emitting any write. The next explicit authorization must run
+/// verified discharge release before any ordinary write.
+pub fn runtime_adopt_discharge_obligation(mut state: RuntimeState) {
+    if state.edition != clot_engine.Edition.Pro {
+        return
+    }
+    state.release_discharge_pending = true
+    state.engine.active_discharge_backend = .None
+    let backend = if state.caps.goldengate_available {
+        clot_engine.BackendKind.GoldenGateSMC
+    } else if state.caps.tahoe_available {
+        clot_engine.BackendKind.TahoeSMC
+    } else {
+        clot_engine.BackendKind.GoldenGateSMC
+    }
+    state.engine.uncertain_discharge_backend = .Some(backend)
+}
+
+/// Fail-closed recovery acknowledgment: only applies AcknowledgeRecovery when
+/// clearing the persisted marker succeeded. Returns true when applied. The
+/// action never authorizes control and never emits a write; it clears only the
+/// recovery suspension latches and returns to observation-only mode.
+pub fn runtime_acknowledge_recovery(mut state: RuntimeState, cleared: bool) -> bool {
+    if !cleared { return false }
+    runtime_apply_action(mut state, UiAction.AcknowledgeRecovery, 0u64)
+    true
 }
 
 pub fn runtime_history_summary_telemetry(
@@ -2569,7 +4264,7 @@ pub fn runtime_history_summary_telemetry(
     } else {
         telemetry_effective_limit(state).to_i32()
     }
-    let mode = mode_code_for(state.last_mode, state.last_deferred)
+    let mode = runtime_mode_code(state)
     let flow = clot_pro.compute_power_flow(
         soc,
         target_limit,
@@ -2623,14 +4318,29 @@ pub fn runtime_menubar_show_icon(state: RuntimeState) -> bool {
     state.settings.menubar_style != clot_pro.ProMenubarStyle.PercentOnly
 }
 
+/// Adaptive live refresh uses the 5s cadence while the popover is open or the
+/// menu bar title itself displays live watts/temperature.
+pub fn runtime_needs_fast_telemetry(state: RuntimeState) -> bool {
+    if state.sleeping {
+        return false
+    }
+    state.popover_open
+        || state.settings.menubar_style == clot_pro.ProMenubarStyle.IconPercentWatts
+        || state.settings.menubar_style == clot_pro.ProMenubarStyle.IconPercentTemp
+}
+
 pub fn runtime_preferences_v2_telemetry(state: RuntimeState) -> PreferencesV2Telemetry {
     PreferencesV2Telemetry {
         launch_at_login: state.settings.launch_at_login,
         login_item_status: state.login_item_status,
         menubar_style_code: clot_pro.menubar_style_code(state.settings.menubar_style),
         notifications_enabled: state.settings.notifications_enabled,
-        notify_mask: state.settings.notify_mask,
+        notify_mask: clot_pro.notify_mask_for_edition(
+            state.settings.notify_mask,
+            state.edition == clot_engine.Edition.Pro,
+        ),
         notify_auth_status: state.notify_auth_status,
+        appearance: clot_pro.appearance_code(state.settings.appearance),
     }
 }
 
@@ -2674,13 +4384,11 @@ priv fn mode_display_for(state: RuntimeState) -> clot_pro.ProModeDisplay {
     {
         return clot_pro.ProModeDisplay.DeferredAppleCalibration
     }
+    if runtime_recovery_latched(state) {
+        return clot_pro.ProModeDisplay.Suspended
+    }
     if !state.engine.control_authorized {
         return clot_pro.ProModeDisplay.Observing
-    }
-    if state.engine.writes_suspended_uncertain
-        || state.engine.mismatch_storm_suspended
-    {
-        return clot_pro.ProModeDisplay.Suspended
     }
     match state.last_deferred {
         .Some(clot_engine.DeferredReason.AwaitingAuthorization) => {
@@ -2710,7 +4418,56 @@ pub fn runtime_evaluate_notification(
     soc: i32,
     temp_centi_c: i32,
 ) {
+    runtime_evaluate_notification_with_power_state(
+        mut state,
+        soc,
+        temp_centi_c,
+        state.last_obs.charging,
+        state.last_obs.power_known,
+        state.last_obs.external_power,
+        state.last_obs.power_known,
+        state.last_stale,
+    )
+}
+
+/// Evaluates both the engine transition notifications and the everyday
+/// battery/limit/temperature alerts from one explicit observation.
+/// Stale readings suspend everyday alerts without clearing their arming state.
+pub fn runtime_evaluate_notification_with_reading(
+    mut state: RuntimeState,
+    soc: i32,
+    temp_centi_c: i32,
+    charging: bool,
+    external_power: bool,
+    stale: bool,
+) {
+    runtime_evaluate_notification_with_power_state(
+        mut state,
+        soc,
+        temp_centi_c,
+        charging,
+        true,
+        external_power,
+        true,
+        stale,
+    )
+}
+
+/// Evaluates notifications from an explicit observation while preserving
+/// whether the power source and charging state were actually known. Unknown
+/// readings suspend only the alerts and hysteresis that depend on them.
+pub fn runtime_evaluate_notification_with_power_state(
+    mut state: RuntimeState,
+    soc: i32,
+    temp_centi_c: i32,
+    charging: bool,
+    charging_known: bool,
+    external_power: bool,
+    power_known: bool,
+    stale: bool,
+) {
     let next_mode = mode_display_for(state)
+    let is_pro = state.edition == clot_engine.Edition.Pro
     let next_uncertain = state.engine.writes_suspended_uncertain
     let next_storm = state.engine.mismatch_storm_suspended
     let current_target = if state.last_mode == clot_engine.ChargeModeState.Discharging {
@@ -2718,95 +4475,168 @@ pub fn runtime_evaluate_notification(
     } else {
         0i32
     }
-    if !state.notify_baseline_ready {
+    let existing = if !state.notify_baseline_ready {
         state.prev_notify_mode = next_mode
         state.prev_uncertain_suspended = next_uncertain
         state.prev_storm_suspended = next_storm
         state.prev_discharge_target = current_target
         state.prev_heat_start_s = state.engine.heat_start_s
         state.notify_baseline_ready = true
-        return
+        clot_pro.notification_none()
+    } else {
+        let heat_hold_write = match state.last_write {
+            .Some(write) => write.intent == INTENT_HOLD,
+            .None => false,
+        }
+        let heat_paused_charging = is_pro
+            && state.last_mode == clot_engine.ChargeModeState.HeatProtect
+            && state.last_write_ok
+            && state.active_quality == clot_engine.EnforcementQuality.BackendReadback
+            && heat_hold_write
+        let heat_hysteresis_complete = match state.prev_heat_start_s {
+            .Some(start_s) => state.last_now_s >= start_s
+                && state.last_now_s - start_s >= state.settings.heat_hysteresis_s,
+            .None => false,
+        }
+        let heat_cooled_and_resumed = state.prev_notify_mode
+                == clot_pro.ProModeDisplay.HeatProtect
+            && next_mode != clot_pro.ProModeDisplay.HeatProtect
+            && state.last_mode != clot_engine.ChargeModeState.HeatProtect
+            && state.engine.heat_start_s.is_none()
+            && state.last_deferred.is_none()
+            && (!is_pro || state.last_write_ok)
+            && state.last_obs.external_power
+            && state.settings.heat_protect_enabled
+            && soc >= RUNTIME_HEAT_MIN_SOC
+            && temp_centi_c != clot_pro.HISTORY_UNKNOWN
+            && temp_centi_c < state.settings.heat_max_temp_c.to_i32() * 100i32
+            && heat_hysteresis_complete
+        let calibration_completed = state.engine.calibration.step
+            == clot_engine.CalibrationStep.Complete
+        let calibration_aborted = state.engine.calibration.step
+            == clot_engine.CalibrationStep.Aborted
+        let discharge_reached_target = state.prev_notify_mode
+                == clot_pro.ProModeDisplay.Discharging
+            && next_mode != clot_pro.ProModeDisplay.Discharging
+            && !state.discharge_cancelled_explicitly
+            && state.last_obs.external_power
+            && state.prev_discharge_target > 0i32
+            && soc >= 0i32
+            && soc <= state.prev_discharge_target
+        let detected = clot_pro.detect_notification_transition(
+            clot_pro.NotificationTransitionInput {
+                notifications_enabled: state.settings.notifications_enabled,
+                notify_mask: clot_pro.notify_mask_for_edition(
+                    state.settings.notify_mask,
+                    is_pro,
+                ),
+                is_pro,
+                prev_mode: state.prev_notify_mode,
+                next_mode,
+                prev_uncertain_suspended: state.prev_uncertain_suspended,
+                next_uncertain_suspended: next_uncertain,
+                prev_storm_suspended: state.prev_storm_suspended,
+                next_storm_suspended: next_storm,
+                heat_paused_charging,
+                heat_cooled_and_resumed,
+                calibration_completed,
+                calibration_aborted,
+                discharge_reached_target,
+                prior_discharge_target: state.prev_discharge_target,
+                soc,
+                temp_centi_c,
+            },
+        )
+        // Keep the HeatProtect edge alive across deferrals (such as Apple
+        // calibration override) only once HeatProtect was already established.
+        let heat_established = state.prev_notify_mode
+                == clot_pro.ProModeDisplay.HeatProtect
+            || next_mode == clot_pro.ProModeDisplay.HeatProtect
+        state.prev_notify_mode = if state.last_mode
+                == clot_engine.ChargeModeState.HeatProtect
+            && heat_established
+        {
+            clot_pro.ProModeDisplay.HeatProtect
+        } else {
+            next_mode
+        }
+        state.prev_uncertain_suspended = next_uncertain
+        state.prev_storm_suspended = next_storm
+        state.prev_discharge_target = current_target
+        state.prev_heat_start_s = state.engine.heat_start_s
+        detected
     }
-    let is_pro = state.edition == clot_engine.Edition.Pro
-    let heat_hold_write = match state.last_write {
-        .Some(write) => write.intent == INTENT_HOLD,
-        .None => false,
+
+    let effective_raw = telemetry_effective_limit(state).to_i32()
+    let effective_limit = if effective_raw > 0i32 && effective_raw <= 100i32 {
+        effective_raw.to_u8()
+    } else {
+        state.settings.charge_limit
     }
-    let heat_paused_charging = is_pro
-        && state.last_mode == clot_engine.ChargeModeState.HeatProtect
-        && state.last_write_ok
-        && state.active_quality == clot_engine.EnforcementQuality.BackendReadback
-        && heat_hold_write
-    let heat_hysteresis_complete = match state.prev_heat_start_s {
-        .Some(start_s) => state.last_now_s >= start_s
-            && state.last_now_s - start_s >= state.settings.heat_hysteresis_s,
-        .None => false,
+    let heat_protect_notified = existing.kind
+        == clot_pro.ProNotificationKind.HeatProtectActive
+    let heat_protect_active = state.last_mode
+            == clot_engine.ChargeModeState.HeatProtect
+        || next_mode == clot_pro.ProModeDisplay.HeatProtect
+        || heat_protect_notified
+    let effective_mask = clot_pro.notify_mask_for_edition(
+        state.settings.notify_mask,
+        is_pro,
+    )
+    let heat_hold_eligible = if soc >= 0i32 && soc <= 100i32 {
+        let hold_outcome = clot_engine.resolve_intent(
+            state.edition,
+            state.caps,
+            state.last_obs,
+            clot_engine.ChargeIntent.Hold {
+                target: .Some(soc.to_u8()),
+                sailing_lower: .None,
+            },
+            clot_engine.BackendAttemptTable.succeed_all(),
+        )
+        clot_engine.ResolveOutcome.is_resolved(hold_outcome)
+    } else {
+        false
     }
-    let heat_cooled_and_resumed = state.prev_notify_mode
-            == clot_pro.ProModeDisplay.HeatProtect
-        && next_mode != clot_pro.ProModeDisplay.HeatProtect
-        && state.last_mode != clot_engine.ChargeModeState.HeatProtect
-        && state.engine.heat_start_s.is_none()
-        && state.last_deferred.is_none()
-        && (!is_pro || state.last_write_ok)
-        && state.last_obs.external_power
+    let heat_protect_can_notify = is_pro
         && state.settings.heat_protect_enabled
+        && clot_pro.notify_mask_has(effective_mask, clot_pro.PRO_NOTIFY_HEAT)
+        && state.engine.control_authorized
+        && !runtime_recovery_latched(state)
+        && !state.last_obs.apple_calibration_override
         && soc >= RUNTIME_HEAT_MIN_SOC
-        && temp_centi_c != clot_pro.HISTORY_UNKNOWN
-        && temp_centi_c < state.settings.heat_max_temp_c.to_i32() * 100i32
-        && heat_hysteresis_complete
-    let calibration_completed = state.engine.calibration.step
-        == clot_engine.CalibrationStep.Complete
-    let calibration_aborted = state.engine.calibration.step
-        == clot_engine.CalibrationStep.Aborted
-    let discharge_reached_target = state.prev_notify_mode
-            == clot_pro.ProModeDisplay.Discharging
-        && next_mode != clot_pro.ProModeDisplay.Discharging
-        && !state.discharge_cancelled_explicitly
-        && state.last_obs.external_power
-        && state.prev_discharge_target > 0i32
-        && soc >= 0i32
-        && soc <= state.prev_discharge_target
-    let payload = clot_pro.detect_notification_transition(
-        clot_pro.NotificationTransitionInput {
+        && heat_hold_eligible
+    let everyday = clot_pro.evaluate_everyday_alerts(
+        state.alert_state,
+        clot_pro.EverydayAlertInput {
             notifications_enabled: state.settings.notifications_enabled,
-            notify_mask: state.settings.notify_mask,
+            notify_mask: effective_mask,
             is_pro,
-            prev_mode: state.prev_notify_mode,
-            next_mode,
-            prev_uncertain_suspended: state.prev_uncertain_suspended,
-            next_uncertain_suspended: next_uncertain,
-            prev_storm_suspended: state.prev_storm_suspended,
-            next_storm_suspended: next_storm,
-            heat_paused_charging,
-            heat_cooled_and_resumed,
-            calibration_completed,
-            calibration_aborted,
-            discharge_reached_target,
-            prior_discharge_target: state.prev_discharge_target,
             soc,
+            charging,
+            charging_known,
+            external_power,
+            power_known,
+            stale,
             temp_centi_c,
+            effective_limit,
+            low_battery_threshold: state.settings.low_battery_threshold,
+            high_temp_alert_c: state.settings.high_temp_alert_c,
+            heat_protect_enabled: state.settings.heat_protect_enabled,
+            heat_max_temp_c: state.settings.heat_max_temp_c,
+            heat_protect_notified,
+            heat_protect_active,
+            heat_protect_can_notify,
         },
     )
-    // Keep the HeatProtect edge alive across deferrals (such as Apple
-    // calibration override) only once HeatProtect was already established.
-    let heat_established = state.prev_notify_mode
-            == clot_pro.ProModeDisplay.HeatProtect
-        || next_mode == clot_pro.ProModeDisplay.HeatProtect
-    state.prev_notify_mode = if state.last_mode
-            == clot_engine.ChargeModeState.HeatProtect
-        && heat_established
-    {
-        clot_pro.ProModeDisplay.HeatProtect
+    state.alert_state = everyday.state
+    let selected = if existing.kind != clot_pro.ProNotificationKind.None {
+        existing
     } else {
-        next_mode
+        everyday.payload
     }
-    state.prev_uncertain_suspended = next_uncertain
-    state.prev_storm_suspended = next_storm
-    state.prev_discharge_target = current_target
-    state.prev_heat_start_s = state.engine.heat_start_s
-    if payload.kind != clot_pro.ProNotificationKind.None {
-        state.pending_notification = .Some(payload)
+    if selected.kind != clot_pro.ProNotificationKind.None {
+        state.pending_notification = .Some(selected)
     }
 }
 

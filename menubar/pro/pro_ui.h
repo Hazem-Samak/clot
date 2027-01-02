@@ -3,6 +3,10 @@
 
 #include <stdint.h>
 
+#ifndef CLOT_PRO
+#define CLOT_PRO 1
+#endif
+
 // Action codes delivered to Blood via clot_pro_ui_action_fn(action, a, b, c)
 enum {
     CLOT_UI_ACTION_SET_LIMIT = 1,          // a = limit (20..100)
@@ -31,6 +35,9 @@ enum {
     CLOT_UI_ACTION_SET_NOTIFICATIONS = 25,   // a = enabled (0/1), b = mask (0..15)
     CLOT_UI_ACTION_EXPORT_HISTORY_CSV = 26,  // no args
     CLOT_UI_ACTION_CLEAR_HISTORY = 27,       // no args
+    CLOT_UI_ACTION_SET_ALERT_THRESHOLDS = 28, // a = low_battery_threshold (10..40, step 5), b = high_temp_alert_c (30..45)
+    CLOT_UI_ACTION_POPOVER_VISIBILITY = 29,   // a = 1 opened, 0 closed
+    CLOT_UI_ACTION_SET_APPEARANCE = 30,       // a = 0(system), 1(light), 2(dark)
 };
 
 // Mode codes (matching ChargeModeState)
@@ -81,6 +88,16 @@ enum {
     CLOT_UI_NOTIFY_CALIBRATION = 2,
     CLOT_UI_NOTIFY_DISCHARGE = 4,
     CLOT_UI_NOTIFY_RECOVERY = 8,
+    CLOT_UI_NOTIFY_LOW_BATTERY = 16,
+    CLOT_UI_NOTIFY_LIMIT_REACHED = 32,
+    CLOT_UI_NOTIFY_HIGH_TEMP = 64,
+};
+
+// Appearance override codes.
+enum {
+    CLOT_UI_APPEARANCE_SYSTEM = 0,
+    CLOT_UI_APPEARANCE_LIGHT = 1,
+    CLOT_UI_APPEARANCE_DARK = 2,
 };
 
 // Charge-state values delivered to the presentation layer. Discharging and
@@ -92,6 +109,15 @@ enum {
     CLOT_UI_CHARGE_DISCHARGING = -1,
     CLOT_UI_CHARGE_NOT_CHARGING = 0,
     CLOT_UI_CHARGE_CHARGING = 1,
+};
+
+// Power-source values delivered to the presentation layer. Unknown stays
+// distinct from the affirmative battery state so it is never displayed or
+// recorded as if the Mac were on battery power.
+enum {
+    CLOT_UI_POWER_UNKNOWN = -1,
+    CLOT_UI_POWER_BATTERY = 0,
+    CLOT_UI_POWER_AC = 1,
 };
 
 // ETA display kinds.
@@ -107,6 +133,8 @@ enum {
 enum {
     CLOT_UI_FEEDBACK_LOGIN_ITEM = 1,
     CLOT_UI_FEEDBACK_EXPORT_CSV = 2,
+    CLOT_UI_FEEDBACK_HISTORY_SAVE = 3,
+    CLOT_UI_FEEDBACK_RECOVERY = 4,
 };
 
 // Maximum number of points accepted by clot_pro_ui_update_history_series.
@@ -129,6 +157,13 @@ void clot_pro_ui_open_settings(int32_t tab_index);
 void clot_pro_ui_update_telemetry(int32_t soc, int32_t charging, int32_t external_power,
                                   int32_t stale, int32_t temp_centi_c, int32_t battery_mw,
                                   int32_t system_mw, int32_t health_pct, int32_t cycles);
+
+// Companion telemetry details: rated adapter watts (1..1000 or -1), Full and
+// Design capacity mAh (1..1000000 or -1), and approximate hardware percentage
+// (0..100 or -1). Invalid values are rejected fail-closed. The hardware
+// percentage is read-only display data and is never persisted.
+void clot_pro_ui_update_telemetry_details(int32_t adapter_rated_w, int32_t full_mah,
+                                          int32_t design_mah, int32_t hardware_soc);
 
 void clot_pro_ui_update_engine(int32_t mode, int32_t backend, int32_t macos_major,
                                int32_t effective_limit, int32_t slider_min, int32_t slider_max,
@@ -161,6 +196,8 @@ void clot_pro_ui_update_caps(int32_t powerui, int32_t goldengate, int32_t tahoe,
 void clot_pro_ui_update_preferences_v2(int32_t launch_at_login, int32_t login_status,
                                        int32_t menubar_style, int32_t notifications_enabled,
                                        int32_t notify_mask, int32_t notify_auth_status);
+void clot_pro_ui_update_appearance(int32_t appearance_mode);
+void clot_pro_ui_update_alert_thresholds(int32_t low_battery_pct, int32_t high_temp_c);
 void clot_pro_ui_update_history_summary(int32_t sample_count, int32_t min_soc,
                                         int32_t max_soc, int32_t avg_soc,
                                         int32_t peak_temp_centi_c, int32_t avg_system_mw,
@@ -174,12 +211,19 @@ void clot_pro_ui_update_history_series(int32_t count, const int32_t *soc_points,
                                        const int32_t *temp_centi_points);
 
 // Displays concise inline feedback near the Launch at Login switch or the
-// Export CSV button. Success uses secondary text and failure uses alert text.
+// History tab inline status line. Success uses secondary text and failure uses
+// alert text. History persistence warnings take visual precedence over CSV
+// export success/cancellation feedback until CLOT_UI_FEEDBACK_HISTORY_SAVE is
+// updated with ok == 1. CLOT_UI_FEEDBACK_RECOVERY displays the failure message
+// in the suspended-mode control banner (wrapping as needed) and clears it when
+// ok != 0, the message is empty, or the UI leaves suspended mode.
 void clot_pro_ui_set_service_feedback(int32_t kind, int32_t ok, const char *message);
 
+#if CLOT_PRO
 // Marks whether the active helper is a legacy local LaunchDaemon rather than
 // a bundle SMAppService registration. Refreshes the Hardware helper card.
 void clot_pro_ui_set_helper_legacy(int32_t is_legacy);
+#endif
 
 // Lightweight NSUserDefaults integer persistence helpers for Blood runtime.
 int32_t clot_pro_defaults_get_int(const char *key, int32_t fallback);

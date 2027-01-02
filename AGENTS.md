@@ -26,7 +26,7 @@ native macOS integration and user control.
 ## Milestone work
 
 - Before planning, delegating or resuming a version request, read
-  [Preview milestones](docs/roadmap.md#preview-milestones). Name the
+  [Release milestones](docs/roadmap.md#release-milestones). Name the
   requested outcome and the end-to-end check that would demonstrate it.
   Preserve both in worker assignments and handoffs. Resolve missing or
   conflicting scope with the user before assigning a new meaning to a version.
@@ -34,7 +34,7 @@ native macOS integration and user control.
   advancing or reporting completion. Record evidence or name the missing
   behavior and continue any unblocked work toward it. Report supporting
   changes separately. Use the [acceptance rules](docs/roadmap.md#accepting-a-milestone)
-  for version changes; run `python3 packaging/check-preview.py`.
+  for version changes.
 
 ## Technology
 
@@ -48,21 +48,21 @@ native macOS integration and user control.
 
 ## Application architecture
 
-Clot maintains two application targets:
+Clot maintains two open-source application editions:
 
-- Clot Monitor: lightweight, read-only battery monitoring.
-- Clot Preview: feature-rich development and charging management.
+- Clot Basic: unprivileged, zero-helper battery management.
+- Clot Pro: full charging management with an opt-in `ClotProHelper` daemon.
 
-Keep the standard monitor independent from experimental controls.
-Develop advanced capabilities in Preview through isolated,
-testable components.
+Preserve the compile-time Basic/Pro security boundary: `ClotBasic.app` must
+contain zero helper, daemon, SMC or root symbols. Develop advanced controls
+in isolated, testable components and keep the shared Blood core pure.
 
 Project map:
 
 - Root: one-shot CLI and shared battery reader.
 - menubar/: application lifecycle and presentation.
-- menubar/popover/: Preview features and interface.
-- menubar/experimental/: isolated charging components.
+- menubar/pro/: Basic/Pro edition split, runtime bridge, UI and models.
+- pro/: pure engine, helper and bridges.
 - controller/: diagnostic and controller development.
 - policy/: synthetic charging policy models.
 - smc/: isolated hardware diagnostics.

@@ -183,7 +183,7 @@ pub fn mode_detail(
     }
     let backend_text = backend_badge_name(backend)
     if mismatch_storm {
-        return "${base} Backend: ${backend_text}. Readback mismatch storm: writes are paused until readings agree."
+        return "${base} Backend: ${backend_text}. Readback mismatch storm: writes stay paused until you review settings and resume control."
     }
     if limit_clamped {
         return "${base} Backend: ${backend_text}. The requested limit was clamped to the supported range."
@@ -195,7 +195,7 @@ pub fn mode_detail(
 /// stopped issuing writes so hardware divergence is never hidden.
 pub fn mismatch_storm_banner(backend: ProBackendBadge) -> str {
     let backend_text = backend_badge_name(backend)
-    "Readback mismatch storm: hardware readings and the requested setting keep diverging on ${backend_text}. Clot stopped issuing writes until readings agree."
+    "Readback mismatch storm: hardware readings and the requested setting keep diverging on ${backend_text}. Clot stopped issuing writes until you review settings and resume control."
 }
 
 /// Whether a Top Up can start from the current state. An already active Top Up
@@ -326,6 +326,9 @@ pub enum ProNotificationKind {
     DischargeReached,
     RecoveryRequired,
     MismatchStorm,
+    LowBattery,
+    LimitReached,
+    HighTempWarning,
 }
 
 /// One notification candidate produced from a state transition.
@@ -337,7 +340,7 @@ pub struct ProNotificationPayload {
     pub body: str,
 }
 
-priv fn notification_none() -> ProNotificationPayload {
+pub fn notification_none() -> ProNotificationPayload {
     ProNotificationPayload {
         kind: ProNotificationKind.None,
         identifier: "",
@@ -394,7 +397,7 @@ pub fn detect_notification_transition(
     if !input.notifications_enabled {
         return notification_none()
     }
-    let mask = notify_mask_clamp(input.notify_mask)
+    let mask = notify_mask_for_edition(input.notify_mask, input.is_pro)
 
     if !input.prev_uncertain_suspended
         && input.next_uncertain_suspended
@@ -492,6 +495,451 @@ pub fn detect_notification_transition(
         }
     }
     notification_none()
+}
+
+/// One observation for the everyday battery, limit and temperature alerts.
+@derive(Copy, Eq, Show)
+pub struct EverydayAlertInput {
+    pub notifications_enabled: bool,
+    pub notify_mask: u8,
+    pub is_pro: bool,
+    pub soc: i32,
+    pub charging: bool,
+    pub charging_known: bool,
+    pub external_power: bool,
+    pub power_known: bool,
+    pub stale: bool,
+    pub temp_centi_c: i32,
+    pub effective_limit: u8,
+    pub low_battery_threshold: u8,
+    pub high_temp_alert_c: u8,
+    pub heat_protect_enabled: bool,
+    pub heat_max_temp_c: u8,
+    pub heat_protect_notified: bool,
+    pub heat_protect_active: bool,
+    pub heat_protect_can_notify: bool,
+}
+
+/// Hysteresis latches for the everyday alerts. Stale readings suspend
+/// evaluation without clearing any of these fields.
+@derive(Copy, Eq, Show)
+pub struct EverydayAlertState {
+    pub initialized: bool,
+    pub low_armed: bool,
+    pub limit_armed: bool,
+    pub high_temp_armed: bool,
+    pub heat_episode_active: bool,
+    pub last_effective_limit: u8,
+}
+
+@derive(Eq, Show)
+pub struct EverydayAlertResult {
+    pub state: EverydayAlertState,
+    pub payload: ProNotificationPayload,
+}
+
+pub fn everyday_alert_default() -> EverydayAlertState {
+    EverydayAlertState {
+        initialized: false,
+        low_armed: false,
+        limit_armed: false,
+        high_temp_armed: true,
+        heat_episode_active: false,
+        last_effective_limit: 0u8,
+    }
+}
+
+priv fn everyday_alert_low(state: EverydayAlertState, input: EverydayAlertInput, soc: i64) -> EverydayAlertState {
+    let next = state
+    let threshold = input.low_battery_threshold.to_i64()
+    if input.external_power || soc >= threshold + 5i64 {
+        next.low_armed = true
+        return next
+    }
+    let discharging = !input.external_power && !input.charging
+    if next.low_armed && discharging && soc <= threshold {
+        next.low_armed = false
+    }
+    next
+}
+
+priv fn everyday_alert_limit(
+    state: EverydayAlertState,
+    input: EverydayAlertInput,
+    soc: i64,
+) -> (EverydayAlertState, bool) {
+    let next = state
+    let limit = input.effective_limit
+    let fired = false
+    if limit > next.last_effective_limit {
+        next.limit_armed = true
+    }
+    next.last_effective_limit = limit
+    if !input.external_power {
+        next.limit_armed = true
+    } else if limit > 0u8 {
+        let limit_i64 = limit.to_i64()
+        if soc <= limit_i64 - 3i64 {
+            next.limit_armed = true
+        } else if next.limit_armed && soc >= limit_i64 {
+            next.limit_armed = false
+            fired = true
+        }
+    }
+    (next, fired)
+}
+
+priv fn everyday_alert_temp(
+    state: EverydayAlertState,
+    input: EverydayAlertInput,
+) -> (EverydayAlertState, bool) {
+    let next = state
+    let fired = false
+    if !input.power_known {
+        // Unknown external power must never rearm, clear the heat episode or
+        // fire based on a guessed power state.
+        return (next, fired)
+    }
+    if !input.external_power {
+        next.high_temp_armed = true
+        next.heat_episode_active = false
+        return (next, fired)
+    }
+    let pro_heat = input.is_pro && input.heat_protect_enabled
+    let heat_protect_owns_banner = pro_heat
+        && (input.heat_protect_notified || input.heat_protect_active)
+        && (input.heat_protect_can_notify
+            || input.heat_protect_notified
+            || next.heat_episode_active)
+    if input.heat_protect_notified {
+        // HeatProtect actually owns the episode now. Keep the everyday
+        // high-temperature warning disarmed for the whole episode.
+        next.high_temp_armed = false
+        next.heat_episode_active = true
+        return (next, fired)
+    }
+    if heat_protect_owns_banner {
+        // A Pro HeatProtect episode owns the thermal banner. Keep the
+        // everyday high-temperature warning disarmed for the whole episode.
+        next.high_temp_armed = false
+        next.heat_episode_active = true
+        return (next, fired)
+    }
+    if !input.charging_known {
+        // Plugged in with unknown charging state: never treat it as stopped
+        // charging, never rearm/clear the episode and never fire.
+        return (next, fired)
+    }
+    if !input.charging {
+        next.high_temp_armed = true
+        next.heat_episode_active = false
+        return (next, fired)
+    }
+    if input.temp_centi_c < -4000i32 || input.temp_centi_c > 10000i32 {
+        // Missing/invalid temperature never fires and never rearms.
+        return (next, fired)
+    }
+    let temp = input.temp_centi_c.to_i64()
+    let threshold_centi = input.high_temp_alert_c.to_i64() * 100i64
+    let rearm_centi = (input.high_temp_alert_c.to_i64() - 2i64) * 100i64
+    if temp <= rearm_centi {
+        next.high_temp_armed = true
+        next.heat_episode_active = false
+    }
+    if next.heat_episode_active {
+        return (next, fired)
+    }
+    let yield_to_heat_protect = input.heat_protect_can_notify
+        && temp >= input.heat_max_temp_c.to_i64() * 100i64
+    if next.high_temp_armed && temp >= threshold_centi {
+        if yield_to_heat_protect {
+            // At or above Pro's active HeatProtect threshold the enforcement
+            // banner may become the single episode banner, so the everyday
+            // warning yields without firing. Keep it armed while merely
+            // deferring: if HeatProtect never actually takes ownership (for
+            // example an Apple calibration override on the next reconcile),
+            // the enabled high-temperature warning must still fire.
+            return (next, fired)
+        }
+        next.high_temp_armed = false
+        if !input.heat_protect_notified && !next.heat_episode_active {
+            fired = true
+        }
+    }
+    (next, fired)
+}
+
+/// Evaluates the three everyday alerts from one valid observation. The first
+/// non-stale observation only establishes the baseline. Stale or invalid SOC
+/// readings leave all arming state untouched. Threshold crossings consume their
+/// latch even when notifications are disabled or masked, preventing replay.
+pub fn evaluate_everyday_alerts(
+    state: EverydayAlertState,
+    input: EverydayAlertInput,
+) -> EverydayAlertResult {
+    if input.stale || input.soc < 0i32 || input.soc > 100i32 {
+        return EverydayAlertResult {
+            state,
+            payload: notification_none(),
+        }
+    }
+    let next = state
+    let soc = input.soc.to_i64()
+    if !next.initialized {
+        if !input.power_known || !input.charging_known {
+            // Wait for the first complete power/charging observation before
+            // establishing the alert baseline.
+            return EverydayAlertResult {
+                state,
+                payload: notification_none(),
+            }
+        }
+        next.initialized = true
+        next.low_armed = input.external_power || soc > input.low_battery_threshold.to_i64()
+        next.limit_armed = !(input.external_power
+            && input.effective_limit > 0u8
+            && soc >= input.effective_limit.to_i64())
+        let baseline_heat = input.is_pro
+            && input.heat_protect_enabled
+            && input.heat_protect_active
+            && input.heat_protect_can_notify
+        next.high_temp_armed = !baseline_heat
+        next.heat_episode_active = baseline_heat
+        next.last_effective_limit = input.effective_limit
+        return EverydayAlertResult {
+            state: next,
+            payload: notification_none(),
+        }
+    }
+
+    let fire_low = false
+    if input.power_known && input.charging_known {
+        fire_low = next.low_armed
+            && !input.external_power
+            && !input.charging
+            && soc <= input.low_battery_threshold.to_i64()
+        next = everyday_alert_low(next, input, soc)
+    }
+
+    let fire_limit = false
+    if input.power_known {
+        let limit_result = everyday_alert_limit(next, input, soc)
+        next = limit_result.0
+        fire_limit = limit_result.1
+    }
+
+    let temp_result = everyday_alert_temp(next, input)
+    next = temp_result.0
+    let fire_high = temp_result.1
+
+    let payload = notification_none()
+    if input.notifications_enabled {
+        let mask = notify_mask_for_edition(input.notify_mask, input.is_pro)
+        if fire_high && notify_mask_has(mask, PRO_NOTIFY_HIGH_TEMP) {
+            let temp_text = notification_temp_label(input.temp_centi_c)
+            payload = ProNotificationPayload {
+                kind: ProNotificationKind.HighTempWarning,
+                identifier: "clot.notify.high_temp",
+                title: "High Battery Temperature",
+                body: "Battery reached ${temp_text}. Consider unplugging or cooling.",
+            }
+        } else if fire_limit && notify_mask_has(mask, PRO_NOTIFY_LIMIT_REACHED) {
+            payload = ProNotificationPayload {
+                kind: ProNotificationKind.LimitReached,
+                identifier: "clot.notify.limit",
+                title: "Charge Limit Reached",
+                body: "Battery reached ${input.soc}% (limit ${input.effective_limit}%).",
+            }
+        } else if fire_low && notify_mask_has(mask, PRO_NOTIFY_LOW_BATTERY) {
+            payload = ProNotificationPayload {
+                kind: ProNotificationKind.LowBattery,
+                identifier: "clot.notify.low",
+                title: "Low Battery",
+                body: "Battery is at ${input.soc}% (threshold ${input.low_battery_threshold}%).",
+            }
+        }
+    }
+    EverydayAlertResult {
+        state: next,
+        payload,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Source-specific battery temperature normalization.
+// Each Apple battery temperature source has its own fixed encoding:
+// IOPowerSources "Temperature" is whole degrees Celsius, AppleSmartBatteryPack
+// BatteryData "Temperature" is hundredths of a degree Celsius, and the
+// AppleSmartBattery root "Temperature" is SmartBattery deci-Kelvin (0.1 K).
+// ---------------------------------------------------------------------------
+
+pub const PRO_TEMP_MIN_CENTI_C: i64 = -4000i64
+pub const PRO_TEMP_MAX_CENTI_C: i64 = 10000i64
+pub const PRO_ROOT_TEMP_MIN_DECI_K: i64 = 2332i64
+pub const PRO_ROOT_TEMP_MAX_DECI_K: i64 = 3731i64
+
+/// IOPS `Temperature` is a signed integer in whole degrees Celsius
+/// (-40..=100 °C). Returns hundredths of a degree Celsius.
+pub fn normalize_iops_temp_centi_c(raw_c: i64) -> Option<i64> {
+    if raw_c < -40i64 || raw_c > 100i64 {
+        return .None
+    }
+    .Some(raw_c * 100i64)
+}
+
+/// `AppleSmartBatteryPack` `BatteryData.Temperature` is already hundredths of
+/// a degree Celsius (-4000..=10000).
+pub fn normalize_pack_temp_centi_c(raw_centi_c: i64) -> Option<i64> {
+    if raw_centi_c < PRO_TEMP_MIN_CENTI_C || raw_centi_c > PRO_TEMP_MAX_CENTI_C {
+        return .None
+    }
+    .Some(raw_centi_c)
+}
+
+/// `AppleSmartBattery` root `Temperature` is SmartBattery deci-Kelvin (0.1 K).
+/// Valid raw range 2332..=3731 maps to -3995..=9995 centi-°C via
+/// `raw * 10 - 27315`.
+pub fn normalize_root_smart_battery_temp_centi_c(raw_deci_k: i64) -> Option<i64> {
+    if raw_deci_k < PRO_ROOT_TEMP_MIN_DECI_K || raw_deci_k > PRO_ROOT_TEMP_MAX_DECI_K {
+        return .None
+    }
+    .Some(raw_deci_k * 10i64 - 27315i64)
+}
+
+/// Resolves battery temperature in hundredths of a degree Celsius from the
+/// first valid source in priority order: IOPS, pack, then root deci-Kelvin.
+pub fn resolve_battery_temp_centi_c(
+    iops_c: Option<i64>,
+    pack_centi_c: Option<i64>,
+    root_deci_k: Option<i64>,
+) -> Option<i64> {
+    match iops_c {
+        .Some(raw) => match normalize_iops_temp_centi_c(raw) {
+            .Some(value) => return .Some(value),
+            .None => {},
+        },
+        .None => {},
+    }
+    match pack_centi_c {
+        .Some(raw) => match normalize_pack_temp_centi_c(raw) {
+            .Some(value) => return .Some(value),
+            .None => {},
+        },
+        .None => {},
+    }
+    match root_deci_k {
+        .Some(raw) => normalize_root_smart_battery_temp_centi_c(raw),
+        .None => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Telemetry detail validation (rated adapter watts, capacity mAh, hardware %).
+// Pure and fail-closed; callers supply fresh observations. The approximate
+// hardware percentage is read-only display data: it is never persisted to
+// History/CSV and never feeds charging policy.
+// ---------------------------------------------------------------------------
+
+pub const PRO_ADAPTER_RATED_MIN_W: i64 = 1i64
+pub const PRO_ADAPTER_RATED_MAX_W: i64 = 1000i64
+pub const PRO_CAPACITY_MIN_MAH: i64 = 1i64
+pub const PRO_CAPACITY_MAX_MAH: i64 = 1_000_000i64
+pub const PRO_HARDWARE_SOC_SCALE_FACTOR: i64 = 4i64
+pub const PRO_HARDWARE_SOC_MAX_DISPLAY_DIFF: i64 = 20i64
+pub const PRO_TELEMETRY_DETAIL_UNKNOWN: i32 = -1i32
+
+/// Rated adapter wattage from IOPSCopyExternalPowerAdapterDetails("Watts").
+/// Accepts only 1..=1000 W for a fresh, coherent, ExternalPower.Connected
+/// reading that is neither discharging nor unknown. Returns -1 when hidden.
+pub fn adapter_rated_watts(
+    raw_watts: i64,
+    fresh: bool,
+    external_connected: bool,
+    charging_code: i32,
+    soc: i32,
+) -> i32 {
+    if !fresh { return PRO_TELEMETRY_DETAIL_UNKNOWN }
+    if !external_connected { return PRO_TELEMETRY_DETAIL_UNKNOWN }
+    if soc < 0i32 || soc > 100i32 { return PRO_TELEMETRY_DETAIL_UNKNOWN }
+    if charging_code != 0i32 && charging_code != 1i32 {
+        return PRO_TELEMETRY_DETAIL_UNKNOWN
+    }
+    if raw_watts < PRO_ADAPTER_RATED_MIN_W || raw_watts > PRO_ADAPTER_RATED_MAX_W {
+        return PRO_TELEMETRY_DETAIL_UNKNOWN
+    }
+    raw_watts.to_i32()
+}
+
+/// Full/Design capacity in mAh must each be in 1..=1_000_000.
+pub fn capacity_mah_valid(value: i64) -> bool {
+    value >= PRO_CAPACITY_MIN_MAH && value <= PRO_CAPACITY_MAX_MAH
+}
+
+pub fn capacity_mah_pair_valid(full_mah: i64, design_mah: i64) -> bool {
+    capacity_mah_valid(full_mah) && capacity_mah_valid(design_mah)
+}
+
+priv fn hardware_soc_scale_matches(raw_max: i64, reference: i64) -> bool {
+    raw_max <= reference * PRO_HARDWARE_SOC_SCALE_FACTOR
+        && reference <= raw_max * PRO_HARDWARE_SOC_SCALE_FACTOR
+}
+
+/// Approximate hardware battery percentage from AppleSmartBattery BatteryData.
+/// Requires AppleRawCurrentCapacity and AppleRawMaxCapacity in 1..=1_000_000
+/// with current <= max, at least one corroborating mAh capacity
+/// (FullChargeCapacity or DesignCapacity), and rejects if any present
+/// corroborating value is invalid or outside a 4x scale factor. Rounds half-up
+/// to 0..=100 and requires the result within 20 percentage points of the live
+/// macOS display soc. Returns -1 (fail closed) on any missing/stale/contradictory
+/// reading.
+pub fn approximate_hardware_soc(
+    raw_current: Option<i64>,
+    raw_max: Option<i64>,
+    full_charge: Option<i64>,
+    design_capacity: Option<i64>,
+    display_soc: i32,
+    fresh: bool,
+) -> i32 {
+    if !fresh { return PRO_TELEMETRY_DETAIL_UNKNOWN }
+    if display_soc < 0i32 || display_soc > 100i32 {
+        return PRO_TELEMETRY_DETAIL_UNKNOWN
+    }
+    let .Some(current) = raw_current else { return PRO_TELEMETRY_DETAIL_UNKNOWN }
+    let .Some(maximum) = raw_max else { return PRO_TELEMETRY_DETAIL_UNKNOWN }
+    if !capacity_mah_valid(current) || !capacity_mah_valid(maximum) {
+        return PRO_TELEMETRY_DETAIL_UNKNOWN
+    }
+    if current > maximum { return PRO_TELEMETRY_DETAIL_UNKNOWN }
+    let references = 0i64
+    match full_charge {
+        .Some(value) => {
+            if !capacity_mah_valid(value) || !hardware_soc_scale_matches(maximum, value) {
+                return PRO_TELEMETRY_DETAIL_UNKNOWN
+            }
+            references += 1i64
+        },
+        .None => {},
+    }
+    match design_capacity {
+        .Some(value) => {
+            if !capacity_mah_valid(value) || !hardware_soc_scale_matches(maximum, value) {
+                return PRO_TELEMETRY_DETAIL_UNKNOWN
+            }
+            references += 1i64
+        },
+        .None => {},
+    }
+    if references == 0i64 { return PRO_TELEMETRY_DETAIL_UNKNOWN }
+    let rounded = (current * 100i64 + maximum / 2i64) / maximum
+    if rounded < 0i64 || rounded > 100i64 {
+        return PRO_TELEMETRY_DETAIL_UNKNOWN
+    }
+    let display = display_soc.to_i64()
+    let difference = if rounded >= display { rounded - display } else { display - rounded }
+    if difference > PRO_HARDWARE_SOC_MAX_DISPLAY_DIFF {
+        return PRO_TELEMETRY_DETAIL_UNKNOWN
+    }
+    rounded.to_i32()
 }
 
 /// Human-readable SMAppService.Status label for the Launch at Login row.

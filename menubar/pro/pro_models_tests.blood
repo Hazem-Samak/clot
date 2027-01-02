@@ -40,10 +40,9 @@ test "settings keys are distinct and stable" {
         PRO_SETTINGS_KEY_CALIBRATION_HOLD_MINUTES,
         PRO_SETTINGS_KEY_STOP_CHARGING_WHEN_SLEEPING,
         PRO_SETTINGS_KEY_KEEP_AWAKE_UNTIL_LIMIT,
-        PRO_SETTINGS_KEY_MAGSAFE_LED_MODE,
         PRO_SETTINGS_KEY_SCHEDULES,
     ]
-    assert keys.len() == 15u64
+    assert keys.len() == 14u64
     assert PRO_SETTINGS_KEY_CHARGE_LIMIT == "ClotProChargeLimit"
     assert PRO_SETTINGS_KEY_ALLOW_BELOW_80 == "ClotProAllowBelow80"
     assert PRO_SETTINGS_KEY_SAILING_ENABLED == "ClotProSailingEnabled"
@@ -57,7 +56,6 @@ test "settings keys are distinct and stable" {
     assert PRO_SETTINGS_KEY_CALIBRATION_HOLD_MINUTES == "ClotProCalibrationHoldMinutes"
     assert PRO_SETTINGS_KEY_STOP_CHARGING_WHEN_SLEEPING == "ClotProStopChargingWhenSleeping"
     assert PRO_SETTINGS_KEY_KEEP_AWAKE_UNTIL_LIMIT == "ClotProKeepAwakeUntilLimit"
-    assert PRO_SETTINGS_KEY_MAGSAFE_LED_MODE == "ClotProMagSafeLedMode"
     assert PRO_SETTINGS_KEY_SCHEDULES == "ClotProSchedules"
     for i in 0..keys.len() {
         assert keys[i].len() != 0u64
@@ -256,6 +254,17 @@ test "pro settings clamping and validation cover every numeric field" {
     assert low_fixed.heat_hysteresis_s == 900u64
     assert low_fixed.calibration_reserve == 15u8
     assert low_fixed.calibration_hold_minutes == 120u64
+
+    let alert_bounds = ProSettings {
+        low_battery_threshold: 0u8,
+        high_temp_alert_c: 99u8,
+        ..pro_settings_default()
+    }
+    assert !pro_settings_valid(alert_bounds)
+    let alert_fixed = pro_settings_clamped(alert_bounds)
+    assert pro_settings_valid(alert_fixed)
+    assert alert_fixed.low_battery_threshold == 10u8
+    assert alert_fixed.high_temp_alert_c == 45u8
 }
 
 test "MagSafe LED string codec roundtrips and rejects unknown values" {
@@ -720,7 +729,7 @@ test "mode headlines and details present every state transparently" {
     let storm_detail = mode_detail(ProModeDisplay.Sailing, ProBackendBadge.GoldenGateSMC, false, true)
     assert storm_detail.contains("mismatch storm")
     assert storm_detail.contains("GoldenGate SMC")
-    assert storm_detail.contains("writes are paused")
+    assert storm_detail.contains("writes stay paused")
     let storm_and_clamped = mode_detail(ProModeDisplay.TopUp, ProBackendBadge.TahoeSMC, true, true)
     assert storm_and_clamped.contains("mismatch storm")
 
@@ -844,7 +853,7 @@ priv fn pro_test_notify_base() -> NotificationTransitionInput {
     NotificationTransitionInput {
         notifications_enabled: true,
         notify_mask: PRO_NOTIFY_MASK_ALL,
-        is_pro: false,
+        is_pro: true,
         prev_mode: ProModeDisplay.Idle,
         next_mode: ProModeDisplay.Idle,
         prev_uncertain_suspended: false,
@@ -890,7 +899,10 @@ test "pro menu bar, launch and notification keys and defaults" {
     assert defaults.menubar_style == ProMenubarStyle.IconAndPercent
     assert !defaults.notifications_enabled
     assert defaults.notify_mask == PRO_NOTIFY_MASK_ALL
-    assert defaults.notify_mask == 15u8
+    assert defaults.notify_mask == 127u8
+    assert defaults.low_battery_threshold == 20u8
+    assert defaults.high_temp_alert_c == 38u8
+    assert defaults.appearance == ProAppearance.System
     assert pro_settings_valid(defaults)
     assert pro_settings_clamped(defaults) == defaults
 
@@ -901,11 +913,11 @@ test "pro menu bar, launch and notification keys and defaults" {
     assert notifications_enabled_effective(.Some(true))
     assert !notifications_enabled_effective(.Some(false))
 
-    assert notify_mask_effective(.None) == 15u8
+    assert notify_mask_effective(.None) == 127u8
     assert notify_mask_effective(.Some(0i64)) == 0u8
     assert notify_mask_effective(.Some(4i64)) == 4u8
     assert notify_mask_effective(.Some(15i64)) == 15u8
-    assert notify_mask_effective(.Some(255i64)) == 15u8
+    assert notify_mask_effective(.Some(255i64)) == 127u8
     assert notify_mask_effective(.Some(-5i64)) == 0u8
 
     assert menubar_style_effective(.None) == ProMenubarStyle.IconAndPercent
@@ -922,7 +934,7 @@ test "pro menu bar, launch and notification keys and defaults" {
     assert !pro_settings_valid(raw_mask)
     let fixed_mask = pro_settings_clamped(raw_mask)
     assert pro_settings_valid(fixed_mask)
-    assert fixed_mask.notify_mask == 15u8
+    assert fixed_mask.notify_mask == 127u8
     assert fixed_mask.launch_at_login
     assert fixed_mask.menubar_style == ProMenubarStyle.PercentOnly
     assert fixed_mask.notifications_enabled
@@ -1001,18 +1013,28 @@ test "notification mask helpers clamp and query bits" {
     assert PRO_NOTIFY_CALIBRATION == 2u8
     assert PRO_NOTIFY_DISCHARGE == 4u8
     assert PRO_NOTIFY_RECOVERY == 8u8
-    assert PRO_NOTIFY_MASK_ALL == 15u8
+    assert PRO_NOTIFY_LOW_BATTERY == 16u8
+    assert PRO_NOTIFY_LIMIT_REACHED == 32u8
+    assert PRO_NOTIFY_HIGH_TEMP == 64u8
+    assert PRO_NOTIFY_MASK_ALL == 127u8
+    assert PRO_BASIC_NOTIFY_MASK_ALLOWED == 120u8
 
     assert notify_mask_clamp(0u8) == 0u8
     assert notify_mask_clamp(15u8) == 15u8
-    assert notify_mask_clamp(16u8) == 0u8
+    assert notify_mask_clamp(16u8) == 16u8
     assert notify_mask_clamp(7u8) == 7u8
-    assert notify_mask_clamp(255u8) == 15u8
+    assert notify_mask_clamp(255u8) == 127u8
 
     assert notify_mask_has(15u8, PRO_NOTIFY_HEAT)
     assert notify_mask_has(15u8, PRO_NOTIFY_CALIBRATION)
     assert notify_mask_has(15u8, PRO_NOTIFY_DISCHARGE)
     assert notify_mask_has(15u8, PRO_NOTIFY_RECOVERY)
+    assert !notify_mask_has(15u8, PRO_NOTIFY_LOW_BATTERY)
+    assert !notify_mask_has(15u8, PRO_NOTIFY_LIMIT_REACHED)
+    assert !notify_mask_has(15u8, PRO_NOTIFY_HIGH_TEMP)
+    assert notify_mask_has(112u8, PRO_NOTIFY_LOW_BATTERY)
+    assert notify_mask_has(112u8, PRO_NOTIFY_LIMIT_REACHED)
+    assert notify_mask_has(112u8, PRO_NOTIFY_HIGH_TEMP)
     assert notify_mask_has(5u8, PRO_NOTIFY_HEAT)
     assert notify_mask_has(5u8, PRO_NOTIFY_DISCHARGE)
     assert !notify_mask_has(5u8, PRO_NOTIFY_CALIBRATION)
@@ -1021,6 +1043,55 @@ test "notification mask helpers clamp and query bits" {
     assert notify_mask_has(3u8, PRO_NOTIFY_HEAT)
     assert notify_mask_has(3u8, PRO_NOTIFY_CALIBRATION)
     assert !notify_mask_has(3u8, PRO_NOTIFY_DISCHARGE)
+
+    // Edition-specific masks: Basic never evaluates hidden engine bits.
+    assert notify_mask_for_edition(127u8, true) == 127u8
+    assert notify_mask_for_edition(255u8, true) == 127u8
+    assert notify_mask_for_edition(127u8, false) == 120u8
+    assert notify_mask_for_edition(255u8, false) == 120u8
+    assert notify_mask_for_edition(3u8, false) == 0u8
+    let hidden_off = notify_mask_for_edition(127u8 ^ PRO_NOTIFY_HIGH_TEMP, false)
+    assert !notify_mask_has(hidden_off, PRO_NOTIFY_HEAT)
+    assert !notify_mask_has(hidden_off, PRO_NOTIFY_HIGH_TEMP)
+}
+
+test "Basic notification mask suppresses hidden heat and disabled high temperature" {
+    let stored_without_high_temp = 127u8 ^ PRO_NOTIFY_HIGH_TEMP
+    let transition = pro_test_notify(NotificationTransitionInput {
+        is_pro: false,
+        notify_mask: stored_without_high_temp,
+        prev_mode: ProModeDisplay.Charging,
+        next_mode: ProModeDisplay.HeatProtect,
+        temp_centi_c: 4000i32,
+        ..pro_test_notify_base()
+    })
+    assert transition.kind == ProNotificationKind.None
+
+    let input = EverydayAlertInput {
+        notifications_enabled: true,
+        notify_mask: stored_without_high_temp,
+        is_pro: false,
+        soc: 60i32,
+        charging: true,
+        charging_known: true,
+        external_power: true,
+        power_known: true,
+        stale: false,
+        temp_centi_c: 3100i32,
+        effective_limit: 80u8,
+        low_battery_threshold: 20u8,
+        high_temp_alert_c: 35u8,
+        heat_protect_enabled: true,
+        heat_max_temp_c: 35u8,
+        heat_protect_notified: false,
+        heat_protect_active: false,
+        heat_protect_can_notify: false,
+    }
+    let first = evaluate_everyday_alerts(everyday_alert_default(), input)
+    assert first.payload.kind == ProNotificationKind.None
+    input.temp_centi_c = 4000i32
+    let hot = evaluate_everyday_alerts(first.state, input)
+    assert hot.payload.kind == ProNotificationKind.None
 }
 
 test "notification transitions are edge triggered and respect preferences" {
@@ -1177,7 +1248,8 @@ test "heat protection notifications are honest for Basic and Pro" {
     assert pro_hold_failed.body.contains("Alerts only")
     assert !pro_hold_failed.body.contains("Charging is paused")
 
-    // Basic is alert-only even if a pause flag is passed.
+    // Basic hides the Pro-only heat category; even a stored all-bits mask
+    // never emits the hidden transition category.
     for paused in [false, true] {
         let basic = pro_test_notify(NotificationTransitionInput {
             is_pro: false,
@@ -1188,11 +1260,7 @@ test "heat protection notifications are honest for Basic and Pro" {
             temp_centi_c: 3800i32,
             ..pro_test_notify_base()
         })
-        assert basic.kind == ProNotificationKind.HeatProtectActive
-        assert basic.identifier == "clot.notify.heat"
-        assert basic.title == "High Battery Temperature"
-        assert basic.body.contains("Alerts only")
-        assert !basic.body.contains("Charging is paused")
+        assert basic.kind == ProNotificationKind.None
     }
 
     // Unknown temperature never fabricates a reading.
@@ -1234,10 +1302,7 @@ test "heat protection notifications are honest for Basic and Pro" {
         temp_centi_c: 3400i32,
         ..pro_test_notify_base()
     })
-    assert basic_cleared.kind == ProNotificationKind.HeatProtectCleared
-    assert basic_cleared.title == "Battery Temperature Normal"
-    assert basic_cleared.body.contains("alert threshold")
-    assert !basic_cleared.body.contains("Charging")
+    assert basic_cleared.kind == ProNotificationKind.None
 
     // Unplug, disabled heat protection and low-SOC exits never claim recovery.
     for next_mode in [
@@ -1888,4 +1953,757 @@ test "history csv export is clean, ordered and empty safe" {
     assert csv.contains("31.50")
     assert csv.contains("-0.50")
     assert !csv.contains("-2147483648")
+}
+
+// ---------------------------------------------------------------------------
+// Persistent history codec and telemetry detail validation tests.
+// ---------------------------------------------------------------------------
+
+priv fn pro_test_fix_history_crc(mut bytes: Vec<u8>) {
+    let state = history_crc32_update(0xFFFFFFFFu32, bytes[0u64..20u64])
+    let state = if bytes.len() > HISTORY_STORE_HEADER_BYTES {
+        history_crc32_update(state, bytes[HISTORY_STORE_HEADER_BYTES..bytes.len()])
+    } else {
+        state
+    }
+    bytes.put_u32_le(20u64, state ^ 0xFFFFFFFFu32)
+}
+
+priv fn pro_test_sample_at(timestamp_s: u64, soc: i32) -> HistorySample {
+    pro_test_sample(timestamp_s, soc, 1200i32, 5000i32, 3150i32, 1i32, true)
+}
+
+test "history binary codec round trip is deterministic and rejects corruption" {
+    let empty = history_new()
+    let empty_bytes = history_encode(empty)
+    assert empty_bytes.len() == HISTORY_STORE_HEADER_BYTES
+    let empty_decoded = match history_decode(empty_bytes.view_of()) {
+        .Some(log) => log,
+        .None => { assert false; return },
+    }
+    assert empty_decoded.samples.len() == 0u64
+
+    let log = history_new()
+    history_record(mut log, pro_test_sample(
+        1_700_000_100u64, 70i32, -6800i32, 5000i32, 3150i32, 1i32, true))
+    history_record(mut log, pro_test_sample(
+        1_700_000_400u64, 71i32, 0i32, HISTORY_UNKNOWN, HISTORY_UNKNOWN, 4i32, false))
+    history_record(mut log, pro_test_sample(
+        1_700_000_700u64, 72i32, 12000i32, 5000i32, 3200i32, 2i32, true))
+    assert log.samples.len() == 3u64
+
+    let encoded = history_encode(log)
+    assert encoded.len() == HISTORY_STORE_HEADER_BYTES + 3u64 * HISTORY_STORE_RECORD_BYTES
+    assert encoded.len() <= HISTORY_STORE_MAX_BYTES
+    assert encoded[0u64] == 0x43u8 && encoded[1u64] == 0x4Cu8
+    assert encoded[2u64] == 0x4Fu8 && encoded[3u64] == 0x54u8
+    assert encoded[4u64] == 0x50u8 && encoded[5u64] == 0x48u8
+    assert encoded[6u64] == 0x30u8 && encoded[7u64] == 0x31u8
+    assert history_read_u32_le(encoded.view_of(), 8u64) == .Some(1u32)
+    assert history_read_u32_le(encoded.view_of(), 12u64) == .Some(3u32)
+    assert history_read_u32_le(encoded.view_of(), 16u64) == .Some(0u32)
+
+    let decoded = match history_decode(encoded.view_of()) {
+        .Some(value) => value,
+        .None => { assert false; return },
+    }
+    assert decoded.samples.len() == 3u64
+    for i in 0..3u64 {
+        let a = log.samples[i]
+        let b = decoded.samples[i]
+        assert a.timestamp_s == b.timestamp_s
+        assert a.soc == b.soc
+        assert a.battery_mw == b.battery_mw
+        assert a.system_mw == b.system_mw
+        assert a.temp_centi_c == b.temp_centi_c
+        assert a.mode_code == b.mode_code
+        assert a.external_power == b.external_power
+    }
+    // Deterministic re-encoding.
+    let reencoded = history_encode(decoded)
+    assert reencoded.len() == encoded.len()
+    for i in 0..encoded.len() {
+        assert reencoded[i] == encoded[i]
+    }
+
+    // Invalid logs are never encoded.
+    let bad_log = history_new()
+    bad_log.samples.push(pro_test_sample(
+        1_700_000_100u64, 101i32, 0i32, 5000i32, 3000i32, 1i32, true))
+    assert history_encode(bad_log).len() == 0u64
+    let unaligned = history_new()
+    unaligned.samples.push(pro_test_sample(
+        1_700_000_101u64, 50i32, 0i32, 5000i32, 3000i32, 1i32, true))
+    assert history_encode(unaligned).len() == 0u64
+    let non_monotonic = history_new()
+    non_monotonic.samples.push(pro_test_sample_at(1_700_000_400u64, 50i32))
+    non_monotonic.samples.push(pro_test_sample_at(1_700_000_100u64, 51i32))
+    assert history_encode(non_monotonic).len() == 0u64
+
+    // Bad magic (with a valid CRC).
+    let bad_magic = encoded.clone()
+    bad_magic[0u64] = 0u8
+    pro_test_fix_history_crc(mut bad_magic)
+    assert history_decode(bad_magic.view_of()).is_none()
+
+    // Bad version (with a valid CRC).
+    let bad_version = encoded.clone()
+    bad_version.put_u32_le(8u64, 2u32)
+    pro_test_fix_history_crc(mut bad_version)
+    assert history_decode(bad_version.view_of()).is_none()
+
+    // Nonzero reserved field.
+    let bad_reserved = encoded.clone()
+    bad_reserved.put_u32_le(16u64, 1u32)
+    pro_test_fix_history_crc(mut bad_reserved)
+    assert history_decode(bad_reserved.view_of()).is_none()
+
+    // Truncated/oversized framing.
+    assert history_decode(encoded.view_range(0u64, encoded.len() - 1u64)).is_none()
+    assert history_decode(encoded.view_range(0u64, HISTORY_STORE_HEADER_BYTES - 1u64)).is_none()
+
+    // Bad CRC.
+    let bad_crc = encoded.clone()
+    bad_crc[encoded.len() - 1u64] = bad_crc[encoded.len() - 1u64] ^ 0xFFu8
+    assert history_decode(bad_crc.view_of()).is_none()
+    let bad_crc_field = encoded.clone()
+    bad_crc_field[20u64] = bad_crc_field[20u64] ^ 0x01u8
+    assert history_decode(bad_crc_field.view_of()).is_none()
+
+    // Out-of-range SOC with a valid CRC.
+    let bad_soc = encoded.clone()
+    bad_soc.put_u32_le(HISTORY_STORE_HEADER_BYTES + 8u64, 101u32)
+    pro_test_fix_history_crc(mut bad_soc)
+    assert history_decode(bad_soc.view_of()).is_none()
+
+    // Non-monotonic / duplicate buckets with a valid CRC.
+    let pair = history_new()
+    history_record(mut pair, pro_test_sample_at(1_700_000_100u64, 50i32))
+    history_record(mut pair, pro_test_sample_at(1_700_000_400u64, 51i32))
+    let pair_bytes = history_encode(pair)
+    let duplicate = pair_bytes.clone()
+    let second_at = HISTORY_STORE_HEADER_BYTES + HISTORY_STORE_RECORD_BYTES
+    duplicate.put_u64_le(second_at, 1_700_000_100u64)
+    pro_test_fix_history_crc(mut duplicate)
+    assert history_decode(duplicate.view_of()).is_none()
+
+    // Unaligned bucket, invalid external flag and invalid mode code.
+    let bad_aligned = pair_bytes.clone()
+    bad_aligned.put_u64_le(second_at, 1_700_000_401u64)
+    pro_test_fix_history_crc(mut bad_aligned)
+    assert history_decode(bad_aligned.view_of()).is_none()
+    let bad_external = pair_bytes.clone()
+    bad_external[second_at + 28u64] = 2u8
+    pro_test_fix_history_crc(mut bad_external)
+    assert history_decode(bad_external.view_of()).is_none()
+    let bad_mode = pair_bytes.clone()
+    bad_mode.put_u32_le(second_at + 24u64, 99u32)
+    pro_test_fix_history_crc(mut bad_mode)
+    assert history_decode(bad_mode.view_of()).is_none()
+    let bad_reserved_record = pair_bytes.clone()
+    bad_reserved_record[second_at + 29u64] = 1u8
+    pro_test_fix_history_crc(mut bad_reserved_record)
+    assert history_decode(bad_reserved_record.view_of()).is_none()
+}
+
+test "history restore prunes old and future buckets relative to wall time" {
+    let base = 1_700_000_100u64
+    let log = history_new()
+    log.samples.push(pro_test_sample_at(base - HISTORY_WINDOW_S - HISTORY_BUCKET_S, 40i32))
+    log.samples.push(pro_test_sample_at(base - HISTORY_WINDOW_S, 41i32))
+    log.samples.push(pro_test_sample_at(base - HISTORY_BUCKET_S, 42i32))
+    log.samples.push(pro_test_sample_at(base + HISTORY_BUCKET_S, 43i32))
+    let encoded = history_encode(log)
+    assert encoded.len() == HISTORY_STORE_HEADER_BYTES + 4u64 * HISTORY_STORE_RECORD_BYTES
+
+    // Without a wall-clock reference all structurally valid records decode.
+    let all = match history_decode_pruned(encoded.view_of(), 0u64) {
+        .Some(value) => value,
+        .None => { assert false; return },
+    }
+    assert all.samples.len() == 4u64
+
+    // At base, the old and exactly-window-old buckets are dropped, the future
+    // bucket is ignored safely, and only the recent bucket is retained.
+    let pruned = match history_decode_pruned(encoded.view_of(), base) {
+        .Some(value) => value,
+        .None => { assert false; return },
+    }
+    assert pruned.samples.len() == 1u64
+    assert pruned.samples[0u64].timestamp_s == base - HISTORY_BUCKET_S
+    assert pruned.samples[0u64].soc == 42i32
+}
+
+test "telemetry detail validation fails closed" {
+    assert PRO_ADAPTER_RATED_MIN_W == 1i64
+    assert PRO_ADAPTER_RATED_MAX_W == 1000i64
+
+    // Rated adapter watts.
+    assert adapter_rated_watts(67i64, true, true, 1i32, 80i32) == 67i32
+    assert adapter_rated_watts(1i64, true, true, 0i32, 50i32) == 1i32
+    assert adapter_rated_watts(1000i64, true, true, 0i32, 100i32) == 1000i32
+    assert adapter_rated_watts(0i64, true, true, 1i32, 80i32) == -1i32
+    assert adapter_rated_watts(-5i64, true, true, 1i32, 80i32) == -1i32
+    assert adapter_rated_watts(1001i64, true, true, 1i32, 80i32) == -1i32
+    assert adapter_rated_watts(67i64, false, true, 1i32, 80i32) == -1i32
+    assert adapter_rated_watts(67i64, true, false, 1i32, 80i32) == -1i32
+    assert adapter_rated_watts(67i64, true, true, -1i32, 80i32) == -1i32
+    assert adapter_rated_watts(67i64, true, true, -2i32, 80i32) == -1i32
+    assert adapter_rated_watts(67i64, true, true, 2i32, 80i32) == -1i32
+    assert adapter_rated_watts(67i64, true, true, 1i32, -1i32) == -1i32
+    assert adapter_rated_watts(67i64, true, true, 1i32, 101i32) == -1i32
+
+    // Capacity mAh.
+    assert capacity_mah_valid(1i64)
+    assert capacity_mah_valid(1_000_000i64)
+    assert !capacity_mah_valid(0i64)
+    assert !capacity_mah_valid(-1i64)
+    assert !capacity_mah_valid(1_000_001i64)
+    assert capacity_mah_pair_valid(4210i64, 4340i64)
+    assert !capacity_mah_pair_valid(4210i64, 0i64)
+    assert !capacity_mah_pair_valid(1_000_001i64, 4340i64)
+
+    // Approximate hardware %: valid 4000/5000 = 80%.
+    assert approximate_hardware_soc(
+        .Some(4000i64), .Some(5000i64), .Some(4800i64), .Some(5000i64), 80i32, true) == 80i32
+    // Half-up rounding: 2/3 = 66.67 -> 67.
+    assert approximate_hardware_soc(
+        .Some(2i64), .Some(3i64), .Some(3i64), .None, 70i32, true) == 67i32
+    // One corroborating value is enough; both must pass when present.
+    assert approximate_hardware_soc(
+        .Some(4000i64), .Some(5000i64), .Some(4800i64), .None, 80i32, true) == 80i32
+    assert approximate_hardware_soc(
+        .Some(4000i64), .Some(5000i64), .None, .Some(5000i64), 80i32, true) == 80i32
+    // Missing/invalid raw capacities.
+    assert approximate_hardware_soc(
+        .None, .Some(5000i64), .Some(4800i64), .None, 80i32, true) == -1i32
+    assert approximate_hardware_soc(
+        .Some(4000i64), .None, .Some(4800i64), .None, 80i32, true) == -1i32
+    assert approximate_hardware_soc(
+        .Some(0i64), .Some(5000i64), .Some(4800i64), .None, 0i32, true) == -1i32
+    assert approximate_hardware_soc(
+        .Some(4000i64), .Some(1_000_001i64), .Some(4800i64), .None, 80i32, true) == -1i32
+    assert approximate_hardware_soc(
+        .Some(5001i64), .Some(5000i64), .Some(4800i64), .None, 80i32, true) == -1i32
+    // Stale or invalid display reading.
+    assert approximate_hardware_soc(
+        .Some(4000i64), .Some(5000i64), .Some(4800i64), .None, 80i32, false) == -1i32
+    assert approximate_hardware_soc(
+        .Some(4000i64), .Some(5000i64), .Some(4800i64), .None, -1i32, true) == -1i32
+    assert approximate_hardware_soc(
+        .Some(4000i64), .Some(5000i64), .Some(4800i64), .None, 101i32, true) == -1i32
+    // No corroborating capacity at all.
+    assert approximate_hardware_soc(
+        .Some(4000i64), .Some(5000i64), .None, .None, 80i32, true) == -1i32
+    // Any present corroborating value invalid or outside 4x rejects everything.
+    assert approximate_hardware_soc(
+        .Some(4000i64), .Some(5000i64), .Some(0i64), .Some(5000i64), 80i32, true) == -1i32
+    assert approximate_hardware_soc(
+        .Some(4000i64), .Some(5000i64), .Some(20_001i64), .Some(5000i64), 80i32, true) == -1i32
+    assert approximate_hardware_soc(
+        .Some(4000i64), .Some(5000i64), .Some(20_000i64), .Some(5000i64), 80i32, true) == 80i32
+    assert approximate_hardware_soc(
+        .Some(4000i64), .Some(5000i64), .Some(5000i64), .Some(1249i64), 80i32, true) == -1i32
+    // Within 20 percentage points of the live macOS display value.
+    assert approximate_hardware_soc(
+        .Some(7900i64), .Some(10_000i64), .Some(10_000i64), .None, 99i32, true) == 79i32
+    assert approximate_hardware_soc(
+        .Some(7900i64), .Some(10_000i64), .Some(10_000i64), .None, 100i32, true) == -1i32
+    assert approximate_hardware_soc(
+        .Some(7900i64), .Some(10_000i64), .Some(10_000i64), .None, 58i32, true) == -1i32
+    assert approximate_hardware_soc(
+        .Some(7900i64), .Some(10_000i64), .Some(10_000i64), .None, 60i32, true) == 79i32
+}
+
+test "alert thresholds and appearance settings clamp and parse" {
+    assert low_battery_threshold_clamp(0u8) == 10u8
+    assert low_battery_threshold_clamp(9u8) == 10u8
+    assert low_battery_threshold_clamp(10u8) == 10u8
+    assert low_battery_threshold_clamp(12u8) == 10u8
+    assert low_battery_threshold_clamp(13u8) == 15u8
+    assert low_battery_threshold_clamp(20u8) == 20u8
+    assert low_battery_threshold_clamp(38u8) == 40u8
+    assert low_battery_threshold_clamp(40u8) == 40u8
+    assert low_battery_threshold_clamp(99u8) == 40u8
+    assert low_battery_threshold_effective(.None) == 20u8
+    assert low_battery_threshold_effective(.Some(25i64)) == 25u8
+    assert low_battery_threshold_effective(.Some(0i64)) == 10u8
+    assert low_battery_threshold_effective(.Some(99i64)) == 40u8
+    assert low_battery_threshold_effective(.Some(-5i64)) == 10u8
+
+    assert high_temp_alert_clamp(0u8) == 30u8
+    assert high_temp_alert_clamp(29u8) == 30u8
+    assert high_temp_alert_clamp(30u8) == 30u8
+    assert high_temp_alert_clamp(38u8) == 38u8
+    assert high_temp_alert_clamp(45u8) == 45u8
+    assert high_temp_alert_clamp(46u8) == 45u8
+    assert high_temp_alert_clamp(99u8) == 45u8
+    assert high_temp_alert_effective(.None) == 38u8
+    assert high_temp_alert_effective(.Some(40i64)) == 40u8
+    assert high_temp_alert_effective(.Some(0i64)) == 30u8
+    assert high_temp_alert_effective(.Some(99i64)) == 45u8
+    assert high_temp_alert_effective(.Some(-1i64)) == 30u8
+
+    assert PRO_SETTINGS_KEY_LOW_BATTERY_THRESHOLD == "clot.pro.lowBatteryThreshold"
+    assert PRO_SETTINGS_KEY_HIGH_TEMP_ALERT_C == "clot.pro.highTempAlertC"
+    assert PRO_SETTINGS_KEY_APPEARANCE == "clot.pro.appearance"
+    assert appearance_code(ProAppearance.System) == 0i32
+    assert appearance_code(ProAppearance.Light) == 1i32
+    assert appearance_code(ProAppearance.Dark) == 2i32
+    assert appearance_from_code(0i32) == ProAppearance.System
+    assert appearance_from_code(1i32) == ProAppearance.Light
+    assert appearance_from_code(2i32) == ProAppearance.Dark
+    assert appearance_from_code(-1i32) == ProAppearance.System
+    assert appearance_from_code(3i32) == ProAppearance.System
+    assert appearance_from_code(99i32) == ProAppearance.System
+    assert appearance_label(ProAppearance.System) == "System"
+    assert appearance_label(ProAppearance.Light) == "Light"
+    assert appearance_label(ProAppearance.Dark) == "Dark"
+    assert appearance_effective(.None) == ProAppearance.System
+    assert appearance_effective(.Some(0i64)) == ProAppearance.System
+    assert appearance_effective(.Some(1i64)) == ProAppearance.Light
+    assert appearance_effective(.Some(2i64)) == ProAppearance.Dark
+    assert appearance_effective(.Some(-1i64)) == ProAppearance.System
+    assert appearance_effective(.Some(3i64)) == ProAppearance.System
+    assert appearance_effective(.Some(99i64)) == ProAppearance.System
+}
+
+priv fn pro_test_everyday(
+    soc: i32,
+    charging: bool,
+    external_power: bool,
+    stale: bool,
+    temp_centi_c: i32,
+    effective_limit: u8,
+) -> EverydayAlertInput {
+    EverydayAlertInput {
+        notifications_enabled: true,
+        notify_mask: PRO_NOTIFY_MASK_ALL,
+        is_pro: false,
+        soc,
+        charging,
+        charging_known: true,
+        external_power,
+        power_known: true,
+        stale,
+        temp_centi_c,
+        effective_limit,
+        low_battery_threshold: 20u8,
+        high_temp_alert_c: 38u8,
+        heat_protect_enabled: false,
+        heat_max_temp_c: 35u8,
+        heat_protect_notified: false,
+        heat_protect_active: false,
+        heat_protect_can_notify: false,
+    }
+}
+
+test "everyday low battery alert arming hysteresis and stale suspension" {
+    let input = pro_test_everyday(50i32, false, false, false, 3000i32, 80u8)
+    let first = evaluate_everyday_alerts(everyday_alert_default(), input)
+    assert first.payload.kind == ProNotificationKind.None
+    assert first.state.initialized
+    assert first.state.low_armed
+    let state = first.state
+
+    input.soc = 20i32
+    let fired = evaluate_everyday_alerts(state, input)
+    assert fired.payload.kind == ProNotificationKind.LowBattery
+    assert fired.payload.identifier == "clot.notify.low"
+    assert fired.payload.title == "Low Battery"
+    assert fired.payload.body.contains("20%")
+    assert fired.payload.body.contains("threshold 20%")
+    assert !fired.state.low_armed
+    let disarmed = fired.state
+
+    // Repeated readings while low do not re-notify.
+    input.soc = 19i32
+    let repeated = evaluate_everyday_alerts(disarmed, input)
+    assert repeated.payload.kind == ProNotificationKind.None
+    assert !repeated.state.low_armed
+
+    // Stale readings suspend evaluation without rearming.
+    input.soc = 25i32
+    input.stale = true
+    let stale = evaluate_everyday_alerts(repeated.state, input)
+    assert stale.payload.kind == ProNotificationKind.None
+    assert !stale.state.low_armed
+    input.stale = false
+
+    // Threshold + 4 does not rearm; threshold + 5 does.
+    input.soc = 24i32
+    let near = evaluate_everyday_alerts(stale.state, input)
+    assert near.payload.kind == ProNotificationKind.None
+    assert !near.state.low_armed
+    input.soc = 25i32
+    let rearmed = evaluate_everyday_alerts(near.state, input)
+    assert rearmed.payload.kind == ProNotificationKind.None
+    assert rearmed.state.low_armed
+    input.soc = 20i32
+    let second = evaluate_everyday_alerts(rearmed.state, input)
+    assert second.payload.kind == ProNotificationKind.LowBattery
+    assert !second.state.low_armed
+
+    // Connecting external power rearms, then discharging below threshold fires.
+    input.soc = 15i32
+    input.external_power = true
+    let ac = evaluate_everyday_alerts(second.state, input)
+    assert ac.payload.kind == ProNotificationKind.None
+    assert ac.state.low_armed
+    input.external_power = false
+    let on_battery = evaluate_everyday_alerts(ac.state, input)
+    assert on_battery.payload.kind == ProNotificationKind.LowBattery
+    assert !on_battery.state.low_armed
+
+    // Masked or disabled notifications consume the crossing without emitting.
+    input.soc = 15i32
+    input.external_power = true
+    let rearm_ac = evaluate_everyday_alerts(on_battery.state, input)
+    input.external_power = false
+    input.notifications_enabled = false
+    let quiet = evaluate_everyday_alerts(rearm_ac.state, input)
+    assert quiet.payload.kind == ProNotificationKind.None
+    assert !quiet.state.low_armed
+    input.notifications_enabled = true
+    input.soc = 25i32
+    let rearmed_again = evaluate_everyday_alerts(quiet.state, input)
+    assert rearmed_again.state.low_armed
+    input.soc = 20i32
+    input.notify_mask = PRO_NOTIFY_HEAT
+    let masked = evaluate_everyday_alerts(rearmed_again.state, input)
+    assert masked.payload.kind == ProNotificationKind.None
+    assert !masked.state.low_armed
+}
+
+test "everyday limit reached alert arming hysteresis and stale suspension" {
+    let input = pro_test_everyday(70i32, true, true, false, 3000i32, 80u8)
+    let first = evaluate_everyday_alerts(everyday_alert_default(), input)
+    assert first.payload.kind == ProNotificationKind.None
+    assert first.state.limit_armed
+    input.soc = 80i32
+    let fired = evaluate_everyday_alerts(first.state, input)
+    assert fired.payload.kind == ProNotificationKind.LimitReached
+    assert fired.payload.identifier == "clot.notify.limit"
+    assert fired.payload.title == "Charge Limit Reached"
+    assert fired.payload.body.contains("80%")
+    assert !fired.state.limit_armed
+
+    let repeated = evaluate_everyday_alerts(fired.state, input)
+    assert repeated.payload.kind == ProNotificationKind.None
+    assert !repeated.state.limit_armed
+
+    // Stale reads never fire and never clear arming.
+    input.soc = 77i32
+    let rearmed = evaluate_everyday_alerts(repeated.state, input)
+    assert rearmed.payload.kind == ProNotificationKind.None
+    assert rearmed.state.limit_armed
+    input.soc = 80i32
+    input.stale = true
+    let stale = evaluate_everyday_alerts(rearmed.state, input)
+    assert stale.payload.kind == ProNotificationKind.None
+    assert stale.state.limit_armed
+    input.stale = false
+    let second = evaluate_everyday_alerts(stale.state, input)
+    assert second.payload.kind == ProNotificationKind.LimitReached
+    assert !second.state.limit_armed
+
+    // Unplugging rearms without firing; reconnecting at limit fires again.
+    input.soc = 80i32
+    input.external_power = false
+    let unplugged = evaluate_everyday_alerts(second.state, input)
+    assert unplugged.payload.kind == ProNotificationKind.None
+    assert unplugged.state.limit_armed
+    input.external_power = true
+    let replugged = evaluate_everyday_alerts(unplugged.state, input)
+    assert replugged.payload.kind == ProNotificationKind.LimitReached
+    assert !replugged.state.limit_armed
+
+    // Raising the limit rearms; reaching the new limit fires.
+    input.soc = 80i32
+    input.effective_limit = 90u8
+    let raised = evaluate_everyday_alerts(replugged.state, input)
+    assert raised.payload.kind == ProNotificationKind.None
+    assert raised.state.limit_armed
+    input.soc = 90i32
+    let new_limit = evaluate_everyday_alerts(raised.state, input)
+    assert new_limit.payload.kind == ProNotificationKind.LimitReached
+    assert new_limit.payload.body.contains("limit 90%")
+    assert !new_limit.state.limit_armed
+}
+
+test "everyday high temperature alert charging cooling missing temp and duplicate suppression" {
+    let input = pro_test_everyday(60i32, true, true, false, 3500i32, 80u8)
+    let first = evaluate_everyday_alerts(everyday_alert_default(), input)
+    assert first.payload.kind == ProNotificationKind.None
+    assert first.state.high_temp_armed
+
+    input.temp_centi_c = 3800i32
+    let fired = evaluate_everyday_alerts(first.state, input)
+    assert fired.payload.kind == ProNotificationKind.HighTempWarning
+    assert fired.payload.identifier == "clot.notify.high_temp"
+    assert fired.payload.title == "High Battery Temperature"
+    assert fired.payload.body.contains("38.0°C")
+    assert !fired.state.high_temp_armed
+
+    let repeated = evaluate_everyday_alerts(fired.state, input)
+    assert repeated.payload.kind == ProNotificationKind.None
+    assert !repeated.state.high_temp_armed
+
+    // Only a 20% drop below threshold (2 C) rearms.
+    input.temp_centi_c = 3700i32
+    let warm = evaluate_everyday_alerts(repeated.state, input)
+    assert warm.payload.kind == ProNotificationKind.None
+    assert !warm.state.high_temp_armed
+    input.temp_centi_c = 3800i32
+    let still_hot = evaluate_everyday_alerts(warm.state, input)
+    assert still_hot.payload.kind == ProNotificationKind.None
+    assert !still_hot.state.high_temp_armed
+    input.temp_centi_c = 3600i32
+    let cooled = evaluate_everyday_alerts(still_hot.state, input)
+    assert cooled.payload.kind == ProNotificationKind.None
+    assert cooled.state.high_temp_armed
+    input.temp_centi_c = 3800i32
+    let again = evaluate_everyday_alerts(cooled.state, input)
+    assert again.payload.kind == ProNotificationKind.HighTempWarning
+    assert !again.state.high_temp_armed
+
+    // Missing or invalid temperature never fires and never rearms.
+    input.temp_centi_c = -2147483648i32
+    let missing = evaluate_everyday_alerts(again.state, input)
+    assert missing.payload.kind == ProNotificationKind.None
+    assert !missing.state.high_temp_armed
+    input.temp_centi_c = 3800i32
+    let after_missing = evaluate_everyday_alerts(missing.state, input)
+    assert after_missing.payload.kind == ProNotificationKind.None
+    assert !after_missing.state.high_temp_armed
+
+    // Charging stop or unplug rearms even while still warm.
+    input.temp_centi_c = 4000i32
+    input.charging = false
+    let stopped = evaluate_everyday_alerts(after_missing.state, input)
+    assert stopped.payload.kind == ProNotificationKind.None
+    assert stopped.state.high_temp_armed
+    input.charging = true
+    let resumed = evaluate_everyday_alerts(stopped.state, input)
+    assert resumed.payload.kind == ProNotificationKind.HighTempWarning
+    assert !resumed.state.high_temp_armed
+
+    input.charging = false
+    let rearm_charge_stop = evaluate_everyday_alerts(resumed.state, input)
+    input.charging = true
+    input.temp_centi_c = 3600i32
+    let rearmed = evaluate_everyday_alerts(rearm_charge_stop.state, input)
+    assert rearmed.state.high_temp_armed
+    input.temp_centi_c = 3800i32
+    input.stale = true
+    let stale = evaluate_everyday_alerts(rearmed.state, input)
+    assert stale.payload.kind == ProNotificationKind.None
+    assert stale.state.high_temp_armed
+    input.stale = false
+    let valid = evaluate_everyday_alerts(stale.state, input)
+    assert valid.payload.kind == ProNotificationKind.HighTempWarning
+
+    // Suppression when Pro HeatProtectActive already fired consumes the latch.
+    input.temp_centi_c = 3600i32
+    let rearm_for_suppress = evaluate_everyday_alerts(valid.state, input)
+    input.temp_centi_c = 4000i32
+    input.heat_protect_notified = true
+    let suppressed = evaluate_everyday_alerts(rearm_for_suppress.state, input)
+    assert suppressed.payload.kind == ProNotificationKind.None
+    assert !suppressed.state.high_temp_armed
+    input.heat_protect_notified = false
+    let next = evaluate_everyday_alerts(suppressed.state, input)
+    assert next.payload.kind == ProNotificationKind.None
+
+    // Masked notifications consume the crossing without emitting.
+    input.temp_centi_c = 3600i32
+    let rearm_mask = evaluate_everyday_alerts(next.state, input)
+    input.temp_centi_c = 3800i32
+    input.notify_mask = PRO_NOTIFY_HEAT
+    let masked = evaluate_everyday_alerts(rearm_mask.state, input)
+    assert masked.payload.kind == ProNotificationKind.None
+    assert !masked.state.high_temp_armed
+}
+
+
+test "everyday alerts suspend when power or charging state is unknown" {
+    // Unknown external power never fires LowBattery and never rearms an
+    // already-fired HighTempWarning or LimitReached.
+    let input = pro_test_everyday(70i32, true, true, false, 3000i32, 80u8)
+    let first = evaluate_everyday_alerts(everyday_alert_default(), input)
+    assert first.state.initialized
+    assert first.state.limit_armed
+    input.soc = 80i32
+    let limit_fired = evaluate_everyday_alerts(first.state, input)
+    assert limit_fired.payload.kind == ProNotificationKind.LimitReached
+    assert !limit_fired.state.limit_armed
+    input.temp_centi_c = 3800i32
+    let hot_fired = evaluate_everyday_alerts(limit_fired.state, input)
+    assert hot_fired.payload.kind == ProNotificationKind.HighTempWarning
+    assert !hot_fired.state.high_temp_armed
+    input.soc = 15i32
+    input.temp_centi_c = 3000i32
+    input.power_known = false
+    let unknown_power = evaluate_everyday_alerts(hot_fired.state, input)
+    assert unknown_power.payload.kind == ProNotificationKind.None
+    assert unknown_power.state.low_armed
+    assert !unknown_power.state.limit_armed
+    assert !unknown_power.state.high_temp_armed
+    input.power_known = true
+    input.soc = 80i32
+    input.temp_centi_c = 3800i32
+    let still_disarmed = evaluate_everyday_alerts(unknown_power.state, input)
+    assert still_disarmed.payload.kind == ProNotificationKind.None
+    assert !still_disarmed.state.high_temp_armed
+    assert !still_disarmed.state.limit_armed
+
+    // Plugged in with unknown charging state never rearms a disarmed
+    // HighTempWarning, so returning to hot charging does not duplicate-fire.
+    let temp_input = pro_test_everyday(60i32, true, true, false, 3000i32, 80u8)
+    let temp_base = evaluate_everyday_alerts(everyday_alert_default(), temp_input)
+    temp_input.temp_centi_c = 3800i32
+    let temp_hot = evaluate_everyday_alerts(temp_base.state, temp_input)
+    assert temp_hot.payload.kind == ProNotificationKind.HighTempWarning
+    assert !temp_hot.state.high_temp_armed
+    temp_input.temp_centi_c = 3000i32
+    temp_input.charging = false
+    temp_input.charging_known = false
+    let temp_unknown = evaluate_everyday_alerts(temp_hot.state, temp_input)
+    assert temp_unknown.payload.kind == ProNotificationKind.None
+    assert !temp_unknown.state.high_temp_armed
+    temp_input.charging = true
+    temp_input.charging_known = true
+    temp_input.temp_centi_c = 3900i32
+    let temp_resumed = evaluate_everyday_alerts(temp_unknown.state, temp_input)
+    assert temp_resumed.payload.kind == ProNotificationKind.None
+    assert !temp_resumed.state.high_temp_armed
+
+    // Unplugged with unknown charging state at 15% SOC never falsely fires
+    // LowBattery, while preserving the armed latch for a known reading.
+    let low_input = pro_test_everyday(50i32, false, false, false, 3000i32, 80u8)
+    let low_base = evaluate_everyday_alerts(everyday_alert_default(), low_input)
+    assert low_base.state.low_armed
+    low_input.soc = 15i32
+    low_input.charging_known = false
+    let low_unknown = evaluate_everyday_alerts(low_base.state, low_input)
+    assert low_unknown.payload.kind == ProNotificationKind.None
+    assert low_unknown.state.low_armed
+    low_input.charging_known = true
+    let low_fired = evaluate_everyday_alerts(low_unknown.state, low_input)
+    assert low_fired.payload.kind == ProNotificationKind.LowBattery
+    assert !low_fired.state.low_armed
+
+    // Baseline initialization waits until both power and charging are known.
+    let baseline_input = pro_test_everyday(15i32, false, false, false, 3000i32, 80u8)
+    baseline_input.power_known = false
+    let not_initialized = evaluate_everyday_alerts(everyday_alert_default(), baseline_input)
+    assert !not_initialized.state.initialized
+    assert not_initialized.payload.kind == ProNotificationKind.None
+    baseline_input.power_known = true
+    baseline_input.charging_known = false
+    let still_not_initialized = evaluate_everyday_alerts(not_initialized.state, baseline_input)
+    assert !still_not_initialized.state.initialized
+    assert still_not_initialized.payload.kind == ProNotificationKind.None
+    baseline_input.charging_known = true
+    let baseline = evaluate_everyday_alerts(still_not_initialized.state, baseline_input)
+    assert baseline.state.initialized
+    assert baseline.payload.kind == ProNotificationKind.None
+    baseline_input.soc = 50i32
+    let rearmed = evaluate_everyday_alerts(baseline.state, baseline_input)
+    assert rearmed.state.low_armed
+    baseline_input.soc = 15i32
+    let fired = evaluate_everyday_alerts(rearmed.state, baseline_input)
+    assert fired.payload.kind == ProNotificationKind.LowBattery
+}
+
+test "everyday alerts prioritize high temperature over limit on one observation" {
+    let input = pro_test_everyday(70i32, true, true, false, 3000i32, 80u8)
+    let first = evaluate_everyday_alerts(everyday_alert_default(), input)
+    input.soc = 80i32
+    input.temp_centi_c = 3900i32
+    let both = evaluate_everyday_alerts(first.state, input)
+    assert both.payload.kind == ProNotificationKind.HighTempWarning
+    assert !both.state.high_temp_armed
+    assert !both.state.limit_armed
+}
+
+test "battery temperature source normalizers and priority" {
+    // IOPS Temperature is whole degrees Celsius.
+    assert normalize_iops_temp_centi_c(-40i64) == .Some(-4000i64)
+    assert normalize_iops_temp_centi_c(0i64) == .Some(0i64)
+    assert normalize_iops_temp_centi_c(100i64) == .Some(10000i64)
+    assert normalize_iops_temp_centi_c(-41i64).is_none()
+    assert normalize_iops_temp_centi_c(101i64).is_none()
+
+    // AppleSmartBatteryPack BatteryData Temperature is centi-Celsius.
+    assert normalize_pack_temp_centi_c(800i64) == .Some(800i64)
+    assert normalize_pack_temp_centi_c(2239i64) == .Some(2239i64)
+    assert normalize_pack_temp_centi_c(4005i64) == .Some(4005i64)
+    assert normalize_pack_temp_centi_c(-4000i64) == .Some(-4000i64)
+    assert normalize_pack_temp_centi_c(10000i64) == .Some(10000i64)
+    assert normalize_pack_temp_centi_c(-4001i64).is_none()
+    assert normalize_pack_temp_centi_c(10001i64).is_none()
+
+    // AppleSmartBattery root Temperature is SmartBattery deci-Kelvin.
+    assert normalize_root_smart_battery_temp_centi_c(2957i64) == .Some(2255i64)
+    assert normalize_root_smart_battery_temp_centi_c(3023i64) == .Some(2915i64)
+    assert normalize_root_smart_battery_temp_centi_c(3061i64) == .Some(3295i64)
+    assert normalize_root_smart_battery_temp_centi_c(3132i64) == .Some(4005i64)
+    assert normalize_root_smart_battery_temp_centi_c(2332i64) == .Some(-3995i64)
+    assert normalize_root_smart_battery_temp_centi_c(3731i64) == .Some(9995i64)
+    assert normalize_root_smart_battery_temp_centi_c(0i64).is_none()
+    assert normalize_root_smart_battery_temp_centi_c(2331i64).is_none()
+    assert normalize_root_smart_battery_temp_centi_c(3732i64).is_none()
+    assert normalize_root_smart_battery_temp_centi_c(4005i64).is_none()
+
+    // First valid source in priority order wins.
+    assert resolve_battery_temp_centi_c(.Some(40i64), .Some(4005i64), .Some(3132i64))
+        == .Some(4000i64)
+    assert resolve_battery_temp_centi_c(.Some(101i64), .Some(4005i64), .Some(3132i64))
+        == .Some(4005i64)
+    assert resolve_battery_temp_centi_c(.Some(101i64), .Some(10001i64), .Some(3132i64))
+        == .Some(4005i64)
+    assert resolve_battery_temp_centi_c(.None, .Some(2239i64), .Some(3132i64))
+        == .Some(2239i64)
+    assert resolve_battery_temp_centi_c(.None, .None, .Some(3132i64))
+        == .Some(4005i64)
+    assert resolve_battery_temp_centi_c(.Some(101i64), .Some(10001i64), .Some(4005i64))
+        .is_none()
+    assert resolve_battery_temp_centi_c(.None, .None, .None).is_none()
+}
+
+test "high temperature alert uses root deci-Kelvin normalization" {
+    let .Some(baseline_centi) = normalize_root_smart_battery_temp_centi_c(2982i64) else {
+        assert false
+        return
+    }
+    assert baseline_centi == 2505i64
+    let input = pro_test_everyday(60i32, true, true, false, baseline_centi.to_i32(), 80u8)
+    let baseline = evaluate_everyday_alerts(everyday_alert_default(), input)
+    assert baseline.payload.kind == ProNotificationKind.None
+    assert baseline.state.high_temp_armed
+
+    let .Some(hot_centi) = normalize_root_smart_battery_temp_centi_c(3132i64) else {
+        assert false
+        return
+    }
+    assert hot_centi == 4005i64
+    input.temp_centi_c = hot_centi.to_i32()
+    let fired = evaluate_everyday_alerts(baseline.state, input)
+    assert fired.payload.kind == ProNotificationKind.HighTempWarning
+    assert fired.payload.body.contains("40.0°C")
+    assert !fired.state.high_temp_armed
+
+    let .Some(cool_centi) = normalize_root_smart_battery_temp_centi_c(3080i64) else {
+        assert false
+        return
+    }
+    assert cool_centi == 3485i64
+    input.temp_centi_c = cool_centi.to_i32()
+    let rearmed = evaluate_everyday_alerts(fired.state, input)
+    assert rearmed.payload.kind == ProNotificationKind.None
+    assert rearmed.state.high_temp_armed
+    input.temp_centi_c = hot_centi.to_i32()
+    let again = evaluate_everyday_alerts(rearmed.state, input)
+    assert again.payload.kind == ProNotificationKind.HighTempWarning
 }

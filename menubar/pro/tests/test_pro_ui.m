@@ -10,6 +10,7 @@
 #include "../pro_ui.m"
 #include "../pro_services.h"
 
+#if CLOT_PRO
 static int g_failures = 0;
 static int g_checks = 0;
 
@@ -127,6 +128,36 @@ static void check_all_layout(NSString *context) {
     for (int i = 0; i < 6; i++) {
         if (g_tab_views[i] != nil) {
             check_view_layout(g_tab_views[i], [context stringByAppendingFormat:@"/tab%d", i]);
+        }
+    }
+}
+
+static void check_visible_overlaps(NSView *view, NSString *path) {
+    if (view == nil || view.hidden) return;
+    NSMutableArray<NSView *> *visible = [NSMutableArray array];
+    for (NSView *subview in view.subviews) {
+        if (subview.hidden) continue;
+        NSRect frame = subview.frame;
+        if (frame.size.width <= 0.0 || frame.size.height <= 0.0) continue;
+        [visible addObject:subview];
+    }
+    for (NSUInteger i = 0; i < visible.count; i++) {
+        for (NSUInteger j = i + 1; j < visible.count; j++) {
+            NSRect a = visible[i].frame;
+            NSRect b = visible[j].frame;
+            if (!NSIntersectsRect(a, b)) continue;
+            NSRect inter = NSIntersectionRect(a, b);
+            if (inter.size.width > 0.5 && inter.size.height > 0.5) {
+                check(NO, [NSString stringWithFormat:@"overlap in %@: %@ %@ vs %@ %@",
+                           path, visible[i], NSStringFromRect(a), visible[j], NSStringFromRect(b)]);
+            } else {
+                g_checks++;
+            }
+        }
+    }
+    for (NSView *subview in visible) {
+        if (![subview isKindOfClass:[NSControl class]]) {
+            check_visible_overlaps(subview, [path stringByAppendingFormat:@"/%@", NSStringFromClass([subview class])]);
         }
     }
 }
@@ -267,7 +298,7 @@ static void test_basic(void) {
     check(g_auto_discharge_row.hidden && !g_auto_discharge_switch.enabled, @"basic auto discharge hidden");
     check(!g_cal_basic_note.hidden && g_cal_pro_view.hidden, @"basic calibration note");
     check(!g_hardware_basic_view.hidden && g_hardware_pro_view.hidden, @"basic hardware summary");
-    check([g_basic_edition_summary.stringValue isEqualToString:@"Clot Basic — Unprivileged PowerUI, zero admin helper"],
+    check([g_basic_edition_summary.stringValue isEqualToString:@"Clot Basic — Unprivileged PowerUI, no service"],
           @"basic edition summary");
     check([g_heat_detail_label.stringValue containsString:@"Basic"], @"basic heat detail");
     check_all_layout(@"basic");
@@ -599,6 +630,25 @@ static void test_pro(void) {
     // Calibration progress.
     check([g_cal_status_label.stringValue isEqualToString:@"Calibration idle"], @"pro calibration idle status");
     check([g_cal_toggle_button.title isEqualToString:@"Start Calibration"], @"pro calibration start title");
+    check(g_cal_toggle_button.enabled, @"pro calibration start enabled in idle");
+    clot_pro_ui_update_engine(CLOT_UI_MODE_HEAT_PROTECT, CLOT_UI_BACKEND_POWERUI, 15,
+                              80, 80, 100, 75, 100, 0, 0,
+                              CLOT_UI_HELPER_REQUIRES_APPROVAL, 0, 0, 0, 0);
+    check([g_cal_toggle_button.title isEqualToString:@"Start Calibration"] &&
+          !g_cal_toggle_button.enabled,
+          @"pro calibration start disabled during heat protect");
+    clot_pro_ui_update_engine(CLOT_UI_MODE_HEAT_PROTECT, CLOT_UI_BACKEND_POWERUI, 15,
+                              80, 80, 100, 75, 100, 0, 0,
+                              CLOT_UI_HELPER_REQUIRES_APPROVAL, 2, 0, 0, 0);
+    check([g_cal_toggle_button.title isEqualToString:@"Cancel Calibration"] &&
+          g_cal_toggle_button.enabled,
+          @"pro active calibration cancel stays enabled during heat protect");
+    clot_pro_ui_update_engine(CLOT_UI_MODE_IDLE, CLOT_UI_BACKEND_POWERUI, 15,
+                              80, 80, 100, 75, 100, 0, 0,
+                              CLOT_UI_HELPER_REQUIRES_APPROVAL, 0, 0, 0, 0);
+    check([g_cal_toggle_button.title isEqualToString:@"Start Calibration"] &&
+          g_cal_toggle_button.enabled,
+          @"pro calibration start re-enabled in normal mode");
     clot_pro_ui_update_engine(CLOT_UI_MODE_CALIBRATION, CLOT_UI_BACKEND_TAHOE, 27,
                               75, 20, 100, 60, 70, 0, 0,
                               CLOT_UI_HELPER_REQUIRES_APPROVAL, 2, 0, 0, 0);
@@ -608,6 +658,49 @@ static void test_pro(void) {
     check([g_cal_step_labels[1].textColor isEqual:clot_alert_text_color()], @"pro calibration active step text uses alert text color");
     check([g_cal_step_boxes[0].borderOverride isEqual:[NSColor labelColor]], @"pro calibration completed step");
     check([g_mode_headline.stringValue isEqualToString:@"Calibration · Step 2/4"], @"pro calibration headline");
+
+    // Active calibration stays visible and protected through recovery
+    // suspension and observation-only mode; conflicting quick actions are
+    // disabled while the calibration toggle still cancels the run.
+    clot_pro_ui_update_engine(CLOT_UI_MODE_SUSPENDED, CLOT_UI_BACKEND_TAHOE, 27,
+                              75, 20, 100, 60, 70, 0, 0,
+                              CLOT_UI_HELPER_REQUIRES_APPROVAL, 2, 0, 0, 0);
+    check([g_cal_status_label.stringValue containsString:@"Step 2/4"] &&
+          ![g_cal_status_label.stringValue isEqualToString:@"Calibration idle"],
+          @"suspended active calibration status shows step 2/4");
+    check([g_cal_toggle_button.title isEqualToString:@"Cancel Calibration"] &&
+          g_cal_toggle_button.enabled,
+          @"suspended active calibration toggle cancels");
+    check(!g_pause_button.enabled && !g_topup_button.enabled && !g_discharge_button.enabled,
+          @"suspended active calibration disables conflicting quick actions");
+    check([g_cal_step_boxes[1].borderOverride isEqual:clot_accent_color()],
+          @"suspended active calibration highlights current step");
+    reset_action();
+    [g_controller handleCalToggle:g_cal_toggle_button];
+    expect_action(CLOT_UI_ACTION_TOGGLE_CALIBRATION, 0, 0, 0,
+                  @"suspended active calibration toggle action");
+
+    clot_pro_ui_update_engine(CLOT_UI_MODE_OBSERVING, CLOT_UI_BACKEND_TAHOE, 27,
+                              75, 20, 100, 60, 70, 0, 0,
+                              CLOT_UI_HELPER_REQUIRES_APPROVAL, 2, 0, 0, 0);
+    check([g_cal_status_label.stringValue containsString:@"Step 2/4"] &&
+          ![g_cal_status_label.stringValue isEqualToString:@"Calibration idle"],
+          @"observing active calibration status shows step 2/4");
+    check([g_cal_toggle_button.title isEqualToString:@"Cancel Calibration"] &&
+          g_cal_toggle_button.enabled,
+          @"observing active calibration toggle cancels");
+    check(!g_pause_button.enabled && !g_topup_button.enabled && !g_discharge_button.enabled,
+          @"observing active calibration disables conflicting quick actions");
+
+    clot_pro_ui_update_engine(CLOT_UI_MODE_OBSERVING, CLOT_UI_BACKEND_TAHOE, 27,
+                              75, 20, 100, 60, 70, 0, 0,
+                              CLOT_UI_HELPER_REQUIRES_APPROVAL, 0, 0, 0, 0);
+    check([g_cal_status_label.stringValue isEqualToString:@"Calibration idle"],
+          @"observing inactive calibration returns to idle status");
+    check([g_cal_toggle_button.title isEqualToString:@"Start Calibration"],
+          @"observing inactive calibration toggle starts");
+    check(g_pause_button.enabled && g_topup_button.enabled && g_discharge_button.enabled,
+          @"observing inactive calibration re-enables quick actions");
 
     // Quick actions.
     reset_action();
@@ -1474,6 +1567,59 @@ static void test_service_feedback_and_async_export(void) {
     check(clot_pro_ui_test_render_custom_views() == 1, @"feedback test custom views render");
     clot_pro_ui_teardown();
     clot_export_install_ops(NULL);
+}
+
+static void check_text_fits(NSView *view, NSString *path);
+
+static void test_history_persistence_feedback_precedence(void) {
+    for (int pro = 0; pro <= 1; pro++) {
+        clot_pro_ui_init(pro);
+        clot_pro_ui_set_action_handler(test_action_handler);
+        clot_pro_ui_set_schedule_handler(test_schedule_handler);
+        if (pro) push_pro_state(); else push_basic_state();
+        check(clot_pro_ui_test_build_views() == 1, @"persistence precedence build views");
+        g_selected_tab = 4;
+        apply_tab_visibility();
+        NSString *edition = pro ? @"pro" : @"basic";
+        NSTextField *label = g_export_feedback_label;
+        const char *warning = "History changed on disk — auto-save paused. Clear History to resume.";
+
+        clot_pro_ui_set_service_feedback(CLOT_UI_FEEDBACK_HISTORY_SAVE, 0, warning);
+        check([label.stringValue isEqualToString:[NSString stringWithUTF8String:warning]],
+              [edition stringByAppendingString:@"/persistence conflict warning visible"]);
+        check([label.textColor isEqual:clot_alert_text_color()],
+              [edition stringByAppendingString:@"/persistence warning alert color"]);
+
+        // CSV export success/cancel and export errors must never hide a paused
+        // History persistence warning.
+        clot_pro_ui_set_service_feedback(CLOT_UI_FEEDBACK_EXPORT_CSV, 1, "History exported");
+        check([label.stringValue containsString:@"auto-save paused"] &&
+              [label.textColor isEqual:clot_alert_text_color()],
+              [edition stringByAppendingString:@"/export success preserves persistence warning"]);
+        clot_pro_ui_set_service_feedback(CLOT_UI_FEEDBACK_EXPORT_CSV, 1, "Export cancelled");
+        check([label.stringValue containsString:@"auto-save paused"] &&
+              [label.textColor isEqual:clot_alert_text_color()],
+              [edition stringByAppendingString:@"/export cancel preserves persistence warning"]);
+        // A full UI refresh recomputes the combined state without dropping it.
+        check(clot_pro_ui_test_build_views() == 1, [edition stringByAppendingString:@"/refresh build views"]);
+        check([label.stringValue containsString:@"auto-save paused"] &&
+              !label.hidden &&
+              [label.textColor isEqual:clot_alert_text_color()],
+              [edition stringByAppendingString:@"/persistence warning survives UI refresh"]);
+        check_text_fits(g_tab_views[4],
+                        [edition stringByAppendingString:@"/history/persistence-warning"]);
+        check_all_layout([edition stringByAppendingString:@"/history-persistence-warning"]);
+        check_visible_overlaps(g_tab_views[4],
+                               [edition stringByAppendingString:@"/history-persistence-warning"]);
+
+        // Only an explicit HISTORY_SAVE success clears the persistence warning.
+        clot_pro_ui_set_service_feedback(CLOT_UI_FEEDBACK_HISTORY_SAVE, 1, "Local history only");
+        check(![label.stringValue containsString:@"auto-save paused"],
+              [edition stringByAppendingString:@"/persistence warning cleared by explicit ok"]);
+        check([label.textColor isEqual:clot_text_secondary_color()],
+              [edition stringByAppendingString:@"/persistence cleared uses secondary color"]);
+        clot_pro_ui_teardown();
+    }
 }
 
 static void test_visual_layout_regressions(void) {
@@ -2350,6 +2496,417 @@ static void test_typography_palette_and_layout(void) {
     }
 }
 
+static void test_telemetry_details_rendering(void) {
+    NSAppearance *light = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+    NSAppearance *dark = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    for (int pro = 0; pro <= 1; pro++) {
+        clot_pro_ui_init(pro);
+        clot_pro_ui_set_action_handler(test_action_handler);
+        clot_pro_ui_set_schedule_handler(test_schedule_handler);
+        if (pro) push_pro_state(); else push_basic_state();
+        check(clot_pro_ui_test_build_views() == 1, @"telemetry details build views");
+        NSString *edition = pro ? @"pro" : @"basic";
+
+        clot_pro_ui_update_telemetry_details(67, 4210, 4340, 79);
+        check([g_adapter_value.stringValue isEqualToString:@"19.2W/67W"],
+              [edition stringByAppendingString:@"/adapter live plus rated"]);
+        check([g_adapter_value.toolTip isEqualToString:@"Live adapter power: 19.2 W · Rated: 67 W"],
+              [edition stringByAppendingString:@"/adapter live rated tooltip"]);
+        check([g_health_value.stringValue isEqualToString:@"97%"],
+              [edition stringByAppendingString:@"/health concise percent"]);
+        check([g_health_value.toolTip isEqualToString:@"Full / Design: 4,210 / 4,340 mAh"],
+              [edition stringByAppendingString:@"/health capacity tooltip"]);
+        check([[g_health_value accessibilityHelp] isEqualToString:@"Full / Design: 4,210 / 4,340 mAh"],
+              [edition stringByAppendingString:@"/health capacity accessibility help"]);
+        check([g_power_label.stringValue containsString:@"HW ≈79%"],
+              [edition stringByAppendingString:@"/hardware percent readout"]);
+        check([g_power_label.toolTip containsString:@"79%"],
+              [edition stringByAppendingString:@"/hardware percent tooltip"]);
+
+        // Longest values must still fit the compact cells.
+        clot_pro_ui_update_history_summary(120, 45, 95, 72, 3850, 5200, 35, INT32_MIN, 0,
+                                           CLOT_UI_ETA_NONE);
+        clot_pro_ui_update_telemetry(80, 0, 1, 0, 2850, 0, 400000, 97, 132);
+        clot_pro_ui_update_telemetry_details(1000, 999999, 1000000, 0);
+        check([g_adapter_value.stringValue isEqualToString:@"300.0W/1000W"],
+              [edition stringByAppendingString:@"/adapter long compact"]);
+        check([g_health_value.toolTip isEqualToString:@"Full / Design: 999,999 / 1,000,000 mAh"],
+              [edition stringByAppendingString:@"/health long capacity tooltip"]);
+        check([g_power_label.stringValue containsString:@"HW ≈0%"],
+              [edition stringByAppendingString:@"/hardware zero percent readout"]);
+
+        // Rated-only when no live wattage is available.
+        clot_pro_ui_update_telemetry(80, 0, 1, 0, 2850, INT32_MIN, INT32_MIN, 97, 132);
+        clot_pro_ui_update_telemetry_details(67, -1, -1, -1);
+        check([g_adapter_value.stringValue isEqualToString:@"67W rated"],
+              [edition stringByAppendingString:@"/adapter rated only"]);
+        check([g_adapter_value.toolTip isEqualToString:@"Rated adapter power: 67 W"],
+              [edition stringByAppendingString:@"/adapter rated only tooltip"]);
+        check(g_health_value.toolTip == nil,
+              [edition stringByAppendingString:@"/health tooltip cleared when capacity invalid"]);
+        check(![g_power_label.stringValue containsString:@"HW ≈"],
+              [edition stringByAppendingString:@"/hardware readout hidden when unavailable"]);
+
+        // On battery hides the rating and readout.
+        clot_pro_ui_update_telemetry(50, 0, 0, 0, 2500, -6800, 5000, 97, 132);
+        clot_pro_ui_update_telemetry_details(67, 4210, 4340, 79);
+        check([g_adapter_value.stringValue isEqualToString:@"On Battery"],
+              [edition stringByAppendingString:@"/adapter on battery ignores rated"]);
+        check([g_adapter_value.toolTip isEqualToString:@"Running on battery"],
+              [edition stringByAppendingString:@"/adapter on battery tooltip"]);
+
+        // Invalid details are rejected fail-closed.
+        clot_pro_ui_update_telemetry_details(0, 0, 1000001, 101);
+        check(g_tel.adapter_rated_w == -1 && g_tel.full_mah == -1 &&
+              g_tel.design_mah == -1 && g_tel.hardware_soc == -1,
+              [edition stringByAppendingString:@"/invalid details rejected"]);
+        clot_pro_ui_update_telemetry_details(1001, 1000001, 0, -1);
+        check(g_tel.adapter_rated_w == -1 && g_tel.full_mah == -1 &&
+              g_tel.design_mah == -1 && g_tel.hardware_soc == -1,
+              [edition stringByAppendingString:@"/out-of-range details rejected"]);
+
+        // History persistence feedback shares the History tab inline label.
+        clot_pro_ui_set_service_feedback(CLOT_UI_FEEDBACK_HISTORY_SAVE, 0,
+                                         "History changed on disk — auto-save paused. Clear History to resume.");
+        check([g_export_feedback_label.stringValue containsString:@"auto-save paused"],
+              [edition stringByAppendingString:@"/history save conflict feedback"]);
+        check([g_export_feedback_label.textColor isEqual:clot_alert_text_color()],
+              [edition stringByAppendingString:@"/history save conflict error color"]);
+        clot_pro_ui_set_service_feedback(CLOT_UI_FEEDBACK_HISTORY_SAVE, 1, "Local history only");
+        check([g_export_feedback_label.stringValue isEqualToString:@"Local history only"],
+              [edition stringByAppendingString:@"/history save reset feedback"]);
+        check([g_export_feedback_label.textColor isEqual:clot_text_secondary_color()],
+              [edition stringByAppendingString:@"/history save reset color"]);
+
+        // Restore a representative state and check layout/text fit in both appearances.
+        if (pro) push_pro_state(); else push_basic_state();
+        clot_pro_ui_update_history_summary(120, 45, 95, 72, 3850, 5200, 35, 30000, 24,
+                                           CLOT_UI_ETA_TO_LIMIT);
+        clot_pro_ui_update_telemetry_details(67, 4210, 4340, 79);
+        NSAppearance *saved = NSApp.appearance;
+        for (int darkMode = 0; darkMode <= 1; darkMode++) {
+            NSApp.appearance = darkMode ? dark : light;
+            NSString *mode = darkMode ? @"dark" : @"light";
+            check_text_fits(g_popover_root,
+                            [NSString stringWithFormat:@"%@/%@/details-popover", edition, mode]);
+            check_all_layout([NSString stringWithFormat:@"%@/%@/details", edition, mode]);
+        }
+        NSApp.appearance = saved;
+        check(clot_pro_ui_test_render_custom_views() == 1,
+              [edition stringByAppendingString:@"/details custom views render"]);
+        clot_pro_ui_teardown();
+    }
+}
+
+static void test_everyday_alerts_appearance_and_shortcuts(void) {
+    NSAppearance *light = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+    NSAppearance *dark = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    for (int pro = 0; pro <= 1; pro++) {
+        clot_pro_ui_init(pro);
+        clot_pro_ui_set_action_handler(test_action_handler);
+        clot_pro_ui_set_schedule_handler(test_schedule_handler);
+        if (pro) push_pro_state(); else push_basic_state();
+        check(clot_pro_ui_test_build_views() == 1, @"alerts/appearance build views");
+        NSString *edition = pro ? @"pro" : @"basic";
+
+        // Basic hides the three Pro-only engine notification checkboxes;
+        // Pro shows all seven in a two-column grid.
+        for (int i = 0; i < 7; i++) {
+            NSButton *box = g_notify_checkboxes[i];
+            check(box != nil, [edition stringByAppendingFormat:@"/notify checkbox %d exists", i]);
+            check(box.tag == (1 << i),
+                  [edition stringByAppendingFormat:@"/notify checkbox %d tag", i]);
+            BOOL shouldHide = !pro && i < 3;
+            check(box.hidden == shouldHide,
+                  [edition stringByAppendingFormat:@"/notify checkbox %d visibility", i]);
+        }
+        check([g_notify_checkboxes[4].title isEqualToString:@"Low Battery"] &&
+              [g_notify_checkboxes[5].title isEqualToString:@"Limit Reached"] &&
+              [g_notify_checkboxes[6].title isEqualToString:@"High Temperature"] &&
+              [g_notify_checkboxes[3].title isEqualToString:@"Safety & Recovery"],
+              [edition stringByAppendingString:@"/basic alert checkbox titles"]);
+
+        // Compact threshold popups stay reachable in both editions.
+        check(g_low_battery_popup != nil && g_low_battery_popup.itemArray.count == 7,
+              [edition stringByAppendingString:@"/low battery popup choices"]);
+        check(g_high_temp_popup != nil && g_high_temp_popup.itemArray.count == 16,
+              [edition stringByAppendingString:@"/high temp popup choices"]);
+        check(g_low_battery_popup.itemArray.firstObject.tag == 10 &&
+              g_low_battery_popup.itemArray.lastObject.tag == 40,
+              [edition stringByAppendingString:@"/low battery popup bounds"]);
+        check(g_high_temp_popup.itemArray.firstObject.tag == 30 &&
+              g_high_temp_popup.itemArray.lastObject.tag == 45,
+              [edition stringByAppendingString:@"/high temp popup bounds"]);
+        clot_pro_ui_update_alert_thresholds(25, 40);
+        check(selected_tag(g_low_battery_popup) == 25 && selected_tag(g_high_temp_popup) == 40,
+              [edition stringByAppendingString:@"/threshold popups reflect state"]);
+        clot_pro_ui_update_alert_thresholds(0, 99);
+        check(selected_tag(g_low_battery_popup) == 10 && selected_tag(g_high_temp_popup) == 45,
+              [edition stringByAppendingString:@"/threshold popups clamp"]);
+        clot_pro_ui_update_alert_thresholds(13, 37);
+        check(selected_tag(g_low_battery_popup) == 15 && selected_tag(g_high_temp_popup) == 37,
+              [edition stringByAppendingString:@"/threshold popups snap"]);
+
+        // Layout/clipping/overlap checks for both Light and Dark.
+        for (int mode = 1; mode <= 2; mode++) {
+            clot_pro_ui_update_appearance(mode);
+            NSString *appearanceName = mode == 1 ? @"light" : @"dark";
+            NSAppearance *expected = mode == 1 ? light : dark;
+            check(NSApp.appearance != nil &&
+                  [NSApp.appearance.name isEqualToString:expected.name],
+                  [edition stringByAppendingFormat:@"/%@ app appearance applied", appearanceName]);
+            check(selected_tag(g_appearance_popup) == mode,
+                  [edition stringByAppendingFormat:@"/%@ appearance popup selection", appearanceName]);
+            g_selected_tab = 0;
+            apply_tab_visibility();
+            check_all_layout([NSString stringWithFormat:@"%@/%@/alerts", edition, appearanceName]);
+            check_visible_overlaps(g_tab_views[0],
+                [NSString stringWithFormat:@"%@/%@/general", edition, appearanceName]);
+            check_text_fits(g_tab_views[0],
+                [NSString stringWithFormat:@"%@/%@/general", edition, appearanceName]);
+        }
+
+        // Appearance popup updates NSApp.appearance and triggers redraw.
+        clot_pro_ui_update_appearance(CLOT_UI_APPEARANCE_LIGHT);
+        int32_t redrawsBefore = g_appearance_redraw_views;
+        clot_pro_ui_update_appearance(CLOT_UI_APPEARANCE_DARK);
+        check(NSApp.appearance != nil && [NSApp.appearance.name isEqualToString:NSAppearanceNameDarkAqua],
+              [edition stringByAppendingString:@"/dark appearance name"]);
+        check(g_appearance_redraw_views > redrawsBefore,
+              [edition stringByAppendingString:@"/appearance triggers view redraws"]);
+        select_popup_tag(g_appearance_popup, 1);
+        reset_action();
+        [g_controller handleAppearance:g_appearance_popup];
+        expect_action(CLOT_UI_ACTION_SET_APPEARANCE, 1, 0, 0, @"appearance action light");
+        check(NSApp.appearance != nil && [NSApp.appearance.name isEqualToString:NSAppearanceNameAqua],
+              [edition stringByAppendingString:@"/light appearance from popup"]);
+        select_popup_tag(g_appearance_popup, 0);
+        reset_action();
+        [g_controller handleAppearance:g_appearance_popup];
+        expect_action(CLOT_UI_ACTION_SET_APPEARANCE, 0, 0, 0, @"appearance action system");
+        check(NSApp.appearance == nil, [edition stringByAppendingString:@"/system appearance nil"]);
+        clot_pro_ui_update_appearance(99);
+        check(NSApp.appearance == nil && selected_tag(g_appearance_popup) == 0,
+              [edition stringByAppendingString:@"/invalid appearance falls back to system"]);
+
+        // Keyboard shortcuts on popover header and footer buttons.
+        NSView *headerSettings = find_view_by_identifier(g_popover_root, @"clot.pro.header.settings");
+        NSView *headerRefresh = find_view_by_identifier(g_popover_root, @"clot.pro.header.refresh");
+        check([headerSettings isKindOfClass:[NSButton class]] &&
+              [headerRefresh isKindOfClass:[NSButton class]],
+              [edition stringByAppendingString:@"/header shortcut buttons exist"]);
+        if ([headerSettings isKindOfClass:[NSButton class]] &&
+            [headerRefresh isKindOfClass:[NSButton class]]) {
+            NSButton *hs = (NSButton *)headerSettings;
+            NSButton *hr = (NSButton *)headerRefresh;
+            check([hs.keyEquivalent isEqualToString:@","] &&
+                  (hs.keyEquivalentModifierMask & NSEventModifierFlagCommand) != 0,
+                  [edition stringByAppendingString:@"/header settings cmd-comma"]);
+            check([hr.keyEquivalent isEqualToString:@"r"] &&
+                  (hr.keyEquivalentModifierMask & NSEventModifierFlagCommand) != 0,
+                  [edition stringByAppendingString:@"/header refresh cmd-r"]);
+        }
+        check([g_footer_settings_button.keyEquivalent isEqualToString:@","] &&
+              (g_footer_settings_button.keyEquivalentModifierMask & NSEventModifierFlagCommand) != 0,
+              [edition stringByAppendingString:@"/footer settings cmd-comma"]);
+        check([g_refresh_button.keyEquivalent isEqualToString:@"r"] &&
+              (g_refresh_button.keyEquivalentModifierMask & NSEventModifierFlagCommand) != 0,
+              [edition stringByAppendingString:@"/footer refresh cmd-r"]);
+        check([g_quit_button.keyEquivalent isEqualToString:@"q"] &&
+              (g_quit_button.keyEquivalentModifierMask & NSEventModifierFlagCommand) != 0,
+              [edition stringByAppendingString:@"/footer quit cmd-q"]);
+
+        // Popover delegate visibility delivery and Escape handling.
+        check(g_popover.delegate == (id)g_controller,
+              [edition stringByAppendingString:@"/popover delegate wired"]);
+        reset_action();
+        [g_controller popoverWillShow:nil];
+        expect_action(CLOT_UI_ACTION_POPOVER_VISIBILITY, 1, 0, 0, @"popover open callback");
+        reset_action();
+        [g_controller popoverDidClose:nil];
+        expect_action(CLOT_UI_ACTION_POPOVER_VISIBILITY, 0, 0, 0, @"popover close callback");
+        check([g_controller respondsToSelector:@selector(cancelOperation:)],
+              [edition stringByAppendingString:@"/escape cancelOperation available"]);
+        NSEvent *esc = [NSEvent keyEventWithType:NSEventTypeKeyDown
+                                        location:NSZeroPoint
+                                   modifierFlags:0
+                                      timestamp:0
+                                   windowNumber:0
+                                        context:nil
+                                      characters:@"\e"
+                     charactersIgnoringModifiers:@"\e"
+                                       isARepeat:NO
+                                         keyCode:53];
+        check([g_popover_root performKeyEquivalent:esc] == YES,
+              [edition stringByAppendingString:@"/escape key equivalent handled"]);
+
+        // Alert threshold popup handlers emit the combined action.
+        select_popup_tag(g_low_battery_popup, 30);
+        reset_action();
+        [g_controller handleLowBatteryThreshold:g_low_battery_popup];
+        expect_action(CLOT_UI_ACTION_SET_ALERT_THRESHOLDS, 30, 37, 0, @"low threshold action");
+        select_popup_tag(g_high_temp_popup, 42);
+        reset_action();
+        [g_controller handleHighTempAlert:g_high_temp_popup];
+        expect_action(CLOT_UI_ACTION_SET_ALERT_THRESHOLDS, 30, 42, 0, @"high temp action");
+
+        NSApp.appearance = nil;
+        clot_pro_ui_teardown();
+    }
+    NSApp.appearance = nil;
+}
+
+static void test_recovery_feedback_banner_for_both_editions(void) {
+    NSString *feedback = @"Newer charging event detected — recheck Battery Settings before resuming";
+    NSString *defaultSuspended = @"Charging writes paused — review settings";
+    NSAppearance *light = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+    NSAppearance *dark = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    for (int pro = 0; pro <= 1; pro++) {
+        clot_pro_ui_init(pro);
+        clot_pro_ui_set_action_handler(test_action_handler);
+        clot_pro_ui_set_schedule_handler(test_schedule_handler);
+        if (pro) push_pro_state(); else push_basic_state();
+        check(clot_pro_ui_test_build_views() == 1, @"recovery feedback build views");
+        NSString *edition = pro ? @"pro" : @"basic";
+        for (int darkMode = 0; darkMode <= 1; darkMode++) {
+            NSAppearance *appearance = darkMode ? dark : light;
+            NSApp.appearance = appearance;
+            NSString *modeName = darkMode ? @"dark" : @"light";
+            NSString *context = [NSString stringWithFormat:@"%@/%@", edition, modeName];
+            clot_pro_ui_update_engine(CLOT_UI_MODE_SUSPENDED, CLOT_UI_BACKEND_TAHOE, 27,
+                                      80, 80, 100, 75, 100, 0, 0,
+                                      pro ? CLOT_UI_HELPER_REQUIRES_APPROVAL : CLOT_UI_HELPER_NOT_INSTALLED,
+                                      0, 0, 0, 0);
+            check(!g_control_banner.hidden &&
+                  [g_control_banner.stringValue isEqualToString:defaultSuspended],
+                  [context stringByAppendingString:@"/default suspended banner"]);
+
+            clot_pro_ui_set_service_feedback(CLOT_UI_FEEDBACK_RECOVERY, 0, feedback.UTF8String);
+            check(!g_control_banner.hidden &&
+                  [g_control_banner.stringValue isEqualToString:feedback],
+                  [context stringByAppendingString:@"/recovery feedback shown"]);
+            check([g_control_banner.textColor isEqual:clot_amber_color()],
+                  [context stringByAppendingString:@"/recovery feedback amber"]);
+            NSSize want = [g_control_banner.cell
+                cellSizeForBounds:NSMakeRect(0, 0, g_control_banner.bounds.size.width, 10000)];
+            check(g_control_banner.bounds.size.height >= 20.0 &&
+                  want.height <= g_control_banner.bounds.size.height + 1.0,
+                  [NSString stringWithFormat:@"%@/recovery feedback wraps without clipping: %.1f in %.1f",
+                   context, want.height, g_control_banner.bounds.size.height]);
+            check(NSMaxY(g_control_banner.frame) <=
+                  NSMinY(g_control_action_button.frame) + 0.5,
+                  [context stringByAppendingString:@"/recovery feedback above Resume Control"]);
+            check(!g_control_action_button.hidden &&
+                  [g_control_action_button.title isEqualToString:@"Resume Control"],
+                  [context stringByAppendingString:@"/resume control remains visible"]);
+            check_text_fits(g_popover_root,
+                            [context stringByAppendingString:@"/recovery feedback popover"]);
+            check_all_layout([context stringByAppendingString:@"/recovery feedback layout"]);
+            check_visible_overlaps(g_popover_root,
+                                   [context stringByAppendingString:@"/recovery feedback overlap"]);
+
+            // ok == 1 clears the conflict feedback back to the normal banner.
+            clot_pro_ui_set_service_feedback(CLOT_UI_FEEDBACK_RECOVERY, 1, "");
+            check(!g_control_banner.hidden &&
+                  [g_control_banner.stringValue isEqualToString:defaultSuspended],
+                  [context stringByAppendingString:@"/ok clears recovery feedback"]);
+
+            // Leaving suspended mode clears feedback and a later suspended
+            // transition shows the default banner, never stale feedback.
+            clot_pro_ui_set_service_feedback(CLOT_UI_FEEDBACK_RECOVERY, 0, feedback.UTF8String);
+            check([g_control_banner.stringValue isEqualToString:feedback],
+                  [context stringByAppendingString:@"/feedback shown before mode change"]);
+            clot_pro_ui_update_engine(CLOT_UI_MODE_OBSERVING, CLOT_UI_BACKEND_TAHOE, 27,
+                                      80, 80, 100, 75, 100, 0, 0,
+                                      pro ? CLOT_UI_HELPER_REQUIRES_APPROVAL : CLOT_UI_HELPER_NOT_INSTALLED,
+                                      0, 0, 0, 0);
+            check(!g_control_banner.hidden &&
+                  [g_control_banner.stringValue isEqualToString:@"Observing macOS Limit"],
+                  [context stringByAppendingString:@"/observing clears recovery feedback"]);
+            clot_pro_ui_update_engine(CLOT_UI_MODE_SUSPENDED, CLOT_UI_BACKEND_TAHOE, 27,
+                                      80, 80, 100, 75, 100, 0, 0,
+                                      pro ? CLOT_UI_HELPER_REQUIRES_APPROVAL : CLOT_UI_HELPER_NOT_INSTALLED,
+                                      0, 0, 0, 0);
+            check(!g_control_banner.hidden &&
+                  [g_control_banner.stringValue isEqualToString:defaultSuspended],
+                  [context stringByAppendingString:@"/re-suspended banner not stale"]);
+            check_all_layout([context stringByAppendingString:@"/recovery feedback reset layout"]);
+        }
+        NSApp.appearance = nil;
+        clot_pro_ui_teardown();
+    }
+}
+
+static void test_notify_mask_basic_hidden_checkboxes(void) {
+    clot_pro_ui_init(0);
+    clot_pro_ui_set_action_handler(test_action_handler);
+    push_basic_state();
+    check(clot_pro_ui_test_build_views() == 1, @"notify mask build views");
+    clot_pro_ui_update_preferences_v2(0, 0, 0, 1, 127, 2);
+    check(g_prefs.notify_mask == 120, @"basic preferences mask clamps hidden bits");
+    for (int i = 0; i < 7; i++) {
+        g_notify_checkboxes[i].state = (i == 6)
+            ? NSControlStateValueOff : NSControlStateValueOn;
+    }
+    reset_action();
+    [g_controller handleNotifyCheckbox:nil];
+    expect_action(CLOT_UI_ACTION_SET_NOTIFICATIONS, 1, 56, 0,
+                  @"basic notify checkbox skips hidden bits");
+    check(g_prefs.notify_mask == 56, @"basic notify mask excludes hidden and disabled high temp");
+    clot_pro_ui_teardown();
+}
+
+static void test_unknown_power_state_presentation(void) {
+    for (int pro = 0; pro <= 1; pro++) {
+        clot_pro_ui_init(pro);
+        clot_pro_ui_set_action_handler(test_action_handler);
+        clot_pro_ui_set_schedule_handler(test_schedule_handler);
+        if (pro) push_pro_state(); else push_basic_state();
+        check(clot_pro_ui_test_build_views() == 1,
+              @"unknown power presentation build views");
+        NSString *edition = pro ? @"pro" : @"basic";
+
+        clot_pro_ui_update_telemetry(75, CLOT_UI_CHARGE_UNKNOWN,
+                                     CLOT_UI_POWER_UNKNOWN, 0, 2850,
+                                     0, 0, 97, 132);
+        check([g_power_label.stringValue isEqualToString:@"Power Unknown"],
+              [edition stringByAppendingString:@"/unknown power label"]);
+        check(![g_power_label.stringValue isEqualToString:@"On Battery"],
+              [edition stringByAppendingString:@"/unknown power never shown as battery"]);
+        check([g_power_label.textColor isEqual:[NSColor secondaryLabelColor]],
+              [edition stringByAppendingString:@"/unknown power secondary color"]);
+        check([g_adapter_value.stringValue isEqualToString:@"—"],
+              [edition stringByAppendingString:@"/unknown power adapter readout"]);
+        check(![g_adapter_value.stringValue isEqualToString:@"Battery"] &&
+              ![g_adapter_value.stringValue isEqualToString:@"On Battery"],
+              [edition stringByAppendingString:@"/unknown power adapter never shown as battery"]);
+        check(g_tel.external_power == CLOT_UI_POWER_UNKNOWN,
+              [edition stringByAppendingString:@"/unknown power normalized"]);
+
+        clot_pro_ui_update_telemetry(75, CLOT_UI_CHARGE_DISCHARGING,
+                                     CLOT_UI_POWER_BATTERY, 0, 2850,
+                                     -5000, 5000, 97, 132);
+        check([g_power_label.stringValue isEqualToString:@"On Battery"],
+              [edition stringByAppendingString:@"/battery power label"]);
+        check([g_adapter_value.stringValue isEqualToString:@"On Battery"],
+              [edition stringByAppendingString:@"/battery power adapter readout"]);
+
+        clot_pro_ui_update_telemetry(75, CLOT_UI_CHARGE_CHARGING,
+                                     CLOT_UI_POWER_AC, 0, 2850,
+                                     12000, 4000, 97, 132);
+        check([g_power_label.stringValue isEqualToString:@"Charging"],
+              [edition stringByAppendingString:@"/AC charging power label"]);
+        check(g_tel.external_power == CLOT_UI_POWER_AC,
+              [edition stringByAppendingString:@"/AC power normalized"]);
+        clot_pro_ui_update_telemetry(75, CLOT_UI_CHARGE_NOT_CHARGING,
+                                     CLOT_UI_POWER_AC, 0, 2850,
+                                     0, 4000, 97, 132);
+        check([g_power_label.stringValue isEqualToString:@"On AC"],
+              [edition stringByAppendingString:@"/AC power label"]);
+        clot_pro_ui_teardown();
+    }
+}
+
 int main(void) {
     @autoreleasepool {
         NSApplication *app = [NSApplication sharedApplication];
@@ -2363,11 +2920,17 @@ int main(void) {
         test_preferences_and_history();
         test_custom_views_render();
         test_service_feedback_and_async_export();
+        test_history_persistence_feedback_precedence();
         test_visual_layout_regressions();
         test_hero_geometry_and_contrast();
         test_holding_evidence_and_eta();
         test_history_feedback_layout_for_both_editions();
         test_typography_palette_and_layout();
+        test_telemetry_details_rendering();
+        test_everyday_alerts_appearance_and_shortcuts();
+        test_recovery_feedback_banner_for_both_editions();
+        test_notify_mask_basic_hidden_checkboxes();
+        test_unknown_power_state_presentation();
         test_pro_services();
     }
     if (g_failures != 0) {
@@ -2377,3 +2940,151 @@ int main(void) {
     printf("Clot Pro UI offline tests: %d checks passed\n", g_checks);
     return 0;
 }
+#else
+// Compile-time Basic UI assertions. The Pro helper, SMC, MagSafe LED and
+// calibration controls are not part of this translation unit.
+static int g_failures = 0;
+static int g_checks = 0;
+static int32_t g_last_action = -1;
+static int32_t g_last_a = -1;
+static int32_t g_last_b = -1;
+static int32_t g_last_c = -1;
+static int g_action_calls = 0;
+
+static void check(BOOL condition, NSString *message) {
+    g_checks++;
+    if (!condition) {
+        g_failures++;
+        fprintf(stderr, "FAIL: %s\n", message.UTF8String);
+    }
+}
+
+static void test_action_handler(int32_t action, int32_t a, int32_t b, int32_t c) {
+    g_last_action = action;
+    g_last_a = a;
+    g_last_b = b;
+    g_last_c = c;
+    g_action_calls++;
+}
+
+static void reset_action(void) {
+    g_last_action = -1;
+    g_last_a = -1;
+    g_last_b = -1;
+    g_last_c = -1;
+    g_action_calls = 0;
+}
+
+int main(void) {
+    @autoreleasepool {
+        NSApplication *app = [NSApplication sharedApplication];
+        [app setActivationPolicy:NSApplicationActivationPolicyProhibited];
+
+        clot_pro_ui_init(1);
+        check(!g_is_pro, @"Basic build ignores is_pro and stays Basic");
+        clot_pro_ui_init(0);
+        clot_pro_ui_set_action_handler(test_action_handler);
+        clot_pro_ui_update_telemetry(80, 1, 1, 0, 2850, 14200, 5000, 97, 132);
+        clot_pro_ui_update_engine(CLOT_UI_MODE_CHARGING, CLOT_UI_BACKEND_POWERUI, 15,
+                                  80, 80, 100, 75, 100, 0, 0,
+                                  CLOT_UI_HELPER_NOT_INSTALLED, 0, 0, 0, 0);
+        clot_pro_ui_update_settings(80, 0, 0, 5, 0, 20, 1, 35, 288, 15, 60, 0, 0, 0);
+        clot_pro_ui_update_caps(1, 0, 0, 0, 0, 0);
+        check(clot_pro_ui_test_build_views() == 1, @"Basic build views succeeds");
+        check([g_title_label.stringValue isEqualToString:@"Clot Basic"], @"Basic title");
+        check([g_basic_edition_summary.stringValue isEqualToString:
+               @"Clot Basic — Unprivileged PowerUI, no service"],
+              @"Basic edition summary");
+        check(!g_hardware_basic_view.hidden, @"Basic hardware summary visible");
+        check(!g_cal_basic_note.hidden, @"Basic calibration note visible");
+
+        // Basic notifications never expose hidden engine categories.
+        clot_pro_ui_update_preferences_v2(0, 0, 0, 1, 127, 2);
+        check(g_prefs.notify_mask == 120, @"Basic preferences mask clamps hidden bits");
+        for (int i = 0; i < 7; i++) {
+            g_notify_checkboxes[i].state = (i == 6)
+                ? NSControlStateValueOff : NSControlStateValueOn;
+        }
+        reset_action();
+        [g_controller handleNotifyCheckbox:nil];
+        check(g_action_calls == 1 && g_last_action == CLOT_UI_ACTION_SET_NOTIFICATIONS &&
+              g_last_a == 1 && g_last_b == 56 && g_last_c == 0,
+              @"Basic notify checkbox skips hidden bits");
+        check(g_prefs.notify_mask == 56, @"Basic notify mask excludes hidden and disabled high temp");
+
+        // Basic suspended-mode recovery conflict feedback uses the dynamic
+        // wrapping control banner and clears on success or mode change.
+        NSString *recoveryFeedback =
+            @"Newer charging event detected — recheck Battery Settings before resuming";
+        NSString *defaultSuspended = @"Charging writes paused — review settings";
+        clot_pro_ui_update_engine(CLOT_UI_MODE_SUSPENDED, CLOT_UI_BACKEND_POWERUI, 15,
+                                  80, 80, 100, 75, 100, 0, 0,
+                                  CLOT_UI_HELPER_NOT_INSTALLED, 0, 0, 0, 0);
+        check(!g_control_banner.hidden &&
+              [g_control_banner.stringValue isEqualToString:defaultSuspended],
+              @"Basic suspended default control banner");
+        clot_pro_ui_set_service_feedback(CLOT_UI_FEEDBACK_RECOVERY, 0,
+                                         recoveryFeedback.UTF8String);
+        check(!g_control_banner.hidden &&
+              [g_control_banner.stringValue isEqualToString:recoveryFeedback],
+              @"Basic suspended recovery feedback shown");
+        NSSize wantedBanner = [g_control_banner.cell
+            cellSizeForBounds:NSMakeRect(0, 0, g_control_banner.bounds.size.width, 10000)];
+        check(g_control_banner.bounds.size.height >= 20.0 &&
+              wantedBanner.height <= g_control_banner.bounds.size.height + 1.0,
+              @"Basic recovery feedback dynamic banner height wraps without clipping");
+        check(NSMaxY(g_control_banner.frame) <=
+              NSMinY(g_control_action_button.frame) + 0.5,
+              @"Basic recovery feedback banner does not overlap Resume Control");
+        check(!g_control_action_button.hidden &&
+              [g_control_action_button.title isEqualToString:@"Resume Control"],
+              @"Basic Resume Control remains visible with recovery feedback");
+        clot_pro_ui_set_service_feedback(CLOT_UI_FEEDBACK_RECOVERY, 1, "");
+        check(!g_control_banner.hidden &&
+              [g_control_banner.stringValue isEqualToString:defaultSuspended],
+              @"Basic ok clears recovery feedback back to default suspended banner");
+        clot_pro_ui_set_service_feedback(CLOT_UI_FEEDBACK_RECOVERY, 0,
+                                         recoveryFeedback.UTF8String);
+        check([g_control_banner.stringValue isEqualToString:recoveryFeedback],
+              @"Basic recovery feedback shown before observing transition");
+        clot_pro_ui_update_engine(CLOT_UI_MODE_OBSERVING, CLOT_UI_BACKEND_POWERUI, 15,
+                                  80, 80, 100, 75, 100, 0, 0,
+                                  CLOT_UI_HELPER_NOT_INSTALLED, 0, 0, 0, 0);
+        check(!g_control_banner.hidden &&
+              [g_control_banner.stringValue isEqualToString:@"Observing macOS Limit"],
+              @"Basic observing transition clears recovery feedback");
+
+        // Unknown external power stays distinct from battery and AC both in the
+        // power-state label and the adapter flow readout.
+        clot_pro_ui_update_telemetry(75, CLOT_UI_CHARGE_UNKNOWN,
+                                     CLOT_UI_POWER_UNKNOWN, 0, 2850,
+                                     0, 0, 97, 132);
+        check([g_power_label.stringValue isEqualToString:@"Power Unknown"],
+              @"Basic unknown power label");
+        check(![g_power_label.stringValue isEqualToString:@"On Battery"],
+              @"Basic unknown power never shown as battery");
+        check([g_adapter_value.stringValue isEqualToString:@"—"],
+              @"Basic unknown power adapter readout");
+        clot_pro_ui_update_telemetry(75, CLOT_UI_CHARGE_DISCHARGING,
+                                     CLOT_UI_POWER_BATTERY, 0, 2850,
+                                     -5000, 5000, 97, 132);
+        check([g_power_label.stringValue isEqualToString:@"On Battery"],
+              @"Basic battery power label");
+        check([g_adapter_value.stringValue isEqualToString:@"On Battery"],
+              @"Basic battery adapter readout");
+        clot_pro_ui_update_telemetry(75, CLOT_UI_CHARGE_CHARGING,
+                                     CLOT_UI_POWER_AC, 0, 2850,
+                                     12000, 4000, 97, 132);
+        check([g_power_label.stringValue isEqualToString:@"Charging"],
+              @"Basic AC charging power label");
+        clot_pro_ui_teardown();
+
+        if (g_failures != 0) {
+            fprintf(stderr, "FAILED: %d of %d checks failed\n", g_failures, g_checks);
+            return 1;
+        }
+        printf("Clot Basic UI offline tests: %d checks passed\n", g_checks);
+    }
+    return 0;
+}
+#endif

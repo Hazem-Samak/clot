@@ -19,6 +19,7 @@ ARCH=${ARCH:-arm64}
     "$ROOT/prefs_driver.m" \
     "$ROOT/sleep_driver.m" \
     "$ROOT/smc_driver.c" \
+    "$ROOT/../../menubar/pro/pro_storage.m" \
     -framework Foundation \
     -lbsm \
     -framework Security \

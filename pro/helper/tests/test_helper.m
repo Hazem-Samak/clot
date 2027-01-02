@@ -4,9 +4,18 @@
 #import <Foundation/Foundation.h>
 #import <CoreFoundation/CoreFoundation.h>
 
+#include <errno.h>
+#include <limits.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include "../../../menubar/pro/pro_storage.h"
 
 #import "../clot_helper_protocol.h"
 #import "../smc_driver.h"
@@ -637,6 +646,19 @@ static void test_goldengate_backend(void) {
     CHECK_INT(fake_smc_byte(&st, "bfE0"), 0);
     CHECK_INT(fake_smc_byte(&st, "bfF0"), 0);
 
+    // Restrictive CHARGE limit must be cleared by INTENT_OFF when another
+    // backend takes over the limit.
+    CHECK_INT(clot_smc_apply_goldengate(&ctx, CLOT_INTENT_CHARGE, 60, 50, 0),
+              CLOT_SMC_OK);
+    CHECK_INT(fake_smc_byte(&st, "bfD0"), 60);
+    CHECK_INT(fake_smc_byte(&st, "bfE0"), 0);
+    CHECK_INT(fake_smc_byte(&st, "bfF0"), 0);
+    CHECK_INT(clot_smc_apply_goldengate(&ctx, CLOT_INTENT_OFF, 0, 50, 0),
+              CLOT_SMC_OK);
+    CHECK_INT(fake_smc_byte(&st, "bfD0"), 100);
+    CHECK_INT(fake_smc_byte(&st, "bfE0"), 0);
+    CHECK_INT(fake_smc_byte(&st, "bfF0"), 0);
+
     CHECK_INT(clot_smc_apply_goldengate(&ctx, 99, 80, 80, 0),
               CLOT_SMC_ERR_UNSUPPORTED_INTENT);
     CHECK_INT(clot_smc_apply_goldengate(&ctx, CLOT_INTENT_CHARGE, 0, 80, 0),
@@ -784,6 +806,33 @@ static void test_tahoe_backend(void) {
     ClotSmcContext ctx_missing;
     clot_smc_init(&ctx_missing, fake_smc_ops(&st26_missing));
     CHECK_INT(clot_smc_probe_tahoe(&ctx_missing, 27), 0);
+}
+
+static void test_tahoe_hold_release_readback(void) {
+    FakeSmcState st;
+    memset(&st, 0, sizeof(st));
+    fake_smc_add_tahoe(&st, 1);
+    ClotSmcContext ctx;
+    clot_smc_init(&ctx, fake_smc_ops(&st));
+
+    CHECK_INT(clot_smc_probe_tahoe(&ctx, 26), 1);
+    CHECK_INT(clot_smc_apply_tahoe(&ctx, 26, CLOT_INTENT_HOLD, 70, 70),
+              CLOT_SMC_OK);
+    CHECK_INT(fake_smc_byte(&st, "CH0B"), 1);
+    CHECK_INT(fake_smc_byte(&st, "CH0C"), 1);
+    CHECK_INT(fake_smc_byte(&st, "CHTE"), 1);
+    CHECK_INT(fake_smc_byte(&st, "CH0I"), 0);
+    CHECK_INT(fake_smc_byte(&st, "CHIE"), 0);
+
+    int writes_before_release = st.write_log_count;
+    CHECK_INT(clot_smc_apply_tahoe(&ctx, 26, CLOT_INTENT_OFF, 0, 70),
+              CLOT_SMC_OK);
+    CHECK(st.write_log_count > writes_before_release);
+    CHECK_INT(fake_smc_byte(&st, "CH0B"), 0);
+    CHECK_INT(fake_smc_byte(&st, "CH0C"), 0);
+    CHECK_INT(fake_smc_byte(&st, "CHTE"), 0);
+    CHECK_INT(fake_smc_byte(&st, "CH0I"), 0);
+    CHECK_INT(fake_smc_byte(&st, "CHIE"), 0);
 }
 
 static void test_tahoe_m4_chie_only(void) {
@@ -3506,6 +3555,128 @@ static void test_helper_xpc_conversion(void) {
               CLOT_HELPER_ERR_INVALID_REQUEST);
 }
 
+static void test_tahoe_failsafe_discharge_storage_integration(void) {
+    // End-to-end offline regression: real mock Tahoe SMC keys (CHIE/CHTE and
+    // companions via the injectable ClotSmcOps vtable) plus real pro_storage.m
+    // in a disposable directory under $TMPDIR. Proves a full-disk/fsync
+    // failure at release preflight never prevents the fail-safe hardware stop.
+    const char *tmp = getenv("TMPDIR");
+    if (tmp == NULL || tmp[0] != '/') tmp = "/tmp";
+    char root[PATH_MAX];
+    int n = snprintf(root, sizeof(root), "%s/clot-tahoe-failsafe.XXXXXX", tmp);
+    CHECK(n > 0 && (size_t)n < sizeof(root));
+    if (n <= 0 || (size_t)n >= sizeof(root)) return;
+    char *app = mkdtemp(root);
+    CHECK(app != NULL);
+    if (app == NULL) return;
+    clot_pro_storage_set_test_dir(app);
+
+    FakeSmcState smc;
+    memset(&smc, 0, sizeof(smc));
+    fake_smc_add_tahoe(&smc, 1);
+    ClotSmcContext ctx;
+    clot_smc_init(&ctx, fake_smc_ops(&smc));
+
+    // 1. Activate Tahoe SMC discharge with a durable obligation marker.
+    int32_t provisional = -1;
+    CHECK_INT(clot_pro_recovery_begin_tx(CLOT_PRO_TX_DISCHARGE_NEW,
+                                         &provisional), 0);
+    CHECK_INT(provisional, 1);
+    CHECK_INT(clot_smc_apply_tahoe(&ctx, 26, CLOT_INTENT_DISCHARGE, 30, 60),
+              CLOT_SMC_OK);
+    CHECK_INT(fake_smc_byte(&smc, "CH0B"), 1);
+    CHECK_INT(fake_smc_byte(&smc, "CH0C"), 1);
+    CHECK_INT(fake_smc_byte(&smc, "CHTE"), 1);
+    CHECK_INT(fake_smc_byte(&smc, "CH0I"), 1);
+    CHECK_INT(fake_smc_byte(&smc, "CHIE"), 1);
+    CHECK_INT(clot_pro_recovery_end_tx(1, 0), 0);
+    CHECK_INT(clot_pro_recovery_is_pending(), 0);
+    CHECK_INT(clot_pro_recovery_discharge_is_pending(), 1);
+
+    // 2. Persistent fsync failure (full disk) makes release preflight fail
+    // with a local storage error, not a lock/discharge-obligation conflict.
+    clot_pro_storage_set_test_fail_dir_fsync(-1);
+    provisional = -1;
+    int32_t begin_rc = clot_pro_recovery_begin_tx(
+        CLOT_PRO_TX_DISCHARGE_RELEASE, &provisional);
+    CHECK(begin_rc < 0);
+    CHECK(begin_rc != CLOT_PRO_STORAGE_ERR_CONFLICT);
+    CHECK(begin_rc != CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION);
+    CHECK_INT(provisional, 0);
+    CHECK_INT(clot_pro_recovery_discharge_is_pending(), 1);
+
+    // The retained .discharge.lock is still held: a child contender sees the
+    // live foreign owner and writes nothing.
+    int result_pipe[2];
+    CHECK(pipe(result_pipe) == 0);
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        (void)close(result_pipe[0]);
+        clot_pro_storage_set_test_dir(app);
+        int32_t adopt_rc = clot_pro_recovery_discharge_adopt();
+        ssize_t wrote = write(result_pipe[1], &adopt_rc, sizeof(adopt_rc));
+        (void)wrote;
+        (void)close(result_pipe[1]);
+        _exit(0);
+    }
+    (void)close(result_pipe[1]);
+    int32_t adopt_rc = -99;
+    ssize_t got = read(result_pipe[0], &adopt_rc, sizeof(adopt_rc));
+    (void)close(result_pipe[0]);
+    int status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
+          WEXITSTATUS(status) == 0 && got == (ssize_t)sizeof(adopt_rc));
+    CHECK_INT(adopt_rc, CLOT_PRO_DISCHARGE_LIVE_FOREIGN);
+
+    // 3. Fail-safe hardware release executes despite storage failure, and the
+    // marker clear fails while preserving recovery.discharge.pending on disk.
+    CHECK_INT(clot_smc_release_discharge(&ctx), CLOT_SMC_OK);
+    // Tahoe discharge flags (CH0I/CHIE) are independently read back cleared.
+    CHECK_INT(fake_smc_byte(&smc, "CH0I"), 0);
+    CHECK_INT(fake_smc_byte(&smc, "CHIE"), 0);
+    // Charge-inhibit keys are not discharge flags; they stay captured until
+    // the helper's reset_all restores them.
+    CHECK_INT(fake_smc_byte(&smc, "CH0B"), 1);
+    CHECK_INT(fake_smc_byte(&smc, "CH0C"), 1);
+    CHECK_INT(fake_smc_byte(&smc, "CHTE"), 1);
+    CHECK_INT(ctx.reset_count, 3);
+    CHECK(clot_pro_recovery_discharge_clear() < 0);
+    CHECK_INT(clot_pro_recovery_discharge_is_pending(), 1);
+
+    // 4. Storage recovers: a verified release transaction cleans up cleanly.
+    clot_pro_storage_set_test_fail_dir_fsync(0);
+    provisional = -1;
+    CHECK_INT(clot_pro_recovery_begin_tx(CLOT_PRO_TX_DISCHARGE_RELEASE,
+                                         &provisional), 0);
+    CHECK_INT(provisional, 0);
+    CHECK_INT(clot_pro_recovery_discharge_clear(), 0);
+    CHECK_INT(clot_pro_recovery_end_tx(1, 0), 0);
+    CHECK_INT(clot_pro_recovery_is_pending(), 0);
+    CHECK_INT(clot_pro_recovery_discharge_is_pending(), 0);
+    CHECK_INT(clot_smc_restore_all(&ctx), CLOT_SMC_OK);
+    CHECK_INT(ctx.reset_count, 0);
+    CHECK_INT(fake_smc_byte(&smc, "CH0B"), 0);
+    CHECK_INT(fake_smc_byte(&smc, "CH0C"), 0);
+    CHECK_INT(fake_smc_byte(&smc, "CHTE"), 0);
+
+    clot_pro_storage_set_test_dir(NULL);
+    const char *leaves[] = {
+        ".storage.lock", ".control.lock", ".discharge.lock",
+        "recovery.pending", "recovery.discharge.pending", "history.bin"
+    };
+    size_t li = 0;
+    while (li < sizeof(leaves) / sizeof(leaves[0])) {
+        char leaf[PATH_MAX];
+        int ln = snprintf(leaf, sizeof(leaf), "%s/%s", app, leaves[li]);
+        if (ln > 0 && (size_t)ln < sizeof(leaf)) {
+            (void)unlink(leaf);
+        }
+        li += 1;
+    }
+    (void)rmdir(app);
+}
+
 int main(void) {
     @autoreleasepool {
         test_protocol_constants();
@@ -3515,6 +3686,7 @@ int main(void) {
         test_smc_key_format_validation();
         test_goldengate_backend();
         test_tahoe_backend();
+        test_tahoe_hold_release_readback();
         test_tahoe_m4_chie_only();
         test_tahoe_invalid_metadata_preflight();
         test_helper_m4_chie_only();
@@ -3537,6 +3709,7 @@ int main(void) {
         test_helper_request_numeric_validation();
         test_helper_domain_validation();
         test_helper_xpc_conversion();
+        test_tahoe_failsafe_discharge_storage_integration();
     }
     printf("helper tests: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
