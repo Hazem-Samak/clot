@@ -26,8 +26,14 @@ extern service EditionSys {
     fn ui_set_helper_legacy(is_legacy: i32) = "clot_pro_ui_set_helper_legacy";
 }
 
+pub const PRO_SETTINGS_KEY_MAGSAFE_LED_MODE: str = "ClotProMagSafeLedMode"
+
 pub fn edition() -> clot_engine.Edition {
     clot_engine.Edition.Pro
+}
+
+pub fn led_settings_key() -> Option<str> {
+    .Some(PRO_SETTINGS_KEY_MAGSAFE_LED_MODE)
 }
 
 pub fn probe() -> clot_runtime.ProbeResult needs { EditionSys } {

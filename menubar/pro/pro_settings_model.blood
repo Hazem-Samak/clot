@@ -21,7 +21,6 @@ pub const PRO_SETTINGS_KEY_CALIBRATION_RESERVE: str = "ClotProCalibrationReserve
 pub const PRO_SETTINGS_KEY_CALIBRATION_HOLD_MINUTES: str = "ClotProCalibrationHoldMinutes"
 pub const PRO_SETTINGS_KEY_STOP_CHARGING_WHEN_SLEEPING: str = "ClotProStopChargingWhenSleeping"
 pub const PRO_SETTINGS_KEY_KEEP_AWAKE_UNTIL_LIMIT: str = "ClotProKeepAwakeUntilLimit"
-pub const PRO_SETTINGS_KEY_MAGSAFE_LED_MODE: str = "ClotProMagSafeLedMode"
 pub const PRO_SETTINGS_KEY_SCHEDULES: str = "ClotProSchedules"
 
 /// Pro menu bar, launch and notification preference keys.

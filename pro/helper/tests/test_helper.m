@@ -646,6 +646,19 @@ static void test_goldengate_backend(void) {
     CHECK_INT(fake_smc_byte(&st, "bfE0"), 0);
     CHECK_INT(fake_smc_byte(&st, "bfF0"), 0);
 
+    // Restrictive CHARGE limit must be cleared by INTENT_OFF when another
+    // backend takes over the limit.
+    CHECK_INT(clot_smc_apply_goldengate(&ctx, CLOT_INTENT_CHARGE, 60, 50, 0),
+              CLOT_SMC_OK);
+    CHECK_INT(fake_smc_byte(&st, "bfD0"), 60);
+    CHECK_INT(fake_smc_byte(&st, "bfE0"), 0);
+    CHECK_INT(fake_smc_byte(&st, "bfF0"), 0);
+    CHECK_INT(clot_smc_apply_goldengate(&ctx, CLOT_INTENT_OFF, 0, 50, 0),
+              CLOT_SMC_OK);
+    CHECK_INT(fake_smc_byte(&st, "bfD0"), 100);
+    CHECK_INT(fake_smc_byte(&st, "bfE0"), 0);
+    CHECK_INT(fake_smc_byte(&st, "bfF0"), 0);
+
     CHECK_INT(clot_smc_apply_goldengate(&ctx, 99, 80, 80, 0),
               CLOT_SMC_ERR_UNSUPPORTED_INTENT);
     CHECK_INT(clot_smc_apply_goldengate(&ctx, CLOT_INTENT_CHARGE, 0, 80, 0),

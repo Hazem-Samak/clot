@@ -18,6 +18,10 @@ pub fn edition() -> clot_engine.Edition {
     clot_engine.Edition.Basic
 }
 
+pub fn led_settings_key() -> Option<str> {
+    .None
+}
+
 pub fn probe() -> clot_runtime.ProbeResult needs { EditionSys } {
     let major = EditionSys.powerui_macos_major()
     let supported = 0i32

@@ -308,10 +308,14 @@ check_basic_symbols() {
     LC_ALL=C /usr/bin/strings -a "$1" > "$WORK/basic-strings" || die "cannot inspect Basic strings: $1"
     for marker in local.clot.pro.helper local.clot.pro.helper.plist AppleSMC \
         ClotProHelper "Clot Pro Helper" "Install Helper" "Uninstall Helper" \
-        "GoldenGate SMC" "Tahoe SMC" "MagSafe LED" helper-not-initialized \
+        "GoldenGate SMC" "Tahoe SMC" "MagSafe LED" "MagSafeLed" \
+        "ClotProMagSafeLedMode" helper-not-initialized \
         daemonServiceWithPlistName agentServiceWithPlistName loginItemServiceWithIdentifier; do
         if grep -Fq "$marker" "$WORK/basic-strings"; then die "forbidden Basic string: $marker"; fi
     done
+    if grep -iFq magsafe "$WORK/basic-strings"; then
+        die "forbidden Basic string: magsafe"
+    fi
     for sym in clot_powerui_apply_intent clot_pro_ui_init clot_login_item_status clot_notify_status; do
         awk -v want="_$sym" '$NF == want { ok = 1 } END { exit !ok }' "$WORK/edition-symbols" \
             || die "missing Basic symbol: $sym"

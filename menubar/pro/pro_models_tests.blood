@@ -40,10 +40,9 @@ test "settings keys are distinct and stable" {
         PRO_SETTINGS_KEY_CALIBRATION_HOLD_MINUTES,
         PRO_SETTINGS_KEY_STOP_CHARGING_WHEN_SLEEPING,
         PRO_SETTINGS_KEY_KEEP_AWAKE_UNTIL_LIMIT,
-        PRO_SETTINGS_KEY_MAGSAFE_LED_MODE,
         PRO_SETTINGS_KEY_SCHEDULES,
     ]
-    assert keys.len() == 15u64
+    assert keys.len() == 14u64
     assert PRO_SETTINGS_KEY_CHARGE_LIMIT == "ClotProChargeLimit"
     assert PRO_SETTINGS_KEY_ALLOW_BELOW_80 == "ClotProAllowBelow80"
     assert PRO_SETTINGS_KEY_SAILING_ENABLED == "ClotProSailingEnabled"
@@ -57,7 +56,6 @@ test "settings keys are distinct and stable" {
     assert PRO_SETTINGS_KEY_CALIBRATION_HOLD_MINUTES == "ClotProCalibrationHoldMinutes"
     assert PRO_SETTINGS_KEY_STOP_CHARGING_WHEN_SLEEPING == "ClotProStopChargingWhenSleeping"
     assert PRO_SETTINGS_KEY_KEEP_AWAKE_UNTIL_LIMIT == "ClotProKeepAwakeUntilLimit"
-    assert PRO_SETTINGS_KEY_MAGSAFE_LED_MODE == "ClotProMagSafeLedMode"
     assert PRO_SETTINGS_KEY_SCHEDULES == "ClotProSchedules"
     for i in 0..keys.len() {
         assert keys[i].len() != 0u64

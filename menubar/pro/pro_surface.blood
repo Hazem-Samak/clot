@@ -773,7 +773,10 @@ priv fn pro_local_clock() -> clot_runtime.ScheduleClock needs { PopSys } {
 
 priv fn pro_load_defaults() -> clot_runtime.DefaultsStore needs { PopSys, std.mem.Arena } {
     let store = clot_runtime.defaults_empty()
-    let defaults = clot_runtime.settings_entries(clot_pro.pro_settings_default())
+    let defaults = clot_runtime.settings_entries(
+        clot_pro.pro_settings_default(),
+        clot_edition.led_settings_key(),
+    )
     for i in 0..defaults.len() {
         if defaults.get_view(i) is .Some(entry) {
             let key = entry.key.clone()
@@ -795,7 +798,7 @@ priv fn pro_load_defaults() -> clot_runtime.DefaultsStore needs { PopSys, std.me
 }
 
 priv fn pro_persist_settings(settings: clot_pro.ProSettings) needs { PopSys, std.mem.Arena } {
-    let entries = clot_runtime.settings_entries(settings)
+    let entries = clot_runtime.settings_entries(settings, clot_edition.led_settings_key())
     for i in 0..entries.len() {
         if entries.get_view(i) is .Some(entry) {
             PopSys.defaults_set_int(pro_cstr(entry.key.clone()), entry.value.to_i32())
@@ -2316,7 +2319,7 @@ priv fn start_surface(p_ptr: std.ffi.Ptr<u8>) needs { PopSys, ClotSys, PowerSour
     let edition = clot_edition.edition()
     let probe = pro_probe_state()
     let store = pro_load_defaults()
-    let settings = clot_runtime.load_settings(store)
+    let settings = clot_runtime.load_settings(store, clot_edition.led_settings_key())
     let rules = clot_runtime.load_schedule_rules(store)
     let pro_edition = edition == clot_engine.Edition.Pro
     // Check Pro discharge ownership first. Adopting before probing the

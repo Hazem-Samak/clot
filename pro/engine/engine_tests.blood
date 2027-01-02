@@ -1343,8 +1343,10 @@ test "stop charging when sleeping and apple calibration override deferral" {
         caps,
         BackendAttemptTable.succeed_all(),
     )
-    assert awake_step.state == ChargeModeState.Charging
-    assert awake_step.intent == .Some(ChargeIntent.Charge { target: 80u8 })
+    // Sleep without stop-on-sleep must never initiate a fresh charge write.
+    assert awake_step.state == ChargeModeState.Idle
+    assert awake_step.intent.is_none()
+    assert awake_step.resolution.is_none()
 
     let unplugged_obs = obs_at(0u64, 70u8)
     unplugged_obs.external_power = false
@@ -3527,4 +3529,200 @@ test "will sleep releases confirmed or uncertain smc discharge with stop on slee
     assert uncertain_sleep.intent.is_none()
     assert uncertain_sleep.deferred_reason
         == .Some(DeferredReason.UncertainWriteRecovery)
+}
+
+test "will sleep never starts fresh discharge after topup restore" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 60u8
+    cfg.allow_below_80 = true
+    cfg.automatic_discharge = true
+    assert !cfg.stop_charging_when_sleeping
+
+    let topup = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        obs_at(0u64, 60u8),
+        caps,
+        EngineEvent.StartTopup,
+    )
+    assert topup.state == ChargeModeState.Topup
+    assert topup.intent == .Some(ChargeIntent.Charge { target: 100u8 })
+    let full = step_obs(
+        topup.engine.clone(),
+        topup.config,
+        obs_at(1u64, 100u8),
+        caps,
+    )
+    assert full.engine.topup_reached_100 == true
+    assert full.config.charge_limit == 60u8
+    assert full.intent == .Some(ChargeIntent.Charge { target: 60u8 })
+    assert res_backend(full) == .Some(BackendKind.GoldenGateSMC)
+
+    // Sleep arrives before the next ordinary reconciliation with automatic
+    // discharge enabled; it must never initiate a fresh SMC discharge.
+    let asleep = on_will_sleep(
+        full.engine.clone(),
+        full.config,
+        obs_at(2u64, 100u8),
+        caps,
+        BackendAttemptTable.succeed_all(),
+    )
+    assert asleep.intent.is_none()
+    assert asleep.resolution.is_none()
+    assert asleep.state == ChargeModeState.Pause
+    assert asleep.engine.mode == ChargeModeState.Pause
+    assert asleep.engine.topup_reached_100 == true
+    assert asleep.release_discharge == false
+    assert asleep.release_discharge_backend.is_none()
+}
+
+test "will sleep preserves heat protect across wake with missing temperature" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+    cfg.stop_charging_when_sleeping = true
+    cfg.heat_hysteresis_s = 60u64
+
+    let hot = obs_at(100u64, 70u8)
+    hot.temp_centi_c = .Some(4000i64)
+    let entered = step_obs(EngineState.authorized(cfg), cfg, hot, caps)
+    assert entered.state == ChargeModeState.HeatProtect
+    assert entered.engine.heat_protect_active
+    assert entered.engine.heat_start_s == .Some(100u64)
+    assert entered.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+
+    let asleep = on_will_sleep(
+        entered.engine.clone(),
+        entered.config,
+        obs_at(110u64, 70u8),
+        caps,
+        BackendAttemptTable.succeed_all(),
+    )
+    assert asleep.state == ChargeModeState.HeatProtect
+    assert asleep.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert asleep.engine.heat_protect_active
+    assert asleep.engine.heat_start_s == .Some(100u64)
+
+    // Wake with valid SoC but unavailable temperature must remain HeatProtect.
+    let wake_obs = obs_at(200u64, 70u8)
+    wake_obs.temp_centi_c = .None
+    let wake = step_obs(asleep.engine.clone(), asleep.config, wake_obs, caps)
+    assert wake.state == ChargeModeState.HeatProtect
+    assert wake.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert wake.engine.heat_protect_active
+    assert wake.engine.heat_start_s == .Some(100u64)
+
+    // Observation-only mode on AC preserves the thermal latch and timer too.
+    let unauth = wake.engine.clone()
+    unauth.control_authorized = false
+    let observing = step_obs(unauth, wake.config, wake_obs, caps)
+    assert observing.intent.is_none()
+    assert observing.deferred_reason == .Some(DeferredReason.AwaitingAuthorization)
+    assert observing.engine.heat_protect_active
+    assert observing.engine.heat_start_s == .Some(100u64)
+    let reauth = step_event(
+        observing.engine.clone(),
+        observing.config,
+        wake_obs,
+        caps,
+        EngineEvent.AuthorizeControl,
+    )
+    assert reauth.state == ChargeModeState.HeatProtect
+    assert reauth.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert reauth.engine.heat_protect_active
+
+    let cool_obs = obs_at(220u64, 70u8)
+    cool_obs.temp_centi_c = .Some(3300i64)
+    let cooled = step_obs(wake.engine.clone(), wake.config, cool_obs, caps)
+    assert cooled.state == ChargeModeState.Charging
+    assert cooled.intent == .Some(ChargeIntent.Charge { target: 80u8 })
+    assert !cooled.engine.heat_protect_active
+    assert cooled.engine.heat_start_s.is_none()
+}
+
+test "will sleep preserves heat protect after calibration step two heat abort" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+    cfg.stop_charging_when_sleeping = true
+    cfg.heat_hysteresis_s = 60u64
+
+    let started = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        obs_at(0u64, 80u8),
+        caps,
+        EngineEvent.StartCalibration,
+    )
+    let full = step_obs(started.engine.clone(), started.config, obs_at(1u64, 100u8), caps)
+    assert full.engine.calibration.step == CalibrationStep.DischargeToReserve
+    let confirmed = step_event(
+        full.engine.clone(),
+        full.config,
+        obs_at(1u64, 100u8),
+        caps,
+        EngineEvent.DischargeBackendConfirmed(BackendKind.GoldenGateSMC),
+    )
+    let hot = obs_at(2u64, 90u8)
+    hot.temp_centi_c = .Some(4005i64)
+    let abort = step_obs(confirmed.engine.clone(), confirmed.config, hot, caps)
+    assert abort.engine.calibration.step == CalibrationStep.Aborted
+    assert abort.engine.calibration.abort_reason == .Some(CalibrationAbortReason.Heat)
+    assert abort.state == ChargeModeState.HeatProtect
+    assert abort.engine.heat_protect_active
+    assert abort.engine.heat_start_s == .Some(2u64)
+    assert abort.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+
+    let released = step_event(
+        abort.engine.clone(),
+        abort.config,
+        hot,
+        caps,
+        EngineEvent.DischargeReleased,
+    )
+    assert released.state == ChargeModeState.HeatProtect
+    assert released.release_discharge == false
+    assert released.engine.heat_protect_active
+
+    let asleep = on_will_sleep(
+        released.engine.clone(),
+        released.config,
+        obs_at(10u64, 90u8),
+        caps,
+        BackendAttemptTable.succeed_all(),
+    )
+    assert asleep.state == ChargeModeState.HeatProtect
+    assert asleep.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert asleep.engine.heat_protect_active
+    assert asleep.engine.heat_start_s == .Some(2u64)
+
+    let wake_obs = obs_at(20u64, 90u8)
+    wake_obs.temp_centi_c = .None
+    let wake = step_obs(asleep.engine.clone(), asleep.config, wake_obs, caps)
+    assert wake.state == ChargeModeState.HeatProtect
+    assert wake.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert wake.engine.heat_protect_active
+    assert wake.engine.heat_start_s == .Some(2u64)
 }

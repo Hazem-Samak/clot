@@ -84,6 +84,7 @@ pub struct EngineState {
     pub manual_pause: bool,
     pub calibration: CalibrationState,
     pub heat_start_s: Option<u64>,
+    pub heat_protect_active: bool,
     pub state_mismatches: u32,
     pub charging_mismatches: u32,
     pub mismatch_window_start_s: Option<u64>,
@@ -111,6 +112,7 @@ pub fn EngineState.initial(config: EngineConfig) -> EngineState {
         manual_pause: false,
         calibration: CalibrationState.inactive(),
         heat_start_s: .None,
+        heat_protect_active: false,
         state_mismatches: 0u32,
         charging_mismatches: 0u32,
         mismatch_window_start_s: .None,
@@ -687,6 +689,7 @@ pub fn engine_step(
             next.topup_reached_100 = false
             next.manual_discharge_target = .None
             next.heat_start_s = .None
+            next.heat_protect_active = false
             next.mode = ChargeModeState.Idle
         }
         let deferred: Option<DeferredReason> = if obs.external_power {
@@ -710,16 +713,25 @@ pub fn engine_step(
         return mark_release(outcome, release_backend)
     }
 
-    // Stop charging when sleeping emits a hold immediately when enabled.
+    // Sleep is terminal for reconciliation: it may hold charging or release
+    // an existing SMC discharge obligation, but must never initiate a fresh
+    // discharge, charge, top-up or calibration write while the Mac sleeps.
     if event == EngineEvent.WillSleep {
+        let thermal_active = next.mode == ChargeModeState.HeatProtect
+            || next.heat_protect_active
         if cfg.stop_charging_when_sleeping && obs.external_power {
-            next.mode = ChargeModeState.Pause
+            if thermal_active {
+                // Keep the Pro thermal hold authoritative across sleep.
+                next.mode = ChargeModeState.HeatProtect
+            } else {
+                next.mode = ChargeModeState.Pause
+            }
             let release_backend = effective_discharge_recovery(next)
             if next.writes_suspended_uncertain {
                 let outcome = outcome_from(
                     next,
                     cfg,
-                    ChargeModeState.Pause,
+                    next.mode,
                     .None,
                     .None,
                     limit_clamped,
@@ -734,7 +746,7 @@ pub fn engine_step(
                 let outcome = outcome_from(
                     next,
                     cfg,
-                    ChargeModeState.Pause,
+                    next.mode,
                     .None,
                     .None,
                     limit_clamped,
@@ -750,7 +762,7 @@ pub fn engine_step(
             let outcome = outcome_from(
                 next,
                 cfg,
-                ChargeModeState.Pause,
+                next.mode,
                 .Some(hold_intent),
                 .Some(resolution),
                 limit_clamped,
@@ -767,9 +779,15 @@ pub fn engine_step(
             let release_backend = effective_discharge_recovery(next)
             if release_backend is .Some(_) {
                 if obs.external_power {
-                    next.mode = ChargeModeState.Pause
+                    if thermal_active {
+                        next.mode = ChargeModeState.HeatProtect
+                    } else {
+                        next.mode = ChargeModeState.Pause
+                    }
                 } else {
                     next.mode = ChargeModeState.Idle
+                    next.heat_start_s = .None
+                    next.heat_protect_active = false
                 }
                 if next.writes_suspended_uncertain {
                     let outcome = outcome_from(
@@ -823,6 +841,22 @@ pub fn engine_step(
                 )
                 return mark_release(outcome, release_backend)
             }
+            // No existing discharge obligation and no stop-on-sleep hold:
+            // return early preserving the current mode and thermal latch so
+            // sleep can never start a fresh automatic or manual write.
+            let outcome = outcome_from(
+                next,
+                cfg,
+                next.mode,
+                .None,
+                .None,
+                limit_clamped,
+                false,
+                false,
+                false,
+                .None,
+            )
+            return mark_release(outcome, release_backend)
         }
     }
 
@@ -1299,6 +1333,7 @@ pub fn engine_step(
         next.topup_reached_100 = false
         next.manual_discharge_target = .None
         next.heat_start_s = .None
+        next.heat_protect_active = false
         next.mode = ChargeModeState.Idle
         let release_backend = effective_discharge_recovery(next)
         if next.writes_suspended_uncertain {
@@ -1422,15 +1457,18 @@ pub fn engine_step(
     let intent: Option<ChargeIntent> = .None
     let handled = false
 
-    if !cfg.heat_protect_enabled && next.mode == ChargeModeState.HeatProtect {
+    if !cfg.heat_protect_enabled
+        && (next.mode == ChargeModeState.HeatProtect || next.heat_protect_active)
+    {
         next.heat_start_s = .None
+        next.heat_protect_active = false
     }
 
     // Heat protection: triggers at >= max_temp, releases only on a fresh
     // temperature below max after hysteresis. Missing temperature never releases.
     // Basic heat protection is alert-only and never emits a hold write.
     if cfg.heat_protect_enabled {
-        if next.mode == ChargeModeState.HeatProtect {
+        if next.mode == ChargeModeState.HeatProtect || next.heat_protect_active {
             let temp_ok = match obs.temp_centi_c {
                 .Some(temp) => temp < cfg.max_temp_centi_c,
                 .None => false,
@@ -1444,11 +1482,13 @@ pub fn engine_step(
             }
             if soc < cfg.heat_min_soc {
                 next.heat_start_s = .None
+                next.heat_protect_active = false
                 desired_mode = ChargeModeState.Charging
                 intent = .Some(ChargeIntent.Charge { target: limit })
                 handled = true
             } else if temp_ok && elapsed_ok {
                 next.heat_start_s = .None
+                next.heat_protect_active = false
                 if soc < limit {
                     desired_mode = ChargeModeState.Charging
                     intent = .Some(ChargeIntent.Charge { target: limit })
@@ -1462,6 +1502,7 @@ pub fn engine_step(
                 handled = true
             } else {
                 desired_mode = ChargeModeState.HeatProtect
+                next.heat_protect_active = true
                 if cfg.edition != Edition.Basic {
                     intent = .Some(ChargeIntent.Hold { target: .None, sailing_lower: .None })
                 }
@@ -1478,6 +1519,7 @@ pub fn engine_step(
                     intent = .Some(ChargeIntent.Charge { target: limit })
                 } else {
                     next.heat_start_s = .Some(obs.now_s)
+                    next.heat_protect_active = true
                     desired_mode = ChargeModeState.HeatProtect
                     if cfg.edition != Edition.Basic {
                         intent = .Some(ChargeIntent.Hold {

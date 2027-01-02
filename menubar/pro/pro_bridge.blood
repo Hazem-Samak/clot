@@ -564,9 +564,12 @@ priv fn store_bool(store: DefaultsStore, key: str) -> Option<bool> {
     }
 }
 
-pub fn load_settings(store: DefaultsStore) -> clot_pro.ProSettings {
-    let led_raw = match defaults_get(store, clot_pro.PRO_SETTINGS_KEY_MAGSAFE_LED_MODE) {
-        .Some(value) => led_mode_code(led_mode_from_code(value.to_i32())),
+pub fn load_settings(store: DefaultsStore, led_key: Option<str>) -> clot_pro.ProSettings {
+    let led_raw = match led_key {
+        .Some(key) => match defaults_get(store, key) {
+            .Some(value) => led_mode_code(led_mode_from_code(value.to_i32())),
+            .None => 0i32,
+        },
         .None => 0i32,
     }
     let menubar_raw = match defaults_get(store, clot_pro.PRO_SETTINGS_KEY_MENUBAR_STYLE) {
@@ -639,7 +642,10 @@ pub fn load_settings(store: DefaultsStore) -> clot_pro.ProSettings {
     }
 }
 
-pub fn settings_entries(settings: clot_pro.ProSettings) -> Vec<DefaultsEntry> {
+pub fn settings_entries(
+    settings: clot_pro.ProSettings,
+    led_key: Option<str>,
+) -> Vec<DefaultsEntry> {
     let clamped = clot_pro.pro_settings_clamped(settings)
     let out: Vec<DefaultsEntry> = []
     out.push(DefaultsEntry {
@@ -694,10 +700,13 @@ pub fn settings_entries(settings: clot_pro.ProSettings) -> Vec<DefaultsEntry> {
         key: clot_pro.PRO_SETTINGS_KEY_KEEP_AWAKE_UNTIL_LIMIT,
         value: bool_i32(clamped.keep_awake_until_limit).to_i64(),
     })
-    out.push(DefaultsEntry {
-        key: clot_pro.PRO_SETTINGS_KEY_MAGSAFE_LED_MODE,
-        value: led_mode_code(clamped.magsafe_led_mode).to_i64(),
-    })
+    match led_key {
+        .Some(key) => out.push(DefaultsEntry {
+            key: key.clone(),
+            value: led_mode_code(clamped.magsafe_led_mode).to_i64(),
+        }),
+        .None => {},
+    }
     out.push(DefaultsEntry {
         key: clot_pro.PRO_SETTINGS_KEY_LAUNCH_AT_LOGIN,
         value: bool_i32(clamped.launch_at_login).to_i64(),
@@ -2092,10 +2101,10 @@ pub fn runtime_write_blocked_by_discharge(
 /// Pro SMC discharge writes, the discharge-obligation marker must be durable
 /// before any backend mutation. Any failure refuses the write and latches
 /// uncertain recovery.
-/// True when a Pro charge/off write on a different backend must first release
-/// a confirmed SMC charge-inhibit hold (or macOS 26 Tahoe discharge inhibit
-/// keys) so hardware charging is not left blocked while another backend
-/// reports success.
+/// True when a Pro charge/hold/off write on a different backend must first
+/// release a confirmed SMC charge-inhibit hold, restrictive GoldenGate charge
+/// limit (or macOS 26 Tahoe discharge inhibit keys) so hardware charging is not
+/// left blocked while another backend reports success.
 pub fn runtime_needs_smc_hold_handoff(
     state: RuntimeState,
     write: PendingWrite,
@@ -2103,8 +2112,11 @@ pub fn runtime_needs_smc_hold_handoff(
     if state.edition != clot_engine.Edition.Pro {
         return .None
     }
+    // A PowerUI Hold owns its own limit and must not run while an SMC hold or
+    // restrictive GoldenGate bfD0/bfE0 cap remains asserted.
     let resume_intent = match write.intent {
         .Charge { target: _ } => true,
+        .Hold { target: _, sailing_lower: _ } => true,
         .Off => true,
         _ => false,
     }
@@ -3087,12 +3099,17 @@ pub fn runtime_after_write(
                     state.pending_event = clot_engine.EngineEvent.None
                     // macOS 26 Tahoe discharge also asserts the charge-inhibit
                     // keys (CH0B/CH0C/CHTE) that release_discharge() does not
-                    // clear, so track that hold obligation for handoff.
+                    // clear, and GoldenGate discharge sets bfE0=target without
+                    // release_discharge() resetting bfE0=0; track both for
+                    // cross-backend handoff.
                     if write.backend == clot_engine.BackendKind.TahoeSMC
                         && state.caps.macos_major < 27u32
                     {
                         state.active_smc_hold_backend =
                             .Some(clot_engine.BackendKind.TahoeSMC)
+                    } else if write.backend == clot_engine.BackendKind.GoldenGateSMC {
+                        state.active_smc_hold_backend =
+                            .Some(clot_engine.BackendKind.GoldenGateSMC)
                     }
                 }
             },
@@ -3103,9 +3120,28 @@ pub fn runtime_after_write(
                     state.active_smc_hold_backend = .Some(write.backend)
                 }
             },
-            .Charge { target: _ } => {
-                if state.active_smc_hold_backend == .Some(write.backend) {
-                    state.active_smc_hold_backend = .None
+            .Charge { target } => {
+                if write.backend == clot_engine.BackendKind.GoldenGateSMC {
+                    // GoldenGate CHARGE programs bfD0=target and bfE0=sailing_lower
+                    // even though it does not assert bfF0. Any restrictive target
+                    // is a real hardware cap that must be cleared through INTENT_OFF
+                    // (bfD0=100, bfE0=0) before another backend takes over.
+                    if target < 100u8 || write.sailing_lower > 0i32 {
+                        state.active_smc_hold_backend =
+                            .Some(clot_engine.BackendKind.GoldenGateSMC)
+                    } else if state.active_smc_hold_backend
+                        == .Some(clot_engine.BackendKind.GoldenGateSMC)
+                    {
+                        state.active_smc_hold_backend = .None
+                    }
+                } else if write.backend == clot_engine.BackendKind.TahoeSMC {
+                    // Tahoe CHARGE writes CH0B/CH0C/CHTE=0 and clears its own
+                    // charge-inhibit hold obligation.
+                    if state.active_smc_hold_backend
+                        == .Some(clot_engine.BackendKind.TahoeSMC)
+                    {
+                        state.active_smc_hold_backend = .None
+                    }
                 }
             },
             .Off => {
@@ -3126,7 +3162,9 @@ pub fn runtime_after_write(
         // An uncertain SMC discharge attempt may have left the activation key
         // set on hardware. Keep a recovery obligation distinct from confirmed
         // ownership so a later AcknowledgeRecovery still forces verified
-        // release before any conflicting or retry write.
+        // release before any conflicting or retry write. Likewise remember any
+        // SMC hold or restrictive charge-limit constraint that may have been
+        // mutated before readback failed so a later backend handoff releases it.
         match write.intent {
             .Discharge { target: _ } => {
                 if write.backend == clot_engine.BackendKind.GoldenGateSMC
@@ -3134,6 +3172,30 @@ pub fn runtime_after_write(
                 {
                     state.engine.uncertain_discharge_backend = .Some(write.backend)
                     state.release_discharge_pending = true
+                }
+                if write.backend == clot_engine.BackendKind.TahoeSMC
+                    && state.caps.macos_major < 27u32
+                {
+                    state.active_smc_hold_backend =
+                        .Some(clot_engine.BackendKind.TahoeSMC)
+                } else if write.backend == clot_engine.BackendKind.GoldenGateSMC {
+                    state.active_smc_hold_backend =
+                        .Some(clot_engine.BackendKind.GoldenGateSMC)
+                }
+            },
+            .Hold { target: _, sailing_lower: _ } => {
+                if write.backend == clot_engine.BackendKind.GoldenGateSMC
+                    || write.backend == clot_engine.BackendKind.TahoeSMC
+                {
+                    state.active_smc_hold_backend = .Some(write.backend)
+                }
+            },
+            .Charge { target } => {
+                if write.backend == clot_engine.BackendKind.GoldenGateSMC
+                    && (target < 100u8 || write.sailing_lower > 0i32)
+                {
+                    state.active_smc_hold_backend =
+                        .Some(clot_engine.BackendKind.GoldenGateSMC)
                 }
             },
             _ => {},
