@@ -5782,6 +5782,8 @@ static void test_retained_discharge_missing_app_dir_fails_closed(
           "discharge mark fails closed with -31 when retained app dir vanished");
     CHECK(lstat(app, &absent) != 0 && errno == ENOENT,
           "discharge mark did not recreate vanished app directory");
+    CHECK(clot_pro_recovery_discharge_clear() == CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION,
+          "discharge clear fails closed with -31 when retained app dir vanished");
     int32_t repeat_clear = clot_pro_recovery_clear();
     CHECK(repeat_clear == CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION &&
           repeat_clear == -31,
@@ -6021,6 +6023,95 @@ static void test_transient_lock_metadata_failure_preserves_discharge_lock(
           "transient fstat release leaves no markers");
 }
 
+static void test_failsafe_discharge_release_storage_failure(
+    const char *root) {
+    // Disk-full / directory-fsync failure at release preflight must keep the
+    // durable discharge obligation marker and .discharge.lock intact so the
+    // surface can still stop hardware discharge fail-safe and recover later.
+    char app[PATH_MAX];
+    CHECK(join_path(app, sizeof(app), root, "failsafedischarge"),
+          "join failsafedischarge");
+    clot_pro_storage_set_test_dir(app);
+    int32_t provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_DISCHARGE_NEW, &provisional) == 0 &&
+          provisional == 1,
+          "failsafe NEW tx establishes discharge obligation");
+    CHECK(clot_pro_recovery_end_tx(1, 0) == 0,
+          "failsafe NEW tx retains discharge obligation after clean end_tx");
+    CHECK(clot_pro_recovery_is_pending() == 0,
+          "failsafe transient marker cleared after NEW tx");
+    CHECK(clot_pro_recovery_discharge_is_pending() == 1,
+          "failsafe discharge obligation marker present on disk");
+    char discharge[PATH_MAX];
+    CHECK(join_path(discharge, sizeof(discharge), app,
+                    "recovery.discharge.pending"),
+          "join failsafe discharge marker");
+    struct stat before;
+    CHECK(lstat(discharge, &before) == 0 && S_ISREG(before.st_mode),
+          "failsafe discharge marker file exists");
+
+    clot_pro_storage_set_test_fail_dir_fsync(-1);
+    provisional = -1;
+    int32_t begin_rc = clot_pro_recovery_begin_tx(
+        CLOT_PRO_TX_DISCHARGE_RELEASE, &provisional);
+    CHECK(begin_rc < 0 && begin_rc != CLOT_PRO_STORAGE_ERR_CONFLICT &&
+          begin_rc != CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION,
+          "failsafe release preflight fails with local storage error under -1 fsync");
+    CHECK(provisional == 0,
+          "failed failsafe release preflight reports no provisional marker");
+    CHECK(clot_pro_recovery_discharge_is_pending() == 1,
+          "failsafe discharge marker remains on disk after failed preflight");
+    struct stat after;
+    CHECK(lstat(discharge, &after) == 0 && after.st_dev == before.st_dev &&
+          after.st_ino == before.st_ino,
+          "failsafe discharge marker identity preserved after failed preflight");
+
+    // The retained .discharge.lock is still held by this process: a child
+    // contender classifies the live owner as foreign.
+    int result_pipe[2];
+    CHECK(pipe(result_pipe) == 0, "failsafe lock probe pipe");
+    pid_t pid = fork();
+    CHECK(pid >= 0, "fork failsafe lock probe child");
+    if (pid == 0) {
+        (void)close(result_pipe[0]);
+        clot_pro_storage_set_test_dir(app);
+        int32_t adopt_rc = clot_pro_recovery_discharge_adopt();
+        ssize_t wrote = write(result_pipe[1], &adopt_rc, sizeof(adopt_rc));
+        (void)wrote;
+        (void)close(result_pipe[1]);
+        _exit(0);
+    }
+    (void)close(result_pipe[1]);
+    int32_t adopt_rc = -99;
+    ssize_t got = read(result_pipe[0], &adopt_rc, sizeof(adopt_rc));
+    (void)close(result_pipe[0]);
+    int status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
+          WEXITSTATUS(status) == 0 && got == (ssize_t)sizeof(adopt_rc),
+          "failsafe lock probe child exited cleanly");
+    CHECK(adopt_rc == CLOT_PRO_DISCHARGE_LIVE_FOREIGN,
+          "failsafe failed preflight retains .discharge.lock ownership");
+
+    int32_t clear_rc = clot_pro_recovery_discharge_clear();
+    CHECK(clear_rc < 0,
+          "failsafe discharge clear fails under persistent -1 fsync");
+    CHECK(clot_pro_recovery_discharge_is_pending() == 1,
+          "failsafe discharge marker restored on disk for restart protection");
+
+    clot_pro_storage_set_test_fail_dir_fsync(0);
+    provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_DISCHARGE_RELEASE,
+                                     &provisional) == 0 && provisional == 0,
+          "failsafe verified release transaction begins after storage recovers");
+    CHECK(clot_pro_recovery_discharge_clear() == 0,
+          "failsafe verified discharge clear succeeds after storage recovers");
+    CHECK(clot_pro_recovery_end_tx(1, 0) == 0,
+          "failsafe verified release completes cleanly after storage recovers");
+    CHECK(clot_pro_recovery_is_pending() == 0 &&
+          clot_pro_recovery_discharge_is_pending() == 0,
+          "failsafe release leaves no durable markers after recovery");
+}
+
 int main(void) {
     @autoreleasepool {
         const char *tmp = getenv("TMPDIR");
@@ -6082,6 +6173,7 @@ int main(void) {
         test_retained_discharge_missing_app_dir_fails_closed(root);
         test_discharge_mark_lock_replacement_during_publication(root);
         test_transient_lock_metadata_failure_preserves_discharge_lock(root);
+        test_failsafe_discharge_release_storage_failure(root);
         test_malformed_discharge_marker_adopt_fails_closed(root);
         test_storage_lock_hardening(root);
         test_history_existing_concurrent_race(root);

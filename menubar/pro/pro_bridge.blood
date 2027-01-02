@@ -2050,6 +2050,51 @@ pub fn runtime_begin_release(
     true
 }
 
+/// True when this process holds a locally confirmed active Pro SMC
+/// hardware discharge (Tahoe or GoldenGate) that must have a fail-safe
+/// shutdown path if local marker storage fails (disk full / I/O error).
+/// Never true for Basic, foreign-conflict states, or uncertain/restored
+/// obligations.
+pub fn runtime_can_failsafe_stop_active_discharge(state: RuntimeState) -> bool {
+    state.edition == clot_engine.Edition.Pro
+        && !state.foreign_conflict_suspended
+        && state.engine.active_discharge_backend.is_some()
+}
+
+/// Local marker storage failed before a verified release transaction could
+/// begin while a confirmed active Pro SMC discharge is running. Immediately
+/// latch recovery suspension so no conflicting or ordinary write can run, and
+/// authorize the surface to stop the hardware discharge without durable
+/// storage.
+pub fn runtime_begin_failsafe_release(mut state: RuntimeState) -> bool {
+    if !runtime_can_failsafe_stop_active_discharge(state) {
+        return false
+    }
+    runtime_note_uncertain_write(mut state)
+    state.recovery_ack_required = true
+    state.release_discharge_pending = true
+    true
+}
+
+/// Fail-safe hardware discharge stop succeeded (rc >= 0), but clearing the
+/// durable recovery.discharge.pending marker failed (for example disk still
+/// full / directory fsync error). Hardware discharge is stopped, so demote the
+/// confirmed active backend to an uncertain release obligation and keep
+/// writes blocked until verified release and marker cleanup succeed.
+pub fn runtime_note_failsafe_release_stopped_unverified(mut state: RuntimeState) {
+    match state.engine.active_discharge_backend {
+        .Some(kind) => {
+            state.engine.uncertain_discharge_backend = .Some(kind)
+            state.engine.active_discharge_backend = .None
+        },
+        .None => {},
+    }
+    state.release_discharge_pending = true
+    runtime_note_uncertain_write(mut state)
+    state.recovery_ack_required = true
+    state.persist_discharge_marker = true
+}
+
 /// An uncertain backend reply or an already-latched recovery suspension keeps
 /// the persisted marker on disk. Only confirmed non-uncertain outcomes may
 /// clear the transient pre-write marker.

@@ -67,6 +67,21 @@ priv fn test_runtime_basic(settings: clot_pro.ProSettings) -> RuntimeState {
     state
 }
 
+priv fn test_runtime_tahoe_pro(settings: clot_pro.ProSettings) -> RuntimeState {
+    let caps = clot_engine.BackendCapabilities.pro(27u32)
+    caps.goldengate_available = false
+    caps.tahoe_available = true
+    let state = runtime_new(
+        clot_engine.Edition.Pro,
+        caps,
+        settings,
+        test_no_rules(),
+        HELPER_ENABLED,
+    )
+    test_authorize(mut state)
+    state
+}
+
 priv fn test_history_crc32_update(crc: u32, bytes: [u8]) -> u32 {
     let state = crc
     let i: u64 = 0u64
@@ -7360,6 +7375,227 @@ test "discharge-related recovery publication clears on ownership loss" {
     assert runtime_recovery_latched(state)
     assert !runtime_writes_allowed(state)
     assert state.foreign_conflict_suspended
+}
+
+test "Pro Tahoe SMC failsafe stops active discharge on storage preflight failure" {
+    let settings = clot_pro.pro_settings_default()
+    let state = test_runtime_tahoe_pro(settings)
+    runtime_apply_action(mut state, UiAction.ToggleDischarge(30u8), 0u64)
+    let start = runtime_step(
+        mut state,
+        test_charging_obs(100u64, 60u8),
+        test_clock(100u64, 0u8, 0u16),
+    )
+    let .Some(disc) = start.pending else { assert false; return }
+    assert disc.backend == clot_engine.BackendKind.TahoeSMC
+    assert disc.intent == clot_engine.ChargeIntent.Discharge { target: 30u8 }
+    assert runtime_after_write(mut state, disc, 0i32).ok
+    assert state.engine.active_discharge_backend
+        == .Some(clot_engine.BackendKind.TahoeSMC)
+    assert runtime_can_failsafe_stop_active_discharge(state)
+
+    // Reaching the 30% floor queues a release. A local storage preflight
+    // failure must still latch recovery and authorize fail-safe hardware stop.
+    let reached = runtime_step(
+        mut state,
+        test_charging_obs(110u64, 30u8),
+        test_clock(110u64, 0u8, 0u16),
+    )
+    assert reached.release_discharge
+    assert runtime_pending_release_discharge(state)
+    assert runtime_can_failsafe_stop_active_discharge(state)
+    assert runtime_begin_failsafe_release(mut state)
+    assert state.engine.writes_suspended_uncertain
+    assert state.recovery_ack_required
+    assert state.persist_recovery_marker
+    assert state.release_discharge_pending
+    assert state.engine.active_discharge_backend
+        == .Some(clot_engine.BackendKind.TahoeSMC)
+    assert !runtime_writes_allowed(state)
+    assert engine_telemetry(state).mode == MODE_SUSPENDED
+    let ordinary = PendingWrite {
+        backend: clot_engine.BackendKind.TahoeSMC,
+        backend_code: BACKEND_TAHOE,
+        intent: clot_engine.ChargeIntent.Charge { target: 80u8 },
+        intent_code: INTENT_CHARGE,
+        target: 80i32,
+        sailing_lower: 0i32,
+        current_soc: 30i32,
+    }
+    assert !runtime_begin_write(mut state, ordinary, true, true)
+
+    // Clicking Stop Discharge while still above the floor follows the same
+    // fail-safe release latch path.
+    let stop_state = test_runtime_tahoe_pro(settings)
+    runtime_apply_action(mut stop_state, UiAction.ToggleDischarge(30u8), 0u64)
+    let stop_start = runtime_step(
+        mut stop_state,
+        test_charging_obs(120u64, 60u8),
+        test_clock(120u64, 0u8, 0u16),
+    )
+    let .Some(stop_disc) = stop_start.pending else { assert false; return }
+    assert stop_disc.backend == clot_engine.BackendKind.TahoeSMC
+    assert runtime_after_write(mut stop_state, stop_disc, 0i32).ok
+    assert stop_state.engine.active_discharge_backend
+        == .Some(clot_engine.BackendKind.TahoeSMC)
+    runtime_apply_action(mut stop_state, UiAction.StopDischarge, 0u64)
+    let cancelled = runtime_step(
+        mut stop_state,
+        test_charging_obs(130u64, 60u8),
+        test_clock(130u64, 0u8, 0u16),
+    )
+    assert cancelled.release_discharge
+    assert runtime_pending_release_discharge(stop_state)
+    assert runtime_can_failsafe_stop_active_discharge(stop_state)
+    assert runtime_begin_failsafe_release(mut stop_state)
+    assert stop_state.engine.writes_suspended_uncertain
+    assert stop_state.recovery_ack_required
+    assert stop_state.persist_recovery_marker
+    assert stop_state.release_discharge_pending
+    assert !runtime_writes_allowed(stop_state)
+}
+
+test "Pro Tahoe SMC failsafe unverified clear demotes obligation and blocks writes" {
+    let settings = clot_pro.pro_settings_default()
+    let state = test_runtime_tahoe_pro(settings)
+    runtime_apply_action(mut state, UiAction.ToggleDischarge(30u8), 0u64)
+    let start = runtime_step(
+        mut state,
+        test_charging_obs(100u64, 60u8),
+        test_clock(100u64, 0u8, 0u16),
+    )
+    let .Some(disc) = start.pending else { assert false; return }
+    assert runtime_after_write(mut state, disc, 0i32).ok
+    let reached = runtime_step(
+        mut state,
+        test_charging_obs(110u64, 30u8),
+        test_clock(110u64, 0u8, 0u16),
+    )
+    assert reached.release_discharge
+    assert runtime_begin_failsafe_release(mut state)
+
+    // Subcase A: hardware release succeeded but marker clear failed (disk
+    // still full / dir fsync error): demote to uncertain obligation.
+    runtime_note_failsafe_release_stopped_unverified(mut state)
+    assert state.engine.active_discharge_backend.is_none()
+    assert state.engine.uncertain_discharge_backend
+        == .Some(clot_engine.BackendKind.TahoeSMC)
+    assert state.release_discharge_pending
+    assert runtime_has_discharge_obligation(state)
+    assert state.engine.writes_suspended_uncertain
+    assert state.recovery_ack_required
+    assert state.persist_discharge_marker
+    assert runtime_should_persist_discharge_marker(state)
+    assert !runtime_can_failsafe_stop_active_discharge(state)
+    assert !runtime_begin_failsafe_release(mut state)
+    assert !runtime_writes_allowed(state)
+    assert engine_telemetry(state).mode == MODE_SUSPENDED
+
+    // Acknowledgment alone must not bypass the verified release + cleanup
+    // obligation for conflicting writes.
+    assert runtime_acknowledge_recovery(mut state, true)
+    assert !state.engine.writes_suspended_uncertain
+    assert !state.recovery_ack_required
+    assert !state.persist_recovery_marker
+    assert state.release_discharge_pending
+    assert state.engine.uncertain_discharge_backend
+        == .Some(clot_engine.BackendKind.TahoeSMC)
+    assert state.persist_discharge_marker
+    assert !runtime_can_attempt_recovery_clear(state)
+    assert !runtime_writes_allowed(state)
+    let conflicting = PendingWrite {
+        backend: clot_engine.BackendKind.TahoeSMC,
+        backend_code: BACKEND_TAHOE,
+        intent: clot_engine.ChargeIntent.Charge { target: 80u8 },
+        intent_code: INTENT_CHARGE,
+        target: 80i32,
+        sailing_lower: 0i32,
+        current_soc: 30i32,
+    }
+    assert !runtime_begin_write(mut state, conflicting, true, true)
+    assert runtime_write_blocked_by_discharge(state, conflicting)
+
+    // Only a verified release and marker cleanup retires the obligation.
+    assert runtime_begin_release(mut state, true, true)
+    assert runtime_release_result(mut state, 0i32, true, true)
+    assert !runtime_has_discharge_obligation(state)
+    assert state.engine.uncertain_discharge_backend.is_none()
+    assert !state.persist_discharge_marker
+    assert runtime_can_attempt_recovery_clear(state)
+
+    // Subcase B: hardware release and discharge clear both succeeded, but the
+    // transient recovery marker cleanup failed: retire the obligation while
+    // keeping recovery suspension latched until storage recovers + ack.
+    let cleared = test_runtime_tahoe_pro(settings)
+    runtime_apply_action(mut cleared, UiAction.ToggleDischarge(30u8), 0u64)
+    let cleared_start = runtime_step(
+        mut cleared,
+        test_charging_obs(100u64, 60u8),
+        test_clock(100u64, 0u8, 0u16),
+    )
+    let .Some(cleared_disc) = cleared_start.pending else { assert false; return }
+    assert runtime_after_write(mut cleared, cleared_disc, 0i32).ok
+    let cleared_reached = runtime_step(
+        mut cleared,
+        test_charging_obs(110u64, 30u8),
+        test_clock(110u64, 0u8, 0u16),
+    )
+    assert cleared_reached.release_discharge
+    assert runtime_begin_failsafe_release(mut cleared)
+    assert !runtime_release_result(mut cleared, 0i32, true, false)
+    assert !runtime_has_discharge_obligation(cleared)
+    assert cleared.engine.active_discharge_backend.is_none()
+    assert cleared.engine.uncertain_discharge_backend.is_none()
+    assert !cleared.release_discharge_pending
+    assert !cleared.persist_discharge_marker
+    assert cleared.engine.writes_suspended_uncertain
+    assert cleared.recovery_ack_required
+    assert cleared.persist_recovery_marker
+    assert runtime_should_persist_recovery_marker(cleared)
+    assert !runtime_writes_allowed(cleared)
+    assert engine_telemetry(cleared).mode == MODE_SUSPENDED
+}
+
+test "Pro Tahoe SMC failsafe refuses foreign restored and Basic obligations" {
+    let settings = clot_pro.pro_settings_default()
+
+    // A foreign-conflict latch must never authorize a hardware release.
+    let foreign = test_runtime_tahoe_pro(settings)
+    runtime_apply_action(mut foreign, UiAction.ToggleDischarge(30u8), 0u64)
+    let foreign_start = runtime_step(
+        mut foreign,
+        test_charging_obs(100u64, 60u8),
+        test_clock(100u64, 0u8, 0u16),
+    )
+    let .Some(foreign_disc) = foreign_start.pending else { assert false; return }
+    assert runtime_after_write(mut foreign, foreign_disc, 0i32).ok
+    assert foreign.engine.active_discharge_backend
+        == .Some(clot_engine.BackendKind.TahoeSMC)
+    runtime_note_foreign_preflight_conflict(mut foreign)
+    assert foreign.foreign_conflict_suspended
+    assert !runtime_can_failsafe_stop_active_discharge(foreign)
+    assert !runtime_begin_failsafe_release(mut foreign)
+
+    // A restored uncertain discharge obligation requires verified release.
+    let restored = test_runtime_tahoe_pro(settings)
+    runtime_restore_discharge_obligation(mut restored)
+    assert restored.release_discharge_pending
+    assert restored.engine.active_discharge_backend.is_none()
+    assert restored.engine.uncertain_discharge_backend
+        == .Some(clot_engine.BackendKind.TahoeSMC)
+    assert !runtime_can_failsafe_stop_active_discharge(restored)
+    assert !runtime_begin_failsafe_release(mut restored)
+
+    // Basic edition is never authorized to fail-safe stop Pro SMC discharge.
+    let basic = test_runtime_basic(settings)
+    basic.engine.active_discharge_backend = .Some(clot_engine.BackendKind.TahoeSMC)
+    assert !runtime_can_failsafe_stop_active_discharge(basic)
+    assert !runtime_begin_failsafe_release(mut basic)
+
+    // Pro without any confirmed active discharge has no fail-safe stop path.
+    let idle = test_runtime_tahoe_pro(settings)
+    assert !runtime_can_failsafe_stop_active_discharge(idle)
+    assert !runtime_begin_failsafe_release(mut idle)
 }
 
 test "independent recovery publication survives discharge ownership loss" {

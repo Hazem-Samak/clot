@@ -399,6 +399,24 @@ priv fn rt_begin_release(raw: u64, marker_ok: bool, discharge_marker_ok: bool) -
     })
 }
 
+priv fn rt_can_failsafe_stop_active_discharge(raw: u64) -> bool {
+    std.hot.with_box<clot_runtime.RuntimeState, bool>(raw, |rt| -> bool {
+        clot_runtime.runtime_can_failsafe_stop_active_discharge(rt)
+    })
+}
+
+priv fn rt_begin_failsafe_release(raw: u64) -> bool {
+    std.hot.with_box_mut<clot_runtime.RuntimeState, bool>(raw, |mut rt| -> bool {
+        clot_runtime.runtime_begin_failsafe_release(mut rt)
+    })
+}
+
+priv fn rt_note_failsafe_release_stopped_unverified(raw: u64) {
+    std.hot.with_box_mut<clot_runtime.RuntimeState, ()>(raw, |mut rt| -> () {
+        clot_runtime.runtime_note_failsafe_release_stopped_unverified(mut rt)
+    })
+}
+
 priv fn rt_release_helper_ready(raw: u64) -> bool {
     std.hot.with_box<clot_runtime.RuntimeState, bool>(raw, |rt| -> bool {
         clot_runtime.runtime_release_helper_ready(rt)
@@ -1262,6 +1280,31 @@ priv fn pro_read_telemetry(reading: BatteryReading, stale: bool) -> ProTelemetry
 // Runtime execution
 // ---------------------------------------------------------------------------
 
+/// Fail-safe shutdown of a locally confirmed active Pro SMC discharge when
+/// local marker storage (disk full / I/O error) prevents starting a verified
+/// release transaction. The caller must stop hardware discharge even though no
+/// durable marker transaction could be opened.
+priv fn pro_failsafe_stop_active_discharge(raw: u64) -> bool needs { PopSys, clot_edition.EditionSys } {
+    if !rt_release_helper_ready(raw) || !rt_begin_failsafe_release(raw) {
+        return false
+    }
+    let needs_discharge = rt_release_needs_discharge_marker(raw)
+    let rc = clot_edition.release_discharge()
+    let discharge_clear_ok = if rc >= 0i32 && needs_discharge {
+        PopSys.recovery_discharge_clear() == 0i32
+    } else if rc >= 0i32 {
+        true
+    } else {
+        false
+    }
+    if rc >= 0i32 && !discharge_clear_ok {
+        rt_note_failsafe_release_stopped_unverified(raw)
+    } else {
+        let _ = rt_release_result(raw, rc, discharge_clear_ok, false)
+    }
+    true
+}
+
 priv fn pro_release_if_needed(raw: u64) -> bool needs { PopSys, clot_edition.EditionSys } {
     // C3b: never automatically resubmit a release while writes are suspended
     // (including after a failed release). Recovery must be acknowledged first.
@@ -1286,8 +1329,18 @@ priv fn pro_release_if_needed(raw: u64) -> bool needs { PopSys, clot_edition.Edi
         rt_note_foreign_preflight_conflict(raw)
         return true
     }
-    let marker_ok = begin_rc == 0i32
-    let discharge_ok = marker_ok
+    if begin_rc != 0i32 {
+        // Local storage failure (disk full / I/O error) must never leave a
+        // confirmed active Pro SMC discharge running: stop the hardware
+        // discharge fail-safe before falling back to the generic latch.
+        if pro_failsafe_stop_active_discharge(raw) {
+            return true
+        }
+        let _ = rt_begin_release(raw, false, false)
+        return true
+    }
+    let marker_ok = true
+    let discharge_ok = true
     if !rt_begin_release(raw, marker_ok, discharge_ok) {
         if marker_ok {
             let _ = PopSys.recovery_end_tx(0i32, 0i32)
@@ -1356,7 +1409,13 @@ priv fn pro_apply_write(raw: u64, write: clot_runtime.PendingWrite) needs { PopS
                 // obligation.
                 rt_note_foreign_preflight_conflict(raw)
             } else {
-                rt_note_uncertain_write(raw)
+                // Local storage error during an update write while a
+                // confirmed active discharge is running must fail safe by
+                // stopping the hardware discharge, not merely suspending
+                // control while the battery keeps draining.
+                if !pro_failsafe_stop_active_discharge(raw) {
+                    rt_note_uncertain_write(raw)
+                }
             }
             break
         }
