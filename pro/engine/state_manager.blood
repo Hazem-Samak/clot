@@ -622,6 +622,9 @@ pub fn engine_step(
         if event == EngineEvent.CancelTopup {
             next.topup_active = false
             next.needs_limit_restore = false
+            if cfg.edition == Edition.Basic {
+                next.basic_resume_restore_pending = true
+            }
             let (restored_effective, restored_clamped) = effective_limit_with_policy(
                 next.saved_limit,
                 cfg.edition,
@@ -638,11 +641,16 @@ pub fn engine_step(
         }
         if event is .SetPause(paused) {
             next.manual_pause = paused
+            let cancelled_topup = false
             if paused {
                 if next.topup_active {
+                    cancelled_topup = true
                     next.topup_active = false
                     next.topup_reached_100 = false
                     next.needs_limit_restore = false
+                    if cfg.edition == Edition.Basic {
+                        next.basic_resume_restore_pending = true
+                    }
                     let (restored_effective, restored_clamped) =
                         effective_limit_with_policy(
                             next.saved_limit,
@@ -670,7 +678,7 @@ pub fn engine_step(
                     next.basic_resume_restore_pending = true
                     let (restored_effective, restored_clamped) =
                         effective_limit_with_policy(
-                            next.saved_limit,
+                            cfg.charge_limit,
                             cfg.edition,
                             cfg.allow_below_80,
                             caps,
@@ -680,7 +688,7 @@ pub fn engine_step(
                     limit_clamped = limit_clamped || restored_clamped
                 }
             }
-            if next.manual_pause {
+            if !cancelled_topup && next.manual_pause {
                 next.basic_resume_restore_pending = false
             }
         }
@@ -784,6 +792,9 @@ pub fn engine_step(
             next.topup_active = false
             next.topup_reached_100 = false
             next.needs_limit_restore = false
+            if cfg.edition == Edition.Basic {
+                next.basic_resume_restore_pending = true
+            }
             let (restored_effective, restored_clamped) = effective_limit_with_policy(
                 next.saved_limit,
                 cfg.edition,
@@ -1095,6 +1106,9 @@ pub fn engine_step(
     if event == EngineEvent.CancelTopup {
         next.topup_active = false
         next.needs_limit_restore = false
+        if cfg.edition == Edition.Basic {
+            next.basic_resume_restore_pending = true
+        }
         let (restored_effective, restored_clamped) = effective_limit_with_policy(
             next.saved_limit,
             cfg.edition,
@@ -1111,6 +1125,7 @@ pub fn engine_step(
         next.topup_active = false
         next.auto_discharge_suppressed = false
         next.manual_pause = false
+        next.basic_resume_restore_pending = false
     }
     if event == EngineEvent.CancelDischarge {
         next.manual_discharge_target = .None
@@ -1118,11 +1133,16 @@ pub fn engine_step(
     }
     if event is .SetPause(paused) {
         next.manual_pause = paused
+        let cancelled_topup = false
         if paused {
             if next.topup_active {
+                cancelled_topup = true
                 next.topup_active = false
                 next.topup_reached_100 = false
                 next.needs_limit_restore = false
+                if cfg.edition == Edition.Basic {
+                    next.basic_resume_restore_pending = true
+                }
                 let (restored_effective, restored_clamped) = effective_limit_with_policy(
                     next.saved_limit,
                     cfg.edition,
@@ -1156,17 +1176,18 @@ pub fn engine_step(
                     .None => {},
                 }
             }
-            if next.manual_pause {
+            if !cancelled_topup && next.manual_pause {
                 next.basic_resume_restore_pending = false
             }
             next.manual_discharge_target = .None
             next.auto_discharge_suppressed = true
         } else if cfg.edition == Edition.Basic {
-            // Basic Resume must restore the saved limit even while an
+            // Basic Resume must restore the active effective control limit
+            // (including an active scheduled override) even while an
             // alert-only thermal hold or missing temperature blocks normal
             // charging, so hardware never stays at the paused Hold target.
             let (restored_effective, restored_clamped) = effective_limit_with_policy(
-                next.saved_limit,
+                cfg.charge_limit,
                 cfg.edition,
                 cfg.allow_below_80,
                 caps,
@@ -1234,6 +1255,7 @@ pub fn engine_step(
                 next.topup_active = false
                 next.auto_discharge_suppressed = false
                 next.manual_pause = false
+                next.basic_resume_restore_pending = false
             },
             .StartSailing(limit, delta) => {
                 cfg.charge_limit = limit
@@ -1893,10 +1915,17 @@ pub fn engine_step(
         return mark_release(outcome, release_backend)
     }
 
-    // A Basic Resume whose immediate observation was stale, asleep or had
-    // unknown power preserved its restoration obligation through the guards
-    // above. Consume it on the first safe AC step even while a heat alert or
-    // missing temperature would otherwise emit no intent.
+    if cfg.edition == Edition.Basic && next.manual_pause && soc < 80u8 {
+        // Basic's only backend (PowerUI) cannot hold below 80%, so a manual
+        // pause cannot be enforced and must never be reported as active.
+        next.manual_pause = false
+    }
+
+    // A Basic Resume (or a Pause that cancelled Top Up) whose observation was
+    // stale, asleep, missing SoC or unknown power preserved its restoration
+    // obligation through the guards above. Consume it on the first safe AC
+    // step even while a heat alert or missing temperature would otherwise
+    // emit no intent.
     if cfg.edition == Edition.Basic
         && next.basic_resume_restore_pending
         && !next.manual_pause
@@ -1907,7 +1936,7 @@ pub fn engine_step(
     {
         next.basic_resume_restore_pending = false
         let (restored_effective, restored_clamped) = effective_limit_with_policy(
-            next.saved_limit,
+            cfg.charge_limit,
             cfg.edition,
             cfg.allow_below_80,
             caps,
@@ -1921,11 +1950,6 @@ pub fn engine_step(
     let limit = cfg.charge_limit
     if soc <= limit {
         next.auto_discharge_suppressed = false
-    }
-    if cfg.edition == Edition.Basic && next.manual_pause && soc < 80u8 {
-        // Basic's only backend (PowerUI) cannot hold below 80%, so a manual
-        // pause cannot be enforced and must never be reported as active.
-        next.manual_pause = false
     }
     let previous_mode = next.mode
     let desired_mode = next.mode
@@ -1993,6 +2017,9 @@ pub fn engine_step(
                 next.heat_protect_active = true
                 if cfg.edition != Edition.Basic || next.manual_pause {
                     intent = .Some(ChargeIntent.Hold { target: .None, sailing_lower: .None })
+                    if cfg.edition == Edition.Basic && next.manual_pause {
+                        next.basic_resume_restore_pending = false
+                    }
                 }
                 handled = true
             }
@@ -2014,6 +2041,9 @@ pub fn engine_step(
                             target: .None,
                             sailing_lower: .None,
                         })
+                        if cfg.edition == Edition.Basic && next.manual_pause {
+                            next.basic_resume_restore_pending = false
+                        }
                     }
                 }
                 handled = true
@@ -2028,6 +2058,9 @@ pub fn engine_step(
     if !handled && next.manual_pause {
         desired_mode = ChargeModeState.Pause
         intent = .Some(ChargeIntent.Hold { target: .None, sailing_lower: .None })
+        if cfg.edition == Edition.Basic {
+            next.basic_resume_restore_pending = false
+        }
         handled = true
     }
 
@@ -2168,6 +2201,48 @@ pub fn engine_step(
         && final_intent is .Some(ChargeIntent.Discharge { target: _ })
     let release_backend = effective_discharge_recovery(next)
     let uncertain_release = uncertain_discharge_release_ready(next)
+
+    // Preserve a confirmed eligible SMC discharge owner across ordinary
+    // reconciliation instead of repeatedly releasing it to retry another SMC
+    // backend that previously refused the write. PowerUI replacements and
+    // owners that are no longer eligible still release and replace normally.
+    if !uncertain_release
+        && continuing_discharge
+        && next.active_discharge_backend is .Some(owned)
+        && smc_discharge_backend(owned)
+        && final_intent is .Some(requested)
+    {
+        match resolution {
+            .Some(res) => {
+                match ResolveOutcome.backend(res) {
+                    .Some(next_b) => {
+                        if smc_discharge_backend(next_b) && next_b != owned {
+                            match backend_eligibility(
+                                owned,
+                                cfg.edition,
+                                caps,
+                                obs,
+                                requested,
+                            ) {
+                                .Eligible { target, quality } => {
+                                    resolution = .Some(ResolveOutcome.Resolved {
+                                        backend: owned,
+                                        quality,
+                                        target,
+                                        trace: ResolveOutcome.trace(res),
+                                    })
+                                },
+                                .Unsupported { reason: _ } => {},
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+    }
+
     let resolved_backend: Option<BackendKind> = match resolution {
         .Some(res) => ResolveOutcome.backend(res),
         .None => .None,
