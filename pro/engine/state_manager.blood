@@ -436,12 +436,18 @@ pub fn engine_step(
         next.observed_macos_limit = .Some(observed)
     }
 
-    // Explicit user control actions authorize control for this step.
-    if event is .ApplyLimitNow(_)
-        || event == EngineEvent.StartTopup
-        || event is .StartDischarge(_)
-        || event == EngineEvent.StartCalibration
-        || event is .SetPause(paused) && paused
+    // Explicit user control actions authorize control for this step, except
+    // conflicting quick actions while a calibration is active (so Pause,
+    // Top Up, Discharge, or a limit change cannot silently reactivate a
+    // calibration paused in observation-only mode; only explicit
+    // AuthorizeControl resumes it, and CancelCalibration cancels it).
+    let cal_active = CalibrationState.is_active(next.calibration)
+    if event == EngineEvent.StartCalibration
+        || (!cal_active
+            && (event is .ApplyLimitNow(_)
+                || event == EngineEvent.StartTopup
+                || event is .StartDischarge(_)
+                || (event is .SetPause(paused) && paused)))
     {
         next.control_authorized = true
     }

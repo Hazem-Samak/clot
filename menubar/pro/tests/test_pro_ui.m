@@ -640,6 +640,49 @@ static void test_pro(void) {
     check([g_cal_step_boxes[0].borderOverride isEqual:[NSColor labelColor]], @"pro calibration completed step");
     check([g_mode_headline.stringValue isEqualToString:@"Calibration · Step 2/4"], @"pro calibration headline");
 
+    // Active calibration stays visible and protected through recovery
+    // suspension and observation-only mode; conflicting quick actions are
+    // disabled while the calibration toggle still cancels the run.
+    clot_pro_ui_update_engine(CLOT_UI_MODE_SUSPENDED, CLOT_UI_BACKEND_TAHOE, 27,
+                              75, 20, 100, 60, 70, 0, 0,
+                              CLOT_UI_HELPER_REQUIRES_APPROVAL, 2, 0, 0, 0);
+    check([g_cal_status_label.stringValue containsString:@"Step 2/4"] &&
+          ![g_cal_status_label.stringValue isEqualToString:@"Calibration idle"],
+          @"suspended active calibration status shows step 2/4");
+    check([g_cal_toggle_button.title isEqualToString:@"Cancel Calibration"] &&
+          g_cal_toggle_button.enabled,
+          @"suspended active calibration toggle cancels");
+    check(!g_pause_button.enabled && !g_topup_button.enabled && !g_discharge_button.enabled,
+          @"suspended active calibration disables conflicting quick actions");
+    check([g_cal_step_boxes[1].borderOverride isEqual:clot_accent_color()],
+          @"suspended active calibration highlights current step");
+    reset_action();
+    [g_controller handleCalToggle:g_cal_toggle_button];
+    expect_action(CLOT_UI_ACTION_TOGGLE_CALIBRATION, 0, 0, 0,
+                  @"suspended active calibration toggle action");
+
+    clot_pro_ui_update_engine(CLOT_UI_MODE_OBSERVING, CLOT_UI_BACKEND_TAHOE, 27,
+                              75, 20, 100, 60, 70, 0, 0,
+                              CLOT_UI_HELPER_REQUIRES_APPROVAL, 2, 0, 0, 0);
+    check([g_cal_status_label.stringValue containsString:@"Step 2/4"] &&
+          ![g_cal_status_label.stringValue isEqualToString:@"Calibration idle"],
+          @"observing active calibration status shows step 2/4");
+    check([g_cal_toggle_button.title isEqualToString:@"Cancel Calibration"] &&
+          g_cal_toggle_button.enabled,
+          @"observing active calibration toggle cancels");
+    check(!g_pause_button.enabled && !g_topup_button.enabled && !g_discharge_button.enabled,
+          @"observing active calibration disables conflicting quick actions");
+
+    clot_pro_ui_update_engine(CLOT_UI_MODE_OBSERVING, CLOT_UI_BACKEND_TAHOE, 27,
+                              75, 20, 100, 60, 70, 0, 0,
+                              CLOT_UI_HELPER_REQUIRES_APPROVAL, 0, 0, 0, 0);
+    check([g_cal_status_label.stringValue isEqualToString:@"Calibration idle"],
+          @"observing inactive calibration returns to idle status");
+    check([g_cal_toggle_button.title isEqualToString:@"Start Calibration"],
+          @"observing inactive calibration toggle starts");
+    check(g_pause_button.enabled && g_topup_button.enabled && g_discharge_button.enabled,
+          @"observing inactive calibration re-enables quick actions");
+
     // Quick actions.
     reset_action();
     [g_controller handleDischarge:g_discharge_button];

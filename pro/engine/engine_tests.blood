@@ -1577,6 +1577,101 @@ test "C2b observation only cancellations clear local state and preserve release"
         == .Some(BackendKind.TahoeSMC)
 }
 
+test "C2c conflicting quick actions cannot reactivate observation-only calibration" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+    let obs = obs_at(0u64, 60u8)
+    let started = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        obs,
+        caps,
+        EngineEvent.StartCalibration,
+    )
+    assert CalibrationState.is_active(started.engine.calibration)
+    assert started.engine.calibration.step == CalibrationStep.ChargeToFull1
+    assert started.engine.calibration.saved_limit == 80u8
+    let observing = started.engine.clone()
+    observing.control_authorized = false
+    observing.mode = ChargeModeState.Calibration
+
+    let paused = step_event(
+        observing.clone(),
+        started.config,
+        obs,
+        caps,
+        EngineEvent.SetPause(true),
+    )
+    assert !paused.engine.control_authorized
+    assert paused.intent.is_none()
+    assert paused.resolution.is_none()
+    assert CalibrationState.is_active(paused.engine.calibration)
+
+    let topup = step_event(
+        observing.clone(),
+        started.config,
+        obs,
+        caps,
+        EngineEvent.StartTopup,
+    )
+    assert !topup.engine.control_authorized
+    assert topup.intent.is_none()
+    assert topup.resolution.is_none()
+    assert CalibrationState.is_active(topup.engine.calibration)
+
+    let discharge = step_event(
+        observing.clone(),
+        started.config,
+        obs_at(1u64, 90u8),
+        caps,
+        EngineEvent.StartDischarge(30u8),
+    )
+    assert !discharge.engine.control_authorized
+    assert discharge.intent.is_none()
+    assert discharge.resolution.is_none()
+    assert CalibrationState.is_active(discharge.engine.calibration)
+
+    let applied = step_event(
+        observing.clone(),
+        started.config,
+        obs,
+        caps,
+        EngineEvent.ApplyLimitNow(80u8),
+    )
+    assert !applied.engine.control_authorized
+    assert applied.intent.is_none()
+    assert applied.resolution.is_none()
+    assert CalibrationState.is_active(applied.engine.calibration)
+
+    // Only an explicit AuthorizeControl resumes the active calibration.
+    let authorized = step_event(
+        observing.clone(),
+        started.config,
+        obs,
+        caps,
+        EngineEvent.AuthorizeControl,
+    )
+    assert authorized.engine.control_authorized
+    assert authorized.intent == .Some(ChargeIntent.Charge { target: 100u8 })
+
+    // CancelCalibration still cancels in observation-only mode and restores
+    // the saved 80% limit without authorizing control.
+    let cancelled = step_event(
+        observing,
+        started.config,
+        obs,
+        caps,
+        EngineEvent.CancelCalibration,
+    )
+    assert !cancelled.engine.control_authorized
+    assert cancelled.intent.is_none()
+    assert !CalibrationState.is_active(cancelled.engine.calibration)
+    assert cancelled.engine.calibration.step == CalibrationStep.Aborted
+    assert cancelled.config.charge_limit == 80u8
+    assert cancelled.engine.last_limit == 80u8
+}
+
 test "C3 release discharge resolver support and engine latch release" {
     let caps = caps_pro()
     let obs = obs_at(0u64, 65u8)

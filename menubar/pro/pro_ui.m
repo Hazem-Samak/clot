@@ -1218,6 +1218,12 @@ static int32_t clamp_int(int32_t value, int32_t lo, int32_t hi) {
     return value;
 }
 
+static BOOL calibration_is_active(void) {
+    return g_is_pro &&
+        (g_eng.mode == CLOT_UI_MODE_CALIBRATION ||
+         (g_eng.cal_step >= 1 && g_eng.cal_step <= 4));
+}
+
 static NSString *format_mah_grouped(int32_t value) {
     if (value < 0) return @"—";
     char digits[16];
@@ -2197,23 +2203,24 @@ static void configure_quick_action_button(NSButton *button, NSString *title, NSS
 }
 
 static void refreshQuickActionsUI(void) {
+    BOOL cal_active = calibration_is_active();
     if (g_topup_button != nil) {
         BOOL active = g_eng.topup_active != 0;
         configure_quick_action_button(g_topup_button, active ? @"Stop Top Up" : @"Top Up",
                                       @"bolt.fill", active);
-        g_topup_button.enabled = active || g_eng.mode != CLOT_UI_MODE_CALIBRATION;
+        g_topup_button.enabled = active || !cal_active;
     }
     if (g_pause_button != nil) {
         BOOL active = g_eng.paused_active != 0;
         configure_quick_action_button(g_pause_button, active ? @"Resume" : @"Pause",
                                       active ? @"play.fill" : @"pause.fill", NO);
-        g_pause_button.enabled = g_eng.mode != CLOT_UI_MODE_CALIBRATION;
+        g_pause_button.enabled = !cal_active;
     }
     if (g_discharge_button != nil) {
         BOOL active = g_eng.discharging_active != 0;
         configure_quick_action_button(g_discharge_button, active ? @"Stop Discharge" : @"Discharge",
                                       @"arrow.down.circle.fill", active);
-        g_discharge_button.enabled = active || g_eng.mode != CLOT_UI_MODE_CALIBRATION;
+        g_discharge_button.enabled = active || !cal_active;
         g_discharge_button.hidden = !g_is_pro;
     }
     layoutQuickActionButtons();
@@ -2295,22 +2302,29 @@ static void refreshModeAndBackendUI(void) {
 
 static void refreshCalibrationUI(void) {
 #if CLOT_PRO
+    BOOL cal_active = calibration_is_active();
     if (g_cal_status_label != nil) {
-        if (g_eng.mode == CLOT_UI_MODE_CALIBRATION) {
+        if (cal_active) {
             int32_t step = clamp_int(g_eng.cal_step, 1, 4);
-            g_cal_status_label.stringValue = [NSString stringWithFormat:@"Calibration running · Step %d/4", step];
+            if (g_eng.mode == CLOT_UI_MODE_SUSPENDED) {
+                g_cal_status_label.stringValue = [NSString stringWithFormat:@"Calibration paused · Step %d/4", step];
+            } else if (g_eng.mode == CLOT_UI_MODE_OBSERVING) {
+                g_cal_status_label.stringValue = [NSString stringWithFormat:@"Calibration awaiting control · Step %d/4", step];
+            } else {
+                g_cal_status_label.stringValue = [NSString stringWithFormat:@"Calibration running · Step %d/4", step];
+            }
         } else {
             g_cal_status_label.stringValue = @"Calibration idle";
         }
     }
     if (g_cal_toggle_button != nil) {
-        BOOL active = g_eng.mode == CLOT_UI_MODE_CALIBRATION;
+        BOOL active = cal_active;
         apply_button_title_font(g_cal_toggle_button,
                                 active ? @"Cancel Calibration" : @"Start Calibration", 11.0, YES);
         style_secondary_button(g_cal_toggle_button);
         g_cal_toggle_button.enabled = g_is_pro;
     }
-    int32_t step = g_eng.mode == CLOT_UI_MODE_CALIBRATION ? clamp_int(g_eng.cal_step, 1, 4) : 0;
+    int32_t step = cal_active ? clamp_int(g_eng.cal_step, 1, 4) : 0;
     for (int i = 0; i < 4; i++) {
         ClotCardView *box = g_cal_step_boxes[i];
         if (box == nil) continue;
