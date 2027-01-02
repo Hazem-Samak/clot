@@ -1825,6 +1825,8 @@ static void refreshPowerStateUI(void) {
     NSString *state = nil;
     if (g_eng.discharging_active != 0 || g_eng.mode == CLOT_UI_MODE_DISCHARGING) {
         state = @"Discharging";
+    } else if (g_tel.external_power < 0) {
+        state = @"Power Unknown";
     } else if (g_tel.external_power == 0) {
         state = @"On Battery";
     } else if (g_eng.paused_active != 0 || g_eng.mode == CLOT_UI_MODE_PAUSED) {
@@ -1850,6 +1852,8 @@ static void refreshPowerStateUI(void) {
         g_power_label.textColor = clot_amber_color();
     } else if (g_eng.discharging_active != 0 || g_eng.mode == CLOT_UI_MODE_DISCHARGING) {
         g_power_label.textColor = clot_info_text_color();
+    } else if (g_tel.external_power < 0) {
+        g_power_label.textColor = [NSColor secondaryLabelColor];
     } else if (g_tel.external_power == 0) {
         g_power_label.textColor = [NSColor secondaryLabelColor];
     } else if (g_tel.charging == CLOT_UI_CHARGE_CHARGING) {
@@ -1862,7 +1866,7 @@ static void refreshPowerStateUI(void) {
 static void refreshPowerFlowUI(void) {
     if (g_adapter_value != nil) {
         int32_t live_adapter_mw = INT32_MIN;
-        if (g_tel.external_power != 0) {
+        if (g_tel.external_power > 0) {
             if (g_hist_summary.adapter_mw != CLOT_UI_METRIC_UNKNOWN &&
                 g_hist_summary.adapter_mw >= 0) {
                 live_adapter_mw = g_hist_summary.adapter_mw > 300000
@@ -1879,7 +1883,11 @@ static void refreshPowerFlowUI(void) {
         }
         int32_t rated = (g_tel.adapter_rated_w >= 1 && g_tel.adapter_rated_w <= 1000)
             ? g_tel.adapter_rated_w : -1;
-        if (g_tel.external_power == 0) {
+        if (g_tel.external_power < 0) {
+            g_adapter_value.stringValue = @"—";
+            g_adapter_value.textColor = clot_text_secondary_color();
+            g_adapter_value.toolTip = nil;
+        } else if (g_tel.external_power == 0) {
             g_adapter_value.stringValue = @"On Battery";
             g_adapter_value.textColor = clot_text_secondary_color();
             g_adapter_value.toolTip = @"Running on battery";
@@ -4549,7 +4557,9 @@ void clot_pro_ui_update_telemetry(int32_t soc, int32_t charging, int32_t externa
                                   int32_t system_mw, int32_t health_pct, int32_t cycles) {
     g_tel.soc = soc;
     g_tel.charging = charging;
-    g_tel.external_power = external_power;
+    g_tel.external_power = (external_power > 0)
+        ? CLOT_UI_POWER_AC
+        : ((external_power < 0) ? CLOT_UI_POWER_UNKNOWN : CLOT_UI_POWER_BATTERY);
     g_tel.stale = stale;
     g_tel.temp_centi_c = temp_centi_c;
     g_tel.battery_mw = battery_mw;

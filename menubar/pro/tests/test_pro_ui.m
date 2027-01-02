@@ -2794,6 +2794,57 @@ static void test_notify_mask_basic_hidden_checkboxes(void) {
     clot_pro_ui_teardown();
 }
 
+static void test_unknown_power_state_presentation(void) {
+    for (int pro = 0; pro <= 1; pro++) {
+        clot_pro_ui_init(pro);
+        clot_pro_ui_set_action_handler(test_action_handler);
+        clot_pro_ui_set_schedule_handler(test_schedule_handler);
+        if (pro) push_pro_state(); else push_basic_state();
+        check(clot_pro_ui_test_build_views() == 1,
+              @"unknown power presentation build views");
+        NSString *edition = pro ? @"pro" : @"basic";
+
+        clot_pro_ui_update_telemetry(75, CLOT_UI_CHARGE_UNKNOWN,
+                                     CLOT_UI_POWER_UNKNOWN, 0, 2850,
+                                     0, 0, 97, 132);
+        check([g_power_label.stringValue isEqualToString:@"Power Unknown"],
+              [edition stringByAppendingString:@"/unknown power label"]);
+        check(![g_power_label.stringValue isEqualToString:@"On Battery"],
+              [edition stringByAppendingString:@"/unknown power never shown as battery"]);
+        check([g_power_label.textColor isEqual:[NSColor secondaryLabelColor]],
+              [edition stringByAppendingString:@"/unknown power secondary color"]);
+        check([g_adapter_value.stringValue isEqualToString:@"—"],
+              [edition stringByAppendingString:@"/unknown power adapter readout"]);
+        check(![g_adapter_value.stringValue isEqualToString:@"Battery"] &&
+              ![g_adapter_value.stringValue isEqualToString:@"On Battery"],
+              [edition stringByAppendingString:@"/unknown power adapter never shown as battery"]);
+        check(g_tel.external_power == CLOT_UI_POWER_UNKNOWN,
+              [edition stringByAppendingString:@"/unknown power normalized"]);
+
+        clot_pro_ui_update_telemetry(75, CLOT_UI_CHARGE_DISCHARGING,
+                                     CLOT_UI_POWER_BATTERY, 0, 2850,
+                                     -5000, 5000, 97, 132);
+        check([g_power_label.stringValue isEqualToString:@"On Battery"],
+              [edition stringByAppendingString:@"/battery power label"]);
+        check([g_adapter_value.stringValue isEqualToString:@"On Battery"],
+              [edition stringByAppendingString:@"/battery power adapter readout"]);
+
+        clot_pro_ui_update_telemetry(75, CLOT_UI_CHARGE_CHARGING,
+                                     CLOT_UI_POWER_AC, 0, 2850,
+                                     12000, 4000, 97, 132);
+        check([g_power_label.stringValue isEqualToString:@"Charging"],
+              [edition stringByAppendingString:@"/AC charging power label"]);
+        check(g_tel.external_power == CLOT_UI_POWER_AC,
+              [edition stringByAppendingString:@"/AC power normalized"]);
+        clot_pro_ui_update_telemetry(75, CLOT_UI_CHARGE_NOT_CHARGING,
+                                     CLOT_UI_POWER_AC, 0, 2850,
+                                     0, 4000, 97, 132);
+        check([g_power_label.stringValue isEqualToString:@"On AC"],
+              [edition stringByAppendingString:@"/AC power label"]);
+        clot_pro_ui_teardown();
+    }
+}
+
 int main(void) {
     @autoreleasepool {
         NSApplication *app = [NSApplication sharedApplication];
@@ -2817,6 +2868,7 @@ int main(void) {
         test_everyday_alerts_appearance_and_shortcuts();
         test_recovery_feedback_banner_for_both_editions();
         test_notify_mask_basic_hidden_checkboxes();
+        test_unknown_power_state_presentation();
         test_pro_services();
     }
     if (g_failures != 0) {
@@ -2939,6 +2991,30 @@ int main(void) {
         check(!g_control_banner.hidden &&
               [g_control_banner.stringValue isEqualToString:@"Observing macOS Limit"],
               @"Basic observing transition clears recovery feedback");
+
+        // Unknown external power stays distinct from battery and AC both in the
+        // power-state label and the adapter flow readout.
+        clot_pro_ui_update_telemetry(75, CLOT_UI_CHARGE_UNKNOWN,
+                                     CLOT_UI_POWER_UNKNOWN, 0, 2850,
+                                     0, 0, 97, 132);
+        check([g_power_label.stringValue isEqualToString:@"Power Unknown"],
+              @"Basic unknown power label");
+        check(![g_power_label.stringValue isEqualToString:@"On Battery"],
+              @"Basic unknown power never shown as battery");
+        check([g_adapter_value.stringValue isEqualToString:@"—"],
+              @"Basic unknown power adapter readout");
+        clot_pro_ui_update_telemetry(75, CLOT_UI_CHARGE_DISCHARGING,
+                                     CLOT_UI_POWER_BATTERY, 0, 2850,
+                                     -5000, 5000, 97, 132);
+        check([g_power_label.stringValue isEqualToString:@"On Battery"],
+              @"Basic battery power label");
+        check([g_adapter_value.stringValue isEqualToString:@"On Battery"],
+              @"Basic battery adapter readout");
+        clot_pro_ui_update_telemetry(75, CLOT_UI_CHARGE_CHARGING,
+                                     CLOT_UI_POWER_AC, 0, 2850,
+                                     12000, 4000, 97, 132);
+        check([g_power_label.stringValue isEqualToString:@"Charging"],
+              @"Basic AC charging power label");
         clot_pro_ui_teardown();
 
         if (g_failures != 0) {

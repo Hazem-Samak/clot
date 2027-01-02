@@ -1138,6 +1138,9 @@ static bool storage_existing_marker_durable(int dirfd, const char *name,
     return file_synced && closed && dir_synced;
 }
 
+static void storage_tx_unlink_owned(int dirfd, const char *name,
+                                    const struct stat *owned);
+
 static int32_t storage_marker_mark_named_ex(int dirfd, const char *name,
                                             bool *out_created,
                                             struct stat *out_stat,
@@ -1210,11 +1213,9 @@ static int32_t storage_marker_mark_named_ex(int dirfd, const char *name,
     bool file_synced = (fsync(fd) == 0);
     bool closed = (close(fd) == 0);
     if (!fchmod_ok) {
-        // Genuinely broken partial create: remove it before reporting failure.
-        if (fstatat(dirfd, name, &existing, AT_SYMLINK_NOFOLLOW) == 0 &&
-            S_ISREG(existing.st_mode)) {
-            (void)unlinkat(dirfd, name, 0);
-        }
+        // Genuinely broken partial create: remove only the exact file this
+        // process opened, never an externally replaced entry at the same name.
+        if (have_opened) storage_tx_unlink_owned(dirfd, name, &opened);
         goto done;
     }
     if (g_test_lock_hook != NULL) g_test_lock_hook(7);
@@ -1564,16 +1565,17 @@ static void storage_tx_unlink_owned(int dirfd, const char *name,
                                     const struct stat *owned) {
     if (dirfd < 0 || name == NULL || owned == NULL) return;
     struct stat current;
-    if (fstatat(dirfd, name, &current, AT_SYMLINK_NOFOLLOW) != 0) return;
-    if (current.st_dev != owned->st_dev || current.st_ino != owned->st_ino) return;
+    if (storage_fstatat_marker(dirfd, name, &current) != 0) return;
+    if (!storage_stat_same_marker(&current, owned)) return;
     if (unlinkat(dirfd, name, 0) == 0) {
         (void)storage_fsync_dir(dirfd);
     }
 }
 
 // Exclusively create a hardened zero-byte marker owned by the transaction.
-// Returns 0 with outStatus populated, -30 when the name already exists, or -7
-// on any other failure (cleaning up a partial creation).
+// Returns 0 with outStatus populated, -30 when the name already exists or an
+// external writer replaced the created entry, or -7 on any other failure.
+// Cleanup only ever unlinks the exact identity captured from the opened fd.
 static int32_t storage_tx_create_marker(int dirfd, const char *name,
                                         struct stat *outStatus) {
     if (dirfd < 0 || name == NULL || outStatus == NULL) return -7;
@@ -1583,38 +1585,48 @@ static int32_t storage_tx_create_marker(int dirfd, const char *name,
         return errno == EEXIST ? CLOT_PRO_STORAGE_ERR_CONFLICT
                                : CLOT_PRO_STORAGE_ERR_WRITE;
     }
-    bool ok = true;
-    if (fchmod(fd, 0600) != 0) ok = false;
-    if (ok && fsync(fd) != 0) ok = false;
-    if (close(fd) != 0) ok = false;
-    if (!ok) {
-        (void)unlinkat(dirfd, name, 0);
+    bool fchmod_ok = (fchmod(fd, 0600) == 0);
+    struct stat opened;
+    memset(&opened, 0, sizeof(opened));
+    bool have_opened = (storage_fstat_marker(fd, &opened) == 0);
+    bool file_synced = fchmod_ok && (fsync(fd) == 0);
+    bool closed = (close(fd) == 0);
+    if (!fchmod_ok || !file_synced || !closed) {
+        if (have_opened) storage_tx_unlink_owned(dirfd, name, &opened);
         return CLOT_PRO_STORAGE_ERR_WRITE;
     }
+    if (g_test_lock_hook != NULL) g_test_lock_hook(7);
     struct stat created;
-    if (fstatat(dirfd, name, &created, AT_SYMLINK_NOFOLLOW) != 0 ||
+    memset(&created, 0, sizeof(created));
+    bool lookup_ok = (storage_fstatat_marker(dirfd, name, &created) == 0);
+    if (have_opened && lookup_ok &&
+        !storage_stat_same_marker(&opened, &created)) {
+        // An external writer replaced the newly created marker between close()
+        // and the named lookup. Never adopt or unlink the replacement.
+        return CLOT_PRO_STORAGE_ERR_CONFLICT;
+    }
+    if (!have_opened || !lookup_ok ||
+        !storage_stat_same_marker(&opened, &created) ||
         !storage_marker_valid(dirfd, &created)) {
-        (void)unlinkat(dirfd, name, 0);
+        if (have_opened) storage_tx_unlink_owned(dirfd, name, &opened);
         return CLOT_PRO_STORAGE_ERR_WRITE;
     }
     if (storage_fsync_dir(dirfd) != 0) {
-        (void)unlinkat(dirfd, name, 0);
+        storage_tx_unlink_owned(dirfd, name, &opened);
         return CLOT_PRO_STORAGE_ERR_WRITE;
     }
     *outStatus = created;
     return CLOT_PRO_STORAGE_OK;
 }
 
-// Verify that the named on-disk marker still has the exact recorded inode
-// identity and hardened metadata.
+// Verify that the named on-disk marker still has the exact recorded identity
+// and hardened metadata.
 static bool storage_tx_marker_matches(int dirfd, const char *name,
                                       const struct stat *expected) {
     if (dirfd < 0 || name == NULL || expected == NULL) return false;
     struct stat named;
-    if (fstatat(dirfd, name, &named, AT_SYMLINK_NOFOLLOW) != 0) return false;
-    if (named.st_dev != expected->st_dev || named.st_ino != expected->st_ino) {
-        return false;
-    }
+    if (storage_fstatat_marker(dirfd, name, &named) != 0) return false;
+    if (!storage_stat_same_marker(&named, expected)) return false;
     return storage_marker_valid(dirfd, &named);
 }
 

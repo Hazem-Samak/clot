@@ -125,9 +125,16 @@ static void fail_restore_marker_stat_hook(int32_t stage) {
 // Replace a newly created marker with an external marker M2 at stage 7,
 // between close(fd) and the named fstatat lookup.
 static char g_replace_marker_path[PATH_MAX];
+static int g_replace_marker_skip = 0;
+static struct stat g_replace_marker_created;
+static bool g_replace_marker_created_valid = false;
 
 static void replace_after_create_hook(int32_t stage) {
     if (stage == 7 && g_replace_marker_path[0] != '\0') {
+        if (g_replace_marker_skip > 0) {
+            g_replace_marker_skip--;
+            return;
+        }
         (void)unlink(g_replace_marker_path);
         int fd = open(g_replace_marker_path,
                       O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
@@ -135,6 +142,11 @@ static void replace_after_create_hook(int32_t stage) {
             (void)fchmod(fd, 0600);
             (void)fsync(fd);
             (void)close(fd);
+            if (lstat(g_replace_marker_path, &g_replace_marker_created) == 0) {
+                g_replace_marker_created_valid = true;
+            } else {
+                g_replace_marker_created_valid = false;
+            }
         }
     }
 }
@@ -4456,6 +4468,218 @@ static void test_restore_external_replacement_after_create(const char *root) {
           "tx replace M2 absent after second clear");
 }
 
+static void test_tx_create_external_replacement_and_cleanup(const char *root) {
+    // Ordinary transaction: an external stage-7 replacement of recovery.pending
+    // must return -30 without adopting or unlinking the replacement M2.
+    char ordinary[PATH_MAX];
+    CHECK(join_path(ordinary, sizeof(ordinary), root, "txcreateordinary"),
+          "join txcreateordinary");
+    clot_pro_storage_set_test_dir(ordinary);
+    char marker[PATH_MAX];
+    CHECK(join_path(marker, sizeof(marker), ordinary, "recovery.pending"),
+          "join txcreateordinary marker");
+    g_replace_marker_skip = 0;
+    g_replace_marker_created_valid = false;
+    strncpy(g_replace_marker_path, marker, sizeof(g_replace_marker_path) - 1u);
+    g_replace_marker_path[sizeof(g_replace_marker_path) - 1u] = '\0';
+    clot_pro_storage_set_test_lock_hook(replace_after_create_hook);
+    int32_t provisional = -1;
+    int32_t rc = clot_pro_recovery_begin_tx(CLOT_PRO_TX_ORDINARY, &provisional);
+    clot_pro_storage_set_test_lock_hook(NULL);
+    g_replace_marker_path[0] = '\0';
+    CHECK(rc == CLOT_PRO_STORAGE_ERR_CONFLICT && rc == -30,
+          "ordinary stage-7 replacement returns CONFLICT (-30)");
+    CHECK(provisional == 0,
+          "refused ordinary replacement reports no provisional discharge");
+    CHECK(g_replace_marker_created_valid,
+          "ordinary stage-7 replacement created external M2");
+    struct stat m2;
+    CHECK(lstat(marker, &m2) == 0 && S_ISREG(m2.st_mode),
+          "ordinary replacement M2 remains on disk");
+    CHECK(g_replace_marker_created_valid &&
+          m2.st_dev == g_replace_marker_created.st_dev &&
+          m2.st_ino == g_replace_marker_created.st_ino,
+          "ordinary replacement M2 keeps exact dev/ino");
+    char control[PATH_MAX];
+    CHECK(join_path(control, sizeof(control), ordinary, ".control.lock"),
+          "join txcreateordinary control lock");
+    int control_fd = open(control, O_RDWR | O_CLOEXEC);
+    CHECK(control_fd >= 0 && flock(control_fd, LOCK_EX | LOCK_NB) == 0,
+          "ordinary stage-7 replacement releases .control.lock");
+    if (control_fd >= 0) {
+        (void)flock(control_fd, LOCK_UN);
+        (void)close(control_fd);
+    }
+    CHECK(clot_pro_recovery_clear() == CLOT_PRO_STORAGE_ERR_CONFLICT,
+          "ordinary replacement M2 not observed (first clear -30)");
+    struct stat preserved;
+    CHECK(lstat(marker, &preserved) == 0 &&
+          preserved.st_dev == m2.st_dev &&
+          preserved.st_ino == m2.st_ino,
+          "ordinary replacement M2 preserved after first clear refusal");
+    CHECK(clot_pro_recovery_clear() == 0,
+          "second deliberate clear removes ordinary replacement M2");
+    struct stat absent;
+    CHECK(lstat(marker, &absent) != 0 && errno == ENOENT,
+          "ordinary replacement M2 absent after second clear");
+
+    // Provisional-discharge transaction, subcase A: the 2nd create
+    // (recovery.discharge.pending) is externally replaced at stage 7.
+    // begin_tx returns -31, removes only its own proven-owned recovery.pending,
+    // releases both locks, and preserves external D2.
+    char da[PATH_MAX];
+    CHECK(join_path(da, sizeof(da), root, "txcreatedischargea"),
+          "join txcreatedischargea");
+    clot_pro_storage_set_test_dir(da);
+    char da_marker[PATH_MAX];
+    CHECK(join_path(da_marker, sizeof(da_marker), da, "recovery.pending"),
+          "join txcreatedischargea marker");
+    char da_discharge[PATH_MAX];
+    CHECK(join_path(da_discharge, sizeof(da_discharge), da,
+                    "recovery.discharge.pending"),
+          "join txcreatedischargea discharge");
+    g_replace_marker_skip = 1;
+    g_replace_marker_created_valid = false;
+    strncpy(g_replace_marker_path, da_discharge,
+            sizeof(g_replace_marker_path) - 1u);
+    g_replace_marker_path[sizeof(g_replace_marker_path) - 1u] = '\0';
+    clot_pro_storage_set_test_lock_hook(replace_after_create_hook);
+    provisional = -1;
+    rc = clot_pro_recovery_begin_tx(CLOT_PRO_TX_DISCHARGE_NEW, &provisional);
+    clot_pro_storage_set_test_lock_hook(NULL);
+    g_replace_marker_path[0] = '\0';
+    g_replace_marker_skip = 0;
+    CHECK(rc == CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION && rc == -31,
+          "discharge stage-7 discharge-marker replacement returns -31");
+    CHECK(provisional == 0,
+          "refused discharge replacement reports no provisional discharge");
+    struct stat da_m;
+    CHECK(lstat(da_marker, &da_m) != 0 && errno == ENOENT,
+          "discharge replacement cleans proven-owned recovery.pending");
+    CHECK(g_replace_marker_created_valid,
+          "discharge stage-7 replacement created external D2");
+    struct stat d2;
+    CHECK(lstat(da_discharge, &d2) == 0 && S_ISREG(d2.st_mode),
+          "discharge replacement D2 remains on disk");
+    CHECK(g_replace_marker_created_valid &&
+          d2.st_dev == g_replace_marker_created.st_dev &&
+          d2.st_ino == g_replace_marker_created.st_ino,
+          "discharge replacement D2 keeps exact dev/ino");
+    char da_control[PATH_MAX];
+    CHECK(join_path(da_control, sizeof(da_control), da, ".control.lock"),
+          "join txcreatedischargea control lock");
+    char da_dlock[PATH_MAX];
+    CHECK(join_path(da_dlock, sizeof(da_dlock), da, ".discharge.lock"),
+          "join txcreatedischargea discharge lock");
+    int da_control_fd = open(da_control, O_RDWR | O_CLOEXEC);
+    CHECK(da_control_fd >= 0 && flock(da_control_fd, LOCK_EX | LOCK_NB) == 0,
+          "discharge stage-7 replacement releases .control.lock");
+    if (da_control_fd >= 0) {
+        (void)flock(da_control_fd, LOCK_UN);
+        (void)close(da_control_fd);
+    }
+    int da_dlock_fd = open(da_dlock, O_RDWR | O_CLOEXEC);
+    CHECK(da_dlock_fd >= 0 && flock(da_dlock_fd, LOCK_EX | LOCK_NB) == 0,
+          "discharge stage-7 replacement releases .discharge.lock");
+    if (da_dlock_fd >= 0) {
+        (void)flock(da_dlock_fd, LOCK_UN);
+        (void)close(da_dlock_fd);
+    }
+
+    // Subcase B: the 1st create (recovery.pending) is externally replaced.
+    char db[PATH_MAX];
+    CHECK(join_path(db, sizeof(db), root, "txcreatedischargeb"),
+          "join txcreatedischargeb");
+    clot_pro_storage_set_test_dir(db);
+    char db_marker[PATH_MAX];
+    CHECK(join_path(db_marker, sizeof(db_marker), db, "recovery.pending"),
+          "join txcreatedischargeb marker");
+    char db_discharge[PATH_MAX];
+    CHECK(join_path(db_discharge, sizeof(db_discharge), db,
+                    "recovery.discharge.pending"),
+          "join txcreatedischargeb discharge");
+    g_replace_marker_skip = 0;
+    g_replace_marker_created_valid = false;
+    strncpy(g_replace_marker_path, db_marker,
+            sizeof(g_replace_marker_path) - 1u);
+    g_replace_marker_path[sizeof(g_replace_marker_path) - 1u] = '\0';
+    clot_pro_storage_set_test_lock_hook(replace_after_create_hook);
+    provisional = -1;
+    rc = clot_pro_recovery_begin_tx(CLOT_PRO_TX_DISCHARGE_NEW, &provisional);
+    clot_pro_storage_set_test_lock_hook(NULL);
+    g_replace_marker_path[0] = '\0';
+    CHECK(rc == CLOT_PRO_STORAGE_ERR_CONFLICT && rc == -30,
+          "discharge stage-7 pending-marker replacement returns -30");
+    CHECK(provisional == 0,
+          "refused discharge pending replacement reports no provisional");
+    struct stat db_d;
+    CHECK(lstat(db_discharge, &db_d) != 0 && errno == ENOENT,
+          "discharge pending replacement creates no discharge marker");
+    CHECK(g_replace_marker_created_valid,
+          "discharge pending replacement created external M2");
+    struct stat db_m2;
+    CHECK(lstat(db_marker, &db_m2) == 0 && S_ISREG(db_m2.st_mode),
+          "discharge pending replacement M2 remains on disk");
+    CHECK(g_replace_marker_created_valid &&
+          db_m2.st_dev == g_replace_marker_created.st_dev &&
+          db_m2.st_ino == g_replace_marker_created.st_ino,
+          "discharge pending replacement M2 keeps exact dev/ino");
+    char db_control[PATH_MAX];
+    CHECK(join_path(db_control, sizeof(db_control), db, ".control.lock"),
+          "join txcreatedischargeb control lock");
+    char db_dlock[PATH_MAX];
+    CHECK(join_path(db_dlock, sizeof(db_dlock), db, ".discharge.lock"),
+          "join txcreatedischargeb discharge lock");
+    int db_control_fd = open(db_control, O_RDWR | O_CLOEXEC);
+    CHECK(db_control_fd >= 0 && flock(db_control_fd, LOCK_EX | LOCK_NB) == 0,
+          "discharge pending replacement releases .control.lock");
+    if (db_control_fd >= 0) {
+        (void)flock(db_control_fd, LOCK_UN);
+        (void)close(db_control_fd);
+    }
+    int db_dlock_fd = open(db_dlock, O_RDWR | O_CLOEXEC);
+    CHECK(db_dlock_fd >= 0 && flock(db_dlock_fd, LOCK_EX | LOCK_NB) == 0,
+          "discharge pending replacement releases .discharge.lock");
+    if (db_dlock_fd >= 0) {
+        (void)flock(db_dlock_fd, LOCK_UN);
+        (void)close(db_dlock_fd);
+    }
+
+    // Directory fsync failure after marker creation cleans up only the
+    // proven-owned M1 and reports WRITE (-7).
+    char fsync_app[PATH_MAX];
+    CHECK(join_path(fsync_app, sizeof(fsync_app), root, "txcreatefsync"),
+          "join txcreatefsync");
+    clot_pro_storage_set_test_dir(fsync_app);
+    char fsync_marker[PATH_MAX];
+    CHECK(join_path(fsync_marker, sizeof(fsync_marker), fsync_app,
+                    "recovery.pending"),
+          "join txcreatefsync marker");
+    clot_pro_storage_set_test_fail_dir_fsync(1);
+    provisional = -1;
+    rc = clot_pro_recovery_begin_tx(CLOT_PRO_TX_ORDINARY, &provisional);
+    clot_pro_storage_set_test_fail_dir_fsync(0);
+    CHECK(rc == CLOT_PRO_STORAGE_ERR_WRITE && rc == -7,
+          "dir fsync failure in create marker returns WRITE (-7)");
+    CHECK(provisional == 0,
+          "failed create marker reports no provisional discharge");
+    struct stat fsync_absent;
+    CHECK(lstat(fsync_marker, &fsync_absent) != 0 && errno == ENOENT,
+          "dir fsync failure cleans up own recovery.pending marker");
+    char fsync_control[PATH_MAX];
+    CHECK(join_path(fsync_control, sizeof(fsync_control), fsync_app,
+                    ".control.lock"),
+          "join txcreatefsync control lock");
+    int fsync_control_fd = open(fsync_control, O_RDWR | O_CLOEXEC);
+    CHECK(fsync_control_fd >= 0 &&
+          flock(fsync_control_fd, LOCK_EX | LOCK_NB) == 0,
+          "dir fsync failure releases .control.lock");
+    if (fsync_control_fd >= 0) {
+        (void)flock(fsync_control_fd, LOCK_UN);
+        (void)close(fsync_control_fd);
+    }
+}
+
 int main(void) {
     @autoreleasepool {
         const char *tmp = getenv("TMPDIR");
@@ -4505,6 +4729,7 @@ int main(void) {
         test_mark_and_restore_unknown_marker_identity(root);
         test_mark_external_replacement_after_create(root);
         test_restore_external_replacement_after_create(root);
+        test_tx_create_external_replacement_and_cleanup(root);
         test_malformed_discharge_marker_adopt_fails_closed(root);
         test_storage_lock_hardening(root);
         test_history_existing_concurrent_race(root);

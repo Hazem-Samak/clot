@@ -111,6 +111,15 @@ enum {
     CLOT_UI_CHARGE_CHARGING = 1,
 };
 
+// Power-source values delivered to the presentation layer. Unknown stays
+// distinct from the affirmative battery state so it is never displayed or
+// recorded as if the Mac were on battery power.
+enum {
+    CLOT_UI_POWER_UNKNOWN = -1,
+    CLOT_UI_POWER_BATTERY = 0,
+    CLOT_UI_POWER_AC = 1,
+};
+
 // ETA display kinds.
 enum {
     CLOT_UI_ETA_NONE = 0,

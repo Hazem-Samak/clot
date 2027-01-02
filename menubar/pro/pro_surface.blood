@@ -1072,7 +1072,11 @@ priv fn pro_read_telemetry(reading: BatteryReading, stale: bool) -> ProTelemetry
         ChargeState.Discharging => CHARGE_UI_DISCHARGING,
         ChargeState.Unknown => CHARGE_UI_UNKNOWN,
     }
-    let external = if reading.external_power == ExternalPower.Connected { 1i32 } else { 0i32 }
+    let external = match reading.external_power {
+        ExternalPower.Connected => 1i32,
+        ExternalPower.Unknown => -1i32,
+        _ => 0i32,
+    }
     let external_power_known = reading.external_power != ExternalPower.Unknown
     let stale_flag = if stale { 1i32 } else { 0i32 }
 
@@ -1664,7 +1668,7 @@ priv fn pro_note_and_notify(raw: u64, telemetry: ProTelemetry) needs { PopSys, s
         telemetry.temp_centi_c,
         telemetry.charging == CHARGE_UI_CHARGING,
         telemetry.charging != CHARGE_UI_UNKNOWN,
-        telemetry.external_power != 0i32,
+        telemetry.external_power == 1i32,
         telemetry.external_power_known,
         telemetry.stale != 0i32,
     )
@@ -1729,7 +1733,7 @@ priv fn pro_push_live_telemetry(raw: u64, telemetry: ProTelemetry) needs { PopSy
     let summary = rt_history_summary_telemetry(
         raw,
         telemetry.soc,
-        telemetry.external_power != 0i32,
+        telemetry.external_power == 1i32,
         telemetry.battery_mw,
         telemetry.system_mw,
     )
@@ -1947,17 +1951,19 @@ priv fn pro_step_and_apply(
     pro_sync_recovery_marker(raw)
     match pro_wall_clock_s() {
         .Some(wall_s) => {
-            let new_bucket = rt_record_sample_event(
-                raw,
-                wall_s,
-                telemetry.soc,
-                telemetry.battery_mw,
-                telemetry.system_mw,
-                telemetry.temp_centi_c,
-                telemetry.external_power != 0i32,
-            )
-            if new_bucket {
-                pro_save_history(raw)
+            if telemetry.external_power_known && telemetry.stale == 0i32 {
+                let new_bucket = rt_record_sample_event(
+                    raw,
+                    wall_s,
+                    telemetry.soc,
+                    telemetry.battery_mw,
+                    telemetry.system_mw,
+                    telemetry.temp_centi_c,
+                    telemetry.external_power == 1i32,
+                )
+                if new_bucket {
+                    pro_save_history(raw)
+                }
             }
         },
         .None => {},
