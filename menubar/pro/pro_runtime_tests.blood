@@ -7336,3 +7336,52 @@ test "discharge ownership loss clears obligation and keeps suspension latched" {
     assert !runtime_writes_allowed(state)
     assert runtime_recovery_latched(state)
 }
+
+test "discharge-related recovery publication clears on ownership loss" {
+    let settings = clot_pro.pro_settings_default()
+    let state = test_runtime_pro(settings)
+    // Active discharge obligation, then a failed finalization arms both the
+    // generic recovery marker and discharge marker publication.
+    runtime_restore_discharge_obligation(mut state)
+    assert runtime_has_discharge_obligation(state)
+    runtime_note_uncertain_write(mut state)
+    runtime_note_discharge_marker_unverified(mut state)
+    assert state.persist_recovery_marker
+    assert !state.persist_recovery_marker_independent
+    assert runtime_should_persist_recovery_marker(state)
+    assert runtime_should_persist_discharge_marker(state)
+
+    runtime_note_discharge_ownership_lost(mut state)
+    assert !runtime_should_persist_recovery_marker(state)
+    assert !runtime_should_persist_discharge_marker(state)
+    assert !state.persist_recovery_marker
+    assert !state.persist_discharge_marker
+    assert !state.sync_recovery_marker
+    assert runtime_recovery_latched(state)
+    assert !runtime_writes_allowed(state)
+    assert state.foreign_conflict_suspended
+}
+
+test "independent recovery publication survives discharge ownership loss" {
+    let settings = clot_pro.pro_settings_default()
+    let state = test_runtime_pro(settings)
+    // An ordinary non-discharge uncertain write establishes an independent
+    // local recovery publication obligation.
+    runtime_note_uncertain_write(mut state)
+    assert state.persist_recovery_marker_independent
+    assert runtime_should_persist_recovery_marker(state)
+
+    // A discharge obligation is later adopted and its marker publication armed.
+    runtime_adopt_discharge_obligation(mut state)
+    assert runtime_has_discharge_obligation(state)
+    runtime_note_discharge_marker_unverified(mut state)
+    assert runtime_should_persist_discharge_marker(state)
+
+    runtime_note_discharge_ownership_lost(mut state)
+    assert !runtime_should_persist_discharge_marker(state)
+    assert runtime_should_persist_recovery_marker(state)
+    assert state.persist_recovery_marker
+    assert state.persist_recovery_marker_independent
+    assert runtime_recovery_latched(state)
+    assert !runtime_writes_allowed(state)
+}

@@ -125,6 +125,67 @@ static void mutate_discharge_stage5_hook(int32_t stage) {
     }
 }
 
+// One-shot stage-1 hook used by the discharge publication lock-replacement
+// regression: after Process A validates .discharge.lock but before it acquires
+// .storage.lock, replace the lock file and run a synchronous child that adopts
+// the replacement and completes a verified release (retiring both markers).
+static char g_replace_discharge_lock_path[PATH_MAX];
+static char g_replace_discharge_app_dir[PATH_MAX];
+static bool g_replace_discharge_stage1_armed = false;
+static bool g_replace_discharge_stage1_ran = false;
+static int32_t g_replace_discharge_outcome[4] = { -99, -99, -99, -99 };
+
+static void replace_discharge_stage1_hook(int32_t stage) {
+    if (stage != 1 || !g_replace_discharge_stage1_armed ||
+        g_replace_discharge_stage1_ran ||
+        g_replace_discharge_lock_path[0] == '\0') {
+        return;
+    }
+    g_replace_discharge_stage1_ran = true;
+    (void)unlink(g_replace_discharge_lock_path);
+    int fd = open(g_replace_discharge_lock_path,
+                  O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd >= 0) {
+        (void)fchmod(fd, 0600);
+        (void)fsync(fd);
+        (void)close(fd);
+    }
+    int result_pipe[2];
+    if (pipe(result_pipe) != 0) return;
+    pid_t pid = fork();
+    if (pid < 0) {
+        (void)close(result_pipe[0]);
+        (void)close(result_pipe[1]);
+        return;
+    }
+    if (pid == 0) {
+        (void)close(result_pipe[0]);
+        clot_pro_storage_set_test_dir(g_replace_discharge_app_dir);
+        int32_t adopt_rc = clot_pro_recovery_discharge_adopt();
+        int32_t prov_b = -1;
+        int32_t begin_rc = clot_pro_recovery_begin_tx(
+            CLOT_PRO_TX_DISCHARGE_RELEASE, &prov_b);
+        int32_t clear_rc = begin_rc == 0
+            ? clot_pro_recovery_discharge_clear() : -99;
+        int32_t end_rc = begin_rc == 0
+            ? clot_pro_recovery_end_tx(1, 0) : -99;
+        int32_t outcome[4] = { adopt_rc, begin_rc, clear_rc, end_rc };
+        ssize_t wrote = write(result_pipe[1], outcome, sizeof(outcome));
+        (void)wrote;
+        (void)close(result_pipe[1]);
+        _exit(0);
+    }
+    (void)close(result_pipe[1]);
+    int32_t outcome[4] = { -98, -98, -98, -98 };
+    ssize_t got = read(result_pipe[0], outcome, sizeof(outcome));
+    (void)close(result_pipe[0]);
+    int status = 0;
+    if (waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
+        WEXITSTATUS(status) == 0 && got == (ssize_t)sizeof(outcome)) {
+        memcpy(g_replace_discharge_outcome, outcome, sizeof(outcome));
+    }
+}
+
 // Arm a one-shot directory-identity fstat failure at the exact rollback
 // recreation boundary (stage 6 runs inside storage_marker_restore_named()
 // immediately before openat) so storage_marker_valid() fails right after the
@@ -5708,15 +5769,17 @@ static void test_retained_discharge_missing_app_dir_fails_closed(
           "missingappdir state observes recovery.pending");
 
     CHECK(rename(app, moved) == 0, "missingappdir rename app dir away");
+    struct stat absent;
     int32_t clear_rc = clot_pro_recovery_clear();
     CHECK(clear_rc == CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION &&
           clear_rc == -31,
           "recovery clear fails closed with -31 when retained app dir vanished");
+    CHECK(lstat(app, &absent) != 0 && errno == ENOENT,
+          "recovery clear did not recreate vanished app directory");
     int32_t mark_rc = clot_pro_recovery_discharge_mark();
     CHECK(mark_rc == CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION &&
           mark_rc == -31,
           "discharge mark fails closed with -31 when retained app dir vanished");
-    struct stat absent;
     CHECK(lstat(app, &absent) != 0 && errno == ENOENT,
           "discharge mark did not recreate vanished app directory");
     int32_t repeat_clear = clot_pro_recovery_clear();
@@ -5724,7 +5787,39 @@ static void test_retained_discharge_missing_app_dir_fails_closed(
           repeat_clear == -31,
           "repeated recovery clear still fails closed with -31");
 
+    int32_t release_prov_probe = -1;
+    int32_t begin_rc = clot_pro_recovery_begin_tx(
+        CLOT_PRO_TX_DISCHARGE_RELEASE, &release_prov_probe);
+    CHECK(begin_rc == CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION &&
+          begin_rc == -31 && release_prov_probe == 0,
+          "begin_tx fails closed with -31 when retained app dir vanished");
+    CHECK(lstat(app, &absent) != 0 && errno == ENOENT,
+          "begin_tx did not recreate vanished app directory");
+    int32_t recovery_mark_rc = clot_pro_recovery_mark();
+    CHECK(recovery_mark_rc == CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION &&
+          recovery_mark_rc == -31,
+          "recovery mark fails closed with -31 when retained app dir vanished");
+    CHECK(lstat(app, &absent) != 0 && errno == ENOENT,
+          "recovery mark did not recreate vanished app directory");
+    int32_t recovery_state_rc = clot_pro_recovery_state();
+    CHECK(recovery_state_rc == CLOT_PRO_RECOVERY_ERROR &&
+          recovery_state_rc == -1,
+          "recovery state returns ERROR when retained app dir vanished");
+    int32_t discharge_state_rc = clot_pro_recovery_discharge_state();
+    CHECK(discharge_state_rc == CLOT_PRO_DISCHARGE_ERROR &&
+          discharge_state_rc == -1,
+          "discharge state returns ERROR when retained app dir vanished");
+    int32_t discharge_adopt_rc = clot_pro_recovery_discharge_adopt();
+    CHECK(discharge_adopt_rc == CLOT_PRO_DISCHARGE_ERROR &&
+          discharge_adopt_rc == -1,
+          "discharge adopt returns ERROR when retained app dir vanished");
+    CHECK(lstat(app, &absent) != 0 && errno == ENOENT,
+          "probing recovery paths did not recreate vanished app directory");
+
     CHECK(rename(moved, app) == 0, "missingappdir restore app dir");
+    int32_t restored_mark = clot_pro_recovery_discharge_mark();
+    CHECK(restored_mark == 0,
+          "discharge mark succeeds after restore with ownership preserved (not -32)");
     CHECK(clot_pro_recovery_clear() == 0,
           "recovery clear succeeds after app dir restored");
     CHECK(clot_pro_recovery_is_pending() == 0,
@@ -5733,11 +5828,119 @@ static void test_retained_discharge_missing_app_dir_fails_closed(
     CHECK(lstat(discharge, &discharge_after) == 0 &&
           S_ISREG(discharge_after.st_mode),
           "recovery.discharge.pending remains intact after restored clear");
-    CHECK(clot_pro_recovery_discharge_clear() == 0,
-          "cleanup clears discharge after restored clear");
+    int32_t release_prov = -1;
+    int32_t release_begin = clot_pro_recovery_begin_tx(
+        CLOT_PRO_TX_DISCHARGE_RELEASE, &release_prov);
+    int32_t release_clear = release_begin == 0
+        ? clot_pro_recovery_discharge_clear() : -99;
+    int32_t release_end = release_begin == 0
+        ? clot_pro_recovery_end_tx(1, 0) : -99;
+    CHECK(release_begin == 0 && release_prov == 0 &&
+          release_clear == 0 && release_end == 0,
+          "complete DISCHARGE_RELEASE succeeds after restored app dir");
     CHECK(clot_pro_recovery_discharge_is_pending() == 0 &&
           clot_pro_recovery_is_pending() == 0,
           "missingappdir cleanup leaves no markers");
+}
+
+static void test_discharge_mark_lock_replacement_during_publication(
+    const char *root) {
+    // Finding 2: Process A validates .discharge.lock, then pauses before
+    // .storage.lock while Process B replaces the lock, adopts the replacement
+    // and completes a verified release. Process A must revalidate ownership
+    // under .storage.lock and refuse with -32 without resurrecting the retired
+    // recovery.discharge.pending marker.
+    char app[PATH_MAX];
+    CHECK(join_path(app, sizeof(app), root, "replacemarkpub"),
+          "join replacemarkpub app");
+    clot_pro_storage_set_test_dir(app);
+    char discharge[PATH_MAX];
+    char dlock[PATH_MAX];
+    CHECK(join_path(discharge, sizeof(discharge), app,
+                    "recovery.discharge.pending"),
+          "join replacemarkpub discharge");
+    CHECK(join_path(dlock, sizeof(dlock), app, ".discharge.lock"),
+          "join replacemarkpub discharge lock");
+
+    int32_t provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_DISCHARGE_NEW,
+                                     &provisional) == 0 && provisional == 1,
+          "replacemarkpub NEW tx begins");
+    CHECK(clot_pro_recovery_end_tx(1, 0) == 0,
+          "replacemarkpub activation retains discharge obligation");
+    CHECK(clot_pro_recovery_is_pending() == 0 &&
+          clot_pro_recovery_discharge_is_pending() == 1,
+          "replacemarkpub only discharge obligation marker remains");
+
+    snprintf(g_replace_discharge_lock_path,
+             sizeof(g_replace_discharge_lock_path), "%s", dlock);
+    snprintf(g_replace_discharge_app_dir,
+             sizeof(g_replace_discharge_app_dir), "%s", app);
+    for (int i = 0; i < 4; i++) {
+        g_replace_discharge_outcome[i] = -99;
+    }
+    g_replace_discharge_stage1_ran = false;
+    g_replace_discharge_stage1_armed = true;
+    clot_pro_storage_set_test_lock_hook(replace_discharge_stage1_hook);
+    int32_t mark_rc = clot_pro_recovery_discharge_mark();
+    clot_pro_storage_set_test_lock_hook(NULL);
+    g_replace_discharge_stage1_armed = false;
+    g_replace_discharge_lock_path[0] = '\0';
+    g_replace_discharge_app_dir[0] = '\0';
+
+    CHECK(g_replace_discharge_stage1_ran,
+          "replacemarkpub stage-1 hook fired");
+    CHECK(g_replace_discharge_outcome[0] == CLOT_PRO_DISCHARGE_ABANDONED &&
+          g_replace_discharge_outcome[1] == 0 &&
+          g_replace_discharge_outcome[2] == 0 &&
+          g_replace_discharge_outcome[3] == 0,
+          "Process B adopts replacement lock and completes verified release");
+    CHECK(mark_rc == CLOT_PRO_STORAGE_ERR_DISCHARGE_LOST &&
+          mark_rc == -32,
+          "stale owner discharge_mark refuses with -32 after under-lock revalidation");
+    struct stat retired;
+    CHECK(lstat(discharge, &retired) != 0 && errno == ENOENT,
+          "retired discharge marker remains absent after refused publication");
+    int32_t repeat_mark = clot_pro_recovery_discharge_mark();
+    CHECK(repeat_mark == CLOT_PRO_STORAGE_ERR_DISCHARGE_LOST &&
+          repeat_mark == -32,
+          "repeated stale owner discharge_mark still refuses with -32");
+    CHECK(lstat(discharge, &retired) != 0 && errno == ENOENT,
+          "repeated -32 mark leaves retired discharge marker absent");
+
+    // A fresh process's ordinary transaction succeeds cleanly afterward.
+    int ord_pipe[2];
+    CHECK(pipe(ord_pipe) == 0, "create replacemarkpub ordinary tx pipe");
+    pid_t ord_pid = fork();
+    CHECK(ord_pid >= 0, "fork replacemarkpub ordinary tx child");
+    if (ord_pid == 0) {
+        (void)close(ord_pipe[0]);
+        clot_pro_storage_set_test_dir(app);
+        int32_t prov = -1;
+        int32_t begin_rc = clot_pro_recovery_begin_tx(
+            CLOT_PRO_TX_ORDINARY, &prov);
+        int32_t end_rc = begin_rc == 0
+            ? clot_pro_recovery_end_tx(1, 0) : -99;
+        int32_t pair[2] = { begin_rc, end_rc };
+        ssize_t wrote = write(ord_pipe[1], pair, sizeof(pair));
+        (void)wrote;
+        (void)close(ord_pipe[1]);
+        _exit(0);
+    }
+    (void)close(ord_pipe[1]);
+    int32_t pair[2] = { -99, -99 };
+    ssize_t got_pair = read(ord_pipe[0], pair, sizeof(pair));
+    (void)close(ord_pipe[0]);
+    int ord_status = 0;
+    CHECK(ord_pid > 0 && waitpid(ord_pid, &ord_status, 0) == ord_pid &&
+          WIFEXITED(ord_status) && WEXITSTATUS(ord_status) == 0 &&
+          got_pair == (ssize_t)sizeof(pair),
+          "replacemarkpub ordinary tx child exited cleanly");
+    CHECK(pair[0] == 0 && pair[1] == 0,
+          "fresh process ordinary transaction succeeds after refused publication");
+    CHECK(clot_pro_recovery_is_pending() == 0 &&
+          clot_pro_recovery_discharge_is_pending() == 0,
+          "replacemarkpub leaves no markers");
 }
 
 static void test_transient_lock_metadata_failure_preserves_discharge_lock(
@@ -5877,6 +6080,7 @@ int main(void) {
         test_replaced_tx_locks_fail_closed_in_end_tx_and_clear(root);
         test_owned_discharge_missing_or_replaced_blocks_recovery_clear(root);
         test_retained_discharge_missing_app_dir_fails_closed(root);
+        test_discharge_mark_lock_replacement_during_publication(root);
         test_transient_lock_metadata_failure_preserves_discharge_lock(root);
         test_malformed_discharge_marker_adopt_fails_closed(root);
         test_storage_lock_hardening(root);

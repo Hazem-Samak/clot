@@ -280,6 +280,12 @@ priv fn rt_note_uncertain_write(raw: u64) {
     })
 }
 
+priv fn rt_note_independent_recovery_marker(raw: u64) {
+    std.hot.with_box_mut<clot_runtime.RuntimeState, ()>(raw, |mut rt| -> () {
+        clot_runtime.runtime_note_independent_recovery_marker(mut rt)
+    })
+}
+
 priv fn rt_note_foreign_preflight_conflict(raw: u64) {
     std.hot.with_box_mut<clot_runtime.RuntimeState, ()>(raw, |mut rt| -> () {
         clot_runtime.runtime_note_foreign_preflight_conflict(mut rt)
@@ -1621,6 +1627,8 @@ priv fn pro_sync_recovery_marker(raw: u64) needs { PopSys } {
             rt_note_recovery_marker_persisted(raw)
         } else if rc == -11i32 {
             rt_note_recovery_marker_unsynced(raw)
+        } else if rc == -32i32 {
+            rt_note_discharge_ownership_lost(raw)
         }
     } else if rt_should_sync_recovery_marker(raw) {
         let rc = PopSys.recovery_sync_observed()
@@ -2208,7 +2216,7 @@ priv fn pro_handle_ui_action(action: i32, a: i32, b: i32, c: i32) needs { PopSys
                 // disk. Re-arm durable publication and immediately retry it in
                 // place while staying suspended (never waiting for the next
                 // tick), reporting whether the marker was durably restored.
-                rt_note_uncertain_write(raw)
+                rt_note_independent_recovery_marker(raw)
                 pro_sync_recovery_marker(raw)
                 if rt_can_attempt_recovery_clear(raw) {
                     PopSys.ui_set_service_feedback(

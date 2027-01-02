@@ -1135,6 +1135,7 @@ pub struct RuntimeState {
     pub history_save_paused: bool,
     pub recovery_ack_required: bool,
     pub persist_recovery_marker: bool,
+    pub persist_recovery_marker_independent: bool,
     pub persist_discharge_marker: bool,
     pub sync_recovery_marker: bool,
     pub foreign_conflict_suspended: bool,
@@ -1230,6 +1231,7 @@ pub fn runtime_new(
         history_save_paused: false,
         recovery_ack_required: false,
         persist_recovery_marker: false,
+        persist_recovery_marker_independent: false,
         persist_discharge_marker: false,
         sync_recovery_marker: false,
         foreign_conflict_suspended: false,
@@ -1424,6 +1426,7 @@ pub fn runtime_apply_action(
             state.engine.control_authorized = false
             state.recovery_ack_required = false
             state.persist_recovery_marker = false
+            state.persist_recovery_marker_independent = false
             state.sync_recovery_marker = false
             state.foreign_conflict_suspended = false
             state.pending_event = clot_engine.EngineEvent.None
@@ -1825,11 +1828,22 @@ pub fn runtime_note_uncertain_write(mut state: RuntimeState) {
     // This process owns the durable recovery condition it just observed or
     // caused, so the surface must keep the shared recovery marker on disk.
     state.persist_recovery_marker = true
+    if !runtime_has_discharge_obligation(state) {
+        state.persist_recovery_marker_independent = true
+    }
     state.pending_intent = .None
     state.pending_resolution = .None
     state.last_write = .None
     state.last_write_ok = false
     state.last_deferred = .Some(clot_engine.DeferredReason.UncertainWriteRecovery)
+}
+
+/// This process itself unlinked recovery.pending and failed rollback
+/// recreation, so the local recovery publication obligation is independent of
+/// any discharge ownership that may later be lost.
+pub fn runtime_note_independent_recovery_marker(mut state: RuntimeState) {
+    runtime_note_uncertain_write(mut state)
+    state.persist_recovery_marker_independent = true
 }
 
 /// A refused preflight because another live process owns the transaction
@@ -1882,6 +1896,10 @@ pub fn runtime_note_discharge_marker_persisted(mut state: RuntimeState) {
 /// latched in memory only; shared markers are never published from this state.
 pub fn runtime_note_discharge_ownership_lost(mut state: RuntimeState) {
     state.persist_discharge_marker = false
+    if !state.persist_recovery_marker_independent {
+        state.persist_recovery_marker = false
+        state.sync_recovery_marker = false
+    }
     state.release_discharge_pending = false
     state.engine.active_discharge_backend = .None
     state.engine.uncertain_discharge_backend = .None
@@ -2340,6 +2358,9 @@ priv fn runtime_step_core(
             && (out_storm || state.engine.mismatch_storm_suspended)
         {
             state.persist_recovery_marker = true
+            if !runtime_has_discharge_obligation(state) {
+                state.persist_recovery_marker_independent = true
+            }
         }
     }
     state.config = out_config
@@ -2573,6 +2594,9 @@ pub fn runtime_after_write(
                 }
             },
             _ => {},
+        }
+        if !runtime_has_discharge_obligation(state) {
+            state.persist_recovery_marker_independent = true
         }
         state.pending_intent = .None
         state.pending_resolution = .None
@@ -3139,6 +3163,7 @@ pub fn runtime_restore_recovery_latch(mut state: RuntimeState) {
     // never claims permission to republish recovery.pending after another
     // process acknowledges and clears it.
     state.persist_recovery_marker = false
+    state.persist_recovery_marker_independent = false
     state.pending_event = clot_engine.EngineEvent.None
     state.pending_intent = .None
     state.pending_resolution = .None
@@ -3152,6 +3177,7 @@ pub fn runtime_restore_recovery_latch(mut state: RuntimeState) {
 /// latch intact until explicit acknowledgment.
 pub fn runtime_note_recovery_marker_persisted(mut state: RuntimeState) {
     state.persist_recovery_marker = false
+    state.persist_recovery_marker_independent = false
     state.sync_recovery_marker = false
 }
 
@@ -3162,6 +3188,7 @@ pub fn runtime_note_recovery_marker_persisted(mut state: RuntimeState) {
 /// retries durability through clot_pro_recovery_sync_observed().
 pub fn runtime_note_recovery_marker_unsynced(mut state: RuntimeState) {
     state.persist_recovery_marker = false
+    state.persist_recovery_marker_independent = false
     state.sync_recovery_marker = true
     state.engine.writes_suspended_uncertain = true
 }

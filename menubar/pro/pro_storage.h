@@ -205,8 +205,13 @@ int32_t clot_pro_recovery_is_pending(void);
 // CLOT_PRO_STORAGE_ERR_UNSYNCED (-11) so the caller retries durability through
 // clot_pro_recovery_sync_observed() (never by republishing); a pre-existing
 // marker on this path never replaces this process's recorded observation
-// identity. Returns another negative code on failure (for example -7 for an
-// invalid or tampered entry).
+// identity. When this process retains discharge ownership and the app directory
+// vanished (ENOENT), returns CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION (-31)
+// without creating an empty directory, releasing .discharge.lock or latching
+// ownership loss. Once a retained .discharge.lock has been proven externally
+// replaced, returns CLOT_PRO_STORAGE_ERR_DISCHARGE_LOST (-32) without
+// publishing recovery.pending. Returns another negative code on failure (for
+// example -7 for an invalid or tampered entry).
 int32_t clot_pro_recovery_mark(void);
 
 // Verifies the marker is a zero-byte regular 0600 non-symlink single-linked
@@ -321,6 +326,9 @@ int32_t clot_pro_recovery_discharge_mark(void);
 // .discharge.lock and the retained discharge obligation intact. On confirmed
 // unlink and parent fsync success, records that the transaction's discharge
 // marker was cleared and releases this process's .discharge.lock ownership.
+// When this process retains discharge ownership and the app directory vanished
+// (ENOENT), returns CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION (-31) without
+// discarding the obligation or releasing the lock.
 int32_t clot_pro_recovery_discharge_clear(void);
 
 // Live-owner classification for the transient recovery.pending marker:
@@ -328,7 +336,8 @@ int32_t clot_pro_recovery_discharge_clear(void);
 //   1 abandoned/fail-closed (marker present, no live foreign .control.lock)
 //   2 live foreign transaction (marker present and another live process holds
 //     .control.lock)
-//  -1 error (resolve, directory, lock, or lookup failure)
+//  -1 error (resolve, directory, lock, or lookup failure, or missing app
+//     directory while this process retains discharge ownership)
 // Performs a lock-free preliminary fstatat of recovery.pending first: when the
 // marker is positively absent, returns 0 immediately without touching
 // .discharge.lock, .control.lock or .storage.lock. Only when the marker is
@@ -346,7 +355,8 @@ int32_t clot_pro_recovery_state(void);
 //   1 abandoned/fail-closed (marker present, no live foreign .discharge.lock)
 //   2 live foreign discharge owner (marker present and another live process
 //     holds .discharge.lock)
-//  -1 error (resolve, directory, lock, or lookup failure)
+//  -1 error (resolve, directory, lock, or lookup failure, or missing app
+//     directory while this process retains discharge ownership)
 // Performs a lock-free preliminary fstatat of recovery.discharge.pending
 // first (unless this process already owns .discharge.lock): when the marker
 // is positively absent, returns 0 immediately without touching
@@ -370,8 +380,10 @@ int32_t clot_pro_recovery_discharge_state(void);
 //   CLOT_PRO_DISCHARGE_LIVE_FOREIGN (2): another live process still owns
 //     .discharge.lock; this process acquires and writes nothing.
 //   CLOT_PRO_DISCHARGE_ERROR (-1): resolve, directory, lock, lookup, or
-//     malformed-marker validation error; any newly acquired descriptor is
-//     released, no obligation is claimed, and both markers remain untouched.
+//     malformed-marker validation error (including a missing app directory
+//     while this process retains discharge ownership); any newly acquired
+//     descriptor is released, no obligation is claimed, and both markers
+//     remain untouched.
 // Performs a lock-free preliminary fstatat of recovery.discharge.pending first
 // (unless this process already owns .discharge.lock): when the marker is
 // positively absent, returns NONE immediately without touching
