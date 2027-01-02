@@ -3129,7 +3129,9 @@ priv fn runtime_step_core(
         .Some(write) => match write.intent {
             .Hold { target: _, sailing_lower: _ } =>
                 out_state == clot_engine.ChargeModeState.HeatProtect
-                    || event == clot_engine.EngineEvent.WillSleep,
+                    || event == clot_engine.EngineEvent.WillSleep
+                    || (out_state == clot_engine.ChargeModeState.Pause
+                        && state.engine.manual_pause),
             _ => false,
         },
         .None => false,

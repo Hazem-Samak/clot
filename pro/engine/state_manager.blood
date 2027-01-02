@@ -1836,7 +1836,8 @@ pub fn engine_step(
 
     // Heat protection: triggers at >= max_temp, releases only on a fresh
     // temperature below max after hysteresis. Missing temperature never releases.
-    // Basic heat protection is alert-only and never emits a hold write.
+    // Basic heat protection is alert-only and never emits an automatic thermal
+    // hold write; an explicit manual Pause is still honored through Hold.
     if cfg.heat_protect_enabled {
         if next.mode == ChargeModeState.HeatProtect || next.heat_protect_active {
             let temp_ok = match obs.temp_centi_c {
@@ -1885,7 +1886,7 @@ pub fn engine_step(
             } else {
                 desired_mode = ChargeModeState.HeatProtect
                 next.heat_protect_active = true
-                if cfg.edition != Edition.Basic {
+                if cfg.edition != Edition.Basic || next.manual_pause {
                     intent = .Some(ChargeIntent.Hold { target: .None, sailing_lower: .None })
                 }
                 handled = true
@@ -1903,7 +1904,7 @@ pub fn engine_step(
                     next.heat_start_s = .Some(obs.now_s)
                     next.heat_protect_active = true
                     desired_mode = ChargeModeState.HeatProtect
-                    if cfg.edition != Edition.Basic {
+                    if cfg.edition != Edition.Basic || next.manual_pause {
                         intent = .Some(ChargeIntent.Hold {
                             target: .None,
                             sailing_lower: .None,
@@ -2071,15 +2072,17 @@ pub fn engine_step(
             && (final_intent is .None
                 || final_intent is .Some(ChargeIntent.Hold { target: _, sailing_lower: _ })
                 || final_intent is .Some(ChargeIntent.Off))
-        // Leaving discharge for a Pro thermal hold must preserve the Hold
-        // intent (and its resolution) so the runtime asserts it immediately
-        // after the verified discharge release instead of letting charging
-        // resume toward calibration's 100% limit while overheating.
-        let preserve_heat_hold = !continuing_discharge
-            && final_mode == ChargeModeState.HeatProtect
+        // Leaving discharge for a Pro thermal hold or an explicit manual Pause
+        // must preserve the Hold intent (and its resolution) so the runtime
+        // asserts it immediately after the verified discharge release instead
+        // of letting charging resume toward calibration's 100% limit while
+        // overheating or while the user explicitly paused.
+        let preserve_safety_hold = !continuing_discharge
             && can_replace
             && final_intent is .Some(ChargeIntent.Hold { target: _, sailing_lower: _ })
-        if (!continuing_discharge && can_replace && !preserve_heat_hold)
+            && (final_mode == ChargeModeState.HeatProtect
+                || (final_mode == ChargeModeState.Pause && next.manual_pause))
+        if (!continuing_discharge && can_replace && !preserve_safety_hold)
             || (continuing_discharge && uncertain_release)
         {
             let release_intent = ChargeIntent.ReleaseDischarge

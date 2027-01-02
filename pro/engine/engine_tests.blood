@@ -4944,6 +4944,16 @@ test "pause during manual and automatic discharge holds and releases smc latch" 
         == .Some(BackendKind.GoldenGateSMC)
     assert confirmed_paused.engine.active_discharge_backend
         == .Some(BackendKind.GoldenGateSMC)
+    // Explicit manual Pause preserves the follow-up Hold intent and its
+    // resolution alongside the discharge-release obligation so the runtime
+    // submits it immediately after the verified release.
+    assert confirmed_paused.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert res_resolved(confirmed_paused)
+    assert res_backend(confirmed_paused) == .Some(BackendKind.PowerUI)
+    assert res_target(confirmed_paused) == .Some(85u8)
     let released = step_event(
         confirmed_paused.engine.clone(),
         confirmed_paused.config,
@@ -4952,6 +4962,7 @@ test "pause during manual and automatic discharge holds and releases smc latch" 
         EngineEvent.DischargeReleased,
     )
     assert released.state == ChargeModeState.Pause
+    assert released.release_discharge == false
     assert released.engine.active_discharge_backend.is_none()
     assert released.intent == .Some(ChargeIntent.Hold {
         target: .None,
@@ -4997,6 +5008,171 @@ test "pause during manual and automatic discharge holds and releases smc latch" 
         sailing_lower: .None,
     })
     assert !(auto_tick.intent is .Some(ChargeIntent.Discharge { target: _ }))
+}
+
+test "pause during confirmed discharge at 75 preserves goldengate hold across release" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+
+    let start = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        obs_at(0u64, 85u8),
+        caps,
+        EngineEvent.StartDischarge(30u8),
+    )
+    assert start.state == ChargeModeState.Discharging
+    assert start.intent == .Some(ChargeIntent.Discharge { target: 30u8 })
+    assert res_backend(start) == .Some(BackendKind.GoldenGateSMC)
+    assert res_target(start) == .Some(30u8)
+    let confirmed = step_event(
+        start.engine.clone(),
+        start.config,
+        obs_at(1u64, 85u8),
+        caps,
+        EngineEvent.DischargeBackendConfirmed(BackendKind.GoldenGateSMC),
+    )
+    assert confirmed.engine.active_discharge_backend
+        == .Some(BackendKind.GoldenGateSMC)
+
+    let paused = step_event(
+        confirmed.engine.clone(),
+        confirmed.config,
+        obs_at(2u64, 75u8),
+        caps,
+        EngineEvent.SetPause(true),
+    )
+    assert paused.state == ChargeModeState.Pause
+    assert paused.engine.manual_pause
+    assert paused.engine.manual_discharge_target.is_none()
+    assert paused.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert res_resolved(paused)
+    assert res_backend(paused) == .Some(BackendKind.GoldenGateSMC)
+    assert res_target(paused) == .Some(75u8)
+    assert paused.release_discharge
+    assert paused.release_discharge_backend == .Some(BackendKind.GoldenGateSMC)
+    assert paused.engine.active_discharge_backend
+        == .Some(BackendKind.GoldenGateSMC)
+
+    let released = step_event(
+        paused.engine.clone(),
+        paused.config,
+        obs_at(3u64, 75u8),
+        caps,
+        EngineEvent.DischargeReleased,
+    )
+    assert released.state == ChargeModeState.Pause
+    assert released.engine.manual_pause
+    assert released.engine.active_discharge_backend.is_none()
+    assert released.release_discharge == false
+    assert released.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert res_backend(released) == .Some(BackendKind.GoldenGateSMC)
+    assert res_target(released) == .Some(75u8)
+}
+
+test "basic heat protect stays alert only until explicit manual pause holds" {
+    let caps = caps_basic()
+    let cfg = EngineConfig.default(Edition.Basic)
+    cfg.charge_limit = 80u8
+    cfg.heat_protect_enabled = true
+    cfg.max_temp_centi_c = 3500i64
+    cfg.heat_hysteresis_s = 60u64
+
+    let topup = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        obs_at(0u64, 85u8),
+        caps,
+        EngineEvent.StartTopup,
+    )
+    assert topup.state == ChargeModeState.Topup
+    assert topup.intent == .Some(ChargeIntent.Charge { target: 100u8 })
+    assert res_backend(topup) == .Some(BackendKind.PowerUI)
+    assert res_target(topup) == .Some(100u8)
+
+    let hot = obs_at(10u64, 85u8)
+    hot.temp_centi_c = .Some(4000i64)
+    let alerted = step_obs(topup.engine.clone(), topup.config, hot, caps)
+    assert alerted.state == ChargeModeState.HeatProtect
+    assert alerted.engine.heat_protect_active
+    assert alerted.engine.heat_start_s == .Some(10u64)
+    assert alerted.intent.is_none()
+    assert alerted.resolution.is_none()
+
+    let paused = step_event(
+        alerted.engine.clone(),
+        alerted.config,
+        hot,
+        caps,
+        EngineEvent.SetPause(true),
+    )
+    assert paused.engine.manual_pause
+    assert !paused.engine.topup_active
+    assert !paused.engine.topup_reached_100
+    assert !paused.engine.needs_limit_restore
+    assert paused.config.charge_limit == 80u8
+    assert paused.engine.saved_limit == 80u8
+    assert paused.engine.last_limit == 80u8
+    assert paused.state == ChargeModeState.HeatProtect
+    assert paused.engine.heat_protect_active
+    assert paused.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert res_backend(paused) == .Some(BackendKind.PowerUI)
+    assert res_target(paused) == .Some(85u8)
+
+    let missing = obs_at(20u64, 85u8)
+    missing.temp_centi_c = .None
+    let still_paused = step_obs(paused.engine.clone(), paused.config, missing, caps)
+    assert still_paused.state == ChargeModeState.HeatProtect
+    assert still_paused.engine.manual_pause
+    assert still_paused.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert res_backend(still_paused) == .Some(BackendKind.PowerUI)
+    assert res_target(still_paused) == .Some(85u8)
+    assert still_paused.intent != .Some(ChargeIntent.Charge { target: 100u8 })
+
+    let cool = obs_at(70u64, 85u8)
+    cool.temp_centi_c = .Some(3400i64)
+    let cooled = step_obs(paused.engine.clone(), paused.config, cool, caps)
+    assert cooled.state == ChargeModeState.Pause
+    assert cooled.engine.manual_pause
+    assert !cooled.engine.heat_protect_active
+    assert cooled.engine.heat_start_s.is_none()
+    assert cooled.config.charge_limit == 80u8
+    assert cooled.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert res_backend(cooled) == .Some(BackendKind.PowerUI)
+    assert res_target(cooled) == .Some(85u8)
+    assert cooled.intent != .Some(ChargeIntent.Charge { target: 100u8 })
+
+    let resumed = step_event(
+        cooled.engine.clone(),
+        cooled.config,
+        cool,
+        caps,
+        EngineEvent.SetPause(false),
+    )
+    assert !resumed.engine.manual_pause
+    assert resumed.state == ChargeModeState.Pause
+    assert resumed.intent == .Some(ChargeIntent.Hold {
+        target: .Some(80u8),
+        sailing_lower: .None,
+    })
+    assert res_backend(resumed) == .Some(BackendKind.PowerUI)
+    assert res_target(resumed) == .Some(80u8)
 }
 
 test "topup discharge and schedule actions clear manual pause" {
