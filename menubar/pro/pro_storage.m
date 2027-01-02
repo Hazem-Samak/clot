@@ -50,6 +50,8 @@ static bool g_test_dir_set = false;
 static int32_t g_test_fail_dir_fsync = 0;
 static int32_t g_test_fail_dir_fstat = 0;
 static int32_t g_test_fail_restore_create = 0;
+static int32_t g_test_fail_marker_fstat = 0;
+static int32_t g_test_fail_marker_fstatat = 0;
 static void (*g_test_lock_hook)(int32_t stage) = NULL;
 
 static char g_history_path[PATH_MAX];
@@ -163,6 +165,7 @@ typedef struct {
     bool has_dir;
     dev_t dir_dev;
     ino_t dir_ino;
+    bool has_marker;
     struct stat marker;
 } ClotProPendingSyncRecovery;
 static ClotProPendingSyncRecovery g_pending_sync_recovery = {0};
@@ -176,7 +179,25 @@ static void storage_pending_sync_record(int dirfd, const struct stat *marker) {
     if (marker == NULL) return;
     g_pending_sync_recovery.active = true;
     g_pending_sync_recovery.owner_pid = getpid();
+    g_pending_sync_recovery.has_marker = true;
     g_pending_sync_recovery.marker = *marker;
+    struct stat dir_st;
+    if (dirfd >= 0 && storage_fstat_dir(dirfd, &dir_st) == 0) {
+        g_pending_sync_recovery.has_dir = true;
+        g_pending_sync_recovery.dir_dev = dir_st.st_dev;
+        g_pending_sync_recovery.dir_ino = dir_st.st_ino;
+    } else {
+        g_pending_sync_recovery.has_dir = false;
+    }
+}
+
+// Arm a non-adopting durability retry when a newly created marker exists on
+// disk but neither fstat(fd) nor fstatat() could capture its identity.
+static void storage_pending_sync_record_unknown(int dirfd) {
+    memset(&g_pending_sync_recovery, 0, sizeof(g_pending_sync_recovery));
+    g_pending_sync_recovery.active = true;
+    g_pending_sync_recovery.owner_pid = getpid();
+    g_pending_sync_recovery.has_marker = false;
     struct stat dir_st;
     if (dirfd >= 0 && storage_fstat_dir(dirfd, &dir_st) == 0) {
         g_pending_sync_recovery.has_dir = true;
@@ -368,6 +389,14 @@ void clot_pro_storage_set_test_fail_restore_create(int32_t fail) {
     g_test_fail_restore_create = fail;
 }
 
+void clot_pro_storage_set_test_fail_marker_fstat(int32_t fail) {
+    g_test_fail_marker_fstat = fail;
+}
+
+void clot_pro_storage_set_test_fail_marker_fstatat(int32_t fail) {
+    g_test_fail_marker_fstatat = fail;
+}
+
 void clot_pro_storage_set_test_lock_hook(void (*hook)(int32_t stage)) {
     g_test_lock_hook = hook;
 }
@@ -396,6 +425,33 @@ static int storage_fstat_dir(int fd, struct stat *status) {
         return -1;
     }
     return fstat(fd, status);
+}
+
+static int storage_fstat_marker(int fd, struct stat *status) {
+    if (g_test_fail_marker_fstat > 0) {
+        g_test_fail_marker_fstat--;
+        errno = EIO;
+        return -1;
+    }
+    if (g_test_fail_marker_fstat < 0) {
+        errno = EIO;
+        return -1;
+    }
+    return fstat(fd, status);
+}
+
+static int storage_fstatat_marker(int dirfd, const char *name,
+                                  struct stat *status) {
+    if (g_test_fail_marker_fstatat > 0) {
+        g_test_fail_marker_fstatat--;
+        errno = EIO;
+        return -1;
+    }
+    if (g_test_fail_marker_fstatat < 0) {
+        errno = EIO;
+        return -1;
+    }
+    return fstatat(dirfd, name, status, AT_SYMLINK_NOFOLLOW);
 }
 
 void clot_pro_storage_set_test_dir(const char *dir) {
@@ -1085,8 +1141,10 @@ static bool storage_existing_marker_durable(int dirfd, const char *name,
 static int32_t storage_marker_mark_named_ex(int dirfd, const char *name,
                                             bool *out_created,
                                             struct stat *out_stat,
+                                            bool *out_has_stat,
                                             bool *out_validated) {
     if (out_created != NULL) *out_created = false;
+    if (out_has_stat != NULL) *out_has_stat = false;
     if (out_validated != NULL) *out_validated = false;
     if (dirfd < 0 || name == NULL) return -1;
     int lockfd = storage_acquire_lock(dirfd);
@@ -1104,10 +1162,12 @@ static int32_t storage_marker_mark_named_ex(int dirfd, const char *name,
         if (durable) {
             result = 0;
             if (out_validated != NULL) *out_validated = true;
+            if (out_has_stat != NULL) *out_has_stat = true;
             if (out_stat != NULL) *out_stat = named;
         } else if (valid) {
             result = CLOT_PRO_STORAGE_ERR_UNSYNCED;
             if (out_validated != NULL) *out_validated = true;
+            if (out_has_stat != NULL) *out_has_stat = true;
             if (out_stat != NULL) *out_stat = named;
         }
         goto done;
@@ -1130,10 +1190,12 @@ static int32_t storage_marker_mark_named_ex(int dirfd, const char *name,
                 if (durable) {
                     result = 0;
                     if (out_validated != NULL) *out_validated = true;
+                    if (out_has_stat != NULL) *out_has_stat = true;
                     if (out_stat != NULL) *out_stat = named;
                 } else if (valid) {
                     result = CLOT_PRO_STORAGE_ERR_UNSYNCED;
                     if (out_validated != NULL) *out_validated = true;
+                    if (out_has_stat != NULL) *out_has_stat = true;
                     if (out_stat != NULL) *out_stat = named;
                 }
             }
@@ -1144,7 +1206,7 @@ static int32_t storage_marker_mark_named_ex(int dirfd, const char *name,
     bool fchmod_ok = (fchmod(fd, 0600) == 0);
     struct stat opened;
     memset(&opened, 0, sizeof(opened));
-    bool have_opened = (fstat(fd, &opened) == 0);
+    bool have_opened = (storage_fstat_marker(fd, &opened) == 0);
     bool file_synced = (fsync(fd) == 0);
     bool closed = (close(fd) == 0);
     if (!fchmod_ok) {
@@ -1155,28 +1217,67 @@ static int32_t storage_marker_mark_named_ex(int dirfd, const char *name,
         }
         goto done;
     }
+    if (g_test_lock_hook != NULL) g_test_lock_hook(7);
     struct stat created;
     memset(&created, 0, sizeof(created));
-    bool stat_ok = (fstatat(dirfd, name, &created, AT_SYMLINK_NOFOLLOW) == 0 &&
-                    storage_marker_valid(dirfd, &created));
+    bool lookup_ok = (storage_fstatat_marker(dirfd, name, &created) == 0);
+    bool valid_created = lookup_ok && storage_marker_valid(dirfd, &created);
+
+    if (have_opened && lookup_ok &&
+        !storage_stat_same_marker(&opened, &created)) {
+        // An external writer replaced the newly created file between close()
+        // and the named lookup. Never adopt the replacement as this process's
+        // observation and never report durability from the unlinked fd.
+        bool valid = false;
+        struct stat named;
+        memset(&named, 0, sizeof(named));
+        bool durable = storage_existing_marker_durable(dirfd, name, &created,
+                                                       &valid, &named);
+        if (durable) {
+            result = 0;
+            if (out_created != NULL) *out_created = false;
+            if (out_validated != NULL) *out_validated = true;
+            if (out_has_stat != NULL) *out_has_stat = true;
+            if (out_stat != NULL) *out_stat = named;
+        } else if (valid) {
+            result = CLOT_PRO_STORAGE_ERR_UNSYNCED;
+            if (out_created != NULL) *out_created = false;
+            if (out_validated != NULL) *out_validated = true;
+            if (out_has_stat != NULL) *out_has_stat = true;
+            if (out_stat != NULL) *out_stat = named;
+        } else {
+            result = -7;
+        }
+        goto done;
+    }
+
     bool dir_synced = (storage_fsync_dir(dirfd) == 0);
-    if (stat_ok && file_synced && closed && dir_synced) {
+    if (have_opened && lookup_ok &&
+        storage_stat_same_marker(&opened, &created) &&
+        valid_created && file_synced && closed && dir_synced) {
         result = 0;
         if (out_created != NULL) *out_created = true;
         if (out_validated != NULL) *out_validated = true;
+        if (out_has_stat != NULL) *out_has_stat = true;
         if (out_stat != NULL) *out_stat = created;
     } else {
         // The valid newly created marker is on disk: never unlink it. Report
         // unsynced durability so the caller retries syncing this exact marker.
         result = CLOT_PRO_STORAGE_ERR_UNSYNCED;
         if (out_created != NULL) *out_created = true;
-        if (out_validated != NULL) *out_validated = stat_ok;
+        if (out_validated != NULL) {
+            *out_validated = (have_opened && lookup_ok && valid_created &&
+                              storage_stat_same_marker(&opened, &created));
+        }
         if (out_stat != NULL) {
-            if (stat_ok) {
+            if (lookup_ok) {
                 *out_stat = created;
             } else if (have_opened) {
                 *out_stat = opened;
             }
+        }
+        if (out_has_stat != NULL) {
+            *out_has_stat = (lookup_ok || have_opened);
         }
     }
 
@@ -1186,7 +1287,7 @@ done:
 }
 
 static int32_t storage_marker_mark_named(int dirfd, const char *name) {
-    return storage_marker_mark_named_ex(dirfd, name, NULL, NULL, NULL);
+    return storage_marker_mark_named_ex(dirfd, name, NULL, NULL, NULL, NULL);
 }
 
 // Recreate a hardened zero-byte 0600 marker before releasing the storage lock
@@ -1251,28 +1352,61 @@ static bool storage_marker_restore_named(int dirfd, const char *name,
     bool fchmod_ok = (fchmod(fd, 0600) == 0);
     struct stat opened;
     memset(&opened, 0, sizeof(opened));
-    bool have_opened = (fstat(fd, &opened) == 0);
+    bool have_opened = (storage_fstat_marker(fd, &opened) == 0);
     bool file_synced = (fsync(fd) == 0);
     bool closed = (close(fd) == 0);
+    if (g_test_lock_hook != NULL) g_test_lock_hook(7);
     struct stat created;
     memset(&created, 0, sizeof(created));
-    bool lookup_ok = (fstatat(dirfd, name, &created, AT_SYMLINK_NOFOLLOW) == 0);
-    bool valid_ok = lookup_ok && storage_marker_valid(dirfd, &created);
-    if (!valid_ok) {
-        if (restore_recovery && fchmod_ok && (have_opened || lookup_ok)) {
+    bool lookup_ok = (storage_fstatat_marker(dirfd, name, &created) == 0);
+    bool valid_created = lookup_ok && storage_marker_valid(dirfd, &created);
+
+    if (have_opened && lookup_ok &&
+        !storage_stat_same_marker(&opened, &created)) {
+        // An external writer replaced the newly restored file between close()
+        // and the named lookup. Never adopt the replacement into this
+        // process's recorded observation (a deliberate acknowledgment after
+        // inspecting the current state is still required) and verify the
+        // replacement's own durability before reporting it.
+        bool valid = false;
+        struct stat named;
+        memset(&named, 0, sizeof(named));
+        bool durable = storage_existing_marker_durable(dirfd, name, &created,
+                                                       &valid, &named);
+        if (!valid) return false;
+        if (restore_recovery) {
+            if (durable) {
+                storage_pending_sync_clear();
+            } else {
+                storage_pending_sync_record(dirfd, &named);
+            }
+        }
+        if (out_durable != NULL) *out_durable = durable;
+        return true;
+    }
+
+    if (!have_opened || !lookup_ok || !valid_created ||
+        !storage_stat_same_marker(&opened, &created)) {
+        if (restore_recovery && fchmod_ok) {
             // Exclusive creation succeeded: the marker exists on disk even
-            // though post-creation validation failed transiently. Never report
-            // rollback loss (-12), which could let a retry recreate or adopt a
-            // replacement. Arm a non-creating, non-adopting durability retry
-            // for this exact marker identity instead.
+            // though post-creation identity/validation failed transiently.
+            // Never report rollback loss (-12), which could let a retry
+            // recreate or adopt a replacement. Arm a non-creating,
+            // non-adopting durability retry for this marker instead.
             storage_observed_recovery_clear();
-            storage_pending_sync_record(dirfd, lookup_ok ? &created : &opened);
-            g_pending_sync_recovery.has_dir = false;
+            if (lookup_ok || have_opened) {
+                storage_pending_sync_record(dirfd,
+                                            lookup_ok ? &created : &opened);
+                g_pending_sync_recovery.has_dir = false;
+            } else {
+                storage_pending_sync_record_unknown(dirfd);
+            }
             if (out_durable != NULL) *out_durable = false;
             return true;
         }
         return false;
     }
+
     bool recorded = !restore_recovery ||
         storage_observed_recovery_record(dirfd, &created);
     if (restore_recovery && !recorded) {
@@ -1837,19 +1971,19 @@ int32_t clot_pro_recovery_mark(void) {
     }
     bool created_here = false;
     bool validated = false;
+    bool has_stat = false;
     struct stat marker_stat;
     memset(&marker_stat, 0, sizeof(marker_stat));
     int32_t result = storage_marker_mark_named_ex(dirfd, kRecoveryName,
                                                    &created_here, &marker_stat,
-                                                   &validated);
+                                                   &has_stat, &validated);
     if (result == 0 && created_here) {
         // Only a marker created by this call becomes this process's recorded
-        // observation identity. Validating a pre-existing marker (for example
-        // M2 created by another process) must never silently adopt its identity
-        // or replace an earlier recorded M1 observation.
-        struct stat observed;
-        if (fstatat(dirfd, kRecoveryName, &observed, AT_SYMLINK_NOFOLLOW) == 0) {
-            (void)storage_observed_recovery_record(dirfd, &observed);
+        // observation identity, recorded directly from the locked stat. A
+        // pre-existing or externally replaced marker must never silently adopt
+        // its identity or replace an earlier recorded observation.
+        if (!storage_observed_recovery_record(dirfd, &marker_stat)) {
+            storage_observed_recovery_clear();
         }
     }
     if (result == 0) {
@@ -1860,13 +1994,21 @@ int32_t clot_pro_recovery_mark(void) {
         // verify. Clear any local rollback-loss latch and arm a durability-only
         // retry for this exact marker identity (never republishing it).
         storage_rollback_lost_clear();
-        storage_pending_sync_record(dirfd, &marker_stat);
-        if (!validated) g_pending_sync_recovery.has_dir = false;
-        if (created_here && validated) {
-            if (!storage_observed_recovery_record(dirfd, &marker_stat)) {
-                storage_observed_recovery_clear();
-                g_pending_sync_recovery.has_dir = false;
+        if (has_stat) {
+            storage_pending_sync_record(dirfd, &marker_stat);
+            if (!validated) g_pending_sync_recovery.has_dir = false;
+            if (created_here && validated) {
+                if (!storage_observed_recovery_record(dirfd, &marker_stat)) {
+                    storage_observed_recovery_clear();
+                    g_pending_sync_recovery.has_dir = false;
+                }
             }
+        } else {
+            // Neither fstat(fd) nor fstatat() captured the marker identity.
+            // Arm an unknown-identity durability retry (never compare the real
+            // file against a zero stat) and do not adopt any observation.
+            storage_pending_sync_record_unknown(dirfd);
+            storage_observed_recovery_clear();
         }
     }
     if (control_fd >= 0) {
@@ -1993,12 +2135,111 @@ int32_t clot_pro_recovery_sync_observed(void) {
         (void)close(dirfd);
         return -9;
     }
-    const struct stat *target = NULL;
-    if (g_pending_sync_recovery.active &&
+    bool pending_match = g_pending_sync_recovery.active &&
         g_pending_sync_recovery.owner_pid == getpid() &&
         (!g_pending_sync_recovery.has_dir ||
          (g_pending_sync_recovery.dir_dev == dir_st.st_dev &&
-          g_pending_sync_recovery.dir_ino == dir_st.st_ino))) {
+          g_pending_sync_recovery.dir_ino == dir_st.st_ino));
+
+    if (pending_match && !g_pending_sync_recovery.has_marker) {
+        // The pending marker exists on disk but neither fstat(fd) nor
+        // fstatat() captured its identity. Never compare the real file against
+        // a zero stat: verify and sync whatever valid marker is present while
+        // leaving any recorded acknowledgment identity untouched.
+        struct stat current;
+        if (fstatat(dirfd, kRecoveryName, &current, AT_SYMLINK_NOFOLLOW) != 0) {
+            if (errno == ENOENT) {
+                storage_pending_sync_clear();
+                storage_observed_recovery_clear();
+                (void)close(dirfd);
+                return 0;
+            }
+            (void)close(dirfd);
+            return -9;
+        }
+        bool owns_tx = g_tx.active && g_tx.owner_pid == getpid() &&
+            g_tx_control_lock_fd >= 0;
+        bool owned_discharge = storage_discharge_lock_owned();
+        int discharge_fd = -1;
+        if (!owns_tx && !owned_discharge) {
+            if (g_test_lock_hook != NULL) g_test_lock_hook(4);
+            discharge_fd = storage_acquire_discharge_lock(dirfd);
+            if (discharge_fd < 0) {
+                int lock_error = errno;
+                (void)close(dirfd);
+                return (lock_error == EWOULDBLOCK || lock_error == EAGAIN)
+                    ? CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION : -9;
+            }
+        }
+        int control_fd = -1;
+        if (!owns_tx) {
+            control_fd = storage_acquire_control_lock(dirfd);
+            if (control_fd < 0) {
+                int lock_error = errno;
+                if (discharge_fd >= 0) storage_release_lock(discharge_fd);
+                (void)close(dirfd);
+                return (lock_error == EWOULDBLOCK || lock_error == EAGAIN)
+                    ? CLOT_PRO_STORAGE_ERR_CONFLICT : -9;
+            }
+            if (g_test_lock_hook != NULL) g_test_lock_hook(5);
+        }
+        int lockfd = storage_acquire_lock(dirfd);
+        if (lockfd < 0) {
+            if (control_fd >= 0) storage_release_lock(control_fd);
+            if (discharge_fd >= 0) storage_release_lock(discharge_fd);
+            (void)close(dirfd);
+            return -9;
+        }
+        int32_t result = -9;
+        int fd = openat(dirfd, kRecoveryName,
+                        O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+        if (fd < 0) {
+            if (errno == ENOENT) {
+                storage_pending_sync_clear();
+                storage_observed_recovery_clear();
+                result = 0;
+            } else {
+                result = -9;
+            }
+        } else {
+            struct stat opened;
+            struct stat named;
+            bool valid = fstat(fd, &opened) == 0 &&
+                storage_marker_valid(dirfd, &opened);
+            if (valid) {
+                if (fstatat(dirfd, kRecoveryName, &named,
+                            AT_SYMLINK_NOFOLLOW) != 0 ||
+                    named.st_dev != opened.st_dev ||
+                    named.st_ino != opened.st_ino ||
+                    !storage_marker_valid(dirfd, &named)) {
+                    valid = false;
+                }
+            }
+            if (!valid) {
+                (void)close(fd);
+                result = -9;
+            } else {
+                bool synced = (fsync(fd) == 0);
+                bool closed = (close(fd) == 0);
+                bool dir_synced = (storage_fsync_dir(dirfd) == 0);
+                if (synced && closed && dir_synced) {
+                    storage_pending_sync_clear();
+                    result = 0;
+                } else {
+                    storage_pending_sync_record(dirfd, &named);
+                    result = CLOT_PRO_STORAGE_ERR_UNSYNCED;
+                }
+            }
+        }
+        storage_release_lock(lockfd);
+        if (control_fd >= 0) storage_release_lock(control_fd);
+        if (discharge_fd >= 0) storage_release_lock(discharge_fd);
+        (void)close(dirfd);
+        return result;
+    }
+
+    const struct stat *target = NULL;
+    if (pending_match && g_pending_sync_recovery.has_marker) {
         target = &g_pending_sync_recovery.marker;
     } else if (g_observed_recovery.valid &&
                g_observed_recovery.owner_pid == getpid() &&

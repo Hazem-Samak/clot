@@ -505,7 +505,9 @@ pub struct EverydayAlertInput {
     pub is_pro: bool,
     pub soc: i32,
     pub charging: bool,
+    pub charging_known: bool,
     pub external_power: bool,
+    pub power_known: bool,
     pub stale: bool,
     pub temp_centi_c: i32,
     pub effective_limit: u8,
@@ -593,6 +595,11 @@ priv fn everyday_alert_temp(
 ) -> (EverydayAlertState, bool) {
     let next = state
     let fired = false
+    if !input.power_known {
+        // Unknown external power must never rearm, clear the heat episode or
+        // fire based on a guessed power state.
+        return (next, fired)
+    }
     if !input.external_power {
         next.high_temp_armed = true
         next.heat_episode_active = false
@@ -616,6 +623,11 @@ priv fn everyday_alert_temp(
         // everyday high-temperature warning disarmed for the whole episode.
         next.high_temp_armed = false
         next.heat_episode_active = true
+        return (next, fired)
+    }
+    if !input.charging_known {
+        // Plugged in with unknown charging state: never treat it as stopped
+        // charging, never rearm/clear the episode and never fire.
         return (next, fired)
     }
     if !input.charging {
@@ -674,6 +686,14 @@ pub fn evaluate_everyday_alerts(
     let next = state
     let soc = input.soc.to_i64()
     if !next.initialized {
+        if !input.power_known || !input.charging_known {
+            // Wait for the first complete power/charging observation before
+            // establishing the alert baseline.
+            return EverydayAlertResult {
+                state,
+                payload: notification_none(),
+            }
+        }
         next.initialized = true
         next.low_armed = input.external_power || soc > input.low_battery_threshold.to_i64()
         next.limit_armed = !(input.external_power
@@ -692,15 +712,21 @@ pub fn evaluate_everyday_alerts(
         }
     }
 
-    let fire_low = next.low_armed
-        && !input.external_power
-        && !input.charging
-        && soc <= input.low_battery_threshold.to_i64()
-    next = everyday_alert_low(next, input, soc)
+    let fire_low = false
+    if input.power_known && input.charging_known {
+        fire_low = next.low_armed
+            && !input.external_power
+            && !input.charging
+            && soc <= input.low_battery_threshold.to_i64()
+        next = everyday_alert_low(next, input, soc)
+    }
 
-    let limit_result = everyday_alert_limit(next, input, soc)
-    next = limit_result.0
-    let fire_limit = limit_result.1
+    let fire_limit = false
+    if input.power_known {
+        let limit_result = everyday_alert_limit(next, input, soc)
+        next = limit_result.0
+        fire_limit = limit_result.1
+    }
 
     let temp_result = everyday_alert_temp(next, input)
     next = temp_result.0

@@ -113,6 +113,32 @@ static void fail_restore_fstat_hook(int32_t stage) {
     }
 }
 
+// Arm one-shot marker fstat/fstatat failures at the rollback recreation
+// boundary so both identity lookups fail after the exclusive create.
+static void fail_restore_marker_stat_hook(int32_t stage) {
+    if (stage == 6) {
+        clot_pro_storage_set_test_fail_marker_fstat(1);
+        clot_pro_storage_set_test_fail_marker_fstatat(1);
+    }
+}
+
+// Replace a newly created marker with an external marker M2 at stage 7,
+// between close(fd) and the named fstatat lookup.
+static char g_replace_marker_path[PATH_MAX];
+
+static void replace_after_create_hook(int32_t stage) {
+    if (stage == 7 && g_replace_marker_path[0] != '\0') {
+        (void)unlink(g_replace_marker_path);
+        int fd = open(g_replace_marker_path,
+                      O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (fd >= 0) {
+            (void)fchmod(fd, 0600);
+            (void)fsync(fd);
+            (void)close(fd);
+        }
+    }
+}
+
 static bool join_path(char *out, size_t cap, const char *a, const char *b) {
     int n = snprintf(out, cap, "%s/%s", a, b);
     return n > 0 && (size_t)n < cap;
@@ -4126,6 +4152,310 @@ static void test_restore_valid_fstat_failure_unsynced_retry(
           "kept post-creation fstat marker absent after clear");
 }
 
+
+static void test_mark_and_restore_unknown_marker_identity(const char *root) {
+    // Test A: mark() where both fstat(fd) and fstatat() fail after exclusive
+    // creation must return UNSYNCED (-11), never misclassify the real marker
+    // against a zero stat, and never adopt an observation identity.
+    char app[PATH_MAX];
+    CHECK(join_path(app, sizeof(app), root, "markunknown"),
+          "join markunknown");
+    clot_pro_storage_set_test_dir(app);
+    char marker[PATH_MAX];
+    CHECK(join_path(marker, sizeof(marker), app, "recovery.pending"),
+          "join markunknown marker");
+    clot_pro_storage_set_test_fail_marker_fstat(1);
+    clot_pro_storage_set_test_fail_marker_fstatat(1);
+    clot_pro_storage_set_test_fail_dir_fsync(-1);
+    int32_t mark_rc = clot_pro_recovery_mark();
+    CHECK(mark_rc == CLOT_PRO_STORAGE_ERR_UNSYNCED,
+          "unknown identity mark returns UNSYNCED (-11)");
+    CHECK(mark_rc == -11, "unknown identity mark keeps -11 value");
+    struct stat on_disk;
+    CHECK(stat(marker, &on_disk) == 0,
+          "unknown identity mark keeps marker on disk");
+    CHECK(clot_pro_recovery_sync_observed() == CLOT_PRO_STORAGE_ERR_UNSYNCED,
+          "unknown identity sync_observed returns -11 while dir fsync fails");
+    clot_pro_storage_set_test_fail_dir_fsync(0);
+    CHECK(clot_pro_recovery_sync_observed() == 0,
+          "unknown identity sync_observed verifies durability after recovery");
+    CHECK(clot_pro_recovery_is_pending() == 1,
+          "unknown identity marker remains after sync");
+    CHECK(clot_pro_recovery_clear() == CLOT_PRO_STORAGE_ERR_CONFLICT,
+          "unknown identity marker is not adopted (first clear -30)");
+    struct stat preserved;
+    CHECK(stat(marker, &preserved) == 0 &&
+          preserved.st_dev == on_disk.st_dev &&
+          preserved.st_ino == on_disk.st_ino,
+          "unknown identity marker preserved after first clear refusal");
+    CHECK(clot_pro_recovery_clear() == 0,
+          "second deliberate clear removes unknown identity marker");
+    CHECK(clot_pro_recovery_is_pending() == 0,
+          "unknown identity marker absent after second clear");
+
+    // Test B: rollback restore where both fstat(fd) and fstatat() fail must
+    // return UNSYNCED (-11), never ROLLBACK_LOST (-12).
+    char restore[PATH_MAX];
+    CHECK(join_path(restore, sizeof(restore), root, "restoreunknown"),
+          "join restoreunknown");
+    clot_pro_storage_set_test_dir(restore);
+    char rmarker[PATH_MAX];
+    CHECK(join_path(rmarker, sizeof(rmarker), restore, "recovery.pending"),
+          "join restoreunknown marker");
+    int32_t provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_ORDINARY, &provisional) == 0,
+          "restore unknown transaction begins");
+    clot_pro_storage_set_test_fail_dir_fsync(1);
+    clot_pro_storage_set_test_lock_hook(fail_restore_marker_stat_hook);
+    int32_t end_rc = clot_pro_recovery_end_tx(1, 0);
+    clot_pro_storage_set_test_lock_hook(NULL);
+    clot_pro_storage_set_test_fail_marker_fstat(0);
+    clot_pro_storage_set_test_fail_marker_fstatat(0);
+    clot_pro_storage_set_test_fail_dir_fsync(0);
+    CHECK(end_rc == CLOT_PRO_STORAGE_ERR_UNSYNCED,
+          "unknown identity rollback restore returns UNSYNCED (-11)");
+    CHECK(end_rc != CLOT_PRO_STORAGE_ERR_ROLLBACK_LOST,
+          "unknown identity rollback restore never reports -12");
+    struct stat restored;
+    CHECK(stat(rmarker, &restored) == 0,
+          "unknown identity rollback restore keeps marker on disk");
+    clot_pro_storage_set_test_fail_dir_fsync(-1);
+    CHECK(clot_pro_recovery_sync_observed() == CLOT_PRO_STORAGE_ERR_UNSYNCED,
+          "unknown identity rollback sync returns -11 under dir fsync failure");
+    clot_pro_storage_set_test_fail_dir_fsync(0);
+    CHECK(clot_pro_recovery_sync_observed() == 0,
+          "unknown identity rollback sync succeeds after recovery");
+    CHECK(clot_pro_recovery_is_pending() == 1,
+          "unknown identity rollback marker remains after sync");
+    CHECK(clot_pro_recovery_clear() == CLOT_PRO_STORAGE_ERR_CONFLICT,
+          "unknown identity rollback marker is not adopted (-30)");
+    CHECK(clot_pro_recovery_clear() == 0,
+          "second deliberate clear removes unknown identity rollback marker");
+    CHECK(clot_pro_recovery_is_pending() == 0,
+          "unknown identity rollback marker absent after second clear");
+
+    // Test B2: if another process acknowledges the restored marker before this
+    // process retries, sync_observed returns 0 and never resurrects it.
+    char ack[PATH_MAX];
+    CHECK(join_path(ack, sizeof(ack), root, "restoreunknownack"),
+          "join restoreunknownack");
+    clot_pro_storage_set_test_dir(ack);
+    char amarker[PATH_MAX];
+    CHECK(join_path(amarker, sizeof(amarker), ack, "recovery.pending"),
+          "join restoreunknownack marker");
+    provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_ORDINARY, &provisional) == 0,
+          "restore unknown ack transaction begins");
+    clot_pro_storage_set_test_fail_dir_fsync(1);
+    clot_pro_storage_set_test_lock_hook(fail_restore_marker_stat_hook);
+    end_rc = clot_pro_recovery_end_tx(1, 0);
+    clot_pro_storage_set_test_lock_hook(NULL);
+    clot_pro_storage_set_test_fail_marker_fstat(0);
+    clot_pro_storage_set_test_fail_marker_fstatat(0);
+    clot_pro_storage_set_test_fail_dir_fsync(0);
+    CHECK(end_rc == CLOT_PRO_STORAGE_ERR_UNSYNCED,
+          "restore unknown ack returns UNSYNCED (-11)");
+    CHECK(clot_pro_recovery_is_pending() == 1,
+          "restore unknown ack marker present before child clear");
+
+    int result[2];
+    CHECK(pipe(result) == 0, "create restore unknown ack pipe");
+    pid_t pid = fork();
+    CHECK(pid >= 0, "fork restore unknown ack process");
+    if (pid == 0) {
+        (void)close(result[0]);
+        clot_pro_storage_set_test_dir(ack);
+        int32_t observed = clot_pro_recovery_state();
+        int32_t cleared = (observed == 1) ? clot_pro_recovery_clear() : -99;
+        int32_t outcome[2] = { observed, cleared };
+        ssize_t wrote = write(result[1], outcome, sizeof(outcome));
+        (void)wrote;
+        (void)close(result[1]);
+        _exit(0);
+    }
+    (void)close(result[1]);
+    int32_t outcome[2] = { -1, -1 };
+    ssize_t got = read(result[0], outcome, sizeof(outcome));
+    (void)got;
+    (void)close(result[0]);
+    int status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
+          WEXITSTATUS(status) == 0,
+          "restore unknown ack child exited cleanly");
+    CHECK(outcome[0] == 1 && outcome[1] == 0,
+          "child observes and acknowledges unknown identity marker");
+    CHECK(clot_pro_recovery_is_pending() == 0,
+          "unknown identity marker absent after child clear");
+    CHECK(clot_pro_recovery_sync_observed() == 0,
+          "parent sync_observed is no-op when child already cleared marker");
+    CHECK(clot_pro_recovery_is_pending() == 0,
+          "parent sync_observed never resurrects child-cleared marker");
+}
+
+static void test_mark_external_replacement_after_create(const char *root) {
+    // Durable external replacement M2 between close(fd) and fstatat() must not
+    // be adopted as this process's observation identity.
+    char app[PATH_MAX];
+    CHECK(join_path(app, sizeof(app), root, "markreplace"),
+          "join markreplace");
+    clot_pro_storage_set_test_dir(app);
+    char marker[PATH_MAX];
+    CHECK(join_path(marker, sizeof(marker), app, "recovery.pending"),
+          "join markreplace marker");
+    strncpy(g_replace_marker_path, marker,
+            sizeof(g_replace_marker_path) - 1u);
+    g_replace_marker_path[sizeof(g_replace_marker_path) - 1u] = '\0';
+    clot_pro_storage_set_test_lock_hook(replace_after_create_hook);
+    int32_t mark_rc = clot_pro_recovery_mark();
+    clot_pro_storage_set_test_lock_hook(NULL);
+    g_replace_marker_path[0] = '\0';
+    CHECK(mark_rc == 0,
+          "durable external replacement mark reports success");
+    struct stat m2;
+    CHECK(stat(marker, &m2) == 0,
+          "durable external replacement M2 exists on disk");
+    CHECK(clot_pro_recovery_clear() == CLOT_PRO_STORAGE_ERR_CONFLICT,
+          "mark does not adopt external replacement M2 (first clear -30)");
+    struct stat preserved;
+    CHECK(stat(marker, &preserved) == 0 &&
+          preserved.st_dev == m2.st_dev &&
+          preserved.st_ino == m2.st_ino,
+          "external replacement M2 preserved after first clear refusal");
+    CHECK(clot_pro_recovery_clear() == 0,
+          "second deliberate clear removes external replacement M2");
+    CHECK(clot_pro_recovery_is_pending() == 0,
+          "external replacement M2 absent after second clear");
+
+    // Under persistent dir fsync failure the replacement M2 itself must be
+    // synced before mark succeeds; it must never report durability from the
+    // original unlinked fd.
+    char unsynced[PATH_MAX];
+    CHECK(join_path(unsynced, sizeof(unsynced), root, "markreplaceunsynced"),
+          "join markreplaceunsynced");
+    clot_pro_storage_set_test_dir(unsynced);
+    char umarker[PATH_MAX];
+    CHECK(join_path(umarker, sizeof(umarker), unsynced, "recovery.pending"),
+          "join markreplaceunsynced marker");
+    strncpy(g_replace_marker_path, umarker,
+            sizeof(g_replace_marker_path) - 1u);
+    g_replace_marker_path[sizeof(g_replace_marker_path) - 1u] = '\0';
+    clot_pro_storage_set_test_lock_hook(replace_after_create_hook);
+    clot_pro_storage_set_test_fail_dir_fsync(-1);
+    mark_rc = clot_pro_recovery_mark();
+    clot_pro_storage_set_test_fail_dir_fsync(0);
+    clot_pro_storage_set_test_lock_hook(NULL);
+    g_replace_marker_path[0] = '\0';
+    CHECK(mark_rc == CLOT_PRO_STORAGE_ERR_UNSYNCED,
+          "unsynced external replacement mark returns UNSYNCED (-11)");
+    struct stat um2;
+    CHECK(stat(umarker, &um2) == 0,
+          "unsynced external replacement M2 exists on disk");
+    clot_pro_storage_set_test_fail_dir_fsync(-1);
+    CHECK(clot_pro_recovery_sync_observed() == CLOT_PRO_STORAGE_ERR_UNSYNCED,
+          "sync_observed returns -11 until replacement M2 is synced");
+    clot_pro_storage_set_test_fail_dir_fsync(0);
+    CHECK(clot_pro_recovery_sync_observed() == 0,
+          "sync_observed syncs replacement M2 after dir fsync recovers");
+    CHECK(clot_pro_recovery_is_pending() == 1,
+          "replacement M2 remains after durability sync");
+    CHECK(clot_pro_recovery_clear() == CLOT_PRO_STORAGE_ERR_CONFLICT,
+          "synced replacement M2 is still not adopted (-30)");
+    struct stat upreserved;
+    CHECK(stat(umarker, &upreserved) == 0 &&
+          upreserved.st_dev == um2.st_dev &&
+          upreserved.st_ino == um2.st_ino,
+          "replacement M2 preserved after first clear refusal");
+    CHECK(clot_pro_recovery_clear() == 0,
+          "second deliberate clear removes synced replacement M2");
+    CHECK(clot_pro_recovery_is_pending() == 0,
+          "synced replacement M2 absent after second clear");
+}
+
+static void test_restore_external_replacement_after_create(const char *root) {
+    // Clear rollback restore replaced by durable external M2: M2 must not be
+    // adopted into the recorded observation identity.
+    char app[PATH_MAX];
+    CHECK(join_path(app, sizeof(app), root, "clearreplace"),
+          "join clearreplace");
+    clot_pro_storage_set_test_dir(app);
+    char marker[PATH_MAX];
+    CHECK(join_path(marker, sizeof(marker), app, "recovery.pending"),
+          "join clearreplace marker");
+    CHECK(clot_pro_recovery_mark() == 0, "clear replace seeds M1 marker");
+    CHECK(clot_pro_recovery_state() == 1, "clear replace observes M1 marker");
+    strncpy(g_replace_marker_path, marker,
+            sizeof(g_replace_marker_path) - 1u);
+    g_replace_marker_path[sizeof(g_replace_marker_path) - 1u] = '\0';
+    clot_pro_storage_set_test_lock_hook(replace_after_create_hook);
+    clot_pro_storage_set_test_fail_dir_fsync(1);
+    int32_t clear_rc = clot_pro_recovery_clear();
+    clot_pro_storage_set_test_fail_dir_fsync(0);
+    clot_pro_storage_set_test_lock_hook(NULL);
+    g_replace_marker_path[0] = '\0';
+    CHECK(clear_rc == CLOT_PRO_STORAGE_ERR_RESTORED,
+          "durable replacement rollback restore returns RESTORED (-10)");
+    struct stat m2;
+    CHECK(stat(marker, &m2) == 0,
+          "clear replace external M2 exists on disk");
+    CHECK(clot_pro_recovery_clear() == CLOT_PRO_STORAGE_ERR_CONFLICT,
+          "clear restore does not adopt external M2 (first clear -30)");
+    struct stat preserved;
+    CHECK(stat(marker, &preserved) == 0 &&
+          preserved.st_dev == m2.st_dev &&
+          preserved.st_ino == m2.st_ino,
+          "clear replace M2 preserved after first clear refusal");
+    CHECK(clot_pro_recovery_clear() == 0,
+          "second deliberate clear removes clear replace M2");
+    CHECK(clot_pro_recovery_is_pending() == 0,
+          "clear replace M2 absent after second clear");
+
+    // end_tx rollback restore replaced by external M2 under persistent dir
+    // fsync failure must require M2's own file+dir sync and never adopt M2.
+    char tx[PATH_MAX];
+    CHECK(join_path(tx, sizeof(tx), root, "txreplace"),
+          "join txreplace");
+    clot_pro_storage_set_test_dir(tx);
+    char tmarker[PATH_MAX];
+    CHECK(join_path(tmarker, sizeof(tmarker), tx, "recovery.pending"),
+          "join txreplace marker");
+    int32_t provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_ORDINARY, &provisional) == 0,
+          "tx replace transaction begins");
+    strncpy(g_replace_marker_path, tmarker,
+            sizeof(g_replace_marker_path) - 1u);
+    g_replace_marker_path[sizeof(g_replace_marker_path) - 1u] = '\0';
+    clot_pro_storage_set_test_lock_hook(replace_after_create_hook);
+    clot_pro_storage_set_test_fail_dir_fsync(-1);
+    int32_t end_rc = clot_pro_recovery_end_tx(1, 0);
+    clot_pro_storage_set_test_fail_dir_fsync(0);
+    clot_pro_storage_set_test_lock_hook(NULL);
+    g_replace_marker_path[0] = '\0';
+    CHECK(end_rc == CLOT_PRO_STORAGE_ERR_UNSYNCED,
+          "unsynced replacement end_tx rollback returns UNSYNCED (-11)");
+    struct stat tm2;
+    CHECK(stat(tmarker, &tm2) == 0,
+          "tx replace external M2 exists on disk");
+    clot_pro_storage_set_test_fail_dir_fsync(-1);
+    CHECK(clot_pro_recovery_sync_observed() == CLOT_PRO_STORAGE_ERR_UNSYNCED,
+          "tx replace sync returns -11 until M2 itself is synced");
+    clot_pro_storage_set_test_fail_dir_fsync(0);
+    CHECK(clot_pro_recovery_sync_observed() == 0,
+          "tx replace sync succeeds after M2 dir fsync recovers");
+    CHECK(clot_pro_recovery_is_pending() == 1,
+          "tx replace M2 remains after durability sync");
+    CHECK(clot_pro_recovery_clear() == CLOT_PRO_STORAGE_ERR_CONFLICT,
+          "tx replace M2 is not adopted after sync (first clear -30)");
+    struct stat tpreserved;
+    CHECK(stat(tmarker, &tpreserved) == 0 &&
+          tpreserved.st_dev == tm2.st_dev &&
+          tpreserved.st_ino == tm2.st_ino,
+          "tx replace M2 preserved after first clear refusal");
+    CHECK(clot_pro_recovery_clear() == 0,
+          "second deliberate clear removes tx replace M2");
+    CHECK(clot_pro_recovery_is_pending() == 0,
+          "tx replace M2 absent after second clear");
+}
+
 int main(void) {
     @autoreleasepool {
         const char *tmp = getenv("TMPDIR");
@@ -4172,6 +4502,9 @@ int main(void) {
         test_restored_marker_record_fstat_failure_unsynced_retry(root);
         test_mark_unsynced_preserves_marker_after_rollback_loss(root);
         test_restore_valid_fstat_failure_unsynced_retry(root);
+        test_mark_and_restore_unknown_marker_identity(root);
+        test_mark_external_replacement_after_create(root);
+        test_restore_external_replacement_after_create(root);
         test_malformed_discharge_marker_adopt_fails_closed(root);
         test_storage_lock_hardening(root);
         test_history_existing_concurrent_race(root);

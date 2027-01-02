@@ -728,14 +728,16 @@ priv fn rt_needs_fast_telemetry(raw: u64) -> bool {
     })
 }
 
-priv fn rt_evaluate_notification_live(raw: u64, soc: i32, temp_centi_c: i32, charging: bool, external_power: bool, stale: bool) {
+priv fn rt_evaluate_notification_live(raw: u64, soc: i32, temp_centi_c: i32, charging: bool, charging_known: bool, external_power: bool, power_known: bool, stale: bool) {
     std.hot.with_box_mut<clot_runtime.RuntimeState, ()>(raw, |mut rt| -> () {
-        clot_runtime.runtime_evaluate_notification_with_reading(
+        clot_runtime.runtime_evaluate_notification_with_power_state(
             mut rt,
             soc,
             temp_centi_c,
             charging,
+            charging_known,
             external_power,
+            power_known,
             stale,
         )
     })
@@ -763,6 +765,7 @@ priv struct ProTelemetry {
     soc: i32,
     charging: i32,
     external_power: i32,
+    external_power_known: bool,
     stale: i32,
     temp_centi_c: i32,
     battery_mw: i32,
@@ -1070,6 +1073,7 @@ priv fn pro_read_telemetry(reading: BatteryReading, stale: bool) -> ProTelemetry
         ChargeState.Unknown => CHARGE_UI_UNKNOWN,
     }
     let external = if reading.external_power == ExternalPower.Connected { 1i32 } else { 0i32 }
+    let external_power_known = reading.external_power != ExternalPower.Unknown
     let stale_flag = if stale { 1i32 } else { 0i32 }
 
     let (iops_temp, iops_cycles) = pro_iops_temp_cycles()
@@ -1097,6 +1101,7 @@ priv fn pro_read_telemetry(reading: BatteryReading, stale: bool) -> ProTelemetry
             soc,
             charging,
             external_power: external,
+            external_power_known,
             stale: stale_flag,
             temp_centi_c: match temp_centi {
                 .Some(value) => value.to_i32(),
@@ -1202,6 +1207,7 @@ priv fn pro_read_telemetry(reading: BatteryReading, stale: bool) -> ProTelemetry
         soc,
         charging,
         external_power: external,
+        external_power_known,
         stale: stale_flag,
         temp_centi_c: match temp_final {
             .Some(value) => value.to_i32(),
@@ -1657,7 +1663,9 @@ priv fn pro_note_and_notify(raw: u64, telemetry: ProTelemetry) needs { PopSys, s
         telemetry.soc,
         telemetry.temp_centi_c,
         telemetry.charging == CHARGE_UI_CHARGING,
+        telemetry.charging != CHARGE_UI_UNKNOWN,
         telemetry.external_power != 0i32,
+        telemetry.external_power_known,
         telemetry.stale != 0i32,
     )
     match rt_take_notification(raw) {

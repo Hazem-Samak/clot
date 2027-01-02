@@ -3348,12 +3348,14 @@ pub fn runtime_evaluate_notification(
     soc: i32,
     temp_centi_c: i32,
 ) {
-    runtime_evaluate_notification_with_reading(
+    runtime_evaluate_notification_with_power_state(
         mut state,
         soc,
         temp_centi_c,
         state.last_obs.charging,
+        state.last_obs.power_known,
         state.last_obs.external_power,
+        state.last_obs.power_known,
         state.last_stale,
     )
 }
@@ -3367,6 +3369,31 @@ pub fn runtime_evaluate_notification_with_reading(
     temp_centi_c: i32,
     charging: bool,
     external_power: bool,
+    stale: bool,
+) {
+    runtime_evaluate_notification_with_power_state(
+        mut state,
+        soc,
+        temp_centi_c,
+        charging,
+        true,
+        external_power,
+        true,
+        stale,
+    )
+}
+
+/// Evaluates notifications from an explicit observation while preserving
+/// whether the power source and charging state were actually known. Unknown
+/// readings suspend only the alerts and hysteresis that depend on them.
+pub fn runtime_evaluate_notification_with_power_state(
+    mut state: RuntimeState,
+    soc: i32,
+    temp_centi_c: i32,
+    charging: bool,
+    charging_known: bool,
+    external_power: bool,
+    power_known: bool,
     stale: bool,
 ) {
     let next_mode = mode_display_for(state)
@@ -3517,7 +3544,9 @@ pub fn runtime_evaluate_notification_with_reading(
             is_pro,
             soc,
             charging,
+            charging_known,
             external_power,
+            power_known,
             stale,
             temp_centi_c,
             effective_limit,

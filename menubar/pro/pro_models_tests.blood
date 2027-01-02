@@ -1075,7 +1075,9 @@ test "Basic notification mask suppresses hidden heat and disabled high temperatu
         is_pro: false,
         soc: 60i32,
         charging: true,
+        charging_known: true,
         external_power: true,
+        power_known: true,
         stale: false,
         temp_centi_c: 3100i32,
         effective_limit: 80u8,
@@ -2282,7 +2284,9 @@ priv fn pro_test_everyday(
         is_pro: false,
         soc,
         charging,
+        charging_known: true,
         external_power,
+        power_known: true,
         stale,
         temp_centi_c,
         effective_limit,
@@ -2521,6 +2525,97 @@ test "everyday high temperature alert charging cooling missing temp and duplicat
     let masked = evaluate_everyday_alerts(rearm_mask.state, input)
     assert masked.payload.kind == ProNotificationKind.None
     assert !masked.state.high_temp_armed
+}
+
+
+test "everyday alerts suspend when power or charging state is unknown" {
+    // Unknown external power never fires LowBattery and never rearms an
+    // already-fired HighTempWarning or LimitReached.
+    let input = pro_test_everyday(70i32, true, true, false, 3000i32, 80u8)
+    let first = evaluate_everyday_alerts(everyday_alert_default(), input)
+    assert first.state.initialized
+    assert first.state.limit_armed
+    input.soc = 80i32
+    let limit_fired = evaluate_everyday_alerts(first.state, input)
+    assert limit_fired.payload.kind == ProNotificationKind.LimitReached
+    assert !limit_fired.state.limit_armed
+    input.temp_centi_c = 3800i32
+    let hot_fired = evaluate_everyday_alerts(limit_fired.state, input)
+    assert hot_fired.payload.kind == ProNotificationKind.HighTempWarning
+    assert !hot_fired.state.high_temp_armed
+    input.soc = 15i32
+    input.temp_centi_c = 3000i32
+    input.power_known = false
+    let unknown_power = evaluate_everyday_alerts(hot_fired.state, input)
+    assert unknown_power.payload.kind == ProNotificationKind.None
+    assert unknown_power.state.low_armed
+    assert !unknown_power.state.limit_armed
+    assert !unknown_power.state.high_temp_armed
+    input.power_known = true
+    input.soc = 80i32
+    input.temp_centi_c = 3800i32
+    let still_disarmed = evaluate_everyday_alerts(unknown_power.state, input)
+    assert still_disarmed.payload.kind == ProNotificationKind.None
+    assert !still_disarmed.state.high_temp_armed
+    assert !still_disarmed.state.limit_armed
+
+    // Plugged in with unknown charging state never rearms a disarmed
+    // HighTempWarning, so returning to hot charging does not duplicate-fire.
+    let temp_input = pro_test_everyday(60i32, true, true, false, 3000i32, 80u8)
+    let temp_base = evaluate_everyday_alerts(everyday_alert_default(), temp_input)
+    temp_input.temp_centi_c = 3800i32
+    let temp_hot = evaluate_everyday_alerts(temp_base.state, temp_input)
+    assert temp_hot.payload.kind == ProNotificationKind.HighTempWarning
+    assert !temp_hot.state.high_temp_armed
+    temp_input.temp_centi_c = 3000i32
+    temp_input.charging = false
+    temp_input.charging_known = false
+    let temp_unknown = evaluate_everyday_alerts(temp_hot.state, temp_input)
+    assert temp_unknown.payload.kind == ProNotificationKind.None
+    assert !temp_unknown.state.high_temp_armed
+    temp_input.charging = true
+    temp_input.charging_known = true
+    temp_input.temp_centi_c = 3900i32
+    let temp_resumed = evaluate_everyday_alerts(temp_unknown.state, temp_input)
+    assert temp_resumed.payload.kind == ProNotificationKind.None
+    assert !temp_resumed.state.high_temp_armed
+
+    // Unplugged with unknown charging state at 15% SOC never falsely fires
+    // LowBattery, while preserving the armed latch for a known reading.
+    let low_input = pro_test_everyday(50i32, false, false, false, 3000i32, 80u8)
+    let low_base = evaluate_everyday_alerts(everyday_alert_default(), low_input)
+    assert low_base.state.low_armed
+    low_input.soc = 15i32
+    low_input.charging_known = false
+    let low_unknown = evaluate_everyday_alerts(low_base.state, low_input)
+    assert low_unknown.payload.kind == ProNotificationKind.None
+    assert low_unknown.state.low_armed
+    low_input.charging_known = true
+    let low_fired = evaluate_everyday_alerts(low_unknown.state, low_input)
+    assert low_fired.payload.kind == ProNotificationKind.LowBattery
+    assert !low_fired.state.low_armed
+
+    // Baseline initialization waits until both power and charging are known.
+    let baseline_input = pro_test_everyday(15i32, false, false, false, 3000i32, 80u8)
+    baseline_input.power_known = false
+    let not_initialized = evaluate_everyday_alerts(everyday_alert_default(), baseline_input)
+    assert !not_initialized.state.initialized
+    assert not_initialized.payload.kind == ProNotificationKind.None
+    baseline_input.power_known = true
+    baseline_input.charging_known = false
+    let still_not_initialized = evaluate_everyday_alerts(not_initialized.state, baseline_input)
+    assert !still_not_initialized.state.initialized
+    assert still_not_initialized.payload.kind == ProNotificationKind.None
+    baseline_input.charging_known = true
+    let baseline = evaluate_everyday_alerts(still_not_initialized.state, baseline_input)
+    assert baseline.state.initialized
+    assert baseline.payload.kind == ProNotificationKind.None
+    baseline_input.soc = 50i32
+    let rearmed = evaluate_everyday_alerts(baseline.state, baseline_input)
+    assert rearmed.state.low_armed
+    baseline_input.soc = 15i32
+    let fired = evaluate_everyday_alerts(rearmed.state, baseline_input)
+    assert fired.payload.kind == ProNotificationKind.LowBattery
 }
 
 test "everyday alerts prioritize high temperature over limit on one observation" {

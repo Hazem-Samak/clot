@@ -5659,6 +5659,112 @@ test "runtime everyday alerts from explicit readings" {
     assert runtime_take_notification(mut heat_state).is_none()
 }
 
+test "runtime notification power state unknowns suspend everyday alerts" {
+    let settings = clot_pro.pro_settings_default()
+    settings.notifications_enabled = true
+    settings.notify_mask = clot_pro.PRO_NOTIFY_MASK_ALL
+    settings.charge_limit = 80u8
+    settings.heat_protect_enabled = false
+
+    // Baseline waits until both power and charging are known.
+    let state = test_runtime_pro(settings)
+    runtime_evaluate_notification_with_power_state(
+        mut state, 15i32, 3000i32, false, true, false, false, false)
+    assert !state.alert_state.initialized
+    assert runtime_take_notification(mut state).is_none()
+    runtime_evaluate_notification_with_power_state(
+        mut state, 15i32, 3000i32, false, false, false, true, false)
+    assert !state.alert_state.initialized
+    assert runtime_take_notification(mut state).is_none()
+    runtime_evaluate_notification_with_power_state(
+        mut state, 50i32, 3000i32, false, true, false, true, false)
+    assert state.alert_state.initialized
+    assert state.alert_state.low_armed
+
+    // Unknown external power at 15% never fires LowBattery.
+    runtime_evaluate_notification_with_power_state(
+        mut state, 15i32, 3000i32, false, true, false, false, false)
+    assert runtime_take_notification(mut state).is_none()
+    assert state.alert_state.low_armed
+    runtime_evaluate_notification_with_power_state(
+        mut state, 15i32, 3000i32, false, true, false, true, false)
+    let low = match runtime_take_notification(mut state) {
+        .Some(payload) => payload,
+        .None => { assert false; return },
+    }
+    assert low.kind == clot_pro.ProNotificationKind.LowBattery
+
+    // Plugged in with unknown charging never rearms a disarmed high temp
+    // warning, so returning to hot charging does not duplicate-fire.
+    let temp_state = test_runtime_pro(settings)
+    runtime_evaluate_notification_with_power_state(
+        mut temp_state, 60i32, 3000i32, true, true, true, true, false)
+    runtime_evaluate_notification_with_power_state(
+        mut temp_state, 60i32, 3800i32, true, true, true, true, false)
+    let hot = match runtime_take_notification(mut temp_state) {
+        .Some(payload) => payload,
+        .None => { assert false; return },
+    }
+    assert hot.kind == clot_pro.ProNotificationKind.HighTempWarning
+    runtime_evaluate_notification_with_power_state(
+        mut temp_state, 60i32, 3000i32, false, false, true, true, false)
+    assert runtime_take_notification(mut temp_state).is_none()
+    assert !temp_state.alert_state.high_temp_armed
+    runtime_evaluate_notification_with_power_state(
+        mut temp_state, 60i32, 3900i32, true, true, true, true, false)
+    assert runtime_take_notification(mut temp_state).is_none()
+    assert !temp_state.alert_state.high_temp_armed
+
+    // Unplugged with unknown charging at 15% never falsely fires LowBattery.
+    let low_state = test_runtime_pro(settings)
+    runtime_evaluate_notification_with_power_state(
+        mut low_state, 50i32, 3000i32, false, true, false, true, false)
+    runtime_evaluate_notification_with_power_state(
+        mut low_state, 15i32, 3000i32, false, false, false, true, false)
+    assert runtime_take_notification(mut low_state).is_none()
+    assert low_state.alert_state.low_armed
+    runtime_evaluate_notification_with_power_state(
+        mut low_state, 15i32, 3000i32, false, true, false, true, false)
+    let low_unplugged = match runtime_take_notification(mut low_state) {
+        .Some(payload) => payload,
+        .None => { assert false; return },
+    }
+    assert low_unplugged.kind == clot_pro.ProNotificationKind.LowBattery
+
+    // Unknown external power does not rearm LimitReached either.
+    let limit_state = test_runtime_pro(settings)
+    runtime_evaluate_notification_with_power_state(
+        mut limit_state, 60i32, 3000i32, true, true, true, true, false)
+    runtime_evaluate_notification_with_power_state(
+        mut limit_state, 80i32, 3000i32, true, true, true, true, false)
+    let limit = match runtime_take_notification(mut limit_state) {
+        .Some(payload) => payload,
+        .None => { assert false; return },
+    }
+    assert limit.kind == clot_pro.ProNotificationKind.LimitReached
+    runtime_evaluate_notification_with_power_state(
+        mut limit_state, 15i32, 3000i32, true, true, false, false, false)
+    assert runtime_take_notification(mut limit_state).is_none()
+    assert !limit_state.alert_state.limit_armed
+    runtime_evaluate_notification_with_power_state(
+        mut limit_state, 80i32, 3000i32, true, true, true, true, false)
+    assert runtime_take_notification(mut limit_state).is_none()
+    assert !limit_state.alert_state.limit_armed
+
+    // runtime_evaluate_notification preserves last_obs.power_known.
+    let legacy = test_runtime_pro(settings)
+    legacy.last_stale = false
+    legacy.last_obs.power_known = false
+    legacy.last_obs.charging = false
+    legacy.last_obs.external_power = false
+    runtime_evaluate_notification(mut legacy, 15i32, 3000i32)
+    assert !legacy.alert_state.initialized
+    legacy.last_obs.power_known = true
+    runtime_evaluate_notification(mut legacy, 15i32, 3000i32)
+    assert legacy.alert_state.initialized
+    assert !legacy.alert_state.low_armed
+}
+
 test "sleep suppresses fast telemetry until wake" {
     let settings = clot_pro.pro_settings_default()
     settings.menubar_style = clot_pro.ProMenubarStyle.IconPercentWatts

@@ -126,6 +126,14 @@ void clot_pro_storage_set_test_fail_dir_fstat(int32_t fail);
 //   fail < 0: persistent failure until reset to 0.
 void clot_pro_storage_set_test_fail_restore_create(int32_t fail);
 
+// Test-only seams for deterministic marker identity lookup failures in this
+// bridge (the post-creation marker fstat/fstatat paths used by mark/restore):
+//   fail == 0: normal fstat/fstatat behavior (succeeds).
+//   fail > 0: fail the next `fail` calls with EIO, decrementing on each call.
+//   fail < 0: persistent failure until reset to 0.
+void clot_pro_storage_set_test_fail_marker_fstat(int32_t fail);
+void clot_pro_storage_set_test_fail_marker_fstatat(int32_t fail);
+
 // Test-only seam: invoked inside the .storage.lock acquisition path right
 // after openat + metadata validation and before flock, letting offline tests
 // deterministically prove post-flock inode retry without sleep-based timing.
