@@ -5430,6 +5430,56 @@ static void test_discharge_lock_replacement_split_brain(const char *root) {
     CHECK(clot_pro_recovery_is_pending() == 0 &&
           clot_pro_recovery_discharge_is_pending() == 0,
           "split-brain cleanup leaves no markers");
+
+    // The former owner must never resurrect the discharge marker retired by
+    // Process B. Its retained lock was proven replaced, so publication refuses
+    // with \u2013\u2013 CLOT_PRO_STORAGE_ERR_DISCHARGE_LOST (-32).
+    int32_t mark_lost = clot_pro_recovery_discharge_mark();
+    CHECK(mark_lost == CLOT_PRO_STORAGE_ERR_DISCHARGE_LOST && mark_lost == -32,
+          "stale owner discharge_mark fails with -32 after replacement retired");
+    CHECK(clot_pro_recovery_discharge_is_pending() == 0,
+          "stale owner did not resurrect retired discharge marker");
+    struct stat retired;
+    CHECK(lstat(discharge, &retired) != 0 && errno == ENOENT,
+          "retired discharge marker stays absent after -32 mark");
+    int32_t repeat_mark = clot_pro_recovery_discharge_mark();
+    CHECK(repeat_mark == CLOT_PRO_STORAGE_ERR_DISCHARGE_LOST &&
+          repeat_mark == -32,
+          "repeated stale owner discharge_mark still refuses with -32");
+    CHECK(lstat(discharge, &retired) != 0 && errno == ENOENT,
+          "repeated -32 mark leaves retired discharge marker absent");
+
+    // A fresh process must not be blocked by any phantom discharge marker.
+    int ord_pipe[2];
+    CHECK(pipe(ord_pipe) == 0, "create split-brain ordinary tx pipe");
+    pid_t ord_pid = fork();
+    CHECK(ord_pid >= 0, "fork split-brain ordinary tx child");
+    if (ord_pid == 0) {
+        (void)close(ord_pipe[0]);
+        clot_pro_storage_set_test_dir(app);
+        int32_t prov = -1;
+        int32_t begin_rc = clot_pro_recovery_begin_tx(CLOT_PRO_TX_ORDINARY, &prov);
+        int32_t end_rc = begin_rc == 0 ? clot_pro_recovery_end_tx(1, 0) : -99;
+        int32_t pair[2] = { begin_rc, end_rc };
+        ssize_t wrote = write(ord_pipe[1], pair, sizeof(pair));
+        (void)wrote;
+        (void)close(ord_pipe[1]);
+        _exit(0);
+    }
+    (void)close(ord_pipe[1]);
+    int32_t pair[2] = { -99, -99 };
+    ssize_t got_pair = read(ord_pipe[0], pair, sizeof(pair));
+    (void)close(ord_pipe[0]);
+    int ord_status = 0;
+    CHECK(ord_pid > 0 && waitpid(ord_pid, &ord_status, 0) == ord_pid &&
+          WIFEXITED(ord_status) && WEXITSTATUS(ord_status) == 0 &&
+          got_pair == (ssize_t)sizeof(pair),
+          "split-brain ordinary tx child exited cleanly");
+    CHECK(pair[0] == 0 && pair[1] == 0,
+          "fresh process ordinary transaction is not blocked by phantom discharge marker");
+    CHECK(clot_pro_recovery_is_pending() == 0 &&
+          clot_pro_recovery_discharge_is_pending() == 0,
+          "split-brain ordinary tx leaves no markers");
 }
 
 static void test_replaced_tx_locks_fail_closed_in_end_tx_and_clear(
@@ -5619,6 +5669,77 @@ static void test_owned_discharge_missing_or_replaced_blocks_recovery_clear(
     }
 }
 
+static void test_retained_discharge_missing_app_dir_fails_closed(
+    const char *root) {
+    // Finding 1: a renamed-away app directory must not bypass retained
+    // discharge ownership during recovery_clear() or discharge_mark().
+    char app[PATH_MAX];
+    char moved[PATH_MAX];
+    CHECK(join_path(app, sizeof(app), root, "missingappdir"),
+          "join missingappdir app");
+    CHECK(join_path(moved, sizeof(moved), root, "missingappdir-moved"),
+          "join missingappdir moved");
+    clot_pro_storage_set_test_dir(app);
+    char marker[PATH_MAX];
+    char discharge[PATH_MAX];
+    CHECK(join_path(marker, sizeof(marker), app, "recovery.pending"),
+          "join missingappdir marker");
+    CHECK(join_path(discharge, sizeof(discharge), app,
+                    "recovery.discharge.pending"),
+          "join missingappdir discharge");
+
+    int32_t provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_DISCHARGE_NEW,
+                                     &provisional) == 0 && provisional == 1,
+          "missingappdir NEW tx creates both markers");
+    CHECK(clot_pro_recovery_end_tx(0, 0) == 0,
+          "missingappdir retain-only end_tx keeps both markers");
+    struct stat marker_before;
+    CHECK(lstat(marker, &marker_before) == 0 && S_ISREG(marker_before.st_mode),
+          "missingappdir recovery.pending present before restart");
+
+    // Simulate restart: drop the process-lifetime lock and observations while
+    // leaving both durable markers on disk.
+    clot_pro_storage_set_test_dir(app);
+    int32_t adopt_rc = clot_pro_recovery_discharge_adopt();
+    CHECK(adopt_rc == CLOT_PRO_DISCHARGE_ABANDONED && adopt_rc == 1,
+          "missingappdir adopt returns ABANDONED after restart");
+    CHECK(clot_pro_recovery_state() == 1,
+          "missingappdir state observes recovery.pending");
+
+    CHECK(rename(app, moved) == 0, "missingappdir rename app dir away");
+    int32_t clear_rc = clot_pro_recovery_clear();
+    CHECK(clear_rc == CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION &&
+          clear_rc == -31,
+          "recovery clear fails closed with -31 when retained app dir vanished");
+    int32_t mark_rc = clot_pro_recovery_discharge_mark();
+    CHECK(mark_rc == CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION &&
+          mark_rc == -31,
+          "discharge mark fails closed with -31 when retained app dir vanished");
+    struct stat absent;
+    CHECK(lstat(app, &absent) != 0 && errno == ENOENT,
+          "discharge mark did not recreate vanished app directory");
+    int32_t repeat_clear = clot_pro_recovery_clear();
+    CHECK(repeat_clear == CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION &&
+          repeat_clear == -31,
+          "repeated recovery clear still fails closed with -31");
+
+    CHECK(rename(moved, app) == 0, "missingappdir restore app dir");
+    CHECK(clot_pro_recovery_clear() == 0,
+          "recovery clear succeeds after app dir restored");
+    CHECK(clot_pro_recovery_is_pending() == 0,
+          "recovery.pending cleared after app dir restored");
+    struct stat discharge_after;
+    CHECK(lstat(discharge, &discharge_after) == 0 &&
+          S_ISREG(discharge_after.st_mode),
+          "recovery.discharge.pending remains intact after restored clear");
+    CHECK(clot_pro_recovery_discharge_clear() == 0,
+          "cleanup clears discharge after restored clear");
+    CHECK(clot_pro_recovery_discharge_is_pending() == 0 &&
+          clot_pro_recovery_is_pending() == 0,
+          "missingappdir cleanup leaves no markers");
+}
+
 static void test_transient_lock_metadata_failure_preserves_discharge_lock(
     const char *root) {
     // Finding 2: transient metadata failures while validating the retained
@@ -5755,6 +5876,7 @@ int main(void) {
         test_discharge_lock_replacement_split_brain(root);
         test_replaced_tx_locks_fail_closed_in_end_tx_and_clear(root);
         test_owned_discharge_missing_or_replaced_blocks_recovery_clear(root);
+        test_retained_discharge_missing_app_dir_fails_closed(root);
         test_transient_lock_metadata_failure_preserves_discharge_lock(root);
         test_malformed_discharge_marker_adopt_fails_closed(root);
         test_storage_lock_hardening(root);

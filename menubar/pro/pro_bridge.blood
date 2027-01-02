@@ -1876,6 +1876,26 @@ pub fn runtime_note_discharge_marker_persisted(mut state: RuntimeState) {
     state.persist_discharge_marker = false
 }
 
+/// This process's retained .discharge.lock was proven externally replaced, so
+/// its discharge ownership is lost. Drop the in-memory discharge obligation and
+/// any armed discharge-marker publication while keeping recovery suspension
+/// latched in memory only; shared markers are never published from this state.
+pub fn runtime_note_discharge_ownership_lost(mut state: RuntimeState) {
+    state.persist_discharge_marker = false
+    state.release_discharge_pending = false
+    state.engine.active_discharge_backend = .None
+    state.engine.uncertain_discharge_backend = .None
+    state.engine.control_authorized = false
+    state.pending_intent = .None
+    state.pending_resolution = .None
+    state.last_write = .None
+    state.last_write_ok = false
+    state.engine.writes_suspended_uncertain = true
+    state.recovery_ack_required = true
+    state.foreign_conflict_suspended = true
+    state.last_deferred = .Some(clot_engine.DeferredReason.UncertainWriteRecovery)
+}
+
 /// True only while an active local discharge obligation still needs its
 /// recovery.discharge.pending marker verified/published on disk.
 pub fn runtime_should_persist_discharge_marker(state: RuntimeState) -> bool {

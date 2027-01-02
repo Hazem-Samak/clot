@@ -81,6 +81,14 @@
 // obligation exists on disk (or a new discharge marker already exists).
 #define CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION (-31)
 
+// This process's retained .discharge.lock was proven externally replaced, so
+// its discharge ownership is lost. Returned by
+// clot_pro_recovery_discharge_mark() and clot_pro_recovery_clear() without
+// recreating recovery.discharge.pending until fresh ownership is established
+// through clot_pro_recovery_discharge_adopt() == 1 or a successful
+// clot_pro_recovery_begin_tx(CLOT_PRO_TX_DISCHARGE_NEW, ...).
+#define CLOT_PRO_STORAGE_ERR_DISCHARGE_LOST (-32)
+
 // Explicit transaction modes for clot_pro_recovery_begin_tx.
 #define CLOT_PRO_TX_ORDINARY 0
 #define CLOT_PRO_TX_DISCHARGE_NEW 1
@@ -239,15 +247,17 @@ int32_t clot_pro_recovery_mark(void);
 // section revalidates immediately before unlinking recovery.pending that the
 // named .discharge.lock still matches the retained descriptor and that
 // recovery.discharge.pending still exists, is valid, and matches the exact
-// identity this process last adopted or established; an owned obligation
-// marker that is missing, invalid, replaced, or unobserved (or a replaced
-// .discharge.lock) fails closed with CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION
-// (-31) without unlinking recovery.pending, and an inconclusive metadata
-// lookup failure fails closed with -9 while preserving the live flock.
+// identity this process last adopted or established; a replaced .discharge.lock
+// fails closed with CLOT_PRO_STORAGE_ERR_DISCHARGE_LOST (-32), while an owned
+// obligation marker that is missing, invalid, or unobserved fails closed with
+// CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION (-31), without unlinking
+// recovery.pending; an inconclusive metadata lookup failure fails closed with
+// -9 while preserving the live flock.
 // Existing-marker mark/clear durability paths require both the marker's file
 // fsync and the parent-directory fsync to verify. Missing app folder/marker
-// returns 0 idempotently (unless local rollback loss is latched); any unsafe
-// or invalid entry returns <0 and is left untouched.
+// returns 0 idempotently unless local rollback loss is latched (-12) or this
+// process still retains discharge ownership (-31); any unsafe or invalid entry
+// returns <0 and is left untouched.
 int32_t clot_pro_recovery_clear(void);
 
 // Retry durability synchronization for a recovery.pending marker whose file
@@ -287,7 +297,15 @@ int32_t clot_pro_recovery_discharge_is_pending(void);
 // lock and fsyncs the parent directory. Unless this process already owns
 // .discharge.lock, acquires it non-blockingly first (refusing with -31 when a
 // live foreign discharge owner exists) and releases it before returning.
-// Returns 0 on success, <0 on failure.
+// Returns 0 on success, <0 on failure. When this process retained discharge
+// ownership (.discharge.lock) and the app directory vanished (ENOENT), returns
+// CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION (-31) without creating an empty
+// directory or releasing the lock. Once this process's retained
+// .discharge.lock was proven externally replaced, refuses with
+// CLOT_PRO_STORAGE_ERR_DISCHARGE_LOST (-32) without touching locks or
+// recreating recovery.discharge.pending until fresh ownership is established
+// through clot_pro_recovery_discharge_adopt() == 1 or a successful
+// clot_pro_recovery_begin_tx(CLOT_PRO_TX_DISCHARGE_NEW, ...).
 int32_t clot_pro_recovery_discharge_mark(void);
 
 // Verifies and clears recovery.discharge.pending with the same inode-checked,

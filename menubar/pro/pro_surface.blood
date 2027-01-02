@@ -322,6 +322,12 @@ priv fn rt_note_discharge_marker_persisted(raw: u64) {
     })
 }
 
+priv fn rt_note_discharge_ownership_lost(raw: u64) {
+    std.hot.with_box_mut<clot_runtime.RuntimeState, ()>(raw, |mut rt| -> () {
+        clot_runtime.runtime_note_discharge_ownership_lost(mut rt)
+    })
+}
+
 priv fn rt_should_persist_discharge_marker(raw: u64) -> bool {
     std.hot.with_box<clot_runtime.RuntimeState, bool>(raw, |rt| -> bool {
         clot_runtime.runtime_should_persist_discharge_marker(rt)
@@ -1626,6 +1632,8 @@ priv fn pro_sync_recovery_marker(raw: u64) needs { PopSys } {
         let drc = PopSys.recovery_discharge_mark()
         if drc == 0i32 {
             rt_note_discharge_marker_persisted(raw)
+        } else if drc == -32i32 {
+            rt_note_discharge_ownership_lost(raw)
         } else {
             rt_note_discharge_marker_unverified(raw)
         }
@@ -2050,8 +2058,15 @@ priv fn pro_handle_ui_action(action: i32, a: i32, b: i32, c: i32) needs { PopSys
             // end_tx or -12 rollback loss). Immediately retry restoring the
             // markers and never let an absent marker satisfy acknowledgment
             // or clear suspension before republication succeeds.
+            let needed_discharge = rt_should_persist_discharge_marker(raw)
             pro_sync_recovery_marker(raw)
-            if rt_can_attempt_recovery_clear(raw) {
+            if needed_discharge && !rt_discharge_obligation_pending(raw) {
+                PopSys.ui_set_service_feedback(
+                    PRO_FEEDBACK_RECOVERY,
+                    0i32,
+                    c"Discharge ownership changed — recheck Battery Settings before resuming",
+                )
+            } else if rt_can_attempt_recovery_clear(raw) {
                 PopSys.ui_set_service_feedback(
                     PRO_FEEDBACK_RECOVERY,
                     0i32,
@@ -2106,7 +2121,9 @@ priv fn pro_handle_ui_action(action: i32, a: i32, b: i32, c: i32) needs { PopSys
                 // protection on disk).
                 rt_note_discharge_marker_unverified(raw)
                 pro_sync_recovery_marker(raw)
-                if rt_can_attempt_recovery_clear(raw) {
+                if rt_discharge_obligation_pending(raw)
+                    && rt_can_attempt_recovery_clear(raw)
+                {
                     PopSys.ui_set_service_feedback(
                         PRO_FEEDBACK_RECOVERY,
                         0i32,
@@ -2131,6 +2148,22 @@ priv fn pro_handle_ui_action(action: i32, a: i32, b: i32, c: i32) needs { PopSys
         }
         let clear_rc = PopSys.recovery_clear()
         if clear_rc != 0i32 {
+            if clear_rc == -32i32 {
+                // This process's retained .discharge.lock was proven replaced.
+                // Drop local discharge ownership and keep suspension latched in
+                // memory only; never republish shared markers from here.
+                rt_note_discharge_ownership_lost(raw)
+                PopSys.ui_set_service_feedback(
+                    PRO_FEEDBACK_RECOVERY,
+                    0i32,
+                    c"Discharge ownership changed — recheck Battery Settings before resuming",
+                )
+                let current = read_platform(p_ptr)
+                let telemetry = pro_read_telemetry(current.state.reading, current.state.stale)
+                pro_refresh_status_item(p_ptr)
+                pro_push_ui(raw, telemetry)
+                return
+            }
             if clear_rc == -31i32 {
                 // The owned discharge obligation marker vanished or changed
                 // before recovery.pending could be cleared. Retain the
@@ -2142,7 +2175,9 @@ priv fn pro_handle_ui_action(action: i32, a: i32, b: i32, c: i32) needs { PopSys
                 }
                 rt_note_discharge_marker_unverified(raw)
                 pro_sync_recovery_marker(raw)
-                if rt_can_attempt_recovery_clear(raw) {
+                if rt_discharge_obligation_pending(raw)
+                    && rt_can_attempt_recovery_clear(raw)
+                {
                     PopSys.ui_set_service_feedback(
                         PRO_FEEDBACK_RECOVERY,
                         0i32,
