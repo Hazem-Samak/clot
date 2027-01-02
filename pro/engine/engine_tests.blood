@@ -4430,3 +4430,277 @@ test "observation-only ordinary hot tick aborts calibration restores limit and l
     })
     assert reauth.intent != .Some(ChargeIntent.Charge { target: 100u8 })
 }
+
+test "apple calibration override heat aborts observation-only calibration and blocks missing temp resume" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 80u8
+    cfg.heat_protect_enabled = true
+    cfg.max_temp_centi_c = 3500i64
+    cfg.heat_hysteresis_s = 60u64
+
+    let started = step_event(
+        EngineState.authorized(cfg),
+        cfg,
+        obs_at(100u64, 70u8),
+        caps,
+        EngineEvent.StartCalibration,
+    )
+    assert CalibrationState.is_active(started.engine.calibration)
+    assert started.engine.calibration.saved_limit == 80u8
+
+    let suspended = step_event(
+        started.engine.clone(),
+        started.config,
+        obs_at(101u64, 70u8),
+        caps,
+        EngineEvent.RecordUncertainWrite,
+    )
+    let revoked = step_event(
+        suspended.engine.clone(),
+        suspended.config,
+        obs_at(102u64, 70u8),
+        caps,
+        EngineEvent.RevokeControl,
+    )
+    let acknowledged = step_event(
+        revoked.engine.clone(),
+        revoked.config,
+        obs_at(103u64, 70u8),
+        caps,
+        EngineEvent.AcknowledgeRecovery,
+    )
+    assert !acknowledged.engine.writes_suspended_uncertain
+    assert !acknowledged.engine.control_authorized
+    assert CalibrationState.is_active(acknowledged.engine.calibration)
+
+    let override_hot = obs_at(110u64, 70u8)
+    override_hot.temp_centi_c = .Some(4000i64)
+    override_hot.apple_calibration_override = true
+    let deferred = step_obs(
+        acknowledged.engine.clone(),
+        acknowledged.config,
+        override_hot,
+        caps,
+    )
+    assert !deferred.engine.control_authorized
+    assert deferred.state == ChargeModeState.Pause
+    assert deferred.engine.mode == ChargeModeState.Pause
+    assert deferred.engine.calibration.step == CalibrationStep.Aborted
+    assert deferred.engine.calibration.abort_reason == .Some(CalibrationAbortReason.Heat)
+    assert deferred.config.charge_limit == 80u8
+    assert deferred.engine.last_limit == 80u8
+    assert !deferred.engine.needs_limit_restore
+    assert deferred.engine.heat_protect_active
+    assert deferred.engine.heat_start_s == .Some(110u64)
+    assert deferred.intent.is_none()
+    assert deferred.resolution.is_none()
+    assert deferred.deferred_reason == .Some(DeferredReason.AppleCalibrationOverride)
+
+    // Override clears 10s later with missing temperature: the aborted
+    // calibration must never resume Charge(100).
+    let missing = obs_at(120u64, 70u8)
+    missing.temp_centi_c = .None
+    let reauth = step_event(
+        deferred.engine.clone(),
+        deferred.config,
+        missing,
+        caps,
+        EngineEvent.AuthorizeControl,
+    )
+    assert reauth.engine.control_authorized
+    assert reauth.state == ChargeModeState.HeatProtect
+    assert reauth.engine.heat_protect_active
+    assert reauth.engine.heat_start_s == .Some(110u64)
+    assert reauth.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert reauth.intent != .Some(ChargeIntent.Charge { target: 100u8 })
+    assert reauth.intent != .Some(ChargeIntent.Charge { target: 80u8 })
+}
+
+test "apple calibration override hot reading latches heat without changing mode and holds after override" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 90u8
+    cfg.heat_protect_enabled = true
+    cfg.max_temp_centi_c = 3500i64
+    cfg.heat_hysteresis_s = 60u64
+
+    let cool = obs_at(100u64, 80u8)
+    cool.temp_centi_c = .Some(3000i64)
+    let charging = step_obs(EngineState.authorized(cfg), cfg, cool, caps)
+    assert charging.state == ChargeModeState.Charging
+    assert charging.intent == .Some(ChargeIntent.Charge { target: 90u8 })
+
+    let override_hot = obs_at(110u64, 80u8)
+    override_hot.temp_centi_c = .Some(4000i64)
+    override_hot.apple_calibration_override = true
+    let deferred = step_obs(charging.engine.clone(), charging.config, override_hot, caps)
+    assert deferred.state == ChargeModeState.Charging
+    assert deferred.engine.mode == ChargeModeState.Charging
+    assert deferred.engine.heat_protect_active
+    assert deferred.engine.heat_start_s == .Some(110u64)
+    assert deferred.intent.is_none()
+    assert deferred.resolution.is_none()
+    assert deferred.deferred_reason == .Some(DeferredReason.AppleCalibrationOverride)
+
+    let missing = obs_at(120u64, 80u8)
+    missing.temp_centi_c = .None
+    let held = step_obs(deferred.engine.clone(), deferred.config, missing, caps)
+    assert held.state == ChargeModeState.HeatProtect
+    assert held.engine.mode == ChargeModeState.HeatProtect
+    assert held.engine.heat_protect_active
+    assert held.engine.heat_start_s == .Some(110u64)
+    assert held.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert held.intent != .Some(ChargeIntent.Charge { target: 90u8 })
+}
+
+test "observation-only verified cooldown clears heat latch and pause prevents charge" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 90u8
+    cfg.heat_protect_enabled = true
+    cfg.max_temp_centi_c = 3500i64
+    cfg.heat_hysteresis_s = 60u64
+
+    let hot = obs_at(0u64, 80u8)
+    hot.temp_centi_c = .Some(4000i64)
+    let observed = step_obs(EngineState.initial(cfg), cfg, hot, caps)
+    assert !observed.engine.control_authorized
+    assert observed.state == ChargeModeState.HeatProtect
+    assert observed.engine.heat_protect_active
+    assert observed.engine.heat_start_s == .Some(0u64)
+    assert observed.intent.is_none()
+    assert observed.deferred_reason == .Some(DeferredReason.AwaitingAuthorization)
+
+    let cooled = obs_at(60u64, 80u8)
+    cooled.temp_centi_c = .Some(3400i64)
+    let cleared = step_obs(observed.engine.clone(), observed.config, cooled, caps)
+    assert !cleared.engine.control_authorized
+    assert cleared.state == ChargeModeState.Idle
+    assert cleared.engine.mode == ChargeModeState.Idle
+    assert !cleared.engine.heat_protect_active
+    assert cleared.engine.heat_start_s.is_none()
+    assert cleared.intent.is_none()
+
+    let pause_obs = obs_at(70u64, 80u8)
+    pause_obs.temp_centi_c = .Some(3400i64)
+    let paused = step_event(
+        cleared.engine.clone(),
+        cleared.config,
+        pause_obs,
+        caps,
+        EngineEvent.SetPause(true),
+    )
+    assert paused.engine.control_authorized
+    assert paused.engine.manual_pause
+    assert paused.state == ChargeModeState.Pause
+    assert paused.engine.mode == ChargeModeState.Pause
+    assert !paused.engine.heat_protect_active
+    assert paused.engine.heat_start_s.is_none()
+    assert paused.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert paused.intent != .Some(ChargeIntent.Charge { target: 90u8 })
+}
+
+test "pause on exact cooldown step wins from observation-only and authorized heat protect" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 90u8
+    cfg.heat_protect_enabled = true
+    cfg.max_temp_centi_c = 3500i64
+    cfg.heat_hysteresis_s = 60u64
+
+    let hot = obs_at(0u64, 80u8)
+    hot.temp_centi_c = .Some(4000i64)
+    let cool = obs_at(60u64, 80u8)
+    cool.temp_centi_c = .Some(3400i64)
+
+    let observing_hot = step_obs(EngineState.initial(cfg), cfg, hot, caps)
+    assert observing_hot.state == ChargeModeState.HeatProtect
+    assert !observing_hot.engine.control_authorized
+    assert observing_hot.engine.heat_protect_active
+    assert observing_hot.engine.heat_start_s == .Some(0u64)
+    assert observing_hot.intent.is_none()
+
+    let observed_pause = step_event(
+        observing_hot.engine.clone(),
+        observing_hot.config,
+        cool,
+        caps,
+        EngineEvent.SetPause(true),
+    )
+    assert observed_pause.engine.control_authorized
+    assert observed_pause.engine.manual_pause
+    assert observed_pause.state == ChargeModeState.Pause
+    assert observed_pause.engine.mode == ChargeModeState.Pause
+    assert !observed_pause.engine.heat_protect_active
+    assert observed_pause.engine.heat_start_s.is_none()
+    assert observed_pause.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert observed_pause.intent != .Some(ChargeIntent.Charge { target: 90u8 })
+
+    let authorized_hot = step_obs(EngineState.authorized(cfg), cfg, hot, caps)
+    assert authorized_hot.state == ChargeModeState.HeatProtect
+    assert authorized_hot.engine.heat_protect_active
+    assert authorized_hot.engine.heat_start_s == .Some(0u64)
+    assert authorized_hot.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+
+    let authorized_pause = step_event(
+        authorized_hot.engine.clone(),
+        authorized_hot.config,
+        cool,
+        caps,
+        EngineEvent.SetPause(true),
+    )
+    assert authorized_pause.engine.manual_pause
+    assert authorized_pause.state == ChargeModeState.Pause
+    assert authorized_pause.engine.mode == ChargeModeState.Pause
+    assert !authorized_pause.engine.heat_protect_active
+    assert authorized_pause.engine.heat_start_s.is_none()
+    assert authorized_pause.intent == .Some(ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    })
+    assert authorized_pause.intent != .Some(ChargeIntent.Charge { target: 90u8 })
+}
+
+test "observation-only disabled heat protection clears latched heat state" {
+    let caps = caps_pro()
+    let cfg = EngineConfig.default(Edition.Pro)
+    cfg.charge_limit = 90u8
+    cfg.heat_protect_enabled = true
+    cfg.max_temp_centi_c = 3500i64
+    cfg.heat_hysteresis_s = 60u64
+
+    let hot = obs_at(0u64, 80u8)
+    hot.temp_centi_c = .Some(4000i64)
+    let latched = step_obs(EngineState.initial(cfg), cfg, hot, caps)
+    assert latched.state == ChargeModeState.HeatProtect
+    assert latched.engine.heat_protect_active
+    assert latched.engine.heat_start_s == .Some(0u64)
+
+    let disabled_cfg = cfg
+    disabled_cfg.heat_protect_enabled = false
+    let still_hot = obs_at(10u64, 80u8)
+    still_hot.temp_centi_c = .Some(4000i64)
+    let cleared = step_obs(latched.engine.clone(), disabled_cfg, still_hot, caps)
+    assert !cleared.engine.control_authorized
+    assert cleared.state == ChargeModeState.Idle
+    assert cleared.engine.mode == ChargeModeState.Idle
+    assert !cleared.engine.heat_protect_active
+    assert cleared.engine.heat_start_s.is_none()
+    assert cleared.intent.is_none()
+}

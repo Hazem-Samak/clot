@@ -670,6 +670,46 @@ pub fn engine_step(
             next.manual_discharge_target = .None
             limit_clamped = limit_clamped || applied_clamped
         }
+        // Fresh thermal events must still be recorded while Apple's
+        // calibration override blocks writes: latch the thermal protection
+        // state and abort any active calibration so a later reauthorization
+        // with missing or pre-hysteresis temperature cannot resume a
+        // calibration charge. Do not move Charging into HeatProtect or clear
+        // an active HeatProtect mode while the override owns the episode.
+        if !obs.stale
+            && !obs.asleep
+            && cfg.heat_protect_enabled
+            && (!obs.power_known || obs.external_power)
+            && thermal_hold_active_now(next, cfg, obs)
+        {
+            if CalibrationState.is_active(next.calibration) {
+                let aborted = calibration_abort(next.calibration, CalibrationAbortReason.Heat)
+                next.calibration = aborted.state
+                if !(event is .ApplyLimitNow(_)) && aborted.restored_limit is .Some(restored) {
+                    let (restored_effective, restored_clamped) = effective_limit_with_policy(
+                        restored,
+                        cfg.edition,
+                        cfg.allow_below_80,
+                        caps,
+                    )
+                    cfg.charge_limit = restored_effective
+                    next.last_limit = restored_effective
+                    limit_clamped = limit_clamped || restored_clamped
+                    next.needs_limit_restore = false
+                } else if event is .ApplyLimitNow(_) {
+                    // Preserve the user's newly applied limit over the
+                    // calibration's saved-limit restore target.
+                    next.needs_limit_restore = false
+                }
+                if next.mode == ChargeModeState.Calibration {
+                    next.mode = ChargeModeState.Pause
+                }
+            }
+            next.heat_protect_active = true
+            if next.heat_start_s.is_none() {
+                next.heat_start_s = .Some(obs.now_s)
+            }
+        }
         let release_backend = effective_discharge_recovery(next)
         let outcome = outcome_from(
             next,
@@ -762,41 +802,64 @@ pub fn engine_step(
             next.heat_protect_active = false
             next.mode = ChargeModeState.Idle
         }
-        // Fresh thermal events must still be recorded without authorization:
-        // latch HeatProtect and abort any active calibration so a later
-        // reauthorization with missing or pre-hysteresis temperature cannot
-        // resume a calibration charge. Control stays unauthorized and no
-        // intent is emitted here.
-        if !obs.stale
-            && !obs.asleep
-            && cfg.heat_protect_enabled
-            && (!obs.power_known || obs.external_power)
-            && thermal_hold_active_now(next, cfg, obs)
-        {
-            if CalibrationState.is_active(next.calibration) {
-                let aborted = calibration_abort(next.calibration, CalibrationAbortReason.Heat)
-                next.calibration = aborted.state
-                if !(event is .ApplyLimitNow(_)) && aborted.restored_limit is .Some(restored) {
-                    let (restored_effective, restored_clamped) = effective_limit_with_policy(
-                        restored,
-                        cfg.edition,
-                        cfg.allow_below_80,
-                        caps,
-                    )
-                    cfg.charge_limit = restored_effective
-                    next.last_limit = restored_effective
-                    limit_clamped = limit_clamped || restored_clamped
-                    next.needs_limit_restore = false
-                } else if event is .ApplyLimitNow(_) {
-                    // Preserve the user's newly applied limit over the
-                    // calibration's saved-limit restore target.
-                    next.needs_limit_restore = false
-                }
+        // Disabled heat protection clears any thermal latch during
+        // observation-only reconciliation.
+        if !cfg.heat_protect_enabled {
+            next.heat_start_s = .None
+            next.heat_protect_active = false
+            if next.mode == ChargeModeState.HeatProtect {
+                next.mode = ChargeModeState.Idle
             }
-            next.mode = ChargeModeState.HeatProtect
-            next.heat_protect_active = true
-            if next.heat_start_s.is_none() {
-                next.heat_start_s = .Some(obs.now_s)
+        } else if !obs.stale
+            && !obs.asleep
+            && (!obs.power_known || obs.external_power)
+        {
+            // Fresh thermal events must still be recorded without
+            // authorization: latch HeatProtect and abort any active
+            // calibration so a later reauthorization with missing or
+            // pre-hysteresis temperature cannot resume a calibration charge.
+            // Control stays unauthorized and no intent is emitted here.
+            if thermal_hold_active_now(next, cfg, obs) {
+                if CalibrationState.is_active(next.calibration) {
+                    let aborted = calibration_abort(next.calibration, CalibrationAbortReason.Heat)
+                    next.calibration = aborted.state
+                    if !(event is .ApplyLimitNow(_)) && aborted.restored_limit is .Some(restored) {
+                        let (restored_effective, restored_clamped) = effective_limit_with_policy(
+                            restored,
+                            cfg.edition,
+                            cfg.allow_below_80,
+                            caps,
+                        )
+                        cfg.charge_limit = restored_effective
+                        next.last_limit = restored_effective
+                        limit_clamped = limit_clamped || restored_clamped
+                        next.needs_limit_restore = false
+                    } else if event is .ApplyLimitNow(_) {
+                        // Preserve the user's newly applied limit over the
+                        // calibration's saved-limit restore target.
+                        next.needs_limit_restore = false
+                    }
+                }
+                next.mode = ChargeModeState.HeatProtect
+                next.heat_protect_active = true
+                if next.heat_start_s.is_none() {
+                    next.heat_start_s = .Some(obs.now_s)
+                }
+            } else if next.mode == ChargeModeState.HeatProtect
+                || next.heat_protect_active
+            {
+                // A verified cooldown (fresh cool temperature after full
+                // hysteresis or the low-SoC safety exception) clears the
+                // completed thermal episode while still observation-only.
+                next.heat_start_s = .None
+                next.heat_protect_active = false
+                if next.mode == ChargeModeState.HeatProtect {
+                    next.mode = if next.manual_pause {
+                        ChargeModeState.Pause
+                    } else {
+                        ChargeModeState.Idle
+                    }
+                }
             }
         }
         let deferred: Option<DeferredReason> = if obs.external_power {
@@ -1755,17 +1818,29 @@ pub fn engine_step(
             } else if temp_ok && elapsed_ok {
                 next.heat_start_s = .None
                 next.heat_protect_active = false
-                if soc < limit {
+                let priority_control = next.manual_pause
+                    || next.topup_active
+                    || next.manual_discharge_target.is_some()
+                    || (cfg.automatic_discharge && !next.auto_discharge_suppressed)
+                    || cfg.sailing_enabled
+                if priority_control {
+                    // Let manual and automatic charging controls decide the
+                    // exact post-cooldown intent instead of forcing Charging
+                    // over a user's Pause or an active top-up/discharge/sailing
+                    // request.
+                    handled = false
+                } else if soc < limit {
                     desired_mode = ChargeModeState.Charging
                     intent = .Some(ChargeIntent.Charge { target: limit })
+                    handled = true
                 } else {
                     desired_mode = ChargeModeState.Pause
                     intent = .Some(ChargeIntent.Hold {
                         target: .None,
                         sailing_lower: .None,
                     })
+                    handled = true
                 }
-                handled = true
             } else {
                 desired_mode = ChargeModeState.HeatProtect
                 next.heat_protect_active = true
