@@ -951,13 +951,7 @@ priv fn pro_iops_temp_cycles() -> (Option<i64>, Option<i64>) needs { PowerSource
         return (.None, .None)
     }
     let temp: Option<i64> = match read_number(desc, c"Temperature") {
-        .Some(celsius) => {
-            if celsius >= -40i64 && celsius <= 100i64 {
-                .Some(celsius * 100i64)
-            } else {
-                .None
-            }
-        },
+        .Some(celsius) => clot_pro.normalize_iops_temp_centi_c(celsius),
         .None => .None,
     }
     let cycles: Option<i64> = match read_number(desc, c"CycleCount") {
@@ -977,13 +971,7 @@ priv fn pro_pack_temperature_centi() -> Option<i64> needs { PopSys, PowerSources
     let .Some(pack) = pro_pack_service() else { return .None }
     defer pro_release_service(pack)
     match pro_registry_dict_integer(pack, c"BatteryData", c"Temperature") {
-        .Some(raw) => {
-            if raw >= -4000i64 && raw <= 10000i64 {
-                .Some(raw)
-            } else {
-                .None
-            }
-        },
+        .Some(raw) => clot_pro.normalize_pack_temp_centi_c(raw),
         .None => .None,
     }
 }
@@ -1095,13 +1083,7 @@ priv fn pro_read_telemetry(reading: BatteryReading, stale: bool) -> ProTelemetry
     let temp_final: Option<i64> = match temp_centi {
         .Some(value) => .Some(value),
         .None => match pro_registry_integer(service, c"Temperature") {
-            .Some(raw) => {
-                if raw >= -4000i64 && raw <= 10000i64 {
-                    .Some(raw)
-                } else {
-                    .None
-                }
-            },
+            .Some(raw) => clot_pro.normalize_root_smart_battery_temp_centi_c(raw),
             .None => .None,
         },
     }

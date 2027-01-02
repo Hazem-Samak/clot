@@ -2628,3 +2628,84 @@ test "everyday alerts prioritize high temperature over limit on one observation"
     assert !both.state.high_temp_armed
     assert !both.state.limit_armed
 }
+
+test "battery temperature source normalizers and priority" {
+    // IOPS Temperature is whole degrees Celsius.
+    assert normalize_iops_temp_centi_c(-40i64) == .Some(-4000i64)
+    assert normalize_iops_temp_centi_c(0i64) == .Some(0i64)
+    assert normalize_iops_temp_centi_c(100i64) == .Some(10000i64)
+    assert normalize_iops_temp_centi_c(-41i64).is_none()
+    assert normalize_iops_temp_centi_c(101i64).is_none()
+
+    // AppleSmartBatteryPack BatteryData Temperature is centi-Celsius.
+    assert normalize_pack_temp_centi_c(800i64) == .Some(800i64)
+    assert normalize_pack_temp_centi_c(2239i64) == .Some(2239i64)
+    assert normalize_pack_temp_centi_c(4005i64) == .Some(4005i64)
+    assert normalize_pack_temp_centi_c(-4000i64) == .Some(-4000i64)
+    assert normalize_pack_temp_centi_c(10000i64) == .Some(10000i64)
+    assert normalize_pack_temp_centi_c(-4001i64).is_none()
+    assert normalize_pack_temp_centi_c(10001i64).is_none()
+
+    // AppleSmartBattery root Temperature is SmartBattery deci-Kelvin.
+    assert normalize_root_smart_battery_temp_centi_c(2957i64) == .Some(2255i64)
+    assert normalize_root_smart_battery_temp_centi_c(3023i64) == .Some(2915i64)
+    assert normalize_root_smart_battery_temp_centi_c(3061i64) == .Some(3295i64)
+    assert normalize_root_smart_battery_temp_centi_c(3132i64) == .Some(4005i64)
+    assert normalize_root_smart_battery_temp_centi_c(2332i64) == .Some(-3995i64)
+    assert normalize_root_smart_battery_temp_centi_c(3731i64) == .Some(9995i64)
+    assert normalize_root_smart_battery_temp_centi_c(0i64).is_none()
+    assert normalize_root_smart_battery_temp_centi_c(2331i64).is_none()
+    assert normalize_root_smart_battery_temp_centi_c(3732i64).is_none()
+    assert normalize_root_smart_battery_temp_centi_c(4005i64).is_none()
+
+    // First valid source in priority order wins.
+    assert resolve_battery_temp_centi_c(.Some(40i64), .Some(4005i64), .Some(3132i64))
+        == .Some(4000i64)
+    assert resolve_battery_temp_centi_c(.Some(101i64), .Some(4005i64), .Some(3132i64))
+        == .Some(4005i64)
+    assert resolve_battery_temp_centi_c(.Some(101i64), .Some(10001i64), .Some(3132i64))
+        == .Some(4005i64)
+    assert resolve_battery_temp_centi_c(.None, .Some(2239i64), .Some(3132i64))
+        == .Some(2239i64)
+    assert resolve_battery_temp_centi_c(.None, .None, .Some(3132i64))
+        == .Some(4005i64)
+    assert resolve_battery_temp_centi_c(.Some(101i64), .Some(10001i64), .Some(4005i64))
+        .is_none()
+    assert resolve_battery_temp_centi_c(.None, .None, .None).is_none()
+}
+
+test "high temperature alert uses root deci-Kelvin normalization" {
+    let .Some(baseline_centi) = normalize_root_smart_battery_temp_centi_c(2982i64) else {
+        assert false
+        return
+    }
+    assert baseline_centi == 2505i64
+    let input = pro_test_everyday(60i32, true, true, false, baseline_centi.to_i32(), 80u8)
+    let baseline = evaluate_everyday_alerts(everyday_alert_default(), input)
+    assert baseline.payload.kind == ProNotificationKind.None
+    assert baseline.state.high_temp_armed
+
+    let .Some(hot_centi) = normalize_root_smart_battery_temp_centi_c(3132i64) else {
+        assert false
+        return
+    }
+    assert hot_centi == 4005i64
+    input.temp_centi_c = hot_centi.to_i32()
+    let fired = evaluate_everyday_alerts(baseline.state, input)
+    assert fired.payload.kind == ProNotificationKind.HighTempWarning
+    assert fired.payload.body.contains("40.0°C")
+    assert !fired.state.high_temp_armed
+
+    let .Some(cool_centi) = normalize_root_smart_battery_temp_centi_c(3080i64) else {
+        assert false
+        return
+    }
+    assert cool_centi == 3485i64
+    input.temp_centi_c = cool_centi.to_i32()
+    let rearmed = evaluate_everyday_alerts(fired.state, input)
+    assert rearmed.payload.kind == ProNotificationKind.None
+    assert rearmed.state.high_temp_armed
+    input.temp_centi_c = hot_centi.to_i32()
+    let again = evaluate_everyday_alerts(rearmed.state, input)
+    assert again.payload.kind == ProNotificationKind.HighTempWarning
+}

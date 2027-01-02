@@ -766,6 +766,74 @@ pub fn evaluate_everyday_alerts(
 }
 
 // ---------------------------------------------------------------------------
+// Source-specific battery temperature normalization.
+// Each Apple battery temperature source has its own fixed encoding:
+// IOPowerSources "Temperature" is whole degrees Celsius, AppleSmartBatteryPack
+// BatteryData "Temperature" is hundredths of a degree Celsius, and the
+// AppleSmartBattery root "Temperature" is SmartBattery deci-Kelvin (0.1 K).
+// ---------------------------------------------------------------------------
+
+pub const PRO_TEMP_MIN_CENTI_C: i64 = -4000i64
+pub const PRO_TEMP_MAX_CENTI_C: i64 = 10000i64
+pub const PRO_ROOT_TEMP_MIN_DECI_K: i64 = 2332i64
+pub const PRO_ROOT_TEMP_MAX_DECI_K: i64 = 3731i64
+
+/// IOPS `Temperature` is a signed integer in whole degrees Celsius
+/// (-40..=100 °C). Returns hundredths of a degree Celsius.
+pub fn normalize_iops_temp_centi_c(raw_c: i64) -> Option<i64> {
+    if raw_c < -40i64 || raw_c > 100i64 {
+        return .None
+    }
+    .Some(raw_c * 100i64)
+}
+
+/// `AppleSmartBatteryPack` `BatteryData.Temperature` is already hundredths of
+/// a degree Celsius (-4000..=10000).
+pub fn normalize_pack_temp_centi_c(raw_centi_c: i64) -> Option<i64> {
+    if raw_centi_c < PRO_TEMP_MIN_CENTI_C || raw_centi_c > PRO_TEMP_MAX_CENTI_C {
+        return .None
+    }
+    .Some(raw_centi_c)
+}
+
+/// `AppleSmartBattery` root `Temperature` is SmartBattery deci-Kelvin (0.1 K).
+/// Valid raw range 2332..=3731 maps to -3995..=9995 centi-°C via
+/// `raw * 10 - 27315`.
+pub fn normalize_root_smart_battery_temp_centi_c(raw_deci_k: i64) -> Option<i64> {
+    if raw_deci_k < PRO_ROOT_TEMP_MIN_DECI_K || raw_deci_k > PRO_ROOT_TEMP_MAX_DECI_K {
+        return .None
+    }
+    .Some(raw_deci_k * 10i64 - 27315i64)
+}
+
+/// Resolves battery temperature in hundredths of a degree Celsius from the
+/// first valid source in priority order: IOPS, pack, then root deci-Kelvin.
+pub fn resolve_battery_temp_centi_c(
+    iops_c: Option<i64>,
+    pack_centi_c: Option<i64>,
+    root_deci_k: Option<i64>,
+) -> Option<i64> {
+    match iops_c {
+        .Some(raw) => match normalize_iops_temp_centi_c(raw) {
+            .Some(value) => return .Some(value),
+            .None => {},
+        },
+        .None => {},
+    }
+    match pack_centi_c {
+        .Some(raw) => match normalize_pack_temp_centi_c(raw) {
+            .Some(value) => return .Some(value),
+            .None => {},
+        },
+        .None => {},
+    }
+    match root_deci_k {
+        .Some(raw) => normalize_root_smart_battery_temp_centi_c(raw),
+        .None => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Telemetry detail validation (rated adapter watts, capacity mAh, hardware %).
 // Pure and fail-closed; callers supply fresh observations. The approximate
 // hardware percentage is read-only display data: it is never persisted to

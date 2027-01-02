@@ -255,9 +255,10 @@ Clot reads battery temperature read-only from the single internal battery in
 2. When IOPS omits or invalidates that key, a matching
    `AppleSmartBatteryPack` service's `BatteryData.Temperature` integer in
    hundredths of a degree Celsius within −4000…10000.
-3. When both are absent, the `AppleSmartBattery` root `Temperature` integer
-   within the same hundredths-of-a-degree range; the service must report
-   `BatteryInstalled = true`.
+3. When both are absent, the `AppleSmartBattery` root `Temperature` integer in
+   SmartBattery deci-Kelvin (0.1 K) within 2332…3731, converted with
+   `raw * 10 − 27315` to hundredths of a degree Celsius (−3995…9995); the
+   service must report `BatteryInstalled = true`.
 
 Missing, non-integer, wrong-type or out-of-range values leave a dash, and a
 stale reading also leaves a dash. Earlier unprivileged observations on

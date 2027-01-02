@@ -4745,6 +4745,111 @@ test "R3 B3 low SOC heat protect exit never notifies cleared" {
     assert runtime_take_notification(mut state).is_none()
 }
 
+test "root deci-Kelvin temperature drives Pro heat protect hold and release" {
+    let settings = clot_pro.pro_settings_default()
+    assert settings.heat_protect_enabled
+    assert settings.heat_max_temp_c == 35u8
+    settings.heat_hysteresis_s = 60u64
+    settings.charge_limit = 80u8
+    let state = test_runtime_pro(settings)
+
+    let .Some(baseline_centi) = clot_pro.normalize_root_smart_battery_temp_centi_c(2982i64) else {
+        assert false
+        return
+    }
+    assert baseline_centi == 2505i64
+    let cool_before = test_charging_obs(100u64, 70u8)
+    cool_before.temp_centi_c = .Some(baseline_centi)
+    let _ = runtime_step(mut state, cool_before, test_clock(100u64, 0u8, 0u16))
+    assert state.last_mode == clot_engine.ChargeModeState.Charging
+
+    let .Some(hot_centi) = clot_pro.normalize_root_smart_battery_temp_centi_c(3132i64) else {
+        assert false
+        return
+    }
+    assert hot_centi == 4005i64
+    let hot = test_charging_obs(110u64, 70u8)
+    hot.temp_centi_c = .Some(hot_centi)
+    let hot_step = runtime_step(mut state, hot, test_clock(110u64, 0u8, 0u16))
+    assert state.last_mode == clot_engine.ChargeModeState.HeatProtect
+    assert state.engine.heat_start_s == .Some(110u64)
+    let .Some(hold_write) = hot_step.pending else { assert false; return }
+    assert hold_write.intent == clot_engine.ChargeIntent.Hold {
+        target: .None,
+        sailing_lower: .None,
+    }
+    assert runtime_after_write(mut state, hold_write, 0i32).ok
+
+    let .Some(warm_centi) = clot_pro.normalize_root_smart_battery_temp_centi_c(3062i64) else {
+        assert false
+        return
+    }
+    assert warm_centi == 3305i64
+    let cooling = test_charging_obs(150u64, 70u8)
+    cooling.temp_centi_c = .Some(warm_centi)
+    let _ = runtime_step(mut state, cooling, test_clock(150u64, 0u8, 0u16))
+    assert state.last_mode == clot_engine.ChargeModeState.HeatProtect
+    assert state.engine.heat_start_s == .Some(110u64)
+
+    let cooled = test_charging_obs(170u64, 70u8)
+    cooled.temp_centi_c = .Some(warm_centi)
+    let cooled_step = runtime_step(mut state, cooled, test_clock(170u64, 0u8, 0u16))
+    assert state.last_mode != clot_engine.ChargeModeState.HeatProtect
+    assert state.engine.heat_start_s.is_none()
+    let .Some(resumed_write) = cooled_step.pending else { assert false; return }
+    assert resumed_write.intent == clot_engine.ChargeIntent.Charge { target: 80u8 }
+    assert runtime_after_write(mut state, resumed_write, 0i32).ok
+    assert state.last_write_ok
+}
+
+test "Basic everyday high temperature alert fires for root deci-Kelvin 40.05 C" {
+    let settings = clot_pro.pro_settings_default()
+    settings.notifications_enabled = true
+    settings.notify_mask = clot_pro.PRO_NOTIFY_MASK_ALL
+    settings.heat_protect_enabled = true
+    settings.heat_max_temp_c = 35u8
+    settings.heat_hysteresis_s = 60u64
+    settings.charge_limit = 80u8
+    assert settings.high_temp_alert_c == 38u8
+    let state = test_runtime_basic(settings)
+
+    let .Some(baseline_centi) = clot_pro.normalize_root_smart_battery_temp_centi_c(2982i64) else {
+        assert false
+        return
+    }
+    assert baseline_centi == 2505i64
+    let cool = test_charging_obs(100u64, 70u8)
+    cool.temp_centi_c = .Some(baseline_centi)
+    let _ = runtime_step(mut state, cool, test_clock(100u64, 0u8, 0u16))
+    runtime_evaluate_notification_with_reading(
+        mut state, 70i32, baseline_centi.to_i32(), true, true, false)
+    assert runtime_take_notification(mut state).is_none()
+
+    let .Some(hot_centi) = clot_pro.normalize_root_smart_battery_temp_centi_c(3132i64) else {
+        assert false
+        return
+    }
+    assert hot_centi == 4005i64
+    let hot = test_charging_obs(110u64, 70u8)
+    hot.temp_centi_c = .Some(hot_centi)
+    let _ = runtime_step(mut state, hot, test_clock(110u64, 0u8, 0u16))
+    assert state.last_mode == clot_engine.ChargeModeState.HeatProtect
+    runtime_evaluate_notification_with_reading(
+        mut state, 70i32, hot_centi.to_i32(), true, true, false)
+    let alert = match runtime_take_notification(mut state) {
+        .Some(payload) => payload,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert alert.kind == clot_pro.ProNotificationKind.HighTempWarning
+    assert alert.identifier == "clot.notify.high_temp"
+    assert alert.title == "High Battery Temperature"
+    assert alert.body.contains("40.0°C")
+    assert !alert.body.contains("Charging is paused")
+}
+
 test "R3 B3 heat protect exit after hysteresis notifies cleared" {
     let settings = clot_pro.pro_settings_default()
     settings.notifications_enabled = true
