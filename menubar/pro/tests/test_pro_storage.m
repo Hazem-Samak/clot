@@ -65,6 +65,7 @@ static int g_pause_stage_ready_fd = -1;
 static int g_pause_stage_go_fd = -1;
 static int g_control_token_fd = -1;
 static char g_plant_discharge_marker_path[PATH_MAX];
+static char g_plant_rollback_marker_path[PATH_MAX];
 
 static void multi_stage_lock_hook(int32_t stage) {
     if (stage == 5 && g_control_token_fd >= 0) {
@@ -74,6 +75,17 @@ static void multi_stage_lock_hook(int32_t stage) {
     }
     if (stage == 5 && g_plant_discharge_marker_path[0] != '\0') {
         int fd = open(g_plant_discharge_marker_path,
+                      O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (fd >= 0) {
+            (void)fchmod(fd, 0600);
+            (void)fsync(fd);
+            (void)close(fd);
+        }
+    }
+    if (stage == 6 && g_plant_rollback_marker_path[0] != '\0') {
+        // Plant an unexpected valid marker under .storage.lock right before
+        // rollback recreation attempts its exclusive create.
+        int fd = open(g_plant_rollback_marker_path,
                       O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
         if (fd >= 0) {
             (void)fchmod(fd, 0600);
@@ -3685,45 +3697,240 @@ static void test_sync_observed_dir_fstat_failure_preserves_retry(const char *roo
           "marker absent after recovered clear");
 }
 
-static void test_restored_marker_record_fstat_failure_returns_rollback_lost(
-    const char *root) {
+static void test_repeated_acknowledgment_after_rollback_loss(const char *root) {
     char app[PATH_MAX];
-    CHECK(join_path(app, sizeof(app), root, "restorerecordfstat"),
-          "join restorerecordfstat");
+    CHECK(join_path(app, sizeof(app), root, "rollbacklostrepeat"),
+          "join rollbacklostrepeat");
+    clot_pro_storage_set_test_dir(app);
+    CHECK(clot_pro_recovery_mark() == 0, "repeat rollback lost seeds M1 marker");
+    CHECK(clot_pro_recovery_state() == 1, "repeat rollback lost observes M1");
+    char marker[PATH_MAX];
+    CHECK(join_path(marker, sizeof(marker), app, "recovery.pending"),
+          "join repeat rollback lost marker");
+
+    // First acknowledgment loses the marker: unlink succeeds, the post-unlink
+    // parent fsync fails and rollback recreation fails -> ROLLBACK_LOST (-12).
+    clot_pro_storage_set_test_fail_dir_fsync(1);
+    clot_pro_storage_set_test_fail_restore_create(1);
+    int32_t clear_rc = clot_pro_recovery_clear();
+    clot_pro_storage_set_test_fail_dir_fsync(0);
+    clot_pro_storage_set_test_fail_restore_create(0);
+    CHECK(clear_rc == CLOT_PRO_STORAGE_ERR_ROLLBACK_LOST,
+          "first rollback lost acknowledgment returns -12");
+    CHECK(clot_pro_recovery_is_pending() == 0,
+          "first rollback loss leaves marker absent");
+
+    // A second acknowledgment before any republication must never treat the
+    // locally lost marker as absent: it must keep reporting ROLLBACK_LOST -12.
+    int32_t repeat_rc = clot_pro_recovery_clear();
+    CHECK(repeat_rc == CLOT_PRO_STORAGE_ERR_ROLLBACK_LOST,
+          "second acknowledgment after rollback loss still returns -12");
+    CHECK(repeat_rc != 0,
+          "second acknowledgment never clears on ENOENT after rollback loss");
+    struct stat gone;
+    CHECK(stat(marker, &gone) != 0 && errno == ENOENT,
+          "second acknowledgment never recreates the lost marker");
+
+    // Immediate republication through recovery_mark() restores the marker and
+    // clears the local rollback-loss latch.
+    CHECK(clot_pro_recovery_mark() == 0,
+          "immediate republication restores marker after -12");
+    CHECK(clot_pro_recovery_is_pending() == 1,
+          "republication restores recovery.pending on disk");
+
+    int result[2];
+    CHECK(pipe(result) == 0, "create repeat rollback child pipe");
+    pid_t pid = fork();
+    CHECK(pid >= 0, "fork repeat rollback restart process");
+    if (pid == 0) {
+        (void)close(result[0]);
+        clot_pro_storage_set_test_dir(app);
+        int32_t child_outcome[2] = { clot_pro_recovery_state(), -1 };
+        ssize_t wrote = write(result[1], child_outcome, sizeof(child_outcome));
+        (void)wrote;
+        (void)close(result[1]);
+        _exit(0);
+    }
+    (void)close(result[1]);
+    int32_t outcome[2] = { -1, -1 };
+    ssize_t got = read(result[0], outcome, sizeof(outcome));
+    (void)got;
+    (void)close(result[0]);
+    int status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
+          WEXITSTATUS(status) == 0,
+          "repeat rollback restart process exited cleanly");
+    CHECK(outcome[0] == 1,
+          "restarted process observes restored marker after repeated -12");
+
+    CHECK(clot_pro_recovery_clear() == 0,
+          "deliberate clear succeeds after republication");
+    CHECK(clot_pro_recovery_is_pending() == 0,
+          "republicated marker absent after deliberate clear");
+}
+
+static void test_rollback_eexist_sync_failure_pending_target(const char *root) {
+    char app[PATH_MAX];
+    CHECK(join_path(app, sizeof(app), root, "rollbackeexist"),
+          "join rollbackeexist");
+    clot_pro_storage_set_test_dir(app);
+    CHECK(clot_pro_recovery_mark() == 0, "EEXIST test seeds M1 marker");
+    CHECK(clot_pro_recovery_state() == 1, "EEXIST test observes M1");
+    char marker[PATH_MAX];
+    CHECK(join_path(marker, sizeof(marker), app, "recovery.pending"),
+          "join EEXIST test marker");
+
+    // Plant a valid unexpected replacement marker M2 under .storage.lock right
+    // before rollback recreation attempts its exclusive create.
+    strncpy(g_plant_rollback_marker_path, marker,
+            sizeof(g_plant_rollback_marker_path) - 1u);
+    g_plant_rollback_marker_path[sizeof(g_plant_rollback_marker_path) - 1u] = '\0';
+    clot_pro_storage_set_test_lock_hook(multi_stage_lock_hook);
+    clot_pro_storage_set_test_fail_dir_fsync(-1);
+    int32_t clear_rc = clot_pro_recovery_clear();
+    clot_pro_storage_set_test_fail_dir_fsync(0);
+    clot_pro_storage_set_test_lock_hook(NULL);
+    g_plant_rollback_marker_path[0] = '\0';
+    CHECK(clear_rc == CLOT_PRO_STORAGE_ERR_UNSYNCED,
+          "EEXIST rollback with failed dir fsync returns UNSYNCED (-11)");
+    struct stat m2;
+    CHECK(stat(marker, &m2) == 0, "planted M2 exists after -11");
+
+    // The pending sync target (M2) keeps the durability retry armed even while
+    // M2 does not match the recorded acknowledgment identity (M1).
+    clot_pro_storage_set_test_fail_dir_fsync(-1);
+    CHECK(clot_pro_recovery_sync_observed() == CLOT_PRO_STORAGE_ERR_UNSYNCED,
+          "sync_observed retries pending M2 target while fsync fails");
+    clot_pro_storage_set_test_fail_dir_fsync(0);
+    CHECK(clot_pro_recovery_sync_observed() == 0,
+          "sync_observed durably syncs pending M2 target after recovery");
+
+    // Syncing M2 must not adopt it into the acknowledgment observation: the
+    // first clear still refuses with -30 and preserves M2's exact identity.
+    CHECK(clot_pro_recovery_clear() == CLOT_PRO_STORAGE_ERR_CONFLICT,
+          "first clear after pending M2 sync refuses with -30");
+    struct stat after_refusal;
+    CHECK(stat(marker, &after_refusal) == 0 &&
+          after_refusal.st_dev == m2.st_dev &&
+          after_refusal.st_ino == m2.st_ino,
+          "M2 identity preserved after first clear refusal");
+    CHECK(clot_pro_recovery_clear() == 0,
+          "second deliberate clear removes M2");
+    CHECK(clot_pro_recovery_is_pending() == 0,
+          "M2 absent after second deliberate clear");
+}
+
+static void test_restored_marker_record_fstat_failure_unsynced_retry(
+    const char *root) {
+    // Subcase A: another process acknowledges the unrecorded restored marker
+    // before the retry. The retry must return 0 without recreating it.
+    char app[PATH_MAX];
+    CHECK(join_path(app, sizeof(app), root, "restorerecordack"),
+          "join restorerecordack");
     clot_pro_storage_set_test_dir(app);
     int32_t provisional = -1;
     CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_ORDINARY, &provisional) == 0,
-          "record fstat transaction begins");
+          "record ack fstat transaction begins");
     char marker[PATH_MAX];
     CHECK(join_path(marker, sizeof(marker), app, "recovery.pending"),
-          "join record fstat marker");
+          "join record ack marker");
 
-    // Rollback recreation creates a marker but cannot record its observed
-    // identity because the directory identity fstat fails. The caller must
-    // get ROLLBACK_LOST (-12), never RESTORED (-10) or UNSYNCED (-11).
+    // Rollback recreation creates the marker but observed-identity recording
+    // fails because directory identity fstat fails. The marker exists on disk,
+    // so callers must receive UNSYNCED (-11), never ROLLBACK_LOST (-12).
     clot_pro_storage_set_test_fail_dir_fsync(1);
     clot_pro_storage_set_test_fail_dir_fstat(1);
     int32_t end_rc = clot_pro_recovery_end_tx(1, 0);
     clot_pro_storage_set_test_fail_dir_fsync(0);
     clot_pro_storage_set_test_fail_dir_fstat(0);
-    CHECK(end_rc == CLOT_PRO_STORAGE_ERR_ROLLBACK_LOST,
-          "restored marker without recorded identity returns -12");
-    CHECK(end_rc != CLOT_PRO_STORAGE_ERR_RESTORED &&
-          end_rc != CLOT_PRO_STORAGE_ERR_UNSYNCED,
-          "unrecorded restored marker never reports -10 or -11");
+    CHECK(end_rc == CLOT_PRO_STORAGE_ERR_UNSYNCED,
+          "restored marker without recorded identity returns -11");
+    CHECK(end_rc != CLOT_PRO_STORAGE_ERR_ROLLBACK_LOST,
+          "unrecorded restored marker never conflates with rollback loss");
     CHECK(clot_pro_recovery_is_pending() == 1,
           "unrecorded restored marker remains on disk");
 
-    // The failed transaction cleared the observation, so the next deliberate
-    // clear records the valid current marker and refuses with -30 first.
-    CHECK(clot_pro_recovery_clear() == CLOT_PRO_STORAGE_ERR_CONFLICT,
-          "clear after -12 observes unrecorded restored marker with -30");
-    CHECK(clot_pro_recovery_is_pending() == 1,
-          "restored marker preserved after observation conflict");
-    CHECK(clot_pro_recovery_clear() == 0,
-          "second deliberate clear removes restored marker");
+    int result[2];
+    CHECK(pipe(result) == 0, "create record ack child pipe");
+    pid_t pid = fork();
+    CHECK(pid >= 0, "fork record ack process B");
+    if (pid == 0) {
+        (void)close(result[0]);
+        clot_pro_storage_set_test_dir(app);
+        int32_t observed = clot_pro_recovery_state();
+        int32_t child_clear = (observed == 1) ? clot_pro_recovery_clear() : -99;
+        int32_t outcome[2] = { observed, child_clear };
+        ssize_t wrote = write(result[1], outcome, sizeof(outcome));
+        (void)wrote;
+        (void)close(result[1]);
+        _exit(0);
+    }
+    (void)close(result[1]);
+    int32_t outcome[2] = { -1, -1 };
+    ssize_t got = read(result[0], outcome, sizeof(outcome));
+    (void)got;
+    (void)close(result[0]);
+    int status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
+          WEXITSTATUS(status) == 0,
+          "record ack process B exited cleanly");
+    CHECK(outcome[0] == 1 && outcome[1] == 0,
+          "process B observes and acknowledges unrecorded restored marker");
     CHECK(clot_pro_recovery_is_pending() == 0,
-          "restored marker absent after deliberate clear");
+          "unrecorded restored marker absent after process B acknowledgment");
+
+    CHECK(clot_pro_recovery_sync_observed() == 0,
+          "sync_observed is no-op when unrecorded marker acknowledged");
+    CHECK(clot_pro_recovery_is_pending() == 0,
+          "sync_observed never recreates acknowledged unrecorded marker");
+
+    // Subcase B: the marker stays on disk. The retry verifies file+dir sync
+    // and returns 0 while keeping the marker un-adopted (clear -30 then 0).
+    char keep[PATH_MAX];
+    CHECK(join_path(keep, sizeof(keep), root, "restorerecordkeep"),
+          "join restorerecordkeep");
+    clot_pro_storage_set_test_dir(keep);
+    provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_ORDINARY, &provisional) == 0,
+          "record keep transaction begins");
+    char keep_marker[PATH_MAX];
+    CHECK(join_path(keep_marker, sizeof(keep_marker), keep, "recovery.pending"),
+          "join record keep marker");
+    clot_pro_storage_set_test_fail_dir_fsync(1);
+    clot_pro_storage_set_test_fail_dir_fstat(1);
+    end_rc = clot_pro_recovery_end_tx(1, 0);
+    clot_pro_storage_set_test_fail_dir_fsync(0);
+    clot_pro_storage_set_test_fail_dir_fstat(0);
+    CHECK(end_rc == CLOT_PRO_STORAGE_ERR_UNSYNCED,
+          "kept unrecorded restored marker returns -11");
+    CHECK(clot_pro_recovery_is_pending() == 1,
+          "kept unrecorded restored marker remains on disk");
+    CHECK(clot_pro_recovery_sync_observed() == 0,
+          "sync_observed verifies file and dir sync for kept marker");
+    CHECK(clot_pro_recovery_is_pending() == 1,
+          "kept marker still present after sync_observed");
+    CHECK(clot_pro_recovery_clear() == CLOT_PRO_STORAGE_ERR_CONFLICT,
+          "kept unrecorded marker stays un-adopted after sync (-30)");
+    CHECK(clot_pro_recovery_is_pending() == 1,
+          "kept unrecorded marker preserved after -30");
+    CHECK(clot_pro_recovery_clear() == 0,
+          "second deliberate clear removes kept unrecorded marker");
+    CHECK(clot_pro_recovery_is_pending() == 0,
+          "kept unrecorded marker absent after deliberate clear");
+
+    // Existing-marker mark validation must also require both file and directory
+    // fsync before reporting success.
+    char mark_app[PATH_MAX];
+    CHECK(join_path(mark_app, sizeof(mark_app), root, "existingmarksync"),
+          "join existingmarksync");
+    clot_pro_storage_set_test_dir(mark_app);
+    CHECK(clot_pro_recovery_mark() == 0, "existing mark seeds marker");
+    clot_pro_storage_set_test_fail_dir_fsync(-1);
+    CHECK(clot_pro_recovery_mark() < 0,
+          "existing-marker mark fails without directory fsync");
+    clot_pro_storage_set_test_fail_dir_fsync(0);
+    CHECK(clot_pro_recovery_mark() == 0,
+          "existing-marker mark succeeds after dir fsync recovers");
 }
 
 int main(void) {
@@ -3766,8 +3973,10 @@ int main(void) {
         test_fsync_rollback_restored_code_and_mark_preserves_identity(root);
         test_recovery_restored_marker_durability_sync(root);
         test_acknowledgment_rollback_lost_rearms_publication(root);
+        test_repeated_acknowledgment_after_rollback_loss(root);
+        test_rollback_eexist_sync_failure_pending_target(root);
         test_sync_observed_dir_fstat_failure_preserves_retry(root);
-        test_restored_marker_record_fstat_failure_returns_rollback_lost(root);
+        test_restored_marker_record_fstat_failure_unsynced_retry(root);
         test_malformed_discharge_marker_adopt_fails_closed(root);
         test_storage_lock_hardening(root);
         test_history_existing_concurrent_race(root);

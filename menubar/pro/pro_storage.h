@@ -52,16 +52,19 @@
 // both the file fsync and parent-directory fsync were verified. Callers must
 // treat the marker as durably persisted rather than missing.
 #define CLOT_PRO_STORAGE_ERR_RESTORED (-10)
-// A marker was recreated and recorded on disk after a failed post-unlink
-// parent fsync, but the restored marker's file fsync or parent-directory
-// fsync did not verify, so durability is not yet established. Callers must
-// retry durability synchronization through clot_pro_recovery_sync_observed()
-// (never by calling clot_pro_recovery_mark()).
+// A marker was recreated or already present on disk after a failed post-unlink
+// parent fsync, but its file fsync or parent-directory fsync did not verify, so
+// durability is not yet established. Callers must retry durability
+// synchronization through clot_pro_recovery_sync_observed() (never by calling
+// clot_pro_recovery_mark()).
 #define CLOT_PRO_STORAGE_ERR_UNSYNCED (-11)
 // A recovery marker was unlinked, the post-unlink parent-directory fsync
 // failed, and rollback recreation also failed, so the marker is missing on
-// disk. Callers must re-arm publication through clot_pro_recovery_mark()
-// while keeping recovery suspension latched until the marker is restored.
+// disk (or a subsequent clear still observes that unrepaired local rollback
+// loss while the marker is absent). Callers must re-arm publication through
+// clot_pro_recovery_mark() while keeping recovery suspension latched until the
+// marker is restored. An absent marker never satisfies acknowledgment while
+// local rollback loss is unrepaired.
 #define CLOT_PRO_STORAGE_ERR_ROLLBACK_LOST (-12)
 
 // Detailed read classifications (the popover uses the same numbering).
@@ -212,30 +215,40 @@ int32_t clot_pro_recovery_mark(void);
 // clot_pro_recovery_sync_observed(); if rollback recreation fails after a
 // successful unlink and failed post-unlink fsync, the marker is missing and
 // CLOT_PRO_STORAGE_ERR_ROLLBACK_LOST (-12) is returned so the caller re-arms
-// publication through clot_pro_recovery_mark(). Missing app folder/marker
-// returns 0 idempotently; any unsafe or invalid entry returns <0 and is left
-// untouched.
+// publication through clot_pro_recovery_mark(). While unrepaired local
+// rollback loss is latched for this process and app directory, any subsequent
+// clear that finds the marker missing (preliminary or under-lock ENOENT) also
+// returns CLOT_PRO_STORAGE_ERR_ROLLBACK_LOST (-12), never 0, so a repeated
+// acknowledgment cannot clear suspension before republication succeeds.
+// Existing-marker mark/clear durability paths require both the marker's file
+// fsync and the parent-directory fsync to verify. Missing app folder/marker
+// returns 0 idempotently (unless local rollback loss is latched); any unsafe
+// or invalid entry returns <0 and is left untouched.
 int32_t clot_pro_recovery_clear(void);
 
-// Retry durability synchronization for a recovery.pending marker this process
-// previously observed but whose file fsync or parent-directory fsync did not
-// verify (for example a restored marker returned as
-// CLOT_PRO_STORAGE_ERR_UNSYNCED). Never creates the app directory or the
-// marker and never adopts a replacement marker identity. Opens the hardened
-// app directory without creating anything; if the app folder or recorded
-// observation is missing it clears any stale observation and returns 0. A
-// lock-free preliminary fstatat then returns 0 without touching any lock when
-// the marker is already gone (acknowledged by another process) or when a
-// different marker identity is present (leaving the recorded observation
-// untouched). Otherwise it follows the universal lock order
-// .discharge.lock (LOCK_NB) -> .control.lock (LOCK_NB) -> .storage.lock
-// (LOCK_EX), skipping locks already owned by this process (returning -31/-30
-// on EWOULDBLOCK), re-opens and validates recovery.pending under the storage
-// lock, and requires the same marker identity before syncing. Returns 0 when
-// the marker is absent, already different from the recorded observation, or
-// verified durable; returns CLOT_PRO_STORAGE_ERR_UNSYNCED (-11) when the file
-// or directory fsync still fails; returns another negative code on lookup,
-// lock, or validation failure.
+// Retry durability synchronization for a recovery.pending marker whose file
+// fsync or parent-directory fsync did not verify (for example a restored marker
+// returned as CLOT_PRO_STORAGE_ERR_UNSYNCED, including a rollback-restored
+// marker created while observed-identity recording failed). Tracks a dedicated
+// durability target separate from the recorded acknowledgment identity so a
+// verified-sync pass never adopts a replacement marker. Never creates the app
+// directory or the marker. Opens the hardened app directory without creating
+// anything; if the app folder is missing it clears stale sync/observation
+// state and returns 0. When neither a pending sync target nor a recorded
+// observation matches this process and directory, returns 0 without touching
+// locks. A lock-free preliminary fstatat then returns 0 without touching any
+// lock when the marker is already gone (acknowledged by another process) or
+// when a different marker identity is present (clearing only the pending sync
+// target and leaving the recorded observation untouched). Otherwise it follows
+// the universal lock order .discharge.lock (LOCK_NB) -> .control.lock
+// (LOCK_NB) -> .storage.lock (LOCK_EX), skipping locks already owned by this
+// process (returning -31/-30 on EWOULDBLOCK), re-opens and validates
+// recovery.pending under the storage lock, and requires the same marker
+// identity before syncing file and directory. Returns 0 when the marker is
+// absent, different from the tracked marker, or verified durable; returns
+// CLOT_PRO_STORAGE_ERR_UNSYNCED (-11) when the file or directory fsync still
+// fails; returns another negative code on lookup (including directory identity
+// fstat), lock, or validation failure.
 int32_t clot_pro_recovery_sync_observed(void);
 
 // Companion restart-surviving SMC discharge-release obligation marker

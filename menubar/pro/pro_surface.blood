@@ -298,6 +298,12 @@ priv fn rt_should_persist_recovery_marker(raw: u64) -> bool {
     })
 }
 
+priv fn rt_can_attempt_recovery_clear(raw: u64) -> bool {
+    std.hot.with_box<clot_runtime.RuntimeState, bool>(raw, |rt| -> bool {
+        clot_runtime.runtime_can_attempt_recovery_clear(rt)
+    })
+}
+
 priv fn rt_note_recovery_marker_persisted(raw: u64) {
     std.hot.with_box_mut<clot_runtime.RuntimeState, ()>(raw, |mut rt| -> () {
         clot_runtime.runtime_note_recovery_marker_persisted(mut rt)
@@ -2017,6 +2023,34 @@ priv fn pro_handle_ui_action(action: i32, a: i32, b: i32, c: i32) needs { PopSys
                 adopted_discharge = true
             }
         }
+        if !rt_can_attempt_recovery_clear(raw) {
+            // Local publication of recovery.pending is still outstanding (for
+            // example after -12 rollback loss). Immediately retry restoring the
+            // marker and never let an absent marker satisfy acknowledgment or
+            // clear suspension before republication succeeds.
+            pro_sync_recovery_marker(raw)
+            if rt_can_attempt_recovery_clear(raw) {
+                PopSys.ui_set_service_feedback(
+                    PRO_FEEDBACK_RECOVERY,
+                    0i32,
+                    c"Recovery marker restored — recheck Battery Settings before resuming",
+                )
+            } else {
+                PopSys.ui_set_service_feedback(
+                    PRO_FEEDBACK_RECOVERY,
+                    0i32,
+                    c"Could not restore recovery marker — charging writes remain paused",
+                )
+            }
+            if adopted_discharge {
+                rt_adopt_discharge_obligation(raw)
+            }
+            let current = read_platform(p_ptr)
+            let telemetry = pro_read_telemetry(current.state.reading, current.state.stale)
+            pro_refresh_status_item(p_ptr)
+            pro_push_ui(raw, telemetry)
+            return
+        }
         let clear_rc = PopSys.recovery_clear()
         if clear_rc != 0i32 {
             if clear_rc == -30i32 {
@@ -2025,14 +2059,29 @@ priv fn pro_handle_ui_action(action: i32, a: i32, b: i32, c: i32) needs { PopSys
                     0i32,
                     c"Newer charging event detected — recheck Battery Settings before resuming",
                 )
+            } else if clear_rc == -12i32 {
+                // Clear unlinked recovery.pending but the post-unlink fsync and
+                // rollback recreation both failed, so the marker is missing on
+                // disk. Re-arm durable publication and immediately retry it in
+                // place while staying suspended (never waiting for the next
+                // tick), reporting whether the marker was durably restored.
+                rt_note_uncertain_write(raw)
+                pro_sync_recovery_marker(raw)
+                if !rt_should_persist_recovery_marker(raw) {
+                    PopSys.ui_set_service_feedback(
+                        PRO_FEEDBACK_RECOVERY,
+                        0i32,
+                        c"Recovery marker could not be cleared and was restored — recheck Battery Settings",
+                    )
+                } else {
+                    PopSys.ui_set_service_feedback(
+                        PRO_FEEDBACK_RECOVERY,
+                        0i32,
+                        c"Could not clear or restore recovery marker — charging writes remain paused",
+                    )
+                }
             } else {
-                if clear_rc == -12i32 {
-                    // Clear unlinked recovery.pending but the post-unlink fsync
-                    // and rollback recreation both failed, so the marker is
-                    // missing on disk. Re-arm durable publication while staying
-                    // suspended so the next sync pass retries recovery_mark().
-                    rt_note_uncertain_write(raw)
-                } else if clear_rc == -11i32 {
+                if clear_rc == -11i32 {
                     // Clear's rollback restored recovery.pending on disk, but
                     // its durability sync failed; arm durability-only sync retry.
                     rt_note_recovery_marker_unsynced(raw)

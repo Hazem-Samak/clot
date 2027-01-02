@@ -113,6 +113,80 @@ static void storage_observed_recovery_clear(void) {
     memset(&g_observed_recovery, 0, sizeof(g_observed_recovery));
 }
 
+static int storage_fstat_dir(int fd, struct stat *status);
+
+// Per-process latch of unrepaired rollback loss (CLOT_PRO_STORAGE_ERR_ROLLBACK_LOST)
+// for the app directory this process last unlinked a recovery marker from. While
+// active, an absent recovery.pending marker must never satisfy acknowledgment:
+// the marker was lost locally and requires recovery_mark() republication first.
+typedef struct {
+    bool active;
+    pid_t owner_pid;
+    dev_t dir_dev;
+    ino_t dir_ino;
+} ClotProRollbackLost;
+static ClotProRollbackLost g_rollback_lost = {0};
+
+static void storage_rollback_lost_clear(void) {
+    memset(&g_rollback_lost, 0, sizeof(g_rollback_lost));
+}
+
+static bool storage_rollback_lost_matches(const struct stat *dir_st) {
+    if (!g_rollback_lost.active || g_rollback_lost.owner_pid != getpid()) {
+        return false;
+    }
+    if (g_rollback_lost.dir_dev == 0 && g_rollback_lost.dir_ino == 0) return true;
+    return dir_st != NULL &&
+        g_rollback_lost.dir_dev == dir_st->st_dev &&
+        g_rollback_lost.dir_ino == dir_st->st_ino;
+}
+
+static void storage_rollback_lost_record(int dirfd) {
+    memset(&g_rollback_lost, 0, sizeof(g_rollback_lost));
+    g_rollback_lost.active = true;
+    g_rollback_lost.owner_pid = getpid();
+    struct stat dir_st;
+    if (dirfd >= 0 && storage_fstat_dir(dirfd, &dir_st) == 0) {
+        g_rollback_lost.dir_dev = dir_st.st_dev;
+        g_rollback_lost.dir_ino = dir_st.st_ino;
+    }
+}
+
+// Per-process durability-sync target for a recovery.pending marker that exists
+// on disk but whose file or parent-directory fsync did not verify (including a
+// restored marker created while observed-identity recording failed). Kept
+// separate from g_observed_recovery so syncing never adopts a replacement
+// marker as this process's acknowledgment identity.
+typedef struct {
+    bool active;
+    pid_t owner_pid;
+    bool has_dir;
+    dev_t dir_dev;
+    ino_t dir_ino;
+    struct stat marker;
+} ClotProPendingSyncRecovery;
+static ClotProPendingSyncRecovery g_pending_sync_recovery = {0};
+
+static void storage_pending_sync_clear(void) {
+    memset(&g_pending_sync_recovery, 0, sizeof(g_pending_sync_recovery));
+}
+
+static void storage_pending_sync_record(int dirfd, const struct stat *marker) {
+    memset(&g_pending_sync_recovery, 0, sizeof(g_pending_sync_recovery));
+    if (marker == NULL) return;
+    g_pending_sync_recovery.active = true;
+    g_pending_sync_recovery.owner_pid = getpid();
+    g_pending_sync_recovery.marker = *marker;
+    struct stat dir_st;
+    if (dirfd >= 0 && storage_fstat_dir(dirfd, &dir_st) == 0) {
+        g_pending_sync_recovery.has_dir = true;
+        g_pending_sync_recovery.dir_dev = dir_st.st_dev;
+        g_pending_sync_recovery.dir_ino = dir_st.st_ino;
+    } else {
+        g_pending_sync_recovery.has_dir = false;
+    }
+}
+
 typedef struct {
     char parent[PATH_MAX];
     char base[PATH_MAX];
@@ -329,6 +403,8 @@ void clot_pro_storage_set_test_dir(const char *dir) {
     g_history_path[0] = '\0';
     storage_track_reset();
     storage_observed_recovery_clear();
+    storage_rollback_lost_clear();
+    storage_pending_sync_clear();
     if (g_tx_control_lock_fd >= 0) {
         if (g_tx.active && g_tx.owner_pid == getpid()) {
             (void)flock(g_tx_control_lock_fd, LOCK_UN);
@@ -565,6 +641,13 @@ static void storage_discharge_lock_release(void) {
 static void storage_discard_inherited_locks(void) {
     if (g_observed_recovery.valid && g_observed_recovery.owner_pid != getpid()) {
         storage_observed_recovery_clear();
+    }
+    if (g_rollback_lost.active && g_rollback_lost.owner_pid != getpid()) {
+        storage_rollback_lost_clear();
+    }
+    if (g_pending_sync_recovery.active &&
+        g_pending_sync_recovery.owner_pid != getpid()) {
+        storage_pending_sync_clear();
     }
     if (g_tx.active && g_tx.owner_pid != getpid()) {
         if (g_tx_control_lock_fd >= 0) {
@@ -963,6 +1046,36 @@ static int32_t storage_marker_is_pending_named(const char *name) {
     return (absent && !close_failed) ? 0 : 1;
 }
 
+static bool storage_existing_marker_durable(int dirfd, const char *name,
+                                            const struct stat *expected) {
+    if (dirfd < 0 || name == NULL) return false;
+    int fd = openat(dirfd, name,
+                    O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return false;
+    struct stat opened;
+    struct stat named;
+    bool valid = fstat(fd, &opened) == 0 && storage_marker_valid(dirfd, &opened);
+    if (valid) {
+        if (fstatat(dirfd, name, &named, AT_SYMLINK_NOFOLLOW) != 0 ||
+            named.st_dev != opened.st_dev || named.st_ino != opened.st_ino ||
+            !storage_marker_valid(dirfd, &named)) {
+            valid = false;
+        }
+    }
+    if (valid && expected != NULL &&
+        (named.st_dev != expected->st_dev || named.st_ino != expected->st_ino)) {
+        valid = false;
+    }
+    if (!valid) {
+        (void)close(fd);
+        return false;
+    }
+    bool file_synced = (fsync(fd) == 0);
+    bool closed = (close(fd) == 0);
+    bool dir_synced = (storage_fsync_dir(dirfd) == 0);
+    return file_synced && closed && dir_synced;
+}
+
 static int32_t storage_marker_mark_named_ex(int dirfd, const char *name,
                                             bool *out_created) {
     if (out_created != NULL) *out_created = false;
@@ -974,7 +1087,7 @@ static int32_t storage_marker_mark_named_ex(int dirfd, const char *name,
     struct stat existing;
     if (fstatat(dirfd, name, &existing, AT_SYMLINK_NOFOLLOW) == 0) {
         if (!storage_marker_valid(dirfd, &existing)) goto done;
-        if (storage_fsync_dir(dirfd) != 0) goto done;
+        if (!storage_existing_marker_durable(dirfd, name, &existing)) goto done;
         result = 0;
         goto done;
     } else if (errno != ENOENT) {
@@ -985,9 +1098,7 @@ static int32_t storage_marker_mark_named_ex(int dirfd, const char *name,
                     O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) {
         if (errno == EEXIST) {
-            struct stat raced;
-            if (fstatat(dirfd, name, &raced, AT_SYMLINK_NOFOLLOW) == 0 &&
-                storage_marker_valid(dirfd, &raced) && storage_fsync_dir(dirfd) == 0) {
+            if (storage_existing_marker_durable(dirfd, name, NULL)) {
                 result = 0;
             }
         }
@@ -1045,6 +1156,7 @@ static bool storage_marker_restore_named(int dirfd, const char *name,
         return false;
     }
     bool restore_recovery = strcmp(name, kRecoveryName) == 0;
+    if (g_test_lock_hook != NULL) g_test_lock_hook(6);
     int fd = openat(dirfd, name,
                     O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) {
@@ -1073,9 +1185,15 @@ static bool storage_marker_restore_named(int dirfd, const char *name,
         bool file_synced = (fsync(existing_fd) == 0);
         bool closed = (close(existing_fd) == 0);
         bool dir_synced = (storage_fsync_dir(dirfd) == 0);
-        if (out_durable != NULL) {
-            *out_durable = file_synced && closed && dir_synced;
+        bool durable = file_synced && closed && dir_synced;
+        if (restore_recovery) {
+            if (durable) {
+                storage_pending_sync_clear();
+            } else {
+                storage_pending_sync_record(dirfd, &named);
+            }
         }
+        if (out_durable != NULL) *out_durable = durable;
         return true;
     }
     bool fchmod_ok = (fchmod(fd, 0600) == 0);
@@ -1088,14 +1206,30 @@ static bool storage_marker_restore_named(int dirfd, const char *name,
     }
     bool recorded = !restore_recovery ||
         storage_observed_recovery_record(dirfd, &created);
-    if (!recorded) {
+    if (restore_recovery && !recorded) {
+        // The marker exists on disk, but its observed identity could not be
+        // recorded (for example the directory identity fstat failed). Never
+        // report rollback loss (-12): that would let a retry recreate/observe a
+        // marker another process may already have acknowledged. Instead arm a
+        // non-creating, non-adopting durability retry for this exact marker.
+        storage_observed_recovery_clear();
+        storage_pending_sync_record(dirfd, &created);
+        g_pending_sync_recovery.has_dir = false;
+        bool dir_synced = (storage_fsync_dir(dirfd) == 0);
+        (void)dir_synced;
         if (out_durable != NULL) *out_durable = false;
-        return false;
+        return true;
     }
     bool dir_synced = (storage_fsync_dir(dirfd) == 0);
-    if (out_durable != NULL) {
-        *out_durable = fchmod_ok && file_synced && closed && dir_synced;
+    bool durable = fchmod_ok && file_synced && closed && dir_synced;
+    if (restore_recovery) {
+        if (durable) {
+            storage_pending_sync_clear();
+        } else {
+            storage_pending_sync_record(dirfd, &created);
+        }
     }
+    if (out_durable != NULL) *out_durable = durable;
     return true;
 }
 
@@ -1151,8 +1285,20 @@ static int32_t storage_marker_clear_named_expected(int dirfd, const char *name,
     int fd = openat(dirfd, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) {
         if (errno == ENOENT) {
-            if (update_observed) storage_observed_recovery_clear();
-            result = 0;
+            struct stat dir_st;
+            if (update_observed && strcmp(name, kRecoveryName) == 0 &&
+                storage_fstat_dir(dirfd, &dir_st) != 0) {
+                result = -9;
+            } else if (update_observed && strcmp(name, kRecoveryName) == 0 &&
+                       storage_rollback_lost_matches(&dir_st)) {
+                storage_observed_recovery_clear();
+                storage_pending_sync_clear();
+                result = CLOT_PRO_STORAGE_ERR_ROLLBACK_LOST;
+            } else {
+                if (update_observed) storage_observed_recovery_clear();
+                if (strcmp(name, kRecoveryName) == 0) storage_pending_sync_clear();
+                result = 0;
+            }
         }
         goto done;
     }
@@ -1187,6 +1333,10 @@ static int32_t storage_marker_clear_named_expected(int dirfd, const char *name,
         bool restored = storage_marker_restore_named(dirfd, name, &durable);
         if (!restored) {
             if (update_observed) storage_observed_recovery_clear();
+            if (strcmp(name, kRecoveryName) == 0) {
+                storage_rollback_lost_record(dirfd);
+                storage_pending_sync_clear();
+            }
             result = CLOT_PRO_STORAGE_ERR_ROLLBACK_LOST;
         } else if (durable) {
             result = CLOT_PRO_STORAGE_ERR_RESTORED;
@@ -1196,6 +1346,10 @@ static int32_t storage_marker_clear_named_expected(int dirfd, const char *name,
         goto done;
     }
     if (update_observed) storage_observed_recovery_clear();
+    if (strcmp(name, kRecoveryName) == 0) {
+        storage_pending_sync_clear();
+        storage_rollback_lost_clear();
+    }
     result = 0;
 
 done:
@@ -1425,6 +1579,8 @@ int32_t clot_pro_recovery_begin_tx(int32_t tx_mode,
     if (out_provisional_discharge != NULL) {
         *out_provisional_discharge = provisional ? 1 : 0;
     }
+    storage_rollback_lost_clear();
+    storage_pending_sync_clear();
     result = CLOT_PRO_STORAGE_OK;
     control_fd = -1;
 
@@ -1541,6 +1697,8 @@ int32_t clot_pro_recovery_end_tx(int32_t clear_marker,
                                                          &durable);
             if (!restored) {
                 storage_observed_recovery_clear();
+                storage_rollback_lost_record(dirfd);
+                storage_pending_sync_clear();
                 result = CLOT_PRO_STORAGE_ERR_ROLLBACK_LOST;
             } else if (durable) {
                 result = CLOT_PRO_STORAGE_ERR_RESTORED;
@@ -1550,6 +1708,8 @@ int32_t clot_pro_recovery_end_tx(int32_t clear_marker,
             goto done_locked;
         }
         storage_observed_recovery_clear();
+        storage_pending_sync_clear();
+        storage_rollback_lost_clear();
     }
 
  done_locked:
@@ -1625,6 +1785,10 @@ int32_t clot_pro_recovery_mark(void) {
     if (discharge_fd >= 0) {
         storage_release_lock(discharge_fd);
     }
+    if (result == 0) {
+        storage_rollback_lost_clear();
+        storage_pending_sync_clear();
+    }
     (void)close(dirfd);
     return result;
 }
@@ -1637,14 +1801,30 @@ int32_t clot_pro_recovery_clear(void) {
     if (dirfd < 0) {
         if (errno == ENOENT) {
             storage_observed_recovery_clear();
+            storage_pending_sync_clear();
+            if (g_rollback_lost.active && g_rollback_lost.owner_pid == getpid()) {
+                return CLOT_PRO_STORAGE_ERR_ROLLBACK_LOST;
+            }
             return 0;
         }
+        return -9;
+    }
+    struct stat dir_st;
+    if (storage_fstat_dir(dirfd, &dir_st) != 0) {
+        (void)close(dirfd);
         return -9;
     }
     struct stat observed;
     if (fstatat(dirfd, kRecoveryName, &observed, AT_SYMLINK_NOFOLLOW) != 0) {
         if (errno == ENOENT) {
+            if (storage_rollback_lost_matches(&dir_st)) {
+                storage_observed_recovery_clear();
+                storage_pending_sync_clear();
+                (void)close(dirfd);
+                return CLOT_PRO_STORAGE_ERR_ROLLBACK_LOST;
+            }
             storage_observed_recovery_clear();
+            storage_pending_sync_clear();
             (void)close(dirfd);
             return 0;
         }
@@ -1652,11 +1832,6 @@ int32_t clot_pro_recovery_clear(void) {
         return -9;
     }
     if (!storage_marker_valid(dirfd, &observed)) {
-        (void)close(dirfd);
-        return -9;
-    }
-    struct stat dir_st;
-    if (storage_fstat_dir(dirfd, &dir_st) != 0) {
         (void)close(dirfd);
         return -9;
     }
@@ -1721,6 +1896,7 @@ int32_t clot_pro_recovery_sync_observed(void) {
     int dirfd = storage_open_app_directory(appdir, false);
     if (dirfd < 0) {
         if (errno == ENOENT) {
+            storage_pending_sync_clear();
             storage_observed_recovery_clear();
             return 0;
         }
@@ -1731,11 +1907,20 @@ int32_t clot_pro_recovery_sync_observed(void) {
         (void)close(dirfd);
         return -9;
     }
-    bool same_directory = g_observed_recovery.valid &&
-        g_observed_recovery.owner_pid == getpid() &&
-        g_observed_recovery.dir_dev == dir_st.st_dev &&
-        g_observed_recovery.dir_ino == dir_st.st_ino;
-    if (!same_directory) {
+    const struct stat *target = NULL;
+    if (g_pending_sync_recovery.active &&
+        g_pending_sync_recovery.owner_pid == getpid() &&
+        (!g_pending_sync_recovery.has_dir ||
+         (g_pending_sync_recovery.dir_dev == dir_st.st_dev &&
+          g_pending_sync_recovery.dir_ino == dir_st.st_ino))) {
+        target = &g_pending_sync_recovery.marker;
+    } else if (g_observed_recovery.valid &&
+               g_observed_recovery.owner_pid == getpid() &&
+               g_observed_recovery.dir_dev == dir_st.st_dev &&
+               g_observed_recovery.dir_ino == dir_st.st_ino) {
+        target = &g_observed_recovery.marker;
+    }
+    if (target == NULL) {
         (void)close(dirfd);
         return 0;
     }
@@ -1745,6 +1930,7 @@ int32_t clot_pro_recovery_sync_observed(void) {
     struct stat current;
     if (fstatat(dirfd, kRecoveryName, &current, AT_SYMLINK_NOFOLLOW) != 0) {
         if (errno == ENOENT) {
+            storage_pending_sync_clear();
             storage_observed_recovery_clear();
             (void)close(dirfd);
             return 0;
@@ -1752,7 +1938,8 @@ int32_t clot_pro_recovery_sync_observed(void) {
         (void)close(dirfd);
         return -9;
     }
-    if (!storage_stat_same_marker(&current, &g_observed_recovery.marker)) {
+    if (!storage_stat_same_marker(&current, target)) {
+        storage_pending_sync_clear();
         (void)close(dirfd);
         return 0;
     }
@@ -1795,6 +1982,7 @@ int32_t clot_pro_recovery_sync_observed(void) {
                     O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) {
         if (errno == ENOENT) {
+            storage_pending_sync_clear();
             storage_observed_recovery_clear();
             result = 0;
         } else {
@@ -1817,18 +2005,23 @@ int32_t clot_pro_recovery_sync_observed(void) {
         result = -9;
         goto done_locked;
     }
-    if (!storage_stat_same_marker(&named, &g_observed_recovery.marker)) {
+    if (!storage_stat_same_marker(&named, target)) {
         // A replacement marker appeared after the preliminary check. Leave
         // the recorded observation untouched (still the older identity).
         (void)close(fd);
+        storage_pending_sync_clear();
         result = 0;
         goto done_locked;
     }
     bool synced = (fsync(fd) == 0);
     bool closed = (close(fd) == 0);
     bool dir_synced = (storage_fsync_dir(dirfd) == 0);
-    result = (synced && closed && dir_synced)
-        ? 0 : CLOT_PRO_STORAGE_ERR_UNSYNCED;
+    if (synced && closed && dir_synced) {
+        storage_pending_sync_clear();
+        result = 0;
+    } else {
+        result = CLOT_PRO_STORAGE_ERR_UNSYNCED;
+    }
 
  done_locked:
     storage_release_lock(lockfd);
@@ -1959,12 +2152,14 @@ int32_t clot_pro_recovery_state(void) {
     int dirfd = storage_open_app_directory(appdir, false);
     if (dirfd < 0) {
         if (errno == ENOENT) {
+            storage_pending_sync_clear();
             storage_observed_recovery_clear();
             return 0;
         }
         return CLOT_PRO_RECOVERY_ERROR;
     }
     if (storage_marker_preliminary_absent(dirfd, kRecoveryName)) {
+        storage_pending_sync_clear();
         storage_observed_recovery_clear();
         (void)close(dirfd);
         return 0;
@@ -2008,6 +2203,7 @@ int32_t clot_pro_recovery_state(void) {
             (void)storage_observed_recovery_record(dirfd, &observed);
         }
     } else if (result == 0) {
+        storage_pending_sync_clear();
         storage_observed_recovery_clear();
     }
     storage_release_lock(lockfd);

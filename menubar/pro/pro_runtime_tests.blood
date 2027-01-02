@@ -7034,3 +7034,41 @@ test "rollback lost re-arms publication for restored observer" {
     assert !runtime_writes_allowed(restored)
     assert engine_telemetry(restored).mode == MODE_SUSPENDED
 }
+
+test "rollback lost blocks repeated acknowledgment until republication completes" {
+    let settings = clot_pro.pro_settings_default()
+    let state = test_runtime_pro(settings)
+    runtime_restore_recovery_latch(mut state)
+    assert !state.persist_recovery_marker
+    assert runtime_can_attempt_recovery_clear(state)
+    // Simulate AcknowledgeRecovery clear returning CLOT_PRO_STORAGE_ERR_ROLLBACK_LOST
+    // (-12): publication is re-armed and the marker is missing on disk.
+    runtime_note_uncertain_write(mut state)
+    assert state.persist_recovery_marker
+    assert !runtime_can_attempt_recovery_clear(state)
+    // Two consecutive acknowledgment attempts before republication completes
+    // must not clear recovery suspension (the surface refuses to call clear).
+    let attempts = 0u64
+    while attempts < 2u64 {
+        attempts += 1u64
+        if runtime_can_attempt_recovery_clear(state) {
+            runtime_apply_action(mut state, UiAction.AcknowledgeRecovery, 0u64)
+        }
+        assert state.persist_recovery_marker
+        assert !runtime_can_attempt_recovery_clear(state)
+        assert runtime_recovery_latched(state)
+        assert !runtime_writes_allowed(state)
+        assert engine_telemetry(state).mode == MODE_SUSPENDED
+    }
+    // Only a successful immediate republication makes acknowledgment clearable.
+    runtime_note_recovery_marker_persisted(mut state)
+    assert !state.persist_recovery_marker
+    assert runtime_can_attempt_recovery_clear(state)
+    assert runtime_recovery_latched(state)
+    runtime_apply_action(mut state, UiAction.AcknowledgeRecovery, 0u64)
+    assert !state.persist_recovery_marker
+    assert !state.sync_recovery_marker
+    assert !state.recovery_ack_required
+    assert !runtime_recovery_latched(state)
+    assert runtime_can_attempt_recovery_clear(state)
+}

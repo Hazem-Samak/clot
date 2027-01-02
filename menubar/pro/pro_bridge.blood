@@ -1857,6 +1857,15 @@ pub fn runtime_should_persist_recovery_marker(state: RuntimeState) -> bool {
     state.persist_recovery_marker
 }
 
+/// True only while this process may attempt a deliberate recovery
+/// acknowledgment clear. While recovery.pending publication is still
+/// outstanding (persist_recovery_marker == true, for example after -12
+/// rollback loss), acknowledgment must restore the marker first and an absent
+/// marker can never satisfy clearing the recovery suspension.
+pub fn runtime_can_attempt_recovery_clear(state: RuntimeState) -> bool {
+    !state.persist_recovery_marker
+}
+
 /// True only when this process must retry durability synchronization for a
 /// restored recovery.pending marker whose file or parent-directory fsync did
 /// not verify. The marker already exists on disk with a recorded identity, so
