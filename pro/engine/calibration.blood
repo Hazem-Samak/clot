@@ -130,7 +130,7 @@ priv fn calibration_idle_decision(state: CalibrationState) -> CalibrationDecisio
     }
 }
 
-priv fn calibration_abort(
+pub fn calibration_abort(
     state: CalibrationState,
     reason: CalibrationAbortReason,
 ) -> CalibrationDecision {

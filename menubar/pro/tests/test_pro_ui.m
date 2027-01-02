@@ -630,6 +630,25 @@ static void test_pro(void) {
     // Calibration progress.
     check([g_cal_status_label.stringValue isEqualToString:@"Calibration idle"], @"pro calibration idle status");
     check([g_cal_toggle_button.title isEqualToString:@"Start Calibration"], @"pro calibration start title");
+    check(g_cal_toggle_button.enabled, @"pro calibration start enabled in idle");
+    clot_pro_ui_update_engine(CLOT_UI_MODE_HEAT_PROTECT, CLOT_UI_BACKEND_POWERUI, 15,
+                              80, 80, 100, 75, 100, 0, 0,
+                              CLOT_UI_HELPER_REQUIRES_APPROVAL, 0, 0, 0, 0);
+    check([g_cal_toggle_button.title isEqualToString:@"Start Calibration"] &&
+          !g_cal_toggle_button.enabled,
+          @"pro calibration start disabled during heat protect");
+    clot_pro_ui_update_engine(CLOT_UI_MODE_HEAT_PROTECT, CLOT_UI_BACKEND_POWERUI, 15,
+                              80, 80, 100, 75, 100, 0, 0,
+                              CLOT_UI_HELPER_REQUIRES_APPROVAL, 2, 0, 0, 0);
+    check([g_cal_toggle_button.title isEqualToString:@"Cancel Calibration"] &&
+          g_cal_toggle_button.enabled,
+          @"pro active calibration cancel stays enabled during heat protect");
+    clot_pro_ui_update_engine(CLOT_UI_MODE_IDLE, CLOT_UI_BACKEND_POWERUI, 15,
+                              80, 80, 100, 75, 100, 0, 0,
+                              CLOT_UI_HELPER_REQUIRES_APPROVAL, 0, 0, 0, 0);
+    check([g_cal_toggle_button.title isEqualToString:@"Start Calibration"] &&
+          g_cal_toggle_button.enabled,
+          @"pro calibration start re-enabled in normal mode");
     clot_pro_ui_update_engine(CLOT_UI_MODE_CALIBRATION, CLOT_UI_BACKEND_TAHOE, 27,
                               75, 20, 100, 60, 70, 0, 0,
                               CLOT_UI_HELPER_REQUIRES_APPROVAL, 2, 0, 0, 0);

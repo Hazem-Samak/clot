@@ -2322,7 +2322,8 @@ static void refreshCalibrationUI(void) {
         apply_button_title_font(g_cal_toggle_button,
                                 active ? @"Cancel Calibration" : @"Start Calibration", 11.0, YES);
         style_secondary_button(g_cal_toggle_button);
-        g_cal_toggle_button.enabled = g_is_pro;
+        g_cal_toggle_button.enabled = g_is_pro &&
+            (active || g_eng.mode != CLOT_UI_MODE_HEAT_PROTECT);
     }
     int32_t step = cal_active ? clamp_int(g_eng.cal_step, 1, 4) : 0;
     for (int i = 0; i < 4; i++) {

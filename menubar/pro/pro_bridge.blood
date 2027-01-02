@@ -1109,6 +1109,7 @@ pub struct RuntimeState {
     pub active_target: Option<u8>,
     pub last_write: Option<AppliedWrite>,
     pub last_write_ok: bool,
+    pub powerui_rejected_targets_mask: u32,
     pub last_mode: clot_engine.ChargeModeState,
     pub last_deferred: Option<clot_engine.DeferredReason>,
     pub last_effective_limit: u8,
@@ -1207,6 +1208,7 @@ pub fn runtime_new(
         active_target: .None,
         last_write: .None,
         last_write_ok: false,
+        powerui_rejected_targets_mask: 0u32,
         last_mode: clot_engine.ChargeModeState.Idle,
         last_deferred: .Some(clot_engine.DeferredReason.AwaitingAuthorization),
         last_effective_limit: config.charge_limit,
@@ -1632,6 +1634,7 @@ pub fn runtime_apply_schedule(
 pub fn runtime_note_wake(mut state: RuntimeState) {
     state.woke_from_sleep = true
     state.sleeping = false
+    state.powerui_rejected_targets_mask = 0u32
     clear_write_tracking(mut state)
 }
 
@@ -1769,6 +1772,7 @@ pub fn runtime_update_probe_full(
     state.helper_registration = helper_registration
     state.helper_status =
         helper_status_from_registration(helper_registration, state.caps.helper_connected)
+    state.powerui_rejected_targets_mask = 0u32
     if was_connected && !state.caps.helper_connected {
         promote_confirmed_discharge_on_connection_change(mut state)
     }
@@ -2459,11 +2463,13 @@ priv fn runtime_execute_release_smc_hold(
         0i32,
     )
     if rc >= 0i32 {
-        state.active_smc_hold_backend = .None
         let end_rc = RecoveryExecutionOps.recovery_end_tx(1i32, 0i32)
         if end_rc == 0i32 {
+            state.active_smc_hold_backend = .None
             return true
         }
+        // The transaction did not verify closure: keep the hold obligation
+        // latched so reconciliation retries and completes the handoff.
         runtime_note_uncertain_write(mut state)
         if end_rc == -10i32 {
             runtime_note_recovery_marker_persisted(mut state)
@@ -2506,18 +2512,10 @@ pub fn runtime_execute_apply_write(
         if !runtime_writes_allowed(state) || runtime_write_blocked_by_discharge(state, current) {
             break
         }
-        match runtime_needs_smc_hold_handoff(state, current) {
-            .Some(hold_backend) => {
-                if !runtime_execute_release_smc_hold(
-                    mut state,
-                    hold_backend,
-                    current.current_soc,
-                ) {
-                    break
-                }
-            },
-            .None => {},
-        }
+        // Apply-then-release handoff: attempt the new backend's write first.
+        // A rejected or failed write must leave the existing SMC hold untouched
+        // so fallback proceeds with zero window of dropped thermal protection.
+        let handoff_backend = runtime_needs_smc_hold_handoff(state, current)
         // Write-ahead marker preflight: refuse the mutation unless this
         // transaction owns durable recovery.pending (and, for Pro SMC discharge
         // writes, either creates or preserves recovery.discharge.pending).
@@ -2594,6 +2592,24 @@ pub fn runtime_execute_apply_write(
                 runtime_note_recovery_marker_unsynced(mut state)
             }
             break
+        }
+        // Only a confirmed, cleanly closed write may release the previous
+        // SMC hold. If the release fails, keep the hold obligation intact and
+        // clear write tracking so the recovery latch forces a retry.
+        if rc >= 0i32
+            && handoff_backend is .Some(hold_backend)
+            && runtime_writes_allowed(state)
+            && !runtime_recovery_latched(state)
+        {
+            if !runtime_execute_release_smc_hold(
+                mut state,
+                hold_backend,
+                current.current_soc,
+            ) {
+                state.last_write = .None
+                state.last_write_ok = false
+                break
+            }
         }
         match result.next {
             .Some(next) => {
@@ -2688,6 +2704,7 @@ pub fn runtime_apply_probe_result_full(
     state.helper_registration = helper_registration
     state.helper_status =
         helper_status_from_registration(helper_registration, state.caps.helper_connected)
+    state.powerui_rejected_targets_mask = 0u32
     if !state.caps.helper_connected {
         if was_connected {
             promote_confirmed_discharge_on_connection_change(mut state)
@@ -2862,7 +2879,36 @@ priv fn runtime_step_core(
     let out_keep_awake = outcome.keep_awake
     let out_reexecute = outcome.reexecute
     let out_intent = outcome.intent
-    let out_resolution = outcome.resolution.clone()
+    let raw_resolution = outcome.resolution.clone()
+    let out_resolution: Option<clot_engine.ResolveOutcome> = match raw_resolution {
+        .Some(resolution) => {
+            if resolution_rejected_by_powerui_mask(
+                state.powerui_rejected_targets_mask,
+                resolution,
+            ) {
+                match out_intent {
+                    .Some(intent) => {
+                        let adjusted = clot_engine.BackendAttemptTable.failing(
+                            state.attempts,
+                            clot_engine.BackendKind.PowerUI,
+                        )
+                        state.attempts = adjusted
+                        .Some(clot_engine.resolve_intent(
+                            state.edition,
+                            state.caps,
+                            obs,
+                            intent,
+                            adjusted,
+                        ))
+                    },
+                    .None => .Some(resolution),
+                }
+            } else {
+                .Some(resolution)
+            }
+        },
+        .None => .None,
+    }
     let out_config = outcome.config
     let out_engine = outcome.engine.clone()
     let previous_mode = state.last_mode
@@ -3068,11 +3114,47 @@ priv fn runtime_step_core(
     }
 }
 
+priv fn powerui_rejected_target_bit(target: i32) -> u32 {
+    if target >= 80i32 && target <= 100i32 {
+        1u32 << (target - 80i32).to_u32()
+    } else {
+        0u32
+    }
+}
+
+priv fn resolution_rejected_by_powerui_mask(
+    mask: u32,
+    resolution: clot_engine.ResolveOutcome,
+) -> bool {
+    if !clot_engine.ResolveOutcome.is_resolved(resolution) {
+        return false
+    }
+    if clot_engine.ResolveOutcome.backend(resolution)
+        != .Some(clot_engine.BackendKind.PowerUI)
+    {
+        return false
+    }
+    match clot_engine.ResolveOutcome.target(resolution) {
+        .Some(target) => {
+            let bit = powerui_rejected_target_bit(target.to_i32())
+            bit != 0u32 && (mask & bit) != 0u32
+        },
+        .None => false,
+    }
+}
+
 pub fn runtime_after_write(
     mut state: RuntimeState,
     write: PendingWrite,
     rc: i32,
 ) -> WriteResult {
+    if write.backend == clot_engine.BackendKind.PowerUI && rc == -5i32 {
+        let bit = powerui_rejected_target_bit(write.target)
+        if bit != 0u32 {
+            state.powerui_rejected_targets_mask =
+                state.powerui_rejected_targets_mask | bit
+        }
+    }
     if rc >= 0i32 {
         state.last_write = .Some(AppliedWrite {
             backend: write.backend_code,
