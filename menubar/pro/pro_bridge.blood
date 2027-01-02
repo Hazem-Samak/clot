@@ -1135,6 +1135,7 @@ pub struct RuntimeState {
     pub history_save_paused: bool,
     pub recovery_ack_required: bool,
     pub persist_recovery_marker: bool,
+    pub persist_discharge_marker: bool,
     pub sync_recovery_marker: bool,
     pub foreign_conflict_suspended: bool,
     pub login_item_status: i32,
@@ -1229,6 +1230,7 @@ pub fn runtime_new(
         history_save_paused: false,
         recovery_ack_required: false,
         persist_recovery_marker: false,
+        persist_discharge_marker: false,
         sync_recovery_marker: false,
         foreign_conflict_suspended: false,
         login_item_status: 0i32,
@@ -1808,6 +1810,7 @@ pub fn runtime_note_discharge_released(mut state: RuntimeState) {
     state.release_discharge_pending = false
     state.engine.active_discharge_backend = .None
     state.engine.uncertain_discharge_backend = .None
+    state.persist_discharge_marker = false
     // The release is already applied synchronously above; never leave a
     // deferred DischargeReleased event that could wipe out a newer confirmed
     // discharge later in the same minute.
@@ -1857,13 +1860,37 @@ pub fn runtime_should_persist_recovery_marker(state: RuntimeState) -> bool {
     state.persist_recovery_marker
 }
 
+/// A locally known discharge obligation whose durable
+/// recovery.discharge.pending marker could not be verified or republished.
+/// The process must keep the obligation latched and retry publication until
+/// recovery_discharge_mark() verifies the marker or the obligation retires.
+pub fn runtime_note_discharge_marker_unverified(mut state: RuntimeState) {
+    state.persist_discharge_marker = true
+    state.engine.writes_suspended_uncertain = true
+    state.recovery_ack_required = true
+}
+
+/// The durable recovery.discharge.pending marker has been verified or
+/// republished by this process for the still-active discharge obligation.
+pub fn runtime_note_discharge_marker_persisted(mut state: RuntimeState) {
+    state.persist_discharge_marker = false
+}
+
+/// True only while an active local discharge obligation still needs its
+/// recovery.discharge.pending marker verified/published on disk.
+pub fn runtime_should_persist_discharge_marker(state: RuntimeState) -> bool {
+    state.persist_discharge_marker && runtime_has_discharge_obligation(state)
+}
+
 /// True only while this process may attempt a deliberate recovery
-/// acknowledgment clear. While recovery.pending publication is still
-/// outstanding (persist_recovery_marker == true, for example after -12
-/// rollback loss), acknowledgment must restore the marker first and an absent
-/// marker can never satisfy clearing the recovery suspension.
+/// acknowledgment clear. While recovery.pending or the discharge obligation
+/// marker publication is still outstanding (persist_recovery_marker == true,
+/// for example after -12 rollback loss, or persist_discharge_marker == true
+/// while a discharge obligation is active), acknowledgment must restore the
+/// marker first and an absent marker can never satisfy clearing the recovery
+/// suspension.
 pub fn runtime_can_attempt_recovery_clear(state: RuntimeState) -> bool {
-    !state.persist_recovery_marker
+    !state.persist_recovery_marker && !runtime_should_persist_discharge_marker(state)
 }
 
 /// True only when this process must retry durability synchronization for a

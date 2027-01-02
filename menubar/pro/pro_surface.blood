@@ -310,6 +310,24 @@ priv fn rt_note_recovery_marker_persisted(raw: u64) {
     })
 }
 
+priv fn rt_note_discharge_marker_unverified(raw: u64) {
+    std.hot.with_box_mut<clot_runtime.RuntimeState, ()>(raw, |mut rt| -> () {
+        clot_runtime.runtime_note_discharge_marker_unverified(mut rt)
+    })
+}
+
+priv fn rt_note_discharge_marker_persisted(raw: u64) {
+    std.hot.with_box_mut<clot_runtime.RuntimeState, ()>(raw, |mut rt| -> () {
+        clot_runtime.runtime_note_discharge_marker_persisted(mut rt)
+    })
+}
+
+priv fn rt_should_persist_discharge_marker(raw: u64) -> bool {
+    std.hot.with_box<clot_runtime.RuntimeState, bool>(raw, |rt| -> bool {
+        clot_runtime.runtime_should_persist_discharge_marker(rt)
+    })
+}
+
 priv fn rt_should_sync_recovery_marker(raw: u64) -> bool {
     std.hot.with_box<clot_runtime.RuntimeState, bool>(raw, |rt| -> bool {
         clot_runtime.runtime_should_sync_recovery_marker(rt)
@@ -1279,6 +1297,11 @@ priv fn pro_release_if_needed(raw: u64) -> bool needs { PopSys, clot_edition.Edi
         PopSys.recovery_end_tx(0i32, 0i32)
     }
     let marker_clear_ok = attempted_clear && end_rc == 0i32
+    if ((rc >= 0i32 && !discharge_clear_ok) || end_rc != 0i32) {
+        if rt_discharge_obligation_pending(raw) {
+            rt_note_discharge_marker_unverified(raw)
+        }
+    }
     if !rt_release_result(raw, rc, discharge_clear_ok, marker_clear_ok) {
         if (!attempted_clear && end_rc == 0i32)
             || (attempted_clear && end_rc == -10i32) {
@@ -1352,6 +1375,9 @@ priv fn pro_apply_write(raw: u64, write: clot_runtime.PendingWrite) needs { PopS
             clot_runtime.bool_i32(clear_provisional),
         )
         let clear_ok = end_rc == 0i32
+        if !clear_ok && rt_discharge_obligation_pending(raw) {
+            rt_note_discharge_marker_unverified(raw)
+        }
         if !rt_write_marker_result(raw, rc, clear_ok) {
             if end_rc == -10i32 {
                 // Verified restored marker remains durably persisted on disk:
@@ -1597,7 +1623,12 @@ priv fn pro_sync_recovery_marker(raw: u64) needs { PopSys } {
         }
     }
     if rt_discharge_obligation_pending(raw) {
-        let _ = PopSys.recovery_discharge_mark()
+        let drc = PopSys.recovery_discharge_mark()
+        if drc == 0i32 {
+            rt_note_discharge_marker_persisted(raw)
+        } else {
+            rt_note_discharge_marker_unverified(raw)
+        }
     }
 }
 
@@ -2011,6 +2042,34 @@ priv fn pro_handle_ui_action(action: i32, a: i32, b: i32, c: i32) needs { PopSys
     let decoded = clot_runtime.decode_action(action, a, b, c)
     let adopted_discharge = false
     if decoded == clot_runtime.UiAction.AcknowledgeRecovery {
+        if rt_should_persist_discharge_marker(raw)
+            || rt_should_persist_recovery_marker(raw)
+        {
+            // Local publication of recovery.pending or an active discharge
+            // obligation marker is still outstanding (for example after a -31
+            // end_tx or -12 rollback loss). Immediately retry restoring the
+            // markers and never let an absent marker satisfy acknowledgment
+            // or clear suspension before republication succeeds.
+            pro_sync_recovery_marker(raw)
+            if rt_can_attempt_recovery_clear(raw) {
+                PopSys.ui_set_service_feedback(
+                    PRO_FEEDBACK_RECOVERY,
+                    0i32,
+                    c"Recovery marker restored — recheck Battery Settings before resuming",
+                )
+            } else {
+                PopSys.ui_set_service_feedback(
+                    PRO_FEEDBACK_RECOVERY,
+                    0i32,
+                    c"Could not restore recovery marker — charging writes remain paused",
+                )
+            }
+            let current = read_platform(p_ptr)
+            let telemetry = pro_read_telemetry(current.state.reading, current.state.stale)
+            pro_refresh_status_item(p_ptr)
+            pro_push_ui(raw, telemetry)
+            return
+        }
         if clot_edition.edition() == clot_engine.Edition.Pro {
             let adopted = PopSys.recovery_discharge_adopt()
             if adopted == 2i32 || adopted < 0i32 {
@@ -2038,37 +2097,37 @@ priv fn pro_handle_ui_action(action: i32, a: i32, b: i32, c: i32) needs { PopSys
                 pro_push_ui(raw, telemetry)
                 return
             }
+            if adopted == 0i32 && rt_discharge_obligation_pending(raw) {
+                // This process still knows about an unresolved discharge
+                // obligation, yet recovery.discharge.pending is missing on
+                // disk. Fail closed: record the unverified obligation and try
+                // to republish the marker immediately without clearing
+                // recovery.pending in the same click (keeping restart
+                // protection on disk).
+                rt_note_discharge_marker_unverified(raw)
+                pro_sync_recovery_marker(raw)
+                if rt_can_attempt_recovery_clear(raw) {
+                    PopSys.ui_set_service_feedback(
+                        PRO_FEEDBACK_RECOVERY,
+                        0i32,
+                        c"Discharge recovery marker restored — recheck Battery Settings before resuming",
+                    )
+                } else {
+                    PopSys.ui_set_service_feedback(
+                        PRO_FEEDBACK_RECOVERY,
+                        0i32,
+                        c"Could not restore discharge recovery marker — charging writes remain paused",
+                    )
+                }
+                let current = read_platform(p_ptr)
+                let telemetry = pro_read_telemetry(current.state.reading, current.state.stale)
+                pro_refresh_status_item(p_ptr)
+                pro_push_ui(raw, telemetry)
+                return
+            }
             if adopted == 1i32 {
                 adopted_discharge = true
             }
-        }
-        if !rt_can_attempt_recovery_clear(raw) {
-            // Local publication of recovery.pending is still outstanding (for
-            // example after -12 rollback loss). Immediately retry restoring the
-            // marker and never let an absent marker satisfy acknowledgment or
-            // clear suspension before republication succeeds.
-            pro_sync_recovery_marker(raw)
-            if rt_can_attempt_recovery_clear(raw) {
-                PopSys.ui_set_service_feedback(
-                    PRO_FEEDBACK_RECOVERY,
-                    0i32,
-                    c"Recovery marker restored — recheck Battery Settings before resuming",
-                )
-            } else {
-                PopSys.ui_set_service_feedback(
-                    PRO_FEEDBACK_RECOVERY,
-                    0i32,
-                    c"Could not restore recovery marker — charging writes remain paused",
-                )
-            }
-            if adopted_discharge {
-                rt_adopt_discharge_obligation(raw)
-            }
-            let current = read_platform(p_ptr)
-            let telemetry = pro_read_telemetry(current.state.reading, current.state.stale)
-            pro_refresh_status_item(p_ptr)
-            pro_push_ui(raw, telemetry)
-            return
         }
         let clear_rc = PopSys.recovery_clear()
         if clear_rc != 0i32 {
@@ -2086,7 +2145,7 @@ priv fn pro_handle_ui_action(action: i32, a: i32, b: i32, c: i32) needs { PopSys
                 // tick), reporting whether the marker was durably restored.
                 rt_note_uncertain_write(raw)
                 pro_sync_recovery_marker(raw)
-                if !rt_should_persist_recovery_marker(raw) {
+                if rt_can_attempt_recovery_clear(raw) {
                     PopSys.ui_set_service_feedback(
                         PRO_FEEDBACK_RECOVERY,
                         0i32,

@@ -7247,3 +7247,47 @@ test "rollback lost blocks repeated acknowledgment until republication completes
     assert !runtime_recovery_latched(state)
     assert runtime_can_attempt_recovery_clear(state)
 }
+
+test "unverified discharge marker blocks recovery acknowledgment until republished" {
+    let settings = clot_pro.pro_settings_default()
+    let state = test_runtime_pro(settings)
+    // A confirmed Pro SMC discharge obligation is active locally.
+    state.engine.active_discharge_backend = .Some(clot_engine.BackendKind.GoldenGateSMC)
+    assert runtime_has_discharge_obligation(state)
+    assert runtime_can_attempt_recovery_clear(state)
+
+    // Simulate end_tx(1, 0) == -31 while recovery.pending is retained but the
+    // durable recovery.discharge.pending marker is missing: write_marker_result
+    // fails and the surface notes the discharge marker unverified.
+    assert !runtime_write_marker_result(mut state, 0i32, false)
+    runtime_note_discharge_marker_unverified(mut state)
+    assert state.persist_discharge_marker
+    assert runtime_should_persist_discharge_marker(state)
+    assert !runtime_can_attempt_recovery_clear(state)
+    assert runtime_recovery_latched(state)
+    assert !runtime_writes_allowed(state)
+
+    // recovery_mark() == 0 persists recovery.pending but the discharge marker
+    // is still unverified, so acknowledgment must remain refused.
+    runtime_note_recovery_marker_persisted(mut state)
+    assert !runtime_should_persist_recovery_marker(state)
+    assert runtime_should_persist_discharge_marker(state)
+    assert !runtime_can_attempt_recovery_clear(state)
+    assert !runtime_writes_allowed(state)
+
+    // Only a verified/republished discharge marker makes acknowledgment legal.
+    runtime_note_discharge_marker_persisted(mut state)
+    assert !runtime_should_persist_discharge_marker(state)
+    assert runtime_can_attempt_recovery_clear(state)
+    assert runtime_recovery_latched(state)
+
+    // Retiring the discharge obligation clears any residual publication flag.
+    runtime_note_discharge_marker_unverified(mut state)
+    assert state.persist_discharge_marker
+    assert runtime_should_persist_discharge_marker(state)
+    runtime_note_discharge_released(mut state)
+    assert !state.persist_discharge_marker
+    assert !runtime_should_persist_discharge_marker(state)
+    assert !runtime_has_discharge_obligation(state)
+    assert runtime_can_attempt_recovery_clear(state)
+}

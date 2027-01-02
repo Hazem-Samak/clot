@@ -119,6 +119,7 @@ static void storage_observed_recovery_clear(void) {
 }
 
 static int storage_fstat_dir(int fd, struct stat *status);
+static void storage_discharge_lock_release(void);
 
 // Per-process latch of unrepaired rollback loss (CLOT_PRO_STORAGE_ERR_ROLLBACK_LOST)
 // for the app directory this process last unlinked a recovery marker from. While
@@ -680,8 +681,59 @@ static void storage_release_lock(int lockfd) {
     }
 }
 
-static bool storage_discharge_lock_owned(void) {
-    return g_discharge_lock_fd >= 0 && g_discharge_lock_pid == getpid();
+// Verify that a retained lock descriptor still names the current hardened
+// lock file inside the same app directory. A stale descriptor whose named
+// entry was unlinked/replaced must never be trusted as exclusive ownership.
+static bool storage_lock_fd_still_valid_in_dir(int dirfd, int lockfd,
+                                               const char *lock_name) {
+    if (dirfd < 0 || lockfd < 0 || lock_name == NULL) return false;
+    struct stat dir_st;
+    if (storage_fstat_dir(dirfd, &dir_st) != 0) return false;
+    struct stat opened;
+    if (fstat(lockfd, &opened) != 0) return false;
+    if (!S_ISREG(opened.st_mode)) return false;
+    if ((opened.st_mode & (mode_t)07777) != (mode_t)0600) return false;
+    if (opened.st_uid != dir_st.st_uid) return false;
+    if (opened.st_nlink != 1) return false;
+    struct stat named;
+    if (fstatat(dirfd, lock_name, &named, AT_SYMLINK_NOFOLLOW) != 0) {
+        return false;
+    }
+    return storage_stat_same_marker(&opened, &named);
+}
+
+// Revalidate the process-lifetime .discharge.lock descriptor against the
+// current named lock file. When the retained descriptor was externally
+// replaced, drop the stale descriptor and report the loss to the caller so it
+// can fail closed instead of acting as a split-brain owner.
+static bool storage_discharge_lock_valid_in_dir(int dirfd, bool *out_lost) {
+    if (out_lost != NULL) *out_lost = false;
+    if (g_discharge_lock_fd < 0 || g_discharge_lock_pid != getpid()) {
+        return false;
+    }
+    if (storage_lock_fd_still_valid_in_dir(dirfd, g_discharge_lock_fd,
+                                           kDischargeLockName)) {
+        return true;
+    }
+    storage_discharge_lock_release();
+    if (out_lost != NULL) *out_lost = true;
+    return false;
+}
+
+// Revalidate the live transaction's retained .control.lock descriptor before
+// trusting the in-memory transaction ownership state.
+static bool storage_tx_control_lock_valid_in_dir(int dirfd, bool *out_lost) {
+    if (out_lost != NULL) *out_lost = false;
+    if (!g_tx.active || g_tx.owner_pid != getpid() ||
+        g_tx_control_lock_fd < 0) {
+        return false;
+    }
+    if (storage_lock_fd_still_valid_in_dir(dirfd, g_tx_control_lock_fd,
+                                           kControlLockName)) {
+        return true;
+    }
+    if (out_lost != NULL) *out_lost = true;
+    return false;
 }
 
 static void storage_discharge_lock_release(void) {
@@ -1627,6 +1679,18 @@ int32_t clot_pro_recovery_begin_tx(int32_t tx_mode,
     // flocks stay held, then start from clean state.
     storage_discard_inherited_locks();
 
+    // Revalidate any retained .discharge.lock descriptor against the current
+    // named lock file before proceeding. A replaced lock file means this
+    // process lost exclusive ownership: fail closed instead of silently
+    // re-acquiring the replacement or treating the stale fd as ownership.
+    bool discharge_lock_lost = false;
+    bool owned_discharge = storage_discharge_lock_valid_in_dir(
+        dirfd, &discharge_lock_lost);
+    if (discharge_lock_lost) {
+        (void)close(dirfd);
+        return CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION;
+    }
+
     // Ordinary and new-discharge transactions must observe an existing durable
     // discharge obligation before touching any lock. This preliminary check is
     // lock-free so a live Pro discharge owner is never blocked by a contender
@@ -1645,7 +1709,7 @@ int32_t clot_pro_recovery_begin_tx(int32_t tx_mode,
     // manufacture a recovery marker that would block the live owner's release.
     bool acquired_discharge_here = false;
     int temp_discharge_fd = -1;
-    if (tx_mode != CLOT_PRO_TX_ORDINARY && !storage_discharge_lock_owned()) {
+    if (tx_mode != CLOT_PRO_TX_ORDINARY && !owned_discharge) {
         int discharge_fd = storage_acquire_discharge_lock(dirfd);
         if (discharge_fd < 0) {
             int lock_error = errno;
@@ -1657,7 +1721,7 @@ int32_t clot_pro_recovery_begin_tx(int32_t tx_mode,
         g_discharge_lock_fd = discharge_fd;
         g_discharge_lock_pid = getpid();
         acquired_discharge_here = true;
-    } else if (tx_mode == CLOT_PRO_TX_ORDINARY && !storage_discharge_lock_owned()) {
+    } else if (tx_mode == CLOT_PRO_TX_ORDINARY && !owned_discharge) {
         // Never acquire .control.lock ahead of a live Pro discharge owner.
         // Hold a temporary .discharge.lock only through the under-lock marker
         // check and creation below; ordinary transactions never retain it.
@@ -1751,9 +1815,28 @@ int32_t clot_pro_recovery_begin_tx(int32_t tx_mode,
         has_discharge = true;
     }
 
-    // Final under-lock revalidation of both required marker identities before
-    // committing the transaction. Clean up only proven-owned creations; any
-    // external replacement is never adopted or removed.
+    // Final under-lock revalidation of lock descriptors and both required
+    // marker identities before committing the transaction. Clean up only
+    // proven-owned creations; any external replacement is never adopted or
+    // removed.
+    if (!storage_lock_fd_still_valid_in_dir(dirfd, control_fd,
+                                            kControlLockName)) {
+        if (provisional && has_discharge) {
+            storage_tx_unlink_owned(dirfd, kRecoveryDischargeName, &discharge);
+        }
+        storage_tx_unlink_owned(dirfd, kRecoveryName, &marker);
+        result = CLOT_PRO_STORAGE_ERR_CONFLICT;
+        goto done;
+    }
+    if (tx_mode != CLOT_PRO_TX_ORDINARY &&
+        !storage_discharge_lock_valid_in_dir(dirfd, NULL)) {
+        if (provisional && has_discharge) {
+            storage_tx_unlink_owned(dirfd, kRecoveryDischargeName, &discharge);
+        }
+        storage_tx_unlink_owned(dirfd, kRecoveryName, &marker);
+        result = CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION;
+        goto done;
+    }
     if (!storage_tx_marker_matches(dirfd, kRecoveryName, &marker)) {
         if (provisional && has_discharge) {
             storage_tx_unlink_owned(dirfd, kRecoveryDischargeName, &discharge);
@@ -1862,8 +1945,10 @@ int32_t clot_pro_recovery_end_tx(int32_t clear_marker,
             goto done_locked;
         }
     }
+    bool control_valid = active &&
+        storage_tx_control_lock_valid_in_dir(dirfd, NULL);
     if (clear_marker != 0) {
-        if (!active ||
+        if (!control_valid ||
             !storage_tx_marker_matches(dirfd, kRecoveryName, &g_tx.marker)) {
             result = CLOT_PRO_STORAGE_ERR_CONFLICT;
             goto done_locked;
@@ -1871,8 +1956,15 @@ int32_t clot_pro_recovery_end_tx(int32_t clear_marker,
         owns_marker = true;
     }
     if (clear_provisional_discharge != 0) {
-        if (!active || !g_tx.provisional_discharge ||
-            !storage_tx_marker_matches(dirfd, kRecoveryDischargeName,
+        if (!control_valid || !g_tx.provisional_discharge) {
+            result = CLOT_PRO_STORAGE_ERR_CONFLICT;
+            goto done_locked;
+        }
+        if (!storage_discharge_lock_valid_in_dir(dirfd, NULL)) {
+            result = CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION;
+            goto done_locked;
+        }
+        if (!storage_tx_marker_matches(dirfd, kRecoveryDischargeName,
                                        &g_tx.discharge)) {
             result = CLOT_PRO_STORAGE_ERR_CONFLICT;
             goto done_locked;
@@ -1881,6 +1973,14 @@ int32_t clot_pro_recovery_end_tx(int32_t clear_marker,
     }
     if (active && g_tx.has_discharge && clear_provisional_discharge == 0 &&
         !g_tx.discharge_cleared) {
+        // A retained discharge obligation must still own the current named
+        // .discharge.lock before recovery.pending may be retired. If the lock
+        // file was externally replaced (or already invalidated), fail closed so
+        // recovery.pending stays on disk for restart protection.
+        if (!storage_discharge_lock_valid_in_dir(dirfd, NULL)) {
+            result = CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION;
+            goto done_locked;
+        }
         // A retained discharge obligation must still be the exact marker this
         // transaction captured before recovery.pending may be retired. If the
         // obligation vanished or was externally replaced during the backend
@@ -1911,6 +2011,20 @@ int32_t clot_pro_recovery_end_tx(int32_t clear_marker,
         retired_provisional_discharge = true;
     }
     if (owns_marker) {
+        if (owns_discharge) {
+            // The provisional discharge marker was just unlinked and its
+            // parent directory fsynced. Revalidate recovery.pending against
+            // the marker captured by this transaction before unlinking it so
+            // an external replacement during the intervening fsync is never
+            // deleted.
+            if (g_test_lock_hook != NULL) g_test_lock_hook(8);
+            if (!storage_tx_control_lock_valid_in_dir(dirfd, NULL) ||
+                !storage_tx_marker_matches(dirfd, kRecoveryName,
+                                           &g_tx.marker)) {
+                result = CLOT_PRO_STORAGE_ERR_CONFLICT;
+                goto done_locked;
+            }
+        }
         if (unlinkat(dirfd, kRecoveryName, 0) != 0 && errno != ENOENT) {
             result = storage_tx_marker_matches(dirfd, kRecoveryName, &g_tx.marker)
                 ? CLOT_PRO_STORAGE_ERR_RESTORED : -9;
@@ -1968,10 +2082,22 @@ int32_t clot_pro_recovery_mark(void) {
     if (!storage_resolve_app_dir(appdir, sizeof(appdir))) return -1;
     int dirfd = storage_open_app_directory(appdir, true);
     if (dirfd < 0) return -6;
-    bool owns_tx = g_tx.active && g_tx.owner_pid == getpid() &&
-        g_tx_control_lock_fd >= 0;
+    bool control_lock_lost = false;
+    bool owns_tx = storage_tx_control_lock_valid_in_dir(
+        dirfd, &control_lock_lost);
+    if (control_lock_lost) {
+        (void)close(dirfd);
+        return CLOT_PRO_STORAGE_ERR_CONFLICT;
+    }
+    bool discharge_lock_lost = false;
+    bool owned_discharge = storage_discharge_lock_valid_in_dir(
+        dirfd, &discharge_lock_lost);
+    if (discharge_lock_lost) {
+        (void)close(dirfd);
+        return CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION;
+    }
     int discharge_fd = -1;
-    if (!owns_tx && !storage_discharge_lock_owned()) {
+    if (!owns_tx && !owned_discharge) {
         discharge_fd = storage_acquire_discharge_lock(dirfd);
         if (discharge_fd < 0) {
             int lock_error = errno;
@@ -2059,6 +2185,13 @@ int32_t clot_pro_recovery_clear(void) {
         }
         return -9;
     }
+    bool discharge_lock_lost = false;
+    bool owned_discharge = storage_discharge_lock_valid_in_dir(
+        dirfd, &discharge_lock_lost);
+    if (discharge_lock_lost) {
+        (void)close(dirfd);
+        return CLOT_PRO_STORAGE_ERR_CONFLICT;
+    }
     struct stat dir_st;
     if (storage_fstat_dir(dirfd, &dir_st) != 0) {
         (void)close(dirfd);
@@ -2101,9 +2234,13 @@ int32_t clot_pro_recovery_clear(void) {
         (void)close(dirfd);
         return CLOT_PRO_STORAGE_ERR_CONFLICT;
     }
-    bool owns_tx = g_tx.active && g_tx.owner_pid == getpid() &&
-        g_tx_control_lock_fd >= 0;
-    bool owned_discharge = storage_discharge_lock_owned();
+    bool control_lock_lost = false;
+    bool owns_tx = storage_tx_control_lock_valid_in_dir(
+        dirfd, &control_lock_lost);
+    if (control_lock_lost) {
+        (void)close(dirfd);
+        return CLOT_PRO_STORAGE_ERR_CONFLICT;
+    }
     int discharge_fd = -1;
     if (!owns_tx && !owned_discharge) {
         if (g_test_lock_hook != NULL) g_test_lock_hook(4);
@@ -2152,6 +2289,13 @@ int32_t clot_pro_recovery_sync_observed(void) {
         }
         return -6;
     }
+    bool discharge_lock_lost = false;
+    bool owned_discharge = storage_discharge_lock_valid_in_dir(
+        dirfd, &discharge_lock_lost);
+    if (discharge_lock_lost) {
+        (void)close(dirfd);
+        return CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION;
+    }
     struct stat dir_st;
     if (storage_fstat_dir(dirfd, &dir_st) != 0) {
         (void)close(dirfd);
@@ -2179,9 +2323,13 @@ int32_t clot_pro_recovery_sync_observed(void) {
             (void)close(dirfd);
             return -9;
         }
-        bool owns_tx = g_tx.active && g_tx.owner_pid == getpid() &&
-            g_tx_control_lock_fd >= 0;
-        bool owned_discharge = storage_discharge_lock_owned();
+        bool control_lock_lost = false;
+        bool owns_tx = storage_tx_control_lock_valid_in_dir(
+            dirfd, &control_lock_lost);
+        if (control_lock_lost) {
+            (void)close(dirfd);
+            return CLOT_PRO_STORAGE_ERR_CONFLICT;
+        }
         int discharge_fd = -1;
         if (!owns_tx && !owned_discharge) {
             if (g_test_lock_hook != NULL) g_test_lock_hook(4);
@@ -2292,9 +2440,13 @@ int32_t clot_pro_recovery_sync_observed(void) {
         (void)close(dirfd);
         return 0;
     }
-    bool owns_tx = g_tx.active && g_tx.owner_pid == getpid() &&
-        g_tx_control_lock_fd >= 0;
-    bool owned_discharge = storage_discharge_lock_owned();
+    bool control_lock_lost = false;
+    bool owns_tx = storage_tx_control_lock_valid_in_dir(
+        dirfd, &control_lock_lost);
+    if (control_lock_lost) {
+        (void)close(dirfd);
+        return CLOT_PRO_STORAGE_ERR_CONFLICT;
+    }
     int discharge_fd = -1;
     if (!owns_tx && !owned_discharge) {
         if (g_test_lock_hook != NULL) g_test_lock_hook(4);
@@ -2390,8 +2542,15 @@ int32_t clot_pro_recovery_discharge_mark(void) {
     if (!storage_resolve_app_dir(appdir, sizeof(appdir))) return -1;
     int dirfd = storage_open_app_directory(appdir, true);
     if (dirfd < 0) return -6;
+    bool discharge_lock_lost = false;
+    bool owned_discharge = storage_discharge_lock_valid_in_dir(
+        dirfd, &discharge_lock_lost);
+    if (discharge_lock_lost) {
+        (void)close(dirfd);
+        return CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION;
+    }
     int discharge_fd = -1;
-    if (!storage_discharge_lock_owned()) {
+    if (!owned_discharge) {
         discharge_fd = storage_acquire_discharge_lock(dirfd);
         if (discharge_fd < 0) {
             int lock_error = errno;
@@ -2424,10 +2583,21 @@ int32_t clot_pro_recovery_discharge_clear(void) {
         }
         return -9;
     }
-    bool owns_tx = g_tx.active && g_tx.owner_pid == getpid() &&
-        g_tx_control_lock_fd >= 0;
+    bool control_lock_lost = false;
+    bool owns_tx = storage_tx_control_lock_valid_in_dir(
+        dirfd, &control_lock_lost);
+    if (control_lock_lost) {
+        (void)close(dirfd);
+        return CLOT_PRO_STORAGE_ERR_CONFLICT;
+    }
+    bool discharge_lock_lost = false;
+    bool owned_discharge = storage_discharge_lock_valid_in_dir(
+        dirfd, &discharge_lock_lost);
+    if (discharge_lock_lost) {
+        (void)close(dirfd);
+        return CLOT_PRO_STORAGE_ERR_CONFLICT;
+    }
     bool discharge_tx = owns_tx && g_tx.has_discharge;
-    bool owned_discharge = storage_discharge_lock_owned();
     if (!owned_discharge &&
         storage_marker_preliminary_absent(dirfd, kRecoveryDischargeName)) {
         (void)close(dirfd);
@@ -2542,10 +2712,10 @@ int32_t clot_pro_recovery_state(void) {
         return 0;
     }
 
-    bool owns_control = g_tx.active && g_tx.owner_pid == getpid() &&
-        g_tx_control_lock_fd >= 0;
+    bool owns_control = storage_tx_control_lock_valid_in_dir(dirfd, NULL);
+    bool owned_discharge = storage_discharge_lock_valid_in_dir(dirfd, NULL);
     int probe_discharge_fd = -1;
-    if (!storage_discharge_lock_owned()) {
+    if (!owned_discharge) {
         probe_discharge_fd = storage_acquire_discharge_lock(dirfd);
         if (probe_discharge_fd < 0) {
             int lock_error = errno;
@@ -2602,7 +2772,7 @@ int32_t clot_pro_recovery_discharge_state(void) {
                                : CLOT_PRO_DISCHARGE_ERROR;
     }
 
-    bool owns_discharge = storage_discharge_lock_owned();
+    bool owns_discharge = storage_discharge_lock_valid_in_dir(dirfd, NULL);
     if (!owns_discharge &&
         storage_marker_preliminary_absent(dirfd, kRecoveryDischargeName)) {
         (void)close(dirfd);
@@ -2645,7 +2815,7 @@ int32_t clot_pro_recovery_discharge_adopt(void) {
                                : CLOT_PRO_DISCHARGE_ERROR;
     }
 
-    bool owned_before = storage_discharge_lock_owned();
+    bool owned_before = storage_discharge_lock_valid_in_dir(dirfd, NULL);
     if (!owned_before &&
         storage_marker_preliminary_absent(dirfd, kRecoveryDischargeName)) {
         (void)close(dirfd);

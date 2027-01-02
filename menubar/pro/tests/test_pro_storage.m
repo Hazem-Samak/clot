@@ -130,8 +130,8 @@ static struct stat g_replace_marker_created;
 static bool g_replace_marker_created_valid = false;
 
 static void replace_after_create_hook(int32_t stage) {
-    if (stage == 7 && g_replace_marker_path[0] != '\0') {
-        if (g_replace_marker_skip > 0) {
+    if ((stage == 7 || stage == 8) && g_replace_marker_path[0] != '\0') {
+        if (stage == 7 && g_replace_marker_skip > 0) {
             g_replace_marker_skip--;
             return;
         }
@@ -5126,6 +5126,360 @@ static void test_end_tx_retains_missing_or_replaced_discharge(const char *root) 
           "end_tx obligation test cleanup leaves no markers");
 }
 
+static void test_unverified_discharge_marker_preserves_recovery_pending(
+    const char *root) {
+    // A locally known discharge obligation whose provisional marker vanished
+    // before end_tx(1, 0) returns -31 must keep recovery.pending on disk. If
+    // recovery_discharge_mark() then fails, a restarted process must still
+    // observe the pending recovery marker.
+    char app[PATH_MAX];
+    CHECK(join_path(app, sizeof(app), root, "unverifieddischarge"),
+          "join unverifieddischarge");
+    clot_pro_storage_set_test_dir(app);
+    char marker[PATH_MAX];
+    char discharge[PATH_MAX];
+    CHECK(join_path(marker, sizeof(marker), app, "recovery.pending"),
+          "join unverifieddischarge marker");
+    CHECK(join_path(discharge, sizeof(discharge), app,
+                    "recovery.discharge.pending"),
+          "join unverifieddischarge discharge");
+
+    int32_t provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_DISCHARGE_NEW,
+                                     &provisional) == 0,
+          "unverified discharge transaction begins");
+    CHECK(provisional == 1, "unverified discharge marker provisional");
+    struct stat pending_before;
+    CHECK(lstat(marker, &pending_before) == 0 &&
+          S_ISREG(pending_before.st_mode),
+          "recovery.pending present before marker loss");
+    CHECK(unlink(discharge) == 0,
+          "remove provisional discharge marker before end_tx");
+    int32_t end_rc = clot_pro_recovery_end_tx(1, 0);
+    CHECK(end_rc == CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION &&
+          end_rc == -31,
+          "end_tx(1, 0) with vanished discharge marker returns -31");
+    struct stat pending_after_end;
+    CHECK(lstat(marker, &pending_after_end) == 0 &&
+          pending_after_end.st_dev == pending_before.st_dev &&
+          pending_after_end.st_ino == pending_before.st_ino,
+          "recovery.pending retained after -31 end_tx");
+
+    clot_pro_storage_set_test_fail_dir_fsync(1);
+    int32_t mark_rc = clot_pro_recovery_discharge_mark();
+    clot_pro_storage_set_test_fail_dir_fsync(0);
+    CHECK(mark_rc != 0,
+          "recovery_discharge_mark fails with injected dir fsync failure");
+    struct stat pending_after_mark;
+    CHECK(lstat(marker, &pending_after_mark) == 0 &&
+          pending_after_mark.st_dev == pending_before.st_dev &&
+          pending_after_mark.st_ino == pending_before.st_ino,
+          "recovery.pending untouched after failed discharge marker mark");
+
+    // Simulate process exit dropping retained lock descriptors without
+    // touching any durable marker files, then verify a restarted process sees
+    // the still-pending recovery marker.
+    clot_pro_storage_set_test_dir(app);
+    int results[2];
+    CHECK(pipe(results) == 0, "create unverified restart result pipe");
+    pid_t pid = fork();
+    CHECK(pid >= 0, "fork unverified restart process");
+    if (pid == 0) {
+        (void)close(results[0]);
+        clot_pro_storage_set_test_dir(app);
+        int32_t observed = clot_pro_recovery_state();
+        ssize_t wrote = write(results[1], &observed, sizeof(observed));
+        (void)wrote;
+        (void)close(results[1]);
+        _exit(0);
+    }
+    (void)close(results[1]);
+    int32_t observed = -1;
+    ssize_t got = read(results[0], &observed, sizeof(observed));
+    (void)got;
+    (void)close(results[0]);
+    int status = 0;
+    CHECK(pid > 0 && waitpid(pid, &status, 0) == pid &&
+          WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
+          got == (ssize_t)sizeof(observed),
+          "unverified restart child exited cleanly");
+    CHECK(observed == 1,
+          "restarted process observes recovery.pending after failed republish");
+    struct stat pending_final;
+    CHECK(lstat(marker, &pending_final) == 0 &&
+          pending_final.st_dev == pending_before.st_dev &&
+          pending_final.st_ino == pending_before.st_ino,
+          "recovery.pending retains exact identity through restart probe");
+}
+
+static void test_end_tx_revalidates_pending_after_provisional_retire(
+    const char *root) {
+    // Finding 2: an external replacement of recovery.pending during the
+    // provisional discharge marker unlink/fsync window must be detected by
+    // the post-retire revalidation and preserved (never unlinked).
+    char app[PATH_MAX];
+    CHECK(join_path(app, sizeof(app), root, "endtxstage8"),
+          "join endtxstage8");
+    clot_pro_storage_set_test_dir(app);
+    char marker[PATH_MAX];
+    char discharge[PATH_MAX];
+    CHECK(join_path(marker, sizeof(marker), app, "recovery.pending"),
+          "join endtxstage8 marker");
+    CHECK(join_path(discharge, sizeof(discharge), app,
+                    "recovery.discharge.pending"),
+          "join endtxstage8 discharge");
+
+    int32_t provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_DISCHARGE_NEW,
+                                     &provisional) == 0,
+          "stage-8 discharge transaction begins");
+    CHECK(provisional == 1, "stage-8 discharge marker provisional");
+    struct stat m1;
+    CHECK(lstat(marker, &m1) == 0 && S_ISREG(m1.st_mode),
+          "stage-8 M1 present before end_tx");
+
+    g_replace_marker_skip = 0;
+    g_replace_marker_created_valid = false;
+    strncpy(g_replace_marker_path, marker,
+            sizeof(g_replace_marker_path) - 1u);
+    g_replace_marker_path[sizeof(g_replace_marker_path) - 1u] = '\0';
+    clot_pro_storage_set_test_lock_hook(replace_after_create_hook);
+    int32_t end_rc = clot_pro_recovery_end_tx(1, 1);
+    clot_pro_storage_set_test_lock_hook(NULL);
+    g_replace_marker_path[0] = '\0';
+    CHECK(end_rc == CLOT_PRO_STORAGE_ERR_CONFLICT && end_rc == -30,
+          "end_tx(1, 1) after stage-8 pending replacement returns -30");
+
+    struct stat discharge_absent;
+    CHECK(lstat(discharge, &discharge_absent) != 0 && errno == ENOENT,
+          "provisional recovery.discharge.pending retired before refusal");
+    char dlock[PATH_MAX];
+    CHECK(join_path(dlock, sizeof(dlock), app, ".discharge.lock"),
+          "join endtxstage8 discharge lock");
+    int dlock_fd = open(dlock, O_RDWR | O_CLOEXEC);
+    CHECK(dlock_fd >= 0 && flock(dlock_fd, LOCK_EX | LOCK_NB) == 0,
+          "stage-8 refusal releases .discharge.lock");
+    if (dlock_fd >= 0) {
+        (void)flock(dlock_fd, LOCK_UN);
+        (void)close(dlock_fd);
+    }
+    CHECK(g_replace_marker_created_valid,
+          "stage-8 replacement created external M2");
+    struct stat m2;
+    CHECK(lstat(marker, &m2) == 0 && S_ISREG(m2.st_mode),
+          "stage-8 external M2 remains on disk");
+    CHECK(g_replace_marker_created_valid &&
+          m2.st_dev == g_replace_marker_created.st_dev &&
+          m2.st_ino == g_replace_marker_created.st_ino,
+          "stage-8 external M2 keeps exact dev/ino");
+    CHECK(clot_pro_recovery_clear() == CLOT_PRO_STORAGE_ERR_CONFLICT,
+          "stage-8 external M2 not adopted (first clear returns -30)");
+    CHECK(clot_pro_recovery_clear() == 0,
+          "stage-8 second deliberate clear removes external M2");
+    CHECK(clot_pro_recovery_is_pending() == 0,
+          "stage-8 cleanup leaves recovery.pending absent");
+}
+
+static void test_discharge_lock_replacement_split_brain(const char *root) {
+    // Finding 3: replacing .discharge.lock while Process A still holds the
+    // stale descriptor must prevent Process A from acting on the old inode
+    // while Process B exclusively owns the replacement lock and marker.
+    char app[PATH_MAX];
+    CHECK(join_path(app, sizeof(app), root, "dischargelockreplace"),
+          "join dischargelockreplace");
+    clot_pro_storage_set_test_dir(app);
+    char marker[PATH_MAX];
+    char discharge[PATH_MAX];
+    char dlock[PATH_MAX];
+    CHECK(join_path(marker, sizeof(marker), app, "recovery.pending"),
+          "join dischargelockreplace marker");
+    CHECK(join_path(discharge, sizeof(discharge), app,
+                    "recovery.discharge.pending"),
+          "join dischargelockreplace discharge");
+    CHECK(join_path(dlock, sizeof(dlock), app, ".discharge.lock"),
+          "join dischargelockreplace discharge lock");
+
+    int32_t provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_DISCHARGE_NEW,
+                                     &provisional) == 0,
+          "split-brain activation transaction begins");
+    CHECK(clot_pro_recovery_end_tx(1, 0) == 0,
+          "split-brain activation retains obligation and lock");
+    CHECK(clot_pro_recovery_is_pending() == 0 &&
+          clot_pro_recovery_discharge_is_pending() == 1,
+          "split-brain activation leaves only discharge obligation");
+    struct stat old_lock;
+    CHECK(lstat(dlock, &old_lock) == 0 && S_ISREG(old_lock.st_mode),
+          "split-brain original .discharge.lock present");
+    CHECK(unlink(dlock) == 0,
+          "external unlink of Process A .discharge.lock");
+    const uint8_t empty = 0;
+    CHECK(write_bytes(dlock, &empty, 0u, 0600),
+          "external creation of replacement .discharge.lock");
+    struct stat new_lock;
+    CHECK(lstat(dlock, &new_lock) == 0 && S_ISREG(new_lock.st_mode) &&
+          (new_lock.st_mode & 0777) == 0600 && new_lock.st_ino != old_lock.st_ino,
+          "replacement .discharge.lock is a distinct hardened inode");
+    struct stat marker_before;
+    CHECK(lstat(discharge, &marker_before) == 0 &&
+          S_ISREG(marker_before.st_mode),
+          "split-brain discharge marker present before contender");
+
+    int ready_pipe[2];
+    int go_pipe[2];
+    int result_pipe[2];
+    CHECK(pipe(ready_pipe) == 0 && pipe(go_pipe) == 0 &&
+          pipe(result_pipe) == 0,
+          "create split-brain process pipes");
+    pid_t pid = fork();
+    CHECK(pid >= 0, "fork split-brain Process B");
+    if (pid == 0) {
+        (void)close(ready_pipe[0]);
+        (void)close(go_pipe[1]);
+        (void)close(result_pipe[0]);
+        clot_pro_storage_set_test_dir(app);
+        int32_t adopt_rc = clot_pro_recovery_discharge_adopt();
+        ssize_t wrote = write(ready_pipe[1], &adopt_rc, sizeof(adopt_rc));
+        (void)wrote;
+        char token = 0;
+        while (read(go_pipe[0], &token, 1u) < 0 && errno == EINTR) {}
+        int32_t prov_b = -1;
+        int32_t begin_rc = clot_pro_recovery_begin_tx(
+            CLOT_PRO_TX_DISCHARGE_RELEASE, &prov_b);
+        int32_t clear_rc = begin_rc == 0
+            ? clot_pro_recovery_discharge_clear() : -99;
+        int32_t end_rc = begin_rc == 0
+            ? clot_pro_recovery_end_tx(1, 0) : -99;
+        int32_t outcome[4] = { adopt_rc, begin_rc, clear_rc, end_rc };
+        wrote = write(result_pipe[1], outcome, sizeof(outcome));
+        (void)wrote;
+        (void)close(result_pipe[1]);
+        _exit(0);
+    }
+    (void)close(ready_pipe[1]);
+    (void)close(go_pipe[0]);
+    (void)close(result_pipe[1]);
+    int32_t adopt_ready = -1;
+    ssize_t got_ready = read(ready_pipe[0], &adopt_ready, sizeof(adopt_ready));
+    CHECK(got_ready == (ssize_t)sizeof(adopt_ready) &&
+          adopt_ready == CLOT_PRO_DISCHARGE_ABANDONED && adopt_ready == 1,
+          "split-brain Process B adopts replacement lock");
+
+    // Process A still holds the stale unlinked descriptor; every ownership
+    // check must fail closed or classify Process B as the live owner.
+    int32_t prov_a = -1;
+    int32_t begin_a = clot_pro_recovery_begin_tx(
+        CLOT_PRO_TX_DISCHARGE_RELEASE, &prov_a);
+    CHECK(begin_a == CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION &&
+          begin_a == -31,
+          "stale owner begin_tx refuses split-brain release with -31");
+    int32_t clear_a = clot_pro_recovery_discharge_clear();
+    CHECK(clear_a == CLOT_PRO_STORAGE_ERR_CONFLICT && clear_a == -30,
+          "stale owner discharge_clear refuses with -30");
+    int32_t adopt_a = clot_pro_recovery_discharge_adopt();
+    CHECK(adopt_a == CLOT_PRO_DISCHARGE_LIVE_FOREIGN && adopt_a == 2,
+          "stale owner adopt classifies replacement holder as LIVE_FOREIGN");
+    struct stat marker_after_a;
+    CHECK(lstat(discharge, &marker_after_a) == 0 &&
+          marker_after_a.st_dev == marker_before.st_dev &&
+          marker_after_a.st_ino == marker_before.st_ino,
+          "stale owner refusals preserve Process B discharge marker");
+
+    char token = 'G';
+    ssize_t wrote_go = write(go_pipe[1], &token, 1u);
+    (void)wrote_go;
+    (void)close(go_pipe[1]);
+    int32_t outcome[4] = { -1, -1, -1, -1 };
+    ssize_t got_outcome = read(result_pipe[0], outcome, sizeof(outcome));
+    (void)close(result_pipe[0]);
+    int status = 0;
+    CHECK(pid > 0 && waitpid(pid, &status, 0) == pid &&
+          WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
+          got_outcome == (ssize_t)sizeof(outcome),
+          "split-brain Process B exited cleanly with results");
+    CHECK(outcome[0] == CLOT_PRO_DISCHARGE_ABANDONED &&
+          outcome[1] == 0 && outcome[2] == 0 && outcome[3] == 0,
+          "Process B completes clean release transaction on replacement lock");
+    CHECK(clot_pro_recovery_is_pending() == 0 &&
+          clot_pro_recovery_discharge_is_pending() == 0,
+          "split-brain cleanup leaves no markers");
+}
+
+static void test_replaced_tx_locks_fail_closed_in_end_tx_and_clear(
+    const char *root) {
+    char app[PATH_MAX];
+    CHECK(join_path(app, sizeof(app), root, "replacedtxlocks"),
+          "join replacedtxlocks");
+    clot_pro_storage_set_test_dir(app);
+    char marker[PATH_MAX];
+    char discharge[PATH_MAX];
+    char control_lock[PATH_MAX];
+    char discharge_lock[PATH_MAX];
+    CHECK(join_path(marker, sizeof(marker), app, "recovery.pending"),
+          "join replacedtxlocks marker");
+    CHECK(join_path(discharge, sizeof(discharge), app,
+                    "recovery.discharge.pending"),
+          "join replacedtxlocks discharge");
+    CHECK(join_path(control_lock, sizeof(control_lock), app, ".control.lock"),
+          "join replacedtxlocks control lock");
+    CHECK(join_path(discharge_lock, sizeof(discharge_lock), app,
+                    ".discharge.lock"),
+          "join replacedtxlocks discharge lock");
+
+    // 1. Replaced .discharge.lock during a NEW discharge transaction causes
+    // end_tx(1, 1) to fail closed with -31 while preserving both markers.
+    int32_t provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_DISCHARGE_NEW,
+                                     &provisional) == 0 && provisional == 1,
+          "NEW tx starts for replaced discharge lock check");
+    CHECK(unlink(discharge_lock) == 0, "unlink discharge lock during NEW tx");
+    int repl_fd = open(discharge_lock, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    CHECK(repl_fd >= 0 && close(repl_fd) == 0,
+          "replace discharge lock during NEW tx");
+    CHECK(clot_pro_recovery_end_tx(1, 1) ==
+              CLOT_PRO_STORAGE_ERR_DISCHARGE_OBLIGATION,
+          "end_tx(1, 1) refuses with -31 when .discharge.lock was replaced");
+    CHECK(clot_pro_recovery_is_pending() == 1 &&
+          clot_pro_recovery_discharge_is_pending() == 1,
+          "both markers preserved after end_tx(1, 1) discharge-lock loss");
+
+    // Clean up case 1 cleanly via adopt + discharge_clear + state + clear.
+    CHECK(clot_pro_recovery_discharge_adopt() == CLOT_PRO_DISCHARGE_ABANDONED,
+          "adopt cleans up case 1");
+    CHECK(clot_pro_recovery_discharge_clear() == 0,
+          "discharge clear cleans up case 1");
+    CHECK(clot_pro_recovery_state() == 1, "observe marker for case 1 cleanup");
+    CHECK(clot_pro_recovery_clear() == 0, "clear marker for case 1 cleanup");
+
+    // 2. Replaced .control.lock during a live discharge transaction causes
+    // discharge_clear() and end_tx(1, 0) to fail closed with -30 while
+    // preserving both markers.
+    provisional = -1;
+    CHECK(clot_pro_recovery_begin_tx(CLOT_PRO_TX_DISCHARGE_NEW,
+                                     &provisional) == 0 && provisional == 1,
+          "NEW tx starts for replaced control lock check");
+    CHECK(unlink(control_lock) == 0, "unlink control lock during live tx");
+    int ctrl_fd = open(control_lock, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    CHECK(ctrl_fd >= 0 && close(ctrl_fd) == 0,
+          "replace control lock during live tx");
+    CHECK(clot_pro_recovery_discharge_clear() == CLOT_PRO_STORAGE_ERR_CONFLICT,
+          "discharge_clear refuses with -30 when live .control.lock was replaced");
+    CHECK(clot_pro_recovery_end_tx(1, 0) == CLOT_PRO_STORAGE_ERR_CONFLICT,
+          "end_tx(1, 0) refuses with -30 when live .control.lock was replaced");
+    CHECK(clot_pro_recovery_is_pending() == 1 &&
+          clot_pro_recovery_discharge_is_pending() == 1,
+          "both markers preserved after .control.lock replacement");
+
+    // Clean up case 2 cleanly.
+    CHECK(clot_pro_recovery_discharge_clear() == 0,
+          "discharge clear cleans up case 2 after tx ended");
+    CHECK(clot_pro_recovery_state() == 1, "observe marker for case 2 cleanup");
+    CHECK(clot_pro_recovery_clear() == 0, "clear marker for case 2 cleanup");
+    CHECK(clot_pro_recovery_is_pending() == 0 &&
+          clot_pro_recovery_discharge_is_pending() == 0,
+          "replaced tx locks test leaves no markers");
+}
+
 int main(void) {
     @autoreleasepool {
         const char *tmp = getenv("TMPDIR");
@@ -5179,6 +5533,10 @@ int main(void) {
         test_begin_tx_cross_marker_revalidation(root);
         test_discharge_clear_binds_to_tx_identity(root);
         test_end_tx_retains_missing_or_replaced_discharge(root);
+        test_unverified_discharge_marker_preserves_recovery_pending(root);
+        test_end_tx_revalidates_pending_after_provisional_retire(root);
+        test_discharge_lock_replacement_split_brain(root);
+        test_replaced_tx_locks_fail_closed_in_end_tx_and_clear(root);
         test_malformed_discharge_marker_adopt_fails_closed(root);
         test_storage_lock_hardening(root);
         test_history_existing_concurrent_race(root);
